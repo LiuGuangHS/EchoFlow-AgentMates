@@ -42,6 +42,7 @@ import { collectWechatMediaCandidates, WechatMediaService } from './media.js'
 
 import { createBatch, describeDelivery, textItems, WechatDeliveryJournal, type WechatBatch } from './delivery.js'
 import { loadWechatUpload, WechatOutput } from './outbound.js'
+import { incomingKey, WechatInbox } from './inbox.js'
 
 const GET_UPDATES_TIMEOUT_MS = 35_000
 
@@ -82,7 +83,6 @@ const sending = new Set<string>()
 const submittingPermissions = new Map<string, Set<string>>()
 const typingController = new WechatTypingController(sendTypingIndicator)
 
-let getUpdatesBuf = ''
 const inbound = new Set<Promise<void>>()
 
 const sessionSelectionController = new SessionSelectionController({
@@ -334,16 +334,20 @@ function clearTransientChatState(chatId: string): void {
   runtime.pendingPermissionCount = 0
 }
 
-function enqueueWechat(chatId: string, task: () => Promise<void>): void {
+function enqueueWechat(chatId: string, task: () => Promise<void>, begin: () => void): Promise<void> {
+  let handled = false
   const operation = enqueue(chatId, async () => {
+    begin()
     try {
       await task()
+      handled = true
     } catch (err) {
       typingController.stop(chatId)
       const message = err instanceof Error ? err.message : String(err)
       console.error(`[WeChat] Failed to handle message for ${redactChatId(chatId)}:`, err)
       try {
         await sendText(chatId, `处理消息失败：${message}`)
+        handled = true
       } catch (sendErr) {
         console.error(`[WeChat] Failed to report message handling error for ${redactChatId(chatId)}:`, sendErr)
       }
@@ -352,6 +356,9 @@ function enqueueWechat(chatId: string, task: () => Promise<void>): void {
   inbound.add(operation)
   const settled = () => { inbound.delete(operation) }
   void operation.then(settled, settled)
+  return operation.then(() => {
+    if (!handled) throw Error('微信消息未完成处理。')
+  })
 }
 
 async function ensureExistingSession(chatId: string): Promise<SessionRestoreResult> {
@@ -592,11 +599,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
   }
 }
 
-async function routeUserMessage(message: WechatMessage): Promise<void> {
+async function routeUserMessage(message: WechatMessage, begin?: () => void): Promise<void> {
   const chatId = message.from_user_id
   if (!chatId || (message.to_user_id && message.to_user_id !== accountId) || message.message_type === 2) return
-  const messageKey = `${chatId}:${message.message_id ?? message.client_id ?? ''}:${message.seq ?? ''}:${message.create_time_ms ?? ''}`
-  if (!dedup.tryRecord(messageKey)) return
+  if (!begin && !dedup.tryRecord(incomingKey(message))) return
   if (message.context_token) contextTokens.set(chatId, message.context_token)
 
   const text = extractWechatText(message.item_list).trim()
@@ -605,6 +611,7 @@ async function routeUserMessage(message: WechatMessage): Promise<void> {
   console.log(`[WeChat] Received from ${redactChatId(chatId)}`)
 
   if (!isAllowedUser('wechat', chatId)) {
+    begin?.()
     const success = text
       ? tryPair(text, { userId: chatId, displayName: 'WeChat User' }, 'wechat')
       : false
@@ -617,7 +624,7 @@ async function routeUserMessage(message: WechatMessage): Promise<void> {
     return
   }
 
-  enqueueWechat(chatId, async () => {
+  await enqueueWechat(chatId, async () => {
     if (!isAllowedUser('wechat', chatId)) return
     const hasAttachments = mediaCandidates.length > 0
     if (!hasAttachments && await deliveryCommand(chatId, text)) return
@@ -688,7 +695,7 @@ async function routeUserMessage(message: WechatMessage): Promise<void> {
       typingController.stop(chatId)
       await sendText(chatId, '消息发送失败，连接可能已断开。请发送 /new 重新开始。')
     }
-  })
+  }, begin ?? (() => {}))
 }
 
 async function collectAttachments(
@@ -739,26 +746,48 @@ async function collectAttachments(
 }
 
 async function pollLoop(signal: AbortSignal): Promise<void> {
+  const binding = (chat: string) => [isAllowedUser('wechat', chat), sessionStore.get(chat)?.sessionId ?? null]
   while (!adapterMigrationLifecycle.isQuiescing) {
     try {
+      const inbox = new WechatInbox(accountId)
       const resp = await getWechatUpdates({
         baseUrl,
         token: botToken,
-        getUpdatesBuf,
+        getUpdatesBuf: inbox.cursor,
         timeoutMs: GET_UPDATES_TIMEOUT_MS,
         signal,
       })
       if (adapterMigrationLifecycle.isQuiescing) return
-      if (resp.get_updates_buf) getUpdatesBuf = resp.get_updates_buf
       const hasRetError = typeof resp.ret === 'number' && resp.ret !== 0
       const hasErrCode = typeof resp.errcode === 'number' && resp.errcode !== 0
       if (hasRetError || hasErrCode) {
         console.warn(`[WeChat] getupdates error: ${resp.errcode ?? resp.ret} ${resp.errmsg ?? ''}`)
       } else {
-        for (const msg of resp.msgs ?? []) {
-          if (adapterMigrationLifecycle.isQuiescing) return
-          await routeUserMessage(msg)
+        const messages = (resp.msgs ?? []).filter(msg =>
+          msg.message_type !== 2 && (!msg.to_user_id || msg.to_user_id === accountId))
+        const operations: Promise<void>[] = []
+        for (const row of inbox.prepare(messages, binding)) {
+          if (adapterMigrationLifecycle.isQuiescing) break
+          const processRow = async () => {
+            if (row.message) {
+              await routeUserMessage(row.message, () => inbox.begin(row.key, binding(row.chat)))
+            } else if (isAllowedUser('wechat', row.chat)) {
+              const reason = row.started ? '上一条消息可能已执行。' : '上一条消息未能恢复，未自动执行。'
+              await sendText(row.chat, reason + '请先核对会话记录，再决定是否重新发送。')
+            }
+            inbox.finish(row.key)
+          }
+          const paired = isAllowedUser('wechat', row.chat)
+          const operation = processRow()
+          operations.push(operation)
+          const settled = operation.catch(() => {})
+          if (!paired) await settled
         }
+        const results = await Promise.allSettled(operations)
+        if (adapterMigrationLifecycle.isQuiescing) return
+        const failure = results.find(result => result.status === 'rejected')
+        if (failure) throw failure.reason
+        inbox.advance(resp.get_updates_buf)
         continue
       }
     } catch (err) {

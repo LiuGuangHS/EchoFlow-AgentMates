@@ -87,6 +87,86 @@ function message(id: number, user: string, text: string) {
   return { message_id: id, from_user_id: user, item_list: [{ type: 1, text_item: { text } }] }
 }
 
+it('resumes the last completed poll after a process restart without repeating a command', async () => {
+  const cursors: string[] = []
+  let replies = 0
+  for (const round of [1, 2]) {
+    const held = Promise.withResolvers<Response>()
+    let polls = 0
+    start(async request => {
+      switch (new URL(request.url).pathname) {
+        case '/ilink/bot/getupdates':
+          cursors.push((await request.json() as { get_updates_buf: string }).get_updates_buf)
+          if (++polls > 1) return held.promise
+          return Response.json({ msgs: [message(42, 'authorized', '/help')], get_updates_buf: 'page-' + round })
+        case '/api/sessions/power-activity-lease':
+          return Response.json({ ok: true })
+        case '/ilink/bot/sendmessage':
+          replies++
+          return Response.json({ ret: 0 })
+        default: return new Response(null, { status: 404 })
+      }
+    })
+    try {
+      await eventually(() => {
+        expect(polls, stderr).toBe(2)
+        expect(replies).toBeGreaterThan(0)
+      }, sidecarStartupTimeout)
+      quiesce()
+      await expectStopped()
+    } finally {
+      held.resolve(Response.json({ msgs: [] }))
+      await server?.stop(true)
+    }
+  }
+  expect(cursors).toEqual(['', 'page-1', 'page-1', 'page-2'])
+  expect(replies).toBe(1)
+}, 40_000)
+
+it('does not repeat session creation after a crash with no server acknowledgement', async () => {
+  let creations = 0
+  const held = Promise.withResolvers<Response>()
+  const replies: string[] = []
+  try {
+    for (const restart of [false, true]) {
+      let polls = 0
+      start(async request => {
+        switch (new URL(request.url).pathname) {
+          case '/ilink/bot/getupdates':
+            if (++polls > 1) return held.promise
+            return Response.json({ msgs: [message(10, 'authorized', '/new')], get_updates_buf: 'after' })
+          case '/api/sessions/power-activity-lease':
+            return Response.json({ ok: true })
+          case '/api/sessions':
+            creations++
+            return held.promise
+          case '/ilink/bot/sendmessage': {
+            const body = await request.json() as { msg: { item_list: [{ text_item: { text: string } }] } }
+            replies.push(body.msg.item_list[0].text_item.text)
+            return Response.json({ ret: 0 })
+          }
+          default: return new Response(null, { status: 404 })
+        }
+      })
+      if (!restart) {
+        await eventually(() => expect(creations, stderr).toBe(1), sidecarStartupTimeout)
+        child!.kill('SIGKILL')
+        await closed
+      } else {
+        await eventually(() => expect(polls, stderr).toBe(2), sidecarStartupTimeout)
+        quiesce()
+        expect(await closed, stderr).toBe(0)
+      }
+      await server?.stop(true)
+    }
+    expect(creations).toBe(1)
+    expect(replies).toHaveLength(1)
+    expect(replies[0]).toContain('请先核对')
+  } finally {
+    held.resolve(Response.json({ msgs: [] }))
+  }
+}, 40_000)
+
 it('stops the configured sidecar and releases its writer lease while a long poll is held', async () => {
   let polls = 0
   const held = Promise.withResolvers<Response>()

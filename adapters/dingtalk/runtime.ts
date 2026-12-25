@@ -176,16 +176,30 @@ async function sendText(chatId: string, text: string, options: { requireDelivery
   }
 
   const token = await getAccessToken()
-  for (const chunk of splitMessage(text, 3500)) {
-    const { response, data } = await postDingTalk(sessionWebhook, {
+  const chunks = splitMessage(text, 3500)
+  for (const [index, chunk] of chunks.entries()) {
+    const segment = `[DingTalk] sendText failed: segment ${index + 1}/${chunks.length}`
+    const send = () => postDingTalk(sessionWebhook, {
       msgtype: 'markdown',
       markdown: { title: 'EchoFlow AgentMates', text: chunk },
     }, token)
-    if (!response.ok || data?.errcode) {
-      const message = `[DingTalk] sendText failed: ${response.status} ${data?.errcode ?? ''}`
-      if (options.requireDelivery) throw new Error(message)
-      console.warn(message)
+    let result
+    try {
+      result = await send()
+      const { response, data } = result
+      const rejected = response.ok && typeof data?.errcode === 'number' && data.errcode !== 0
+      if (options.requireDelivery && (rejected || response.status === 429 || response.status === 503)) {
+        result = await send()
+      }
+    } catch (error) {
+      throw new Error(`${segment} unconfirmed`, { cause: error })
     }
+    const { response, data } = result
+    if (response.ok && data?.errcode === 0) continue
+    const message = `${segment} HTTP ${response.status} ${data?.errcode ?? 'unconfirmed'}`
+    if (options.requireDelivery) throw new Error(message)
+    console.warn(message)
+    return
   }
 }
 
@@ -193,7 +207,13 @@ function getAiCardBuffer(chatId: string): MessageBuffer {
   let buffer = aiCardBuffers.get(chatId)
   if (!buffer) {
     buffer = new MessageBuffer(
-      async (text, isComplete) => flushToAiCard(chatId, text, isComplete),
+      async (text, isComplete) => {
+        if (isComplete) {
+          streamingCardText.set(chatId, (streamingCardText.get(chatId) ?? '') + text)
+          return
+        }
+        await flushToAiCard(chatId, text, false)
+      },
       1200,
       200,
     )
