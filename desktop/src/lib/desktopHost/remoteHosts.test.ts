@@ -15,6 +15,16 @@ it('rejects legacy tokens, credentials, external redirects and invalid pairing a
   }
 })
 
+it('keeps MCP configuration and receipts out of renderer requests', () => {
+  const request = { action: 'syncMcp', generation: 1, id: 'host', candidate: 'known', operation: 'preflight' }
+  for (const operation of ['preflight', 'apply', 'replace', 'rollback']) {
+    expect(isRemoteHostRequest({ ...request, operation })).toBe(true)
+  }
+  for (const change of [{ operation: 'run' }, { scope: 'project' }, { receipt: 'custom' }, { config: {} }]) {
+    expect(isRemoteHostRequest({ ...request, ...change })).toBe(false)
+  }
+})
+
 it('limits skill IPC to a candidate and a known operation', () => {
   const request = { action: 'syncSkill', generation: 1, id: 'host', candidate: 'known', operation: 'upload' }
   for (const operation of ['upload', 'replace', 'rollback', 'cancel']) {

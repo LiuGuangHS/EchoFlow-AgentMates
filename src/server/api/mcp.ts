@@ -859,6 +859,14 @@ export async function handleMcpApi(
 
     const serverName = segments[2] ? decodeURIComponent(segments[2]) : undefined
     const action = segments[3]
+    if (serverName === 'preflight' && segments.length === 3 && req.method === 'POST') {
+      const input = await parseJsonBody(req)
+      if (input?.scope !== 'user' || input.cwd !== undefined) return Response.json({ status: 'denied' }, { status: 403 })
+      if (typeof input.name !== 'string' || !/^[a-z0-9_-]{1,100}$/i.test(input.name)) throw ApiError.badRequest('Invalid MCP name')
+      const { preflightMcp } = await import('../services/remoteMcpPreflight.js')
+      const { checks } = await preflightMcp(input.name, input.config, req.signal)
+      return Response.json({ checks, status: checks.connection === 'ok' ? 'ready' : 'failed' })
+    }
     if (serverName === 'import' && (action === 'preview' || action === 'apply')) {
       if (segments.length !== 4) throw ApiError.notFound('Unknown MCP import endpoint')
       if (req.method !== 'POST') throw new ApiError(405, 'Method not allowed', 'METHOD_NOT_ALLOWED')

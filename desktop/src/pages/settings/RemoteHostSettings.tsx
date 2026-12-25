@@ -10,13 +10,14 @@ import { useTranslation } from '@/i18n'
 import { getDesktopHost, type DesktopPublicAccessStatus } from '@/lib/desktopHost'
 import {
   readRemotePairLink, validRemoteName, type RemoteConnection, type RemoteHostsBridge,
-  type RemoteHostRequest, type RemoteHostResult, type RemoteSkillChoice, type RemoteSyncChoice,
+  type RemoteHostRequest, type RemoteHostResult, type RemoteMcpChoice, type RemoteSkillChoice, type RemoteSyncChoice,
 } from '@/lib/desktopHost/remoteHosts'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
 import type { RemoteHostGrant, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
 import { RemoteProviderLogins } from '@/components/remote/RemoteProviderLogins'
 import { PublicAccessSettings } from './PublicAccessSettings'
 import { RemoteSkillSync } from '@/components/remote/RemoteSkillSync'
+import { RemoteMcpSync } from '@/components/remote/RemoteMcpSync'
 
 type Grant = { id: string; grants: RemoteHostGrant[] }
 const permissions = { im: 'remoteHost.restartIm', login: 'remoteHost.login', extensions: 'remoteHost.extensions' } as const
@@ -113,6 +114,7 @@ function HostForm({ bridge, connection, send, error }: {
   const [busy, setBusy] = useState(false)
   const [choices, setChoices] = useState<RemoteSyncChoice[]>()
   const [skills, setSkills] = useState<RemoteSkillChoice[]>([])
+  const [servers, setServers] = useState<RemoteMcpChoice[]>([])
   const [selection, setSelection] = useState<string[]>([])
   const [running, setRunning] = useState<string[]>()
   const [states, setStates] = useState<RemoteHostResult['states']>()
@@ -145,7 +147,10 @@ function HostForm({ bridge, connection, send, error }: {
   const target = { generation, id: activeId }
   const run = async (request: RemoteHostRequest) => {
     setBusy(true)
-    if (request.action === 'preview') setSkills([])
+    if (request.action === 'preview') {
+      setSkills([])
+      setServers([])
+    }
     if (request.action === 'apply' || request.action === 'preview') {
       setChoices(undefined)
       setSelection([])
@@ -154,6 +159,9 @@ function HostForm({ bridge, connection, send, error }: {
       const reply = await send(request)
       if (reply?.choices) setChoices(reply.choices)
       if (reply?.skills) setSkills(reply.skills)
+      if (reply?.mcpChoices) setServers(reply.mcpChoices)
+      const updated = reply?.mcpChoice
+      if (updated) setServers(current => current.map(item => item.id === updated.id ? updated : item))
       if (reply?.running) {
         setRunning(reply.running)
         setStates(reply.states)
@@ -171,6 +179,7 @@ function HostForm({ bridge, connection, send, error }: {
   useEffect(() => {
     setChoices(undefined)
     setSkills([])
+    setServers([])
     setSelection([])
   }, [capabilities?.extensions, capabilities?.settings])
   useEffect(() => {
@@ -304,6 +313,10 @@ function HostForm({ bridge, connection, send, error }: {
             <SettingsRow title={active?.name} description={active?.baseUrl}>
               <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'preview', ...target })}>{t('common.select')}</Button>
             </SettingsRow>
+            {capabilities.extensions && servers.map(server => (
+              <RemoteMcpSync key={server.id} choice={server} busy={busy}
+                onAction={operation => run({ ...target, action: 'syncMcp', candidate: server.id, operation })} />
+            ))}
             {capabilities.extensions && skills.map(skill => (
               <RemoteSkillSync key={skill.id} bridge={bridge} {...target} initial={skill} busy={busy} setBusy={setBusy} />
             ))}

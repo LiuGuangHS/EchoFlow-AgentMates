@@ -20,6 +20,16 @@ export type RemoteConnection = {
   error?: RemoteError
 }
 export type RemoteSyncChoice = { id: string; kind: RemoteSyncEntry['kind']; name: string; status: RemoteSyncStatus }
+export type RemoteMcpAction = 'preflight' | 'apply' | 'replace' | 'rollback'
+export type RemoteMcpCheck = 'command' | 'dependency' | 'environment' | 'network' | 'connection'
+export type RemoteMcpChoice = {
+  id: string
+  name: string
+  status: 'idle' | RemoteSyncStatus | 'restored' | 'changed'
+  operation?: RemoteMcpAction
+  checks?: Partial<Record<RemoteMcpCheck, 'ok' | 'failed'>>
+  changes?: string[]
+}
 export type RemoteSkillAction = 'upload' | 'replace' | 'rollback' | 'cancel'
 export type RemoteSkillChoice = {
   id: string
@@ -37,6 +47,8 @@ export type RemoteHostResult = {
   choices?: RemoteSyncChoice[]
   skills?: RemoteSkillChoice[]
   skill?: RemoteSkillChoice
+  mcpChoices?: RemoteMcpChoice[]
+  mcpChoice?: RemoteMcpChoice
   workspace?: RemoteWorkspaceItem[]
   running?: string[]
   states?: Record<string, 'online' | 'connecting' | 'reconnecting' | 'expired' | 'offline'>
@@ -57,6 +69,7 @@ export type RemoteHostRequest =
   | ({ action: 'bounds'; bounds: RemoteHostBounds | null } & Target)
   | ({ action: 'apply'; selection: string[] } & Target)
   | ({ action: 'syncSkill'; candidate: string; operation: RemoteSkillAction } & Target)
+  | ({ action: 'syncMcp'; candidate: string; operation: RemoteMcpAction } & Target)
   | ({ action: 'login'; provider: RemoteLoginProvider } & Target)
 
 export type RemoteHostsBridge = {
@@ -110,6 +123,8 @@ export function isRemoteHostRequest(value: unknown): value is RemoteHostRequest 
     case 'waitLogin': return keys(...target, 'provider', 'attempt') && provider && validRemoteId(input.attempt)
     case 'submitLogin': return keys(...target, 'provider', 'attempt', 'callback') && provider && validRemoteId(input.attempt) &&
       typeof input.callback === 'string' && input.callback.length > 0 && input.callback.length <= 16384
+    case 'syncMcp': return keys(...target, 'candidate', 'operation') && validRemoteId(input.candidate) &&
+      (input.operation === 'preflight' || input.operation === 'apply' || input.operation === 'replace' || input.operation === 'rollback')
     case 'syncSkill': return keys(...target, 'candidate', 'operation') && validRemoteId(input.candidate) &&
       (input.operation === 'upload' || input.operation === 'replace' || input.operation === 'rollback' || input.operation === 'cancel')
     case 'apply': return keys(...target, 'selection') && Array.isArray(input.selection) && input.selection.length > 0 &&

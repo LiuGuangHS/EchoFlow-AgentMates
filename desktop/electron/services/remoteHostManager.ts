@@ -8,6 +8,7 @@ import { RemoteHostProfiles, isNativeToken } from './remoteHostProfiles'
 import { RemoteHostFault, hostRequest, negotiateHost, type HostCredential, type HostFetch } from './remoteHostConnection'
 import { relayRemoteLogin, type ManualLogin } from './remoteHostLogin'
 import { RemoteSkillTransfer } from './remoteSkillTransfer'
+import { RemoteMcpTransfer } from './remoteMcpTransfer'
 import type { RemoteView } from './remoteWorkspaceView'
 
 type Dependencies = {
@@ -47,6 +48,7 @@ type Connection = {
   sync?: AbortController
   selection?: Map<string, RemoteSyncEntry>
   skills?: RemoteSkillTransfer
+  mcp?: RemoteMcpTransfer
 }
 
 function failure(error: unknown): RemoteError {
@@ -139,6 +141,7 @@ export class RemoteHostManager {
             connection.sync = undefined
             connection.selection = undefined
             connection.skills = undefined
+            connection.mcp = undefined
           }
           connection.hello = hello
           this.notify()
@@ -251,9 +254,14 @@ export class RemoteHostManager {
       if (!Array.isArray(items)) throw new RemoteHostFault('failed')
       const entries = new Map<string, RemoteSyncEntry>()
       const names: string[] = []
+      const servers: RemoteSyncEntry[] = []
       for (const item of items as RemoteSyncEntry[]) {
         const id = randomUUID()
         const blocked = !item.data || ((item.kind === 'mcp' || item.kind === 'skill') && !connection.hello.capabilities.extensions)
+        if (!blocked && item.kind === 'mcp') {
+          servers.push(item)
+          continue
+        }
         if (!blocked && item.kind === 'skill' && typeof item.data === 'object' && item.data &&
             'action' in item.data && item.data.action === 'select') {
           names.push(item.name)
@@ -269,8 +277,10 @@ export class RemoteHostManager {
           lifetime, { name, confirmed: true }, undefined, local.token)
       }, (path, input, lifetime) => this.operation(connection, path, input, lifetime), signal)
       const skills = connection.skills.list(names)
+      connection.mcp ??= new RemoteMcpTransfer((path, item) => this.operation(connection, path, item, signal))
+      const mcpChoices = connection.mcp.list(servers)
       connection.selection = entries
-      return { choices, skills }
+      return { choices, skills, mcpChoices }
     }
     const entries = connection.selection
     if (!entries || selection.some(id => !entries.has(id))) throw new RemoteHostFault('failed')
@@ -309,6 +319,11 @@ export class RemoteHostManager {
       case 'apply':
         if (!connection.hello.capabilities.settings) throw new RemoteHostFault('failed')
         return this.sync(connection, request.action === 'apply' ? request.selection : undefined)
+      case 'syncMcp':
+        if (!connection.hello.capabilities.settings || !connection.hello.capabilities.extensions || !connection.mcp) {
+          throw new RemoteHostFault('failed')
+        }
+        return { mcpChoice: await connection.mcp.run(request.candidate, request.operation) }
       case 'syncSkill':
         if (!connection.hello.capabilities.settings || !connection.hello.capabilities.extensions || !connection.skills) {
           throw new RemoteHostFault('failed')

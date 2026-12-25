@@ -76,6 +76,26 @@ it('controls standalone channels only with the dedicated capability', async () =
   expect(request).toHaveBeenCalledWith({ action: 'stopIm', generation: 7, id: 'a' })
 })
 
+it('requires an MCP preflight before adding the selected configuration', async () => {
+  const { connection, request } = setup()
+  connection.hello!.capabilities.extensions = true
+  render(<RemoteHostSettings />)
+  await screen.findByText('/srv/one')
+  const choice = { id: 'mcp', name: 'Demo', status: 'idle', operation: 'preflight' } as const
+  request.mockResolvedValueOnce({ connection, choices: [], mcpChoices: [choice] })
+  fireEvent.click(screen.getByRole('button', { name: 'common.select' }))
+  const preflight = await screen.findByRole('button', { name: 'remoteHost.mcpPreflight' })
+  request.mockResolvedValueOnce({ connection, mcpChoice: { ...choice, status: 'ready', operation: 'apply' } })
+  fireEvent.click(preflight)
+  expect(request).toHaveBeenLastCalledWith({
+    action: 'syncMcp', id: 'a', generation: 7, operation: 'preflight', candidate: 'mcp',
+  })
+  const add = await screen.findByRole('button', { name: 'common.add' })
+  request.mockResolvedValueOnce({ connection, mcpChoice: { ...choice, status: 'added', operation: 'rollback' } })
+  fireEvent.click(add)
+  expect(await screen.findByRole('button', { name: 'remoteHost.mcpRollback' })).toBeEnabled()
+})
+
 it('routes directory skills through explicit confirmation outside the regular batch', async () => {
   const { connection, request } = setup()
   connection.hello!.capabilities.extensions = true

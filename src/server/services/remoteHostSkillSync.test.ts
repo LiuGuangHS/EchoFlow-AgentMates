@@ -34,6 +34,65 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true })
 })
 
+test('a fresh process recovers a killed replacement without overwriting an external edit', async () => {
+  const [item] = await exportSkillBundle('example', true, signal)
+  const config = join(home, 'remote')
+  process.env.CLAUDE_CONFIG_DIR = config
+  const document = join(target, 'SKILL.md')
+  mkdirSync(target, { recursive: true })
+  writeFileSync(document, 'original')
+  const [original] = await exportSkillBundle('example', true, signal)
+  const update = { ...item, data: { ...item.data, replace: original.data.version } }
+  const storage = join(config, '.skill-sync')
+  const backup = join(storage, 'example-' + original.data.version)
+  const run = async (kill: boolean) => {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '-e', `
+      import { mock } from 'bun:test'
+      import * as fs from 'node:fs/promises'
+      const rename = fs.rename
+      if (${kill}) mock.module('node:fs/promises', () => ({
+        ...fs, rename: async (from, to) => {
+          await rename(from, to)
+          if (from === ${JSON.stringify(target)}) process.kill(process.pid, 'SIGKILL')
+        }
+      }))
+      const { applyRemoteSync } = await import(${JSON.stringify(new URL('./remoteHostSync.ts', import.meta.url).href)})
+      if (!${kill}) await fs.access(${JSON.stringify(document)})
+      const signal = new AbortController().signal
+      const result = await applyRemoteSync(${kill}, ${JSON.stringify(update)}, signal, signal)
+      console.log(result.status)
+    `], {
+      cwd: home, env: { HOME: home, CLAUDE_CONFIG_DIR: config, PATH: process.env.PATH, ANTHROPIC_API_KEY: 'fixture' },
+      stdout: 'pipe', stderr: 'pipe', timeout: 8000,
+    })
+    const [code, output, errors] = await Promise.all([
+      child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ])
+    if (kill) {
+      expect(child.signalCode, errors + output).toBe('SIGKILL')
+      expect(existsSync(target)).toBe(false)
+    } else {
+      expect(code, errors).toBe(0)
+      return output.trim()
+    }
+  }
+  await run(true)
+  expect(await run(false)).toBe('ready')
+  expect(readFileSync(document, 'utf8')).toBe('original')
+  mkdirSync(backup, { recursive: true })
+  writeFileSync(join(backup, 'SKILL.md'), 'original')
+  await run(true)
+  expect(await run(false)).toBe('ready')
+  expect(readFileSync(document, 'utf8')).toBe('original')
+  await run(true)
+  mkdirSync(target)
+  writeFileSync(document, 'external')
+  expect(await run(false)).toBe('conflict')
+  expect(readFileSync(document, 'utf8')).toBe('external')
+  expect(readFileSync(join(backup, 'SKILL.md'), 'utf8')).toBe('original')
+  expect(readdirSync(storage)).toEqual(['example-' + original.data.version])
+}, 30000)
+
 test('confirmed directory transfers resume through remote-host routes and stop at grant revocation', async () => {
   const device = new AbortController()
   const handler = createRemoteHostApi({

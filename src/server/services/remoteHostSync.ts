@@ -6,6 +6,7 @@ import { projectRemoteSettings, validateRemoteSettingsPatch } from '../remoteBro
 import { CreateProviderSchema, type SavedProvider } from '../types/provider.js'
 import { getMarketSkillsDir, parseMarketMeta, readMarketMeta } from './market/marketService.js'
 import { inspectMcpHostCommand } from './mcpHostPreflight.js'
+import { portableMcp as restrictedMcp } from './remoteMcpPreflight.js'
 import { portableSkillName, syncSkillBundle } from './remoteHostSkillSync.js'
 import type { RemoteSyncEntry, RemoteSyncStatus } from './remoteHostProtocol.js'
 
@@ -75,7 +76,7 @@ export async function exportRemoteSync() {
   }
   enableConfigs()
   for (const [name, config] of Object.entries(getGlobalConfig().mcpServers ?? {})) {
-    if (portableName.test(name)) items.push({ kind: 'mcp', name, data: portableMcp(config) ? config : null })
+    if (portableName.test(name)) items.push({ kind: 'mcp', name, data: restrictedMcp(config) ? config : null })
   }
   const root = getMarketSkillsDir()
   const directories = (await lstat(root).catch(() => null))?.isDirectory()
@@ -209,6 +210,12 @@ export async function applyRemoteSync(apply: boolean, input: unknown, signal: Ab
   const item = entry.parse(input)
   const run = async () => {
     signal.throwIfAborted()
+    if (item.kind === 'mcp' && item.data && typeof item.data === 'object' && 'action' in item.data) {
+      if (!extensions || extensions.aborted) return { status: 'unsupported' as const }
+      const { syncRemoteMcp } = await import('./remoteHostMcpSync.js')
+      return syncRemoteMcp(apply, item.name, item.data, AbortSignal.any([signal, extensions]), extensions)
+        .catch(() => ({ status: 'failed' as const }))
+    }
     if (item.kind === 'skill' && item.data && typeof item.data === 'object' && 'action' in item.data) {
       if (!extensions || extensions.aborted || (input as RemoteSyncEntry).name !== item.name) {
         return { status: 'unsupported' as const }

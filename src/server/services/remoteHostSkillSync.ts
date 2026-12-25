@@ -132,6 +132,7 @@ export async function exportSkillBundle(name: string, confirmed: boolean, signal
   check(confirmed === true && portableSkillName(name))
   signal.throwIfAborted()
   const root = getMarketSkillsDir()
+  await recoverInterruptedPublish(root, name, signal)
   await directory(root)
   const bytes = await snapshot(join(root, name), signal)
   const version = hash(bytes)
@@ -165,6 +166,46 @@ async function currentVersion(root: string, name: string, signal: AbortSignal) {
   if (names.includes(name)) return hash(await snapshot(join(root, name), signal))
 }
 
+async function recoverInterruptedPublish(root: string, requested: string | undefined, signal: AbortSignal) {
+  const storage = join(dirname(root), '.skill-sync')
+  if (!await exists(storage)) return
+  await directory(storage)
+  await directory(root)
+  for (const entry of await readdir(storage, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^upload-[a-zA-Z0-9]{6}$/.test(entry.name)) continue
+    const workspace = join(storage, entry.name)
+    const files = await readdir(workspace)
+    const marker = files.find(file => file.startsWith('pending-'))
+    const match = marker?.match(/^pending-([1-9]\d{0,9})-(old|backup)-([a-f0-9]{64})-(.+)$/)
+    if (!match || !portableSkillName(match[4]) || (requested && match[4] !== requested)) continue
+    const name = match[4]
+    try {
+      process.kill(Number(match[1]), 0)
+      continue
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue
+    }
+    const backup = join(storage, name + '-' + match[3])
+    const old = match[2] === 'old' ? join(workspace, 'old') : backup
+    const target = join(root, name)
+    if (await exists(old)) {
+      check(hash(await snapshot(old, signal)) === match[3])
+      if (files.includes('new') && !await exists(target)) {
+        const caches = requested ? await import('../../skills/loadSkillsDir.js') : undefined
+        if (await currentVersion(root, name, signal) !== undefined) continue
+        signal.throwIfAborted()
+        await rename(old, target)
+        caches?.clearSkillCaches()
+      } else if (old !== backup) {
+        check(hash(await snapshot(backup, signal)) === match[3])
+      }
+    }
+    await rm(workspace, { recursive: true, force: true })
+  }
+}
+
+await recoverInterruptedPublish(getMarketSkillsDir(), undefined, new AbortController().signal).catch(() => {})
+
 async function publish(root: string, name: string, bytes: Buffer, previous: string | undefined, signal: AbortSignal) {
   const files = manifest.parse(JSON.parse(bytes.toString()))
   check(encode(files).equals(bytes))
@@ -194,6 +235,10 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
         check(hash(await snapshot(backup, signal)) === previous)
         destination = join(workspace, 'old')
       }
+      const location = destination === backup ? 'backup' : 'old'
+      await writeFile(join(workspace, `pending-${process.pid}-${location}-${previous}-${name}`), '', {
+        mode: 0o600, flag: 'wx', signal,
+      })
       signal.throwIfAborted()
       await rename(target, destination)
       displaced = destination
@@ -230,6 +275,7 @@ export async function syncSkillBundle(
     return { status: apply ? 'added' : 'ready' }
   }
   const root = getMarketSkillsDir()
+  await recoverInterruptedPublish(root, name, signal)
   const previous = await currentVersion(root, name, signal)
   if (previous === input.version) {
     if (apply && matches) transfers.delete(grant)

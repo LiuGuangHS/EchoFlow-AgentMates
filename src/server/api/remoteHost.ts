@@ -155,8 +155,16 @@ export function createRemoteHostApi(deps: {
       if (path.startsWith('/sync/')) {
         const extensions = device.grants.get('extensions')?.signal
         const input = await body(request, 2 * 1024 * 1024)
+        const mcp = input && typeof input === 'object' && 'kind' in input && input.kind === 'mcp'
+        if (mcp) {
+          if (!extensions || extensions.aborted || 'scope' in input) return denied()
+          const data = 'data' in input ? input.data : undefined
+          if (data && typeof data === 'object' && ('action' in data || 'scope' in data) &&
+              (!('scope' in data) || data.scope !== 'user')) return denied()
+        }
         const { applyRemoteSync } = await import('../services/remoteHostSync.js')
-        return json(await applyRemoteSync(path === '/sync/apply', input, active, extensions))
+        const result = await applyRemoteSync(path === '/sync/apply', input, active, extensions)
+        return mcp && extensions?.aborted ? denied() : json(result)
       }
       const login = path.startsWith('/login/')
       const grant = device.grants.get(login ? 'login' : 'im')

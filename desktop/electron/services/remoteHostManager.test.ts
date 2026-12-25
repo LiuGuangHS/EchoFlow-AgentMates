@@ -380,6 +380,52 @@ describe('paired workspace lifecycle', () => {
     expect(f.views[0]?.close).toHaveBeenCalledOnce()
   })
 
+  it('keeps MCP receipts private, retries only failed items and drops access on revocation', async () => {
+    vi.useFakeTimers()
+    let allowed = true
+    const sent: string[] = []
+    const receipt = '1f47a6a2-485a-47c2-956e-03c9088cf1b3'
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = allowed
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items: ['first', 'second'].map(name => ({
+        kind: 'mcp', name, data: { command: 'mcp-fixture', env: { LOG_LEVEL: 'warn' } },
+      })) })
+      const { name, data } = JSON.parse(String(init.body))
+      sent.push(name + '-' + data.action)
+      if (url.endsWith('/preview')) return Response.json({
+        status: 'ready', receipt, checks: { connection: 'ok', extra: 'private' }, changes: ['env', 'private'],
+      })
+      expect(data).toEqual({ action: data.action, receipt, scope: 'user' })
+      if (sent.length === 4) throw new RemoteHostFault('offline')
+      return Response.json({ status: data.action === 'rollback' ? 'restored' : 'added' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const list = await host.manager.request({ ...host.target(), action: 'preview' })
+    expect(sent).toEqual([])
+    expect(JSON.stringify(list)).not.toContain('warn')
+    const run = (index: number, operation: 'apply' | 'preflight' | 'rollback') => host.manager.request({
+      ...host.target(), action: 'syncMcp', candidate: list.mcpChoices![index]!.id, operation,
+    })
+    expect((await run(0, 'apply')).error).toBe('failed')
+    for (const index of [0, 1]) {
+      const result = await run(index, 'preflight')
+      expect(result.mcpChoice).toMatchObject({ status: 'ready', checks: { connection: 'ok' }, changes: ['env'] })
+      expect(JSON.stringify(result)).not.toContain(receipt)
+      expect(JSON.stringify(result)).not.toContain('private')
+      expect((await run(index, 'apply')).mcpChoice?.status).toBe(index ? 'failed' : 'added')
+    }
+    expect((await run(1, 'apply')).mcpChoice?.status).toBe('added')
+    expect((await run(1, 'rollback')).mcpChoice?.status).toBe('restored')
+    allowed = false
+    await vi.advanceTimersByTimeAsync(20000)
+    expect((await run(0, 'rollback')).error).toBe('failed')
+    expect(sent).toEqual(['first-preflight', 'first-apply', 'second-preflight', 'second-apply', 'second-apply', 'second-rollback'])
+  })
+
   it('exports only a confirmed skill on loopback, resumes, replaces and rolls back by candidate', async () => {
     const current = 'a'.repeat(64)
     const previous = 'b'.repeat(64)
