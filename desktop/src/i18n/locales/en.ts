@@ -2613,6 +2613,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   "settings.browserUse.testChrome": "Dedicated test Chrome",
   "settings.browserUse.testScope": "Each tab uses a temporary isolated context for this connection.",
   "settings.browserUse.endpoint": "Test browser WebSocket address",
+  "settings.browserUse.endpointExample": "Example: ws://127.0.0.1:9222/devtools/browser/…",
   "settings.browserUse.connect": "Connect test browser",
   "settings.browserUse.testConsent": "Confirm this address belongs to a local Chrome instance launched for testing. The assistant can read new pages, take screenshots, click and type. Paired devices can watch or take over. Disconnecting closes the test tabs created here.",
   "settings.browserUse.connected": "Test Chrome connected",

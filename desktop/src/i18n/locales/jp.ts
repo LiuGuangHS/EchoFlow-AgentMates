@@ -2614,6 +2614,7 @@ export const jp: Record<TranslationKey, string> = {
   "settings.browserUse.testChrome": "テスト専用 Chrome",
   "settings.browserUse.testScope": "接続中はタブごとに独立した一時環境を使用します。",
   "settings.browserUse.endpoint": "テスト用ブラウザの WebSocket アドレス",
+  "settings.browserUse.endpointExample": "例：ws://127.0.0.1:9222/devtools/browser/…",
   "settings.browserUse.connect": "テスト用ブラウザに接続",
   "settings.browserUse.testConsent": "このアドレスがテスト用に起動したローカル Chrome のものか確認してください。アシスタントは新しいページの読み取り、画面の撮影、クリック、入力ができます。ペアリング済みの端末から閲覧や操作の引き継ぎができます。切断すると今回作成したテスト用タブが閉じます。",
   "settings.browserUse.connected": "テスト用 Chrome に接続中",

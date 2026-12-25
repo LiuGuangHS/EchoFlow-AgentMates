@@ -2613,6 +2613,7 @@ export const zh: Record<TranslationKey, string> = {
   "settings.browserUse.testChrome": "專用測試 Chrome",
   "settings.browserUse.testScope": "僅本次連線有效。每個分頁使用獨立的暫時瀏覽環境。",
   "settings.browserUse.endpoint": "測試執行個體的 WebSocket 位址",
+  "settings.browserUse.endpointExample": "例如：ws://127.0.0.1:9222/devtools/browser/…",
   "settings.browserUse.connect": "連線至測試瀏覽器",
   "settings.browserUse.testConsent": "請確認位址來自專為測試啟動的本機 Chrome。助理可以讀取新頁面、擷取畫面、點按和輸入，已配對裝置可以觀看或接管。中斷連線會關閉本次建立的測試分頁。",
   "settings.browserUse.connected": "測試 Chrome 已連線",

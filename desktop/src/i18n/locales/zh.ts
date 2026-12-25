@@ -2611,6 +2611,7 @@ export const zh: Record<TranslationKey, string> = {
   "settings.browserUse.testChrome": "专用测试 Chrome",
   "settings.browserUse.testScope": "仅本次连接有效。每个标签页使用独立的临时浏览环境。",
   "settings.browserUse.endpoint": "测试实例的 WebSocket 地址",
+  "settings.browserUse.endpointExample": "例如：ws://127.0.0.1:9222/devtools/browser/…",
   "settings.browserUse.connect": "连接测试浏览器",
   "settings.browserUse.testConsent": "请确认地址来自专为测试启动的本机 Chrome。助手可以读取新页面、截图、点击和输入，已配对设备可以观看或接管。断开会关闭本次创建的测试标签页。",
   "settings.browserUse.connected": "测试 Chrome 已连接",

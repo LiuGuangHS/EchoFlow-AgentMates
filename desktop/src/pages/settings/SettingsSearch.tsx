@@ -54,8 +54,8 @@ export function SettingsSearch({ onSelect, onLocate }: {
     const haystack = [heading, label, tab, ...controls].join(' ').toLocaleLowerCase()
     if (!terms.every(term => haystack.includes(term))) return []
     const control = controls.find(text => terms.every(term => text.toLocaleLowerCase().includes(term)))
-      ?? controls.find(text => terms.some(term => text.toLocaleLowerCase().includes(term)))
-    return [{ tab, heading, label: control ?? label, control }]
+    const hint = control ?? controls.find(text => terms.some(term => text.toLocaleLowerCase().includes(term)))
+    return [{ tab, heading, label: hint ?? label, control }]
   }) : []
   const active = Math.max(0, Math.min(index, matches.length - 1))
 

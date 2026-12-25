@@ -201,7 +201,7 @@ export function BrowserUseSettings() {
               <SettingsBlock className="flex flex-col items-stretch gap-3">
                 {status.external?.state === 'disconnected' && <div role="status">{t('settings.browserUse.disconnected')}</div>}
                 <Input label={t('settings.browserUse.endpoint')} value={endpoint} disabled={busy}
-                  placeholder="ws://127.0.0.1:9222/devtools/browser/…" autoComplete="off" spellCheck={false}
+                  placeholder={t('settings.browserUse.endpointExample')} autoComplete="off" spellCheck={false}
                   onChange={event => setEndpoint(event.target.value)} />
                 <Button className="self-start" variant="secondary" disabled={busy || !endpoint.trim()}
                   onClick={() => setConfirm('external')}>{t('settings.browserUse.connect')}</Button>

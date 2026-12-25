@@ -2616,6 +2616,7 @@ export const kr: Record<TranslationKey, string> = {
   "settings.browserUse.testChrome": "테스트 전용 Chrome",
   "settings.browserUse.testScope": "연결 중에는 각 탭에 격리된 임시 환경을 사용합니다.",
   "settings.browserUse.endpoint": "테스트 브라우저 WebSocket 주소",
+  "settings.browserUse.endpointExample": "예: ws://127.0.0.1:9222/devtools/browser/…",
   "settings.browserUse.connect": "테스트 브라우저 연결",
   "settings.browserUse.testConsent": "테스트용으로 실행한 로컬 Chrome의 주소인지 확인하세요. 도우미가 새 페이지를 읽고 화면을 캡처하며 클릭하고 입력할 수 있습니다. 페어링된 기기에서 보거나 제어권을 넘겨받을 수 있습니다. 연결을 끊으면 이번에 만든 테스트 탭이 닫힙니다.",
   "settings.browserUse.connected": "테스트 Chrome 연결됨",
