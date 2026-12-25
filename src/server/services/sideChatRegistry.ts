@@ -21,6 +21,7 @@ export type SideChat = {
   runtime?: {
     context?: string
     opening?: Promise<void>
+    onClientAttached?(): void
     releaseWorkspace?(): Promise<void>
     dispose(): Promise<void>
   }

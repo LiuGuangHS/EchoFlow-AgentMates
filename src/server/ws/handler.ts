@@ -1026,6 +1026,7 @@ export const handleWebSocket = {
     clearBackgroundTaskDisconnectCeiling(sessionId)
 
     addActiveClient(sessionId, ws)
+    if (isSideChatId(sessionId)) getSideChat(sessionId)?.runtime?.onClientAttached?.()
     if (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) {
       bindPrewarmMetadataCapture(sessionId)
     } else {

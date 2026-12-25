@@ -14,6 +14,16 @@ export const sideChatsApi = {
   create(parentSessionId: string, signal?: AbortSignal) {
     const path = `/api/sessions/${encodeURIComponent(parentSessionId)}/side-chats`
     const body = { sideChatId: crypto.randomUUID() }
+    if (parentSessionId === 'theme-studio') {
+      signal?.throwIfAborted()
+      const cleanup = sideChatsApi.bindStudioCleanup()
+      const release = () => { void cleanup('side-' + body.sideChatId).catch(() => {}) }
+      signal?.addEventListener('abort', release, { once: true })
+      return api.post<SideChatSession>(path, body, { signal }).catch(error => {
+        if (!signal?.aborted && !error?.status) release()
+        throw error
+      }).finally(() => signal?.removeEventListener('abort', release))
+    }
     return signal ? api.post<SideChatSession>(path, body, { signal }) : api.post<SideChatSession>(path, body)
   },
   bindStudioCleanup() {

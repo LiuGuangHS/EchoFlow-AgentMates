@@ -1,19 +1,19 @@
-import { rm } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod/v4'
-import { createPrivateStorageTempDirectory } from '../../utils/cachePaths.js'
+import { createThemeStudioWorkspace, releaseThemeStudioWorkspace } from '../services/themeStudioWorkspace.js'
 import { THEME_STUDIO_PARENT } from '../services/themeSchema.js'
 import { sessionService } from '../services/sessionService.js'
 import { conversationService } from '../services/conversationService.js'
 import { closeSideChat, getSideChat, isSideChatId, registerSideChat, resolveSideChatRoots, SIDE_CHAT_PREFIX, type SideChat } from '../services/sideChatRegistry.js'
 import { inheritAntigravityBinding, startAntigravitySession, type LocalRuntime } from '../services/sessionExecutionBinding.js'
 import { readRuntimeHistory } from '../services/runtimeHistory.js'
-import { closeSessionConnection } from '../ws/handler.js'
+import { closeSessionConnection, getSessionTurnState } from '../ws/handler.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { loadMessagesFromJsonlPath } from '../../utils/conversationRecovery.js'
 
 const inputSchema = z.strictObject({ sideChatId: z.uuid().optional() })
-const claimed = new WeakSet<SideChat>()
+const responded = new WeakSet<SideChat>()
+const STUDIO_ATTACH_TIMEOUT_MS = 120_000
 const waiting = new WeakMap<SideChat, number>()
 async function response(req: Request, entry: SideChat, parentSessionId: string, local?: LocalRuntime): Promise<Response> {
   if (entry.parentSessionId !== parentSessionId || entry.closed) throw ApiError.conflict('Side chat ID is already used')
@@ -25,11 +25,11 @@ async function response(req: Request, entry: SideChat, parentSessionId: string, 
     waiting.set(entry, waiting.get(entry)! - 1)
   }
   if (req.signal.aborted) {
-    if (!waiting.get(entry) && !claimed.has(entry)) await closeSideChat(entry)
+    if (!waiting.get(entry) && !responded.has(entry)) await closeSideChat(entry)
     return new Response(null, { status: 499 })
   }
   if (entry.closed) throw ApiError.conflict('Side chat has closed')
-  claimed.add(entry)
+  responded.add(entry)
   return Response.json({
     sessionId: entry.sessionId, parentSessionId, workDir: entry.launchInfo.workDir,
     title: entry.launchInfo.customTitle, ephemeral: true,
@@ -41,11 +41,18 @@ async function response(req: Request, entry: SideChat, parentSessionId: string, 
 async function openRuntimeSideChat(req: Request, entry: SideChat, local: LocalRuntime, context?: string, checkParent?: () => Promise<void>) {
   const { sessionId, parentSessionId, launchInfo } = entry
   const { workDir, executionBinding, permissionMode } = launchInfo
+  let attachTimer: ReturnType<typeof setTimeout> | undefined
+  let attached = false
   const runtime: NonNullable<SideChat['runtime']> = {
     context,
+    onClientAttached() {
+      attached = true
+      clearTimeout(attachTimer)
+    },
     async releaseWorkspace() {
+      clearTimeout(attachTimer)
       closeSessionConnection(sessionId, 'side chat closed')
-      if (entry.purpose === 'theme') await rm(workDir, { recursive: true, force: true })
+      if (entry.purpose === 'theme') await releaseThemeStudioWorkspace(workDir)
     },
     async dispose() {
       local.browsers?.forget(sessionId)
@@ -56,8 +63,16 @@ async function openRuntimeSideChat(req: Request, entry: SideChat, local: LocalRu
   registerSideChat(entry)
   runtime.opening = startAntigravitySession(local, sessionId, workDir, executionBinding, executionBinding?.modelId,
     permissionMode, launchInfo.additionalDirectories).then(async () => {
-    if (entry.closed) await local.host.closeSession(sessionId, true)
-    else await checkParent?.()
+    if (entry.closed) return local.host.closeSession(sessionId, true)
+    await checkParent?.()
+    if (entry.purpose === 'theme' && !entry.closed && !attached) {
+      attachTimer = setTimeout(() => {
+        if (attached || entry.closed || entry.runtime !== runtime) return
+        if (getSessionTurnState(sessionId) !== 'idle' || local.host.pendingApprovals(sessionId).length) return
+        void closeSideChat(entry).catch(error => console.error('Could not release unclaimed theme studio', error))
+      }, STUDIO_ATTACH_TIMEOUT_MS)
+      attachTimer.unref()
+    }
   }).catch(async () => {
     await closeSideChat(entry)
     throw ApiError.conflict('Could not open the independent Antigravity conversation')
@@ -98,10 +113,10 @@ export async function handleSideChatsRoute(req: Request, parentSessionId: string
   const existing = getSideChat(sessionId)
   if (existing) return response(req, existing, parentSessionId, local)
   if (theme && local) {
-    const workDir = await createPrivateStorageTempDirectory('theme-')
+    const workDir = await createThemeStudioWorkspace()
     const raced = getSideChat(sessionId)
     if (raced || req.signal.aborted) {
-      await rm(workDir, { recursive: true, force: true })
+      await releaseThemeStudioWorkspace(workDir)
       return raced ? response(req, raced, parentSessionId, local) : new Response(null, { status: 499 })
     }
     const entry: SideChat = {

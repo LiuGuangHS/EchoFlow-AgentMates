@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
@@ -41,7 +41,63 @@ async function state(action = '', data?: unknown) {
   return await response.json() as ThemeSnapshot
 }
 
+async function orphanStudio() {
+  const owner = Bun.spawn([process.execPath, '-e', `
+    import { createThemeStudioWorkspace } from '../services/themeStudioWorkspace.ts'
+    console.log(await createThemeStudioWorkspace())
+  `], { cwd: import.meta.dir, stdout: 'pipe', env: { ...process.env, CLAUDE_CONFIG_DIR: root } })
+  const directory = (await new Response(owner.stdout).text()).trim()
+  expect(await owner.exited).toBe(0)
+  expect(dirname(directory)).toBe(join(getEchoFlowInternalDir(), 'tmp'))
+  expect(directory).toContain('theme-studio-' + owner.pid + '-')
+  return { directory, pid: owner.pid }
+}
+
 describe('theme library API', () => {
+  it('removes only studio workspaces from exited owners when the desktop loads themes', async () => {
+    const temporary = join(getEchoFlowInternalDir(), 'tmp')
+    const owner = await orphanStudio()
+    const unmarked = `theme-studio-${owner.pid}-abc123`
+    const copied = `theme-studio-${owner.pid}-def456`
+    const keep = [unmarked, copied, `theme-studio-${process.pid}-abc123`, 'theme-abc123', 'theme-studio-0-abc123', 'unrelated']
+    for (const name of keep) await mkdir(join(temporary, name))
+    const marker = '.echoflow-theme-studio'
+    const source = join(owner.directory, marker)
+    await copyFile(source, join(temporary, copied, marker))
+    if (process.platform !== 'win32') {
+      const link = `theme-studio-${owner.pid}-xyz123`
+      await symlink(join(temporary, 'unrelated'), join(temporary, link))
+      keep.push(link)
+      const linked = `theme-studio-${owner.pid}-ghi789`
+      await mkdir(join(temporary, linked))
+      await symlink(source, join(temporary, linked, marker))
+      keep.push(linked)
+    }
+    await state()
+    expect((await readdir(temporary)).sort()).toEqual(keep.sort())
+  })
+
+  it('preserves a replacement directory even with the original studio marker at the same path', async () => {
+    const { directory } = await orphanStudio()
+    const original = directory + '-original'
+    await rename(directory, original)
+    await mkdir(directory)
+    const marker = '.echoflow-theme-studio'
+    await copyFile(join(original, marker), join(directory, marker))
+    await writeFile(join(directory, 'keep'), 'other workspace')
+    await state()
+    expect(await readFile(join(directory, 'keep'), 'utf8')).toBe('other workspace')
+  })
+
+  it.skipIf(process.platform === 'win32')('never recovers through a redirected private temporary root', async () => {
+    const { directory } = await orphanStudio()
+    const temporary = dirname(directory)
+    await rename(temporary, temporary + '-old')
+    await symlink(temporary + '-old', temporary)
+    await state()
+    expect((await readdir(temporary + '-old')).length).toBe(1)
+  })
+
   it('leaves a legacy installation untouched on read and supports save, apply, restore and delete', async () => {
     expect(await state()).toEqual({ schemaVersion: 1, revision: 0, activeId: null, themes: [] })
     expect(await Bun.file(path).exists()).toBe(false)
