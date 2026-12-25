@@ -28,7 +28,7 @@ test('official staging stops at a draft until a main dispatch approves its recei
     expect(jobs[followup].needs).toBe('promote-release')
     expect(jobs[followup].if).toContain("needs.promote-release.result == 'success'")
   }
-  expect(jobs['site-release-sync'].with?.release_tag).toBeUndefined()
+  expect(jobs['site-release-sync'].with?.release_tag).toBe('${{ needs.promote-release.outputs.release_tag }}')
   expect(jobs['release-mobile'].with.release_tag).toBe('${{ needs.promote-release.outputs.release_tag }}')
 })
 
@@ -42,7 +42,7 @@ test('promotion verifies receipt provenance and all remote bytes before changing
   const head = '2'.repeat(40)
   const digest = `sha256:${'a'.repeat(64)}`
   const tag = 'v1.2.3'
-  const metadata = { name: 'EchoFlow Code v1.2.3', body: 'First line.\n\nSecond line.\n', prerelease: false }
+  const metadata = { name: 'EchoFlow AgentMates v1.2.3', body: 'First line.\n\nSecond line.\n', prerelease: false }
   const release = { id: 42, tag_name: tag, draft: true, ...metadata }
   const assets = [
     { name: 'fixture.exe', digest, state: 'uploaded' },

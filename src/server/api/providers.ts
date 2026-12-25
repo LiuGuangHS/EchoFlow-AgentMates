@@ -5,14 +5,14 @@
  * GET    /api/providers/presets           — list available presets
  * GET    /api/providers/auth-status       — check whether any usable auth exists
  *                                           (?providerId=<id>: only that provider's own auth)
- * GET    /api/providers/settings          — read cc-haha managed settings.json
+ * GET    /api/providers/settings          — read AgentMates managed settings.json
  * GET    /api/providers/cc-switch/scan    — scan a local cc-switch install
  * GET    /api/providers/magpie            — the local Magpie gateway's state and catalog
  * POST   /api/providers/magpie/open       — open the Magpie app (macOS)
  * POST   /api/providers                  — add a provider
  * POST   /api/providers/cc-switch/import  — import scanned cc-switch providers
  * POST   /api/providers/models            — list upstream models for a config
- * PUT    /api/providers/settings          — update cc-haha managed settings.json
+ * PUT    /api/providers/settings          — update AgentMates managed settings.json
  * PUT    /api/providers/:id              — update a provider
  * DELETE /api/providers/:id              — delete a provider
  * POST   /api/providers/:id/activate     — activate a saved provider
@@ -48,6 +48,10 @@ import {
   toCcSwitchScanResult,
 } from '../services/ccSwitchImport.js'
 import { fetchProviderModels } from '../services/providerModelCatalog.js'
+import { ECHOFLOW_BASE_URLS } from '../services/echoflowApiService.js'
+import { applyMainStationPricingFilter } from '../services/mainStationExtensions/pricing.js'
+import { applyMissingCapabilityLimits, fetchMainStationCapabilityMap } from '../services/mainStationExtensions/capabilities.js'
+import { MainStationContentClient } from '../services/mainStationContent/contentClient.js'
 import { getProviderQuota } from '../services/providerQuota.js'
 
 const providerService = new ProviderService()
@@ -62,6 +66,7 @@ const FetchProviderModelsSchema = z.object({
   apiFormat: ApiFormatSchema.optional(),
   authStrategy: ProviderAuthStrategySchema.optional(),
   presetId: z.string().optional(),
+  raw: z.boolean().optional(),
   isFullUrl: z.boolean().optional(),
   proxy: ProviderProxyConfigSchema.optional(),
   // `modelsUrl` is deliberately NOT accepted over HTTP. The service still
@@ -324,7 +329,15 @@ async function handleFetchModels(req: Request): Promise<Response> {
   try {
     const input = FetchProviderModelsSchema.parse(body)
     // Upstream failures are reported as 200 + { ok: false }, like testProvider.
-    return Response.json(await fetchProviderModels(input))
+    const result = await fetchProviderModels(input)
+    const isMainStation = input.presetId === 'echoflowai' || input.baseUrl.trim().replace(/\/+$/, '') === ECHOFLOW_BASE_URLS.main
+    if (!isMainStation) return Response.json(result)
+    const priced = await applyMainStationPricingFilter(result, ECHOFLOW_BASE_URLS.main, { enabled: !input.raw })
+    if (priced.ok) {
+      const capabilityMap = await fetchMainStationCapabilityMap(new MainStationContentClient(), { providerScope: 'echoflow' })
+      if (capabilityMap.size > 0) priced.models = applyMissingCapabilityLimits(priced.models, capabilityMap)
+    }
+    return Response.json(priced)
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
     throw err

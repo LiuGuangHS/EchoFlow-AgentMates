@@ -3,6 +3,7 @@ import Constants from 'expo-constants'
 import * as Notifications from 'expo-notifications'
 import { Camera } from 'expo-camera'
 import * as ImagePicker from 'expo-image-picker'
+import { PRODUCT_IDENTITY } from '../config/productIdentity.generated'
 import { CHANNEL_IDS, type ChannelKind } from '../state/channelIds'
 import {
   readNotificationPermission,
@@ -29,7 +30,7 @@ export async function readPhotosStatus(): Promise<MediaPermission> {
   return ImagePicker.getMediaLibraryPermissionsAsync()
 }
 
-/** 打开 cc-haha 的系统通知设置；打不开具体页面时退回到 App 设置首页。 */
+/** 打开 AgentMates 的系统通知设置；打不开具体页面时退回到 App 设置首页。 */
 export async function openNotificationSettings() {
   try {
     if (Platform.OS === 'ios') await Linking.openURL('app-settings:notifications')
@@ -37,7 +38,7 @@ export async function openNotificationSettings() {
       await Linking.sendIntent('android.settings.APP_NOTIFICATION_SETTINGS', [
         {
           key: 'android.provider.extra.APP_PACKAGE',
-          value: Constants.expoConfig?.android?.package ?? 'com.echoflow.code.mobile',
+          value: Constants.expoConfig?.android?.package ?? PRODUCT_IDENTITY.mobilePackage,
         },
       ])
   } catch {
@@ -62,7 +63,7 @@ export async function openChannelSettings(kind: ChannelKind) {
     await Linking.sendIntent('android.settings.CHANNEL_NOTIFICATION_SETTINGS', [
       {
         key: 'android.provider.extra.APP_PACKAGE',
-        value: Constants.expoConfig?.android?.package ?? 'com.echoflow.code.mobile',
+        value: Constants.expoConfig?.android?.package ?? PRODUCT_IDENTITY.mobilePackage,
       },
       { key: 'android.provider.extra.CHANNEL_ID', value: CHANNEL_IDS[kind] },
     ])

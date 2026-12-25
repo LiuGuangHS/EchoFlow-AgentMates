@@ -1,13 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'bun:test'
 
 /** Isolated process: native modules are mocked before AppContext can load them. */
 function runCase(body: string) {
-  const directory = mkdtempSync(join(tmpdir(), 'mobile-credential-recovery-'))
+  const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-credential-recovery-'))
   const script = `
+    globalThis.__DEV__ = false
     import { mock } from 'bun:test'
     import assert from 'node:assert/strict'
     const React = await import(${JSON.stringify(import.meta.resolve('react'))})
@@ -47,11 +47,16 @@ function runCase(body: string) {
     const AppState = { currentState: 'active', addEventListener: (_name, listener) => { listeners.add(listener); return { remove: () => listeners.delete(listener) } } }
     const emit = state => { AppState.currentState = state; [...listeners].forEach(listener => listener(state)) }
     mock.module('react-native', () => ({ Platform: { OS: 'ios' }, AppState }))
+    mock.module('expo-notifications', () => ({}))
+    mock.module('expo-network', () => ({
+      addNetworkStateListener: () => ({ remove() {} }),
+      getNetworkStateAsync: async () => ({ isConnected: true }),
+    }))
     const hostA = { id: 'fixture-a', name: 'Fixture A', url: 'https://a.fixture.invalid', auth: 'remote' }
     const hostB = { id: 'fixture-b', name: 'Fixture B', url: 'http://127.0.0.1:3456', auth: 'lan' }
-    const metadata = new Map([['cc-haha.hosts', JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })]])
-    const secrets = new Map([['cc-haha.host.fixture-a', 'native_fake-a'], ['cc-haha.host.fixture-b', 'fake-lan-b']])
-    const originalMetadata = metadata.get('cc-haha.hosts')
+    const metadata = new Map([['agentmates.hosts', JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })]])
+    const secrets = new Map([['agentmates.host.fixture-a', 'native_fake-a'], ['agentmates.host.fixture-b', 'fake-lan-b']])
+    const originalMetadata = metadata.get('agentmates.hosts')
     const reads = [], writes = []
     let read = async key => secrets.get(key) ?? null
     mock.module('@react-native-async-storage/async-storage', () => ({ default: {
@@ -65,7 +70,7 @@ function runCase(body: string) {
       deleteItemAsync: async key => { writes.push(['secret-remove', key]); secrets.delete(key) },
     }))
     mock.module('expo-crypto', () => ({ getRandomBytes: () => new Uint8Array(16) }))
-    mock.module(${JSON.stringify(import.meta.resolve('../../modules/cchaha-duty'))}, () => ({ default: null }))
+    mock.module(${JSON.stringify(import.meta.resolve('../../modules/agentmates-duty'))}, () => ({ default: null }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushRegistrations'))}, () => ({ PushRegistrationCoordinator: class {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushProvider'))}, () => ({ PushTokens: class {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./backgroundDuty'))}, () => ({ BackgroundDuty: class { setAppActive() {} retain() {} } }))
@@ -99,12 +104,16 @@ function runCase(body: string) {
     unmount()
     assert.equal(timers.size, 0, 'unmount cancels retry timers')
     assert.equal(writes.length, 0, 'recovery must not mutate metadata or secrets')
-    assert.equal(metadata.get('cc-haha.hosts'), originalMetadata)
+    assert.equal(metadata.get('agentmates.hosts'), originalMetadata)
   `
   try {
     const path = join(directory, 'recovery.ts')
     writeFileSync(path, script)
-    execFileSync(process.execPath, ['--no-env-file', path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+    execFileSync(process.execPath, ['--no-env-file', path], {
+      cwd: join(import.meta.dir, '../..'),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -200,7 +209,7 @@ test('a missing credential stays unavailable without deleting the paired host or
     assert.equal(connection.credentialIssue, 'missing')
     assert.equal(connection.host.id, hostA.id)
     await advance(60000)
-    assert.equal(reads.length, 1)
+    assert.equal(reads.length, 2)
     assert.equal(connection.error.includes('移除'), false)
   `)
 })

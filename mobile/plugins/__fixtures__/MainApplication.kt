@@ -1,4 +1,4 @@
-package com.echoflow.code.mobile
+package com.echoflow.agentmates
 
 import android.app.Application
 import android.content.res.Configuration

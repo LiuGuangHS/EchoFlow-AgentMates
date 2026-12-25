@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { PRODUCT_IDENTITY, PRODUCT_REPO_URL } from '../../src/lib/productIdentity.generated'
 import {
   dedupeUpdateFeedUrls,
   isVerifiedDifferentialDownloadFeed,
@@ -9,9 +10,9 @@ import {
   resolveUpdateFeedUrls,
 } from './updateFeed'
 
-const DIRECT_FEED = 'https://github.com/LiuGuangHS/EchoFlow-ClaudeCode/releases/latest/download/'
+const DIRECT_FEED = `${PRODUCT_REPO_URL}/releases/latest/download/`
 const DEFAULT_PROXY_FEED = `https://gh-proxy.org/${DIRECT_FEED}`
-const SELF_UPDATE_METADATA = 'https://code.echoflow.cn/update/'
+const SELF_UPDATE_METADATA = `${PRODUCT_IDENTITY.docsUrl}/update/`
 
 describe('update feed resolution', () => {
   it('normalizes HTTPS feed base URLs with trailing slashes', () => {
@@ -59,7 +60,7 @@ describe('update feed resolution', () => {
 
     expect(resolveDifferentialDownloadRequest({ ECHOFLOW_ENABLE_DIFFERENTIAL_DOWNLOAD: '1' }, config, 'win32', DIRECT_FEED)).toBe(true)
     expect(resolveDifferentialDownloadRequest({ ECHOFLOW_ENABLE_DIFFERENTIAL_DOWNLOAD: '1' }, config, 'darwin', DEFAULT_PROXY_FEED)).toBe(false)
-    expect(resolveDifferentialDownloadRequest({ ECHOFLOW_ENABLE_DIFFERENTIAL_DOWNLOAD: '1' }, config, 'darwin', 'https://github.com/LiuGuangHS/EchoFlow-ClaudeCode/releases/latest/download/?x=1')).toBe(false)
+    expect(resolveDifferentialDownloadRequest({ ECHOFLOW_ENABLE_DIFFERENTIAL_DOWNLOAD: '1' }, config, 'darwin', 'https://updates.example.com/releases/?x=1')).toBe(false)
   })
 
   it('limits download feeds to verified sources when differential download is requested', () => {

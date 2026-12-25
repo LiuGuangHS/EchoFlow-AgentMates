@@ -7,8 +7,8 @@ import {
   type Storage,
 } from './storage'
 
-const registryKey = 'cc-haha.hosts'
-const credentialKey = (id: string) => `cc-haha.host.${id}`
+const registryKey = 'agentmates.hosts'
+const credentialKey = (id: string) => `agentmates.host.${id}`
 const hostA: Host = {
   id: 'host-a',
   name: '电脑 A',
@@ -259,14 +259,14 @@ describe('host registry migration', () => {
 
 describe('host repository isolation and transactions', () => {
   test('current host metadata and other fields survive select/add/remove without accepting page auth', async () => {
-    const previous = { ...hostB, future: { hint: 1 }, page: true, token: 'do-not-copy', addressUpdatedAt: 200 }
+    const previous: Host = { ...hostB, future: { hint: 1 }, page: true, token: 'do-not-copy', addressUpdatedAt: 200 } as Host
     const { repository, metadata } = setup(JSON.stringify({ version: 1, hosts: [previous], selectedId: hostB.id, extra: 42 }))
     await repository.select(hostB.id)
     await repository.add(hostA, tokenA)
     await repository.remove(hostA.id)
     expect(persisted(metadata)).toEqual({
       version: 1, hosts: [{ ...hostB, future: { hint: 1 }, addressUpdatedAt: 200 }], selectedId: hostB.id, extra: 42,
-    })
+    } as unknown as Registry)
   })
 
   test('out-of-order verified addresses, deletion, credential rotation and write failure are reconciled under the host lock', async () => {

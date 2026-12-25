@@ -7,7 +7,7 @@ order: 2
 
 # Environment Variables
 
-EchoFlow Code has two configuration paths:
+EchoFlow AgentMates has two configuration paths:
 
 - Desktop users should select, test, and activate a provider under **Settings → Providers**. The app manages authentication, model mappings, and protocol translation.
 - When running the CLI from source, use a repository `.env`, shell variables, or Claude Code `settings.json`.
@@ -59,7 +59,7 @@ AZURE_OPENAI_CODEX_DEPLOYMENT=your_codex_deployment
 | Variable | Description |
 |----------|-------------|
 | `CLAUDE_CONFIG_DIR` | Select one absolute data root shared by Desktop, CLI, and IM, overriding the platform defaults below. An empty value uses the default; useful for portable mode and isolated tests |
-| `CC_HAHA_TRACE_DIR` | Select an absolute Trace directory. In versions that use one data root, it defaults to `<data-root>/echoflow-code/traces` and external paths require migration. Older releases such as v0.7.7 allow writing directly to an external directory. See [Settings](../desktop/settings.md) |
+| `ECHOFLOW_TRACE_DIR` | Select an absolute Trace directory. In versions that use one data root, it defaults to `<data-root>/echoflow-code/traces` and external paths require migration. Older releases such as v0.7.7 allow writing directly to an external directory. See [Settings](../desktop/settings.md) |
 | `CLAUDE_CODE_FORCE_RECOVERY_CLI` | Set to `1` to use the simplified Recovery CLI |
 | `CLAUDE_CODE_SHELL_PREFIX` | Prefix Bash tool commands, for example `wsl -e bash -lc` on Windows |
 | `DISABLE_TELEMETRY` | Set to `1` to disable telemetry |
@@ -69,11 +69,11 @@ In this guide, `<data-root>` means the single data root, with these platform def
 
 | Platform | Default data root |
 |---|---|
-| Windows | `%LOCALAPPDATA%/EchoFlow Code` |
-| macOS | `~/Library/Application Support/EchoFlow Code` |
+| Windows | `%LOCALAPPDATA%/EchoFlow AgentMates` |
+| macOS | `~/Library/Application Support/EchoFlow AgentMates` |
 | Linux | `${XDG_DATA_HOME:-~/.local/share}/echoflow-code` |
 
-`CLAUDE_CONFIG_DIR` selects the complete data root, not its `echoflow-code` subdirectory. Old `~/.claude` and `cc-haha` paths are migration inputs only. A project's `.claude` directory remains workspace configuration, not the user data root.
+`CLAUDE_CONFIG_DIR` selects the complete data root, not its `echoflow-code` subdirectory. Old configuration paths are migration inputs only. A project's `.claude` directory remains workspace configuration, not the user data root.
 
 See [Local Server](../internals/server.md) for `SERVER_HOST`, `SERVER_PORT`, `SERVER_AUTH_REQUIRED`, and related variables.
 
@@ -93,7 +93,7 @@ See [Third-Party Models](../start/models.md) for the setup flow.
 
 ### Repository `.env`
 
-The source `bin/echoflow-code` launcher loads a `.env` file from the repository root when it exists:
+The source `bin/agentmates` launcher loads a `.env` file from the repository root when it exists:
 
 ```bash
 cp .env.example .env
@@ -132,9 +132,9 @@ A project can also contain `.claude/settings.json` or `.claude/settings.local.js
 
 There is no reliable three-step rule such as “shell > `.env` > settings”:
 
-1. `bin/echoflow-code` first lets Bun load the repository `.env`.
+1. `bin/agentmates` first lets Bun load the repository `.env`.
 2. CLI initialization merges enabled user, project, local, command-line, and managed setting sources.
-3. An active Haha provider overrides provider-routing values from ordinary Claude settings so the two clients do not contaminate each other.
+3. An active provider overrides routing values from ordinary settings so different clients do not contaminate each other.
 4. Runtime values injected by the Desktop host are protected from same-name fields in `settings.json`.
 5. Enterprise policy and `--setting-sources` can also change the effective result.
 

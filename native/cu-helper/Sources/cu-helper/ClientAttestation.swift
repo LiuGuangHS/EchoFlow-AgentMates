@@ -22,7 +22,7 @@ enum HelperAuthorizationDecision: Equatable, Sendable {
 /// ancestry and command policy stay exhaustively unit-testable.
 enum HelperClientPolicy {
     static let helperIdentifier = "dev.cchaha.cu-helper"
-    static let desktopIdentifier = "com.echoflow.code.desktop"
+    static let desktopIdentifier = "com.echoflow.agentmates.desktop"
     static let sidecarIdentifier = "com.claude-code-haha.desktop.sidecar"
 
     private static let daemonCommands: Set<String> = [
@@ -209,8 +209,8 @@ enum HelperClientPolicy {
             + "/Contents/Resources/app.asar.unpacked/src-tauri/binaries/"
         guard path.hasPrefix(directory) else { return false }
         let name = String(path.dropFirst(directory.count))
-        return name == "claude-sidecar-aarch64-apple-darwin"
-            || name == "claude-sidecar-x86_64-apple-darwin"
+        return name == "agentmates-sidecar-aarch64-apple-darwin"
+            || name == "agentmates-sidecar-x86_64-apple-darwin"
     }
 }
 
