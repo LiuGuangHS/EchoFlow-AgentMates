@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'no
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { connectTestChrome, createSystemBrowserDriver } from './systemBrowser.js'
+import { BrowserUseService } from './browserUseService.js'
 import type { BrowserManualInput, BrowserPage } from './browserPage.js'
 
 const owner = { hostId: 'local', sessionId: 's', turnId: 'turn', messageId: 'm', runId: 'run' }
@@ -81,6 +82,11 @@ it('isolates test targets, rejects incompatible versions and releases sockets on
     await expect(first.run({ action: 'navigate', url: 'http://127.0.0.1/' }, signal)).rejects.toThrow()
     expect(first.closed.aborted).toBe(true)
     expect(second.closed.aborted).toBe(false)
+    const third = await connection.driver(owner, signal, () => {})
+    third.dispose(false)
+    expect(third.closed.aborted).toBe(true)
+    expect(second.closed.aborted).toBe(false)
+    expect(connection.closed.aborted).toBe(false)
     connection.disconnect()
     expect(second.closed.aborted).toBe(true)
     expect(commands).not.toContain('Target.getTargets')
@@ -106,7 +112,17 @@ input.on('data', chunk => {
     const end = buffer.indexOf('\\0')
     const { method, id, params, sessionId } = JSON.parse(buffer.slice(0, end))
     buffer = buffer.slice(end + 1)
-    if (method === 'Browser.close') process.exit(0)
+    if (method === 'Browser.close') {
+      fs.appendFileSync(path.join(__dirname, 'closed'), profile + '\\n')
+      process.exit(0)
+    }
+    if (method === 'Target.detachFromTarget') {
+      fs.writeFileSync(path.join(__dirname, 'detached'), JSON.stringify({ profile, sessionId: params.sessionId }))
+      setInterval(() => {
+        if (fs.existsSync(path.join(__dirname, 'user-close'))) process.exit(0)
+      }, 10)
+      setTimeout(() => process.exit(1), 3000)
+    }
     let result = {}
     if (method === 'Target.getTargets') result = { targetInfos: process.argv.includes('--headless=new')
       ? [] : [{ type: 'page', url: 'about:blank', targetId: 'tab' }] }
@@ -132,6 +148,43 @@ input.on('data', chunk => {
   }
 })
 `
+
+it.skipIf(process.platform === 'win32')('hands off a paused window and closes only the automated sibling on turn end', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'browser-handoff-'))
+  const executable = join(root, 'test-browser')
+  const grant = new AbortController()
+  const service = new BrowserUseService(owner, { signal: grant.signal, allowed: () => true }, {
+    drivers: { system: createSystemBrowserDriver({ executable }) }, defaultDriver: 'system',
+  })
+  const open = async () => {
+    const { tabId } = await service.execute({ action: 'open', url: 'http://127.0.0.1/' })
+    return { tabId, profile: readFileSync(join(root, 'profile'), 'utf8') }
+  }
+  try {
+    writeFileSync(executable, fixture, { mode: 0o700 })
+    const manual = await open()
+    const automated = await open()
+    const control = { runId: service.owner.runId, tabId: manual.tabId, revision: service.replay(manual.tabId).at(-1)!.revision }
+    await service.control({ ...control, action: 'takeover' })
+    await expect(service.execute({ action: 'observe', tabId: manual.tabId })).rejects.toThrow('manual')
+    await service.execute({ action: 'observe', tabId: automated.tabId })
+    grant.abort()
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (!existsSync(automated.profile) && existsSync(join(root, 'detached'))) break
+      await Bun.sleep(10)
+    }
+    expect(existsSync(automated.profile)).toBe(false)
+    expect(readFileSync(join(root, 'closed'), 'utf8').trim()).toBe(automated.profile)
+    expect(JSON.parse(readFileSync(join(root, 'detached'), 'utf8'))).toEqual({ profile: manual.profile, sessionId: 'own' })
+    expect(existsSync(manual.profile)).toBe(true)
+    writeFileSync(join(root, 'user-close'), '')
+    for (let attempt = 0; attempt < 100 && existsSync(manual.profile); attempt++) await Bun.sleep(10)
+    expect(existsSync(manual.profile)).toBe(false)
+  } finally {
+    service.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 it.skipIf(process.platform === 'win32')('drives only its private page and drops the pipe and profile on crash', async () => {
   const root = mkdtempSync(join(tmpdir(), 'browser-fixture-'))
@@ -220,6 +273,11 @@ it.skipIf(process.platform === 'win32')('creates its own target when a fresh sys
     page = await createSystemBrowserDriver({ executable, headless: true })(owner, signal, () => {})
     const { url } = await page.run({ action: 'navigate', url: 'http://127.0.0.1/' }, signal)
     expect(url).toBe('http://127.0.0.1/')
+    const profile = readFileSync(join(root, 'profile'), 'utf8')
+    page.dispose(false)
+    for (let attempt = 0; attempt < 100 && existsSync(profile); attempt++) await Bun.sleep(10)
+    expect(existsSync(profile)).toBe(false)
+    expect(readFileSync(join(root, 'closed'), 'utf8').trim()).toBe(profile)
   } finally {
     page?.dispose()
     rmSync(root, { recursive: true, force: true })

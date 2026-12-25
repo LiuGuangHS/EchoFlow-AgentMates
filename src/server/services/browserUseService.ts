@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { SystemBrowserId } from './systemBrowser.js'
 import {
   browserUrl, waitForBrowser,
   type BrowserAction, type BrowserDriver, type BrowserManualInput, type BrowserOwner, type BrowserPage, type BrowserResult,
@@ -6,6 +7,8 @@ import {
 
 export type BrowserKind = 'builtin' | 'system'
 export type BrowserStatus = {
+  systemBrowser?: SystemBrowserId | 'auto'
+  systemBrowsers?: SystemBrowserId[]
   driver: BrowserKind
   revision: number
   enabled: boolean

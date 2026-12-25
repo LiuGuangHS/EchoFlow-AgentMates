@@ -35,6 +35,53 @@ async function enable() {
   await browsers.configure({ enabled: true, driver: 'builtin', confirmed: true, revision: 0 })
 }
 
+test('pins a host product across restarts and revokes the previous turn and device grants on switch', async () => {
+  const chrome = { id: 'chrome', executable: join(directory, 'private-chrome') } as const
+  const edge = { id: 'edge', executable: join(directory, 'private-edge') } as const
+  const installed = [chrome, edge]
+  const restart = async () => {
+    await browsers.close()
+    browsers = new BrowserSessions(() => {}, {}, () => installed)
+  }
+  await settings.updateSettings(current => ({
+    settings: { ...current, browserUse: { driver: 'system', extra: 'keep' } }, result: null,
+  }))
+  await restart()
+  const initial = await browsers.status()
+  expect(initial).toMatchObject({ systemBrowser: 'auto', systemBrowsers: ['chrome', 'edge'] })
+  expect(JSON.stringify(initial)).not.toContain(directory)
+  const enableChrome = { driver: 'system', systemBrowser: 'chrome', enabled: true, confirmed: true, revision: 0 }
+  await expect(browsers.configure({ ...enableChrome, systemBrowser: chrome.executable })).rejects.toThrow()
+  await expect(browsers.configure({ ...enableChrome, driver: 'builtin' })).rejects.toThrow()
+  await browsers.configure(enableChrome)
+  const device = new AbortController().signal
+  expect(browsers.allowSettings(device, true, 1)).toBe(true)
+  const owner = new AbortController().signal
+  await browsers.prepareClaude('one', owner, async () => {})
+  browsers.submitted('one', owner, 'first')
+  browsers.onClaudeInput('one', owner, ['first'])
+  const turn = browsers.active('one')!
+  const switchToEdge = { ...enableChrome, systemBrowser: 'edge', revision: 1 }
+  await expect(browsers.configure({ ...switchToEdge, confirmed: false })).rejects.toMatchObject({ statusCode: 403 })
+  await expect(browsers.configure({ enabled: false, revision: 1, systemBrowser: 'edge' }, device, () => true))
+    .rejects.toMatchObject({ statusCode: 403 })
+  expect(turn.signal.aborted).toBe(false)
+  await browsers.configure(switchToEdge)
+  expect(turn.signal.aborted).toBe(true)
+  expect(browsers.settingsGrant(device)).toBeUndefined()
+  expect((await settings.readSettings()).browserUse).toMatchObject({ extra: 'keep', systemBrowser: 'edge' })
+  installed.pop()
+  browsers.submitted('one', owner, 'second')
+  browsers.onClaudeInput('one', owner, ['second'])
+  await expect(browsers.active('one')!.execute({ action: 'open', url: 'http://127.0.0.1/' }))
+    .rejects.toThrow('Selected browser unavailable')
+  await restart()
+  expect(await browsers.status()).toMatchObject({ systemBrowser: 'edge', available: { system: false } })
+  await expect(browsers.configure({ ...switchToEdge, revision: 2 })).rejects.toThrow('unavailable')
+  await browsers.configure({ driver: 'system', enabled: false, revision: 2 })
+  expect((await browsers.configure({ ...enableChrome, revision: 3 })).systemBrowser).toBe('chrome')
+})
+
 test('a dedicated connection requires fresh local consent, remains ephemeral and cannot replace a live grant', async () => {
   let protocolVersion = '1.2'
   let connections = 0

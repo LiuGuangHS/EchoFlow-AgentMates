@@ -11,9 +11,13 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation } from '@/i18n'
 
 const path = '/api/browser-use'
+type Selection = NonNullable<BrowserStatus['systemBrowser']>
+type Target = { driver: BrowserKind; systemBrowser?: Selection }
+const products = { chrome: 'Google Chrome', edge: 'Microsoft Edge', chromium: 'Chromium' }
 type Device = PublicAccessDevice & { browserSettings?: boolean }
 type RemoteStatus = Pick<BrowserStatus, 'enabled' | 'revision' | 'driver'>
 
@@ -62,7 +66,7 @@ export function RemoteBrowserSettings() {
 export function BrowserUseSettings() {
   const t = useTranslation()
   const [status, setStatus] = useState<BrowserStatus>()
-  const [confirm, setConfirm] = useState<BrowserKind | 'external'>()
+  const [confirm, setConfirm] = useState<Target | 'external'>()
   const [endpoint, setEndpoint] = useState('')
   const [devices, setDevices] = useState<Device[]>([])
   const [busy, setBusy] = useState(false)
@@ -121,15 +125,26 @@ export function BrowserUseSettings() {
     })
   }
 
-  const save = (enabled: boolean, driver: BrowserKind) => {
+  const submit = (enabled: boolean, target: Target) => {
     if (!status || busy) return
-    if (enabled && confirm !== driver) return setConfirm(driver)
     return run(() => api.put<BrowserStatus>(path, {
-      enabled, driver, revision: status.revision, confirmed: enabled && confirm === driver,
+      enabled, ...target, revision: status.revision, confirmed: enabled,
     }))
+  }
+  const save = (enabled: boolean, driver: BrowserKind, systemBrowser = status?.systemBrowser) => {
+    const target = driver === 'system' && systemBrowser ? { driver, systemBrowser } : { driver }
+    if (enabled) return setConfirm(target)
+    return submit(false, target)
   }
   const label = (driver: BrowserKind) => t(driver === 'system' ? 'workspace.browser.use.system' : 'workspace.browser.use.builtin')
   const chosen = status?.driver ?? 'builtin'
+  const selected = status?.systemBrowser ?? 'auto'
+  const installed = status?.systemBrowsers ?? []
+  const missing = selected !== 'auto' && !installed.includes(selected)
+  const browser = confirm === 'external' ? t('settings.browserUse.testChrome')
+    : confirm?.systemBrowser === 'auto' ? label('system') + ' · ' + t('settings.browserUse.auto')
+    : confirm?.systemBrowser ? products[confirm.systemBrowser]
+      : label(confirm?.driver ?? chosen)
   const hint = chosen === 'builtin' ? 'settings.browserUse.workspace'
     : status?.headless ? 'settings.browserUse.headless' : 'settings.browserUse.profile'
 
@@ -157,6 +172,19 @@ export function BrowserUseSettings() {
                   title: !status.available[driver] ? t('settings.browserUse.unavailable') : undefined,
                 }))} />
             </SettingsRow>
+            {status.systemBrowsers && (chosen === 'system' || missing) && (
+              <SettingsRow title={t('settings.browserUse.product')}
+                description={t(missing ? 'settings.browserUse.missingProduct' : 'settings.browserUse.productScope')}>
+                <SelectField<Selection> labelHidden label={t('settings.browserUse.product')}
+                  value={selected} disabled={busy || !installed.length} size="sm"
+                  onChange={value => void save(status.enabled, 'system', value)}
+                  options={[
+                    { value: 'auto', label: t('settings.browserUse.auto') },
+                    ...(missing ? [{ value: selected, label: products[selected], disabled: true }] : []),
+                    ...installed.map(value => ({ value, label: products[value] })),
+                  ]} />
+              </SettingsRow>
+            )}
           </SettingsGroup>
         </SettingsSection>
       )}
@@ -194,10 +222,10 @@ export function BrowserUseSettings() {
         </SettingsSection>
       )}
       <ConfirmDialog open={!!confirm} loading={busy} onClose={() => setConfirm(undefined)}
-        title={t('settings.browserUse.consent', { browser: confirm === 'external' ? t('settings.browserUse.testChrome') : label(confirm ?? chosen) })}
+        title={t('settings.browserUse.consent', { browser })}
         body={confirm === 'external' ? t('settings.browserUse.testConsent') : t('settings.browserUse.access')}
         confirmLabel={t('common.enable')} cancelLabel={t('common.cancel')}
-        confirmVariant="primary" onConfirm={() => confirm === 'external' ? connect() : confirm && save(true, confirm)} />
+        confirmVariant="primary" onConfirm={() => confirm === 'external' ? connect() : confirm && submit(true, confirm)} />
     </div>
   )
 }

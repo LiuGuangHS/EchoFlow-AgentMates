@@ -44,6 +44,43 @@ it('opens confirmation before granting or changing a browser and revokes immedia
   expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: false, driver: 'system', confirmed: false, revision: 6 })
 })
 
+it('confirms the named system browser before switching and preserves the current choice on cancel', async () => {
+  const current = { ...status, driver: 'system', enabled: true, systemBrowsers: ['chrome', 'edge'], systemBrowser: 'chrome' }
+  vi.mocked(api.get).mockResolvedValueOnce(current)
+  vi.mocked(api.put).mockResolvedValueOnce({ ...current, systemBrowser: 'edge', revision: 5 })
+  render(<BrowserUseSettings />)
+  const picker = await screen.findByRole('combobox')
+  expect(picker).toHaveValue('chrome')
+  const choose = () => fireEvent.change(picker, { target: { value: 'edge' } })
+  choose()
+  expect(screen.getByRole('dialog')).toHaveTextContent('Microsoft Edge')
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }))
+  expect(picker).toHaveValue('chrome')
+  expect(api.put).not.toHaveBeenCalled()
+  choose()
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Enable' }))
+  await waitFor(() => expect(picker).toHaveValue('edge'))
+  expect(api.put).toHaveBeenCalledWith('/api/browser-use', {
+    driver: 'system', enabled: true, systemBrowser: 'edge', revision: 4, confirmed: true,
+  })
+})
+
+it('keeps a missing selection visible until the user replaces it', async () => {
+  vi.mocked(api.get).mockResolvedValueOnce({
+    ...status, driver: 'system', systemBrowser: 'edge', systemBrowsers: ['chromium'], available: { builtin: true, system: false },
+  })
+  render(<BrowserUseSettings />)
+  const picker = await screen.findByRole('combobox')
+  expect(picker).toHaveValue('edge')
+  expect(screen.getByRole('option', { name: 'Microsoft Edge' })).toBeDisabled()
+  expect(screen.getByRole('switch')).toBeDisabled()
+  fireEvent.change(picker, { target: { value: 'chromium' } })
+  expect(api.put).toHaveBeenCalledWith('/api/browser-use', {
+    driver: 'system', enabled: false, systemBrowser: 'chromium', revision: 4, confirmed: false,
+  })
+  await waitFor(() => expect(screen.getByRole('switch')).toBeEnabled())
+})
+
 it('requires confirmation for a dedicated endpoint and disconnects by connection identity', async () => {
   const endpoint = 'ws://127.0.0.1:9222/devtools/browser/' + crypto.randomUUID()
   const connectionId = crypto.randomUUID()
@@ -75,6 +112,7 @@ it('grants a named device the current browser switch and limits remote changes t
   render(<RemoteBrowserSettings />)
   const toggle = await screen.findByRole('switch')
   expect(screen.queryByRole('radio')).toBeNull()
+  expect(screen.queryByRole('combobox')).toBeNull()
   expect(screen.queryByRole('textbox')).toBeNull()
   fireEvent.click(toggle)
   expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: false, confirmed: false, revision: 4 })

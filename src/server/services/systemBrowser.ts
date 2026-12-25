@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdtempSync, statSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -9,15 +9,51 @@ import {
   browserUrl, navigationTarget, runBrowserCdp, waitForBrowser, type BrowserDriver, type BrowserPage,
 } from './browserPage.js'
 
+export const browserIds = ['chrome', 'edge', 'chromium'] as const
+export type SystemBrowserId = typeof browserIds[number]
+export type SystemBrowser = { id: SystemBrowserId; executable: string }
+
+function browserCandidates(): SystemBrowser[] {
+  if (process.platform === 'darwin') {
+    const apps = { chrome: 'Google Chrome', edge: 'Microsoft Edge', chromium: 'Chromium' }
+    return browserIds.map(id => ({ id, executable: '/Applications/' + apps[id] + '.app/Contents/MacOS/' + apps[id] }))
+  }
+  if (process.platform === 'win32') {
+    return [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].flatMap((dir): SystemBrowser[] =>
+      dir ? [
+        { id: 'chrome', executable: join(dir, 'Google/Chrome/Application/chrome.exe') },
+        { id: 'edge', executable: join(dir, 'Microsoft/Edge/Application/msedge.exe') },
+        { id: 'chromium', executable: join(dir, 'Chromium/Application/chrome.exe') },
+      ] : [])
+  }
+  return [
+    { id: 'chrome', executable: '/usr/bin/google-chrome' },
+    { id: 'chrome', executable: '/usr/bin/google-chrome-stable' },
+    { id: 'chromium', executable: '/usr/bin/chromium' },
+    { id: 'chromium', executable: '/usr/bin/chromium-browser' },
+    { id: 'edge', executable: '/usr/bin/microsoft-edge' },
+    { id: 'chromium', executable: '/snap/bin/chromium' },
+    { id: 'edge', executable: '/usr/bin/microsoft-edge-stable' },
+  ]
+}
+
+export function installedSystemBrowsers(): SystemBrowser[] {
+  const available = new Map<SystemBrowserId, SystemBrowser>()
+  for (const candidate of browserCandidates()) {
+    const { id, executable } = candidate
+    if (available.has(id) || !isAbsolute(executable)) continue
+    try {
+      accessSync(executable, constants.X_OK)
+      if (statSync(executable).isFile()) available.set(id, candidate)
+    } catch {
+      continue
+    }
+  }
+  return [...available.values()]
+}
+
 export function findSystemBrowser(): string | undefined {
-  const candidates = process.platform === 'darwin'
-    ? ['Google Chrome', 'Microsoft Edge', 'Chromium'].map(name => '/Applications/' + name + '.app/Contents/MacOS/' + name)
-    : process.platform === 'win32'
-      ? [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].flatMap(dir =>
-          dir ? [join(dir, 'Google/Chrome/Application/chrome.exe'), join(dir, 'Microsoft/Edge/Application/msedge.exe')] : [])
-      : ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-          '/usr/bin/microsoft-edge', '/snap/bin/chromium']
-  return candidates.find(path => isAbsolute(path) && existsSync(path))
+  return installedSystemBrowsers()[0]?.executable
 }
 
 type CdpMessage = {
@@ -107,7 +143,19 @@ function browserPipe(child: ChildProcess, profile: string, notify: (event: CdpMe
       pending.delete(id)
     }
   }
-  return { send, shutdown, closed: lifetime.signal }
+  function handoff(sessionId: string) {
+    if (lifetime.signal.aborted) return
+    lifetime.abort(new Error('Browser returned to user'))
+    pending.clear()
+    buffer = ''
+    read.removeListener('data', receive)
+    read.resume()
+    if (write.writable) write.write(JSON.stringify({ id: ++sequence, method: 'Target.detachFromTarget', params: { sessionId } }) + '\0')
+    child.unref()
+    if ('unref' in write && typeof write.unref === 'function') write.unref()
+    if ('unref' in read && typeof read.unref === 'function') read.unref()
+  }
+  return { send, shutdown, closed: lifetime.signal, handoff }
 }
 
 async function privatePipe(options: { executable?: string; headless?: boolean }, notify: (event: CdpMessage) => void) {
@@ -128,7 +176,9 @@ async function privatePipe(options: { executable?: string; headless?: boolean },
   return browserPipe(child, profile, notify)
 }
 
-type Connection = ReturnType<typeof browserPipe>
+type Connection = Pick<ReturnType<typeof browserPipe>, 'send' | 'shutdown' | 'closed'> & {
+  handoff?: (sessionId: string) => void
+}
 
 async function chromeSocket(endpoint: string, signal: AbortSignal, notify: (event: CdpMessage) => void): Promise<Connection> {
   signal.throwIfAborted()
@@ -206,7 +256,10 @@ export async function connectTestChrome(endpoint: string, blocked: ReadonlySet<n
 
 /** Executable selection belongs to the trusted host. It is never part of the MCP input. */
 export function createSystemBrowserDriver(options: { executable?: string; headless?: boolean } = {}): BrowserDriver {
-  return systemDriver((_signal, notify) => privatePipe(options, notify), false)
+  return systemDriver(async (_signal, notify) => {
+    const pipe = await privatePipe(options, notify)
+    return options.headless ? { ...pipe, handoff: undefined } : pipe
+  }, false)
 }
 
 function systemDriver(connect: (signal: AbortSignal, notify: (event: CdpMessage) => void) => Promise<Connection>, external: boolean): BrowserDriver {
@@ -272,7 +325,10 @@ function systemDriver(connect: (signal: AbortSignal, notify: (event: CdpMessage)
     return {
       tabId: crypto.randomUUID(),
       closed: pipe.closed,
-      dispose: pipe.shutdown,
+      dispose(closeTab = true) {
+        if (!closeTab && pipe.handoff && sessionId) pipe.handoff(sessionId)
+        else pipe.shutdown()
+      },
       async run(action, request) {
         const active = AbortSignal.any([request, pipe.closed])
         const target = navigationTarget(action, documentId)

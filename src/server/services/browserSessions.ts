@@ -7,16 +7,19 @@ import { isInBundledMode } from '../../utils/bundledMode.js'
 import { ManagedSettingsService } from './managedSettingsService.js'
 import { createBrowserMcpBridge } from './browserMcpBridge.js'
 import { getBuiltinBrowserDriver, isBuiltinBrowserAvailable, notifyBrowserControl } from './browserHostChannel.js'
-import { connectTestChrome, createSystemBrowserDriver, findSystemBrowser } from './systemBrowser.js'
+import { browserIds, connectTestChrome, createSystemBrowserDriver, installedSystemBrowsers } from './systemBrowser.js'
 import type { BrowserActivity, BrowserOptions, BrowserStatus, BrowserSummary } from './browserUseService.js'
 
+const selection = z.enum(['auto', ...browserIds])
 const preferences = z.object({
+  systemBrowser: selection.default('auto'),
   schemaVersion: z.literal(1).optional(),
   enabled: z.boolean().default(false),
   driver: z.enum(['builtin', 'system']).default('builtin'),
   revision: z.number().int().nonnegative().default(0),
 }).passthrough()
 const update = z.strictObject({
+  systemBrowser: selection.optional(),
   enabled: z.boolean(),
   driver: z.enum(['builtin', 'system']),
   revision: z.number().int().nonnegative(),
@@ -28,7 +31,7 @@ const externalUpdate = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('connect'), endpoint: z.string().max(256), confirmed: z.literal(true), revision: update.shape.revision }),
   z.strictObject({ action: z.literal('disconnect'), connectionId: z.uuid() }),
 ])
-const remoteUpdate = update.omit({ driver: true })
+const remoteUpdate = update.pick({ enabled: true, revision: true, confirmed: true })
 type External = Awaited<ReturnType<typeof connectTestChrome>> & { id: string; previous: Preferences }
 type BrowserBridge = Awaited<ReturnType<typeof createBrowserMcpBridge>>
 type BrowserOwner = RuntimeSession | AbortSignal
@@ -74,6 +77,7 @@ export class BrowserSessions {
   constructor(
     private readonly publish: (sessionId: string, activities: BrowserSummary[]) => void,
     private readonly drivers: BrowserOptions['drivers'] = {},
+    private readonly discover = installedSystemBrowsers,
   ) {}
 
   get signal() { return this.lifetime.signal }
@@ -97,16 +101,24 @@ export class BrowserSessions {
     return preferences?.enabled && !this.signal.aborted ? preferences : undefined
   }
 
-  private available() {
+  private selected(id: Preferences['systemBrowser'], installed = this.discover()) {
+    return id === 'auto' ? installed[0] : installed.find(browser => browser.id === id)
+  }
+
+  private available(id: Preferences['systemBrowser'], installed = this.discover()) {
     return {
       builtin: Boolean(this.drivers.builtin) || isBuiltinBrowserAvailable(),
-      system: Boolean(this.external || this.drivers.system || findSystemBrowser()),
+      system: Boolean(this.external || (id === 'auto' && this.drivers.system) || this.selected(id, installed)),
     }
   }
 
   async status(): Promise<BrowserStatus> {
-    const { driver, revision, enabled } = await this.preferences()
-    const status: BrowserStatus = { driver, revision, enabled, available: this.available(), headless: this.headless }
+    const { driver, revision, enabled, systemBrowser } = await this.preferences()
+    const installed = this.discover()
+    const status: BrowserStatus = {
+      driver, revision, enabled, systemBrowser, systemBrowsers: installed.map(browser => browser.id),
+      available: this.available(systemBrowser, installed), headless: this.headless,
+    }
     if (this.external) status.external = { state: 'connected', connectionId: this.external.id }
     else if (this.disconnected) status.external = { state: 'disconnected' }
     return status
@@ -196,23 +208,29 @@ export class BrowserSessions {
     const parsed = update.safeParse(input)
     if (!parsed.success) throw ApiError.badRequest('Invalid browser settings')
     const { enabled, driver, revision, confirmed } = parsed.data
+    if (driver !== 'system' && parsed.data.systemBrowser !== undefined) throw ApiError.badRequest('Invalid browser target')
     await this.settings.updateSettings(current => {
       signal.throwIfAborted()
       if (authorized && !authorized()) throw new ApiError(403, 'Browser settings denied')
       const saved = readPreferences(current)
-      if (authorized && saved.driver !== driver) throw new ApiError(403, 'Browser target changed')
+      if (authorized && (saved.driver !== driver || saved.systemBrowser !== this.config?.systemBrowser)) {
+        throw new ApiError(403, 'Browser target changed')
+      }
       if (saved.revision !== revision || revision === Number.MAX_SAFE_INTEGER) {
         throw ApiError.conflict('Browser settings changed')
       }
-      if (enabled && (!saved.enabled || saved.driver !== driver) && confirmed !== true) {
+      const systemBrowser = parsed.data.systemBrowser ?? saved.systemBrowser
+      const changed = systemBrowser !== saved.systemBrowser
+      if (enabled && (!saved.enabled || saved.driver !== driver || changed) && confirmed !== true) {
         throw new ApiError(403, 'Confirm browser control before enabling', 'BROWSER_CONSENT_REQUIRED')
       }
-      if (enabled && !this.available()[driver]) throw ApiError.conflict('Selected browser unavailable')
-      const browserUse = { ...saved, schemaVersion: 1, enabled, driver, revision: revision + 1 }
+      if ((enabled || changed) && !this.available(systemBrowser)[driver]) throw ApiError.conflict('Selected browser unavailable')
+      const browserUse = { ...saved, schemaVersion: 1, enabled, driver, systemBrowser, revision: revision + 1 }
       return { settings: { ...current, browserUse }, result: undefined }
     }, (_, next) => {
       const changed = readPreferences(next)
-      const reset = !changed.enabled || this.config?.driver !== changed.driver
+      const reset = !changed.enabled || this.config?.driver !== changed.driver ||
+        this.config.systemBrowser !== changed.systemBrowser
       this.config = changed
       if (!authorized) this.grants = new WeakMap()
       this.disconnected = false
@@ -278,12 +296,18 @@ export class BrowserSessions {
 
   private async create(sessionId: string) {
     this.signal.throwIfAborted()
-    const system = this.drivers.system ?? createSystemBrowserDriver({ headless: this.headless })
     const bridge = await createBrowserMcpBridge({
       hostId: 'local', sessionId, captureKeyframes: true, blockedPorts: this.ports,
       drivers: {
         builtin: this.drivers.builtin ?? getBuiltinBrowserDriver(),
-        system: (...args) => (this.external?.driver ?? system)(...args),
+        system: async (...args) => {
+          if (this.external) return this.external.driver(...args)
+          const id = this.config?.systemBrowser
+          if (id === 'auto' && this.drivers.system) return this.drivers.system(...args)
+          const browser = id && this.selected(id)
+          if (!browser) throw new Error('Selected browser unavailable')
+          return createSystemBrowserDriver({ executable: browser.executable, headless: this.headless })(...args)
+        },
       },
       onActivity: event => {
         if (!this.signal.aborted && this.config?.enabled) this.record(event)
