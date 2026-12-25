@@ -86,6 +86,12 @@ export function createRemoteHostApi(deps: {
       const { exportRemoteSync } = await import('../services/remoteHostSync.js')
       return json({ items: await exportRemoteSync() })
     }
+    if (path === '/sync/skill-export' && request.method === 'POST') {
+      const selection = z.strictObject({ name: z.string().min(1).max(100), confirmed: z.literal(true) })
+      const { name, confirmed } = selection.parse(await body(request))
+      const { exportSkillBundle } = await import('../services/remoteHostSkillSync.js')
+      return json({ items: await exportSkillBundle(name, confirmed, request.signal) })
+    }
     if (path !== '/grants' || !['GET', 'PUT'].includes(request.method)) return denied()
     if (request.method === 'PUT') {
       const { deviceId, grant, enabled } = permission.parse(await body(request))

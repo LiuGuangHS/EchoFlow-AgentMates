@@ -10,10 +10,12 @@ import { useTranslation } from '@/i18n'
 import { getDesktopHost, type DesktopPublicAccessStatus } from '@/lib/desktopHost'
 import {
   readRemotePairLink, validRemoteName, type RemoteConnection, type RemoteHostsBridge,
-  type RemoteHostRequest, type RemoteSyncChoice,
+  type RemoteHostRequest, type RemoteSkillChoice, type RemoteSyncChoice,
 } from '@/lib/desktopHost/remoteHosts'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
-import type { RemoteHostGrant, RemoteLoginProvider, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
+import type { RemoteHostGrant, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
+import { RemoteProviderLogins } from '@/components/remote/RemoteProviderLogins'
+import { RemoteSkillSync } from '@/components/remote/RemoteSkillSync'
 
 type Grant = { id: string; grants: RemoteHostGrant[] }
 const permissions = { im: 'remoteHost.restartIm', login: 'remoteHost.login', extensions: 'remoteHost.extensions' } as const
@@ -78,7 +80,6 @@ function LocalGrants() {
   )
 }
 
-const accounts = { claude: 'Claude', openai: 'ChatGPT', grok: 'Grok', deepseek: 'DeepSeek' }
 const categories = {
   settings: 'remoteHost.syncSettings', provider: 'settings.tab.providers', mcp: 'settings.tab.mcp', skill: 'settings.tab.skills',
 } as const
@@ -109,17 +110,14 @@ function HostForm({ bridge, connection, send, error }: {
   const [retryClaim, setRetryClaim] = useState(false)
   const [busy, setBusy] = useState(false)
   const [choices, setChoices] = useState<RemoteSyncChoice[]>()
+  const [skills, setSkills] = useState<RemoteSkillChoice[]>([])
   const [selection, setSelection] = useState<string[]>([])
-  const [login, setLogin] = useState<RemoteLoginProvider>()
-  const [signedIn, setSignedIn] = useState<RemoteLoginProvider>()
   const [running, setRunning] = useState<string[]>()
   const [workspace, setWorkspace] = useState<RemoteWorkspaceItem[]>()
   const pairing = useRef<string | undefined>(undefined)
-  const signingIn = useRef<{ id: string; generation: number } | undefined>(undefined)
 
   useEffect(() => () => {
     if (pairing.current) void bridge.request({ action: 'cancelPair', attempt: pairing.current }).catch(() => {})
-    if (signingIn.current) void bridge.request({ action: 'cancelLogin', ...signingIn.current }).catch(() => {})
   }, [bridge])
   useEffect(() => {
     if (!attempt || retryClaim) return
@@ -144,6 +142,7 @@ function HostForm({ bridge, connection, send, error }: {
   const target = { generation, id: activeId }
   const run = async (request: RemoteHostRequest) => {
     setBusy(true)
+    if (request.action === 'preview') setSkills([])
     if (request.action === 'apply' || request.action === 'preview') {
       setChoices(undefined)
       setSelection([])
@@ -151,13 +150,9 @@ function HostForm({ bridge, connection, send, error }: {
     try {
       const reply = await send(request)
       if (reply?.choices) setChoices(reply.choices)
+      if (reply?.skills) setSkills(reply.skills)
       if (reply?.running) setRunning(reply.running)
       if (reply?.workspace) setWorkspace(reply.workspace)
-      if (request.action === 'login') {
-        signingIn.current = undefined
-        setLogin(undefined)
-        if (reply && !reply.cancelled) setSignedIn(request.provider)
-      }
       if (request.action === 'rename' && reply) setRename(undefined)
       if (request.action === 'pair') {
         if (reply?.pairing === 'pending') { setLink(''); setAttempt(request.attempt) }
@@ -169,12 +164,12 @@ function HostForm({ bridge, connection, send, error }: {
   const diagnostic = hello?.diagnostics
   useEffect(() => {
     setChoices(undefined)
+    setSkills([])
     setSelection([])
   }, [capabilities?.extensions, capabilities?.settings])
   useEffect(() => {
     if (!capabilities?.im) setRunning(undefined)
-    if (!capabilities?.login) setSignedIn(undefined)
-  }, [capabilities?.im, capabilities?.login])
+  }, [capabilities?.im])
   return (
     <div className="min-w-0">
       <SettingsPageHeader title={t('remoteHost.title')} description={active?.baseUrl ?? t('remoteHost.local')} />
@@ -290,6 +285,9 @@ function HostForm({ bridge, connection, send, error }: {
             <SettingsRow title={active?.name} description={active?.baseUrl}>
               <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'preview', ...target })}>{t('common.select')}</Button>
             </SettingsRow>
+            {capabilities.extensions && skills.map(skill => (
+              <RemoteSkillSync key={skill.id} bridge={bridge} {...target} initial={skill} busy={busy} setBusy={setBusy} />
+            ))}
             {choices?.map(choice => (
               <SettingsRow key={choice.id} title={choice.kind === 'provider'
                 ? t(categories.provider) + ' · ' + t('settings.providers.apiKey')
@@ -309,25 +307,7 @@ function HostForm({ bridge, connection, send, error }: {
           </SettingsGroup>
         </SettingsSection>
       )}
-      {capabilities?.login && (
-        <SettingsSection title={t('remoteHost.login')}>
-          <SettingsGroup>
-            {login ? (
-              <SettingsRow title={accounts[login]} description={t('remoteHost.loginWaiting')}>
-                <Button variant="secondary" onClick={() => void send({ action: 'cancelLogin', ...target })}>{t('common.cancel')}</Button>
-              </SettingsRow>
-            ) : (Object.keys(accounts) as RemoteLoginProvider[]).map(provider => (
-              <SettingsRow key={provider} title={accounts[provider]} description={signedIn === provider && t('settings.runtime.antigravity.signedIn')}>
-                <Button variant="secondary" disabled={busy} onClick={() => {
-                  signingIn.current = target
-                  setLogin(provider)
-                  void run({ action: 'login', ...target, provider })
-                }}>{t('remoteHost.login')}</Button>
-              </SettingsRow>
-            ))}
-          </SettingsGroup>
-        </SettingsSection>
-      )}
+      {capabilities?.login && <RemoteProviderLogins bridge={bridge} connection={connection} />}
     </div>
   )
 }

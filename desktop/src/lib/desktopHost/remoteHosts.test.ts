@@ -15,6 +15,31 @@ it('rejects legacy tokens, credentials, external redirects and invalid pairing a
   }
 })
 
+it('limits skill IPC to a candidate and a known operation', () => {
+  const request = { action: 'syncSkill', generation: 1, id: 'host', candidate: 'known', operation: 'upload' }
+  for (const operation of ['upload', 'replace', 'rollback', 'cancel']) {
+    expect(isRemoteHostRequest({ ...request, operation })).toBe(true)
+  }
+  for (const change of [{ operation: 'copy' }, { candidate: '../name' }, { version: 'custom' }, { data: 'content' }]) {
+    expect(isRemoteHostRequest({ ...request, ...change })).toBe(false)
+  }
+})
+
+it('limits manual login IPC to a known provider, attempt and bounded callback', async () => {
+  const invoke = vi.fn()
+  const { remoteHosts } = createElectronHost({ invoke, subscribe: vi.fn() })
+  const target = { generation: 7, id: 'host', provider: 'grok', attempt: 'fixture' } as const
+  await remoteHosts!.request({ ...target, action: 'manualLogin' })
+  await remoteHosts!.request({ ...target, action: 'waitLogin' })
+  await remoteHosts!.request({ ...target, action: 'submitLogin', callback: 'code#state' })
+  expect(invoke).toHaveBeenCalledTimes(3)
+  for (const callback of ['', 'x'.repeat(16385), null]) {
+    expect(isRemoteHostRequest({ ...target, action: 'submitLogin', callback })).toBe(false)
+  }
+  expect(isRemoteHostRequest({ ...target, action: 'manualLogin', authorizeUrl: 'https://fixture.test' })).toBe(false)
+  expect(isRemoteHostRequest({ ...target, action: 'waitLogin', attempt: '' })).toBe(false)
+})
+
 it('exports only validated desktop actions and denies arbitrary URLs, flags or tokens', async () => {
   const invoke = vi.fn()
   const { remoteHosts } = createElectronHost({ invoke, subscribe: vi.fn() })

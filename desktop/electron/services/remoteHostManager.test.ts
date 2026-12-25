@@ -76,6 +76,60 @@ function fixture(transport: HostFetch = async url => Response.json(hello(new URL
 }
 
 describe('host profiles and accepted selection', () => {
+  it('binds both pasted formats to the original provider, rejects replays and closes each listener', async () => {
+    const completed: unknown[] = []
+    const cancelled: unknown[] = []
+    const fixtureHost = fixture(async (url, options) => {
+      const body = options.body && JSON.parse(String(options.body))
+      if (url.endsWith('/login/start')) {
+        const grok = body.provider === 'grok'
+        const state = 'fixture-state-for-' + body.provider
+        const auth = new URL(grok ? 'https://auth.x.ai/oauth2/authorize' : 'https://claude.com/cai/oauth/authorize')
+        auth.searchParams.set('state', state)
+        auth.searchParams.set('redirect_uri', 'http://' + (grok ? '127.0.0.1' : 'localhost') + ':' + body.port + '/callback')
+        return Response.json({ state, authorizeUrl: auth.href })
+      }
+      if (url.endsWith('/login/complete')) completed.push(body)
+      else if (url.endsWith('/login/cancel')) cancelled.push(body)
+      else {
+        const response = hello('a')
+        response.capabilities.login = true
+        return Response.json(response)
+      }
+      return Response.json({ ok: true })
+    })
+    await fixtureHost.select(fixtureHost.store.pair(record('a'), native('a')))
+    const { manager } = fixtureHost
+    const grok = { ...fixtureHost.target(), provider: 'grok', attempt: 'first' } as const
+    const claude = { ...fixtureHost.target(), provider: 'claude', attempt: 'second' } as const
+    const first = await manager.request({ ...grok, action: 'manualLogin' })
+    const second = await manager.request({ ...claude, action: 'manualLogin' })
+    expect(second.loginLink).toBeDefined()
+    expect(JSON.stringify(manager.status())).not.toContain('fixture-state')
+    const redirect = new URL(first.loginLink!.authorizeUrl).searchParams.get('redirect_uri')!
+    const callback = redirect + '?code=one%2Btwo&state=fixture-state-for-grok'
+    const waiting = manager.request({ ...grok, action: 'waitLogin' })
+    const other = manager.request({ ...claude, action: 'waitLogin' })
+    for (const bad of [callback.replace('/callback', '/wrong'), callback.replace('127.0.0.1', 'example.test'),
+      callback + '&code=two', callback + '&error=oops', 'one#fixture-state-for-claude', 'one']) {
+      expect((await manager.request({ ...grok, action: 'submitLogin', callback: bad })).error).toBe('failed')
+    }
+    expect(completed).toEqual([])
+    expect((await manager.request({ ...grok, action: 'submitLogin', callback })).error).toBeUndefined()
+    expect((await waiting).error).toBeUndefined()
+    expect((await manager.request({ ...grok, action: 'submitLogin', callback })).error).toBe('failed')
+    await expect(fetch(redirect)).rejects.toThrow()
+    await manager.request({ ...claude, action: 'submitLogin', callback: 'three#fixture-state-for-claude' })
+    expect((await other).error).toBeUndefined()
+    expect(completed).toEqual([{ code: 'one+two', state: 'fixture-state-for-grok' }, { code: 'three', state: 'fixture-state-for-claude' }])
+    const next = await manager.request({ ...grok, action: 'manualLogin' })
+    const waitingAgain = manager.request({ ...grok, action: 'waitLogin' })
+    await manager.request({ ...fixtureHost.target(), action: 'cancelLogin', provider: 'grok' })
+    expect((await waitingAgain).cancelled).toBe(true)
+    expect(cancelled).toEqual([{ state: 'fixture-state-for-grok' }])
+    await expect(fetch('http://127.0.0.1:' + next.loginLink!.port)).rejects.toThrow()
+  })
+
   it('reports the packaged desktop version to peers when the server is launched without a version override', () => {
     const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
     const options = { appRoot: '/fixture', desktopRoot: '/fixture/desktop', port: 3456 }
@@ -324,6 +378,106 @@ describe('paired workspace lifecycle', () => {
     expect(probes).toBe(2)
     expect(f.manager.status()).toMatchObject({ activeId: id, error: 'expired' })
     expect(f.views[0]?.close).toHaveBeenCalledOnce()
+  })
+
+  it('exports only a confirmed skill on loopback, resumes, replaces and rolls back by candidate', async () => {
+    const current = 'a'.repeat(64)
+    const previous = 'b'.repeat(64)
+    const sent: number[] = []
+    let exports = 0
+    let next = 0
+    const host = fixture(async (url, init) => {
+      const body = init.body && JSON.parse(String(init.body))
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = true
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items: [
+        { kind: 'skill', name: 'example', data: { action: 'select' } },
+      ] })
+      if (url.endsWith('/skill-export')) {
+        exports++
+        expect(url).toBe('http://127.0.0.1:8321/api/remote-host/sync/skill-export')
+        expect(new Headers(init.headers).get('Authorization')).toBe('Bearer local-credential')
+        expect(body).toEqual({ name: 'example', confirmed: true })
+        return Response.json({ items: [0, 1].map(index => ({
+          kind: 'skill', name: 'example',
+          data: { action: 'upload', version: current, confirmed: true, index, count: 2, content: 'private' },
+        })) })
+      }
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer ' + native('a'))
+      if (body.data.action === 'rollback') {
+        expect(body.data).toEqual({ action: 'rollback', confirmed: true, version: previous, replace: current })
+        return Response.json(url.endsWith('/preview') ? { status: 'ready' } : { status: 'added', version: previous })
+      }
+      if (!body.data.replace) return Response.json({ status: 'conflict', version: previous })
+      expect(body.data.replace).toBe(previous)
+      if (url.endsWith('/preview')) return Response.json({ status: 'ready', next })
+      sent.push(body.data.index)
+      if (!next) {
+        next = 1
+        throw new RemoteHostFault('offline')
+      }
+      return Response.json({ status: 'added', version: current, previous })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = await host.manager.request({ ...host.target(), action: 'preview' })
+    expect(preview.choices).toEqual([])
+    const candidate = preview.skills![0]!.id
+    const command = { ...host.target(), action: 'syncSkill', candidate } as const
+    expect((await host.manager.request({ ...command, operation: 'replace' })).error).toBe('failed')
+    expect((await host.manager.request({ ...host.target(), action: 'apply', selection: [candidate] })).error).toBe('failed')
+    expect(exports).toBe(0)
+    const conflict = await host.manager.request({ ...command, operation: 'upload' })
+    expect(conflict.skill).toMatchObject({ status: 'conflict', remoteVersion: previous.slice(0, 12) })
+    expect(JSON.stringify(conflict)).not.toContain('private')
+    expect(sent).toEqual([])
+    expect((await host.manager.request({ ...command, operation: 'replace' })).skill?.status).toBe('failed')
+    expect((await host.manager.request({ ...command, operation: 'upload' })).skill).toMatchObject({ status: 'added', rollback: true })
+    expect(sent).toEqual([0, 1])
+    expect((await host.manager.request({ ...command, operation: 'rollback' })).skill?.status).toBe('restored')
+    expect((await host.manager.request({ ...command, operation: 'rollback' })).error).toBe('failed')
+  })
+
+  it('cancels a pending skill upload, drops remote chunks and refuses a changed retry source', async () => {
+    let version = 'a'.repeat(64)
+    let started!: () => void
+    const pending = new Promise<void>(resolve => { started = resolve })
+    const cleanup: unknown[] = []
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = true
+        return Response.json(response)
+      }
+      const item = { kind: 'skill', name: 'fixture' }
+      if (url.endsWith('/sync/export')) return Response.json({ items: [{ ...item, data: { action: 'select' } }] })
+      if (url.endsWith('/skill-export')) return Response.json({ items: [{
+        ...item, data: { action: 'upload', version, confirmed: true, index: 0, count: 1 },
+      }] })
+      if (url.endsWith('/preview')) return Response.json({ status: 'ready', next: 0 })
+      const body = JSON.parse(String(init.body))
+      if (body.data.action === 'cancel') {
+        cleanup.push(body)
+        return Response.json({ status: 'added' })
+      }
+      started()
+      return new Promise<Response>((_, reject) => {
+        init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+      })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = await host.manager.request({ ...host.target(), action: 'preview' })
+    const command = { ...host.target(), action: 'syncSkill', candidate: preview.skills![0]!.id } as const
+    const upload = host.manager.request({ ...command, operation: 'upload' })
+    await pending
+    expect((await host.manager.request({ ...command, operation: 'upload' })).error).toBe('failed')
+    await host.manager.request({ ...command, operation: 'cancel' })
+    expect((await upload).skill?.status).toBe('failed')
+    expect(cleanup).toEqual([{ kind: 'skill', name: 'fixture', data: { action: 'cancel', version } }])
+    version = 'b'.repeat(64)
+    expect((await host.manager.request({ ...command, operation: 'upload' })).skill?.status).toBe('changed')
   })
 
   it('exports only selected settings with a single-use preview, regardless of an unknown apply response', async () => {

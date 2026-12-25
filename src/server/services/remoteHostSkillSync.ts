@@ -1,0 +1,279 @@
+import { createHash } from 'node:crypto'
+import { lstat, mkdir, mkdtemp, open, opendir, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join, posix } from 'node:path'
+import { z } from 'zod/v4'
+import { getMarketSkillsDir } from './market/marketService.js'
+import type { RemoteSyncStatus } from './remoteHostProtocol.js'
+
+const maxEntries = 256
+const maxBytes = 4 * 1024 * 1024
+const chunkBytes = 768 * 1024
+const maxChunks = 8
+const digest = z.string().regex(/^[a-f0-9]{64}$/)
+const part = z.strictObject({
+  action: z.literal('upload'), confirmed: z.literal(true), version: digest,
+  replace: digest.optional(), index: z.int().min(0).lt(maxChunks),
+  count: z.int().min(1).max(maxChunks), chunkHash: digest, content: z.string().max(chunkBytes * 4 / 3),
+})
+const command = z.discriminatedUnion('action', [
+  part,
+  z.strictObject({ action: z.literal('rollback'), confirmed: z.literal(true), version: digest, replace: digest }),
+  z.strictObject({ action: z.literal('cancel'), version: digest }),
+])
+const manifest = z.array(z.strictObject({
+  path: z.string().max(240), content: z.string().nullable(), executable: z.boolean(),
+})).max(maxEntries)
+type Files = z.infer<typeof manifest>
+type Upload = z.infer<typeof part>
+type Result = { status: RemoteSyncStatus; version?: string; previous?: string; next?: number }
+type Transfer = { name: string; version: string; count: number; chunks: Buffer[] }
+const transfers = new WeakMap<AbortSignal, Transfer>()
+const watched = new WeakSet<AbortSignal>()
+
+function check(valid: unknown): asserts valid {
+  if (!valid) throw new Error('Invalid skill bundle')
+}
+
+function validSegment(segment: string) {
+  return segment.length > 0 && segment.length <= 120 && Buffer.byteLength(segment) <= 255 &&
+    segment === segment.normalize('NFC') && Buffer.from(segment).toString() === segment &&
+    !/[<>:"/\\|?*\x00-\x1f\x7f]|[. ]$/.test(segment) &&
+    !/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(segment)
+}
+
+export function portableSkillName(name: string) {
+  return typeof name === 'string' && /^[a-z0-9_-][\w.-]{0,99}$/i.test(name) && validSegment(name)
+}
+
+function hash(bytes: Buffer) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function decode(content: string) {
+  const bytes = Buffer.from(content, 'base64')
+  check(bytes.toString('base64') === content)
+  return bytes
+}
+
+function encode(files: Files) {
+  const paths = new Set<string>()
+  const directories = new Set(['.'])
+  let size = 0
+  let skill = false
+  files.sort((left, right) => left.path < right.path ? -1 : left.path === right.path ? 0 : 1)
+  for (const file of files) {
+    const segments = file.path.split('/')
+    const key = file.path.toUpperCase()
+    check(file.path.length <= 240 && segments.length <= 16 && segments.every(validSegment))
+    check(!paths.has(key) && directories.has(posix.dirname(file.path)))
+    check(key !== '.MARKET-META.JSON')
+    paths.add(key)
+    if (file.content === null) {
+      check(!file.executable)
+      directories.add(file.path)
+    } else {
+      const bytes = decode(file.content)
+      size += bytes.length
+      check(size <= maxBytes)
+      if (file.path === 'SKILL.md') skill = Boolean(bytes.toString().trim())
+    }
+  }
+  check(skill)
+  return Buffer.from(JSON.stringify(files))
+}
+
+async function directory(path: string, create = false) {
+  if (create) await mkdir(path, { recursive: true, mode: 0o700 })
+  check((await lstat(path)).isDirectory())
+}
+
+async function snapshot(path: string, signal: AbortSignal) {
+  const files: Files = []
+  let remaining = maxBytes
+  async function visit(prefix: string) {
+    const folder = join(path, prefix)
+    await directory(folder)
+    for await (const entry of await opendir(folder)) {
+      signal.throwIfAborted()
+      const relative = prefix ? prefix + '/' + entry.name : entry.name
+      check(validSegment(entry.name) && files.length < maxEntries && relative.length <= 240 && relative.split('/').length <= 16)
+      if (entry.isDirectory()) {
+        files.push({ path: relative, content: null, executable: false })
+        await visit(relative)
+        continue
+      }
+      const full = join(path, relative)
+      const stat = await lstat(full)
+      check(stat.isFile() && stat.nlink === 1 && stat.size <= remaining)
+      const handle = await open(full, 'r')
+      try {
+        const opened = await handle.stat()
+        check(opened.ino === stat.ino && opened.dev === stat.dev && opened.isFile())
+        const bytes = Buffer.alloc(stat.size + 1)
+        let offset = 0
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
+          if (!bytesRead) break
+          offset += bytesRead
+        }
+        check(offset === stat.size)
+        remaining -= offset
+        files.push({ path: relative, content: bytes.subarray(0, offset).toString('base64'), executable: Boolean(stat.mode & 0o111) })
+      } finally {
+        await handle.close()
+      }
+    }
+  }
+  await visit('')
+  return encode(files)
+}
+
+export async function exportSkillBundle(name: string, confirmed: boolean, signal: AbortSignal) {
+  check(confirmed === true && portableSkillName(name))
+  signal.throwIfAborted()
+  const root = getMarketSkillsDir()
+  await directory(root)
+  const bytes = await snapshot(join(root, name), signal)
+  const version = hash(bytes)
+  const count = Math.ceil(bytes.length / chunkBytes)
+  check(count <= maxChunks)
+  return Array.from({ length: count }, (_, index) => {
+    const chunk = bytes.subarray(index * chunkBytes, (index + 1) * chunkBytes)
+    const data: Upload = {
+      action: 'upload', confirmed: true, version, index, count,
+      chunkHash: hash(chunk), content: chunk.toString('base64'),
+    }
+    return { kind: 'skill' as const, name, data }
+  })
+}
+
+async function exists(path: string) {
+  try {
+    await lstat(path)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+async function currentVersion(root: string, name: string, signal: AbortSignal) {
+  if (!await exists(root)) return
+  await directory(root)
+  const names = await readdir(root)
+  check(!names.some(other => other !== name && other.toUpperCase() === name.toUpperCase()))
+  if (names.includes(name)) return hash(await snapshot(join(root, name), signal))
+}
+
+async function publish(root: string, name: string, bytes: Buffer, previous: string | undefined, signal: AbortSignal) {
+  const files = manifest.parse(JSON.parse(bytes.toString()))
+  check(encode(files).equals(bytes))
+  const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
+  const storage = join(dirname(root), '.skill-sync')
+  await directory(root, true)
+  await directory(storage, true)
+  const workspace = await mkdtemp(join(storage, 'upload-'))
+  const staging = join(workspace, 'new')
+  const target = join(root, name)
+  const backup = previous && join(storage, name + '-' + previous)
+  let displaced: string | undefined
+  let preserveWorkspace = false
+  try {
+    await mkdir(staging, { mode: 0o700 })
+    for (const file of files) {
+      signal.throwIfAborted()
+      const path = join(staging, file.path)
+      if (file.content === null) await mkdir(path, { mode: 0o700 })
+      else await writeFile(path, decode(file.content), { mode: file.executable ? 0o700 : 0o600, flag: 'wx', signal })
+    }
+    check((await snapshot(staging, signal)).equals(bytes))
+    if (await currentVersion(root, name, signal) !== previous) return false
+    if (backup) {
+      let destination = backup
+      if (await exists(backup)) {
+        check(hash(await snapshot(backup, signal)) === previous)
+        destination = join(workspace, 'old')
+      }
+      signal.throwIfAborted()
+      await rename(target, destination)
+      displaced = destination
+      check(hash(await snapshot(displaced, signal)) === previous)
+    }
+    signal.throwIfAborted()
+    await rename(staging, target)
+  } catch (error) {
+    if (displaced) {
+      preserveWorkspace = displaced !== backup
+      if (!await exists(target)) {
+        await rename(displaced, target)
+        preserveWorkspace = false
+      }
+    }
+    throw error
+  } finally {
+    if (!preserveWorkspace) await rm(workspace, { recursive: true, force: true })
+  }
+  clearSkillCaches()
+  return true
+}
+
+export async function syncSkillBundle(
+  name: string, data: unknown, apply: boolean, signal: AbortSignal, grant: AbortSignal,
+): Promise<Result> {
+  const parsed = command.safeParse(data)
+  if (!portableSkillName(name) || !parsed.success || signal.aborted) return { status: 'unsupported' }
+  const input = parsed.data
+  const transfer = transfers.get(grant)
+  const matches = transfer?.name === name && transfer.version === input.version
+  if (input.action === 'cancel') {
+    if (apply && matches) transfers.delete(grant)
+    return { status: apply ? 'added' : 'ready' }
+  }
+  const root = getMarketSkillsDir()
+  const previous = await currentVersion(root, name, signal)
+  if (previous === input.version) {
+    if (apply && matches) transfers.delete(grant)
+    return { status: 'added', version: previous }
+  }
+  if (previous !== input.replace) return { status: 'conflict', version: previous }
+  let bytes: Buffer
+  if (input.action === 'upload') {
+    const chunk = decode(input.content)
+    if (hash(chunk) !== input.chunkHash) return { status: 'failed', next: matches ? transfer.chunks.length : 0 }
+    check(input.index < input.count && chunk.length > 0)
+    check(input.index === input.count - 1 || chunk.length === chunkBytes)
+    const state = matches ? transfer : { name, version: input.version, count: input.count, chunks: [] as Buffer[] }
+    check(state.count === input.count)
+    const next = state.chunks.length
+    if (input.index < next) check(state.chunks[input.index].equals(chunk))
+    if (input.index !== next) return { status: 'ready', next }
+    if (next + 1 < input.count) {
+      if (!apply) return { status: 'ready', next }
+      signal.throwIfAborted()
+      if (!watched.has(grant)) {
+        watched.add(grant)
+        grant.addEventListener('abort', () => transfers.delete(grant), { once: true })
+      }
+      state.chunks.push(chunk)
+      transfers.set(grant, state)
+      return { status: 'ready', next: next + 1 }
+    }
+    bytes = Buffer.concat([...state.chunks, chunk])
+    if (hash(bytes) !== input.version) {
+      if (apply && matches) transfers.delete(grant)
+      return { status: 'failed', next: 0 }
+    }
+  } else {
+    const storage = join(dirname(root), '.skill-sync')
+    await directory(storage)
+    bytes = await snapshot(join(storage, name + '-' + input.version), signal)
+    check(hash(bytes) === input.version)
+  }
+  if (!apply) {
+    check(encode(manifest.parse(JSON.parse(bytes.toString()))).equals(bytes))
+    return { status: 'ready', next: matches ? transfer.chunks.length : 0 }
+  }
+  if (!await publish(root, name, bytes, previous, signal)) return { status: 'conflict' }
+  if (matches) transfers.delete(grant)
+  return { status: 'added', version: input.version, previous }
+}

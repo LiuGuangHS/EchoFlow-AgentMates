@@ -75,6 +75,23 @@ test('a sign-in belongs to the granting device, is consumed once and is cancelle
   expect(cancel).toHaveBeenCalledTimes(1)
 })
 
+test('rejects expired state before the timer runs and keeps concurrent providers separate', async () => {
+  const exchange = mock(async (_code: string) => {})
+  const cancel = mock(async () => {})
+  const login = createRemoteLogin(async provider => ({
+    authorizeUrl: 'https://fixture.test/', exchange, cancel, ttlMs: provider === 'grok' ? 0 : 60000,
+  }))
+  const signal = new AbortController().signal
+  const run = (path: string, body: unknown) => login('/login/' + path, body, 'desktop', signal, signal)
+  const expired = await run('start', { provider: 'grok', port: 12345 })
+  const valid = await run('start', { provider: 'claude', port: 12346 })
+  await expect(run('complete', { state: expired.state, code: 'late' })).rejects.toThrow()
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(exchange).not.toHaveBeenCalled()
+  expect(await run('complete', { state: valid.state, code: 'valid' })).toEqual({ ok: true })
+  expect(exchange).toHaveBeenCalledTimes(1)
+})
+
 test('prepares and cancels each account flow with the desktop loopback redirect and no token exchange', async () => {
   const home = temporary()
   const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `

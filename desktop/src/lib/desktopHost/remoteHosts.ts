@@ -16,14 +16,27 @@ export type RemoteConnection = {
   activeId: string
   profiles: RemoteProfile[]
   hello?: RemoteHostHello
+  loginPanel?: number
   error?: RemoteError
 }
 export type RemoteSyncChoice = { id: string; kind: RemoteSyncEntry['kind']; name: string; status: RemoteSyncStatus }
+export type RemoteSkillAction = 'upload' | 'replace' | 'rollback' | 'cancel'
+export type RemoteSkillChoice = {
+  id: string
+  name: string
+  status: RemoteSyncStatus | 'changed' | 'restored'
+  localVersion?: string
+  remoteVersion?: string
+  rollback?: boolean
+}
 export type RemoteHostResult = {
   connection: RemoteConnection
+  loginLink?: { authorizeUrl: string; port: number }
   cancelled?: boolean
   pairing?: 'pending' | 'approved'
   choices?: RemoteSyncChoice[]
+  skills?: RemoteSkillChoice[]
+  skill?: RemoteSkillChoice
   workspace?: RemoteWorkspaceItem[]
   running?: string[]
   error?: RemoteError
@@ -34,10 +47,15 @@ export type RemoteHostRequest =
   | { action: 'status' }
   | { action: 'pair'; link: string; name: string; attempt: string }
   | { action: 'claim' | 'cancelPair'; attempt: string }
-  | ({ action: 'switch' | 'forget' | 'reconnect' | 'preview' | 'workspace' | 'im' | 'restartIm' | 'cancelLogin' } & Target)
+  | ({ action: 'switch' | 'forget' | 'reconnect' | 'preview' | 'workspace' | 'im' | 'restartIm' } & Target)
+  | ({ action: 'cancelLogin'; provider?: RemoteLoginProvider } & Target)
+  | ({ action: 'manualLogin'; provider: RemoteLoginProvider; attempt: string } & Target)
+  | ({ action: 'waitLogin'; provider: RemoteLoginProvider; attempt: string } & Target)
+  | ({ action: 'submitLogin'; provider: RemoteLoginProvider; attempt: string; callback: string } & Target)
   | ({ action: 'rename'; name: string } & Target)
   | ({ action: 'bounds'; bounds: RemoteHostBounds | null } & Target)
   | ({ action: 'apply'; selection: string[] } & Target)
+  | ({ action: 'syncSkill'; candidate: string; operation: RemoteSkillAction } & Target)
   | ({ action: 'login'; provider: RemoteLoginProvider } & Target)
 
 export type RemoteHostsBridge = {
@@ -73,6 +91,7 @@ export function isRemoteHostRequest(value: unknown): value is RemoteHostRequest 
   if (input.action === 'claim' || input.action === 'cancelPair') return keys('attempt') && validRemoteId(input.attempt)
   if (!validRemoteId(input.id) || !Number.isSafeInteger(input.generation) || Number(input.generation) < 0) return false
   const target = ['id', 'generation']
+  const provider = input.provider === 'claude' || input.provider === 'openai' || input.provider === 'grok' || input.provider === 'deepseek'
   switch (input.action) {
     case 'switch':
     case 'forget':
@@ -80,11 +99,16 @@ export function isRemoteHostRequest(value: unknown): value is RemoteHostRequest 
     case 'preview':
     case 'workspace':
     case 'im':
-    case 'restartIm':
-    case 'cancelLogin': return keys(...target)
+    case 'restartIm': return keys(...target)
+    case 'cancelLogin': return keys(...target, 'provider') && (input.provider === undefined || provider)
     case 'rename': return keys(...target, 'name') && validRemoteName(input.name)
-    case 'login': return keys(...target, 'provider') &&
-      (input.provider === 'claude' || input.provider === 'openai' || input.provider === 'grok' || input.provider === 'deepseek')
+    case 'login': return keys(...target, 'provider') && provider
+    case 'manualLogin':
+    case 'waitLogin': return keys(...target, 'provider', 'attempt') && provider && validRemoteId(input.attempt)
+    case 'submitLogin': return keys(...target, 'provider', 'attempt', 'callback') && provider && validRemoteId(input.attempt) &&
+      typeof input.callback === 'string' && input.callback.length > 0 && input.callback.length <= 16384
+    case 'syncSkill': return keys(...target, 'candidate', 'operation') && validRemoteId(input.candidate) &&
+      (input.operation === 'upload' || input.operation === 'replace' || input.operation === 'rollback' || input.operation === 'cancel')
     case 'apply': return keys(...target, 'selection') && Array.isArray(input.selection) && input.selection.length > 0 &&
       input.selection.length <= 100 && input.selection.every(validRemoteId) && new Set(input.selection).size === input.selection.length
     case 'bounds': {

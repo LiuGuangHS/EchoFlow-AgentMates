@@ -31,6 +31,20 @@ beforeEach(() => {
   vi.spyOn(providersApi, 'updateSettings').mockResolvedValue({ ok: true })
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
+it('opens the trusted sign-in panel from the remote desktop provider page', async () => {
+  const original = location.href
+  try {
+    history.replaceState(null, '', '/remote')
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Electron/fixture')
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    useUIStore.setState({ pendingSettingsTab: 'providers' })
+    render(<H5Settings />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in to a provider' }))
+    expect(open).toHaveBeenCalledWith('/remote#provider-login', '_blank', 'noopener')
+  } finally {
+    history.replaceState(null, '', original)
+  }
+})
 it('shows one grouped list: connection, provider, phone-editable preferences, and computer-only settings read-only', async () => {
   useUIStore.setState({ activeSettingsTab: 'terminal' })
   render(<H5Settings />)

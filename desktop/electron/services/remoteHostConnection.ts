@@ -40,7 +40,10 @@ export async function hostRequest(
   const signal = AbortSignal.any([lifetime, AbortSignal.timeout(path.endsWith('/apply') ? 90_000 : 20_000)])
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (localToken) {
-    if (new URL(baseUrl).hostname !== '127.0.0.1' || path !== '/api/remote-host/sync/export') throw new RemoteHostFault('failed')
+    const allowed = input === undefined
+      ? path === '/api/remote-host/sync/export'
+      : path === '/api/remote-host/sync/skill-export'
+    if (new URL(baseUrl).hostname !== '127.0.0.1' || !allowed) throw new RemoteHostFault('failed')
     headers.Authorization = 'Bearer ' + localToken
   } else {
     headers.Origin = baseUrl

@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { clearStoredH5Connection, getServerBaseUrl } from '@/lib/desktopRuntime'
 import { ProviderSettings } from './ProviderSettings'
+import { isPublicAccessRuntime } from '@/lib/publicAccessRuntime'
 import { H5GeneralSettings } from './H5GeneralSettings'
 import { ActivitySettings } from '../ActivitySettings'
 
@@ -78,6 +79,11 @@ export function H5Settings() {
           </Button>
         </div>
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-5">
+          {page === 'providers' && isPublicAccessRuntime() && /Electron\//.test(navigator.userAgent) && (
+            <Button variant="secondary" onClick={() => window.open('/remote#provider-login', '_blank', 'noopener')}>
+              {t('remoteHost.login')}
+            </Button>
+          )}
           {page === 'providers' ? <ProviderSettings browserMode /> : <ActivitySettings browserMode />}
         </div>
       </div>

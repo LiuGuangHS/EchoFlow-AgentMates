@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRemoteHostApi, isRemoteHostRoute } from './remoteHost.js'
@@ -78,6 +78,35 @@ test('a remote identity cannot grant itself access, replay on another device, or
   device.abort()
   expect((await call('/im/restart', action)).status).toBe(403)
   expect(im).toHaveBeenCalledTimes(1)
+})
+
+test('skill export requires local credentials and explicit confirmation for the exact directory', async () => {
+  const { dir, call } = fixture()
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = dir
+  cleanups.push(() => {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  })
+  const skill = join(dir, 'skills', 'fixture')
+  mkdirSync(skill, { recursive: true })
+  writeFileSync(join(skill, 'SKILL.md'), 'fixture')
+  writeFileSync(join(skill, 'extra'), 'fixture asset')
+  const path = '/sync/skill-export'
+  const selected = { name: 'fixture', confirmed: true }
+  const headers = { Authorization: 'Bearer fixture-local' }
+  const init = { method: 'POST', headers, body: JSON.stringify(selected) }
+  expect((await call(path, { ...init, headers: {} })).status).toBe(403)
+  expect((await call(path, { ...init, headers: {} }, {})).status).toBe(403)
+  expect((await call(path, { headers }, {})).status).toBe(403)
+  for (const input of [{ name: 'fixture' }, { ...selected, name: '../fixture' }, { ...selected, extra: true }]) {
+    expect((await call(path, { ...init, body: JSON.stringify(input) }, {})).status).toBe(400)
+  }
+  const response = await call(path, init, {})
+  expect(response.headers.get('cache-control')).toBe('no-store')
+  expect(await response.json()).toMatchObject({
+    items: [{ name: 'fixture', kind: 'skill', data: { action: 'upload', count: 1, confirmed: true } }],
+  })
 })
 
 test('gateway exposes only exact remote actions, local export and grants stay local', () => {

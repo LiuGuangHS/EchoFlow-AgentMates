@@ -1,0 +1,157 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createRemoteHostApi } from '../api/remoteHost.js'
+import { REMOTE_HOST_HEADER, REMOTE_PROTOCOL_HEADER } from './remoteHostProtocol.js'
+import { exportSkillBundle } from './remoteHostSkillSync.js'
+import { applyRemoteSync } from './remoteHostSync.js'
+
+const signal = new AbortController().signal
+const originalConfig = process.env.CLAUDE_CONFIG_DIR
+const originalToken = process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
+let home: string
+let source: string
+let target: string
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'skill-sync-'))
+  process.env.CLAUDE_CONFIG_DIR = home
+  process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'fixture-local'
+  source = join(home, 'skills', 'example')
+  target = join(home, 'remote', 'skills', 'example')
+  mkdirSync(join(source, 'scripts'), { recursive: true })
+  writeFileSync(join(source, 'SKILL.md'), '# Example')
+  writeFileSync(join(source, 'scripts', 'run'), '#!/bin/sh\necho fixture\n', { mode: 0o700 })
+})
+
+afterEach(() => {
+  if (originalConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = originalConfig
+  if (originalToken === undefined) delete process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
+  else process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = originalToken
+  rmSync(home, { recursive: true, force: true })
+})
+
+test('confirmed directory transfers resume through remote-host routes and stop at grant revocation', async () => {
+  const device = new AbortController()
+  const handler = createRemoteHostApi({
+    identity: () => 'fixture',
+    diagnostics: async () => ({ headless: true, systemBrowser: false, chineseFonts: 'missing' }),
+  })
+  const context = {
+    remoteBrowser: true, remoteDeviceId: 'desktop', remoteDeviceExpiresAt: Date.now() + 60000,
+    remoteHostAccess: { signal: device.signal },
+  }
+  async function request(path: string, body?: unknown, local = false) {
+    const url = new URL('https://fixture.test/api/remote-host' + path)
+    const response = await handler(new Request(url, {
+      method: path === '/grants' ? 'PUT' : body ? 'POST' : 'GET',
+      headers: {
+        Authorization: local ? 'Bearer fixture-local' : 'Bearer native_' + 'x'.repeat(43),
+        [REMOTE_PROTOCOL_HEADER]: '1', [REMOTE_HOST_HEADER]: 'fixture',
+      },
+      body: JSON.stringify(body),
+    }), url, local ? {} : context)
+    expect(response.status).toBe(200)
+    return response.json()
+  }
+  const grant = (enabled: boolean) => request('/grants', { deviceId: 'desktop', grant: 'extensions', enabled }, true)
+  try {
+    const binary = Buffer.alloc(800000, 255)
+    writeFileSync(join(source, 'asset.bin'), binary)
+    const list = await request('/sync/export', undefined, true)
+    expect(list.items).toContainEqual({ kind: 'skill', name: 'example', data: { action: 'select' } })
+    await expect(exportSkillBundle('example', false, signal)).rejects.toThrow()
+    const [first, last] = await exportSkillBundle('example', true, signal)
+    expect(first.data.count).toBe(2)
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'remote')
+    await request('')
+    expect(await request('/sync/apply', first)).toEqual({ status: 'unsupported' })
+    await grant(true)
+    expect(await request('/sync/preview', first)).toEqual({ status: 'ready', next: 0 })
+    expect(await request('/sync/apply', first)).toEqual({ status: 'ready', next: 1 })
+    await grant(false)
+    await grant(true)
+    expect(await request('/sync/apply', last)).toEqual({ status: 'ready', next: 0 })
+    await request('/sync/apply', first)
+    await request('/sync/apply', { ...first, data: { action: 'cancel', version: first.data.version } })
+    expect(await request('/sync/preview', last)).toEqual({ status: 'ready', next: 0 })
+    await request('/sync/apply', first)
+    expect(await request('/sync/apply', first)).toEqual({ status: 'ready', next: 1 })
+    expect(existsSync(target)).toBe(false)
+    const damaged = { ...last, data: { ...last.data, content: 'AAAA' } }
+    expect(await request('/sync/apply', damaged)).toEqual({ status: 'failed', next: 1 })
+    expect(await request('/sync/preview', first)).toEqual({ status: 'ready', next: 1 })
+    expect(await request('/sync/apply', last)).toEqual({ status: 'added', version: first.data.version })
+    expect(await request('/sync/apply', last)).toEqual({ status: 'added', version: first.data.version })
+    expect(readFileSync(join(target, 'asset.bin')).equals(binary)).toBe(true)
+    expect((await exportSkillBundle('example', true, signal))[0].data.version).toBe(first.data.version)
+    if (process.platform !== 'win32') {
+      expect(Bun.spawnSync([join(target, 'scripts', 'run')], { cwd: target }).stdout.toString()).toBe('fixture\n')
+    }
+  } finally {
+    device.abort()
+  }
+})
+
+test('preview binds replacement to current content and rollback restores the prior version', async () => {
+  const [item] = await exportSkillBundle('example', true, signal)
+  process.env.CLAUDE_CONFIG_DIR = join(home, 'remote')
+  mkdirSync(target, { recursive: true })
+  const document = join(target, 'SKILL.md')
+  writeFileSync(document, 'original')
+  const conflict = await applyRemoteSync(false, item, signal, signal)
+  expect(conflict.status).toBe('conflict')
+  const replace = 'version' in conflict && conflict.version
+  const update = { ...item, data: { ...item.data, replace } }
+  writeFileSync(document, 'changed')
+  expect((await applyRemoteSync(true, update, signal, signal)).status).toBe('conflict')
+  expect(readFileSync(document, 'utf8')).toBe('changed')
+  writeFileSync(document, 'original')
+  expect(await applyRemoteSync(true, update, signal, signal)).toMatchObject({ status: 'added', previous: replace })
+  expect(readFileSync(document, 'utf8')).toBe('# Example')
+  const rollback = { ...item, data: { action: 'rollback', confirmed: true, version: replace, replace: item.data.version } }
+  expect((await applyRemoteSync(false, rollback, signal, signal)).status).toBe('ready')
+  expect((await applyRemoteSync(true, rollback, signal, signal)).status).toBe('added')
+  expect(readFileSync(document, 'utf8')).toBe('original')
+  expect(readdirSync(target)).toEqual(['SKILL.md'])
+  expect((await applyRemoteSync(true, rollback, signal, signal)).status).toBe('added')
+  expect(readdirSync(join(home, 'remote', '.skill-sync')).some(name => name.startsWith('upload-'))).toBe(false)
+})
+
+test('rejects unsafe and oversized source trees and linked destinations', async () => {
+  const [item] = await exportSkillBundle('example', true, signal)
+  const extra = join(source, 'extra')
+  symlinkSync(home, extra, 'junction')
+  await expect(exportSkillBundle('example', true, signal)).rejects.toThrow()
+  rmSync(extra)
+  writeFileSync(extra, Buffer.alloc(4 * 1024 * 1024 + 1))
+  await expect(exportSkillBundle('example', true, signal)).rejects.toThrow()
+  rmSync(extra)
+  for (let index = 0; index < 256; index++) writeFileSync(join(source, String(index)), '')
+  await expect(exportSkillBundle('example', true, signal)).rejects.toThrow()
+  process.env.CLAUDE_CONFIG_DIR = join(home, 'remote')
+  mkdirSync(join(home, 'remote'))
+  symlinkSync(home, join(home, 'remote', 'skills'), 'junction')
+  expect((await applyRemoteSync(true, item, signal, signal)).status).toBe('failed')
+  expect(existsSync(join(home, 'example'))).toBe(false)
+})
+
+test('rejects corruption, ambiguous entries and traversal even with a recalculated digest', async () => {
+  const [item] = await exportSkillBundle('example', true, signal)
+  process.env.CLAUDE_CONFIG_DIR = join(home, 'remote')
+  const apply = (data: unknown) => applyRemoteSync(true, { ...item, data }, signal, signal)
+  expect((await apply({ ...item.data, confirmed: false })).status).toBe('unsupported')
+  expect((await apply({ ...item.data, content: 'AAAA' })).status).toBe('failed')
+  for (const path of ['../escape', '/root', 'a\\b', 'C:/bad', 'NUL.txt', 'file.', 'SKILL.md', 'skill.MD', 'missing/sub']) {
+    const files = JSON.parse(Buffer.from(item.data.content, 'base64').toString())
+    files.push({ path, content: '', executable: false })
+    files.sort((left: { path: string }, right: { path: string }) => left.path < right.path ? -1 : 1)
+    const bytes = Buffer.from(JSON.stringify(files))
+    const version = createHash('sha256').update(bytes).digest('hex')
+    expect((await apply({ ...item.data, content: bytes.toString('base64'), version, chunkHash: version })).status).toBe('failed')
+  }
+  expect(existsSync(join(home, 'remote'))).toBe(false)
+})

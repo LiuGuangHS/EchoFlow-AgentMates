@@ -43,6 +43,26 @@ function setup(local = false) {
   return { request, connection, change: (next: RemoteConnection) => changed(next) }
 }
 
+it('routes directory skills through explicit confirmation outside the regular batch', async () => {
+  const { connection, request } = setup()
+  connection.hello!.capabilities.extensions = true
+  render(<RemoteHostSettings />)
+  await screen.findByText('/srv/one')
+  const skill = { id: 'candidate', name: 'example', status: 'ready' } as const
+  request.mockResolvedValueOnce({ connection, choices: [], skills: [skill] })
+  fireEvent.click(screen.getByRole('button', { name: 'common.select' }))
+  const checkbox = await screen.findByRole('checkbox', { name: 'example' })
+  const upload = screen.getByRole('button', { name: 'remoteHost.skillUpload' })
+  expect(upload).toBeDisabled()
+  fireEvent.click(checkbox)
+  request.mockResolvedValueOnce({ connection, skill: { ...skill, status: 'added' } })
+  fireEvent.click(upload)
+  expect(request).toHaveBeenLastCalledWith({
+    action: 'syncSkill', id: 'a', generation: 7, operation: 'upload', candidate: 'candidate',
+  })
+  expect(await screen.findByText('remoteHost.skillDone')).toBeVisible()
+})
+
 it('removes previous selections and ignores an old receipt when the active host changes', async () => {
   const { request, connection, change } = setup()
   render(<RemoteHostSettings />)
@@ -169,5 +189,5 @@ it('cancels a login relay when its settings page is dismissed', async () => {
   fireEvent.click(screen.getAllByRole('button', { name: 'remoteHost.login' })[0]!)
   expect(await screen.findByText('remoteHost.loginWaiting')).toBeVisible()
   unmount()
-  expect(request).toHaveBeenCalledWith({ action: 'cancelLogin', id: 'a', generation: 7 })
+  expect(request).toHaveBeenCalledWith({ action: 'cancelLogin', id: 'a', generation: 7, provider: 'claude' })
 })
