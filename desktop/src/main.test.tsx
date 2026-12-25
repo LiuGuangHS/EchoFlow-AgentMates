@@ -2,6 +2,7 @@ import React from 'react'
 import '@testing-library/jest-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, screen } from '@testing-library/react'
+import { browserHost } from './lib/desktopHost/browserHost'
 
 const mocks = vi.hoisted(() => ({
   runDesktopPersistenceMigrations: vi.fn(),
@@ -16,6 +17,10 @@ vi.mock('./theme/globals.css', () => ({}))
 
 vi.mock('./App', () => ({
   App: () => <div>Auto boot app</div>,
+}))
+
+vi.mock('./features/theme/ThemeWindow', () => ({
+  ThemeWindow: () => <div>Standalone theme editor</div>,
 }))
 
 vi.mock('./components/ErrorBoundary', () => ({
@@ -58,6 +63,26 @@ describe('desktop bootstrap', () => {
 
     expect(isPetWindowLocation('?petWindow=1')).toBe(true)
     expect(isPetWindowLocation('?petWindow=0')).toBe(false)
+  })
+
+  it('boots the separate editor only on desktop and excludes it from workspace writes', async () => {
+    const { isPrimaryWorkspaceWindow, bootstrapDesktopApp } = await import('./main')
+    const previous = window.desktopHost
+    const url = location.href
+    try {
+      history.replaceState(null, '', '?themeWindow=1')
+      expect(isPrimaryWorkspaceWindow()).toBe(true)
+      window.desktopHost = { ...browserHost, isDesktop: true, kind: 'electron' }
+      expect(isPrimaryWorkspaceWindow()).toBe(false)
+      expect(isPrimaryWorkspaceWindow('?themeWindow=0')).toBe(true)
+      const root = document.body.appendChild(document.createElement('div'))
+      await act(async () => { await bootstrapDesktopApp(root) })
+      expect(await screen.findByText('Standalone theme editor')).toBeVisible()
+      expect(screen.queryByText('Auto boot app')).toBeNull()
+    } finally {
+      window.desktopHost = previous
+      history.replaceState(null, '', url)
+    }
   })
 
   it('surfaces bootstrap failures in the root element', async () => {

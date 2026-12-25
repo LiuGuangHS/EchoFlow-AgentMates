@@ -574,6 +574,7 @@ export type DesktopHost = {
     /** Reveal a file in its folder without opening it. */
     showItemInFolder(path: string): Promise<void>
   }
+  themeWindow?: { open(): Promise<void> }
   trace?: {
     openWindow(sessionId: string): Promise<void>
   }

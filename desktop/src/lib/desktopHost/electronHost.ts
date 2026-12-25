@@ -161,6 +161,9 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       openPath: path => invoke(ELECTRON_IPC_CHANNELS.shellOpenPath, path),
       showItemInFolder: path => invoke(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, path),
     },
+    themeWindow: {
+      open: () => invoke(ELECTRON_IPC_CHANNELS.themeOpenWindow),
+    },
     trace: {
       openWindow: sessionId => invoke(ELECTRON_IPC_CHANNELS.traceOpenWindow, sessionId),
     },

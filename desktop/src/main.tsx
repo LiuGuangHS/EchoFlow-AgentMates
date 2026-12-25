@@ -38,14 +38,19 @@ export function isPetWindowLocation(search = window.location.search): boolean {
  * window's state with whatever it hydrated at open time.
  */
 export function isPrimaryWorkspaceWindow(search = window.location.search): boolean {
-  const params = new URLSearchParams(search)
-  return params.get('petWindow') !== '1'
+  return !isPetWindowLocation(search) && !isThemeWindowLocation(search)
+}
+
+function isThemeWindowLocation(search = window.location.search) {
+  return getDesktopHost().isDesktop && new URLSearchParams(search).get('themeWindow') === '1'
 }
 
 function loadDesktopBootstrapModules() {
   const appModule = isPetWindowLocation()
     ? import('./features/pets/PetApp').then(({ PetApp }) => ({ App: PetApp }))
-    : import('./App')
+    : isThemeWindowLocation()
+      ? import('./features/theme/ThemeWindow').then(({ ThemeWindow }) => ({ App: ThemeWindow }))
+      : import('./App')
   return Promise.all([
     appModule,
     import('./components/ErrorBoundary'),

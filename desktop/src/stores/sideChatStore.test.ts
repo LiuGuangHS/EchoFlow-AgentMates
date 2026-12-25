@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   chat: { sessions: {} as Record<string, { chatState: string }>, connectToSession: vi.fn(), disconnectSession: vi.fn(), stopGeneration: vi.fn(), sendMessage: vi.fn(), queueUserMessage: vi.fn(), queueComposerInsertion: vi.fn(), queueComposerPrefill: vi.fn() },
   runtime: { selections: { parent: { providerId: 'provider-a', modelId: 'model-a' } }, setSelection: vi.fn(), clearSelection: vi.fn() },
 }))
-vi.mock('@/api/sideChats', () => ({ sideChatsApi: { create: vi.fn(), discard: vi.fn() } }))
+vi.mock('@/api/sideChats', () => ({ sideChatsApi: { create: vi.fn(), discard: vi.fn(), bindStudioCleanup: vi.fn() } }))
 vi.mock('@/stores/chatStore', () => ({ useChatStore: { getState: () => mocks.chat } }))
 vi.mock('@/stores/sessionRuntimeStore', () => ({ useSessionRuntimeStore: { getState: () => mocks.runtime } }))
 vi.mock('@/stores/sessionStore', () => ({ useSessionStore: { getState: () => ({ sessions: [{ id: 'parent', permissionMode: 'default' }] }) } }))
@@ -21,6 +21,30 @@ beforeEach(() => {
   vi.mocked(sideChatsApi.create).mockResolvedValue({ sessionId: 'side-child', parentSessionId: 'parent', workDir: '/repo', title: 'Side chat', ephemeral: true })
   vi.mocked(sideChatsApi.discard).mockResolvedValue({})
 })
+it('discards late studio creation on the original host without attaching it to a reopened workshop', async () => {
+  const first = new AbortController()
+  const second = new AbortController()
+  const discardFirst = vi.fn(async () => {})
+  const discardSecond = vi.fn(async () => {})
+  vi.mocked(sideChatsApi.bindStudioCleanup).mockReturnValueOnce(discardFirst).mockReturnValueOnce(discardSecond)
+  const studio = { parentSessionId: 'theme-studio', ephemeral: true, workDir: '/fixture', title: 'Studio', engine: 'antigravity' } as const
+  let finish!: () => void
+  vi.mocked(sideChatsApi.create).mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ ...studio, sessionId: 'side-old' })
+  })).mockResolvedValueOnce({ ...studio, sessionId: 'side-new' })
+  const store = useSideChatStore.getState()
+  const pending = store.open('theme-studio', { studioSignal: first.signal })
+  first.abort()
+  expect(await store.open('theme-studio', { studioSignal: second.signal })).toBe('side-new')
+  finish()
+  await expect(pending).rejects.toBe(first.signal.reason)
+  expect(discardFirst).toHaveBeenCalledExactlyOnceWith('side-old')
+  expect(mocks.chat.connectToSession).toHaveBeenCalledOnce()
+  await store.close('side-new')
+  expect(discardSecond).toHaveBeenCalledExactlyOnceWith('side-new')
+  expect(sideChatsApi.discard).not.toHaveBeenCalled()
+})
+
 it('sends the first ACP side question without pinning the parent CLI provider', async () => {
   vi.mocked(sideChatsApi.create).mockResolvedValueOnce({
     sessionId: 'side-acp', parentSessionId: 'parent', workDir: '/repo', title: 'Side chat', ephemeral: true, engine: 'antigravity',

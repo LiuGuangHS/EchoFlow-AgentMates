@@ -40,6 +40,7 @@ export const ELECTRON_IPC_CHANNELS = {
   shellOpenPath: 'desktop:shell:open-path',
   shellShowItemInFolder: 'desktop:shell:show-item-in-folder',
   traceOpenWindow: 'desktop:trace:open-window',
+  themeOpenWindow: 'desktop:theme:open-window',
   deepSeekHarnessGetStatus: 'desktop:deepseek-harness:get-status',
   deepSeekHarnessStart: 'desktop:deepseek-harness:start',
   deepSeekHarnessStop: 'desktop:deepseek-harness:stop',

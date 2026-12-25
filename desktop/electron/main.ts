@@ -348,6 +348,41 @@ async function loadRendererEntry(
   }
 }
 
+let themeWindow: BrowserWindow | undefined
+let openingTheme: Promise<void> | undefined
+
+function openThemeWindow(event: Electron.IpcMainInvokeEvent) {
+  const owner = desktopSettingsWindow(event)
+  if (getRemoteHosts().activeId !== 'local') throw new Error('Local desktop required')
+  if (openingTheme) return openingTheme
+  if (themeWindow && !themeWindow.isDestroyed()) {
+    showMainWindow(themeWindow, app)
+    return
+  }
+  const editor = new BrowserWindow({
+    parent: owner, width: 880, height: 760, minWidth: 360, minHeight: 440,
+    autoHideMenuBar: true, show: false, backgroundColor: resolveStartupWindowBackground(),
+    webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  })
+  themeWindow = editor
+  editor.once('closed', () => {
+    if (themeWindow === editor) themeWindow = undefined
+  })
+  installMainWindowNavigationGuards(editor.webContents, {
+    openExternal: openExternalUrl, rendererEntry: rendererEntry(),
+  })
+  openingTheme = (async () => {
+    await installRendererContextMenu(editor, () => readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages()))
+    if (editor.isDestroyed()) return
+    await loadRendererEntry(editor, { themeWindow: '1' })
+    if (!editor.isDestroyed()) showMainWindow(editor, app)
+  })().catch(error => {
+    if (!editor.isDestroyed()) editor.destroy()
+    throw error
+  }).finally(() => { openingTheme = undefined })
+  return openingTheme
+}
+
 async function openTraceWindow(sessionId: string) {
   const existing = traceWindows.get(sessionId)
   if (existing && !existing.isDestroyed()) {
@@ -801,6 +836,7 @@ function getRemoteHosts() {
     },
     changed: connection => {
       if (connection.activeId !== 'local') {
+        if (themeWindow && !themeWindow.isDestroyed()) themeWindow.close()
         workspaceBrowserAutomation?.reset()
         workspaceBrowserService?.closeAll()
       }
@@ -1320,6 +1356,7 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpenPath, (_event, payload) => openSystemPath(resolveRelocatedAttachmentPath(String(payload))))
   registerHandler(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, (_event, payload) => showItemInFolder(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.traceOpenWindow, (_event, payload) => openTraceWindow(String(payload)))
+  registerHandler(ELECTRON_IPC_CHANNELS.themeOpenWindow, openThemeWindow)
   registerHandler(ELECTRON_IPC_CHANNELS.petsList, () => listCustomPets())
   registerHandler(ELECTRON_IPC_CHANNELS.petsCreateFromImage, async (event, payload) => {
     const input = payload as {

@@ -526,6 +526,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.runtimeAntigravity]: antigravityRequest,
   [ELECTRON_IPC_CHANNELS.shellShowItemInFolder]: stringPayload,
   [ELECTRON_IPC_CHANNELS.traceOpenWindow]: stringPayload,
+  [ELECTRON_IPC_CHANNELS.themeOpenWindow]: noPayload,
   [ELECTRON_IPC_CHANNELS.deepSeekHarnessGetStatus]: noPayload,
   [ELECTRON_IPC_CHANNELS.deepSeekHarnessStart]: noPayload,
   [ELECTRON_IPC_CHANNELS.deepSeekHarnessStop]: noPayload,
