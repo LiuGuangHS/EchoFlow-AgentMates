@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { SystemBrowserId } from './systemBrowser.js'
+import type { SystemBrowserId } from './browserPage.js'
 import {
   browserUrl, waitForBrowser,
   type BrowserAction, type BrowserDriver, type BrowserManualInput, type BrowserOwner, type BrowserPage, type BrowserResult,

@@ -6,11 +6,11 @@ import { isAbsolute, join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import WebSocket from 'ws'
 import {
+  browserIds, type SystemBrowserId,
   browserUrl, navigationTarget, runBrowserCdp, waitForBrowser, type BrowserDriver, type BrowserPage,
 } from './browserPage.js'
 
-export const browserIds = ['chrome', 'edge', 'chromium'] as const
-export type SystemBrowserId = typeof browserIds[number]
+export { browserIds, type SystemBrowserId } from './browserPage.js'
 export type SystemBrowser = { id: SystemBrowserId; executable: string }
 
 function browserCandidates(): SystemBrowser[] {
