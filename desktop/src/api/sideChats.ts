@@ -17,17 +17,33 @@ export const sideChatsApi = {
     return signal ? api.post<SideChatSession>(path, body, { signal }) : api.post<SideChatSession>(path, body)
   },
   bindStudioCleanup() {
-    const endpoint = getApiUrl('/api/sessions/theme-studio/side-chats/')
+    return sideChatsApi.bindCleanup('theme-studio')
+  },
+  bindCleanup(parentSessionId: string) {
+    const endpoint = getApiUrl(`/api/sessions/${encodeURIComponent(parentSessionId)}/side-chats/`)
     const token = getAuthToken()
     return async (id: string) => {
       const response = await fetch(endpoint + encodeURIComponent(id), {
         method: 'DELETE', keepalive: true, redirect: 'error',
         headers: token ? { Authorization: 'Bearer ' + token } : {},
       })
-      if (!response.ok && response.status !== 404) throw new Error('Could not close theme studio')
+      if (!response.ok && response.status !== 404) throw new Error('Could not close side chat')
     }
   },
-  discard(parentSessionId: string, sideChatId: string) {
-    return api.delete(`/api/sessions/${encodeURIComponent(parentSessionId)}/side-chats/${encodeURIComponent(sideChatId)}`)
+  async exists(parentSessionId: string, sideChatId: string, signal: AbortSignal) {
+    try {
+      const result = await api.get<{ sessionId: string }>(`/api/sessions/${encodeURIComponent(parentSessionId)}/side-chats/${encodeURIComponent(sideChatId)}`, { signal })
+      return result.sessionId === sideChatId
+    } catch (error) {
+      if ((error as { status?: number })?.status === 404) return false
+      throw error
+    }
+  },
+  async discard(parentSessionId: string, sideChatId: string) {
+    try {
+      return await api.delete(`/api/sessions/${encodeURIComponent(parentSessionId)}/side-chats/${encodeURIComponent(sideChatId)}`)
+    } catch (error) {
+      if ((error as { status?: number })?.status !== 404) throw error
+    }
   },
 }

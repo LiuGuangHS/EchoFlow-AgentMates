@@ -22,7 +22,7 @@ export type PermissionMode =
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; guideId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
+  | { type: 'user_message'; content: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
   | {
       type: 'permission_response'
       requestId: string
@@ -103,7 +103,7 @@ export type RuntimeTurnMessage = {
 export type ServerMessage =
   | RuntimeTurnMessage
   | { type: 'connected'; sessionId: string }
-  | { type: 'antigravity_session'; state: 'available' | 'active' | 'resume' | 'failed'; modelId?: string; repositoryLaunch?: boolean; workDir?: string; image?: boolean; snapshot?: RuntimeSnapshot; canConfigure?: boolean; configStatus?: 'applied' | 'deferred' | 'failed' }
+  | { type: 'antigravity_session'; state: 'available' | 'active' | 'resume' | 'failed'; modelId?: string; repositoryLaunch?: boolean; workDir?: string; image?: boolean; localSkills?: boolean; snapshot?: RuntimeSnapshot; canConfigure?: boolean; configStatus?: 'applied' | 'deferred' | 'failed' }
   | {
       type: 'session_state'
       turnState: 'running' | 'idle'
@@ -155,7 +155,7 @@ export type ServerMessage =
   | { type: 'input_turn_start'; messageUuids: string[] }
   | { type: 'input_turn_snapshot'; messageUuids: string[] }
   | { type: 'browser_activity'; sessionId: string; activities: import('../services/browserUseService.js').BrowserSummary[] }
-  | { type: 'user_message_replay'; messageUuid?: string; guideId?: string; content: string; sessionReferences?: { sessionId: string }[]; scheduledTask?: ScheduledTaskMetadata; collaboration?: { sourceSessionId: string; messageId?: string } }
+  | { type: 'user_message_replay'; messageUuid?: string; guideId?: string; attachmentRequestId?: string; content: string; sessionReferences?: { sessionId: string }[]; scheduledTask?: ScheduledTaskMetadata; collaboration?: { sourceSessionId: string; messageId?: string } }
   | { type: 'message_complete'; usage: TokenUsage; usageScope?: 'turn' | 'unavailable'; timing?: TurnTiming; scheduledTask?: ScheduledTaskMetadata; fastModeStatus?: FastModeStatus }
   /**
    * `text` is a fragment when the CLI streams `thinking_delta`, and a whole block when

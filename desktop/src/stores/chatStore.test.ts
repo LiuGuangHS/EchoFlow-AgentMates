@@ -487,6 +487,71 @@ describe('chatStore session CLI runtime', () => {
     expect(state().streamingMessageUuid).toBeUndefined()
   })
 
+  it('keeps unacknowledged ACP attachments for review without resending at completion', () => {
+    const store = useChatStore.getState()
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    receive({ type: 'antigravity_session', state: 'active', image: true })
+    const attachments = [{ type: 'image' as const, path: '/photo.png' }]
+    vi.mocked(wsManager.isConnected).mockReturnValueOnce(false)
+    expect(store.sendMessage(TEST_SESSION_ID, 'look', attachments)).toBe(false)
+    expect(state().messages).toEqual([])
+    store.sendMessage(TEST_SESSION_ID, 'look', attachments)
+    const attachmentRequestId = sendMock.mock.calls.at(-1)![1].attachmentRequestId
+    expect(attachmentRequestId).toBeTruthy()
+    receive({ type: 'user_message_replay', content: 'look', messageUuid: 'other', attachmentRequestId: 'other-window' })
+    expect(state().pendingRuntimeAttachment?.id).toBe(attachmentRequestId)
+    receive({ type: 'user_message_replay', content: 'look', messageUuid: 'normal', attachmentRequestId })
+    const id = store.queueUserMessage(TEST_SESSION_ID, { content: '', displayContent: '', attachments })
+    sendMock.mockImplementationOnce(() => { throw new Error('closed') })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(false)
+    expect(state().queuedUserMessages).toMatchObject([{ id, attachments }])
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    connectionStateHandlers.get(TEST_SESSION_ID)!('reconnecting')
+    connectionStateHandlers.get(TEST_SESSION_ID)!('connected')
+    sendMock.mockClear()
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(state().queuedUserMessages).toMatchObject([{ id, attachments, delivery: 'uncertain' }])
+    expect(state().messages.some(item => item.id === id)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ type: 'user_message' }))
+    receive({ type: 'user_message_replay', content: '', guideId: id, messageUuid: 'received' })
+    expect(state().queuedUserMessages).toEqual([])
+    expect(state().messages.at(-1)).toMatchObject({ transcriptMessageId: 'received', attachments })
+  })
+
+  it('retains rejected files and rechecks image support before a manual retry', () => {
+    const store = useChatStore.getState()
+    const attachments = [{ type: 'image' as const, path: '/photo.png' }]
+    receive({ type: 'antigravity_session', state: 'active', image: true })
+    store.sendMessage(TEST_SESSION_ID, 'photo', attachments)
+    receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'Upload failed' })
+    const queue = () => useChatStore.getState().sessions[TEST_SESSION_ID]!.queuedUserMessages!
+    expect(queue()).toMatchObject([{ attachments, delivery: 'uncertain' }])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]!.messages.map(item => item.type)).toEqual(['error'])
+    receive({ type: 'antigravity_session', state: 'active', image: false })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, queue()[0]!.id)).toBe(false)
+    expect(queue()).toHaveLength(1)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('never drains a refused ACP guide automatically and uses a fresh id on manual retry', () => {
+    const store = useChatStore.getState()
+    receive({ type: 'antigravity_session', state: 'active' })
+    receive({ type: 'status', state: 'thinking' })
+    const guide = { content: 'inspect', displayContent: 'inspect', attachments: [{ type: 'file' as const, path: '/report.txt' }] }
+    const id = store.queueUserMessage(TEST_SESSION_ID, guide)
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    receive({ type: 'error', code: 'RUNTIME_GUIDE_UNSUPPORTED', guideId: id, message: 'unsupported' })
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    receive({ type: 'status', state: 'thinking' })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    const retry = sendMock.mock.calls.at(-1)![1]
+    expect(retry).toMatchObject({ content: guide.content, attachments: guide.attachments, guideId: expect.any(String) })
+    expect(retry.guideId).not.toBe(id)
+    receive({ type: 'error', code: 'RUNTIME_BUSY', guideId: id, message: 'late' })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.queuedUserMessages).toEqual([])
+  })
+
   it('restores only the refused guide without ending the active ACP turn or clearing its approval', () => {
     const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
     receive({ type: 'antigravity_session', state: 'active' })

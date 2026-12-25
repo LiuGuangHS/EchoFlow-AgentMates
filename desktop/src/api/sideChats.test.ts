@@ -1,7 +1,17 @@
 import { expect, it, vi } from 'vitest'
 import { api, getApiUrl, getAuthToken } from '@/api/client'
 import { sideChatsApi } from './sideChats'
-vi.mock('@/api/client', () => ({ api: { post: vi.fn(), delete: vi.fn() }, getApiUrl: vi.fn(), getAuthToken: vi.fn() }))
+vi.mock('@/api/client', () => ({ api: { post: vi.fn(), delete: vi.fn(), get: vi.fn() }, getApiUrl: vi.fn(), getAuthToken: vi.fn() }))
+it('distinguishes missing children from transient errors and accepts already discarded children', async () => {
+  const signal = new AbortController().signal
+  vi.mocked(api.get).mockResolvedValueOnce({ sessionId: 'side-child' }).mockRejectedValueOnce({ status: 404 }).mockRejectedValueOnce({ status: 503 })
+  expect(await sideChatsApi.exists('parent/one', 'side-child', signal)).toBe(true)
+  expect(api.get).toHaveBeenCalledWith('/api/sessions/parent%2Fone/side-chats/side-child', { signal })
+  expect(await sideChatsApi.exists('parent/one', 'side-child', signal)).toBe(false)
+  await expect(sideChatsApi.exists('parent/one', 'side-child', signal)).rejects.toMatchObject({ status: 503 })
+  vi.mocked(api.delete).mockRejectedValueOnce({ status: 404 })
+  await expect(sideChatsApi.discard('parent/one', 'side-child')).resolves.toBeUndefined()
+})
 it('keeps studio cleanup bound to its original host when closing a window', async () => {
   vi.mocked(getApiUrl).mockImplementation(path => 'https://a.test' + path)
   vi.mocked(getAuthToken).mockReturnValue('fixture-a')

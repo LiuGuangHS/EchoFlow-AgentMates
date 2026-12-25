@@ -8,6 +8,7 @@ const { sendMock } = vi.hoisted(() => ({
 
 vi.mock('../../api/websocket', () => ({
   wsManager: {
+    isConnected: vi.fn(() => true),
     connect: vi.fn(),
     disconnect: vi.fn(),
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
@@ -150,6 +151,34 @@ describe('AskUserQuestion', () => {
     expect(sendMock.mock.calls.filter(([, m]) => m.type === 'permission_response')).toHaveLength(0)
     fireEvent.keyDown(option, { ...move, key: 'Enter' })
     expect(sendMock.mock.calls.filter(([, m]) => m.type === 'permission_response')).toHaveLength(1)
+  })
+
+  it('submits ACP images by question after a failed send without losing the draft', async () => {
+    const input = { questions: [{ question: 'First?' }, { question: 'Second?' }], questionImages: true }
+    patchSession({ pendingPermission: { requestId: 'runtime:form', toolName: 'AskUserQuestion', toolUseId: 'tool-1', input } })
+    render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+    for (const name of ['first.png', 'second.png']) {
+      if (name === 'second.png') fireEvent.click(screen.getByRole('button', { name: /Next/ }))
+      fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [new File(['pixels'], name, { type: 'image/png' })] } })
+      expect(await screen.findByAltText(name)).toBeInTheDocument()
+    }
+    sendMock.mockImplementationOnce(() => { throw new Error('closed') })
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(screen.getByAltText('second.png')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(sendMock).toHaveBeenLastCalledWith(ACTIVE_TAB, expect.objectContaining({
+      type: 'permission_response', allowed: true, updatedInput: expect.objectContaining({ questionImageIndices: [0, 1] }),
+      attachments: [expect.objectContaining({ name: 'first.png', data: expect.stringMatching(/^data:image/) }), expect.objectContaining({ name: 'second.png' })],
+    }))
+  })
+
+  it('allows cancellation but no image upload for a text-only ACP question', () => {
+    const input = { questions: [{ question: 'First?' }] }
+    patchSession({ pendingPermission: { requestId: 'runtime:form', toolName: 'AskUserQuestion', toolUseId: 'tool-1', input } })
+    const view = render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+    expect(view.container.querySelector('input[type=file]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(sendMock).toHaveBeenLastCalledWith(ACTIVE_TAB, { type: 'permission_response', requestId: 'runtime:form', allowed: false })
   })
 
   it('restores an image-only answer and sends the attachment on the permission frame', async () => {

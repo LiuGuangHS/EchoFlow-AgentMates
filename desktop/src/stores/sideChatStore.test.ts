@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import { sideChatsApi } from '@/api/sideChats'
+import { endConnection } from '@/api/connectionLifetime'
 import { useSideChatStore } from './sideChatStore'
 import { isSideChatSession } from '@/lib/sideChatSessions'
 import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
@@ -7,19 +8,58 @@ const mocks = vi.hoisted(() => ({
   chat: { sessions: {} as Record<string, { chatState: string }>, connectToSession: vi.fn(), disconnectSession: vi.fn(), stopGeneration: vi.fn(), sendMessage: vi.fn(), queueUserMessage: vi.fn(), queueComposerInsertion: vi.fn(), queueComposerPrefill: vi.fn() },
   runtime: { selections: { parent: { providerId: 'provider-a', modelId: 'model-a' } }, setSelection: vi.fn(), clearSelection: vi.fn() },
 }))
-vi.mock('@/api/sideChats', () => ({ sideChatsApi: { create: vi.fn(), discard: vi.fn(), bindStudioCleanup: vi.fn() } }))
+vi.mock('@/api/sideChats', () => ({ sideChatsApi: { create: vi.fn(), discard: vi.fn(), exists: vi.fn(), bindCleanup: vi.fn(), bindStudioCleanup: vi.fn() } }))
 vi.mock('@/stores/chatStore', () => ({ useChatStore: { getState: () => mocks.chat } }))
 vi.mock('@/stores/sessionRuntimeStore', () => ({ useSessionRuntimeStore: { getState: () => mocks.runtime } }))
 vi.mock('@/stores/sessionStore', () => ({ useSessionStore: { getState: () => ({ sessions: [{ id: 'parent', permissionMode: 'default' }] }) } }))
 vi.mock('@/stores/settingsStore', () => ({ useSettingsStore: { getState: () => ({}) } }))
 vi.mock('@/stores/providerStore', () => ({ useProviderStore: { getState: () => ({ activeId: null, providers: [] }) } }))
 beforeEach(() => {
+  endConnection()
   vi.clearAllMocks()
+  vi.mocked(sideChatsApi.bindCleanup).mockReturnValue(async () => {})
   useSideChatStore.setState({ entries: {} })
   useWorkspaceChatContextStore.setState({ referencesBySession: {} })
   mocks.chat.sessions = {}
   vi.mocked(sideChatsApi.create).mockResolvedValue({ sessionId: 'side-child', parentSessionId: 'parent', workDir: '/repo', title: 'Side chat', ephemeral: true })
   vi.mocked(sideChatsApi.discard).mockResolvedValue({})
+})
+it('never submits a late question to another host with the same parent ID', async () => {
+  const cleanup = vi.fn(async () => {})
+  vi.mocked(sideChatsApi.bindCleanup).mockReturnValueOnce(cleanup)
+  let finish!: () => void
+  vi.mocked(sideChatsApi.create).mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ sessionId: 'side-old', parentSessionId: 'parent', workDir: '/old', title: 'Old', ephemeral: true })
+  }))
+  const store = useSideChatStore.getState()
+  const pending = store.open('parent', { question: 'private', submit: true })
+  endConnection()
+  expect(await store.open('parent')).toBe('side-child')
+  finish()
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  expect(cleanup).toHaveBeenCalledWith('side-old')
+  expect(mocks.chat.sendMessage).not.toHaveBeenCalled()
+  expect(mocks.chat.connectToSession).toHaveBeenCalledOnce()
+  endConnection()
+  expect(useSideChatStore.getState().entries).toEqual({})
+})
+
+it('survives transport loss and requires a fresh child after confirmed expiry without replay', async () => {
+  const store = useSideChatStore.getState()
+  const signal = new AbortController().signal
+  const id = await store.open('parent', { question: 'once', submit: true })
+  vi.mocked(sideChatsApi.exists).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+  await store.check(id, signal)
+  await store.check(id, signal)
+  expect(mocks.chat.disconnectSession).not.toHaveBeenCalled()
+  await store.check(id, signal)
+  expect(mocks.chat.disconnectSession).toHaveBeenCalledWith(id, { keepTranscript: true })
+  expect(useSideChatStore.getState().entries[id]?.expired).toBe(true)
+  vi.mocked(sideChatsApi.create).mockResolvedValueOnce({ sessionId: 'side-new', parentSessionId: 'parent', workDir: '/repo', title: 'New', ephemeral: true })
+  expect(await store.open('parent')).toBe('side-new')
+  expect(mocks.chat.sendMessage).toHaveBeenCalledOnce()
+  await store.close(id)
+  expect(sideChatsApi.discard).not.toHaveBeenCalled()
 })
 it('discards late studio creation on the original host without attaching it to a reopened workshop', async () => {
   const first = new AbortController()

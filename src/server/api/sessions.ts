@@ -375,7 +375,7 @@ export async function handleSessionsApi(
           { status: 405 }
         )
       }
-      return await branchSession(req, sessionId)
+      return await branchSession(req, sessionId, Boolean(context.localRuntime))
     }
 
     if (subResource === 'side-chats') {
@@ -2005,7 +2005,7 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
   return Response.json(result)
 }
 
-async function branchSession(req: Request, sessionId: string): Promise<Response> {
+async function branchSession(req: Request, sessionId: string, desktopControl: boolean): Promise<Response> {
   if (isSideChatId(sessionId)) throw ApiError.conflict('Temporary side chats cannot be branched')
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
   if (launchInfo?.agentProfile === 'lean') throw ApiError.conflict('Forking is unavailable in lean sessions')
@@ -2031,6 +2031,7 @@ async function branchSession(req: Request, sessionId: string): Promise<Response>
   const antigravity = original?.driverId === 'antigravity-acp'
     ? { original, child: inheritAntigravityBinding(sessionId, launchInfo) }
     : undefined
+  if (antigravity && !desktopControl) throw new ApiError(403, 'Antigravity forks require desktop control')
   try {
     const result = await createSessionBranch({
       antigravity,

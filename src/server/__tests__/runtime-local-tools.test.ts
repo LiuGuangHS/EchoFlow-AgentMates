@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startAcpWorkspace } from './acpWorkspace.js'
@@ -44,7 +45,7 @@ test('only explicit session references are readable inside the active desktop tu
     for (const mode of ['new', 'resume']) {
       await client.open()
       const servers = endpoints(lab, mode)
-      expect(servers.map(s => s.name)).toEqual(['echoflow-session-reference'])
+      expect(servers.map(s => s.name)).toEqual(['echoflow-session-reference', 'echoflow-turn'])
       expect(servers[0]!.url).not.toBe(oldUrl)
       oldUrl = servers[0]!.url
       const rpc = await connect(servers[0]!)
@@ -68,6 +69,70 @@ test('only explicit session references are readable inside the active desktop tu
         await client.wait(frame => frame.type === 'status' && frame.state === 'idle')
         expect((await read(b)).isError).toBeTrue()
         expect(JSON.stringify(client.events)).not.toContain(servers[0]!.headers[0]!.value)
+      } finally {
+        await rpc.close()
+      }
+      await lab.host.closeSession(sessionId, true)
+    }
+  } finally {
+    await lab.close()
+  }
+}, 20_000)
+
+test('discovers local skills on demand and scopes form images to the approved turn across resume', async () => {
+  const lab = await startAcpWorkspace({
+    FIXTURE_AGENT_CAPABILITIES: JSON.stringify({ ...capabilities, promptCapabilities: { image: true } }),
+  })
+  try {
+    const { sessionId } = await lab.sessionService.createSession(lab.home)
+    const client = await lab.client(sessionId)
+    const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    for (const mode of ['new', 'resume']) {
+      await client.open()
+      expect(client.events).toContainEqual(expect.objectContaining({ type: 'antigravity_session', state: 'active', localSkills: true }))
+      const folder = join(lab.home, '.claude', 'skills', 'workspace-check')
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(join(folder, 'SKILL.md'), '---\ndescription: fixture\n---\nOnly load on request ' + mode)
+      const rpc = await connect(endpoints(lab, mode).find(server => server.name === 'echoflow-turn')!)
+      try {
+        expect((await rpc.call('ListSkills')).isError).toBeTrue()
+        client.events.length = 0
+        client.send({ type: 'user_message', content: 'question-hold', attachmentRequestId: 'upload-' + mode,
+          attachments: [{ type: 'image', name: 'test.png', data: png, mimeType: 'image/png' }] })
+        const question = await client.wait(frame => frame.type === 'permission_request')
+        expect(client.events).toContainEqual(expect.objectContaining({ type: 'user_message_replay', attachmentRequestId: 'upload-' + mode }))
+        if (question.type !== 'permission_request') throw new Error('Missing question')
+        expect(question.input).toMatchObject({ questionImages: true })
+        const list = await rpc.call('ListSkills')
+        const menu = await lab.api('../skills/mentions?engine=antigravity&cwd=' + encodeURIComponent(lab.home), undefined, 'GET')
+        expect(menu.ok).toBeTrue()
+        expect(await menu.json()).toMatchObject({ plugins: [], skills: expect.arrayContaining([expect.objectContaining({ name: 'workspace-check' })]) })
+        expect(JSON.stringify(list.content)).toContain('workspace-check')
+        expect(JSON.stringify(list.content)).not.toContain('Only load')
+        expect((await rpc.call('Skill', { skill: '../workspace-check' })).isError).toBeTrue()
+        expect(JSON.stringify((await rpc.call('Skill', { skill: 'workspace-check' })).content)).toContain('Only load on request ' + mode)
+        writeFileSync(join(folder, 'SKILL.md'), '---\ndescription: withdrawn\ndisable-model-invocation: true\n---\nHidden')
+        expect((await rpc.call('Skill', { skill: 'workspace-check' })).isError).toBeTrue()
+        expect(JSON.stringify((await rpc.call('ListSkills')).content)).not.toContain('workspace-check')
+        const answer = (indices: number[]) => client.send({
+          type: 'permission_response', requestId: question.requestId, allowed: true,
+          updatedInput: { answers: { Target: 'Testing', Note: 'detail' }, questionImageIndices: indices },
+          attachments: [{ type: 'image', data: png }, { type: 'image', data: png }],
+        })
+        answer([0, 2])
+        await client.wait(frame => frame.type === 'error' && frame.approvalOutcome === 'rejected')
+        expect(lab.host.pendingApprovals(sessionId)).toHaveLength(1)
+        expect((await rpc.call('ReadQuestionImages')).content).toEqual([])
+        client.events.length = 0
+        answer([0, 1])
+        await client.wait(frame => frame.type === 'content_delta' && frame.text === 'question accept')
+        expect((await rpc.call('ReadQuestionImages')).content).toMatchObject([
+          { type: 'text', text: 'Target' }, { type: 'image', mimeType: 'image/png' },
+          { type: 'text', text: 'Note' }, { type: 'image', mimeType: 'image/png' },
+        ])
+        client.send({ type: 'stop_generation' })
+        await client.wait(frame => frame.type === 'status' && frame.state === 'idle')
+        expect((await rpc.call('ReadQuestionImages')).isError).toBeTrue()
       } finally {
         await rpc.close()
       }

@@ -1,3 +1,6 @@
+import { realpath, stat } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
+import { ApiError } from '../middleware/errorHandler.js'
 import type { SessionLaunchInfo, SessionListItem } from './sessionService.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 
@@ -10,6 +13,7 @@ export type SideChat = {
   cliSessionId: string
   resumePath: string
   resumeAt: string
+  roots?: string[]
   launchInfo: SessionLaunchInfo
   createdAt: string
   started: boolean
@@ -22,6 +26,25 @@ export type SideChat = {
   }
 }
 const entries = new Map<string, SideChat>()
+export async function resolveSideChatRoots(info: SessionLaunchInfo) {
+  return Promise.all([info.workDir, ...(info.additionalDirectories ?? [])].map(async path => {
+    if (!isAbsolute(path) || !(await stat(path).catch(() => null))?.isDirectory()) {
+      throw ApiError.conflict('Side chat directory unavailable')
+    }
+    return realpath(path)
+  }))
+}
+
+export async function verifySideChatRoots(entry: SideChat) {
+  const roots = entry.roots
+  if (roots) {
+    const current = await resolveSideChatRoots(entry.launchInfo)
+    if (current.length !== roots.length || current.some((path, index) => path !== roots[index])) {
+      throw ApiError.conflict('Side chat workspace changed')
+    }
+  }
+  if (entry.closed) throw ApiError.conflict('Side chat expired')
+}
 const key = (id: string) => `${getClaudeConfigHomeDir()}\0${id}`
 export const isSideChatId = (id: string) => id.startsWith(SIDE_CHAT_PREFIX)
 export const getSideChat = (id: string) => entries.get(key(id))

@@ -118,6 +118,7 @@ vi.mock('../../api/filesystem', () => ({
 
 vi.mock('../../api/websocket', () => ({
   wsManager: {
+    isConnected: vi.fn(() => true),
     connect: vi.fn(),
     disconnect: vi.fn(),
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
@@ -776,6 +777,32 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  it('keeps an ACP attachment through unsupported capability and a failed socket write', async () => {
+    const bind = (image: boolean) => act(() => useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'antigravity_session', state: 'active', image,
+    }))
+    bind(false)
+    act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+      text: 'review', attachments: [{ type: 'image', name: 'pic.png', mimeType: 'image/png', data: 'data:image/png;base64,QQ==' }],
+    }))
+    render(<ChatInput compact />)
+    await waitFor(() => expect(getComposerText()).toBe('review'))
+    const submit = () => fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    submit()
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+    bind(true)
+    mocks.wsSend.mockImplementationOnce(() => { throw new Error('disconnected') })
+    submit()
+    expect(getComposerText()).toBe('review')
+    expect(screen.getByAltText('pic.png')).toBeInTheDocument()
+    submit()
+    await waitFor(() => expect(getComposerText()).toBe(''))
+    expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, expect.objectContaining({
+      type: 'user_message', content: 'review', attachmentRequestId: expect.any(String),
+      attachments: [expect.objectContaining({ name: 'pic.png' })],
+    }))
+  })
+
   it('retains the draft and attachment when the serialized message exceeds the transport limit', async () => {
     act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
       text: 'keep my draft',
@@ -1215,6 +1242,28 @@ describe('ChatInput file mentions', () => {
     const sheet = within(screen.getByTestId('mobile-composer-sheet'))
     expect(sheet.getByRole('button', { name: /^Context/ })).toBeInTheDocument()
     expect(sheet.queryByRole('button', { name: /Execution Permissions|^Model/ })).toBeNull()
+  })
+
+  it('uses the active ACP skill catalog and preserves a withdrawn command as a draft', async () => {
+    const modelText = 'Use the Skill tool with skill: "check" for this request.'
+    mocks.listReferences.mockResolvedValue({ plugins: [], skills: [{
+      kind: 'skill', id: 'check', name: 'check', displayName: 'check', source: 'projectSettings', description: 'Check', modelText,
+    }] })
+    const bind = (localSkills: boolean) => act(() => useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'antigravity_session', state: 'active', localSkills,
+    }))
+    bind(false)
+    render(<ChatInput />)
+    expect(mocks.listReferences).not.toHaveBeenCalled()
+    bind(true)
+    await waitFor(() => expect(mocks.listReferences).toHaveBeenCalledWith(expect.anything(), undefined, undefined, 'antigravity'))
+    setComposerText('/check file')
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    await waitFor(() => expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message', content: modelText + ' file' })))
+    bind(false)
+    setComposerText('/check again')
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(getComposerText()).toBe('/check again')
   })
 
   it('keeps the local side conversation command on an active Antigravity session', async () => {

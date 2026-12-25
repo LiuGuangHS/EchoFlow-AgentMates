@@ -280,6 +280,8 @@ function QuestionCard({
   const activeQuestion = questions[safeActiveTab]
 
   const submitting = pendingRequest?.submitting === true
+  const runtimeForm = pendingRequest?.requestId.startsWith('runtime:') === true
+  const supportsImages = !runtimeForm || (isRecord(pendingRequest?.input) && pendingRequest.input.questionImages === true)
   const busy = submitting || reading > 0
   const submitted = hasTerminalResult || (!pendingRequest && (hasSubmitted || hasRequestedChat)) || hasSentAsMessage
   const terminalWithoutAnswers = submitted && !hasStructuredAnswers && resultText.length > 0
@@ -322,7 +324,7 @@ function QuestionCard({
     if (session.chatState !== 'idle') {
       store.queueUserMessage(targetSessionId, { content, displayContent, ...upload })
     } else {
-      store.sendMessage(targetSessionId, content, upload.attachments, { displayContent })
+      return store.sendMessage(targetSessionId, content, upload.attachments, { displayContent }) !== false
     }
     return true
   }
@@ -407,6 +409,10 @@ function QuestionCard({
     const answers = Object.fromEntries(rows.map(({ question, answer }) => [question, answer]))
     const annotations = Object.fromEntries(rows.filter(row => row.notes).map(({ question, notes }) => [question, { notes }]))
     const updatedInput = { ...inputObject, answers } as Record<string, unknown>
+    if (runtimeForm && attachments.length) {
+      if (!supportsImages || !checkUserMessageBudget(userMessageFrame(JSON.stringify(answers), attachments))) return
+      updatedInput.questionImageIndices = rows.flatMap((row, index) => row.attachments.map(() => index))
+    }
     delete updatedInput.annotations
     if (Object.keys(annotations).length) updatedInput.annotations = annotations
     if (isRecord(inputObject.metadata)) {
@@ -438,6 +444,10 @@ function QuestionCard({
       return
     }
     if (!requestSessionId || !pendingRequest) return
+    if (runtimeForm) {
+      if (respondToPermission(requestSessionId, pendingRequest.requestId, false)) setHasRequestedChat(true)
+      return
+    }
     if (!respondToPermission(requestSessionId, pendingRequest.requestId, false, { denyMessage: text, ...upload })) return
     setHasSubmitted(false)
     setHasRequestedChat(true)
@@ -603,6 +613,9 @@ function QuestionCard({
             </div>
           )}
 
+          {!supportsImages && <p role="status" className="mt-2 text-xs text-[var(--color-text-secondary)]">
+            {t('chat.antigravity.questionImagesUnavailable')}
+          </p>}
           <QuestionAnswerInput
             contextKey={JSON.stringify([targetSessionId, toolUseId, safeActiveTab, pendingRequest?.requestId])}
             active={activeTabId === targetSessionId && (!!pendingRequest || expired)}
@@ -611,7 +624,8 @@ function QuestionCard({
             images={images[safeActiveTab] ?? []}
             composing={composingRef}
             disabled={submitting}
-            allowImages={!memberLeadSessionId || !expired}
+            allowImages={supportsImages && (!memberLeadSessionId || !expired)}
+            inlineImages={runtimeForm}
             onChange={value => handleFreeTextChange(safeActiveTab, value)}
             onActivity={markUserActivity}
             onSubmit={handleSubmit}
@@ -673,7 +687,7 @@ function QuestionCard({
             size="base"
             // `expired` is the one state where a button may work without a live
             // request: it sends the answers as a message instead of answering.
-            disabled={busy || !allAnswered || (!expired && !pendingRequest)}
+            disabled={busy || !allAnswered || (!expired && !pendingRequest) || (!supportsImages && attachments.length > 0)}
             onClick={handleSubmit}
           >
             {t(expired ? 'question.sendAsMessage' : 'question.submit')}
@@ -684,10 +698,10 @@ function QuestionCard({
             size="base"
             disabled={busy || (!expired && !pendingRequest)}
             onClick={handleChatAboutThis}
-            title={t('question.chatAboutThisHint')}
+            title={t(runtimeForm ? 'common.cancel' : 'question.chatAboutThisHint')}
             icon={<MessagesSquare aria-hidden="true" size={14} strokeWidth={1.75} />}
           >
-            {t('question.chatAboutThis')}
+            {t(runtimeForm ? 'common.cancel' : 'question.chatAboutThis')}
           </Button>
           {/* Only on multi-question input, and never on the last one. Pushed to
               the end of the row so it stays out of the way of Submit, which is
