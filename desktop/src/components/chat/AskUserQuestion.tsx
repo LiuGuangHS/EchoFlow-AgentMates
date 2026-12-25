@@ -617,7 +617,7 @@ function QuestionCard({
             {t('chat.antigravity.questionImagesUnavailable')}
           </p>}
           <QuestionAnswerInput
-            contextKey={JSON.stringify([targetSessionId, toolUseId, safeActiveTab, pendingRequest?.requestId])}
+            contextKey={JSON.stringify([targetSessionId, toolUseId, safeActiveTab, pendingRequest?.requestId, activeQuestion])}
             active={activeTabId === targetSessionId && (!!pendingRequest || expired)}
             text={freeTexts[safeActiveTab] ?? ''}
             selected={!!selections[safeActiveTab]?.length}
