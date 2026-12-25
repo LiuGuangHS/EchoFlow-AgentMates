@@ -120,6 +120,21 @@ const SETTINGS_NAV_GROUPS: { label: TranslationKey; entries: SettingsNavEntry[] 
 /** Set apart below a rule, the way the reference rail ends. */
 const SETTINGS_NAV_ABOUT: SettingsNavEntry = { tab: 'about', icon: Info, label: 'settings.tab.about' }
 
+function locateSetting(content: HTMLElement, title: string) {
+  const row = Array.from(content.querySelectorAll<HTMLElement>('[data-setting-title]'))
+    .find(element => element.dataset.settingTitle === title)
+  const target = row ?? Array.from(content.querySelectorAll<HTMLElement>('[data-setting-section]'))
+    .find(element => element.dataset.settingSection === title)
+  if (!target) return false
+
+  target.scrollIntoView?.({ block: row ? 'center' : 'start' })
+  const controls = row?.querySelector('[data-setting-controls]') ?? target
+  controls.querySelector<HTMLElement>(
+    ':is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])',
+  )?.focus({ preventScroll: true })
+  return true
+}
+
 export function DesktopSettings() {
   const activeTab = useUIStore((s) => s.activeSettingsTab)
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
@@ -132,12 +147,31 @@ export function DesktopSettings() {
 
   useEffect(() => {
     if (!target || pendingSettingsTab) return
-    setTarget(undefined)
-    if (target.tab !== activeTab || !contentRef.current) return
-    const row = Array.from(contentRef.current.querySelectorAll<HTMLElement>('[data-setting-title]'))
-      .find(element => element.dataset.settingTitle === target.title)
-    row?.scrollIntoView?.({ block: 'center' })
-    row?.querySelector<HTMLElement>('input:enabled, button:enabled, select:enabled, [tabindex="0"]')?.focus({ preventScroll: true })
+    const content = contentRef.current
+    if (target.tab !== activeTab || !content || locateSetting(content, target.title)) {
+      setTarget(undefined)
+      return
+    }
+
+    const cancel = () => {
+      observer.disconnect()
+      setTarget(current => current === target ? undefined : current)
+    }
+    const observer = new MutationObserver(() => {
+      if (locateSetting(content, target.title)) cancel()
+    })
+    observer.observe(content, { childList: true, subtree: true })
+    const timeout = window.setTimeout(cancel, 3000)
+    document.addEventListener('pointerdown', cancel, true)
+    document.addEventListener('keydown', cancel, true)
+    document.addEventListener('input', cancel, true)
+    return () => {
+      observer.disconnect()
+      window.clearTimeout(timeout)
+      document.removeEventListener('pointerdown', cancel, true)
+      document.removeEventListener('keydown', cancel, true)
+      document.removeEventListener('input', cancel, true)
+    }
   }, [activeTab, pendingSettingsTab, target])
 
   useEffect(() => {
