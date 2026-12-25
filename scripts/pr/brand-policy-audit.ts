@@ -87,10 +87,6 @@ export const NON_TEST_COMPAT_ALLOWLIST: Readonly<Record<string, string>> = {
     'Installer smoke isolates legacy CC_HAHA_APP_PORTABLE_DIR so legacy state does not leak into fixtures.',
   'desktop/src-tauri/src/lib.rs': 'Rust launcher falls back to CC_HAHA_APP_PORTABLE_DIR.',
   'desktop/src-tauri/src/main.rs': 'Rust portable check falls back to legacy macOS bundle id container.',
-  'native/cu-helper/Info.plist': 'Frozen macOS TCC helper bundle identifier (changing it drops Accessibility grants).',
-  'native/cu-helper/build.sh': 'Frozen macOS TCC helper bundle identifier default (TCC identity).',
-  'native/cu-helper/Sources/cu-helper/ClientAttestation.swift':
-    'Frozen macOS TCC helper and sidecar code-signing identifiers.',
   'mobile/modules/agentmates-duty/android/src/main/java/app/agentmates/duty/DutyStore.kt':
     'Android Keystore EncryptedSharedPreferences names cannot change without losing saved host credentials.',
   'mobile/modules/agentmates-duty/android/src/main/java/app/agentmates/duty/DutyService.kt':
@@ -112,36 +108,6 @@ const EXACT_SNIPPET_ALLOWLIST: SnippetAllowance[] = [
     reason: 'Real hosted Qiniu CDN path; renaming it without re-uploading breaks the product film.',
   },
   {
-    path: 'site/src/pages/home/assets/WANDOR.md',
-    rule: 'retired-cc-haha',
-    match: '`cc-haha/site/`',
-    reason: 'Documents the exact hosted Qiniu CDN object prefix for the film.',
-  },
-  {
-    path: 'docs/start/privacy.md',
-    rule: 'retired-cc-haha',
-    match: '`Claude Code Haha`',
-    reason: 'Tells users upgrading from old releases which legacy data directory names to verify before deleting.',
-  },
-  {
-    path: 'docs/en/start/privacy.md',
-    rule: 'retired-cc-haha',
-    match: '`Claude Code Haha`',
-    reason: 'Tells users upgrading from old releases which legacy data directory names to verify before deleting.',
-  },
-  {
-    path: 'docs/start/troubleshooting.md',
-    rule: 'retired-cc-haha',
-    match: '`Claude Code Haha`',
-    reason: 'Tells users which legacy task-manager process name an older installed build may still show.',
-  },
-  {
-    path: 'docs/en/start/troubleshooting.md',
-    rule: 'retired-cc-haha',
-    match: '`Claude Code Haha`',
-    reason: 'Tells users which legacy task-manager process name an older installed build may still show.',
-  },
-  {
     path: 'scripts/generate-brand-assets.ts',
     rule: 'legacy-display-name',
     match: 'EchoFlow Code',
@@ -153,10 +119,6 @@ const EXACT_SNIPPET_ALLOWLIST: SnippetAllowance[] = [
     match: "name: 'EchoFlow Code'",
     reason: 'Frozen pre-rename connector fixture verifies unknown/legacy fields survive round-trip.',
   },
-  ...['docs/desktop/settings.md', 'docs/en/desktop/settings.md'].flatMap(file => [
-    { path: file, rule: 'retired-cc-haha' as const, match: 'CC_HAHA_TRACE_DIR', reason: 'Documents legacy env alias still accepted by readLegacyProductEnv.' },
-    { path: file, rule: 'retired-cc-haha' as const, match: '`cc-haha/traces`', reason: 'Documents the pre-v0.8 trace directory for upgrade guidance.' },
-  ]),
 ]
 
 const TEST_ALLOWLISTS: Record<BrandRuleId, Readonly<Record<string, string>>> = {
