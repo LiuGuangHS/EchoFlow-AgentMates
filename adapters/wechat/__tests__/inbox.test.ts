@@ -59,6 +59,20 @@ test('does not replay into a changed session or silently forget a missing update
   expect(new WechatInbox('account').prepare([], binding)[0]).toMatchObject({ chat: 'chat-a', started: false })
 })
 
+test('keeps active media receipts across polls and reports interruptions without replay', () => {
+  const inbox = new WechatInbox('account')
+  const row = inbox.prepare([message], binding)[0]!
+  const media = new Set([row.key])
+  expect(() => inbox.advance('next', media)).toThrow()
+  inbox.begin(row.key, binding())
+  inbox.advance('next', media)
+  const restarted = new WechatInbox('account')
+  expect(restarted.cursor).toBe('next')
+  expect(restarted.prepare([], binding)[0]).toMatchObject({ started: true, message: undefined })
+  inbox.finish(row.key)
+  expect(new WechatInbox('account').prepare([message], binding)).toEqual([])
+})
+
 test('preserves unknown fields and refuses malformed or newer checkpoints', () => {
   new WechatInbox('account').advance('start')
   const path = file()

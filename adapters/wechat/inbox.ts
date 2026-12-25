@@ -95,8 +95,10 @@ export class WechatInbox {
     })
   }
 
-  advance(cursor?: string): void {
-    if (this.data.pending.length) throw Error('微信消息尚未处理完成，将从上次进度恢复。')
+  advance(cursor?: string, processing?: ReadonlySet<string>): void {
+    if (this.data.pending.some(row => !row.started || !processing?.has(row.key))) {
+      throw Error('微信消息尚未处理完成，将从上次进度恢复。')
+    }
     if (cursor && cursor !== this.cursor) this.update({ cursor })
   }
 }

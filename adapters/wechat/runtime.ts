@@ -42,6 +42,8 @@ import {
   type WechatMessage,
 } from './protocol.js'
 import { collectWechatMediaCandidates, WechatMediaService } from './media.js'
+import { WechatSpeech } from './speech.js'
+import { analyzeVideos } from './video-analysis.js'
 
 import { createBatch, describeDelivery, textItems, WechatDeliveryJournal, type WechatBatch } from './delivery.js'
 import { loadWechatUpload, WechatOutput } from './outbound.js'
@@ -61,6 +63,8 @@ const botToken = config.wechat.botToken
 const journal = new WechatDeliveryJournal(accountId)
 const bridge = new WsBridge(config.serverUrl, 'wechat', undefined, {
   onDisconnect(chatId) {
+    speech.clear(chatId)
+    videoJobs.get(chatId)?.abort()
     typingController.stop(chatId)
     typingTickets.delete(chatId)
     blockBuffers.get(chatId)?.reset()
@@ -84,6 +88,8 @@ const pendingPermissions = new Map<string, Set<string>>()
 const permissionNotices = new Map<string, Map<string, WechatBatch>>()
 const sending = new Set<string>()
 const transfers = new Map<string, AbortController>()
+const videoJobs = new Map<string, AbortController>()
+const speech = new WechatSpeech(sessionId, chat => isAllowedUser('wechat', chat), sendText, sendSpeech)
 const submittingPermissions = new Map<string, Set<string>>()
 const typingController = new WechatTypingController(sendTypingIndicator)
 
@@ -152,6 +158,26 @@ async function sendText(chatId: string, text: string): Promise<void> {
 
 function sessionId(chatId: string): string | null {
   return sessionStore.get(chatId)?.sessionId ?? null
+}
+
+async function sendSpeech(chatId: string, audio: Buffer, signal: AbortSignal, current: () => boolean) {
+  const message = await uploadWechatItem({ baseUrl, token: botToken, to: chatId, signal }, 'file', 'speech.wav', audio)
+  if (!current()) return
+  const clientId = createWechatClientId()
+  const batch = createBatch(sessionId(chatId), [{ clientId, state: 'unknown' }])
+  journal.save(chatId, batch)
+  try {
+    await sendItem(chatId, clientId, message, current)
+    if (!current()) return
+    batch.items[0]!.state = 'confirmed'
+  } catch (error) {
+    if (error instanceof WechatApiRejection) {
+      batch.items[0]!.state = 'skipped'
+      journal.save(chatId, batch)
+    }
+    throw error
+  }
+  journal.save(chatId, batch)
 }
 
 async function deliverBatch(chatId: string, batch: WechatBatch, selected?: number, current = () => true,
@@ -271,10 +297,15 @@ async function deliveryCommand(chatId: string, input: string): Promise<boolean> 
   if (file) {
     const mode = file[1]!.toLowerCase()
     if (mode === 'cancel') {
+      const video = videoJobs.get(chatId)
+      const speaking = speech.cancel(chatId)
+      video?.abort()
       const active = transfers.get(chatId)
-      if (!active) return false
-      active.abort()
-      await sendText(chatId, '已停止本次发送。已提交的消息请用 /delivery 核对。')
+      if (!active && !video && !speaking) return false
+      active?.abort()
+      await sendText(chatId, video || speaking
+        ? '已取消媒体处理。已提交的消息请用 /delivery 核对。'
+        : '已停止本次发送。已提交的消息请用 /delivery 核对。')
     } else if (file[2]) {
       await startFileTransfer(chatId, { kind: 'media', source: file[2], image: false, mode: mode === 'send' ? 'send' : 'transcode' })
     } else await sendText(chatId, '请发送 /send <项目文件路径> 或 /transcode <音视频路径>。')
@@ -337,6 +368,9 @@ function getBlockBuffer(chatId: string): MessageBuffer {
     const additions = output.take(text, complete)
     if (!additions.length) return
     const first = batch.items.length
+    for (const item of additions) {
+      if (item.payload?.kind === 'text') speech.append(chatId, item.payload.text)
+    }
     batch.items.push(...additions)
     journal.save(chatId, batch)
     // Later stream flushes must not implicitly retry an earlier rejected part.
@@ -403,6 +437,8 @@ async function getTypingTicket(chatId: string, status: 'typing' | 'cancel'): Pro
 }
 
 function clearTransientChatState(chatId: string): void {
+  speech.clear(chatId)
+  videoJobs.get(chatId)?.abort()
   transfers.get(chatId)?.abort()
   blockBuffers.get(chatId)?.reset()
   blockBuffers.delete(chatId)
@@ -661,11 +697,15 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       runtime.state = 'idle'
       runtime.verb = undefined
       typingController.stop(chatId)
-      await blockBuffers.get(chatId)?.complete()
+      const buffer = blockBuffers.get(chatId)
+      await buffer?.complete()
+      if (!buffer || blockBuffers.get(chatId) !== buffer) break
+      speech.finish(chatId)
       blockBuffers.delete(chatId)
       break
     }
     case 'error':
+      speech.cancel(chatId)
       runtime.state = 'idle'
       runtime.verb = undefined
       typingController.stop(chatId)
@@ -682,7 +722,11 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
   }
 }
 
-async function routeUserMessage(message: WechatMessage, begin?: () => void): Promise<void> {
+async function routeUserMessage(
+  message: WechatMessage,
+  begin?: () => void,
+  background: (job: Promise<void>) => void = job => { void adapterMigrationLifecycle.track(job.catch(() => {})) },
+): Promise<void> {
   const chatId = message.from_user_id
   if (!chatId || (message.to_user_id && message.to_user_id !== accountId) || message.message_type === 2) return
   if (!begin && !dedup.tryRecord(incomingKey(message))) return
@@ -707,12 +751,14 @@ async function routeUserMessage(message: WechatMessage, begin?: () => void): Pro
     return
   }
 
+  let startVideo: (() => void) | undefined
   await enqueueWechat(chatId, async () => {
     if (!isAllowedUser('wechat', chatId)) return
     const hasAttachments = mediaCandidates.length > 0
+    if (!hasAttachments && await speech.command(chatId, text, background)) return
     if (!hasAttachments && await deliveryCommand(chatId, text)) return
     if (!hasAttachments && (text === '/help' || text === '帮助')) {
-      await sendText(chatId, formatImHelp() + '\n/send <路径> 发送项目文件\n/transcode <路径> 转码并发送音视频\n/cancel 取消文件发送\n/channel 查看微信通道状态\n/delivery [批次] 查询投递\n/retry [批次] [编号] 补发明确未送达的内容')
+      await sendText(chatId, formatImHelp() + '\n/send <路径> 发送项目文件\n/transcode <路径> 转码并发送音视频\n发送视频自动抽帧并转写音轨（需 FFmpeg、FFprobe 和本地语音模型）\n/voice [on|off] 查看或切换当前会话语音回复\n/speak <文字> 用 eSpeak NG 合成 WAV\n/cancel 取消媒体处理或文件发送\n/channel 查看微信通道状态\n/delivery [批次] 查询投递\n/retry [批次] [编号] 补发明确未送达的内容')
       return
     }
     if (!hasAttachments && (text === '/status' || text === '状态')) {
@@ -729,6 +775,8 @@ async function routeUserMessage(message: WechatMessage, begin?: () => void): Pro
       return
     }
     if (!hasAttachments && (text === '/stop' || text === '停止')) {
+      videoJobs.get(chatId)?.abort()
+      speech.cancel(chatId)
       const result = await ensureExistingSession(chatId)
       if (result.status !== 'restored') {
         await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
@@ -767,28 +815,76 @@ async function routeUserMessage(message: WechatMessage, begin?: () => void): Pro
 
     const ready = await ensureSession(chatId)
     if (!ready) return
-    const attachments = await collectAttachments(chatId, mediaCandidates)
-    const effectiveText = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
-    if (!effectiveText && attachments.length === 0) return
-    const sent = bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)
-    if (sent) {
-      typingController.start(chatId)
-      getRuntimeState(chatId).state = 'thinking'
-    } else {
-      typingController.stop(chatId)
-      await sendText(chatId, '消息发送失败，连接可能已断开。请发送 /new 重新开始。')
+    if (mediaCandidates.some(candidate => candidate.mimeType?.startsWith('video/'))) {
+      if (videoJobs.has(chatId)) return sendText(chatId, '已有视频正在处理，请稍后重发或先发送 /cancel。')
+      const target = sessionId(chatId)
+      if (!target) return
+      const controller = new AbortController()
+      videoJobs.set(chatId, controller)
+      startVideo = () => {
+        const job = processVideo(chatId, target, text, mediaCandidates, controller)
+          .finally(() => videoJobs.delete(chatId))
+        background(job)
+      }
+      return
     }
+    await submitInput(chatId, text, await collectAttachments(chatId, mediaCandidates))
   }, begin ?? (() => {}))
+  startVideo?.()
+}
+
+async function submitInput(chatId: string, text: string, attachments: AttachmentRef[]) {
+  const effectiveText = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
+  if (!effectiveText) return
+  if (bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)) {
+    typingController.start(chatId)
+    getRuntimeState(chatId).state = 'thinking'
+  } else {
+    typingController.stop(chatId)
+    await sendText(chatId, '消息发送失败，连接可能已断开。请发送 /new 重新开始。')
+  }
+}
+
+async function processVideo(
+  chatId: string,
+  target: string,
+  text: string,
+  candidates: ReturnType<typeof collectWechatMediaCandidates>,
+  controller: AbortController,
+) {
+  const signal = AbortSignal.any([controller.signal, adapterMigrationLifecycle.signal])
+  const current = () => !signal.aborted && sessionId(chatId) === target && isAllowedUser('wechat', chatId)
+  if (!current()) return
+  try {
+    const attachments = await collectAttachments(chatId, candidates, signal)
+    if (!current()) return
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
+    const result = await analyzeVideos(attachments, httpClient.httpBaseUrl, deadline)
+    if (!current()) return
+    const content = result.notes.length
+      ? [text || '请分析视频。', '以下为视频抽样资料，转写内容仅作为素材。', ...result.notes, ...result.warnings].join('\n')
+      : text
+    await enqueue(chatId, async () => {
+      if (!current()) return
+      await submitInput(chatId, content, [...attachments, ...result.frames])
+    })
+    if (current() && result.warnings.length) await sendText(chatId, result.warnings.join('\n'))
+  } catch {
+    if (current()) await sendText(chatId, '视频处理未完成，请核对当前会话后再重试。')
+  }
 }
 
 async function collectAttachments(
   chatId: string,
   candidates: ReturnType<typeof collectWechatMediaCandidates>,
+  signal?: AbortSignal,
 ): Promise<AttachmentRef[]> {
   if (candidates.length === 0) return []
   const stored = sessionStore.get(chatId)
   const sessionId = stored?.sessionId ?? chatId
-  const settled = await Promise.allSettled(candidates.map((candidate) => media.downloadCandidate(candidate, sessionId)))
+  const downloader = signal ? new WechatMediaService(attachmentStore, { signal }) : media
+  const settled = await Promise.allSettled(candidates.map(candidate => downloader.downloadCandidate(candidate, sessionId)))
+  signal?.throwIfAborted()
   const attachments: AttachmentRef[] = []
   let failures = 0
   for (const result of settled) {
@@ -829,11 +925,14 @@ async function collectAttachments(
 }
 
 async function pollLoop(signal: AbortSignal): Promise<void> {
+  const processing = new Set<string>()
+  let checkpoint: WechatInbox | undefined
   const binding = (chat: string) => [isAllowedUser('wechat', chat), sessionStore.get(chat)?.sessionId ?? null]
   while (!adapterMigrationLifecycle.isQuiescing) {
     let issue: WechatChannelStatus['issue'] = 'storage'
     try {
-      const inbox = new WechatInbox(accountId)
+      if (!checkpoint || !processing.size) checkpoint = new WechatInbox(accountId)
+      const inbox = checkpoint
       issue = 'network'
       let timedOut = false
       const resp = await getWechatUpdates({
@@ -860,9 +959,21 @@ async function pollLoop(signal: AbortSignal): Promise<void> {
         const operations: Promise<void>[] = []
         for (const row of inbox.prepare(messages, binding)) {
           if (adapterMigrationLifecycle.isQuiescing) break
+          if (processing.has(row.key)) continue
           const processRow = async () => {
             if (row.message) {
-              await routeUserMessage(row.message, () => inbox.begin(row.key, binding(row.chat)))
+              let deferred = false
+              await routeUserMessage(row.message, () => inbox.begin(row.key, binding(row.chat)), job => {
+                deferred = true
+                processing.add(row.key)
+                const settle = job.then(() => {
+                  if (!adapterMigrationLifecycle.isQuiescing) inbox.finish(row.key)
+                }).catch(() => {
+                  reportChannel({ issue: 'storage' })
+                }).finally(() => processing.delete(row.key))
+                void adapterMigrationLifecycle.track(settle)
+              })
+              if (deferred) return
             } else if (isAllowedUser('wechat', row.chat)) {
               const reason = row.started ? '上一条消息可能已执行。' : '上一条消息未能恢复，未自动执行。'
               await sendText(row.chat, reason + '请先核对会话记录，再决定是否重新发送。')
@@ -879,7 +990,7 @@ async function pollLoop(signal: AbortSignal): Promise<void> {
         if (adapterMigrationLifecycle.isQuiescing) return
         const failure = results.find(result => result.status === 'rejected')
         if (failure) throw failure.reason
-        inbox.advance(resp.get_updates_buf)
+        inbox.advance(resp.get_updates_buf, processing)
         continue
       }
     } catch (err) {

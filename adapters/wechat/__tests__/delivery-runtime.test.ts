@@ -6,6 +6,8 @@ import { enqueue } from '../../common/chat-queue.js'
 import { createDecipheriv } from 'node:crypto'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
 import { textItems } from '../delivery.js'
+import { makeWav } from '../../../src/server/services/voice/__tests__/fakeProvider.js'
+import { runMediaTool } from '../media-tools.js'
 
 const chat = 'fixture-user'
 const base = 'https://wechat.fixture.invalid'
@@ -24,6 +26,7 @@ let savedEnv: Map<string, string | undefined>
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'wechat-approval-'))
   const env = {
+    PATH: home,
     HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: home,
     ADAPTER_DEFAULT_PROJECT_DIR: home, ADAPTER_ALLOWED_PROJECT_ROOTS: home, ADAPTER_SERVER_URL: 'ws://fixture.invalid',
     WECHAT_ACCOUNT_ID: 'fixture-account', WECHAT_BOT_TOKEN: 'fixture-token', WECHAT_BASE_URL: base,
@@ -34,6 +37,8 @@ beforeEach(async () => {
   await writeFile(join(home, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: [chat] } }))
   globalThis.fetch = (async (input, init) => {
     const url = String(input)
+    if (url.startsWith('https://novac2c.cdn.weixin.qq.com/c2c/download?')) return new Response('movie')
+    if (url === 'http://fixture.invalid/api/voice/transcribe') return Response.json({ text: '转写样本' })
     if (url === 'http://fixture.invalid/api/sessions/power-activity-lease') return Response.json({ ok: true })
     if (url === base + '/ilink/bot/getuploadurl') {
       uploadRequests.push(JSON.parse(String(init?.body)))
@@ -214,6 +219,116 @@ it('notifies before falling back to the original when FFmpeg is not installed', 
     if (original === undefined) delete process.env.PATH
     else process.env.PATH = original
   }
+})
+
+async function eventually(predicate: () => boolean) {
+  for (let count = 0; count < 200; count++) {
+    if (predicate()) return
+    await Bun.sleep(10)
+  }
+  throw Error('Media operation did not settle')
+}
+
+async function videoInput() {
+  await runtime.routeUserMessage({
+    message_id: sequence++, from_user_id: chat, item_list: [
+      { type: 1, text_item: { text: '描述画面' } },
+      { type: 5, video_item: { media: { encrypt_query_param: 'video-ticket' } } },
+    ],
+  })
+}
+
+async function executable(name: string, script: string) {
+  await writeFile(join(home, name), '#!/bin/sh\n' + script + '\n', { mode: 0o700 })
+}
+
+it('preserves the original video and prompt without FFmpeg and handles missing TTS locally', async () => {
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.typingController, 'start').mockImplementation(() => {})
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  await videoInput()
+  await eventually(() => JSON.stringify(attempts).includes('FFmpeg'))
+  expect(send).toHaveBeenCalledWith(chat, '描述画面', [expect.objectContaining({ type: 'file', mimeType: 'video/mp4' })])
+  await command('/speak 你好')
+  await eventually(() => JSON.stringify(attempts).includes('eSpeak NG'))
+  expect(await command('/speak ' + '字'.repeat(501))).toContain('500')
+  await command('继续')
+  expect(send).toHaveBeenCalledTimes(2)
+})
+
+it.skipIf(process.platform === 'win32')('delivers the video, extracted image and transcript together through the chat route', async () => {
+  await executable('ffprobe', 'echo \'{"format":{"duration":"5"},"streams":[{"codec_type":"video"},{"codec_type":"audio"}]}\'')
+  await executable('ffmpeg', 'case "$*" in *s16le*) printf "12";; *) printf "jpeg";; esac')
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.typingController, 'start').mockImplementation(() => {})
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  await videoInput()
+  await eventually(() => send.mock.calls.length > 0)
+  expect(send).toHaveBeenCalledWith(chat, expect.stringContaining('描述画面'), [
+    expect.objectContaining({ type: 'file', mimeType: 'video/mp4' }),
+    expect.objectContaining({ type: 'image', mimeType: 'image/jpeg', data: Buffer.from('jpeg').toString('base64') }),
+  ])
+  expect(send.mock.calls[0]?.[1]).toContain('转写样本')
+})
+
+it.skipIf(process.platform === 'win32')('allows text while probing, cancels the child, and bounds tool output', async () => {
+  await executable('ffprobe', 'exec /bin/sleep 30')
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.typingController, 'start').mockImplementation(() => {})
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  await videoInput()
+  await command('先处理文字')
+  expect(send).toHaveBeenCalledWith(chat, '先处理文字', undefined)
+  expect(await command('/cancel')).toContain('已取消媒体')
+  await expect(runMediaTool('ffprobe', [], AbortSignal.timeout(50), 64)).rejects.toMatchObject({ name: 'TimeoutError' })
+  await executable('ffmpeg', 'echo oversized')
+  await expect(runMediaTool('ffmpeg', [], new AbortController().signal, 2)).rejects.toThrow('size limit')
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+it.skipIf(process.platform === 'win32')('synthesizes stdin once per completed reply and supports one-shot speech after disabling', async () => {
+  await writeFile(join(home, 'sample.wav'), makeWav(0.01))
+  await executable('espeak-ng', '/bin/cat > "$PATH/espeak-ng.input"\n/bin/cat "$PATH/sample.wav"')
+  runtime.sessionStore.set(chat, 'session', home)
+  expect(await command('/voice on')).toContain('已开启')
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '你好' })
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '世界' })
+  expect(uploads).toHaveLength(0)
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  await eventually(() => JSON.stringify(attempts).includes('speech.wav'))
+  expect(await readFile(join(home, 'espeak-ng.input'), 'utf8')).toBe('你好世界')
+  expect(JSON.stringify(attempts)).toContain('你好世界')
+  expect(uploadRequests[0]?.media_type).toBe(3)
+  const decipher = createDecipheriv('aes-128-ecb', Buffer.from(String(uploadRequests[0]!.aeskey), 'hex'), null)
+  expect(Buffer.concat([decipher.update(uploads[0]!), decipher.final()])).toEqual(Buffer.from(makeWav(0.01)))
+  expect(await command('/voice off')).toContain('已关闭')
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '只发送文字' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  await command('/speak --help')
+  await eventually(() => attempts.filter(item => JSON.stringify(item).includes('speech.wav')).length === 2)
+  expect(await readFile(join(home, 'espeak-ng.input'), 'utf8')).toBe('--help')
+  expect(uploads).toHaveLength(2)
+})
+
+it.skipIf(process.platform === 'win32')('locks an uncertain speech receipt and drops synthesis on a session change', async () => {
+  await writeFile(join(home, 'sample.wav'), makeWav(0.01))
+  await executable('espeak-ng', '/bin/cat > /dev/null\n/bin/cat "$PATH/sample.wav"')
+  runtime.sessionStore.set(chat, 'session', home)
+  replies.push(new Error('missing receipt'))
+  await command('/speak 测试')
+  await eventually(() => JSON.stringify(attempts).includes('语音投递未确认'))
+  expect(await command('/retry')).toContain('未知 1')
+  expect(uploads).toHaveLength(1)
+  await executable('espeak-ng', '/bin/cat > /dev/null\n/bin/sleep 0.1\n/bin/cat "$PATH/sample.wav"')
+  await command('/voice on')
+  await command('/speak 旧会话')
+  runtime.sessionStore.set(chat, 'another', home)
+  expect(await command('/voice')).toContain('已关闭')
+  await Bun.sleep(200)
+  expect(uploads).toHaveLength(1)
 })
 
 async function waitForTransfer() {
