@@ -38,6 +38,33 @@ it('requires separate confirmation for collision and rollback', async () => {
     .toEqual(['upload', 'replace', 'rollback'])
 })
 
+it('requires a new selection and replacement confirmation after cancelling an overwrite', async () => {
+  let cancel!: () => void
+  const conflict = { connection, skill: { ...initial, status: 'conflict', remoteVersion: 'abc', localVersion: 'def' } } as const
+  const request = vi.fn<RemoteHostsBridge['request']>()
+    .mockResolvedValueOnce(conflict)
+    .mockImplementationOnce(() => new Promise(resolve => {
+      cancel = () => resolve({ connection, skill: { ...initial, status: 'failed' } })
+    }))
+    .mockImplementationOnce(async () => { cancel(); return { connection } })
+    .mockResolvedValueOnce(conflict)
+  render(<Fixture request={request} />)
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Example' }))
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.skillUpload' }))
+  const replace = { name: 'remoteHost.skillReplace' }
+  fireEvent.click(await screen.findByRole('button', replace))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', replace))
+  fireEvent.click(await screen.findByRole('button', { name: 'common.cancel' }))
+  const retry = await screen.findByRole('button', { name: 'common.retry' })
+  expect(retry).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Example' }))
+  fireEvent.click(retry)
+  fireEvent.click(await screen.findByRole('button', replace))
+  expect(await screen.findByRole('dialog')).toBeVisible()
+  expect(request.mock.calls.map(([command]) => command.action === 'syncSkill' && command.operation))
+    .toEqual(['upload', 'replace', 'cancel', 'upload'])
+})
+
 it('allows cancellation during a pending transfer', async () => {
   const request = vi.fn<RemoteHostsBridge['request']>().mockImplementation(() => new Promise(() => {}))
   render(<Fixture request={request} />)

@@ -18,7 +18,7 @@ function version(value: unknown): value is string {
 function validate(items: unknown, name: string): asserts items is Package[] {
   if (!Array.isArray(items) || !items.length || items.length > 8 ||
       !items.every((item, index) => item?.kind === 'skill' && item.name === name &&
-        item.data?.action === 'upload' && item.data.confirmed === true && item.data.index === index &&
+        item.data?.action === 'upload' && item.data.confirmed === true && item.data.replace === undefined && item.data.index === index &&
         item.data.count === items.length && version(item.data.version) && item.data.version === items[0].data.version)) {
     throw new RemoteHostFault('failed')
   }
@@ -57,6 +57,13 @@ export class RemoteSkillTransfer {
     const { choice } = candidate
     if (action === 'cancel') {
       const active = this.active
+      if (!choice.rollback && (active?.id === id || choice.status === 'failed')) {
+        choice.status = 'failed'
+        candidate.replacing = false
+        candidate.previous = undefined
+        delete choice.remoteVersion
+        delete choice.localVersion
+      }
       if (!active || active.id !== id || active.controller.signal.aborted) return choice
       active.controller.abort()
       if (candidate.version && !choice.rollback) {
@@ -95,6 +102,7 @@ export class RemoteSkillTransfer {
   private async upload(candidate: Candidate, signal: AbortSignal) {
     const { choice } = candidate
     const { items } = await this.local(choice.name, signal)
+    signal.throwIfAborted()
     validate(items, choice.name)
     const incoming = items[0]!.data.version
     if (candidate.version && incoming !== candidate.version) {
@@ -108,6 +116,7 @@ export class RemoteSkillTransfer {
       return replace ? { ...item, data: { ...item.data, replace } } : item
     }
     let result = await this.remote('/sync/preview', entry(0), signal)
+    signal.throwIfAborted()
     let index = -1
     while (result.status === 'ready') {
       const next = result.next
@@ -116,6 +125,7 @@ export class RemoteSkillTransfer {
       }
       index = next
       result = await this.remote('/sync/apply', entry(index), signal)
+      signal.throwIfAborted()
     }
     if (result.status === 'conflict' && version(result.version)) {
       candidate.previous = result.version
@@ -124,9 +134,12 @@ export class RemoteSkillTransfer {
       choice.remoteVersion = result.version.slice(0, 12)
       choice.localVersion = incoming.slice(0, 12)
     } else if (result.status === 'added' && result.version === incoming) {
+      const previous = version(result.previous) && result.previous !== incoming &&
+        (!replace || result.previous === replace) ? result.previous : undefined
       choice.status = 'added'
-      choice.rollback = Boolean(replace)
-      candidate.previous = replace
+      choice.rollback = Boolean(previous)
+      candidate.previous = previous
+      candidate.replacing = false
     } else {
       choice.status = result.status === 'unsupported' ? 'unsupported' : 'failed'
     }
@@ -139,7 +152,9 @@ export class RemoteSkillTransfer {
       data: { action: 'rollback', confirmed: true, version: previous, replace: current },
     }
     let result = await this.remote('/sync/preview', item, signal)
+    signal.throwIfAborted()
     if (result.status === 'ready') result = await this.remote('/sync/apply', item, signal)
+    signal.throwIfAborted()
     if (result.status === 'conflict') choice.status = 'changed'
     else if (result.status === 'added' && result.version === previous) choice.status = 'restored'
     else throw new RemoteHostFault('failed')

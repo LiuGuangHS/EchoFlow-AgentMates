@@ -60,7 +60,7 @@ export function RemoteSkillSync({ bridge, id, generation, initial, busy, setBusy
     <SettingsBlock>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">
-          {status === 'ready' ? (
+          {status === 'ready' || (status === 'failed' && !choice.rollback) ? (
             <Checkbox label={name} description={t('remoteHost.skillContents')} checked={checked}
               disabled={busy} onChange={event => setChecked(event.target.checked)} />
           ) : <p>{name}</p>}
@@ -78,7 +78,10 @@ export function RemoteSkillSync({ bridge, id, generation, initial, busy, setBusy
           </div>
         </div>
         {running ? (
-          <Button variant="secondary" onClick={() => void bridge.request({ ...target, operation: 'cancel' }).catch(() => {})}>
+          <Button variant="secondary" onClick={() => {
+            setChecked(false)
+            void bridge.request({ ...target, operation: 'cancel' }).catch(() => {})
+          }}>
             {t('common.cancel')}
           </Button>
         ) : (replace || choice.rollback) ? (

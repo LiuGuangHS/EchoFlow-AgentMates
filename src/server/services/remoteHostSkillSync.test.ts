@@ -147,12 +147,70 @@ test('confirmed directory transfers resume through remote-host routes and stop a
     expect(await request('/sync/apply', last)).toEqual({ status: 'added', version: first.data.version })
     expect(readFileSync(join(target, 'asset.bin')).equals(binary)).toBe(true)
     expect((await exportSkillBundle('example', true, signal))[0].data.version).toBe(first.data.version)
+    const original = first.data.version
+    writeFileSync(join(target, 'SKILL.md'), 'updated')
+    const replacement = await exportSkillBundle('example', true, signal)
+    writeFileSync(join(target, 'SKILL.md'), '# Example')
+    for (const item of replacement) {
+      await request('/sync/apply', { ...item, data: { ...item.data, replace: original } })
+    }
+    const current = replacement[0].data.version
+    await request('')
+    expect(await request('/sync/preview', replacement[0])).toEqual({ status: 'added', version: current, previous: original })
+    await grant(false)
+    await grant(true)
+    expect(await request('/sync/preview', replacement[0])).toEqual({ status: 'added', version: current })
+    const rollback = { ...first, data: { action: 'rollback', confirmed: true, version: original, replace: current } }
+    expect((await request('/sync/apply', rollback)).status).toBe('conflict')
+    expect(readFileSync(join(target, 'SKILL.md'), 'utf8')).toBe('updated')
     if (process.platform !== 'win32') {
       expect(Bun.spawnSync([join(target, 'scripts', 'run')], { cwd: target }).stdout.toString()).toBe('fixture\n')
     }
   } finally {
     device.abort()
   }
+})
+
+test('only the publishing grant can recover rollback with matching live and backup contents', async () => {
+  const [item] = await exportSkillBundle('example', true, signal)
+  const grant = new AbortController()
+  const other = new AbortController()
+  process.env.CLAUDE_CONFIG_DIR = join(home, 'remote')
+  mkdirSync(target, { recursive: true })
+  const document = join(target, 'SKILL.md')
+  writeFileSync(document, 'original')
+  const [original] = await exportSkillBundle('example', true, signal)
+  const previous = original.data.version
+  const version = item.data.version
+  const backup = join(home, 'remote', '.skill-sync', 'example-' + previous, 'SKILL.md')
+  const update = { ...item, data: { ...item.data, replace: previous } }
+  const rollback = { ...item, data: { action: 'rollback', confirmed: true, version: previous, replace: version } }
+  const preview = () => applyRemoteSync(false, item, new AbortController().signal, grant.signal)
+  const installed = { status: 'added', version }
+  const receipt = { ...installed, previous }
+  expect(await applyRemoteSync(true, update, signal, grant.signal)).toEqual(receipt)
+  expect(await preview()).toEqual(receipt)
+  expect(await applyRemoteSync(false, item, signal, other.signal)).toEqual(installed)
+  expect((await applyRemoteSync(true, rollback, signal, other.signal)).status).toBe('conflict')
+  writeFileSync(document, 'changed')
+  expect((await preview()).status).toBe('conflict')
+  expect((await applyRemoteSync(true, rollback, signal, grant.signal)).status).toBe('conflict')
+  expect(readFileSync(document, 'utf8')).toBe('changed')
+  writeFileSync(document, '# Example')
+  expect((await applyRemoteSync(false, rollback, signal, grant.signal)).status).toBe('ready')
+  writeFileSync(backup, 'damaged')
+  expect(await preview()).toEqual(installed)
+  expect((await applyRemoteSync(true, rollback, signal, grant.signal)).status).toBe('conflict')
+  expect(readFileSync(document, 'utf8')).toBe('# Example')
+  rmSync(backup)
+  expect(await preview()).toEqual(installed)
+  writeFileSync(backup, 'original')
+  expect((await applyRemoteSync(true, rollback, signal, grant.signal)).status).toBe('added')
+  expect(readFileSync(document, 'utf8')).toBe('original')
+  const restored = { status: 'added', version: previous }
+  expect(await applyRemoteSync(false, original, signal, grant.signal)).toEqual(restored)
+  const reverse = { ...rollback, data: { ...rollback.data, version, replace: previous } }
+  expect((await applyRemoteSync(true, reverse, signal, grant.signal)).status).toBe('conflict')
 })
 
 test('preview binds replacement to current content and rollback restores the prior version', async () => {

@@ -27,8 +27,20 @@ type Files = z.infer<typeof manifest>
 type Upload = z.infer<typeof part>
 type Result = { status: RemoteSyncStatus; version?: string; previous?: string; next?: number }
 type Transfer = { name: string; version: string; count: number; chunks: Buffer[] }
+type Replacement = { root: string; current: string; previous: string }
 const transfers = new WeakMap<AbortSignal, Transfer>()
+const replacements = new WeakMap<AbortSignal, Map<string, Replacement>>()
 const watched = new WeakSet<AbortSignal>()
+
+function watchGrant(grant: AbortSignal) {
+  grant.throwIfAborted()
+  if (watched.has(grant)) return
+  watched.add(grant)
+  grant.addEventListener('abort', () => {
+    transfers.delete(grant)
+    replacements.delete(grant)
+  }, { once: true })
+}
 
 function check(valid: unknown): asserts valid {
   if (!valid) throw new Error('Invalid skill bundle')
@@ -262,11 +274,22 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
   return true
 }
 
+async function readBackup(root: string, name: string, version: string, signal: AbortSignal) {
+  const storage = join(dirname(root), '.skill-sync')
+  try {
+    await directory(storage)
+    const bytes = await snapshot(join(storage, name + '-' + version), signal)
+    if (hash(bytes) === version) return bytes
+  } catch {
+    signal.throwIfAborted()
+  }
+}
+
 export async function syncSkillBundle(
   name: string, data: unknown, apply: boolean, signal: AbortSignal, grant: AbortSignal,
 ): Promise<Result> {
   const parsed = command.safeParse(data)
-  if (!portableSkillName(name) || !parsed.success || signal.aborted) return { status: 'unsupported' }
+  if (!portableSkillName(name) || !parsed.success || signal.aborted || grant.aborted) return { status: 'unsupported' }
   const input = parsed.data
   const transfer = transfers.get(grant)
   const matches = transfer?.name === name && transfer.version === input.version
@@ -277,8 +300,14 @@ export async function syncSkillBundle(
   const root = getMarketSkillsDir()
   await recoverInterruptedPublish(root, name, signal)
   const previous = await currentVersion(root, name, signal)
+  const receipt = replacements.get(grant)?.get(name)
+  const replacement = receipt?.root === root && receipt.current === previous ? receipt : undefined
   if (previous === input.version) {
     if (apply && matches) transfers.delete(grant)
+    if (input.action === 'upload' && replacement && await readBackup(root, name, replacement.previous, signal)) {
+      signal.throwIfAborted()
+      return { status: 'added', version: previous, previous: replacement.previous }
+    }
     return { status: 'added', version: previous }
   }
   if (previous !== input.replace) return { status: 'conflict', version: previous }
@@ -296,10 +325,7 @@ export async function syncSkillBundle(
     if (next + 1 < input.count) {
       if (!apply) return { status: 'ready', next }
       signal.throwIfAborted()
-      if (!watched.has(grant)) {
-        watched.add(grant)
-        grant.addEventListener('abort', () => transfers.delete(grant), { once: true })
-      }
+      watchGrant(grant)
       state.chunks.push(chunk)
       transfers.set(grant, state)
       return { status: 'ready', next: next + 1 }
@@ -310,10 +336,10 @@ export async function syncSkillBundle(
       return { status: 'failed', next: 0 }
     }
   } else {
-    const storage = join(dirname(root), '.skill-sync')
-    await directory(storage)
-    bytes = await snapshot(join(storage, name + '-' + input.version), signal)
-    check(hash(bytes) === input.version)
+    if (replacement?.previous !== input.version) return { status: 'conflict' }
+    const backup = await readBackup(root, name, input.version, signal)
+    if (!backup) return { status: 'conflict' }
+    bytes = backup
   }
   if (!apply) {
     check(encode(manifest.parse(JSON.parse(bytes.toString()))).equals(bytes))
@@ -321,5 +347,13 @@ export async function syncSkillBundle(
   }
   if (!await publish(root, name, bytes, previous, signal)) return { status: 'conflict' }
   if (matches) transfers.delete(grant)
+  if (input.action === 'upload' && previous && !grant.aborted) {
+    watchGrant(grant)
+    const entries = replacements.get(grant) ?? new Map<string, Replacement>()
+    entries.set(name, { root, current: input.version, previous })
+    replacements.set(grant, entries)
+  } else {
+    replacements.get(grant)?.delete(name)
+  }
   return { status: 'added', version: input.version, previous }
 }
