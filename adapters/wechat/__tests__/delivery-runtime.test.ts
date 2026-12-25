@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { enqueue } from '../../common/chat-queue.js'
 import { createDecipheriv } from 'node:crypto'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
+import { textItems } from '../delivery.js'
 
 const chat = 'fixture-user'
 const base = 'https://wechat.fixture.invalid'
@@ -84,6 +85,23 @@ async function restart(account = 'fixture-account') {
   process.env.WECHAT_ACCOUNT_ID = account
   runtime = await import(`../runtime.ts?fixture=${encodeURIComponent(home)}-${sequence++}`)
 }
+
+it.each([
+  [3498, '🙂🙂', [3500, 2]],
+  [3499, '🙂🙂𠮷', [3499, 6]],
+  [3500, '. tail', [3500, 6]],
+] as const)('preserves WeChat text items after a prefix of %i characters', (length, suffix, sizes) => {
+  const text = 'a'.repeat(length) + suffix
+  const payloads = textItems(text).map(item => item.payload)
+  const chunks = payloads.map(payload => {
+    if (payload?.kind !== 'text') throw new Error('Expected text payload')
+    return payload.text
+  })
+
+  expect(chunks.map(chunk => chunk.length)).toEqual([...sizes])
+  expect(chunks.map(chunk => Buffer.from(chunk).toString()).join('')).toBe(text)
+  expect(textItems(text).map(item => item.payload)).toEqual(payloads)
+})
 
 it('preserves approval outcomes through a restart and never replays an uncertain chunk', async () => {
   replies.push(Response.json({ ret: 0 }), Response.json({ ret: 42 }))

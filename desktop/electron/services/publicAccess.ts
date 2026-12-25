@@ -30,6 +30,7 @@ const CONTROLLED_ERRORS = ['runtime', 'network', 'configuration', 'proxy', 'toke
 type ControlledError = typeof CONTROLLED_ERRORS[number]
 // Cloudflare normally pushes a dashboard tunnel's routes right after registration.
 const ROUTE_WAIT_MS = 5_000
+const GATEWAY_CHECK_INTERVAL_MS = 30_000
 
 /** Retired private-network consent never silently becomes permission to publish a public tunnel. */
 export function migratePublicAccessSettings(raw: unknown): Settings {
@@ -94,6 +95,7 @@ export class PublicAccessManager {
   private readonly stoppingTunnels = new Set<CloudflareTunnel>()
   private readonly pendingStops = new Set<() => Promise<void>>()
   private unsubscribe: (() => void) | null = null
+  private gatewayCheck: ReturnType<typeof setTimeout> | null = null
   private retry: ReturnType<typeof setTimeout> | null = null
   private retryCount = 0
   private stopping = 0
@@ -259,13 +261,14 @@ export class PublicAccessManager {
       this.update({ phase: 'checking' })
       let verified = false
       for (let attempt = 0; attempt < 3 && this.current(generation); attempt++) {
-        const result = await this.options.backend.request<{ ok: boolean }>('/verify', 'POST')
+        verified = await this.verifyGateway()
         if (!this.current(generation)) return this.getStatus()
-        if (result.ok === true) { verified = true; break }
+        if (verified) break
       }
       if (!verified) throw new CloudflareTunnelError(proxyUrl ? 'proxy' : 'network', 'The public hostname does not reach this remote gateway')
       this.update({ publicUrl, state: 'online', phase: null })
       this.retryCount = 0
+      this.scheduleGatewayCheck(generation)
     } catch (error) {
       if (error instanceof CloudflareTunnelError && error.retryStop) {
         this.pendingStops.add(error.retryStop)
@@ -303,6 +306,24 @@ export class PublicAccessManager {
     return this.getStatus()
   }
 
+  private async verifyGateway() {
+    const result = await this.options.backend.request<{ ok: boolean }>('/verify', 'POST')
+    return result.ok === true
+  }
+
+  private scheduleGatewayCheck(generation: number, previousFailed = false) {
+    if (!this.current(generation) || !this.tunnel || this.status.state !== 'online') return
+    this.gatewayCheck = setTimeout(async () => {
+      if (!this.current(generation)) return
+      this.gatewayCheck = null
+      const reachable = await this.verifyGateway().catch(() => false)
+      if (!this.current(generation)) return
+      if (!reachable && previousFailed) await this.recoverAfterExit()
+      else this.scheduleGatewayCheck(generation, !reachable)
+    }, GATEWAY_CHECK_INTERVAL_MS)
+    this.gatewayCheck.unref?.()
+  }
+
   private canRetry() { return this.wanted && !this.disposed && !this.stopUnconfirmed }
 
   private scheduleRetry() {
@@ -328,6 +349,8 @@ export class PublicAccessManager {
   async stop(options: { restart?: boolean } = {}) {
     this.wanted = false
     const generation = ++this.generation
+    if (this.gatewayCheck !== null) clearTimeout(this.gatewayCheck)
+    this.gatewayCheck = null
     this.controller?.abort()
     this.controller = null
     this.unsubscribe?.()

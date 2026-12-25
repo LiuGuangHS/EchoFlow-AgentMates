@@ -429,6 +429,42 @@ describe('Workflows API', () => {
     expect(detail.agents[0]?.key).not.toContain('scan')
   })
 
+  it('keeps other workflow histories usable when one transcript is unfinished or damaged', async () => {
+    const project = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
+    for (const session of ['healthy', 'partial']) {
+      const scripts = path.join(project, session, 'workflows')
+      await fs.mkdir(scripts, { recursive: true })
+      await fs.writeFile(path.join(scripts, 'audit.wf_shared.js'), VALID_SCRIPT)
+      await fs.writeFile(path.join(project, session + '.jsonl'), session === 'partial' ? '{"type":' : '{}\n')
+    }
+    const file = path.join(project, 'partial.jsonl')
+    const journal = path.join(project, 'partial', 'subagents', 'workflows', 'wf_shared')
+    await fs.mkdir(journal, { recursive: true })
+    await fs.writeFile(path.join(journal, 'journal.jsonl'), JSON.stringify({ type: 'result', key: 'one', agentId: 'a1' }))
+    const list = await call('/api/workflows/runs')
+    expect(list.status).toBe(200)
+    const { runs } = await list.json() as { runs: Array<{ sessionId: string; status: string }> }
+    expect(runs).toHaveLength(2)
+    expect(runs.find(run => run.sessionId === 'healthy')).toMatchObject({ status: 'running' })
+    expect(runs.find(run => run.sessionId === 'partial')).toMatchObject({ status: 'unknown', completedAgents: 1 })
+    expect((await call('/api/workflows/runs/partial/wf_shared')).status).toBe(503)
+
+    const filtered = '/api/workflows/runs?sessionId=partial'
+    await fs.appendFile(file, '"user"}\n')
+    expect(await (await call(filtered)).json()).toMatchObject({ runs: [{ status: 'running' }] })
+    await fs.appendFile(file, 'invalid\n')
+    expect(await (await call(filtered)).json()).toMatchObject({ runs: [{ status: 'unknown' }] })
+  })
+
+  it('cancels a workflow listing without turning cancellation into unknown statuses', async () => {
+    const { req, url, segments } = request('/api/workflows/runs')
+    const cancelled = new Request(req, { signal: AbortSignal.abort() })
+    expect((await handleWorkflowsApi(cancelled, url, segments)).status).toBe(499)
+    const expired = new Request(req, { signal: AbortSignal.abort(new DOMException('expired', 'TimeoutError')) })
+    expect((await handleWorkflowsApi(expired, url, segments)).status).toBe(504)
+    expect((await call('/api/workflows/runs')).status).toBe(200)
+  })
+
   it('deduplicates renamed scripts before applying the history limit and returns the latest result per journal key', async () => {
     const session = 'history-renamed'
     const dir = path.join(tmpHome, 'claude', 'projects', '-tmp-project', session)

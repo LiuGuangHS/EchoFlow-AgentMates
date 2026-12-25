@@ -29,7 +29,7 @@ import {
   type ExecutionMetadata,
   type SessionExecutionBinding,
 } from './sessionExecutionBinding.js'
-import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
+import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
 import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -4774,6 +4774,7 @@ export class SessionService {
 
   async getSessionHistoryPage(sessionId: string, options: {
     cursor?: string; limit?: number; signal?: AbortSignal; full?: boolean; projectContext?: boolean
+    budget?: HistoryPageBudget
     /** Replace tool-result image bytes with references and page by the projected size. */
     mediaRefs?: boolean
   } = {}): Promise<{

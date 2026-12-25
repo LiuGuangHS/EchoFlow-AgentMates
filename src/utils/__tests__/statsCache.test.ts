@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { aggregateClaudeCodeStatsForRange } from '../stats.js'
 import { isAntigravityWrapper, usageReports } from '../usageAccounting.js'
-import { getStatsCachePath, getYesterdayDateString, loadStatsCache, saveStatsCache } from '../statsCache.js'
+import { getStatsCachePath, getYesterdayDateString, loadStatsCache, saveStatsCache, STATS_CACHE_VERSION } from '../statsCache.js'
 
 let directory: string
 let previous: string | undefined
@@ -45,11 +45,39 @@ test('recomputes v8 parent and worker copies once and preserves cache extensions
     const stats = await aggregateClaudeCodeStatsForRange('all')
     expect(stats.modelUsage.fixture?.outputTokens, attempt).toBe(7)
     expect(JSON.parse(await readFile(getStatsCachePath(), 'utf8'))).toMatchObject({
-      version: 9, extension,
+      version: STATS_CACHE_VERSION, extension,
       dailyActivity: [{ date, extension }],
       dailyModelTokens: [{ date, tokensByModel: { fixture: 7 }, extension }],
       modelUsage: { fixture: { outputTokens: 7, extension } },
     })
+  }
+})
+
+test('rebuilds old Fable estimates from unmodified history and reopens with the same cost', async () => {
+  const date = getYesterdayDateString()
+  const project = join(directory, 'projects', 'fixture')
+  const model = 'claude-fable-5-2'
+  const file = join(project, 'session.jsonl')
+  await mkdir(project, { recursive: true })
+  const entry = JSON.stringify({
+    type: 'assistant', uuid: 'block', requestId: 'req', timestamp: date + 'T12:00:00.000Z',
+    message: { id: 'reply', role: 'assistant', model, content: [], usage: { output_tokens: 500, speed: 'fast' } },
+  }) + '\n'
+  await writeFile(file, entry)
+  await writeFile(getStatsCachePath(), JSON.stringify({
+    ...await loadStatsCache(), version: 9, lastComputedDate: date, extra: 'preserved',
+    modelUsage: {
+      [model]: {
+        inputTokens: 0, outputTokens: 500, costUSD: 0.025, cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0, webSearchRequests: 0, contextWindow: 0, maxOutputTokens: 0,
+      },
+    },
+  }))
+  for (const phase of ['upgrade', 'reopen']) {
+    const stats = await aggregateClaudeCodeStatsForRange('all')
+    expect(stats.modelUsage[model]?.costUSD, phase).toBeCloseTo(0.04, 10)
+    expect(await readFile(file, 'utf8')).toBe(entry)
+    expect(JSON.parse(await readFile(getStatsCachePath(), 'utf8'))).toMatchObject({ version: STATS_CACHE_VERSION, extra: 'preserved' })
   }
 })
 

@@ -720,9 +720,10 @@ class WorkflowService {
     }
   }
 
-  private async listRunScripts(sessionDirs: SessionDir[]): Promise<WorkflowRunSummary[]> {
+  private async listRunScripts(sessionDirs: SessionDir[], signal?: AbortSignal): Promise<WorkflowRunSummary[]> {
     const runs = new Map<string, WorkflowRunSummary>()
     for (const session of sessionDirs) {
+      signal?.throwIfAborted()
       const sessionId = session.sessionId
       const dir = path.join(session.dir, 'workflows')
       let entries: string[]
@@ -732,6 +733,7 @@ class WorkflowService {
         continue
       }
       for (const entry of entries) {
+        signal?.throwIfAborted()
         const match = RUN_SCRIPT_PATTERN.exec(entry)
         if (!match) continue
         const [, workflowName, runId] = match
@@ -763,20 +765,28 @@ class WorkflowService {
   }
 
   /** Only read journals for unique scripts inside the requested history window. */
-  async listRuns(options?: { sessionId?: string; limit?: number }): Promise<WorkflowRunSummary[]> {
+  async listRuns(options?: { sessionId?: string; limit?: number; signal?: AbortSignal }): Promise<WorkflowRunSummary[]> {
     this.assertEnabled()
-    const sessionDirs = await this.findSessionDirs(options?.sessionId)
-    const scripts = await this.listRunScripts(sessionDirs)
+    const signal = options?.signal
+    signal?.throwIfAborted()
+    const sessionDirs = await this.findSessionDirs(options?.sessionId, signal)
+    const scripts = await this.listRunScripts(sessionDirs, signal)
     const runs = options?.limit ? scripts.slice(0, options.limit) : scripts
     for (const sessionId of new Set(runs.map(run => run.sessionId))) {
       const dirs = sessionDirs.filter(session => session.sessionId === sessionId)
-      const lifecycle = await this.readSessionWorkflowLifecycle(sessionId, dirs)
-      const terminals = resolveWorkflowTerminals(lifecycle)
+      let terminals: Map<string, PersistedWorkflowTerminal> | undefined
+      try {
+        terminals = resolveWorkflowTerminals(await this.readSessionWorkflowLifecycle(sessionId, dirs, signal))
+      } catch (error) {
+        if (!(error instanceof ApiError && error.code === 'WORKFLOW_HISTORY_INCOMPLETE')) throw error
+      }
       for (const run of runs.filter(candidate => candidate.sessionId === sessionId)) {
-        run.status = terminals.get(run.runId)?.status ?? 'running'
-        run.completedAgents = (await this.readJournal(dirs, run.runId)).results.size
+        signal?.throwIfAborted()
+        if (terminals) run.status = terminals.get(run.runId)?.status ?? 'running'
+        run.completedAgents = (await this.readJournal(dirs, run.runId, false, signal)).results.size
       }
     }
+    signal?.throwIfAborted()
     return runs
   }
 
@@ -807,6 +817,7 @@ class WorkflowService {
   /** Session artifact directories, including transcript-only workflow runs. */
   private async findSessionDirs(
     sessionId?: string,
+    signal?: AbortSignal,
   ): Promise<Array<{ sessionId: string; dir: string }>> {
     const projectsDir = this.projectsDir()
     let projects: string[]
@@ -818,6 +829,7 @@ class WorkflowService {
 
     const found = new Map<string, { sessionId: string; dir: string }>()
     for (const project of projects) {
+      signal?.throwIfAborted()
       const projectPath = path.join(projectsDir, project)
       let entries: string[]
       try {
@@ -834,6 +846,7 @@ class WorkflowService {
             entry.endsWith('.jsonl') ? [entry.slice(0, -'.jsonl'.length)] : [entry]
           )))]
       for (const candidate of candidates) {
+        signal?.throwIfAborted()
         const dir = path.join(projectPath, candidate)
         const transcriptPath = path.join(projectPath, `${candidate}.jsonl`)
         const hasArtifacts = await fs.stat(dir).then(stat => stat.isDirectory()).catch(() => false)
@@ -848,6 +861,7 @@ class WorkflowService {
   private async readSessionWorkflowLifecycle(
     sessionId: string,
     sessionDirs: Array<{ sessionId: string; dir: string }>,
+    signal?: AbortSignal,
   ): Promise<PersistedWorkflowLifecycle> {
     const lifecycle: PersistedWorkflowLifecycle = {
       launchesByRunId: new Map(),
@@ -869,6 +883,7 @@ class WorkflowService {
         continue
       }
       for (const entry of entries.filter(name => /^agent-.+\.jsonl$/.test(name))) {
+        signal?.throwIfAborted()
         const filePath = path.join(subagentsDir, entry)
         const modifiedAt = await fs.stat(filePath).then(stat => stat.mtimeMs).catch(() => 0)
         files.push({
@@ -887,7 +902,7 @@ class WorkflowService {
       seenPaths.add(file.filePath)
       let projection
       try {
-        projection = await readWorkflowTranscriptProjection(file.filePath)
+        projection = await readWorkflowTranscriptProjection(file.filePath, signal)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
         throw error
@@ -1007,6 +1022,7 @@ class WorkflowService {
     sessions: SessionDir[],
     runId: string,
     includeValues = false,
+    signal?: AbortSignal,
   ): Promise<WorkflowJournalState> {
     const state: WorkflowJournalState = {
       results: new Map(),
@@ -1015,10 +1031,12 @@ class WorkflowService {
     }
     for (const session of sessions) {
       const journalPath = path.join(session.dir, 'subagents', 'workflows', runId, 'journal.jsonl')
-      const stream = createReadStream(journalPath, { encoding: 'utf8' })
+      signal?.throwIfAborted()
+      const stream = createReadStream(journalPath, { encoding: 'utf8', signal })
       const lines = createInterface({ input: stream, crlfDelay: Infinity })
       try {
         for await (const line of lines) {
+          signal?.throwIfAborted()
           let entry: unknown
           try {
             entry = JSON.parse(line)
@@ -1041,6 +1059,7 @@ class WorkflowService {
           })
         }
       } catch (error) {
+        signal?.throwIfAborted()
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       } finally {
         lines.close()
