@@ -496,6 +496,16 @@ export type DesktopPublicAccessStatus = Omit<DesktopPublicAccessConfiguration, '
 
 export type DesktopLaunchAtLogin = { enabled: boolean; hidden: boolean }
 
+export type BrowserWindowTarget = {
+  hostId: string
+  sessionId: string
+  turnId: string
+  messageId: string
+  runId: string
+  tabId: string
+  driver: 'system' | 'builtin'
+}
+
 export type DesktopHost = {
   remoteHosts?: import('./remoteHosts').RemoteHostsBridge
   configImport: {
@@ -573,6 +583,10 @@ export type DesktopHost = {
     openPath(path: string): Promise<void>
     /** Reveal a file in its folder without opening it. */
     showItemInFolder(path: string): Promise<void>
+  }
+  browserWindow?: {
+    open(target: BrowserWindowTarget): Promise<void>
+    target(): Promise<BrowserWindowTarget>
   }
   themeWindow?: { open(): Promise<void> }
   trace?: {

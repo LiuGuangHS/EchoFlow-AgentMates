@@ -85,6 +85,44 @@ describe('desktop bootstrap', () => {
     }
   })
 
+  it('boots a viewer without a workspace writer and streams its authenticated target after health', async () => {
+    const { isPrimaryWorkspaceWindow, bootstrapDesktopApp } = await import('./main')
+    const { getBaseUrl, setAuthToken, setBaseUrl } = await import('./api/client')
+    const server = getBaseUrl()
+    const previous = window.desktopHost
+    const url = location.href
+    const target = {
+      hostId: 'local', sessionId: 'a/b', turnId: 't', messageId: 'm', runId: 'r', tabId: 'tab', driver: 'builtin',
+    } as const
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ status: 'ok' }))
+      .mockResolvedValue(new Response(null, { status: 403 }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      history.replaceState(null, '', '?browserWindow=1')
+      expect(isPrimaryWorkspaceWindow()).toBe(true)
+      window.desktopHost = {
+        ...browserHost, kind: 'electron', isDesktop: true,
+        browserWindow: { open: vi.fn(), target: async () => target },
+        runtime: { ...browserHost.runtime, getServerUrl: async () => 'http://127.0.0.1:32123', getLocalAccessToken: async () => 'fixture' },
+      }
+      expect(isPrimaryWorkspaceWindow()).toBe(false)
+      const root = document.body.appendChild(document.createElement('div'))
+      await act(async () => { await bootstrapDesktopApp(root) })
+      expect(await screen.findByRole('main')).toBeVisible()
+      expect(screen.queryByText('Auto boot app')).toBeNull()
+      expect(fetch).toHaveBeenLastCalledWith('http://127.0.0.1:32123/api/sessions/a%2Fb/workspace/browser?tabId=tab&runId=r',
+        expect.objectContaining({ headers: { Authorization: 'Bearer fixture', Accept: 'text/event-stream' } }))
+    } finally {
+      vi.unstubAllGlobals()
+      window.desktopHost = previous
+      history.replaceState(null, '', url)
+      await act(async () => {
+        setAuthToken(null)
+        setBaseUrl(server)
+      })
+    }
+  })
+
   it('surfaces bootstrap failures in the root element', async () => {
     const { bootstrapDesktopApp } = await import('./main')
     const root = document.createElement('div')

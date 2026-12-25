@@ -16,6 +16,15 @@ const booleanPayload: Validator = value => typeof value === 'boolean'
 const hasOnlyKeys = (value: Record<string, unknown>, allowedKeys: string[]) =>
   Object.keys(value).every(key => allowedKeys.includes(key))
 
+const browserIds = ['sessionId', 'turnId', 'messageId', 'runId', 'tabId']
+const browserTarget: Validator = value =>
+  isRecord(value) && hasOnlyKeys(value, ['hostId', 'driver', ...browserIds]) &&
+  value.hostId === 'local' && (value.driver === 'builtin' || value.driver === 'system') &&
+  browserIds.every(key => {
+    const id = value[key]
+    return typeof id === 'string' && id.length <= 512 && !!id.trim() && !/[\u0000-\u001f\u007f]/.test(id)
+  })
+
 const migrationPrepare: Validator = value =>
   isRecord(value)
   && hasOnlyKeys(value, ['targetDir'])
@@ -526,6 +535,8 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.runtimeAntigravity]: antigravityRequest,
   [ELECTRON_IPC_CHANNELS.shellShowItemInFolder]: stringPayload,
   [ELECTRON_IPC_CHANNELS.traceOpenWindow]: stringPayload,
+  [ELECTRON_IPC_CHANNELS.browserOpenWindow]: browserTarget,
+  [ELECTRON_IPC_CHANNELS.browserWindowTarget]: noPayload,
   [ELECTRON_IPC_CHANNELS.themeOpenWindow]: noPayload,
   [ELECTRON_IPC_CHANNELS.deepSeekHarnessGetStatus]: noPayload,
   [ELECTRON_IPC_CHANNELS.deepSeekHarnessStart]: noPayload,

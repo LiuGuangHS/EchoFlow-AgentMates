@@ -38,7 +38,11 @@ export function isPetWindowLocation(search = window.location.search): boolean {
  * window's state with whatever it hydrated at open time.
  */
 export function isPrimaryWorkspaceWindow(search = window.location.search): boolean {
-  return !isPetWindowLocation(search) && !isThemeWindowLocation(search)
+  return !isPetWindowLocation(search) && !isThemeWindowLocation(search) && !isBrowserWindowLocation(search)
+}
+
+function isBrowserWindowLocation(search = window.location.search) {
+  return getDesktopHost().isDesktop && new URLSearchParams(search).get('browserWindow') === '1'
 }
 
 function isThemeWindowLocation(search = window.location.search) {
@@ -50,7 +54,9 @@ function loadDesktopBootstrapModules() {
     ? import('./features/pets/PetApp').then(({ PetApp }) => ({ App: PetApp }))
     : isThemeWindowLocation()
       ? import('./features/theme/ThemeWindow').then(({ ThemeWindow }) => ({ App: ThemeWindow }))
-      : import('./App')
+      : isBrowserWindowLocation()
+        ? import('./components/workspace/BrowserWindow').then(({ BrowserWindow }) => ({ App: BrowserWindow }))
+        : import('./App')
   return Promise.all([
     appModule,
     import('./components/ErrorBoundary'),
@@ -97,9 +103,11 @@ export async function bootstrapDesktopApp(
   }
 }
 
-runDesktopPersistenceMigrations()
-initializeChatAppearance()
-initializeOpenTargetPreferences()
+if (!isBrowserWindowLocation()) {
+  runDesktopPersistenceMigrations()
+  initializeChatAppearance()
+  initializeOpenTargetPreferences()
+}
 // Strictly after the migrations: the hydrator trusts the shape the migration
 // step just normalized rather than re-validating a possibly future schema.
 if (isPrimaryWorkspaceWindow()) initWorkspacePersistence()

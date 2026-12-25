@@ -30,6 +30,31 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+it('pins one non-modal viewer, seeks a recorded action and masks disconnected controls', () => {
+  render(<BrowserActivityCard activity={newest} liveRunId="r" />)
+  fireEvent.click(button('pin'))
+  const [, signal, update] = watch.mock.calls[0]!
+  act(() => update({ events: replay, connected: true, canControl: true }))
+  expect(screen.getByRole('complementary')).toBeVisible()
+  fireEvent.click(screen.getByText('trail'))
+  fireEvent.click(button('#2 click'))
+  expect(screen.queryByRole('button', { name: 'takeover' })).toBeNull()
+  fireEvent.click(button('live'))
+  act(() => update({ events: replay, connected: false, canControl: false, reconnecting: true }))
+  expect(screen.getByText('reconnecting')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'takeover' })).toBeNull()
+  fireEvent.click(button('close'))
+  expect(signal.aborted).toBe(true)
+  expect(button('pin')).toHaveFocus()
+})
+
+it('identifies an expired recording without opening a stream', () => {
+  render(<BrowserActivityCard activity={newest} replay={[]} />)
+  fireEvent.click(button('replay'))
+  expect(screen.getByText('expired')).toBeVisible()
+  expect(watch).not.toHaveBeenCalled()
+})
+
 it('collapses screenshots and the optional summary, associates the message, and plays archived frames read-only', () => {
   vi.useFakeTimers()
   const message = vi.fn()

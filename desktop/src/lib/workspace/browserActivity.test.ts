@@ -29,6 +29,66 @@ function feed() {
   return { send, fetch, cancel }
 }
 
+it('expires the handshake, renews only the GET and blocks a previous viewer through recovery', async () => {
+  vi.useFakeTimers()
+  const first = feed()
+  const second = feed()
+  const owner = new AbortController()
+  const update = vi.fn()
+  const fetch = vi.fn()
+    .mockImplementationOnce((_, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))))
+    .mockResolvedValueOnce(await first.fetch())
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(await second.fetch())
+  vi.stubGlobal('fetch', fetch)
+  const done = watchBrowserActivity(activity, owner.signal, update, true)
+  const last = () => update.mock.calls[update.mock.calls.length - 1]![0]
+  await vi.advanceTimersByTimeAsync(6500)
+  expect(last().reconnecting).toBe(true)
+  const frame = { ...activity, state: 'paused', documentId: 1, action: 'frame', image: 'YWJj' }
+  const history = { type: 'history', viewerId: 'one', canControl: true, events: [frame] }
+  first.send(history)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(last().canControl).toBe(false)
+  const packet = { type: 'event', canInput: true, canControl: true, event: { ...frame, sequence: 2 } }
+  first.send(packet)
+  await vi.advanceTimersByTimeAsync(0)
+  const old = last().events[1]
+  await sendBrowserInput(old, { kind: 'click', x: 0.1, y: 0.2 }, owner.signal)
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(first.cancel).toHaveBeenCalledOnce()
+  expect(last()).toMatchObject({ connected: false, canControl: false, reconnecting: true })
+  await expect(controlBrowserTab(old, 'resume', owner.signal)).rejects.toThrow()
+  await vi.advanceTimersByTimeAsync(500)
+  second.send({ ...history, viewerId: 'two' })
+  second.send(packet)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(last().canInput).toBe(true)
+  await expect(sendBrowserInput(old, { kind: 'text', text: 'old' }, owner.signal)).rejects.toThrow()
+  second.send({ type: 'revoked' })
+  await done
+  expect(last().events).toEqual([])
+  expect(fetch.mock.calls.map(call => call[1].method ?? 'GET')).toEqual(['GET', 'GET', 'POST', 'GET'])
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('does not extend first frame timeout on history or heartbeat and cancels backoff on host change', async () => {
+  vi.useFakeTimers()
+  const { send, fetch, cancel } = feed()
+  const update = vi.fn()
+  const done = watchBrowserActivity(activity, new AbortController().signal, update, true)
+  await vi.advanceTimersByTimeAsync(5000)
+  send({ type: 'history', events: [activity] })
+  send({ type: 'heartbeat' })
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(cancel).toHaveBeenCalledOnce()
+  endConnection()
+  await done
+  expect(update).toHaveBeenLastCalledWith(expect.objectContaining({ events: [] }))
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
 it('reads a scoped replay without granting control and respects an expired history', async () => {
   const frame = { ...activity, action: 'frame', image: 'YWJj', sequence: 2 }
   const fetch = vi.fn()

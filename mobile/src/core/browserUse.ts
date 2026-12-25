@@ -160,6 +160,11 @@ export const initialBrowserView = (): BrowserView => ({ phase: 'loading', frames
 /** One subscription and at most one control request, owned by this screen and connection. */
 export class BrowserViewer {
   private readonly controller = new AbortController()
+  private stream = new AbortController()
+  private deadline?: ReturnType<typeof setTimeout>
+  private retries = 0
+  private waitingForFrame = false
+  private allowed = false
   private view = initialBrowserView()
   private started = false
   private viewerId?: string
@@ -192,8 +197,13 @@ export class BrowserViewer {
     else this.finish('interrupted')
   }
 
+  private armDeadline() {
+    clearTimeout(this.deadline)
+    this.deadline = setTimeout(() => this.stream.abort(), 6000)
+  }
+
   private receive(value: unknown) {
-    if (this.controller.signal.aborted || !value || typeof value !== 'object') return false
+    if (this.stream.signal.aborted || !value || typeof value !== 'object') return false
     const data = value as Record<string, unknown>
     if (data.type === 'heartbeat') return true
     if (data.type === 'revoked') {
@@ -212,7 +222,14 @@ export class BrowserViewer {
       this.viewerId = data.viewerId
     }
     // Legacy streams announce control only in history. New streams scope input to one live viewer.
-    const canControl = data.canControl === undefined && !this.viewerId ? this.view.canControl : data.canControl === true
+    if (!history && current.action === 'frame' && current.image) {
+      this.armDeadline()
+      this.retries = 0
+      this.waitingForFrame = false
+    }
+    if (current.action === 'gap' || current.action === 'changed') this.waitingForFrame = true
+    if (this.viewerId || data.canControl !== undefined) this.allowed = data.canControl === true
+    const canControl = this.allowed && !this.waitingForFrame
     const canInput = !!this.viewerId && !history && canControl && data.canInput === true &&
       current.state === 'paused' && current.action === 'frame' && !!current.image && current.documentId !== undefined
     if (canInput) this.frameReceivedAt = Date.now()
@@ -242,15 +259,45 @@ export class BrowserViewer {
         if (!signal.aborted) this.show({ phase: 'replay', frames: appendFrames(this.target, [], data), canControl: false })
         return
       }
-      await this.client.events(path, signal, body => readEvents(body, signal, value => this.receive(value)))
-      if (!signal.aborted) this.finish('interrupted')
+      while (!signal.aborted) {
+        const stream = this.stream
+        this.armDeadline()
+        try {
+          await this.client.events(path, stream.signal, body => readEvents(body, stream.signal, value => this.receive(value)))
+        } catch (error) {
+          if (!stream.signal.aborted && error instanceof ApiError && error.status > 0 &&
+              error.status < 500 && error.status !== 429) throw error
+        } finally {
+          clearTimeout(this.deadline)
+          clearTimeout(this.controlTimeout)
+          stream.abort()
+        }
+        if (signal.aborted) return
+        if (this.retries >= 3) return this.finish('interrupted')
+        this.viewerId = undefined
+        this.awaitingRevision = undefined
+        this.waitingForFrame = true
+        this.allowed = false
+        this.show(initialBrowserView())
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer)
+            signal.removeEventListener('abort', finish)
+            resolve()
+          }
+          const timer = setTimeout(finish, 500 * 2 ** this.retries++)
+          if (signal.aborted) finish()
+          else signal.addEventListener('abort', finish)
+        })
+        if (!signal.aborted) this.stream = new AbortController()
+      }
     } catch (error) {
       if (!signal.aborted) this.failed(error)
     }
   }
 
   async control(action: Action, revision: number) {
-    const { signal } = this.controller
+    const { signal } = this.stream
     const current = this.view.frames.at(-1)
     if (signal.aborted || this.view.phase !== 'live' || this.view.pending || !this.view.canControl ||
         !current || current.revision !== revision || current.state !== (action === 'resume' ? 'paused' : 'active') ||
@@ -274,10 +321,10 @@ export class BrowserViewer {
   }
 
   async input(frame: BrowserFrame, input: BrowserManualInput): Promise<boolean> {
-    const { signal } = this.controller
+    const { signal } = this.stream
     if (signal.aborted || !this.viewerId || this.view.phase !== 'live' || this.view.pending ||
         !this.view.canInput || this.view.frames.at(-1) !== frame) return false
-    if (Date.now() - this.frameReceivedAt > 6000) {
+    if (Date.now() - this.frameReceivedAt >= 6000) {
       this.show({ ...this.view, canInput: false, inputIssue: '画面已过期，请等待新画面。' })
       return false
     }
@@ -301,7 +348,9 @@ export class BrowserViewer {
   }
 
   dispose() {
+    clearTimeout(this.deadline)
     clearTimeout(this.controlTimeout)
+    this.stream.abort()
     this.controller.abort()
   }
 }
