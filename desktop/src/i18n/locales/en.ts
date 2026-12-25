@@ -495,6 +495,15 @@ export const en = {
 
 
   "delegation.paused": "Paused",
+  "delegation.worktree.label": "Worktree",
+  "delegation.worktree.create": "Default (new worktree for Git projects)",
+  "delegation.worktree.locked": "Locked",
+  "delegation.worktree.occupied": "In use by another task or session",
+  "delegation.worktree.dirty": "Uncommitted changes",
+  "delegation.worktree.unavailable": "Cannot verify this worktree",
+  "delegation.worktree.changed": "Worktree changed. Select it again.",
+  "delegation.worktree.loadFailed": "Could not load worktrees",
+  "delegation.worktree.refresh": "Refresh worktrees",
   "delegation.conflict": "This assignment changed in another window. Reload before confirming.",
   "delegation.reload": "Reload assignment",
   "delegation.active": "Running",

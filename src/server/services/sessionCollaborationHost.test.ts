@@ -744,6 +744,9 @@ for (const savedMode of ['plan', undefined]) {
       expect(metadata).toHaveBeenCalledWith('child', expect.objectContaining({
         permissionMode: savedMode ?? 'default', runtimeProviderId: 'replacement', runtimeModelId: 'shared-model',
       }))
+      spyOn(repository, 'getRepositoryContext').mockResolvedValue({ state: 'ok' } as never)
+      await service.create('source', { prompt: 'New checkout', requestId: 'isolated', runtime: replacement })
+      expect(create).toHaveBeenLastCalledWith(directory, { worktree: true }, savedMode ?? 'default')
     } finally {
       dispose(); handler.__resetWebSocketHandlerStateForTests(); mock.restore()
       if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR

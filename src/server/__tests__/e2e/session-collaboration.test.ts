@@ -1,5 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
-import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -130,7 +132,65 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
     const preserved = await tool('read', { sessionId: children[0].sessionId, limit: 10 })
     expect(JSON.stringify(preserved)).toContain('Review alpha')
     expect(JSON.stringify(preserved)).toContain('/clear')
+    const git = (...args: string[]) => promisify(execFile)('git', args, { cwd: workDir })
+    await git('init', '--quiet', '--initial-branch=main')
+    const existing = join(await realpath(home), 'user checkout')
+    await git('worktree', 'add', '--orphan', '-b', 'existing', existing)
+    const review = `/api/session-collaboration/${root.sessionId}`
+    const candidates = () => api(review + '/worktrees')
+    const [candidate] = (await candidates()).worktrees
+    expect(candidate).toMatchObject({ path: existing, branch: 'existing', available: true })
+    const proposal = await tool('create', { requestId: 'reuse', prompt: 'Review existing checkout' })
+    const route = review + '/batches/' + encodeURIComponent(proposal.id)
+    const selection = { id: proposal.sessions[0].id, runtime: proposal.sessions[0].runtime,
+      worktreePath: existing, worktreeRevision: candidate.revision }
+    const update = (worktreePath: string) => api(route + '/update', {
+      expectedRevision: proposal.revision, selections: [{ ...selection, worktreePath }],
+    })
+    await expect(tool('create', { requestId: 'forged', prompt: 'Skip review', worktreePath: existing })).rejects.toThrow('400')
+    await expect(update(workDir)).rejects.toThrow('409')
+    await expect(update(home)).rejects.toThrow('409')
+    const foreign = join(home, 'other-repository')
+    await git('init', '--quiet', foreign)
+    await expect(update(foreign)).rejects.toThrow('409')
+    const cancelProposal = await tool('create', { requestId: 'cancel-reuse', prompt: 'Cancel this review' })
+    const cancelRoute = review + '/batches/' + encodeURIComponent(cancelProposal.id)
+    const pending = await api(cancelRoute + '/update', { expectedRevision: cancelProposal.revision, selections: [selection] })
+    await api(cancelRoute + '/cancel', { expectedRevision: pending.revision })
+    expect((await candidates()).worktrees[0].available).toBe(true)
+    await git('worktree', 'lock', existing)
+    await expect(update(existing)).rejects.toThrow('409')
+    await git('worktree', 'unlock', existing)
+    const file = join(existing, 'keep.txt')
+    await writeFile(file, 'user data')
+    expect((await candidates()).worktrees[0]).toMatchObject({ available: false, reason: 'dirty' })
+    await expect(update(existing)).rejects.toThrow('409')
+    await git('-C', existing, 'add', 'keep.txt')
+    await expect(update(existing)).rejects.toThrow('409')
+    await git('-C', existing, 'rm', '--cached', 'keep.txt')
+    await rm(file)
+    const saved = await update(existing)
+    expect(saved.sessions[0]).toMatchObject({ worktreePath: existing, worktreeRevision: candidate.revision })
+    expect((await candidates()).worktrees[0].reason).toBe('occupied')
+    const ownCandidates = await api(review + '/worktrees?batchId=' + encodeURIComponent(saved.id))
+    expect(ownCandidates.worktrees[0]).toMatchObject({ path: existing, available: true })
+    await expect(api(review + '/worktrees?batchId=unknown')).rejects.toThrow('404')
+    await writeFile(file, 'user data')
+    await expect(api(route + '/confirm', { expectedRevision: saved.revision })).rejects.toThrow('409')
+    expect(await readFile(file, 'utf8')).toBe('user data')
+    await rm(file)
+    const before = (await git('worktree', 'list', '--porcelain')).stdout
+    await api(route + '/confirm', { expectedRevision: saved.revision })
+    const launched = await eventually(() => api(review + '/delegation'),
+      value => value.batches.some((item: any) => item.id === proposal.id && item.state === 'launched'), 'reused checkout launch')
+    const child = launched.batches.find((item: any) => item.id === proposal.id).sessions[0]
+    await eventually(async () => conversationService.getSessionWorkDir(child.sessionId), value => value === existing, 'child checkout')
+    expect((await candidates()).worktrees[0]).toMatchObject({ available: false, reason: 'occupied' })
+    expect((await api(route + '/confirm', { expectedRevision: saved.revision })).sessions[0].sessionId).toBe(child.sessionId)
+    expect((await git('worktree', 'list', '--porcelain')).stdout).toBe(before)
+    await writeFile(file, 'keep after stop')
     await api(`/api/session-collaboration/${root.sessionId}/stop`, {})
+    expect(await readFile(file, 'utf8')).toBe('keep after stop')
     const stopped = await api(groupPath)
     expect(stopped.members.every((member: any) => member.stopped)).toBe(true)
     expect(events.some(event => event.type === 'system_notification' && event.subtype === 'session_collaboration_updated')).toBe(true)
