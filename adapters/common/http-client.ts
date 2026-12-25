@@ -258,7 +258,7 @@ export class AdapterHttpClient {
   async matchProjectWithScope(query: string): Promise<ProjectMatch> {
     query = query.trim()
     if (!query) return { issue: 'missing' }
-    const pathResult = inspectProjectPath(query)
+    const pathResult = inspectProjectPath(query, this.allowedProjectRoots)
     if (pathResult.realPath || pathResult.issue) {
       if (!this.allowedProjectRoots.length) return { issue: 'no_allowed_roots' }
       if (pathResult.issue) return { issue: pathResult.issue }
@@ -536,10 +536,10 @@ function isPathWithinAllowedRoots(target: string, roots: string[]): boolean {
 
 type ProjectPathResult = {
   realPath?: string
-  issue?: 'path_not_found' | 'not_directory' | 'invalid_path'
+  issue?: 'path_not_found' | 'not_directory' | 'invalid_path' | 'outside'
 }
 
-function inspectProjectPath(query: string): ProjectPathResult {
+function inspectProjectPath(query: string, roots?: string[]): ProjectPathResult {
   const trimmed = query.trim()
   if (!trimmed) return {}
 
@@ -552,12 +552,26 @@ function inspectProjectPath(query: string): ProjectPathResult {
   if (!path.isAbsolute(expanded) && !isWindowsAbsolutePath(expanded)) {
     return isPathLikeQuery(trimmed) ? { issue: 'invalid_path' } : {}
   }
+  if (!path.isAbsolute(expanded) || expanded.includes('\0')) return { issue: 'invalid_path' }
 
   try {
     const realPath = fs.realpathSync(expanded)
+    if (roots && !isPathWithinAllowedRoots(realPath, roots)) return { issue: 'outside' }
     if (!fs.statSync(realPath).isDirectory()) return { issue: 'not_directory' }
     return { realPath }
   } catch {
+    if (roots) {
+      let parent = path.dirname(expanded)
+      while (true) {
+        try {
+          if (!isPathWithinAllowedRoots(fs.realpathSync(parent), roots)) return { issue: 'outside' }
+          break
+        } catch {
+          if (path.dirname(parent) === parent) return { issue: 'outside' }
+          parent = path.dirname(parent)
+        }
+      }
+    }
     return { issue: 'path_not_found' }
   }
 }

@@ -250,6 +250,10 @@ describe('AdapterHttpClient', () => {
       await expect(client.matchProjectWithScope(aliasPath)).resolves.toEqual({
         issue: 'outside',
       })
+      fs.writeFileSync(path.join(outsideDir, 'private.txt'), 'fixture')
+      for (const name of ['private.txt', 'missing']) {
+        await expect(client.matchProjectWithScope(path.join(aliasPath, name))).resolves.toEqual({ issue: 'outside' })
+      }
       await expect(client.matchProjectWithScope(projectDir)).resolves.toMatchObject({
         project: { realPath: fs.realpathSync(projectDir) },
       })
