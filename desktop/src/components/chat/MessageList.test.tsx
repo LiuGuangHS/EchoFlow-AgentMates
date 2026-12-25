@@ -2875,6 +2875,41 @@ describe('MessageList nested tool calls', () => {
     expect(group.toolCalls.map((toolCall) => toolCall.toolUseId)).toEqual(['read-1', 'bash-1'])
   })
 
+  it('keeps post-tool feedback through text start until the next visible delta', () => {
+    vi.useFakeTimers()
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const store = useChatStore.getState()
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'content_start', blockType: 'tool_use', toolName: 'Bash', toolUseId: 'gap',
+      })
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'tool_use_complete', toolName: 'Bash', toolUseId: 'gap', input: { command: 'pwd' },
+      })
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'tool_result', toolUseId: 'gap', content: '/tmp', isError: false,
+      })
+    })
+    expect(screen.getByTestId('turn-status-indicator').getAttribute('role')).toBe('status')
+
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, { type: 'content_start', blockType: 'text' })
+    })
+    expect(screen.queryAllByTestId('turn-status-indicator')).toHaveLength(1)
+    expect(screen.getByTestId('activity-group').querySelector('[data-tool-status="done"]')).toBeTruthy()
+
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, { type: 'content_delta', text: 'Directory confirmed' })
+      vi.advanceTimersByTime(60)
+    })
+    expect(screen.getByText('Directory confirmed')).toBeTruthy()
+    expect(screen.getByTestId('live-ttft')).toBeTruthy()
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'idle' })
+    })
+    expect(screen.queryByTestId('turn-status-indicator')).toBeNull()
+  })
+
   it('keeps a completed tool group visibly live while post-tool thinking streams', () => {
     render(<MessageList sessionId={ACTIVE_TAB} />)
 

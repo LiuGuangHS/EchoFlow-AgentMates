@@ -3176,6 +3176,10 @@ export function MessageList({
     [renderItems, turnChangeCards],
   )
   const hasTrailingStreamingItem = streamingText.trim().length > 0
+  const tail = renderItems[renderItems.length - 1]
+  const waitingForPostToolText = chatState === 'streaming' && !hasTrailingStreamingItem &&
+    !activeThinkingId && tail?.kind === 'tool_group' &&
+    tail.toolCalls.every(tool => toolResultMap.has(tool.toolUseId))
   const turnRailPositions = useMemo(
     () => buildTurnRailPositions(renderItems, { hasTrailingStreamingItem }),
     [renderItems, hasTrailingStreamingItem],
@@ -3187,6 +3191,7 @@ export function MessageList({
   const showsTurnStatusLine = hasApiRetry
     || hasStreamingFallback
     || isPreparingTurn
+    || waitingForPostToolText
     || chatState === 'tool_executing'
     || (chatState === 'thinking' && !activeThinkingId)
     || (!isDirectAgentSession && sessionState?.liveGeneration?.firstAt !== undefined &&
