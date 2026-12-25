@@ -31,6 +31,26 @@ describe('Connectors', () => {
     expect(screen.getByRole('button', { name: 'connectors.action.remove' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'connectors.revokeOAuth' })).not.toBeInTheDocument()
   })
+  it('limits business APIs to public HTTPS with anonymous or Bearer access', async () => {
+    mocks.session = 'active-session'
+    render(<Connectors />)
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.custom.add' }))
+    fireEvent.change(screen.getByLabelText('settings.mcp.form.name'), { target: { value: 'Orders' } })
+    fireEvent.change(screen.getByLabelText('settings.mcp.form.transport'), { target: { value: 'json' } })
+    expect(screen.getByText('connectors.custom.jsonHint')).toBeVisible()
+    expect(screen.queryByRole('option', { name: 'OAuth' })).toBeNull()
+    expect(screen.getByLabelText('connectors.custom.auth')).toHaveValue('none')
+    const url = screen.getByLabelText('settings.mcp.form.url')
+    fireEvent.change(url, { target: { value: 'https://localhost/' } })
+    expect(screen.getByRole('button', { name: 'common.add' })).toBeDisabled()
+    fireEvent.change(url, { target: { value: 'https://orders.example/recent' } })
+    fireEvent.change(screen.getByLabelText('connectors.custom.auth'), { target: { value: 'api-key' } })
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'common.add' })))
+    expect(perform).toHaveBeenCalledWith(expect.stringMatching(/^custom-[a-f0-9]{24}$/), 'prepare', {
+      custom: { name: 'Orders', endpoint: 'https://orders.example/recent', transport: 'json' },
+      authMode: 'api-key', sessionId: 'active-session',
+    })
+  })
   it('adds a custom connector from the market with an explicit authentication choice and session', async () => {
     mocks.session = 'active-session'
     render(<Connectors />)
