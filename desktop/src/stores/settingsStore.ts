@@ -6,6 +6,7 @@ import { h5AccessApi } from '../api/h5Access'
 import { tracesApi } from '../api/traces'
 import { DEFAULT_TERMINAL_FONT_SIZE, normalizeTerminalFontSize } from '../lib/terminalTheme'
 import {
+  isAutoCompactPercent,
   isMaxConcurrentSubagents,
   type AppMode,
   type AppModeConfig,
@@ -72,6 +73,7 @@ type SettingsStore = {
   nextPromptSuggestionsEnabled: boolean
   leanModeEnabled: boolean
   agentTeamsEnabled: boolean
+  autoCompactPercent: number | null
   maxConcurrentSubagents: number | null
   autoDreamEnabled: boolean
   autoQuestion: AutoQuestionSettings
@@ -123,6 +125,7 @@ type SettingsStore = {
   setNextPromptSuggestionsEnabled: (enabled: boolean) => Promise<void>
   setLeanModeEnabled: (enabled: boolean) => Promise<void>
   setAgentTeamsEnabled: (enabled: boolean) => Promise<void>
+  setAutoCompactPercent: (value: number | null) => Promise<void>
   setMaxConcurrentSubagents: (value: number | null) => Promise<void>
   setAutoDreamEnabled: (enabled: boolean) => Promise<void>
   setAutoQuestion: (settings: AutoQuestionSettings) => Promise<void>
@@ -224,6 +227,8 @@ applyDocumentLocale(initialLocale)
 let leanModeSaveVersion = 0
 let leanModePendingSaves = 0
 let leanModeSaveQueue: Promise<void> = Promise.resolve()
+let compactSaveQueue: Promise<void> = Promise.resolve()
+let compactSaveVersion = 0
 let autoQuestionUpdateQueue: Promise<unknown> = Promise.resolve()
 
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
@@ -235,6 +240,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   nextPromptSuggestionsEnabled: false,
   leanModeEnabled: false,
   agentTeamsEnabled: true,
+  autoCompactPercent: null,
   maxConcurrentSubagents: null,
   autoDreamEnabled: false,
   autoQuestion: DEFAULT_AUTO_QUESTION_SETTINGS,
@@ -282,6 +288,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   fetchAll: async () => {
+    const compactVersionAtStart = compactSaveVersion
     const leanModeVersionAtStart = leanModeSaveVersion
     const leanModePendingAtStart = leanModePendingSaves > 0
     const autoUpdateVersionAtStart = autoUpdateSaveVersion
@@ -333,6 +340,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         leanModeEnabled: !leanModePendingAtStart && leanModePendingSaves === 0 && leanModeVersionAtStart === leanModeSaveVersion
           ? userSettings.leanModeEnabled === true : get().leanModeEnabled,
         agentTeamsEnabled: userSettings.agentTeamsEnabled !== false,
+        autoCompactPercent: compactVersionAtStart !== compactSaveVersion
+          ? get().autoCompactPercent
+          : isAutoCompactPercent(userSettings.autoCompactPercent) ? userSettings.autoCompactPercent : null,
         // 读取时升级：旧设置或非法值归一为不限，不改写用户 JSON。
         maxConcurrentSubagents: isMaxConcurrentSubagents(userSettings.maxConcurrentSubagents)
           ? userSettings.maxConcurrentSubagents
@@ -459,6 +469,17 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       set({ agentTeamsEnabled: prev })
       throw error
     }
+  },
+
+  setAutoCompactPercent: async (value) => {
+    if (!isAutoCompactPercent(value)) throw new RangeError('Invalid autoCompactPercent')
+    const save = compactSaveQueue.then(async () => {
+      await settingsApi.updateUser({ autoCompactPercent: value })
+      compactSaveVersion += 1
+      set({ autoCompactPercent: value })
+    })
+    compactSaveQueue = save.catch(() => {})
+    await save
   },
 
   setMaxConcurrentSubagents: async (value) => {

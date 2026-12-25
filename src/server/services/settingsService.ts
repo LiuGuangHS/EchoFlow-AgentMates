@@ -230,6 +230,12 @@ export class SettingsService {
     if (Object.hasOwn(settings, 'agentTeamsEnabled') && typeof settings.agentTeamsEnabled !== 'boolean') {
       throw ApiError.badRequest('agentTeamsEnabled must be a boolean')
     }
+    if (Object.hasOwn(settings, 'autoCompactPercent')) {
+      const value = settings.autoCompactPercent
+      if (value !== null && !(typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100)) {
+        throw ApiError.badRequest('autoCompactPercent must be null or an integer from 1 to 100')
+      }
+    }
     if (Object.hasOwn(settings, 'maxConcurrentSubagents')) {
       const value = settings.maxConcurrentSubagents
       if (value !== null && !(typeof value === 'number' && Number.isSafeInteger(value) && value > 0)) {

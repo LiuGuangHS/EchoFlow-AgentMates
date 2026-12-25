@@ -31,7 +31,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
 import { PermissionModeSelector } from '../../components/controls/PermissionModeSelector'
 import { ReasoningEffortPopover } from '../../components/controls/ReasoningEffortPopover'
-import { isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../../types/settings'
+import { isAutoCompactPercent, isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../../types/settings'
 import { useTheme } from '@/features/theme/useTheme'
 import { WorkbenchSettings } from './WorkbenchSettings'
 import { ThemeSettings } from './ThemeSettings'
@@ -99,6 +99,8 @@ export function GeneralSettings() {
     setNextPromptSuggestionsEnabled,
     agentTeamsEnabled,
     setAgentTeamsEnabled,
+    autoCompactPercent,
+    setAutoCompactPercent,
     maxConcurrentSubagents,
     setMaxConcurrentSubagents,
     permissionMode,
@@ -159,6 +161,9 @@ export function GeneralSettings() {
   const [autoDreamActionRunning, setAutoDreamActionRunning] = useState(false)
   const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
+  const [compactDraft, setCompactDraft] = useState<string | null>(null)
+  const [compactSaving, setCompactSaving] = useState(false)
+  const [compactError, setCompactError] = useState<'Invalid' | 'SaveFailed' | null>(null)
   const [subagentLimitInput, setSubagentLimitInput] = useState(String(maxConcurrentSubagents ?? ''))
   const [subagentLimitSaving, setSubagentLimitSaving] = useState(false)
   const [subagentLimitError, setSubagentLimitError] = useState<string | null>(null)
@@ -231,6 +236,26 @@ export function GeneralSettings() {
   useEffect(() => {
     setSubagentLimitInput(String(maxConcurrentSubagents ?? ''))
   }, [maxConcurrentSubagents])
+
+  async function saveCompactPercent() {
+    if (compactDraft === null) return
+    const input = compactDraft.trim()
+    const value = input === '' ? null : Number(input)
+    if (!/^\d*$/.test(input) || !isAutoCompactPercent(value)) {
+      setCompactError('Invalid')
+      return
+    }
+    setCompactSaving(true)
+    try {
+      await setAutoCompactPercent(value)
+      setCompactDraft(null)
+      setCompactError(null)
+    } catch {
+      setCompactError('SaveFailed')
+    } finally {
+      setCompactSaving(false)
+    }
+  }
 
   async function handleSubagentLimitSave() {
     const input = subagentLimitInput.trim()
@@ -998,6 +1023,35 @@ export function GeneralSettings() {
             checked={thinkingEnabled}
             onChange={(enabled) => void setThinkingEnabled(enabled)}
           />
+          <SettingsRow
+            title={t('settings.general.autoCompactPercentTitle')}
+            description={t('settings.general.autoCompactPercentDescription')}
+            data-testid="auto-compact-percent"
+          >
+            <Input
+              type="text"
+              inputMode="numeric"
+              size="md"
+              containerClassName="w-[120px]"
+              aria-label={t('settings.general.autoCompactPercentTitle')}
+              placeholder={t('settings.general.autoCompactPercentDefault')}
+              value={compactDraft ?? String(autoCompactPercent ?? '')}
+              disabled={compactSaving}
+              error={compactError ? t(`settings.general.autoCompactPercent${compactError}`) : undefined}
+              onChange={(event) => {
+                setCompactDraft(event.target.value)
+                setCompactError(null)
+              }}
+            />
+            <Button
+              variant="secondary"
+              size="base"
+              disabled={compactSaving || compactDraft === null}
+              onClick={() => void saveCompactPercent()}
+            >
+              {t('common.save')}
+            </Button>
+          </SettingsRow>
           <SettingsRow
             title={t('settings.general.outputStyleTitle')}
             description={selectedOutputStyleDescription || t('settings.general.outputStyleDescription')}
