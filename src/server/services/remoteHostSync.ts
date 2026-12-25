@@ -120,7 +120,7 @@ async function syncSkill(name: string, data: unknown, apply: boolean, signal: Ab
   if (meta) {
     const { installMarketSkill } = await import('./market/installService.js')
     signal.throwIfAborted()
-    await installMarketSkill(meta.source, meta.slug)
+    await installMarketSkill(meta.source, meta.slug, undefined, signal)
   } else {
     const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
     await mkdir(root, { recursive: true, mode: 0o700 })
