@@ -189,7 +189,7 @@ export function createRemoteHostApi(deps: {
         confirmed = true
         return json(result)
       } finally {
-        console.info(JSON.stringify({ event: 'remote-im', deviceId: id, action, confirmed }))
+        console.error(JSON.stringify({ event: 'remote-im', deviceId: id, action, confirmed }))
       }
     } catch {
       return json({ error: 'Host request failed' }, 400)

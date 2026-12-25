@@ -75,7 +75,7 @@ test('standalone CLI and direct entry share the authenticated gateway and device
       child.kill(signal)
       return (await exited)[0]
     }
-    return { link, stop }
+    return { link, stop, diagnostics: () => errors }
   }
   const post = (action: string, body: object) => fetch(base + '/api/public-access/' + action, {
     method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -137,6 +137,11 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     }
     await invoke(['revoke-im', device.deviceId])
     expect((await im('/restart')).status).toBe(403)
+    const audit = service.diagnostics().split('\n').filter(line => line.startsWith('{"event":"remote-im"')).map(line => JSON.parse(line))
+    expect(audit).toEqual(['status', 'restart', 'stop', 'start'].map(action => ({
+      event: 'remote-im', deviceId: device.deviceId, action, confirmed: true,
+    })))
+    expect(service.diagnostics()).not.toContain(device.token)
     expect(await session(device.token)).toMatchObject({ authenticated: true })
     expect(await service.stop('SIGINT')).toBe(0)
     expect(await invoke(['status'], 1)).toContain('No active')
