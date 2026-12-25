@@ -22,7 +22,7 @@ export type BrowserControl = {
   runId: string
   tabId: string
   revision: number
-  action: 'takeover' | 'resume'
+  action: 'takeover' | 'resume' | 'cancel'
 }
 
 export type BrowserActor = { grant: AbortSignal; local: boolean; viewerId?: string }
@@ -63,6 +63,8 @@ export type BrowserOptions = {
   frameIntervalMs?: number
 }
 
+const historyLimit = 256
+
 type Tab = {
   page: BrowserPage
   driver: BrowserKind
@@ -70,11 +72,12 @@ type Tab = {
   sequence: number
   paused: boolean
   idle?: ReturnType<typeof setTimeout>
-  current?: { controller: AbortController; live: boolean; navigating: boolean }
+  current?: { controller: AbortController; live: boolean; navigating: boolean; cancellable: boolean }
   release: () => void
   viewers: number
   views: Map<string, BrowserView>
   operator?: BrowserActor
+  liveStatus?: BrowserActivity
   frame?: LiveFrame
   refresh?: () => void
   poll?: ReturnType<typeof setInterval>
@@ -129,12 +132,18 @@ export class BrowserUseService {
       ...(result?.image && { image: result.image }),
       ...(cursor && { cursor }),
     }
+    if (action === 'frame' && !result) {
+      tab.liveStatus = event
+      for (const send of this.listeners) send(event)
+      return
+    }
+    tab.liveStatus = undefined
     tab.frame = action === 'frame' && result?.image && result.width && result.height
       ? { documentId: result.documentId, sequence: event.sequence, width: result.width, height: result.height, timestamp: event.timestamp }
       : undefined
     // Keep action metadata and a bounded set of keyframes, never page text or typed values.
     this.history.push(event)
-    if (this.history.length > 256) this.history.shift()
+    if (this.history.length > historyLimit) this.history.shift()
     if (event.image) {
       let bytes = 0
       for (let i = this.history.length - 1; i >= 0; --i) {
@@ -150,9 +159,14 @@ export class BrowserUseService {
     try { this.options.onActivity?.(event) } catch { /* A disconnected viewer cannot fail an accepted input. */ }
   }
 
-  replay(tabId: string): readonly BrowserActivity[] {
+  replay(tabId: string, live = false): readonly BrowserActivity[] {
     this.signal.throwIfAborted()
     const entries = this.history.filter(event => event.tabId === tabId)
+    const status = live && this.tabs.get(tabId)?.liveStatus
+    if (status) {
+      if (entries.length === historyLimit) entries.shift()
+      entries.push(status)
+    }
     if (entries[0]) this.check(entries[0].driver, 'screenshot')
     return entries
   }
@@ -235,6 +249,14 @@ export class BrowserUseService {
     }
   }
 
+  private cancel(tab: Tab) {
+    if (tab.current) {
+      tab.current.cancellable = false
+      tab.current.controller.abort()
+    }
+    this.emit(tab, 'cancel')
+  }
+
   async execute(input: BrowserRequest, signal: AbortSignal = this.signal) {
     signal.throwIfAborted()
     if (input.action === 'open') {
@@ -248,8 +270,7 @@ export class BrowserUseService {
       return { tabId: input.tabId }
     }
     if (input.action === 'cancel') {
-      tab.current?.controller.abort()
-      this.emit(tab, 'cancel')
+      this.cancel(tab)
       return { tabId: input.tabId }
     }
     const result = await this.run(tab, input, signal)
@@ -272,13 +293,23 @@ export class BrowserUseService {
     const abort = () => controller.abort()
     const timeout = setTimeout(abort, this.options.operationMs ?? 30_000)
     signal.addEventListener('abort', abort)
-    tab.current = { controller, live, navigating: action.action === 'navigate' || manual?.kind === 'navigate' }
+    const operation = {
+      controller, live, navigating: action.action === 'navigate' || manual?.kind === 'navigate',
+      cancellable: !live && !tab.paused && event !== 'open',
+    }
+    tab.current = operation
     if (!live) this.touch(tab)
     try {
+      if (operation.cancellable && tab.views.size) {
+        tab.revision++
+        this.emit(tab, 'frame')
+        controller.signal.throwIfAborted()
+      }
       const result = await waitForBrowser(tab.page.run(action, controller.signal), controller.signal)
       this.check(tab.driver, permission)
       controller.signal.throwIfAborted()
       this.target(result.url)
+      operation.cancellable = false
       if (event === 'resume') {
         this.check(tab.driver, 'resume')
         tab.paused = false
@@ -303,7 +334,12 @@ export class BrowserUseService {
       }
       return result
     } finally {
-      if (tab.current?.controller === controller) tab.current = undefined
+      if (tab.current === operation) {
+        tab.current = undefined
+        if (operation.cancellable && tab.views.size && !tab.paused && this.tabs.get(tab.page.tabId) === tab) {
+          this.emit(tab, 'frame')
+        }
+      }
       clearTimeout(timeout)
       signal.removeEventListener('abort', abort)
     }
@@ -321,6 +357,13 @@ export class BrowserUseService {
     if (!view && ![...tab.views.values()].some(item => item.grant === actor.grant && !item.lifetime.aborted)) return false
     return !tab.paused || (tab.operator?.grant === actor.grant &&
       (!tab.operator.viewerId || tab.operator.viewerId === actor.viewerId || !tab.views.has(tab.operator.viewerId)))
+  }
+
+  canCancel(tabId: string, actor: BrowserActor) {
+    const tab = this.tabs.get(tabId)
+    return !!actor.viewerId && !!tab?.current?.cancellable && !tab.current.controller.signal.aborted &&
+      !tab.paused && !this.signal.aborted && !tab.page.closed.aborted && this.canControl(tabId, actor) &&
+      this.permission.allowed(tab.driver, 'screenshot') && this.permission.allowed(tab.driver, 'cancel')
   }
 
   canInput(tabId: string, view: BrowserView) {
@@ -363,6 +406,11 @@ export class BrowserUseService {
     signal.throwIfAborted()
     const tab = this.tab(input.tabId)
     if (input.runId !== this.owner.runId || input.revision !== tab.revision) throw new Error('Stale browser control')
+    if (input.action === 'cancel') {
+      if (!actor || !this.canCancel(input.tabId, actor)) throw new Error('Browser cancellation unavailable')
+      this.cancel(tab)
+      return
+    }
     if (actor && !this.canControl(input.tabId, actor)) throw new Error('Stale browser viewer')
     this.check(tab.driver, input.action)
     this.touch(tab)

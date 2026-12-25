@@ -83,6 +83,43 @@ it('cancels only the selected tab on takeover and rechecks grant, run, revision 
   expect(released).toEqual([tabId, other])
 })
 
+it('limits cancel to a granted live viewer and its tab, excluding capture and manual control', async () => {
+  const { service, open, calls, respond, allowed, released } = fixture({ frameIntervalMs: 60_000 })
+  const [tabId, other] = await Promise.all([open(), open()])
+  const viewer = new AbortController()
+  const actor = { viewerId: crypto.randomUUID(), grant: viewer.signal, lifetime: viewer.signal, local: false }
+  respond.mockImplementation(() => new Promise<void>(() => {}))
+  const stop = service.watch(tabId, () => {}, actor)
+  const cancel = { action: 'cancel' as const, runId: service.owner.runId, tabId, revision: 1 }
+  const capture = calls.at(-1)!.signal
+  expect(service.canCancel(tabId, actor)).toBe(false)
+  await expect(service.control(cancel, service.signal, actor)).rejects.toThrow()
+  expect(capture.aborted).toBe(false)
+  const pending = service.execute({ action: 'observe', tabId })
+  const selected = calls.at(-1)!.signal
+  const otherPending = service.execute({ action: 'observe', tabId: other })
+  const untouched = calls.at(-1)!.signal
+  expect(service.canCancel(tabId, actor)).toBe(true)
+  const current = { ...cancel, revision: service.replay(tabId, true).at(-1)!.revision }
+  await expect(service.control({ ...cancel, tabId: other }, service.signal, actor)).rejects.toThrow()
+  allowed.mockReturnValue(false)
+  expect(service.canCancel(tabId, actor)).toBe(false)
+  await expect(service.control(current, service.signal, actor)).rejects.toThrow()
+  expect(selected.aborted).toBe(false)
+  allowed.mockReturnValue(true)
+  await service.control(current, service.signal, actor)
+  await expect(pending).rejects.toThrow()
+  expect(selected.aborted).toBe(true)
+  expect(untouched.aborted).toBe(false)
+  expect(released).toEqual([])
+  await service.control({ ...current, action: 'takeover' }, service.signal, actor)
+  expect(service.canCancel(tabId, actor)).toBe(false)
+  await expect(service.control({ ...current, revision: current.revision + 1 }, service.signal, actor)).rejects.toThrow()
+  await service.execute({ action: 'cancel', tabId: other })
+  await expect(otherPending).rejects.toThrow()
+  stop()
+})
+
 it('counts concurrent opens and releases an adopted page that arrives after cancellation', async () => {
   let finish!: () => void
   const dispose = mock(() => {})

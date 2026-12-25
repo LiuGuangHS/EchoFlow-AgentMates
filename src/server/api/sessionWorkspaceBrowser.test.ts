@@ -44,7 +44,7 @@ function fixture(frameIntervalMs = 1000) {
 async function stream(response: Response) {
   const reader = response.body!.getReader()
   const read = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6))
-  const { viewerId } = await read()
+  const history = await read()
   const frame = async () => {
     for (let i = 0; i < 10; i++) {
       const { event } = await read()
@@ -52,8 +52,103 @@ async function stream(response: Response) {
     }
     throw new Error('No fresh frame')
   }
-  return { viewerId, read, frame, close: () => reader.cancel() }
+  return { viewerId: history.viewerId, history, read, frame, close: () => reader.cancel() }
 }
+
+it('offers cancellation during a live operation only and fences a late cancel from the next operation', async () => {
+  const { service, respond, get, send, access, path, url } = fixture(60_000)
+  try {
+    await service.execute({ action: 'open', url })
+    const view = await stream(await get())
+    expect(view.history.canCancel).toBe(false)
+    expect(await view.read()).toMatchObject({ canCancel: false, event: { action: 'frame' } })
+    respond.mockImplementation(() => new Promise<void>(() => {}))
+    const pending = service.execute({ action: 'observe', tabId: 'tab' }).catch(error => error)
+    const start = await view.read()
+    expect(start.canCancel).toBe(true)
+    const command = { action: 'cancel', revision: start.event.revision, viewerId: view.viewerId }
+    const post = (suffix: string) => handleSessionWorkspaceBrowserRoute(
+      new Request(path + suffix, { method: 'POST', body: JSON.stringify(command) }), 'session', service, access,
+    )
+    expect((await post('&replay=1')).status).toBe(403)
+    expect((await post('-old')).status).toBe(409)
+    expect((await send(command, { ...access, canControl: false })).status).toBe(403)
+    expect((await send(command, { ...access, signal: new AbortController().signal })).status).toBe(409)
+    expect((await send({ ...command, viewerId: undefined })).status).toBe(400)
+    expect((await send({ ...command, tabId: 'other' })).status).toBe(400)
+    expect((await send(command)).status).toBe(200)
+    expect((await pending).name).toBe('AbortError')
+    expect(await view.read()).toMatchObject({ canCancel: false, event: { action: 'cancel', state: 'active' } })
+    expect((await send(command)).status).toBe(409)
+    const next = service.execute({ action: 'observe', tabId: 'tab' }).catch(error => error)
+    const current = await view.read()
+    expect(current.canCancel).toBe(true)
+    expect((await send(command)).status).toBe(409)
+    const joined = await stream(await get())
+    expect(joined.history.canCancel).toBe(true)
+    expect(joined.history.events.at(-1).revision).toBe(current.event.revision)
+    expect(service.replay('tab').at(-1)?.action).toBe('cancel')
+    const readonly = await stream(await handleSessionWorkspaceBrowserRoute(
+      new Request(path), 'session', service, { ...access, canControl: false },
+    ))
+    expect(readonly.history.canCancel).toBe(false)
+    await view.close()
+    const fresh = { ...command, revision: current.event.revision }
+    expect((await send(fresh)).status).toBe(409)
+    expect((await send({ ...fresh, viewerId: joined.viewerId })).status).toBe(200)
+    expect((await next).name).toBe('AbortError')
+    expect(service.replay('tab').filter(event => event.action === 'cancel')).toHaveLength(2)
+    await joined.close()
+    await readonly.close()
+  } finally {
+    service.dispose()
+  }
+})
+
+it('keeps live history within the mobile frame limit when joining a busy tab', async () => {
+  const { service, respond, get, send, url } = fixture(60_000)
+  try {
+    await service.execute({ action: 'open', url })
+    const observe = () => service.execute({ action: 'observe', tabId: 'tab' })
+    for (let index = 0; index < 255; index++) await observe()
+    const first = await stream(await get())
+    await first.frame()
+    respond.mockImplementationOnce(() => new Promise<void>(() => {}))
+    const pending = observe().catch(error => error)
+    const joined = await stream(await get())
+    expect(joined.history.events).toHaveLength(256)
+    const revision = joined.history.events.at(-1).revision
+    expect((await send({ action: 'cancel', revision, viewerId: joined.viewerId })).status).toBe(200)
+    expect((await pending).name).toBe('AbortError')
+    await first.close()
+    await joined.close()
+  } finally {
+    service.dispose()
+  }
+})
+
+it('withdraws cancellation on completion and failure without adding capability updates to replay', async () => {
+  const { service, respond, get, send, url } = fixture(60_000)
+  try {
+    await service.execute({ action: 'open', url })
+    const view = await stream(await get())
+    await view.frame()
+    const observe = () => service.execute({ action: 'observe', tabId: 'tab' })
+    await observe()
+    expect((await view.read()).canCancel).toBe(true)
+    expect(await view.read()).toMatchObject({ canCancel: false, event: { action: 'observe' } })
+    respond.mockRejectedValueOnce(new Error('offline'))
+    await expect(observe()).rejects.toThrow('offline')
+    const start = await view.read()
+    expect(start.canCancel).toBe(true)
+    expect((await view.read()).canCancel).toBe(false)
+    expect((await send({ action: 'cancel', viewerId: view.viewerId, revision: start.event.revision })).status).toBe(409)
+    expect(service.replay('tab').map(event => event.action)).toEqual(['open', 'frame', 'observe'])
+    await view.close()
+  } finally {
+    service.dispose()
+  }
+})
 
 it('requires an active device stream for remote takeover and denies a second paired device control of the held tab', async () => {
   const f = fixture()

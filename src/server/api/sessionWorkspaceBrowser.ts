@@ -26,6 +26,7 @@ const revision = z.number().int().positive()
 const viewerId = z.uuid()
 const command = z.union([
   z.strictObject({ action: z.enum(['takeover', 'resume']), revision, viewerId: viewerId.optional() }),
+  z.strictObject({ action: z.literal('cancel'), revision, viewerId }),
   z.strictObject({
     action: z.literal('input'), revision, viewerId, sequence: revision, documentId: z.number().int().nonnegative(),
     input: z.discriminatedUnion('kind', [
@@ -128,7 +129,7 @@ export async function handleSessionWorkspaceBrowserRoute(
   if (request.method !== 'GET') return new Response(null, { status: 405, headers: { Allow: 'GET, POST' } })
   let history
   try {
-    history = service.replay(tabId)
+    history = service.replay(tabId, query.get('replay') !== '1')
   } catch {
     return denied()
   }
@@ -169,6 +170,7 @@ export async function handleSessionWorkspaceBrowserRoute(
       send({
         type: 'event', event,
         canControl: viewer.canControl && service.canControl(tabId, view),
+        canCancel: viewer.canControl && service.canCancel(tabId, view),
         canInput: viewer.canControl && service.canInput(tabId, view),
       })
       if (event.state === 'closed') close()
@@ -176,6 +178,7 @@ export async function handleSessionWorkspaceBrowserRoute(
     send({
       type: 'history', events: history,
       canControl: viewer.canControl && service.canControl(tabId, view),
+      canCancel: viewer.canControl && service.canCancel(tabId, view),
       ...(viewer.canControl && { viewerId: view.viewerId }),
     })
     heartbeat = setInterval(() => send({ type: 'heartbeat' }), 10_000)
