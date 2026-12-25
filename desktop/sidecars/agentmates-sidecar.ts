@@ -21,6 +21,12 @@
 import { parseLauncherArgs, resolveSidecarInvocation } from './launcherRouting'
 import { readLegacyProductEnv } from '../../src/shared/brandCompatibility'
 
+if (process.argv[2] === '--computer-use-status-worker') {
+  const { runCuHelperStatusWorker } = await import('../../src/utils/computerUse/cuHelperStatusWorker')
+  await runCuHelperStatusWorker()
+  process.exit(0)
+}
+
 if (process.argv[2] === '--browser-mcp') {
   const { runBrowserMcpStdio } = await import('../../src/tools/WebBrowserTool/browserMcpStdio')
   await runBrowserMcpStdio()

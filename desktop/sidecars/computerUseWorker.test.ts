@@ -25,6 +25,24 @@ async function run(command: string, args: string[], cwd: string, env: NodeJS.Pro
   return stdout
 }
 
+it('routes the status worker before desktop startup and never launches a permission command', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'agentmates-status-worker-'))
+  try {
+    const env = {
+      HOME: directory, TMPDIR: directory, PATH: process.env.PATH,
+      CLAUDE_CONFIG_DIR: path.join(directory, '.claude'),
+      CLAUDE_APP_ROOT: path.join(directory, 'missing.asar'),
+      CALLER_DIR: path.join(directory, 'must-not-enter-preload'),
+    }
+    const output = await run('bun', [
+      '--no-env-file', path.join(repoRoot, 'desktop/sidecars/agentmates-sidecar.ts'), '--computer-use-status-worker',
+    ], directory, env)
+    expect(JSON.parse(output)).toEqual({ binary: null, reason: 'helper_missing' })
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 describe.skipIf(process.platform !== 'darwin')('compiled desktop Computer Use worker routing', () => {
   it('boots the real merged entrypoint inside the production sandbox without preload and retains native App bindings', async () => {
     const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'agentmates-sidecar-cu-worker-')))
