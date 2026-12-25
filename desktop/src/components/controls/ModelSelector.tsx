@@ -234,7 +234,7 @@ function buildProviderModels(
   return [...byId.values()].map(entry => {
     const row = buildProviderModelRow(provider, entry.id, entry.id, entry.labels.join(' · '), free ? freeBadge : undefined)
     const id = baseModelId(entry.id)
-    if (free?.chatFreeModels && free.freeModels.includes(id) && !free.chatFreeModels.includes(id)) {
+    if (free?.freeModels.length && !free.freeModels.some(model => baseModelId(model) === id)) {
       return { ...row, unavailableReason: nonChatReason }
     }
     return row

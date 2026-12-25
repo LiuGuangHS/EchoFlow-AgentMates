@@ -259,7 +259,7 @@ describe('ModelSelector', () => {
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'free-1', modelId: 'free-b' }))
   })
 
-  it('explains a mapped non-chat model and keeps the available chat model selectable', async () => {
+  it('explains a stale mapped model outside the delivered catalog and keeps the available chat model selectable', async () => {
     useSettingsStore.setState({ locale: 'en' })
     useProviderStore.setState({
       activeId: 'fixture', hasLoadedProviders: true,
@@ -271,7 +271,7 @@ describe('ModelSelector', () => {
         modelMaxOutputTokens: { chat: 4096 },
         credentialSource: {
           kind: 'echoflow-main-free', tokenId: 'fixture', tokenName: 'fixture',
-          freeModels: ['chat', 'embedding'], chatFreeModels: ['chat'],
+          freeModels: ['chat'], chatFreeModels: ['chat'],
         },
       }],
     })
