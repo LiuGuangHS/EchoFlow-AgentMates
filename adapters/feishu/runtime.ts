@@ -49,6 +49,7 @@ import { loadSafeOutboundImage } from '../common/attachment/outbound-image.js'
 import { isOutsideWorkDir } from './path-safety.js'
 import { createFeishuHttpClient } from './http-client.js'
 import { createFeishuLogger } from './logger.js'
+import { observeFeishuConnection } from './connection-state.js'
 
 // ---------- init ----------
 
@@ -111,8 +112,7 @@ const uploadedImageKeys = new Map<string, Map<string, string>>()
 
 // Bot's own open_id (resolved on first message)
 let botOpenId: string | null = null
-// WSClient reference for graceful shutdown
-let wsClient: InstanceType<typeof Lark.WSClient> | null = null
+let closeConnection = () => reportChannelState('offline')
 
 const sessionSelectionController = new SessionSelectionController({
   httpClient,
@@ -1275,6 +1275,8 @@ async function resolveBotOpenId(retries = 3): Promise<void> {
 // ---------- start ----------
 
 async function start(): Promise<void> {
+  if (adapterMigrationLifecycle.isQuiescing) return
+  reportChannelState('connecting')
   logger.info('[Feishu] Starting bot...')
   logger.info(`[Feishu] Server: ${config.serverUrl}`)
 
@@ -1304,7 +1306,7 @@ async function start(): Promise<void> {
     },
   } as any)
 
-  wsClient = new Lark.WSClient({
+  const wsClient = new Lark.WSClient({
     appId: config.feishu.appId,
     appSecret: config.feishu.appSecret,
     domain: larkDomain,
@@ -1313,21 +1315,24 @@ async function start(): Promise<void> {
     loggerLevel: Lark.LoggerLevel.info,
   })
 
+  closeConnection = observeFeishuConnection(wsClient, adapterMigrationLifecycle.signal, () => {
+    logger.info('[Feishu] Bot is running! (WebSocket connected)')
+  })
   await wsClient.start({ eventDispatcher: dispatcher })
-  reportChannelState('online')
-  logger.info('[Feishu] Bot is running! (WebSocket connected)')
 }
 
 export function startFeishuAdapter(): void {
   adapterMigrationLifecycle.track(start()).catch((err) => {
+    if (adapterMigrationLifecycle.isQuiescing) return
+    closeConnection()
     logger.error('[Feishu] Failed to start:', err)
     process.exit(1)
   })
   registerAdapterShutdown(async () => {
     logger.info('[Feishu] Shutting down...')
+    closeConnection()
     bridge.destroy()
     dedup.destroy()
-    wsClient?.close({ force: true })
   })
 }
 
