@@ -29,6 +29,7 @@ export type BrowserControl = {
   action: 'takeover' | 'resume' | 'cancel'
 }
 
+type BrowserRejoin = Omit<BrowserControl, 'action'> & { action: 'rejoin'; originalViewerId: string }
 export type BrowserActor = { grant: AbortSignal; local: boolean; viewerId?: string }
 export type BrowserView = BrowserActor & { viewerId: string; lifetime: AbortSignal }
 type LiveFrame = { documentId: number; sequence: number; width: number; height: number; timestamp: number }
@@ -80,7 +81,7 @@ type Tab = {
   release: () => void
   viewers: number
   views: Map<string, BrowserView>
-  operator?: BrowserActor
+  operator?: BrowserActor & { originalViewerId?: string; lifetime?: AbortSignal }
   liveStatus?: BrowserActivity
   frame?: LiveFrame
   refresh?: () => void
@@ -377,6 +378,17 @@ export class BrowserUseService {
       !view.lifetime.aborted && !view.grant.aborted
   }
 
+  canRejoin(tabId: string, actor: BrowserActor) {
+    const tab = this.tabs.get(tabId)
+    const operator = tab?.operator
+    const view = actor.viewerId && tab?.views.get(actor.viewerId)
+    return !!tab?.paused && !!operator?.viewerId && !!operator.lifetime?.aborted && !!view &&
+      !tab.views.has(operator.viewerId) && !view.lifetime.aborted && !actor.grant.aborted &&
+      view.grant === actor.grant && operator.grant === actor.grant &&
+      view.local === actor.local && operator.local === actor.local &&
+      !this.signal.aborted && this.permission.allowed(tab.driver, 'takeover')
+  }
+
   async input(
     target: { tabId: string; runId: string; revision: number; sequence: number; documentId: number; input: BrowserManualInput },
     actor: BrowserActor, signal: AbortSignal,
@@ -406,7 +418,7 @@ export class BrowserUseService {
   }
 
   /** Human controls are deliberately absent from the MCP tool list. */
-  async control(input: BrowserControl, signal: AbortSignal = this.signal, actor?: BrowserActor) {
+  async control(input: BrowserControl | BrowserRejoin, signal: AbortSignal = this.signal, actor?: BrowserActor) {
     signal.throwIfAborted()
     const tab = this.tab(input.tabId)
     if (input.runId !== this.owner.runId || input.revision !== tab.revision) throw new Error('Stale browser control')
@@ -416,10 +428,16 @@ export class BrowserUseService {
       return
     }
     if (actor && !this.canControl(input.tabId, actor)) throw new Error('Stale browser viewer')
-    this.check(tab.driver, input.action)
+    if (input.action === 'rejoin' && (!actor || !this.canRejoin(input.tabId, actor) ||
+        tab.operator?.originalViewerId !== input.originalViewerId)) {
+      throw new Error('Browser rejoin unavailable')
+    }
+    this.check(tab.driver, input.action === 'rejoin' ? 'takeover' : input.action)
     this.touch(tab)
-    if (input.action === 'takeover' && !tab.paused) {
-      tab.operator = actor
+    if (input.action === 'rejoin' || (input.action === 'takeover' && !tab.paused)) {
+      const originalViewerId = input.action === 'rejoin' ? input.originalViewerId : actor?.viewerId
+      const lifetime = actor?.viewerId ? tab.views.get(actor.viewerId)?.lifetime : undefined
+      tab.operator = actor && { ...actor, originalViewerId, lifetime }
       tab.paused = true
       tab.revision++
       tab.current?.controller.abort()

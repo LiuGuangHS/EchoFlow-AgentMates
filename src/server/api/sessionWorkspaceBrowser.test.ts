@@ -173,6 +173,58 @@ it('requires an active device stream for remote takeover and denies a second pai
   }
 })
 
+it('rejoins only the disconnected operator on its original grant and waits for a new frame without resuming', async () => {
+  const fixtureTab = fixture(30)
+  const { service, path, get, send, access, calls, url } = fixtureTab
+  const other = { ...access, signal: new AbortController().signal }
+  const subscribe = async (grant: BrowserViewer) =>
+    stream(await handleSessionWorkspaceBrowserRoute(new Request(path), 'session', service, grant))
+  try {
+    await service.execute({ action: 'open', url })
+    const first = await stream(await get())
+    await first.frame()
+    expect((await send({ action: 'takeover', revision: 1, viewerId: first.viewerId })).status).toBe(200)
+    await first.frame()
+    const second = await stream(await get())
+    const command = { action: 'rejoin', revision: 2, viewerId: second.viewerId, originalViewerId: first.viewerId }
+    expect((await send(command)).status).toBe(409)
+    await first.close()
+    const foreign = await subscribe(other)
+    expect((await send({ ...command, viewerId: foreign.viewerId }, other)).status).toBe(409)
+    expect((await send(command, { ...access, local: true })).status).toBe(409)
+    expect((await send(command, { ...access, canControl: false })).status).toBe(403)
+    expect((await send({ ...command, originalViewerId: crypto.randomUUID() })).status).toBe(409)
+    expect((await send({ ...command, revision: 1 })).status).toBe(409)
+    expect((await send({ ...command, originalViewerId: undefined })).status).toBe(400)
+    await foreign.close()
+    let available = await second.read()
+    while (available.event?.action === 'frame' && !available.canRejoin) available = await second.read()
+    expect(available).toMatchObject({ canInput: false, canRejoin: true, event: { state: 'paused', action: 'frame' } })
+    const before = available.event
+    expect((await send(command)).status).toBe(200)
+    expect((await send({ ...command, revision: 3 })).status).toBe(409)
+    await expect(service.execute({ action: 'observe', tabId: 'tab' })).rejects.toThrow('manual')
+    const input = { action: 'input', viewerId: second.viewerId, revision: 3, documentId: before.documentId,
+      sequence: before.sequence, input: { kind: 'text', text: 'fixture' } }
+    expect((await send(input)).status).toBe(409)
+    let fresh = await second.frame()
+    while (fresh.revision < 3) fresh = await second.frame()
+    expect(fresh).toMatchObject({ state: 'paused', revision: 3 })
+    expect((await send({ ...input, sequence: fresh.sequence })).status).toBe(200)
+    await second.close()
+    const third = await stream(await get())
+    expect((await send({ ...command, viewerId: third.viewerId, revision: 3 })).status).toBe(200)
+    expect(calls.filter(call => call.action === 'manual')).toHaveLength(1)
+    expect(calls.some(call => call.action === 'observe')).toBe(false)
+    expect(JSON.stringify(service.replay('tab'))).not.toContain(first.viewerId)
+    await third.close()
+    fixtureTab.viewer.abort()
+    expect((await send(command)).status).toBe(403)
+  } finally {
+    service.dispose()
+  }
+})
+
 it('accepts one input per fresh paused frame, invalidates it on navigation, and cancels in-flight input on disconnect', async () => {
   const f = fixture(40)
   try {

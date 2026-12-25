@@ -27,6 +27,7 @@ const revision = z.number().int().positive()
 const viewerId = z.uuid()
 const command = z.union([
   z.strictObject({ action: z.enum(['takeover', 'resume']), revision, viewerId: viewerId.optional() }),
+  z.strictObject({ action: z.literal('rejoin'), revision, viewerId, originalViewerId: viewerId }),
   z.strictObject({ action: z.literal('cancel'), revision, viewerId }),
   z.strictObject({
     action: z.literal('input'), revision, viewerId, sequence: revision, documentId: z.number().int().nonnegative(),
@@ -129,7 +130,7 @@ export async function handleSessionWorkspaceBrowserRoute(
       if (input.action === 'input') {
         await service.input({ tabId, runId, ...input, input: input.input! }, actor, signal)
       } else {
-        await service.control({ tabId, runId, revision: input.revision, action: input.action }, signal, actor)
+        await service.control({ tabId, runId, ...input }, signal, actor)
       }
       return Response.json({ ok: true }, { headers })
     } catch {
@@ -183,6 +184,7 @@ export async function handleSessionWorkspaceBrowserRoute(
         canControl: viewer.canControl && service.canControl(tabId, view),
         canCancel: viewer.canControl && service.canCancel(tabId, view),
         canInput: viewer.canControl && service.canInput(tabId, view),
+        canRejoin: viewer.canControl && service.canRejoin(tabId, view),
       })
       if (event.state === 'closed') close()
     }, viewer.canControl ? view : undefined)

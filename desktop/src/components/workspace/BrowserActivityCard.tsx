@@ -11,7 +11,7 @@ import { subscribeConnection } from '@/api/connectionLifetime'
 import { useTranslation } from '@/i18n'
 import {
   browserReplay, controlBrowserTab, loadBrowserReplay, sendBrowserInput, watchBrowserActivity,
-  type BrowserActivity, type BrowserManualInput,
+  type BrowserActivity, type BrowserHold, type BrowserManualInput,
 } from '@/lib/workspace/browserActivity'
 
 type Props = {
@@ -115,6 +115,7 @@ export function BrowserViewer({ activity, live, replay }: {
   const [error, setError] = useState(false)
   const errorId = useId()
   const request = useRef<AbortController | null>(null)
+  const hold = useRef<BrowserHold>({})
   const image = useRef<HTMLImageElement>(null)
   const pressed = useRef<BrowserActivity | null>(null)
   useEffect(() => {
@@ -124,6 +125,7 @@ export function BrowserViewer({ activity, live, replay }: {
       return
     }
     setLoaded(false)
+    setBusy(false)
     setError(false)
     const controller = new AbortController()
     request.current = controller
@@ -132,7 +134,7 @@ export function BrowserViewer({ activity, live, replay }: {
         if (controller.signal.aborted) return
         setLoaded(true)
         setTimeline(next)
-      }, true)
+      }, true, hold.current)
       : loadBrowserReplay(target, controller.signal).then(saved => {
         if (!controller.signal.aborted) {
           setTimeline(saved)
@@ -189,14 +191,16 @@ export function BrowserViewer({ activity, live, replay }: {
   const paused = current?.state === 'paused'
   const canInput = controllable && paused && timeline.canInput && shown === current && current.action === 'frame'
   const interactive = canInput || (controllable && paused && current.action === 'manual' && shown?.documentId === current.documentId)
-  const change = async (input?: BrowserManualInput) => {
+  const change = async (input?: BrowserManualInput | 'rejoin') => {
     const signal = request.current?.signal
     if (!controllable || !signal || signal.aborted || busy) return
-    if (input && (!canInput || !image.current?.complete || !image.current.naturalWidth)) return
+    if (input === 'rejoin' && !timeline.canRejoin) return
+    if (input && input !== 'rejoin' && (!canInput || !image.current?.complete || !image.current.naturalWidth)) return
     setBusy(true)
     setError(false)
     try {
-      if (input) await sendBrowserInput(current, input, signal)
+      if (input === 'rejoin') await controlBrowserTab(current, 'rejoin', signal)
+      else if (input) await sendBrowserInput(current, input, signal)
       else await controlBrowserTab(current, paused ? 'resume' : 'takeover', signal)
     } catch {
       if (!signal.aborted) setError(true)
@@ -303,6 +307,11 @@ export function BrowserViewer({ activity, live, replay }: {
           {!controllable && <span className="text-xs text-[var(--color-text-secondary)]">{t('workspace.browser.use.readOnly')}</span>}
           {selection !== null && timeline.connected && (
             <Button variant="ghost" size="sm" onClick={() => select(null)}>{t('workspace.browser.use.live')}</Button>
+          )}
+          {controllable && paused && timeline.canRejoin && (
+            <Button size="sm" loading={busy} onClick={() => void change('rejoin')} aria-describedby={error ? errorId : undefined}>
+              {t('workspace.browser.use.takeover')}
+            </Button>
           )}
           {controllable && (
             <Button size="sm" loading={busy} onClick={() => void change()} aria-describedby={error ? errorId : undefined}>

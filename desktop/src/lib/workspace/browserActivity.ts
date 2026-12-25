@@ -11,11 +11,16 @@ export type BrowserTimeline = {
   connected: boolean
   canControl: boolean
   canInput?: boolean
+  canRejoin?: boolean
   reconnecting?: boolean
 }
 
+export type BrowserHold = { originalViewerId?: string; connection?: AbortSignal }
+
 type Subscription = {
   viewerId?: string
+  hold: BrowserHold
+  canRejoin?: boolean
   expires: number
   lifetime: AbortSignal
   current?: BrowserActivity
@@ -74,9 +79,14 @@ async function post(event: BrowserActivity, body: object, signal: AbortSignal) {
   if (!response.ok) throw new Error('Browser control request rejected')
 }
 
-export async function controlBrowserTab(event: BrowserActivity, action: BrowserControl['action'], signal: AbortSignal) {
+export async function controlBrowserTab(event: BrowserActivity, action: BrowserControl['action'] | 'rejoin', signal: AbortSignal) {
   const view = subscriptions.get(signal)
   if (view && (view.current !== event || Date.now() >= view.expires)) throw new Error('Stale browser control')
+  if (action === 'rejoin') {
+    if (!view?.canRejoin || !view.viewerId || !view.hold.originalViewerId) throw new Error('Stale browser hold')
+    return post(event, { action, viewerId: view.viewerId, originalViewerId: view.hold.originalViewerId }, view.lifetime)
+  }
+  if (action === 'takeover' && view?.viewerId) view.hold.originalViewerId = view.viewerId
   return post(event, { action, viewerId: view?.viewerId }, view?.lifetime ?? signal)
 }
 
@@ -119,9 +129,14 @@ export async function watchBrowserActivity(
   owner: AbortSignal,
   update: (timeline: BrowserTimeline) => void,
   reconnect = false,
+  hold: BrowserHold = {},
 ) {
   owner.throwIfAborted()
   const connection = connectionSignal()
+  if (hold.connection !== connection) {
+    hold.connection = connection
+    hold.originalViewerId = undefined
+  }
   const session = new AbortController()
   const lifetime = session.signal
   const stop = () => session.abort()
@@ -135,7 +150,7 @@ export async function watchBrowserActivity(
       const signal = controller.signal
       const abort = () => controller.abort()
       lifetime.addEventListener('abort', abort)
-      const view: Subscription = { lifetime: signal, expires: 0 }
+      const view: Subscription = { lifetime: signal, expires: 0, hold }
       if (reconnect) subscriptions.set(owner, view)
       let deadline: ReturnType<typeof setTimeout> | undefined
       const arm = () => {
@@ -219,6 +234,7 @@ async function stream(
     }
     view.current = timeline.canControl ? current : undefined
     view.frame = timeline.canInput ? current : undefined
+    view.canRejoin = timeline.canRejoin
     update(timeline, fresh)
   }
   signal.addEventListener('abort', stop, { once: true })
@@ -281,6 +297,11 @@ async function stream(
         timeline.canControl = allowed && timeline.connected && controllable
         if (view.viewerId && timeline.canControl && event.state === 'paused' && fresh &&
             Number.isSafeInteger(event.documentId) && message.canInput === true) timeline.canInput = true
+        if (event.action === 'resume' || event.state === 'closed') view.hold.originalViewerId = undefined
+        if (fresh && event.state === 'paused' && timeline.canControl && message.canRejoin === true &&
+            view.viewerId && view.hold.originalViewerId && view.viewerId !== view.hold.originalViewerId) {
+          timeline.canRejoin = true
+        }
         publish(fresh)
         if (event.state === 'closed') return true
       }
