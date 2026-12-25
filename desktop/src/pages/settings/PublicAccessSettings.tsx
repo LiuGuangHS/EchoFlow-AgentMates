@@ -29,8 +29,13 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
   const bridge = host.publicAccess
   const [status, setStatus] = useState<DesktopPublicAccessStatus | null>(null)
   const latestStatus = useRef<DesktopPublicAccessStatus | null>(null)
+  const pendingPairing = useRef<{ requiredOrigin?: string } | null>(null)
   const pairingRevision = useRef(0)
   const updateStatus = useCallback((next: DesktopPublicAccessStatus) => {
+    const required = pendingPairing.current?.requiredOrigin ?? (next.requireCustomUrl ? next.customUrl : undefined)
+    if (next.state === 'online' && required && next.publicUrl !== required) {
+      next = { ...next, state: 'connecting', phase: 'routing', publicUrl: null, error: 'route', customUrl: required, requireCustomUrl: true }
+    }
     const previous = latestStatus.current
     if (previous?.state === 'online' && (next.state !== 'online' || previous.publicUrl !== next.publicUrl)) pairingRevision.current += 1
     latestStatus.current = next
@@ -48,7 +53,6 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
   const [stopping, setStopping] = useState(false)
   const actionGeneration = useRef(0)
   const refreshSequence = useRef(0)
-  const pendingPairing = useRef(false)
   const pairingOrigin = useRef<string | null>(null)
   const [error, setError] = useState(false)
   const [consent, setConsent] = useState(false)
@@ -75,7 +79,7 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
     }
     void refresh()
     const timer = setInterval(() => void refresh(), 1000)
-    return () => { active = false; actionGeneration.current += 1; pendingPairing.current = false; clearInterval(timer) }
+    return () => { active = false; actionGeneration.current += 1; pendingPairing.current = null; clearInterval(timer) }
   }, [bridge, host.kind, updateStatus])
   useEffect(() => {
     if (!expiresAt) return
@@ -124,6 +128,7 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
     const image = await QRCode.toDataURL(url.toString(), { margin: 1, width: 192 })
     if (!isCurrentPairing(publicUrl, generation, revision)) return
     const current = await bridge.getStatus()
+    if (current.requireCustomUrl && current.customUrl !== publicUrl) return
     if (!isCurrentPairing(publicUrl, generation, revision) || current.state !== 'online' || current.publicUrl !== publicUrl || pair.expiresAt <= Date.now()) return
     pairingOrigin.current = publicUrl
     setQr(image)
@@ -136,14 +141,14 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
       setExpiresAt(null)
     }
     if (busy || !pendingPairing.current || status?.state !== 'online' || !status.publicUrl) return
-    pendingPairing.current = false
+    pendingPairing.current = null
     void run((generation) => showPairing(status.publicUrl!, generation))
   }, [busy, status, run, showPairing])
   if (host.kind !== 'electron' || !bridge) return null
   const stop = async () => {
     if (stopping) return
     const generation = ++actionGeneration.current
-    pendingPairing.current = false
+    pendingPairing.current = null
     pairingOrigin.current = null
     setQr(null)
     setExpiresAt(null)
@@ -168,10 +173,12 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
   const origin = originDraft ?? status?.customUrl ?? ''
   const normalized = mode === 'quick' || !origin.trim() ? '' : normalizePublicAccessOrigin(origin)
   const validConfiguration = validPort && (mode === 'quick' || (validToken && normalized !== null))
-  const configuration = { mode, customUrl: normalized ?? '', localPort: port }
+  const requireCustomUrl = !!normalized && (originDraft !== undefined || status?.requireCustomUrl === true)
+  const configuration = { mode, customUrl: normalized ?? '', localPort: port, ...(requireCustomUrl ? { requireCustomUrl } : {}) }
   // The saved settings file could not be loaded; it stays untouched until the user configures again.
   const savedSettingsInvalid = status?.state === 'unconfigured' && status.error === 'configuration'
   const configurationChanged = configuration.mode !== status?.mode || configuration.customUrl !== (status?.customUrl ?? '') ||
+    requireCustomUrl !== !!status?.requireCustomUrl ||
     configuration.localPort !== (status?.localPort ?? DEFAULT_PUBLIC_ACCESS_PORT) || !!tunnelToken.trim() || savedSettingsInvalid
   const start = () => run(async (generation) => {
     if (!validConfiguration) return
@@ -180,6 +187,7 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
       const saved = await bridge.configure({ ...configuration, ...(mode === 'named' && tokenDraft?.status === 'found' ? { tunnelToken: tokenDraft.token } : {}) })
       if (generation !== actionGeneration.current) return
       if (saved.mode !== configuration.mode || saved.customUrl !== configuration.customUrl ||
+          !!saved.requireCustomUrl !== requireCustomUrl ||
           saved.localPort !== configuration.localPort || (mode === 'named' && !saved.tokenSet) ||
           (mode === 'named' && tokenDraft?.status === 'found' && saved.tunnelId !== tokenDraft.tunnelId)) {
         throw new Error('Public access configuration was not saved')
@@ -190,7 +198,7 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
     }
     setQr(null)
     setExpiresAt(null)
-    pendingPairing.current = true
+    pendingPairing.current = requireCustomUrl ? { requiredOrigin: configuration.customUrl } : {}
     if (latestStatus.current) updateStatus({ ...latestStatus.current, state: 'connecting', phase: 'preparing', error: null })
     const next = await bridge.start(PUBLIC_ACCESS_CONSENT_VERSION)
     if (generation !== actionGeneration.current) return
@@ -207,7 +215,9 @@ export function PublicAccessSettings({ allowOriginSelection = false }: { allowOr
   const errorLabels = {
     network: t('publicAccess.networkError'), configuration: t('publicAccess.customConfigurationError'), stop: t('publicAccess.stopError'), runtime: t('publicAccess.runtimeError'), proxy: t('publicAccess.proxyError'),
     token: t('publicAccess.tokenRejectedError'),
-    route: t('publicAccess.routeMissingError', { service: savedServiceUrl }),
+    route: status?.requireCustomUrl
+      ? t('publicAccess.routeMismatchError', { origin: status.customUrl, service: savedServiceUrl })
+      : t('publicAccess.routeMissingError', { service: savedServiceUrl }),
   }
   const p2pStateLabels = {
     off: t('publicAccess.p2pStateOff'), starting: t('publicAccess.p2pStateStarting'),

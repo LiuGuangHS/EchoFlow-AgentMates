@@ -38,7 +38,8 @@ export function migratePublicAccessSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid public access configuration')
   const value = raw as Record<string, unknown>
   if (value.mode === 'quick' || value.mode === 'named') {
-    const config = { mode: value.mode, customUrl: value.customUrl, localPort: value.localPort, tunnelToken: value.tunnelToken }
+    const config = { mode: value.mode, customUrl: value.customUrl, localPort: value.localPort, tunnelToken: value.tunnelToken,
+      ...(value.requireCustomUrl !== undefined ? { requireCustomUrl: value.requireCustomUrl } : {}) }
     if (!isPublicAccessConfiguration(config)) throw new Error('Invalid public access configuration')
     return {
       ...value, ...config, customUrl: config.customUrl ? normalizePublicAccessOrigin(config.customUrl)! : '',
@@ -117,8 +118,9 @@ export class PublicAccessManager {
   }
 
   getStatus(): PublicAccessStatus {
-    const { mode, customUrl, localPort, migrationRequired, p2pEnabled } = this.settings
+    const { mode, customUrl, requireCustomUrl, localPort, migrationRequired, p2pEnabled } = this.settings
     return { ...this.status, mode, customUrl, localPort, migrationRequired, p2pEnabled, tokenSet: !!this.settings.tunnelToken,
+      ...(requireCustomUrl ? { requireCustomUrl } : {}),
       tunnelId: readCloudflareTunnelToken(this.settings.tunnelToken)?.tunnelId ?? null }
   }
 
@@ -149,6 +151,7 @@ export class PublicAccessManager {
     const customUrl = configuration.customUrl ? normalizePublicAccessOrigin(configuration.customUrl)! : ''
     const tunnelToken = configuration.tunnelToken || this.settings.tunnelToken
     if (this.settings.mode === configuration.mode && this.settings.customUrl === customUrl &&
+      !!this.settings.requireCustomUrl === !!configuration.requireCustomUrl &&
       this.settings.localPort === configuration.localPort && this.settings.tunnelToken === tunnelToken && this.status.error !== 'configuration') return this.getStatus()
     const stopped = this.stop()
     const generation = this.generation
@@ -156,6 +159,7 @@ export class PublicAccessManager {
     if (!this.current(generation)) throw new Error('Public access configuration interrupted')
     if (this.stopUnconfirmed) throw new Error('Remote gateway stop was not confirmed')
     Object.assign(this.settings, { ...configuration, customUrl, tunnelToken, consentVersion: 0, migrationRequired: false })
+    if (!configuration.requireCustomUrl) delete this.settings.requireCustomUrl
     this.persist()
     this.update({ consentVersion: 0, error: null, state: this.isConfigured() ? 'disabled' : 'unconfigured' })
     return this.getStatus()
@@ -219,9 +223,9 @@ export class PublicAccessManager {
   private async waitForRoute(tunnel: CloudflareTunnel, port: number, generation: number, signal: AbortSignal, onWait: () => void) {
     let routes = await tunnel.publishedRoutes(null, { timeoutMs: ROUTE_WAIT_MS, signal })
     while (this.current(generation)) {
-      const origin = routes && publishedGatewayOrigin(routes, port, this.settings.customUrl || undefined)
+      const origin = routes && publishedGatewayOrigin(routes, port, this.settings.customUrl || undefined, this.settings.requireCustomUrl)
       if (origin) { this.update({ error: null }); return origin }
-      this.update({ phase: 'routing', error: routes?.some(route => route.hostname) ? 'route' : null })
+      this.update({ phase: 'routing', error: routes && (this.settings.requireCustomUrl || routes.some(route => route.hostname)) ? 'route' : null })
       onWait()
       const next = await tunnel.publishedRoutes(routes, { signal })
       if (next === routes && this.current(generation)) throw new CloudflareTunnelError('network', 'Cloudflare disconnected while waiting for a route')
@@ -255,7 +259,9 @@ export class PublicAccessManager {
       }
       this.tunnel = tunnel
       this.unsubscribe = tunnel.onExit(() => { if (this.current(generation) && this.wanted) void this.recoverAfterExit() })
-      const publicUrl = tunnel.url ?? await this.waitForRoute(tunnel, port, generation, controller.signal, onRouteWait)
+      const publicUrl = this.settings.mode === 'named'
+        ? await this.waitForRoute(tunnel, port, generation, controller.signal, onRouteWait)
+        : tunnel.url
       if (!publicUrl || !this.current(generation)) return this.getStatus()
       await this.options.backend.request('/origin', 'PUT', { publicUrl })
       if (!this.current(generation)) return this.getStatus()

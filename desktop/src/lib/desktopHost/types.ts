@@ -465,6 +465,7 @@ export type MigrationStatus = {
 export type DesktopPublicAccessConfiguration = {
   mode: 'quick' | 'named'
   customUrl: string
+  requireCustomUrl?: boolean
   localPort: number
   /** Write-only. Omitted or empty retains the saved named-tunnel token. */
   tunnelToken?: string

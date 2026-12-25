@@ -2577,6 +2577,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'settings.adapters.wechatBind': 'Scan to Bind',
   'settings.adapters.wechatRebind': 'Rescan',
   'settings.adapters.wechatConnected': 'WeChat is bound',
+  "publicAccess.routeMismatchError": "The selected address {origin} does not route to this computer. In Cloudflare, set the Service URL for that hostname to {service}.",
   "workspace.browser.use.pin": "Pin live view",
   "workspace.browser.use.popout": "Open in separate window",
   "workspace.browser.use.windowFailed": "Could not open the live view.",

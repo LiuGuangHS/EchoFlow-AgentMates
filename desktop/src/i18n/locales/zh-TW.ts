@@ -2577,6 +2577,7 @@ export const zh: Record<TranslationKey, string> = {
   'settings.adapters.wechatBind': '掃碼繫結',
   'settings.adapters.wechatRebind': '重新掃碼',
   'settings.adapters.wechatConnected': '微信已繫結',
+  "publicAccess.routeMismatchError": "指定的位址 {origin} 未路由至本機。請在 Cloudflare 中將該網域的服務位址設為 {service}。",
   "workspace.browser.use.pin": "固定實況小視窗",
   "workspace.browser.use.popout": "在獨立視窗檢視",
   "workspace.browser.use.windowFailed": "無法開啟實況視窗。",

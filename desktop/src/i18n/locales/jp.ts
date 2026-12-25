@@ -2578,6 +2578,7 @@ export const jp: Record<TranslationKey, string> = {
   'settings.adapters.wechatBind': 'スキャンしてひも付け',
   'settings.adapters.wechatRebind': '再スキャン',
   'settings.adapters.wechatConnected': 'WeChat はひも付け済みです',
+  "publicAccess.routeMismatchError": "指定したアドレス {origin} はこのコンピューターに接続されていません。Cloudflare でこのホスト名のサービス URL を {service} に設定してください。",
   "workspace.browser.use.pin": "ライブ映像を固定",
   "workspace.browser.use.popout": "別ウィンドウで表示",
   "workspace.browser.use.windowFailed": "ライブ画面を開けませんでした。",

@@ -170,16 +170,19 @@ function hostnameOrigin(hostname: string): string | null {
  * The HTTPS origin whose pushed route sends traffic to this computer's plain-HTTP gateway.
  * `preferred` wins when a matching rule covers it, including a wildcard or catch-all rule.
  */
-export function publishedGatewayOrigin(routes: CloudflareTunnelRoute[], localPort: number, preferred?: string): string | null {
-  const gatewayRoutes = routes.filter(route => reachesGateway(route, localPort))
+export function publishedGatewayOrigin(routes: CloudflareTunnelRoute[], localPort: number, preferred?: string, requireCustomUrl = false): string | null {
   if (preferred) {
     const host = new URL(preferred).hostname
-    if (gatewayRoutes.some(route => {
+    for (const route of routes) {
       const pattern = route.hostname?.toLowerCase()
-      return !pattern || pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1)))
-    })) return preferred
+      if (pattern && pattern !== host && !(pattern.startsWith('*.') && host.endsWith(pattern.slice(1)))) continue
+      if (reachesGateway(route, localPort)) return preferred
+      if (requireCustomUrl) return null
+    }
   }
-  for (const route of gatewayRoutes) {
+  if (requireCustomUrl) return null
+  for (const route of routes) {
+    if (!reachesGateway(route, localPort)) continue
     const origin = route.hostname && !route.hostname.includes('*') ? hostnameOrigin(route.hostname) : null
     if (origin) return origin
   }

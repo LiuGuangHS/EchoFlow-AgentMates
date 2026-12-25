@@ -286,6 +286,38 @@ describe('Cloudflare gateway lifecycle', () => {
     expect(f.stop).not.toHaveBeenCalled()
   })
 
+  it('requires the manually selected host across restart and waits for its corrected route', async () => {
+    vi.useFakeTimers()
+    const original = fixture({ ...named, version: 6, extra: 'keep' })
+    await original.manager.configure({ ...named, requireCustomUrl: true })
+    const saved = JSON.parse(readFileSync(original.file, 'utf8'))
+    expect(saved).toMatchObject({ requireCustomUrl: true, extra: 'keep' })
+    const restored = fixture(saved)
+    const other = { ...gatewayRoute, hostname: 'other.example.test' }
+    restored.routes([other])
+    expect(await restored.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).toMatchObject({
+      phase: 'routing', error: 'route', publicUrl: null, requireCustomUrl: true,
+    })
+    expect(restored.request.mock.calls.map(([route]) => route)).toEqual(['/enable', '/network'])
+    restored.routes([other, gatewayRoute])
+    await advance(0)
+    expect(restored.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: named.customUrl, error: null })
+    expect(restored.request.mock.calls.filter(([route]) => route === '/origin')).toEqual([
+      ['/origin', 'PUT', { publicUrl: named.customUrl }],
+    ])
+    await restored.manager.configure(tokenOnly)
+    expect(JSON.parse(readFileSync(restored.file, 'utf8')).requireCustomUrl).toBeUndefined()
+    expect(await restored.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).toMatchObject({ publicUrl: 'https://other.example.test' })
+  })
+
+  it.each([tokenOnly, named])('retains legacy automatic and preferred address selection: $customUrl', async saved => {
+    const host = fixture({ version: 6, ...saved })
+    host.routes([{ ...gatewayRoute, hostname: 'other.example.test' }])
+    expect(await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).toMatchObject({
+      state: 'online', publicUrl: 'https://other.example.test',
+    })
+  })
+
   it('stops waiting for a route and closes the connector when the connection is turned off', async () => {
     vi.useFakeTimers()
     const f = fixture()

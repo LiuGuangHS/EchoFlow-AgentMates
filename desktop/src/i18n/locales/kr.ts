@@ -2580,6 +2580,7 @@ export const kr: Record<TranslationKey, string> = {
   'settings.adapters.wechatBind': '스캔하여 연결',
   'settings.adapters.wechatRebind': '다시 스캔',
   'settings.adapters.wechatConnected': 'WeChat이 연결되었습니다',
+  "publicAccess.routeMismatchError": "지정한 주소 {origin}이 이 컴퓨터로 연결되지 않습니다. Cloudflare에서 해당 호스트 이름의 서비스 URL을 {service}로 설정하세요.",
   "workspace.browser.use.pin": "실시간 화면 고정",
   "workspace.browser.use.popout": "별도 창에서 열기",
   "workspace.browser.use.windowFailed": "실시간 창을 열 수 없습니다.",
