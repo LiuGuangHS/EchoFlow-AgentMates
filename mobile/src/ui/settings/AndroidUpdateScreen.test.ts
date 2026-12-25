@@ -130,9 +130,15 @@ test('Android route drives a real cache file through interruption, resume and an
       await new Promise(resolve => setImmediate(resolve))
     }
     const { startAndroidUpdateChecks } = await import('../../state/androidUpdates')
+    AppState.currentState = undefined
     const stop = startAndroidUpdateChecks()
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(checks, 0)
+    change(null)
+    change('background')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(checks, 0)
+    change('active')
     change('active')
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(checks, 1)

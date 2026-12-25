@@ -26,7 +26,7 @@ export function watchAndroidUpdates(updater: AndroidUpdater, relay?: UpdateRelay
   const stopNetwork = watchDeviceNetwork(() => {
     if (active) void updater.networkChanged()
   })
-  change(AppState.currentState)
+  change(AppState.currentState ?? null)
   return () => {
     if (disposed) return
     disposed = true
