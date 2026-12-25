@@ -307,17 +307,11 @@ export const MANUAL_REVIEW_SURFACES = [
 ]
 
 /**
- * Visual review of shipped landing-page assets (2026-11-09). These are not
- * guesses: the legacy wordmark is readable in the pixels. A text scan cannot
- * see them, so they are REPORTED, not enforced — fixing them means re-shooting
- * every product screenshot after the coordinated rename, not editing a string.
+ * Visual findings are kept separate from text-scan findings because binary
+ * media cannot be checked by the public-content parser. The current landing
+ * screenshots have been reviewed after the product rename.
  */
-export const CONFIRMED_MEDIA_FINDINGS = [
-  'site/src/pages/home/assets/real/hero-desktop.webp — sidebar wordmark reads "cc-haha"; approval copy says "允许 Claude 执行此命令?"',
-  'site/src/pages/home/assets/real/models.webp — sidebar wordmark reads "cc-haha"; body copy says "Claude 可以读取项目、修改代码并运行命令。"',
-  'site/src/pages/home/assets/real/agent-teams.webp — sidebar wordmark reads "cc-haha"',
-  'site/src/pages/home/assets/real/phone-home.webp — mobile header wordmark reads "cc-haha"',
-]
+export const CONFIRMED_MEDIA_FINDINGS: string[] = []
 
 /**
  * Remaining visible legacy self-names are TEXT, not binary. They are not fixed

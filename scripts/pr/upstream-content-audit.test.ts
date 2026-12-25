@@ -579,13 +579,8 @@ describe('content audit registry', () => {
     )
   })
 
-  test('confirmed media findings name the asset and the visible legacy mark', () => {
-    expect(CONFIRMED_MEDIA_FINDINGS.length).toBeGreaterThan(0)
-    for (const finding of CONFIRMED_MEDIA_FINDINGS) {
-      expect(finding).toContain('site/src/pages/home/assets/')
-      expect(finding).toContain('cc-haha')
-      expect(finding).toContain(' — ')
-    }
+  test('confirmed media findings stay empty after the reviewed screenshot refresh', () => {
+    expect(CONFIRMED_MEDIA_FINDINGS).toEqual([])
   })
 
   test('remaining legacy self-names are reported as gaps, not silently ignored', () => {
