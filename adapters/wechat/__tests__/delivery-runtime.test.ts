@@ -259,7 +259,7 @@ it('preserves the original video and prompt without FFmpeg and handles missing T
 
 it.skipIf(process.platform === 'win32')('delivers the video, extracted image and transcript together through the chat route', async () => {
   await executable('ffprobe', 'echo \'{"format":{"duration":"5"},"streams":[{"codec_type":"video"},{"codec_type":"audio"}]}\'')
-  await executable('ffmpeg', 'case "$*" in *s16le*) printf "12";; *) printf "jpeg";; esac')
+  await executable('ffmpeg', 'case "$*" in *s16le*) printf "%160960s" "";; *) printf "jpeg";; esac')
   runtime.sessionStore.set(chat, 'session', home)
   spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
   spyOn(runtime.typingController, 'start').mockImplementation(() => {})
@@ -271,6 +271,7 @@ it.skipIf(process.platform === 'win32')('delivers the video, extracted image and
     expect.objectContaining({ type: 'image', mimeType: 'image/jpeg', data: Buffer.from('jpeg').toString('base64') }),
   ])
   expect(send.mock.calls[0]?.[1]).toContain('转写样本')
+  expect(send.mock.calls[0]?.[1]).toContain('[0.00–5.00 秒]')
 })
 
 it.skipIf(process.platform === 'win32')('allows text while probing, cancels the child, and bounds tool output', async () => {

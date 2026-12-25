@@ -101,7 +101,7 @@ export async function analyzeVideos(files: AttachmentRef[], baseUrl: string, sig
             '-map', '0:a:0', '-t', String(SEGMENT_SECONDS), '-ac', '1', '-ar', '16000', '-f', 's16le',
           ], SEGMENT_SECONDS * 32_000)
           const text = await transcribe(baseUrl, pcm, signal)
-          const end = start + pcm.length / 32_000
+          const end = Math.min(duration, start + pcm.length / 32_000)
           notes.push('[' + start.toFixed(2) + '–' + end.toFixed(2) + ' 秒] ' + (text || '未识别到语音'))
         } catch {
           signal.throwIfAborted()
