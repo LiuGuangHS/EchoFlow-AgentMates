@@ -1043,7 +1043,7 @@ export async function* executeNonStreamingRequest(
   },
   paramsFromContext: (context: RetryContext) => BetaMessageStreamParams,
   onAttempt: (attempt: number, start: number, maxOutputTokens: number) => void,
-  captureRequest: (params: BetaMessageStreamParams) => void,
+  captureRequest: (params: BetaMessageStreamParams, tokens: number) => void,
   /**
    * Request ID of the failed streaming attempt this fallback is recovering
    * from. Emitted in tengu_nonstreaming_fallback_error for funnel correlation.
@@ -1064,13 +1064,12 @@ export async function* executeNonStreamingRequest(
     async (anthropic, attempt, context) => {
       const start = Date.now();
       const retryParams = paramsFromContext(context);
-      captureRequest(retryParams);
-      onAttempt(attempt, start, retryParams.max_tokens);
-
       const adjustedParams = adjustParamsForNonStreaming(
         retryParams,
         MAX_NON_STREAMING_TOKENS,
       );
+      captureRequest(retryParams, adjustedParams.max_tokens)
+      onAttempt(attempt, start, adjustedParams.max_tokens)
 
       try {
         // biome-ignore lint/plugin: non-streaming API call
@@ -2133,6 +2132,56 @@ async function* queryModel(
   let isFastModeRequest = isFastMode; // Keep separate state as it may change if falling back
   let isAdvisorInProgress = false;
 
+  function captureRequest(params: BetaMessageStreamParams, tokens: number) {
+    captureAPIRequest(params, options.querySource)
+    maxOutputTokens = tokens
+    const ceiling = Math.min(ESCALATED_MAX_TOKENS, getModelMaxOutputTokens(options.model).upperLimit)
+    retryBudget = !usesDefaultOutputBudget(params) || retryMode === 'off'
+      ? false
+      : capEnabled && tokens === CAPPED_DEFAULT_MAX_TOKENS && ceiling > tokens
+        ? ceiling
+        : retryMode === 'auto' ? undefined : false
+  }
+
+  function onFallbackAttempt(attempt: number, startTime: number) {
+    start = startTime
+    ttftMs = null
+    attemptNumber = attempt
+  }
+
+  function* deliverFallback(result: BetaMessage): Generator<AssistantMessage> {
+    const reason = result.stop_reason
+    const limited = reason === 'max_tokens' || reason === 'model_context_window_exceeded'
+    const content = limited ? result.content.filter(block => block.type !== 'tool_use') : result.content
+    const message: AssistantMessage = {
+      message: {
+        ...result,
+        usage: normalizeUsage(result.usage),
+        content: normalizeContentFromAPI(content, tools, options.agentId),
+      },
+      requestId: 'local:' + randomUUID(),
+      durationMs: Math.max(0, Date.now() - start),
+      type: 'assistant',
+      uuid: randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...(process.env.USER_TYPE === 'ant' && research !== undefined && { research }),
+      ...(advisorModel && { advisorModel }),
+    }
+    fallbackMessage = message
+    if (!limited || content.length) {
+      newMessages.push(message)
+      yield message
+    }
+    if (limited && !signal.aborted) {
+      const truncatedToolUse = content.length !== result.content.length
+      const canResume = reason === 'max_tokens' && !truncatedToolUse &&
+        !content.some(block => block.type === 'server_tool_use')
+      yield markOutputRetry(createOutputLimitErrorMessage({
+        stopReason: reason, maxOutputTokens, truncatedToolUse,
+      }), canResume ? retryBudget : false)
+    }
+  }
+
   const preservePartialText = () => {
     if (!partialMessage || stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") return;
     for (const [index, block] of contentBlocks.entries()) {
@@ -2180,15 +2229,7 @@ async function* queryModel(
         queryCheckpoint("query_client_creation_end");
 
         const params = paramsFromContext(context);
-        captureAPIRequest(params, options.querySource); // Capture for bug reports
-
-        maxOutputTokens = params.max_tokens;
-        const ceiling = Math.min(ESCALATED_MAX_TOKENS, getModelMaxOutputTokens(options.model).upperLimit)
-        retryBudget = !usesDefaultOutputBudget(params) || retryMode === 'off'
-          ? false
-          : capEnabled && maxOutputTokens === CAPPED_DEFAULT_MAX_TOKENS && ceiling > maxOutputTokens
-            ? ceiling
-            : retryMode === 'auto' ? undefined : false
+        captureRequest(params, params.max_tokens)
 
         // Fire immediately before the fetch is dispatched. .withResponse() below
         // awaits until response headers arrive, so this MUST be before the await
@@ -3365,42 +3406,11 @@ async function* queryModel(
           apiAttemptBudget: options.apiAttemptBudget,
         },
         paramsFromContext,
-        (attempt, startTime, tokens) => {
-          start = startTime;
-          ttftMs = null;
-          attemptNumber = attempt;
-          maxOutputTokens = tokens;
-        },
-        (params) => captureAPIRequest(params, options.querySource),
+        onFallbackAttempt,
+        captureRequest,
         streamRequestId,
       );
-
-      const m: AssistantMessage = {
-        message: {
-          ...result,
-          usage: normalizeUsage(result.usage),
-          content: normalizeContentFromAPI(
-            result.content,
-            tools,
-            options.agentId,
-          ),
-        },
-        requestId: "local:" + randomUUID(),
-        durationMs: Math.max(0, Date.now() - start),
-        type: "assistant",
-        uuid: randomUUID(),
-        timestamp: new Date().toISOString(),
-        ...(process.env.USER_TYPE === "ant" &&
-          research !== undefined && {
-            research,
-          }),
-        ...(advisorModel && {
-          advisorModel,
-        }),
-      };
-      newMessages.push(m);
-      fallbackMessage = m;
-      yield m;
+      yield* deliverFallback(result)
     } finally {
       clearStreamIdleTimers();
     }
@@ -3482,38 +3492,11 @@ async function* queryModel(
             signal,
           },
           paramsFromContext,
-          (attempt, startTime, tokens) => {
-            start = startTime;
-            ttftMs = null;
-            attemptNumber = attempt;
-            maxOutputTokens = tokens;
-          },
-          (params) => captureAPIRequest(params, options.querySource),
+          onFallbackAttempt,
+          captureRequest,
           failedRequestId,
         );
-
-        const m: AssistantMessage = {
-          message: {
-            ...result,
-            usage: normalizeUsage(result.usage),
-            content: normalizeContentFromAPI(
-              result.content,
-              tools,
-              options.agentId,
-            ),
-          },
-          requestId: "local:" + randomUUID(),
-          durationMs: Math.max(0, Date.now() - start),
-          type: "assistant",
-          uuid: randomUUID(),
-          timestamp: new Date().toISOString(),
-          ...(process.env.USER_TYPE === "ant" &&
-            research !== undefined && { research }),
-          ...(advisorModel && { advisorModel }),
-        };
-        newMessages.push(m);
-        fallbackMessage = m;
-        yield m;
+        yield* deliverFallback(result)
 
         // Continue to success logging below
       } catch (fallbackError) {
