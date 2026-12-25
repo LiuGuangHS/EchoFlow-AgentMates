@@ -1607,6 +1607,8 @@ export const en = {
   'settings.providers.quotaRateLimited': 'Rate limit reached. Try again after {time}.',
   'settings.providers.quotaUnavailable': 'Quota is temporarily unavailable.',
   'settings.providers.quotaRefresh': 'Refresh quota',
+  'quota.title': 'Provider quota',
+  'quota.signIn': 'Sign in to this provider in Model Settings first.',
   'workspace.review.git.partial': 'Showing partial changes',
   'workspace.review.git.ignored': 'Ignored',
   'workspace.review.git.noPr': 'No PR for this branch',

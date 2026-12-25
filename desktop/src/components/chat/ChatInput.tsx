@@ -2092,6 +2092,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               {!isMemberSession && activeTabId && !boundEngine && (
                 <ModelSelector
                   ref={modelSelectorRef}
+                  onModelSelected={isMobileComposer ? undefined : () => composerRef.current?.focus()}
                   runtimeKey={activeTabId}
                   lockedProviderId={sideChat ? runtimeSelection?.providerId ?? null : undefined}
                   disabled={isActive}
@@ -2102,6 +2103,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               {memberRuntimeSelection && (
                 <ModelSelector
                   runtimeSelection={memberRuntimeSelection}
+                  onModelSelected={isMobileComposer ? undefined : () => composerRef.current?.focus()}
                   onRuntimeSelectionChange={handleMemberRuntimeChange}
                   effortEditable
                   disabled={isActive || memberRuntimeSaving}

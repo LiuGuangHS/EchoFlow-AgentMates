@@ -180,7 +180,8 @@ export function SettingsRow({
     </TitleTag>
   )
   return (
-    <div data-testid={testId} className={cx('min-h-[52px] px-4 py-3', className)}>
+    <div data-testid={testId} data-setting-title={typeof title === 'string' ? title : undefined}
+      className={cx('min-h-[52px] px-4 py-3', className)}>
       <div className={cx('flex gap-x-6 gap-y-2.5', ROW_LAYOUT[layout])}>
         <div className="min-w-0 flex-1">
           {help ? (

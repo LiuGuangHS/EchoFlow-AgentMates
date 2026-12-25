@@ -78,8 +78,8 @@ export const providersApi = {
     return api.post<{ ok: true }>('/api/providers/official')
   },
 
-  quota(id: QuotaProviderId, refresh = false) {
-    return api.get<ProviderQuota>(`/api/providers/${id}/quota${refresh ? '?refresh=1' : ''}`)
+  quota(id: QuotaProviderId, refresh = false, signal?: AbortSignal) {
+    return api.get<ProviderQuota>(`/api/providers/${id}/quota${refresh ? '?refresh=1' : ''}`, { signal })
   },
 
   getOfficialModels(id: string) {

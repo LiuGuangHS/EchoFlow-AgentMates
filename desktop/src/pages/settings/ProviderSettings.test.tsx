@@ -61,6 +61,7 @@ describe('DeepSeek preset defaults', () => {
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByRole('button', { name: 'DeepSeek' }).closest('[role="group"]')).toHaveAttribute('aria-label')
     fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
     expect(dialog.getAllByDisplayValue('deepseek-flash')).toHaveLength(5)
     const contextCheckboxes = dialog.getAllByRole('checkbox', { name: /1M/ })

@@ -2042,6 +2042,7 @@ app.whenReady().then(async () => {
       serviceStatus: trayServiceStatus,
       openSettings: () => nativeMenuNavigation.navigate('settings'),
       openMobileConnection: () => nativeMenuNavigation.navigate('mobile-connection'),
+      openQuota: () => nativeMenuNavigation.navigate('quota'),
       show: requestMainWindow,
       quit: () => {
         isQuitting = true

@@ -3,6 +3,7 @@ import path from 'node:path'
 import type { MenuItemConstructorOptions, Tray } from 'electron'
 import type { Locale } from '../../src/i18n/locale'
 import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
+import { quotaLabels } from './menu'
 
 type ElectronTrayRuntime = Pick<typeof import('electron'), 'Menu' | 'Tray' | 'nativeImage'>
 
@@ -75,6 +76,7 @@ export async function installTray({
   quit,
   openSettings,
   openMobileConnection,
+  openQuota,
   locale = 'en',
   serviceStatus,
   electronRuntime,
@@ -85,6 +87,7 @@ export async function installTray({
   // Navigation callbacks own window activation and renderer readiness.
   openSettings?: () => void
   openMobileConnection?: () => void
+  openQuota?: () => void
   locale?: Locale
   serviceStatus?: TrayState['serviceStatus']
   electronRuntime?: ElectronTrayRuntime
@@ -103,6 +106,7 @@ export async function installTray({
     if (status) template.push({ id: 'service-status', label: status, enabled: false })
     template.push({ type: 'separator' }, { id: 'show', label: labels.show, click: show })
     if (openSettings) template.push({ id: 'settings', label: labels.settings, click: openSettings })
+    if (openQuota) template.push({ id: 'quota', label: quotaLabels[locale], click: openQuota })
     if (openMobileConnection) template.push({ id: 'mobile-connection', label: labels.mobileConnection, click: openMobileConnection })
     template.push({ type: 'separator' }, { id: 'quit', label: labels.quit, click: quit })
     tray.setToolTip(status ? `${PRODUCT_NAME}\n${status}` : PRODUCT_NAME)

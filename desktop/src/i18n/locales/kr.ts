@@ -1610,6 +1610,8 @@ export const kr: Record<TranslationKey, string> = {
   'settings.providers.quotaRateLimited': '조회 한도에 도달했습니다. {time} 이후 다시 시도하세요.',
   'settings.providers.quotaUnavailable': '지금은 한도를 조회할 수 없습니다.',
   'settings.providers.quotaRefresh': '한도 새로 고침',
+  'quota.title': '공급자 사용 한도',
+  'quota.signIn': '먼저 모델 설정에서 공급자에 로그인하세요.',
   'workspace.review.git.partial': '변경 사항 일부만 표시',
   'workspace.review.git.ignored': '무시됨',
   'workspace.review.git.noPr': '현재 브랜치의 PR 없음',

@@ -11,6 +11,15 @@ afterEach(() => {
 })
 
 describe('SettingsSearch', () => {
+  it('provides the exact setting title for keyboard navigation', () => {
+    const locate = vi.fn()
+    render(<SettingsSearch onSelect={vi.fn()} onLocate={locate} />)
+    const input = screen.getByRole('combobox')
+    fireEvent.change(input, { target: { value: 'start hidden' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(locate).toHaveBeenCalledWith('general', 'Start with the window hidden')
+  })
+
   it.each([
     ['Model Settings', 'providers'], ['start hidden', 'general'], ['Capabilities Memory', 'memory'],
     ['Remote Access IM', 'adapters'], ['Tools Terminal', 'terminal'],

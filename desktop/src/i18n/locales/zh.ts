@@ -1606,6 +1606,8 @@ export const zh: Record<TranslationKey, string> = {
   'settings.providers.quotaRateLimited': '查询受限，请在 {time} 后重试。',
   'settings.providers.quotaUnavailable': '暂时无法获取额度。',
   'settings.providers.quotaRefresh': '刷新额度',
+  'quota.title': '服务商额度',
+  'quota.signIn': '请先在模型设置中登录该服务商。',
   'workspace.review.git.partial': '仅显示部分变更',
   'workspace.review.git.ignored': '已忽略',
   'workspace.review.git.noPr': '当前分支没有 PR',

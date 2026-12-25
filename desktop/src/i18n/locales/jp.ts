@@ -1608,6 +1608,8 @@ export const jp: Record<TranslationKey, string> = {
   'settings.providers.quotaRateLimited': '取得回数の上限に達しました。{time} 以降に再試行してください。',
   'settings.providers.quotaUnavailable': '現在は利用枠を取得できません。',
   'settings.providers.quotaRefresh': '利用枠を更新',
+  'quota.title': 'プロバイダーの利用枠',
+  'quota.signIn': 'モデル設定でプロバイダーにログインしてください。',
   'workspace.review.git.partial': '一部の変更のみ表示',
   'workspace.review.git.ignored': '無視対象',
   'workspace.review.git.noPr': 'このブランチの PR はありません',

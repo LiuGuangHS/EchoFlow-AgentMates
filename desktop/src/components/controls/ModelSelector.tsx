@@ -74,6 +74,7 @@ export type ModelProviderChoice = {
 type Props = {
   value?: string
   onChange?: (modelId: string) => void
+  onModelSelected?: () => void
   /**
    * Overrides the settings-store catalog for controlled pickers. This keeps
    * the shared search, portal, and viewport positioning while allowing a
@@ -365,6 +366,7 @@ function modelMatchesSearch(model: ModelInfo, query: string): boolean {
 export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function ModelSelector({
   value,
   onChange,
+  onModelSelected,
   models,
   runtimeChoices,
   ariaLabel,
@@ -1023,11 +1025,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   const selectRow = ({ model, choice }: typeof enabledRows[number]) => {
     if (disabled || model.unavailableReason) return
-    triggerRef.current?.focus({ preventScroll: true })
+    if (!onModelSelected) triggerRef.current?.focus({ preventScroll: true })
     if (!choice) {
       if (isControlled) onChange?.(model.id)
       else void setModel(model.id)
       setOpen(false)
+      onModelSelected?.()
       return
     }
     const supportedEfforts = model.supportedReasoningEfforts
@@ -1081,6 +1084,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         ? { openAIFastMode: activeRuntimeSelection.openAIFastMode }
         : {}),
     })
+    onModelSelected?.()
   }
 
   const handleSearchKey = (event: KeyboardEvent<HTMLInputElement>) => {

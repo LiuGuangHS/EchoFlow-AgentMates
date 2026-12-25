@@ -91,6 +91,18 @@ beforeEach(() => {
 })
 
 describe('ModelSelector', () => {
+  it('returns focus to the supplied composer only after choosing a model', () => {
+    const focus = vi.fn(() => screen.getByRole('textbox').focus())
+    render(<><input /><ModelSelector models={MODELS} value={MODELS[0]!.id} onChange={vi.fn()} onModelSelected={focus} /></>)
+    fireEvent.click(screen.getAllByRole('button')[0]!)
+    expect(focus).not.toHaveBeenCalled()
+    const search = screen.getByRole('combobox')
+    fireEvent.keyDown(search, { key: 'End' })
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(screen.getByRole('textbox')).toHaveFocus()
+    expect(focus).toHaveBeenCalledOnce()
+  })
+
   it('tracks the active option separately from selection and restores focus', () => {
     useSettingsStore.setState({ locale: 'en' })
     const onChange = vi.fn()

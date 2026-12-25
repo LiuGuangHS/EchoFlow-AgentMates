@@ -127,7 +127,18 @@ export function DesktopSettings() {
   const contentRef = useRef<HTMLDivElement>(null)
   const loginPaneHost = useRef<HTMLDivElement>(null)
   const [loginActive, setLoginActive] = useState(false)
+  const [target, setTarget] = useState<{ tab: SettingsTab; title: string }>()
   const t = useTranslation()
+
+  useEffect(() => {
+    if (!target || pendingSettingsTab) return
+    setTarget(undefined)
+    if (target.tab !== activeTab || !contentRef.current) return
+    const row = Array.from(contentRef.current.querySelectorAll<HTMLElement>('[data-setting-title]'))
+      .find(element => element.dataset.settingTitle === target.title)
+    row?.scrollIntoView?.({ block: 'center' })
+    row?.querySelector<HTMLElement>('input:enabled, button:enabled, select:enabled, [tabindex="0"]')?.focus({ preventScroll: true })
+  }, [activeTab, pendingSettingsTab, target])
 
   useEffect(() => {
     if (!pendingSettingsTab) return
@@ -155,7 +166,11 @@ export function DesktopSettings() {
         >
           <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)]">{t('settings.title')}</div>
           <div className="mb-3 shrink-0">
-            <SettingsSearch onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)} />
+            <SettingsSearch onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
+              onLocate={(tab, title) => {
+                setTarget({ tab, title })
+                useUIStore.getState().setPendingSettingsTab(tab)
+              }} />
           </div>
           <div className="flex flex-col gap-3">
             {SETTINGS_NAV_GROUPS.map(({ label, entries }) => (
