@@ -2449,6 +2449,19 @@ describe('MessageList nested tool calls', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('keeps live generation metrics visible while the assistant streams text', () => {
+    const now = Date.now()
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({
+      chatState: 'streaming', streamingText: 'Active reply', streamingResponseChars: 80,
+      liveGeneration: { startedAt: now - 2400, firstAt: now - 2000, initialChars: 0 },
+    }) } })
+    render(<MessageList />)
+    expect(screen.getByTestId('live-ttft').textContent).toContain('400ms')
+    expect(screen.getByTestId('live-speed').textContent).toContain('tok/s')
+    act(() => useChatStore.getState().handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'idle' }))
+    expect(screen.queryByTestId('live-speed')).toBeNull()
+  })
+
   it('shows API retry metadata in the active turn indicator', () => {
     useChatStore.setState({
       sessions: {

@@ -3189,6 +3189,8 @@ export function MessageList({
     || isPreparingTurn
     || chatState === 'tool_executing'
     || (chatState === 'thinking' && !activeThinkingId)
+    || (!isDirectAgentSession && sessionState?.liveGeneration?.firstAt !== undefined &&
+      (chatState === 'streaming' || chatState === 'thinking'))
   const renderItemKeys = useMemo(
     () => renderItems.map(getRenderItemKey),
     [renderItems],
@@ -4329,7 +4331,7 @@ export function MessageList({
             // it explains — except while preparing a turn, when no transcript
             // item exists yet and the status has to stand on its own.
             <div className={renderItems.length === 0 ? undefined : turnRailClass('end')}>
-              <StreamingIndicator />
+              <StreamingIndicator sessionId={resolvedSessionId} />
             </div>
           )}
 

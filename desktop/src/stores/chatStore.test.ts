@@ -316,6 +316,82 @@ describe('chatStore session CLI runtime', () => {
     expect(state().browserActivities).toBeUndefined()
   })
 
+  it('discards failed streams, child events and waits before counting one timed completion', () => {
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const start = () => receive({ type: 'status', state: 'thinking', attemptStart: true })
+    const finish = () => receive({
+      type: 'message_complete', usage: { input_tokens: 10, output_tokens: 80 },
+      timing: { duration_ms: 60000, duration_api_ms: 3000, decode_ms: 2000, ttft_ms: 900 },
+    })
+    start()
+    receive({ type: 'content_delta', text: 'failed' })
+    expect(state().liveGeneration?.firstAt).toBeDefined()
+    receive({ type: 'streaming_fallback', cause: 'stream_retry' })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'thinking', text: 'partial' })
+    receive({ type: 'api_retry', attempt: 1, maxRetries: 3, retryDelayMs: 5000, errorStatus: 429 })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'tool_use_complete', toolName: 'Read', toolUseId: 'tool', input: {} })
+    expect(state().liveGeneration).toBeUndefined()
+    receive({ type: 'agent_run_event', runAgentId: 'child', streamId: 'child-stream', targetAgentId: 'child',
+      event: { type: 'content_delta', text: 'child only' } })
+    expect(state().liveGeneration).toBeUndefined()
+    receive({ type: 'tool_result', toolUseId: 'tool', content: 'ok', isError: false })
+    expect(state().lastGeneration).toBeUndefined()
+    start()
+    receive({ type: 'content_start', blockType: 'text' })
+    receive({ type: 'content_delta', text: 'success' })
+    finish()
+    finish()
+    expect(state().lastGeneration).toEqual({ count: 1, waitMs: 900, tokensPerSecond: 40 })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'error', message: 'failed', code: 'CLI_ERROR' })
+    finish()
+    start()
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    finish()
+    expect(state().lastGeneration?.count).toBe(1)
+    expect(state().liveGeneration).toBeUndefined()
+  })
+
+  it('pairs Antigravity completion with the same run output delta and skips missing baselines', () => {
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const snapshot = { runId: 'agy', seq: 1, sessionUsage: { inputTokens: 123, outputTokens: 400 } }
+    receive({ type: 'antigravity_session', state: 'active', snapshot })
+    const turn = (seq: number, outputTokens?: number, reason = 'end_turn') => {
+      receive({ type: 'status', state: 'thinking' })
+      receive({ type: 'content_start', blockType: 'text' })
+      receive({ type: 'content_delta', text: 'answer' })
+      const runtime = {
+        sessionId: TEST_SESSION_ID, runId: 'agy', turnId: String(seq), eventId: String(seq), at: 500,
+        origin: 'user' as const, source: 'engine' as const, kind: 'turn.completed' as const, seq, reason,
+        sessionUsage: outputTokens === undefined ? undefined : { inputTokens: 500, outputTokens },
+      }
+      receive({ type: 'runtime_turn', runtime })
+      receive({ type: 'runtime_turn', runtime })
+      receive({ type: 'message_complete', usageScope: 'unavailable', usage: { input_tokens: 0, output_tokens: 0 },
+        timing: { duration_ms: 30000, duration_api_ms: 4000, ttft_ms: 300, decode_ms: 2000 } })
+    }
+    turn(2, 500)
+    expect(state().lastGeneration).toEqual({ count: 1, waitMs: 300, tokensPerSecond: 50 })
+    turn(3, 530, 'cancelled')
+    turn(4, 540, 'error')
+    turn(5, 580)
+    expect(state().lastGeneration).toEqual({ count: 2, waitMs: 300, tokensPerSecond: 20 })
+    turn(6)
+    expect(state().lastGeneration).toMatchObject({ estimated: true, tokensPerSecond: 0.75 })
+    turn(7, 900)
+    expect(state().lastGeneration?.tokensPerSecond).toBeNull()
+    turn(8, 5)
+    expect(state().lastGeneration?.tokensPerSecond).toBeNull()
+    receive({ type: 'antigravity_session', state: 'active', snapshot: { runId: 'replacement', seq: 0 } })
+    turn(9, 999)
+    expect(state().lastGeneration).toBeUndefined()
+  })
+
   it('replaces ACP catalogs and session totals only for newer events of the bound session and run', () => {
     const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
     const snapshot = { runId: 'first', seq: 3, commands: [{ name: 'review', description: 'Review' }] }

@@ -66,6 +66,7 @@ import type {
   TokenUsage,
   PermissionUpdate,
 } from '../types/chat'
+import { completedGeneration, type LiveGeneration, type TurnGeneration } from '../lib/sessionUsageMetrics'
 import type {
   SlashCommandKind,
   SlashCommandOption,
@@ -254,6 +255,11 @@ export type PerSessionState = {
    * indicator — same estimation the CLI spinner uses. Reset on each send.
    */
   streamingResponseChars: number
+  liveGeneration?: LiveGeneration
+  lastGeneration?: TurnGeneration
+  pendingRuntimeOutput?: { tokens?: number; estimate: boolean }
+  runtimeOutputGap?: boolean
+  runtimeStartChars?: number
   /** Boundary used to discard one failed, side-effect-free stream attempt. */
   streamAttemptStartIndex?: number
   streamAttemptStartResponseChars?: number
@@ -307,6 +313,13 @@ export type PerSessionState = {
   promptSuggestion?: string | null
 }
 
+function firstOutputSample(session: PerSessionState) {
+  const sample = session.liveGeneration
+  if (!sample || sample.firstAt !== undefined) return sample
+  return { ...sample, firstAt: Date.now() }
+}
+
+const EMPTY_GENERATION = { liveGeneration: undefined, pendingRuntimeOutput: undefined, runtimeStartChars: undefined }
 const EMPTY_TEXT_STREAM = { streamingText: '', streamingMessageUuid: undefined }
 
 const DEFAULT_SESSION_STATE: PerSessionState = {
@@ -3468,7 +3481,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         sessions: updateSessionIn(s.sessions, sessionId, (session) => ({
           connectionState,
           connectionSnapshotReady: false,
-          ...(connectionState !== 'connected' && { browserActivities: undefined, pendingRuntimeGuides: undefined }),
+          ...(connectionState !== 'connected' && {
+            browserActivities: undefined, pendingRuntimeGuides: undefined,
+            ...EMPTY_GENERATION,
+          }),
           ...(connectionState !== 'connected' && session.antigravity?.state === 'pending'
             ? { antigravity: { state: 'failed' as const } } : {}),
           ...(automaticReconnectStarted
@@ -3560,6 +3576,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         sessions: updateSessionIn(s.sessions, sessionId, () => ({
           connectionState: 'disconnected',
           connectionSnapshotReady: false,
+          ...EMPTY_GENERATION,
           elapsedTimer: null,
         })),
       }))
@@ -3682,6 +3699,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             replaceHistoryOnCompletion: false,
             ...EMPTY_TEXT_STREAM,
             streamingResponseChars: 0,
+            liveGeneration: isDirectAgentSession || isMemberSession ? undefined : { startedAt: Date.now(), initialChars: 0 },
+            runtimeStartChars: 0,
+            pendingRuntimeOutput: undefined,
             statusVerb: isDirectAgentSession ? '' : randomSpinnerVerb(),
             apiRetry: null,
             streamingFallback: null,
@@ -3950,6 +3970,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...session,
             messages: markPendingToolUseMessagesStopped(stoppedMessages),
             chatState: 'idle',
+            ...EMPTY_GENERATION,
             promptSuggestion: null,
             activeToolUseId: null,
             activeToolName: null,
@@ -4984,6 +5005,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       messages: [],
       scheduledTaskTurn: undefined,
       activeGoal: null,
+      lastGeneration: undefined,
+      ...EMPTY_GENERATION,
       ...EMPTY_TEXT_STREAM,
       chatState: 'idle',
       historyStatus: 'ready',
@@ -5167,6 +5190,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                   !(message.type === 'tool_use' && message.isPending)),
               ],
               chatState: 'thinking',
+              ...EMPTY_GENERATION,
               ...EMPTY_TEXT_STREAM,
               streamingToolInput: '',
               activeThinkingId: null,
@@ -5241,6 +5265,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           : session.messages
         update(() => ({
           messages: markPendingToolUseMessagesStopped(messagesWithText),
+          ...EMPTY_GENERATION,
           chatState: 'idle',
           activeThinkingId: null,
           activeToolUseId: null,
@@ -5318,6 +5343,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...(continueTasks.length > 0 ? { pendingBackgroundContinue: [] } : {}),
             ...(notice ? { backgroundContinueNoticeId: notice.id } : {}),
             chatState: preserveStreamingTurn ? 'streaming' : msg.state,
+            liveGeneration: msg.state === 'thinking' || msg.state === 'streaming'
+              ? session.liveGeneration ?? { startedAt: Date.now(), initialChars: session.streamingResponseChars }
+              : undefined,
+            ...(msg.state === 'idle' && EMPTY_GENERATION),
+            ...(session.chatState === 'idle' && msg.state === 'thinking' && {
+              runtimeStartChars: session.streamingResponseChars,
+            }),
             statusVerb: msg.state === 'idle'
               ? ''
               : msg.verb && msg.verb !== 'Thinking'
@@ -5375,8 +5407,21 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             next.usageUpdatedAt = event.at
           }
           if (event.cost) next.cost = event.cost
-        } else if (event.kind === 'turn.completed' && event.sessionUsage) {
-          next.sessionUsage = event.sessionUsage
+        } else if (event.kind === 'turn.completed') {
+          const before = snapshot?.sessionUsage?.outputTokens
+          const after = event.sessionUsage?.outputTokens
+          const tokens = !session.runtimeOutputGap && before !== undefined && after !== undefined &&
+            Number.isSafeInteger(before) && before >= 0 && Number.isSafeInteger(after) && after > before
+            ? after - before : undefined
+          if (event.sessionUsage) next.sessionUsage = event.sessionUsage
+          update(() => ({
+            runtimeSnapshot: next,
+            runtimeOutputGap: !event.sessionUsage,
+            pendingRuntimeOutput: event.reason === 'end_turn'
+              ? { tokens, estimate: before === undefined || after === undefined } : undefined,
+            liveGeneration: undefined,
+          }))
+          break
         } else if (event.kind === 'commands.changed' && event.commands) {
           next.commands = event.commands
         } else if (event.kind === 'plan' && event.plan && (!event.removed || event.planId === snapshot?.planId)) {
@@ -5403,6 +5448,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             },
             ...(permissionMode && { permissionMode }),
             runtimeSnapshot: msg.state === 'active' ? msg.snapshot : undefined,
+            runtimeOutputGap: false,
+            ...(msg.state !== 'active' || previous?.runId !== msg.snapshot?.runId
+              ? { lastGeneration: undefined, ...EMPTY_GENERATION } : {}),
             ...(msg.state === 'active' || msg.state === 'resume' ? { repositoryLaunchDraft: null } : {}),
           }
         })
@@ -5451,7 +5499,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             runtimeConfigReadyCount: (session.runtimeConfigReadyCount ?? 0) + 1,
             runtimeConfigVersion: msg.configVersion ?? session.runtimeConfigVersion,
             ...(msg.configVersion !== session.runtimeConfigVersion || !matchesCurrentSelection
-              ? { fastModeStatus: undefined } : {}),
+              ? { fastModeStatus: undefined, lastGeneration: undefined, pendingRuntimeOutput: undefined } : {}),
             messages: session.messages.filter((message) => message.type !== 'error' || message.code !== 'RUNTIME_CONFIG_INVALID'),
           }))
         }
@@ -5522,6 +5570,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               : {}),
             activeToolUseId: toolUseId,
             activeToolName: toolName,
+            liveGeneration: undefined,
             streamingToolInput: '',
             chatState: 'tool_executing',
             activeThinkingId: null,
@@ -5548,6 +5597,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             requestId: msg.requestId,
             receivedAt: Date.now(),
           },
+          ...EMPTY_GENERATION,
           chatState: session.chatState === 'idle' ? 'thinking' : session.chatState,
           activeThinkingId: null,
           statusVerb: '',
@@ -5601,6 +5651,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               streamAttemptStartIndex: undefined,
               streamAttemptStartResponseChars: undefined,
               streamingFallback: null,
+              ...EMPTY_GENERATION,
               apiRetry: null,
               chatState: 'thinking',
               statusVerb: '',
@@ -5619,6 +5670,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             cause: msg.cause,
             receivedAt: Date.now(),
           },
+          ...EMPTY_GENERATION,
           apiRetry: null,
           chatState: session.chatState === 'idle' ? 'thinking' : session.chatState,
           activeThinkingId: null,
@@ -5632,7 +5684,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'content_delta':
         let receivedLiveDelta = false
         if (msg.text !== undefined) {
-          if (!get().sessions[sessionId]) break
+          const session = get().sessions[sessionId]
+          if (!session) break
+          const sample = session.liveGeneration
+          if (msg.text && sample && sample.firstAt === undefined) {
+            update(current => ({ liveGeneration: firstOutputSample(current) }))
+          }
           receivedLiveDelta = true
           appendPendingDelta(sessionId, msg.text)
           if (!flushTimerBySession.has(sessionId)) {
@@ -5726,6 +5783,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               messages: updated,
               chatState: 'thinking',
               activeThinkingId: last.id,
+              liveGeneration: firstOutputSample(s),
               ...EMPTY_TEXT_STREAM,
               streamingResponseChars: s.streamingResponseChars + msg.text.length,
             }
@@ -5735,6 +5793,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             messages: [...base, { id, type: 'thinking', content: msg.text, timestamp: Date.now() }],
             chatState: 'thinking',
             activeThinkingId: id,
+            liveGeneration: firstOutputSample(s),
             ...EMPTY_TEXT_STREAM,
             streamingResponseChars: s.streamingResponseChars + msg.text.length,
           }
@@ -5781,6 +5840,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 }],
             ...EMPTY_TEXT_STREAM,
             activeToolUseId: null, activeToolName: null, activeThinkingId: null, streamingToolInput: '',
+            liveGeneration: undefined,
           }
         })
         if (!parentToolUseId && toolName === 'TodoWrite' && Array.isArray((msg.input as any)?.todos)) {
@@ -5831,6 +5891,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               : hasPendingPermissionRequests(s)
                 ? 'permission_pending'
                 : 'thinking',
+            ...(!parentToolUseId && !hasPendingPermissionRequests(s) && {
+              liveGeneration: { startedAt: now, initialChars: s.streamingResponseChars },
+            }),
             activeThinkingId: parentToolUseId ? s.activeThinkingId : null,
           }
         })
@@ -5878,6 +5941,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingPermission,
             pendingPermissions,
             chatState: 'permission_pending',
+            liveGeneration: undefined,
             activeThinkingId: null,
             apiRetry: null,
             streamingFallback: null,
@@ -5938,6 +6002,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ),
             pendingComputerUsePermissions,
             chatState: 'permission_pending',
+            liveGeneration: undefined,
             activeThinkingId: null,
             apiRetry: null,
             streamingFallback: null,
@@ -6037,7 +6102,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const completedAt = Date.now()
         const wasAgentRunning = session.chatState !== 'idle'
         const wasScheduledTaskTurn = validScheduledTaskTrigger(msg.scheduledTask) || isScheduledTaskTurn(session)
-        const text = `${session.streamingText}${consumePendingDelta(sessionId)}`
+        const runtime = session.antigravity?.state === 'active'
+        const measured = runtime
+          ? session.pendingRuntimeOutput !== undefined
+          : msg.usageScope !== 'unavailable' && msg.usage.output_tokens > 0
+        const output = runtime ? session.pendingRuntimeOutput?.tokens : msg.usage.output_tokens
+        const pendingText = consumePendingDelta(sessionId)
+        const estimatedChars = runtime && session.pendingRuntimeOutput?.estimate && session.runtimeStartChars !== undefined
+          ? session.streamingResponseChars - session.runtimeStartChars + pendingText.length : 0
+        const lastGeneration = wasAgentRunning && measured
+          ? completedGeneration(session.lastGeneration, msg.timing, output, estimatedChars)
+          : session.lastGeneration
+        const text = `${session.streamingText}${pendingText}`
         let completionMessages = session.messages
         if (text.trim()) {
           completionMessages = appendAssistantTextMessage(session.messages, text, completedAt, undefined, session.streamingMessageUuid)
@@ -6057,6 +6133,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         update((current) => ({
           messages: finalMessages,
           scheduledTaskTurn: false,
+          lastGeneration,
+          ...EMPTY_GENERATION,
           ...(msg.usageScope === 'unavailable' ? {} : { tokenUsage: msg.usage }),
           fastModeStatus: msg.fastModeStatus,
           chatState: 'idle',
@@ -6201,6 +6279,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           return {
             messages: newMessages,
             chatState: 'idle',
+            ...EMPTY_GENERATION,
             activeThinkingId: null,
             ...EMPTY_TEXT_STREAM,
             statusVerb: '',
@@ -6382,6 +6461,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             streamingFallback: null,
             tokenUsage: { input_tokens: 0, output_tokens: 0 },
             streamingResponseChars: 0,
+            ...EMPTY_GENERATION,
+            lastGeneration: undefined,
             slashCommands: [],
             activeGoal: null,
             backgroundAgentTasks: {},

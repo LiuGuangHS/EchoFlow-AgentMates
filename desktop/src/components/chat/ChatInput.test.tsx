@@ -3602,6 +3602,29 @@ describe('ChatInput file mentions', () => {
     expect(fileSearchMenu).not.toHaveTextContent('Navigate')
   })
 
+  it('opens the composer usage panel with a timed Antigravity reply without token totals', async () => {
+    const receive = useChatStore.getState().handleServerMessage
+    receive(sessionId, { type: 'antigravity_session', state: 'active',
+      snapshot: { runId: 'agy', seq: 1, contextUsed: 40, contextSize: 100 } })
+    render(<ChatInput />)
+    act(() => {
+      receive(sessionId, { type: 'status', state: 'thinking' })
+      receive(sessionId, { type: 'content_start', blockType: 'text' })
+      receive(sessionId, { type: 'content_delta', text: 'a'.repeat(160) })
+      receive(sessionId, { type: 'runtime_turn', runtime: {
+        sessionId, runId: 'agy', seq: 2, eventId: 'event', at: 100, turnId: 'turn', origin: 'user',
+        source: 'engine', kind: 'turn.completed', reason: 'end_turn',
+      } })
+      receive(sessionId, { type: 'message_complete', usageScope: 'unavailable',
+        usage: { input_tokens: 0, output_tokens: 0 },
+        timing: { duration_ms: 42000, duration_api_ms: 2300, ttft_ms: 300, decode_ms: 2000 } })
+    })
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('turn-speed')).toHaveTextContent('≈20 tok/s')
+    expect(screen.getByTestId('turn-wait')).toHaveTextContent('300ms')
+    expect(screen.getByTestId('measured-turns')).toHaveTextContent('1')
+  })
+
   it('moves the low-frequency controls off the phone toolbar into the + sheet', async () => {
     viewportMocks.isMobile = true
 

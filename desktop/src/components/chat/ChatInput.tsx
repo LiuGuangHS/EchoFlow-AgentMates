@@ -2075,6 +2075,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   runtimeSelectionKey={isMemberSession ? memberRuntimeKey : runtimeSelectionKey}
                   fallbackModelLabel={isMemberSession ? memberModel : sessionState?.antigravity?.modelId ?? runtimeModelLabel}
                   runtimeUsage={sessionState?.runtimeSnapshot}
+                  lastGeneration={isMemberSession ? undefined : sessionState?.lastGeneration}
                   compact={useCompactControls}
                   refreshNonce={
                     (sessionState?.compactCount ?? 0) +

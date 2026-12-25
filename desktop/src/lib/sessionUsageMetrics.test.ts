@@ -1,10 +1,31 @@
 import { describe, expect, it } from 'vitest'
 import {
+  completedGeneration,
+  liveGenerationSpeed,
   deriveSessionUsageMetrics,
   formatCacheHitRate,
   formatCompactTokens,
   formatTokensPerSecond,
 } from './sessionUsageMetrics'
+
+describe('generation samples', () => {
+  it('excludes prior attempts and waits for a measurable span', () => {
+    const sample = { startedAt: 100, firstAt: 1100, initialChars: 400 }
+    expect(liveGenerationSpeed(sample, 440, 1100)).toBeNull()
+    expect(liveGenerationSpeed(sample, 400, 2100)).toBeNull()
+    expect(liveGenerationSpeed(sample, 440, 2100)).toBe(10)
+  })
+
+  it('keeps the last measurement across missing and invalid timings', () => {
+    const last = completedGeneration(undefined, { ttft_ms: 0, decode_ms: 500 }, 10)
+    expect(last).toEqual({ waitMs: 0, tokensPerSecond: 20, count: 1 })
+    expect(completedGeneration(last, undefined, 50)).toBe(last)
+    expect(completedGeneration(last, { ttft_ms: -10, decode_ms: 500 }, 50)).toBe(last)
+    expect(completedGeneration(last, { ttft_ms: 0, decode_ms: NaN }, 50)).toBe(last)
+    expect(completedGeneration(last, { ttft_ms: 120, decode_ms: 0 }, 50))
+      .toEqual({ waitMs: 120, tokensPerSecond: null, count: 2 })
+  })
+})
 
 function usage(overrides: Partial<Parameters<typeof deriveSessionUsageMetrics>[0]> = {}) {
   return {
