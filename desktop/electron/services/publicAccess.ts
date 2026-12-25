@@ -17,6 +17,7 @@ type Settings = Record<string, unknown> & Omit<DesktopPublicAccessConfiguration,
 }
 type Backend = { request<T>(route: string, method: string, body?: unknown): Promise<T> }
 type Options = {
+  powerMonitor?: Pick<import('node:events').EventEmitter, 'on' | 'off'>
   directory: string
   backend: Backend
   desktopRoot?: string
@@ -95,7 +96,7 @@ export class PublicAccessManager {
   private readonly stoppingTunnels = new Set<CloudflareTunnel>()
   private readonly pendingStops = new Set<() => Promise<void>>()
   private unsubscribe: (() => void) | null = null
-  private gatewayCheck: ReturnType<typeof setTimeout> | null = null
+  private stopGatewayChecks?: () => void
   private retry: ReturnType<typeof setTimeout> | null = null
   private retryCount = 0
   private stopping = 0
@@ -266,9 +267,11 @@ export class PublicAccessManager {
         if (verified) break
       }
       if (!verified) throw new CloudflareTunnelError(proxyUrl ? 'proxy' : 'network', 'The public hostname does not reach this remote gateway')
+      const monitor = this.options.powerMonitor ?? (process.versions.electron ? (await import('electron')).powerMonitor : undefined)
+      if (!this.current(generation)) return this.getStatus()
       this.update({ publicUrl, state: 'online', phase: null })
       this.retryCount = 0
-      this.scheduleGatewayCheck(generation)
+      this.watchGateway(generation, monitor)
     } catch (error) {
       if (error instanceof CloudflareTunnelError && error.retryStop) {
         this.pendingStops.add(error.retryStop)
@@ -311,17 +314,40 @@ export class PublicAccessManager {
     return result.ok === true
   }
 
-  private scheduleGatewayCheck(generation: number, previousFailed = false) {
+  private watchGateway(generation: number, monitor: Options['powerMonitor']) {
     if (!this.current(generation) || !this.tunnel || this.status.state !== 'online') return
-    this.gatewayCheck = setTimeout(async () => {
+    let timer: ReturnType<typeof setTimeout>
+    let previousFailed = false
+    let checking = false
+    let resumed = false
+    const schedule = () => {
+      timer = setTimeout(check, GATEWAY_CHECK_INTERVAL_MS)
+      timer.unref?.()
+    }
+    const check = async () => {
       if (!this.current(generation)) return
-      this.gatewayCheck = null
+      if (checking) {
+        resumed = true
+        return
+      }
+      clearTimeout(timer)
+      checking = true
       const reachable = await this.verifyGateway().catch(() => false)
+      checking = false
       if (!this.current(generation)) return
-      if (!reachable && previousFailed) await this.recoverAfterExit()
-      else this.scheduleGatewayCheck(generation, !reachable)
-    }, GATEWAY_CHECK_INTERVAL_MS)
-    this.gatewayCheck.unref?.()
+      if (!reachable && previousFailed) return this.recoverAfterExit()
+      previousFailed = !reachable
+      if (resumed) {
+        resumed = false
+        void check()
+      } else schedule()
+    }
+    schedule()
+    monitor?.on('resume', check)
+    this.stopGatewayChecks = () => {
+      clearTimeout(timer)
+      monitor?.off('resume', check)
+    }
   }
 
   private canRetry() { return this.wanted && !this.disposed && !this.stopUnconfirmed }
@@ -349,8 +375,8 @@ export class PublicAccessManager {
   async stop(options: { restart?: boolean } = {}) {
     this.wanted = false
     const generation = ++this.generation
-    if (this.gatewayCheck !== null) clearTimeout(this.gatewayCheck)
-    this.gatewayCheck = null
+    this.stopGatewayChecks?.()
+    this.stopGatewayChecks = undefined
     this.controller?.abort()
     this.controller = null
     this.unsubscribe?.()

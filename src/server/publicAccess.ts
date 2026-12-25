@@ -157,6 +157,7 @@ type Dependencies = {
   now?: () => number
   resolveProxy?: () => Promise<{ proxyUrl: string | null }>
   verifyGateway?: (origin: string, gatewayId: string) => Promise<boolean>
+  mobilePush?: () => import('./services/mobilePushService.js').MobilePushService
 }
 
 /** The listener, not attacker-controlled headers, establishes the remote trust boundary. */
@@ -164,6 +165,7 @@ export class PublicAccessServer {
   private server: Server<RemoteData> | null = null
   private publicUrl: string | null = null
   private gatewayId: string | null = null
+  private originGeneration = 0
   private stored: Stored = { version: 1, devices: [] }
   private loaded = false
   private pairing: { hash: string, expiresAt: number } | null = null
@@ -297,7 +299,17 @@ export class PublicAccessServer {
       for (const ws of this.sockets) this.closeTerminal(ws, 1008, 'Remote origin changed')
       this.terminateAllStreams()
     }
+    if (this.publicUrl !== url.origin) this.originGeneration++
     this.publicUrl = url.origin
+  }
+
+  private async notifyAddress(url: string, generation: number) {
+    const push = this.deps.mobilePush ?? (await import('./services/mobilePushRuntime.js')).getMobilePushService
+    if (generation !== this.originGeneration) return
+    await push().notifyHostAddress(url, id => {
+      if (generation !== this.originGeneration || !this.server) return
+      return this.stored.devices.find(device => device.id === id && device.expiresAt > this.now())?.tokenHash
+    })
   }
 
   /**
@@ -360,6 +372,7 @@ export class PublicAccessServer {
   disable(options: { restart?: boolean } = {}) {
     const listener = this.server
     this.server = null
+    this.originGeneration++
     this.publicUrl = null
     this.gatewayId = null
     this.pairing = null
@@ -424,7 +437,11 @@ export class PublicAccessServer {
       if (route === 'origin' && request.method === 'PUT') { this.setOrigin(input.publicUrl); return json(this.status()) }
       if (route === 'verify' && request.method === 'POST') {
         if (!this.server || !this.publicUrl || !this.gatewayId || !this.deps.verifyGateway) return json({ ok: false })
-        return json({ ok: await this.deps.verifyGateway(this.publicUrl, this.gatewayId) })
+        const generation = this.originGeneration
+        const url = this.publicUrl
+        const ok = await this.deps.verifyGateway(url, this.gatewayId) && generation === this.originGeneration
+        if (ok) void this.notifyAddress(url, generation).catch(() => {})
+        return json({ ok })
       }
       if (route === 'disable' && request.method === 'POST') return json(this.disable({ restart: input.reason === 'restart' }))
       if (route === 'pairing' && request.method === 'POST') {

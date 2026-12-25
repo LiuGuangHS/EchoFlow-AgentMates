@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -62,9 +63,10 @@ function fixture(saved?: unknown) {
     stop,
     onExit(callback: (exit: CloudflareTunnelExit) => void) { exits.add(callback); return () => { exits.delete(callback) } },
   }))
-  const manager = new PublicAccessManager({ directory, backend: { request: request as never }, startTunnel })
+  const powerMonitor = new EventEmitter()
+  const manager = new PublicAccessManager({ directory, backend: { request: request as never }, startTunnel, powerMonitor })
   managers.push(manager)
-  return { directory, file, request, manager, startTunnel, stop, publishedRoutes,
+  return { directory, file, request, manager, startTunnel, stop, publishedRoutes, powerMonitor,
     reachable(value: boolean) { reachable = value }, proxy(value: string | null) { proxyUrl = value },
     routes(value: CloudflareTunnelRoute[] | null) { routes = value; for (const release of [...routeWaiters]) release() },
     exit() { for (const callback of [...exits]) callback({ code: 1, signal: null }) },
@@ -409,6 +411,33 @@ describe('Cloudflare gateway lifecycle', () => {
     expect(disposed).toBe(true)
     expect(f.stop).toHaveBeenCalledOnce()
     expect(f.manager.getStatus()).toMatchObject({ state: 'disabled', publicUrl: null })
+  })
+
+  it('checks immediately on resume, serializes probes and releases the listener on recovery', async () => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    host.request.mockClear()
+    let finish!: (value: { ok: boolean }) => void
+    host.request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await advance(29_000)
+    host.powerMonitor.emit('resume')
+    expect(host.request.mock.calls).toEqual([['/verify', 'POST']])
+    host.powerMonitor.emit('resume')
+    host.powerMonitor.emit('resume')
+    await advance(30_000)
+    expect(host.request).toHaveBeenCalledOnce()
+    host.reachable(false)
+    finish({ ok: false })
+    await advance(0)
+    expect(host.request.mock.calls.filter(([route]) => route === '/verify')).toHaveLength(2)
+    expect(host.manager.getStatus().state).toBe('reconnecting')
+    expect(host.powerMonitor.listenerCount('resume')).toBe(0)
+    host.reachable(true)
+    await advance(1000)
+    expect(host.powerMonitor.listenerCount('resume')).toBe(1)
+    await host.manager.stop()
+    expect(host.powerMonitor.listenerCount('resume')).toBe(0)
   })
 
   it('checks an online gateway periodically and forgets a single failure after a success', async () => {
