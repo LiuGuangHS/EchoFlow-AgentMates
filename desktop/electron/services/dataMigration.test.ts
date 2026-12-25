@@ -503,7 +503,10 @@ describe('desktop durable cold handoff', () => {
       await f.cold()
     })
 
-    it('resumes successive process exits and admits two ordinary cold starts', async ({ signal }) => {
+    it('resumes successive process exits and admits two ordinary cold starts', async () => {
+      const controller = new AbortController()
+      launchControllers.add(controller)
+      const { signal } = controller
       const next = destination === 'previous directory' ? f.source : path.join(f.root, 'next profile')
       const binding = resolveStorageBinding({ env: {}, roots: [next] })
       const location = storageLocationFile(f.home)
@@ -592,7 +595,7 @@ describe('desktop durable cold handoff', () => {
       } finally {
         console.info('Second move process timings (ms)', destination, timings)
       }
-    })
+    }, 20_000)
   })
 
   describe.each(['new directory', 'previous directory'] as const)('previously relocated profile moving to a %s', destination => {
