@@ -46,14 +46,22 @@ async function preview(name: string, raw: unknown, signal: AbortSignal, grant: A
   if (!config) return { status: 'unsupported', checks }
   if (checks.connection !== 'ok') return { status: 'failed', checks }
   const before = current(name)
+  const entries = receipts(grant)
+  let replacement: string | undefined
+  for (const [key, entry] of entries) {
+    if (entry.name !== name) continue
+    if (entry.state === 'pending' || (entry.state === 'added' && !isDeepStrictEqual(entry.after, before))) {
+      entries.delete(key)
+    } else if (entry.state === 'added' && entry.before) {
+      replacement = key
+    }
+  }
   if (before && !portableMcp(before)) return { status: 'unsupported', checks }
-  if (isDeepStrictEqual(before, config)) return { status: 'added', checks }
+  if (isDeepStrictEqual(before, config)) {
+    return replacement ? { status: 'added', checks, receipt: replacement } : { status: 'added', checks }
+  }
   const changes = ['type', 'command', 'args', 'env', 'url', 'headers'].filter(key =>
     !isDeepStrictEqual(Reflect.get(before ?? {}, key), Reflect.get(config, key)))
-  const entries = receipts(grant)
-  for (const [key, entry] of entries) {
-    if (entry.name === name && entry.state === 'pending') entries.delete(key)
-  }
   if (entries.size >= 100) return { status: 'failed', checks }
   const receipt = randomUUID()
   entries.set(receipt, { name, before, after: config, state: 'pending', expires: Date.now() + receiptLifetime })
@@ -99,6 +107,9 @@ export async function syncRemoteMcp(
   })
   if (!matched) return { status: 'conflict' }
   if (!isDeepStrictEqual(current(name), desired)) return { status: 'failed' }
+  for (const [key, previous] of entries) {
+    if (previous !== entry && previous.name === name && previous.state === 'added') entries.delete(key)
+  }
   entry.state = state
   entry.expires = Date.now() + receiptLifetime
   return { status: state }

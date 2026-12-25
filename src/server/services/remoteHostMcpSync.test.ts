@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { enableConfigs, getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
+import { enableConfigs, getGlobalConfig, getGlobalConfigWriteCount, saveGlobalConfig } from '../../utils/config.js'
 import { handleMcpApi } from '../api/mcp.js'
 import { createRemoteHostApi } from '../api/remoteHost.js'
 import { REMOTE_HOST_HEADER, REMOTE_PROTOCOL_HEADER } from './remoteHostProtocol.js'
@@ -144,6 +144,7 @@ test('preflight receipts are grant-bound, retryable and protect newer edits on a
   expect((await sync('apply', receipt)).status).toBe('added')
   expect((await sync('apply', receipt)).status).toBe('added')
   expect(stored()).toEqual(config)
+  expect(await sync('preflight')).not.toHaveProperty('receipt')
   expect((await sync('rollback', receipt)).status).toBe('restored')
   expect((await sync('rollback', receipt)).status).toBe('restored')
   expect(stored()).toBeUndefined()
@@ -201,7 +202,7 @@ test('revoking access while preflight is waiting closes the pending transport an
   }
 })
 
-test('remote host requires live extension authorization and user scope', async () => {
+function remoteClient() {
   const handler = createRemoteHostApi({
     identity: () => 'host', diagnostics: async () => ({ headless: true, systemBrowser: false, chineseFonts: 'missing' }),
   })
@@ -218,9 +219,14 @@ test('remote host requires live extension authorization and user scope', async (
         Authorization: local ? 'Bearer fixture-local' : 'Bearer native_' + 'x'.repeat(43) },
     }), url, local ? {} : context)
   }
-  await call('')
   const preview = (scope: string) => call('/sync/preview', { kind: 'mcp', name, data: { action: 'preflight', scope, config } })
   const allow = (enabled: boolean) => call('/grants', { deviceId: 'device', grant: 'extensions', enabled })
+  return { call, preview, allow }
+}
+
+test('remote host requires live extension authorization and user scope', async () => {
+  const { call, preview, allow } = remoteClient()
+  await call('')
   expect((await preview('user')).status).toBe(403)
   await allow(true)
   expect((await preview('local')).status).toBe(403)
@@ -234,3 +240,86 @@ test('remote host requires live extension authorization and user scope', async (
   expect(await (await apply()).json()).toEqual({ status: 'unsupported' })
   expect(stored()).toBeUndefined()
 })
+
+const oldConfig = { ...config, command: 'mcp-old' }
+function seedOldConfig() {
+  saveGlobalConfig(current => ({
+    ...current, mcpServers: { ...current.mcpServers, [name]: oldConfig },
+  }))
+}
+
+test('reconnecting to the same host recovers only a confirmed replacement without replay', async () => {
+  seedOldConfig()
+  const { call, preview, allow } = remoteClient()
+  await call('')
+  await allow(true)
+  const first = await (await preview('user')).json()
+  expect(first.status).toBe('conflict')
+  const submit = async (action: string) => (await call('/sync/apply', {
+    kind: 'mcp', name, data: { action, scope: 'user', receipt: first.receipt },
+  })).json()
+  expect(await submit('replace')).toEqual({ status: 'added' })
+  await call('')
+  const writes = getGlobalConfigWriteCount()
+  const resumed = await (await preview('user')).json()
+  expect(resumed).toMatchObject({ status: 'added', receipt: first.receipt, checks: { connection: 'ok' } })
+  expect(JSON.stringify(resumed)).not.toMatch(/warn|mcp-old/)
+  expect(stored()).toEqual(config)
+  expect(getGlobalConfigWriteCount()).toBe(writes)
+  expect(await submit('rollback')).toEqual({ status: 'restored' })
+  expect(await submit('replace')).toEqual({ status: 'unsupported' })
+  expect(stored()).toEqual(oldConfig)
+  const next = await (await preview('user')).json()
+  expect(await (await call('/sync/apply', {
+    kind: 'mcp', name, data: { action: 'replace', scope: 'user', receipt: next.receipt },
+  })).json()).toEqual({ status: 'added' })
+  await allow(false)
+  await allow(true)
+  const renewed = await (await preview('user')).json()
+  expect(renewed.status).toBe('added')
+  expect(renewed).not.toHaveProperty('receipt')
+  await allow(false)
+}, 15000)
+
+test('a newer replacement supersedes the earlier rollback even after restoring the same value', async () => {
+  seedOldConfig()
+  const first = await sync('preflight')
+  const receipt = 'receipt' in first ? first.receipt : undefined
+  expect((await sync('replace', receipt)).status).toBe('added')
+  const data = { action: 'preflight', scope: 'user', config: { ...config, args: [] } }
+  const next = await applyRemoteSync(false, { kind: 'mcp', name, data }, signal, grant.signal)
+  expect(next.status).toBe('conflict')
+  const second = 'receipt' in next ? next.receipt : undefined
+  expect((await sync('replace', second)).status).toBe('added')
+  expect((await sync('rollback', second)).status).toBe('restored')
+  expect(await sync('preflight')).not.toHaveProperty('receipt')
+  expect((await sync('rollback', receipt)).status).toBe('unsupported')
+  expect(stored()).toEqual(config)
+}, 15000)
+
+test('recovery is grant-bound and does not renew the original 15 minute window', async () => {
+  seedOldConfig()
+  const first = await sync('preflight')
+  const receipt = 'receipt' in first ? first.receipt : undefined
+  expect((await sync('replace', receipt)).status).toBe('added')
+  const other = new AbortController()
+  const data = { action: 'preflight', scope: 'user', config }
+  const foreign = await applyRemoteSync(false, { kind: 'mcp', name, data }, signal, other.signal)
+  other.abort()
+  expect(foreign.status).toBe('added')
+  expect(foreign).not.toHaveProperty('receipt')
+  const now = Date.now.bind(Date)
+  let minutes = 14
+  const clock = spyOn(Date, 'now').mockImplementation(() => now() + minutes * 60_000)
+  try {
+    expect(await sync('preflight')).toMatchObject({ status: 'added', receipt })
+    minutes = 16
+    const expired = await sync('preflight')
+    expect(expired.status).toBe('added')
+    expect(expired).not.toHaveProperty('receipt')
+    expect((await sync('rollback', receipt)).status).toBe('unsupported')
+    expect(stored()).toEqual(config)
+  } finally {
+    clock.mockRestore()
+  }
+}, 15000)

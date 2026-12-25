@@ -7,6 +7,8 @@ import { RemoteHostFault } from './remoteHostConnection'
 type Candidate = { choice: RemoteMcpChoice; config: unknown; receipt?: string }
 type Send = (path: string, item: RemoteSyncEntry) => Promise<Record<string, unknown>>
 
+const receiptPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
 export class RemoteMcpTransfer {
   private candidates = new Map<string, Candidate>()
   private running = false
@@ -36,10 +38,12 @@ export class RemoteMcpTransfer {
     const data = preview
       ? { scope: 'user', action: operation, config: candidate.config }
       : { scope: 'user', action: operation, receipt: candidate.receipt }
+    if (operation === 'replace' || operation === 'rollback') choice.operation = 'preflight'
     this.running = true
     try {
       const reply = await this.send(preview ? '/sync/preview' : '/sync/apply', { kind: 'mcp', name: choice.name, data })
       if (preview) {
+        candidate.receipt = undefined
         choice.checks = {}
         const checks = reply.checks as Record<string, unknown> | undefined
         for (const key of ['command', 'dependency', 'environment', 'network', 'connection'] as const) {
@@ -48,11 +52,11 @@ export class RemoteMcpTransfer {
         }
         choice.changes = ['type', 'command', 'args', 'env', 'url', 'headers'].filter(key =>
           Array.isArray(reply.changes) && reply.changes.includes(key))
-        if ((reply.status === 'ready' || reply.status === 'conflict') && choice.checks.connection === 'ok' &&
-            typeof reply.receipt === 'string' && /^[a-f0-9-]{36}$/.test(reply.receipt)) {
+        if ((reply.status === 'ready' || reply.status === 'conflict' || reply.status === 'added') &&
+            choice.checks.connection === 'ok' && typeof reply.receipt === 'string' && receiptPattern.test(reply.receipt)) {
           candidate.receipt = reply.receipt
           choice.status = reply.status
-          choice.operation = reply.status === 'ready' ? 'apply' : 'replace'
+          choice.operation = ({ ready: 'apply', conflict: 'replace', added: 'rollback' } as const)[reply.status]
           return choice
         }
       }
@@ -65,7 +69,6 @@ export class RemoteMcpTransfer {
       } else if (reply.status === 'unsupported' || reply.status === 'conflict') {
         choice.status = preview ? 'unsupported' : 'changed'
         choice.operation = 'preflight'
-        candidate.receipt = undefined
       } else {
         choice.status = 'failed'
       }
@@ -73,6 +76,7 @@ export class RemoteMcpTransfer {
       if (error instanceof DOMException && error.name === 'AbortError') throw error
       choice.status = 'failed'
     } finally {
+      if (choice.operation === 'preflight') candidate.receipt = undefined
       this.running = false
     }
     return choice
