@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { ProjectPicker, formatProjectPicker } from '../common/project-selection-router.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 import { waitForWhatsAppCredsSave } from './session.js'
@@ -609,12 +610,14 @@ async function startSocket(): Promise<void> {
 
   sock.ev.on('connection.update', (update) => {
     if (update.connection === 'open') {
+      reportChannelState('online')
       reconnectAttempts = 0
       const connectedId = sock.user?.id ?? config.whatsapp.accountJid ?? 'unknown'
       console.log(`[WhatsApp] Connected as ${connectedId}`)
       return
     }
     if (update.connection !== 'close' || shuttingDown) return
+    reportChannelState('reconnecting')
     if (isWhatsAppLoggedOut(update.lastDisconnect?.error)) {
       console.error('[WhatsApp] Account logged out. Rebind with QR in Desktop Settings.')
       process.exit(1)

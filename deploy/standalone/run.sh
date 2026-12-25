@@ -16,7 +16,9 @@ case "${1:-start}" in
       test -n "$ANTHROPIC_API_KEY"
       export ANTHROPIC_API_KEY
     fi
-    exec "$bun" --no-env-file --no-install "$entry" start --host 127.0.0.1 --port "${SERVER_PORT:-3456}" \
+    set --
+    if [ "${ENABLE_IM:-0}" = 1 ]; then set -- --im; fi
+    exec "$bun" --no-env-file --no-install "$entry" start "$@" --host 127.0.0.1 --port "${SERVER_PORT:-3456}" \
       --gateway-port "$gateway_port" --public-url "$PUBLIC_URL" >/dev/null
     ;;
   wait)

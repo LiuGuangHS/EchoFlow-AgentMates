@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { ProjectPicker, formatProjectPicker } from '../common/project-selection-router.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
@@ -728,7 +729,10 @@ export function startTelegramAdapter(): void {
     console.warn('[Telegram] AttachmentStore.gc failed:', err instanceof Error ? err.message : err)
   })
   void syncTelegramBotCommands(bot.api).then(() => console.log('[Telegram] Command menu synced')).catch((err) => console.warn('[Telegram] Command menu sync failed:', err instanceof Error ? err.message : err))
-  void bot.start({ onStart: () => console.log('[Telegram] Bot is running!') })
+  void bot.start({ onStart: () => {
+    reportChannelState('online')
+    console.log('[Telegram] Bot is running!')
+  } })
   registerAdapterShutdown(async () => {
     console.log('[Telegram] Shutting down...')
     streamDelivery.destroy()

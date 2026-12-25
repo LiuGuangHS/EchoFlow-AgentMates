@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * 飞书 (Feishu/Lark) Adapter for EchoFlow AgentMates Desktop
@@ -1313,6 +1314,7 @@ async function start(): Promise<void> {
   })
 
   await wsClient.start({ eventDispatcher: dispatcher })
+  reportChannelState('online')
   logger.info('[Feishu] Bot is running! (WebSocket connected)')
 }
 

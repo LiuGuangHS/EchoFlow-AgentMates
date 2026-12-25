@@ -34,6 +34,7 @@ export type RemoteHostHello = {
     settings: boolean
     login: boolean
     im: boolean
+    imControl?: boolean
     extensions: boolean
     localRuntimeControl: false
   }

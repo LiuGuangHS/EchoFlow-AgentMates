@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import type { WechatChannelStatus } from '../../src/server/services/remoteHostProtocol.js'
 import { ProjectPicker, formatProjectPicker } from '../common/project-selection-router.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
@@ -93,6 +94,7 @@ function reportChannel(change: Partial<WechatChannelStatus>) {
   if (adapterMigrationLifecycle.isQuiescing) return
   const previous = JSON.stringify(channel)
   Object.assign(channel, change)
+  reportChannelState(channel.state, channel)
   if (previous !== JSON.stringify(channel)) console.log(JSON.stringify({ type: 'wechat_channel', ...channel }))
 }
 

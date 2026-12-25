@@ -362,15 +362,29 @@ export class RemoteHostManager {
         return login.attempt ? Promise.race([link, login.done]) : login.done
       }
       case 'im':
+      case 'startIm':
+      case 'stopIm':
       case 'restartIm': {
         if (!connection.hello.capabilities.im) throw new RemoteHostFault('failed')
+        const control = connection.hello.capabilities.imControl
+        if ((request.action === 'startIm' || request.action === 'stopIm') && !control) throw new RemoteHostFault('failed')
         connection.im ??= new AbortController()
         const signal = AbortSignal.any([connection.lifetime.signal, connection.im.signal])
         const result = request.action === 'im'
           ? await this.operation(connection, '/im', undefined, signal)
-          : await this.operation(connection, '/im/restart', {}, signal)
+          : await this.operation(connection, { startIm: '/im/start', stopIm: '/im/stop', restartIm: '/im/restart' }[request.action], {}, signal)
         if (!Array.isArray(result.running) || !result.running.every(label => typeof label === 'string' && /^[a-z]{1,20}$/.test(label))) throw new RemoteHostFault('failed')
-        return { running: result.running }
+        if (!control) return { running: result.running }
+        if (!result.states || typeof result.states !== 'object' || Array.isArray(result.states)) throw new RemoteHostFault('failed')
+        const states: NonNullable<RemoteHostResult['states']> = {}
+        for (const [platform, state] of Object.entries(result.states)) {
+          if (!/^(wechat|telegram|feishu|slack|qq|dingtalk|wecom|whatsapp)$/.test(platform) ||
+            !(state === 'connecting' || state === 'online' || state === 'offline' || state === 'expired' || state === 'reconnecting')) {
+            throw new RemoteHostFault('failed')
+          }
+          states[platform] = state
+        }
+        return { running: result.running, states }
       }
       default: throw new RemoteHostFault('failed')
     }

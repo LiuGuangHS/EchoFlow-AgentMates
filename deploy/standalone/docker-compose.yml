@@ -7,6 +7,7 @@ services:
       dockerfile: deploy/standalone/Dockerfile
     environment:
       PUBLIC_URL: ${PUBLIC_URL:?Set the external HTTPS origin}
+      ENABLE_IM: ${ENABLE_IM:-0}
     read_only: true
     tmpfs:
       - /tmp:mode=1777

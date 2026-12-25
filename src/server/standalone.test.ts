@@ -34,7 +34,7 @@ test('standalone CLI and direct entry share the authenticated gateway and device
   const state = join(getEchoFlowInternalDir(directory), 'standalone.run')
   const port = temporaryPort()
   const gateway = temporaryPort()
-  const start = ['start', '--public-url', origin, '--port', port, '--gateway-port', gateway]
+  const start = ['start', '--im', '--public-url', origin, '--port', port, '--gateway-port', gateway]
   const base = 'http://127.0.0.1:' + gateway
   const options = {
     cwd: sandbox.home,
@@ -119,6 +119,24 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     const device = await approve(replacement.secret)
     const headers = { Authorization: 'Bearer ' + device.token }
     expect((await fetch(base + '/api/remote-host', { headers })).status).toBe(426)
+    const hostHeaders = { ...headers, Origin: origin, 'Content-Type': 'application/json', 'X-EchoFlow-Protocol': '1' }
+    const remote = base + '/api/remote-host'
+    const hello = await (await fetch(remote, { headers: hostHeaders })).json()
+    expect(hello.capabilities.im).toBe(false)
+    const im = (action = '') => fetch(remote + '/im' + action, {
+      headers: { ...hostHeaders, 'X-EchoFlow-Host': hello.hostId },
+      method: action ? 'POST' : 'GET',
+      body: action ? '{}' : undefined,
+    })
+    expect((await im()).status).toBe(403)
+    await invoke(['grant-im', device.deviceId])
+    expect(await (await im()).json()).toMatchObject({ running: [] })
+    for (const action of ['/restart', '/stop', '/start']) {
+      const result = await im(action)
+      expect(result.status, action + await result.text()).toBe(200)
+    }
+    await invoke(['revoke-im', device.deviceId])
+    expect((await im('/restart')).status).toBe(403)
     expect(await session(device.token)).toMatchObject({ authenticated: true })
     expect(await service.stop('SIGINT')).toBe(0)
     expect(await invoke(['status'], 1)).toContain('No active')

@@ -4,6 +4,7 @@ import { isLocalAccessAuthorized } from '../localAccessAuth.js'
 import type { ApiRequestContext } from '../remoteBrowserPolicy.js'
 import { remoteHostDiagnostics, remoteHostIdentity } from '../services/remoteHostDiagnostics.js'
 import { remoteImRequest } from '../services/remoteHostIm.js'
+import type { StandaloneIm } from '../services/standaloneIm.js'
 import {
   REMOTE_HOST_HEADER, REMOTE_HOST_PROTOCOL, REMOTE_PROTOCOL_HEADER, watchRemoteExpiry,
   type RemoteHostGrant, type RemoteHostHello,
@@ -11,7 +12,7 @@ import {
 
 const prefix = '/api/remote-host'
 export type RemoteHostAccess = { signal: AbortSignal }
-const actions = new Set(['/login/start', '/login/complete', '/login/cancel', '/im/restart', '/sync/preview', '/sync/apply'])
+const actions = new Set(['/login/start', '/login/complete', '/login/cancel', '/im/restart', '/im/start', '/im/stop', '/sync/preview', '/sync/apply'])
 const permission = z.strictObject({
   deviceId: z.string().min(1).max(128), grant: z.enum(['login', 'im', 'extensions']), enabled: z.boolean(),
 })
@@ -56,6 +57,7 @@ export function createRemoteHostApi(deps: {
   identity?: () => string
   diagnostics?: typeof remoteHostDiagnostics
   im?: typeof remoteImRequest
+  standaloneIm?: StandaloneIm
 } = {}) {
   const devices = new Map<string, Device>()
   let handleLogin: ReturnType<typeof import('../services/remoteHostLogin.js').createRemoteLogin> | undefined
@@ -136,7 +138,8 @@ export function createRemoteHostApi(deps: {
           capabilities: {
             projects: true, git: true, browser: true, settings: true, localRuntimeControl: false,
             login: device.grants.has('login'), extensions: device.grants.has('extensions'),
-            im: device.grants.has('im') && Boolean(deps.im || process.connected && process.send),
+            im: device.grants.has('im') && Boolean(deps.standaloneIm || deps.im || process.connected && process.send),
+            ...(device.grants.has('im') && deps.standaloneIm && { imControl: true }),
           },
           diagnostics: status,
         } satisfies RemoteHostHello)
@@ -166,8 +169,20 @@ export function createRemoteHostApi(deps: {
         handleLogin ??= createRemoteLogin()
         return json(await handleLogin(path, input, id, grant.signal, signal))
       }
-      const result = await (deps.im ?? remoteImRequest)(path === '/im' ? 'status' : 'restart', signal)
-      return signal.aborted ? denied() : json(result)
+      const action = path === '/im' ? 'status' : path === '/im/start' ? 'start' : path === '/im/stop' ? 'stop' : 'restart'
+      if (!deps.standaloneIm && (action === 'start' || action === 'stop')) return denied()
+      if (deps.standaloneIm && action !== 'status') z.strictObject({}).parse(await body(request))
+      let confirmed = false
+      try {
+        const result = deps.standaloneIm
+          ? await deps.standaloneIm.request(action, signal)
+          : await (deps.im ?? remoteImRequest)(action === 'status' ? 'status' : 'restart', signal)
+        if (signal.aborted) return denied()
+        confirmed = true
+        return json(result)
+      } finally {
+        console.info(JSON.stringify({ event: 'remote-im', deviceId: id, action, confirmed }))
+      }
     } catch {
       return json({ error: 'Host request failed' }, 400)
     }

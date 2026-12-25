@@ -9,7 +9,8 @@ import { LOCAL_ACCESS_TOKEN_ENV } from './localAccessAuth.js'
 import { isLoopbackHost } from './h5AccessPolicy.js'
 import type { PublicAccessServer } from './publicAccess.js'
 
-const usage = `agentmates standalone start --public-url https://host [--host 127.0.0.1] [--port 3456] [--gateway-port 17463]
+const usage = `agentmates standalone start --public-url https://host [--host 127.0.0.1] [--port 3456] [--gateway-port 17463] [--im]
+agentmates standalone grant-im ID | revoke-im ID
 agentmates standalone status | pair | approve ID | reject ID | revoke ID | rotate ID
 All commands accept --data-dir /absolute/path (defaults to CLAUDE_CONFIG_DIR).
 Forward HTTPS to the loopback gateway. Use status to find pending request and device IDs.
@@ -53,8 +54,10 @@ function readConnection(file: string): Connection | undefined {
 
 async function control<Result = Status>(connection: Connection, action: string, body?: object): Promise<Result> {
   const { host, port, token } = connection
-  const response = await fetch(`http://${host}:${port}/api/public-access/${action}`, {
-    method: body ? 'POST' : 'GET',
+  const grant = action === 'grant-im' || action === 'revoke-im'
+  const path = grant ? 'remote-host/grants' : 'public-access/' + action
+  const response = await fetch(`http://${host}:${port}/api/${path}`, {
+    method: grant ? 'PUT' : body ? 'POST' : 'GET',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: body && JSON.stringify(body),
     redirect: 'error',
@@ -80,6 +83,12 @@ async function manage(file: string, action: string, id?: string) {
   const connection = readConnection(file)
   if (!connection) throw new CommandError('No active standalone server in this data directory')
   let status = await control(connection, 'status')
+  if (action === 'grant-im' || action === 'revoke-im') {
+    if (!status.devices.some(device => device.id === id)) throw new CommandError('Unknown device ID')
+    await control(connection, action, { deviceId: id, grant: 'im', enabled: action === 'grant-im' })
+    log(action, { id })
+    return
+  }
   if (action === 'rotate' || action === 'revoke') {
     if (!status.devices.some(device => device.id === id)) throw new CommandError('Unknown device ID')
     status = await control(connection, 'revoke', { id })
@@ -90,7 +99,7 @@ async function manage(file: string, action: string, id?: string) {
   process.stdout.write(JSON.stringify(status) + '\n')
 }
 
-async function start(file: string, host: string, port: number, gatewayPort: number, publicUrl: string) {
+async function start(file: string, host: string, port: number, gatewayPort: number, publicUrl: string, enableIm: boolean) {
   const token = randomBytes(32).toString('base64url')
   process.env[LOCAL_ACCESS_TOKEN_ENV] = token
   process.env.SERVER_AUTH_REQUIRED = '1'
@@ -106,11 +115,17 @@ async function start(file: string, host: string, port: number, gatewayPort: numb
         process.exit(1)
       },
     })
-    const server = runtime.startServer(port, host)
+    const channels = enableIm
+      ? new (await import('./services/standaloneIm.js')).StandaloneIm(`ws://${host}:${port}`)
+      : undefined
+    const server = runtime.startServer(port, host, undefined, channels)
     try {
       const connection = { host, port, token }
       const status = await control(connection, 'enable', { publicUrl, port: gatewayPort })
       await replaceLockedFile(file, [process.pid, host, port, token].join('\n'))
+      if (channels) await channels.request('start', AbortSignal.timeout(5000)).catch(() => {
+        log('im-error', { message: 'Check adapter configuration and restart channels' })
+      })
       process.once('exit', code => {
         try {
           if (readConnection(file)?.token === token) unlinkSync(file)
@@ -121,7 +136,7 @@ async function start(file: string, host: string, port: number, gatewayPort: numb
       })
       log('ready', {
         host, port, gatewayPort, publicUrl,
-        desktopKeychain: false, proxy: 'server-settings-or-direct', imSidecar: false,
+        desktopKeychain: false, proxy: 'server-settings-or-direct', imSidecar: false, im: enableIm,
       })
       await pair(connection, status)
     } catch (error) {
@@ -140,6 +155,7 @@ export async function runStandalone(args: string[]) {
       args, allowPositionals: true,
       options: {
         help: { type: 'boolean', short: 'h' },
+        im: { type: 'boolean' },
         'data-dir': { type: 'string' },
         host: { type: 'string' },
         port: { type: 'string' },
@@ -152,7 +168,7 @@ export async function runStandalone(args: string[]) {
       return
     }
     const [action = 'start', id] = positionals
-    const commands = id ? ['approve', 'reject', 'rotate', 'revoke'] : ['start', 'status', 'pair']
+    const commands = id ? ['approve', 'reject', 'rotate', 'revoke', 'grant-im', 'revoke-im'] : ['start', 'status', 'pair']
     if (positionals.length > 2 || id === '' || !commands.includes(action)) throw new CommandError(usage)
     if (values['data-dir'] === '') throw new CommandError('Expected an absolute data directory')
     const root = values['data-dir'] === undefined ? getEchoFlowConfigDir()
@@ -184,7 +200,7 @@ export async function runStandalone(args: string[]) {
       return
     }
     process.env.CLAUDE_CONFIG_DIR = root
-    await start(file, host, port, gatewayPort, publicUrl)
+    await start(file, host, port, gatewayPort, publicUrl, values.im === true)
   } catch (error) {
     const cause = (error as Error)?.cause as NodeJS.ErrnoException | undefined
     const code = (error as NodeJS.ErrnoException)?.code ?? cause?.code

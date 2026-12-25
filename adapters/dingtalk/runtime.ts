@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * DingTalk Adapter for EchoFlow AgentMates Desktop.
@@ -720,6 +721,7 @@ async function start(): Promise<void> {
 
   if (adapterMigrationLifecycle.isQuiescing) return
   await client.connect()
+  reportChannelState('online')
   console.log(`[DingTalk] Stream connected. Server: ${config.serverUrl}`)
 
 }

@@ -10,7 +10,7 @@ import { useTranslation } from '@/i18n'
 import { getDesktopHost, type DesktopPublicAccessStatus } from '@/lib/desktopHost'
 import {
   readRemotePairLink, validRemoteName, type RemoteConnection, type RemoteHostsBridge,
-  type RemoteHostRequest, type RemoteSkillChoice, type RemoteSyncChoice,
+  type RemoteHostRequest, type RemoteHostResult, type RemoteSkillChoice, type RemoteSyncChoice,
 } from '@/lib/desktopHost/remoteHosts'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
 import type { RemoteHostGrant, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
@@ -113,6 +113,7 @@ function HostForm({ bridge, connection, send, error }: {
   const [skills, setSkills] = useState<RemoteSkillChoice[]>([])
   const [selection, setSelection] = useState<string[]>([])
   const [running, setRunning] = useState<string[]>()
+  const [states, setStates] = useState<RemoteHostResult['states']>()
   const [workspace, setWorkspace] = useState<RemoteWorkspaceItem[]>()
   const pairing = useRef<string | undefined>(undefined)
 
@@ -151,7 +152,10 @@ function HostForm({ bridge, connection, send, error }: {
       const reply = await send(request)
       if (reply?.choices) setChoices(reply.choices)
       if (reply?.skills) setSkills(reply.skills)
-      if (reply?.running) setRunning(reply.running)
+      if (reply?.running) {
+        setRunning(reply.running)
+        setStates(reply.states)
+      }
       if (reply?.workspace) setWorkspace(reply.workspace)
       if (request.action === 'rename' && reply) setRename(undefined)
       if (request.action === 'pair') {
@@ -168,8 +172,9 @@ function HostForm({ bridge, connection, send, error }: {
     setSelection([])
   }, [capabilities?.extensions, capabilities?.settings])
   useEffect(() => {
-    if (!capabilities?.im) setRunning(undefined)
-  }, [capabilities?.im])
+    setRunning(undefined)
+    setStates(undefined)
+  }, [capabilities?.im, capabilities?.imControl, generation, activeId])
   return (
     <div className="min-w-0">
       <SettingsPageHeader title={t('remoteHost.title')} description={active?.baseUrl ?? t('remoteHost.local')} />
@@ -250,9 +255,15 @@ function HostForm({ bridge, connection, send, error }: {
               diagnostic.chineseFonts === 'missing' && t('remoteHost.noFonts'),
             ].filter(Boolean).join(' · ') || t('workspace.browser.use.system')} />
             {capabilities?.im && (
-              <SettingsRow title={t('remoteHost.im')} description={running?.join(' · ') || (running && '—')}>
+              <SettingsRow title={t('remoteHost.im')} description={states
+                ? Object.entries(states).map(([platform, state]) => platform + ': ' + t(`remoteHost.im.${state}`)).join(' · ') || '—'
+                : running?.join(' · ') || (running && '—')}>
                 <div className="flex flex-wrap gap-2">
                   <Button variant="ghost" disabled={busy} onClick={() => void run({ action: 'im', ...target })}>{t('trace.status')}</Button>
+                  {capabilities.imControl && <>
+                    <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'startIm', ...target })}>{t('remoteHost.startIm')}</Button>
+                    <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'stopIm', ...target })}>{t('remoteHost.stopIm')}</Button>
+                  </>}
                   <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'restartIm', ...target })}>{t('remoteHost.restartIm')}</Button>
                 </div>
               </SettingsRow>

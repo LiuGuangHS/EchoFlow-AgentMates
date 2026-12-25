@@ -14,6 +14,7 @@ import { handleApiRequest } from './router.js'
 import { releaseRuntimeAssistant } from './services/runtimePromptAssist.js'
 import { antigravityInstallation, listenAntigravityRuntime } from './services/antigravityLifecycle.js'
 import { createRemoteHostApi } from './api/remoteHost.js'
+import type { StandaloneIm } from './services/standaloneIm.js'
 import { isMobileUpdateRoute } from './api/mobileUpdate.js'
 import { ThemeService } from './services/themeService.js'
 import { BrowserSessions } from './services/browserSessions.js'
@@ -165,6 +166,7 @@ export async function startBackgroundIndexesInPriorityOrder(
 
 const publicAccessServers = new Set<PublicAccessServer>()
 const h5ShutdownHandlers = new Set<() => void>()
+const standaloneChannels = new Set<StandaloneIm>()
 const runtimeHosts = new Map<RuntimeHost, { browsers: BrowserSessions; tools: AntigravityLocalTools }>()
 const runtimeControls = new WeakMap<RuntimeHost, () => void>()
 
@@ -275,7 +277,7 @@ function originFromUrl(value: string | null): string | null {
   }
 }
 
-export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOptions['drivers']) {
+export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOptions['drivers'], standaloneIm?: StandaloneIm) {
   // Everything before this point is module loading. When a host reports that
   // the sidecar "never started listening", this line splits that time from
   // the work below that still runs before Bun.serve binds (#1746).
@@ -352,7 +354,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   // Phone ↔ desktop direct connections, signaled through the gateway and
   // carried by the desktop's WebRTC endpoint (see p2p/broker.ts).
   let p2pBroker: P2PBroker | undefined
-  const remoteHostApi = createRemoteHostApi()
+  if (standaloneIm) standaloneChannels.add(standaloneIm)
+  const remoteHostApi = createRemoteHostApi({ standaloneIm })
   const publicAccess = new PublicAccessServer({
     browserSessions,
     resolveProxy: resolveRemoteAccessProxy,
@@ -1025,6 +1028,8 @@ export async function stopServerRuntimeForShutdown(
   options: { waitForCli?: boolean } = {},
 ): Promise<void> {
   for (const dispose of [...h5ShutdownHandlers]) dispose()
+  await Promise.all([...standaloneChannels].map(channels => channels.close()))
+  standaloneChannels.clear()
   await Promise.all([stopMobilePushServices(), ...[...runtimeHosts.keys()].map(closeRuntimeHost)])
   for (const remote of publicAccessServers) remote.disable()
   publicAccessServers.clear()

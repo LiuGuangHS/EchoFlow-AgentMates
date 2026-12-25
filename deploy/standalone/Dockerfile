@@ -5,6 +5,7 @@ RUN bun install --frozen-lockfile --production && mkdir -p /state && chown bun:b
 COPY bunfig.toml preload.ts tsconfig.json LICENSE THIRD_PARTY_LICENSES.md ./
 COPY src/ src/
 COPY adapters/ adapters/
+RUN cd adapters && bun install --frozen-lockfile --production
 COPY bin/ bin/
 COPY stubs/ stubs/
 COPY deploy/standalone/run.sh deploy/standalone/run.sh

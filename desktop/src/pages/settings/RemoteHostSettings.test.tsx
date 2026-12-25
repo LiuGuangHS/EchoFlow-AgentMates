@@ -43,6 +43,24 @@ function setup(local = false) {
   return { request, connection, change: (next: RemoteConnection) => changed(next) }
 }
 
+it('controls standalone channels only with the dedicated capability', async () => {
+  const { connection, request, change } = setup()
+  render(<RemoteHostSettings />)
+  await screen.findByText('/srv/one')
+  expect(screen.queryByRole('button', { name: 'remoteHost.stopIm' })).toBeNull()
+  const granted = { ...connection, revision: 2, hello: {
+    ...connection.hello!, capabilities: { ...connection.hello!.capabilities, imControl: true },
+  } }
+  act(() => change(granted))
+  request.mockResolvedValueOnce({ connection: granted, running: [], states: { wechat: 'reconnecting' } })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.startIm' }))
+  expect(await screen.findByText('wechat: remoteHost.im.reconnecting')).toBeVisible()
+  request.mockResolvedValueOnce({ connection: granted, running: [], states: {} })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.stopIm' }))
+  await waitFor(() => expect(screen.queryByText('wechat: remoteHost.im.reconnecting')).toBeNull())
+  expect(request).toHaveBeenCalledWith({ action: 'stopIm', generation: 7, id: 'a' })
+})
+
 it('routes directory skills through explicit confirmation outside the regular batch', async () => {
   const { connection, request } = setup()
   connection.hello!.capabilities.extensions = true

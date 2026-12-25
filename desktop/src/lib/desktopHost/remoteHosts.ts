@@ -39,6 +39,7 @@ export type RemoteHostResult = {
   skill?: RemoteSkillChoice
   workspace?: RemoteWorkspaceItem[]
   running?: string[]
+  states?: Record<string, 'online' | 'connecting' | 'reconnecting' | 'expired' | 'offline'>
   error?: RemoteError
 }
 export type RemoteHostBounds = { x: number; y: number; width: number; height: number }
@@ -47,7 +48,7 @@ export type RemoteHostRequest =
   | { action: 'status' }
   | { action: 'pair'; link: string; name: string; attempt: string }
   | { action: 'claim' | 'cancelPair'; attempt: string }
-  | ({ action: 'switch' | 'forget' | 'reconnect' | 'preview' | 'workspace' | 'im' | 'restartIm' } & Target)
+  | ({ action: 'switch' | 'forget' | 'reconnect' | 'preview' | 'workspace' | 'im' | 'restartIm' | 'startIm' | 'stopIm' } & Target)
   | ({ action: 'cancelLogin'; provider?: RemoteLoginProvider } & Target)
   | ({ action: 'manualLogin'; provider: RemoteLoginProvider; attempt: string } & Target)
   | ({ action: 'waitLogin'; provider: RemoteLoginProvider; attempt: string } & Target)
@@ -99,6 +100,8 @@ export function isRemoteHostRequest(value: unknown): value is RemoteHostRequest 
     case 'preview':
     case 'workspace':
     case 'im':
+    case 'startIm':
+    case 'stopIm':
     case 'restartIm': return keys(...target)
     case 'cancelLogin': return keys(...target, 'provider') && (input.provider === undefined || provider)
     case 'rename': return keys(...target, 'name') && validRemoteName(input.name)
