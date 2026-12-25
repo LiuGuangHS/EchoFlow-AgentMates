@@ -76,6 +76,7 @@ import { listSkillSlashCommands, type SkillSlashCommand } from './skills.js'
 import { WorkspaceService, type WorkspaceRawFile } from '../services/workspaceService.js'
 import type { ReviewSource } from '../services/reviewService.js'
 import { WorkspaceGitReviewService } from '../services/workspaceGitReviewService.js'
+import { gitPathKey } from '../services/workspaceGit.js'
 import { handleSessionWorkspaceGitRoute } from './sessionWorkspaceGit.js'
 import {
   createRepositoryBranch,
@@ -355,7 +356,7 @@ export async function handleSessionsApi(
           { status: 405 }
         )
       }
-      return await getGitInfo(sessionId)
+      return await getGitInfo(sessionId, req, context)
     }
 
     if (subResource === 'rewind') {
@@ -1846,9 +1847,11 @@ function getGitInfoCommandTimeoutMs(): number {
     : DEFAULT_GIT_INFO_COMMAND_TIMEOUT_MS
 }
 
-async function runGitInfoCommand(workDir: string, args: string[]): Promise<string | null> {
+async function runGitInfoCommand(workDir: string, args: string[], signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null
   let proc: Bun.Subprocess<'ignore', 'pipe', 'ignore'> | null = null
   let timeout: ReturnType<typeof setTimeout> | null = null
+  let stop: (() => void) | undefined
 
   try {
     proc = Bun.spawn(['git', ...args], {
@@ -1863,21 +1866,24 @@ async function runGitInfoCommand(workDir: string, args: string[]): Promise<strin
       .then(async (text) => (await proc!.exited) === 0 ? text.trim() : null)
       .catch(() => null)
 
-    const timedOut = new Promise<null>((resolve) => {
-      timeout = setTimeout(() => {
+    const stopped = new Promise<null>((resolve) => {
+      stop = () => {
         try {
           proc?.kill()
         } catch {
           // Process may already have exited.
         }
         resolve(null)
-      }, getGitInfoCommandTimeoutMs())
+      }
+      timeout = setTimeout(stop, getGitInfoCommandTimeoutMs())
+      signal?.addEventListener('abort', stop, { once: true })
     })
 
-    return await Promise.race([output, timedOut])
+    return await Promise.race([output, stopped])
   } catch {
     return null
   } finally {
+    if (stop) signal?.removeEventListener('abort', stop)
     if (timeout) clearTimeout(timeout)
   }
 }
@@ -1898,13 +1904,59 @@ function repoNameFromWorkDir(workDir: string): string {
   return path.basename(workDir) || workDir.split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
-async function getGitInfo(sessionId: string): Promise<Response> {
+async function readGitInfo(workDir: string, signal: AbortSignal) {
+  const gitBranch = await runGitInfoCommand(workDir, ['rev-parse', '--abbrev-ref', 'HEAD'], signal)
+  const remote = await runGitInfoCommand(workDir, ['remote', 'get-url', 'origin'], signal)
+  const status = await runGitInfoCommand(workDir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain'], signal)
+  return { gitBranch, repoName: repoNameFromRemote(remote), changedFiles: status?.split('\n').filter(Boolean).length ?? 0 }
+}
+
+const pendingGitInfo = new Map<string, {
+  controller: AbortController
+  result: ReturnType<typeof readGitInfo>
+  readers: number
+}>()
+
+async function shareGitInfo(key: string, workDir: string, signal: AbortSignal) {
+  let pending = pendingGitInfo.get(key)
+  if (!pending) {
+    const controller = new AbortController()
+    const result = readGitInfo(workDir, controller.signal).finally(() => {
+      if (pendingGitInfo.get(key) === pending) pendingGitInfo.delete(key)
+    })
+    pending = { controller, result, readers: 0 }
+    pendingGitInfo.set(key, pending)
+  }
+  pending.readers++
+  let cancel!: () => void
+  const cancelled = new Promise<null>(resolve => {
+    cancel = () => {
+      if (--pending.readers === 0 && pendingGitInfo.get(key) === pending) {
+        pendingGitInfo.delete(key)
+        pending.controller.abort()
+      }
+      resolve(null)
+    }
+  })
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    return await Promise.race([pending.result, cancelled])
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
+async function getGitInfo(sessionId: string, req: Request, context: ApiRequestContext): Promise<Response> {
+  const signal = context.deviceSignal ? AbortSignal.any([req.signal, context.deviceSignal]) : req.signal
+  if (signal.aborted) return new Response(null, { status: 499 })
   const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
+  if (signal.aborted) return new Response(null, { status: 499 })
   if (!workDir) {
     throw ApiError.notFound(`Session not found: ${sessionId}`)
   }
   registerFilesystemAccessRoot(workDir)
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  if (signal.aborted) return new Response(null, { status: 499 })
   const repository = launchInfo?.repository
   const worktreeSession = launchInfo?.worktreeSession
   // The visible business branch comes from Desktop's launch choice when present.
@@ -1943,8 +1995,13 @@ async function getGitInfo(sessionId: string): Promise<Response> {
   }
 
   try {
-    // Get branch name
-    const gitBranch = await runGitInfoCommand(workDir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    const key = JSON.stringify([
+      gitPathKey(workDir), gitPathKey(gitRoot), sessionBranch, worktree,
+      context.remoteDeviceId, context.remoteBrowser, context.localTrustedRequest,
+    ])
+    const info = await shareGitInfo(key, workDir, signal)
+    if (!info || signal.aborted) return new Response(null, { status: 499 })
+    const { gitBranch, changedFiles } = info
     const materializedWorktree = !!worktree && (
       sameResolvedPath(workDir, worktree.path) ||
       sameResolvedPath(workDir, worktree.plannedPath)
@@ -1955,17 +2012,9 @@ async function getGitInfo(sessionId: string): Promise<Response> {
         : gitBranch
     )
 
-    // Get repo name from remote or directory
-    const remote = await runGitInfoCommand(workDir, ['remote', 'get-url', 'origin'])
-    const repoName = repoNameFromRemote(remote) || repoNameFromWorkDir(workDir)
-
-    // Get short status
-    const statusText = await runGitInfoCommand(workDir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain'])
-    const changedFiles = statusText?.split('\n').filter(Boolean).length ?? 0
-
     return Response.json({
       branch,
-      repoName,
+      repoName: info.repoName || repoNameFromWorkDir(workDir),
       workDir,
       changedFiles,
       worktree,
