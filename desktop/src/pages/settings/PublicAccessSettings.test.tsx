@@ -76,6 +76,23 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.clearAllMocks() })
 
+it('only saves a normalized HTTPS route after confirmation from the local host panel', async () => {
+  mocks.getStatus.mockResolvedValue(savedStatus('named'))
+  render(<PublicAccessSettings allowOriginSelection />)
+  const field = await screen.findByLabelText('Public address (optional)')
+  for (const value of ['http://phone.example.com', fixedAddress + '/remote', fixedAddress + '?secret=test', 'https://user@phone.example.com']) {
+    fireEvent.change(field, { target: { value } })
+    expect(enableButton()).toBeDisabled()
+  }
+  fireEvent.change(field, { target: { value: fixedAddress + '/' } })
+  fireEvent.click(enableButton())
+  expect(mocks.configure).not.toHaveBeenCalled()
+  await confirm()
+  await waitFor(() => expect(mocks.configure).toHaveBeenCalledWith({ mode: 'named', customUrl: fixedAddress, localPort: 17463 }))
+  await waitFor(() => expect(mocks.qr).toHaveBeenCalled())
+  expect(mocks.qr.mock.calls[0]![0]).toBe(fixedAddress + '/remote#pair=one-time')
+})
+
 it.each(['quick', 'named'] as const)('copies a complete %s pairing link that the mobile scanner can use', async mode => {
   const publicUrl = mode === 'quick' ? quickAddress : fixedAddress
   mocks.getStatus.mockResolvedValue({ ...savedStatus(mode), state: 'online', publicUrl })

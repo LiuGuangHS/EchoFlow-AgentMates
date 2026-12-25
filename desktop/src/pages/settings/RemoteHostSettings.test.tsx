@@ -43,6 +43,21 @@ function setup(local = false) {
   return { request, connection, change: (next: RemoteConnection) => changed(next) }
 }
 
+it('only mounts the sharing controls on explicit local request', async () => {
+  const { connection, change } = setup(true)
+  vi.spyOn(api, 'get').mockResolvedValue({ devices: [] })
+  vi.spyOn(publicAccessApi, 'get').mockResolvedValue({ devices: [], pending: [], enabled: false, port: null, publicUrl: null })
+  render(<RemoteHostSettings />)
+  const share = await screen.findByRole('button', { name: 'remoteHost.shareThisMachine' })
+  expect(share).toHaveAttribute('aria-expanded', 'false')
+  fireEvent.click(share)
+  expect(await screen.findByRole('button', { name: 'publicAccess.enable' })).toBeVisible()
+  fireEvent.click(share)
+  expect(screen.queryByRole('button', { name: 'publicAccess.enable' })).toBeNull()
+  act(() => change({ ...connection, activeId: 'a', generation: 8, revision: 2 }))
+  expect(screen.queryByRole('button', { name: 'remoteHost.shareThisMachine' })).toBeNull()
+})
+
 it('controls standalone channels only with the dedicated capability', async () => {
   const { connection, request, change } = setup()
   render(<RemoteHostSettings />)

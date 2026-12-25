@@ -3,7 +3,7 @@ import QRCode from 'qrcode'
 import { publicAccessApi, type PublicAccessServerStatus } from '@/api/publicAccess'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { PUBLIC_ACCESS_CONSENT_VERSION, type DesktopPublicAccessStatus } from '@/lib/desktopHost/types'
-import { DEFAULT_PUBLIC_ACCESS_PORT, findCloudflareTunnelToken } from '@/lib/desktopHost/publicAccessConfiguration'
+import { DEFAULT_PUBLIC_ACCESS_PORT, findCloudflareTunnelToken, normalizePublicAccessOrigin } from '@/lib/desktopHost/publicAccessConfiguration'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { Button } from '@/components/ui/Button'
 import { StatusDot } from '@/components/ui/Badge'
@@ -23,7 +23,7 @@ import { useTranslation } from '@/i18n'
 const CLOUDFLARE_DASHBOARD = 'https://dash.cloudflare.com/?to=/:account/tunnels'
 const CLOUDFLARE_GUIDE = 'https://developers.cloudflare.com/tunnel/get-started/'
 
-export function PublicAccessSettings() {
+export function PublicAccessSettings({ allowOriginSelection = false }: { allowOriginSelection?: boolean } = {}) {
   const t = useTranslation()
   const host = getDesktopHost()
   const bridge = host.publicAccess
@@ -39,6 +39,7 @@ export function PublicAccessSettings() {
   const [server, setServer] = useState<PublicAccessServerStatus | null>(null)
   const [mode, setMode] = useState<'quick' | 'named'>('quick')
   const [tunnelToken, setTunnelToken] = useState('')
+  const [originDraft, setOriginDraft] = useState<string>()
   const [serviceCopied, setServiceCopied] = useState(false)
   const [localPort, setLocalPort] = useState(String(DEFAULT_PUBLIC_ACCESS_PORT))
   const portId = useId()
@@ -164,9 +165,10 @@ export function PublicAccessSettings() {
   const validPort = Number.isInteger(port) && port >= 1024 && port <= 65535
   const tokenDraft = tunnelToken.trim() ? findCloudflareTunnelToken(tunnelToken) : null
   const validToken = tokenDraft ? tokenDraft.status === 'found' : status?.tokenSet === true
-  const validConfiguration = validPort && (mode === 'quick' || validToken)
-  // A named tunnel's hostname comes from its Cloudflare route; keep any address saved by older versions.
-  const configuration = { mode, customUrl: mode === 'quick' ? '' : status?.customUrl ?? '', localPort: port }
+  const origin = originDraft ?? status?.customUrl ?? ''
+  const normalized = mode === 'quick' || !origin.trim() ? '' : normalizePublicAccessOrigin(origin)
+  const validConfiguration = validPort && (mode === 'quick' || (validToken && normalized !== null))
+  const configuration = { mode, customUrl: normalized ?? '', localPort: port }
   // The saved settings file could not be loaded; it stays untouched until the user configures again.
   const savedSettingsInvalid = status?.state === 'unconfigured' && status.error === 'configuration'
   const configurationChanged = configuration.mode !== status?.mode || configuration.customUrl !== (status?.customUrl ?? '') ||
@@ -183,6 +185,7 @@ export function PublicAccessSettings() {
         throw new Error('Public access configuration was not saved')
       }
       setTunnelToken('')
+      setOriginDraft(undefined)
       updateStatus(saved)
     }
     setQr(null)
@@ -267,6 +270,12 @@ export function PublicAccessSettings() {
               onChange={(event) => setTunnelToken(event.target.value)}
             />
           </SettingsRow>
+          {allowOriginSelection && <SettingsRow title={t('remoteHost.origin')} description={t('remoteHost.originHint')}>
+            <Input aria-label={t('remoteHost.origin')} type="url" autoComplete="off" spellCheck={false}
+              containerClassName="w-full sm:w-[280px]" value={origin} disabled={busy || running || !status}
+              error={normalized === null ? t('remoteHost.originInvalid') : undefined}
+              onChange={event => setOriginDraft(event.target.value)} />
+          </SettingsRow>}
           <SettingsRow title={t('publicAccess.namedService')} description={t('publicAccess.namedServiceHint')}>
             <code className="break-all text-xs text-[var(--color-text-primary)]">{serviceUrl}</code>
             <Button size="base" variant="secondary" disabled={busy || stopping || !validPort} onClick={() => void run(async () => {

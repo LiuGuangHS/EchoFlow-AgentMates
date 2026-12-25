@@ -15,6 +15,7 @@ import {
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
 import type { RemoteHostGrant, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
 import { RemoteProviderLogins } from '@/components/remote/RemoteProviderLogins'
+import { PublicAccessSettings } from './PublicAccessSettings'
 import { RemoteSkillSync } from '@/components/remote/RemoteSkillSync'
 
 type Grant = { id: string; grants: RemoteHostGrant[] }
@@ -108,6 +109,7 @@ function HostForm({ bridge, connection, send, error }: {
   const [rename, setRename] = useState<{ id: string; name: string }>()
   const [attempt, setAttempt] = useState<string>()
   const [retryClaim, setRetryClaim] = useState(false)
+  const [sharing, setSharing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [choices, setChoices] = useState<RemoteSyncChoice[]>()
   const [skills, setSkills] = useState<RemoteSkillChoice[]>([])
@@ -243,7 +245,13 @@ function HostForm({ bridge, connection, send, error }: {
           </SettingsRow>
         </SettingsGroup>
       </SettingsSection>
-      {activeId === 'local' && <LocalGrants />}
+      {activeId === 'local' && <>
+        <Button variant="secondary" aria-expanded={sharing} onClick={() => setSharing(value => !value)}>
+          {t('remoteHost.shareThisMachine')}
+        </Button>
+        {sharing && <PublicAccessSettings allowOriginSelection />}
+        <LocalGrants />
+      </>}
       {active && hello && diagnostic && (
         <SettingsSection title={t('remoteHost.workspace')}>
           <SettingsGroup>
