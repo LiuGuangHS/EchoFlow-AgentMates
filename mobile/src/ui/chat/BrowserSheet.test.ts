@@ -52,6 +52,36 @@ const setup = `
   const image = () => find(show(), 'Image')?.props.source.uri
 `
 
+test('cancel belongs to one live operation and a read-only connection offers no remote actions', () => {
+  phoneScreen(setup + `
+    show()
+    select()
+    streams[0].send(history)
+    await tick()
+    const cancel = button('取消本页操作')
+    cancel.onPress()
+    await tick()
+    cancel.onPress()
+    assert.equal(posts.length, 1)
+    assert.equal(button('取消本页操作'), undefined)
+    input.ready = false
+    show()
+    assert.ok(streams[0].signal.aborted)
+    input.ready = true
+    show()
+    streams[1].send({ ...history, canControl: false })
+    await tick()
+    assert.equal(button('停止整个任务…'), undefined)
+    assert.equal(button('接管此标签页'), undefined)
+    assert.equal(button('取消本页操作'), undefined)
+    cancel.onPress()
+    assert.equal(posts.length, 1)
+    assert.equal(stops, 0)
+    child.dispose()
+    sheet.dispose()
+  `)
+})
+
 test('manual input targets only the loaded picture inside its bounds and clears when another viewer takes control', () => {
   phoneScreen(setup + `
     show()

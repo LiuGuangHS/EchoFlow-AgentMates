@@ -297,6 +297,51 @@ test('session references stay separate from prompts through enqueue and withdraw
   `)
 })
 
+test('chat reconnects open workbench panels on stream resume and drops the previous host capabilities', () => {
+  runChat(runtimeScenario + `
+    const { GitSheet, WorkflowSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})
+    const requests = []
+    client.get = async (path, options) => {
+      if (!path.endsWith('/workspace/git')) return { id: route.id }
+      return new Promise(resolve => requests.push({ signal: options.signal, resolve }))
+    }
+    const browser = () => view('ActionMenu').items.find(item => item.key === 'browser')
+    assert.equal(browser(), undefined)
+    assert.equal(composer().onBrowser, undefined)
+    channel.receive({ type: 'browser_activity', sessionId: route.id, activities: [] })
+    assert.ok(browser())
+    const epoch = composer().catalogEpoch
+    find(view('ActionMenu').header, 'Pressable').props.onPress()
+    await flushEffects()
+    assert.equal(view(GitSheet).client, client)
+    const late = requests.at(-1)
+    channel.options.onConnection('offline')
+    await flushEffects()
+    assert.ok(late.signal.aborted)
+    assert.equal(view(GitSheet).client, null)
+    assert.equal(browser(), undefined)
+    channel.options.onConnection('ready')
+    await flushEffects()
+    assert.ok(composer().catalogEpoch > epoch)
+    assert.notEqual(requests.at(-1), late)
+    assert.equal(view(GitSheet).client, client)
+    view(GitSheet).onClose()
+    view('ActionMenu').items.find(item => item.key === 'workflows').onPress()
+    const before = view(WorkflowSheet).syncEpoch
+    channel.options.onConnection('offline')
+    assert.equal(view(WorkflowSheet).client, null)
+    channel.options.onConnection('ready')
+    assert.ok(view(WorkflowSheet).syncEpoch > before)
+    client = { ...client }
+    assert.equal(view(WorkflowSheet).client, null)
+    assert.equal(composer().onBrowser, undefined)
+    late.resolve({ state: 'not_git_repo' })
+    await flushEffects()
+    assert.equal(browser(), undefined)
+    assert.equal(sends.length, 0)
+  `)
+})
+
 test('chat connects native snapshot, command removal, title, actual context and both detail sheets', () => {
   runChat(runtimeScenario + `
     const { WorkflowSheet, GitSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})

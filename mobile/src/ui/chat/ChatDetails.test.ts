@@ -2,6 +2,40 @@ import { test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { phoneScreen } from '../test/phoneScreen'
 
+test('an open Git sheet replaces individual checks after a reconnect and degrades to a legacy branch', () => {
+  phoneScreen(`
+    const { GitSheet, useChatGit } = require('./src/ui/chat/ChatDetails')
+    const { ApiError } = require('./src/core/client')
+    const head = { state: 'ok', repository: 'org/repo', branch: 'main', headSha: 'a'.repeat(40), revision: 'b'.repeat(64) }
+    const pr = { state: 'ok', number: 6, review: 'approved', merge: 'ready',
+      checks: { passed: 0, pending: 0, failed: 1, unknown: 0 },
+      checkDetails: [{ name: 'Android', status: 'failed', url: 'https://example.org/log' }] }
+    let legacy = false
+    const client = { async get(path) {
+      if (path.endsWith('git-info')) return { branch: 'legacy' }
+      if (legacy) throw new ApiError('unsupported', 404)
+      return path.includes('?pr=') ? { ...head, pr } : head
+    } }
+    const source = { client, sessionId: 's', syncEpoch: 1, details: true }
+    const page = screen(useChatGit)
+    const sheet = screen(GitSheet)
+    const show = () => JSON.stringify(sheet.render({ ...source, ...page.render(source), onClose() {} }))
+    show()
+    await tick()
+    assert.match(show(), /CI 1 · 失败.*Android.*example.org/)
+    source.client = null
+    assert.match(show(), /等待重新连接/)
+    legacy = true
+    source.client = client
+    source.syncEpoch++
+    assert.doesNotMatch(show(), /Android/)
+    await tick()
+    assert.match(show(), /legacy.*请更新电脑端/)
+    sheet.dispose()
+    page.dispose()
+  `)
+})
+
 test('the Git sheet distinguishes pending and active worktrees and removes old paths on owner change', () => {
   phoneScreen(`
     const { GitSheet } = require('./src/ui/chat/ChatDetails')

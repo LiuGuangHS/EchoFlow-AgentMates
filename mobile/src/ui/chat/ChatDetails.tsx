@@ -59,8 +59,8 @@ export function GitSheet({ client, sessionId, git, reload, onClose }: {
   const details = git?.state === 'legacy' ? worktreeRows(git.worktree)
     : extra && extra.client === client && extra.sessionId === sessionId && extra.git === git ? extra.rows : []
   return (
-    <Sheet visible onClose={onClose} title="Git" right={<TextButton title="刷新" onPress={reload} />}>
-      {git ? (
+    <Sheet visible onClose={onClose} title="Git" right={client ? <TextButton title="刷新" onPress={reload} /> : undefined}>
+      {!client && !git ? <Callout>等待重新连接到当前电脑…</Callout> : git ? (
         <Card>
           {[...gitStatusRows(git), ...details].map(([label, value]) => (
             <View key={label} style={{ minHeight: 44, gap: 4 }}>
@@ -160,7 +160,7 @@ export function WorkflowSheet({ client, sessionId, syncEpoch, backgroundKey, run
   return (
     <Sheet
       visible title={plan?.length ? '计划与工作流' : '工作流'} onClose={onClose}
-      right={<TextButton title="刷新" onPress={() => refresh(value => value + 1)} />}
+      right={client ? <TextButton title="刷新" onPress={() => refresh(value => value + 1)} /> : undefined}
     >
       {plan?.length ? (
         <Card>
@@ -172,7 +172,8 @@ export function WorkflowSheet({ client, sessionId, syncEpoch, backgroundKey, run
           ))}
         </Card>
       ) : null}
-      {loading ? <Spinner /> : !current?.runs ? <Callout>暂时无法读取工作流历史。</Callout> : null}
+      {!client ? <Callout>等待重新连接到当前电脑…</Callout> : loading ? <Spinner /> :
+        !current?.runs ? <Callout>暂时无法读取工作流历史。</Callout> : null}
       {workflows.length === 0 && current?.runs && !loading ? (
         <Text style={{ color: colors.ink3, paddingVertical: 16 }}>这个会话还没有工作流。</Text>
       ) : null}

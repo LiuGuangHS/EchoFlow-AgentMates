@@ -2,6 +2,7 @@ import '@testing-library/jest-dom'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { reviewApi, type GitHead } from '@/api/review'
+import * as clipboard from '@/lib/clipboard'
 import { useWorkspaceReviewStore } from '@/stores/workspaceReviewStore'
 import { GitReviewStatus } from './GitReviewStatus'
 
@@ -23,6 +24,51 @@ afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+it('shows individual results, opens only safe logs and copies a draft on demand', async () => {
+  const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+  const detailed = { ...pr, checkDetails: [
+    { name: 'linux', status: 'failed', url: 'https://ci.test/log/1' },
+    { name: 'windows', status: 'passed', url: 'javascript:alert(1)' },
+    { name: 'mac', status: 'pending', url: 'https://user:secret@ci.test' },
+    { name: 'docs', status: 'skipped' },
+  ] }
+  const fetchStatus = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ...first, pr: detailed }))
+  render(<GitReviewStatus sessionId="s" head={first} active />)
+  fireEvent.click(screen.getByRole('button', { name: 'query' }))
+  fireEvent.click(await screen.findByText('details 4'))
+  const rows = screen.getAllByRole('listitem')
+  expect(rows[0]).toHaveTextContent(/linux.*checkFailed/)
+  expect(rows[1]).toHaveTextContent(/windows.*checkPassed/)
+  expect(rows[2]).toHaveTextContent(/mac.*checkPending/)
+  expect(rows[3]).toHaveTextContent(/docs.*checkSkipped/)
+  expect(screen.getByRole('link')).toHaveAttribute('href', 'https://ci.test/log/1')
+  expect(copy).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'copyTask' }))
+  await screen.findByText('common.copied')
+  expect(copy).toHaveBeenCalledWith('task 2 ' + first.headSha)
+  expect(fetchStatus).toHaveBeenCalledTimes(1)
+  expect(String(fetchStatus.mock.calls[0]![0])).toContain('/api/sessions/s/workspace/git?pr=rev-a')
+  expect(fetchStatus.mock.calls[0]![1]?.method).toBe('GET')
+})
+
+it('aborts hidden queries and lets the user stop polling and retry', async () => {
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  const get = vi.spyOn(reviewApi, 'getGitStatus').mockImplementation(() => new Promise(() => {}))
+  render(<GitReviewStatus sessionId="s" head={first} active />)
+  fireEvent.click(screen.getByRole('button', { name: 'query' }))
+  visibility.mockReturnValue('hidden')
+  fireEvent(document, new Event('visibilitychange'))
+  expect(get.mock.calls[0]![2]!.signal!.aborted).toBe(true)
+  visibility.mockReturnValue('visible')
+  fireEvent(document, new Event('visibilitychange'))
+  fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }))
+  expect(get.mock.calls[1]![2]!.signal!.aborted).toBe(true)
+  get.mockResolvedValueOnce({ ...first, pr })
+  fireEvent.click(screen.getByRole('button', { name: 'query' }))
+  await screen.findByRole('status')
+  expect(screen.queryByRole('list')).not.toBeInTheDocument()
 })
 
 it('requests PR and CI only on demand and discards a late PR after a branch switch', async () => {

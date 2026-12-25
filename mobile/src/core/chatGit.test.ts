@@ -40,6 +40,23 @@ test('chat reads only the session head on sync and asks for PR/CI only on openin
   ])
 })
 
+test('CI details keep duplicate jobs and only expose credential-free HTTPS log addresses', async () => {
+  const checkDetails = [
+    { name: 'build', status: 'failed', url: 'https://example.org/log/1' },
+    { name: 'build', status: 'pending', url: 'https://user:pass@example.org/' },
+    { name: 'lint', status: 'passed', url: 'file:///tmp/log' },
+    { name: 'docs', status: 'skipped', url: 'bad url' },
+    { name: 'audit', status: '__proto__' }, null, { name: '  ' },
+  ]
+  const status = await desktop(head, { ...head, pr: { ...pr, checkDetails } }).read()
+  expect(gitStatusRows(status).slice(6)).toEqual([
+    ['CI 1 · 失败', 'build\nhttps://example.org/log/1'], ['CI 2 · 进行中', 'build'],
+    ['CI 3 · 通过', 'lint'], ['CI 4 · 已跳过', 'docs'], ['CI 5 · 未知', 'audit'],
+  ])
+  const changed = await desktop(head, { ...head, branch: 'next', pr: { ...pr, checkDetails } }).read()
+  expect(JSON.stringify(gitStatusRows(changed))).not.toContain('build')
+})
+
 test('checkout or different HEAD drops the stale pull request even if the server returns one', async () => {
   for (const patch of [{ revision: 'c'.repeat(64) }, { branch: 'new' }, { headSha: 'c'.repeat(40) }, { repository: 'other/repo' }]) {
     const status = await desktop(head, { ...head, ...patch, pr }).read()

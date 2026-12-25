@@ -224,7 +224,7 @@ export class BrowserViewer {
     this.show({
       phase: 'live', frames, canControl, canInput,
       inputIssue: canControl && current.state === 'paused' ? this.view.inputIssue : undefined,
-      canCancel: data.canCancel === undefined ? this.view.canCancel : data.canCancel === true,
+      canCancel: canControl && (data.canCancel === undefined ? this.view.canCancel : data.canCancel === true),
       pending: confirmed ? undefined : this.view.pending,
     })
     if (current.state === 'closed') this.finish('closed')
@@ -255,7 +255,7 @@ export class BrowserViewer {
     if (signal.aborted || this.view.phase !== 'live' || this.view.pending || !this.view.canControl ||
         !current || current.revision !== revision || current.state !== (action === 'resume' ? 'paused' : 'active') ||
         (action === 'cancel' && !this.view.canCancel)) return
-    this.show({ ...this.view, pending: action })
+    this.show({ ...this.view, pending: action, canCancel: action === 'cancel' ? false : this.view.canCancel })
     try {
       const ack = await this.client.post<{ ok: boolean }>(browserPath(this.target), {
         action, revision, ...(this.viewerId && { viewerId: this.viewerId }),

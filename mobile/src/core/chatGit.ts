@@ -13,12 +13,34 @@ const prIssues = {
   error: '暂时无法读取 PR', changed: '工作区已切换，请刷新以检查新提交',
 }
 
+const checkStates = { passed: '通过', failed: '失败', pending: '进行中', unknown: '未知', skipped: '已跳过' }
+type CheckDetail = { name: string; status: keyof typeof checkStates; url?: string }
+
+function parseChecks(raw: unknown): CheckDetail[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((item): CheckDetail[] => {
+    if (typeof item?.name !== 'string' || !item.name.trim()) return []
+    const status = typeof item.status === 'string' && Object.hasOwn(checkStates, item.status) ? item.status : 'unknown'
+    const check: CheckDetail = { name: item.name.trim(), status }
+    if (typeof item.url === 'string') {
+      try {
+        const url = new URL(item.url)
+        if (url.protocol === 'https:' && !url.username && !url.password) check.url = url.href
+      } catch {
+        return [check]
+      }
+    }
+    return [check]
+  })
+}
+
 type PullRequest = {
   state: 'ok'
   number: number
   review: keyof typeof reviews
   merge: keyof typeof mergeStates
   checks: { passed: number; pending: number; failed: number; unknown: number }
+  checkDetails?: CheckDetail[]
 } | { state: keyof typeof prIssues }
 
 type GitHead = {
@@ -79,7 +101,8 @@ function parsePullRequest(raw: unknown): PullRequest {
       !checks || ![checks.passed, checks.failed, checks.pending, checks.unknown].every(n => Number.isSafeInteger(n) && n >= 0)) {
     return { state: 'error' }
   }
-  return { state: 'ok', number, review, merge, checks }
+  const checkDetails = parseChecks(pr.checkDetails)
+  return { state: 'ok', number, review, merge, checks, ...(checkDetails.length && { checkDetails }) }
 }
 
 /** On entry only read local metadata. Opening the Git sheet authorizes the second, revision-bound query. */
@@ -138,6 +161,10 @@ export function gitStatusRows(git: ChatGitStatus): [string, string][] {
   const checks = [
     failed && failed + ' 失败', pending && pending + ' 进行中', passed && passed + ' 通过', unknown && unknown + ' 未知',
   ].filter(Boolean)
-  rows.push(['CI', checks.join(' · ') || '暂无检查'])
+  const details = pr.checkDetails ?? []
+  if (checks.length || !details.length) rows.push(['CI', checks.join(' · ') || '暂无检查'])
+  for (const [index, check] of details.entries()) {
+    rows.push(['CI ' + (index + 1) + ' · ' + checkStates[check.status], [check.name, check.url].filter(Boolean).join('\n')])
+  }
   return rows
 }

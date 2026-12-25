@@ -220,8 +220,9 @@ function ChatSession({
   const [loaded, setState] = useState<ChatState & { owner?: ApiClient; taskNotifications?: unknown[] }>(() => createChatState(id))
   const state = loaded.owner && loaded.owner !== client ? createChatState(id) : loaded
   const [connection, setConnection] = useState<ConnectionState>('connecting')
-  // 真正和电脑对齐（读过历史）的次数：续传、换路接回不变，分支和检查点只跟它重读。
+  // 续传、换路接回不重读历史和检查点。
   const [syncEpoch, setSyncEpoch] = useState(0)
+  const [workbench, setWorkbench] = useState<{ client: ApiClient; epoch: number }>()
   // 连着失败的建连次数：两次就不再等满十秒才提示。
   const [failures, setFailures] = useState(0)
   const [session, setSession] = useState<Session | null>(null)
@@ -366,6 +367,7 @@ function ChatSession({
           setFailures(channel.failures)
           // 重新连上后，之前因为断线没翻成的可以再自动翻。
           if (value === 'ready') {
+            setWorkbench(previous => ({ client, epoch: (previous?.epoch ?? 0) + 1 }))
             olderFailedRef.current = false
             setOlderFailed(false)
           }
@@ -424,27 +426,32 @@ function ChatSession({
   }, [client, credential, hostId, id, revision])
 
   const ready = connection === 'ready'
+  const workbenchClient = ready && workbench?.client === client ? client : null
+  const workbenchEpoch = workbench?.epoch ?? 0
+  const browserAvailable = !!workbenchClient && state.browserTabs !== undefined
   const agy = state.antigravity
   const target = runtimeTarget(state)
   const [discovery, setDiscovery] = useState<{
     client: ApiClient
+    epoch: number
     owner: ChatState['runtimeCommands']
     commands: NonNullable<ChatState['runtimeCommands']>
   }>()
   const commandOwner = agy?.needsCommands ? state.runtimeCommands : undefined
   useEffect(() => {
-    if (!ready || !client || !commandOwner) return
+    if (!workbenchClient || !commandOwner) return
     const controller = new AbortController()
-    client.get<{ commands: ChatState['runtimeCommands'] }>(sessionPath(id) + '/slash-commands', { signal: controller.signal })
+    workbenchClient.get<{ commands: ChatState['runtimeCommands'] }>(sessionPath(id) + '/slash-commands', { signal: controller.signal })
       .then(({ commands }) => {
         if (!controller.signal.aborted && Array.isArray(commands) &&
             transport.current?.state.runtimeCommands === commandOwner)
-          setDiscovery({ client, owner: commandOwner, commands: runtimeCatalog(commands) })
+          setDiscovery({ client: workbenchClient, epoch: workbenchEpoch, owner: commandOwner, commands: runtimeCatalog(commands) })
       })
       .catch(() => {}) // Keep the runtime's empty catalog until the next snapshot.
     return () => controller.abort()
-  }, [ready, client, id, commandOwner])
-  const runtimeCommands = commandOwner && discovery?.client === client && discovery.owner === commandOwner
+  }, [workbenchClient, workbenchEpoch, id, commandOwner])
+  const runtimeCommands = commandOwner && discovery?.client === workbenchClient &&
+    discovery.epoch === workbenchEpoch && discovery.owner === commandOwner
     ? discovery.commands : state.runtimeCommands
   const connectionNotice = useConnectionNotice(connection, failures)
   const busy =
@@ -674,7 +681,9 @@ function ChatSession({
     (teamPlan.plan?.state === 'launching' || teamPlan.plan?.state === 'running') &&
     !teamMembersAllStopped(activity.team)
 
-  const { branch, git, reload: reloadGit } = useChatGit({ client, sessionId: id, syncEpoch, details: panel === 'git' })
+  const { branch, git, reload: reloadGit } = useChatGit({
+    client: workbenchClient, sessionId: id, syncEpoch: workbenchEpoch, details: panel === 'git',
+  })
 
   // 本轮改动卡和菜单里的文件数都来自最新一轮检查点；运行中不读，一轮结束或重新对齐后再读。
   const hasItems = state.items.length > 0
@@ -1473,10 +1482,10 @@ function ChatSession({
       onPress: () => openFiles('changed'),
     },
     { key: 'files', label: '文件', icon: 'folder', onPress: () => openFiles('all') },
-    {
-      key: 'browser', label: '浏览器实况与回放', icon: 'globe',
+    ...(browserAvailable ? [{
+      key: 'browser', label: '浏览器实况与回放', icon: 'globe' as const,
       count: liveTabs?.length || undefined, onPress: () => openPanel('browser'),
-    },
+    }] : []),
     {
       key: 'workflows',
       label: state.runtimePlan?.length ? '计划与工作流' : '工作流',
@@ -1767,8 +1776,9 @@ function ChatSession({
           <ChatComposer
             runtimeCommands={runtimeCommands}
             runtimeImage={agy?.image}
-            onBrowser={() => openPanel('browser')}
+            onBrowser={browserAvailable ? () => openPanel('browser') : undefined}
             client={client}
+            catalogEpoch={workbenchEpoch}
             sessionId={id}
             workDir={session?.workDir ?? undefined}
             runtime={runtime}
@@ -1794,7 +1804,7 @@ function ChatSession({
             busy={busy}
             background={teamWorking}
             queueing={busy}
-            disabled={!ready || state.configPending || workspaceMissing || working || agy?.state === 'resume'}
+            disabled={!workbenchClient || state.configPending || workspaceMissing || working || agy?.state === 'resume'}
             run={runCapsule({
               mode: permissionMode,
               model: runtime ? modelLabel : undefined,
@@ -1856,21 +1866,22 @@ function ChatSession({
         }
       />
       {panel === 'git' ? (
-        <GitSheet client={client} sessionId={id} git={client ? git : { state: 'error' }} reload={reloadGit} onClose={closePanel} />
+        <GitSheet client={workbenchClient} sessionId={id} git={git} reload={reloadGit} onClose={closePanel} />
       ) : null}
       {panel === 'team' ? (
         <TeamControlSheet key={JSON.stringify([teamPlan.plan?.incarnationId, teamPlan.plan?.planId, teamPlan.plan?.revision, teamPlan.control?.revision])}
           team={teamPlan} ready={ready} onClose={closePanel} />
       ) : null}
       {panel === 'browser' ? (
-        <BrowserSheet client={client} tabs={state.browserTabs} ready={ready} initialKey={browserSelection} onClose={closePanel}
+        <BrowserSheet client={client} tabs={state.browserTabs} ready={!!workbenchClient} syncEpoch={workbenchEpoch}
+          initialKey={browserSelection} onClose={closePanel}
           onSync={reconnect} onStop={() => openPanel('stop')} />
       ) : null}
       {panel === 'workflows' ? (
         <WorkflowSheet
-          client={client}
+          client={workbenchClient}
           sessionId={id}
-          syncEpoch={syncEpoch}
+          syncEpoch={workbenchEpoch}
           backgroundKey={backgroundKey}
           runs={state.workflowRuns}
           notifications={loaded.owner === client ? loaded.taskNotifications : undefined}
