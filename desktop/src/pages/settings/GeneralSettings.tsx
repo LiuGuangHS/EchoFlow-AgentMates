@@ -101,6 +101,8 @@ export function GeneralSettings() {
     setAgentTeamsEnabled,
     autoCompactPercent,
     setAutoCompactPercent,
+    outputLimitRetry,
+    setOutputLimitRetry,
     maxConcurrentSubagents,
     setMaxConcurrentSubagents,
     permissionMode,
@@ -162,6 +164,8 @@ export function GeneralSettings() {
   const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
   const [compactDraft, setCompactDraft] = useState<string | null>(null)
+  const [pendingOutputRetry, setPendingOutputRetry] = useState<typeof outputLimitRetry | null>(null)
+  const [outputRetryFailed, setOutputRetryFailed] = useState(false)
   const [compactSaving, setCompactSaving] = useState(false)
   const [compactError, setCompactError] = useState<'Invalid' | 'SaveFailed' | null>(null)
   const [subagentLimitInput, setSubagentLimitInput] = useState(String(maxConcurrentSubagents ?? ''))
@@ -236,6 +240,19 @@ export function GeneralSettings() {
   useEffect(() => {
     setSubagentLimitInput(String(maxConcurrentSubagents ?? ''))
   }, [maxConcurrentSubagents])
+
+  async function saveOutputRetry(value: typeof outputLimitRetry) {
+    if (pendingOutputRetry !== null) return
+    setPendingOutputRetry(value)
+    setOutputRetryFailed(false)
+    try {
+      await setOutputLimitRetry(value)
+    } catch {
+      setOutputRetryFailed(true)
+    } finally {
+      setPendingOutputRetry(null)
+    }
+  }
 
   async function saveCompactPercent() {
     if (compactDraft === null) return
@@ -1051,6 +1068,26 @@ export function GeneralSettings() {
             >
               {t('common.save')}
             </Button>
+          </SettingsRow>
+          <SettingsRow
+            title={t('settings.general.outputLimitRetryTitle')}
+            description={t('settings.general.outputLimitRetryDescription')}
+          >
+            <SelectField<typeof outputLimitRetry>
+              labelHidden
+              label={t('settings.general.outputLimitRetryTitle')}
+              value={pendingOutputRetry ?? outputLimitRetry}
+              options={[
+                { value: 'auto', label: t('settings.general.outputLimitRetryAuto') },
+                { value: 'on', label: t('settings.general.outputLimitRetryOn') },
+                { value: 'off', label: t('settings.general.outputLimitRetryOff') },
+              ]}
+              aria-disabled={pendingOutputRetry !== null}
+              aria-busy={pendingOutputRetry !== null}
+              className="aria-disabled:cursor-wait aria-disabled:opacity-60"
+              error={outputRetryFailed ? t('settings.general.outputLimitRetrySaveFailed') : undefined}
+              onChange={value => void saveOutputRetry(value)}
+            />
           </SettingsRow>
           <SettingsRow
             title={t('settings.general.outputStyleTitle')}

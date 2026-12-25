@@ -16,6 +16,7 @@ import {
   type H5AccessDiagnostics,
   type H5AccessSettings,
   type NetworkSettings,
+  type OutputLimitRetry,
   type OutputStyleOption,
   type OutputStylesResponse,
   type PermissionMode,
@@ -74,6 +75,7 @@ type SettingsStore = {
   leanModeEnabled: boolean
   agentTeamsEnabled: boolean
   autoCompactPercent: number | null
+  outputLimitRetry: OutputLimitRetry
   maxConcurrentSubagents: number | null
   autoDreamEnabled: boolean
   autoQuestion: AutoQuestionSettings
@@ -126,6 +128,7 @@ type SettingsStore = {
   setLeanModeEnabled: (enabled: boolean) => Promise<void>
   setAgentTeamsEnabled: (enabled: boolean) => Promise<void>
   setAutoCompactPercent: (value: number | null) => Promise<void>
+  setOutputLimitRetry: (value: OutputLimitRetry) => Promise<void>
   setMaxConcurrentSubagents: (value: number | null) => Promise<void>
   setAutoDreamEnabled: (enabled: boolean) => Promise<void>
   setAutoQuestion: (settings: AutoQuestionSettings) => Promise<void>
@@ -229,6 +232,8 @@ let leanModePendingSaves = 0
 let leanModeSaveQueue: Promise<void> = Promise.resolve()
 let compactSaveQueue: Promise<void> = Promise.resolve()
 let compactSaveVersion = 0
+let outputRetrySaveQueue: Promise<void> = Promise.resolve()
+let outputRetrySaveVersion = 0
 let autoQuestionUpdateQueue: Promise<unknown> = Promise.resolve()
 
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
@@ -241,6 +246,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   leanModeEnabled: false,
   agentTeamsEnabled: true,
   autoCompactPercent: null,
+  outputLimitRetry: 'auto',
   maxConcurrentSubagents: null,
   autoDreamEnabled: false,
   autoQuestion: DEFAULT_AUTO_QUESTION_SETTINGS,
@@ -289,6 +295,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   fetchAll: async () => {
     const compactVersionAtStart = compactSaveVersion
+    const outputRetryVersionAtStart = outputRetrySaveVersion
     const leanModeVersionAtStart = leanModeSaveVersion
     const leanModePendingAtStart = leanModePendingSaves > 0
     const autoUpdateVersionAtStart = autoUpdateSaveVersion
@@ -314,6 +321,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         loadTraceCaptureSettings(),
       ])
       const desktopTerminal = normalizeDesktopTerminalSettings(userSettings.desktopTerminal)
+      const outputLimitRetry = userSettings.outputLimitRetry === 'on' || userSettings.outputLimitRetry === 'off'
+        ? userSettings.outputLimitRetry
+        : 'auto'
       const localRedaction = normalizeLocalRedactionSettings(userSettings.localRedaction)
       lastPersistedLocalRedaction = localRedaction
       lastPersistedDesktopTerminal = desktopTerminal
@@ -340,6 +350,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         leanModeEnabled: !leanModePendingAtStart && leanModePendingSaves === 0 && leanModeVersionAtStart === leanModeSaveVersion
           ? userSettings.leanModeEnabled === true : get().leanModeEnabled,
         agentTeamsEnabled: userSettings.agentTeamsEnabled !== false,
+        outputLimitRetry: outputRetryVersionAtStart === outputRetrySaveVersion ? outputLimitRetry : get().outputLimitRetry,
         autoCompactPercent: compactVersionAtStart !== compactSaveVersion
           ? get().autoCompactPercent
           : isAutoCompactPercent(userSettings.autoCompactPercent) ? userSettings.autoCompactPercent : null,
@@ -469,6 +480,16 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       set({ agentTeamsEnabled: prev })
       throw error
     }
+  },
+
+  setOutputLimitRetry: async (value) => {
+    const save = outputRetrySaveQueue.then(async () => {
+      await settingsApi.updateUser({ outputLimitRetry: value })
+      outputRetrySaveVersion += 1
+      set({ outputLimitRetry: value })
+    })
+    outputRetrySaveQueue = save.catch(() => {})
+    await save
   },
 
   setAutoCompactPercent: async (value) => {

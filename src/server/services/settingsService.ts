@@ -98,6 +98,7 @@ export class SettingsService {
     const user = await this.getUserSettings()
     try {
       const project = await this.getProjectSettings(projectRoot)
+      delete project.outputLimitRetry
       return Object.assign({}, user, project)
     } catch {
       // project root 未指定时，仅返回 user settings
@@ -221,6 +222,12 @@ export class SettingsService {
 
   /** 更新用户级设置（顶层浅合并，并保留桌面终端的未知子字段） */
   async updateUserSettings(settings: Record<string, unknown>): Promise<void> {
+    if (Object.hasOwn(settings, 'outputLimitRetry')) {
+      const value = settings.outputLimitRetry
+      if (value !== 'auto' && value !== 'on' && value !== 'off') {
+        throw ApiError.badRequest('outputLimitRetry must be auto, on or off')
+      }
+    }
     if (Object.hasOwn(settings, 'leanModeEnabled') && typeof settings.leanModeEnabled !== 'boolean') {
       throw ApiError.badRequest('leanModeEnabled must be a boolean')
     }

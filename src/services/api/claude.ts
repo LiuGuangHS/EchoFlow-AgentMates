@@ -1,4 +1,5 @@
-import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, isLocalProtocolProxy, markOutputBudgetSource } from './outputBudget.js'
+import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, isLocalProtocolProxy, markOutputBudgetSource, markOutputRetry, usesDefaultOutputBudget } from './outputBudget.js'
+import { getSettingsForSource } from '../../utils/settings/settings.js'
 import { resolveOpenAIRequestIdentity } from '../openaiAuth/requestIdentity.js'
 
 import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
@@ -84,6 +85,7 @@ import { getOrCreateUserID } from "../../utils/config.js";
 
 import {
   CAPPED_DEFAULT_MAX_TOKENS,
+  ESCALATED_MAX_TOKENS,
   getModelMaxOutputTokens,
   getSonnet1mExpTreatmentEnabled,
 } from "../../utils/context.js";
@@ -1815,6 +1817,8 @@ async function* queryModel(
   // were dynamically added, so we can log and send it to telemetry.
   let lastRequestBetas: string[] | undefined;
 
+  const retryMode = getSettingsForSource('userSettings')?.outputLimitRetry ?? 'auto'
+  const capEnabled = isMaxTokensCapEnabled(retryMode)
   const paramsFromContext = (retryContext: RetryContext) => {
     const betasParams = [...betas];
 
@@ -1840,7 +1844,7 @@ async function* queryModel(
     const maxOutputTokens =
       retryContext?.maxTokensOverride ||
       options.maxOutputTokensOverride ||
-      getMaxOutputTokensForModel(options.model)
+      getMaxOutputTokensForModel(options.model, capEnabled)
     // CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING only selects a manual budget, so it
     // cannot apply to models that reject budget_tokens.
     const usesAdaptiveThinking =
@@ -2123,6 +2127,7 @@ async function* queryModel(
   let didFallBackToNonStreaming = false;
   let fallbackMessage: AssistantMessage | undefined;
   let maxOutputTokens = 0;
+  let retryBudget: number | false | undefined
   let responseHeaders: globalThis.Headers | undefined = undefined;
   let research: unknown = undefined;
   let isFastModeRequest = isFastMode; // Keep separate state as it may change if falling back
@@ -2178,6 +2183,12 @@ async function* queryModel(
         captureAPIRequest(params, options.querySource); // Capture for bug reports
 
         maxOutputTokens = params.max_tokens;
+        const ceiling = Math.min(ESCALATED_MAX_TOKENS, getModelMaxOutputTokens(options.model).upperLimit)
+        retryBudget = !usesDefaultOutputBudget(params) || retryMode === 'off'
+          ? false
+          : capEnabled && maxOutputTokens === CAPPED_DEFAULT_MAX_TOKENS && ceiling > maxOutputTokens
+            ? ceiling
+            : retryMode === 'auto' ? undefined : false
 
         // Fire immediately before the fetch is dispatched. .withResponse() below
         // awaits until response headers arrive, so this MUST be before the await
@@ -2855,26 +2866,23 @@ async function* queryModel(
               logEvent("tengu_max_tokens_reached", {
                 max_tokens: maxOutputTokens,
               });
-              yield createOutputLimitErrorMessage({
+              yield markOutputRetry(createOutputLimitErrorMessage({
                 stopReason,
                 maxOutputTokens,
                 truncatedToolUse: outputLimitCommit?.truncatedToolUse ?? false,
-              });
+              }), retryBudget)
             }
 
             if (isNewStopReason && stopReason === "model_context_window_exceeded") {
               logEvent("tengu_context_window_exceeded", {
                 max_tokens: maxOutputTokens,
                 output_tokens: usage.output_tokens,
-              });
-              // Reuse the max_output_tokens recovery path — from the model's
-              // perspective, both mean "response was cut off, continue from
-              // where you left off."
-              yield createOutputLimitErrorMessage({
+              })
+              yield markOutputRetry(createOutputLimitErrorMessage({
                 stopReason,
                 maxOutputTokens,
                 truncatedToolUse: outputLimitCommit?.truncatedToolUse ?? false,
-              });
+              }), false)
             }
             break;
           }
@@ -4185,12 +4193,13 @@ export function adjustParamsForNonStreaming<
   };
 }
 
-function isMaxTokensCapEnabled(): boolean {
+function isMaxTokensCapEnabled(mode = getSettingsForSource('userSettings')?.outputLimitRetry ?? 'auto'): boolean {
+  if (mode !== 'auto') return mode === 'on'
   // 3P default: false (not validated on Bedrock/Vertex)
   return getFeatureValue_CACHED_MAY_BE_STALE("tengu_otk_slot_v1", false);
 }
 
-export function getMaxOutputTokensForModel(model: string): number {
+export function getMaxOutputTokensForModel(model: string, capEnabled = isMaxTokensCapEnabled()): number {
   const maxOutputTokens = getModelMaxOutputTokens(model);
   const providerBudget = getConfiguredProviderOutputBudget(undefined, model)
   const globalBudget = Number(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS)
@@ -4207,7 +4216,7 @@ export function getMaxOutputTokensForModel(model: string): number {
   // max_output_tokens_escalate). Math.min keeps models with lower native
   // defaults (e.g. claude-3-opus at 4k) at their native value. Applied
   // before the env-var override so CLAUDE_CODE_MAX_OUTPUT_TOKENS still wins.
-  const defaultTokens = isMaxTokensCapEnabled()
+  const defaultTokens = capEnabled
     ? Math.min(maxOutputTokens.default, CAPPED_DEFAULT_MAX_TOKENS)
     : maxOutputTokens.default;
 

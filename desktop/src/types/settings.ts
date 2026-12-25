@@ -163,7 +163,10 @@ export function isAutoCompactPercent(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100)
 }
 
+export type OutputLimitRetry = 'auto' | 'on' | 'off'
+
 export type UserSettings = {
+  outputLimitRetry?: OutputLimitRetry
   autoCompactPercent?: number | null
   model?: string
   modelContext?: string

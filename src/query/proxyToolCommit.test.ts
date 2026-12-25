@@ -8,7 +8,15 @@ import type { Tool, ToolUseContext } from '../Tool.js'
 import type { QueryParams } from '../query.js'
 import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
 
-const scenarios = ['chat-eof', 'chat-length', 'chat-error', 'chat-completed', 'responses-incomplete', 'responses-failed', 'responses-done-only', 'anthropic-duplicate', 'anthropic-eof', 'anthropic-terminal-without-stop', 'anthropic-truncated', 'chat-malformed-corrected', 'chat-malformed-repeated', 'chat-mixed-corrected'] as const
+const outputCases = {
+  'limit-on': [8000, 64000],
+  'limit-off': [32000],
+  'limit-explicit': [12000],
+  'limit-context': [8000],
+  'limit-abort': [8000],
+  'limit-repeat': [8000, 64000],
+}
+const scenarios = [...Object.keys(outputCases) as (keyof typeof outputCases)[], 'chat-eof', 'chat-length', 'chat-error', 'chat-completed', 'responses-incomplete', 'responses-failed', 'responses-done-only', 'anthropic-duplicate', 'anthropic-eof', 'anthropic-terminal-without-stop', 'anthropic-truncated', 'chat-malformed-corrected', 'chat-malformed-repeated', 'chat-mixed-corrected'] as const
 type Scenario = typeof scenarios[number]
 const resultPrefix = 'PROXY_TOOL_COMMIT_RESULT:'
 const childScenario = readLegacyProductEnv('PROXY_TOOL_COMMIT_SCENARIO')
@@ -19,7 +27,17 @@ const childScenario = readLegacyProductEnv('PROXY_TOOL_COMMIT_SCENARIO')
 async function runScenario(root: string, scenario: Scenario) {
   ;(globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }).MACRO = { BUILD_TIME: '' }
   const { randomUUID } = await import('node:crypto')
-  const { writeFile } = await import('node:fs/promises')
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const budgets: number[] = []
+  let resumed = false
+  if (scenario in outputCases || scenario === 'anthropic-truncated') {
+    const config = process.env.CLAUDE_CONFIG_DIR!
+    await mkdir(config, { recursive: true })
+    await writeFile(join(config, 'settings.json'), JSON.stringify({
+      outputLimitRetry: scenario === 'limit-off' ? 'off' : 'on',
+    }))
+    if (scenario === 'limit-explicit') process.env.CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS = '12000'
+  }
   const { z } = await import('zod')
   const { openaiChatStreamToAnthropic } = await import('../server/proxy/streaming/openaiChatStreamToAnthropic.js')
   const { openaiResponsesStreamToAnthropic } = await import('../server/proxy/streaming/openaiResponsesStreamToAnthropic.js')
@@ -69,8 +87,22 @@ async function runScenario(root: string, scenario: Scenario) {
   }
   if (scenario === 'chat-error') wire += `data: ${JSON.stringify({ error: { type: 'server_error', message: 'fixture upstream failure' } })}\n\n`
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
-    const body = await request.json() as { messages?: Array<{ content?: unknown }> }
+    const body = await request.json() as { max_tokens: number; messages?: Array<{ content?: unknown }> }
+    budgets.push(body.max_tokens)
     requests++
+    if (scenario in outputCases) {
+      if (requests === 2) resumed = JSON.stringify(body.messages).includes('part-1')
+      const reason = scenario === 'limit-context' ? 'model_context_window_exceeded'
+        : requests === 1 || scenario === 'limit-repeat' ? 'max_tokens' : 'end_turn'
+      const response = event('message_start', { message: { id: 'msg_' + requests, type: 'message', role: 'assistant',
+        model: 'fixture-model', content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } })
+        + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+        + event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'part-' + requests } })
+        + event('content_block_stop', { index: 0 })
+        + event('message_delta', { delta: { stop_reason: reason }, usage: { output_tokens: 5 } })
+        + event('message_stop', {})
+      return new Response(response, { headers: { 'content-type': 'text/event-stream' } })
+    }
     for (const message of body.messages ?? []) {
       if (!Array.isArray(message.content)) continue
       for (const block of message.content) {
@@ -127,12 +159,13 @@ async function runScenario(root: string, scenario: Scenario) {
     for await (const message of query(params)) {
       if (message.type === 'attachment' && message.attachment.type === 'max_turns_reached') maxTurnsReached = true
       if (message.type === 'assistant') {
+        if (scenario === 'limit-abort') toolUseContext.abortController.abort()
         for (const block of message.message.content) {
           if (block.type === 'tool_use') committedToolIds.push(block.id)
         }
       }
     }
-    return { executions, requests, committedToolIds, executedPaths, feedback, maxTurnsReached }
+    return { budgets, resumed, output: bootstrap.getTotalOutputTokens(), executions, requests, committedToolIds, executedPaths, feedback, maxTurnsReached }
   } finally {
     toolUseContext.abortController.abort()
     server.stop(true)
@@ -215,6 +248,13 @@ for (const scenario of scenarios) {
       const resultLine = stdout.split('\n').find(line => line.startsWith(resultPrefix))
       expect(resultLine, stdout + stderr).toBeDefined()
       const result = JSON.parse(resultLine!.slice(resultPrefix.length))
+      if (scenario in outputCases) {
+        expect(result.budgets).toEqual(outputCases[scenario as keyof typeof outputCases])
+        expect(result.resumed).toBe(result.requests === 2)
+        if (scenario !== 'limit-abort') expect(result.output).toBe(5 * result.requests)
+        expect(result.executions).toBe(0)
+        return
+      }
       if (scenario === 'chat-malformed-corrected' || scenario === 'chat-mixed-corrected' || scenario === 'chat-malformed-repeated') {
         const mixed = scenario === 'chat-mixed-corrected'
         const repeated = scenario === 'chat-malformed-repeated'
