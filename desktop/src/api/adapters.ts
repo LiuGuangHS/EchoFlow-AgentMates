@@ -1,3 +1,4 @@
+import type { WechatChannelStatus } from '../../../src/server/services/remoteHostProtocol'
 import { api } from './client'
 import type { AdapterFileConfig } from '../types/adapter'
 
@@ -69,6 +70,10 @@ export type SlackManifestInfo = {
 }
 
 export const adaptersApi = {
+  wechatStatus(signal: AbortSignal) {
+    return api.get<WechatChannelStatus | { state: 'unavailable' }>('/api/adapters/wechat/status', { signal })
+  },
+
   getConfig() {
     return api.get<AdapterFileConfig>('/api/adapters')
   },

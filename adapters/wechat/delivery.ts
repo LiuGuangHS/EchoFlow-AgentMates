@@ -8,7 +8,7 @@ import { createWechatClientId } from './protocol.js'
 
 export type WechatPayload =
   | { kind: 'text'; text: string }
-  | { kind: 'media'; source: string; image: boolean; digest?: string }
+  | { kind: 'media'; source: string; image: boolean; digest?: string; mode?: 'send' | 'transcode' }
 
 export type WechatDeliveryItem = {
   clientId: string
@@ -43,7 +43,8 @@ function validItem(item: WechatDeliveryItem): boolean {
   if (item.state !== 'prepared' && item.state !== 'rejected') return false
   const payload = item.payload
   if (payload?.kind === 'text') return typeof payload.text === 'string'
-  return payload?.kind === 'media' && typeof payload.source === 'string' && typeof payload.image === 'boolean'
+  return payload?.kind === 'media' && typeof payload.source === 'string' && typeof payload.image === 'boolean' &&
+    (payload.mode === undefined || (['send', 'transcode'].includes(payload.mode) && typeof payload.digest === 'string'))
 }
 
 /** A message has an unknown result from the instant it may have left the process. */

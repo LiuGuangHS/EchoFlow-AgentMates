@@ -120,6 +120,9 @@ it('resumes the last completed poll after a process restart without repeating a 
     }
   }
   expect(cursors).toEqual(['', 'page-1', 'page-1', 'page-2'])
+  expect(stdout).toContain('"state":"online"')
+  expect(stdout).toContain('"receivedAt":')
+  expect(stdout).toContain('"sentAt":')
   expect(replies).toBe(1)
 }, 40_000)
 
@@ -187,13 +190,23 @@ it('stops the configured sidecar and releases its writer lease while a long poll
   expect(JSON.parse(await readFile(join(data, 'adapters.json'), 'utf8')).pairing).toEqual(pairing)
 }, 25_000)
 
+it.each([[-14, 'expired'], [1, 'reconnecting']] as const)('reports poll rejection %s without including credentials in status', async (ret, state) => {
+  start(() => Response.json({ ret, errmsg: 'fixture detail', get_updates_buf: 'do-not-accept' }))
+  await eventually(() => expect(stdout).toContain('"state":"' + state + '"'), sidecarStartupTimeout)
+  quiesce()
+  await expectStopped()
+  const rows = stdout.split('\n').filter(line => line.startsWith('{"type":"wechat_channel"'))
+  expect(rows.map(line => JSON.parse(line))).toEqual([{ type: 'wechat_channel', state, issue: 'rejected' }])
+}, 25_000)
+
 it('cancels the retry delay without making another poll', async () => {
   let polls = 0
   start(() => {
     polls++
     return Response.json({ ret: 1, errmsg: 'fixture upstream failure' })
   })
-  await eventually(() => expect(stderr).toContain('fixture upstream failure'), sidecarStartupTimeout)
+  await eventually(() => expect(stderr).toContain('getupdates error: 1'), sidecarStartupTimeout)
+  expect(stderr).not.toContain('fixture upstream failure')
   quiesce()
   await expectStopped(2000)
   expect(polls).toBe(1)

@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
 import { Bot, ChevronRight, CircleAlert, CircleCheck, ExternalLink, QrCode, TriangleAlert } from 'lucide-react'
 import { useAdapterStore } from '../stores/adapterStore'
+import { adaptersApi } from '@/api/adapters'
+import { getDesktopHost } from '@/lib/desktopHost'
 import { useTranslation } from '../i18n'
 import { cx } from '@/lib/cx'
 import { PRODUCT_IDENTITY } from '@/lib/productIdentity.generated'
@@ -20,6 +22,51 @@ import {
   SettingsSwitchRow,
 } from '@/components/settings/SettingsSection'
 import QRCode from 'qrcode'
+
+function WechatConnection() {
+  const t = useTranslation()
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof adaptersApi.wechatStatus>>>()
+  const [busy, setBusy] = useState(false)
+  const request = useRef<AbortController | null>(null)
+  const refresh = useCallback(async (restart = false) => {
+    if (request.current) return
+    const controller = new AbortController()
+    request.current = controller
+    setBusy(true)
+    try {
+      if (restart) await getDesktopHost().adapters.restartSidecar()
+      if (controller.signal.aborted) return
+      const next = await adaptersApi.wechatStatus(controller.signal)
+      if (!controller.signal.aborted) setStatus(next)
+    } catch {
+      if (!controller.signal.aborted) setStatus({ state: 'unavailable' })
+    } finally {
+      if (request.current === controller) {
+        request.current = null
+        setBusy(false)
+      }
+    }
+  }, [])
+  useEffect(() => {
+    void refresh()
+    return () => {
+      request.current?.abort()
+      request.current = null
+    }
+  }, [refresh])
+  return <div className="mt-3 flex flex-wrap items-center gap-2 pl-5">
+    <div role="status" className="min-w-0 flex-1 basis-48 text-xs text-[var(--color-text-secondary)]">
+      {status && t(`settings.adapters.channel.${status.state}`)}
+      {status && 'issue' in status && status.issue && <p>{t(`settings.adapters.channel.${status.issue}`)}</p>}
+      {status && 'receivedAt' in status && status.receivedAt && <p>{t('settings.adapters.channel.received', { time: new Date(status.receivedAt).toLocaleString() })}</p>}
+      {status && 'sentAt' in status && status.sentAt && <p>{t('settings.adapters.channel.sent', { time: new Date(status.sentAt).toLocaleString() })}</p>}
+    </div>
+    <Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh()}>{t('settings.adapters.channel.refresh')}</Button>
+    {getDesktopHost().isDesktop && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void refresh(true)}>
+      {t('settings.adapters.channel.restart')}
+    </Button>}
+  </div>
+}
 
 type ImTab = 'telegram' | 'feishu' | 'wechat' | 'dingtalk' | 'whatsapp' | 'wecom' | 'qq' | 'slack'
 type ImPlatform = ImTab
@@ -1242,6 +1289,7 @@ export function AdapterSettings() {
                   )}
                 />
 
+                {config.wechat?.accountId && <WechatConnection key={config.wechat.accountId} />}
                 {wechatQrUrl && (
                   <QrArea src={wechatQrUrl} alt={t('settings.adapters.wechatQrAlt')}>
                     <p className={STATUS_TEXT}>{wechatStatus || t('settings.adapters.wechatWaiting')}</p>

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
+import { adaptersApi } from '../api/adapters'
 import { AdapterSettings } from './AdapterSettings'
 import { useAdapterStore } from '../stores/adapterStore'
 import { useSettingsStore } from '../stores/settingsStore'
@@ -404,6 +405,24 @@ describe('AdapterSettings config saving', () => {
 })
 
 describe('AdapterSettings account unbind confirmation', () => {
+  it('separates binding from connection health and cancels a pending status on tab change', async () => {
+    const pending = Promise.withResolvers<{ state: 'online' }>()
+    const status = vi.spyOn(adaptersApi, 'wechatStatus').mockResolvedValueOnce({ state: 'expired' })
+      .mockImplementationOnce(() => pending.promise)
+    try {
+      renderAdapterSettings({ wechat: { accountId: 'wx-account' } })
+      fireEvent.click(screen.getByRole('tab', { name: 'WeChat' }))
+      expect(await screen.findByText('Sign-in expired. Scan again to reconnect.')).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+      fireEvent.click(screen.getByRole('tab', { name: 'Telegram' }))
+      expect(status.mock.calls[1]![0].aborted).toBe(true)
+      await act(async () => pending.resolve({ state: 'online' }))
+      expect(screen.queryByText('WeChat online')).toBeNull()
+    } finally {
+      status.mockRestore()
+    }
+  })
+
   it('confirms before unbinding a WeChat account', async () => {
     const unbindWechatAccount = vi.fn(async () => {})
     renderAdapterSettings(

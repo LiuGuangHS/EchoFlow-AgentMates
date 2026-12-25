@@ -502,7 +502,7 @@ export class AdapterHttpClient {
     }
   }
 
-  private resolveAllowedProjectPath(value: string | null | undefined): string | null {
+  resolveAllowedProjectPath(value: string | null | undefined): string | null {
     if (!value) return null
     const resolved = resolveExistingProjectPath(value)
     if (!resolved || !isPathWithinAllowedRoots(resolved, this.allowedProjectRoots)) {

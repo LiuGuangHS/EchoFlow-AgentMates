@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, spyOn } from 'bun:test'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { enqueue } from '../../common/chat-queue.js'
@@ -152,6 +152,77 @@ it('does not send approval data to a different WeChat account or leave typing ru
     expect(typing).not.toHaveBeenCalled()
   } finally { open.mockRestore(); send.mockRestore(); typing.mockRestore() }
 })
+
+it('sends only files in the bound project and never reveals the requested path in errors', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'test doc.pdf'), 'contents')
+  await symlink(join(home, 'test doc.pdf'), join(home, 'link.pdf'))
+  for (const [source, reason] of [['link.pdf', '链接'], ['missing.pdf', '不存在'], ['../other.pdf', '项目'], ['.env', '隐藏']]) {
+    expect(await command('/send ' + source)).toContain(reason)
+  }
+  expect(uploads).toHaveLength(0)
+  await command('/send test doc.pdf')
+  await waitForTransfer()
+  expect(uploads).toHaveLength(1)
+  expect(JSON.stringify(attempts)).not.toContain(home)
+  expect(await command('/delivery')).toContain('已确认 1')
+})
+
+it('aborts a held file upload and does not deliver late bytes after cancellation', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'cancel.pdf'), 'contents')
+  const transport = globalThis.fetch
+  const started = Promise.withResolvers<AbortSignal>()
+  const late = Promise.withResolvers<Response>()
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/getuploadurl')) {
+      started.resolve(init!.signal!)
+      return late.promise
+    }
+    return transport(input, init)
+  }) as typeof fetch
+  try {
+    await command('/send cancel.pdf')
+    const signal = await started.promise
+    expect(await command('/cancel')).toContain('已停止')
+    expect(signal.aborted).toBe(true)
+    late.resolve(Response.json({ ret: 0, upload_param: 'late' }))
+    await Bun.sleep(20)
+    expect(uploads).toHaveLength(0)
+    expect(await command('/delivery')).toContain('可补发')
+    await restart()
+    await writeFile(join(home, 'cancel.pdf'), 'changed')
+    expect(await command('/retry')).toContain('已改变')
+    expect(uploads).toHaveLength(0)
+  } finally {
+    late.resolve(Response.json({ ret: 1 }))
+    globalThis.fetch = transport
+  }
+})
+
+it('notifies before falling back to the original when FFmpeg is not installed', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'audio.wav'), 'fixture')
+  const original = process.env.PATH
+  try {
+    process.env.PATH = home
+    await command('/transcode audio.wav')
+    await waitForTransfer()
+    expect(JSON.stringify(attempts)).toContain('将发送原文件')
+    expect(uploads).toHaveLength(1)
+  } finally {
+    if (original === undefined) delete process.env.PATH
+    else process.env.PATH = original
+  }
+})
+
+async function waitForTransfer() {
+  for (let count = 0; count < 150; count++) {
+    if (attempts.at(-1)?.item_list[0]?.text_item?.text?.includes('微信投递批次')) return
+    await Bun.sleep(10)
+  }
+  throw Error('Expected a final transfer report')
+}
 
 it('never resends different local bytes after a rejected attachment or leaks the path in a notice', async () => {
   runtime.sessionStore.set(chat, 'media-session', home)
