@@ -1,0 +1,232 @@
+import { expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs'
+import { connect, type Socket } from 'node:net'
+import { join, resolve } from 'node:path'
+import { createServer } from 'node:tls'
+import { parse } from 'yaml'
+import { createOfflineTestEnvironment } from './pr/test-environment.js'
+import { createQualityGateSandbox } from './quality-gate/sandbox.js'
+import { readRemotePairLink } from '../desktop/src/lib/desktopHost/remoteHosts.js'
+
+const root = resolve(import.meta.dir, '..')
+const deploy = join(root, 'deploy/standalone')
+const read = (name: string) => readFileSync(join(deploy, name), 'utf8')
+const runner = join(deploy, 'run.sh')
+const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): WebSocket }
+
+function sandboxFor(label: string) {
+  return createQualityGateSandbox({
+    label, seedProviders: false, source: createOfflineTestEnvironment({}),
+    sourceConfigDir: process.env.CLAUDE_CONFIG_DIR,
+    envOverrides: { NODE_ENV: 'test', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
+  })
+}
+
+test('standalone deployment exposes only TLS and keeps local control private', () => {
+  const compose = parse(read('docker-compose.yml'))
+  const { server, proxy } = compose.services
+  expect(server.ports).toEqual(['443:8443'])
+  expect(server.volumes).toContain('state:/state')
+  expect(server.read_only && proxy.read_only).toBe(true)
+  expect(proxy.network_mode).toBe('service:server')
+  expect(proxy.ports).toBeUndefined()
+  expect(proxy.secrets).toEqual(['fullchain', 'privkey'])
+  expect(proxy.user).toBe('1000:1000')
+  const dockerfile = read('Dockerfile')
+  const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).packageManager.split('@')[1]
+  expect(dockerfile).toContain('FROM oven/bun:' + version)
+  expect(dockerfile).toContain('USER bun')
+  expect(dockerfile).toContain('--frozen-lockfile')
+  expect(dockerfile).not.toContain('COPY . ')
+  const nginx = read('nginx/echoflow.conf.example')
+  const caddy = read('caddy/Caddyfile.example')
+  for (const config of [nginx, caddy]) {
+    expect(config).toContain('127.0.0.1:17463')
+    expect(config).not.toContain('3456')
+    expect(config).toContain('/api/remote-host/sync/')
+    expect(config).not.toMatch(/\$request_uri|\$http_authorization/)
+  }
+  expect(nginx).toContain('proxy_set_header Upgrade $http_upgrade')
+  expect(nginx).toContain('client_max_body_size 16m')
+  expect(nginx).toContain('client_max_body_size 2m')
+  expect(caddy).toContain('max_size 16777216')
+  expect(caddy).toContain('max_size 2097152')
+  execFileSync('bash', ['-n', join(deploy, 'install.sh')])
+  execFileSync('sh', ['-n', runner])
+})
+
+test.skipIf(!Bun.which('docker'))('Docker Compose resolves the standalone deployment offline', () => {
+  const sandbox = sandboxFor('standalone-compose')
+  try {
+    execFileSync('docker', [
+      'compose', '--env-file', join(deploy, '.env.example'),
+      '-f', join(deploy, 'docker-compose.yml'), 'config', '--quiet',
+    ], { cwd: sandbox.home, env: sandbox.env })
+  } finally {
+    sandbox.cleanup()
+  }
+})
+
+function certificate(home: string, env: NodeJS.ProcessEnv) {
+  const key = join(home, 'privkey')
+  const cert = join(home, 'fullchain')
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert,
+  ], { cwd: home, env, stdio: 'ignore' })
+  return { key: readFileSync(key), cert: readFileSync(cert, 'utf8') }
+}
+
+for (const engine of ['nginx', 'caddy']) {
+  test.skipIf(!Bun.which(engine))(`${engine} accepts the TLS proxy template`, () => {
+    const sandbox = sandboxFor('standalone-' + engine)
+    try {
+      certificate(sandbox.home, sandbox.env)
+      const template = engine === 'nginx' ? 'nginx/echoflow.conf.example' : 'caddy/Caddyfile.example'
+      const file = join(sandbox.home, 'proxy.conf')
+      writeFileSync(file, read(template).replaceAll('/tmp/', sandbox.home + '/').replaceAll('/run/secrets/', sandbox.home + '/'))
+      const args = engine === 'nginx'
+        ? ['-t', '-p', sandbox.home, '-e', 'stderr', '-c', file]
+        : ['validate', '--adapter', 'caddyfile', '--config', file]
+      execFileSync(engine, args, { cwd: sandbox.home, env: sandbox.env })
+    } finally {
+      sandbox.cleanup()
+    }
+  })
+}
+
+test('user service upgrade preserves state and rolls back a failed health check', () => {
+  const sandbox = sandboxFor('standalone-upgrade')
+  try {
+    const fixture = join(sandbox.home, 'fixture')
+    const bundle = join(fixture, 'deploy/standalone')
+    const config = join(sandbox.home, '.config/echoflow-server')
+    const base = join(sandbox.home, '.local/share/echoflow-server')
+    mkdirSync(config, { recursive: true })
+    mkdirSync(bundle, { recursive: true })
+    mkdirSync(join(fixture, 'node_modules'))
+    writeFileSync(join(config, 'server.env'), 'PUBLIC_URL=https://fixture.test\n')
+    symlinkSync(join(root, 'src'), join(fixture, 'src'))
+    symlinkSync(join(deploy, 'systemd'), join(bundle, 'systemd'))
+    writeFileSync(join(bundle, 'install.sh'), read('install.sh'))
+    const fakeBun = join(fixture, 'bun')
+    writeFileSync(fakeBun, `#!/bin/sh
+if [ "$1" = --version ]; then echo 1.4.3; else echo "$0"; fi
+`, { mode: 0o700 })
+    writeFileSync(join(fixture, 'systemctl'), `#!/bin/sh
+set -eu
+test "$1" = --user
+if [ "$2" = start ] && [ -f "$HOME/fail-once" ]; then
+  mv "$HOME/fail-once" "$HOME/.local/share/echoflow-server/state/user-data"
+  exit 1
+fi
+`, { mode: 0o700 })
+    const install = () => Bun.spawnSync(['bash', join(bundle, 'install.sh')], {
+      cwd: fixture, env: { ...sandbox.env, PATH: fixture + ':/usr/bin:/bin' },
+    })
+    expect(install().exitCode).toBe(0)
+    const data = join(base, 'state/user-data')
+    writeFileSync(data, 'original')
+    expect(install().exitCode).toBe(0)
+    expect(readFileSync(data, 'utf8')).toBe('original')
+    const previous = readlinkSync(join(base, 'current'))
+    writeFileSync(join(sandbox.home, 'fail-once'), 'failed upgrade')
+    const failure = install()
+    expect(failure.exitCode).toBe(1)
+    expect(failure.stderr.toString()).toContain('Recovery files')
+    expect(readlinkSync(join(base, 'current'))).toBe(previous)
+    expect(readFileSync(data, 'utf8')).toBe('original')
+    expect(sandbox.detectUserStateMutations()).toEqual([])
+  } finally {
+    sandbox.cleanup()
+  }
+})
+
+test('deployment entry pairs over HTTPS, opens WSS and disconnects revoked devices', async () => {
+  const sandbox = sandboxFor('standalone-tls')
+  const sockets = new Set<Socket>()
+  const listeners = [0, 1].map(() => Bun.serve({
+    hostname: '127.0.0.1', port: 0, fetch: () => new Response(),
+  }))
+  const port = listeners[0]!.port!
+  const gateway = listeners[1]!.port!
+  let service: Bun.Subprocess | undefined
+  let proxy: ReturnType<typeof createServer> | undefined
+  let ws: WebSocket | undefined
+  try {
+    const credentials = certificate(sandbox.home, sandbox.env)
+    const ca = credentials.cert
+    proxy = createServer(credentials, client => {
+      const upstream = connect(gateway, '127.0.0.1')
+      for (const socket of [client, upstream]) {
+        sockets.add(socket)
+        socket.on('error', () => socket.destroy())
+        socket.on('close', () => {
+          sockets.delete(socket)
+          client.destroy()
+          upstream.destroy()
+        })
+      }
+      client.pipe(upstream).pipe(client)
+    })
+    proxy.listen(0, '127.0.0.1')
+    await once(proxy, 'listening')
+    const address = proxy.address()
+    if (!address || typeof address === 'string') throw new Error('Missing TLS listener')
+    const origin = 'https://127.0.0.1:' + address.port
+    const secretFile = join(sandbox.home, 'fixture-key')
+    writeFileSync(secretFile, 'fixture-offline-key', { mode: 0o600 })
+    const env = {
+      ...sandbox.env, PUBLIC_URL: origin, SERVER_PORT: String(port), GATEWAY_PORT: String(gateway),
+      ANTHROPIC_API_KEY_FILE: secretFile, BUN_BIN: process.execPath,
+    }
+    const run = (...args: string[]) => execFileSync('sh', [runner, ...args], {
+      env, cwd: sandbox.home, encoding: 'utf8', timeout: 8000,
+    }).trim()
+    await Promise.all(listeners.map(listener => listener.stop(true)))
+    const child = Bun.spawn(['sh', runner, 'start'], {
+      cwd: sandbox.home, env, stdout: 'pipe', stderr: 'pipe',
+    })
+    service = child
+    run('wait')
+    run('health')
+    const link = readRemotePairLink(run('pair'))
+    expect(link?.baseUrl).toBe(origin)
+    const post = (action: string, body: object) => fetch(origin + '/api/public-access/' + action, {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), tls: { ca }, proxy: false, signal: AbortSignal.timeout(5000),
+    })
+    expect((await post('pairing', {})).ok).toBe(false)
+    const request = await (await post('pair', { clientType: 'native', secret: link!.secret })).json() as { id: string }
+    expect(JSON.parse(run('status')).pending[0].id).toBe(request.id)
+    run('approve', request.id)
+    const device = await (await post('claim', request)).json() as { token: string; deviceId: string }
+    expect(device.token).toStartWith('native_')
+    const socket = new BunSocket(origin.replace('https:', 'wss:') + '/ws/standalone-test', {
+      headers: { Origin: origin, Authorization: 'Bearer ' + device.token }, tls: { ca },
+    })
+    ws = socket
+    await once(socket, 'open', { signal: AbortSignal.timeout(5000) })
+    const closed = once(socket, 'close', { signal: AbortSignal.timeout(5000) })
+    run('revoke', device.deviceId)
+    await closed
+    expect(socket.readyState).toBe(WebSocket.CLOSED)
+    child.kill('SIGTERM')
+    expect(await child.exited).toBe(0)
+    expect(await new Response(child.stdout).text()).toBe('')
+    expect(await new Response(child.stderr).text()).not.toMatch(/fixture-offline-key|#pair=|native_/)
+    expect(sandbox.detectUserStateMutations()).toEqual([])
+  } finally {
+    ws?.close()
+    for (const socket of sockets) socket.destroy()
+    proxy?.close()
+    if (service && service.exitCode === null) {
+      service.kill('SIGKILL')
+      await service.exited
+    }
+    await Promise.all(listeners.map(listener => listener.stop(true)))
+    sandbox.cleanup()
+  }
+}, 30000)

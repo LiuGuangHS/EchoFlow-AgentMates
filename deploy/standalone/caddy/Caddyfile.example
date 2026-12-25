@@ -1,0 +1,31 @@
+{
+    admin off
+    auto_https off
+    log {
+        level ERROR
+        output stderr
+    }
+}
+
+https://:8443 {
+    tls /run/secrets/fullchain /run/secrets/privkey
+    @sync path /api/remote-host/sync/*
+    handle @sync {
+        request_body {
+            max_size 2097152
+        }
+    }
+    handle {
+        request_body {
+            max_size 16777216
+        }
+    }
+    reverse_proxy 127.0.0.1:17463 {
+        flush_interval -1
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 60s
+            versions 1.1
+        }
+    }
+}
