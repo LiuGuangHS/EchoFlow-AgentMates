@@ -71,7 +71,8 @@ it('coalesces only identical targets, keeps identity out of URLs and drops faile
   await Promise.all([launch(), launch()])
   const viewer = fixture.windows[0]!
   expect(viewer.options).toMatchObject({ webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } })
-  expect(fixture.load).toHaveBeenCalledExactlyOnceWith(viewer, { browserWindow: '1' })
+  expect(fixture.load).toHaveBeenCalledOnce()
+  expect(fixture.load).toHaveBeenCalledWith(viewer, { browserWindow: '1' })
   const sender = viewer.webContents
   expect(() => fixture.read({ sender, senderFrame: {} })).toThrow()
   expect(fixture.read({ sender, senderFrame: sender.mainFrame })).toEqual(target)

@@ -255,6 +255,50 @@ describe('host profiles and accepted selection', () => {
 })
 
 describe('paired workspace lifecycle', () => {
+  it('renames without reconnecting and rebinds only the explicitly paired origin', async () => {
+    const calls: [string, string | null][] = []
+    let key = 'b'
+    const host = fixture(async (url, options) => {
+      const origin = new URL(url).origin
+      const authorization = new Headers(options.headers).get('Authorization')
+      calls.push([origin, authorization])
+      if (url.endsWith('/pair')) return Response.json({ id: 'desktop-' + key, claimSecret: 'fixture-claim' })
+      if (url.endsWith('/claim')) return Response.json({
+        status: 'approved', tokenType: 'Bearer', token: native(key), deviceId: 'desktop-' + key, expiresAt: hello(key).expiresAt,
+      })
+      return Response.json({ ...hello(authorization === 'Bearer ' + native('a') ? 'a' : key), hostId: 'a' })
+    })
+    const original = host.store.pair(record('a'), native('a'))
+    await host.select(original)
+    await host.show()
+    const before = host.target()
+    await host.manager.request({ action: 'rename', ...before, name: 'Home' })
+    expect(host.store.get(original)?.name).toBe('Home')
+    expect(calls).toHaveLength(1)
+    const pair = async (origin: string) => {
+      const attempt = 'request-' + key
+      const link = origin + '/remote#pair=' + 's'.repeat(43)
+      await host.manager.request({ action: 'pair', link, name: 'Home', attempt })
+      expect((await host.manager.request({ action: 'claim', attempt })).pairing).toBe('approved')
+    }
+    await pair('https://a.test')
+    expect(host.views[0]!.close).toHaveBeenCalledOnce()
+    expect(host.target().generation).toBeGreaterThan(before.generation)
+    expect(host.manager.status().hello?.deviceId).toBe('desktop-b')
+    await host.show()
+    key = 'c'
+    await pair('https://c.test')
+    expect(host.manager.activeId).toBe(original)
+    expect(host.views[1]!.close).not.toHaveBeenCalled()
+    const replacement = host.store.list().find(profile => profile.baseUrl === 'https://c.test')!
+    await host.select(replacement.id)
+    host.views[1]!.expired()
+    expect(host.views[1]!.close).toHaveBeenCalledOnce()
+    expect(host.manager.status().hello?.deviceId).toBe('desktop-c')
+    expect(calls.filter(([origin]) => origin === 'https://c.test').map(([, auth]) => auth))
+      .toEqual([null, null, 'Bearer ' + native('c'), 'Bearer ' + native('c')])
+  })
+
   it('orders handshake snapshots and immediately tears down a view on a revoked API response', async () => {
     const f = fixture(async url => url.endsWith('/workspace') ? new Response(null, { status: 401 }) : Response.json(hello('a')))
     const id = f.store.pair(record('a'), native('a'))
@@ -421,7 +465,7 @@ describe('paired workspace lifecycle', () => {
     expect((await run(1, 'apply')).mcpChoice?.status).toBe('added')
     expect((await run(1, 'rollback')).mcpChoice?.status).toBe('restored')
     allowed = false
-    await vi.advanceTimersByTimeAsync(20000)
+    await advanceTime(20000)
     expect((await run(0, 'rollback')).error).toBe('failed')
     expect(sent).toEqual(['first-preflight', 'first-apply', 'second-preflight', 'second-apply', 'second-apply', 'second-rollback'])
   })

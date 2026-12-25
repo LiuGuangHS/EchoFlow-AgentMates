@@ -68,7 +68,8 @@ it('coalesces launches, focuses the existing window and recovers from a failed l
     webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true },
   })
   expect(fixture.guards).toHaveBeenCalledOnce()
-  expect(fixture.load).toHaveBeenCalledExactlyOnceWith(editor, { themeWindow: '1' })
+  expect(fixture.load).toHaveBeenCalledOnce()
+  expect(fixture.load).toHaveBeenCalledWith(editor, { themeWindow: '1' })
   await launch()
   expect(fixture.show).toHaveBeenCalledTimes(2)
   editor.destroy()
