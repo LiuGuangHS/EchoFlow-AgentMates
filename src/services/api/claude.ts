@@ -1,4 +1,5 @@
-import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, markOutputBudgetSource } from './outputBudget.js'
+import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, isLocalProtocolProxy, markOutputBudgetSource } from './outputBudget.js'
+import { resolveOpenAIRequestIdentity } from '../openaiAuth/requestIdentity.js'
 
 import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
 
@@ -390,7 +391,12 @@ import { recordPromptSnapshot } from "./promptSnapshot.js";
 
 import { withStreamRetry } from "./streamRetry.js";
 
-import { readProviderEnv, withRequestProviderRoute } from "../../utils/model/providerEnvScope.js";
+import {
+  getProviderRouteForModel,
+  getRequestProviderRoute,
+  readProviderEnv,
+  withRequestProviderRoute,
+} from "../../utils/model/providerEnvScope.js";
 
 import {
   type ApiAttemptBudget,
@@ -665,7 +671,44 @@ export function configureTaskBudgetParams(
   }
 }
 
-export function getAPIMetadata() {
+type APIRequestIdentity = {
+  sessionId: string
+  localProxy: boolean
+  headers: Record<string, string>
+}
+
+export function getAPIRequestIdentity(
+  model: string,
+  conversation?: { agentId?: string },
+): APIRequestIdentity {
+  const root = getSessionId()
+  const route = getRequestProviderRoute() ?? getProviderRouteForModel(model)
+  const baseUrl = route ? route.env.ANTHROPIC_BASE_URL : process.env.ANTHROPIC_BASE_URL
+  if (!baseUrl || (!route && (getAPIProvider() !== 'firstParty' || isFirstPartyAnthropicBaseUrl()))) {
+    return { sessionId: root, headers: {}, localProxy: false }
+  }
+
+  const localProxy = isLocalProtocolProxy(baseUrl)
+  let sessionId: string
+  if (conversation) {
+    const scope = JSON.stringify([
+      'messages',
+      route?.providerId ?? baseUrl,
+      normalizeModelStringForAPI(model),
+      conversation.agentId ?? null,
+    ])
+    sessionId = resolveOpenAIRequestIdentity(root, scope)?.threadId ?? randomUUID()
+  } else {
+    sessionId = randomUUID()
+  }
+  return {
+    sessionId,
+    localProxy,
+    headers: localProxy ? {} : { 'X-Claude-Code-Session-Id': sessionId },
+  }
+}
+
+export function getAPIMetadata(identity?: APIRequestIdentity) {
   // https://docs.google.com/document/d/1dURO9ycXXQCBS0V4Vhl4poDBRgkelFc5t2BNPoEgH5Q/edit?tab=t.0#heading=h.5g7nec5b09w5
   let extra: JsonObject = {};
   const extraStr = process.env.CLAUDE_CODE_EXTRA_METADATA;
@@ -682,12 +725,13 @@ export function getAPIMetadata() {
   }
 
   return {
+    ...(identity?.localProxy && { session_id: identity.sessionId }),
     user_id: jsonStringify({
       ...extra,
       device_id: getOrCreateUserID(),
       // Only include OAuth account UUID when actively using OAuth authentication
       account_uuid: getOauthAccountUuid(),
-      session_id: getSessionId(),
+      session_id: identity?.sessionId ?? getSessionId(),
     }),
   };
 }
@@ -704,6 +748,7 @@ export async function verifyApiKey(
   try {
     // WARNING: if you change this to use a non-Haiku model, this request will fail in 1P unless it uses getCLISyspromptPrefix.
     const model = getSmallFastModel();
+    const identity = getAPIRequestIdentity(model)
     const betas = getModelBetas(model);
     return await returnValue(
       withRetry(
@@ -723,9 +768,9 @@ export async function verifyApiKey(
             messages,
             temperature: 1,
             ...(betas.length > 0 && { betas }),
-            metadata: getAPIMetadata(),
+            metadata: getAPIMetadata(identity),
             ...getExtraBodyParams(),
-          });
+          }, { headers: identity.headers });
           return true;
         },
         { maxRetries: 2, model, thinkingConfig: { type: "disabled" } }, // Use fewer retries for API key verification
@@ -875,6 +920,10 @@ export type Options = {
   apiAttemptBudget?: ApiAttemptBudget;
 };
 
+function isMainConversation(source: QuerySource): boolean {
+  return source.startsWith('repl_main_thread') || source === 'sdk'
+}
+
 export async function queryModelWithoutStreaming({
   messages,
   systemPrompt,
@@ -890,26 +939,11 @@ export async function queryModelWithoutStreaming({
   signal: AbortSignal;
   options: Options;
 }): Promise<AssistantMessage> {
-  using ownedOpenAITurnState = options.openAITurnState ? undefined : new OpenAICodexTurnState(signal);
-  options = { ...options, openAITurnState: options.openAITurnState ?? ownedOpenAITurnState };
   // Store the assistant message but continue consuming the generator to ensure
   // logAPISuccessAndDuration gets called (which happens after all yields)
   let assistantMessage: AssistantMessage | undefined;
-  for await (const message of withStreamingVCR(messages, async function* () {
-    yield* withStreamRetry(
-      () =>
-        withRequestProviderRoute(options.model, queryModel(
-          messages,
-          systemPrompt,
-          thinkingConfig,
-          tools,
-          signal,
-          options,
-        )),
-      options.model,
-      messages,
-      { signal, apiAttemptBudget: options.apiAttemptBudget },
-    );
+  for await (const message of queryModelWithStreaming({
+    messages, systemPrompt, thinkingConfig, tools, signal, options,
   })) {
     if (message.type === "assistant") {
       assistantMessage = message;
@@ -946,6 +980,12 @@ export async function* queryModelWithStreaming({
 > {
   using ownedOpenAITurnState = options.openAITurnState ? undefined : new OpenAICodexTurnState(signal);
   options = { ...options, openAITurnState: options.openAITurnState ?? ownedOpenAITurnState };
+  const isMainQuery = isMainConversation(options.querySource)
+  const agentId = options.agentId ?? getAgentContext()?.agentId
+  const identity = getAPIRequestIdentity(
+    options.model,
+    isMainQuery || agentId ? { agentId } : undefined,
+  )
   return yield* withStreamingVCR(messages, async function* () {
     yield* withStreamRetry(
       () =>
@@ -956,6 +996,7 @@ export async function* queryModelWithStreaming({
           tools,
           signal,
           options,
+          identity,
         )),
       options.model,
       messages,
@@ -984,6 +1025,7 @@ export async function* executeNonStreamingRequest(
     model: string;
     fetchOverride?: Options["fetchOverride"];
     source: string;
+    sessionHeaders?: Record<string, string>
     openAITurnState?: OpenAICodexTurnState;
     agentId?: AgentId;
   },
@@ -1038,7 +1080,7 @@ export async function* executeNonStreamingRequest(
           {
             signal: retryOptions.signal,
             timeout: fallbackTimeoutMs,
-            headers: getOutputBudgetHeaders(retryParams),
+            headers: { ...getOutputBudgetHeaders(retryParams), ...clientOptions.sessionHeaders },
           },
         );
       } catch (err) {
@@ -1179,6 +1221,7 @@ async function* queryModel(
   tools: Tools,
   signal: AbortSignal,
   options: Options,
+  identity: APIRequestIdentity,
 ): AsyncGenerator<
   StreamEvent | AssistantMessage | SystemAPIErrorMessage | SystemStreamingFallbackMessage,
   void
@@ -1269,7 +1312,7 @@ async function* queryModel(
       : options.model;
 
   queryCheckpoint("query_tool_schema_build_start");
-  const isMainQuery = options.querySource.startsWith("repl_main_thread") || options.querySource === "sdk";
+  const isMainQuery = isMainConversation(options.querySource)
   const isAgenticQuery =
     isMainQuery ||
     options.querySource.startsWith("agent:") ||
@@ -2005,7 +2048,7 @@ async function* queryModel(
       tools: allTools,
       tool_choice: options.toolChoice,
       ...(betasParams.length > 0 && { betas: betasParams }),
-      metadata: getAPIMetadata(),
+      metadata: getAPIMetadata(identity),
       max_tokens: maxOutputTokens,
       thinking,
       ...(temperature !== undefined && { temperature }),
@@ -2163,6 +2206,7 @@ async function* queryModel(
               signal,
               headers: {
                 ...getOutputBudgetHeaders(params),
+                ...identity.headers,
                 ...(clientRequestId ? { [CLIENT_REQUEST_ID_HEADER]: clientRequestId } : {}),
               },
             },
@@ -3295,7 +3339,13 @@ async function* queryModel(
           : "other") as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       });
       const result = yield* executeNonStreamingRequest(
-        { model: options.model, source: options.querySource, openAITurnState: options.openAITurnState, agentId: options.agentId },
+        {
+          model: options.model,
+          source: options.querySource,
+          openAITurnState: options.openAITurnState,
+          agentId: options.agentId,
+          sessionHeaders: identity.headers,
+        },
         {
           model: options.model,
           fallbackModel: options.fallbackModel,
@@ -3409,7 +3459,13 @@ async function* queryModel(
       try {
         // Fall back to non-streaming mode
         const result = yield* executeNonStreamingRequest(
-          { model: options.model, source: options.querySource, openAITurnState: options.openAITurnState, agentId: options.agentId },
+          {
+            model: options.model,
+            source: options.querySource,
+            openAITurnState: options.openAITurnState,
+            agentId: options.agentId,
+            sessionHeaders: identity.headers,
+          },
           {
             model: options.model,
             fallbackModel: options.fallbackModel,
