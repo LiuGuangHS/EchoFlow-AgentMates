@@ -385,15 +385,18 @@ function ChatSession({
       },
     })
     transport.current = channel
-    recovery.start()
-    channel.start()
     const transition = foregroundTransitions(AppState.currentState)
     let hiddenAt = AppState.currentState === 'background' ? Date.now() : undefined
+    if (hiddenAt === undefined) recovery.start()
+    channel.start(hiddenAt !== undefined)
     const listener = AppState.addEventListener('change', (value) => {
+      if (!alive) return
       const change = transition(value)
-      if (change === 'left') hiddenAt = Date.now()
-      if (!alive || change !== 'returned') return
-      // 离开多久都先探活；连接还活着就接着用，不拆掉重来。
+      if (change === 'left') {
+        hiddenAt = Date.now()
+        channel.pause()
+      }
+      if (change !== 'returned') return
       channel.resume(hiddenAt)
       hiddenAt = undefined
     })
@@ -407,7 +410,7 @@ function ChatSession({
     })
     // 换了网络：不等心跳漏掉，马上探一次。
     const stopNetwork = watchDeviceNetwork(() => {
-      if (alive && hiddenAt === undefined) channel.resume()
+      if (alive && hiddenAt === undefined) channel.resume(undefined, true)
     })
     return () => {
       alive = false

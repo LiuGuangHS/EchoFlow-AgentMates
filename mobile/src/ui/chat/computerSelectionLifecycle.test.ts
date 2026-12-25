@@ -52,6 +52,7 @@ function runChat(scenario: string, platform = 'ios') {
           if (event) this.options.onState(this.state = chat.chatReducer(this.state, event))
         }
         start() { connections++; this.options.onConnection('ready') }
+        pause() { this.pauses = (this.pauses ?? 0) + 1 }
         resume(time) { resumes.push(time) }
         send(message) { return native.send(message) }
         dispose() {}
@@ -180,6 +181,8 @@ test('chat resumes once on real unlock, ignores background network and transient
     change('inactive')
     change('active')
     change('background')
+    change('background')
+    assert.equal(channel.pauses, 1)
     network()
     change('inactive')
     network()

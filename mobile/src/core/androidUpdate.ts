@@ -72,19 +72,61 @@ export class AndroidUpdater {
   private relay?: UpdateRelay
   private installedCode = 0
   private newest?: AndroidUpdate
+  private automatic = false
+  private paused = false
+  private pending?: Promise<void>
+  private interrupted?: AndroidUpdate
   private state: AndroidUpdateState = { phase: 'checking', bytes: 0 }
 
   constructor(private deps: Dependencies) {}
 
-  focus(relay?: UpdateRelay) {
+  focus(relay?: UpdateRelay, automatic = false) {
+    this.blur()
+    this.automatic = automatic
     this.relay = relay
     this.requests.focus()
-    return this.check()
+    return this.checkOnce()
   }
 
   blur() {
     this.requests.blur()
+    this.paused = false
+    this.pending = undefined
+    this.interrupted = undefined
     this.relay = undefined
+  }
+
+  pause() {
+    if (this.paused) return
+    this.paused = true
+    this.pending = undefined
+    this.requests.blur()
+  }
+
+  async resume() {
+    if (!this.paused) return
+    this.paused = false
+    this.requests.focus()
+    const interrupted = this.interrupted
+    await this.checkOnce()
+    if (interrupted && this.interrupted === interrupted && this.state.phase === 'available' &&
+        this.state.apk && sameApk(this.state.apk, interrupted)) await this.download()
+  }
+
+  networkChanged() {
+    if (this.paused || !(this.state.phase === 'downloading' || this.state.phase === 'checking' ||
+        this.state.issue === 'network' || this.state.issue === 'desktop')) return
+    this.pause()
+    return this.resume()
+  }
+
+  checkOnce() {
+    if (this.pending) return this.pending
+    const check = this.check().finally(() => {
+      if (this.pending === check) this.pending = undefined
+    })
+    this.pending = check
+    return check
   }
 
   private show(value: AndroidUpdateState) {
@@ -128,7 +170,7 @@ export class AndroidUpdater {
       if (!request.isCurrent()) return
       if (installed.packageName !== PRODUCT_IDENTITY.mobilePackage) throw new UpdateError('identity')
       this.installedCode = installed.versionCode
-      this.cached()
+      if (!this.automatic) this.cached()
       const checked = await checkAndroidUpdate(this.deps.fetch, request.signal, this.relay).catch(error => {
         if (!request.isCurrent() || !(error instanceof UpdateError) ||
             (error.issue !== 'network' && error.issue !== 'desktop')) throw error
@@ -144,7 +186,8 @@ export class AndroidUpdater {
         if (known && (apk.versionCode < known.versionCode ||
           (apk.versionCode === known.versionCode && !sameApk(known, apk)))) throw new UpdateError('mismatch')
       }
-      const bytes = this.cached(apk)
+      if (this.interrupted && !sameApk(apk, this.interrupted)) this.interrupted = undefined
+      const bytes = this.automatic ? 0 : this.cached(apk)
       if (apk.versionCode <= installed.versionCode) {
         this.show({ phase: 'current', bytes: 0 })
         return
@@ -163,17 +206,19 @@ export class AndroidUpdater {
   }
 
   cancel() {
+    this.interrupted = undefined
     this.requests.invalidate()
     if (this.state.apk) this.show({ ...this.state, phase: 'available', issue: undefined })
   }
 
   async download() {
     const { apk, source, phase } = this.state
-    if (!apk || !source || phase !== 'available') return
+    if (this.automatic || !apk || !source || phase !== 'available') return
     const request = this.requests.begin()
     if (!request) return
     try {
       const offset = this.cached(apk)
+      this.interrupted = apk
       this.show({ phase: 'downloading', apk, source, bytes: offset })
       if (offset < apk.size) {
         await downloadApk({
@@ -184,7 +229,10 @@ export class AndroidUpdater {
           },
         })
       }
-      if (request.isCurrent()) await this.verify(request, apk, false)
+      if (request.isCurrent()) {
+        this.interrupted = undefined
+        await this.verify(request, apk, false)
+      }
     } catch (error) {
       if (request.isCurrent()) this.fail(error)
     }
@@ -226,6 +274,7 @@ export class AndroidUpdater {
 
   private fail(error: unknown) {
     const issue = error instanceof UpdateError ? error.issue : 'storage'
+    if (issue !== 'network' && issue !== 'desktop') this.interrupted = undefined
     const { apk } = this.state
     if (apk && ['integrity', 'identity', 'signature'].includes(issue)) {
       try {

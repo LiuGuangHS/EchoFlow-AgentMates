@@ -78,6 +78,18 @@ export function AppProvider({ children }: React.PropsWithChildren) {
 }
 
 function NativeAppProvider({ children }: React.PropsWithChildren) {
+  useEffect(() => {
+    if (Platform.OS !== 'android') return
+    let disposed = false
+    let stop: (() => void) | undefined
+    void import('./androidUpdates').then(module => {
+      if (!disposed) stop = module.startAndroidUpdateChecks()
+    }).catch(() => {})
+    return () => {
+      disposed = true
+      stop?.()
+    }
+  }, [])
   const [registry, setRegistry] = useState<Registry>({
     version: 1,
     hosts: [],

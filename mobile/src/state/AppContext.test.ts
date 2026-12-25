@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { test } from 'bun:test'
 
 /** Isolated process: native modules are mocked before AppContext can load them. */
-function runCase(body: string) {
+function runCase(body: string, platform = 'ios') {
   const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-credential-recovery-'))
   const script = `
     globalThis.__DEV__ = false
@@ -46,7 +46,11 @@ function runCase(body: string) {
     const listeners = new Set()
     const AppState = { currentState: 'active', addEventListener: (_name, listener) => { listeners.add(listener); return { remove: () => listeners.delete(listener) } } }
     const emit = state => { AppState.currentState = state; [...listeners].forEach(listener => listener(state)) }
-    mock.module('react-native', () => ({ Platform: { OS: 'ios' }, AppState }))
+    mock.module('react-native', () => ({ Platform: { OS: ${JSON.stringify(platform)} }, AppState }))
+    let updates = 0
+    mock.module(${JSON.stringify(import.meta.resolve('./androidUpdates'))}, () => ({
+      startAndroidUpdateChecks() { updates++; return () => { updates-- } },
+    }))
     mock.module('expo-notifications', () => ({}))
     mock.module('expo-network', () => ({
       addNetworkStateListener: () => ({ remove() {} }),
@@ -118,6 +122,16 @@ function runCase(body: string) {
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+test('native app startup owns one automatic update watcher on Android only', () => {
+  runCase(`
+    await Bun.sleep(0)
+    assert.equal(updates, 1)
+    providerSlots.forEach(slot => slot?.cleanup?.())
+    assert.equal(updates, 0)
+  `, 'android')
+  runCase('assert.equal(updates, 0)')
+})
 
 test('foreground resume recovers a saved credential after a temporary local read failure', () => {
   runCase(`
