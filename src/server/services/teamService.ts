@@ -366,6 +366,8 @@ function carryForwardArchivedMembers(
     if (currentMember) {
       return {
         ...historicalMember,
+        lastError: undefined,
+        autoRetry: undefined,
         ...currentMember,
         ...(currentMember.model === undefined && historicalMember.model !== undefined
           ? { model: historicalMember.model }
@@ -1493,6 +1495,27 @@ function sameTranscriptFileSnapshot(
     left.ctimeMs === right.ctimeMs
 }
 
+export function projectTeamMemberState(
+  entry: Record<string, unknown>,
+  reviewed: boolean,
+): Pick<TeamMember, 'status' | 'activity' | 'lastError' | 'autoRetry'> {
+  const hold = reviewed ? entry.hold : undefined
+  if (hold === 'completed') return { status: 'completed', activity: 'exited' }
+  if (hold === 'resuming') return { status: 'running', activity: 'restarting' }
+  const failure = readMemberFailure(entry)
+  const stopped = entry.terminated === true || hold === 'paused' || hold === 'start_failed'
+  const failed = hold === 'start_failed' || (failure.lastError && !failure.autoRetry)
+  return {
+    ...failure,
+    status: failed ? 'failed' : stopped || hold === 'unknown' || entry.isActive === false ? 'idle' : 'running',
+    ...(stopped ? { activity: 'stopped' }
+      : hold === 'unknown' ? { activity: 'unknown' }
+      : entry.restarting === true ? { activity: 'restarting' }
+      : typeof entry.isActive === 'boolean' ? { activity: entry.isActive ? 'active' : 'idle' }
+      : {}),
+  }
+}
+
 /** Raw config.json structure written by CLI */
 type TeamFileRaw = {
   reviewRequired?: boolean
@@ -1723,7 +1746,7 @@ export class TeamService {
       try {
         const config = await this.loadTeamConfig(entry.name)
         // Include inbox-discovered members in the count
-        const inboxNames = await this.discoverInboxMembers(entry.name)
+        const inboxNames = config.reviewRequired ? [] : await this.discoverInboxMembers(entry.name)
         const configNames = new Set(config.members.map((m) => m.name))
         const extraCount = inboxNames.filter((n) => !configNames.has(n)).length
         const summary = this.toSummary(config)
@@ -1749,7 +1772,7 @@ export class TeamService {
       : new Map<string, number>()
 
     const members: TeamMember[] = config.members.map((m) => {
-      const failure = readMemberFailure(m as unknown as Record<string, unknown>)
+      const state = projectTeamMemberState(m, config.reviewRequired === true)
       return {
         agentId: m.agentId,
         name: m.name,
@@ -1760,13 +1783,8 @@ export class TeamService {
         ...(m.effortLevel !== undefined ? { effortLevel: m.effortLevel } : {}),
         color: m.color,
         backendType: m.backendType,
-        status: failure.lastError && !failure.autoRetry ? 'failed' : this.deriveStatus(m.isActive),
-        activity: m.terminated === true
-          ? 'stopped'
-          : m.restarting === true
-            ? 'restarting'
-            : this.deriveActivity(m.isActive, lastWrites.get(m.name), now),
-        ...failure,
+        ...state,
+        activity: state.activity ?? this.deriveActivity(m.isActive, lastWrites.get(m.name), now),
         joinedAt: m.joinedAt,
         cwd: m.cwd,
         sessionId: m.sessionId,
@@ -1774,7 +1792,7 @@ export class TeamService {
     })
 
     // Discover members from inboxes/ that aren't in config.json (race condition fix)
-    const inboxNames = await this.discoverInboxMembers(name)
+    const inboxNames = config.reviewRequired ? [] : await this.discoverInboxMembers(name)
     const configNames = new Set(config.members.map((m) => m.name))
 
     for (const inboxName of inboxNames) {
@@ -2852,7 +2870,7 @@ export class TeamService {
 
   private toSummary(config: TeamFileRaw): TeamSummary {
     const activeMemberCount = config.members.filter(
-      (m) => m.isActive === undefined || m.isActive === true,
+      member => projectTeamMemberState(member, config.reviewRequired === true).status === 'running',
     ).length
 
     return {
@@ -2863,14 +2881,6 @@ export class TeamService {
       memberCount: config.members.length,
       activeMemberCount,
     }
-  }
-
-  private deriveStatus(
-    isActive: boolean | undefined,
-  ): 'running' | 'completed' | 'idle' | 'failed' {
-    if (isActive === false) return 'idle'
-    // isActive === undefined || isActive === true
-    return 'running'
   }
 
   /**
@@ -2904,7 +2914,7 @@ export class TeamService {
     }
 
     const parsedName = agentId.includes('@') ? agentId.split('@')[0]! : agentId
-    const inboxNames = await this.discoverInboxMembers(teamName)
+    const inboxNames = config.reviewRequired ? [] : await this.discoverInboxMembers(teamName)
     if (inboxNames.includes(parsedName)) {
       return parsedName
     }

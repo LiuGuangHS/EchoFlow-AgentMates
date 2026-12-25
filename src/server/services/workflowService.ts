@@ -952,7 +952,8 @@ class WorkflowService {
       const launchAt = parseTimestamp(launch.timestamp) ?? Number.NEGATIVE_INFINITY
       if (!existing || launchAt > existingAt ||
           (launchAt === existingAt && launch.ownerAgentId === existing.ownerAgentId &&
-            (launch.taskId !== existing.taskId || !existing.toolUseId))) {
+            (launch.taskId !== existing.taskId || !existing.toolUseId ||
+              (launch.toolUseId && launch.toolUseId !== existing.toolUseId)))) {
         lifecycle.launchesByRunId.set(launch.runId, launch)
       }
     }

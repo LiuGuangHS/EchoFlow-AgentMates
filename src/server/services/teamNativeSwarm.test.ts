@@ -127,6 +127,28 @@ test('a real ACP fixture cancellation drains the outstanding permission and only
   } finally { await host.close() }
 }, 20_000)
 
+test('a closed runtime rejects late swarm approvals and archives the terminal state once', async () => {
+  const event = { sessionId, runId: 'departed', source: 'engine' as const, at: Date.now(), eventId: 'event' }
+  const request = { requestId: 'approval', kind: 'tool' as const, title: 'Check', details: {}, options: [], native: {} }
+  emitRuntimeTurnEvent({ ...event, seq: 1, kind: 'approval.requested', request }, 'active', 'user')
+  await watcher.checkNow()
+  emitRuntimeTurnEvent({ ...event, seq: 2, kind: 'turn.completed', reason: 'cancelled', native: null }, 'other', 'user')
+  emitRuntimeTurnEvent({ ...event, seq: 3, kind: 'engine.exited', code: 1, signal: null }, 'other', 'user')
+  await watcher.checkNow()
+  registered.length = 0
+  emitRuntimeTurnEvent({ ...event, seq: 4, kind: 'approval.requested', request }, 'late', 'user')
+  await watcher.checkNow()
+  expect(registered).toHaveLength(0)
+  const timeline = await new TeamService().getWorkbenchForSession(sessionId)
+  expect(timeline?.snapshots.at(-1)?.native).toEqual({ state: 'unknown', pendingApprovalIds: [] })
+  expect(timeline?.snapshots.filter(frame => frame.native?.state === 'unknown')).toHaveLength(1)
+  expect(timeline?.snapshots.at(-1)?.team.activeMemberCount).toBe(0)
+  emitRuntimeTurnEvent({ ...event, runId: 'new', seq: 1, kind: 'turn.started', origin: 'engine', native: {} }, 'next', 'engine')
+  await watcher.checkNow()
+  const live = await get('/api/teams/session/' + sessionId + '/workbench')
+  expect(live.data.snapshots.at(-1).native).toEqual({ state: 'running', pendingApprovalIds: [] })
+})
+
 test('an orphaned native approval survives re-opening, while host retirement by itself cannot confirm engine cancellation', async () => {
   const event = { sessionId, runId: 'old', source: 'engine' as const, at: Date.now(), eventId: 'event', seq: 1 }
   emitRuntimeTurnEvent({ ...event, kind: 'approval.requested', request: {
