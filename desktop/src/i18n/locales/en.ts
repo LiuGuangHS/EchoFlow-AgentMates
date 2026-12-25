@@ -586,6 +586,8 @@ export const en = {
   "teamPlan.return": "Request revision",
   "teamPlan.cancel": "Cancel team",
   "teamPlan.end": "End team",
+  "teamPlan.recover": "Restore paused team",
+  "teamPlan.retryEnd": "Retry ending team",
   "teamPlan.approve": "Approve and launch",
   "teamPlan.retry": "Review again",
   "teamPlan.description": "Review each member’s preset, task and model before launch. Changes apply only to this team. Task complexity and configuration suggestions are assessed by the lead agent.",

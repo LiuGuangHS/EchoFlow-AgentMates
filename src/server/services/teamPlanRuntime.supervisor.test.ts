@@ -204,7 +204,7 @@ async function messageMember(h: Harness, to: string, from: string, text: string)
   await writeToMailbox(to, { from, text, timestamp: new Date().toISOString() }, h.teamName)
 }
 
-async function planRequest(h: Harness, action?: 'pause' | 'resume', body?: object) {
+async function planRequest(h: Harness, action?: 'pause' | 'resume' | 'recover' | 'end', body?: object) {
   const { handleTeamsApi } = await import('../api/teams.js')
   const url = new URL(action
     ? `http://127.0.0.1/api/teams/${h.teamName}/plan/${action}`
@@ -216,6 +216,157 @@ async function planRequest(h: Harness, action?: 'pause' | 'resume', body?: objec
     control: ReturnType<typeof import('./teamPlanRuntime.js').teamRuntimeView>
   } }
 }
+
+async function interruptTeam(harness: Harness) {
+  const runtime = await import('./teamPlanRuntime.js')
+  await runtime.stopTeamPlanRuntimesForParent(harness.parentId)
+  const { plan } = await planRequest(harness)
+  expect(plan.state).toBe('interrupted')
+  return {
+    sessionId: plan.sessionId, planId: plan.planId, incarnationId: plan.incarnationId,
+    expectedRevision: plan.revision, requestId: 'recover-once',
+  }
+}
+
+test('interrupted recovery freezes uncertain mail, repairs accepted mail and resumes only the selection', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const { receiptKey } = await import('./teamRuntimeControl.js')
+  const harness = await startHarness(['reader', 'writer', 'review'])
+  try {
+    const action = await interruptTeam(harness)
+    for (const name of ['reader', 'writer', 'review']) {
+      await messageMember(harness, name, 'user', 'Prior ' + name)
+      const keys = (await readUnreadMessages(name, harness.teamName)).map(receiptKey)
+      await mutateTeamFileAsync(harness.teamName, team => ({
+        ...team, members: team.members.map(entry => entry.name !== name || name === 'writer' ? entry : {
+          ...entry, mailDelivery: { id: name, keys, brief: false, state: name === 'review' ? 'sending' : 'accepted' },
+        }),
+      }))
+    }
+    const results = await Promise.all([planRequest(harness, 'recover', action), planRequest(harness, 'recover', action)])
+    expect(results.some(result => result.status === 200)).toBe(true)
+    expect(results.every(result => [200, 409].includes(result.status))).toBe(true)
+    runtime.forgetTeamPlanRuntimesForTests()
+    const restored = await planRequest(harness, 'recover', action)
+    expect(restored.plan.revision).toBe(action.expectedRevision + 1)
+    expect(restored.control).toMatchObject({ state: 'paused', revision: 1, members: [
+      { id: 'reader', state: 'paused', selectable: true },
+      { id: 'writer', state: 'paused', selectable: true },
+      { id: 'review', state: 'unknown', selectable: false },
+    ] })
+    expect(await readUnreadMessages('reader', harness.teamName)).toHaveLength(0)
+    expect(harness.requests).toHaveLength(3)
+    const resume = { ...action, expectedRevision: restored.plan.revision, controlRevision: 1, requestId: 'continue' }
+    expect((await planRequest(harness, 'resume', { ...resume, members: [{ id: 'review', sessionId: harness.memberIds.review }] })).status).toBe(409)
+    expect((await planRequest(harness, 'resume', { ...resume, members: [{ id: 'writer', sessionId: harness.memberIds.writer }] })).status).toBe(200)
+    await harness.waitFor(() => harness.requests.length > 3, 'selected member')
+    expect(harness.requests.slice(3)).toMatchObject([{ agent: 'writer', prompt: expect.stringContaining('Prior writer') }])
+  } finally {
+    await harness.cleanup()
+  }
+}, 30_000)
+
+test('interrupted recovery survives restart between the paused roster and the plan commit', async () => {
+  const locks = await import('../../utils/lockfile.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const { getTeamDir, readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+  const harness = await startHarness(['reader'])
+  try {
+    const action = await interruptTeam(harness)
+    const replace = locks.replaceLockedFile
+    const failure = spyOn(locks, 'replaceLockedFile').mockImplementation(async (path, content) => {
+      if (path === join(getTeamDir(harness.teamName), 'plan.json')) throw new Error('fixture interrupted commit')
+      await replace(path, content)
+    })
+    try {
+      expect((await planRequest(harness, 'recover', action)).status).toBe(500)
+    } finally {
+      failure.mockRestore()
+    }
+    expect(readTeamFile(harness.teamName)).toMatchObject({ runtimeControl: { state: 'paused', revision: 1 } })
+    runtime.forgetTeamPlanRuntimesForTests()
+    expect((await planRequest(harness)).plan.state).toBe('interrupted')
+    const restored = await planRequest(harness, 'recover', action)
+    expect(restored.control).toMatchObject({ state: 'paused', revision: 1 })
+    expect(harness.requests).toHaveLength(1)
+  } finally {
+    await harness.cleanup()
+  }
+}, 30_000)
+
+test('interrupted recovery keeps an archived parent dormant until the whole roster is paused', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+  const harness = await startHarness(['reader', 'writer'])
+  try {
+    const action = await interruptTeam(harness)
+    const { plan } = await planRequest(harness)
+    const parentPlanId = crypto.randomUUID()
+    const directory = getTeamDir(harness.teamName)
+    const snapshot = plan.approvedSnapshot!
+    await writeFile(join(directory, 'plan-' + parentPlanId + '.json'), JSON.stringify({
+      ...plan, planId: parentPlanId, state: 'running', approvedSnapshot: { ...snapshot, members: snapshot.members.slice(0, 1) },
+    }))
+    await writeFile(join(directory, 'plan.json'), JSON.stringify({
+      ...plan, parentPlanId, approvedSnapshot: { ...snapshot, members: snapshot.members.slice(1) },
+    }))
+    expect(await runtime.rehydrateTeamPlanRuntimesForSession(harness.parentId)).toBe(false)
+    expect(runtime.isTeamPlanRuntimeActive(parentPlanId)).toBe(false)
+    const recovered = await planRequest(harness, 'recover', action)
+    expect(recovered.control?.members.map(member => member.state)).toEqual(['paused', 'paused'])
+    expect(runtime.isTeamPlanRuntimeActive(parentPlanId)).toBe(true)
+  } finally {
+    await runtime.stopTeamPlanRuntimesForParent(harness.parentId)
+    await harness.cleanup()
+  }
+}, 30_000)
+
+test('interrupted recovery refuses a missing approved member before changing the plan', async () => {
+  const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const harness = await startHarness(['reader', 'writer'])
+  try {
+    const action = await interruptTeam(harness)
+    await mutateTeamFileAsync(harness.teamName, team => {
+      team.members = team.members.filter(entry => entry.name !== 'writer')
+    })
+    expect((await planRequest(harness, 'recover', action)).status).toBe(409)
+    expect((await planRequest(harness)).plan).toMatchObject({ state: 'interrupted', revision: action.expectedRevision })
+  } finally {
+    await harness.cleanup()
+  }
+}, 30_000)
+
+test('interrupted end retries physical cleanup after the terminal receipt with the original request', async () => {
+  const files = await import('node:fs/promises')
+  const tasks = await import('../../utils/tasks.js')
+  const harness = await startHarness(['reader'])
+  try {
+    const action = await interruptTeam(harness)
+    const listId = tasks.getCanonicalTeamTaskListId(harness.teamName)
+    const remove = files.rm
+    const failure = spyOn(files, 'rm').mockImplementation(async (path, options) => {
+      if (String(path) === tasks.getTasksDir(listId)) throw new Error('fixture cleanup failure')
+      await remove(path, options)
+    })
+    try {
+      expect((await planRequest(harness, 'end', action)).status).toBeGreaterThanOrEqual(400)
+    } finally {
+      failure.mockRestore()
+    }
+    const terminal = await tasks.readTaskListLifecycleState(listId)
+    expect(terminal.deleted).toBe(true)
+    expect((await planRequest(harness)).plan).toMatchObject({ state: 'interrupted', pendingEnd: { requestId: action.requestId } })
+    expect((await planRequest(harness, 'recover', { ...action, expectedRevision: action.expectedRevision + 1 })).status).toBe(409)
+    expect((await planRequest(harness, 'end', { ...action, requestId: 'other' })).status).toBe(409)
+    expect((await planRequest(harness, 'end', action)).plan.state).toBe('cancelled')
+    expect((await planRequest(harness)).plan).toBeNull()
+    expect((await tasks.readTaskListLifecycleState(listId)).terminals).toEqual(terminal.terminals)
+  } finally {
+    await harness.cleanup()
+  }
+}, 30_000)
 
 test('pause and cold recovery only restart a selected pre-delivery failure, keeping approvals and completed tasks frozen', async () => {
   const runtime = await import('./teamPlanRuntime.js')

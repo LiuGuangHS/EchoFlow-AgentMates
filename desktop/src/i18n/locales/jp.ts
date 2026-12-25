@@ -588,6 +588,8 @@ export const jp: Record<TranslationKey, string> = {
   "teamPlan.return": "修正を依頼",
   "teamPlan.cancel": "チームをキャンセル",
   "teamPlan.end": "チームを終了",
+  "teamPlan.recover": "チームを一時停止状態で復元",
+  "teamPlan.retryEnd": "チームの終了を再試行",
   "teamPlan.approve": "承認して開始",
   "teamPlan.retry": "再確認",
   "teamPlan.description": "起動前にメンバーのプリセット、タスク、モデルを確認します。変更はこのチームだけに適用されます。 タスクの複雑さと設定の提案はリード Agent が判断します。",

@@ -587,6 +587,8 @@ export const zh: Record<TranslationKey, string> = {
   "teamPlan.return": "退回调整",
   "teamPlan.cancel": "取消团队",
   "teamPlan.end": "结束团队",
+  "teamPlan.recover": "恢复团队并保持暂停",
+  "teamPlan.retryEnd": "重试结束团队",
   "teamPlan.approve": "确认并启动",
   "teamPlan.retry": "重新审阅",
   "teamPlan.description": "确认成员的预设、任务和模型后再启动。修改只应用于本次团队，不会更改全局设置。 任务复杂度与配置建议由主 Agent 判断。",

@@ -588,6 +588,8 @@ export const kr: Record<TranslationKey, string> = {
   "teamPlan.return": "수정 요청",
   "teamPlan.cancel": "팀 취소",
   "teamPlan.end": "팀 종료",
+  "teamPlan.recover": "일시 중지 상태로 팀 복원",
+  "teamPlan.retryEnd": "팀 종료 다시 시도",
   "teamPlan.approve": "승인 및 시작",
   "teamPlan.retry": "다시 검토",
   "teamPlan.description": "시작 전에 각 멤버의 프리셋, 작업, 모델을 확인하세요. 변경 사항은 이 팀에만 적용됩니다. 작업 복잡도와 구성 제안은 리드 Agent가 판단합니다.",

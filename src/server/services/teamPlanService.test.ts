@@ -211,6 +211,43 @@ test('a failed launch can be cancelled, which removes a team no member joined', 
   expect(notices).toEqual(['removed'])
 })
 
+test('interrupted end rejects concurrent cleanup and a replacement plan after an unconfirmed stop', async () => {
+  const { mutateTeamPlan } = teamPlanStore
+  const plan = await ready()
+  const interrupted = await mutateTeamPlan('review', identity(plan), current => ({ ...current, state: 'interrupted' }))
+  const action = identity(interrupted)
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<boolean>()
+  let attempts = 0
+  const runtime = {
+    validate: async (item: TeamPlanRecord) => item,
+    launch: async () => ({ memberIds: {} }),
+    stop: async () => {},
+    end: async () => {
+      attempts++
+      entered.resolve()
+      return release.promise
+    },
+  }
+  const service = new TeamPlanService(runtime)
+  const ending = service.action('review', 'end', action)
+  await entered.promise
+  try {
+    await expect(service.action('review', 'end', action)).rejects.toThrow('already in progress')
+  } finally {
+    release.resolve(false)
+  }
+  await expect(ending).rejects.toThrow('not confirmed')
+  const pending = (await readTeamPlan('review'))!
+  expect(pending.state).toBe('interrupted')
+  await expect(service.action('review', 'cancel', identity(pending))).rejects.toThrow('cleanup is pending')
+  await writeTeamFileAsync('review', { name: 'review', createdAt: 2, leadAgentId: 'lead', leadSessionId: 'session', members: [] })
+  const replacement = await ensureTeamDraft('review', 'session', plan.leaderRuntime)
+  await expect(new TeamPlanService(runtime).action('review', 'end', action)).rejects.toThrow('identity changed')
+  expect(await readTeamPlan('review')).toEqual(replacement)
+  expect(attempts).toBe(1)
+})
+
 test('only an interrupted team can be ended, and ending removes it', async () => {
   const notices: string[] = []
   const ended: Array<{ options?: { unlessStarted?: boolean } }> = []

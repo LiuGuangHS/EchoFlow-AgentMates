@@ -1,7 +1,7 @@
 import { api } from '@/api/client'
 import type { TeamPlanRecord, TeamPlanMember, TeamPlanTask } from '../../../src/shared/teamPlan'
 
-export type TeamPlanAction = 'approve' | 'return' | 'cancel' | 'retry' | 'end'
+export type TeamPlanAction = 'approve' | 'return' | 'cancel' | 'retry' | 'end' | 'recover'
 export type TeamPlanEdits = { members: TeamPlanMember[]; tasks: TeamPlanTask[] }
 export type TeamMemberChoice = {
   id: string
@@ -60,8 +60,21 @@ export const teamPlansApi = {
     })
   },
   act(plan: TeamPlanRecord, action: TeamPlanAction, requestId: string, feedback?: string) {
-    return api.post<{ plan: TeamPlanRecord }>(`/api/teams/${encodeURIComponent(plan.teamName)}/plan/${action}`, {
-      ...identity(plan), requestId, ...(feedback ? { feedback } : {}),
+    const target = identity(plan)
+    if (action === 'end' && plan.pendingEnd !== undefined) {
+      const pending = plan.pendingEnd as Record<string, unknown> | null
+      if (pending?.version !== 1 || pending.planId !== plan.planId || pending.incarnationId !== plan.incarnationId ||
+          pending.sessionId !== plan.sessionId || pending.expectedRevision !== plan.revision - 1 ||
+          typeof pending.requestId !== 'string' || !pending.requestId ||
+          (pending.feedback !== undefined && typeof pending.feedback !== 'string')) {
+        throw new Error('Invalid team cleanup request')
+      }
+      requestId = pending.requestId
+      target.expectedRevision = plan.revision - 1
+      feedback = pending.feedback as string | undefined
+    }
+    return api.post<{ plan: TeamPlanRecord; control?: TeamRuntimeControl }>(`/api/teams/${encodeURIComponent(plan.teamName)}/plan/${action}`, {
+      ...target, requestId, ...(feedback !== undefined ? { feedback } : {}),
     })
   },
 }

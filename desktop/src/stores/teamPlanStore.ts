@@ -45,10 +45,6 @@ type TeamPlanState = {
   control: (sessionId: string, action: 'pause' | 'resume', members?: TeamMemberChoice[]) => Promise<boolean>
 }
 
-/**
- * The team of a session whose launch was interrupted. Its tasks still read as
- * work in progress, but nothing resumes it: it waits for the user to end it.
- */
 export const interruptedTeamNameOf = (sessionId: string | null | undefined) => (state: TeamPlanState): string | undefined => {
   const plan = sessionId ? state.bySession[sessionId]?.plan : null
   return plan?.state === 'interrupted' ? plan.teamName : undefined
@@ -181,12 +177,14 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       epochs.set(id, (epochs.get(id) ?? 0) + 1)
       update(id, current => ({ ...current, busy: true, error: null }))
       try {
-        const { plan: next } = await teamPlansApi.act(plan, action, requestId, feedback)
+        const { plan: next, control } = await teamPlansApi.act(plan, action, requestId, feedback)
         actionRequests.delete(key)
+        if (get().bySession[id]?.plan !== plan) return false
         epochs.set(id, (epochs.get(id) ?? 0) + 1)
-        update(id, current => ({ ...current, plan: next, draft: draftFor(next), busy: false, loading: false, conflict: false }))
+        update(id, current => ({ ...current, plan: next, control, draft: draftFor(next), busy: false, loading: false, conflict: false }))
         return true
       } catch (error) {
+        if (get().bySession[id]?.plan !== plan) return false
         await fail(id, error)
         return false
       }
