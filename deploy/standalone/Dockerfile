@@ -4,6 +4,8 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production && mkdir -p /state && chown bun:bun /state
 COPY bunfig.toml preload.ts tsconfig.json LICENSE THIRD_PARTY_LICENSES.md ./
 COPY src/ src/
+COPY mobile/src/core/androidUpdateManifest.ts mobile/src/core/
+COPY mobile/src/config/productIdentity.generated.ts mobile/src/config/
 COPY adapters/ adapters/
 RUN cd adapters && bun install --frozen-lockfile --production
 COPY bin/ bin/

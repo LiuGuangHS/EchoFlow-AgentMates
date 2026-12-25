@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, cpSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
-import { join, resolve } from 'node:path'
+import { basename, join, relative, resolve, sep } from 'node:path'
 import { createServer } from 'node:tls'
 import { parse } from 'yaml'
 import { createOfflineTestEnvironment } from './pr/test-environment.js'
@@ -13,7 +13,6 @@ import { readRemotePairLink } from '../desktop/src/lib/desktopHost/remoteHosts.j
 const root = resolve(import.meta.dir, '..')
 const deploy = join(root, 'deploy/standalone')
 const read = (name: string) => readFileSync(join(deploy, name), 'utf8')
-const runner = join(deploy, 'run.sh')
 const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): WebSocket }
 
 function sandboxFor(label: string) {
@@ -54,7 +53,7 @@ test('standalone deployment exposes only TLS and keeps local control private', (
   expect(caddy).toContain('max_size 16777216')
   expect(caddy).toContain('max_size 2097152')
   execFileSync('bash', ['-n', join(deploy, 'install.sh')])
-  execFileSync('sh', ['-n', runner])
+  execFileSync('sh', ['-n', join(deploy, 'run.sh')])
 })
 
 test.skipIf(!Bun.which('docker'))('Docker Compose resolves the standalone deployment offline', () => {
@@ -90,7 +89,20 @@ for (const engine of ['nginx', 'caddy']) {
       const args = engine === 'nginx'
         ? ['-t', '-p', sandbox.home, '-e', 'stderr', '-c', file]
         : ['validate', '--adapter', 'caddyfile', '--config', file]
-      execFileSync(engine, args, { cwd: sandbox.home, env: sandbox.env })
+      const options = { cwd: sandbox.home, env: sandbox.env }
+      if (engine === 'nginx') {
+        const log = join(sandbox.home, 'nginx-check.log')
+        const output = openSync(log, 'a', 0o600)
+        try {
+          execFileSync(engine, args, { ...options, stdio: ['ignore', output, output] })
+        } catch (cause) {
+          throw new Error(readFileSync(log, 'utf8'), { cause })
+        } finally {
+          closeSync(output)
+        }
+      } else {
+        execFileSync(engine, args, options)
+      }
     } finally {
       sandbox.cleanup()
     }
@@ -144,6 +156,36 @@ fi
   }
 })
 
+function stageDeployment(home: string) {
+  const app = join(home, 'app')
+  const rules = read('Dockerfile.dockerignore').split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !line.startsWith('#'))
+    .map(line => ({ include: line.startsWith('!'), pattern: new Bun.Glob(line.replace(/^!/, '')) }))
+  const filter = (path: string) => {
+    const name = relative(root, path).split(sep).join('/')
+    const rule = rules.findLast(({ pattern }) => pattern.match(name) || pattern.match(name + '/'))
+    return rule?.include ?? true
+  }
+  for (const line of read('Dockerfile').split(/\r?\n/)) {
+    if (!/^\s*COPY\s/i.test(line)) continue
+    const paths = line.trim().split(/\s+/).slice(1)
+    if (paths.length < 2 || paths.some(path => !/^[\w./-]+$/.test(path) || path.startsWith('/') || path.split('/').includes('..'))) {
+      throw new Error('Unsupported standalone COPY: ' + line)
+    }
+    const dest = paths.pop()!
+    for (const source of paths) {
+      const input = join(root, source)
+      if (!filter(input)) throw new Error('Dockerfile.dockerignore excludes COPY source: ' + source)
+      const target = dest.endsWith('/') && statSync(input).isFile() ? join(dest, basename(source)) : dest
+      cpSync(input, join(app, target), { recursive: true, filter })
+    }
+  }
+  for (const directory of ['node_modules', 'adapters/node_modules']) {
+    symlinkSync(join(root, directory), join(app, directory), 'junction')
+  }
+  return join(app, 'deploy/standalone/run.sh')
+}
+
 test('deployment entry pairs over HTTPS, opens WSS and disconnects revoked devices', async () => {
   const sandbox = sandboxFor('standalone-tls')
   const sockets = new Set<Socket>()
@@ -156,6 +198,7 @@ test('deployment entry pairs over HTTPS, opens WSS and disconnects revoked devic
   let proxy: ReturnType<typeof createServer> | undefined
   let ws: WebSocket | undefined
   try {
+    const runner = stageDeployment(sandbox.home)
     const credentials = certificate(sandbox.home, sandbox.env)
     const ca = credentials.cert
     proxy = createServer(credentials, client => {

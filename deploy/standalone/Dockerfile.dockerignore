@@ -7,6 +7,8 @@
 !LICENSE
 !THIRD_PARTY_LICENSES.md
 !src/**
+!mobile/src/core/androidUpdateManifest.ts
+!mobile/src/config/productIdentity.generated.ts
 !adapters/**
 !bin/**
 !stubs/**
