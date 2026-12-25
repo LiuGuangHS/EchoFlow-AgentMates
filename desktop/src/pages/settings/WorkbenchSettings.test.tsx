@@ -5,6 +5,7 @@ import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useWorkbenchPreferences, watchWorkbenchPreferences } from '@/stores/workbenchPreferences'
 import { WorkbenchSettings } from './WorkbenchSettings'
+import { t } from '@/i18n'
 
 const play = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/completionSound', () => ({ playCompletionSound: play }))
@@ -19,6 +20,27 @@ afterEach(() => {
   localStorage.clear()
   useWorkbenchPreferences.setState(useWorkbenchPreferences.getInitialState(), true)
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+})
+
+it('saves file actions and reloads older or unknown values as automatic', () => {
+  window.desktopHost = { ...browserHost, isDesktop: true, kind: 'electron' }
+  const key = 'echoflow-file-link-action'
+  const stop = watchWorkbenchPreferences()
+  try {
+    render(<WorkbenchSettings />)
+    const action = screen.getByRole('combobox', { name: t('settings.general.fileLinkAction') })
+    expect(action).toHaveValue('auto')
+    action.focus()
+    expect(action).toHaveFocus()
+    fireEvent.change(action, { target: { value: 'system' } })
+    expect(localStorage.getItem(key)).toBe('system')
+    for (const value of ['preview', 'system', 'future']) {
+      localStorage.setItem(key, value)
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key })) })
+      expect(action).toHaveValue(value === 'future' ? 'auto' : value)
+      expect(localStorage.getItem(key)).toBe(value)
+    }
+  } finally { stop() }
 })
 
 it('uses acknowledged login preferences and keeps the saved value after a rejected change', async () => {
@@ -47,6 +69,7 @@ it('keeps mobile display and sound choices, previews without toggling, and liste
   const stop = watchWorkbenchPreferences()
   try {
     render(<WorkbenchSettings mobile />)
+    expect(screen.queryByRole('combobox', { name: t('settings.general.fileLinkAction') })).toBeNull()
     expect(screen.queryByText('Sidebar position')).toBeNull()
     expect(screen.getByText('Activity display')).toBeVisible()
     const toggle = screen.getByRole('switch', { name: 'Task completion sound' })

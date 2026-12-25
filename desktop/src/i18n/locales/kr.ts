@@ -2578,6 +2578,8 @@ export const kr: Record<TranslationKey, string> = {
   'settings.adapters.wechatBind': '스캔하여 연결',
   'settings.adapters.wechatRebind': '다시 스캔',
   'settings.adapters.wechatConnected': 'WeChat이 연결되었습니다',
+  "settings.general.fileLinkAction": "파일 링크 기본 동작",
+  "settings.general.fileLinkAuto": "자동",
   "workspace.review.git.details": "검사 세부 정보 ({count})",
   "workspace.review.git.checkPassed": "통과",
   "workspace.review.git.checkFailed": "실패",

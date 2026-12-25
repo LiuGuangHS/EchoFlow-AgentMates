@@ -2575,6 +2575,8 @@ export const zh: Record<TranslationKey, string> = {
   'settings.adapters.wechatBind': '掃碼繫結',
   'settings.adapters.wechatRebind': '重新掃碼',
   'settings.adapters.wechatConnected': '微信已繫結',
+  "settings.general.fileLinkAction": "檔案連結預設動作",
+  "settings.general.fileLinkAuto": "自動",
   "workspace.review.git.details": "檢查明細（{count}）",
   "workspace.review.git.checkPassed": "通過",
   "workspace.review.git.checkFailed": "失敗",

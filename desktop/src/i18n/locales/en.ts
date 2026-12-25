@@ -2575,6 +2575,8 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'settings.adapters.wechatBind': 'Scan to Bind',
   'settings.adapters.wechatRebind': 'Rescan',
   'settings.adapters.wechatConnected': 'WeChat is bound',
+  "settings.general.fileLinkAction": "Default action for file links",
+  "settings.general.fileLinkAuto": "Automatic",
   "workspace.review.git.details": "Check details ({count})",
   "workspace.review.git.checkPassed": "Passed",
   "workspace.review.git.checkFailed": "Failed",

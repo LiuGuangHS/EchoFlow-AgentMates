@@ -2576,6 +2576,8 @@ export const jp: Record<TranslationKey, string> = {
   'settings.adapters.wechatBind': 'スキャンしてひも付け',
   'settings.adapters.wechatRebind': '再スキャン',
   'settings.adapters.wechatConnected': 'WeChat はひも付け済みです',
+  "settings.general.fileLinkAction": "ファイルリンクの既定の動作",
+  "settings.general.fileLinkAuto": "自動",
   "workspace.review.git.details": "チェックの詳細（{count}）",
   "workspace.review.git.checkPassed": "成功",
   "workspace.review.git.checkFailed": "失敗",
