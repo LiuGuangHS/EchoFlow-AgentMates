@@ -11,6 +11,8 @@ import { createResumableSocketHandler } from './ws/resumableStreams.js'
 import type { ApiRequestContext } from './remoteBrowserPolicy.js'
 import { REMOTE_HOST_HEADER, REMOTE_PROTOCOL_HEADER } from './services/remoteHostProtocol.js'
 import { PublicAccessServer, isPublicBusinessPathAllowed, migratePublicAccessStore } from './publicAccess.js'
+import { BrowserSessions } from './services/browserSessions.js'
+import { handleBrowserAccess } from './api/sessionWorkspaceBrowser.js'
 import { handleVoiceApi } from './api/voice.js'
 import { fakeProviderRecord, fakeTargets } from './services/voice/__tests__/fakeCorrection.js'
 import { FakeProvider, makeWav, memoryPreferencesStore } from './services/voice/__tests__/fakeProvider.js'
@@ -27,7 +29,7 @@ function fixture(
   handleApiRequest: (request: Request, url: URL, context?: ApiRequestContext) => Promise<Response> =
     async () => Response.json({ ok: true, env: { API_KEY: 'fake-provider-secret' }, language: 'en' }),
   origin = 'https://fixture.trycloudflare.com',
-  connectivity: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'resolveProxy' | 'verifyGateway' | 'mobilePush'> = {},
+  connectivity: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'resolveProxy' | 'verifyGateway' | 'mobilePush' | 'browserSessions'> = {},
   sockets: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'websocket' | 'terminateDeviceStreams'> = {} as never,
 ) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-test-'))
@@ -78,6 +80,55 @@ function fixture(
   })
   return { service, storePath, base, control, remote, pair, pairNative, native, messages, advance: (ms: number) => { clock += ms } }
 }
+
+test('only an explicitly granted device can toggle the locally selected browser until revocation', async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'browser-grants-'))
+  const original = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const sessions = new BrowserSessions(() => {}, { builtin: async () => { throw new Error('Unexpected browser') } })
+  try {
+    const host = fixture((request, url, context) => handleBrowserAccess(request, url, context?.browserAccess),
+      undefined, { browserSessions: sessions })
+    const { claim } = await host.pairNative()
+    const other = await host.pair()
+    const settings = '/api/browser-use'
+    const grant = { id: claim.deviceId, enabled: true, revision: 1 }
+    const update = (body: object) => host.native(settings, claim.token, { method: 'PUT', body: JSON.stringify(body) })
+    expect((await host.native(settings, claim.token)).status).toBe(403)
+    expect((await host.control('browser-settings', grant, 'PUT')).status).toBe(409)
+    await sessions.configure({ enabled: true, driver: 'builtin', revision: 0, confirmed: true })
+    expect((await host.control('browser-settings', grant, 'PUT', false)).status).toBe(403)
+    expect((await host.control('browser-settings', grant, 'PUT')).status).toBe(200)
+    expect((await host.remote(settings, undefined, other.cookie)).status).toBe(403)
+    expect(await (await host.native(settings, claim.token)).json()).toEqual({ driver: 'builtin', enabled: true, revision: 1 })
+    expect((await host.native(settings + '?test=1', claim.token)).status).toBe(403)
+    expect((await host.native('/api/computer-use/input', claim.token, { method: 'POST' })).status).toBe(403)
+    for (const extra of [{ driver: 'system' }, { endpoint: 'ws://127.0.0.1:9222' }, { action: 'connect' }, { local: true }]) {
+      expect((await update({ enabled: false, revision: 1, ...extra })).status).toBe(403)
+    }
+    expect((await update({ enabled: false, revision: 1 })).status).toBe(200)
+    expect((await update({ enabled: true, revision: 1, confirmed: true })).status).toBe(409)
+    expect((await update({ enabled: true, revision: 2 })).status).toBe(403)
+    expect((await update({ enabled: true, revision: 2, confirmed: true })).status).toBe(200)
+    expect((await host.control('browser-settings', { ...grant, enabled: false }, 'PUT')).status).toBe(200)
+    expect((await update({ enabled: false, revision: 3 })).status).toBe(403)
+    await host.control('browser-settings', { ...grant, revision: 3 }, 'PUT')
+    await sessions.configure({ enabled: false, driver: 'builtin', revision: 3 })
+    expect((await host.native(settings, claim.token)).status).toBe(403)
+    await sessions.configure({ enabled: true, driver: 'builtin', revision: 4, confirmed: true })
+    const paired = host.service.status().devices.find(device => device.name === 'Fixture phone')!
+    expect((await host.control('browser-settings', { ...grant, revision: 5, id: paired.id }, 'PUT')).status).toBe(200)
+    expect((await host.remote(settings, undefined, other.cookie)).status).toBe(200)
+    expect((await host.control('revoke', { id: paired.id })).status).toBe(200)
+    expect((await host.remote(settings, undefined, other.cookie)).status).toBe(401)
+    expect((await host.control('browser-settings', { ...grant, revision: 5, id: paired.id }, 'PUT')).status).toBe(403)
+  } finally {
+    await sessions.close()
+    if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = original
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
 
 test('only a current verified gateway sends device-bound address proofs through the paired notification route', async () => {
   const packets: Record<string, unknown>[] = []

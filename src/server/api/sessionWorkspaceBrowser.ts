@@ -9,6 +9,7 @@ export type BrowserAccess = {
   sessions: BrowserSessions
   local: boolean
   canControl?: boolean
+  settingsAllowed?: () => boolean
   signal: AbortSignal
 }
 
@@ -81,12 +82,22 @@ export async function handleBrowserAccess(request: Request, url: URL, access?: B
       hostId: 'local', signal, local, canControl: local || access.canControl !== false,
     })
   }
-  if (!local || url.pathname !== '/api/browser-use' || url.search) return denied()
+  if (url.pathname !== '/api/browser-use' || url.search) return denied()
+  const grant = local ? undefined : sessions.settingsGrant(signal)
+  const allowed = () => !signal.aborted && !request.signal.aborted && !sessions.signal.aborted &&
+    (local || (!!grant && sessions.settingsGrant(signal) === grant && access.settingsAllowed?.() === true))
+  if (!allowed()) return denied()
+  const settings = (status: Awaited<ReturnType<BrowserSessions['status']>>) => {
+    if (!allowed()) return denied()
+    const { enabled, driver, revision } = status
+    return Response.json(local ? status : { enabled, driver, revision }, { headers })
+  }
   try {
-    if (request.method === 'GET') return Response.json(await sessions.status(), { headers })
+    if (request.method === 'GET') return settings(await sessions.status())
     if (request.method !== 'PUT') return new Response(null, { status: 405, headers: { Allow: 'GET, PUT' } })
     const body = await request.json().catch(() => { throw ApiError.badRequest('Invalid browser settings') })
-    return Response.json(await sessions.configure(body), { headers })
+    if (!allowed()) return denied()
+    return settings(await sessions.configure(body, AbortSignal.any([signal, request.signal]), local ? undefined : allowed))
   } catch (error) {
     return errorResponse(error)
   }

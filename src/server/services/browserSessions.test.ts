@@ -35,6 +35,50 @@ async function enable() {
   await browsers.configure({ enabled: true, driver: 'builtin', confirmed: true, revision: 0 })
 }
 
+test('a dedicated connection requires fresh local consent, remains ephemeral and cannot replace a live grant', async () => {
+  let protocolVersion = '1.2'
+  let connections = 0
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      connections++
+      if (!server.upgrade(request)) return new Response(null, { status: 400 })
+    },
+    websocket: {
+      message(socket, message) {
+        const { id } = JSON.parse(String(message))
+        socket.send(JSON.stringify({ id, result: { protocolVersion, product: 'HeadlessChrome/142.0.0.0' } }))
+      },
+    },
+  })
+  const endpoint = 'ws://127.0.0.1:' + server.port + '/devtools/browser/' + crypto.randomUUID()
+  const connect = { action: 'connect', endpoint, revision: 0, confirmed: true }
+  try {
+    await expect(browsers.configure({ ...connect, confirmed: false })).rejects.toThrow()
+    await expect(browsers.configure({ ...connect, revision: 1 })).rejects.toThrow()
+    await expect(browsers.configure(connect, browsers.signal, () => true)).rejects.toThrow()
+    expect(connections).toBe(0)
+    await expect(browsers.configure(connect)).rejects.toMatchObject({ statusCode: 422 })
+    protocolVersion = '1.3'
+    const status = await browsers.configure(connect)
+    expect(status).toMatchObject({ enabled: true, driver: 'system', external: { state: 'connected' } })
+    expect(JSON.stringify(status)).not.toContain(endpoint)
+    expect((await settings.readSettings()).browserUse).toBeUndefined()
+    expect(browsers.allowSettings(new AbortController().signal, true, 0)).toBe(false)
+    await expect(browsers.configure({ action: 'disconnect', connectionId: crypto.randomUUID() })).rejects.toThrow()
+    await expect(enable()).rejects.toThrow()
+    expect(connections).toBe(2)
+    await server.stop(true)
+    for (let attempt = 0; attempt < 50 && (await browsers.status()).enabled; attempt++) await Bun.sleep(10)
+    expect(await browsers.status()).toMatchObject({ enabled: false, external: { state: 'disconnected' } })
+    await enable()
+    await expect(browsers.configure({ ...connect, revision: 1 })).rejects.toThrow()
+    expect((await browsers.status()).driver).toBe('builtin')
+  } finally {
+    await server.stop(true)
+  }
+})
+
 test('joins overlapping mounts for a single process and releases keyframes only for the cleared session', async () => {
   await enable()
   const controller = new AbortController()

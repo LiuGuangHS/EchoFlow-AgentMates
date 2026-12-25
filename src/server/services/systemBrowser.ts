@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
+import WebSocket from 'ws'
 import {
   browserUrl, navigationTarget, runBrowserCdp, waitForBrowser, type BrowserDriver, type BrowserPage,
 } from './browserPage.js'
@@ -109,24 +110,108 @@ function browserPipe(child: ChildProcess, profile: string, notify: (event: CdpMe
   return { send, shutdown, closed: lifetime.signal }
 }
 
+async function privatePipe(options: { executable?: string; headless?: boolean }, notify: (event: CdpMessage) => void) {
+  const executable = options.executable ?? findSystemBrowser()
+  if (!executable || !isAbsolute(executable) || !existsSync(executable)) throw new Error('System browser unavailable')
+  const profile = mkdtempSync(join(tmpdir(), 'echoflow-browser-'))
+  let child: ChildProcess
+  try {
+    child = spawn(executable, [
+      '--user-data-dir=' + profile, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
+      '--disable-sync', '--disable-background-networking', '--disable-extensions',
+      ...(options.headless ? ['--headless=new'] : []), 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], cwd: profile })
+  } catch (error) {
+    await rm(profile, { recursive: true, force: true })
+    throw error
+  }
+  return browserPipe(child, profile, notify)
+}
+
+type Connection = ReturnType<typeof browserPipe>
+
+async function chromeSocket(endpoint: string, signal: AbortSignal, notify: (event: CdpMessage) => void): Promise<Connection> {
+  signal.throwIfAborted()
+  const socket = new WebSocket(endpoint, { followRedirects: false, maxPayload: 8_388_608, perMessageDeflate: false })
+  const lifetime = new AbortController()
+  const pending = new Map<number, (message: CdpMessage) => void>()
+  let sequence = 0
+  function shutdown() {
+    if (lifetime.signal.aborted) return
+    lifetime.abort(new Error('Test browser disconnected'))
+    pending.clear()
+    socket.terminate()
+  }
+  socket.on('error', shutdown)
+  socket.once('close', shutdown)
+  socket.on('message', (data: Buffer) => {
+    if (lifetime.signal.aborted) return
+    try {
+      if (data.length > 8_388_608) return shutdown()
+      const message = JSON.parse(data.toString()) as CdpMessage
+      if (message.id !== undefined) pending.get(message.id)?.(message)
+      else notify(message)
+    } catch {
+      shutdown()
+    }
+  })
+  const send: Connection['send'] = async (method, params, request, sessionId) => {
+    const active = AbortSignal.any([request, lifetime.signal])
+    active.throwIfAborted()
+    const id = ++sequence
+    try {
+      const response = new Promise<CdpMessage>(resolve => {
+        pending.set(id, resolve)
+        socket.send(JSON.stringify({ id, method, params, sessionId }))
+      })
+      const message = await waitForBrowser(response, active)
+      if (message.error || !message.result) throw new Error('Test browser command failed')
+      return message.result
+    } finally {
+      pending.delete(id)
+    }
+  }
+  try {
+    const opening = AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(5000)])
+    await waitForBrowser(new Promise<void>(resolve => socket.once('open', () => resolve())), opening)
+    const version = await send('Browser.getVersion', {}, opening)
+    if (version.protocolVersion !== '1.3' || typeof version.product !== 'string' ||
+        !/^(?:Headless)?Chrome\/\d+\.\d+\.\d+\.\d+$/.test(version.product)) {
+      throw new Error('Incompatible test browser')
+    }
+    return { send, shutdown, closed: lifetime.signal }
+  } catch (error) {
+    shutdown()
+    throw error
+  }
+}
+
+export async function connectTestChrome(endpoint: string, blocked: ReadonlySet<number>, signal: AbortSignal) {
+  const match = /^ws:\/\/127\.0\.0\.1:([1-9]\d{3,4})\/devtools\/browser\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.exec(endpoint)
+  const port = Number(match?.[1])
+  if (!match || port < 1024 || port > 65535 || blocked.has(port)) throw new Error('Invalid test browser endpoint')
+  const connection = await chromeSocket(endpoint, signal, () => {})
+  const driver = systemDriver(async (request, notify) => {
+    const active = AbortSignal.any([request, connection.closed])
+    const page = await chromeSocket(endpoint, active, notify)
+    if (active.aborted) {
+      page.shutdown()
+      active.throwIfAborted()
+    }
+    connection.closed.addEventListener('abort', page.shutdown, { once: true, signal: page.closed })
+    return page
+  }, true)
+  return { port, driver, closed: connection.closed, disconnect: connection.shutdown }
+}
+
 /** Executable selection belongs to the trusted host. It is never part of the MCP input. */
 export function createSystemBrowserDriver(options: { executable?: string; headless?: boolean } = {}): BrowserDriver {
+  return systemDriver((_signal, notify) => privatePipe(options, notify), false)
+}
+
+function systemDriver(connect: (signal: AbortSignal, notify: (event: CdpMessage) => void) => Promise<Connection>, external: boolean): BrowserDriver {
   return async (_owner, signal, onDocumentChange): Promise<BrowserPage> => {
     signal.throwIfAborted()
-    const executable = options.executable ?? findSystemBrowser()
-    if (!executable || !isAbsolute(executable) || !existsSync(executable)) throw new Error('System browser unavailable')
-    const profile = mkdtempSync(join(tmpdir(), 'echoflow-browser-'))
-    let child: ChildProcess
-    try {
-      child = spawn(executable, [
-        '--user-data-dir=' + profile, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
-        '--disable-sync', '--disable-background-networking', '--disable-extensions',
-        ...(options.headless ? ['--headless=new'] : []), 'about:blank',
-      ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], cwd: profile })
-    } catch (error) {
-      await rm(profile, { recursive: true, force: true })
-      throw error
-    }
     let sessionId: string | undefined
     let frameId: string | undefined
     let loaderId: string | undefined
@@ -143,7 +228,7 @@ export function createSystemBrowserDriver(options: { executable?: string; headle
       onDocumentChange()
       onLoad?.()
     }
-    const pipe = browserPipe(child, profile, event => {
+    const pipe = await connect(signal, event => {
       const params = event.params
       if (!sessionId) return
       if (event.method === 'Target.detachedFromTarget' && params?.sessionId === sessionId) return pipe.shutdown()
@@ -163,9 +248,16 @@ export function createSystemBrowserDriver(options: { executable?: string; headle
     })
 
     try {
-      const { targetInfos } = await pipe.send('Target.getTargets', {}, signal)
-      const blank = Array.isArray(targetInfos) ? targetInfos.find(target => target.type === 'page' && target.url === 'about:blank') : undefined
-      const { targetId } = blank ?? await pipe.send('Target.createTarget', { url: 'about:blank' }, signal)
+      let targetId: unknown
+      if (external) {
+        const { browserContextId } = await pipe.send('Target.createBrowserContext', { disposeOnDetach: true }, signal)
+        if (typeof browserContextId !== 'string' || !browserContextId) throw new Error('Missing isolated context')
+        targetId = (await pipe.send('Target.createTarget', { url: 'about:blank', browserContextId }, signal)).targetId
+      } else {
+        const { targetInfos } = await pipe.send('Target.getTargets', {}, signal)
+        const blank = Array.isArray(targetInfos) ? targetInfos.find(target => target.type === 'page' && target.url === 'about:blank') : undefined
+        targetId = blank?.targetId ?? (await pipe.send('Target.createTarget', { url: 'about:blank' }, signal)).targetId
+      }
       if (typeof targetId !== 'string' || !targetId) throw new Error('System browser page unavailable')
       const attached = await pipe.send('Target.attachToTarget', { targetId, flatten: true }, signal)
       if (typeof attached.sessionId !== 'string' || !attached.sessionId) throw new Error('Missing system browser session')

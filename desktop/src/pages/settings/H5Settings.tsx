@@ -10,6 +10,7 @@ import { clearStoredH5Connection, getServerBaseUrl } from '@/lib/desktopRuntime'
 import { ProviderSettings } from './ProviderSettings'
 import { isPublicAccessRuntime } from '@/lib/publicAccessRuntime'
 import { H5GeneralSettings } from './H5GeneralSettings'
+import { RemoteBrowserSettings } from '../BrowserUseSettings'
 import { ActivitySettings } from '../ActivitySettings'
 
 type DetailPage = 'providers' | 'activity' | null
@@ -147,6 +148,7 @@ export function H5Settings() {
       </SettingsSection>
 
       <H5GeneralSettings />
+      {isPublicAccessRuntime() && <RemoteBrowserSettings />}
 
       <SettingsSection title={t('h5Settings.desktopOnly')} description={t('h5Settings.desktopOnlyHint')}>
         <SettingsGroup data-testid="h5-settings-desktop-only">

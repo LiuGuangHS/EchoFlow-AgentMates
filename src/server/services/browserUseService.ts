@@ -11,6 +11,7 @@ export type BrowserStatus = {
   enabled: boolean
   available: Record<BrowserKind, boolean>
   headless: boolean
+  external?: { state: 'connected'; connectionId: string } | { state: 'disconnected' }
 }
 export type BrowserRequest =
   | { action: 'open'; driver?: BrowserKind; url: string }

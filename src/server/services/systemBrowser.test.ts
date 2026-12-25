@@ -2,10 +2,93 @@ import { expect, it } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createSystemBrowserDriver } from './systemBrowser.js'
+import { connectTestChrome, createSystemBrowserDriver } from './systemBrowser.js'
 import type { BrowserManualInput, BrowserPage } from './browserPage.js'
 
 const owner = { hostId: 'local', sessionId: 's', turnId: 'turn', messageId: 'm', runId: 'run' }
+
+it('accepts only an explicit loopback browser websocket outside protected ports', async () => {
+  const path = '/devtools/browser/' + crypto.randomUUID()
+  const valid = 'ws://127.0.0.1:9222' + path
+  await expect(connectTestChrome(valid, new Set([9222]), AbortSignal.timeout(100))).rejects.toThrow('Invalid test browser endpoint')
+  for (const endpoint of [
+    'ws://localhost:9222' + path, 'ws://169.254.169.254:9222' + path,
+    'ws://10.0.0.1:9222' + path, 'ws://user@127.0.0.1:9222' + path,
+    'ws://127.0.0.1:65536' + path, valid + '?redirect=1', valid + '#extra',
+    valid.replace('/browser/', '/page/'), 'http://127.0.0.1:9222/json/version',
+  ]) {
+    await expect(connectTestChrome(endpoint, new Set(), AbortSignal.timeout(100))).rejects.toThrow('Invalid test browser endpoint')
+  }
+})
+
+it('does not follow a redirect during a dedicated browser handshake', async () => {
+  const paths: string[] = []
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request) {
+      const url = new URL(request.url)
+      paths.push(url.pathname)
+      return url.pathname === '/other' ? new Response(null, { status: 403 }) : Response.redirect(url.origin + '/other')
+    },
+  })
+  const path = '/devtools/browser/' + crypto.randomUUID()
+  try {
+    await expect(connectTestChrome('ws://127.0.0.1:' + server.port + path, new Set(), AbortSignal.timeout(1000))).rejects.toThrow()
+    expect(paths).toEqual([path])
+  } finally {
+    await server.stop(true)
+  }
+})
+
+it('isolates test targets, rejects incompatible versions and releases sockets on crash and disconnect', async () => {
+  const commands: string[] = []
+  const contexts: string[] = []
+  let protocolVersion = '1.2'
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      if (!server.upgrade(request)) return new Response(null, { status: 400 })
+    },
+    websocket: {
+      message(socket, data) {
+        const { method, id, params, sessionId } = JSON.parse(String(data))
+        commands.push(method)
+        let result: object = {}
+        if (method === 'Browser.getVersion') result = { protocolVersion, product: 'Chrome/140.0.0.0' }
+        if (method === 'Target.createBrowserContext' && params.disposeOnDetach === true) result = { browserContextId: crypto.randomUUID() }
+        if (method === 'Target.createTarget') {
+          contexts.push(params.browserContextId)
+          result = { targetId: 'fixture-' + params.browserContextId }
+        }
+        if (method === 'Target.attachToTarget' && params.targetId === 'fixture-' + contexts.at(-1)) result = { sessionId: 'owned' }
+        if (method === 'Page.navigate') {
+          socket.send(JSON.stringify({ method: 'Inspector.targetCrashed', sessionId }))
+          return
+        }
+        socket.send(JSON.stringify({ id, result, sessionId }))
+      },
+    },
+  })
+  const endpoint = 'ws://127.0.0.1:' + server.port + '/devtools/browser/' + crypto.randomUUID()
+  const signal = AbortSignal.timeout(3000)
+  try {
+    await expect(connectTestChrome(endpoint, new Set(), signal)).rejects.toThrow('Incompatible')
+    protocolVersion = '1.3'
+    const connection = await connectTestChrome(endpoint, new Set(), signal)
+    const first = await connection.driver(owner, signal, () => {})
+    const second = await connection.driver(owner, signal, () => {})
+    expect(new Set(contexts).size).toBe(2)
+    await expect(first.run({ action: 'navigate', url: 'http://127.0.0.1/' }, signal)).rejects.toThrow()
+    expect(first.closed.aborted).toBe(true)
+    expect(second.closed.aborted).toBe(false)
+    connection.disconnect()
+    expect(second.closed.aborted).toBe(true)
+    expect(commands).not.toContain('Target.getTargets')
+    expect(commands).not.toContain('Browser.close')
+  } finally {
+    await server.stop(true)
+  }
+})
 
 // A local child speaking the actual NUL-delimited Chromium pipe protocol.
 const fixture = `#!/usr/bin/env node

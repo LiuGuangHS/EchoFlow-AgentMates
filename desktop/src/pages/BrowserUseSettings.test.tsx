@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/api/client'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { BrowserUseSettings } from './BrowserUseSettings'
+import { BrowserUseSettings, RemoteBrowserSettings } from './BrowserUseSettings'
 
 const status = {
   driver: 'builtin', enabled: false, revision: 4, available: { builtin: true, system: true }, headless: false,
@@ -42,6 +42,47 @@ it('opens confirmation before granting or changing a browser and revokes immedia
   await waitFor(() => expect(checkbox).not.toBeChecked())
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: false, driver: 'system', confirmed: false, revision: 6 })
+})
+
+it('requires confirmation for a dedicated endpoint and disconnects by connection identity', async () => {
+  const endpoint = 'ws://127.0.0.1:9222/devtools/browser/' + crypto.randomUUID()
+  const connectionId = crypto.randomUUID()
+  vi.mocked(api.put).mockResolvedValueOnce({ ...status, enabled: true, external: { state: 'connected', connectionId } })
+    .mockResolvedValueOnce(status)
+  render(<BrowserUseSettings />)
+  const field = await screen.findByRole('textbox')
+  const button = screen.getByRole('button', { name: /connect test browser|browserUse.connect/i })
+  expect(button).toBeDisabled()
+  fireEvent.change(field, { target: { value: endpoint } })
+  fireEvent.click(button)
+  expect(api.put).not.toHaveBeenCalled()
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Enable' }))
+  const disconnect = await screen.findByRole('button', { name: /disconnect/i })
+  expect(api.put).toHaveBeenCalledWith('/api/browser-use', { action: 'connect', endpoint, confirmed: true, revision: 4 })
+  expect(screen.queryByRole('textbox')).toBeNull()
+  fireEvent.click(disconnect)
+  expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { action: 'disconnect', connectionId })
+  expect(await screen.findByRole('textbox')).toHaveValue('')
+})
+
+it('grants a named device the current browser switch and limits remote changes to that switch', async () => {
+  vi.mocked(api.get).mockImplementation(async path => path === '/api/public-access'
+    ? { devices: [{ id: 'paired-1', name: 'Tablet' }] } : { ...status, enabled: true })
+  const desktop = render(<BrowserUseSettings />)
+  fireEvent.click(await screen.findByRole('switch', { name: /Tablet/ }))
+  expect(api.put).toHaveBeenCalledWith('/api/public-access/browser-settings', { id: 'paired-1', enabled: true, revision: 4 })
+  desktop.unmount()
+  render(<RemoteBrowserSettings />)
+  const toggle = await screen.findByRole('switch')
+  expect(screen.queryByRole('radio')).toBeNull()
+  expect(screen.queryByRole('textbox')).toBeNull()
+  fireEvent.click(toggle)
+  expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: false, confirmed: false, revision: 4 })
+  await waitFor(() => expect(toggle).not.toBeChecked())
+  fireEvent.click(toggle)
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Enable' }))
+  expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: true, confirmed: true, revision: 5 })
+  await waitFor(() => expect(toggle).toBeChecked())
 })
 
 it('preserves the confirmed target on a stale revision and reloads the current host', async () => {
