@@ -65,11 +65,11 @@ export const teamPlansApi = {
       const pending = plan.pendingEnd as Record<string, unknown> | null
       if (pending?.version !== 1 || pending.planId !== plan.planId || pending.incarnationId !== plan.incarnationId ||
           pending.sessionId !== plan.sessionId || pending.expectedRevision !== plan.revision - 1 ||
-          typeof pending.requestId !== 'string' || !pending.requestId ||
+          typeof pending.requestId !== 'string' || !pending.requestId.trim() || pending.requestId.trim().length > 256 ||
           (pending.feedback !== undefined && typeof pending.feedback !== 'string')) {
         throw new Error('Invalid team cleanup request')
       }
-      requestId = pending.requestId
+      requestId = pending.requestId.trim()
       target.expectedRevision = plan.revision - 1
       feedback = pending.feedback as string | undefined
     }

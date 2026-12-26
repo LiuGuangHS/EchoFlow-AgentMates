@@ -16,6 +16,20 @@ describe('team plan wire contract', () => {
     expect(() => teamPlansApi.act({ ...plan, incarnationId: 'new' }, 'end', 'third')).toThrow()
   })
 
+  it('keeps the original cleanup feedback and refuses an invalid pending request before sending', () => {
+    const pendingEnd = { version: 1, sessionId: 's', planId: 'p', incarnationId: 'original', expectedRevision: 3, requestId: ' first ', feedback: '' }
+    const plan = { ...pendingEnd, teamName: 'team', revision: 4, pendingEnd } as unknown as TeamPlanRecord
+    vi.mocked(api.post).mockClear()
+    for (const requestId of [' ', 'x'.repeat(257)]) {
+      expect(() => teamPlansApi.act({ ...plan, pendingEnd: { ...pendingEnd, requestId } }, 'end', 'new')).toThrow()
+    }
+    expect(api.post).not.toHaveBeenCalled()
+    teamPlansApi.act(plan, 'end', 'new', 'not original')
+    expect(api.post).toHaveBeenCalledWith('/api/teams/team/plan/end', {
+      sessionId: 's', planId: 'p', incarnationId: 'original', expectedRevision: 3, requestId: 'first', feedback: '',
+    })
+  })
+
   it('sends only approved editable fields and full revision identity', () => {
     const plan = {
       teamName: 'team / one', sessionId: 'session', planId: 'plan', incarnationId: 'incarnation', revision: 7, members: [], tasks: [],

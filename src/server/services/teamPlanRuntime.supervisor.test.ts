@@ -345,6 +345,7 @@ test('interrupted end retries physical cleanup after the terminal receipt with t
   try {
     const action = await interruptTeam(harness)
     const listId = tasks.getCanonicalTeamTaskListId(harness.teamName)
+    expect((await planRequest(harness, 'end', { ...action, requestId: 'approve' })).status).toBe(409)
     const remove = files.rm
     const failure = spyOn(files, 'rm').mockImplementation(async (path, options) => {
       if (String(path) === tasks.getTasksDir(listId)) throw new Error('fixture cleanup failure')
@@ -357,10 +358,17 @@ test('interrupted end retries physical cleanup after the terminal receipt with t
     }
     const terminal = await tasks.readTaskListLifecycleState(listId)
     expect(terminal.deleted).toBe(true)
-    expect((await planRequest(harness)).plan).toMatchObject({ state: 'interrupted', pendingEnd: { requestId: action.requestId } })
+    const pending = (await planRequest(harness)).plan
+    expect(pending).toMatchObject({
+      state: 'interrupted', pendingEnd: { requestId: action.requestId },
+      requestHistory: [{ operation: 'end', requestId: action.requestId, revision: action.expectedRevision + 1 }],
+    })
+    expect((await planRequest(harness, 'end', { ...action, feedback: 'changed' })).status).toBe(409)
     expect((await planRequest(harness, 'recover', { ...action, expectedRevision: action.expectedRevision + 1 })).status).toBe(409)
     expect((await planRequest(harness, 'end', { ...action, requestId: 'other' })).status).toBe(409)
-    expect((await planRequest(harness, 'end', action)).plan.state).toBe('cancelled')
+    const ended = (await planRequest(harness, 'end', action)).plan
+    expect(ended.state).toBe('cancelled')
+    expect(ended.requestHistory).toEqual(pending.requestHistory)
     expect((await planRequest(harness)).plan).toBeNull()
     expect((await tasks.readTaskListLifecycleState(listId)).terminals).toEqual(terminal.terminals)
   } finally {
