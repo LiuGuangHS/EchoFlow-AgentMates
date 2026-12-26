@@ -171,7 +171,7 @@ Lists model API call traces across sessions: call counts, failures, timing break
 
 ## Token usage
 
-![Settings → Token usage: the default EchoFlow profile and example records with zero token usage](../../images/app/en/settings-usage.webp)
+![Settings → Token usage: the default EchoFlow AgentMates profile before any usage is recorded](../../images/app/en/settings-usage.webp)
 
 The screenshot uses example conversation records with zero token usage; no online model was run.
 

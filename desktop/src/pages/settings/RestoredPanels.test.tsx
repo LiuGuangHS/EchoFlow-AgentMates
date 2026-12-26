@@ -195,7 +195,7 @@ describe('restored Runtime panel', () => {
       render(<RuntimeSettings />)
       await waitFor(() => expect(getDesktopHost().runtime.getClaudeCode).toHaveBeenCalled())
       fireEvent.click(screen.getByRole('button', { name: 'CLI runtime' }))
-      fireEvent.click(screen.getByRole('option', { name: 'Claude Code on this computer' }))
+      fireEvent.click(screen.getByRole('option', { name: 'External Agent on this computer' }))
       await waitFor(() => expect(getDesktopHost().runtime.setClaudeCode).toHaveBeenCalledWith('installed'))
       expect(useSessionStore.getState().activeSessionId).toBe(sessionsBefore.activeSessionId)
       expect(useSessionStore.getState().sessions).toBe(sessionsBefore.sessions)

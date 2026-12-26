@@ -303,7 +303,6 @@ export const MANUAL_REVIEW_SURFACES = [
   'docs/images/logo-horizontal*.svg (brand mark)',
   'docs/public/images/banner.png (OG image, rendered from banner.svg — re-export it after any SVG text change)',
   'site/src/pages/home/HomePage.tsx VIDEO (figma.site remote video)',
-  'site/src/pages/home/HomePage.tsx FILM (cdn.zizhi1.com remote video)',
 ]
 
 /**
@@ -336,20 +335,11 @@ export type Exemption = {
 }
 
 const ATTRIBUTION_REASON = 'third-party source attribution and applicable licence notice must be retained'
-const ARTIFACT_REASON = 'real published build artifact name; renaming it would send users to a file that does not exist'
-const COMPAT_REASON = 'compatibility note naming the upstream runtime the user does not have to install'
-const BUILD_ID_REASON = 'real build / bundle identifier; renaming it needs a dedicated migration, not an edit'
 
 export const EXEMPTIONS: Exemption[] = [
-  { path: 'README.md', rule: 'upstream-brand-as-product', match: 'local-first desktop workspace for Claude Code and model providers', reason: COMPAT_REASON },
-  { path: 'README.en.md', rule: 'upstream-brand-as-product', match: 'local-first desktop workspace for Claude Code and model providers', reason: COMPAT_REASON },
-  { path: 'README.zh-CN.md', rule: 'upstream-brand-as-product', match: '本地优先的 Claude Code 与模型服务商桌面工作台', reason: COMPAT_REASON },
   { path: 'THIRD_PARTY_LICENSES.md', rule: 'legacy-product-identity', match: 'copyright holder (`cc-haha`)', reason: 'provenance record of a third-party licence change' },
   { path: 'THIRD_PARTY_LICENSES.md', rule: 'upstream-brand-as-product', match: '## Claude Code runtime (derived source)', reason: ATTRIBUTION_REASON },
   { path: 'THIRD_PARTY_LICENSES.md', rule: 'upstream-brand-as-product', match: 'based on the Claude Code source code', reason: ATTRIBUTION_REASON },
-  { path: 'docs/start/install.md', rule: 'upstream-brand-as-product', match: '无需另装 Node.js 或 Claude Code', reason: COMPAT_REASON },
-  { path: 'docs/en/start/install.md', rule: 'upstream-brand-as-product', match: 'No separate Node.js or Claude Code install needed', reason: COMPAT_REASON },
-  { path: 'site/src/pages/home/HomePage.tsx', rule: 'legacy-product-identity', match: 'cdn.zizhi1.com/cc-haha/site/', reason: 'real hosted media path; changing it breaks the film, tracked as unverified media' },
 ]
 /**
  * Temporary, exact tolerances for findings that predate the gate. Empty by

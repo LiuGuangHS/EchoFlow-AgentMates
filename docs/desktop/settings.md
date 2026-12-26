@@ -164,7 +164,7 @@ Windows 用户可以在这里指定启动 Shell（系统默认 / PowerShell 7 / 
 
 ## Token 用量
 
-![设置 → Token 用量：EchoFlow 默认资料与零 Token 用量的示例记录](../images/app/zh-CN/settings-usage.webp)
+![设置 → Token 用量：EchoFlow AgentMates 默认资料与暂无用量时的界面](../images/app/zh-CN/settings-usage.webp)
 
 图中使用示例会话记录，Token 用量为零，未运行在线模型。
 

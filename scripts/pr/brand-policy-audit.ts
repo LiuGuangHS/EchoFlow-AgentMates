@@ -102,12 +102,6 @@ export const NON_TEST_COMPAT_ALLOWLIST: Readonly<Record<string, string>> = {
 const EXACT_SNIPPET_ALLOWLIST: SnippetAllowance[] = [
   ...GENERATED_SNIPPET_ALLOWLIST,
   {
-    path: 'site/src/pages/home/HomePage.tsx',
-    rule: 'retired-cc-haha',
-    match: 'cdn.zizhi1.com/cc-haha/',
-    reason: 'Real hosted Qiniu CDN path; renaming it without re-uploading breaks the product film.',
-  },
-  {
     path: 'scripts/generate-brand-assets.ts',
     rule: 'legacy-display-name',
     match: 'EchoFlow Code',

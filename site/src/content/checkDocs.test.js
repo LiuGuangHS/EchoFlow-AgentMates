@@ -1,14 +1,36 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { promisify } from 'node:util'
 import { docPages } from './docNavigation.js'
 
-const run = promisify(execFile)
+function run(file, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, {
+      ...options,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.once('error', reject)
+    child.once('close', (code, signal) => {
+      if (code === 0) {
+        resolve({ stdout, stderr })
+        return
+      }
+      const error = new Error(`check-docs exited with ${signal ?? `code ${code}`}`)
+      Object.assign(error, { code: code ?? 1, signal, stdout, stderr })
+      reject(error)
+    })
+  })
+}
 
 test('the docs CLI checks all README links and screenshot locales', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'check-docs-'))
