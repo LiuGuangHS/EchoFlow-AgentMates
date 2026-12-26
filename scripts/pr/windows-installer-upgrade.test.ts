@@ -186,7 +186,7 @@ foreach ($architecture in @('arm64', 'x64')) {
     Assert-Rejected { Resolve-PreviousPackage $file $digest $candidate '0.1.0' $architecture } 'Expected an earlier supported*'
     Assert-Rejected { Resolve-PreviousPackage $file ('b' * 64) $candidate '1.10.0' $architecture } 'Direct upgrade requires distinct*'
     Assert-Rejected { Resolve-PreviousPackage $file $digest '' '1.10.0' $architecture } 'Direct upgrade requires distinct*'
-    $old = @{ name = 'EchoFlow Code'; appId = 'com.echoflow.code.desktop' }
+    $old = @{ name = $productIdentity.storageName; appId = 'com.echoflow.code.desktop' }
     $current = @{ name = 'EchoFlow AgentMates'; appId = 'com.echoflow.agentmates.desktop' }
     $previousIdentity = if ($result.legacy) { $old } else { $productIdentity }
     [IO.File]::WriteAllText($sentinel, $previousVersion)
