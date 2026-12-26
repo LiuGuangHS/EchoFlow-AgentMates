@@ -413,6 +413,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     runtimeKey ? state.selections[runtimeKey] : undefined,
   )
   const [open, setOpen] = useState(false)
+  const [pendingOpen, setPendingOpen] = useState<{ runtimeKey?: string; lockedProviderId?: string | null }>()
   const [effortOpen, setEffortOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [dropdownPosition, setDropdownPosition] = useState<DropdownPosition | null>(null)
@@ -465,22 +466,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
   }, [clearProviderRetryTimer])
 
-  useEffect(() => {
-    if (hasLoadedProviders) {
-      providerRetryAttemptRef.current = 0
-      setProviderRetryScheduled(false)
-      setProviderLoadError(false)
-      clearProviderRetryTimer()
-      return
-    }
-    if (
-      runtimeChoices !== undefined ||
-      !isRuntimeScoped ||
-      providersLoading ||
-      requestedProvidersRef.current ||
-      providerRetryTimerRef.current !== null ||
-      providerRetryAttemptRef.current > PROVIDER_RETRY_DELAYS_MS.length
-    ) return
+  const requestProviders = useCallback(() => {
+    const current = useProviderStore.getState()
+    if (current.hasLoadedProviders || current.isLoading || requestedProvidersRef.current || providerRetryTimerRef.current !== null) return
     requestedProvidersRef.current = true
     setProviderRetryScheduled(false)
     setProviderLoadError(false)
@@ -494,6 +482,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       requestedProvidersRef.current = false
       if (!mountedRef.current) return
       const latest = useProviderStore.getState()
+      if (latest.isLoading) return
       if (latest.hasLoadedProviders) {
         providerRetryAttemptRef.current = 0
         setProviderLoadError(false)
@@ -505,7 +494,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       const delayMs = PROVIDER_RETRY_DELAYS_MS[providerRetryAttemptRef.current]
       providerRetryAttemptRef.current += 1
       setProviderLoadError(true)
-      if (delayMs === undefined) return
+      if (delayMs === undefined) {
+        setPendingOpen(undefined)
+        return
+      }
 
       setProviderRetryScheduled(true)
       providerRetryTimerRef.current = setTimeout(() => {
@@ -515,7 +507,20 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         setProviderRetryTick((tick) => tick + 1)
       }, delayMs)
     })
-  }, [clearProviderRetryTimer, fetchProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
+  }, [fetchProviders])
+
+  useEffect(() => {
+    if (hasLoadedProviders) {
+      providerRetryAttemptRef.current = 0
+      setProviderRetryScheduled(false)
+      setProviderLoadError(false)
+      clearProviderRetryTimer()
+      return
+    }
+    if (runtimeChoices !== undefined || !isRuntimeScoped || providersLoading ||
+      providerRetryAttemptRef.current > PROVIDER_RETRY_DELAYS_MS.length) return
+    requestProviders()
+  }, [clearProviderRetryTimer, requestProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
 
   const fetchAllOAuthStatuses = useCallback((): Promise<void> => {
     requestedOAuthStatusRef.current = true
@@ -555,10 +560,11 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }, [open])
 
   useDismissable({
-    open,
+    open: open || !!pendingOpen,
     stopEscapePropagation: true,
     refs: [ref, dropdownRef],
     onDismiss: reason => {
+      setPendingOpen(undefined)
       if (reason === 'escape') closeSelector()
       else setOpen(false)
     },
@@ -802,12 +808,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     deepSeekOAuthStatus === null,
   )
 
-  useEffect(() => {
-    if (runtimeChoices !== undefined || !isRuntimeScoped || requestedOAuthStatusRef.current) return
-    if (!open && !shouldFetchOAuthForColdStart) return
-    void fetchAllOAuthStatuses()
-  }, [fetchAllOAuthStatuses, isRuntimeScoped, open, runtimeChoices, shouldFetchOAuthForColdStart])
-
   const allOAuthStatusesKnown =
     savedProvidersOnly ||
     (
@@ -817,6 +817,14 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       deepSeekOAuthStatus !== null
     )
   const oauthCheckReady = allOAuthStatusesKnown || oauthStatusCheckSettled
+  const checkLoginBeforeOpen = pendingOpen && hasLoadedProviders && !providersLoading && !providers.length && !oauthCheckReady
+
+  useEffect(() => {
+    if (runtimeChoices !== undefined || !isRuntimeScoped || requestedOAuthStatusRef.current) return
+    if (!open && !shouldFetchOAuthForColdStart && !checkLoginBeforeOpen) return
+    void fetchAllOAuthStatuses()
+  }, [fetchAllOAuthStatuses, isRuntimeScoped, open, runtimeChoices, shouldFetchOAuthForColdStart, checkLoginBeforeOpen])
+
   const providerChecksComplete =
     runtimeChoices !== undefined ||
     (hasLoadedProviders && !providersLoading && oauthCheckReady)
@@ -887,60 +895,32 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     if (disabled) return
     setEffortOpen(false)
     if (runtimeChoices !== undefined || !isRuntimeScoped || providerChoices.length > 0) {
+      setPendingOpen(undefined)
       setOpen(true)
       return
     }
 
-    const claudeStatus = useHahaOAuthStore.getState().status
-    const openAIStatus = useHahaOpenAIOAuthStore.getState().status
-    const grokStatus = useHahaGrokOAuthStore.getState().status
-    const deepSeekStatus = useHahaDeepSeekOAuthStore.getState().status
-    const statuses = [claudeStatus, openAIStatus, grokStatus, deepSeekStatus]
-    const providerState = useProviderStore.getState()
-    if (providerState.providers.length > 0) {
-      setOpen(true)
+    setPendingOpen({ runtimeKey, lockedProviderId })
+    requestProviders()
+  }, [disabled, isRuntimeScoped, lockedProviderId, providerChoices.length, requestProviders, runtimeChoices, runtimeKey])
+
+  useEffect(() => {
+    if (!pendingOpen) return
+    if (disabled || !isRuntimeScoped || runtimeChoices !== undefined ||
+      pendingOpen.runtimeKey !== runtimeKey || pendingOpen.lockedProviderId !== lockedProviderId) {
+      setPendingOpen(undefined)
       return
     }
-    if (statuses.some((status) => status?.loggedIn === true)) {
+    if (!hasLoadedProviders || providersLoading) return
+    if (providerChoices.length || providers.length) {
+      setPendingOpen(undefined)
       setOpen(true)
-      return
-    }
-    if (providerState.hasLoadedProviders && statuses.every((status) => status !== null)) {
+    } else if (oauthCheckReady) {
+      setPendingOpen(undefined)
       navigateToProviderSettings()
-      return
     }
-
-    void (async () => {
-      const latestProviderState = useProviderStore.getState()
-      if (!latestProviderState.hasLoadedProviders) {
-        await latestProviderState.fetchProviders()
-      }
-      if (useProviderStore.getState().providers.length > 0) {
-        setOpen(true)
-        return
-      }
-
-      await fetchAllOAuthStatuses()
-      const hasOfficialLogin = [
-        useHahaOAuthStore.getState().status,
-        useHahaOpenAIOAuthStore.getState().status,
-        useHahaGrokOAuthStore.getState().status,
-        useHahaDeepSeekOAuthStore.getState().status,
-      ].some((status) => status?.loggedIn === true)
-      if (hasOfficialLogin) {
-        setOpen(true)
-      } else {
-        navigateToProviderSettings()
-      }
-    })()
-  }, [
-    disabled,
-    fetchAllOAuthStatuses,
-    isRuntimeScoped,
-    navigateToProviderSettings,
-    providerChoices.length,
-    runtimeChoices,
-  ])
+  }, [pendingOpen, disabled, isRuntimeScoped, runtimeChoices, runtimeKey, lockedProviderId, hasLoadedProviders,
+    providersLoading, providerChoices.length, providers.length, oauthCheckReady, navigateToProviderSettings])
 
   useImperativeHandle(selectorRef, () => ({
     open: openSelector,

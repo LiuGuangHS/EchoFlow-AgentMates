@@ -17,7 +17,8 @@ vi.mock('../../lib/desktopRuntime', async (importOriginal) => {
   return { ...actual, isDesktopRuntime: () => runtimeMocks.isDesktopRuntime }
 })
 
-import { ModelSelector } from './ModelSelector'
+import { createRef } from 'react'
+import { ModelSelector, type ModelSelectorHandle } from './ModelSelector'
 
 import { useChatStore } from '../../stores/chatStore'
 
@@ -771,11 +772,7 @@ describe('ModelSelector', () => {
     })
 
     render(<ModelSelector runtimeKey="claude-login-session" />)
-    await act(async () => {
-      // 预检发现 Claude 已登录后，入口不再显示「配置」而是 Claude 模型名。
-      fireEvent.click(await screen.findByRole('button', { name: /Claude Official/ }))
-      await Promise.resolve()
-    })
+    fireEvent.click(await screen.findByRole('button', { name: /Claude Official/ }))
 
     const dropdown = await screen.findByTestId('model-selector-dropdown')
     expect(within(dropdown).getByRole('option', { name: /Alpha/ })).toBeInTheDocument()
@@ -783,7 +780,7 @@ describe('ModelSelector', () => {
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
   })
 
-  it('waits for saved providers before deciding that the runtime is unconfigured', async () => {
+  it.each(['external', 'automatic', 'superseded'])('shares the %s provider request across click and imperative open', async source => {
     const provider = {
       id: 'provider-late',
       presetId: 'custom',
@@ -798,14 +795,9 @@ describe('ModelSelector', () => {
         opus: '',
       },
     }
-    const fetchProviders = vi.fn(async () => {
-      useProviderStore.setState({
-        providers: [provider],
-        activeId: provider.id,
-        hasLoadedProviders: true,
-        isLoading: false,
-      })
-    })
+    const result = { providers: [provider], activeId: provider.id }
+    let finish!: (value: Awaited<ReturnType<typeof providersApi.list>>) => void
+    const list = vi.spyOn(providersApi, 'list').mockImplementation(() => new Promise(resolve => { finish = resolve }))
     useHahaOAuthStore.setState({ status: { loggedIn: false } })
     useHahaOpenAIOAuthStore.setState({ status: { loggedIn: false } })
     useHahaGrokOAuthStore.setState({ status: { loggedIn: false } })
@@ -814,21 +806,62 @@ describe('ModelSelector', () => {
       providers: [],
       activeId: null,
       hasLoadedProviders: false,
-      isLoading: true,
-      fetchProviders,
+      isLoading: false,
     })
 
-    render(<ModelSelector runtimeKey="provider-loading-session" />)
-    await act(async () => {
-      // 加载中按钮显示 Loading…，但点击仍要能触发拉取。
-      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
-      await Promise.resolve()
-    })
+    if (source === 'external') void useProviderStore.getState().fetchProviders()
+    const handle = createRef<ModelSelectorHandle>()
+    render(<ModelSelector ref={handle} runtimeKey="provider-loading-session" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+    act(() => handle.current!.open())
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('listbox')).toBeNull()
+    if (source === 'superseded') {
+      list.mockResolvedValueOnce(result)
+      await act(async () => useProviderStore.getState().fetchProviders())
+      expect(screen.getByRole('option', { name: /late-main/ })).toBeVisible()
+      await act(async () => finish({ providers: [], activeId: null }))
+    } else {
+      await act(async () => finish(result))
+    }
 
     const dropdown = await screen.findByTestId('model-selector-dropdown')
     expect(within(dropdown).getByRole('option', { name: /late-main/ })).toBeInTheDocument()
-    expect(fetchProviders).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledTimes(source === 'superseded' ? 2 : 1)
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+  })
+
+  it.each(['Escape', 'outside', 'switch', 'disable', 'unmount'])('discards a pending open on %s', async reason => {
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null })
+    useProviderStore.setState({ providers: [], hasLoadedProviders: false, isLoading: true, fetchProviders: vi.fn() })
+    const view = render(<ModelSelector runtimeKey="first" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+    if (reason === 'Escape') fireEvent.keyDown(document, { key: 'Escape' })
+    if (reason === 'outside') fireEvent.pointerDown(document.body)
+    if (reason === 'switch') view.rerender(<ModelSelector runtimeKey="second" />)
+    if (reason === 'disable') view.rerender(<ModelSelector runtimeKey="first" disabled />)
+    if (reason === 'unmount') view.unmount()
+    await act(async () => useProviderStore.setState({ hasLoadedProviders: true, isLoading: false }))
+    expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+    expect(screen.queryByRole('listbox')).toBeNull()
+  })
+
+  it('cancels the pending open without duplicating an in-flight login check', async () => {
+    let settle!: () => void
+    const fetchStatus = vi.fn(() => new Promise<void>(resolve => { settle = resolve }))
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null })
+    useProviderStore.setState({ providers: [], hasLoadedProviders: true, isLoading: false })
+    useHahaOAuthStore.setState({ status: null, fetchStatus })
+    render(<ModelSelector runtimeKey="checking-login" />)
+    const trigger = screen.getByRole('button', { name: 'Loading...' })
+    fireEvent.click(trigger)
+    fireEvent.click(trigger)
+    expect(fetchStatus).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await act(async () => settle())
+    expect(trigger).toHaveFocus()
+    expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+    expect(screen.queryByRole('listbox')).toBeNull()
   })
 
   it('does not show the configure-provider state while saved providers are still loading', async () => {
@@ -920,6 +953,8 @@ describe('ModelSelector', () => {
       expect(screen.queryByText('Configure model provider')).not.toBeInTheDocument()
       expect(fetchProviders).toHaveBeenCalledTimes(1)
 
+      fireEvent.click(screen.getByRole('button'))
+      expect(fetchProviders).toHaveBeenCalledTimes(1)
       await act(async () => { vi.advanceTimersByTime(1_000) })
       expect(fetchProviders).toHaveBeenCalledTimes(2)
       await failRequest()
@@ -932,6 +967,13 @@ describe('ModelSelector', () => {
       await failRequest()
       await act(async () => { vi.advanceTimersByTime(10_000) })
       expect(fetchProviders).toHaveBeenCalledTimes(4)
+      fireEvent.click(screen.getByRole('button'))
+      fireEvent.click(screen.getByRole('button'))
+      expect(fetchProviders).toHaveBeenCalledTimes(5)
+      await failRequest()
+      expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+      await act(async () => { vi.advanceTimersByTime(10_000) })
+      expect(fetchProviders).toHaveBeenCalledTimes(5)
     } finally {
       vi.useRealTimers()
     }
