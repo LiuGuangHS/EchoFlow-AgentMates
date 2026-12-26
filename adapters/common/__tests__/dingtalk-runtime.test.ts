@@ -23,13 +23,17 @@ const spies: Array<{ mockRestore(): void }> = []
 let root: string
 let lifecycle: AdapterMigrationLifecycle
 let savedEnv: Map<string, string | undefined>
-let savedSignals: Map<(typeof signalNames)[number], Set<NodeJS.SignalsListener>>
+function captureSignals() {
+  return new Map(signalNames.map(signal => [signal, new Set(process.listeners(signal))]))
+}
+let savedSignals: ReturnType<typeof captureSignals>
 let originalFetch: typeof fetch
 let runtime: typeof import('../../dingtalk/runtime.js')
 let calls: Call[]
 // Per-test hook that can answer a request before the default fixture does.
 let override: ((call: Call) => Response | undefined) | null
-let warn: ReturnType<typeof spyOn>
+const spyOnWarnings = () => spyOn(console, 'warn').mockImplementation(() => {})
+let warn: ReturnType<typeof spyOnWarnings>
 let listeners: Record<string, Listener>
 let connect: ReturnType<typeof spyOn>
 let disconnect: ReturnType<typeof spyOn>
@@ -51,7 +55,7 @@ beforeEach(async () => {
   await writeAdapterConfig()
 
   lifecycle = new AdapterMigrationLifecycle()
-  warn = spyOn(console, 'warn').mockImplementation(() => {})
+  warn = spyOnWarnings()
   spies.push(
     spyOn(adapterMigrationLifecycle, 'registerShutdown').mockImplementation(lifecycle.registerShutdown.bind(lifecycle)),
     spyOn(adapterMigrationLifecycle, 'track').mockImplementation(lifecycle.track.bind(lifecycle)),
@@ -60,7 +64,7 @@ beforeEach(async () => {
     warn,
   )
   Object.defineProperty(adapterMigrationLifecycle, 'isQuiescing', { get: () => lifecycle.isQuiescing, configurable: true })
-  savedSignals = new Map(signalNames.map(signal => [signal, new Set(process.listeners(signal))]))
+  savedSignals = captureSignals()
 
   calls = []
   override = null
@@ -455,6 +459,7 @@ test('an unpaired sender with the valid pairing code is paired and persisted, an
 
   await runtime.handleRobotMessage(dmMessage(' abc234 ', { senderStaffId: 'dt-newcomer' }) as any)
   expect(webhookTexts().at(-1)).toContain('配对成功')
+  expect(webhookTexts().at(-1)).toContain('AgentMates')
   const saved = await Bun.file(join(root, 'adapters.json')).json()
   expect(saved.dingtalk.pairedUsers).toEqual([expect.objectContaining({ userId: 'dt-newcomer', displayName: 'Fixture Nick' })])
   expect(saved.pairing.code).toBeNull()
