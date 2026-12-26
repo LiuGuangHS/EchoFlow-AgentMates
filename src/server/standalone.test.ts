@@ -123,32 +123,43 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     const remote = base + '/api/remote-host'
     const hello = await (await fetch(remote, { headers: hostHeaders })).json()
     expect(hello.capabilities.im).toBe(false)
-    const im = (action = '') => fetch(remote + '/im' + action, {
+    const im = (action = '', input = {}) => fetch(remote + '/im' + action, {
       headers: { ...hostHeaders, 'X-EchoFlow-Host': hello.hostId },
       method: action ? 'POST' : 'GET',
-      body: action ? '{}' : undefined,
+      body: action ? JSON.stringify(input) : undefined,
     })
+    const select = () => im('/select', { platforms: ['wechat'] })
     expect((await im()).status).toBe(403)
+    expect((await select()).status).toBe(403)
     await invoke(['grant-im', device.deviceId])
-    expect(await (await im()).json()).toMatchObject({ running: [] })
+    expect(await (await fetch(remote, { headers: hostHeaders })).json()).toMatchObject({
+      capabilities: { im: true, imControl: true, imSelection: true },
+    })
+    expect((await select()).status).toBe(400)
+    expect(await (await im()).json()).toEqual({ running: [], configured: [], states: {}, busy: false })
     for (const action of ['/restart', '/stop', '/start']) {
       const result = await im(action)
       expect(result.status, action + await result.text()).toBe(200)
     }
     await invoke(['revoke-im', device.deviceId])
     expect((await im('/restart')).status).toBe(403)
+    expect((await select()).status).toBe(403)
     const audit = service.diagnostics().split('\n').filter(line => line.startsWith('{"event":"remote-im"')).map(line => JSON.parse(line))
-    expect(audit).toEqual(['status', 'restart', 'stop', 'start'].map(action => ({
-      event: 'remote-im', deviceId: device.deviceId, action, confirmed: true,
+    expect(audit).toEqual(['select', 'status', 'restart', 'stop', 'start'].map(action => ({
+      event: 'remote-im', deviceId: device.deviceId, action, confirmed: action !== 'select',
     })))
     expect(service.diagnostics()).not.toContain(device.token)
     expect(await session(device.token)).toMatchObject({ authenticated: true })
+    await invoke(['grant-im', device.deviceId])
+    expect((await im()).status).toBe(200)
     expect(await service.stop('SIGINT')).toBe(0)
     expect(await invoke(['status'], 1)).toContain('No active')
     service = launch(direct)
     await service.link()
     expect(readFileSync(state, 'utf8').split('\n').at(-1)).not.toBe(originalCredential)
     expect(await session(device.token)).toMatchObject({ authenticated: true })
+    expect((await im()).status).toBe(403)
+    expect((await select()).status).toBe(403)
     const rotated = readRemotePairLink(await invoke(['rotate', device.deviceId]))!
     expect(await session(device.token)).toEqual({ authenticated: false })
     const second = await approve(rotated.secret)

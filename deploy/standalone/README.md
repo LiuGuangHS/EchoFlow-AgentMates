@@ -6,7 +6,7 @@
 
 默认关闭。确认没有另一台桌面或服务器运行同一账号后，在服务环境中设置 `ENABLE_IM=1` 并重启，直接使用命令行时给 `standalone start` 添加 `--im`。源码部署须先在 `adapters/` 用 Bun 按锁文件安装依赖。服务只启动已配置的通道。
 
-配对的桌面首次连接后，在服务器本机执行 `sh deploy/standalone/run.sh grant-im 设备ID`（从仓库根目录执行；Compose 在命令前加 `docker compose exec server`）。重新连接后可查询状态、启动、停止或重启全部通道。远端不能读取或修改凭据。执行 `revoke-im 设备ID` 撤权。授权不会跨服务重启保留，停止操作也不改启动配置。状态以最近一次平台事件为准；连接中或操作结果不明时先刷新，不要反复重启。
+配对的桌面首次连接后，在服务器本机执行 `sh deploy/standalone/run.sh grant-im 设备ID`（从仓库根目录执行；Compose 在命令前加 `docker compose exec server`）。重新连接后点「状态」，勾选主机已配置的平台，再点「仅重启所选平台」。未选平台会停止，选择不改启动配置；旧版桌面仍可控制全部通道。远端不能读取或修改凭据。执行 `revoke-im 设备ID` 撤权。服务重启后需要重新授权。连接中或操作结果不明时先刷新状态，不要反复重启。
 
 ## Docker Compose
 
