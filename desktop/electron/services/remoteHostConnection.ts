@@ -96,6 +96,7 @@ export async function negotiateHost(transport: HostFetch, auth: HostCredential, 
       projects: caps.projects === true, git: caps.git === true, browser: caps.browser === true,
       settings: caps.settings === true, login: caps.login === true, im: caps.im === true,
       ...(caps.im === true && caps.imControl === true && { imControl: true }),
+      ...(caps.im === true && caps.imControl === true && caps.imSelection === true && { imSelection: true }),
       extensions: caps.extensions === true, localRuntimeControl: false,
     },
     diagnostics: {

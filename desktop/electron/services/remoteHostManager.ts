@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { watchRemoteExpiry, type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
+import { isImPlatform, isImPlatformList, watchRemoteExpiry, type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
 import {
   readRemotePairLink, validRemoteId, type RemoteConnection, type RemoteError, type RemoteHostRequest,
   type RemoteHostResult, type RemoteSyncChoice,
@@ -132,7 +132,7 @@ export class RemoteHostManager {
             for (const login of connection.logins.values()) login.controller.abort()
             connection.loginPanel = undefined
           }
-          if (!next.im) {
+          if (!next.im || previous.imSelection !== next.imSelection || previous.imControl !== next.imControl) {
             connection.im?.abort()
             connection.im = undefined
           }
@@ -377,27 +377,36 @@ export class RemoteHostManager {
         return login.attempt ? Promise.race([link, login.done]) : login.done
       }
       case 'im':
+      case 'selectIm':
       case 'startIm':
       case 'stopIm':
       case 'restartIm': {
         if (!connection.hello.capabilities.im) throw new RemoteHostFault('failed')
         const control = connection.hello.capabilities.imControl
+        const selectable = connection.hello.capabilities.imSelection
+        if (request.action === 'selectIm' && (!selectable || !isImPlatformList(request.platforms) || !request.platforms.length)) {
+          throw new RemoteHostFault('failed')
+        }
         if ((request.action === 'startIm' || request.action === 'stopIm') && !control) throw new RemoteHostFault('failed')
         connection.im ??= new AbortController()
         const signal = AbortSignal.any([connection.lifetime.signal, connection.im.signal])
-        const result = request.action === 'im'
-          ? await this.operation(connection, '/im', undefined, signal)
-          : await this.operation(connection, { startIm: '/im/start', stopIm: '/im/stop', restartIm: '/im/restart' }[request.action], {}, signal)
+        const path = { im: '/im', selectIm: '/im/select', startIm: '/im/start', stopIm: '/im/stop', restartIm: '/im/restart' }[request.action]
+        const input = request.action === 'selectIm' ? { platforms: request.platforms } : request.action === 'im' ? undefined : {}
+        const result = await this.operation(connection, path, input, signal)
         if (!Array.isArray(result.running) || !result.running.every(label => typeof label === 'string' && /^[a-z]{1,20}$/.test(label))) throw new RemoteHostFault('failed')
         if (!control) return { running: result.running }
         if (!result.states || typeof result.states !== 'object' || Array.isArray(result.states)) throw new RemoteHostFault('failed')
         const states: NonNullable<RemoteHostResult['states']> = {}
         for (const [platform, state] of Object.entries(result.states)) {
-          if (!/^(wechat|telegram|feishu|slack|qq|dingtalk|wecom|whatsapp)$/.test(platform) ||
+          if (!isImPlatform(platform) ||
             !(state === 'connecting' || state === 'online' || state === 'offline' || state === 'expired' || state === 'reconnecting')) {
             throw new RemoteHostFault('failed')
           }
           states[platform] = state
+        }
+        if (selectable && request.action === 'im') {
+          if (!isImPlatformList(result.configured)) throw new RemoteHostFault('failed')
+          return { running: result.running, states, configured: result.configured }
         }
         return { running: result.running, states }
       }

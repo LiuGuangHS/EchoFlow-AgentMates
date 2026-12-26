@@ -1,12 +1,12 @@
 import { Worker } from 'node:worker_threads'
 import { getConfiguredAdapterPlatforms, type AdapterPlatform } from '../../../adapters/common/config.js'
-import { parseWechatStatus, type WechatChannelStatus } from './remoteHostProtocol.js'
+import { isImPlatformList, parseWechatStatus, type WechatChannelStatus } from './remoteHostProtocol.js'
 
 type Channel = {
   worker: Worker
   status: WechatChannelStatus
-  exited: Promise<void>
-  stopping?: Promise<void>
+  stopping?: boolean
+  stopAttempt?: Promise<void>
 }
 
 function spawn(platform: AdapterPlatform, serverUrl: string) {
@@ -30,16 +30,12 @@ export class StandaloneIm {
 
   private start(platform: AdapterPlatform) {
     const worker = this.launch(platform, this.serverUrl)
-    const channel: Channel = {
-      worker, status: { state: 'connecting' },
-      exited: new Promise(resolve => worker.once('exit', () => {
-        if (this.channels.get(platform)?.worker === worker) {
-          this.channels.delete(platform)
-          if (!channel.stopping) this.failures.add(platform)
-        }
-        resolve()
-      })),
-    }
+    const channel: Channel = { worker, status: { state: 'connecting' } }
+    worker.once('exit', () => {
+      if (this.channels.get(platform) !== channel) return
+      this.channels.delete(platform)
+      if (!channel.stopping) this.failures.add(platform)
+    })
     this.channels.set(platform, channel)
     worker.on('message', message => {
       const status = parseWechatStatus(message)
@@ -49,22 +45,29 @@ export class StandaloneIm {
   }
 
   private stop(channel: Channel) {
-    if (!channel.stopping) {
-      channel.status = { state: 'offline' }
-      channel.stopping = new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          void channel.worker.terminate().catch(reject)
-        }, this.graceMs)
-        const deadline = setTimeout(() => reject(new Error('Adapter stop unconfirmed')), this.graceMs + 2000)
-        void channel.exited.then(() => {
-          clearTimeout(timeout)
-          clearTimeout(deadline)
-          resolve()
-        })
-        try { channel.worker.postMessage('stop') } catch { void channel.worker.terminate().catch(reject) }
-      })
-    }
-    return channel.stopping
+    if (channel.stopAttempt) return channel.stopAttempt
+    channel.stopping = true
+    channel.status = { state: 'offline' }
+    const { worker } = channel
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    let exited: () => void
+    channel.stopAttempt = new Promise<void>((resolve, reject) => {
+      exited = resolve
+      worker.once('exit', exited)
+      const terminate = () => { void worker.terminate().catch(reject) }
+      deadline = setTimeout(() => reject(new Error('Adapter stop unconfirmed')), this.graceMs + 2000)
+      try {
+        worker.postMessage('stop')
+        timeout = setTimeout(terminate, this.graceMs)
+      } catch { terminate() }
+    }).finally(() => {
+      clearTimeout(timeout)
+      clearTimeout(deadline)
+      worker.off('exit', exited)
+      channel.stopAttempt = undefined
+    })
+    return channel.stopAttempt
   }
 
   async close() {
@@ -72,20 +75,31 @@ export class StandaloneIm {
     await Promise.allSettled([...this.channels.values()].map(channel => this.stop(channel)))
   }
 
-  async request(action: 'start' | 'status' | 'stop' | 'restart', signal: AbortSignal) {
+  private validateSelection(platforms: unknown) {
+    if (!isImPlatformList(platforms) || !platforms.length) throw new Error('Invalid IM selection')
+    const configured = this.configured()
+    if (!platforms.every(platform => configured.includes(platform))) throw new Error('IM platform unavailable')
+    return [...platforms]
+  }
+
+  async request(action: 'start' | 'status' | 'stop' | 'restart' | 'select', signal: AbortSignal, platforms?: unknown) {
     signal.throwIfAborted()
     if (this.closed) throw new Error('IM closed')
     if (action !== 'status') {
       if (this.busy) throw new Error('IM operation in progress')
+      if (action === 'start' && [...this.channels.values()].some(channel => channel.stopping)) {
+        throw new Error('Adapter stop unconfirmed')
+      }
       this.busy = true
       try {
-        const selected = action === 'stop' ? [] : this.configured()
+        const selected = action === 'select' ? this.validateSelection(platforms) : action === 'stop' ? [] : this.configured()
         if (action !== 'start') {
           await Promise.all([...this.channels.values()].map(channel => this.stop(channel)))
           this.failures.clear()
         }
         signal.throwIfAborted()
         if (this.closed) throw new Error('IM closed')
+        if (action === 'select') this.validateSelection(selected)
         for (const platform of selected) {
           if (this.channels.has(platform)) continue
           this.failures.delete(platform)
@@ -99,6 +113,9 @@ export class StandaloneIm {
     const states: Record<string, WechatChannelStatus['state']> = {}
     for (const platform of this.failures) states[platform] = 'offline'
     for (const [platform, channel] of this.channels) states[platform] = channel.status.state
-    return { running: Object.keys(states).filter(platform => states[platform] === 'online'), states, busy: this.busy }
+    return {
+      running: Object.keys(states).filter(platform => states[platform] === 'online'), states, busy: this.busy,
+      ...(action === 'status' && { configured: this.configured() }),
+    }
   }
 }

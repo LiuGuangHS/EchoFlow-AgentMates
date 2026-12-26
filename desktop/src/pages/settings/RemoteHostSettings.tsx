@@ -13,7 +13,7 @@ import {
   type RemoteHostRequest, type RemoteHostResult, type RemoteMcpChoice, type RemoteSkillChoice, type RemoteSyncChoice,
 } from '@/lib/desktopHost/remoteHosts'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
-import type { RemoteHostGrant, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
+import type { RemoteHostGrant, RemoteImPlatform, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
 import { RemoteProviderLogins } from '@/components/remote/RemoteProviderLogins'
 import { PublicAccessSettings } from './PublicAccessSettings'
 import { RemoteSkillSync } from '@/components/remote/RemoteSkillSync'
@@ -117,6 +117,8 @@ function HostForm({ bridge, connection, send, error }: {
   const [servers, setServers] = useState<RemoteMcpChoice[]>([])
   const [selection, setSelection] = useState<string[]>([])
   const [running, setRunning] = useState<string[]>()
+  const [configured, setConfigured] = useState<RemoteImPlatform[]>()
+  const [platforms, setPlatforms] = useState<RemoteImPlatform[]>([])
   const [states, setStates] = useState<RemoteHostResult['states']>()
   const [workspace, setWorkspace] = useState<RemoteWorkspaceItem[]>()
   const pairing = useRef<string | undefined>(undefined)
@@ -155,8 +157,11 @@ function HostForm({ bridge, connection, send, error }: {
       setChoices(undefined)
       setSelection([])
     }
+    if (request.action === 'im') setConfigured(undefined)
+    if (request.action === 'im' || request.action === 'selectIm' || request.action === 'stopIm') setPlatforms([])
     try {
       const reply = await send(request)
+      if (request.action === 'im') setConfigured(reply?.configured)
       if (reply?.choices) setChoices(reply.choices)
       if (reply?.skills) setSkills(reply.skills)
       if (reply?.mcpChoices) setServers(reply.mcpChoices)
@@ -185,7 +190,9 @@ function HostForm({ bridge, connection, send, error }: {
   useEffect(() => {
     setRunning(undefined)
     setStates(undefined)
-  }, [capabilities?.im, capabilities?.imControl, generation, activeId])
+    setConfigured(undefined)
+    setPlatforms([])
+  }, [capabilities?.im, capabilities?.imControl, capabilities?.imSelection, generation, activeId])
   return (
     <div className="min-w-0">
       <SettingsPageHeader title={t('remoteHost.title')} description={active?.baseUrl ?? t('remoteHost.local')} />
@@ -277,11 +284,29 @@ function HostForm({ bridge, connection, send, error }: {
                 : running?.join(' · ') || (running && '—')}>
                 <div className="flex flex-wrap gap-2">
                   <Button variant="ghost" disabled={busy} onClick={() => void run({ action: 'im', ...target })}>{t('trace.status')}</Button>
-                  {capabilities.imControl && <>
+                  {capabilities.imControl && !capabilities.imSelection && (
                     <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'startIm', ...target })}>{t('remoteHost.startIm')}</Button>
+                  )}
+                  {capabilities.imControl && (
                     <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'stopIm', ...target })}>{t('remoteHost.stopIm')}</Button>
-                  </>}
-                  <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'restartIm', ...target })}>{t('remoteHost.restartIm')}</Button>
+                  )}
+                  {!capabilities.imSelection && (
+                    <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'restartIm', ...target })}>{t('remoteHost.restartIm')}</Button>
+                  )}
+                </div>
+              </SettingsRow>
+            )}
+            {capabilities?.im && capabilities.imSelection && (
+              <SettingsRow title={t('remoteHost.selectIm')} description={!configured ? t('remoteHost.loadIm')
+                : configured.length ? t('remoteHost.selectImHint') : t('remoteHost.noIm')}>
+                <div className="flex flex-wrap items-center gap-2">
+                  {configured?.map(platform => (
+                    <Checkbox key={platform} label={platform} disabled={busy} checked={platforms.includes(platform)}
+                      onChange={() => setPlatforms(current => current.includes(platform)
+                        ? current.filter(item => item !== platform) : [...current, platform])} />
+                  ))}
+                  <Button variant="secondary" disabled={busy || !platforms.length}
+                    onClick={() => void run({ action: 'selectIm', platforms, ...target })}>{t('remoteHost.selectIm')}</Button>
                 </div>
               </SettingsRow>
             )}

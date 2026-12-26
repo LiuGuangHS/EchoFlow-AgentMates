@@ -1,4 +1,5 @@
 import type { RemoteHostHello, RemoteLoginProvider, RemoteSyncEntry, RemoteSyncStatus, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
+import { isImPlatformList, type RemoteImPlatform } from '../../../../src/server/services/remoteHostProtocol'
 import { normalizePublicAccessOrigin } from './publicAccessConfiguration'
 
 export type RemoteProfile = {
@@ -51,6 +52,7 @@ export type RemoteHostResult = {
   mcpChoice?: RemoteMcpChoice
   workspace?: RemoteWorkspaceItem[]
   running?: string[]
+  configured?: RemoteImPlatform[]
   states?: Record<string, 'online' | 'connecting' | 'reconnecting' | 'expired' | 'offline'>
   error?: RemoteError
 }
@@ -61,6 +63,7 @@ export type RemoteHostRequest =
   | { action: 'pair'; link: string; name: string; attempt: string }
   | { action: 'claim' | 'cancelPair'; attempt: string }
   | ({ action: 'switch' | 'forget' | 'reconnect' | 'preview' | 'workspace' | 'im' | 'restartIm' | 'startIm' | 'stopIm' } & Target)
+  | ({ action: 'selectIm'; platforms: RemoteImPlatform[] } & Target)
   | ({ action: 'cancelLogin'; provider?: RemoteLoginProvider } & Target)
   | ({ action: 'manualLogin'; provider: RemoteLoginProvider; attempt: string } & Target)
   | ({ action: 'waitLogin'; provider: RemoteLoginProvider; attempt: string } & Target)
@@ -116,6 +119,7 @@ export function isRemoteHostRequest(value: unknown): value is RemoteHostRequest 
     case 'startIm':
     case 'stopIm':
     case 'restartIm': return keys(...target)
+    case 'selectIm': return keys(...target, 'platforms') && isImPlatformList(input.platforms) && input.platforms.length > 0
     case 'cancelLogin': return keys(...target, 'provider') && (input.provider === undefined || provider)
     case 'rename': return keys(...target, 'name') && validRemoteName(input.name)
     case 'login': return keys(...target, 'provider') && provider

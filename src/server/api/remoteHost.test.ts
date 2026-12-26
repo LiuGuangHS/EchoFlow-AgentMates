@@ -1,4 +1,7 @@
 import { afterEach, expect, mock, test } from 'bun:test'
+import { EventEmitter } from 'node:events'
+import type { Worker } from 'node:worker_threads'
+import { StandaloneIm } from '../services/standaloneIm.js'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +13,7 @@ import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCom
 const cleanups: Array<() => void> = []
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() })
 
-function fixture() {
+function fixture(standaloneIm?: StandaloneIm) {
   const old = readLegacyProductEnv('LOCAL_ACCESS_TOKEN')
   process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'fixture-local'
   const dir = mkdtempSync(join(tmpdir(), 'remote-host-'))
@@ -24,6 +27,7 @@ function fixture() {
   const identity = () => remoteHostIdentity(dir)
   const im = mock(async (_action: string, _signal: AbortSignal) => ({ running: ['wechat'] }))
   const handler = createRemoteHostApi({
+    standaloneIm,
     identity, im, diagnostics: () => remoteHostDiagnostics({ platform: 'linux', env: {}, browser: () => undefined, fonts: async () => 'missing' }),
   })
   const context = {
@@ -78,6 +82,78 @@ test('a remote identity cannot grant itself access, replay on another device, or
   device.abort()
   expect((await call('/im/restart', action)).status).toBe(403)
   expect(im).toHaveBeenCalledTimes(1)
+})
+
+test('IM selection only restarts explicitly requested configured channels under a live grant', async () => {
+  const launched: string[] = []
+  const configured = ['wechat', 'slack'] as Array<'wechat' | 'slack'>
+  const host = new StandaloneIm('ws://fixture', () => configured, platform => {
+    launched.push(platform)
+    const worker = new EventEmitter()
+    return Object.assign(worker, { postMessage: () => queueMicrotask(() => worker.emit('exit')) }) as unknown as Worker
+  })
+  const { call, grant, identity } = fixture(host)
+  const headers = { [REMOTE_HOST_HEADER]: identity() }
+  const post = (input: unknown, path = '/im/select') => call(path, { headers, method: 'POST', body: JSON.stringify(input) })
+  const selection = { platforms: ['slack'] }
+  try {
+    await call()
+    expect((await post(selection)).status).toBe(403)
+    await grant(true)
+    expect(await (await call()).json()).toMatchObject({ capabilities: { imSelection: true } })
+    expect(await (await call('/im', { headers })).json()).toEqual({ configured, states: {}, running: [], busy: false })
+    expect((await post({}, '/im/start')).ok).toBe(true)
+    for (const input of [{}, { platforms: [] }, { platforms: ['slack', 'slack'] }, { platforms: ['slack', 'qq'] },
+      { platforms: ['../path'] }, { ...selection, accountId: 'private' }, { ...selection, config: {} }]) {
+      expect((await post(input)).status).toBe(400)
+    }
+    expect((await post(selection, '/im/restart')).status).toBe(400)
+    expect(await (await call('/im', { headers })).json()).toMatchObject({ states: { slack: 'connecting', wechat: 'connecting' } })
+    expect(await (await post(selection)).json()).toMatchObject({ states: { slack: 'connecting' } })
+    expect(launched).toEqual(['wechat', 'slack', 'slack'])
+    await grant(false)
+    expect((await post(selection)).status).toBe(403)
+    const pending = host.request('select', new AbortController().signal, ['slack'])
+    configured.pop()
+    await expect(pending).rejects.toThrow()
+    expect(launched).toHaveLength(3)
+  } finally { await host.close() }
+})
+
+test('revoking the device grant while draining prevents the selected replacement', async () => {
+  const worker = new EventEmitter()
+  const stopping = Promise.withResolvers<void>()
+  const launch = mock(() => Object.assign(worker, { postMessage: () => stopping.resolve() }) as unknown as Worker)
+  const host = new StandaloneIm('ws://fixture', () => ['wechat', 'slack'], launch)
+  const { call, grant, identity } = fixture(host)
+  const select = (platform: string) => call('/im/select', {
+    method: 'POST', headers: { [REMOTE_HOST_HEADER]: identity() }, body: JSON.stringify({ platforms: [platform] }),
+  })
+  try {
+    await call()
+    await grant(true)
+    expect((await select('wechat')).ok).toBe(true)
+    const pending = select('slack')
+    await stopping.promise
+    await grant(false)
+    await grant(true)
+    worker.emit('exit')
+    expect((await pending).status).toBe(403)
+    expect(launch).toHaveBeenCalledTimes(1)
+  } finally {
+    worker.emit('exit')
+    await host.close()
+  }
+})
+
+test('IM selection never falls back to a sidecar restart', async () => {
+  const { call, grant, identity, im } = fixture()
+  await call()
+  await grant(true)
+  const action = { method: 'POST', headers: { [REMOTE_HOST_HEADER]: identity() }, body: '{"platforms":["wechat"]}' }
+  expect((await call('/im/select', action)).status).toBe(403)
+  expect((await call('/im/restart', action)).status).toBe(400)
+  expect(im).not.toHaveBeenCalled()
 })
 
 test('skill export requires local credentials and explicit confirmation for the exact directory', async () => {

@@ -58,6 +58,26 @@ it('only mounts the sharing controls on explicit local request', async () => {
   expect(screen.queryByRole('button', { name: 'remoteHost.shareThisMachine' })).toBeNull()
 })
 
+it('starts with no IM selection and never sends a blanket restart', async () => {
+  const { connection, request, change } = setup()
+  Object.assign(connection.hello!.capabilities, { imControl: true, imSelection: true })
+  render(<RemoteHostSettings />)
+  await screen.findByText('/srv/one')
+  for (const name of ['remoteHost.startIm', 'remoteHost.restartIm']) expect(screen.queryByRole('button', { name })).toBeNull()
+  request.mockResolvedValueOnce({ connection, running: ['wechat'], configured: ['wechat', 'slack'] })
+  fireEvent.click(screen.getByRole('button', { name: 'trace.status' }))
+  const channel = await screen.findByRole('checkbox', { name: 'slack' })
+  const apply = screen.getByRole('button', { name: 'remoteHost.selectIm' })
+  expect(apply).toBeDisabled()
+  fireEvent.click(channel)
+  request.mockResolvedValueOnce({ connection, running: [], states: { slack: 'connecting' } })
+  fireEvent.click(apply)
+  await waitFor(() => expect(channel).not.toBeChecked())
+  expect(request).toHaveBeenLastCalledWith({ action: 'selectIm', generation: 7, id: 'a', platforms: ['slack'] })
+  act(() => change({ ...connection, revision: 2, hello: { ...connection.hello!, capabilities: { ...connection.hello!.capabilities, im: false } } }))
+  expect(screen.queryByRole('checkbox', { name: 'slack' })).toBeNull()
+})
+
 it('controls standalone channels only with the dedicated capability', async () => {
   const { connection, request, change } = setup()
   render(<RemoteHostSettings />)

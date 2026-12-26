@@ -15,6 +15,15 @@ it('rejects legacy tokens, credentials, external redirects and invalid pairing a
   }
 })
 
+it('only accepts a nonempty set of known IM platforms without configuration fields', () => {
+  const request = { action: 'selectIm', id: 'host', generation: 1, platforms: ['wechat'] }
+  expect(isRemoteHostRequest(request)).toBe(true)
+  for (const change of [{ platforms: [] }, { platforms: ['wechat', 'wechat'] }, { platforms: ['unknown'] },
+    { token: 'secret' }, { authDir: 'path' }, { userId: 'id' }, { action: 'restartIm' }]) {
+    expect(isRemoteHostRequest({ ...request, ...change })).toBe(false)
+  }
+})
+
 it('keeps MCP configuration and receipts out of renderer requests', () => {
   const request = { action: 'syncMcp', generation: 1, id: 'host', candidate: 'known', operation: 'preflight' }
   for (const operation of ['preflight', 'apply', 'replace', 'rollback']) {

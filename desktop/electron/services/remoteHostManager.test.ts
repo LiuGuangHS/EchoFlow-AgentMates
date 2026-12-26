@@ -341,6 +341,27 @@ describe('paired workspace lifecycle', () => {
     expect(JSON.stringify({ claimed, changed })).not.toMatch(/native_|private-claim|secret-response|#pair/)
   })
 
+  it('negotiates IM selection and posts only platform IDs to the dedicated endpoint', async () => {
+    const posts: unknown[] = []
+    const host = hello('a')
+    const fixtureHost = fixture(async (address, options) => {
+      if (address.endsWith('/im/select')) {
+        posts.push(JSON.parse(String(options.body)))
+        return Response.json({ running: [], states: { slack: 'connecting' } })
+      }
+      if (address.endsWith('/im')) return Response.json({ running: [], states: {}, configured: ['wechat', 'slack'], token: 'private' })
+      return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imSelection: true } })
+    })
+    await fixtureHost.select(fixtureHost.store.pair(record('a'), native('a')))
+    const target = fixtureHost.target()
+    const status = await fixtureHost.manager.request({ ...target, action: 'im' })
+    expect(status.configured).toEqual(['wechat', 'slack'])
+    expect(status).not.toHaveProperty('token')
+    const result = await fixtureHost.manager.request({ ...target, action: 'selectIm', platforms: ['slack'] })
+    expect(result.states).toEqual({ slack: 'connecting' })
+    expect(posts).toEqual([{ platforms: ['slack'] }])
+  })
+
   it('isolates the same session name across two hosts, ignores late receipts, and closes the old view before exposing the next one', async () => {
     let reply!: (result: Response) => void
     const calls: string[] = []

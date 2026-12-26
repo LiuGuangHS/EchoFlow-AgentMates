@@ -18,6 +18,18 @@ export function watchRemoteExpiry(expiresAt: number, expire: () => void) {
 }
 
 export type RemoteHostGrant = 'login' | 'im' | 'extensions'
+const imPlatforms = ['telegram', 'feishu', 'wechat', 'dingtalk', 'whatsapp', 'wecom', 'qq', 'slack'] as const
+export type RemoteImPlatform = typeof imPlatforms[number]
+
+export function isImPlatform(value: unknown): value is RemoteImPlatform {
+  return imPlatforms.some(platform => platform === value)
+}
+
+export function isImPlatformList(value: unknown): value is RemoteImPlatform[] {
+  return Array.isArray(value) && value.length <= imPlatforms.length &&
+    new Set(value).size === value.length && Array.from(value).every(isImPlatform)
+}
+
 export type RemoteLoginProvider = 'claude' | 'openai' | 'grok' | 'deepseek'
 export type RemoteHostHello = {
   protocol: typeof REMOTE_HOST_PROTOCOL
@@ -35,6 +47,7 @@ export type RemoteHostHello = {
     login: boolean
     im: boolean
     imControl?: boolean
+    imSelection?: boolean
     extensions: boolean
     localRuntimeControl: false
   }
