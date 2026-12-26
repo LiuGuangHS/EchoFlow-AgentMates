@@ -825,6 +825,7 @@ SectionEnd
     expect(installerSmoke).toContain('must-survive-failed-upgrade')
     expect(installerSmoke).toContain('Invoke-NoClrProfileSmoke')
     expect(installerSmoke).toContain('./scripts/pr/windows-installer-recovery.test.ts')
+    expect(installerSmoke).toContain('./scripts/pr/windows-installer-upgrade.test.ts')
     for (const fixture of ['default-absent-other', 'default-empty-other', 'dual-root', 'other-root-content', 'portable-mode', 'bad-mode', 'journal']) {
       expect(installerSmoke).toContain(`'${fixture}'`)
     }

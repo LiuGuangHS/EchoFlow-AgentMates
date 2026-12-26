@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { parse } from 'yaml'
 import { z } from 'zod/v4'
+import { upgradePackages } from '../../scripts/quality-gate/package-smoke/previous'
 import { validateWindowsInventory } from '../../src/server/migrationInventoryWindows'
 import { resolveUpdateFeedConfig } from '../electron/services/updateFeed'
 import { PRODUCT_REPO_URL } from '../src/lib/productIdentity.generated'
@@ -168,6 +169,14 @@ export async function verifyDesktopUpgrade(input: unknown) {
     tag_name: z.literal('v' + previous), draft: z.literal(false), prerelease: z.literal(false), assets,
   }))
   const older = indexAssets(original.assets)
+  if (previous === '0.7.7') {
+    for (const { target, arch } of matrix) {
+      if (config.arch && target !== 'windows-' + config.arch) continue
+      const platform = target.startsWith('windows-') ? 'win32' : target.startsWith('macos-') ? 'darwin' : 'linux'
+      const originalPackage = upgradePackages(platform, arch)
+      check(older.get(originalPackage.previous) === originalPackage.sha256, 'Original installer digest mismatch for ' + target)
+    }
+  }
   const oldPrefix = (previous === '0.7.7' ? 'EchoFlow-Code-' : 'EchoFlow-AgentMates-') + previous + '-'
   if (phase === 'windows-inputs' && config.arch) {
     const target = 'windows-' + config.arch

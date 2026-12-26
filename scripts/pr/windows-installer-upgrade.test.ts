@@ -7,6 +7,7 @@ import { parse, stringify } from 'yaml'
 import { verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
 import { DIRECT_GITHUB_RELEASE_FEED_URL } from '../../desktop/electron/services/updateFeed'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
+import { upgradePackages } from '../quality-gate/package-smoke/previous'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const version = '1.10.0'
@@ -83,7 +84,9 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     mkdirSync(directory, { recursive: true })
     const arch = target.split('-')[1]!
     const oldName = (previous === '0.7.7' ? 'EchoFlow-Code-' : 'EchoFlow-AgentMates-') + previous + '-' + installer
-    oldAssets.push(asset(oldName, oldName))
+    const platform = target.startsWith('windows') ? 'win32' : target.startsWith('macos') ? 'darwin' : 'linux'
+    const previousSha256 = previous === '0.7.7' ? upgradePackages(platform, arch).sha256 : hash(oldName)
+    oldAssets.push({ name: oldName, state: 'uploaded', digest: 'sha256:' + previousSha256 })
     const url = prefix + update
     if (macos === 'signed' || !target.startsWith('macos')) {
       const file = { url, size: url.length, sha512: createHash('sha512').update(url).digest('base64') }
@@ -93,7 +96,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
       'pets', 'customRoot', 'attachments', 'subagents', 'tasks'].map(key => [key, hash(key)]))
     writeFileSync(join(directory, 'upgrade.json'), JSON.stringify({
       schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, installerSha256: hash(prefix + installer),
-      previousSha256: hash(oldName), previousVersion: previous, freshVersion: version, upgradedVersion: version,
+      previousSha256, previousVersion: previous, freshVersion: version, upgradedVersion: version,
       relaunchVersion: version, interrupted: true, retryVersion: version,
       before: snapshot, after: snapshot, relaunched: snapshot, recovered: snapshot,
     }))
@@ -107,7 +110,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
           'packaged-smoke': passed, 'packaged-recovery': passed, 'legacy-profile-refusal': passed,
           'packaged-profile-no-clr': passed, cleanup: passed,
           'previous-version-upgrade': { ...passed, standardUser: true, launches: 2, sentinelSha256: hash('sentinel'),
-            source: { name: oldName, version: previous, sha256: hash(oldName) } },
+            source: { name: oldName, version: previous, sha256: previousSha256 } },
         },
       }))
     }
@@ -132,14 +135,33 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
   return { bundle, version, sha, previous, macos, phase: published ? 'published' as const : 'candidate' as const }
 }
 
-test.skipIf(process.platform !== 'win32')('checks previous package identity in PowerShell without running an installer', () => {
+test.skipIf(process.platform !== 'win32')('checks both installer identities and retained profiles in PowerShell without running installers', () => {
   const source = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
   const validate = source.match(/function Resolve-PreviousPackage \{[\s\S]*?^\}/m)?.[0]
-  if (!validate) throw Error('Missing Resolve-PreviousPackage')
+  const profile = source.match(/function Assert-PreviousVersionProfile \{[\s\S]*?^\}/m)?.[0]
+  if (!validate || !profile) throw Error('Missing upgrade validation functions')
+  const { name, storageName, appId } = JSON.parse(readFileSync('brand/product.json', 'utf8'))
+  const brand = JSON.stringify({ name, storageName, appId }).replaceAll("'", "''")
   const script = `
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 ${validate}
+${profile}
+function Write-SmokeDiagnostic {}
+function Assert-Rejected([scriptblock]$Action, [string]$Reason) {
+  try { & $Action } catch {
+    if ($_.Exception.Message -notlike $Reason) { throw }
+    return
+  }
+  throw "Expected rejection: $Reason for $Action"
+}
+$productIdentity = '${brand}' | ConvertFrom-Json
+$localAppData = $env:TEMP
+$profileDir = Join-Path $localAppData $productIdentity.storageName
+New-Item -ItemType Directory -Path $profileDir | Out-Null
+$marker = Join-Path $profileDir 'app.json'
+$sentinel = Join-Path $profileDir 'previous-version.json'
+$unknownJson = '{"nested":{"retain":true,"values":[0,false,"中文",null]}}'
 foreach ($architecture in @('arm64', 'x64')) {
   $other = if ($architecture -eq 'arm64') { 'x64' } else { 'arm64' }
   foreach ($source in @('EchoFlow-Code-0.7.7', 'EchoFlow-AgentMates-1.9.0')) {
@@ -148,25 +170,78 @@ foreach ($architecture in @('arm64', 'x64')) {
     $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
     $candidate = 'a' * 64
     $result = Resolve-PreviousPackage $file $digest $candidate '1.10.0' $architecture
-    if ($result.legacy -ne ($source -eq 'EchoFlow-Code-0.7.7')) { throw 'Wrong product identity' }
-    foreach ($case in @('wrong-arch', 'same-version', 'downgrade', 'wrong-digest', 'missing-candidate')) {
-      $rejected = $false
-      try {
-        switch ($case) {
-          'wrong-arch' { Resolve-PreviousPackage $file $digest $candidate '1.10.0' $other }
-          'same-version' { Resolve-PreviousPackage $file $digest $candidate $result.version $architecture }
-          'downgrade' { Resolve-PreviousPackage $file $digest $candidate '0.1.0' $architecture }
-          'wrong-digest' { Resolve-PreviousPackage $file ('b' * 64) $candidate '1.10.0' $architecture }
-          'missing-candidate' { Resolve-PreviousPackage $file $digest '' '1.10.0' $architecture }
-        }
-      } catch { $rejected = $true }
-      if (-not $rejected) { throw "Unexpected acceptance of $case" }
+    $legacy = $source -eq 'EchoFlow-Code-0.7.7'
+    $previousVersion = if ($legacy) { '0.7.7' } else { '1.9.0' }
+    if ($result.legacy -ne $legacy -or $result.version -cne $previousVersion -or
+        $result.name -cne [IO.Path]::GetFileName($file) -or $result.sha256 -cne $digest.ToLowerInvariant()) {
+      throw 'Wrong product identity, version or digest'
     }
+    $wrongBrand = if ($legacy) { 'EchoFlow-AgentMates' } else { 'EchoFlow-Code' }
+    $wrongFile = Join-Path $env:TEMP "$wrongBrand-$previousVersion-win-$architecture.exe"
+    [IO.File]::WriteAllText($wrongFile, 'fixture')
+    Assert-Rejected { Resolve-PreviousPackage $wrongFile $digest $candidate '1.10.0' $architecture } 'Expected an earlier supported*'
+    Assert-Rejected { Resolve-PreviousPackage $file $digest $digest '1.10.0' $architecture } 'Direct upgrade requires distinct*'
+    Assert-Rejected { Resolve-PreviousPackage $file $digest $candidate '1.10.0' $other } '*architecture mismatch'
+    Assert-Rejected { Resolve-PreviousPackage $file $digest $candidate $previousVersion $architecture } 'Expected an earlier supported*'
+    Assert-Rejected { Resolve-PreviousPackage $file $digest $candidate '0.1.0' $architecture } 'Expected an earlier supported*'
+    Assert-Rejected { Resolve-PreviousPackage $file ('b' * 64) $candidate '1.10.0' $architecture } 'Direct upgrade requires distinct*'
+    Assert-Rejected { Resolve-PreviousPackage $file $digest '' '1.10.0' $architecture } 'Direct upgrade requires distinct*'
+    $old = @{ name = 'EchoFlow Code'; appId = 'com.echoflow.code.desktop' }
+    $current = @{ name = 'EchoFlow AgentMates'; appId = 'com.echoflow.agentmates.desktop' }
+    $previousIdentity = if ($result.legacy) { $old } else { $productIdentity }
+    [IO.File]::WriteAllText($sentinel, $previousVersion)
+    $before = (Get-FileHash -Algorithm SHA256 -LiteralPath $sentinel).Hash
+    $expected = if ($legacy) { $old } else { $current }
+    $saved = @{ owner = $expected.name; appId = $expected.appId; schemaVersion = 1;
+      previousVersion = $result.version; unknown = ($unknownJson | ConvertFrom-Json) }
+    function Save-Marker {
+      [IO.File]::WriteAllText($marker, (ConvertTo-Json -InputObject $saved -Depth 8 -Compress))
+    }
+    Save-Marker
+    Assert-PreviousVersionProfile -Stage upgrade -Original
+    $otherIdentity = if ($legacy) { $current } else { $old }
+    $saved.owner = $otherIdentity.name
+    $saved.appId = $otherIdentity.appId
+    Save-Marker
+    Assert-Rejected { Assert-PreviousVersionProfile -Stage upgrade -Original } '*lost or split*'
+    $saved.owner = $current.name
+    $saved.appId = $current.appId
+    Save-Marker
+    foreach ($stage in @('startup', 'relaunch', 'uninstall')) {
+      Assert-PreviousVersionProfile -Stage $stage
+    }
+    $invalid = @{
+      owner = $old.name; appId = $old.appId; previousVersion = '1.10.0'; schemaVersion = '1'
+      unknown = @{ nested = @{ retain = $true; values = @(0, $true, '中文', $null) } }
+    }
+    foreach ($key in $invalid.Keys) {
+      $original = $saved[$key]
+      $saved[$key] = $invalid[$key]
+      Save-Marker
+      Assert-Rejected { Assert-PreviousVersionProfile -Stage $key } '*lost or split*'
+      $saved[$key] = $original
+    }
+    foreach ($key in @('unknown', 'owner', 'appId', 'previousVersion')) {
+      $original = $saved[$key]
+      $saved[$key] = @($original)
+      Save-Marker
+      Assert-Rejected { Assert-PreviousVersionProfile -Stage "array-$key" } '*lost or split*'
+      $saved[$key] = $original
+    }
+    Save-Marker
+    $split = Join-Path $localAppData $productIdentity.name
+    New-Item -ItemType Directory -Path $split | Out-Null
+    Assert-Rejected { Assert-PreviousVersionProfile -Stage split } '*lost or split*'
+    Remove-Item -LiteralPath $split
+    [IO.File]::WriteAllText($sentinel, 'changed')
+    Assert-Rejected { Assert-PreviousVersionProfile -Stage sentinel } '*lost or split*'
   }
-}`
+}
+Write-Output 'verified both profiles on x64 and arm64'`
   const result = Bun.spawnSync(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand',
     Buffer.from(script, 'utf16le').toString('base64')], { env: createSandboxedTestEnvironment(bundle), timeout: 15000 })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(result.stdout.toString()).toContain('verified both profiles on x64 and arm64')
 })
 
 test('checks the flat bundle through the offline CLI and rejects modified blockmaps', () => {
@@ -185,15 +260,37 @@ test('checks the flat bundle through the offline CLI and rejects modified blockm
   expect(run().exitCode).toBe(1)
 })
 
-for (const [arch, previous, product] of [['x64', '0.7.7', 'EchoFlow-Code'], ['arm64', '1.9.0', 'EchoFlow-AgentMates']] as const) {
+test('rejects a forged 0.7.7 receipt even when it matches the fake installer, then rejects the bytes alone', async () => {
+  const config = { ...fixture(), phase: 'windows-inputs', arch: 'x64' } as const
+  const original = upgradePackages('win32', config.arch)
+  const path = join(evidence, 'previous.json')
+  const receiptBytes = readFileSync(path)
+  const forged = JSON.parse(receiptBytes.toString())
+  const fake = 'not the original installer'
+  forged.assets.find((entry: { name: string }) => entry.name === original.previous).digest = 'sha256:' + hash(fake)
+  const directory = join(bundle, 'windows-x64-inputs')
+  const oldDirectory = join(bundle, 'windows-x64-previous')
+  mkdirSync(directory)
+  mkdirSync(oldDirectory)
+  const candidate = prefix + 'win-x64.exe'
+  writeFileSync(join(directory, candidate), candidate)
+  writeFileSync(join(oldDirectory, original.previous), fake)
+  writeFileSync(path, JSON.stringify(forged))
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Original installer digest mismatch')
+  writeFileSync(path, receiptBytes)
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('SHA-256 mismatch for ' + original.previous)
+})
+
+for (const arch of ['x64', 'arm64'] as const) {
   test('prepares verified ' + arch + ' Windows smoke inputs without running installers', async () => {
+    const previous = '1.9.0'
     const config = { ...fixture('signed', previous), phase: 'windows-inputs', arch }
     const directory = join(bundle, 'windows-' + arch + '-inputs')
     const oldDirectory = join(bundle, 'windows-' + arch + '-previous')
     mkdirSync(directory)
     mkdirSync(oldDirectory)
     const suffix = 'win-' + arch + '.exe'
-    const original = product + '-' + previous + '-' + suffix
+    const original = 'EchoFlow-AgentMates-' + previous + '-' + suffix
     const oldPath = join(oldDirectory, original)
     const current = join(directory, prefix + suffix)
     writeFileSync(current, prefix + suffix)
@@ -221,6 +318,21 @@ for (const [arch, previous, product] of [['x64', '0.7.7', 'EchoFlow-Code'], ['ar
     await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Unexpected')
   })
 }
+
+test('requires ordinary-user Windows upgrade evidence tied to the original installer', async () => {
+  const config = fixture()
+  const path = join(evidence, 'windows-x64', 'result.json')
+  const report = JSON.parse(readFileSync(path, 'utf8').trim())
+  const upgrade = report.checks['previous-version-upgrade']
+  for (const change of [{ standardUser: false }, { launches: 1 }, { sentinelSha256: undefined }]) {
+    report.checks['previous-version-upgrade'] = { ...upgrade, ...change }
+    writeFileSync(path, JSON.stringify(report))
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('previous-version-upgrade')
+  }
+  report.checks['previous-version-upgrade'] = { ...upgrade, source: { ...upgrade.source, sha256: hash('wrong') } }
+  writeFileSync(path, JSON.stringify(report))
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Windows installer report mismatch')
+})
 
 test('checks both Windows smoke receipts and rejects non-native and incomplete inventory', async () => {
   const config = fixture()

@@ -170,7 +170,7 @@ if ($PreviousInstaller -and -not (Test-Path -LiteralPath $rootDependencies -Path
   $activeCheck = 'native-helper-regressions'
   Push-Location (Join-Path $PSScriptRoot '..\..')
   try {
-    & bun test ./scripts/pr/windows-installer-process-check.test.ts ./scripts/pr/windows-installer-recovery.test.ts ./scripts/refresh-windows-update-metadata.test.ts
+    & bun test ./scripts/pr/windows-installer-process-check.test.ts ./scripts/pr/windows-installer-recovery.test.ts ./scripts/pr/windows-installer-upgrade.test.ts ./scripts/refresh-windows-update-metadata.test.ts
     if ($LASTEXITCODE -ne 0) { throw 'Native installer helper write or recovery regression failed.' }
   } finally {
     Pop-Location
@@ -707,10 +707,11 @@ function Assert-PreviousVersionProfile {
 
   $saved = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
   $identity = if ($Original) { $previousIdentity } else { $productIdentity }
-  if ($saved.owner -cne $identity.name -or $saved.appId -cne $identity.appId -or
+  if ($saved.owner -isnot [string] -or $saved.owner -cne $identity.name -or
+      $saved.appId -isnot [string] -or $saved.appId -cne $identity.appId -or
       ($saved.schemaVersion -isnot [int] -and $saved.schemaVersion -isnot [long]) -or
-      $saved.schemaVersion -ne 1 -or $saved.previousVersion -cne $previousVersion -or
-      ($saved.unknown | ConvertTo-Json -Depth 8 -Compress) -cne $unknownJson -or
+      $saved.schemaVersion -ne 1 -or $saved.previousVersion -isnot [string] -or $saved.previousVersion -cne $previousVersion -or
+      (ConvertTo-Json -InputObject $saved.unknown -Depth 8 -Compress) -cne $unknownJson -or
       (Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -ne $before -or
       (Test-Path -LiteralPath (Join-Path $localAppData $productIdentity.name))) {
     throw "Direct v$previousVersion upgrade lost or split the original profile on $Stage"
