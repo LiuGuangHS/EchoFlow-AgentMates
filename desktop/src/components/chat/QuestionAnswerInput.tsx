@@ -22,6 +22,7 @@ type Props = {
   selected: boolean
   images: ComposerAttachment[]
   allowImages: boolean
+  inlineImages?: boolean
   composing: MutableRefObject<boolean>
   onChange: (value: string) => void
   onAppend: (images: ComposerAttachment[]) => void
@@ -73,7 +74,7 @@ function QuestionDictation({ text, contextKey, onChange, onSubmit, onActivity, f
 
 export function QuestionAnswerInput({
   text, disabled, active, selected, images, allowImages, composing, onChange, onAppend, onRemove,
-  contextKey, onSubmit, onReading, onActivity,
+  contextKey, onSubmit, onReading, onActivity, inlineImages,
 }: Props) {
   const id = useId()
   const t = useTranslation()
@@ -100,10 +101,11 @@ export function QuestionAnswerInput({
   function addFiles(files: File[]) {
     if (!canAttach) return
     const accepted = files.filter(file => /^image\/(?:jpeg|png|gif|webp)$/i.test(file.type))
+    if (inlineImages && files.length !== accepted.length) failed()
     if (!accepted.length) return
     onActivity()
     onReading(1)
-    void filesToComposerAttachments(accepted).then(append).catch(failed).finally(() => onReading(-1))
+    void filesToComposerAttachments(accepted, inlineImages).then(append).catch(failed).finally(() => onReading(-1))
   }
 
   return <div ref={panelRef} className="mt-2.5"

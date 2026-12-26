@@ -5,7 +5,11 @@ import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
 import { ELECTRON_EVENT_CHANNELS } from '../ipc/channels'
 import { hideWindowSafely, toggleWindowFullScreen } from './windows'
 
-export type NativeMenuDestination = 'about' | 'settings' | 'mobile-connection'
+export type NativeMenuDestination = 'about' | 'settings' | 'mobile-connection' | 'quota'
+
+export const quotaLabels: Record<Locale, string> = {
+  en: 'Provider quota', zh: '服务商额度', 'zh-TW': '服務商額度', jp: 'プロバイダーの利用枠', kr: '공급자 사용 한도',
+}
 
 export function createNativeMenuNavigation(show: () => void, notify: () => void) {
   let pending: NativeMenuDestination | null = null
@@ -104,6 +108,7 @@ export function buildApplicationMenuTemplate(
           { label: text.about.replace('{app}', appName), click: () => onNavigate('about') },
           { type: 'separator' },
           { label: text.settings, accelerator: 'CmdOrCtrl+,', click: () => onNavigate('settings') },
+          { label: quotaLabels[locale], click: () => onNavigate('quota') },
           { type: 'separator' },
           { role: 'services', label: text.services },
           { type: 'separator' },
@@ -118,6 +123,7 @@ export function buildApplicationMenuTemplate(
         label: text.file,
         submenu: [
           { label: text.settings, accelerator: 'Ctrl+,', click: () => onNavigate('settings') },
+          { label: quotaLabels[locale], click: () => onNavigate('quota') },
           { type: 'separator' },
           quit,
         ],

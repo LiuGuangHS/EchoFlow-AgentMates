@@ -1,4 +1,7 @@
 import { join } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
+import { delegationWorktrees, requireDelegationWorktree } from './sessionDelegationWorktrees.js'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { listLeadTeamMemberIdentities } from '../../utils/swarm/teamHelpers.js'
 import { sessionService } from './sessionService.js'
@@ -8,7 +11,7 @@ import { conversationService, ControlRequestOutcomeUnknownError } from './conver
 import { getRepositoryContext } from './repositoryLaunchService.js'
 import { SessionCollaborationService } from './sessionCollaborationService.js'
 import { registerSessionTurnAdmissionGuard, observeSessionTurns, type SessionTurnEvent } from './sessionTurnEvents.js'
-import { getSessionTurnState, isSessionTurnStopped, stopSessionTurn, submitSessionTurn, sendToSession } from '../ws/handler.js'
+import { getSessionTurnState, isSessionTurnStopped, listLiveSessionActivity, stopSessionTurn, submitSessionTurn, sendToSession } from '../ws/handler.js'
 import { listSessionModels, resolveSessionRuntime, validateSessionRuntime, type SessionRuntimeInput } from './sessionModelCatalog.js'
 import { matchesDelegationUserInstruction } from './sessionDelegationEvidence.js'
 import { applyCollaborationRuntime, stopCollaborationRuntime, getCollaborationRuntime } from '../ws/handler.js'
@@ -24,6 +27,25 @@ export async function resolveCollaborationRuntime(callerSessionId: string, input
 
 const searchService = new SearchService()
 const settingsService = new SettingsService()
+
+async function prepareSession(sessionId: string, workDir: string, customTitle: string, selection: SessionRuntimeSelection, permissionMode?: string) {
+  await sessionService.appendSessionMetadata(sessionId, {
+    workDir, customTitle, ...(permissionMode && { permissionMode }), runtimeProviderId: selection.providerId,
+    runtimeModelId: selection.modelId, effortLevel: selection.effortLevel, openAIFastMode: selection.openAIFastMode ?? false,
+  })
+}
+
+async function worktrees(callerSessionId: string, selected?: string, proposedDir?: string) {
+  const source = conversationService.getSessionWorkDir(callerSessionId) || await sessionService.getSessionWorkDir(callerSessionId)
+  if (!source) throw ApiError.notFound('Source session working directory not found')
+  const active = new Set([...conversationService.getActiveSessions(), ...listLiveSessionActivity({ includeTeamWorkers: true }).map(item => item.id)])
+  const occupied = await Promise.all([...active].map(async id => {
+    const directory = conversationService.getSessionWorkDir(id) || await sessionService.getSessionWorkDir(id)
+    if (!directory) throw ApiError.conflict('Cannot verify active session directories')
+    return realpath(directory).catch(() => directory)
+  }))
+  return delegationWorktrees(source, occupied, selected, proposedDir)
+}
 
 let endpoint = { serverHost: '127.0.0.1', serverPort: 0 }
 type CollaborationOwner = { path: string; service: SessionCollaborationService; ready: Promise<void>; loaded: boolean; recovery?: Promise<void>; recovering: boolean }
@@ -141,23 +163,31 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           return titles
         },
         teamMemberIdentities: listLeadTeamMemberIdentities,
+        worktrees,
+        async prepareReusedSession(sessionId, path, title, runtime) {
+          if (await sessionService.getSessionWorkDir(sessionId) !== path) throw ApiError.conflict('Session workspace changed')
+          await prepareSession(sessionId, path, title, runtime)
+        },
         async create(callerSessionId, input) {
           const workDir = input.workDir ?? await sessionService.getSessionWorkDir(callerSessionId)
           if (!workDir) throw new ApiError(409, 'The source session working directory is unavailable', 'SESSION_WORKSPACE_UNAVAILABLE')
           // Inherit permissions independently of model selection: a removed parent
           // provider must not block a valid replacement chosen for this child.
-          const [repository, source] = await Promise.all([getRepositoryContext(workDir), sessionService.getSessionLaunchInfo(callerSessionId)])
+          const [repository, source] = await Promise.all([
+            input.worktreePath ? undefined : getRepositoryContext(workDir),
+            sessionService.getSessionLaunchInfo(callerSessionId),
+          ])
           const permissionMode = source?.permissionMode ?? await settingsService.getPermissionMode()
-          if (repository.state !== 'ok' && repository.state !== 'not_git_repo') throw new ApiError(400, `Cannot resolve the target repository (${repository.state}); no session was created`, 'SESSION_REPOSITORY_UNAVAILABLE')
+          if (repository && repository.state !== 'ok' && repository.state !== 'not_git_repo') throw new ApiError(400, `Cannot resolve the target repository (${repository.state}); no session was created`, 'SESSION_REPOSITORY_UNAVAILABLE')
           const selection = input.runtime
             ? await validateSessionRuntime(input.runtime)
             : await resolveCollaborationRuntime(callerSessionId, input)
-          const created = await sessionService.createSession(workDir, repository.state === 'ok' ? { worktree: true } : undefined, permissionMode)
-          await sessionService.appendSessionMetadata(created.sessionId, {
-            workDir: created.workDir, customTitle: input.title ?? input.prompt.slice(0, 80),
-            permissionMode, runtimeProviderId: selection.providerId,
-            runtimeModelId: selection.modelId, effortLevel: selection.effortLevel, openAIFastMode: selection.openAIFastMode ?? false,
-          })
+          if (input.worktreePath) {
+            const candidates = await worktrees(callerSessionId, input.worktreePath, input.workDir)
+            requireDelegationWorktree(candidates, input.worktreePath, input.worktreeRevision)
+          }
+          const created = await sessionService.createSession(input.worktreePath ?? workDir, repository?.state === 'ok' ? { worktree: true } : undefined, permissionMode)
+          if (!input.worktreePath) await prepareSession(created.sessionId, created.workDir, input.title ?? input.prompt.slice(0, 80), selection, permissionMode)
           return created
         },
       },

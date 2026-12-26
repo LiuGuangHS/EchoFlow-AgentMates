@@ -1,4 +1,5 @@
 import { accessSync, constants, statSync } from 'node:fs'
+import { access, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -16,10 +17,6 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 
 export function resolveAgentDesktopBinary(options: AgentDesktopBinaryOptions = {}): string | null {
   const platform = options.platform ?? process.platform
-  const arch = options.arch ?? process.arch
-  const file = platform === 'win32' ? 'agent-desktop.exe' : 'agent-desktop'
-  const appRoot = options.appRoot ?? process.env.CLAUDE_APP_ROOT
-  const resources = options.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
   const exists = options.exists ?? ((candidate: string) => {
     try {
       const info = statSync(candidate)
@@ -30,8 +27,36 @@ export function resolveAgentDesktopBinary(options: AgentDesktopBinaryOptions = {
       return false
     }
   })
-  if (options.binaryPath) return exists(options.binaryPath) ? path.resolve(options.binaryPath) : null
+  const match = binaryCandidates(options).find(exists)
+  return match && options.binaryPath ? path.resolve(match) : match ?? null
+}
 
+export async function resolveStatusBinary(options: AgentDesktopBinaryOptions, signal?: AbortSignal): Promise<string | null> {
+  const platform = options.platform ?? process.platform
+  for (const candidate of binaryCandidates(options)) {
+    signal?.throwIfAborted()
+    if (options.exists) {
+      if (!options.exists(candidate)) continue
+    } else {
+      try {
+        if (!(await stat(candidate)).isFile()) continue
+        await access(candidate, platform === 'win32' ? constants.F_OK : constants.X_OK)
+      } catch {
+        continue
+      }
+    }
+    return options.binaryPath ? path.resolve(candidate) : candidate
+  }
+  return null
+}
+
+function binaryCandidates(options: AgentDesktopBinaryOptions): string[] {
+  if (options.binaryPath) return [options.binaryPath]
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  const file = platform === 'win32' ? 'agent-desktop.exe' : 'agent-desktop'
+  const appRoot = options.appRoot ?? process.env.CLAUDE_APP_ROOT
+  const resources = options.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
   const candidates: string[] = []
   if (appRoot) {
     const unpacked = appRoot.replace(/\.asar(?=$|[/\\])/, '.asar.unpacked')
@@ -56,8 +81,5 @@ export function resolveAgentDesktopBinary(options: AgentDesktopBinaryOptions = {
       candidates.push(path.join(target, profile, file))
     }
   }
-  for (const candidate of candidates) {
-    if (exists(candidate)) return candidate
-  }
-  return null
+  return candidates
 }

@@ -29,8 +29,17 @@ async function readPowerTeamReviews() {
   return listTeamPlansAwaitingReview()
 }
 
+let pendingSnapshot: Promise<PowerActivitySnapshot> | undefined
+
+export function getPowerActivitySnapshot(): Promise<PowerActivitySnapshot> {
+  pendingSnapshot ??= readPowerActivitySnapshot().finally(() => {
+    pendingSnapshot = undefined
+  })
+  return pendingSnapshot
+}
+
 /** Read live authority last; any producer change during disk reads invalidates idle. */
-export async function getPowerActivitySnapshot(): Promise<PowerActivitySnapshot> {
+async function readPowerActivitySnapshot(): Promise<PowerActivitySnapshot> {
   const before = powerActivityClock.read(false).revision
   const [reviews, teamWork] = await Promise.all([
     readPowerTeamReviews(),

@@ -2,7 +2,7 @@ import path from 'node:path'
 import { findAntigravityExecutable } from './runtimeDiscovery'
 import { randomBytes } from 'node:crypto'
 import { resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
-import { getConfiguredAdapterPlatforms } from '../../../adapters/common/config'
+import { getConfiguredAdapterPlatforms, type AdapterPlatform } from '../../../adapters/common/config'
 import { countExternalMigrationProcesses } from '../../../src/server/migrationInventory'
 import {
   ADAPTER_FLAGS,
@@ -28,6 +28,7 @@ import {
   withSystemProxyErrorEnv,
   windowsPowerShellOverride,
   writeLastServerPort,
+  type AdapterFlag,
   type SidecarChild,
 } from './sidecarManager'
 import { readDesktopTerminalConfig, resolveDesktopTerminalShell } from './terminal'
@@ -90,7 +91,6 @@ const SERVER_FORCE_EXIT_TIMEOUT_MS = 500
 
 type ServerStartState = {
   child: SidecarChild
-  adapterChildren: SidecarChild[]
   childStopped: boolean
   readonly port: number
   readonly url: string
@@ -104,8 +104,13 @@ type ServerStartState = {
 type ActiveServer = {
   url: string
   child: SidecarChild
-  adapterChildren: SidecarChild[]
+  reconnects: Map<AdapterFlag, Promise<void>>
   startedAt: number
+}
+
+type AdapterProcess = {
+  child: SidecarChild
+  stopping: boolean
 }
 
 type ServerStartInput = {
@@ -127,7 +132,6 @@ function createServerStartState(input: ServerStartInput): ServerStartState {
   void failurePromise.catch(() => undefined)
   return {
     child: input.child,
-    adapterChildren: [],
     childStopped: false,
     port: input.port,
     url: input.url,
@@ -163,7 +167,7 @@ export class ElectronServerRuntime {
   private sidecarEnvPromise: Promise<NodeJS.ProcessEnv> | null = null
   private systemProxyBridge: SystemProxyBridgeLike | null = null
   private server: ActiveServer | null = null
-  private adapters: SidecarChild[] = []
+  private readonly adapters = new Map<AdapterFlag, AdapterProcess>()
   private startupError: string | null = null
   private restartAfterExit = false
   private automaticRestartAttempts = 0
@@ -249,8 +253,12 @@ export class ElectronServerRuntime {
   }
 
   getOwnedProcessIds(): number[] {
-    return [this.server?.child, this.startingServer?.child, ...this.adapters]
+    return [this.server?.child, this.startingServer?.child, ...this.adapterChildren()]
       .map(child => child?.pid).filter((pid): pid is number => typeof pid === 'number' && pid > 0)
+  }
+
+  private adapterChildren() {
+    return [...this.adapters.values()].map(adapter => adapter.child)
   }
 
   async getMigrationPreview(): Promise<{ activeTasks: number; externalProcesses: number }> {
@@ -270,7 +278,7 @@ export class ElectronServerRuntime {
     if (result.activated !== true) throw new Error('Migration runtime activation failed')
     deleteEnvWithLegacy(this.baseEnv, 'MIGRATION_VALIDATION')
     this.sidecarEnvPromise = null
-    if (this.server) await this.startAdaptersSidecars(this.server.url, undefined, this.server)
+    if (this.server) await this.startAdaptersSidecars(this.server)
   }
 
   quiesceForMigration(): Promise<void> {
@@ -286,14 +294,13 @@ export class ElectronServerRuntime {
     const server = this.server!
     const result = await this.requestMigrationControl('quiesce', 'POST', server.url)
     if (result.quiesced !== true) throw new Error('Server did not confirm safe migration shutdown')
-    await Promise.all([...server.adapterChildren].map(child => quiesceAdapterForMigration(child, this.localAccessToken, () => this.inactiveAdapters.has(child))))
+    await Promise.all(this.adapterChildren().map(child => quiesceAdapterForMigration(child, this.localAccessToken, () => this.inactiveAdapters.has(child))))
     const exited = waitForSidecarExit(server.child, SERVER_SHUTDOWN_TIMEOUT_MS)
     // Clear ownership before termination so exit listeners cannot restart the server.
     this.onServerUnavailable?.()
     ++this.lifecycleGeneration
     this.server = null
-    this.adapters = []
-    server.adapterChildren.splice(0)
+    this.adapters.clear()
     this.deps.killSidecar(server.child, process.platform === 'win32')
     if (!await exited) throw new Error('Server process did not exit after migration shutdown')
     this.migrationQuiesced = true
@@ -304,9 +311,9 @@ export class ElectronServerRuntime {
     if (this.migrationActive && this.server) {
       const result = await this.requestMigrationControl('recover', 'POST')
       if (result.quiesced !== true) throw new Error('Source runtime did not confirm safe recovery shutdown')
-      await Promise.all([...this.server.adapterChildren].map(child => quiesceAdapterForMigration(child, this.localAccessToken, () => this.inactiveAdapters.has(child))))
+      await Promise.all(this.adapterChildren().map(child => quiesceAdapterForMigration(child, this.localAccessToken, () => this.inactiveAdapters.has(child))))
     }
-    if (this.server || this.startingServer || this.adapters.length > 0) await this.stopAllAndWait()
+    if (this.server || this.startingServer || this.adapters.size > 0) await this.stopAllAndWait()
     this.migrationActive = false
     this.migrationQuiescence = null
     this.migrationQuiesced = false
@@ -330,9 +337,26 @@ export class ElectronServerRuntime {
     return result
   }
 
+  reconnectAdapterSidecar(platform: AdapterPlatform): Promise<void> {
+    if (this.migrationActive || readEnvWithLegacy(this.baseEnv, 'MIGRATION_VALIDATION') === '1') return Promise.reject(new Error('Data migration is in progress'))
+    const server = this.server
+    if (!server || this.startingServer) return Promise.reject(new Error('Server is unavailable'))
+    if (this.adapterRestartPromise) return Promise.reject(new Error('IM restart in progress'))
+    const flag = ADAPTER_FLAGS.find(item => item.slice(2) === platform)
+    if (!flag) return Promise.reject(new Error('Invalid IM platform'))
+    const pending = server.reconnects.get(flag)
+    if (pending) return pending
+    const operation = this.startAdaptersSidecars(server, { only: flag }).finally(() => {
+      server.reconnects.delete(flag)
+    })
+    server.reconnects.set(flag, operation)
+    return operation
+  }
+
   restartAdaptersSidecars(): Promise<void> {
     if (this.migrationActive || readEnvWithLegacy(this.baseEnv, 'MIGRATION_VALIDATION') === '1') return Promise.reject(new Error('Data migration is in progress'))
     if (this.adapterRestartPromise) return this.adapterRestartPromise
+    if (this.server?.reconnects.size) return Promise.reject(new Error('IM reconnect in progress'))
     const operation = this.restartAdaptersSidecarsOnce()
     const tracked = operation.finally(() => {
       if (this.adapterRestartPromise === tracked) this.adapterRestartPromise = null
@@ -343,14 +367,15 @@ export class ElectronServerRuntime {
 
   private async restartAdaptersSidecarsOnce(): Promise<void> {
     // A cold start already reads the current configuration and starts its own adapters.
+    if (this.startPromise) {
+      await this.startPromise
+      return
+    }
     if (!this.server) {
       await this.getServerUrl()
       return
     }
-    const serverUrl = await this.getServerUrl()
-    const server = this.server
-    if (!server || server.url !== serverUrl) return
-    await this.startAdaptersSidecars(serverUrl, undefined, server)
+    await this.startAdaptersSidecars(this.server)
   }
 
   stopAll(sync = false) {
@@ -360,7 +385,6 @@ export class ElectronServerRuntime {
     const starting = this.startingServer
     if (starting) {
       this.startingServer = null
-      this.stopAdaptersForStart(starting, sync)
       if (this.server?.child === starting.child) this.server = null
       starting.fail(new Error('server startup stopped'))
       if (!starting.childStopped) {
@@ -378,7 +402,7 @@ export class ElectronServerRuntime {
 
   async stopAllAndWait(timeoutMs = SERVER_SHUTDOWN_TIMEOUT_MS): Promise<void> {
     const serverChildren = new Set<SidecarChild>()
-    for (const child of this.adapters) serverChildren.add(child)
+    for (const child of this.adapterChildren()) serverChildren.add(child)
     if (this.startingServer) serverChildren.add(this.startingServer.child)
     if (this.server) serverChildren.add(this.server.child)
     const exitWaits = new Map(
@@ -481,15 +505,14 @@ export class ElectronServerRuntime {
       this.server = {
         url,
         child,
-        adapterChildren: startState.adapterChildren,
+        reconnects: new Map(),
         startedAt: this.deps.now(),
       }
       const activeServer = this.server
       this.startupError = null
-      this.stopAdaptersSidecars()
       if (readEnvWithLegacy(this.baseEnv, 'MIGRATION_VALIDATION') !== '1') {
         await Promise.race([
-          this.startAdaptersSidecars(url, startState, activeServer),
+          this.startAdaptersSidecars(activeServer, { startState }),
           startState.failurePromise,
         ])
       }
@@ -507,7 +530,7 @@ export class ElectronServerRuntime {
         // Published, but adapter startup failed. Keep the previous contract of
         // tearing down rather than advertising a URL without its adapters.
         this.server = null
-        this.stopAdaptersForStart(startState)
+        this.stopAdaptersSidecars()
         if (!startState.childStopped) {
           startState.childStopped = true
           this.deps.killSidecar(child)
@@ -515,7 +538,6 @@ export class ElectronServerRuntime {
         if (this.startingServer === startState) this.startingServer = null
       } else if (!this.hasReusablePendingStart()) {
         if (this.startingServer === startState) this.startingServer = null
-        this.stopAdaptersForStart(startState)
       }
       const message = error instanceof Error ? error.message : String(error)
       this.deps.appendHostDiagnostic(this.diagnosticsFile, `[claude-server] [startup-error] ${message}`)
@@ -528,22 +550,7 @@ export class ElectronServerRuntime {
     if (generation !== this.lifecycleGeneration) throw new Error('server startup stopped')
   }
 
-  private async startAdaptersSidecars(
-    serverUrl: string,
-    startState?: ServerStartState,
-    activeServer?: ActiveServer,
-  ): Promise<void> {
-    const baseEnv: NodeJS.ProcessEnv = { ...this.withLocalAccessToken(await this.resolveSidecarBaseEnv()), ECHOFLOW_MIGRATION_CONTROL: '1' }
-    const bridgeUrl = readEnvWithLegacy(baseEnv, 'SYSTEM_PROXY_URL')
-    const env = bridgeUrl
-      ? withAdapterProxyBridgeEnv(baseEnv, bridgeUrl)
-      : baseEnv
-    const isCurrentGeneration = () => {
-      if (startState?.failure || this.migrationActive) return false
-      if (activeServer && this.server !== activeServer) return false
-      return true
-    }
-    if (!isCurrentGeneration()) return
+  private configuredAdapters(env: NodeJS.ProcessEnv, startup: boolean, only?: AdapterFlag): Set<string> {
     let configured: Set<string>
     try {
       configured = new Set(getConfiguredAdapterPlatforms({ configDir: env.CLAUDE_CONFIG_DIR, env }))
@@ -552,45 +559,92 @@ export class ElectronServerRuntime {
       this.deps.appendHostDiagnostic(this.diagnosticsFile, `[claude-adapters] ${message}`)
       // Keep the settings UI reachable on first launch. An explicit reload
       // must report the failure and keep the previous generation alive.
-      if (startState) return
+      if (startup) return new Set()
       throw new Error(message)
     }
-    const ownedAdapters = startState?.adapterChildren
-      ?? activeServer?.adapterChildren
-    if (ownedAdapters?.length) this.stopAdapterChildren(ownedAdapters)
-    for (const flag of ADAPTER_FLAGS) {
+    if (only && !configured.has(only.slice(2))) throw new Error('IM platform is not configured')
+    return configured
+  }
+
+  private async startAdaptersSidecars(
+    server: ActiveServer,
+    { startState, only }: { startState?: ServerStartState; only?: AdapterFlag } = {},
+  ): Promise<void> {
+    const baseEnv: NodeJS.ProcessEnv = { ...this.withLocalAccessToken(await this.resolveSidecarBaseEnv()), ECHOFLOW_MIGRATION_CONTROL: '1' }
+    const bridgeUrl = readEnvWithLegacy(baseEnv, 'SYSTEM_PROXY_URL')
+    const env = bridgeUrl ? withAdapterProxyBridgeEnv(baseEnv, bridgeUrl) : baseEnv
+    const isCurrent = () => {
+      const current = this.server === server && !startState?.failure && !this.migrationActive
+      if (!current && only) throw new Error('Server is unavailable')
+      return current
+    }
+    if (!isCurrent()) return
+    let configured = this.configuredAdapters(env, !!startState, only)
+    const previous = [...this.adapters].filter(([flag]) => !only || flag === only)
+    if (!startState && previous.some(([, adapter]) => adapter.stopping)) throw new Error('Adapter stop unconfirmed')
+    if (previous.length) {
+      await Promise.all(previous.map(([flag, adapter]) => this.stopAdapterForRestart(flag, adapter)))
+      if (!isCurrent()) return
+      configured = this.configuredAdapters(env, !!startState, only)
+    }
+    const unconfirmed = previous.some(([flag, adapter]) => this.adapters.get(flag) === adapter)
+    for (const flag of only ? [only] : ADAPTER_FLAGS) {
       const label = flag.slice(2)
-      if (!configured.has(label)) continue
-      if (!isCurrentGeneration()) break
+      if (!configured.has(label) || this.adapters.has(flag)) continue
       try {
-        const child = this.deps.spawnSidecar(createAdapterPlan({
-          desktopRoot: this.desktopRoot,
-          appRoot: this.appRoot,
-          h5DistDir: this.h5DistDir,
-          serverUrl,
-          flag,
-          env,
-        }))
-        if (!isCurrentGeneration()) {
-          this.deps.killSidecar(child)
-          break
-        }
-        this.captureLogs(child, `claude-adapters:${label}`)
-        this.adapters.push(child)
-        ownedAdapters?.push(child)
+        this.spawnAdapter(server, flag, env)
       } catch (error) {
+        if (only) throw new Error(`Failed to start ${label} adapter`)
         console.error(`[desktop] failed to start ${label} adapter sidecar`, error)
       }
+      if (!isCurrent()) return
+    }
+    if (unconfirmed) {
+      if (!startState) throw new Error('Adapter stop unconfirmed')
+      this.deps.appendHostDiagnostic(this.diagnosticsFile, '[claude-adapters] Adapter stop unconfirmed')
+    }
+  }
+
+  private spawnAdapter(server: ActiveServer, flag: AdapterFlag, env: NodeJS.ProcessEnv) {
+    const child = this.deps.spawnSidecar(createAdapterPlan({
+      desktopRoot: this.desktopRoot,
+      appRoot: this.appRoot,
+      h5DistDir: this.h5DistDir,
+      serverUrl: server.url,
+      flag,
+      env,
+    }))
+    const adapter = { child, stopping: false }
+    this.adapters.set(flag, adapter)
+    const release = () => {
+      if (this.adapters.get(flag) === adapter) this.adapters.delete(flag)
+    }
+    this.captureLogs(child, `claude-adapters:${flag.slice(2)}`, undefined, release, () => {
+      if (child.pid == null && !adapter.stopping) release()
+    })
+    if (this.server !== server || this.migrationActive) this.stopAdapter(adapter)
+  }
+
+  private async stopAdapterForRestart(flag: AdapterFlag, adapter: AdapterProcess) {
+    this.stopAdapter(adapter)
+    if (!adapter.stopping || this.adapters.get(flag) !== adapter) return
+    const exited = await waitForSidecarExit(adapter.child, SERVER_SHUTDOWN_TIMEOUT_MS)
+    if (exited && this.adapters.get(flag) === adapter) this.adapters.delete(flag)
+  }
+
+  private stopAdapter(adapter: AdapterProcess, sync = false) {
+    if (adapter.stopping) return
+    adapter.stopping = true
+    try {
+      this.deps.killSidecar(adapter.child, sync)
+    } catch {
+      adapter.stopping = false
+      this.deps.appendHostDiagnostic(this.diagnosticsFile, '[claude-adapters] Failed to request adapter stop')
     }
   }
 
   private stopAdaptersSidecars(sync = false) {
-    const children = this.adapters.splice(0)
-    this.removeOwnedAdapters(this.server?.adapterChildren, children)
-    this.removeOwnedAdapters(this.startingServer?.adapterChildren, children)
-    for (const child of children) {
-      this.deps.killSidecar(child, sync)
-    }
+    for (const adapter of this.adapters.values()) this.stopAdapter(adapter, sync)
   }
 
   private withLocalAccessToken(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -606,17 +660,6 @@ export class ElectronServerRuntime {
       ECHOFLOW_PET_ACCESS_TOKEN: this.petAccessToken,
       ECHOFLOW_P2P_ENDPOINT_TOKEN: this.p2pEndpointToken,
     }
-  }
-
-  private removeOwnedAdapters(owned: SidecarChild[] | undefined, removed: SidecarChild[]) {
-    if (!owned?.length || !removed.length) return
-    const removedSet = new Set(removed)
-    const retained = owned.filter(child => !removedSet.has(child))
-    owned.splice(0, owned.length, ...retained)
-  }
-
-  private stopAdaptersForStart(startState: ServerStartState, sync = false) {
-    this.stopAdapterChildren(startState.adapterChildren, sync)
   }
 
   private captureLogs(
@@ -700,9 +743,8 @@ export class ElectronServerRuntime {
     this.onServerUnavailable?.()
     const failedServer = active ? this.server : null
     if (active) {
-      const adapterChildren = this.server!.adapterChildren
       this.server = null
-      this.stopAdapterChildren(adapterChildren)
+      this.stopAdaptersSidecars()
     }
     this.restartAfterExit = true
     this.startupError = formatStartupError(message, logs)
@@ -758,14 +800,6 @@ export class ElectronServerRuntime {
     this.restartBlockedUntil = 0
     this.automaticRestartAttempts = 0
     this.restartAfterExit = true
-  }
-
-  private stopAdapterChildren(children: SidecarChild[], sync = false) {
-    for (const child of children.splice(0)) {
-      const index = this.adapters.indexOf(child)
-      if (index >= 0) this.adapters.splice(index, 1)
-      this.deps.killSidecar(child, sync)
-    }
   }
 
   private async resolveSidecarBaseEnv(): Promise<NodeJS.ProcessEnv> {

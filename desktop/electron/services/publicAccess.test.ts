@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -62,9 +63,10 @@ function fixture(saved?: unknown) {
     stop,
     onExit(callback: (exit: CloudflareTunnelExit) => void) { exits.add(callback); return () => { exits.delete(callback) } },
   }))
-  const manager = new PublicAccessManager({ directory, backend: { request: request as never }, startTunnel })
+  const powerMonitor = new EventEmitter()
+  const manager = new PublicAccessManager({ directory, backend: { request: request as never }, startTunnel, powerMonitor })
   managers.push(manager)
-  return { directory, file, request, manager, startTunnel, stop, publishedRoutes,
+  return { directory, file, request, manager, startTunnel, stop, publishedRoutes, powerMonitor,
     reachable(value: boolean) { reachable = value }, proxy(value: string | null) { proxyUrl = value },
     routes(value: CloudflareTunnelRoute[] | null) { routes = value; for (const release of [...routeWaiters]) release() },
     exit() { for (const callback of [...exits]) callback({ code: 1, signal: null }) },
@@ -284,6 +286,38 @@ describe('Cloudflare gateway lifecycle', () => {
     expect(f.stop).not.toHaveBeenCalled()
   })
 
+  it('requires the manually selected host across restart and waits for its corrected route', async () => {
+    vi.useFakeTimers()
+    const original = fixture({ ...named, version: 6, extra: 'keep' })
+    await original.manager.configure({ ...named, requireCustomUrl: true })
+    const saved = JSON.parse(readFileSync(original.file, 'utf8'))
+    expect(saved).toMatchObject({ requireCustomUrl: true, extra: 'keep' })
+    const restored = fixture(saved)
+    const other = { ...gatewayRoute, hostname: 'other.example.test' }
+    restored.routes([other])
+    expect(await restored.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).toMatchObject({
+      phase: 'routing', error: 'route', publicUrl: null, requireCustomUrl: true,
+    })
+    expect(restored.request.mock.calls.map(([route]) => route)).toEqual(['/enable', '/network'])
+    restored.routes([other, gatewayRoute])
+    await advance(0)
+    expect(restored.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: named.customUrl, error: null })
+    expect(restored.request.mock.calls.filter(([route]) => route === '/origin')).toEqual([
+      ['/origin', 'PUT', { publicUrl: named.customUrl }],
+    ])
+    await restored.manager.configure(tokenOnly)
+    expect(JSON.parse(readFileSync(restored.file, 'utf8')).requireCustomUrl).toBeUndefined()
+    expect(await restored.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).toMatchObject({ publicUrl: 'https://other.example.test' })
+  })
+
+  it.each([tokenOnly, named])('retains legacy automatic and preferred address selection: $customUrl', async saved => {
+    const host = fixture({ version: 6, ...saved })
+    host.routes([{ ...gatewayRoute, hostname: 'other.example.test' }])
+    expect(await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).toMatchObject({
+      state: 'online', publicUrl: 'https://other.example.test',
+    })
+  })
+
   it('stops waiting for a route and closes the connector when the connection is turned off', async () => {
     vi.useFakeTimers()
     const f = fixture()
@@ -409,6 +443,169 @@ describe('Cloudflare gateway lifecycle', () => {
     expect(disposed).toBe(true)
     expect(f.stop).toHaveBeenCalledOnce()
     expect(f.manager.getStatus()).toMatchObject({ state: 'disabled', publicUrl: null })
+  })
+
+  it('checks immediately on resume, serializes probes and releases the listener on recovery', async () => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    host.request.mockClear()
+    let finish!: (value: { ok: boolean }) => void
+    host.request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await advance(29_000)
+    host.powerMonitor.emit('resume')
+    expect(host.request.mock.calls).toEqual([['/verify', 'POST']])
+    host.powerMonitor.emit('resume')
+    host.powerMonitor.emit('resume')
+    await advance(30_000)
+    expect(host.request).toHaveBeenCalledOnce()
+    host.reachable(false)
+    finish({ ok: false })
+    await advance(0)
+    expect(host.request.mock.calls.filter(([route]) => route === '/verify')).toHaveLength(2)
+    expect(host.manager.getStatus().state).toBe('reconnecting')
+    expect(host.powerMonitor.listenerCount('resume')).toBe(0)
+    host.reachable(true)
+    await advance(1000)
+    expect(host.powerMonitor.listenerCount('resume')).toBe(1)
+    await host.manager.stop()
+    expect(host.powerMonitor.listenerCount('resume')).toBe(0)
+  })
+
+  it('checks an online gateway periodically and forgets a single failure after a success', async () => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    host.request.mockClear()
+    host.request.mockRejectedValueOnce(new DOMException('Request timed out', 'TimeoutError'))
+    await advance(30_000)
+    await advance(30_000)
+    host.reachable(false)
+    await advance(30_000)
+    expect(host.request.mock.calls).toEqual([
+      ['/verify', 'POST'], ['/verify', 'POST'], ['/verify', 'POST'],
+    ])
+    expect(host.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: 'https://fixture-phone.trycloudflare.com' })
+    expect(host.stop).not.toHaveBeenCalled()
+    expect(host.startTunnel).toHaveBeenCalledOnce()
+  })
+
+  it('recovers a restored named tunnel only after consecutive failed checks and resumes checking', async () => {
+    vi.useFakeTimers()
+    const host = fixture({ ...named, autoStart: true, consentVersion: PUBLIC_ACCESS_CONSENT_VERSION })
+    host.routes([gatewayRoute])
+    await host.manager.restore()
+    host.reachable(false)
+    await advance(30_000)
+    expect(host.manager.getStatus().state).toBe('online')
+    expect(host.stop).not.toHaveBeenCalled()
+    await advance(30_000)
+    expect(host.manager.getStatus()).toMatchObject({ state: 'reconnecting', publicUrl: null })
+    expect(host.stop).toHaveBeenCalledOnce()
+    expect(host.request).toHaveBeenLastCalledWith('/disable', 'POST', { reason: 'restart' })
+    host.reachable(true)
+    await advance(999)
+    expect(host.startTunnel).toHaveBeenCalledOnce()
+    await advance(1)
+    expect(host.manager.getStatus()).toMatchObject({ state: 'online', publicUrl: named.customUrl })
+    expect(host.startTunnel).toHaveBeenCalledTimes(2)
+    host.request.mockClear()
+    host.reachable(false)
+    await advance(30_000)
+    expect(host.request.mock.calls).toEqual([['/verify', 'POST']])
+    expect(host.manager.getStatus().state).toBe('online')
+  })
+
+  it.each([true, false])('ignores a late gateway check (ok: %s) after the connector exits and is replaced', async ok => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    host.request.mockResolvedValueOnce({ ok: false })
+    await advance(30_000)
+    let finish!: (value: { ok: boolean }) => void
+    host.request.mockClear()
+    host.request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await advance(30_000)
+    await advance(30_000)
+    expect(host.request.mock.calls).toEqual([['/verify', 'POST']])
+    host.exit()
+    await advance(0)
+    await advance(1000)
+    host.request.mockClear()
+    finish({ ok })
+    await advance(0)
+    await advance(30_000)
+    expect(host.request.mock.calls).toEqual([['/verify', 'POST']])
+    expect(host.manager.getStatus().state).toBe('online')
+    expect(host.stop).toHaveBeenCalledOnce()
+    expect(host.startTunnel).toHaveBeenCalledTimes(2)
+  })
+
+  it('coalesces a health failure and tunnel exit into one recovery', async () => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    host.request.mockClear()
+    host.request.mockResolvedValueOnce({ ok: false })
+    await advance(30_000)
+    host.request.mockImplementationOnce(async () => {
+      host.exit()
+      return { ok: false }
+    })
+    await advance(30_000)
+    expect(host.request.mock.calls).toEqual([
+      ['/verify', 'POST'], ['/verify', 'POST'], ['/disable', 'POST', { reason: 'restart' }],
+    ])
+    expect(host.stop).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(1)
+    await advance(1000)
+    expect(host.startTunnel).toHaveBeenCalledTimes(2)
+    expect(host.manager.getStatus().state).toBe('online')
+  })
+
+  it('honors an explicit stop during the delay before a health restart', async () => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    host.reachable(false)
+    await advance(30_000)
+    await advance(30_000)
+    expect(host.manager.getStatus().state).toBe('reconnecting')
+    await host.manager.stop()
+    await advance(60_000)
+    expect(host.request).toHaveBeenLastCalledWith('/disable', 'POST')
+    expect(host.manager.getStatus().state).toBe('disabled')
+    expect(host.startTunnel).toHaveBeenCalledOnce()
+  })
+
+  it.each(['stop', 'dispose'] as const)('clears scheduled gateway checks on %s', async action => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(vi.getTimerCount()).toBe(1)
+    await host.manager[action]()
+    expect(vi.getTimerCount()).toBe(0)
+    host.request.mockClear()
+    await advance(60_000)
+    expect(host.request).not.toHaveBeenCalled()
+    expect(host.startTunnel).toHaveBeenCalledOnce()
+  })
+
+  it('does not relaunch an unreachable tunnel when shutdown is unconfirmed', async () => {
+    vi.useFakeTimers()
+    const host = fixture()
+    await host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    host.stop.mockRejectedValueOnce(new Error('Fixture still running'))
+    host.reachable(false)
+    await advance(30_000)
+    host.request.mockRejectedValueOnce(new DOMException('Request timed out', 'TimeoutError'))
+    await advance(30_000)
+    expect(host.manager.getStatus()).toMatchObject({ state: 'failed', error: 'stop', publicUrl: null })
+    await advance(60_000)
+    expect(host.startTunnel).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    await expect(host.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).rejects.toThrow('stop')
   })
 
   it('reconnects after an unexpected process exit and honors an explicit stop', async () => {

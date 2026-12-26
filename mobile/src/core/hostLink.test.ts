@@ -61,6 +61,63 @@ function setup(options: { available?: boolean; status?: number; offerStatus?: nu
 }
 
 describe('connection path to a remote computer', () => {
+  test('background cancels a pending upgrade and the next foreground negotiates immediately', async () => {
+    const hostLink = setup()
+    await hostLink.link.fetch(host.url + '/api/sessions', init())
+    hostLink.link.background()
+    hostLink.timers.advance(UPGRADE_DELAY_MS)
+    await flush()
+    expect(hostLink.cf).toEqual(['GET /api/sessions'])
+    hostLink.link.foreground()
+    hostLink.timers.advance(0)
+    await flush()
+    expect(hostLink.link.path).toBe('lan')
+    hostLink.link.dispose()
+  })
+
+  test('a delayed gateway read cannot publish after a network switch or host removal', async () => {
+    for (const change of ['networkChanged', 'dispose'] as const) {
+      const pending = Promise.withResolvers<Response>()
+      const link = new HostLink({
+        host, credential: 'native_fixture', cfFetch: () => pending.promise,
+        cfSocket: () => { throw new Error('unexpected socket') },
+      })
+      const read = link.fetch(host.url + '/api/sessions', init())
+      link[change]()
+      pending.resolve(Response.json({ sessions: ['stale'] }))
+      await expect(read).rejects.toMatchObject({ code: 'ABORTED' })
+      link.dispose()
+    }
+  })
+
+  test('a network change retires pending signaling before a late response can create a peer', async () => {
+    const timers = new FakeTimers()
+    const rtc = fakeRtc()
+    const pending = Promise.withResolvers<void>()
+    const probes: AbortSignal[] = []
+    const link = new HostLink({
+      host, timers, rtc: rtc.factory, credential: 'native_fixture', cfSocket: () => { throw new Error() },
+      cfFetch: async (url, request) => {
+        probes.push(request.signal)
+        const available = probes.length === 1
+        if (available) await pending.promise
+        return { ok: true, status: 200, url, redirected: false, text: async () => JSON.stringify({ available, iceServers: [] }) }
+      },
+    })
+    link.foreground()
+    timers.advance(0)
+    await flush()
+    link.networkChanged()
+    expect(probes[0]?.aborted).toBe(true)
+    timers.advance(0)
+    await flush()
+    pending.resolve()
+    await flush()
+    expect(probes).toHaveLength(2)
+    expect(rtc.peers).toHaveLength(0)
+    link.dispose()
+  })
+
   test('changing the paired origin releases the old link, including delayed sends from its previous page', async () => {
     const first = setup()
     const next = setup()
@@ -225,6 +282,19 @@ describe('connection path to a remote computer', () => {
     f.rtc.peers[0]!.emitState('failed')
     await expect(body).rejects.toThrow('Direct connection closed')
     expect(f.cf.filter((entry) => entry === 'GET /api/sessions')).toHaveLength(1)
+  })
+
+  test('a short background stay suppresses heartbeats and probes the same direct link on return', async () => {
+    const hostLink = setup()
+    await hostLink.upgrade()
+    const control = hostLink.rtc.peers[0]!.channels.ctl!
+    hostLink.link.background()
+    hostLink.timers.advance(9000)
+    expect(control.sent).toHaveLength(0)
+    hostLink.link.foreground()
+    expect(hostLink.link.path).toBe('lan')
+    expect(decodeFrame(control.sent[0])?.header.t).toBe('ping')
+    hostLink.link.dispose()
   })
 
   test('coming back after a long stay away does not trust the old direct path', async () => {

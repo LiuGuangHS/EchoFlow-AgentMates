@@ -7,16 +7,19 @@ import { isInBundledMode } from '../../utils/bundledMode.js'
 import { ManagedSettingsService } from './managedSettingsService.js'
 import { createBrowserMcpBridge } from './browserMcpBridge.js'
 import { getBuiltinBrowserDriver, isBuiltinBrowserAvailable, notifyBrowserControl } from './browserHostChannel.js'
-import { createSystemBrowserDriver, findSystemBrowser } from './systemBrowser.js'
+import { browserIds, connectTestChrome, createSystemBrowserDriver, installedSystemBrowsers } from './systemBrowser.js'
 import type { BrowserActivity, BrowserOptions, BrowserStatus, BrowserSummary } from './browserUseService.js'
 
+const selection = z.enum(['auto', ...browserIds])
 const preferences = z.object({
+  systemBrowser: selection.default('auto'),
   schemaVersion: z.literal(1).optional(),
   enabled: z.boolean().default(false),
   driver: z.enum(['builtin', 'system']).default('builtin'),
   revision: z.number().int().nonnegative().default(0),
 }).passthrough()
 const update = z.strictObject({
+  systemBrowser: selection.optional(),
   enabled: z.boolean(),
   driver: z.enum(['builtin', 'system']),
   revision: z.number().int().nonnegative(),
@@ -24,6 +27,12 @@ const update = z.strictObject({
 })
 
 type Preferences = z.infer<typeof preferences>
+const externalUpdate = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('connect'), endpoint: z.string().max(256), confirmed: z.literal(true), revision: update.shape.revision }),
+  z.strictObject({ action: z.literal('disconnect'), connectionId: z.uuid() }),
+])
+const remoteUpdate = update.pick({ enabled: true, revision: true, confirmed: true })
+type External = Awaited<ReturnType<typeof connectTestChrome>> & { id: string; previous: Preferences }
 type BrowserBridge = Awaited<ReturnType<typeof createBrowserMcpBridge>>
 type BrowserOwner = RuntimeSession | AbortSignal
 type Binding = {
@@ -59,11 +68,16 @@ export class BrowserSessions {
   private readonly history: BrowserActivity[] = []
   private historyBytes = 0
   private config?: Preferences
+  private external?: External
+  private disconnected = false
+  private changing = false
+  private grants = new WeakMap<AbortSignal, object>()
   private readonly headless = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
 
   constructor(
     private readonly publish: (sessionId: string, activities: BrowserSummary[]) => void,
     private readonly drivers: BrowserOptions['drivers'] = {},
+    private readonly discover = installedSystemBrowsers,
   ) {}
 
   get signal() { return this.lifetime.signal }
@@ -87,48 +101,140 @@ export class BrowserSessions {
     return preferences?.enabled && !this.signal.aborted ? preferences : undefined
   }
 
-  private available() {
+  private selected(id: Preferences['systemBrowser'], installed = this.discover()) {
+    return id === 'auto' ? installed[0] : installed.find(browser => browser.id === id)
+  }
+
+  private available(id: Preferences['systemBrowser'], installed = this.discover()) {
     return {
       builtin: Boolean(this.drivers.builtin) || isBuiltinBrowserAvailable(),
-      system: Boolean(this.drivers.system || findSystemBrowser()),
+      system: Boolean(this.external || (id === 'auto' && this.drivers.system) || this.selected(id, installed)),
     }
   }
 
   async status(): Promise<BrowserStatus> {
-    const { driver, revision, enabled } = await this.preferences()
-    return { driver, revision, enabled, available: this.available(), headless: this.headless }
+    const { driver, revision, enabled, systemBrowser } = await this.preferences()
+    const installed = this.discover()
+    const status: BrowserStatus = {
+      driver, revision, enabled, systemBrowser, systemBrowsers: installed.map(browser => browser.id),
+      available: this.available(systemBrowser, installed), headless: this.headless,
+    }
+    if (this.external) status.external = { state: 'connected', connectionId: this.external.id }
+    else if (this.disconnected) status.external = { state: 'disconnected' }
+    return status
   }
 
-  async configure(input: unknown) {
+  allowSettings(device: AbortSignal, enabled: boolean, revision: number) {
+    if (!enabled) return this.grants.delete(device)
+    if (device.aborted || this.signal.aborted || this.changing || this.external ||
+        !this.config?.enabled || this.config.revision !== revision) return false
+    this.grants.set(device, {})
+    return true
+  }
+
+  settingsGrant(device: AbortSignal) {
+    return !device.aborted && !this.signal.aborted ? this.grants.get(device) : undefined
+  }
+
+  private resetTabs() {
+    for (const binding of this.bindings.values()) {
+      binding.pending.clear()
+      binding.bridge.endTurn()
+    }
+    const sessions = new Set(this.history.map(entry => entry.sessionId))
+    this.history.length = 0
+    this.historyBytes = 0
+    for (const id of sessions) this.publish(id, [])
+  }
+
+  private disconnect(external: External, unexpected: boolean) {
+    if (this.external !== external) return
+    this.external = undefined
+    this.disconnected = unexpected
+    this.config = external.previous
+    this.resetTabs()
+    this.ports.delete(external.port)
+    external.disconnect()
+  }
+
+  async configure(input: unknown, request = this.signal, authorized?: () => boolean) {
+    if (this.changing) throw ApiError.conflict('Browser settings busy')
+    this.changing = true
+    try {
+      const active = AbortSignal.any([request, this.signal])
+      const current = await this.preferences()
+      active.throwIfAborted()
+      if (authorized) {
+        const patch = remoteUpdate.safeParse(input)
+        if (!authorized() || !patch.success || this.external) throw new ApiError(403, 'Browser settings denied')
+        return await this.save({ ...patch.data, driver: current.driver }, active, authorized)
+      }
+      const command = externalUpdate.safeParse(input)
+      if (!command.success) {
+        if (this.external) throw ApiError.conflict('Disconnect test browser first')
+        return await this.save(input, active)
+      }
+      if (command.data.action === 'disconnect') {
+        if (this.external?.id !== command.data.connectionId) throw ApiError.conflict('Browser connection changed')
+        this.disconnect(this.external, false)
+      } else {
+        if (current.enabled || this.external || current.revision !== command.data.revision) {
+          throw ApiError.conflict('Browser settings changed')
+        }
+        const connection = await connectTestChrome(command.data.endpoint, this.ports, active).catch(error => {
+          if (error instanceof Error && error.message === 'Incompatible test browser') {
+            throw new ApiError(422, 'Incompatible test browser', 'BROWSER_INCOMPATIBLE')
+          }
+          throw ApiError.badRequest('Test browser connection failed')
+        })
+        if (active.aborted || connection.closed.aborted || this.ports.has(connection.port)) {
+          connection.disconnect()
+          throw ApiError.conflict('Browser connection closed')
+        }
+        const external = { ...connection, id: randomUUID(), previous: current }
+        this.external = external
+        this.ports.add(connection.port)
+        this.grants = new WeakMap()
+        this.config = { ...current, enabled: true, driver: 'system' }
+        connection.closed.addEventListener('abort', () => this.disconnect(external, true), { once: true })
+      }
+      return await this.status()
+    } finally {
+      this.changing = false
+    }
+  }
+
+  private async save(input: unknown, signal: AbortSignal, authorized?: () => boolean) {
     const parsed = update.safeParse(input)
     if (!parsed.success) throw ApiError.badRequest('Invalid browser settings')
     const { enabled, driver, revision, confirmed } = parsed.data
+    if (driver !== 'system' && parsed.data.systemBrowser !== undefined) throw ApiError.badRequest('Invalid browser target')
     await this.settings.updateSettings(current => {
-      this.signal.throwIfAborted()
+      signal.throwIfAborted()
+      if (authorized && !authorized()) throw new ApiError(403, 'Browser settings denied')
       const saved = readPreferences(current)
+      if (authorized && (saved.driver !== driver || saved.systemBrowser !== this.config?.systemBrowser)) {
+        throw new ApiError(403, 'Browser target changed')
+      }
       if (saved.revision !== revision || revision === Number.MAX_SAFE_INTEGER) {
         throw ApiError.conflict('Browser settings changed')
       }
-      if (enabled && (!saved.enabled || saved.driver !== driver) && confirmed !== true) {
+      const systemBrowser = parsed.data.systemBrowser ?? saved.systemBrowser
+      const changed = systemBrowser !== saved.systemBrowser
+      if (enabled && (!saved.enabled || saved.driver !== driver || changed) && confirmed !== true) {
         throw new ApiError(403, 'Confirm browser control before enabling', 'BROWSER_CONSENT_REQUIRED')
       }
-      if (enabled && !this.available()[driver]) throw ApiError.conflict('Selected browser unavailable')
-      const browserUse = { ...saved, schemaVersion: 1, enabled, driver, revision: revision + 1 }
+      if ((enabled || changed) && !this.available(systemBrowser)[driver]) throw ApiError.conflict('Selected browser unavailable')
+      const browserUse = { ...saved, schemaVersion: 1, enabled, driver, systemBrowser, revision: revision + 1 }
       return { settings: { ...current, browserUse }, result: undefined }
     }, (_, next) => {
       const changed = readPreferences(next)
-      const reset = !changed.enabled || this.config?.driver !== changed.driver
+      const reset = !changed.enabled || this.config?.driver !== changed.driver ||
+        this.config.systemBrowser !== changed.systemBrowser
       this.config = changed
-      if (reset) {
-        for (const binding of this.bindings.values()) {
-          binding.pending.clear()
-          binding.bridge.endTurn()
-        }
-        const sessions = new Set(this.history.map(entry => entry.sessionId))
-        this.history.length = 0
-        this.historyBytes = 0
-        for (const id of sessions) this.publish(id, [])
-      }
+      if (!authorized) this.grants = new WeakMap()
+      this.disconnected = false
+      if (reset) this.resetTabs()
     })
     return this.status()
   }
@@ -194,7 +300,14 @@ export class BrowserSessions {
       hostId: 'local', sessionId, captureKeyframes: true, blockedPorts: this.ports,
       drivers: {
         builtin: this.drivers.builtin ?? getBuiltinBrowserDriver(),
-        system: this.drivers.system ?? createSystemBrowserDriver({ headless: this.headless }),
+        system: async (...args) => {
+          if (this.external) return this.external.driver(...args)
+          const id = this.config?.systemBrowser
+          if (id === 'auto' && this.drivers.system) return this.drivers.system(...args)
+          const browser = id && this.selected(id)
+          if (!browser) throw new Error('Selected browser unavailable')
+          return createSystemBrowserDriver({ executable: browser.executable, headless: this.headless })(...args)
+        },
       },
       onActivity: event => {
         if (!this.signal.aborted && this.config?.enabled) this.record(event)
@@ -338,6 +451,7 @@ export class BrowserSessions {
   }
 
   async close() {
+    if (this.external) this.disconnect(this.external, false)
     this.lifetime.abort()
     await Promise.allSettled([...this.mounting.values()].map(item => item.ready))
     await Promise.all([...this.bindings].map(([id, entry]) => this.release(id, entry.owner)))

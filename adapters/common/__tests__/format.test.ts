@@ -47,6 +47,40 @@ describe('splitMessage', () => {
     expect(joined).toContain('test')
     expect(joined).toContain('baz')
   })
+
+  it('keeps a surrogate pair together when the budget is smaller than one pair', () => {
+    expect(splitMessage('🙂🙂', 1)).toEqual(['🙂', '🙂'])
+  })
+
+  it('backs up before a supplementary character without losing the following pair', () => {
+    const text = '前🙂𠮷🙂后'
+    const chunks = splitMessage(text, 3)
+
+    expect(chunks).toEqual(['前🙂', '𠮷', '🙂后'])
+    expect(chunks.map(chunk => Buffer.from(chunk).toString()).join('')).toBe(text)
+    expect(splitMessage(text, 3)).toEqual(chunks)
+  })
+
+  it('moves an emoji to the next chunk if only half would fit', () => {
+    const chunks = splitMessage('a🙂b', 2)
+
+    expect(chunks).toEqual(['a', '🙂', 'b'])
+    expect(chunks.join('')).toBe('a🙂b')
+    expect(chunks.every(chunk => Buffer.from(chunk).toString('utf8') === chunk)).toBe(true)
+  })
+
+  it('only includes a period when it fits the character budget', () => {
+    expect(splitMessage('abcd. OK', 4)).toEqual(['abcd', '. OK'])
+    expect(splitMessage('abcd.ef', 4)).toEqual(['abcd', '.ef'])
+    expect(splitMessage('abc. more', 4)).toEqual(['abc.', 'more'])
+  })
+
+  it('keeps paragraph, line, sentence and word priority at the limit', () => {
+    expect(splitMessage('甲\n乙\n\n丙 丁', 3)).toEqual(['甲\n乙', '丙 丁'])
+    expect(splitMessage('甲\n乙\n丙 丁', 3)).toEqual(['甲\n乙', '丙 丁'])
+    expect(splitMessage('A B. C D E', 7)).toEqual(['A B.', 'C D E'])
+    expect(splitMessage('a b c de', 5)).toEqual(['a b c', 'de'])
+  })
 })
 
 describe('convertMarkdownTablesToBullets', () => {
@@ -325,6 +359,25 @@ describe('splitMessageByBytes', () => {
 
     expect(chunks.length).toBeGreaterThan(1)
     expect(chunks.join('')).toBe('这是一个没有空格的超长中文串')
+  })
+
+  it.each([1, 2, 3, 4, 5, 7, 8])('isolates only oversized code points at a %i byte budget', budget => {
+    const text = 'A🙂🙂𠮷中éB'
+    const chunks = splitMessageByBytes(text, budget)
+
+    for (const chunk of chunks) {
+      expect(Buffer.from(chunk).toString()).toBe(chunk)
+      if (Buffer.byteLength(chunk) > budget) expect(Array.from(chunk)).toHaveLength(1)
+    }
+    expect(chunks.join('')).toBe(text)
+    expect(splitMessageByBytes(text, budget)).toEqual(chunks)
+  })
+
+  it('uses only separators inside the byte window and fills an exact fit', () => {
+    expect(splitMessageByBytes('甲\n乙\n\n丙 丁', 9)).toEqual(['甲\n乙', '丙 丁'])
+    expect(splitMessageByBytes('A B. C D E', 7)).toEqual(['A B. C', 'D E'])
+    expect(splitMessageByBytes('a b c de', 5)).toEqual(['a b', 'c de'])
+    expect(splitMessageByBytes('A🙂𠮷', 5)).toEqual(['A🙂', '𠮷'])
   })
 })
 

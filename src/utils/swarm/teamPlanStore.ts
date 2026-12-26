@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanIdentity, type TeamPlanMember, type TeamPlanPatch, type TeamPlanRecord, type TeamPlanRequest, type TeamPlanRuntime } from '../../shared/teamPlan.js'
+import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanMember, type TeamPlanPatch, type TeamPlanRecord, type TeamPlanRequest, type TeamPlanRuntime } from '../../shared/teamPlan.js'
 import { replaceLockedFile } from '../lockfile.js'
 import { getTeamsDir } from '../envUtils.js'
 import { assertTaskListLifecycleActive, getCanonicalTeamTaskListId, withTaskListLifecycleLock } from '../tasks.js'
@@ -105,6 +105,15 @@ function findRequest(plan: TeamPlanRecord, requestId: string, requestFingerprint
   if (!existing) return undefined
   if (existing.fingerprint !== requestFingerprint) requestConflict(requestId)
   return existing
+}
+
+export function verifyPendingEndReceipt(plan: TeamPlanRecord, action: TeamPlanAction): void {
+  const requestId = normalizeRequestId(action.requestId)
+  const receipts = plan.requestHistory?.filter(item => item.requestId === requestId || item.operation === 'end')
+  if (!receipts?.length) return
+  const receipt = findRequest(plan, requestId, actionFingerprint(action, 'end', action.feedback))
+  if (receipts.length !== 1 || receipt?.operation !== 'end' ||
+      receipt.revision !== plan.revision || receipt.state !== 'interrupted') requestConflict(requestId)
 }
 
 function appendRequest(plan: TeamPlanRecord, request: TeamPlanRequest): TeamPlanRequest[] {

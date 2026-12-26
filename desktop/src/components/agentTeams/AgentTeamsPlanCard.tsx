@@ -175,7 +175,12 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
               <Button data-testid="team-plan-cancel-failed" variant="ghost" disabled={entry.busy} onClick={() => void act(sessionId, 'cancel')}>{t('teamPlan.cancel')}</Button>
               <Button disabled={entry.busy} onClick={() => void act(sessionId, 'retry')}>{t('teamPlan.retry')}</Button>
             </>}
-            {plan.state === 'interrupted' && <Button data-testid="team-plan-end" variant="danger-outline" disabled={entry.busy} onClick={() => void act(sessionId, 'end')}>{t('teamPlan.end')}</Button>}
+            {plan.state === 'interrupted' && <>
+              {plan.pendingEnd === undefined && <Button disabled={entry.busy || entry.conflict} onClick={() => void act(sessionId, 'recover')}>{t('teamPlan.recover')}</Button>}
+              <Button data-testid="team-plan-end" variant="danger-outline" disabled={entry.busy || entry.conflict} onClick={() => void act(sessionId, 'end')}>
+                {plan.pendingEnd === undefined ? t('teamPlan.end') : t('teamPlan.retryEnd')}
+              </Button>
+            </>}
           </div>
         </div>
       )}>

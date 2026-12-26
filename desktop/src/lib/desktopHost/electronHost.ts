@@ -161,6 +161,13 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       openPath: path => invoke(ELECTRON_IPC_CHANNELS.shellOpenPath, path),
       showItemInFolder: path => invoke(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, path),
     },
+    browserWindow: {
+      open: target => invoke(ELECTRON_IPC_CHANNELS.browserOpenWindow, target),
+      target: () => invoke(ELECTRON_IPC_CHANNELS.browserWindowTarget),
+    },
+    themeWindow: {
+      open: () => invoke(ELECTRON_IPC_CHANNELS.themeOpenWindow),
+    },
     trace: {
       openWindow: sessionId => invoke(ELECTRON_IPC_CHANNELS.traceOpenWindow, sessionId),
     },
@@ -322,6 +329,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
     },
     adapters: {
       restartSidecar: () => invoke(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar),
+      reconnectSidecar: platform => invoke(ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar, platform),
     },
     zoom: {
       set: level => invoke(ELECTRON_IPC_CHANNELS.zoomSet, level),

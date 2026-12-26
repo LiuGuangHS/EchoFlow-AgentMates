@@ -1,20 +1,37 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { NewTaskModal } from './NewTaskModal'
 import { useAdapterStore } from '../../stores/adapterStore'
+import { useHahaDeepSeekOAuthStore } from '../../stores/hahaDeepSeekOAuthStore'
+import { useHahaGrokOAuthStore } from '../../stores/hahaGrokOAuthStore'
+import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
+import { useHahaOpenAIOAuthStore } from '../../stores/hahaOpenAIOAuthStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTaskStore } from '../../stores/taskStore'
 import { invalidateRecentProjectsCache, setCachedRecentProjects } from '../../lib/recentProjectsCache'
 
+beforeEach(() => {
+  useProviderStore.setState({ hasLoadedProviders: true })
+  const signedOut = { status: { loggedIn: false }, fetchStatus: async () => {} } as const
+  useHahaOAuthStore.setState(signedOut)
+  useHahaOpenAIOAuthStore.setState(signedOut)
+  useHahaGrokOAuthStore.setState(signedOut)
+  useHahaDeepSeekOAuthStore.setState(signedOut)
+})
+
 afterEach(() => {
   cleanup()
   invalidateRecentProjectsCache()
   useAdapterStore.setState(useAdapterStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
+  useHahaOAuthStore.setState(useHahaOAuthStore.getInitialState(), true)
+  useHahaOpenAIOAuthStore.setState(useHahaOpenAIOAuthStore.getInitialState(), true)
+  useHahaGrokOAuthStore.setState(useHahaGrokOAuthStore.getInitialState(), true)
+  useHahaDeepSeekOAuthStore.setState(useHahaDeepSeekOAuthStore.getInitialState(), true)
   useSessionStore.setState(useSessionStore.getInitialState(), true)
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useTaskStore.setState(useTaskStore.getInitialState(), true)
@@ -101,7 +118,7 @@ describe('NewTaskModal', () => {
       await Promise.resolve()
     })
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /provider-fast/i }))
+      fireEvent.click(screen.getByRole('option', { name: /provider-fast/i }))
       await Promise.resolve()
     })
     await act(async () => {

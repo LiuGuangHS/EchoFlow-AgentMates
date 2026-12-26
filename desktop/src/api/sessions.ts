@@ -1,4 +1,5 @@
 import { api, apiGetBlob, type ApiRequestOptions } from './client'
+import { connectionSignal } from './connectionLifetime'
 import type { SlashCommandOption } from '../types/slashCommand'
 import type { AgentTaskNotification } from '../types/chat'
 import type { AgentProfile, LocalIndexStatus, SessionListItem, MessageEntry } from '../types/session'
@@ -522,7 +523,27 @@ export const sessionsApi = {
   // The timeline receives one assembled transcript. Ordinary sessions fit in
   // `mode=full`; larger sessions continue within the server's request budgets.
   async getFullHistory(sessionId: string, options?: ApiRequestOptions): Promise<SessionHistoryPage> {
-    const newest = await api.get<SessionHistoryPage>(`/api/sessions/${sessionId}/messages?mode=full`, options)
+    const connection = connectionSignal()
+    const readPage = async (query: string) => {
+      const caller = options?.signal
+      if (caller?.aborted || connection.aborted) throw caller?.reason ?? connection.reason ?? new DOMException('Aborted', 'AbortError')
+      const controller = new AbortController()
+      const cancel = () => controller.abort(caller?.reason ?? connection.reason)
+      connection.addEventListener('abort', cancel, { once: true })
+      caller?.addEventListener('abort', cancel, { once: true })
+      try {
+        const result = await api.get<SessionHistoryPage>(`/api/sessions/${sessionId}/messages?${query}`, {
+          ...options, signal: controller.signal,
+        })
+        if (controller.signal.aborted) throw controller.signal.reason ?? new DOMException('Aborted', 'AbortError')
+        if (result.page?.hasMore && !result.page.nextCursor) throw new Error('Session history cursor did not advance')
+        return result
+      } finally {
+        connection.removeEventListener('abort', cancel)
+        caller?.removeEventListener('abort', cancel)
+      }
+    }
+    const newest = await readPage('mode=full')
     if (!newest.page?.nextCursor) return newest
 
     // Transport budgets are page boundaries, not timeline boundaries. Join raw
@@ -534,12 +555,10 @@ export const sessionsApi = {
     let truncated = Boolean(newest.page.contentTruncated)
     let scannedBytes = newest.page.scannedBytes
     while (cursor) {
-      if (options?.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
       if (seen.has(cursor)) throw new Error('Session history cursor did not advance')
       seen.add(cursor)
-      const query: URLSearchParams = new URLSearchParams({ cursor })
-      const older: SessionHistoryPage = await api.get<SessionHistoryPage>(`/api/sessions/${sessionId}/messages?${query}`, options)
-      if (options?.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
+      const query = new URLSearchParams({ cursor, batch: '1' })
+      const older: SessionHistoryPage = await readPage(query.toString())
       if (!older.page || older.page.sourceVersion !== newest.page.sourceVersion) {
         throw new Error('Session history changed while loading')
       }

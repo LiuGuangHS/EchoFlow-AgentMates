@@ -94,6 +94,9 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
     if (item.id === 'feishu' || item.id === 'dingtalk' || item.id === 'wecom') return t(`connectors.${item.id}.${field}`)
     if (field === 'name') return item.displayName || item.packageName || item.id
     if (field === 'description') return item.description || item.capabilities?.join(' · ') || ''
+    if (item.custom?.transport === 'json') {
+      return t(field === 'example' ? 'connectors.custom.jsonExample' : 'connectors.custom.jsonHint')
+    }
     if (field === 'example') return item.example || t('connectors.remoteExample', { name: item.displayName || item.id })
     return item.requirements || t('connectors.remoteRequirements')
   }
@@ -255,11 +258,15 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
     <Modal open={!!detail && !confirmation} onClose={closeDetail} title={detail ? name(detail) : ''} width={600} footer={detail ? actions(detail) : undefined}>
       {detail && <div className="space-y-4 text-[13px] leading-5">
         <p className="text-[var(--color-text-secondary)]">{nativeText(detail, 'description')}</p>
-        <div className="flex items-center gap-2"><Badge tone={statusTone(detail)}>{statusLabel(detail)}</Badge><span className="text-xs text-[var(--color-text-tertiary)]">{isTool(detail) ? t(mode === 'skills' ? 'extensions.skills' : 'connectors.toolKind') : detail.transport === 'mcp' ? 'MCP' : 'CLI'}</span></div>
+        <div className="flex items-center gap-2"><Badge tone={statusTone(detail)}>{statusLabel(detail)}</Badge>
+          <span className="text-xs text-[var(--color-text-tertiary)]">{detail.custom?.transport === 'json'
+            ? t('connectors.custom.json')
+            : isTool(detail) ? t(mode === 'skills' ? 'extensions.skills' : 'connectors.toolKind') : detail.transport === 'mcp' ? 'MCP' : 'CLI'}</span>
+        </div>
         <p className="text-xs text-[var(--color-text-tertiary)]">{nativeText(detail, 'requirements')}</p>
         {(error || localError) && <div id="connector-error"><ErrorState size="sm" title={t('connectors.loadFailed')} detail={localError || error} /></div>}
         {detail.custom && detail.authMode && detail.installed && (
-          <ConnectorAuthSelect value={authMode ?? detail.authMode} disabled={!!detail.operation || pending[detail.id]} onChange={mode => {
+          <ConnectorAuthSelect allowOAuth={detail.custom.transport !== 'json'} value={authMode ?? detail.authMode} disabled={!!detail.operation || pending[detail.id]} onChange={mode => {
             setAuthMode(mode)
             setConfiguration({})
             setInvalidFields([])

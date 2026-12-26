@@ -6,6 +6,20 @@ export type OutputBudgetSource = 'default' | 'explicit'
 // Request-local metadata must never leak into the provider's JSON body or
 // persisted conversation. Weak keys also release logging/retry probe requests.
 const sources = new WeakMap<object, OutputBudgetSource>()
+const retries = new WeakMap<object, number | false>()
+
+export function markOutputRetry<T extends object>(message: T, budget: number | false | undefined): T {
+  if (budget !== undefined) retries.set(message, budget)
+  return message
+}
+
+export function outputRetryBudget(message: object) {
+  return retries.get(message)
+}
+
+export function usesDefaultOutputBudget(params: object) {
+  return sources.get(params) === 'default'
+}
 
 export function markOutputBudgetSource<T extends object>(params: T, source: OutputBudgetSource): T {
   sources.set(params, source)

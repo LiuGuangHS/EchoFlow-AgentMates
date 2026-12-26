@@ -49,6 +49,73 @@ test('CreateSessions review holds power after the root finishes until the user c
   expect(service.hasPendingPowerWork()).toBe(false)
 })
 
+test('worktree review survives restart, excludes competing tasks and releases on cancellation', async () => {
+  const path = join(directory, 'existing')
+  const candidate = { path, revision: 'a'.repeat(64), branch: 'feature', available: true }
+  deps.sessions.worktrees = async () => [candidate]
+  const proposal = await service.propose('root', input())
+  const other = await service.propose('root', { ...input(), requestId: 'other' })
+  const select = (id: string) => ({ id, runtime, worktreePath: path })
+  await expect(service.updateBatch('root', proposal.id, 1, [select('a'), select('b')])).rejects.toThrow('occupied')
+  const results = await Promise.allSettled([proposal, other].map(batch => service.updateBatch('root', batch.id, 1, [select('a')])))
+  expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
+  service = new SessionCollaborationService(deps)
+  await service.recover()
+  const batches = await service.listBatches('root')
+  const saved = batches.find(batch => batch.revision === 2)!
+  const waiting = batches.find(batch => batch.revision === 1)!
+  expect(saved.sessions[0]).toMatchObject({ worktreePath: path, worktreeRevision: candidate.revision })
+  candidate.revision = 'b'.repeat(64)
+  await expect(service.confirmBatch('root', saved.id, saved.revision)).rejects.toThrow('changed')
+  await service.cancelBatch('root', saved.id, saved.revision)
+  const chosen = await service.updateBatch('root', waiting.id, waiting.revision, [select('a')])
+  const cleared = await service.updateBatch('root', chosen.id, chosen.revision, [{ id: 'a', runtime, worktreePath: null }])
+  expect(cleared.sessions[0]).not.toHaveProperty('worktreePath')
+  expect(created).toBe(0)
+})
+
+test('worktree changed during preparation holds the child and a retry reuses its session after restart', async () => {
+  const path = join(directory, 'checkout')
+  let dirty = false
+  deps.sessions.worktrees = async () => [{ path, revision: 'a'.repeat(64), branch: 'feature', available: !dirty }]
+  deps.sessions.create = async (_, item) => {
+    expect(item.worktreePath).toBe(path)
+    dirty = true
+    return { sessionId: 'child-' + ++created, workDir: path }
+  }
+  const proposal = await service.propose('root', { requestId: 'reuse', sessions: [{ prompt: 'Review' }] })
+  const saved = await service.updateBatch('root', proposal.id, 1, [{ id: '1', runtime, worktreePath: path }])
+  const failed = await service.confirmBatch('root', proposal.id, saved.revision)
+  expect(failed.state).toBe('failed')
+  expect(started).toHaveLength(0)
+  service = new SessionCollaborationService(deps)
+  await service.recover()
+  await expect(service.updateBatch('root', proposal.id, failed.revision, [{ id: '1', runtime, worktreePath: null }])).rejects.toThrow('already assigned')
+  dirty = false
+  const launched = await service.confirmBatch('root', proposal.id, failed.revision)
+  expect(launched.sessions[0]?.sessionId).toBe('child-1')
+  expect(created).toBe(1)
+  expect(started).toHaveLength(1)
+})
+
+test('metadata failure and a queued assignment both keep the original checkout and session', async () => {
+  const path = join(directory, 'checkout')
+  let available = true
+  deps.sessions.worktrees = async () => [{ path, revision: 'c'.repeat(64), branch: 'feature', available }]
+  deps.sessions.prepareReusedSession = async () => { throw new Error('metadata failure') }
+  const proposal = await service.propose('root', { requestId: 'checkout', sessions: [{ prompt: 'Review' }] })
+  const saved = await service.updateBatch('root', proposal.id, 1, [{ id: '1', runtime, worktreePath: path }])
+  const failed = await service.confirmBatch('root', proposal.id, saved.revision)
+  expect(failed).toMatchObject({ state: 'failed', error: 'metadata failure', sessions: [{ sessionId: 'child-1' }] })
+  deps.sessions.prepareReusedSession = async () => { available = false }
+  await service.confirmBatch('root', proposal.id, failed.revision)
+  expect(created).toBe(1)
+  expect(started.some(message => message.targetSessionId === 'child-1')).toBe(false)
+  expect((await service.status()).messages.find(message => message.kind === 'assignment')).toMatchObject({
+    status: 'queued', error: expect.stringContaining('Cannot reuse'),
+  })
+})
+
 test('default proposal is durable review without creating sessions; confirmation starts once', async () => {
   const proposal = await service.propose('root', input())
   expect(proposal.state).toBe('review')

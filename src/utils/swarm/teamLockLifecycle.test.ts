@@ -217,7 +217,18 @@ for (const committed of [false, true]) {
     await expect(approve()).rejects.toThrow('fixture renewal lost')
     for (const reset of restore.splice(0).reverse()) reset()
     expect((await readTeamPlan(team))?.state).toBe(committed ? 'launching' : 'review_pending')
-    expect((await approve()).committed).toBe(!committed)
+    const recovered = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+      import { approveTeamPlan } from './src/utils/swarm/teamPlanStore.ts'
+      const { name, plan } = await Bun.stdin.json()
+      const result = await approveTeamPlan(name, { ...plan, expectedRevision: plan.revision }, 'request', plan)
+      console.log(JSON.stringify({ committed: result.committed, revision: result.plan.revision }))
+    `], {
+      cwd: join(import.meta.dir, '../../..'),
+      env: { HOME: root, CLAUDE_CONFIG_DIR: root, PATH: process.env.PATH },
+      stdin: Buffer.from(JSON.stringify({ name: team, plan })),
+    })
+    expect(recovered.exitCode, recovered.stderr.toString()).toBe(0)
+    expect(JSON.parse(recovered.stdout.toString())).toEqual({ committed: !committed, revision: plan.revision + 1 })
     expect((await approve()).committed).toBe(false)
     await expectNoTemps()
   })

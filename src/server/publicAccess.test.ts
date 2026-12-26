@@ -1,4 +1,9 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { createDecipheriv, createHash } from 'node:crypto'
+import { handleMobilePushApi } from './api/mobilePush.js'
+import { MobilePushService } from './services/mobilePushService.js'
+import { addressNotice, recoverHostAddress } from '../../mobile/src/state/hostAddress'
+import { HostRepository } from '../../mobile/src/state/storage'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +11,8 @@ import { createResumableSocketHandler } from './ws/resumableStreams.js'
 import type { ApiRequestContext } from './remoteBrowserPolicy.js'
 import { REMOTE_HOST_HEADER, REMOTE_PROTOCOL_HEADER } from './services/remoteHostProtocol.js'
 import { PublicAccessServer, isPublicBusinessPathAllowed, migratePublicAccessStore } from './publicAccess.js'
+import { BrowserSessions } from './services/browserSessions.js'
+import { handleBrowserAccess } from './api/sessionWorkspaceBrowser.js'
 import { handleVoiceApi } from './api/voice.js'
 import { fakeProviderRecord, fakeTargets } from './services/voice/__tests__/fakeCorrection.js'
 import { FakeProvider, makeWav, memoryPreferencesStore } from './services/voice/__tests__/fakeProvider.js'
@@ -22,7 +29,7 @@ function fixture(
   handleApiRequest: (request: Request, url: URL, context?: ApiRequestContext) => Promise<Response> =
     async () => Response.json({ ok: true, env: { API_KEY: 'fake-provider-secret' }, language: 'en' }),
   origin = 'https://fixture.trycloudflare.com',
-  connectivity: { resolveProxy?: () => Promise<{ proxyUrl: string | null }>, verifyGateway?: (origin: string, gatewayId: string) => Promise<boolean> } = {},
+  connectivity: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'resolveProxy' | 'verifyGateway' | 'mobilePush' | 'browserSessions'> = {},
   sockets: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'websocket' | 'terminateDeviceStreams'> = {} as never,
 ) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-test-'))
@@ -73,6 +80,139 @@ function fixture(
   })
   return { service, storePath, base, control, remote, pair, pairNative, native, messages, advance: (ms: number) => { clock += ms } }
 }
+
+test('only an explicitly granted device can toggle the locally selected browser until revocation', async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'browser-grants-'))
+  const original = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const sessions = new BrowserSessions(() => {}, { builtin: async () => { throw new Error('Unexpected browser') } })
+  try {
+    const host = fixture((request, url, context) => handleBrowserAccess(request, url, context?.browserAccess),
+      undefined, { browserSessions: sessions })
+    const { claim } = await host.pairNative()
+    const other = await host.pair()
+    const settings = '/api/browser-use'
+    const grant = { id: claim.deviceId, enabled: true, revision: 1 }
+    const update = (body: object) => host.native(settings, claim.token, { method: 'PUT', body: JSON.stringify(body) })
+    expect((await host.native(settings, claim.token)).status).toBe(403)
+    expect((await host.control('browser-settings', grant, 'PUT')).status).toBe(409)
+    await sessions.configure({ enabled: true, driver: 'builtin', revision: 0, confirmed: true })
+    expect((await host.control('browser-settings', grant, 'PUT', false)).status).toBe(403)
+    expect((await host.control('browser-settings', grant, 'PUT')).status).toBe(200)
+    expect((await host.remote(settings, undefined, other.cookie)).status).toBe(403)
+    expect(await (await host.native(settings, claim.token)).json()).toEqual({ driver: 'builtin', enabled: true, revision: 1 })
+    expect((await host.native(settings + '?test=1', claim.token)).status).toBe(403)
+    expect((await host.native('/api/computer-use/input', claim.token, { method: 'POST' })).status).toBe(403)
+    for (const extra of [{ driver: 'system' }, { endpoint: 'ws://127.0.0.1:9222' }, { action: 'connect' }, { local: true }]) {
+      expect((await update({ enabled: false, revision: 1, ...extra })).status).toBe(403)
+    }
+    expect((await update({ enabled: false, revision: 1 })).status).toBe(200)
+    expect((await update({ enabled: true, revision: 1, confirmed: true })).status).toBe(409)
+    expect((await update({ enabled: true, revision: 2 })).status).toBe(403)
+    expect((await update({ enabled: true, revision: 2, confirmed: true })).status).toBe(200)
+    expect((await host.control('browser-settings', { ...grant, enabled: false }, 'PUT')).status).toBe(200)
+    expect((await update({ enabled: false, revision: 3 })).status).toBe(403)
+    await host.control('browser-settings', { ...grant, revision: 3 }, 'PUT')
+    await sessions.configure({ enabled: false, driver: 'builtin', revision: 3 })
+    expect((await host.native(settings, claim.token)).status).toBe(403)
+    await sessions.configure({ enabled: true, driver: 'builtin', revision: 4, confirmed: true })
+    const paired = host.service.status().devices.find(device => device.name === 'Fixture phone')!
+    expect((await host.control('browser-settings', { ...grant, revision: 5, id: paired.id }, 'PUT')).status).toBe(200)
+    expect((await host.remote(settings, undefined, other.cookie)).status).toBe(200)
+    expect((await host.control('revoke', { id: paired.id })).status).toBe(200)
+    expect((await host.remote(settings, undefined, other.cookie)).status).toBe(401)
+    expect((await host.control('browser-settings', { ...grant, revision: 5, id: paired.id }, 'PUT')).status).toBe(403)
+  } finally {
+    await sessions.close()
+    if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = original
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('only a current verified gateway sends device-bound address proofs through the paired notification route', async () => {
+  const packets: Record<string, unknown>[] = []
+  let verify = async () => true
+  const now = Date.now()
+  const host = fixture((request, url, context) =>
+    handleMobilePushApi(request, url.pathname.split('/').filter(Boolean), context!, push),
+    undefined, { verifyGateway: () => verify(), mobilePush: () => push })
+  const push = new MobilePushService({
+    directory: path.dirname(host.storePath), now: () => now, activities: () => [], summary: async () => null,
+    transport: { configured: () => true, send: async delivery => {
+      packets.push(delivery.payload.data as Record<string, unknown>)
+      return 'sent'
+    } },
+  })
+  host.advance(now)
+  push.start(id => host.service.isDeviceActive(id))
+  cleanups.push(() => { void push.stop() })
+  const { claim } = await host.pairNative()
+  const registration = await host.native('/api/sessions/mobile-push', claim.token, {
+    method: 'PUT', body: JSON.stringify({
+      platform: 'android', provider: 'expo', token: 'ExpoPushToken[fixture]', hostId: 'work',
+      preferences: { decisions: true, completed: true, errors: true },
+      quietHours: { enabled: false, start: '22:00', end: '08:00' }, timeZone: 'UTC',
+    }),
+  })
+  expect(registration.status).toBe(200)
+  const origin = (publicUrl: string) => host.control('origin', { publicUrl }, 'PUT')
+  const check = async () => (await host.control('verify')).json()
+  verify = async () => false
+  await check()
+  const pending = Promise.withResolvers<boolean>()
+  const started = Promise.withResolvers<void>()
+  verify = () => { started.resolve(); return pending.promise }
+  const stale = check()
+  await started.promise
+  await origin('https://new.example.test')
+  await origin('https://fixture.trycloudflare.com')
+  pending.resolve(true)
+  expect(await stale).toEqual({ ok: false })
+  expect(packets).toHaveLength(0)
+  verify = async () => true
+  const addresses = ['https://first.example.test', 'https://second.example.test']
+  for (const url of addresses) {
+    await origin(url)
+    expect(await check()).toEqual({ ok: true })
+    await check()
+  }
+  expect(packets).toHaveLength(2)
+  const sha = (value: string) => createHash('sha256').update(value).digest('hex')
+  const open = async (proof: string, credential: string) => {
+    const key = Buffer.from(sha('EchoFlow/mobile/host_address/v1:' + sha(credential)), 'hex')
+    const bytes = Buffer.from(proof, 'base64')
+    const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12))
+    decipher.setAuthTag(bytes.subarray(-16))
+    return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]).toString())
+  }
+  expect(JSON.stringify(packets)).not.toContain('example.test')
+  const first = addressNotice(packets[0]!)!
+  const latest = addressNotice(packets[1]!)!
+  await expect(open(latest.addressProof, 'native_wrong')).rejects.toThrow()
+  const original = await open(first.addressProof, claim.token)
+  expect(original).toEqual({ hostId: 'work', url: addresses[0], issuedAt: now })
+  const values = new Map<string, string>()
+  const storage = {
+    getItem: async (key: string) => values.get(key) ?? null,
+    setItem: async (key: string, value: string) => { values.set(key, value) },
+    removeItem: async (key: string) => { values.delete(key) },
+  }
+  const repository = new HostRepository(storage, storage)
+  const saved = { id: 'work', name: 'Work', auth: 'remote' as const, url: 'https://old.example.test' }
+  await repository.add(saved, claim.token)
+  const recover = (notice: typeof latest) => recoverHostAddress(saved, notice, repository, async (url, init) => {
+    expect(url).toBe(addresses[1] + '/api/public-access/session')
+    const response = await fetch(host.base + new URL(url).pathname, init)
+    return { url, ok: response.ok, status: response.status, redirected: response.redirected, text: () => response.text() }
+  }, { open, now: () => now })
+  expect((await recover(latest))?.hosts[0]).toMatchObject({ url: addresses[1], addressUpdatedAt: now + 1 })
+  expect(await recover(first)).toBeUndefined()
+  await host.control('revoke', { id: claim.deviceId })
+  await origin('https://third.example.test')
+  await check()
+  expect(packets).toHaveLength(2)
+})
 
 test('remote desktop grants belong to the paired native device and end with its connection', async () => {
   const { handleApiRequest } = await import('./router.js')

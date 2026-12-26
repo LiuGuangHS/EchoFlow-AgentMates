@@ -19,7 +19,11 @@ export function workspaceRequest(origin: string, address: string): 'deny' | 'ass
   return path.startsWith('/api/') ? 'paired' : 'asset'
 }
 
-export type RemoteView = { resize(bounds: RemoteHostBounds | null): void; close(): void }
+export type RemoteView = {
+  resize(bounds: RemoteHostBounds | null): void
+  close(): void
+  setLoginHandler?(handler: () => void): void
+}
 
 export function openRemoteWorkspace(
   owner: BrowserWindow,
@@ -31,6 +35,7 @@ export function openRemoteWorkspace(
   const session = contents.session
   const entry = origin + '/remote'
   let closed = false
+  let showLogin: (() => void) | undefined
   let bounds: RemoteHostBounds | null = null
   const failed = () => { if (!closed) disconnected() }
   const refresh = () => {
@@ -68,7 +73,10 @@ export function openRemoteWorkspace(
   try {
     configurePreviewSessionPermissions(session)
     session.on('will-download', prevent)
-    contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    contents.setWindowOpenHandler(details => {
+      if (!closed && bounds && details?.url === entry + '#provider-login') showLogin?.()
+      return { action: 'deny' }
+    })
     contents.on('will-navigate', prevent)
     contents.on('will-redirect', prevent)
     contents.on('will-attach-webview', prevent)
@@ -103,5 +111,9 @@ export function openRemoteWorkspace(
     close()
     throw error
   }
-  return { close, resize(next) { bounds = next; refresh() } }
+  return {
+    close,
+    resize(next) { bounds = next; refresh() },
+    setLoginHandler(handler) { showLogin = handler },
+  }
 }

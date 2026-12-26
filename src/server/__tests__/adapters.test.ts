@@ -10,6 +10,13 @@ import { adapterService } from '../services/adapterService.js'
 let tmpDir: string
 let originalConfigDir: string | undefined
 
+it('does not report WeChat as connected when there is no desktop owner', async () => {
+  const { req, url, segments } = makeRequest('GET', '/api/adapters/wechat/status')
+  const response = await handleAdaptersApi(req, url, segments)
+  expect(response.headers.get('cache-control')).toBe('no-store')
+  expect(await response.json()).toEqual({ state: 'unavailable' })
+})
+
 async function setup() {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-adapters-test-'))
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR

@@ -26,7 +26,16 @@ test('Android route drives a real cache file through interruption, resume and an
         return [state ??= init, value => { state = value }]
       },
     }))
-    mock.module('react-native', () => ({ Platform, View: 'View', ScrollView: 'ScrollView' }))
+    const listeners = new Set(), networks = new Set()
+    const AppState = {
+      currentState: 'background',
+      addEventListener(name, fn) { listeners.add(fn); return { remove: () => listeners.delete(fn) } },
+    }
+    const change = state => { AppState.currentState = state; for (const fn of listeners) fn(state) }
+    mock.module('react-native', () => ({ Platform, AppState, View: 'View', ScrollView: 'ScrollView' }))
+    mock.module('../../state/api', () => ({
+      watchDeviceNetwork(fn) { networks.add(fn); return () => networks.delete(fn) },
+    }))
     mock.module('expo-router', () => ({ Redirect: 'Redirect', useFocusEffect(fn) { focus = fn } }))
     mock.module('expo-constants', () => ({ default: { expoConfig: { version: '0.1.4' }, nativeBuildVersion: '14' } }))
     mock.module('../../state/h5', () => ({ isH5: false }))
@@ -88,10 +97,15 @@ test('Android route drives a real cache file through interruption, resume and an
     mock.module('expo-file-system', () => ({
       Directory, File, FileMode: { Truncate: 'w', Append: 'a' }, Paths: { cache: process.env.TMPDIR },
     }))
-    let downloads = 0
+    let downloads = 0, checks = 0
+    const manifest = Promise.withResolvers()
     mock.module('expo/fetch', () => ({
       async fetch(url, init) {
-        if (url === androidManifestUrl) return Response.json(apk)
+        if (url === androidManifestUrl) {
+          checks++
+          await manifest.promise
+          return Response.json(apk)
+        }
         assert.equal(url, apk.downloadUrl)
         if (++downloads === 1) return new Response(contents.slice(0, 3))
         assert.equal(init.headers.Range, 'bytes=3-')
@@ -115,9 +129,27 @@ test('Android route drives a real cache file through interruption, resume and an
       button.props.onPress()
       await new Promise(resolve => setImmediate(resolve))
     }
+    const { startAndroidUpdateChecks } = await import('../../state/androidUpdates')
+    AppState.currentState = undefined
+    const stop = startAndroidUpdateChecks()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(checks, 0)
+    change(null)
+    change('background')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(checks, 0)
+    change('active')
+    change('active')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(checks, 1)
     tree()
     const blur = focus()
     await new Promise(resolve => setImmediate(resolve))
+    assert.equal(checks, 1)
+    manifest.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(listeners.size, 1)
+    assert.equal(downloads, 0)
     const { androidUpdateNotice } = await import('../../../modules/echoflow-android-update')
     assert.deepEqual(await androidUpdateNotice(), apk)
     await press('下载更新')
@@ -134,6 +166,9 @@ test('Android route drives a real cache file through interruption, resume and an
     assert.equal(installed, 1)
     assert.equal(state.phase, 'installer')
     close()
+    stop()
+    assert.equal(listeners.size, 0)
+    assert.equal(networks.size, 0)
   `
   try {
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', script], {

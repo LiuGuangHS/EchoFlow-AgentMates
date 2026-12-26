@@ -9,13 +9,46 @@ import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation } from '@/i18n'
 import { useSessionDelegationStore } from '@/stores/sessionDelegationStore'
 import type { RuntimeSelection } from '@/types/runtime'
-import type { SessionDelegationBatch, SessionRuntimeSelection } from '../../../../src/shared/sessionDelegation'
+import type {
+  DelegationWorktree,
+  SessionDelegationBatch,
+  SessionRuntimeSelection,
+  WorktreeSelection,
+} from '../../../../src/shared/sessionDelegation'
 import { DelegationChangeStatusList, DelegationSyncNotice } from './DelegationActivityExtras'
 import { delegatedSessionStatusLabel, delegatedSessionStatusTone, delegationApplyCountLabel, pendingSwitchLabel } from './delegationLabels'
 import { activeModelChange, delegationEntries, isRuntimeAvailable, pendingRuntime, type DelegatedSessionRow, type DelegationEntryView } from './sessionDelegationModel'
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 const EMPTY_ROWS: DelegatedSessionRow[] = []
+
+type ReviewDraft = { runtime?: SessionRuntimeSelection; workspace?: WorktreeSelection }
+type Catalogs = Record<string, DelegationWorktree[] | null>
+
+function canChooseWorktree(row: DelegationEntryView) {
+  return !row.started && !row.entry.sessionId && (row.batch.state === 'review' || row.batch.state === 'failed')
+}
+
+function useWorktreeCatalogs(sessionId: string, entries: DelegationEntryView[]) {
+  const [catalogs, setCatalogs] = useState<Catalogs>({})
+  const [reload, setReload] = useState(0)
+  const batchKeys = JSON.stringify([...new Map(entries.filter(canChooseWorktree).map(({ batch }) => [batch.id, batch.revision]))])
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    setCatalogs({})
+    const batches: Array<[string, number]> = JSON.parse(batchKeys)
+    for (const [batchId] of batches) {
+      const publish = (items: DelegationWorktree[] | null) => {
+        if (!signal.aborted) setCatalogs(previous => ({ ...previous, [batchId]: items }))
+      }
+      void sessionCollaborationApi.worktrees(sessionId, batchId, { signal })
+        .then(result => publish(result.worktrees), () => publish(null))
+    }
+    return () => controller.abort()
+  }, [sessionId, batchKeys, reload])
+  return { catalogs, reloadWorktrees: () => setReload(value => value + 1) }
+}
 
 function selection(runtime: SessionRuntimeSelection): RuntimeSelection {
   return { ...runtime, effortLevel: EFFORTS.includes(runtime.effortLevel as typeof EFFORTS[number]) ? runtime.effortLevel as RuntimeSelection['effortLevel'] : undefined }
@@ -37,7 +70,7 @@ export function SessionDelegationDialog({ sessionId }: { sessionId: string }) {
   const open = useSessionDelegationStore(state => state.bySession[sessionId]?.manageOpen ?? false)
   const hasSnapshot = useSessionDelegationStore(state => !!state.bySession[sessionId]?.snapshot)
   if (!open || !hasSnapshot) return null
-  return <SessionDelegationDialogContent sessionId={sessionId} />
+  return <SessionDelegationDialogContent key={sessionId} sessionId={sessionId} />
 }
 
 /** Local edits never alter a running session until they are applied. */
@@ -53,7 +86,7 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<string[]>([])
-  const [drafts, setDrafts] = useState<Record<string, SessionRuntimeSelection>>({})
+  const [drafts, setDrafts] = useState<Record<string, ReviewDraft>>({})
   const [mode, setMode] = useState<'after_turn' | 'immediate'>('after_turn')
   const [resume, setResume] = useState(true)
   const draftRevisions = useRef(new Map<string, number>())
@@ -65,6 +98,7 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
   }, [])
   const choices = useMemo(() => runtimeChoices(snapshot), [snapshot])
   const entries = useMemo(() => delegationEntries(snapshot), [snapshot])
+  const { catalogs, reloadWorktrees } = useWorktreeCatalogs(sessionId, entries)
   if (!snapshot) return null
 
   const batches = [...new Map(entries.map(row => [row.batch.id, row.batch])).values()]
@@ -74,8 +108,25 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
   const startedChosen = chosen.filter(row => row.started)
   const selectionLimitExceeded = startedChosen.length > 8
   // A pending switch is what the session is about to run, so it is what the row shows.
-  const shown = (row: DelegationEntryView) => drafts[row.key] ?? pendingRuntime(snapshot, row.entry.sessionId) ?? row.entry.runtime
-  const effective = (row: DelegationEntryView) => drafts[row.key] ?? row.entry.runtime
+  const shown = (row: DelegationEntryView) => drafts[row.key]?.runtime ?? pendingRuntime(snapshot, row.entry.sessionId) ?? row.entry.runtime
+  const effective = (row: DelegationEntryView) => drafts[row.key]?.runtime ?? row.entry.runtime
+  const workspace = (row: DelegationEntryView): WorktreeSelection => drafts[row.key]?.workspace ?? row.entry
+  const unavailable = (row: DelegationEntryView, tree: DelegationWorktree) => {
+    if (!tree.available || !tree.revision) return tree.reason ?? 'unavailable'
+    if (entries.some(other => other.key !== row.key && !other.started && workspace(other).worktreePath === tree.path)) {
+      return 'occupied'
+    }
+    return null
+  }
+  const worktreeIssue = (row: DelegationEntryView) => {
+    const { worktreePath, worktreeRevision } = workspace(row)
+    if (!worktreePath || !canChooseWorktree(row)) return null
+    const catalog = catalogs[row.batch.id]
+    if (!catalog) return catalog === null ? 'unavailable' : 'loading'
+    const tree = catalog.find(item => item.path === worktreePath)
+    if (!tree) return 'unavailable'
+    return unavailable(row, tree) ?? (tree.revision !== worktreeRevision ? 'changed' : null)
+  }
   const conflicted = (batch: SessionDelegationBatch) => draftRevisions.current.has(batch.id) && draftRevisions.current.get(batch.id) !== batch.revision
 
   // Closing never cancels a request; its outcome shows in the review bar and the Activity rail.
@@ -108,10 +159,14 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
       await refresh(sessionId, { fresh: true })
     } finally { if (alive.current) setBusy(false) }
   }
-  const edit = (targets: DelegationEntryView[], value: RuntimeSelection) => {
+  const edit = (targets: DelegationEntryView[], patch: ReviewDraft) => {
     setSelected(previous => [...new Set([...previous, ...targets.filter(row => row.started).map(row => row.key)])])
     for (const row of targets) if (!draftRevisions.current.has(row.batch.id)) draftRevisions.current.set(row.batch.id, row.batch.revision)
-    setDrafts(previous => ({ ...previous, ...Object.fromEntries(targets.map(row => [row.key, value])) }))
+    setDrafts(previous => {
+      const updated = { ...previous }
+      for (const row of targets) updated[row.key] = { ...previous[row.key], ...patch }
+      return updated
+    })
   }
   const discard = (batch: SessionDelegationBatch) => {
     draftRevisions.current.delete(batch.id)
@@ -122,13 +177,24 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
   const confirm = (batch: SessionDelegationBatch) => {
     const waiting = waitingKeys(batch)
     return run(async () => {
-      const updates = batch.sessions.flatMap(entry => !entry.launched && drafts[`${batch.id}:${entry.id}`] ? [{ id: entry.id, runtime: drafts[`${batch.id}:${entry.id}`]! }] : [])
+      const updates = batch.sessions.flatMap(entry => {
+        const draft = drafts[`${batch.id}:${entry.id}`]
+        const runtime = draft?.runtime ?? entry.runtime
+        if (entry.launched || !draft || !runtime) return []
+        return [{ id: entry.id, runtime, ...draft.workspace }]
+      })
       const current = updates.length ? await sessionCollaborationApi.update(sessionId, batch, updates) : batch
       if (updates.length) {
         // The server holds these choices now, under a new revision.
         draftRevisions.current.delete(batch.id)
         setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !waiting.includes(key))))
-        setSnapshot(sessionId, { ...snapshot, batches: snapshot.batches.map(item => item.id === current.id ? current : item) })
+        const latest = useSessionDelegationStore.getState().bySession[sessionId]?.snapshot
+        if (latest) {
+          setSnapshot(sessionId, {
+            ...latest,
+            batches: latest.batches.map(item => item.id === current.id && item.revision <= current.revision ? current : item),
+          })
+        }
       }
       await sessionCollaborationApi.act(sessionId, current, 'confirm')
     }, waiting)
@@ -144,6 +210,48 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
     await sessionCollaborationApi.change(sessionId, { requestId: request.current.id, mode, resume, selections })
     request.current = null
   }, startedChosen.map(row => row.key))
+
+  const worktreeField = (row: DelegationEntryView, title: string) => {
+    const path = workspace(row).worktreePath ?? ''
+    if (!canChooseWorktree(row)) {
+      return path && <p className="mt-2 break-all text-xs text-[var(--color-text-secondary)]">{t('delegation.worktree.label')} · {path}</p>
+    }
+    const catalog = catalogs[row.batch.id]
+    if (!catalog?.length && !path) return null
+    const options = (catalog ?? []).map(tree => {
+      const reason = unavailable(row, tree)
+      const label = [tree.branch, tree.path, reason && t(`delegation.worktree.${reason}`)].filter(Boolean).join(' · ')
+      return { value: tree.path, label, disabled: !!reason }
+    })
+    if (path && !options.some(option => option.value === path)) {
+      options.push({ value: path, label: path, disabled: true })
+    }
+    const issue = worktreeIssue(row)
+    if (issue === 'changed') {
+      options.unshift({ value: 'changed', label: path, disabled: true })
+    }
+    return (
+      <SelectField
+        size="sm"
+        containerClassName="mt-2 min-w-0"
+        label={`${title} · ${t('delegation.worktree.label')}`}
+        labelHidden
+        value={issue === 'changed' ? 'changed' : path}
+        options={[{ value: '', label: t('delegation.worktree.create') }, ...options]}
+        disabled={busy || locked(row)}
+        hint={path && <span className="break-all">{path}</span>}
+        error={issue && issue !== 'loading' ? t(`delegation.worktree.${issue}`) : undefined}
+        onChange={value => {
+          const tree = catalog?.find(item => item.path === value)
+          if (value && (!tree || unavailable(row, tree))) return
+          const workspace = tree
+            ? { worktreePath: tree.path, worktreeRevision: tree.revision }
+            : { worktreePath: null }
+          edit([row], { workspace })
+        }}
+      />
+    )
+  }
 
   const startedOnly = startedChosen.length > 0 && chosen.length > startedChosen.length
   const footer = startedChosen.length > 0 ? (
@@ -172,10 +280,19 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
           {chosen.length > 0 && <>
             <span className="text-xs text-[var(--color-text-tertiary)]">{t('delegation.selectedCount', { count: chosen.length })}</span>
             <div className="ml-auto w-full min-w-0 @min-[560px]:w-[260px]">
-              <ModelSelector appearance="field" fluid ariaLabel={t('delegation.batchModel')} runtimeChoices={choices} runtimeSelection={selection(shown(chosen[0]!) ?? { providerId: null, modelId: '' })} onRuntimeSelectionChange={value => edit(chosen, value)} disabled={busy || !choices.length} />
+              <ModelSelector appearance="field" fluid ariaLabel={t('delegation.batchModel')} runtimeChoices={choices} runtimeSelection={selection(shown(chosen[0]!) ?? { providerId: null, modelId: '' })} onRuntimeSelectionChange={value => edit(chosen, { runtime: value })} disabled={busy || !choices.length} />
             </div>
           </>}
         </div>
+        {Object.values(catalogs).includes(null) && (
+          <p role="alert" className="text-xs text-[var(--color-error)]">
+            {t('delegation.worktree.loadFailed')}{' '}
+            <Button size="sm" variant="ghost" disabled={busy} onClick={reloadWorktrees}>{t('common.retry')}</Button>
+          </p>
+        )}
+        {entries.some(row => canChooseWorktree(row) && (catalogs[row.batch.id]?.length || workspace(row).worktreePath)) && !Object.values(catalogs).includes(null) && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={reloadWorktrees}>{t('delegation.worktree.refresh')}</Button>
+        )}
         {batches.map(batch => (
           <div key={batch.id} className="min-w-0">
             {batch.state !== 'launched' && <div className="mb-1"><Badge tone={batch.state === 'review' ? 'warning' : batch.state === 'failed' ? 'danger' : 'neutral'}>{t(`delegation.state.${batch.state}`)}</Badge></div>}
@@ -201,14 +318,21 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
                     </div>
                   </div>
                   <div className="min-w-0 pl-[22px] @min-[560px]:pl-0">
-                    <ModelSelector appearance="field" fluid ariaLabel={`${title} · ${t('delegation.model')}`} runtimeChoices={choices} runtimeSelection={runtime ? selection(runtime) : { providerId: null, modelId: '' }} onRuntimeSelectionChange={value => edit([row], value)} disabled={busy || !choices.length || batch.state === 'launching' || isLocked} />
+                    <ModelSelector appearance="field" fluid ariaLabel={`${title} · ${t('delegation.model')}`} runtimeChoices={choices} runtimeSelection={runtime ? selection(runtime) : { providerId: null, modelId: '' }} onRuntimeSelectionChange={value => edit([row], { runtime: value })} disabled={busy || !choices.length || batch.state === 'launching' || isLocked} />
+                    {worktreeField(row, title)}
                   </div>
                 </div>
               )
             })}
             {(batch.state === 'review' || batch.state === 'failed') && <div className="flex flex-wrap justify-end gap-2 pt-3">
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => void cancelBatch(batch)}>{t('delegation.cancel')}</Button>
-              <Button size="sm" disabled={busy || conflicted(batch) || batch.sessions.some(entry => !entry.launched && !isRuntimeAvailable(snapshot, drafts[`${batch.id}:${entry.id}`] ?? entry.runtime))} onClick={() => void confirm(batch)}>{t('delegation.start')}</Button>
+              <Button
+                size="sm"
+                disabled={busy || conflicted(batch) || entries.some(row =>
+                  row.batch.id === batch.id && !row.started && (!isRuntimeAvailable(snapshot, effective(row)) || !!worktreeIssue(row))
+                )}
+                onClick={() => void confirm(batch)}
+              >{t('delegation.start')}</Button>
             </div>}
           </div>
         ))}

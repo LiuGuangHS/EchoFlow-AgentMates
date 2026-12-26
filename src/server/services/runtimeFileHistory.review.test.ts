@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -32,7 +32,7 @@ afterAll(async () => {
 type Call = { name: string; input: Record<string, string>; failed?: boolean }
 type Turn = { id: string; calls?: Call[]; snapshot?: FileHistorySnapshot }
 
-async function fixture(useHome = false) {
+async function fixture(useHome = false, cliRuntimeId?: 'bundled' | 'installed') {
   const sessionId = crypto.randomUUID()
   const workDir = useHome ? sandbox : join(sandbox, sessionId)
   const project = join(configDir, 'projects', '-' + sessionId)
@@ -53,7 +53,8 @@ async function fixture(useHome = false) {
     return { backupFileName, version: 1, backupTime: timestamp }
   }
   async function record(...turns: Turn[]) {
-    const rows: object[] = [{ type: 'session-meta', isMeta: true, workDir, executionBinding }]
+    const binding = cliRuntimeId ? { cliRuntimeId } : { executionBinding }
+    const rows: object[] = [{ type: 'session-meta', isMeta: true, workDir, ...binding }]
     for (const { id, calls, snapshot } of turns) {
       rows.push({ type: 'user', uuid: id, message: { role: 'user', content: 'Update ' + id } })
       for (const { name, input, failed } of calls ?? []) {
@@ -226,15 +227,68 @@ test('unknown or unsafe history and disk boundaries never imply a creation or de
   ])
 })
 
-test('an external native conversation rejects rewind before any transcript or disk mutation', async () => {
-  const { sessionId, file, record } = await fixture()
+test.each(['bundled', 'installed'] as const)('non-Git %s CLI checkpoints restore exact bytes and keep the conversation', async cliRuntimeId => {
+  const { sessionId, workDir, record, backup, timestamp, file, history } = await fixture(false, cliRuntimeId)
   const id = crypto.randomUUID()
-  await record({ id })
+  const original = 'original\r\nlast line'
+  const changed = join(workDir, 'changed.txt')
+  const created = join(workDir, 'created.txt')
+  const deleted = join(workDir, 'deleted.txt')
+  await writeFile(changed, 'updated\n')
+  await writeFile(created, '')
+  await record({ id, snapshot: {
+    schemaVersion: 2, messageId: id, timestamp,
+    trackedFileBackups: {
+      'changed.txt': await backup(original), 'created.txt': await backup(null), 'deleted.txt': await backup(''),
+    },
+    completedFileBackups: {
+      'changed.txt': await backup('updated\n'), 'created.txt': await backup(''), 'deleted.txt': await backup(null),
+    },
+  } })
+  const transcript = await readFile(file)
+  const target = { targetUserMessageId: id }
+  expect((await sessionService.getSessionLaunchInfo(sessionId))?.cliRuntimeId).toBe(cliRuntimeId)
+  const preview = await rewind.previewSessionRewind(sessionId, target)
+  expect(preview.restoreAvailable).toBe(true)
+  expect(preview.code.filesChanged.sort()).toEqual([changed, created, deleted])
+  expect(await readFile(changed, 'utf8')).toBe('updated\n')
+  const result = await rewind.executeSessionRewind(sessionId, target, 'code')
+  expect(result.conversation.messagesRemoved).toBe(0)
+  expect(await readFile(file)).toEqual(transcript)
+  expect(await readFile(changed, 'utf8')).toBe(original)
+  expect(await readFile(deleted, 'utf8')).toBe('')
+  await expect(readFile(created)).rejects.toMatchObject({ code: 'ENOENT' })
+  const frozen = await rewind.getSessionTurnCheckpointDiff(sessionId, target, 'changed.txt', true)
+  expect(frozen.diff).toContain('+updated')
+
+  const { cleanupOldFileHistoryBackups } = await import('../../utils/cleanup.js')
+  const expired = new Date(Date.now() - 31 * 86400_000)
+  await utimes(history, expired, expired)
+  expect(await cleanupOldFileHistoryBackups()).toEqual({ messages: 1, errors: 0 })
+  await writeFile(changed, 'later edit\n')
+  expect((await rewind.previewSessionRewind(sessionId, target)).restoreAvailable).toBe(false)
+  await expect(rewind.executeSessionRewind(sessionId, target, 'code')).rejects.toThrow()
+  expect(await readFile(changed, 'utf8')).toBe('later edit\n')
+  expect(await readFile(file)).toEqual(transcript)
+})
+
+test('an external native conversation rejects rewind before any transcript or disk mutation', async () => {
+  const { sessionId, workDir, file, record, backup, timestamp } = await fixture()
+  const id = crypto.randomUUID()
+  const path = join(workDir, 'tracked.txt')
+  await writeFile(path, 'later edit\n')
+  await record({ id, snapshot: {
+    messageId: id, timestamp,
+    trackedFileBackups: { 'tracked.txt': await backup('before\n') },
+    completedFileBackups: { 'tracked.txt': await backup('after\n') },
+  } })
   const original = await readFile(file, 'utf8')
   const target = { targetUserMessageId: id }
+  expect((await rewind.getSessionTurnCheckpointDiff(sessionId, target, path)).diff).toContain('+after')
   await expect(rewind.previewSessionRewind(sessionId, target)).rejects.toThrow(/Antigravity/)
   for (const mode of ['conversation', 'code', 'both'] as const) {
     await expect(rewind.executeSessionRewind(sessionId, target, mode)).rejects.toThrow(/Antigravity/)
+    expect(await readFile(path, 'utf8')).toBe('later edit\n')
   }
   expect(await readFile(file, 'utf8')).toBe(original)
 })

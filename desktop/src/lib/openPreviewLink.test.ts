@@ -2,6 +2,8 @@ import { waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const openPath = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const hostStatus = vi.hoisted(() => vi.fn())
+const serverUrl = vi.hoisted(() => vi.fn(() => 'http://127.0.0.1:4321'))
 // The server's verdict on a document the string check cannot place. Refusing
 // (the 403 a path outside the workspace gets) is the default.
 const getWorkspaceFile = vi.hoisted(() => vi.fn())
@@ -22,6 +24,7 @@ vi.mock('../stores/uiStore', () => ({
 
 vi.mock('./desktopHost', () => ({
   getDesktopHost: () => ({
+    remoteHosts: hostStatus.getMockImplementation() ? { request: hostStatus } : undefined,
     shell: {
       open: vi.fn().mockResolvedValue(undefined),
       openPath,
@@ -31,7 +34,7 @@ vi.mock('./desktopHost', () => ({
 
 vi.mock('./desktopRuntime', async (original) => ({
   ...(await original<Record<string, unknown>>()),
-  getServerBaseUrl: () => 'http://127.0.0.1:4321',
+  getServerBaseUrl: serverUrl,
 }))
 
 vi.mock('./workspace/openTarget', () => ({
@@ -52,6 +55,8 @@ vi.mock('../stores/workspaceContentStore', () => ({
 }))
 
 import { openPreviewLink } from './openPreviewLink'
+import { endConnection } from '../api/connectionLifetime'
+import { useWorkbenchPreferences } from '../stores/workbenchPreferences'
 import { workspaceOpen } from './workspace/openTarget'
 import { resetWorkspaceFileStatsForTests, statWorkspacePaths } from './workspaceFileStats'
 
@@ -62,9 +67,93 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  hostStatus.mockReset()
+  serverUrl.mockReset()
+  useWorkbenchPreferences.setState({ fileLinkAction: 'auto' })
+  vi.mocked(workspaceOpen.browser).mockClear()
   openPath.mockReset().mockResolvedValue(undefined)
   vi.mocked(workspaceOpen.file).mockClear()
   addToast.mockClear()
+})
+
+describe('file link preferences', () => {
+  it.each(['src/app.ts:7', 'out/index.html', 'out/song.mp3'])('opens %s in the system app', async href => {
+    useWorkbenchPreferences.setState({ fileLinkAction: 'system' })
+    expect(openPreviewLink(href, 's1')).toBe(true)
+    await waitFor(() => expect(openPath).toHaveBeenCalledWith('/work/' + href.split(':')[0]))
+    expect(workspaceOpen.file).not.toHaveBeenCalled()
+    expect(workspaceOpen.browser).not.toHaveBeenCalled()
+  })
+
+  it('keeps web links in the browser and refuses unresolved relative system paths', async () => {
+    useWorkbenchPreferences.setState({ fileLinkAction: 'system' })
+    openPreviewLink('http://localhost:8000', 's2')
+    expect(workspaceOpen.browser).toHaveBeenCalledWith('s2', 'http://localhost:8000/')
+    openPreviewLink('src/app.ts', 's2')
+    await waitFor(() => expect(addToast).toHaveBeenCalledOnce())
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it.each(['/outside/report.pdf', 'slides.pptx'])('reports an unavailable preview for %s without launching another app', async href => {
+    useWorkbenchPreferences.setState({ fileLinkAction: 'preview' })
+    openPreviewLink(href, 's1')
+    await waitFor(() => expect(addToast).toHaveBeenCalledOnce())
+    expect(openPath).not.toHaveBeenCalled()
+    expect(workspaceOpen.file).not.toHaveBeenCalled()
+  })
+
+  it('reports a rejected workspace tab without retrying in another app', async () => {
+    vi.mocked(workspaceOpen.file).mockReturnValueOnce(null)
+    openPreviewLink('src/app.ts', 's1')
+    await waitFor(() => expect(addToast).toHaveBeenCalledOnce())
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it('keeps remote files in the workspace even with a local system preference', async () => {
+    serverUrl.mockReturnValue('https://remote.example')
+    useWorkbenchPreferences.setState({ fileLinkAction: 'system' })
+    openPreviewLink({ path: 'src/app.ts', line: 3, column: 8 }, 's1')
+    openPreviewLink('slides.pptx', 's1')
+    openPreviewLink('/outside/report.pdf', 's1')
+    await waitFor(() => expect(addToast).toHaveBeenCalledTimes(2))
+    expect(workspaceOpen.file).toHaveBeenCalledWith('s1', 'src/app.ts', { line: 3, column: 8 })
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it('drops the previous connection’s probe even after switching back', async () => {
+    getWorkspaceFile.mockImplementation(async () => {
+      endConnection()
+      throw new Error('disconnected')
+    })
+    openPreviewLink('/outside/report.pdf', 's1')
+    await waitFor(() => expect(getWorkspaceFile).toHaveBeenCalledOnce())
+    expect(openPath).not.toHaveBeenCalled()
+    expect(workspaceOpen.file).not.toHaveBeenCalled()
+    expect(addToast).not.toHaveBeenCalled()
+  })
+
+  it.each(['file://other-host/work/demo.md', 'file:///work/demo%00.md', 'file:////host/docs/demo.md'])('rejects invalid or remote paths before probing %s', href => {
+    useWorkbenchPreferences.setState({ fileLinkAction: 'system' })
+    expect(openPreviewLink(href, 's1')).toBe(true)
+    expect(addToast).toHaveBeenCalledOnce()
+    expect(statWorkspaceFiles).not.toHaveBeenCalled()
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it('blocks the local shell when the desktop has selected another host', async () => {
+    hostStatus.mockResolvedValue({ connection: { activeId: 'remote', generation: 2 } })
+    openPreviewLink('slides.pptx', 's1')
+    await waitFor(() => expect(addToast).toHaveBeenCalledOnce())
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it('checks desktop host generation before dispatching a system open', async () => {
+    hostStatus.mockResolvedValueOnce({ connection: { activeId: 'local', generation: 1 } })
+      .mockResolvedValue({ connection: { activeId: 'local', generation: 3 } })
+    openPreviewLink('slides.pptx', 's1')
+    await waitFor(() => expect(hostStatus).toHaveBeenCalledTimes(2))
+    expect(openPath).not.toHaveBeenCalled()
+  })
 })
 
 describe('openPreviewLink for a document the workspace can draw', () => {

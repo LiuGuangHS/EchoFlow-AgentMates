@@ -6,6 +6,8 @@ import { projectRemoteSettings, validateRemoteSettingsPatch } from '../remoteBro
 import { CreateProviderSchema, type SavedProvider } from '../types/provider.js'
 import { getMarketSkillsDir, parseMarketMeta, readMarketMeta } from './market/marketService.js'
 import { inspectMcpHostCommand } from './mcpHostPreflight.js'
+import { portableMcp as restrictedMcp } from './remoteMcpPreflight.js'
+import { portableSkillName, syncSkillBundle } from './remoteHostSkillSync.js'
 import type { RemoteSyncEntry, RemoteSyncStatus } from './remoteHostProtocol.js'
 
 const entry = z.strictObject({
@@ -74,12 +76,14 @@ export async function exportRemoteSync() {
   }
   enableConfigs()
   for (const [name, config] of Object.entries(getGlobalConfig().mcpServers ?? {})) {
-    if (portableName.test(name)) items.push({ kind: 'mcp', name, data: portableMcp(config) ? config : null })
+    if (portableName.test(name)) items.push({ kind: 'mcp', name, data: restrictedMcp(config) ? config : null })
   }
   const root = getMarketSkillsDir()
-  const directories = await readdir(root, { withFileTypes: true }).catch(() => [])
+  const directories = (await lstat(root).catch(() => null))?.isDirectory()
+    ? await readdir(root, { withFileTypes: true }).catch(() => [])
+    : []
   for (const dir of directories) {
-    if (!dir.isDirectory() || !portableName.test(dir.name)) continue
+    if (!dir.isDirectory() || !portableSkillName(dir.name)) continue
     let data: unknown = null
     const skill = join(root, dir.name)
     try {
@@ -88,18 +92,21 @@ export async function exportRemoteSync() {
         const file = join(skill, 'SKILL.md')
         const stat = await lstat(file)
         if (stat.isFile() && stat.size <= 512 * 1024) data = await readFile(file, 'utf8')
-      } else if ((await lstat(join(skill, '.market-meta.json'))).isFile()) {
+      } else if (files.includes('.market-meta.json') && (await lstat(join(skill, '.market-meta.json'))).isFile()) {
         data = await readMarketMeta(dir.name)
+      } else if (files.includes('SKILL.md') && (await lstat(join(skill, 'SKILL.md'))).isFile()) {
+        data = { action: 'select' }
       }
-    } catch { /* A script bundle or an unreadable entry is shown as manual setup. */ }
+    } catch { /* An unreadable entry requires manual setup. */ }
     items.push({ kind: 'skill', name: dir.name, data })
   }
   return items
 }
 
 async function syncSkill(name: string, data: unknown, apply: boolean, signal: AbortSignal): Promise<RemoteSyncStatus> {
-  if (!portableName.test(name)) return 'unsupported'
+  if (!portableSkillName(name)) return 'unsupported'
   const root = getMarketSkillsDir()
+  if ((await lstat(root).catch(() => null))?.isSymbolicLink()) return 'unsupported'
   const target = join(root, name)
   const meta = parseMarketMeta(data)
   if (!(meta && meta.slug === name) && !(typeof data === 'string' && data.trim() && Buffer.byteLength(data) <= 512 * 1024)) return 'unsupported'
@@ -113,7 +120,7 @@ async function syncSkill(name: string, data: unknown, apply: boolean, signal: Ab
   if (meta) {
     const { installMarketSkill } = await import('./market/installService.js')
     signal.throwIfAborted()
-    await installMarketSkill(meta.source, meta.slug)
+    await installMarketSkill(meta.source, meta.slug, undefined, signal)
   } else {
     const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
     await mkdir(root, { recursive: true, mode: 0o700 })
@@ -203,6 +210,19 @@ export async function applyRemoteSync(apply: boolean, input: unknown, signal: Ab
   const item = entry.parse(input)
   const run = async () => {
     signal.throwIfAborted()
+    if (item.kind === 'mcp' && item.data && typeof item.data === 'object' && 'action' in item.data) {
+      if (!extensions || extensions.aborted) return { status: 'unsupported' as const }
+      const { syncRemoteMcp } = await import('./remoteHostMcpSync.js')
+      return syncRemoteMcp(apply, item.name, item.data, AbortSignal.any([signal, extensions]), extensions)
+        .catch(() => ({ status: 'failed' as const }))
+    }
+    if (item.kind === 'skill' && item.data && typeof item.data === 'object' && 'action' in item.data) {
+      if (!extensions || extensions.aborted || (input as RemoteSyncEntry).name !== item.name) {
+        return { status: 'unsupported' as const }
+      }
+      return syncSkillBundle(item.name, item.data, apply, AbortSignal.any([signal, extensions]), extensions)
+        .catch(() => ({ status: 'failed' as const }))
+    }
     const status = await syncOne(apply, item, signal, extensions).catch(() => 'failed' as const)
     return { status }
   }

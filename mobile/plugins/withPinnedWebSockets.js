@@ -1,5 +1,3 @@
-const { withMainApplication } = require('expo/config-plugins')
-
 const moduleImport =
   'import com.facebook.react.modules.websocket.WebSocketModule'
 const startMarker = '// agentmates: pinned WebSocket origin (begin)'
@@ -30,6 +28,26 @@ function pinWebSockets(source, language) {
   const indent = anchor[2]
   const block = [
     `${indent}${startMarker}`,
+    `${indent}val pairedConnection = okhttp3.Interceptor { chain ->`,
+    `${indent}  val request = chain.request()`,
+    `${indent}  val url = request.url`,
+    `${indent}  val paired = url.isHttps &&`,
+    `${indent}    (url.encodedPath.startsWith("/api/") || url.encodedPath.startsWith("/ws/")) &&`,
+    `${indent}    request.header("Origin") == url.resolve("/")?.toString()?.removeSuffix("/") &&`,
+    `${indent}    request.header("Authorization")?.matches(Regex("Bearer native_[A-Za-z0-9_-]{43}")) == true`,
+    `${indent}  val timeout = chain.connectTimeoutMillis()`,
+    `${indent}  if (paired && (timeout == 0 || timeout > 3000)) {`,
+    `${indent}    chain.withConnectTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS).proceed(request)`,
+    `${indent}  } else chain.proceed(request)`,
+    `${indent}}`,
+    `${indent}com.facebook.react.modules.network.OkHttpClientProvider.setOkHttpClientFactory(`,
+    `${indent}  object : com.facebook.react.modules.network.OkHttpClientFactory {`,
+    `${indent}    private val cache by lazy { com.facebook.react.modules.network.OkHttpClientProvider.createClientBuilder(this@MainApplication).build().cache }`,
+    `${indent}    override fun createNewNetworkModuleClient(): okhttp3.OkHttpClient =`,
+    `${indent}      com.facebook.react.modules.network.OkHttpClientProvider.createClientBuilder()`,
+    `${indent}        .cache(cache).addInterceptor(pairedConnection).build()`,
+    `${indent}  }`,
+    `${indent})`,
     `${indent}WebSocketModule.setCustomClientBuilder { builder ->`,
     `${indent}  builder.followRedirects(false)`,
     `${indent}  builder.followSslRedirects(false)`,
@@ -46,6 +64,7 @@ function pinWebSockets(source, language) {
   )
     throw failure('Conflicting WebSocketModule import')
   const setters = source.match(/\bsetCustomClientBuilder\b/g) ?? []
+  const factories = source.match(/\bsetOkHttpClientFactory\b/g) ?? []
   if (source.includes(startMarker) || source.includes(endMarker)) {
     const startCount = source.split(startMarker).length - 1
     const endCount = source.split(endMarker).length - 1
@@ -54,6 +73,7 @@ function pinWebSockets(source, language) {
       startCount !== 1 ||
       endCount !== 1 ||
       setters.length !== 1 ||
+      factories.length !== 1 ||
       importLines.length !== 1 ||
       !source.includes(expected)
     )
@@ -62,6 +82,7 @@ function pinWebSockets(source, language) {
   }
   if (setters.length)
     throw failure('Another custom WebSocket client builder already exists')
+  if (factories.length) throw failure('Another HTTP client factory already exists')
   const packages = [
     ...source.matchAll(
       /^package [A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*[ \t]*(?=\r?$)/gm
@@ -84,6 +105,7 @@ function pinWebSockets(source, language) {
 }
 
 function withPinnedWebSockets(config) {
+  const { withMainApplication } = require('expo/config-plugins')
   return withMainApplication(config, (config) => {
     config.modResults.contents = pinWebSockets(
       config.modResults.contents,

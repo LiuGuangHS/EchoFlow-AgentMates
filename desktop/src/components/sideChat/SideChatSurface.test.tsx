@@ -28,6 +28,15 @@ it('does not display a child belonging to another parent', () => {
   expect(screen.queryByTestId('composer')).toBeNull()
 })
 
+it('keeps the transcript but removes the composer for an expired child', () => {
+  const child = useSideChatStore.getState().entries.child!
+  useSideChatStore.setState({ entries: { child: { ...child, expired: true } } })
+  render(<SideChatSurface parentSessionId="parent" sideChatId="child" />)
+  expect(screen.getByRole('status')).toBeTruthy()
+  expect(screen.queryByTestId('composer')).toBeNull()
+  expect(screen.getByTestId('messages')).toBeTruthy()
+})
+
 it('explains the temporary lifetime in the empty conversation', () => {
   render(<SideChatSurface parentSessionId="parent" sideChatId="child" />)
   expect(screen.getByRole('heading')).toBeTruthy()

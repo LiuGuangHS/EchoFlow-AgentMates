@@ -46,7 +46,7 @@ const offlineRecent = 5
 export default function Home() {
   const colors = useColors()
   const insets = useSafeAreaInsets()
-  const { ready, error: storageError } = useApp()
+  const { ready, error: storageError, addressRecovery } = useApp()
   const { host, client, error: credentialError, credentialIssue } = useConnection()
   const { snapshot: latest, loading, fresh, error, failure, refresh } = useDashboard()
   const snapshot = latest?.hostId === host?.id ? latest : null
@@ -193,6 +193,7 @@ export default function Home() {
             <View style={{ marginBottom: 14 }}>
               <ComputerCard
                 name={host.name}
+                recovery={addressRecovery?.get(host.id)?.status}
                 host={host}
                 link={link}
                 lastSyncedAt={snapshot?.checkedAt}
