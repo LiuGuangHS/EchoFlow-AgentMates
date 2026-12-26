@@ -7,7 +7,9 @@ import { browserHost } from '@/lib/desktopHost/browserHost'
 import type { RemoteConnection, RemoteHostRequest, RemoteHostResult } from '@/lib/desktopHost/remoteHosts'
 import { RemoteHostSettings } from './RemoteHostSettings'
 
-vi.mock('@/i18n', () => ({ useTranslation: () => (key: string) => key }))
+vi.mock('@/i18n', () => ({
+  useTranslation: () => (key: string, params?: { platform?: string }) => params?.platform ? key + ' ' + params.platform : key,
+}))
 
 afterEach(() => {
   cleanup()
@@ -67,6 +69,7 @@ it('starts with no IM selection and never sends a blanket restart', async () => 
   request.mockResolvedValueOnce({ connection, running: ['wechat'], configured: ['wechat', 'slack'] })
   fireEvent.click(screen.getByRole('button', { name: 'trace.status' }))
   const channel = await screen.findByRole('checkbox', { name: 'slack' })
+  expect(screen.queryByRole('button', { name: /remoteHost.reconnectOne/ })).toBeNull()
   const apply = screen.getByRole('button', { name: 'remoteHost.selectIm' })
   expect(apply).toBeDisabled()
   fireEvent.click(channel)
@@ -76,6 +79,95 @@ it('starts with no IM selection and never sends a blanket restart', async () => 
   expect(request).toHaveBeenLastCalledWith({ action: 'selectIm', generation: 7, id: 'a', platforms: ['slack'] })
   act(() => change({ ...connection, revision: 2, hello: { ...connection.hello!, capabilities: { ...connection.hello!.capabilities, im: false } } }))
   expect(screen.queryByRole('checkbox', { name: 'slack' })).toBeNull()
+})
+
+it('reconnects one configured platform independently of the selection and shows the reported state', async () => {
+  const { connection, request } = setup()
+  Object.assign(connection.hello!.capabilities, { imControl: true, imSelection: true, imReconnect: true })
+  render(<RemoteHostSettings />)
+  const status = await screen.findByRole('button', { name: 'trace.status' })
+  expect(screen.queryByRole('button', { name: /remoteHost.reconnectOne/ })).toBeNull()
+  request.mockResolvedValueOnce({
+    connection, running: ['slack'], configured: ['wechat', 'slack'], states: { wechat: 'expired', slack: 'online' },
+  })
+  fireEvent.click(status)
+  const reconnect = await screen.findByRole('button', { name: 'remoteHost.reconnectOne wechat' })
+  const slack = screen.getByRole('checkbox', { name: 'slack' })
+  fireEvent.click(slack)
+  let finish!: (reply: RemoteHostResult) => void
+  request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  fireEvent.click(reconnect)
+  expect(request).toHaveBeenLastCalledWith({ action: 'reconnectIm', generation: 7, id: 'a', platform: 'wechat' })
+  expect(reconnect).toBeDisabled()
+  expect(status).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'remoteHost.selectIm' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'remoteHost.reconnectOne slack' })).toBeDisabled()
+  await act(async () => finish({ connection, running: ['slack'], states: { wechat: 'connecting', slack: 'online' } }))
+  expect(screen.getByText(/wechat: remoteHost.im.connecting/)).toHaveTextContent('slack: remoteHost.im.online')
+  expect(slack).toBeChecked()
+  request.mockResolvedValueOnce({
+    connection, running: ['slack'], states: { wechat: 'expired', slack: 'online' }, configured: ['wechat', 'slack'],
+  })
+  fireEvent.click(status)
+  expect(await screen.findByText(/wechat: remoteHost.im.expired/)).toBeVisible()
+  expect(reconnect).toBeEnabled()
+  request.mockResolvedValueOnce({
+    connection, running: ['slack'], states: { wechat: 'offline', slack: 'online' },
+    imUnconfirmed: 'wechat', imBusy: true, configured: ['wechat', 'slack'],
+  })
+  fireEvent.click(reconnect)
+  expect(await screen.findByRole('alert')).toHaveTextContent('remoteHost.reconnectOne wechat · session.activity.status.unknown')
+  expect(screen.getByText(/wechat: remoteHost.im.offline/)).toBeVisible()
+  expect(reconnect).toBeDisabled()
+  expect(status).toBeEnabled()
+  request.mockResolvedValueOnce({ connection, error: 'offline' })
+  fireEvent.click(status)
+  await waitFor(() => expect(screen.queryByText(/wechat: remoteHost.im.offline/)).toBeNull())
+  expect(screen.queryByRole('button', { name: /remoteHost.reconnectOne/ })).toBeNull()
+})
+
+it('reads back a connecting worker without repeating reconnect or clearing the group selection', async () => {
+  const { connection, request } = setup()
+  Object.assign(connection.hello!.capabilities, { imControl: true, imSelection: true, imReconnect: true })
+  render(<RemoteHostSettings />)
+  const status = await screen.findByRole('button', { name: 'trace.status' })
+  const configured = ['wechat', 'slack'] as const
+  request.mockResolvedValueOnce({ connection, running: [], states: {}, configured: [...configured] })
+  fireEvent.click(status)
+  const reconnect = await screen.findByRole('button', { name: 'remoteHost.reconnectOne wechat' })
+  const slack = screen.getByRole('checkbox', { name: 'slack' })
+  fireEvent.click(slack)
+  request.mockResolvedValueOnce({ connection, running: [], states: { wechat: 'connecting' } })
+  request.mockResolvedValueOnce({ connection, running: ['wechat'], states: { wechat: 'online' }, configured: [...configured] })
+  fireEvent.click(reconnect)
+  expect(await screen.findByText(/wechat: remoteHost.im.connecting/)).toBeVisible()
+  expect(reconnect).toBeDisabled()
+  expect(status).toBeEnabled()
+  expect(await screen.findByText(/wechat: remoteHost.im.online/, {}, { timeout: 2500 })).toBeVisible()
+  expect(reconnect).toBeEnabled()
+  expect(slack).toBeChecked()
+  expect(request.mock.calls.map(([input]) => input.action)).toEqual(['status', 'im', 'reconnectIm', 'im'])
+})
+
+it('discards a response from an earlier grant even when the bridge returns the latest connection', async () => {
+  const { connection, request, change } = setup()
+  Object.assign(connection.hello!.capabilities, { imControl: true, imReconnect: true })
+  render(<RemoteHostSettings />)
+  const status = await screen.findByRole('button', { name: 'trace.status' })
+  request.mockResolvedValueOnce({ connection, running: [], states: {}, configured: ['wechat'] })
+  fireEvent.click(status)
+  const reconnect = await screen.findByRole('button', { name: 'remoteHost.reconnectOne wechat' })
+  let finish!: (reply: RemoteHostResult) => void
+  request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  fireEvent.click(reconnect)
+  const hello = connection.hello!
+  act(() => change({ ...connection, revision: 2, hello: { ...hello, capabilities: { ...hello.capabilities, imReconnect: false } } }))
+  const restored = { ...connection, revision: 3 }
+  act(() => change(restored))
+  await act(async () => finish({ connection: restored, running: ['wechat'], states: { wechat: 'online' }, configured: ['wechat'] }))
+  expect(screen.queryByText(/wechat: remoteHost.im.online/)).toBeNull()
+  expect(screen.queryByRole('button', { name: /remoteHost.reconnectOne/ })).toBeNull()
+  expect(status).toBeEnabled()
 })
 
 it('controls standalone channels only with the dedicated capability', async () => {

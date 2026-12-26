@@ -1,6 +1,6 @@
 import { Worker } from 'node:worker_threads'
 import { getConfiguredAdapterPlatforms, type AdapterPlatform } from '../../../adapters/common/config.js'
-import { isImPlatformList, parseWechatStatus, type WechatChannelStatus } from './remoteHostProtocol.js'
+import { isImPlatform, isImPlatformList, parseWechatStatus, type WechatChannelStatus } from './remoteHostProtocol.js'
 
 type Channel = {
   worker: Worker
@@ -82,7 +82,15 @@ export class StandaloneIm {
     return [...platforms]
   }
 
-  async request(action: 'start' | 'status' | 'stop' | 'restart' | 'select', signal: AbortSignal, platforms?: unknown) {
+  private async drainForReconnect(platform: unknown) {
+    if (!isImPlatform(platform)) throw new Error('Invalid IM platform')
+    const selected = this.validateSelection([platform])
+    const channel = this.channels.get(platform)
+    if (channel) await this.stop(channel)
+    return selected
+  }
+
+  async request(action: 'start' | 'status' | 'stop' | 'restart' | 'select' | 'reconnect', signal: AbortSignal, target?: unknown) {
     signal.throwIfAborted()
     if (this.closed) throw new Error('IM closed')
     if (action !== 'status') {
@@ -92,20 +100,26 @@ export class StandaloneIm {
       }
       this.busy = true
       try {
-        const selected = action === 'select' ? this.validateSelection(platforms) : action === 'stop' ? [] : this.configured()
-        if (action !== 'start') {
-          await Promise.all([...this.channels.values()].map(channel => this.stop(channel)))
-          this.failures.clear()
+        let selected: AdapterPlatform[]
+        if (action === 'reconnect') {
+          selected = await this.drainForReconnect(target)
+        } else {
+          selected = action === 'select' ? this.validateSelection(target) : action === 'stop' ? [] : this.configured()
+          if (action !== 'start') {
+            await Promise.all([...this.channels.values()].map(channel => this.stop(channel)))
+            this.failures.clear()
+          }
         }
         signal.throwIfAborted()
         if (this.closed) throw new Error('IM closed')
-        if (action === 'select') this.validateSelection(selected)
+        if (action === 'select' || action === 'reconnect') this.validateSelection(selected)
         for (const platform of selected) {
           if (this.channels.has(platform)) continue
           this.failures.delete(platform)
           try { this.start(platform) } catch { this.failures.add(platform) }
         }
-        if (this.failures.size) throw new Error('IM start incomplete')
+        const failed = action === 'reconnect' ? selected.some(platform => this.failures.has(platform)) : this.failures.size > 0
+        if (failed) throw new Error('IM start incomplete')
       } finally {
         this.busy = false
       }

@@ -6,6 +6,120 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { StandaloneIm } from './standaloneIm.js'
 
+function channels() {
+  const configured: Array<'wechat' | 'slack'> = ['wechat', 'slack']
+  const launched: string[] = []
+  const stopped: string[] = []
+  const workers = new Map<string, EventEmitter>()
+  const blocked = new Set<string>()
+  const failing = new Set<string>()
+  const host = new StandaloneIm('ws://fixture', () => configured, platform => {
+    launched.push(platform)
+    if (failing.has(platform)) throw new Error('launch failed')
+    const worker = new EventEmitter()
+    workers.set(platform, worker)
+    return Object.assign(worker, {
+      postMessage: () => {
+        stopped.push(platform)
+        if (!blocked.has(platform)) queueMicrotask(() => worker.emit('exit'))
+      },
+      terminate: async () => { throw new Error('unconfirmed') },
+    }) as unknown as Worker
+  }, 10)
+  const signal = new AbortController().signal
+  return { host, signal, configured, launched, stopped, workers, blocked, failing }
+}
+
+test('reconnect drains only the requested worker, ignores old events and preserves selection semantics', async () => {
+  const { host, signal, workers, launched, stopped } = channels()
+  try {
+    await host.request('start', signal)
+    const wechat = workers.get('wechat')!
+    const slack = workers.get('slack')!
+    wechat.emit('message', { state: 'expired' })
+    slack.emit('message', { state: 'online' })
+    const pending = host.request('reconnect', signal, 'wechat')
+    const busy = host.request('status', signal)
+    const duplicate = host.request('reconnect', signal, 'wechat')
+    const competing = host.request('select', signal, ['slack'])
+    await expect(duplicate).rejects.toThrow('in progress')
+    await expect(competing).rejects.toThrow('in progress')
+    expect((await busy).busy).toBe(true)
+    expect(await pending).toMatchObject({ running: ['slack'], states: { wechat: 'connecting', slack: 'online' } })
+    expect(launched).toEqual(['wechat', 'slack', 'wechat'])
+    expect(stopped).toEqual(['wechat'])
+    expect(workers.get('slack')).toBe(slack)
+    wechat.emit('message', { state: 'online' })
+    wechat.emit('error', new Error('late'))
+    wechat.emit('exit')
+    expect((await host.request('status', signal)).states.wechat).toBe('connecting')
+    workers.get('wechat')!.emit('message', { state: 'online' })
+    expect((await host.request('status', signal)).running).toContain('wechat')
+    expect((await host.request('select', signal, ['slack'])).states).toEqual({ slack: 'connecting' })
+    expect(stopped).toEqual(['wechat', 'slack', 'wechat'])
+  } finally { await host.close() }
+})
+
+test('reconnect isolates failures, waits for confirmed exit and rechecks configuration', async () => {
+  const { host, signal, workers, configured, launched, stopped, blocked, failing } = channels()
+  try {
+    await host.request('start', signal)
+    const wechat = workers.get('wechat')!
+    workers.get('slack')!.emit('exit')
+    blocked.add('wechat')
+    await expect(host.request('reconnect', signal, 'wechat')).rejects.toThrow('unconfirmed')
+    expect(launched).toEqual(['wechat', 'slack'])
+    expect(stopped).toEqual(['wechat'])
+    wechat.emit('exit')
+    blocked.clear()
+    failing.add('wechat')
+    await expect(host.request('reconnect', signal, 'wechat')).rejects.toThrow()
+    expect((await host.request('status', signal)).states).toEqual({ wechat: 'offline', slack: 'offline' })
+    failing.clear()
+    const restored = await host.request('reconnect', signal, 'wechat')
+    expect(restored.states).toEqual({ wechat: 'connecting', slack: 'offline' })
+    const pending = host.request('reconnect', signal, 'wechat')
+    configured.shift()
+    await expect(pending).rejects.toThrow('unavailable')
+    expect(launched).toEqual(['wechat', 'slack', 'wechat', 'wechat'])
+    expect(stopped).toEqual(['wechat', 'wechat'])
+  } finally { await host.close() }
+})
+
+test('a configured but stopped channel also holds the reconnect lock and checks cancellation before launch', async () => {
+  const { host, signal, launched, stopped } = channels()
+  try {
+    const controller = new AbortController()
+    const cancelled = host.request('reconnect', controller.signal, 'wechat')
+    controller.abort()
+    await expect(cancelled).rejects.toThrow()
+    expect(launched).toEqual([])
+    const first = host.request('reconnect', signal, 'wechat')
+    await expect(host.request('reconnect', signal, 'wechat')).rejects.toThrow('in progress')
+    expect((await first).states).toEqual({ wechat: 'connecting' })
+    expect(launched).toEqual(['wechat'])
+    expect(stopped).toEqual([])
+  } finally { await host.close() }
+})
+
+test('closing or cancelling during reconnect prevents a replacement', async () => {
+  const { host, signal, launched, stopped } = channels()
+  try {
+    await host.request('start', signal)
+    const controller = new AbortController()
+    const cancelled = host.request('reconnect', controller.signal, 'wechat')
+    controller.abort()
+    await expect(cancelled).rejects.toThrow()
+    expect(stopped).toEqual(['wechat'])
+    const pending = host.request('reconnect', signal, 'slack')
+    const closed = host.close()
+    await expect(pending).rejects.toThrow('closed')
+    await closed
+    expect(launched).toEqual(['wechat', 'slack'])
+    expect(stopped).toEqual(['wechat', 'slack'])
+  } finally { await host.close() }
+})
+
 test('an unconfirmed stop blocks replacement until an explicit retry observes exit', async () => {
   const workers: EventEmitter[] = []
   let stops = 0
@@ -68,6 +182,9 @@ test('standalone IM reports real adapter connection changes and drains before re
     expect(polls).toBeGreaterThan(0)
     rejected = true
     expect((await until('expired')).running).toEqual([])
+    rejected = false
+    expect((await host.request('reconnect', signal, 'wechat')).states.wechat).toBe('connecting')
+    expect((await until('online')).running).toEqual(['wechat'])
     const cancelled = new AbortController()
     const pending = host.request('restart', cancelled.signal)
     await expect(host.request('restart', signal)).rejects.toThrow('in progress')

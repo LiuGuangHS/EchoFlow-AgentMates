@@ -15,6 +15,19 @@ it('rejects legacy tokens, credentials, external redirects and invalid pairing a
   }
 })
 
+it('allows exactly one known platform through the reconnect IPC boundary', async () => {
+  const invoke = vi.fn()
+  const { remoteHosts } = createElectronHost({ invoke, subscribe: vi.fn() })
+  const request = { action: 'reconnectIm', id: 'host', generation: 1, platform: 'wechat' } as const
+  await remoteHosts!.request(request)
+  expect(invoke).toHaveBeenCalledWith(ELECTRON_IPC_CHANNELS.remoteHost, request)
+  for (const change of [{ platform: 'unknown' }, { platform: ['wechat'] }, { platform: undefined }, { platforms: ['slack'] },
+    { token: 'private' }, { config: {} }, { generation: -1 }, { action: 'restartIm' }]) {
+    await expect(remoteHosts!.request({ ...request, ...change } as never)).rejects.toThrow('Invalid Electron IPC payload')
+  }
+  expect(invoke).toHaveBeenCalledOnce()
+})
+
 it('only accepts a nonempty set of known IM platforms without configuration fields', () => {
   const request = { action: 'selectIm', id: 'host', generation: 1, platforms: ['wechat'] }
   expect(isRemoteHostRequest(request)).toBe(true)

@@ -31,7 +31,7 @@ it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders the restricted IM w
       expiresAt: Date.now() + 60000,
       capabilities: {
         projects: false, git: false, browser: false, login: false, extensions: false, settings: false,
-        localRuntimeControl: false, im: true, imControl: true, imSelection: true,
+        localRuntimeControl: false, im: true, imControl: true, imSelection: true, imReconnect: true,
       },
       diagnostics: { headless: true, systemBrowser: false, chineseFonts: 'available' },
     },
@@ -53,6 +53,9 @@ it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders the restricted IM w
   request.mockResolvedValueOnce({ connection, running: ['wechat'], configured: ['wechat', 'slack'] })
   fireEvent.click(status)
   expect(await screen.findByText(labels['remoteHost.selectImHint'])).toBeVisible()
+  const reconnect = labels['remoteHost.reconnectOne']
+  expect(reconnect).toContain('{platform}')
+  expect(screen.getByRole('button', { name: reconnect.replace('{platform}', 'wechat') })).toBeEnabled()
   expect(apply).toBeDisabled()
   const slack = screen.getByRole('checkbox', { name: 'slack' })
   fireEvent.click(slack)

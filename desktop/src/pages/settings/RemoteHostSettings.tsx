@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { api } from '@/api/client'
 import { publicAccessApi } from '@/api/publicAccess'
 import { SettingsGroup, SettingsPageHeader, SettingsRow, SettingsSection, SettingsSwitchRow } from '@/components/settings/SettingsSection'
@@ -10,7 +10,7 @@ import { useTranslation } from '@/i18n'
 import { getDesktopHost, type DesktopPublicAccessStatus } from '@/lib/desktopHost'
 import {
   readRemotePairLink, validRemoteName, type RemoteConnection, type RemoteHostsBridge,
-  type RemoteHostRequest, type RemoteHostResult, type RemoteMcpChoice, type RemoteSkillChoice, type RemoteSyncChoice,
+  type RemoteHostRequest, type RemoteImRequest, type RemoteImStatus, type RemoteMcpChoice, type RemoteSkillChoice, type RemoteSyncChoice,
 } from '@/lib/desktopHost/remoteHosts'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
 import type { RemoteHostGrant, RemoteImPlatform, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
@@ -20,6 +20,7 @@ import { RemoteSkillSync } from '@/components/remote/RemoteSkillSync'
 import { RemoteMcpSync } from '@/components/remote/RemoteMcpSync'
 
 type Grant = { id: string; grants: RemoteHostGrant[] }
+type ImRefresh = { platform: RemoteImPlatform; attempt: number }
 const permissions = { im: 'remoteHost.restartIm', login: 'remoteHost.login', extensions: 'remoteHost.extensions' } as const
 const diagnosticKeys = {
   'proxy-auth': 'remoteHost.proxyAuth', 'connect-failed': 'remoteHost.connectFailed', 'edge-connected': 'remoteHost.edgeConnected',
@@ -116,10 +117,14 @@ function HostForm({ bridge, connection, send, error }: {
   const [skills, setSkills] = useState<RemoteSkillChoice[]>([])
   const [servers, setServers] = useState<RemoteMcpChoice[]>([])
   const [selection, setSelection] = useState<string[]>([])
-  const [running, setRunning] = useState<string[]>()
-  const [configured, setConfigured] = useState<RemoteImPlatform[]>()
+  const [im, setIm] = useState<RemoteImStatus>({})
+  const imErrorId = useId()
+  const [refresh, setRefresh] = useState<ImRefresh>()
+  const imRequest = useRef<RemoteImRequest | undefined>(undefined)
+  const [reconnecting, setReconnecting] = useState<RemoteImPlatform>()
   const [platforms, setPlatforms] = useState<RemoteImPlatform[]>([])
-  const [states, setStates] = useState<RemoteHostResult['states']>()
+  const { running, states, configured } = im
+  const imDisabled = busy || im.imBusy
   const [workspace, setWorkspace] = useState<RemoteWorkspaceItem[]>()
   const pairing = useRef<string | undefined>(undefined)
 
@@ -157,20 +162,13 @@ function HostForm({ bridge, connection, send, error }: {
       setChoices(undefined)
       setSelection([])
     }
-    if (request.action === 'im') setConfigured(undefined)
-    if (request.action === 'im' || request.action === 'selectIm' || request.action === 'stopIm') setPlatforms([])
     try {
       const reply = await send(request)
-      if (request.action === 'im') setConfigured(reply?.configured)
       if (reply?.choices) setChoices(reply.choices)
       if (reply?.skills) setSkills(reply.skills)
       if (reply?.mcpChoices) setServers(reply.mcpChoices)
       const updated = reply?.mcpChoice
       if (updated) setServers(current => current.map(item => item.id === updated.id ? updated : item))
-      if (reply?.running) {
-        setRunning(reply.running)
-        setStates(reply.states)
-      }
       if (reply?.workspace) setWorkspace(reply.workspace)
       if (request.action === 'rename' && reply) setRename(undefined)
       if (request.action === 'pair') {
@@ -179,6 +177,32 @@ function HostForm({ bridge, connection, send, error }: {
       }
     } finally { setBusy(false) }
   }
+  const runIm = useCallback(async (request: RemoteImRequest, followUp?: ImRefresh) => {
+    if (imRequest.current) return
+    imRequest.current = request
+    setBusy(true)
+    setRefresh(undefined)
+    const watch = request.action === 'reconnectIm' ? { platform: request.platform, attempt: 0 } : followUp
+    setReconnecting(watch?.platform)
+    if (!watch) setPlatforms([])
+    const reply = await send(request)
+    if (imRequest.current !== request) return
+    imRequest.current = undefined
+    setBusy(false)
+    setReconnecting(undefined)
+    if (!reply?.running) {
+      setIm({})
+      setPlatforms([])
+      return
+    }
+    const { running, states, configured, imBusy, imUnconfirmed } = reply
+    setIm(previous => ({ running, states, imBusy, imUnconfirmed, configured: configured ?? previous.configured }))
+    if (configured) setPlatforms(current => current.filter(platform => configured.includes(platform)))
+    if (watch && !imUnconfirmed && watch.attempt < 3) {
+      const state = states?.[watch.platform]
+      if (state === 'connecting' || state === 'reconnecting') setRefresh({ ...watch, attempt: watch.attempt + 1 })
+    }
+  }, [send])
   const capabilities = hello?.capabilities
   const diagnostic = hello?.diagnostics
   useEffect(() => {
@@ -188,11 +212,20 @@ function HostForm({ bridge, connection, send, error }: {
     setSelection([])
   }, [capabilities?.extensions, capabilities?.settings])
   useEffect(() => {
-    setRunning(undefined)
-    setStates(undefined)
-    setConfigured(undefined)
+    if (imRequest.current) setBusy(false)
+    imRequest.current = undefined
+    setIm({})
+    setReconnecting(undefined)
+    setRefresh(undefined)
     setPlatforms([])
-  }, [capabilities?.im, capabilities?.imControl, capabilities?.imSelection, generation, activeId])
+  }, [capabilities?.im, capabilities?.imControl, capabilities?.imSelection, capabilities?.imReconnect, generation, activeId])
+  useEffect(() => {
+    if (!refresh || busy || !capabilities?.imReconnect) return
+    const timer = setTimeout(() => {
+      void runIm({ action: 'im', id: activeId, generation }, refresh)
+    }, 1000 * refresh.attempt)
+    return () => clearTimeout(timer)
+  }, [refresh, busy, capabilities?.imReconnect, activeId, generation, runIm])
   return (
     <div className="min-w-0">
       <SettingsPageHeader title={t('remoteHost.title')} description={active?.baseUrl ?? t('remoteHost.local')} />
@@ -279,34 +312,54 @@ function HostForm({ bridge, connection, send, error }: {
               diagnostic.chineseFonts === 'missing' && t('remoteHost.noFonts'),
             ].filter(Boolean).join(' · ') || t('workspace.browser.use.system')} />
             {capabilities?.im && (
-              <SettingsRow title={t('remoteHost.im')} description={states
-                ? Object.entries(states).map(([platform, state]) => platform + ': ' + t(`remoteHost.im.${state}`)).join(' · ') || '—'
-                : running?.join(' · ') || (running && '—')}>
+              <SettingsRow title={t('remoteHost.im')} description={running && (
+                <span aria-live="polite">{states
+                  ? Object.entries(states).map(([platform, state]) => platform + ': ' + t(`remoteHost.im.${state}`)).join(' · ') || '—'
+                  : running.join(' · ') || '—'}</span>
+              )} footer={capabilities.imReconnect && !!configured?.length && (
                 <div className="flex flex-wrap gap-2">
-                  <Button variant="ghost" disabled={busy} onClick={() => void run({ action: 'im', ...target })}>{t('trace.status')}</Button>
+                  {configured.map(platform => (
+                    <Button key={platform} variant="secondary" disabled={imDisabled}
+                      loading={reconnecting === platform || refresh?.platform === platform}
+                      aria-describedby={im.imUnconfirmed === platform ? imErrorId : undefined}
+                      onClick={event => {
+                        if (event.detail < 2) void runIm({ action: 'reconnectIm', platform, ...target })
+                      }}>
+                      {t('remoteHost.reconnectOne', { platform })}
+                    </Button>
+                  ))}
+                </div>
+              )}>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="ghost" disabled={busy} onClick={() => void runIm({ action: 'im', ...target })}>{t('trace.status')}</Button>
                   {capabilities.imControl && !capabilities.imSelection && (
-                    <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'startIm', ...target })}>{t('remoteHost.startIm')}</Button>
+                    <Button variant="secondary" disabled={imDisabled} onClick={() => void runIm({ action: 'startIm', ...target })}>{t('remoteHost.startIm')}</Button>
                   )}
                   {capabilities.imControl && (
-                    <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'stopIm', ...target })}>{t('remoteHost.stopIm')}</Button>
+                    <Button variant="secondary" disabled={imDisabled} onClick={() => void runIm({ action: 'stopIm', ...target })}>{t('remoteHost.stopIm')}</Button>
                   )}
                   {!capabilities.imSelection && (
-                    <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'restartIm', ...target })}>{t('remoteHost.restartIm')}</Button>
+                    <Button variant="secondary" disabled={imDisabled} onClick={() => void runIm({ action: 'restartIm', ...target })}>{t('remoteHost.restartIm')}</Button>
                   )}
                 </div>
               </SettingsRow>
             )}
+            {capabilities?.im && im.imUnconfirmed && (
+              <p id={imErrorId} role="alert" className="px-4 py-2 text-sm text-[var(--color-error)]">
+                {t('remoteHost.reconnectOne', { platform: im.imUnconfirmed })} · {t('session.activity.status.unknown')}
+              </p>
+            )}
             {capabilities?.im && capabilities.imSelection && (
-              <SettingsRow title={t('remoteHost.selectIm')} description={!configured ? t('remoteHost.loadIm')
+              <SettingsRow title={t('remoteHost.selectIm')} layout="stack" description={!configured ? t('remoteHost.loadIm')
                 : configured.length ? t('remoteHost.selectImHint') : t('remoteHost.noIm')}>
                 <div className="flex flex-wrap items-center gap-2">
                   {configured?.map(platform => (
-                    <Checkbox key={platform} label={platform} disabled={busy} checked={platforms.includes(platform)}
+                    <Checkbox key={platform} label={platform} disabled={imDisabled} checked={platforms.includes(platform)}
                       onChange={() => setPlatforms(current => current.includes(platform)
                         ? current.filter(item => item !== platform) : [...current, platform])} />
                   ))}
-                  <Button variant="secondary" disabled={busy || !platforms.length}
-                    onClick={() => void run({ action: 'selectIm', platforms, ...target })}>{t('remoteHost.selectIm')}</Button>
+                  <Button variant="secondary" disabled={imDisabled || !platforms.length}
+                    onClick={() => void runIm({ action: 'selectIm', platforms, ...target })}>{t('remoteHost.selectIm')}</Button>
                 </div>
               </SettingsRow>
             )}

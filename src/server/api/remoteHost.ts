@@ -12,8 +12,9 @@ import {
 
 const prefix = '/api/remote-host'
 export type RemoteHostAccess = { signal: AbortSignal }
-const imActions = new Map<string, 'start' | 'stop' | 'restart' | 'select'>([
+const imActions = new Map<string, 'start' | 'stop' | 'restart' | 'select' | 'reconnect'>([
   ['/im/start', 'start'], ['/im/stop', 'stop'], ['/im/restart', 'restart'], ['/im/select', 'select'],
+  ['/im/reconnect', 'reconnect'],
 ])
 const actions = new Set<string>(['/login/start', '/login/complete', '/login/cancel', ...imActions.keys(), '/sync/preview', '/sync/apply'])
 const permission = z.strictObject({
@@ -142,7 +143,7 @@ export function createRemoteHostApi(deps: {
             projects: true, git: true, browser: true, settings: true, localRuntimeControl: false,
             login: device.grants.has('login'), extensions: device.grants.has('extensions'),
             im: device.grants.has('im') && Boolean(deps.standaloneIm || deps.im || process.connected && process.send),
-            ...(device.grants.has('im') && deps.standaloneIm && { imControl: true, imSelection: true }),
+            ...(device.grants.has('im') && deps.standaloneIm && { imControl: true, imSelection: true, imReconnect: true }),
           },
           diagnostics: status,
         } satisfies RemoteHostHello)
@@ -184,15 +185,17 @@ export function createRemoteHostApi(deps: {
       if (!action || (!deps.standaloneIm && action !== 'status' && action !== 'restart')) return denied()
       let confirmed = false
       try {
-        let platforms: string[] | undefined
+        let target: string | string[] | undefined
         if (action === 'select') {
-          platforms = z.strictObject({ platforms: z.array(z.string()) }).parse(await body(request)).platforms
+          target = z.strictObject({ platforms: z.array(z.string()) }).parse(await body(request)).platforms
+        } else if (action === 'reconnect') {
+          target = z.strictObject({ platform: z.string() }).parse(await body(request)).platform
         } else if (action !== 'status' && (deps.standaloneIm || request.body)) {
           z.strictObject({}).parse(await body(request))
         }
         if (signal.aborted) return denied()
         const result = deps.standaloneIm
-          ? await deps.standaloneIm.request(action, signal, platforms)
+          ? await deps.standaloneIm.request(action, signal, target)
           : await (deps.im ?? remoteImRequest)(action === 'status' ? 'status' : 'restart', signal)
         if (signal.aborted) return denied()
         confirmed = true

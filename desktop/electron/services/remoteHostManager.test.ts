@@ -359,7 +359,147 @@ describe('paired workspace lifecycle', () => {
     expect(status).not.toHaveProperty('token')
     const result = await fixtureHost.manager.request({ ...target, action: 'selectIm', platforms: ['slack'] })
     expect(result.states).toEqual({ slack: 'connecting' })
+    expect((await fixtureHost.manager.request({ ...target, action: 'reconnectIm', platform: 'slack' })).error).toBe('failed')
     expect(posts).toEqual([{ platforms: ['slack'] }])
+  })
+
+  it('negotiates standalone reconnect, blocks overlapping writes and returns only reported states', async () => {
+    const host = hello('a')
+    let respond!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { respond = resolve })
+    const writes: unknown[] = []
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: true } })
+      }
+      if (address.endsWith('/im')) return Response.json({ configured: ['wechat', 'slack'], running: [], states: {} })
+      writes.push([address, options.method, JSON.parse(String(options.body))])
+      return pending
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const target = client.target()
+    const request = { ...target, action: 'reconnectIm', platform: 'wechat' } as const
+    expect((await client.manager.request({ ...target, action: 'im' })).configured).toEqual(['wechat', 'slack'])
+    expect((await client.manager.request({ ...request, platform: 'bad' } as never)).error).toBe('failed')
+    const reconnect = client.manager.request(request)
+    expect((await client.manager.request(request)).error).toBe('failed')
+    expect((await client.manager.request({ ...target, action: 'stopIm' })).error).toBe('failed')
+    respond(Response.json({ running: ['slack'], states: { wechat: 'connecting', slack: 'online' }, token: 'private' }))
+    const result = await reconnect
+    expect(result).toMatchObject({ running: ['slack'], states: { wechat: 'connecting', slack: 'online' } })
+    expect(result).not.toHaveProperty('token')
+    expect(writes).toEqual([['https://a.test/api/remote-host/im/reconnect', 'POST', { platform: 'wechat' }]])
+  })
+
+  it.each(['timeout', 'failed', 'truncated', 'invalid'])('reconciles an unconfirmed reconnect once without replay (%s)', async reason => {
+    const host = hello('a')
+    const calls: string[] = []
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: true } })
+      }
+      calls.push(options.method + ' ' + address)
+      if (address.endsWith('/im/reconnect')) {
+        if (reason === 'timeout') throw new DOMException('timed out', 'TimeoutError')
+        if (reason === 'failed') return new Response(null, { status: 400 })
+        if (reason === 'truncated') return new Response('{"running":')
+        return Response.json({ running: ['wechat'], states: { wechat: 'unknown' } })
+      }
+      return Response.json({ configured: ['wechat'], running: [], states: { wechat: 'offline' }, busy: true })
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const result = await client.manager.request({ ...client.target(), action: 'reconnectIm', platform: 'wechat' })
+    expect(result).toMatchObject({
+      imUnconfirmed: 'wechat', imBusy: true, configured: ['wechat'], running: [], states: { wechat: 'offline' },
+    })
+    expect(calls).toEqual(['POST https://a.test/api/remote-host/im/reconnect', 'GET https://a.test/api/remote-host/im'])
+  })
+
+  it('surfaces an unavailable readback and never repeats a timed out reconnect', async () => {
+    const host = hello('a')
+    const calls: string[] = []
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: true } })
+      }
+      calls.push(options.method + ' ' + address)
+      if (address.endsWith('/im/reconnect')) {
+        const signal = options.signal!
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      }
+      return new Response(null, { status: 503 })
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const deadline = new AbortController()
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
+    const reconnect = client.manager.request({ ...client.target(), action: 'reconnectIm', platform: 'wechat' })
+    deadline.abort(new DOMException('timeout', 'TimeoutError'))
+    const result = await reconnect
+    expect(result.error).toBe('offline')
+    expect(result.states).toBeUndefined()
+    expect(calls).toEqual(['POST https://a.test/api/remote-host/im/reconnect', 'GET https://a.test/api/remote-host/im'])
+  })
+
+  it('withdraws IM controls on denial without querying or replaying the refused write', async () => {
+    vi.useFakeTimers()
+    const host = hello('a')
+    const capabilities = { ...host.capabilities, imControl: true, imReconnect: true }
+    let finishCheck: ((response: Response) => void) | undefined
+    let connected = false
+    const calls: string[] = []
+    const client = fixture(async address => {
+      if (address.endsWith('/remote-host')) {
+        if (connected) return new Promise<Response>(resolve => { finishCheck = resolve })
+        connected = true
+        return Response.json({ ...host, capabilities: { ...capabilities, login: true } })
+      }
+      calls.push(address)
+      return new Response(null, { status: 403 })
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    await advanceTime(20_000)
+    const request = { ...client.target(), action: 'reconnectIm', platform: 'wechat' } as const
+    const result = await client.manager.request(request)
+    expect(result.connection.hello?.capabilities.im).toBe(false)
+    finishCheck!(Response.json({ ...host, capabilities }))
+    await advanceTime(1000)
+    expect(client.manager.status().hello?.capabilities).toMatchObject({ im: false, login: false })
+    expect((await client.manager.request(request)).error).toBe('failed')
+    expect(calls).toEqual(['https://a.test/api/remote-host/im/reconnect'])
+  })
+
+  it('drops a late reconnect across capability withdrawal and restoration on the same host', async () => {
+    vi.useFakeTimers()
+    const host = hello('a')
+    let supported = true
+    let respond!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { respond = resolve })
+    const calls: string[] = []
+    let signal: AbortSignal | undefined
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: supported } })
+      }
+      calls.push(address)
+      signal = options.signal!
+      return pending
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const request = { ...client.target(), action: 'reconnectIm', platform: 'wechat' } as const
+    const reconnect = client.manager.request(request)
+    supported = false
+    await advanceTime(20_000)
+    expect(signal?.aborted).toBe(true)
+    expect((await client.manager.request(request)).error).toBe('failed')
+    supported = true
+    await advanceTime(20_000)
+    respond(Response.json({ running: ['wechat'], states: { wechat: 'online' } }))
+    const result = await reconnect
+    expect(result.cancelled).toBe(true)
+    expect(result.states).toBeUndefined()
+    expect(calls).toEqual(['https://a.test/api/remote-host/im/reconnect'])
   })
 
   it('isolates the same session name across two hosts, ignores late receipts, and closes the old view before exposing the next one', async () => {

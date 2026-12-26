@@ -154,13 +154,16 @@ test('standalone CLI and direct entry share the authenticated gateway and device
       body: action ? JSON.stringify(input) : undefined,
     })
     const select = () => im('/select', { platforms: ['wechat'] })
+    const reconnect = () => im('/reconnect', { platform: 'wechat' })
     expect((await im()).status).toBe(403)
     expect((await select()).status).toBe(403)
+    expect((await reconnect()).status).toBe(403)
     await invoke(['grant-im', device.deviceId])
     expect(await (await fetch(remote, { headers: hostHeaders })).json()).toMatchObject({
-      capabilities: { im: true, imControl: true, imSelection: true },
+      capabilities: { im: true, imControl: true, imSelection: true, imReconnect: true },
     })
     expect((await select()).status).toBe(400)
+    expect((await reconnect()).status).toBe(400)
     expect(await (await im()).json()).toEqual({ running: [], configured: [], states: {}, busy: false })
     for (const action of ['/restart', '/stop', '/start']) {
       const result = await im(action)
@@ -169,9 +172,10 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     await invoke(['revoke-im', device.deviceId])
     expect((await im('/restart')).status).toBe(403)
     expect((await select()).status).toBe(403)
+    expect((await reconnect()).status).toBe(403)
     const audit = service.diagnostics().split('\n').filter(line => line.startsWith('{"event":"remote-im"')).map(line => JSON.parse(line))
-    expect(audit).toEqual(['select', 'status', 'restart', 'stop', 'start'].map(action => ({
-      event: 'remote-im', deviceId: device.deviceId, action, confirmed: action !== 'select',
+    expect(audit).toEqual(['select', 'reconnect', 'status', 'restart', 'stop', 'start'].map(action => ({
+      event: 'remote-im', deviceId: device.deviceId, action, confirmed: !['select', 'reconnect'].includes(action),
     })))
     expect(service.diagnostics()).not.toContain(device.token)
     expect(await session(device.token)).toMatchObject({ authenticated: true })
@@ -190,6 +194,7 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     expect(await capabilities(hostHeaders)).toMatchObject({ login: false, extensions: false, im: false })
     expect((await im()).status).toBe(403)
     expect((await select()).status).toBe(403)
+    expect((await reconnect()).status).toBe(403)
     const rotated = readRemotePairLink(await invoke(['rotate', device.deviceId]))!
     expect(await session(device.token)).toEqual({ authenticated: false })
     const second = await approve(rotated.secret)

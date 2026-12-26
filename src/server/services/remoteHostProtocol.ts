@@ -48,6 +48,7 @@ export type RemoteHostHello = {
     im: boolean
     imControl?: boolean
     imSelection?: boolean
+    imReconnect?: boolean
     extensions: boolean
     localRuntimeControl: false
   }

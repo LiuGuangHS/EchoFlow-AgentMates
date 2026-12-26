@@ -84,6 +84,61 @@ test('a remote identity cannot grant itself access, replay on another device, or
   expect(im).toHaveBeenCalledTimes(1)
 })
 
+test('only a live standalone IM grant may reconnect one configured platform', async () => {
+  const launched: string[] = []
+  const stopped: string[] = []
+  const draining = Promise.withResolvers<void>()
+  const workers = new Map<string, EventEmitter>()
+  const host = new StandaloneIm('ws://fixture', () => ['wechat', 'slack'], platform => {
+    launched.push(platform)
+    const worker = new EventEmitter()
+    workers.set(platform, worker)
+    return Object.assign(worker, { postMessage: () => {
+      stopped.push(platform)
+      if (stopped.length === 2) draining.resolve()
+      else queueMicrotask(() => worker.emit('exit'))
+    } }) as unknown as Worker
+  })
+  const { call, grant, identity, context } = fixture(host)
+  const headers = { [REMOTE_HOST_HEADER]: identity() }
+  const reconnect = (input: unknown, access = context) => call('/im/reconnect', {
+    headers, method: 'POST', body: JSON.stringify(input),
+  }, access)
+  const wechat = { platform: 'wechat' }
+  try {
+    expect(await (await call()).json()).not.toHaveProperty('capabilities.imReconnect')
+    expect((await reconnect(wechat)).status).toBe(403)
+    await grant(true)
+    expect(await (await call()).json()).toMatchObject({ capabilities: { im: true, imReconnect: true } })
+    expect((await reconnect(wechat, { ...context, remoteDeviceId: 'other' })).status).toBe(403)
+    expect((await call('/im/start', { headers, method: 'POST', body: '{}' })).ok).toBe(true)
+    workers.get('slack')!.emit('message', { state: 'online' })
+    for (const input of [{}, { platforms: ['wechat'] }, { platform: ['wechat'] }, { platform: 'qq' },
+      { platform: '../wechat' }, { ...wechat, token: 'fake' }, { ...wechat, config: {} }]) {
+      expect((await reconnect(input)).status).toBe(400)
+    }
+    expect(stopped).toEqual([])
+    expect(await (await reconnect(wechat)).json()).toMatchObject({
+      running: ['slack'], states: { slack: 'online', wechat: 'connecting' }, busy: false,
+    })
+    const pending = reconnect(wechat)
+    await draining.promise
+    expect(await (await call('/im', { headers })).json()).toMatchObject({ running: ['slack'], busy: true })
+    expect((await reconnect(wechat)).ok).toBe(false)
+    await grant(false)
+    expect(await (await call()).json()).not.toHaveProperty('capabilities.imReconnect')
+    await grant(true)
+    workers.get('wechat')!.emit('exit')
+    expect((await pending).status).toBe(403)
+    expect(launched).toEqual(['wechat', 'slack', 'wechat'])
+    expect(stopped).toEqual(['wechat', 'wechat'])
+    expect(await (await call('/im', { headers })).json()).toMatchObject({ running: ['slack'], busy: false })
+  } finally {
+    for (const worker of workers.values()) worker.emit('exit')
+    await host.close()
+  }
+})
+
 test('IM selection only restarts explicitly requested configured channels under a live grant', async () => {
   const launched: string[] = []
   const configured = ['wechat', 'slack'] as Array<'wechat' | 'slack'>
@@ -151,6 +206,8 @@ test('IM selection never falls back to a sidecar restart', async () => {
   await call()
   await grant(true)
   const action = { method: 'POST', headers: { [REMOTE_HOST_HEADER]: identity() }, body: '{"platforms":["wechat"]}' }
+  expect(await (await call()).json()).not.toHaveProperty('capabilities.imReconnect')
+  expect((await call('/im/reconnect', { ...action, body: '{"platform":"wechat"}' })).status).toBe(403)
   expect((await call('/im/select', action)).status).toBe(403)
   expect((await call('/im/restart', action)).status).toBe(400)
   expect(im).not.toHaveBeenCalled()
@@ -189,6 +246,9 @@ test('gateway exposes only exact remote actions, local export and grants stay lo
   const check = (path: string, method = 'GET') => isRemoteHostRoute(new URL('https://fixture.test/api/remote-host' + path), method)
   expect(check('')).toBe(true)
   expect(check('/sync/apply', 'POST')).toBe(true)
+  expect(check('/im/reconnect', 'POST')).toBe(true)
+  expect(check('/im/reconnect')).toBe(false)
+  expect(check('/im/reconnect?platform=wechat', 'POST')).toBe(false)
   for (const path of ['/grants', '/sync/export', '/login/start?', '/im/extra', '?token=old', '//im', '/im/restart']) {
     expect(check(path)).toBe(false)
   }

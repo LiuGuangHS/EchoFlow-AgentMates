@@ -4,7 +4,7 @@ import {
 import { validRemoteId, type RemoteError } from '../../src/lib/desktopHost/remoteHosts'
 
 export class RemoteHostFault extends Error {
-  constructor(readonly code: RemoteError) { super(code) }
+  constructor(readonly code: RemoteError, readonly status?: number) { super(code) }
 }
 
 export type HostFetch = (url: string, options: RequestInit) => Promise<Response>
@@ -64,9 +64,12 @@ export async function hostRequest(
       await response.body?.cancel()
       if (response.status === 401) throw new RemoteHostFault('expired')
       if ([404, 409, 426].includes(response.status)) throw new RemoteHostFault('incompatible')
-      throw new RemoteHostFault(response.status >= 500 ? 'offline' : 'failed')
+      throw new RemoteHostFault(response.status >= 500 ? 'offline' : 'failed', response.status)
     }
-    const record = await readJson(response, localToken ? 16 * 1024 * 1024 : 64 * 1024)
+    const record = await readJson(response, localToken ? 16 * 1024 * 1024 : 64 * 1024).catch(error => {
+      if (path === '/api/remote-host/im/reconnect') throw new RemoteHostFault('failed')
+      throw error
+    })
     signal.throwIfAborted()
     return record
   } catch (error) {
@@ -97,6 +100,7 @@ export async function negotiateHost(transport: HostFetch, auth: HostCredential, 
       settings: caps.settings === true, login: caps.login === true, im: caps.im === true,
       ...(caps.im === true && caps.imControl === true && { imControl: true }),
       ...(caps.im === true && caps.imControl === true && caps.imSelection === true && { imSelection: true }),
+      ...(caps.im === true && caps.imControl === true && caps.imReconnect === true && { imReconnect: true }),
       extensions: caps.extensions === true, localRuntimeControl: false,
     },
     diagnostics: {
