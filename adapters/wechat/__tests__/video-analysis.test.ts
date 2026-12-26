@@ -1,8 +1,4 @@
 import { afterEach, expect, it, spyOn } from 'bun:test'
-import { handleVoiceApi } from '../../../src/server/api/voice.js'
-import { FakeProvider, memoryPreferencesStore } from '../../../src/server/services/voice/__tests__/fakeProvider.js'
-import { VoiceProviderRegistry } from '../../../src/server/services/voice/registry.js'
-import { VoiceService } from '../../../src/server/services/voice/voiceService.js'
 import * as tools from '../media-tools.js'
 import { analyzeVideos } from '../video-analysis.js'
 
@@ -29,17 +25,20 @@ function fakeTools(duration: number, audio = true) {
 
 it('samples across a long video and sends canonical segments through the voice API', async () => {
   const runner = fakeTools(600)
-  const registry = new VoiceProviderRegistry()
-  const provider = new FakeProvider({ id: 'fixture', text: '离线转写', needsAssets: false })
-  registry.register(provider)
-  const service = new VoiceService({ registry, preferences: memoryPreferencesStore({ providerId: 'fixture' }) })
+  const sizes: number[] = []
   process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'fixture-token'
   globalThis.fetch = (async (input, init) => {
     const request = new Request(input, init)
     expect(request.url).toBe(base + '/api/voice/transcribe')
     expect(request.headers.get('Authorization')).toBe('Bearer fixture-token')
     expect(request.redirect).toBe('error')
-    return handleVoiceApi(request, new URL(request.url), ['api', 'voice', 'transcribe'], service)
+    expect(request.headers.get('Content-Type')).toBe('audio/wav')
+    const body = Buffer.from(await request.arrayBuffer())
+    expect(body.toString('ascii', 0, 4)).toBe('RIFF')
+    expect(body.readUInt32LE(24)).toBe(16_000)
+    expect(body.readUInt32LE(40)).toBe(body.length - 44)
+    sizes.push(body.length)
+    return Response.json({ text: '离线转写' })
   }) as typeof fetch
   try {
     const result = await analyzeVideos([video], base, signal)
@@ -48,7 +47,7 @@ it('samples across a long video and sends canonical segments through the voice A
     expect(result.frames[5]?.name).toBe('video-1-550.00s.jpg')
     expect(result.notes.filter(line => line.includes('离线转写'))).toHaveLength(4)
     expect(result.notes.at(-1)).toContain('[510.00–540.00 秒]')
-    expect(provider.transcribeCalls.map(call => call.bytes)).toEqual(Array(4).fill(960044))
+    expect(sizes).toEqual(Array(4).fill(960044))
     expect(result.warnings.join()).toContain('预算')
     const segments = runner.mock.calls.filter(([, args]) => args.includes('s16le'))
     expect(segments.map(([, args]) => args[args.indexOf('-ss') + 1])).toEqual(['60.000', '210.000', '360.000', '510.000'])
