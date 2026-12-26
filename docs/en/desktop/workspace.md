@@ -29,6 +29,12 @@ Use **Toggle file tree** to show the files changed in the selected comparison. E
 
 If the folder is not a Git repository, the **Review** entry explains why it is unavailable.
 
+## Check the branch, PR and CI
+
+In the project sidebar, click **Check PR and CI** for the current session's branch, commit and check summary. The sidebar queries on demand. For individual checks, open **Review** in the workspace, click **Check PR and CI** and expand **Check details**. Click **Cancel** to stop a query.
+
+Click **View log** when a link is available. For an open PR with failures, use **Copy investigation task draft**. Verify the PR and commit, then paste and send the draft yourself. Query again after switching branches or seeing a commit mismatch. The host needs access to GitHub and a signed-in GitHub CLI. See [Mobile app](../mobile/index.md) for phone controls.
+
 ## Files tabs
 
 **Files** is a separate tab for browsing the project directory and previewing individual files. Use its search box to filter file names, or choose **Open file in tab** from a review. Open tabs work like editor tabs: switch between them as needed.
@@ -92,3 +98,9 @@ Open a **Browser** tab from the empty workspace panel or the `+` menu at the top
 - **Zoom** — change the preview scale to check responsive layouts.
 
 Logins and cookies in this browser are real, same as any browser. Before you demo or screenshot anything publicly, switch to a page that doesn't require signing in.
+
+## Watch live and replay browser activity
+
+While the session is using a browser, click **Watch live** on the browser activity card. Local desktop tasks also offer **Open in separate window**. To interact, check that the view is live, click **Take over tab** and use **Return control** when finished.
+
+The view pauses if disconnected. Wait for automatic reconnection or click **Reconnect**. Verify the page state before taking over again. Input from the interruption is never replayed. After a run, **Replay** shows saved frames and the action timeline in read-only mode. Expired recordings may have no frames left.

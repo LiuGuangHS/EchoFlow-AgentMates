@@ -175,7 +175,7 @@ If you changed the fixed port, restart the app and use the new QR code.
 
 1. Does the desktop show "Connection ready"? For a network or proxy error, check the computer's network and Settings → Network (also editable under Settings → General → Network). Turn the connection off and on again after changing settings.
 2. Can the phone's current network open the assigned public hostname? Verification on the computer does not prove the phone's network can reach it. Turn off the phone's Wi-Fi and test over cellular data. Keep the computer running, online, and awake.
-3. Are you using the complete pairing link, such as `https://host/remote#pair=one-time-code`? The code lasts five minutes and works once. If it expired or was already used, click "Connect a phone" on the desktop to generate a new QR code, or copy a new pairing link. **Each newly created quick tunnel changes the address and requires another scan.**
+3. For initial pairing, use the full `https://host/remote#pair=one-time-code` link. It works once within five minutes. A rebuilt quick tunnel gets a new address. In the native app, check [address verification on the computer card](../mobile/index.md) first. Scan the new code if recovery fails or you use a browser.
 4. After the phone requests pairing, have you approved that device on the computer? Browser users should open the link in their usual browser. Authorization is not shared across browsers or private windows.
 
 Quick connection needs no account or domain; the desktop manages the connector. Fixed-domain setup, full instructions, and security boundaries are in [Phone and IM handoff](../desktop/remote.md).
@@ -192,14 +192,14 @@ That's not a promise it will never drop, though. System sleep, process exit, pro
 
 **What to do** — Check in this order:
 
-1. **Link format rejected:** Only full `https://<host>/remote#pair=…` links are accepted. Plain `http://192.168.x.x` or `http://100.x.x.x` URLs fail input validation. Copy a fresh link from the host's **Settings → Mobile connection → Remote access** page.
-2. **Expired code or no approval:** Pairing codes last 5 minutes and work once. After submitting the link, click **Approve** on the **host computer's** Mobile connection page. If expired, copy a new link.
+1. **Link format rejected.** Use a complete `https://<host>/remote#pair=…` link. Copy it from **Settings → Remote hosts → Share this computer** on a desktop host or run `pair` locally on a [standalone server](../desktop/standalone.md).
+2. **Expired code or no approval.** Links work once within five minutes. Click **Approve** under **Share this computer** or **Phone connection**. On a standalone server, check pending requests with `status` and run `approve ID` with the request ID.
 3. **Pairing expired message:** Device credentials last 30 days. Pair again if one expired or was revoked on the host.
 4. **Incompatible host protocol:** App versions are too far apart. Update both computers to the same recent release.
-5. **Could not save pairing details securely:** The Linux desktop session has no secure keyring (only a plaintext `basic_text` backend). Set up and unlock a system keyring such as GNOME Keyring or KWallet, then pair again.
-6. **Skills or MCP show "Sync unavailable for this item":** On the **host computer**, turn on **Sync extensions** for that device under **Settings → Remote hosts → Paired device permissions**. Items still marked unavailable exceed sync limits (skill folders with scripts, MCP configs with custom env vars or headers).
-7. **Sync, remote sign-in, or messaging restart suddenly stopped working:** These three grants live in the host server's memory and **reset when the host service restarts**. Turn them back on under **Settings → Remote hosts** on the host.
-8. **Browser Use or IM settings cannot be changed remotely:** Both are local-only. Remote IM status/restart also requires a desktop-managed sidecar server; a standalone command-line server does not expose it.
+5. **This session only.** Pair again after quitting the app. To save the credential, configure and unlock your system keyring.
+6. **Skill or MCP sync unavailable.** Enable **Sync extensions** first. Select and confirm a skill directory with scripts or attachments separately. MCP requires a successful host preflight. Configure authentication headers and secrets directly on the host.
+7. **Extension sync, provider sign-in or messaging controls stopped working.** Restarting the host service clears permissions. Connect first, then check device permissions in **Remote hosts** or run `standalone grants` on a standalone server. Reconnect the client after renewing access.
+8. **Missing browser or messaging controls.** Authorize browser toggles separately on the host. Messaging requires `im` access. Start standalone servers with `--im` or `ENABLE_IM=1`. Click **Status** first. Older hosts may offer only a group restart.
 9. **Quick Tunnel unreachable after rebuild:** Rebuilding a Quick Tunnel changes its domain. Copy the new link from the host's Mobile connection page and pair again; named tunnels keep their address.
 10. **Edge TLS handshake failure:** See the TLS-sniffing proxy note under Cloudflare above — turn off proxy TLS decryption or switch sniffing to route-only mode.
 
