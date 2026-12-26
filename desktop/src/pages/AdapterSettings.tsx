@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
+import { useState, useEffect, useCallback, useId, useRef, type ReactNode } from 'react'
 import { Bot, ChevronRight, CircleAlert, CircleCheck, ExternalLink, QrCode, TriangleAlert } from 'lucide-react'
 import { useAdapterStore } from '../stores/adapterStore'
 import { adaptersApi } from '@/api/adapters'
@@ -23,30 +23,39 @@ import {
 } from '@/components/settings/SettingsSection'
 import QRCode from 'qrcode'
 
+type ChannelAction = 'refresh' | 'reconnect' | 'restart'
+
 function WechatConnection() {
   const t = useTranslation()
-  const [status, setStatus] = useState<Awaited<ReturnType<typeof adaptersApi.wechatStatus>>>()
-  const [busy, setBusy] = useState(false)
+  const host = getDesktopHost()
+  const statusId = useId()
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof adaptersApi.wechatStatus>> | { state: 'unconfirmed' }>()
+  const [busy, setBusy] = useState<ChannelAction | null>(null)
   const request = useRef<AbortController | null>(null)
-  const refresh = useCallback(async (restart = false) => {
+  const refresh = useCallback(async (action: ChannelAction = 'refresh') => {
     if (request.current) return
     const controller = new AbortController()
     request.current = controller
-    setBusy(true)
+    setBusy(action)
+    if (action !== 'refresh') setStatus(undefined)
     try {
-      if (restart) await getDesktopHost().adapters.restartSidecar()
+      if (action === 'reconnect') {
+        if (!host.adapters.reconnectSidecar) return
+        await host.adapters.reconnectSidecar('wechat')
+      }
+      if (action === 'restart') await host.adapters.restartSidecar()
       if (controller.signal.aborted) return
-      const next = await adaptersApi.wechatStatus(controller.signal)
+      const next = await adaptersApi.wechatStatus(controller.signal).catch(() => ({ state: 'unavailable' } as const))
       if (!controller.signal.aborted) setStatus(next)
     } catch {
-      if (!controller.signal.aborted) setStatus({ state: 'unavailable' })
+      if (!controller.signal.aborted) setStatus({ state: action === 'reconnect' ? 'unconfirmed' : 'unavailable' })
     } finally {
       if (request.current === controller) {
         request.current = null
-        setBusy(false)
+        setBusy(null)
       }
     }
-  }, [])
+  }, [host])
   useEffect(() => {
     void refresh()
     return () => {
@@ -54,15 +63,23 @@ function WechatConnection() {
       request.current = null
     }
   }, [refresh])
+  const unconfirmed = status?.state === 'unconfirmed'
   return <div className="mt-3 flex flex-wrap items-center gap-2 pl-5">
-    <div role="status" className="min-w-0 flex-1 basis-48 text-xs text-[var(--color-text-secondary)]">
+    <div id={statusId} role={unconfirmed ? 'alert' : 'status'} className={cx('min-w-0 flex-1 basis-48 text-xs',
+      unconfirmed ? 'text-[var(--color-error)]' : 'text-[var(--color-text-secondary)]')}>
       {status && t(`settings.adapters.channel.${status.state}`)}
       {status && 'issue' in status && status.issue && <p>{t(`settings.adapters.channel.${status.issue}`)}</p>}
       {status && 'receivedAt' in status && status.receivedAt && <p>{t('settings.adapters.channel.received', { time: new Date(status.receivedAt).toLocaleString() })}</p>}
       {status && 'sentAt' in status && status.sentAt && <p>{t('settings.adapters.channel.sent', { time: new Date(status.sentAt).toLocaleString() })}</p>}
     </div>
-    <Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh()}>{t('settings.adapters.channel.refresh')}</Button>
-    {getDesktopHost().isDesktop && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void refresh(true)}>
+    <Button size="sm" variant="ghost" loading={busy === 'refresh'} disabled={!!busy} onClick={() => void refresh()}>
+      {t('settings.adapters.channel.refresh')}
+    </Button>
+    {host.isDesktop && host.adapters.reconnectSidecar && <Button size="sm" variant="secondary" loading={busy === 'reconnect'}
+      disabled={!!busy} aria-describedby={unconfirmed ? statusId : undefined} onClick={() => void refresh('reconnect')}>
+      {t('remoteHost.reconnectOne', { platform: t('settings.adapters.wechat') })}
+    </Button>}
+    {host.isDesktop && <Button size="sm" variant="secondary" loading={busy === 'restart'} disabled={!!busy} onClick={() => void refresh('restart')}>
       {t('settings.adapters.channel.restart')}
     </Button>}
   </div>

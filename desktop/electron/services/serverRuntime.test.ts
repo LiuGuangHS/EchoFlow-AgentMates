@@ -21,12 +21,13 @@ const sidecarMocks = {
   waitForServerImpl: () => Promise.resolve(),
   onAdapterSpawn: null as (() => void) | null,
   spawnSidecar: vi.fn((plan: SidecarPlan) => {
-    if (plan.args[0] === 'server' && sidecarMocks.spawnError) throw sidecarMocks.spawnError
+    if (sidecarMocks.spawnError) throw sidecarMocks.spawnError
     const child = new FakeSidecarChild()
     if (plan.args[0] === 'server') {
       sidecarMocks.serverChildren.push(child)
       sidecarMocks.serverPlans.push(plan)
     } else {
+      child.kill.mockImplementation(() => child.exit())
       sidecarMocks.adapterChildren.push(child)
       sidecarMocks.onAdapterSpawn?.()
     }
@@ -78,6 +79,11 @@ class FakeSidecarChild extends EventEmitter {
   readonly stdout = new PassThrough()
   readonly stderr = new PassThrough()
   readonly kill = vi.fn()
+
+  exit() {
+    this.exitCode = 0
+    this.emit('exit', 0, null)
+  }
 }
 
 function createRuntime(options: {
@@ -167,6 +173,7 @@ describe('ElectronServerRuntime', () => {
     expect(order.at(-1)).toBe('server-stopped')
     await expect(runtime.getServerUrl()).rejects.toThrow('Data migration')
     await expect(runtime.restartAdaptersSidecars()).rejects.toThrow('Data migration')
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('Data migration')
     expect(sidecarMocks.serverChildren).toHaveLength(1)
   })
 
@@ -278,6 +285,7 @@ describe('ElectronServerRuntime', () => {
     expect(sidecarMocks.adapterChildren).toHaveLength(0)
     await runtime.validateMigrationStartup()
     expect(sidecarMocks.adapterChildren).toHaveLength(0)
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('Data migration')
     await runtime.activateAfterMigrationValidation()
     expect(paths.map(value => value.split('/').at(-1))).toEqual(['validate', 'activate'])
     expect(sidecarMocks.adapterChildren).toHaveLength(ADAPTER_COUNT)
@@ -1010,6 +1018,164 @@ describe('ElectronServerRuntime', () => {
     for (const adapter of sidecarMocks.adapterChildren.slice(ADAPTER_COUNT)) {
       expect(adapter.kill).not.toHaveBeenCalled()
     }
+  })
+
+  it('reconnects only the requested platform once and keeps the other channel processing its queue and approvals', async () => {
+    const selected = path.join(isolatedConfigDir, 'pair')
+    mkdirSync(selected)
+    writeFileSync(path.join(selected, 'adapters.json'), JSON.stringify({
+      telegram: adapterIdentities.telegram,
+      wechat: adapterIdentities.wechat,
+    }))
+    const runtime = createRuntime({ env: { CLAUDE_CONFIG_DIR: selected } })
+    await runtime.startServer()
+    expect(adapterFlags()).toEqual(['--telegram', '--wechat'])
+    const telegram = sidecarMocks.adapterChildren[0]!
+    const wechat = sidecarMocks.adapterChildren[1]!
+    const receipt = vi.fn()
+    telegram.once('approval', receipt)
+    telegram.stdin.write('queued message')
+    wechat.kill.mockImplementation(() => {})
+
+    const first = runtime.reconnectAdapterSidecar('wechat')
+    expect(runtime.reconnectAdapterSidecar('wechat')).toBe(first)
+    await waitForMockCalls(wechat.kill, 1)
+    expect(sidecarMocks.adapterChildren).toHaveLength(2)
+    await expect(runtime.restartAdaptersSidecars()).rejects.toThrow('in progress')
+    telegram.emit('approval', telegram.stdin.read().toString())
+    expect(receipt).toHaveBeenCalledWith('queued message')
+    wechat.exit()
+    await first
+    expect(adapterFlags()).toEqual(['--telegram', '--wechat', '--wechat'])
+    expect(telegram.kill).not.toHaveBeenCalled()
+    expect(sidecarMocks.serverChildren).toHaveLength(1)
+    expect(sidecarMocks.serverChildren[0]!.kill).not.toHaveBeenCalled()
+
+    const replacement = sidecarMocks.adapterChildren[2]!
+    wechat.emit('exit', 1, null)
+    wechat.emit('error', new Error('late error'))
+    await runtime.reconnectAdapterSidecar('telegram')
+    expect(adapterFlags().at(-1)).toBe('--telegram')
+    expect(telegram.kill).toHaveBeenCalledTimes(1)
+    expect(replacement.kill).not.toHaveBeenCalled()
+    runtime.stopAll()
+    expect(wechat.kill).toHaveBeenCalledTimes(1)
+    expect(replacement.kill).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps unconfirmed stops owned across retries and waits for an explicit reconnect after late exit', async () => {
+    const runtime = createRuntime()
+    await runtime.startServer()
+    const wechat = sidecarMocks.adapterChildren[adapterFlags().indexOf('--wechat')]!
+    const stopping = new Promise<void>(resolve => {
+      wechat.kill.mockImplementation(() => resolve())
+    })
+    vi.useFakeTimers()
+    try {
+      const reconnect = runtime.reconnectAdapterSidecar('wechat')
+      await stopping
+      vi.advanceTimersByTime(20_000)
+      await expect(reconnect).rejects.toThrow('unconfirmed')
+      await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('unconfirmed')
+      await expect(runtime.restartAdaptersSidecars()).rejects.toThrow('unconfirmed')
+      expect(wechat.kill).toHaveBeenCalledTimes(1)
+      expect(sidecarMocks.adapterChildren.filter(child => child.kill.mock.calls.length)).toEqual([wechat])
+      wechat.exit()
+      vi.runAllTimers()
+      expect(adapterFlags()).toEqual([...ADAPTER_FLAGS])
+      await runtime.reconnectAdapterSidecar('wechat')
+      expect(adapterFlags()).toEqual([...ADAPTER_FLAGS, '--wechat'])
+    } finally {
+      vi.useRealTimers()
+      runtime.stopAll()
+    }
+  })
+
+  it('requires a ready server and rechecks the selected identity before replacing a child', async () => {
+    const runtime = createRuntime()
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('unavailable')
+    expect(sidecarMocks.spawnSidecar).not.toHaveBeenCalled()
+    await runtime.startServer()
+    const config = path.join(isolatedConfigDir, 'adapters.json')
+    const wechat = sidecarMocks.adapterChildren[adapterFlags().indexOf('--wechat')]!
+    writeFileSync(config, '{"token":"private-fixture"')
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('IM adapter configuration')
+    writeFileSync(config, '{}')
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('not configured')
+    expect(wechat.kill).not.toHaveBeenCalled()
+    writeFileSync(config, JSON.stringify(adapterIdentities))
+    wechat.kill.mockImplementation(() => {
+      writeFileSync(config, '{}')
+      wechat.exit()
+    })
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('not configured')
+    expect(adapterFlags()).toEqual([...ADAPTER_FLAGS])
+    runtime.stopAll()
+  })
+
+  it('keeps the original channel available for retry after a failed stop request', async () => {
+    const runtime = createRuntime()
+    await runtime.startServer()
+    const wechat = sidecarMocks.adapterChildren[adapterFlags().indexOf('--wechat')]!
+    wechat.kill.mockImplementationOnce(() => { throw new Error('stop failed') })
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('unconfirmed')
+    expect(adapterFlags()).toEqual([...ADAPTER_FLAGS])
+    await runtime.reconnectAdapterSidecar('wechat')
+    expect(wechat.kill).toHaveBeenCalledTimes(2)
+    expect(adapterFlags()).toEqual([...ADAPTER_FLAGS, '--wechat'])
+    runtime.stopAll()
+  })
+
+  it('does not treat a process error as confirmation of exit during a reconnect', async () => {
+    const runtime = createRuntime()
+    await runtime.startServer()
+    const wechat = sidecarMocks.adapterChildren[adapterFlags().indexOf('--wechat')]!
+    wechat.kill.mockImplementation(() => {})
+    const reconnect = runtime.reconnectAdapterSidecar('wechat')
+    await waitForMockCalls(wechat.kill, 1)
+    wechat.emit('error', new Error('delivery of stop signal unconfirmed'))
+    await expect(reconnect).rejects.toThrow('unconfirmed')
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('unconfirmed')
+    await runtime.reconnectAdapterSidecar('telegram')
+    expect(adapterFlags()).toEqual([...ADAPTER_FLAGS, '--telegram'])
+    wechat.exit()
+    runtime.stopAll()
+  })
+
+  it('retries a failed launch without killing an exited child or broadening the request', async () => {
+    const runtime = createRuntime()
+    await runtime.startServer()
+    const wechat = sidecarMocks.adapterChildren[adapterFlags().indexOf('--wechat')]!
+    wechat.exit()
+    sidecarMocks.spawnError = new Error('private-fixture')
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('Failed to start')
+    sidecarMocks.spawnError = null
+    expect(wechat.kill).not.toHaveBeenCalled()
+    await runtime.reconnectAdapterSidecar('wechat')
+    expect(adapterFlags()).toEqual([...ADAPTER_FLAGS, '--wechat', '--wechat'])
+    expect(sidecarMocks.adapterChildren).toHaveLength(ADAPTER_COUNT + 1)
+    const restarting = runtime.restartAdaptersSidecars()
+    await expect(runtime.reconnectAdapterSidecar('wechat')).rejects.toThrow('in progress')
+    await restarting
+    expect(sidecarMocks.adapterChildren).toHaveLength(ADAPTER_COUNT * 2 + 1)
+    runtime.stopAll()
+  })
+
+  it('discards a pending reconnect when its server exits, even if the replacement uses the same port', async () => {
+    const runtime = createRuntime()
+    await runtime.startServer()
+    const wechat = sidecarMocks.adapterChildren[adapterFlags().indexOf('--wechat')]!
+    wechat.kill.mockImplementation(() => {})
+    const reconnect = runtime.reconnectAdapterSidecar('wechat')
+    await waitForMockCalls(wechat.kill, 1)
+    sidecarMocks.nextPort = 49321
+    sidecarMocks.serverChildren[0]!.emit('exit', 1, null)
+    wechat.exit()
+    await expect(reconnect).rejects.toThrow('unavailable')
+    await runtime.getServerUrl()
+    expect(adapterFlags()).toEqual([...ADAPTER_FLAGS, ...ADAPTER_FLAGS])
+    expect(wechat.kill).toHaveBeenCalledTimes(1)
+    runtime.stopAll()
   })
 
   it('cancels a manual adapter restart when its server exits after the first spawn', async () => {

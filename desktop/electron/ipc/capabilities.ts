@@ -2,6 +2,7 @@ import { isIdlePowerSettings } from '../../src/lib/idlePower'
 import { PUBLIC_ACCESS_CONSENT_VERSION } from '../../src/lib/desktopHost/types'
 import { isPublicAccessConfiguration } from '../../src/lib/desktopHost/publicAccessConfiguration'
 import { isRemoteHostRequest } from '../../src/lib/desktopHost/remoteHosts'
+import { isImPlatform } from '../../../src/server/services/remoteHostProtocol'
 import { ELECTRON_IPC_CHANNELS, type ElectronIpcChannel } from './channels'
 
 type Validator = (payload: unknown) => boolean
@@ -512,6 +513,7 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.migrationStatus]: noPayload,
   [ELECTRON_IPC_CHANNELS.migrationCancel]: migrationIdentity,
   [ELECTRON_IPC_CHANNELS.adaptersRestartSidecar]: noPayload,
+  [ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar]: isImPlatform,
   [ELECTRON_IPC_CHANNELS.zoomSet]: zoomPayload,
   [ELECTRON_IPC_CHANNELS.appearanceSetApplied]: appliedAppearance,
   [ELECTRON_IPC_CHANNELS.echoFlowLoginOpen]: value => isRecord(value)

@@ -40,6 +40,7 @@ import {
   validateElectronIpcPayload,
 } from './ipc/capabilities'
 import { ElectronServerRuntime } from './services/serverRuntime'
+import type { AdapterPlatform } from '../../adapters/common/config'
 import {
   claudeCodeRuntimeConfigPath,
   claudeCodeRuntimeStatus,
@@ -1791,6 +1792,11 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.appModePrepareRestart, () => getServerRuntime().stopAll(true))
   registerHandler(ELECTRON_IPC_CHANNELS.appModeRestart, restartDesktop)
   registerHandler(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, () => getServerRuntime().restartAdaptersSidecars())
+  registerHandler(ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar, (event, platform) => {
+    desktopSettingsWindow(event)
+    if (getRemoteHosts().activeId !== 'local') throw new Error('Local desktop required')
+    return getServerRuntime().reconnectAdapterSidecar(platform as AdapterPlatform)
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.deepSeekHarnessGetStatus, event => {
     requireMainWindow(event)
     return getDeepSeekHarnessRuntime().getStatus()

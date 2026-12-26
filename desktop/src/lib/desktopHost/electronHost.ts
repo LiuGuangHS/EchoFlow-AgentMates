@@ -329,6 +329,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
     },
     adapters: {
       restartSidecar: () => invoke(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar),
+      reconnectSidecar: platform => invoke(ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar, platform),
     },
     zoom: {
       set: level => invoke(ELECTRON_IPC_CHANNELS.zoomSet, level),

@@ -127,6 +127,7 @@ export const ELECTRON_IPC_CHANNELS = {
   migrationStatus: 'desktop:app-mode:migration:status',
   migrationCancel: 'desktop:app-mode:migration:cancel',
   adaptersRestartSidecar: 'desktop:adapters:restart-sidecar',
+  adaptersReconnectSidecar: 'desktop:adapters:reconnect-sidecar',
   zoomSet: 'desktop:zoom:set',
   appearanceSetApplied: 'desktop:appearance:set-applied',
 } as const

@@ -1,4 +1,5 @@
 import type { ShareableConfig } from '../../types/configShare'
+import type { RemoteImPlatform } from '../../../../src/server/services/remoteHostProtocol'
 import type { IdlePowerSettings, IdlePowerState } from '../idlePower'
 import type {
   AppMode as SettingsAppMode,
@@ -721,6 +722,7 @@ export type DesktopHost = {
   }
   adapters: {
     restartSidecar(): Promise<void>
+    reconnectSidecar?(platform: RemoteImPlatform): Promise<void>
   }
   zoom: {
     set(level: number): Promise<void>
