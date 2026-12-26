@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { docPages } from './docNavigation.js'
 
@@ -63,7 +64,18 @@ test('the docs CLI checks all README links and screenshot locales', async (t) =>
 \`\`\`
 `
   for (const [name, locale] of readmes) await write(name, content(locale))
-  const check = () => run(process.execPath, [path.join(root, 'site/scripts/check-docs.mjs')], { cwd: root })
+  const entrypoint = pathToFileURL(path.join(root, 'site/scripts/check-docs.mjs')).href
+  const check = () => run(process.execPath, [
+    '--input-type=module',
+    '--eval',
+    [
+      "import { writeSync } from 'node:fs'",
+      "const write = (fd, values) => writeSync(fd, values.map(String).join(' ') + '\\n')",
+      'console.log = (...values) => write(1, values)',
+      'console.error = (...values) => write(2, values)',
+      `await import(${JSON.stringify(entrypoint)})`,
+    ].join(';'),
+  ], { cwd: root })
 
   await t.test('accepts valid bilingual README references', async () => {
     assert.match((await check()).stdout, /Documentation check passed/)
