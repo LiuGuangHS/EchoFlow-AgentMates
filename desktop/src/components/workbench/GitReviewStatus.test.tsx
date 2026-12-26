@@ -43,6 +43,10 @@ it('reads the sidebar HEAD before PR checks, preserves long branch names and nev
   expect(screen.getByText(/feature\//)).toHaveTextContent(head.branch)
   expect(screen.getByRole('status')).toHaveTextContent('pr 2 approved')
   expect(screen.getByRole('status')).toHaveTextContent('checks 12 1 3 0')
+  for (const label of ['conflicts', 'checks 12 1 3 0']) {
+    expect(screen.getByText(label)).toHaveClass('max-w-full')
+    expect(screen.getByText(label)).not.toHaveClass('whitespace-nowrap')
+  }
   await act(async () => { await vi.advanceTimersByTimeAsync(180_000) })
   expect(fetchStatus).toHaveBeenCalledTimes(2)
   await act(async () => { fireEvent.click(query) })

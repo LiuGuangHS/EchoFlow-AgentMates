@@ -75,10 +75,10 @@ function PullRequestStatus({ pr, head, summaryOnly }: { pr: GitPrStatus & { chec
     <>
       <span role="status" className="flex min-w-0 flex-wrap items-center gap-1.5">
         <span>{t('workspace.review.git.pr', { number: pr.number, status: t(REVIEW_MESSAGES[pr.review]) })}</span>
-        {!finished && <Badge wrap tone={pr.merge === 'ready' ? 'success' : pr.merge === 'unknown' ? 'neutral' : 'warning'}>
+        {!finished && <Badge wrap className="max-w-full" tone={pr.merge === 'ready' ? 'success' : pr.merge === 'unknown' ? 'neutral' : 'warning'}>
           {t(MERGE_MESSAGES[pr.merge])}
         </Badge>}
-        <Badge wrap tone={checks.failed ? 'danger' : checks.pending ? 'info' : checks.unknown ? 'warning' : checks.passed ? 'success' : 'neutral'}>
+        <Badge wrap className="max-w-full" tone={checks.failed ? 'danger' : checks.pending ? 'info' : checks.unknown ? 'warning' : checks.passed ? 'success' : 'neutral'}>
           {hasChecks ? t('workspace.review.git.checks', checks) : t(checkDetails?.length ? 'workspace.review.git.checkSkipped' : 'workspace.review.git.noChecks')}
         </Badge>
       </span>
