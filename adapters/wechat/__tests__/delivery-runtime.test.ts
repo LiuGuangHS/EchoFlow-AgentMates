@@ -189,6 +189,10 @@ it('aborts a held file upload and does not deliver late bytes after cancellation
   try {
     await command('/send cancel.pdf')
     const signal = await started.promise
+    const status = await command('/delivery')
+    expect(status).toContain('正在获取上传凭证')
+    expect(status).not.toContain('可补发')
+    expect(await command('/retry')).toContain('正在发送文件')
     expect(await command('/cancel')).toContain('已停止')
     expect(signal.aborted).toBe(true)
     late.resolve(Response.json({ ret: 0, upload_param: 'late' }))
@@ -196,12 +200,144 @@ it('aborts a held file upload and does not deliver late bytes after cancellation
     expect(uploads).toHaveLength(0)
     expect(await command('/delivery')).toContain('可补发')
     await restart()
+    expect(await command('/delivery')).toContain('已取消')
     await writeFile(join(home, 'cancel.pdf'), 'changed')
     expect(await command('/retry')).toContain('已改变')
     expect(uploads).toHaveLength(0)
   } finally {
     late.resolve(Response.json({ ret: 1 }))
     globalThis.fetch = transport
+  }
+})
+
+it('isolates an old upload across a binding change and a concurrent send', async () => {
+  runtime.sessionStore.set(chat, 'old', home)
+  await writeFile(join(home, 'old.pdf'), 'first')
+  await writeFile(join(home, 'new.pdf'), 'second')
+  const transport = globalThis.fetch
+  const pending = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()]
+  const signals: AbortSignal[] = []
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/c2c/upload?')) {
+      const request = pending[signals.length]!
+      signals.push(init!.signal!)
+      return request.promise
+    }
+    return transport(input, init)
+  }) as typeof fetch
+  try {
+    await command('/send old.pdf')
+    await eventually(() => signals.length === 1)
+    const old = await command('/delivery')
+    expect(old).toContain('正在上传 5 字节')
+    expect(await command('/send new.pdf')).toContain('正在发送文件')
+    runtime.clearTransientChatState(chat)
+    runtime.sessionStore.set(chat, 'new', home)
+    expect(signals[0]?.aborted).toBe(true)
+    expect(await command('/delivery')).toContain('暂无')
+    await command('/send new.pdf')
+    await eventually(() => signals.length === 2)
+    pending[0]!.resolve(new Response(null, { headers: { 'x-encrypted-param': 'late' } }))
+    await Bun.sleep(10)
+    expect(await command('/delivery')).toContain('正在上传 6 字节')
+    expect(await command('/delivery ' + old.split('\n')[0]!.split(' ')[1])).toContain('暂无')
+    pending[1]!.resolve(new Response(null, { headers: { 'x-encrypted-param': 'fresh' } }))
+    await eventually(() => JSON.stringify(attempts).includes('已确认 1'))
+    expect(JSON.stringify(attempts)).not.toContain('old.pdf')
+    expect(JSON.stringify(attempts)).toContain('new.pdf')
+  } finally {
+    for (const request of pending) request.resolve(new Response(null, { status: 503 }))
+    globalThis.fetch = transport
+  }
+})
+
+it.skipIf(process.platform === 'win32')('queries and cancels a running transcoder before requesting a ticket', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'audio.wav'), 'fixture')
+  await executable('ffmpeg', 'echo started > "$PATH/started"\nexec /bin/sleep 3')
+  await command('/transcode audio.wav')
+  for (let count = 0; count < 100 && !(await readdir(home)).includes('started'); count++) await Bun.sleep(10)
+  expect(await readdir(home)).toContain('started')
+  expect(await command('/delivery')).toContain('正在转码')
+  await command('/cancel')
+  expect(await command('/delivery')).toContain('已取消')
+  expect(uploadRequests).toHaveLength(0)
+})
+
+it('reports upload and receipt stages and locks a cancelled submission', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'audio.wav'), 'fixture')
+  const transport = globalThis.fetch
+  const stage = Promise.withResolvers<Response>()
+  const receipt = Promise.withResolvers<Response>()
+  let uploading = false
+  let submitted = false
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/c2c/upload?')) {
+      uploading = true
+      return stage.promise
+    }
+    if (String(input).endsWith('/sendmessage') && JSON.parse(String(init?.body)).msg.item_list[0].type !== 1) {
+      submitted = true
+      return receipt.promise
+    }
+    return transport(input, init)
+  }) as typeof fetch
+  try {
+    await command('/transcode audio.wav')
+    await eventually(() => uploading)
+    const status = await command('/channel')
+    expect(status).toContain('正在上传 7 字节')
+    expect(status).not.toContain('%')
+    const id = /微信投递批次 (\S+)/.exec(status)![1]
+    await runtime.handleServerMessage(chat, request)
+    expect(await command('/delivery')).toContain('正在上传')
+    stage.resolve(new Response(null, { headers: { 'x-encrypted-param': 'handle' } }))
+    await eventually(() => submitted)
+    expect(await command('/delivery ' + id)).toContain('等待投递回执')
+    await command('/cancel')
+    receipt.resolve(Response.json({ ret: 0 }))
+    expect(await command('/retry ' + id)).toContain('未知 1')
+    expect(await command('/delivery ' + id)).toContain('已取消')
+    expect(uploadRequests).toHaveLength(1)
+  } finally {
+    stage.resolve(new Response(null, { status: 503 }))
+    receipt.resolve(Response.json({ ret: 0 }))
+    globalThis.fetch = transport
+  }
+})
+
+it.each(['ticket', 'upload', 'timeout', 'rejected', 'unknown'] as const)('sanitizes and retains %s failures across restart', async failure => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'private.pdf'), 'fixture')
+  const transport = globalThis.fetch
+  const secret = join(home, 'private.pdf')
+  globalThis.fetch = (async (input, init) => {
+    if (failure === 'ticket' && String(input).endsWith('/getuploadurl')) return Response.json({ ret: 42, errmsg: secret })
+    if (failure === 'upload' && String(input).includes('/c2c/upload?')) throw Error(secret)
+    if (failure === 'timeout' && String(input).includes('/c2c/upload?')) throw new DOMException(secret, 'TimeoutError')
+    return transport(input, init)
+  }) as typeof fetch
+  if (failure === 'rejected' || failure === 'unknown') {
+    replies.push(Response.json({ ret: 0 }), failure === 'unknown' ? Error(secret) : Response.json({ ret: 42, errmsg: secret }))
+  }
+  await command('/send private.pdf')
+  await waitForTransfer()
+  globalThis.fetch = transport
+  await restart()
+  const status = await command('/delivery')
+  expect(status).toContain({
+    ticket: '获取上传凭证失败', upload: '文件上传失败', timeout: '文件发送超时',
+    rejected: '微信拒绝投递', unknown: '投递回执未确认',
+  }[failure])
+  expect(JSON.stringify(attempts)).not.toContain(home)
+  if (failure === 'unknown') {
+    expect(await command('/retry')).toContain('未知 1')
+  } else {
+    await command('/retry')
+    await waitForTransfer()
+    expect(await command('/delivery')).toContain('已确认 1')
+    expect(await command('/delivery')).not.toMatch(/失败|拒绝投递/)
   }
 })
 

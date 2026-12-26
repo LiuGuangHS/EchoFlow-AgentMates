@@ -87,7 +87,26 @@ const typingTickets = new Map<string, string>()
 const pendingPermissions = new Map<string, Set<string>>()
 const permissionNotices = new Map<string, Map<string, WechatBatch>>()
 const sending = new Set<string>()
-const transfers = new Map<string, AbortController>()
+type FileTransfer = {
+  controller: AbortController
+  signal: AbortSignal
+  batch: WechatBatch
+  upload: NonNullable<Awaited<ReturnType<typeof loadWechatUpload>>>
+  stage: 'preparing' | 'transcode' | 'ticket' | 'upload' | 'receipt'
+  current: () => boolean
+}
+const transfers = new Map<string, FileTransfer>()
+
+function describeTransfer(transfer: FileTransfer) {
+  const stage = {
+    preparing: '正在准备文件',
+    transcode: '正在转码',
+    ticket: '正在获取上传凭证',
+    upload: `正在上传 ${transfer.upload.buffer.length} 字节`,
+    receipt: '上传完成，等待投递回执',
+  }[transfer.stage]
+  return `微信投递批次 ${transfer.batch.id}\n${stage}。可发送 /cancel 停止等待，已提交的消息无法撤回。`
+}
 const videoJobs = new Map<string, AbortController>()
 const speech = new WechatSpeech(sessionId, chat => isAllowedUser('wechat', chat), sendText, sendSpeech)
 const submittingPermissions = new Map<string, Set<string>>()
@@ -135,9 +154,9 @@ function getRuntimeState(chatId: string): ChatRuntimeState {
   return state
 }
 
-async function sendItem(chatId: string, clientId: string, item: WechatMessageItem, current = () => true): Promise<void> {
+async function sendItem(chatId: string, clientId: string, item: WechatMessageItem, current = () => true, signal?: AbortSignal): Promise<void> {
   const contextToken = contextTokens.get(chatId)
-  const params = { baseUrl, token: botToken, to: chatId, clientId, item }
+  const params = { baseUrl, token: botToken, to: chatId, clientId, item, signal }
   try {
     await sendWechatItem({ ...params, contextToken })
   } catch (err) {
@@ -181,7 +200,7 @@ async function sendSpeech(chatId: string, audio: Buffer, signal: AbortSignal, cu
 }
 
 async function deliverBatch(chatId: string, batch: WechatBatch, selected?: number, current = () => true,
-  transfer?: { signal: AbortSignal; upload: NonNullable<Awaited<ReturnType<typeof loadWechatUpload>>> }): Promise<void> {
+  transfer?: FileTransfer): Promise<void> {
   if (sending.has(batch.id) || batch.closed) return
   sending.add(batch.id)
   try {
@@ -208,8 +227,20 @@ async function deliverBatch(chatId: string, batch: WechatBatch, selected?: numbe
           continue
         }
         try {
-          message = await uploadWechatItem({ baseUrl, token: botToken, to: chatId, signal: transfer?.signal }, upload.kind, upload.name, upload.buffer)
-        } catch {
+          if (transfer) transfer.stage = 'ticket'
+          message = await uploadWechatItem({
+            baseUrl, token: botToken, to: chatId, signal: transfer?.signal,
+            onUpload: () => {
+              if (transfer) {
+                if (!current()) throw Error('Inactive transfer')
+                transfer.stage = 'upload'
+              }
+            },
+          }, upload.kind, upload.name, upload.buffer)
+        } catch (error) {
+          if (!current() || batch.closed) return
+          if (transfer) batch.transferReason = error instanceof Error && error.name === 'TimeoutError'
+            ? 'timeout' : transfer.stage === 'upload' ? 'upload' : 'ticket'
           // Upload staging never sends a chat message.
           item.state = 'rejected'
           journal.save(chatId, batch)
@@ -223,14 +254,19 @@ async function deliverBatch(chatId: string, batch: WechatBatch, selected?: numbe
       delete item.payload
       journal.save(chatId, batch)
       try {
-        await sendItem(chatId, item.clientId, message, current)
+        if (transfer) transfer.stage = 'receipt'
+        await sendItem(chatId, item.clientId, message, current, transfer?.signal)
         if (!current() || batch.closed) return
         item.state = 'confirmed'
       } catch (error) {
         if (!current() || batch.closed) return
         if (error instanceof WechatApiRejection) {
+          if (transfer) batch.transferReason = 'rejected'
           item.state = 'rejected'
           item.payload = payload
+          journal.save(chatId, batch)
+        } else if (transfer) {
+          batch.transferReason = error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'unknown'
           journal.save(chatId, batch)
         }
         if (batch.requestId) throw error
@@ -244,7 +280,9 @@ async function deliverBatch(chatId: string, batch: WechatBatch, selected?: numbe
 }
 
 async function startFileTransfer(chatId: string, payload: FilePayload, retry?: WechatBatch) {
-  if (transfers.has(chatId)) return sendText(chatId, '正在发送文件。可发送 /cancel 取消。')
+  const previous = transfers.get(chatId)
+  if (previous?.current()) return sendText(chatId, '正在发送文件。可发送 /delivery 查询进度，或 /cancel 取消。')
+  previous?.controller.abort()
   const session = sessionStore.get(chatId)
   if (!session?.workDir || (retry && retry.sessionId !== session.sessionId)) {
     return sendText(chatId, '请先用 /new 选择当前项目。')
@@ -256,39 +294,64 @@ async function startFileTransfer(chatId: string, payload: FilePayload, retry?: W
   const batch = retry ?? createBatch(session.sessionId, [{ clientId: createWechatClientId(), state: 'prepared', payload }])
   const controller = new AbortController()
   const signal = AbortSignal.any([controller.signal, adapterMigrationLifecycle.signal, AbortSignal.timeout(90_000)])
-  const current = () => {
+  const bound = () => {
     const active = sessionStore.get(chatId)
-    return !signal.aborted && isAllowedUser('wechat', chatId) && active?.sessionId === session.sessionId &&
+    return isAllowedUser('wechat', chatId) && active?.sessionId === session.sessionId &&
       httpClient.resolveAllowedProjectPath(active.workDir) === root
   }
-  if (!current()) return
-  if (!retry) journal.save(chatId, batch)
-  transfers.set(chatId, controller)
+  if (!bound() || signal.aborted) return
+  if (transfers.has(chatId) || sending.has(batch.id)) return sendText(chatId, '正在发送文件。请用 /delivery 查询进度。')
+  const current = (): boolean => transfers.get(chatId) === transfer && !signal.aborted && bound()
+  const transfer: FileTransfer = { controller, signal, batch, upload, stage: 'preparing', current }
+  delete batch.transferReason
+  journal.save(chatId, batch)
+  transfers.set(chatId, transfer)
+  const notify = (text: string) => sendItem(chatId, createWechatClientId(), { type: 1, text_item: { text } }, current, signal)
+  const abort = () => {
+    if (transfers.get(chatId) !== transfer) return
+    transfers.delete(chatId)
+    if (batch.items[0]?.state === 'confirmed' || batch.transferReason) return
+    batch.transferReason = signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled'
+    try {
+      journal.save(chatId, batch)
+    } catch {
+      console.warn('[WeChat] 无法记录文件发送中断原因。')
+    }
+  }
+  signal.addEventListener('abort', abort, { once: true })
   const run = async () => {
     try {
-      let prepared = upload
       if (payload.mode === 'transcode') {
-        await sendText(chatId, '正在转码，可发送 /cancel 取消。')
+        await notify('准备转码，可发送 /delivery 查询进度，或 /cancel 取消。')
         if (!current()) return
+        transfer.stage = 'transcode'
         const video = upload.kind === 'video'
         const converted = await transcodeMedia(upload.buffer, video, signal)
         if (!current()) return
-        if (converted) prepared = { ...upload, name: video ? 'video.mp4' : 'audio.mp3', buffer: converted }
-        else await sendText(chatId, '未找到 FFmpeg 或转码失败，将发送原文件。')
+        transfer.stage = 'preparing'
+        if (converted) transfer.upload = { ...upload, name: video ? 'video.mp4' : 'audio.mp3', buffer: converted }
+        else await notify('未找到 FFmpeg 或转码失败，将发送原文件。')
       }
       if (!current()) return
-      await sendText(chatId, `正在上传 ${prepared.buffer.length} 字节，可发送 /cancel 取消。`)
-      if (current()) await deliverBatch(chatId, batch, 1, current, { signal, upload: prepared })
-      if (current()) await sendText(chatId, describeDelivery(batch))
+      await notify(`准备上传 ${transfer.upload.buffer.length} 字节，可发送 /delivery 查询进度，或 /cancel 取消。`)
+      if (current()) await deliverBatch(chatId, batch, 1, current, transfer)
+      if (current()) await notify(describeDelivery(batch))
+    } catch (error) {
+      if (current() && batch.items[0]?.state === 'prepared') {
+        batch.transferReason = error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'processing'
+        journal.save(chatId, batch)
+        await notify(describeDelivery(batch))
+      }
     } finally {
-      transfers.delete(chatId)
-      if (signal.reason?.name === 'TimeoutError' && sessionId(chatId) === session.sessionId && isAllowedUser('wechat', chatId)) {
+      signal.removeEventListener('abort', abort)
+      if (transfers.get(chatId) === transfer) transfers.delete(chatId)
+      if (signal.reason?.name === 'TimeoutError' && batch.transferReason === 'timeout' && !transfers.has(chatId) && bound()) {
         await sendText(chatId, '文件发送超时。请用 /delivery 核对投递结果。')
       }
     }
   }
-  void adapterMigrationLifecycle.track(run().catch(async () => {
-    if (current()) await sendText(chatId, '文件处理失败，请用 /delivery 核对结果。').catch(() => {})
+  void adapterMigrationLifecycle.track(run().catch(() => {
+    console.warn('[WeChat] 文件投递状态通知失败。')
   }))
 }
 
@@ -302,7 +365,7 @@ async function deliveryCommand(chatId: string, input: string): Promise<boolean> 
       video?.abort()
       const active = transfers.get(chatId)
       if (!active && !video && !speaking) return false
-      active?.abort()
+      active?.controller.abort()
       await sendText(chatId, video || speaking
         ? '已取消媒体处理。已提交的消息请用 /delivery 核对。'
         : '已停止本次发送。已提交的消息请用 /delivery 核对。')
@@ -315,11 +378,15 @@ async function deliveryCommand(chatId: string, input: string): Promise<boolean> 
   if (!match) return false
   const [id, number, extra] = (match[2] ?? '').split(/\s+/)
   const batches = journal.list(chatId, sessionId(chatId))
-  let batch = id ? batches.find(entry => entry.id === id) : batches[0]
+  const active = transfers.get(chatId)
+  const transfer = active?.current() && (!id || active.batch.id === id) ? active : undefined
+  let batch = transfer?.batch ?? (id ? batches.find(entry => entry.id === id) : batches[0])
+  const report = () => transfer && !transfer.batch.transferReason && transfer.batch.items[0]?.state !== 'confirmed'
+    ? describeTransfer(transfer) : batch ? describeDelivery(batch) : '暂无投递记录。'
   if (match[1]!.toLowerCase() === 'channel') {
     const connection = bridge.isSessionOpen(chatId) ? '已连接' : '未连接'
     await sendText(chatId, `微信通道在线，当前会话${connection}。待审批 ${pendingPermissions.get(chatId)?.size ?? 0} 项。\n` +
-      (batch ? describeDelivery(batch) : '暂无投递记录。'))
+      report())
     return true
   }
   if (!batch) {
@@ -327,6 +394,10 @@ async function deliveryCommand(chatId: string, input: string): Promise<boolean> 
     return true
   }
   if (match[1]!.toLowerCase() === 'retry') {
+    if (transfer) {
+      await sendText(chatId, '正在发送文件。' + report())
+      return true
+    }
     if (extra || (number && (!/^[1-9]\d*$/.test(number) || Number(number) > batch.items.length))) {
       await sendText(chatId, '请发送 /retry <批次> [单项编号]，可用 /delivery 查询。')
       return true
@@ -353,7 +424,7 @@ async function deliveryCommand(chatId: string, input: string): Promise<boolean> 
     }
     batch = journal.list(chatId, sessionId(chatId)).find(entry => entry.id === batch?.id)
   }
-  await sendText(chatId, batch ? describeDelivery(batch) : '该批次已结束。')
+  await sendText(chatId, batch ? report() : '该批次已结束。')
   return true
 }
 
@@ -439,7 +510,7 @@ async function getTypingTicket(chatId: string, status: 'typing' | 'cancel'): Pro
 function clearTransientChatState(chatId: string): void {
   speech.clear(chatId)
   videoJobs.get(chatId)?.abort()
-  transfers.get(chatId)?.abort()
+  transfers.get(chatId)?.controller.abort()
   blockBuffers.get(chatId)?.reset()
   blockBuffers.delete(chatId)
   pendingPermissions.delete(chatId)

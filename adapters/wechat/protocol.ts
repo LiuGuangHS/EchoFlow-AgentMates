@@ -277,6 +277,7 @@ export function createWechatClientId(): string {
 }
 
 type SendOptions = {
+  signal?: AbortSignal
   baseUrl: string
   token: string
   to: string
@@ -310,6 +311,7 @@ export async function sendWechatItem(params: SendOptions & { item: WechatMessage
     token: params.token,
     timeoutMs: params.timeoutMs ?? API_TIMEOUT_MS,
     label: 'wechatSendMessage',
+    signal: params.signal,
   })
   assertWechatApiOk(rawText, 'wechatSendMessage')
 }
@@ -326,7 +328,7 @@ export function wechatCdnUrl(value: string): string {
 
 /** Stage bytes once. A rejected message can then reuse the same handle for context fallback. */
 export async function uploadWechatItem(
-  options: Pick<SendOptions, 'baseUrl' | 'token' | 'to'> & { signal?: AbortSignal },
+  options: Pick<SendOptions, 'baseUrl' | 'token' | 'to' | 'signal'> & { onUpload?: () => void },
   kind: 'image' | 'file' | 'video',
   name: string,
   bytes: Buffer,
@@ -365,7 +367,9 @@ export async function uploadWechatItem(
     throw Error('Missing WeChat upload ticket')
   }
   const handle = await withDeadline('WeChat upload', async signal => {
-    const response = await fetch(wechatCdnUrl(ticket.upload_full_url || url.toString()), {
+    const destination = wechatCdnUrl(ticket.upload_full_url || url.toString())
+    options.onUpload?.()
+    const response = await fetch(destination, {
       method: 'POST', body: encrypted, signal, redirect: 'error', headers: { 'Content-Type': 'application/octet-stream' },
     })
     void response.body?.cancel().catch(() => {})

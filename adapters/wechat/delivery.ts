@@ -16,7 +16,18 @@ export type WechatDeliveryItem = {
   payload?: WechatPayload
 }
 
+const transferReasons = {
+  ticket: '获取上传凭证失败，请检查微信连接后重试。',
+  upload: '文件上传失败，未收到有效上传回执。',
+  rejected: '微信拒绝投递。',
+  unknown: '投递回执未确认。',
+  cancelled: '已取消本次文件处理。',
+  timeout: '文件发送超时。',
+  processing: '文件处理失败。',
+} as const
+
 export type WechatBatch = {
+  transferReason?: keyof typeof transferReasons
   id: string
   sessionId: string | null
   requestId?: string
@@ -107,6 +118,7 @@ export function describeDelivery(batch: WechatBatch): string {
     item.state === 'rejected' || item.state === 'prepared' ? [index + 1] : [])
   return [
     `微信投递批次 ${batch.id}`,
+    batch.transferReason && Object.hasOwn(transferReasons, batch.transferReason) ? transferReasons[batch.transferReason] : '',
     `已确认 ${count('confirmed')}，明确拒绝 ${count('rejected')}，未知 ${count('unknown')}，未发送 ${count('prepared')}，跳过 ${count('skipped')}`,
     count('skipped') ? '部分附件不可用，请检查当前项目目录、格式和大小。' : '',
     retryable.length ? `可补发第 ${retryable.join('、')} 项。发送 /retry ${batch.id}，可在末尾加单项编号。` : '',
