@@ -73,7 +73,16 @@ function runCase(body: string, platform = 'ios') {
       setItemAsync: async (key, value) => { writes.push(['secret-set', key]); secrets.set(key, value) },
       deleteItemAsync: async key => { writes.push(['secret-remove', key]); secrets.delete(key) },
     }))
-    mock.module('expo-crypto', () => ({ getRandomBytes: () => new Uint8Array(16) }))
+    mock.module('expo-crypto', () => ({
+      getRandomBytes: () => new Uint8Array(16),
+      CryptoDigestAlgorithm: { SHA256: 'sha256' },
+      digestStringAsync: async () => 'fixture',
+      AESEncryptionKey: { import: async () => ({}) },
+      AESSealedData: { fromCombined: value => value },
+      aesDecryptAsync: async () => new TextEncoder().encode(JSON.stringify({
+        hostId: hostA.id, url: 'https://new.fixture.invalid', issuedAt: Date.now(),
+      })),
+    }))
     mock.module(${JSON.stringify(import.meta.resolve('../../modules/agentmates-duty'))}, () => ({ default: null }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushRegistrations'))}, () => ({ PushRegistrationCoordinator: class {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushProvider'))}, () => ({ PushTokens: class {} }))
@@ -122,6 +131,28 @@ function runCase(body: string, platform = 'ios') {
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+test('native provider publishes address progress and repair only for the verified computer', () => {
+  runCase(`
+    const started = Promise.withResolvers()
+    const gate = Promise.withResolvers()
+    mock.module('expo/fetch', () => ({ fetch: async url => {
+      started.resolve()
+      await gate.promise
+      return { url, status: 200, ok: true, text: async () => '{"authenticated":false}' }
+    } }))
+    const task = context.value.recoverAddress({ hostId: hostA.id, addressProof: 'fixture' }, new AbortController().signal)
+    await Promise.race([started.promise, task])
+    await renderProvider()
+    assert.equal(context.value.addressRecovery.get(hostA.id)?.status, 'checking')
+    assert.equal(context.value.addressRecovery.has(hostB.id), false)
+    gate.resolve()
+    await assert.rejects(task, { status: 401 })
+    await renderProvider()
+    assert.equal(context.value.addressRecovery.get(hostA.id)?.status, 'repair')
+    assert.equal(context.value.registry.hosts[0].url, hostA.url)
+  `)
+})
 
 test('native app startup owns one automatic update watcher on Android only', () => {
   runCase(`

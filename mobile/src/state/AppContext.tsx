@@ -20,7 +20,7 @@ import { hostLinks } from '../core/hostLink'
 import { sessionHistory } from '../core/historyCache'
 import { clearHostPendingTasks } from '../core/pendingTask'
 import { clearHostComposers } from '../ui/chat/queue'
-import { recoverHostAddress, type AddressNotice } from './hostAddress'
+import { recoverHostAddress, type AddressNotice, type AddressRecovery } from './hostAddress'
 import type { Host } from '../core/types'
 import { h5CredentialValue, resolveH5Session, type H5Storage } from '../core/h5Session'
 import { h5Location, isH5 } from './h5'
@@ -66,6 +66,7 @@ type AppContextValue = {
   select(id: string): Promise<void>
   remove(id: string): Promise<void>
   recoverAddress?(notice: AddressNotice, signal: AbortSignal): Promise<void>
+  addressRecovery?: ReadonlyMap<string, { issuedAt: number; status?: AddressRecovery }>
 }
 const Context = createContext<AppContextValue | null>(null)
 
@@ -98,18 +99,27 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
   const [ready, setReady] = useState(false)
   const [error, setError] = useState('')
   const [drafts] = useState(() => new Drafts())
+  const [addressRecovery, setAddressRecovery] = useState(new Map<string, { issuedAt: number; status?: AddressRecovery }>())
   const recoverAddress = useMemo(() => async (notice: AddressNotice, signal: AbortSignal) => {
     const host = registry.hosts.find(item => item.id === notice.hostId)
     if (!host || host.auth !== 'remote' || signal.aborted) return
+    const pairing = repository.pairingSignal(host.id)
     const { fetch } = await import('expo/fetch')
-    const next = await recoverHostAddress(host, notice, repository, fetch, { signal })
-    if (!next) return
+    if (pairing.aborted || signal.aborted) return
+    const next = await recoverHostAddress(host, notice, repository, fetch, {
+      signal,
+      onStatus: (status, issuedAt) => setAddressRecovery(current => {
+        if (pairing.aborted || (current.get(host.id)?.issuedAt ?? 0) > issuedAt) return current
+        return new Map(current).set(host.id, { status, issuedAt })
+      }),
+    })
+    if (!next || pairing.aborted) return
     const updated = next.hosts.find(item => item.id === host.id)!
     if (updated.url !== host.url) {
       hostLinks.forget(host.id)
       backgroundDuty.set(host.id, undefined)
     }
-    setRegistry(current => ({
+    setRegistry(current => pairing.aborted ? current : ({
       ...current,
       hosts: current.hosts.map(item => item.id === updated.id &&
         (item.addressUpdatedAt ?? 0) < updated.addressUpdatedAt! ? updated : item),
@@ -147,6 +157,7 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
         drafts,
         credential: storedCredential,
         recoverAddress,
+        addressRecovery,
         add: async (host, credential, signal) => {
           if (error) throw new Error(error)
           setRegistry(await repository.add(host, credential, signal))
@@ -164,6 +175,11 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
               repository.remove(id)
             )
           )
+          setAddressRecovery(current => {
+            const remaining = new Map(current)
+            remaining.delete(id)
+            return remaining
+          })
           backgroundDuty.set(id, undefined)
           void pushTokens.forget(id).catch(() => {})
           // The unregister request above may have created this computer's link.
