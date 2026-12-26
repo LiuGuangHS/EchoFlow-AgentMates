@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -8,6 +8,7 @@ import { readRemotePairLink } from '../../desktop/src/lib/desktopHost/remoteHost
 import { createOfflineTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { createQualityGateSandbox } from '../../scripts/quality-gate/sandbox.js'
 import { getEchoFlowInternalDir } from '../utils/echoFlowConfigRoot.js'
+import { runStandalone } from './standalone.js'
 
 const origin = 'https://standalone.example.test'
 const direct = [join(import.meta.dir, 'standalone.ts')]
@@ -212,6 +213,66 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     sandbox.cleanup()
   }
 }, 45000)
+
+test('local permission commands request only the selected grant and print no private server fields', async () => {
+  const sandbox = createQualityGateSandbox({
+    label: 'standalone-grants-output', seedProviders: false,
+    source: createOfflineTestEnvironment({}), sourceConfigDir: process.env.CLAUDE_CONFIG_DIR,
+  })
+  const profile = join(sandbox.home, 'isolated-server')
+  const credential = 'z'.repeat(43)
+  const updates: unknown[] = []
+  const grants = new Set(['im'])
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname
+      if (request.headers.get('authorization') !== 'Bearer ' + credential) return new Response(null, { status: 403 })
+      if (path === '/api/public-access/status') return Response.json({ devices: [{ id: 'phone' }] })
+      if (path !== '/api/remote-host/grants') return new Response(null, { status: 404 })
+      if (request.method === 'PUT') {
+        const change = await request.json() as { grant: string; enabled: boolean }
+        updates.push(change)
+        if (change.enabled) grants.add(change.grant)
+        else grants.delete(change.grant)
+      }
+      return Response.json({ devices: [{ id: 'phone', grants: [...grants], token: credential }], private: credential })
+    },
+  })
+  let output = ''
+  let diagnostics = ''
+  const stdout = spyOn(process.stdout, 'write').mockImplementation(chunk => {
+    output += String(chunk)
+    return true
+  })
+  const stderr = spyOn(process.stderr, 'write').mockImplementation(chunk => {
+    diagnostics += String(chunk)
+    return true
+  })
+  const exit = spyOn(process, 'exit').mockImplementation(() => { throw new Error('Unexpected command exit') })
+  try {
+    const directory = getEchoFlowInternalDir(profile)
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'standalone.run'), [process.pid, '127.0.0.1', server.port, credential].join('\n'))
+    const data = ['--data-dir', profile]
+    await runStandalone(['grant-extensions', 'phone', ...data])
+    await runStandalone(['revoke-im', 'phone', ...data])
+    await runStandalone(['grants', ...data])
+    expect(updates).toEqual([
+      { deviceId: 'phone', grant: 'extensions', enabled: true },
+      { deviceId: 'phone', grant: 'im', enabled: false },
+    ])
+    expect(JSON.parse(output)).toEqual({ devices: [{ id: 'phone', grants: ['extensions'] }] })
+    expect(diagnostics).not.toContain(credential)
+    expect(sandbox.detectUserStateMutations()).toEqual([])
+  } finally {
+    exit.mockRestore()
+    stderr.mockRestore()
+    stdout.mockRestore()
+    await server.stop(true)
+    sandbox.cleanup()
+  }
+})
 
 test('a lost permission acknowledgement is not replayed and the operator can check the result', async () => {
   const sandbox = createQualityGateSandbox({
