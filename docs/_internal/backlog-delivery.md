@@ -7,7 +7,7 @@ order: 14
 
 # 功能补齐与验收清单
 
-本地候选基于 EchoFlow `e7f70cf6`，需求参照 cc-haha v0.9.6（`34e79af4`）及主线 `849dd388`。编号沿用[实施清单](backlog-implementation-plan.md)，不是版本号。下表说明代码入口和行为，不表示已发布、全量测试通过或两边功能完全相同。
+本地候选基于 EchoFlow `ccbbca5c8`，需求参照 cc-haha v0.9.6（`34e79af4`）及主线 `849dd388`。编号沿用[实施清单](backlog-implementation-plan.md)，不是版本号。下表说明代码入口和行为，不表示已发布、全量测试通过或两边功能完全相同。
 
 ## 本地实现
 
@@ -41,7 +41,7 @@ order: 14
 
 ## T28：准备 Windows 升级测试
 
-由维护者独立确认同一候选的发布回执和上一正式版来源。在一次性原生 Windows 测试机上，用普通用户准备目录 `DIR`：
+由维护者独立确认同一候选的发布回执和上一正式版来源。0.7.7 的原版包还必须匹配 `scripts/quality-gate/package-smoke/previous.ts` 固定的对应架构摘要。原生升级保留原数据目录，核对旧卸载程序、升级后启动、重启及卸载后的数据。在一次性原生 Windows 测试机上，用普通用户准备目录 `DIR`：
 
 1. 放入 `desktop-release-receipt.json`、`release-assets/`、`update-metadata-standard/` 和上一正式版的 `evidence/previous.json`。后者包含正式标签、草稿和预发布标记、资产名称、上传状态及摘要。
 2. 分别在 `windows-<架构>-inputs/` 和 `windows-<架构>-previous/` 放入该架构的新、旧安装包各一份，保留原文件名。不要把测试输出写入发布资产目录。

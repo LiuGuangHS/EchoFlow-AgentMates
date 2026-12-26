@@ -629,7 +629,7 @@ order: 13
 
 ### T28 Windows ARM64 安装与升级 + 六平台正式升级验收
 
-**现状**：`release-desktop.yml` 已覆盖六种构建及 Windows 两个架构安装测试。`windows-installer-smoke.ps1` 的旧包路径限定 0.7.7，工作流未传旧包参数。补真实旧包升级、中断恢复、数据保留及两架构诊断；`mobile/app.json` 和 `mobile/package.json` 均为 0.1.6，不把另一棵树的 0.1.4 当成此版本降版。
+**现状**：`release-desktop.yml` 对 0.8.0 候选传入已校验的 0.7.7 原包，分别执行 Windows 双架构和 Unix 四种目标的升级测试。离线工具核对同一批产物、原包摘要、升级与重启记录；完整验收另需普通用户、中断恢复、数据保留和正式更新源证据。
 
 **文件范围**：`desktop/scripts/`、`desktop/build/`、`scripts/pr/windows-installer-*.test.ts`、发布文档。
 
