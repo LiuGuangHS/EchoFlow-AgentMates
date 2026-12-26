@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, lstatSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { parse } from 'yaml'
 import { z } from 'zod/v4'
@@ -17,7 +17,8 @@ const assets = z.array(z.object({
 }))
 const options = z.object({
   bundle: z.string().min(1), version, sha, macos: z.enum(['signed', 'unsigned']),
-  phase: z.enum(['artifacts', 'candidate', 'published']), previous: version.optional(),
+  phase: z.enum(['artifacts', 'windows-inputs', 'candidate', 'published']), previous: version.optional(),
+  arch: z.enum(['x64', 'arm64']).optional(),
 })
 const receipt = z.object({
   tag: z.string(), release_sha: sha, workflow_sha: sha, release_id: positive, run_id: positive, run_attempt: positive,
@@ -122,6 +123,7 @@ function targets(signed: boolean) {
 export async function verifyDesktopUpgrade(input: unknown) {
   const config = options.parse(input)
   const { bundle, version, sha, previous, phase } = config
+  check((phase === 'windows-inputs') === !!config.arch, 'Specify --arch only and always for windows-inputs')
   if (phase === 'artifacts') check(!previous, 'Previous version requires candidate or published evidence')
   const prefix = 'EchoFlow-AgentMates-' + version + '-'
   const matrix = targets(config.macos === 'signed')
@@ -153,7 +155,7 @@ export async function verifyDesktopUpgrade(input: unknown) {
 
   const summary = {
     phase, version, sha, channels, verification: 'offline-only', windowsMigrationQualification: 'blocked',
-    nativeRuns: phase === 'artifacts' ? 'not-checked' : 'reports-only',
+    nativeRuns: phase === 'artifacts' || phase === 'windows-inputs' ? 'not-checked' : 'reports-only',
     officialFeeds: phase === 'published' ? 'reports-only' : 'not-checked',
     targets: matrix.map(row => ({ target: row.target, installer: prefix + row.installer,
       update: row.channel ? prefix + row.update : 'manual', channel: row.channel })),
@@ -167,6 +169,23 @@ export async function verifyDesktopUpgrade(input: unknown) {
   }))
   const older = indexAssets(original.assets)
   const oldPrefix = (previous === '0.7.7' ? 'EchoFlow-Code-' : 'EchoFlow-AgentMates-') + previous + '-'
+  if (phase === 'windows-inputs' && config.arch) {
+    const target = 'windows-' + config.arch
+    const installer = 'win-' + config.arch + '.exe'
+    const current = prefix + installer
+    const source = oldPrefix + installer
+    const directory = resolve(bundle, target + '-inputs')
+    const oldDirectory = resolve(bundle, target + '-previous')
+    const candidateDigest = hashes.get(current)
+    const originalDigest = older.get(source)
+    check(candidateDigest && originalDigest && candidateDigest !== originalDigest, 'Expected two distinct installer digests')
+    await verifyDirectory(directory, [current], hashes)
+    await verifyDirectory(oldDirectory, [source], older)
+    return { ...summary, previous, parameters: {
+      Arch: config.arch, ArtifactsDir: directory, PreviousInstaller: join(oldDirectory, source),
+      ExpectedInstallerSha256: candidateDigest, PreviousInstallerSha256: originalDigest, RequireStandardUser: true,
+    } }
+  }
   const feeds = resolveUpdateFeedConfig({})
   for (const { target, arch, installer, channel, update } of matrix) {
     const folder = join(root, target)
@@ -208,12 +227,14 @@ if (import.meta.main) {
     const { values } = parseArgs({ options: {
       help: { type: 'boolean', short: 'h' },
       bundle: { type: 'string' }, version: { type: 'string' }, sha: { type: 'string' },
-      macos: { type: 'string' }, phase: { type: 'string' }, previous: { type: 'string' },
+      macos: { type: 'string' }, phase: { type: 'string' }, previous: { type: 'string' }, arch: { type: 'string' },
     } })
     if (values.help) {
       console.log([
-        'bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --bundle DIR --version X.Y.Z --sha COMMIT --macos signed|unsigned --phase artifacts|candidate|published [--previous X.Y.Z]',
+        'bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --bundle DIR --version X.Y.Z --sha COMMIT --macos signed|unsigned --phase artifacts|windows-inputs|candidate|published [--previous X.Y.Z] [--arch x64|arm64]',
         'DIR contains desktop-release-receipt.json, release-assets/ and update-metadata-standard/.',
+        'windows-inputs requires --arch, --previous, evidence/previous.json, windows-<arch>-inputs/ (candidate EXE) and windows-<arch>-previous/ (old EXE).',
+        'Use parameters only on an ephemeral native Windows runner after independently confirming both release receipts.',
         'candidate and published require --previous and evidence/{previous.json,<target>/upgrade.json}.',
         'Windows also needs result.json and inventory.json per architecture. published checks recorded update feeds.',
         'Read-only offline checks. Does not run installers, qualify Windows migration or contact release services.',

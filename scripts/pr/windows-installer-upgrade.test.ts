@@ -185,6 +185,43 @@ test('checks the flat bundle through the offline CLI and rejects modified blockm
   expect(run().exitCode).toBe(1)
 })
 
+for (const [arch, previous, product] of [['x64', '0.7.7', 'EchoFlow-Code'], ['arm64', '1.9.0', 'EchoFlow-AgentMates']] as const) {
+  test('prepares verified ' + arch + ' Windows smoke inputs without running installers', async () => {
+    const config = { ...fixture('signed', previous), phase: 'windows-inputs', arch }
+    const directory = join(bundle, 'windows-' + arch + '-inputs')
+    const oldDirectory = join(bundle, 'windows-' + arch + '-previous')
+    mkdirSync(directory)
+    mkdirSync(oldDirectory)
+    const suffix = 'win-' + arch + '.exe'
+    const original = product + '-' + previous + '-' + suffix
+    const oldPath = join(oldDirectory, original)
+    const current = join(directory, prefix + suffix)
+    writeFileSync(current, prefix + suffix)
+    writeFileSync(oldPath, original)
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', resolve('desktop/scripts/verify-desktop-upgrade.ts'),
+      '--bundle', bundle, '--version', version, '--sha', sha, '--phase', config.phase,
+      '--previous', previous, '--arch', arch, '--macos', 'signed'],
+    { env: createSandboxedTestEnvironment(join(bundle, 'home')) })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({
+      nativeRuns: 'not-checked',
+      parameters: {
+        Arch: arch, ArtifactsDir: directory, PreviousInstaller: oldPath, RequireStandardUser: true,
+        ExpectedInstallerSha256: hash(prefix + suffix), PreviousInstallerSha256: hash(original),
+      },
+    })
+    await expect(verifyDesktopUpgrade({ ...config, arch: undefined })).rejects.toThrow('arch')
+    await expect(verifyDesktopUpgrade({ ...config, phase: 'candidate' })).rejects.toThrow('arch')
+    writeFileSync(current, 'wrong candidate')
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('SHA-256')
+    writeFileSync(current, prefix + suffix)
+    writeFileSync(oldPath, 'wrong source')
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('SHA-256')
+    writeFileSync(join(directory, 'extra.exe'), 'other')
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Unexpected')
+  })
+}
+
 test('checks both Windows smoke receipts and rejects non-native and incomplete inventory', async () => {
   const config = fixture()
   expect((await verifyDesktopUpgrade(config)).targets).toHaveLength(6)
