@@ -247,6 +247,21 @@ test('deployment entry pairs over HTTPS, opens WSS and disconnects revoked devic
     run('approve', request.id)
     const device = await (await post('claim', request)).json() as { token: string; deviceId: string }
     expect(device.token).toStartWith('native_')
+    const capabilities = async () => {
+      const response = await fetch(origin + '/api/remote-host', {
+        headers: { Origin: origin, Authorization: 'Bearer ' + device.token, 'X-EchoFlow-Protocol': '1' },
+        tls: { ca }, proxy: false, signal: AbortSignal.timeout(5000),
+      })
+      expect(response.status).toBe(200)
+      return (await response.json()).capabilities
+    }
+    expect(await capabilities()).toMatchObject({ login: false, extensions: false, im: false })
+    run('grant-login', device.deviceId)
+    run('grant-extensions', device.deviceId)
+    expect(await capabilities()).toMatchObject({ login: true, extensions: true, im: false })
+    run('revoke-login', device.deviceId)
+    expect(JSON.parse(run('grants'))).toEqual({ devices: [{ id: device.deviceId, grants: ['extensions'] }] })
+    expect(await capabilities()).toMatchObject({ login: false, extensions: true, im: false })
     const socket = new BunSocket(origin.replace('https:', 'wss:') + '/ws/standalone-test', {
       headers: { Origin: origin, Authorization: 'Bearer ' + device.token }, tls: { ca },
     })
@@ -255,6 +270,7 @@ test('deployment entry pairs over HTTPS, opens WSS and disconnects revoked devic
     const closed = once(socket, 'close', { signal: AbortSignal.timeout(5000) })
     run('revoke', device.deviceId)
     await closed
+    expect(JSON.parse(run('grants'))).toEqual({ devices: [] })
     expect(socket.readyState).toBe(WebSocket.CLOSED)
     child.kill('SIGTERM')
     expect(await child.exited).toBe(0)

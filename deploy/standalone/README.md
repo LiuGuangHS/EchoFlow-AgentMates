@@ -2,6 +2,20 @@
 
 以下命令从 `deploy/standalone` 执行。为服务准备专用 Linux 账户和独立数据目录。公开地址使用证书匹配的 HTTPS 域名。代理只连接本机网关 `127.0.0.1:17463`，主服务 `127.0.0.1:3456` 留给本机管理。网关请求上限 16 MiB，远程同步接口上限 2 MiB。
 
+## 管理设备权限
+
+配对不等于授权。先让已配对的桌面连接服务器，再在服务器本机执行以下命令。示例从仓库根目录执行，Compose 部署时在每条命令前加 `docker compose exec server`，命令行安装也可直接使用 `agentmates standalone` 代替 `sh deploy/standalone/run.sh`。
+
+| 命令参数 | 作用 |
+| --- | --- |
+| `status` | 查已配对设备的名称和完整 ID |
+| `grants` | 列出本次服务启动后连接过、目前仍有效的桌面设备 ID 及权限 |
+| `grant-login ID` / `revoke-login ID` | 允许或撤销代为发起模型登录 |
+| `grant-extensions ID` / `revoke-extensions ID` | 允许或撤销技能和受限 MCP 配置同步 |
+| `grant-im ID` / `revoke-im ID` | 允许或撤销消息通道管理，实际运行还需开启消息服务 |
+
+把 `ID` 换成目标设备的完整 ID。只开需要的权限，重新连接桌面刷新可用操作。命令中断或超时后，先用 `grants` 核对结果。服务重启后权限清空，重新连接再单独授权。撤销某一项权限不取消配对；要移除整台设备，请用 `revoke ID`。
+
 ## 消息通道
 
 默认关闭。确认没有另一台桌面或服务器运行同一账号后，在服务环境中设置 `ENABLE_IM=1` 并重启，直接使用命令行时给 `standalone start` 添加 `--im`。源码部署须先在 `adapters/` 用 Bun 按锁文件安装依赖。服务只启动已配置的通道。

@@ -24,7 +24,13 @@ test('standalone CLI routes help and rejects invalid launch settings before bind
     return stdout + stderr
   }
   try {
-    expect(await run(['--help'], 0)).toContain('standalone start')
+    const help = await run(['--help'], 0)
+    expect(help).toContain('standalone start')
+    expect(help).toContain('grant-extensions')
+    expect(help).toContain('revoke-login')
+    for (const args of [['grants', 'unexpected'], ['grant-login'], ['grant-all', 'phone'], ['grant-im', 'phone', '--im']]) {
+      expect(await run(args, 1)).toContain('standalone start')
+    }
     const invalid = await run(['start', '--public-url', 'http://user:fixture-password@host.test'], 1)
     expect(invalid).toContain('HTTPS')
     expect(invalid).not.toContain('fixture-password')

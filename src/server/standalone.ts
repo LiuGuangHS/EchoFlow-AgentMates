@@ -3,17 +3,34 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
+import { z } from 'zod/v4'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir, resolveStorageBinding } from '../utils/echoFlowConfigRoot.js'
 import { lock, replaceLockedFile } from '../utils/lockfile.js'
 import { LOCAL_ACCESS_TOKEN_ENV } from './localAccessAuth.js'
 import { isLoopbackHost } from './h5AccessPolicy.js'
 import type { PublicAccessServer } from './publicAccess.js'
+import type { RemoteHostGrant } from './services/remoteHostProtocol.js'
+
+const permissions = ['login', 'extensions', 'im'] as const satisfies readonly RemoteHostGrant[]
+const grantCommands = new Map<string, { grant: RemoteHostGrant; enabled: boolean }>()
+for (const grant of permissions) {
+  grantCommands.set('grant-' + grant, { grant, enabled: true })
+  grantCommands.set('revoke-' + grant, { grant, enabled: false })
+}
+const grantList = z.object({
+  devices: z.array(z.object({ id: z.string().min(1).max(128), grants: z.array(z.enum(permissions)) })),
+})
 
 const usage = `agentmates standalone start --public-url https://host [--host 127.0.0.1] [--port 3456] [--gateway-port 17463] [--im]
+agentmates standalone grants
+agentmates standalone grant-login ID | revoke-login ID
+agentmates standalone grant-extensions ID | revoke-extensions ID
 agentmates standalone grant-im ID | revoke-im ID
 agentmates standalone status | pair | approve ID | reject ID | revoke ID | rotate ID
 All commands accept --data-dir /absolute/path (defaults to CLAUDE_CONFIG_DIR).
 Forward HTTPS to the loopback gateway. Use status to find pending request and device IDs.
+Connect the paired desktop first. Grants are per device and cleared on server restart.
+Use grants to check permissions, then reconnect the desktop to refresh available actions.
 rotate revokes a device and prints a fresh pairing link. Approve the new request separately.`
 
 class CommandError extends Error {}
@@ -54,10 +71,9 @@ function readConnection(file: string): Connection | undefined {
 
 async function control<Result = Status>(connection: Connection, action: string, body?: object): Promise<Result> {
   const { host, port, token } = connection
-  const grant = action === 'grant-im' || action === 'revoke-im'
-  const path = grant ? 'remote-host/grants' : 'public-access/' + action
+  const path = action === 'grants' ? 'remote-host/grants' : 'public-access/' + action
   const response = await fetch(`http://${host}:${port}/api/${path}`, {
-    method: grant ? 'PUT' : body ? 'POST' : 'GET',
+    method: !body ? 'GET' : action === 'grants' ? 'PUT' : 'POST',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: body && JSON.stringify(body),
     redirect: 'error',
@@ -65,6 +81,9 @@ async function control<Result = Status>(connection: Connection, action: string, 
     signal: AbortSignal.timeout(5000),
   })
   if (!response.ok) {
+    if (action === 'grants' && response.status === 403) {
+      throw new CommandError('Access denied. Check the local service and connect the paired desktop before changing permissions.')
+    }
     const hint = action === 'enable' ? ' Check gateway port and device store.' : ''
     throw new CommandError(`${action} failed (HTTP ${response.status}).${hint}`)
   }
@@ -82,10 +101,24 @@ async function pair(connection: Connection, status: Status) {
 async function manage(file: string, action: string, id?: string) {
   const connection = readConnection(file)
   if (!connection) throw new CommandError('No active standalone server in this data directory')
+  if (action === 'grants') {
+    const result = grantList.safeParse(await control<unknown>(connection, 'grants'))
+    if (!result.success) throw new CommandError('Invalid permission list. Check the standalone server version.')
+    process.stdout.write(JSON.stringify(result.data) + '\n')
+    return
+  }
   let status = await control(connection, 'status')
-  if (action === 'grant-im' || action === 'revoke-im') {
+  const change = grantCommands.get(action)
+  if (change) {
     if (!status.devices.some(device => device.id === id)) throw new CommandError('Unknown device ID')
-    await control(connection, action, { deviceId: id, grant: 'im', enabled: action === 'grant-im' })
+    try {
+      const result = grantList.parse(await control<unknown>(connection, 'grants', { deviceId: id, ...change }))
+      const device = result.devices.find(row => row.id === id)
+      if (!device || device.grants.includes(change.grant) !== change.enabled) throw new Error()
+    } catch (error) {
+      if (error instanceof CommandError) throw error
+      throw new CommandError('Permission change not confirmed. Check standalone grants before retrying.')
+    }
     log(action, { id })
     return
   }
@@ -168,7 +201,7 @@ export async function runStandalone(args: string[]) {
       return
     }
     const [action = 'start', id] = positionals
-    const commands = id ? ['approve', 'reject', 'rotate', 'revoke', 'grant-im', 'revoke-im'] : ['start', 'status', 'pair']
+    const commands = id ? ['approve', 'reject', 'rotate', 'revoke', ...grantCommands.keys()] : ['start', 'status', 'pair', 'grants']
     if (positionals.length > 2 || id === '' || !commands.includes(action)) throw new CommandError(usage)
     if (values['data-dir'] === '') throw new CommandError('Expected an absolute data directory')
     const root = values['data-dir'] === undefined ? getEchoFlowConfigDir()

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFileSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { readRemotePairLink } from '../../desktop/src/lib/desktopHost/remoteHosts.js'
@@ -117,12 +117,37 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     expect(await (await post('claim', request)).json()).toEqual({ status: 'rejected' })
     const replacement = readRemotePairLink(await invoke(['pair']))!
     const device = await approve(replacement.secret)
+    const grants = async () => JSON.parse(await invoke(['grants']))
+    expect(await grants()).toEqual({ devices: [] })
+    expect(await invoke(['grant-login', device.deviceId], 1)).toContain('connect')
+    expect(await invoke(['grant-extensions', 'missing'], 1)).toContain('Unknown device ID')
     const headers = { Authorization: 'Bearer ' + device.token }
     expect((await fetch(base + '/api/remote-host', { headers })).status).toBe(426)
     const hostHeaders = { ...headers, Origin: origin, 'Content-Type': 'application/json', 'X-EchoFlow-Protocol': '1' }
     const remote = base + '/api/remote-host'
     const hello = await (await fetch(remote, { headers: hostHeaders })).json()
-    expect(hello.capabilities.im).toBe(false)
+    expect(hello.capabilities).toMatchObject({ im: false, login: false, extensions: false })
+    const other = await approve(readRemotePairLink(await invoke(['pair']))!.secret)
+    const otherHeaders = { ...hostHeaders, Authorization: 'Bearer ' + other.token }
+    const capabilities = async (auth: typeof hostHeaders) => (await (await fetch(remote, { headers: auth })).json()).capabilities
+    expect(await capabilities(otherHeaders)).toMatchObject({ login: false, extensions: false })
+    await Promise.all([
+      invoke(['grant-login', device.deviceId], 0, cli),
+      invoke(['grant-extensions', device.deviceId]),
+    ])
+    await invoke(['grant-login', device.deviceId])
+    expect(await capabilities(hostHeaders)).toMatchObject({ login: true, extensions: true, im: false })
+    expect(await capabilities(otherHeaders)).toMatchObject({ login: false, extensions: false, im: false })
+    await invoke(['revoke-login', device.deviceId])
+    expect(await grants()).toEqual({ devices: [
+      { id: device.deviceId, grants: ['extensions'] },
+      { id: other.deviceId, grants: [] },
+    ] })
+    await invoke(['revoke-extensions', device.deviceId])
+    await invoke(['revoke-extensions', device.deviceId])
+    await invoke(['revoke', other.deviceId])
+    expect(await grants()).toEqual({ devices: [{ id: device.deviceId, grants: [] }] })
+    expect(await invoke(['grant-extensions', other.deviceId], 1)).toContain('Unknown device ID')
     const im = (action = '', input = {}) => fetch(remote + '/im' + action, {
       headers: { ...hostHeaders, 'X-EchoFlow-Host': hello.hostId },
       method: action ? 'POST' : 'GET',
@@ -152,12 +177,17 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     expect(await session(device.token)).toMatchObject({ authenticated: true })
     await invoke(['grant-im', device.deviceId])
     expect((await im()).status).toBe(200)
+    await invoke(['grant-login', device.deviceId])
+    await invoke(['grant-extensions', device.deviceId])
+    expect(await grants()).toEqual({ devices: [{ id: device.deviceId, grants: ['im', 'login', 'extensions'] }] })
     expect(await service.stop('SIGINT')).toBe(0)
     expect(await invoke(['status'], 1)).toContain('No active')
     service = launch(direct)
     await service.link()
     expect(readFileSync(state, 'utf8').split('\n').at(-1)).not.toBe(originalCredential)
     expect(await session(device.token)).toMatchObject({ authenticated: true })
+    expect(await grants()).toEqual({ devices: [] })
+    expect(await capabilities(hostHeaders)).toMatchObject({ login: false, extensions: false, im: false })
     expect((await im()).status).toBe(403)
     expect((await select()).status).toBe(403)
     const rotated = readRemotePairLink(await invoke(['rotate', device.deviceId]))!
@@ -177,3 +207,49 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     sandbox.cleanup()
   }
 }, 45000)
+
+test('a lost permission acknowledgement is not replayed and the operator can check the result', async () => {
+  const sandbox = createQualityGateSandbox({
+    label: 'standalone-grants', seedProviders: false,
+    source: createOfflineTestEnvironment({}), sourceConfigDir: process.env.CLAUDE_CONFIG_DIR,
+  })
+  const directory = getEchoFlowInternalDir(sandbox.home)
+  const fixture = 'x'.repeat(43)
+  let writes = 0
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname === '/api/public-access/status') {
+        return Response.json({ devices: [{ id: 'phone' }] })
+      }
+      if (request.method === 'PUT') {
+        writes++
+        await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      }
+      return Response.json({ devices: [{ id: 'phone', grants: ['login'] }] })
+    },
+  })
+  const invoke = async (...args: string[]) => {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', ...direct, ...args, '--data-dir', sandbox.home], {
+      cwd: sandbox.home, env: sandbox.env, stdout: 'pipe', stderr: 'pipe', timeout: 9000,
+    })
+    return Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+  }
+  try {
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'standalone.run'), [process.pid, '127.0.0.1', server.port, fixture].join('\n'))
+    const [code, output, errors] = await invoke('grant-login', 'phone')
+    expect(code).toBe(1)
+    expect(output).toBe('')
+    expect(errors).toContain('standalone grants')
+    expect(errors).not.toContain(fixture)
+    const [checked, state] = await invoke('grants')
+    expect(checked).toBe(0)
+    expect(JSON.parse(state)).toEqual({ devices: [{ id: 'phone', grants: ['login'] }] })
+    expect(writes).toBe(1)
+    expect(sandbox.detectUserStateMutations()).toEqual([])
+  } finally {
+    await server.stop(true)
+    sandbox.cleanup()
+  }
+}, 15000)
