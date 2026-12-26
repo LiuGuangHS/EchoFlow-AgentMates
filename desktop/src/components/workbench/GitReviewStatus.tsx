@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { GitBranch, GitPullRequest } from 'lucide-react'
+import { subscribeConnection } from '@/api/connectionLifetime'
 import { reviewApi, type GitHead, type GitPrStatus } from '@/api/review'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -61,7 +62,7 @@ function safeLogUrl(value?: string) {
   }
 }
 
-function PullRequestStatus({ pr, head }: { pr: GitPrStatus & { checkDetails?: CheckDetail[] }; head: GitHead }) {
+function PullRequestStatus({ pr, head, summaryOnly }: { pr: GitPrStatus & { checkDetails?: CheckDetail[] }; head: GitHead; summaryOnly?: boolean }) {
   const t = useTranslation()
   if (pr.state !== 'ok') {
     const failed = pr.state !== 'none' && pr.state !== 'different_head'
@@ -81,7 +82,7 @@ function PullRequestStatus({ pr, head }: { pr: GitPrStatus & { checkDetails?: Ch
           {hasChecks ? t('workspace.review.git.checks', checks) : t(checkDetails?.length ? 'workspace.review.git.checkSkipped' : 'workspace.review.git.noChecks')}
         </Badge>
       </span>
-      {Array.isArray(checkDetails) && checkDetails.length > 0 && (
+      {!summaryOnly && Array.isArray(checkDetails) && checkDetails.length > 0 && (
         <details className="w-full min-w-0">
           <summary className="cursor-pointer focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
             {t('workspace.review.git.details', { count: checkDetails.length })}
@@ -117,6 +118,95 @@ function PullRequestStatus({ pr, head }: { pr: GitPrStatus & { checkDetails?: Ch
   )
 }
 
+function sameHead(current: GitHead, expected: GitHead) {
+  return current.revision === expected.revision && current.headSha === expected.headSha &&
+    current.branch === expected.branch && current.repository === expected.repository
+}
+
+type GitResult = Awaited<ReturnType<typeof reviewApi.getGitStatus>>
+
+export function SidebarGitStatus({ sessionId }: { sessionId: string }) {
+  const t = useTranslation()
+  const [result, setResult] = useState<GitResult | null>(null)
+  const [loading, setLoading] = useState(false)
+  const snapshot = useRef<{ controller: AbortController; head?: GitHead } | null>(null)
+
+  function clear() {
+    snapshot.current?.controller.abort()
+    snapshot.current = null
+    setLoading(false)
+    setResult(null)
+  }
+
+  useEffect(() => {
+    const disconnect = subscribeConnection(clear)
+    const hide = () => { if (document.visibilityState === 'hidden') clear() }
+    document.addEventListener('visibilitychange', hide)
+    const unsubscribe = useWorkspaceReviewStore.subscribe((next, previous) => {
+      if (!snapshot.current) return
+      if (next.revisionBySession[sessionId] !== previous.revisionBySession[sessionId]) {
+        clear()
+      } else if (next.byKey !== previous.byKey) {
+        for (const [key, entry] of Object.entries(next.byKey)) {
+          if (!key.startsWith(`${sessionId}::`) || !entry?.status || entry.status === previous.byKey[key]?.status) continue
+          if (entry.status.source.kind === 'turn') continue
+          const head = entry.status.git
+          if (!head || !snapshot.current.head || !sameHead(head, snapshot.current.head)) return clear()
+        }
+      }
+    })
+    return () => {
+      disconnect()
+      document.removeEventListener('visibilitychange', hide)
+      unsubscribe()
+      snapshot.current?.controller.abort()
+    }
+  }, [sessionId])
+
+  async function query() {
+    clear()
+    const controller = new AbortController()
+    snapshot.current = { controller }
+    const { signal } = controller
+    setLoading(true)
+    try {
+      const head = await reviewApi.getGitStatus(sessionId, undefined, { signal })
+      if (signal.aborted) return
+      if (head.state === 'ok') snapshot.current.head = head
+      if (head.state !== 'ok' || !head.repository || !head.branch || !head.headSha) {
+        setResult(head)
+        return
+      }
+      const status = await reviewApi.getGitStatus(sessionId, head.revision, { signal })
+      if (signal.aborted) return
+      setResult(status.state === 'ok' && !sameHead(status, head) ? { state: 'error' } : status)
+    } catch {
+      if (!signal.aborted) setResult({ state: 'error' })
+    } finally {
+      if (!signal.aborted) setLoading(false)
+    }
+  }
+
+  return (
+    <div className="min-w-0 px-2 py-1 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
+      <Button size="sm" variant="ghost" onClick={loading ? clear : query}
+        icon={<GitPullRequest size={14} strokeWidth={1.75} aria-hidden="true" />}>
+        {t(loading ? 'common.cancel' : 'workspace.review.git.query')}
+      </Button>
+      {result?.state === 'ok' ? (
+        <div className="flex min-w-0 flex-col gap-1 px-2 py-1">
+          <span className="font-mono">{result.branch ?? t('workspace.review.git.detached')} {result.headSha?.slice(0, 10)}</span>
+          {!result.headSha && <span>{t('workspace.review.noHead')}</span>}
+          {result.pr && <PullRequestStatus pr={result.pr} head={result} summaryOnly />}
+        </div>
+      ) : result && (
+        <div role="status">{t(result.state === 'not_git_repo' ? 'workspace.review.notGitRepo'
+          : result.state === 'missing_workdir' ? 'workspace.review.missingWorkdir' : 'workspace.review.git.failed')}</div>
+      )}
+    </div>
+  )
+}
+
 /** Local Git metadata is available offline. Only an explicit PR request invokes gh. */
 export function GitReviewStatus({ sessionId, head, active }: { sessionId: string; head: GitHead; active: boolean }) {
   const t = useTranslation()
@@ -148,8 +238,7 @@ export function GitReviewStatus({ sessionId, head, active }: { sessionId: string
       try {
         const status = await reviewApi.getGitStatus(sessionId, head.revision, { signal })
         if (signal.aborted) return
-        if (status.state !== 'ok' || status.revision !== head.revision || status.headSha !== head.headSha ||
-            status.branch !== head.branch || status.repository !== head.repository) {
+        if (status.state !== 'ok' || !sameHead(status, head)) {
           setResult(null)
           useWorkspaceReviewStore.getState().invalidateSession(sessionId)
           return

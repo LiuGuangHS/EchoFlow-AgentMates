@@ -2,9 +2,10 @@ import '@testing-library/jest-dom'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { reviewApi, type GitHead } from '@/api/review'
+import { endConnection } from '@/api/connectionLifetime'
 import * as clipboard from '@/lib/clipboard'
 import { useWorkspaceReviewStore } from '@/stores/workspaceReviewStore'
-import { GitReviewStatus } from './GitReviewStatus'
+import { GitReviewStatus, SidebarGitStatus } from './GitReviewStatus'
 
 vi.mock('@/i18n', () => ({
   useTranslation: () => (key: string, params: Record<string, string> = {}) =>
@@ -22,8 +23,80 @@ const pr = {
 
 afterEach(() => {
   cleanup()
+  useWorkspaceReviewStore.getState().clearSession('s')
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+it('reads the sidebar HEAD before PR checks, preserves long branch names and never polls', async () => {
+  const head = { ...first, branch: 'feature/' + 'long'.repeat(32) }
+  const fetchStatus = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(head))
+    .mockResolvedValueOnce(Response.json({ ...head, pr }))
+    .mockResolvedValueOnce(Response.json({ state: 'not_git_repo' }))
+  render(<SidebarGitStatus sessionId="s" />)
+  const query = screen.getByRole('button', { name: 'query' })
+  vi.useFakeTimers()
+  await act(async () => { fireEvent.click(query) })
+  expect(String(fetchStatus.mock.calls[0]![0])).toMatch(/\/workspace\/git$/)
+  expect(String(fetchStatus.mock.calls[1]![0])).toMatch(/\/workspace\/git\?pr=rev-a$/)
+  expect(screen.getByText(/feature\//)).toHaveTextContent(head.branch)
+  expect(screen.getByRole('status')).toHaveTextContent('pr 2 approved')
+  expect(screen.getByRole('status')).toHaveTextContent('checks 12 1 3 0')
+  await act(async () => { await vi.advanceTimersByTimeAsync(180_000) })
+  expect(fetchStatus).toHaveBeenCalledTimes(2)
+  await act(async () => { fireEvent.click(query) })
+  expect(screen.getByRole('status')).toHaveTextContent('workspace.review.notGitRepo')
+  expect(screen.queryByText(/feature\//)).not.toBeInTheDocument()
+  expect(fetchStatus).toHaveBeenCalledTimes(3)
+})
+
+it('discards sidebar results on same-SHA checkout, workspace invalidation and host changes', async () => {
+  const get = vi.spyOn(reviewApi, 'getGitStatus')
+    .mockResolvedValueOnce(first)
+    .mockResolvedValueOnce({ ...first, branch: 'different', pr })
+    .mockResolvedValueOnce(first)
+    .mockResolvedValueOnce({ ...first, pr })
+  render(<SidebarGitStatus sessionId="s" />)
+  const query = screen.getByRole('button', { name: 'query' })
+  fireEvent.click(query)
+  expect(await screen.findByRole('status')).toHaveTextContent('failed')
+  expect(screen.queryByText(/pr 2/)).not.toBeInTheDocument()
+  fireEvent.click(query)
+  await screen.findByText('pr 2 approved')
+  act(() => useWorkspaceReviewStore.getState().invalidateSession('s'))
+  expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  let finish!: (value: GitHead & { pr: typeof pr }) => void
+  get.mockResolvedValueOnce(first).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  fireEvent.click(query)
+  await waitFor(() => expect(get).toHaveBeenCalledTimes(6))
+  act(() => endConnection())
+  expect(get.mock.calls[5]![2]!.signal!.aborted).toBe(true)
+  await act(async () => { finish({ ...first, pr }) })
+  expect(screen.queryByRole('status')).not.toBeInTheDocument()
+})
+
+it('clears the visible sidebar snapshot when a review observes a new branch on the same commit', async () => {
+  const get = vi.spyOn(reviewApi, 'getGitStatus')
+    .mockResolvedValueOnce(first)
+    .mockResolvedValueOnce({ ...first, pr })
+  render(<SidebarGitStatus sessionId="s" />)
+  fireEvent.click(screen.getByRole('button', { name: 'query' }))
+  await screen.findByText('pr 2 approved')
+  const source = { kind: 'unstaged' } as const
+  const status = {
+    state: 'ok' as const, source, git: first, snapshot: 'tree',
+    files: [], untracked: [], totals: { files: 0, additions: 0, deletions: 0 },
+  }
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValueOnce(status)
+    .mockResolvedValueOnce({ ...status, git: { ...first, branch: 'new' } })
+  const store = useWorkspaceReviewStore.getState()
+  await act(async () => { await store.load('s', source) })
+  expect(screen.getByText('pr 2 approved')).toBeInTheDocument()
+  await act(async () => { await store.load('s', source, { force: true }) })
+  expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  expect(screen.queryByText(/feature\//)).not.toBeInTheDocument()
+  expect(get).toHaveBeenCalledTimes(2)
 })
 
 it('shows individual results, opens only safe logs and copies a draft on demand', async () => {
