@@ -16,21 +16,23 @@ const prIssues = {
 const checkStates = { passed: '通过', failed: '失败', pending: '进行中', unknown: '未知', skipped: '已跳过' }
 type CheckDetail = { name: string; status: keyof typeof checkStates; url?: string }
 
+function logUrl(value: unknown) {
+  if (typeof value !== 'string') return
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href
+  } catch {
+    return
+  }
+}
+
 function parseChecks(raw: unknown): CheckDetail[] {
   if (!Array.isArray(raw)) return []
   return raw.flatMap((item): CheckDetail[] => {
     if (typeof item?.name !== 'string' || !item.name.trim()) return []
     const status = typeof item.status === 'string' && Object.hasOwn(checkStates, item.status) ? item.status : 'unknown'
-    const check: CheckDetail = { name: item.name.trim(), status }
-    if (typeof item.url === 'string') {
-      try {
-        const url = new URL(item.url)
-        if (url.protocol === 'https:' && !url.username && !url.password) check.url = url.href
-      } catch {
-        return [check]
-      }
-    }
-    return [check]
+    const url = logUrl(item.url)
+    return [{ name: item.name.trim(), status, ...(url && { url }) }]
   })
 }
 
@@ -105,6 +107,11 @@ function parsePullRequest(raw: unknown): PullRequest {
   return { state: 'ok', number, review, merge, checks, ...(checkDetails.length && { checkDetails }) }
 }
 
+export function sameGitHead(current: ChatGitStatus, expected: GitHead) {
+  return current.state === 'ok' && current.revision === expected.revision && current.branch === expected.branch &&
+    current.headSha === expected.headSha && current.repository === expected.repository
+}
+
 /** On entry only read local metadata. Opening the Git sheet authorizes the second, revision-bound query. */
 export async function loadChatGit(
   client: Pick<ApiClient, 'get'>,
@@ -129,8 +136,7 @@ export async function loadChatGit(
     const response = await client.get<{ pr?: unknown }>(url + '?pr=' + head.revision, { signal, timeoutMs: 20_000 })
     const current = parseHead(response)
     if (current.state !== 'ok') return current
-    if (current.revision !== head.revision || current.branch !== head.branch ||
-        current.headSha !== head.headSha || current.repository !== head.repository) {
+    if (!sameGitHead(current, head)) {
       return { ...current, pr: { state: 'changed' } }
     }
     return { ...current, pr: parsePullRequest(response.pr) }
@@ -140,7 +146,33 @@ export async function loadChatGit(
   }
 }
 
-export function gitStatusRows(git: ChatGitStatus): [string, string][] {
+export function gitCheckRows(git: ChatGitStatus) {
+  if (git.state !== 'ok' || git.pr?.state !== 'ok') return []
+  return (git.pr.checkDetails ?? []).map((check, index) => ({
+    label: 'CI ' + (index + 1) + ' · ' + checkStates[check.status],
+    name: check.name,
+    status: check.status,
+    url: logUrl(check.url),
+  }))
+}
+
+export function gitRepairText(git: ChatGitStatus) {
+  if (git.state !== 'ok' || !git.repository || !git.branch || !git.headSha || git.pr?.state !== 'ok') return
+  const { number, review, checks } = git.pr
+  if (!checks.failed || review === 'merged' || review === 'closed') return
+  const failures = gitCheckRows(git).filter(check => check.status === 'failed')
+  if (!failures.length) return
+  return [
+    `请排查 ${git.repository} 的 PR #${number}。`,
+    '分支：' + git.branch,
+    '提交：' + git.headSha,
+    '失败检查：',
+    ...failures.map(check => '- ' + check.name.replace(/\s+/g, ' ') + (check.url ? ' ' + check.url : '')),
+    '请先核对分支和提交，分析失败原因，给出修复和验证方案。修改前等我确认，请勿自动提交、推送或合并。',
+  ].join('\n')
+}
+
+export function gitStatusRows(git: ChatGitStatus, includeDetails = true): [string, string][] {
   switch (git.state) {
     case 'not_git_repo': return [['工作区', '当前目录没有 Git 仓库']]
     case 'missing_workdir': return [['工作区', '当前目录已不可用']]
@@ -161,10 +193,11 @@ export function gitStatusRows(git: ChatGitStatus): [string, string][] {
   const checks = [
     failed && failed + ' 失败', pending && pending + ' 进行中', passed && passed + ' 通过', unknown && unknown + ' 未知',
   ].filter(Boolean)
-  const details = pr.checkDetails ?? []
-  if (checks.length || !details.length) rows.push(['CI', checks.join(' · ') || '暂无检查'])
-  for (const [index, check] of details.entries()) {
-    rows.push(['CI ' + (index + 1) + ' · ' + checkStates[check.status], [check.name, check.url].filter(Boolean).join('\n')])
+  if (checks.length || !pr.checkDetails?.length) rows.push(['CI', checks.join(' · ') || '暂无检查'])
+  if (includeDetails) {
+    for (const check of gitCheckRows(git)) {
+      rows.push([check.label, [check.name, check.url].filter(Boolean).join('\n')])
+    }
   }
   return rows
 }
