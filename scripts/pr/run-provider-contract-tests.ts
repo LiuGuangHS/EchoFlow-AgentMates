@@ -1,10 +1,7 @@
 #!/usr/bin/env bun
 
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { rootBunTestFilter } from './bun-test-filter'
-import { createSandboxedTestEnvironment } from './test-environment'
+import { runContractTests } from './contract-tests'
 
 const root = join(import.meta.dir, '..', '..')
 // Keep this lane deterministic. Real credentials and third-party connectivity
@@ -58,24 +55,7 @@ const testFiles = [
 
 for (const testFile of testFiles) {
   console.log(`\n[provider-contract] ${testFile}`)
-  const sandboxHome = mkdtempSync(join(tmpdir(), 'agentmates-provider-contract-'))
-  let exitCode = 1
-  try {
-    const proc = Bun.spawn([
-      'bun',
-      '--no-env-file',
-      'test',
-      rootBunTestFilter(testFile),
-    ], {
-      cwd: root,
-      env: createSandboxedTestEnvironment(sandboxHome),
-      stdout: 'inherit',
-      stderr: 'inherit',
-    })
-    exitCode = await proc.exited
-  } finally {
-    rmSync(sandboxHome, { recursive: true, force: true })
-  }
+  const exitCode = await runContractTests(root, [testFile], 'bun')
   if (exitCode !== 0) {
     process.exit(exitCode)
   }
