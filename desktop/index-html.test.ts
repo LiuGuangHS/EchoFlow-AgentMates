@@ -20,6 +20,23 @@ describe('desktop index startup diagnostics', () => {
     expect(html).toContain('Desktop app did not finish bootstrapping within')
   })
 
+  it('keeps the original module error visible after the watchdog deadline', () => {
+    const scripts = new DOMParser().parseFromString(html, 'text/html').scripts
+    const watchdog = Array.from(scripts).find(script => script.textContent?.includes('__AGENTMATES_SHOW_STARTUP_ERROR__'))
+    const page = document.implementation.createHTMLDocument()
+    page.body.innerHTML = '<div id="root"></div>'
+    const timers: Array<() => void> = []
+    const view = Object.assign(new EventTarget(), {
+      location: window.location,
+      setTimeout: (callback: () => void) => timers.push(callback),
+    })
+    new Function('window', 'document', watchdog!.textContent!)(view, page)
+    view.dispatchEvent(new ErrorEvent('error', { message: 'Uncaught TypeError: d is not a function' }))
+    expect(timers).toHaveLength(1)
+    timers[0]!()
+    expect(page.querySelector('pre')?.textContent).toContain('Uncaught TypeError: d is not a function')
+  })
+
   it('lets the renderer play blob: audio, for the voice settings recording playback', () => {
     const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)?.[1] ?? ''
     const directives = new Map(csp.split(';').map(part => part.trim()).filter(Boolean).map((part) => {

@@ -255,6 +255,7 @@
     <script>
       (function () {
         var bootDeadlineMs = 8000
+        var startupErrorShown = false
 
         function summarize(value) {
           if (!value) return 'Unknown startup error'
@@ -271,6 +272,7 @@
           if (window.__AGENTMATES_BOOTSTRAPPED__) return
           var root = document.getElementById('root')
           if (!root) return
+          startupErrorShown = true
 
           var summary = summarize(reason)
           var details = [
@@ -336,6 +338,7 @@
         })
 
         window.setTimeout(function () {
+          if (startupErrorShown) return
           renderStartupError('Desktop app did not finish bootstrapping within ' + bootDeadlineMs + 'ms. This usually means the WebView could not execute the app bundle or startup code stopped before React mounted.')
         }, bootDeadlineMs)
       })()
