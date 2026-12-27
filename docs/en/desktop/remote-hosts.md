@@ -80,6 +80,8 @@ On the client, open **Manage hosts → Sync selected items → Select**. Verify 
 
 After an interruption, check the result for each item. Click **Select** to check the same host again and retry only items that failed or did not run. If a request was submitted but the result is unknown, check the destination first. A matching name does not prove the contents match. Do not resend the whole batch.
 
+After rate limiting, you can reselect an item only if the host confirms it did not execute the request. A proxy error or a missing response still requires checking the destination. The client does not retry automatically.
+
 ### Sync a skill directory
 
 Check the skill name, review the scripts and attachments, then click **Sync skill**. The directory needs a nonempty `SKILL.md` at its root. Limits are 256 files and subdirectories combined and 4 MiB of file contents. If names conflict, compare versions before choosing **Replace remote version**. After an interruption, **Retry** checks progress first. Select the skill again after a version change or a canceled replacement. While access and versions still match, **Roll back** restores the version you replaced.

@@ -29,6 +29,8 @@ docker compose exec server sh deploy/standalone/run.sh health
 docker compose exec server sh deploy/standalone/run.sh pair
 ```
 
+The image builds the remote workspace for you. In addition to the gateway identity, `health` checks `/remote` and its entry script so a missing page does not go unnoticed until after pairing.
+
 Use the same prefix for management commands, for example `docker compose exec server sh deploy/standalone/run.sh status`. The wrapper discards the startup link. Use the link printed by `pair`.
 
 The bundled Nginx proxy shares the server's network namespace. Host port 443 maps to container port 8443. If using `caddy/Caddyfile.example`, keep the same network namespace, certificate mounts and listening port. Store projects under the persistent `/state` volume. The `health` command checks the local service and gateway identity. Connect from the desktop to verify public TLS and WebSocket access.
@@ -36,6 +38,8 @@ The bundled Nginx proxy shares the server's network namespace. Host port 443 map
 ## systemd user service
 
 Prepare a separate source directory for each version, with dependencies matching the lockfiles and Bun 1.4.3. As a non-root user with an active systemd user manager, create `~/.config/echoflow-server/server.env` with mode `0600`. Set `PUBLIC_URL=https://agent.example.com` using your own domain. Configure an HTTPS proxy on the same host. Forward 443 to the template's 8443 listener or adjust the listener and certificate paths.
+
+You also need Node.js and the desktop dependencies (run `bun install --frozen-lockfile --ignore-scripts` in `desktop/`). The installer builds the remote workspace first. If the build fails, the running version stays in place.
 
 Run the installer from `deploy/standalone`. The `ef` function below calls the installed wrapper. Use it in the same shell for subsequent commands such as `ef status`.
 
@@ -87,6 +91,7 @@ If a change times out or its result is unclear, check `grants` before retrying. 
 
 - If the device is missing, switch the desktop to this host and connect first. **Restarting the server clears all grants.** Reconnect devices with valid credentials and renew the permissions they need. If commands are missing, check the versions of the running server and management CLI.
 - If a device credential expires or is revoked, pair again. `revoke ID` disconnects and revokes the entire device. `rotate ID` revokes the old device first, then prints a new link. Approve the new request separately.
+- If saving the revocation fails, the device is disconnected but its previous credential could work again after a restart. Fix the storage issue, retry `revoke` with the same device ID, then check that the device has disappeared from `status`.
 - A desktop host authorizes browser toggles separately. These three grants confer no desktop input control.
 
 ## Optional messaging

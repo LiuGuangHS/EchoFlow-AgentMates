@@ -29,6 +29,8 @@ docker compose exec server sh deploy/standalone/run.sh health
 docker compose exec server sh deploy/standalone/run.sh pair
 ```
 
+镜像构建时会生成远程工作区，不需要事先在宿主机打包。除网关身份外，`health` 还会检查 `/remote` 和页面入口脚本，避免配对成功后只能看到空白页。
+
 后续命令用同一前缀，例如 `docker compose exec server sh deploy/standalone/run.sh status`。启动脚本会丢弃启动时的链接，请使用 `pair` 输出的链接。
 
 随附的 Nginx 和服务共用网络，宿主机 443 映射到容器 8443。换用 `caddy/Caddyfile.example` 时保留同一网络、证书挂载和监听端口。容器内的项目也要放到持久卷 `/state` 下。`health` 校验本机服务与网关身份，公网证书和 WebSocket 还需从客户端连接确认。
@@ -36,6 +38,8 @@ docker compose exec server sh deploy/standalone/run.sh pair
 ## systemd 用户服务
 
 在独立版本目录准备与锁文件一致的依赖和 Bun 1.4.3。以运行了 systemd 用户管理器的普通账户创建 `~/.config/echoflow-server/server.env`，权限设为 `0600`，写入 `PUBLIC_URL=https://agent.example.com`（改成自己的域名）。在同机单独配置 HTTPS 代理，按模板把 443 转到 8443 或调整监听端口和证书路径。
+
+还需准备 Node.js 和桌面端依赖（在 `desktop/` 执行 `bun install --frozen-lockfile --ignore-scripts`）。安装脚本先构建本版本的远程工作区，构建失败不会切换正在运行的版本。
 
 从 `deploy/standalone` 安装并检查服务。下例用 `ef` 调用该版本的脚本，后续可在同一终端运行 `ef status` 等命令。
 
@@ -87,6 +91,7 @@ export ECHOFLOW_SKIP_DOTENV=1
 
 - 设备未列出时，先让桌面端切换到这台主机并连接。**服务重启后授权清空**，仍有效的设备重新连接后按需授权。旧版缺少命令时核对正在运行的服务与管理命令的版本。
 - 设备凭据过期或已撤销时重新配对。`revoke ID` 撤销整个设备并断开连接。`rotate ID` 先撤销旧设备，再生成新链接，新请求仍需批准。
+- 如果撤销时提示保存失败，该连接已经断开，但旧凭据在服务重启后可能重新生效。先修复存储问题，再用同一设备 ID 重试 `revoke`，并用 `status` 确认设备已从列表消失。
 - 浏览器开关由桌面主机另行授权。服务器上的这三项权限都不授予桌面操控权。
 
 ## 可选的消息平台

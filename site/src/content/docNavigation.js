@@ -96,9 +96,9 @@ const groups = [
         en: 'Task orchestration',
         pages: [
           ['/desktop/agents', '拆分任务与子 Agent', 'Tasks and subagents'],
-          ['/desktop/agent-teams', 'Agent Teams 团队协作', 'Agent Teams'],
+          ['/desktop/agent-teams', 'Agent Teams 协作与恢复', 'Agent Teams and recovery'],
           ['/desktop/dynamic-workflow', '动态工作流', 'Dynamic workflows'],
-          ['/desktop/schedule', '定时任务', 'Scheduled tasks'],
+          ['/desktop/schedule', '定时任务与运行记录', 'Scheduled tasks and run history'],
           ['/internals/agent', '多 Agent 进阶指南', 'Advanced multi-agent guide']
         ],
         next: '/desktop/skills'
@@ -128,10 +128,10 @@ const groups = [
         zh: '手机与远程主机',
         en: 'Phones and remote hosts',
         pages: [
-          ['/mobile', '手机本机与电脑切换', 'Work on your phone or switch to a computer'],
+          ['/mobile', '手机工作台与重连', 'Phone workspace and reconnection'],
           ['/desktop/remote', '浏览器扫码与外出连接', 'Browser pairing and remote access'],
-          ['/desktop/remote-hosts', '远程主机与同步', 'Remote hosts and sync'],
-          ['/desktop/standalone', '部署独立服务', 'Deploy a standalone server']
+          ['/desktop/remote-hosts', '远程主机与同步恢复', 'Remote hosts and sync recovery'],
+          ['/desktop/standalone', '独立部署与设备管理', 'Standalone server and devices']
         ],
         next: '/im'
       },
@@ -141,7 +141,7 @@ const groups = [
         en: 'Messaging apps',
         pages: [
           ['/im', '选择聊天平台', 'Choose a messaging app'],
-          ['/im/wechat', '微信与投递核对', 'WeChat and delivery checks'],
+          ['/im/wechat', '微信投递、核对与补发', 'WeChat delivery, review and retry'],
           ['/im/wecom', '企业微信', 'WeCom'],
           ['/im/feishu', '飞书', 'Feishu'],
           ['/im/dingtalk', '钉钉', 'DingTalk'],

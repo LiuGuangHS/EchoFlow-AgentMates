@@ -53,7 +53,7 @@ Send each of the following commands as a text message on its own, without attach
 
 - `/channel` — report whether the WeChat channel is online, whether this chat's session is connected, the pending approval count, and the latest delivery batch.
 - `/delivery [batch]` — follow transcoding, upload authorization, upload and the wait for a delivery receipt. Afterward, check counts by status, failure reasons and retryable item numbers. Without a batch ID, the active transfer takes priority over the most recent batch.
-- `/delivery pending` — list batches in the current session that need review or contain retryable items. Use a batch ID to check an earlier delivery even after a newer reply arrives.
+- `/delivery pending [page]` — list up to 10 batches per page that need review or contain retryable items in the current session. Use `/delivery pending 2` for the next page. The list can change. Review and retry by batch ID, not page number.
 - `/delivery mark <batch> <item> received` — after checking WeChat history, record that the item arrived. Use `missing` instead if it did not. Number items from 1. You can record a decision once. It does not change the platform receipt, resend the message, or approve an action.
 - `/retry [batch] [item number]` — **resend** items that definitely did not go out (`rejected` or `prepared`) **without calling the model again**. Omit the item number to retry all retryable items in the batch; add a 1-based item number (for example `/retry <batch> 2`) to retry just one.
 
@@ -119,6 +119,7 @@ When sending a file, note the batch ID in the preparation message. After cancell
 - **Marked `unknown` before sending:** Right before calling WeChat's send API, an item is persisted as `unknown` (handed to the channel, no success receipt yet). If the process crashes or restarts, a message that may already have arrived is **never treated as unsent and replayed automatically**.
 - **Unknown items are locked:** `/delivery` reports "Missing a valid receipt; check WeChat history. Unknown items are locked." Locked items cannot be blindly resent with `/retry`. Check your WeChat history first, then ask the assistant to restate anything missing.
 - **Retry scope:** `/retry` only resends `rejected` (explicitly refused by the API) or `prepared` (never sent) items. An approval batch can be retried only while it is still pending and has no `unknown` items.
+- **Permission changes:** An old batch cannot resend attachments from a project outside the current allowed directories. After approval status syncs, a request resolved on the computer no longer appears as retryable.
 - **Attachment retries** read the file again and check its path, size and recorded content digest. If the original moved, disappeared or changed, verify the file before sending it again.
 - **Interrupted incoming messages** can trigger a notice that the previous message may have run or could not be recovered. Check session history for task results and approvals before resubmitting an instruction. `/retry` applies only to outbound messages.
 

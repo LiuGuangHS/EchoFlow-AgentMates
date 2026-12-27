@@ -65,6 +65,8 @@ If the plan card says **Team interrupted**, check member history, completed task
 
 To finish instead, click **End team**. If cleanup is incomplete, the card offers **Retry ending team**. Use it to continue the original cleanup, then check the archive.
 
+If a working member has accepted follow-up instructions that have not started yet, the lead receives the previous result as a progress update. The member stays busy until the follow-up work finishes. With older engines that cannot confirm input batches, regular instructions wait in the inbox until the current turn ends.
+
 - Stopping the lead session stops work that is still running in that session. Check Activity first for background members.
 - If a member stalls, open its run history and inspect the last tool call, permission request, or error.
 - Finished teams can be reopened from their session Activity history. Archives let you inspect state and context; they do not automatically run members again.
