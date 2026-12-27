@@ -358,6 +358,8 @@ If the publish request loses its response, retry promotion with the same receipt
 
 The v0.8.0 Windows profile upgrade repair has separate authorization. Run `Release Please` twice from the same `main` commit with the original tag and tag SHA, `windows_repair` enabled and `prepare_draft` disabled. Leave the receipt ID empty on the first run. Check native upgrades, installers, blockmaps and update metadata for both architectures, then supply the same `staged_artifact_id` on the second run. Original assets retain their IDs with an `.original` suffix. The workflow switches `latest.yml` last. Retry interrupted promotion with the same receipt.
 
+For the v0.8.0 workspace startup repair, follow the same two-run procedure and select only `desktop_repair`. Verify full coverage for the pinned candidate, confirm the workspace opens after upgrading from 0.7.7 on all six targets, and check the 21 desktop files in the receipt. Originals keep their IDs with a `.before-workspace` suffix. Promotion verifies all 28 existing assets before switching the installers and then the three update channels. Users already running 0.8.0 need to install the same-version repair manually.
+
 ### Verify one real update path
 
 This is post-publication update-path acceptance, not a pre-publication gate that requires publishing the candidate first. Package and installation/upgrade checks still run before publication as described above. Every release should be verified by upgrading from the previous stable build at least once:
