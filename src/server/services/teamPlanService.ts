@@ -28,7 +28,7 @@ export const teamPlanPatchRequestSchema = identitySchema.extend({
 export type TeamPlanRuntimeAdapter = {
   validate(plan: TeamPlanRecord): Promise<TeamPlanRecord>
   launch(plan: TeamPlanRecord): Promise<{ memberIds: Record<string, string> }>
-  stop(planId: string): Promise<void>
+  stop(planId: string, plan?: TeamPlanRecord): Promise<void>
   isRunning?(planId: string): boolean | Promise<boolean>
   /** Re-own an approved team whose owner was lost; its members restart on demand. */
   rehydrate?(plan: TeamPlanRecord): Promise<boolean>
@@ -48,7 +48,7 @@ const defaultRuntime: TeamPlanRuntimeAdapter = {
   end: async (plan, options) => (await import('./teamPlanRuntime.js')).endTeamOfPlan(plan, options),
   reclaimUnstarted: async plan => (await import('./teamPlanRuntime.js')).reclaimUnstartedLaunch(plan),
   notifyLeader: async (plan, kind) => { await (await import('./teamPlanRuntime.js')).notifyTeamPlanLeader(plan, kind) },
-  stop: async id => { await (await import('./teamPlanRuntime.js')).stopTeamPlanRuntime(id) },
+  stop: async (id, plan) => { await (await import('./teamPlanRuntime.js')).stopTeamPlanRuntime(id, plan) },
 }
 
 /** Only trusted HTTP/UI actions call approve; model tools import the draft store only. */
@@ -106,22 +106,34 @@ export class TeamPlanService {
     return replaceTeamPlan(teamName, identity, { members, tasks }, { preserveReview: true })
   }
   private start(plan: TeamPlanRecord): void {
+    const sameLaunch = (current: TeamPlanRecord | null): current is TeamPlanRecord =>
+      current?.planId === plan.planId && current.incarnationId === plan.incarnationId &&
+      current.sessionId === plan.sessionId && current.state === 'launching' &&
+      current.revision === plan.revision && current.approvedSnapshot?.requestId === plan.approvedSnapshot?.requestId
     let launched = false
     const operation = this.runtime.launch(plan).then(async result => {
       launched = true
       const current = await readTeamPlan(plan.teamName)
-      if (!current || current.planId !== plan.planId || current.state !== 'launching') return
+      if (!sameLaunch(current)) return
       await mutateTeamPlan(plan.teamName, { ...current, expectedRevision: current.revision }, item => ({ ...item, state: 'running', launch: { ...item.launch, status: 'running', memberIds: result.memberIds } }))
     }).catch(async error => {
-      await this.runtime.stop(plan.planId).catch(() => {})
+      let started = launched || error?.executionStarted === true
+      try {
+        await this.runtime.stop(plan.planId, plan)
+      } catch (stopError) {
+        // An unconfirmed exit must not open another approval for the same work.
+        started = true
+        error = stopError
+      }
       const current = await readTeamPlan(plan.teamName)
-      if (!current || current.planId !== plan.planId || current.state !== 'launching') return
-      const started = launched || (error && typeof error === 'object' && error.executionStarted === true)
+      if (!sameLaunch(current)) return
       await mutateTeamPlan(plan.teamName, { ...current, expectedRevision: current.revision }, item => ({
         ...item, state: started ? 'interrupted' : 'launch_failed',
         launch: { ...item.launch, status: 'failed', error: error instanceof Error ? error.message : String(error) },
       }))
-    }).finally(() => { this.launches.delete(plan.planId) })
+    }).finally(() => {
+      if (this.launches.get(plan.planId) === operation) this.launches.delete(plan.planId)
+    })
     this.launches.set(plan.planId, operation)
     void operation.catch(() => {})
   }
@@ -257,7 +269,7 @@ export class TeamPlanService {
     if (receipt?.cleanupStage === undefined) return { plan }
     if (plan.state !== 'cancelled' || receipt.revision !== plan.revision) throw new TeamPlanError('Team changed during cleanup')
     if (result.committed) {
-      await this.runtime.stop(plan.planId)
+      await this.runtime.stop(plan.planId, plan)
       plan = await updateTeamPlanCleanup(plan, action.requestId, 'pending')
     } else if (receipt.cleanupStage !== 'pending' || !this.runtime.end) {
       throw new TeamPlanError('Team stop or cleanup could not be confirmed')

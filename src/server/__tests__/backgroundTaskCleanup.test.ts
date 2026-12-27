@@ -426,7 +426,9 @@ describe('background task cleanup boundaries', () => {
     handleWebSocket.message(s.ws, JSON.stringify({ type: 'stop_generation', target }))
     await flushMicrotasks()
     expect(conversationService.sendInterrupt).toHaveBeenCalledTimes(1)
-    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(s.sessionId)
+    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(s.sessionId, expect.objectContaining({
+      ...team, sessionId: s.sessionId, state: 'cancelled',
+    }))
     expect(s.ws.sent).toContainEqual({ type: 'stop_accepted' })
   })
 
@@ -449,6 +451,26 @@ describe('background task cleanup boundaries', () => {
     await flushMicrotasks()
     expect(conversationService.sendInterrupt).not.toHaveBeenCalled()
     expect(s.ws.sent.some((m: any) => m.type === 'stop_accepted')).toBe(false)
+  })
+
+  it.each(['current', 'late'])('limits a %s shell force-kill to the lead after accepting a targeted team Stop', async timing => {
+    const s = setup()
+    s.control.mockImplementation(() => new Promise(() => {}))
+    if (timing === 'current') s.startTask()
+    const team = { incarnationId: 'run', planId: 'original' }
+    spyOn(plans, 'findTeamPlanForSession').mockResolvedValue({
+      ...team, sessionId: s.sessionId, state: 'running',
+    } as TeamPlanRecord)
+    const target = { sessionId: s.sessionId, turnId: null, team }
+    handleWebSocket.message(s.ws, JSON.stringify({ type: 'stop_generation', target }))
+    await flushMicrotasks()
+    expect(s.ws.sent).toContainEqual({ type: 'stop_accepted' })
+    if (timing === 'late') {
+      spyOn(teamPlanRuntime, 'listTeamPlanRuntimeParentIds').mockReturnValue([s.sessionId])
+      s.startTask('late-shell')
+    }
+    s.timers.find(timer => timer.delay === 3_000)!.callback()
+    expect(s.stop).toHaveBeenCalledWith(s.sessionId, { keepTeamWorkers: true })
   })
 
   it('protects a real replacement turn from the previous Stop timeout', async () => {

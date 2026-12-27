@@ -1,6 +1,7 @@
 import { readRuntimeModes, supportsClaudeFast, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { sanitizeRetryDiagnosticText } from '../../services/api/errorUtils.js'
 import { closeSideChatsForParent, getSideChat, isSideChatId, SIDE_CHAT_BOUNDARY } from './sideChatRegistry.js'
+import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
 import type { BrowserSessions } from './browserSessions.js'
 import { powerActivityClock } from './powerActivityClock.js'
@@ -375,6 +376,8 @@ export type PendingPermissionRequest = {
 }
 
 export type TeamWorkerStart = {
+  planId?: string
+  canSpawn?: () => boolean
   parentSessionId: string
   teamName: string
   memberId: string
@@ -394,9 +397,14 @@ export type TeamWorkerStart = {
  * processes, so the lead's process lifecycle must not decide their fate on its
  * own: a lead restart keeps them, and Stop lets the runtime pause them first.
  */
+export type TeamInterrupt = {
+  plan?: TeamPlanRecord
+  stopWorker: (sessionId: string, memberId: string, planId?: string) => Promise<void>
+}
+
 export type TeamRuntimeListener = {
   /** Synchronously before Stop kills a lead's workers; true when it paused a running team. */
-  leadInterrupted?: (parentSessionId: string) => boolean | void
+  leadInterrupted?: (parentSessionId: string, interrupt?: TeamInterrupt) => boolean | void
   /** After any CLI session finished starting. */
   sessionStarted?: (sessionId: string, info: { isTeamWorker: boolean }) => void
 }
@@ -938,6 +946,9 @@ export class ConversationService {
       providerCapture.binding?.controller.signal.throwIfAborted()
       if (this.revokedProviderSessions.get(sessionId) !== revoked) {
         throw new ConversationStartupError('Provider changed during startup.', 'CLI_START_FAILED')
+      }
+      if (options?.teamWorker?.canSpawn && !options.teamWorker.canSpawn()) {
+        throw new ConversationStartupError('Team launch cancelled.', 'CLI_START_FAILED')
       }
       if (revoked) delete childEnv.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
       migrationMaintenance.assertAvailable()
@@ -1619,7 +1630,19 @@ export class ConversationService {
     return sent
   }
 
-  sendInterrupt(sessionId: string): boolean {
+  sendInterrupt(sessionId: string, plan?: TeamPlanRecord): boolean {
+    if (plan && plan.sessionId !== sessionId) return false
+    const exits = new Map<string, Promise<void>>()
+    const interrupt: TeamInterrupt = {
+      plan,
+      stopWorker: (id, memberId, planId) => {
+        const exit = exits.get(id) ?? this.stopSessionAndWait(id, undefined, {
+          requireExit: true, keepTeamWorkers: true, worker: { parentSessionId: sessionId, memberId, planId },
+        })
+        exits.set(id, exit)
+        return exit
+      },
+    }
     // Stop ends all team activity immediately, but an approved team that is
     // already working is paused rather than destroyed: the runtime marks its
     // members as user-stopped before their processes die, and a later message
@@ -1627,17 +1650,25 @@ export class ConversationService {
     let pausedTeam = false
     for (const listener of this.teamRuntimeListeners) {
       try {
-        if (listener.leadInterrupted?.(sessionId) === true) pausedTeam = true
+        if (listener.leadInterrupted?.(sessionId, interrupt) === true) pausedTeam = true
       } catch (error) {
         console.error('[ConversationService] Team runtime interrupt hook failed', error)
       }
     }
-    for (const [childId, child] of this.sessions) {
-      if (child.teamWorker?.parentSessionId === sessionId) this.stopSession(childId)
+    if (!plan) {
+      for (const [childId, child] of this.sessions) {
+        if (child.teamWorker?.parentSessionId === sessionId) interrupt.stopWorker(childId, child.teamWorker.memberId, child.teamWorker.planId)
+      }
     }
+    const draining = Promise.allSettled(exits.values())
     const stop = (this.teamStopOperations.get(sessionId) ?? Promise.resolve()).then(async () => {
       const runtime = await import('./teamPlanRuntime.js')
-      await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true })
+      try {
+        await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true, plan })
+      } finally {
+        const failed = (await draining).find(result => result.status === 'rejected')
+        if (failed) throw failed.reason
+      }
     }).catch(error => {
       console.error('[ConversationService] Failed to revoke interrupted team launch', error)
     }).finally(() => {
@@ -2345,6 +2376,13 @@ export class ConversationService {
     const session = this.sessions.get(sessionId)
     if (!session) return
 
+    if (session.teamWorker?.planId) {
+      // A synchronous lead close can precede endTeamsForParent. Keep the
+      // managed worker reachable until its exit can actually be verified.
+      void this.stopSessionAndWait(sessionId, undefined, { keepTeamWorkers: true, requireExit: true })
+        .catch(error => console.error('[ConversationService] Worker exit unconfirmed', error))
+      return
+    }
     session.providerBinding?.controller.abort()
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
@@ -2355,7 +2393,11 @@ export class ConversationService {
   async stopSessionAndWait(
     sessionId: string,
     timeoutMs = DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-    options?: { keepTeamWorkers?: boolean; requireExit?: boolean },
+    options?: {
+      keepTeamWorkers?: boolean
+      requireExit?: boolean
+      worker?: Pick<TeamWorkerStart, 'parentSessionId' | 'memberId' | 'planId'>
+    },
   ): Promise<void> {
     if (!options?.keepTeamWorkers) {
       for (const [childId, child] of this.sessions) {
@@ -2363,14 +2405,30 @@ export class ConversationService {
       }
     }
     const session = this.sessions.get(sessionId)
-    if (!session) return
+    if (!session) {
+      const retired = options?.worker && this.revokedProviderSessions.get(sessionId)
+      if (retired && !await waitForMigrationExit(retired.drained, timeoutMs)) {
+        throw new Error(`CLI process did not confirm exit for session: ${sessionId}`)
+      }
+      return
+    }
+    const expected = options?.worker
+    if (expected && (session.teamWorker?.parentSessionId !== expected.parentSessionId ||
+        session.teamWorker.memberId !== expected.memberId || session.teamWorker.planId !== expected.planId)) {
+      throw new Error('Team worker changed')
+    }
 
     session.providerBinding?.controller.abort()
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
+    // Keep the process for exit verification without reporting a deliberate
+    // worker shutdown as a new model failure to the supervisor.
+    if (session.teamWorker && options?.requireExit) session.outputCallbacks = []
     if (!options?.requireExit) this.sessions.delete(sessionId)
     await this.stopProcessAndWait(sessionId, session, timeoutMs, options?.requireExit)
-    if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
+    const current = this.sessions.get(sessionId)
+    if (expected && current && current !== session) throw new Error('Team worker changed')
+    if (current === session) this.sessions.delete(sessionId)
   }
 
   stopAllSessions(): void {

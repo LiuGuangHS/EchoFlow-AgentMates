@@ -338,6 +338,134 @@ test('interrupted recovery refuses a missing approved member before changing the
   }
 }, 30_000)
 
+test('pause reports partial when a member process has not confirmed exit', async () => {
+  const h = await startHarness(['reader'])
+  try {
+    const { plan } = await planRequest(h)
+    const stop = h.service.stopSessionAndWait.bind(h.service)
+    const shutdown = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (...args) => {
+      if (args[2]?.requireExit) throw new Error('exit unconfirmed')
+      await stop(...args)
+    })
+    try {
+      const pause = await planRequest(h, 'pause', {
+        sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId,
+        expectedRevision: plan.revision, requestId: 'pause-without-exit', controlRevision: 0,
+      })
+      expect(pause.control?.state).toBe('partial')
+      expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+      expect((await h.teamMember('reader'))?.terminated).not.toBe(true)
+    } finally {
+      shutdown.mockRestore()
+    }
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('end retains the original intent and roster until the worker confirms exit', async () => {
+  const { mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
+  const tasks = await import('../../utils/tasks.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'reader result')
+    const { plan } = await planRequest(h)
+    const interrupted = await mutateTeamPlan(h.teamName, { ...plan, expectedRevision: plan.revision },
+      current => ({ ...current, state: 'interrupted' }))
+    const action = {
+      sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId,
+      expectedRevision: interrupted.revision, requestId: 'end-after-exit',
+    }
+    const shutdown = spyOn(h.service, 'stopSessionAndWait').mockRejectedValue(new Error('exit unconfirmed'))
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect((await planRequest(h, 'end', action)).status).toBeGreaterThanOrEqual(400)
+        expect((await planRequest(h)).plan).toMatchObject({
+          state: 'interrupted', pendingEnd: action, revision: action.expectedRevision + 1,
+        })
+        expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+        expect((await h.teamMember('reader'))?.sessionId).toBe(h.memberIds.reader)
+        expect((await tasks.readTaskListLifecycleState(tasks.getCanonicalTeamTaskListId(h.teamName))).deleted).toBe(false)
+      }
+      expect(shutdown).toHaveBeenCalledWith(h.memberIds.reader, undefined, expect.objectContaining({ requireExit: true }))
+      expect((await planRequest(h, 'end', { ...action, requestId: 'different' })).status).toBe(409)
+    } finally {
+      shutdown.mockRestore()
+    }
+    expect((await planRequest(h, 'end', action)).plan.state).toBe('cancelled')
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('an old launch cannot stop a replacement process using its former member session', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { ProviderService } = await import('./providerService.js')
+  const h = await startHarness(['reader'])
+  const id = h.memberIds.reader!
+  try {
+    await h.service.stopSessionAndWait(id, undefined, { requireExit: true })
+    await h.service.startSession(id, home, `ws://127.0.0.1:${ProviderService.getServerPort()}/sdk/${id}?token=new`, {
+      providerId: h.providerId, model: 'cheap',
+      teamWorker: {
+        parentSessionId: h.parentId, teamName: h.teamName, memberId: 'reader',
+        name: 'reader', systemPrompt: 'Replacement', planId: crypto.randomUUID(),
+      },
+    })
+    await expect(runtime.stopTeamPlanRuntime(h.planId)).rejects.toThrow('Team worker changed')
+    expect(h.service.hasSession(id)).toBe(true)
+  } finally {
+    await h.service.stopSessionAndWait(id, undefined, { requireExit: true })
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a stale approval for the same plan cannot stop its current worker', async () => {
+  const h = await startHarness(['reader'])
+  try {
+    const { plan } = await planRequest(h)
+    const previous = { ...plan, approvedSnapshot: { ...plan.approvedSnapshot!, requestId: 'previous' } }
+    h.service.sendInterrupt(h.parentId, previous)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+    expect((await h.teamMember('reader'))?.terminated).not.toBe(true)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test.each(['approved', 'released'])('targeted Stop preserves a later %s plan under the same lead', async phase => {
+  const store = await import('../../utils/swarm/teamPlanStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  let nextId: string | undefined
+  try {
+    const { plan } = await planRequest(h)
+    const addition = await store.stageMember(h.teamName, { ...plan.members[0]!, id: 'writer', name: 'writer' })
+    const draft = await store.replaceTeamPlan(h.teamName, { ...addition, expectedRevision: addition.revision }, {
+      tasks: [{ id: 'write', subject: 'Write', ownerId: 'writer', dependencies: [] }],
+    })
+    const review = await store.submitTeamPlan(h.teamName, { ...draft, expectedRevision: draft.revision })
+    const { plan: next } = await store.approveTeamPlan(h.teamName,
+      { ...review, expectedRevision: review.revision }, 'approve-writer', review)
+    nextId = next.planId
+    const writer = phase === 'released' ? (await runtime.launchTeamPlanRuntime(next)).memberIds.writer : undefined
+    // The WS lookup returned the old plan while the new approval was being committed.
+    h.service.sendInterrupt(h.parentId, plan)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    if (phase === 'released') {
+      expect(writer).toBeDefined()
+      expect(h.service.hasSession(writer!)).toBe(true)
+    }
+    expect(await store.readTeamPlan(h.teamName)).toEqual(next)
+  } finally {
+    if (nextId) await runtime.stopTeamPlanRuntime(nextId)
+    await h.cleanup()
+  }
+}, 30_000)
+
 test('interrupted end retries physical cleanup after the terminal receipt with the original request', async () => {
   const files = await import('node:fs/promises')
   const tasks = await import('../../utils/tasks.js')

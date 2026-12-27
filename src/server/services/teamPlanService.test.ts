@@ -94,6 +94,20 @@ test('a lost running-state commit after launch cannot make accepted work retryab
     await expect(service.action('review', 'retry', identity(current!, 'retry'))).rejects.toThrow('Only failed launches')
   } finally { commit.mockRestore() }
 })
+test('a failed launch with unconfirmed worker exit cannot return to approval', async () => {
+  const plan = await ready()
+  const service = new TeamPlanService({
+    validate: async item => item,
+    launch: async () => { throw new Error('failed during startup') },
+    stop: async () => { throw new Error('worker exit unconfirmed') },
+  })
+  await service.approve('review', identity(plan))
+  while (service.hasActiveOperations()) await Bun.sleep(5)
+  const current = (await readTeamPlan('review'))!
+  expect(current.state).toBe('interrupted')
+  expect(current.launch?.error).toContain('worker exit unconfirmed')
+  await expect(service.action('review', 'retry', identity(current, 'retry'))).rejects.toThrow('Only failed launches')
+})
 test('validation failure starts no process; launch failure requires explicit review retry', async () => {
   let calls = 0
   const plan = await ready()

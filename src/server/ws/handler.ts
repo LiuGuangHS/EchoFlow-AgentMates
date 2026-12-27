@@ -31,6 +31,7 @@ import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 
+import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import { findTeamPlanForSession } from '../../utils/swarm/teamPlanStore.js'
 
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
@@ -2397,7 +2398,7 @@ function removePendingInterruptedTurnResult(sessionId: string): void {
   pendingInterruptedTurnResults.set(sessionId, count - 1)
 }
 
-function forceStopSharedRuntimeForAgentCancellation(sessionId: string): void {
+function forceStopSharedRuntimeForAgentCancellation(sessionId: string, keepTeamWorkers = false): void {
   // A killed runtime cannot emit the foreground turn's interrupted result.
   // Remove that boundary before admitting a replacement (including a local
   // slash command), otherwise its result can be consumed as the dead turn's.
@@ -2406,7 +2407,11 @@ function forceStopSharedRuntimeForAgentCancellation(sessionId: string): void {
   // Losing the CLI cannot confirm every shell descendant stopped: POSIX jobs
   // can create their own process groups, and Windows has no lifetime guard.
   runtimeExitFailedSessions.add(sessionId)
-  conversationService.stopSession(sessionId)
+  // A shell or Agent may report its start after Stop. Its delayed fallback
+  // owns the lead CLI only, even if a new team has since joined the session.
+  const teamAfterStop = nonAgentStopRequestedSessions.has(sessionId) && listTeamPlanRuntimeParentIds().includes(sessionId)
+  if (keepTeamWorkers || teamAfterStop) conversationService.stopSession(sessionId, { keepTeamWorkers: true })
+  else conversationService.stopSession(sessionId)
   forgetRuntimeInput(sessionId)
   activeCliRuns.delete(sessionId)
   cliRunsAwaitingBackgroundTasks.delete(sessionId)
@@ -4209,22 +4214,24 @@ async function handleTargetedStop(ws: SessionConnection, target: StopTarget): Pr
   const { sessionId } = ws.data
   const reject = () => sendError(ws, 'The stop target changed. Check the current task and try again.', 'STOP_TARGET_CHANGED')
   if (target?.sessionId !== sessionId || (!target.team && !target.turnId)) return reject()
+  let stopTeam: TeamPlanRecord | undefined
   if (target.team !== undefined) {
     const plan = await findTeamPlanForSession(sessionId).catch(() => null)
     if (!plan || !target.team || plan.sessionId !== sessionId ||
         plan.incarnationId !== target.team.incarnationId || plan.planId !== target.team.planId ||
         plan.parentPlanId !== target.team.parentPlanId) return reject()
+    stopTeam = plan
   }
   // The lead may have started a replacement while the plan was being read.
   if (migrationMaintenance.isActive || target.turnId !== currentStopTurnId(sessionId)) return reject()
   if (target.turnId === null && (hasLiveUserTurnForClient(sessionId) || engineOutputs.has(sessionId))) return reject()
   sendMessage(ws, { type: 'stop_accepted' })
-  handleStopGeneration(ws, { reapBackgroundTasks: true, stopTeam: Boolean(target.team) })
+  handleStopGeneration(ws, { reapBackgroundTasks: true, stopTeam })
 }
 
 function handleStopGeneration(
   ws: SessionConnection,
-  options: { reapBackgroundTasks?: boolean; stopTeam?: boolean } = {},
+  options: { reapBackgroundTasks?: boolean; stopTeam?: TeamPlanRecord } = {},
 ) {
   const { sessionId } = ws.data
   emitSessionTurnEvent({ type: 'stopped', sessionId })
@@ -4300,6 +4307,9 @@ function handleStopGeneration(
     stopTrackedBackgroundTask(sessionId, taskId)
   }
 
+  const interrupt = () => options.stopTeam
+    ? conversationService.sendInterrupt(sessionId, options.stopTeam)
+    : conversationService.sendInterrupt(sessionId)
   if (
     stoppedTurn &&
     conversationService.hasSession(sessionId) &&
@@ -4307,7 +4317,7 @@ function handleStopGeneration(
   ) {
     // First try graceful interrupt via SDK control message
     if (stoppedTurn.messageSent) addPendingInterruptedTurnResult(sessionId)
-    const interruptSent = conversationService.sendInterrupt(sessionId)
+    const interruptSent = interrupt()
     if (stoppedTurn.messageSent) {
       if (interruptSent) {
         stoppedTurn.interruptBoundaryPending = true
@@ -4315,10 +4325,10 @@ function handleStopGeneration(
         removePendingInterruptedTurnResult(sessionId)
       }
     }
-  } else if (!stoppedTurn && (options.stopTeam || conversationService.hasSession(sessionId))) {
+  } else if (options.stopTeam || (!stoppedTurn && conversationService.hasSession(sessionId))) {
     // The leader can already be idle while approved process teammates still
     // run or await readiness. Both UI and programmatic Stop revoke those workers.
-    conversationService.sendInterrupt(sessionId)
+    interrupt()
   }
 
   if (
@@ -4360,7 +4370,7 @@ function handleStopGeneration(
         conversationService.hasSession(sessionId)
       ) {
         console.log(`[WS] Force-killing CLI subprocess for session: ${sessionId}`)
-        forceStopSharedRuntimeForAgentCancellation(sessionId)
+        forceStopSharedRuntimeForAgentCancellation(sessionId, Boolean(options.stopTeam))
         void emitAuthoritativeStoppedForActiveAgents(sessionId)
       }
     }, 3_000)
