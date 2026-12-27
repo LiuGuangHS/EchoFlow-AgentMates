@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { resolveTestNodeExecutable } from '../../../../scripts/pr/test-environment.js'
 import { runRuntimeCapabilitySuite, runScriptedTurn } from '../__fixtures__/contractSuite.js'
 import {
-  NativeHistoryMismatchError, RuntimeBusyError, UnsupportedRuntimeCapabilityError, type RuntimeConnection,
+  NativeHistoryMismatchError, RuntimeBusyError, UnsupportedRuntimeCapabilityError,
   type RuntimeDriver, type RuntimeEvent, type RuntimeInstallation, type RuntimeSession,
 } from '../contract.js'
 import { createDshNativeDriver } from '../dshNativeDriver.js'
