@@ -51,10 +51,11 @@ beforeEach(async () => {
   await mkdir(repo)
   const script = join(root, 'fake-gh.mjs')
   await writeFile(script, `
-    import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+    import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
     import { join } from 'node:path'
     const file = name => join(import.meta.dirname, name)
     const data = JSON.parse(readFileSync(file('response.json'), 'utf8'))
+    writeFileSync(file('pid'), String(process.pid))
     appendFileSync(file('calls'), JSON.stringify(process.argv.slice(2)) + '\\n')
     while (data.delay && !existsSync(file('release'))) await Bun.sleep(10)
     if (data.error) {
@@ -72,6 +73,74 @@ afterEach(async () => {
 })
 
 describe('session Git workspace', () => {
+  it('returns individual checks and commit statuses with only HTTPS log links', async () => {
+    initialize(repo)
+    const headRefOid = commit(repo, 'checks')
+    const { revision } = await get()
+    await fake([{ headRefOid, headRefName: 'topic', isCrossRepository: false, state: 'OPEN', number: 7,
+      statusCheckRollup: [
+        { name: 'linux', conclusion: 'FAILURE', status: 'COMPLETED', detailsUrl: 'https://github.com/org/repo/actions/runs/1' },
+        { context: 'external', state: 'SUCCESS', targetUrl: 'https://ci.test/log' },
+        { name: 'waiting', status: 'QUEUED', detailsUrl: 'javascript:alert(1)' },
+        { name: 'ignored', conclusion: 'SKIPPED', detailsUrl: 'https://user:secret@ci.test' },
+        null,
+      ] }])
+    const { pr } = await get(repo, revision)
+    if (pr?.state !== 'ok') throw new Error(pr?.state)
+    expect(pr.checks).toEqual({ passed: 1, failed: 1, pending: 1, unknown: 1 })
+    expect(pr.checkDetails).toEqual([
+      { name: 'linux', status: 'failed', url: 'https://github.com/org/repo/actions/runs/1' },
+      { name: 'external', status: 'passed', url: 'https://ci.test/log' },
+      { name: 'waiting', status: 'pending' },
+      { name: 'ignored', status: 'skipped' },
+      { name: '#5', status: 'unknown' },
+    ])
+  })
+
+  it('releases each viewer, terminates the last shared process and permits a fresh query', async () => {
+    initialize(repo)
+    commit(repo, 'cancel')
+    const { revision } = await get()
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: request => handleSessionWorkspaceGitRoute(request, repo, service),
+    })
+    const url = new URL('/api/sessions/s1/workspace/git?pr=' + revision, server.url)
+    await fake([], undefined, true)
+    const first = new AbortController()
+    const last = new AbortController()
+    const pending = handleSessionWorkspaceGitRoute(new Request(url, { signal: first.signal }), repo, service)
+    try {
+      for (let attempt = 0; attempt < 150 && !(await calls()).length; attempt++) await Bun.sleep(10)
+      const pid = Number(await readFile(join(root, 'pid'), 'utf8'))
+      const shared = fetch(url, { signal: last.signal }).catch(error => error.name)
+      for (let attempt = 0; attempt < 150 && service['pending'].get(revision)?.viewers !== 2; attempt++) {
+        await Bun.sleep(10)
+      }
+      expect(service['pending'].get(revision)?.viewers).toBe(2)
+      first.abort()
+      expect((await pending).status).toBe(499)
+      expect(process.kill(pid, 0)).toBe(true)
+      last.abort()
+      expect(await shared).toBe('AbortError')
+      expect(await calls()).toHaveLength(1)
+      for (let attempt = 0; attempt < 100; attempt++) {
+        try { process.kill(pid, 0) } catch { break }
+        await Bun.sleep(10)
+      }
+      expect(() => process.kill(pid, 0)).toThrow()
+      await fake([])
+      expect((await get(repo, revision)).pr).toEqual({ state: 'none' })
+      expect(await calls()).toHaveLength(2)
+    } finally {
+      first.abort()
+      last.abort()
+      await server.stop(true)
+      await writeFile(join(root, 'release'), '')
+    }
+  })
+
   it('re-probes init, nested repositories, detached HEAD, same-SHA branches, commits and removed worktrees', async () => {
     expect((await service.getStatus(repo)).state).toBe('not_git_repo')
     initialize(repo)

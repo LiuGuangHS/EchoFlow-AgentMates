@@ -6,7 +6,7 @@ function runChat(scenario: string, platform = 'ios') {
     import { mock } from 'bun:test'
     import assert from 'node:assert/strict'
     const React = require(${JSON.stringify(import.meta.resolve('react'))})
-    const drafts = new Map(), sends = []
+    const drafts = new Map(), sends = [], copied = [], opened = []
     const host = { id: 'fixture', name: 'Fixture', auth: 'lan' }
     let client = null, items = [], channel
     const route = { id: 'computer-lifecycle', host: 'fixture' }
@@ -26,16 +26,25 @@ function runChat(scenario: string, platform = 'ios') {
         return [value && Array.isArray(value.items) ? { ...value, items, turnActive: running } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial === null ? native : initial }; return slots[id] },
-      useMemo: fn => fn(), useCallback: fn => fn, useEffect: (run, deps) => effects.push({ run, deps }), useEffectEvent: fn => fn,
+      useMemo(fn, deps) {
+        const index = cursor++
+        if (!slots[index] || !deps.every((dep, position) => Object.is(dep, slots[index].deps[position]))) {
+          slots[index] = { deps, value: fn() }
+        }
+        return slots[index].value
+      },
+      useCallback: fn => fn, useEffect: (run, deps) => effects.push({ run, deps }), useEffectEvent: fn => fn,
+      useLayoutEffect: (run, deps) => effects.push({ run, deps }),
     }))
-    mock.module('react-native', () => ({ Image: 'Image', TextInput: 'TextInput', View: 'View', FlatList: 'FlatList', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: ${JSON.stringify(platform)} }, AppState: {
+    mock.module('react-native', () => ({ Linking: { async openURL(url) { opened.push(url) } },
+      Image: 'Image', TextInput: 'TextInput', View: 'View', FlatList: 'FlatList', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: ${JSON.stringify(platform)} }, AppState: {
       currentState: 'active',
       addEventListener(name, handler) { listeners.set(name, handler); return { remove() { listeners.delete(name) } } },
     } }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 44, bottom: 34 }) }))
     let focuses = []
     mock.module('expo-router', () => ({ router: {}, useFocusEffect: fn => focuses.push(fn), useLocalSearchParams: () => route }))
-    mock.module('expo-clipboard', () => ({}))
+    mock.module('expo-clipboard', () => ({ async setStringAsync(text) { copied.push(text); return true } }))
     mock.module('expo-crypto', () => ({ getRandomValues: array => array }))
     mock.module('expo-network', () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: handler => { network = handler; return () => { network = null } } }))
@@ -52,6 +61,7 @@ function runChat(scenario: string, platform = 'ios') {
           if (event) this.options.onState(this.state = chat.chatReducer(this.state, event))
         }
         start() { connections++; this.options.onConnection('ready') }
+        pause() { this.pauses = (this.pauses ?? 0) + 1 }
         resume(time) { resumes.push(time) }
         send(message) { return native.send(message) }
         dispose() {}
@@ -99,8 +109,8 @@ function runChat(scenario: string, platform = 'ios') {
     function render() { cursor = 0; effects = []; focuses = []; const page = Chat(); return page.type(page.props) }
     function view(name) { return find(render(), name).props }
     function composer() { return view('ChatComposer') }
-    async function flushEffects() {
-      render()
+    async function flushEffects(renderPage = render) {
+      renderPage()
       mountedEffects = effects.map(({ run, deps }, index) => {
         const previous = mountedEffects[index]
         if (deps && previous && deps.every((value, i) => Object.is(value, previous.deps[i]))) return previous
@@ -180,6 +190,8 @@ test('chat resumes once on real unlock, ignores background network and transient
     change('inactive')
     change('active')
     change('background')
+    change('background')
+    assert.equal(channel.pauses, 1)
     network()
     change('inactive')
     network()
@@ -291,6 +303,80 @@ test('session references stay separate from prompts through enqueue and withdraw
     running = false
     assert.equal(composer().onSend(), true)
     assert.deepEqual(sends.at(-1), queued.items[0].message)
+  `)
+})
+
+test('chat Git opens the selected log and copies a repair note without touching a pending composer or sending', () => {
+  runChat(runtimeScenario + `
+    const { GitSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})
+    const head = { state: 'ok', branch: 'feature/chat', headSha: 'a'.repeat(40), revision: 'b'.repeat(64), repository: 'org/repo' }
+    const url = 'https://ci.example.org/chat'
+    client.get = async path => path.includes('?pr=') ? { ...head, pr: {
+      state: 'ok', number: 42, review: 'approved', merge: 'blocked',
+      checks: { passed: 0, failed: 1, pending: 0, unknown: 0 },
+      checkDetails: [{ name: 'chat tests', status: 'failed', url }],
+    } } : head
+    composer().onDraft('keep my draft')
+    find(view('ActionMenu').header, 'Pressable').props.onPress()
+    await flushEffects()
+    const details = () => GitSheet(view(GitSheet))
+    await flushEffects(details)
+    const link = find(details(), 'Pressable')
+    assert.equal(link?.props.accessibilityRole, 'link')
+    await link.props.onPress()
+    assert.deepEqual(opened, [url])
+    const copy = find(details(), 'Button')
+    assert.equal(copy.props.title, '复制修复说明')
+    await copy.props.onPress()
+    assert.equal(copied.length, 1)
+    for (const field of ['chat tests', head.branch, head.headSha]) assert.ok(copied[0].includes(field))
+    assert.equal(composer().draft, 'keep my draft')
+    assert.deepEqual(sends, [])
+  `)
+})
+
+test('chat reconnects open workbench panels on stream resume and drops the previous host capabilities', () => {
+  runChat(runtimeScenario + `
+    const { GitSheet, WorkflowSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})
+    const requests = []
+    client.get = async (path, options) => {
+      if (!path.endsWith('/workspace/git')) return { id: route.id }
+      return new Promise(resolve => requests.push({ signal: options.signal, resolve }))
+    }
+    const browser = () => view('ActionMenu').items.find(item => item.key === 'browser')
+    assert.equal(browser(), undefined)
+    assert.equal(composer().onBrowser, undefined)
+    channel.receive({ type: 'browser_activity', sessionId: route.id, activities: [] })
+    assert.ok(browser())
+    const epoch = composer().catalogEpoch
+    find(view('ActionMenu').header, 'Pressable').props.onPress()
+    await flushEffects()
+    assert.equal(view(GitSheet).client, client)
+    const late = requests.at(-1)
+    channel.options.onConnection('offline')
+    await flushEffects()
+    assert.ok(late.signal.aborted)
+    assert.equal(view(GitSheet).client, null)
+    assert.equal(browser(), undefined)
+    channel.options.onConnection('ready')
+    await flushEffects()
+    assert.ok(composer().catalogEpoch > epoch)
+    assert.notEqual(requests.at(-1), late)
+    assert.equal(view(GitSheet).client, client)
+    view(GitSheet).onClose()
+    view('ActionMenu').items.find(item => item.key === 'workflows').onPress()
+    const before = view(WorkflowSheet).syncEpoch
+    channel.options.onConnection('offline')
+    assert.equal(view(WorkflowSheet).client, null)
+    channel.options.onConnection('ready')
+    assert.ok(view(WorkflowSheet).syncEpoch > before)
+    client = { ...client }
+    assert.equal(view(WorkflowSheet).client, null)
+    assert.equal(composer().onBrowser, undefined)
+    late.resolve({ state: 'not_git_repo' })
+    await flushEffects()
+    assert.equal(browser(), undefined)
+    assert.equal(sends.length, 0)
   `)
 })
 

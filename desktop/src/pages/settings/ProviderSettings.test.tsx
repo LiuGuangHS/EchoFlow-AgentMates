@@ -61,6 +61,7 @@ describe('DeepSeek preset defaults', () => {
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByRole('button', { name: 'DeepSeek' }).closest('[role="group"]')).toHaveAttribute('aria-label')
     fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
     expect(dialog.getAllByDisplayValue('deepseek-flash')).toHaveLength(5)
     const contextCheckboxes = dialog.getAllByRole('checkbox', { name: /1M/ })
@@ -191,9 +192,9 @@ describe('retired third-party provider offers', () => {
     // Retired upstream and third-party promotion entries stay excluded. Assert
     // their absence explicitly so they cannot return to the provider picker.
     for (const preset of useProviderStore.getState().presets) {
-      expect(preset.id).not.toMatch(/aruhub|modelflare|atlas|apismart|openrouter/i)
+      expect(preset.id).not.toMatch(/aruhub|modelflare|atlas|apismart/i)
     }
-    for (const name of ['AruHub', 'Modelflare', 'Atlas Cloud', 'ApiSmart', 'OpenRouter']) {
+    for (const name of ['AruHub', 'Modelflare', 'Atlas Cloud', 'ApiSmart']) {
       expect(dialog.queryByRole('button', { name })).not.toBeInTheDocument()
     }
     expect(document.querySelectorAll('[aria-label="Sponsor"]')).toHaveLength(0)
@@ -811,13 +812,7 @@ describe('OpenCode Go provider', () => {
 
 })
 
-/**
- * OpenRouter was a third-party one-key aggregation gateway preset. Verified:
- * neither the current nor the v0.7.4 preset catalogue contains it, and no
- * "add OpenRouter preset" commit exists — it was intentionally excluded from
- * the product. These cases assert that exclusion instead of re-adding it.
- */
-describe('third-party aggregation gateway exclusion', () => {
+describe('non-sponsored gateway selection', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
     vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
@@ -831,7 +826,7 @@ describe('third-party aggregation gateway exclusion', () => {
     vi.restoreAllMocks()
   })
 
-  it('does not offer the third-party OpenRouter aggregation preset', async () => {
+  it('keeps DeepSeek independent of other available providers', async () => {
     const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
       provider: { ...input, id: 'saved-deepseek', apiFormat: input.apiFormat ?? 'anthropic' },
     }))
@@ -839,14 +834,8 @@ describe('third-party aggregation gateway exclusion', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
 
-    // Product policy: no third-party one-key aggregation / promotion presets.
-    expect(dialog.queryByRole('button', { name: 'OpenRouter' })).not.toBeInTheDocument()
+    expect(dialog.getByRole('button', { name: 'OpenRouter' })).toBeEnabled()
     expect(dialog.queryByDisplayValue('https://openrouter.ai/api')).not.toBeInTheDocument()
-    for (const preset of useProviderStore.getState().presets) {
-      expect(preset.id).not.toMatch(/openrouter/i)
-    }
-
-    // A bundled preset still creates with its own endpoint, key and defaults.
     fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
     fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'sk-or-v1-fake' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
@@ -857,23 +846,26 @@ describe('third-party aggregation gateway exclusion', () => {
     })))
   })
 
-  it('does not link to the third-party OpenRouter key page', async () => {
+  it('only uses the official OpenRouter endpoint and key page after explicit selection', async () => {
     const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
+    const create = vi.spyOn(providersApi, 'create').mockImplementation(async input => ({
+      provider: { ...input, id: 'saved-router', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
-
-    expect(dialog.queryByRole('button', { name: 'OpenRouter' })).not.toBeInTheDocument()
-    // No bundled preset advertises an openrouter.ai signup/key campaign.
-    for (const preset of useProviderStore.getState().presets) {
-      expect(String(preset.apiKeyUrl ?? '')).not.toMatch(/openrouter\.ai/i)
-      expect(String(preset.promoText ?? '')).not.toMatch(/openrouter\.ai/i)
-    }
-
-    fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
+    fireEvent.click(dialog.getByRole('button', { name: 'OpenRouter' }))
+    expect(open).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
     fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
-    expect(open).toHaveBeenCalledWith('https://platform.deepseek.com/api_keys')
-    expect(open.mock.calls.every((call) => !/openrouter\.ai/i.test(String(call[0])))).toBe(true)
+    expect(open).toHaveBeenCalledWith('https://openrouter.ai/settings/keys')
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-router-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      presetId: 'openrouter', baseUrl: 'https://openrouter.ai/api', apiFormat: 'anthropic',
+      authStrategy: 'auth_token_empty_api_key', apiKey: 'fake-router-key',
+      models: expect.objectContaining({ main: 'anthropic/claude-sonnet-5.5' }),
+    })))
   })
 })
 

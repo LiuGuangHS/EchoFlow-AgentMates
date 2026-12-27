@@ -4,6 +4,7 @@ import { loadChatGit, loadWorktree, type ChatGitStatus } from '../../core/chatGi
 import type { ApiClient } from '../../core/client'
 import type { DashboardRow } from '../../core/dashboard'
 import { projectKey } from '../../core/newTask'
+import { useDashboard } from '../../state/DashboardContext'
 import { useChatGit } from '../chat/ChatDetails'
 
 type Checkout = { dir: string; sessionId: string; project: string }
@@ -67,11 +68,13 @@ function detailLabel(git?: ChatGitStatus) {
 
 /** Coalesce dashboard polls. Only opening a specific checkout requests PR and CI details. */
 export function useHomeGit(client: ApiClient | null, rows: DashboardRow[]) {
-  const key = client ? checkoutKey(rows) : '[]'
+  const { snapshot, fresh, failure } = useDashboard()
+  const key = checkoutKey(rows)
   const [revision, refresh] = useState(0)
   const scope = useMemo(() => ({ client, targets: JSON.parse(key) as Checkout[], revision }), [client, key, revision])
   const [loaded, setLoaded] = useState<{ scope: typeof scope; branches: Map<string, Branch> }>()
-  const [selected, select] = useState<Branch>()
+  const [selected, select] = useState<{ branch: Branch; client: ApiClient; key: string; revision: number }>()
+  useFocusEffect(useCallback(() => () => select(undefined), []))
   useFocusEffect(useCallback(() => {
     if (!scope.client || !scope.targets.length) return
     const connection = scope.client
@@ -94,13 +97,15 @@ export function useHomeGit(client: ApiClient | null, rows: DashboardRow[]) {
     void read()
     return () => {
       controller.abort()
-      select(undefined)
       setLoaded(undefined)
     }
   }, [scope]))
 
   const branches = loaded?.scope === scope ? loaded.branches : undefined
-  const current = selected && branches?.get(selected.dir) === selected ? selected : undefined
+  const offline = !client && !fresh && failure !== 'unauthorized' && snapshot && snapshot.hostId === selected?.client.host.id
+  const current = selected && selected.key === key && selected.revision === revision && (selected.client === client || offline)
+    ? branches?.get(selected.branch.dir) ?? selected.branch : undefined
+  if (selected && !current) select(undefined)
   const details = useChatGit({
     client: current ? client : null,
     sessionId: current?.sessionId ?? '',
@@ -118,10 +123,13 @@ export function useHomeGit(client: ApiClient | null, rows: DashboardRow[]) {
   return {
     groups,
     refresh: () => refresh(value => value + 1),
-    open: (branch: Branch) => { if (!branch.signal.aborted) select(branch) },
+    open: (branch: Branch) => {
+      if (client && !branch.signal.aborted && branches?.get(branch.dir) === branch) select({ branch, client, key, revision })
+    },
     sheet: current && {
       client, sessionId: current.sessionId, git: details.git, reload: details.reload,
       onClose() {
+        select(previous => previous === selected ? undefined : previous)
         if (current.signal.aborted) return
         if (details.git?.state === 'not_git_repo' || details.git?.state === 'missing_workdir') {
           setLoaded(previous => {
@@ -130,24 +138,21 @@ export function useHomeGit(client: ApiClient | null, rows: DashboardRow[]) {
             updated.delete(current.dir)
             return { scope, branches: updated }
           })
-          select(undefined)
           return
         }
-        const matchingRevision = details.git?.state === 'ok' &&
-          details.git.headSha === current.headSha && details.git.revision === current.revision
-        const refreshedLabel = details.git?.state === 'ok'
-          ? details.git.branch || details.git.headSha?.slice(0, 8)
-          : details.git?.state === 'legacy' ? details.git.branch ?? undefined : undefined
-        const label = matchingRevision
-          ? detailLabel(details.git) || refreshedLabel || current.label
-          : refreshedLabel || current.label
-        if (label) setLoaded(previous => {
+        const git = details.git
+        if (git?.state !== 'ok' && git?.state !== 'legacy') return
+        const headSha = git.state === 'ok' ? git.headSha : undefined
+        const revision = git.state === 'ok' ? git.revision : undefined
+        const matchingRevision = headSha === current.headSha && revision === current.revision
+        const summary = matchingRevision ? detailLabel(git) : undefined
+        const label = summary || git.branch || headSha?.slice(0, 8) || '未知'
+        setLoaded(previous => {
           if (!previous || previous.branches.get(current.dir) !== current) return previous
           const updated = new Map(previous.branches)
-          updated.set(current.dir, { ...current, label })
+          updated.set(current.dir, { ...current, label, headSha, revision })
           return { scope, branches: updated }
         })
-        select(undefined)
       },
     },
   }

@@ -711,6 +711,7 @@ const _pendingSSH: PendingSSH | undefined = feature('SSH_REMOTE') ? {
 } : undefined;
 
 export async function main() {
+  if (process.argv[2] === 'standalone') return (await import('./server/standalone.js')).runStandalone(process.argv.slice(3))
   profileCheckpoint('main_function_start');
 
   // SECURITY: Prevent Windows from executing commands from current directory

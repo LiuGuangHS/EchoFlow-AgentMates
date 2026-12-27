@@ -260,6 +260,21 @@ describe('model context window resolution', () => {
       .toBe(true)
   })
 
+  test('bounds percentage overrides by one token and the small-window safety reserve', () => {
+    const previous = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+    try {
+      process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({ 'custom-16k': 16_000 })
+      process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '0.001'
+      expect(getAutoCompactThreshold('custom-16k')).toBe(1)
+      process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '100'
+      expect(getAutoCompactThreshold('custom-16k')).toBe(8_000)
+      expect(getAutoCompactThreshold('deepseek-v4-pro')).toBe(967_000)
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+      else process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = previous
+    }
+  })
+
   test('includes fixed request context when a relay omits usable usage', async () => {
     process.env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify({
       'custom-16k': 16_000,

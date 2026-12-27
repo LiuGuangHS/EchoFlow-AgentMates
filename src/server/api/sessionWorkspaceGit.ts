@@ -16,6 +16,7 @@ export async function handleSessionWorkspaceGitRoute(
   if (query.size > 1 || (query.size === 1 && (!revision || !/^[a-f0-9]{64}$/.test(revision)))) {
     return Response.json({ error: 'INVALID_GIT_REVISION' }, { status: 400 })
   }
-  const status = await service.getStatus(workDir, revision ?? undefined)
+  const status = await service.getStatus(workDir, revision ?? undefined, req.signal)
+  if (req.signal.aborted) return new Response(null, { status: 499 })
   return Response.json(status, { headers: { 'Cache-Control': 'no-store' } })
 }

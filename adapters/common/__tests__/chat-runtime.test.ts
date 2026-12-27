@@ -374,6 +374,7 @@ describe('ImChatRuntime authorization', () => {
 
     expect(bridge.sent).toHaveLength(0)
     expect(notices[0]).toContain('未授权')
+    expect(notices[0]).toContain('EchoFlow AgentMates 桌面端')
     expect(httpClient.acquiredLeases).toEqual([])
   })
 
@@ -386,6 +387,7 @@ describe('ImChatRuntime authorization', () => {
 
     await inbound(runtime, 'ABC234')
     expect(notices[0]).toContain('配对成功')
+    expect(notices[0]).toContain('AgentMates')
 
     await inbound(runtime, 'hello there')
     expect(bridge.sent.map((item) => item.content)).toEqual(['hello there'])

@@ -1,4 +1,7 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { useMcpStore } from '@/stores/mcpStore'
+import { usePluginStore } from '@/stores/pluginStore'
+import { mcpApi } from '@/api/mcp'
 import '@testing-library/jest-dom'
 import { it, expect, vi } from 'vitest'
 import { ExtensionMarket } from './ExtensionMarket'
@@ -53,6 +56,51 @@ it('opens installed management from the current section without adding another n
   expect(screen.queryByTestId('installed-skills')).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'extensions.mySkills' }))
   expect(screen.getByTestId('installed-skills')).toBeInTheDocument()
+})
+
+it('manages installed plugins and reads back an imported MCP server from the market', async () => {
+  const previous = useMcpStore.getState()
+  const plugins = usePluginStore.getState()
+  const fetchPlugins = vi.fn()
+  usePluginStore.setState({ fetchPlugins })
+  const config = { type: 'http' as const, url: 'https://fixture.invalid/mcp', headers: {} }
+  const send = vi.spyOn(mcpApi, 'importServers')
+    .mockResolvedValueOnce({ items: [{ name: 'orders', status: 'add' }] })
+    .mockResolvedValueOnce({ items: [{ name: 'orders', status: 'added' }] })
+  const reload = vi.fn(async () => {
+    if (send.mock.calls.length === 2) useMcpStore.setState({ servers: [{
+      name: 'orders', scope: 'user', transport: 'http', enabled: true, status: 'connected',
+      statusLabel: 'Connected', summary: 'Orders', configLocation: 'fixture', config,
+      canEdit: true, canRemove: true, canReconnect: true, canToggle: true,
+    }] })
+  })
+  useMcpStore.setState({ fetchServersForKnownProjects: reload })
+  const view = render(<ExtensionMarket />)
+  try {
+    fireEvent.click(screen.getByRole('button', { name: 'extensions.myPlugins' }))
+    const type = screen.getByRole('combobox', { name: 'extensions.manageType' })
+    fireEvent.change(type, { target: { value: 'plugins' } })
+    expect(fetchPlugins).toHaveBeenCalled()
+    expect(screen.getByText('settings.plugins.empty')).toBeVisible()
+    fireEvent.change(type, { target: { value: 'mcp' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'configImport.import' }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.change(dialog.getByLabelText('settings.mcp.form.scope'), { target: { value: 'user' } })
+    const file = new File([JSON.stringify({ mcpServers: { orders: config } })], 'mcp.json')
+    fireEvent.change(dialog.getByLabelText('mcp.json'), { target: { files: [file] } })
+    expect(await dialog.findByRole('checkbox', { name: 'orders' })).toBeChecked()
+    fireEvent.click(dialog.getByRole('button', { name: 'configImport.import' }))
+    fireEvent.click(await dialog.findByRole('button', { name: 'common.close' }))
+    expect(send).toHaveBeenLastCalledWith('apply', 'user', { orders: config }, undefined)
+    expect(await screen.findByRole('switch', { name: 'orders' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'extensions.browse' }))
+    expect(screen.getByTestId('catalog-plugins')).toBeVisible()
+  } finally {
+    view.unmount()
+    send.mockRestore()
+    useMcpStore.setState(previous)
+    usePluginStore.setState(plugins)
+  }
 })
 
 it('opens at the section and connector the composer menu asked for, once', () => {

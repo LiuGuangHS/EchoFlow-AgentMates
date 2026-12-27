@@ -107,7 +107,7 @@ const flush = async () => {
 }
 
 describe('phone and computer agree on the stream protocol', () => {
-  test('a drop mid-turn resumes through the real server layer with nothing lost, repeated or re-read', async () => {
+  test.each(['drop', 'background'])('a %s mid-turn resumes through the real server layer with nothing lost, repeated or re-read', async interruption => {
     // The session handler behind the stream layer: opens with the usual snapshots,
     // answers sync_state, and records the commands it actually executes.
     let session: { send(text: string): unknown } | undefined
@@ -200,10 +200,16 @@ describe('phone and computer agree on the stream protocol', () => {
     expect(executed).toEqual(['{"type":"stop_generation"}'])
 
     // The phone goes to the background: its socket dies while output continues.
-    physicals.at(-1)!.close()
+    if (interruption === 'background') transport.pause()
+    else physicals.at(-1)!.close()
     session!.send(JSON.stringify({ type: 'content_delta', text: 'after.' }))
     session!.send(JSON.stringify({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } }))
     timers.advance(500)
+    if (interruption === 'background') {
+      expect(physicals).toHaveLength(1)
+      expect(layer.streamCount).toBe(1)
+      transport.resume()
+    }
     await flush()
     await flush()
     expect(transport.connection).toBe('ready')

@@ -8,6 +8,7 @@ import { getAgentModel, getAgentModelOptions } from './agent.js'
 import { isModelAlias, isModelFamilyAlias } from './aliases.js'
 import {
   CLAUDE_FABLE_5_1_CONFIG,
+  ALL_MODEL_CONFIGS,
   CLAUDE_FABLE_5_CONFIG,
   CLAUDE_OPUS_4_6_CONFIG,
   CLAUDE_OPUS_4_8_CONFIG,
@@ -63,6 +64,11 @@ describe('Fable model configuration', () => {
       azureOpenAI: 'claude-fable-5-1',
     })
     expect(getModelStrings().fable51).toBe('claude-fable-5-1')
+    expect(ALL_MODEL_CONFIGS.fable52.bedrock).toBe('anthropic.claude-fable-5-2')
+    for (const providerId of Object.values(ALL_MODEL_CONFIGS.fable52)) {
+      expect(firstPartyNameToCanonical(providerId)).toBe('claude-fable-5-2')
+    }
+    expect(getModelStrings().fable52).toBe('claude-fable-5-2')
     expect(CLAUDE_FABLE_5_CONFIG).toEqual({
       firstParty: 'claude-fable-5',
       bedrock: 'anthropic.claude-fable-5',
@@ -206,7 +212,7 @@ describe('Fable model configuration', () => {
     for (const model of ['claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-5', 'claude-sonnet-5-5']) {
       const info = await computeSimpleEnvInfo(model)
       expect(info).toContain('The most recent Claude models are the Claude 5 family.')
-      expect(info).toContain("Fable 5.1: 'claude-fable-5-1'")
+      expect(info).toContain("Fable 5.2: 'claude-fable-5-2'")
       expect(info).toContain("Opus 5.5: 'claude-opus-5-5'")
       expect(info).toContain("Sonnet 5.5: 'claude-sonnet-5-5'")
       expect(info).toContain("Haiku 5.5: 'claude-haiku-5-5'")
@@ -219,6 +225,7 @@ describe('Fable model configuration', () => {
   // Reliable knowledge cutoffs: https://platform.claude.com/docs/en/models/overview and each
   // model's page, which match the official Claude Code model catalog.
   test.each([
+    ['claude-fable-5-2', 'June 2026'],
     ['claude-fable-5-1', 'June 2026'],
     ['claude-opus-5-5', 'June 2026'],
     ['claude-sonnet-5-5', 'June 2026'],

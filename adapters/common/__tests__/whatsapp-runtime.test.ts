@@ -13,7 +13,10 @@ test('WhatsApp answers a replayed help command once per direct chat', async () =
     await mkdir(auth, { recursive: true })
     await writeFile(join(auth, 'creds.json'), JSON.stringify({ registered: true, me: { id: 'fixture' } }))
     const chats = ['101@s.whatsapp.net', '202@lid']
-    await writeFile(join(env.CLAUDE_CONFIG_DIR, 'adapters.json'), JSON.stringify({ whatsapp: { allowedUsers: chats } }))
+    await writeFile(join(env.CLAUDE_CONFIG_DIR, 'adapters.json'), JSON.stringify({
+      whatsapp: { allowedUsers: chats },
+      pairing: { code: 'ABC234', expiresAt: Date.now() + 60_000 },
+    }))
     const runtime = fileURLToPath(new URL('../../whatsapp/runtime.ts', import.meta.url))
     const script = `
       import assert from 'node:assert/strict'
@@ -34,6 +37,8 @@ test('WhatsApp answers a replayed help command once per direct chat', async () =
         }
         assert.deepEqual(replies.map(([jid]) => jid), [first, second])
         for (const [, text] of replies) assert.match(text, /\\/sessions/)
+        await handleIncomingMessage({ key: { id: 'pair', remoteJid: '303@s.whatsapp.net' }, message: { conversation: 'ABC234' } })
+        assert.match(replies.at(-1)[1], /配对成功.*AgentMates/s)
       } finally {
         bridge.destroy()
         dedup.destroy()

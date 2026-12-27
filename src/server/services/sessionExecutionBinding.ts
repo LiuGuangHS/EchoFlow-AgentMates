@@ -180,7 +180,7 @@ export async function startAntigravitySession(
     }
     const mount = (browserSpecs: McpServerSpec[] = []) => tools
       ? tools.openRuntime(sessionId, connection.capabilities,
-          (specs, append) => open([...browserSpecs, ...specs], append), current, themeOnly)
+          (specs, append) => open([...browserSpecs, ...specs], append), current, themeOnly, cwd)
       : open(browserSpecs)
     return browsers && !themeOnly
       ? await browsers.openRuntime(sessionId, connection.capabilities, mount, current)

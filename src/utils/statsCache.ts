@@ -19,7 +19,7 @@ import type {
 
 // v9 deduplicates usage copied between a parent and its workers. Earlier
 // aggregate-only caches lack request identities and must be rebuilt from transcripts.
-export const STATS_CACHE_VERSION = 9
+export const STATS_CACHE_VERSION = 10
 const STATS_CACHE_FILENAME = 'stats-cache.json'
 
 /**

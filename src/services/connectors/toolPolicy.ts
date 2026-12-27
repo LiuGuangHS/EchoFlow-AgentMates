@@ -12,7 +12,7 @@ export function managedConnectorId(server: string, pluginSource?: string) {
 
 // Session processes can retain tool closures across a failed reload. Consult
 // the atomic connector record at discovery and execution, outside MCP caches.
-export function connectorToolPolicy(server: string, pluginSource?: string) {
+export function readConnectorRecord(server: string, pluginSource?: string) {
   const id = managedConnectorId(server, pluginSource)
   if (!id) return
   try {
@@ -20,11 +20,17 @@ export function connectorToolPolicy(server: string, pluginSource?: string) {
     if (![undefined, 0, 1].includes(raw.schemaVersion) || !raw.connectors || Array.isArray(raw.connectors)) throw new Error()
     const record = raw.connectors[id]
     if (!record || (record.pluginId && record.pluginId !== pluginSource)) return
-    const disabled = record.disabledTools ?? []
-    if (!Array.isArray(disabled) || disabled.some((tool: unknown) => typeof tool !== 'string')) throw new Error()
-    return { enabled: record.enabled !== false && record.installed !== false, disabled: new Set<string>(disabled) }
+    return record as Partial<import('./types.js').ConnectorDto>
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
     throw new Error('Cannot read connector tool settings')
   }
+}
+
+export function connectorToolPolicy(server: string, pluginSource?: string) {
+  const record = readConnectorRecord(server, pluginSource)
+  if (!record) return
+  const disabled = record.disabledTools ?? []
+  if (!Array.isArray(disabled) || disabled.some(tool => typeof tool !== 'string')) throw new Error('Cannot read connector tool settings')
+  return { enabled: record.enabled !== false && record.installed !== false, disabled: new Set(disabled) }
 }

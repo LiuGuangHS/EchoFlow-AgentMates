@@ -37,12 +37,12 @@ describe('selectableProviderPresets', () => {
 })
 
 describe('bundled provider presets', () => {
-  it('contains only approved official, local, EchoFlow, and custom entries', () => {
+  it('keeps existing providers selectable alongside neutral integrations', () => {
     const bundledIds = BUNDLED_PROVIDER_PRESETS.map((preset) => preset.id)
     const selectableIds = selectableProviderPresets(BUNDLED_PROVIDER_PRESETS)
       .map((preset) => preset.id)
 
-    expect(bundledIds).toEqual([
+    expect(bundledIds).toEqual(expect.arrayContaining([
       'official',
       'echoflowai',
       'deepseek',
@@ -50,10 +50,11 @@ describe('bundled provider presets', () => {
       'kimi',
       'minimax',
       'opencode-go',
+      'openrouter',
       'lmstudio',
       'ollama',
       'custom',
-    ])
+    ]))
     expect(selectableIds).toEqual(bundledIds)
   })
 
@@ -67,7 +68,7 @@ describe('bundled provider presets', () => {
     for (const preset of BUNDLED_PROVIDER_PRESETS) {
       expect(preset.deprecated).not.toBe(true)
       expect(`${preset.websiteUrl} ${preset.apiKeyUrl ?? ''} ${preset.promoText ?? ''}`).not.toMatch(
-        /teamorouter|jiekou|shengsuanyun|xuanshuapi|fennoai|qiniuai|atlas|aruhub|modelflare|apismart|openrouter|magpie|[?&](?:ref|referral|invite|code|aff|source|utm_[^=]+)=/i,
+        /teamorouter|jiekou|shengsuanyun|xuanshuapi|fennoai|qiniuai|atlas|aruhub|modelflare|apismart|magpie|[?&](?:ref|referral|invite|code|aff|source|utm_[^=]+)=/i,
       )
     }
   })

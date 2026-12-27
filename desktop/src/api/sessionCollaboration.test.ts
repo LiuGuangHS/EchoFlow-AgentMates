@@ -17,6 +17,23 @@ describe('session delegation API', () => {
     sessionCollaborationApi.cancelChange('parent', 'change/one', 3)
     expect(api.post).toHaveBeenLastCalledWith('/api/session-collaboration/parent/model-changes/change%2Fone/cancel', { expectedRevision: 3 })
   })
+  it('scopes worktrees to the reviewed batch and preserves reuse, reset and omission', () => {
+    const signal = new AbortController().signal
+    sessionCollaborationApi.worktrees('parent/one', 'batch #1', { signal })
+    expect(api.get).toHaveBeenCalledWith('/api/session-collaboration/parent%2Fone/worktrees?batchId=batch%20%231', { signal })
+    const batch = { id: 'batch #1', revision: 3 } as SessionDelegationBatch
+    const runtime = { providerId: null, modelId: 'model' }
+    const selections = [
+      { id: 'one', runtime, worktreePath: '/repo/feature A', worktreeRevision: 'a'.repeat(64) },
+      { id: 'two', runtime, worktreePath: null },
+      { id: 'three', runtime },
+    ]
+    sessionCollaborationApi.update('parent/one', batch, selections)
+    expect(api.post).toHaveBeenCalledWith('/api/session-collaboration/parent%2Fone/batches/batch%20%231/update', {
+      expectedRevision: 3, selections,
+    })
+  })
+
   it('preserves immediate, pause-only and idempotency intent', () => {
     const input = { requestId: 'stable', mode: 'immediate' as const, resume: false, selections: [{ sessionId: 'child', runtime: { providerId: null, modelId: 'model' } }] }
     sessionCollaborationApi.change('parent', input)

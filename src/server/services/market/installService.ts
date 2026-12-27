@@ -24,6 +24,7 @@ import {
   type MarketMeta,
 } from './marketService.js'
 import { marketCache } from './cache.js'
+import { withMarketInstallSignal } from './providerFetch.js'
 import {
   MARKET_ERROR_CODES,
   MARKET_LIMITS,
@@ -55,15 +56,29 @@ function sha256Hex(content: string): string {
   return createHash('sha256').update(content, 'utf-8').digest('hex')
 }
 
-async function moveIntoPlace(tmpDir: string, target: string): Promise<void> {
+async function moveIntoPlace(tmpDir: string, target: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   try {
     await fs.rename(tmpDir, target)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'EXDEV') {
-      // Temp dir lives on another device — copy then clean up.
-      await fs.cp(tmpDir, target, { recursive: true })
-      await fs.rm(tmpDir, { recursive: true, force: true })
+      signal?.throwIfAborted()
+      const staging = await fs.mkdtemp(path.join(path.dirname(target), '.market-install-'))
+      try {
+        const copy = path.join(staging, 'new')
+        await fs.cp(tmpDir, copy, {
+          recursive: true,
+          filter: () => {
+            signal?.throwIfAborted()
+            return true
+          },
+        })
+        signal?.throwIfAborted()
+        await fs.rename(copy, target)
+      } finally {
+        await fs.rm(staging, { recursive: true, force: true })
+      }
       return
     }
     throw error
@@ -79,12 +94,14 @@ export type InstallResult = {
  * `owner` pins a ClawHub skill to the copy the reader picked (slugs are shared
  * across owners); detail, file list and every file download use that owner.
  */
-export async function installMarketSkill(source: MarketSource, slug: string, owner?: string): Promise<InstallResult> {
+export async function installMarketSkill(source: MarketSource, slug: string, owner?: string, signal?: AbortSignal): Promise<InstallResult> {
+  signal?.throwIfAborted()
   const existing = inFlight.get(slug)
   if (existing) {
     throw new ApiError(409, `Install already in progress for ${slug}`, MARKET_ERROR_CODES.installInProgress)
   }
-  const task = withMarketOwner(source, slug, owner, () => performInstall(source, slug, owner))
+  const task = withMarketInstallSignal(signal, () =>
+    withMarketOwner(source, slug, owner, () => performInstall(source, slug, owner, signal)))
   inFlight.set(slug, task.catch(() => {}))
   try {
     return await task
@@ -93,7 +110,7 @@ export async function installMarketSkill(source: MarketSource, slug: string, own
   }
 }
 
-async function performInstall(source: MarketSource, slug: string, owner: string | undefined): Promise<InstallResult> {
+async function performInstall(source: MarketSource, slug: string, owner: string | undefined, signal?: AbortSignal): Promise<InstallResult> {
   const dirName = sanitizeDirName(slug)
   if (!dirName) {
     throw new ApiError(422, `Skill slug cannot be used as a directory name: ${slug}`, MARKET_ERROR_CODES.notInstallable)
@@ -104,8 +121,10 @@ async function performInstall(source: MarketSource, slug: string, owner: string 
   try {
     detail = await resolveMarketSkill(source, slug, owner)
   } catch (error) {
+    signal?.throwIfAborted()
     throw toUpstreamApiError(error)
   }
+  signal?.throwIfAborted()
   if (detail.installState === 'installed') {
     throw new ApiError(409, `Skill already installed: ${slug}`, MARKET_ERROR_CODES.alreadyInstalled)
   }
@@ -122,8 +141,10 @@ async function performInstall(source: MarketSource, slug: string, owner: string 
   try {
     files = await providers[source].listFiles(slug, detail.version)
   } catch (error) {
+    signal?.throwIfAborted()
     throw toUpstreamApiError(error)
   }
+  signal?.throwIfAborted()
   if (!files.length || !files.some((f) => f.path === 'SKILL.md')) {
     throw new ApiError(422, `Skill has no installable files: ${slug}`, MARKET_ERROR_CODES.notInstallable)
   }
@@ -142,6 +163,7 @@ async function performInstall(source: MarketSource, slug: string, owner: string 
   try {
     let actualTotalSize = 0
     for (const file of files) {
+      signal?.throwIfAborted()
       if (!isSafeRelativeFilePath(file.path)) {
         throw new ApiError(422, `Unsafe file path in skill: ${file.path}`, MARKET_ERROR_CODES.notInstallable)
       }
@@ -149,8 +171,10 @@ async function performInstall(source: MarketSource, slug: string, owner: string 
       try {
         fetched = await providers[source].fetchFile(slug, file.path)
       } catch (error) {
+        signal?.throwIfAborted()
         throw toUpstreamApiError(error)
       }
+      signal?.throwIfAborted()
       if (fetched.size > MARKET_LIMITS.maxFileSize) {
         throw new ApiError(
           422,
@@ -175,7 +199,7 @@ async function performInstall(source: MarketSource, slug: string, owner: string 
       }
       const filePath = path.join(tmpDir, file.path)
       await fs.mkdir(path.dirname(filePath), { recursive: true })
-      await fs.writeFile(filePath, fetched.content, 'utf-8')
+      await fs.writeFile(filePath, fetched.content, { encoding: 'utf-8', signal })
     }
 
     const meta: MarketMeta = {
@@ -186,7 +210,8 @@ async function performInstall(source: MarketSource, slug: string, owner: string 
       installedAt: new Date().toISOString(),
       fileCount: files.length,
     }
-    await fs.writeFile(path.join(tmpDir, MARKET_META_FILENAME), `${JSON.stringify(meta, null, 2)}\n`, 'utf-8')
+    await fs.writeFile(path.join(tmpDir, MARKET_META_FILENAME), `${JSON.stringify(meta, null, 2)}\n`, { encoding: 'utf-8', signal })
+    signal?.throwIfAborted()
 
     try {
       await fs.mkdir(skillsDir, { recursive: true })
@@ -204,8 +229,9 @@ async function performInstall(source: MarketSource, slug: string, owner: string 
     }
 
     try {
-      await moveIntoPlace(tmpDir, target)
+      await moveIntoPlace(tmpDir, target, signal)
     } catch (error) {
+      signal?.throwIfAborted()
       throw new ApiError(500, `Failed to write skill to disk: ${String(error)}`, MARKET_ERROR_CODES.diskError)
     }
   } finally {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
+import { docPageForRoute } from './docNavigation.js'
 
 // Exercise the production heading renderer without Vite or a browser; sanitization is checked in the browser smoke.
 const source = (await readFile(new URL('./docs.js', import.meta.url), 'utf8'))
@@ -33,7 +34,55 @@ const publishedAnchors = {
   ],
 }
 
+async function guide(locale, page) {
+  const path = locale === 'en' ? `/en/${page}` : `/${page}`
+  const sourcePath = `docs${path}.md`
+  const markdown = await readFile(new URL(`../../../${sourcePath}`, import.meta.url), 'utf8')
+  return renderMarkdown({ locale, sourcePath, path }, markdown.replace(/^---\n[\s\S]*?\n---\n/, '')).html
+}
+
 for (const locale of ['zh', 'en']) {
+  test(`${locale} remote hosts lead to local deployment and per-device controls`, async () => {
+    const route = locale === 'en' ? '/en/desktop/standalone' : '/desktop/standalone'
+    assert.ok(docPageForRoute(route)?.[locale], `missing navigation for ${route}`)
+    const hosts = await guide(locale, 'desktop/remote-hosts')
+    assert.ok(hosts.includes(`data-doc-route="${route}"`), 'link to deployment in the same language')
+    assert.ok(hosts.includes('code#state'), 'manual callback format')
+    const stopsOthers = locale === 'en' ? /unselected platforms (?:will )?stop/i : /未选平台会停止/
+    assert.ok(stopsOthers.test(hosts), 'explain what happens to unselected platforms')
+    const standalone = await guide(locale, 'desktop/standalone')
+    assert.ok(!standalone.includes(':::steps'), 'the deployment steps must render around shell examples')
+    assert.ok(standalone.includes('docker compose exec server sh deploy/standalone/run.sh health'))
+    for (const command of ['pair', 'status', 'approve ID', 'grants', 'grant-login ID', 'revoke-login ID',
+      'grant-extensions ID', 'revoke-extensions ID', 'grant-im ID', 'revoke-im ID', 'revoke ID', 'rotate ID']) {
+      assert.ok(standalone.includes(`<code>${command}</code>`), `missing local command ${command}`)
+    }
+    assert.ok(standalone.includes('127.0.0.1:17463') && standalone.includes('--im'))
+  })
+
+  test(`${locale} phone Git help offers logs and a repair note for failed checks`, async () => {
+    const mobile = await guide(locale, 'mobile/index')
+    for (const label of ['查看日志', '打开日志', '复制修复说明']) {
+      assert.ok(mobile.includes(label), `missing phone action ${label}`)
+    }
+  })
+
+  test(`${locale} model setup identifies the OpenRouter preset and compaction override`, async () => {
+    const models = await guide(locale, 'start/models')
+    assert.ok(models.includes('https://openrouter.ai/api'), 'OpenRouter preset base URL')
+    assert.ok(models.includes('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'), 'threshold precedence')
+  })
+
+  test(`${locale} WeChat help covers media commands, dependencies and delivery recovery`, async () => {
+    const wechat = await guide(locale, 'im/wechat')
+    const reconnect = locale === 'en' ? 'Reconnect WeChat only' : '仅重连 微信'
+    assert.ok(wechat.includes(reconnect), 'show the single-platform action for WeChat')
+    for (const term of ['/send ', '/transcode ', '/voice on', '/voice off', '/speak ', '/cancel',
+      '/delivery', '/retry', 'FFmpeg', 'FFprobe', 'eSpeak NG', 'unknown']) {
+      assert.ok(wechat.includes(term), `missing WeChat help for ${term}`)
+    }
+  })
+
   test(`${locale} consolidated contribution guidance retains published heading anchors and runbook links`, async () => {
     const prefix = locale === 'en' ? 'en/' : ''
     const markdown = await readFile(new URL(`../../../docs/${prefix}internals/contributing.md`, import.meta.url), 'utf8')

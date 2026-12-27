@@ -7,12 +7,11 @@ import { SessionStore } from '../../common/session-store.js'
 import { WsBridge } from '../../common/ws-bridge.js'
 import { AttachmentStore } from '../../common/attachment/attachment-store.js'
 import { adapterMigrationLifecycle } from '../../common/migration-lifecycle.js'
-import { legacyEnvName } from '../../../src/shared/brandCompatibility'
 
 // Exercise the registered runtime without binding this shared test process.
 // Telegram API calls terminate in grammY's transformer; HTTP and WS use loopback only.
 describe('Telegram entrypoint session routing', () => {
-  const envKeys = ['CLAUDE_CONFIG_DIR', 'TELEGRAM_BOT_TOKEN', 'ADAPTER_SERVER_URL', 'ADAPTER_ALLOWED_PROJECT_ROOTS', 'ADAPTER_DEFAULT_PROJECT_DIR', 'CLAUDE_ADAPTER_DEFAULT_WORK_DIR', legacyEnvName('LOCAL_ACCESS_TOKEN')]
+  const envKeys = ['HOME', 'CLAUDE_CONFIG_DIR', 'TELEGRAM_BOT_TOKEN', 'ADAPTER_SERVER_URL', 'ADAPTER_ALLOWED_PROJECT_ROOTS', 'ADAPTER_DEFAULT_PROJECT_DIR', 'CLAUDE_ADAPTER_DEFAULT_WORK_DIR', 'ECHOFLOW_LOCAL_ACCESS_TOKEN']
   const previousEnv = new Map<string, string | undefined>()
   let directory: string
   let project: string
@@ -78,9 +77,27 @@ describe('Telegram entrypoint session routing', () => {
     for (const socket of sockets.get(sessionId) ?? []) socket.send(JSON.stringify(message))
   }
 
+  async function startStream(chatId: number): Promise<string> {
+    const sessionId = `reply-${chatId}`
+    sessionPaths.set(sessionId, project)
+    store.set(String(chatId), sessionId, project)
+    await text(chatId, 'Start reply')
+    await eventually(() => expect(messages.some(item => item.sessionId === sessionId)).toBe(true))
+    broadcast(sessionId, { type: 'status', state: 'thinking' })
+    await eventually(() => expect(texts(chatId)).toContain('💭 思考中...'))
+    return sessionId
+  }
+
+  function edits(chatId: number): string[] {
+    return apiCalls.filter(call => call.method === 'editMessageText' && call.payload.chat_id === chatId)
+      .map(call => call.payload.text)
+  }
+
   beforeAll(async () => {
     for (const key of envKeys) previousEnv.set(key, process.env[key])
     directory = realpathSync(mkdtempSync(join(tmpdir(), 'telegram-entry-')))
+    process.env.HOME = directory
+    process.env.CLAUDE_CONFIG_DIR = directory
     project = join(directory, 'repo')
     worktree = join(directory, 'repo-feature')
     mkdirSync(project)
@@ -135,7 +152,6 @@ describe('Telegram entrypoint session routing', () => {
         close(socket) { sockets.get(socket.data.sessionId)?.delete(socket) },
       },
     })
-    process.env.CLAUDE_CONFIG_DIR = directory
     process.env.TELEGRAM_BOT_TOKEN = '12345:fixture-token'
     process.env.ADAPTER_SERVER_URL = `ws://127.0.0.1:${server.port}`
     process.env.ADAPTER_ALLOWED_PROJECT_ROOTS = directory
@@ -381,6 +397,113 @@ describe('Telegram entrypoint session routing', () => {
     await eventually(() => expect(texts(708).some((value) => value.includes('Fixture turn failed'))).toBe(true))
     expect(texts(708).some((value) => value.includes('Result from the restored session.'))).toBe(true)
     expect(texts(708).some((value) => value.includes('Checking the previous context'))).toBe(true)
+  })
+
+  it('discards failed text before the error notice and a trailing completion, but not on an approval error', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    broadcast(sessionId, { type: 'content_delta', text: 'discard this' })
+    broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'generation failed' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(texts(chatId)).toContain('❌ generation failed'))
+
+    await text(chatId, 'Try again')
+    broadcast(sessionId, { type: 'content_delta', text: 'next ' })
+    broadcast(sessionId, { type: 'error', code: 'REJECTED', requestId: 'tool', permissionType: 'tool', message: 'approval rejected' })
+    broadcast(sessionId, { type: 'content_delta', text: 'answer' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(edits(chatId)).toContain('next answer'))
+    expect(edits(chatId)).toEqual(['next answer'])
+    expect(apiCalls.filter(call => call.method === 'deleteMessage' && call.payload.chat_id === chatId)).toHaveLength(1)
+    expect(store.get(String(chatId))?.sessionId).toBe(sessionId)
+  })
+
+  it('starts a new reply when both the final edit and its fallback were rejected', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const edit = spyOn(entry.bot.api, 'editMessageText').mockRejectedValueOnce(new Error('edit rejected'))
+    const send = spyOn(entry.bot.api, 'sendMessage').mockRejectedValueOnce(new Error('fallback rejected'))
+    try {
+      broadcast(sessionId, { type: 'content_delta', text: 'undelivered' })
+      broadcast(sessionId, { type: 'message_complete' })
+      await eventually(() => expect(send).toHaveBeenCalledTimes(1))
+    } finally {
+      edit.mockRestore()
+      send.mockRestore()
+    }
+    broadcast(sessionId, { type: 'content_delta', text: 'second reply' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(texts(chatId)).toEqual(['💭 思考中...', '▍', 'second reply']))
+  })
+
+  it('does not reuse a disconnected stream when reconnecting the same session', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    broadcast(sessionId, { type: 'content_delta', text: 'incomplete' })
+    for (const socket of sockets.get(sessionId) ?? []) socket.close(1000, 'fixture reconnect')
+    await eventually(() => expect(sockets.get(sessionId)?.size).toBe(0))
+    await text(chatId, 'Continue')
+    await eventually(() => expect(sockets.get(sessionId)?.size).toBe(1))
+    broadcast(sessionId, { type: 'content_delta', text: 'after reconnect' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(edits(chatId)).toHaveLength(1))
+    expect(edits(chatId)).toEqual(['after reconnect'])
+  })
+
+  it('only discards the current stream after /stop is sent and ignores trailing output until idle', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    broadcast(sessionId, { type: 'content_delta', text: 'preserved' })
+    const stop = spyOn(WsBridge.prototype, 'sendStopGeneration').mockReturnValueOnce(false)
+    try {
+      await text(chatId, '/stop')
+      expect(texts(chatId).at(-1)).toContain('停止信号发送失败')
+      broadcast(sessionId, { type: 'message_complete' })
+      await eventually(() => expect(edits(chatId)).toContain('preserved'))
+    } finally {
+      stop.mockRestore()
+    }
+
+    await text(chatId, 'Another reply')
+    broadcast(sessionId, { type: 'content_delta', text: 'cancel this' })
+    await eventually(() => expect(texts(chatId)).toContain('▍'))
+    await text(chatId, '/stop')
+    await eventually(() => expect(messages.some(item => item.sessionId === sessionId && item.message.type === 'stop_generation')).toBe(true))
+    broadcast(sessionId, { type: 'content_delta', text: 'late' })
+    broadcast(sessionId, { type: 'status', state: 'idle' })
+    broadcast(sessionId, { type: 'content_start', blockType: 'text' })
+    broadcast(sessionId, { type: 'content_delta', text: 'fresh' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(edits(chatId).length).toBeGreaterThan(1))
+    expect(edits(chatId)).toEqual(['preserved', 'fresh'])
+    expect(texts(chatId).filter(value => value === '▍')).toHaveLength(2)
+  })
+
+  it('cancels a pending thinking edit on /new without affecting the replacement conversation', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const pending = Promise.withResolvers<true>()
+    const edit = spyOn(entry.bot.api, 'editMessageText').mockImplementationOnce(() => pending.promise)
+    try {
+      broadcast(sessionId, { type: 'thinking', text: 'old preview' })
+      await eventually(() => expect(edit).toHaveBeenCalledTimes(1))
+      const signal = edit.mock.calls[0]![4]
+      await text(chatId, '/new')
+      const nextSession = store.get(String(chatId))!.sessionId
+      expect(nextSession).not.toBe(sessionId)
+      broadcast(nextSession, { type: 'status', state: 'thinking' })
+      broadcast(nextSession, { type: 'thinking', text: 'new preview' })
+      await eventually(() => expect(edits(chatId)).toContain('💭 new preview...'))
+      pending.resolve(true)
+      broadcast(nextSession, { type: 'content_delta', text: 'new result' })
+      broadcast(nextSession, { type: 'message_complete' })
+      await eventually(() => expect(edits(chatId)).toContain('new result'))
+      expect(signal?.aborted).toBe(true)
+      expect(edits(chatId)).toEqual(['💭 new preview...', 'new result'])
+    } finally {
+      pending.resolve(true)
+      edit.mockRestore()
+    }
   })
 
   it('offers text decisions for scoped runtime approvals that exceed Telegram callback limits', async () => {

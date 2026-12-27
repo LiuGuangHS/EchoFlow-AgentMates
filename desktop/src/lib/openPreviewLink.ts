@@ -1,5 +1,8 @@
 import { handlePreviewLink, isAbsoluteLocalPath, isRootedLocalPath } from './handlePreviewLink'
-import { getServerBaseUrl } from './desktopRuntime'
+import { getServerBaseUrl, isLoopbackHostname } from './desktopRuntime'
+import { isPublicAccessRuntime } from './publicAccessRuntime'
+import { connectionSignal } from '../api/connectionLifetime'
+import { useWorkbenchPreferences } from '../stores/workbenchPreferences'
 import { getDesktopHost } from './desktopHost'
 import { isWithinWorkDir } from './assistantOutputTargets'
 import { isWorkspaceDocumentFile, workspaceMediaKind } from './fileCapabilities'
@@ -8,7 +11,7 @@ import { sessionsApi } from '../api/sessions'
 import { workspaceOpen } from './workspace/openTarget'
 import { openLocalFileWithSystem, reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
 import { isWorkspaceFileMissing } from './workspaceFileStats'
-import type { PreviewLinkTarget } from './previewLinkRouter'
+import { classifyPreviewLink, type PreviewLinkTarget } from './previewLinkRouter'
 
 /**
  * Cheap, synchronous guess at whether the workspace preview can reach this document.
@@ -24,7 +27,7 @@ import type { PreviewLinkTarget } from './previewLinkRouter'
  * whatever form the model wrote (`/tmp/app/report.pdf`). Symlinked folders, registered
  * access roots and a workdir that has not loaded yet all look "outside" here. Only
  * the server, which resolves real paths, can settle those — see
- * {@link documentReachableOnServer}.
+ * the server probe in openPreviewLink.
  */
 function documentReachableInWorkspace(path: string, workDir: string | undefined): boolean {
   if (!isRootedLocalPath(path)) return !workDir || isWithinWorkDir(resolveAbsoluteOpenPath(path, workDir), workDir)
@@ -32,73 +35,93 @@ function documentReachableInWorkspace(path: string, workDir: string | undefined)
   return isWithinWorkDir(path, workDir)
 }
 
-/**
- * Ask the server whether it will serve this document in the workspace. It resolves
- * real paths and registered roots, so it answers what the string check above cannot;
- * a refusal (403) or an unreachable server means "keep it with the system app".
- */
-async function documentReachableOnServer(sessionId: string, path: string): Promise<boolean> {
+function isLocalServer(serverBaseUrl: string) {
+  if (isPublicAccessRuntime()) return false
   try {
-    await sessionsApi.getWorkspaceFile(sessionId, path)
-    return true
+    const url = new URL(serverBaseUrl)
+    return (url.protocol === 'http:' || url.protocol === 'https:') && isLoopbackHostname(url.hostname)
   } catch {
     return false
   }
 }
 
-/**
- * Route a clicked link the way the chat surface always has: a loopback URL opens
- * the workbench browser on the right, a workspace file opens its preview, and a
- * remote URL goes to the system browser.
- *
- * {@link handlePreviewLink} stays dependency-injected for testing; this is the
- * one place that binds it to the real stores, so the markdown body, the output
- * cards and the user prompt bubble cannot drift apart.
- *
- * Returns true when the link was handled (the caller should preventDefault).
- */
 export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boolean {
-  const currentWorkDir = () => useWorkspaceContentStore.getState().statusBySession[sessionId]?.workDir
-  const openSystemFile = (path: string) => {
-    const absolutePath = resolveAbsoluteOpenPath(path, currentWorkDir())
-    void openLocalFileWithSystem(absolutePath).catch(() => reportOpenFailure(absolutePath))
+  if (typeof href === 'string' && /^file:/i.test(href.trim())) {
+    try {
+      const url = new URL(href)
+      if (url.hostname || url.pathname.startsWith('//')) {
+        reportOpenFailure(url.pathname)
+        return true
+      }
+    } catch {
+      reportOpenFailure(href)
+      return true
+    }
+  }
+  const serverBaseUrl = getServerBaseUrl()
+  const signal = connectionSignal()
+  const { fileLinkAction } = useWorkbenchPreferences.getState()
+
+  async function openFile(path: string, preview?: () => string | null, checkDocument = false) {
+    const bridge = getDesktopHost().remoteHosts
+    const initial = bridge && (await bridge.request({ action: 'status' })).connection
+    if (signal.aborted) return
+    if (initial && initial.activeId !== 'local') return reportOpenFailure(path)
+
+    const missing = isWorkspaceFileMissing(sessionId, path)
+    const isMissing = typeof missing === 'boolean' ? missing : await missing
+    if (signal.aborted) return
+    if (isMissing) return reportOpenFailure(path)
+
+    const workDir = useWorkspaceContentStore.getState().statusBySession[sessionId]?.workDir
+    const allowSystem = fileLinkAction !== 'preview' && isLocalServer(serverBaseUrl)
+    let useSystem = !preview || (fileLinkAction === 'system' && allowSystem)
+    if (!useSystem && checkDocument && !documentReachableInWorkspace(path, workDir)) {
+      try {
+        const result = await sessionsApi.getWorkspaceFile(sessionId, path)
+        if (signal.aborted) return
+        if (result.state === 'missing' || result.state === 'error') return reportOpenFailure(path)
+      } catch {
+        useSystem = true
+      }
+    }
+
+    if (bridge && initial) {
+      const { connection } = await bridge.request({ action: 'status' })
+      if (connection.activeId !== 'local' || connection.generation !== initial.generation) return
+    }
+    if (signal.aborted) return
+    if (!useSystem && preview) {
+      const tab = preview()
+      if (tab === null) reportOpenFailure(path)
+      return
+    }
+
+    const absolutePath = resolveAbsoluteOpenPath(path, workDir)
+    if (!allowSystem || !isRootedLocalPath(absolutePath)) return reportOpenFailure(path)
+    await openLocalFileWithSystem(absolutePath)
+  }
+
+  function routeFile(path: string, preview?: () => string | null, checkDocument = false) {
+    if (!path.trim() || path.includes('\0') || /^[\\/]{2}/.test(path)) return reportOpenFailure(path)
+    void openFile(path, preview, checkDocument).catch(() => {
+      if (!signal.aborted) reportOpenFailure(path)
+    })
   }
 
   return handlePreviewLink(href, {
     sessionId,
-    serverBaseUrl: getServerBaseUrl(),
-    openBrowser: (id, url) => { workspaceOpen.browser(id, url) },
-    openFilePreview: (id, path, reveal) => {
-      const openInWorkspace = () => {
-        workspaceOpen.file(id, path, {
-          ...(reveal ? { line: reveal.line, ...(reveal.column ? { column: reveal.column } : {}) } : {}),
-        })
-      }
-      const route = () => {
-        if ((!isWorkspaceDocumentFile(path) && !workspaceMediaKind(path)) || documentReachableInWorkspace(path, currentWorkDir())) {
-          openInWorkspace()
-          return
-        }
-        void documentReachableOnServer(id, path).then((reachable) => {
-          if (reachable) openInWorkspace()
-          else openSystemFile(path)
-        })
-      }
-      // A file that is not there gets no tab announcing so; the click says it
-      // could not open the file, where the user is looking. A link the reply
-      // just verified answers from memory, so the tab still opens at once.
-      const missing = isWorkspaceFileMissing(id, path)
-      if (typeof missing === 'boolean') {
-        if (missing) reportOpenFailure(path)
-        else route()
-        return
-      }
-      void missing.then((isMissing) => {
-        if (isMissing) reportOpenFailure(path)
-        else route()
-      })
+    serverBaseUrl,
+    openBrowser: (id, url) => {
+      const { path } = classifyPreviewLink(href)
+      if (path) routeFile(path, () => workspaceOpen.browser(id, url))
+      else workspaceOpen.browser(id, url)
     },
-    openSystemFile,
+    openFilePreview: (id, path, reveal) => {
+      routeFile(path, () => workspaceOpen.file(id, path, reveal ?? {}),
+        isWorkspaceDocumentFile(path) || !!workspaceMediaKind(path))
+    },
+    openSystemFile: path => routeFile(path),
     openExternal: (url) => {
       void getDesktopHost().shell.open(url)
         .catch(() => window.open(url, '_blank'))

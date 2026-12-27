@@ -6,6 +6,7 @@
  * (HAHA_MARKET_DISABLE_PROVIDERS / HAHA_MARKET_BASE_CLAWHUB / HAHA_MARKET_BASE_SKILLHUB).
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   getNetworkProxyFetchOptions,
   loadNetworkSettings,
@@ -19,6 +20,11 @@ const DEFAULT_BASES: Record<MarketSource, string> = {
 }
 
 const REQUEST_TIMEOUT_MS = 10_000
+const installSignal = new AsyncLocalStorage<AbortSignal>()
+
+export function withMarketInstallSignal<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
+  return signal ? installSignal.run(signal, operation) : operation()
+}
 
 function responseTooLarge(
   source: MarketSource,
@@ -45,12 +51,17 @@ export async function readResponseTextWithLimit(
   if (!response.body) return { content: '', size: 0 }
 
   const reader = response.body.getReader()
+  const signal = installSignal.getStore()
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', cancel, { once: true })
   const decoder = new TextDecoder()
   const chunks: string[] = []
   let total = 0
   try {
     while (true) {
+      signal?.throwIfAborted()
       const { done, value } = await reader.read()
+      signal?.throwIfAborted()
       if (done) break
       total += value.byteLength
       if (total > maxBytes) {
@@ -62,6 +73,7 @@ export async function readResponseTextWithLimit(
     chunks.push(decoder.decode())
     return { content: chunks.join(''), size: total }
   } finally {
+    signal?.removeEventListener('abort', cancel)
     reader.releaseLock()
   }
 }
@@ -77,7 +89,7 @@ export function isProviderDisabled(source: MarketSource): boolean {
   return disabled.split(',').map((s) => s.trim()).includes(source)
 }
 
-async function fetchOnce(source: MarketSource, url: string): Promise<Response> {
+async function fetchOnce(url: string, signal?: AbortSignal): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
@@ -88,11 +100,12 @@ async function fetchOnce(source: MarketSource, url: string): Promise<Response> {
     } catch {
       // Proxy settings unavailable — fall back to a direct request.
     }
+    signal?.throwIfAborted()
     return await fetch(url, {
       headers: { Accept: 'application/json, text/plain, */*' },
       redirect: 'follow',
-      signal: controller.signal,
       ...proxyOptions,
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
     })
   } finally {
     clearTimeout(timer)
@@ -100,6 +113,8 @@ async function fetchOnce(source: MarketSource, url: string): Promise<Response> {
 }
 
 export async function providerFetch(source: MarketSource, url: string): Promise<Response> {
+  const signal = installSignal.getStore()
+  signal?.throwIfAborted()
   if (isProviderDisabled(source)) {
     const error = new MarketUpstreamError(source, MARKET_ERROR_CODES.upstreamError, `${source} provider disabled`)
     recordSourceFailure(source, error.message)
@@ -109,7 +124,11 @@ export async function providerFetch(source: MarketSource, url: string): Promise<
   let lastError: unknown
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetchOnce(source, url)
+      const res = await fetchOnce(url, signal)
+      if (signal?.aborted) {
+        void res.body?.cancel().catch(() => {})
+        signal.throwIfAborted()
+      }
       if (res.status === 429 || res.status >= 500) {
         lastError = new MarketUpstreamError(
           source,
@@ -121,6 +140,7 @@ export async function providerFetch(source: MarketSource, url: string): Promise<
       recordSourceSuccess(source)
       return res
     } catch (error) {
+      signal?.throwIfAborted()
       if (error instanceof MarketUpstreamError) {
         lastError = error
         continue

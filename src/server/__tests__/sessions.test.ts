@@ -4428,6 +4428,61 @@ describe('Sessions API', () => {
     expect(body.usage?.totalCacheCreationInputTokens).toBe(20)
   })
 
+  it('returns empty history pages before the first write and reads the first appended message', async () => {
+    const sessionId = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-first-message', sessionId, [])
+    await fs.truncate(file)
+    const endpoint = `${baseUrl}/api/sessions/${sessionId}/messages`
+    for (const mode of ['page', 'full']) {
+      const response = await fetch(`${endpoint}?mode=${mode}`, { signal: AbortSignal.timeout(3000) })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({
+        messages: [],
+        page: { historyComplete: true, hasMore: false, contextScanBytes: 0 },
+      })
+    }
+    await fs.appendFile(file, JSON.stringify(makeUserEntry('first message', crypto.randomUUID())) + '\n')
+    const response = await fetch(endpoint)
+    expect(response.status).toBe(200)
+    expect((await response.json() as { messages: unknown[] }).messages).toHaveLength(1)
+  })
+
+  it.each([
+    ['claude-fable-5-2', 'standard', 48.2],
+    ['us.anthropic.claude-fable-5-2-v1:0', 'fast', 96.4],
+  ] as const)('prices Fable 5.2 transcript usage for %s in %s mode', async (model, speed, totalCostUSD) => {
+    const workDir = await fs.mkdtemp(path.join(tmpDir, 'api-session-fable-52-'))
+    const sessionId = '11111111-2222-3333-4444-555555555556'
+    const projectDir = '-tmp-api-session-fable-52'
+    const usage = {
+      speed,
+      input_tokens: 1_000_000,
+      output_tokens: 1_000_000,
+      cache_read_input_tokens: 1_000_000,
+    }
+    const assistant = makeAssistantEntry('fable reply', crypto.randomUUID(), usage)
+    assistant.message = {
+      ...(assistant.message as Record<string, unknown>),
+      model,
+    }
+    await writeSessionFile(projectDir, sessionId, [
+      makeSessionMetaEntry(workDir),
+      makeUserEntry('price fable', crypto.randomUUID()),
+      assistant,
+    ])
+
+    const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=0`)
+    expect(response.status).toBe(200)
+    const body = await response.json() as { usage?: unknown }
+    expect(body.usage).toMatchObject({
+      totalCostUSD,
+      hasUnknownModelCost: false,
+      totalInputTokens: 1_000_000,
+      totalOutputTokens: 1_000_000,
+      totalCacheReadInputTokens: 1_000_000,
+    })
+  })
+
   it('counts the final usage of a reply whose first content-block line carried zero output', async () => {
     const workDir = await fs.mkdtemp(path.join(tmpDir, 'api-session-usage-zero-first-'))
     const sessionId = '33333333-4444-5555-6666-777777777777'

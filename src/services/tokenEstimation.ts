@@ -24,7 +24,7 @@ import {
 } from '../utils/model/model.js'
 import { jsonStringify } from '../utils/slowOperations.js'
 import { isToolReferenceBlock } from '../utils/toolSearch.js'
-import { getAPIMetadata, getExtraBodyParams } from './api/claude.js'
+import { getAPIMetadata, getAPIRequestIdentity, getExtraBodyParams } from './api/claude.js'
 import { getAnthropicClient } from './api/client.js'
 import { withTokenCountVCR } from './vcr.js'
 
@@ -159,6 +159,7 @@ export async function countMessagesTokensWithAPI(
         })
       }
 
+      const identity = getAPIRequestIdentity(model)
       const anthropic = await getAnthropicClient({
         maxRetries: 1,
         model,
@@ -185,7 +186,7 @@ export async function countMessagesTokensWithAPI(
             budget_tokens: TOKEN_COUNT_THINKING_BUDGET,
           },
         }),
-      })
+      }, { headers: identity.headers })
 
       if (typeof response.input_tokens !== 'number') {
         // Vertex client throws
@@ -329,6 +330,7 @@ export async function countTokensViaHaikuFallback(
     isVertexGlobalEndpoint || isBedrockWithThinking || isVertexWithThinking
       ? getDefaultSonnetModel()
       : getSmallFastModel()
+  const identity = getAPIRequestIdentity(model)
   const anthropic = await getAnthropicClient({
     maxRetries: 1,
     model,
@@ -359,7 +361,7 @@ export async function countTokensViaHaikuFallback(
     messages: messagesToSend,
     tools: tools.length > 0 ? tools : undefined,
     ...(filteredBetas.length > 0 && { betas: filteredBetas }),
-    metadata: getAPIMetadata(),
+    metadata: getAPIMetadata(identity),
     ...getExtraBodyParams(),
     // Enable thinking if messages contain thinking blocks
     ...(containsThinking && {
@@ -368,7 +370,7 @@ export async function countTokensViaHaikuFallback(
         budget_tokens: TOKEN_COUNT_THINKING_BUDGET,
       },
     }),
-  })
+  }, { headers: identity.headers })
 
   const usage = response.usage
   const inputTokens = usage.input_tokens

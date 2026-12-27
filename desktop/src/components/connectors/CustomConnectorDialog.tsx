@@ -9,10 +9,11 @@ import { useSessionStore } from '@/stores/sessionStore'
 import type { ConnectorAuthMode, CustomConnector } from '@/types/connector'
 import { customConnectorDefinition } from '../../../../src/services/connectors/customConnector'
 
-export function ConnectorAuthSelect({ value, onChange, disabled }: {
+export function ConnectorAuthSelect({ value, onChange, disabled, allowOAuth = true }: {
   value: ConnectorAuthMode
   onChange: (value: ConnectorAuthMode) => void
   disabled?: boolean
+  allowOAuth?: boolean
 }) {
   const t = useTranslation()
   return (
@@ -23,7 +24,7 @@ export function ConnectorAuthSelect({ value, onChange, disabled }: {
       onChange={onChange}
       disabled={disabled}
       options={[
-        { value: 'oauth', label: 'OAuth' },
+        ...(allowOAuth ? [{ value: 'oauth' as const, label: 'OAuth' }] : []),
         { value: 'api-key', label: t('settings.providers.apiKey') + ' (Bearer)' },
         { value: 'none', label: t('connectors.custom.none') },
       ]}
@@ -82,10 +83,18 @@ export function CustomConnectorDialog({ onClose, onPrepared }: {
           error={name && endpoint && !definition ? t('connectors.custom.invalid') : undefined}
         />
         <SelectField<CustomConnector['transport']>
-          size="md" label={t('settings.mcp.form.transport')} value={transport} onChange={setTransport}
-          options={[{ value: 'http', label: t('settings.mcp.transport.http') }, { value: 'sse', label: 'SSE' }]}
+          size="md" label={t('settings.mcp.form.transport')} value={transport} onChange={next => {
+            setTransport(next)
+            if (next === 'json' && authMode === 'oauth') setAuthMode('none')
+          }}
+          options={[
+            { value: 'http', label: t('settings.mcp.transport.http') },
+            { value: 'sse', label: 'SSE' },
+            { value: 'json', label: t('connectors.custom.json') },
+          ]}
+          hint={transport === 'json' ? t('connectors.custom.jsonHint') : undefined}
         />
-        <ConnectorAuthSelect value={authMode} onChange={setAuthMode} />
+        <ConnectorAuthSelect value={authMode} onChange={setAuthMode} allowOAuth={transport !== 'json'} />
         {failed && <p role="alert" className="text-sm text-[var(--color-error)]">{t('connectors.loadFailed')}</p>}
       </fieldset>
     </Modal>

@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { buildModelsUrlCandidates, fetchProviderModels } from './providerModelCatalog.js'
+import { PROVIDER_PRESETS } from '../config/providerPresets.js'
 import { deleteEnvWithLegacy, legacyEnvName } from '../../shared/brandCompatibility.js'
 
 const OPENROUTER_OFFLINE_FIXTURE = {
@@ -354,6 +355,19 @@ describe('fetchProviderModels', () => {
       ],
       endpoint: 'https://api.example.com/v1/models',
     })
+  })
+
+  test('discovers namespaced models using the bundled OpenRouter endpoint and bearer header', async () => {
+    const preset = PROVIDER_PRESETS.find(item => item.id === 'openrouter')!
+    const id = preset.defaultModels.main
+    stubFetchSequence([() => jsonResponse({ data: [{ id }] })])
+    const result = await fetchProviderModels({
+      presetId: preset.id, baseUrl: preset.baseUrl, apiKey: 'fake-router-key',
+    })
+    expect(result).toMatchObject({ ok: true, models: [{ id }], endpoint: 'https://openrouter.ai/api/v1/models' })
+    expect(calls).toHaveLength(1)
+    expect(authHeaderOf(calls[0])).toBe('Bearer fake-router-key')
+    expect(new Headers(calls[0].init?.headers).has('x-api-key')).toBe(false)
   })
 
   test('keeps the author/slug namespace of an OpenRouter-shaped custom fixture', async () => {

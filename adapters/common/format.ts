@@ -42,31 +42,8 @@ const IM_HELP_LINES = [
 
 /** Split text into chunks that fit within a character limit, respecting paragraph/sentence boundaries. */
 export function splitMessage(text: string, limit: number): string[] {
-  if (text.length <= limit) return [text]
-
-  const chunks: string[] = []
-  let remaining = text
-
-  while (remaining.length > 0) {
-    if (remaining.length <= limit) {
-      chunks.push(remaining)
-      break
-    }
-
-    let splitAt = remaining.lastIndexOf('\n\n', limit)
-    if (splitAt <= 0) splitAt = remaining.lastIndexOf('\n', limit)
-    if (splitAt <= 0) splitAt = remaining.lastIndexOf('. ', limit)
-    if (splitAt <= 0) splitAt = remaining.lastIndexOf(' ', limit)
-    if (splitAt <= 0) splitAt = limit
-
-    // Include the delimiter for paragraph/sentence breaks
-    if (remaining[splitAt] === '\n' || remaining[splitAt] === '.') splitAt += 1
-
-    chunks.push(remaining.slice(0, splitAt).trimEnd())
-    remaining = remaining.slice(splitAt).trimStart()
-  }
-
-  return chunks
+  if (!(limit > 0) || text.length <= limit) return [text]
+  return splitChunks(text, Math.floor(limit), 'utf16')
 }
 
 const utf8Encoder = new TextEncoder()
@@ -85,46 +62,50 @@ export function utf8Length(text: string): number {
  * at a code-point boundary rather than mid-sequence.
  */
 export function splitMessageByBytes(text: string, maxBytes: number): string[] {
-  if (maxBytes <= 0) return [text]
-  if (utf8Length(text) <= maxBytes) return [text]
+  if (!(maxBytes > 0) || (text.length <= maxBytes && utf8Length(text) <= maxBytes)) return [text]
+  return splitChunks(text, Math.floor(maxBytes), 'utf8').filter(chunk => chunk.length > 0)
+}
 
+type ChunkEncoding = 'utf16' | 'utf8'
+
+function splitChunks(text: string, limit: number, encoding: ChunkEncoding): string[] {
+  const buffer = encoding === 'utf8' ? new Uint8Array(limit) : undefined
   const chunks: string[] = []
-  let remaining = text
+  let start = 0
 
-  while (remaining.length > 0) {
-    if (utf8Length(remaining) <= maxBytes) {
-      chunks.push(remaining)
+  while (start < text.length) {
+    const window = text.slice(start, start + limit + '\n\n'.length)
+    let end = buffer ? utf8Encoder.encodeInto(window, buffer).read : Math.min(window.length, limit)
+    if (end === window.length) {
+      chunks.push(window)
       break
     }
 
-    // Walk back from an upper-bound character index until the slice fits.
-    let end = Math.min(remaining.length, maxBytes)
-    while (end > 0 && utf8Length(remaining.slice(0, end)) > maxBytes) {
-      end -= 1
-    }
-    if (end <= 0) end = 1
-
-    const window = remaining.slice(0, end)
-    let splitAt = window.lastIndexOf('\n\n')
-    if (splitAt <= 0) splitAt = window.lastIndexOf('\n')
-    if (splitAt <= 0) splitAt = window.lastIndexOf(' ')
-    if (splitAt <= 0) splitAt = end
-
-    // Never split inside a surrogate pair — that produces invalid UTF-8.
-    if (splitAt < remaining.length && isLowSurrogate(remaining.charCodeAt(splitAt))) {
-      splitAt -= 1
-    }
-    if (splitAt <= 0) splitAt = end
-
-    chunks.push(remaining.slice(0, splitAt).trimEnd())
-    remaining = remaining.slice(splitAt).trimStart()
+    if (!buffer && end > 0 && window.codePointAt(end - 1)! > 0xffff) end -= 1
+    const splitAt = preferredSplitAt(window, end, encoding)
+    chunks.push(window.slice(0, splitAt).trimEnd())
+    start += splitAt
+    while (start < text.length && /\s/.test(text[start]!)) start += 1
   }
 
-  return chunks.filter((chunk) => chunk.length > 0)
+  return chunks
 }
 
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff
+function preferredSplitAt(window: string, end: number, encoding: ChunkEncoding): number {
+  if (end === 0) return window.codePointAt(0)! > 0xffff ? 2 : 1
+
+  const text = encoding === 'utf8' ? window.slice(0, end) : window
+  let splitAt = text.lastIndexOf('\n\n', end)
+  if (splitAt <= 0) splitAt = text.lastIndexOf('\n', end)
+  if (splitAt > 0) return splitAt
+
+  if (encoding === 'utf16') {
+    const sentence = text.lastIndexOf('. ', end - 1)
+    if (sentence > 0) return sentence + 1
+  }
+
+  const space = text.lastIndexOf(' ', end)
+  return space > 0 ? space : end
 }
 
 type MarkdownTable = {

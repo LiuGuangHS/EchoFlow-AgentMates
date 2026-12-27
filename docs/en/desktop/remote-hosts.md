@@ -1,15 +1,15 @@
 ---
 title: Remote hosts
 nav_title: Remote hosts
-description: Share one computer with another desktop app, pair and switch to its workspace, and sync settings or sign in to model providers.
+description: Connect a desktop to a shared computer or standalone Linux server and grant access to provider sign-in, skills, MCP and messaging per device.
 order: 10
 ---
 
 # Remote hosts
 
-**Remote hosts** lets one computer's EchoFlow AgentMates desktop app operate EchoFlow AgentMates on another computer. Tasks, files, and commands run on the host computer; the connecting computer displays the remote workspace and forwards your input.
+The desktop app can connect to another computer running EchoFlow or to a [standalone Linux server](./standalone.md). Tasks, commands and file operations run on the selected host. For a phone or web browser, see [Phone connection](./remote.md).
 
-It uses the same remote entry point as **Mobile connection** (a Cloudflare tunnel, a local restricted gateway, and per-device pairing), but it is built for another desktop app rather than a phone browser or mobile app.
+This guide includes features in development. Available controls depend on the client and host versions. Pair first, then grant access as needed.
 
 ## What it can and cannot do
 
@@ -19,99 +19,101 @@ It uses the same remote entry point as **Mobile connection** (a Cloudflare tunne
 | Pairing and host list | Save multiple hosts, rename or remove them, and switch between a host and This computer |
 | Sync to host | Preview and manually select model providers, skills, MCP servers, and general settings to copy |
 | Sign in to model providers | Claude, ChatGPT, Grok, and DeepSeek; tokens are exchanged and stored on the remote host |
-| Messaging services | Check remote adapter status and restart messaging services (desktop-managed host server only) |
-| Remote browser view | View the host's browser activity inside the remote session and take over clicks and typing |
-| Not supported remotely | Editing IM platform settings, toggling Browser Use, sending desktop Computer Use input, or pairing over plain `http://` LAN URLs |
+| Messaging services | Check status and use available reconnect or restart actions on a desktop-managed host or a standalone server started with `--im` |
+| Remote browser view | Watch and take over tabs. The host can separately authorize the browser toggle |
+| Access limits | Configure messaging accounts, project access and the target browser on the host. Desktop pairing requires HTTPS. Remote desktop mouse and keyboard input is blocked |
 
 ## Prerequisites and network requirements
 
-Install EchoFlow AgentMates desktop on both computers. To make one computer reachable as the **host**, on that computer:
+Install the desktop app on the connecting computer. Keep the host running, online and awake. A desktop host can prevent sleep during tasks under **Settings → General**. See [Remote access](./remote.md) for details.
 
-1. Keep it powered on, online, and running EchoFlow AgentMates.
-2. Open **Settings → Mobile connection → Remote access** and turn on Cloudflare until the status reads **Connection ready**.
-3. Use **Quick Tunnel** for temporary testing or a **Named Tunnel** (your own domain) for a stable address. Whether the computer stays awake during remote work depends on **Settings → General → Prevent sleep**, which is off by default.
-
-Desktop remote pairing only accepts HTTPS links shaped like `https://<host>/remote#pair=<one-time-code>`, served through the local restricted gateway (bound to `127.0.0.1`, port `17463` by default) rather than the main server port (`3456` by default). Use the public URL shown on the Mobile connection page or an HTTPS reverse proxy pointed at the gateway; do not expose the main server port directly or turn a LAN `http://192.168.x.x` address into a pairing link.
+Desktop pairing accepts only `https://<host>/remote#pair=<one-time-code>`. Point the Cloudflare tunnel or your HTTPS reverse proxy to the restricted gateway (default `127.0.0.1:17463`). Keep the main service port (default `3456`) local. HTTP links for LAN browser access cannot pair a desktop.
 
 ## Step 1: Create a pairing link on the host
 
-On the host computer:
+On a **desktop host**, switch to This computer and open **Settings → Remote hosts → Share this computer**. You can also use **Settings → Phone connection → Away from home**.
 
-1. Open **Settings → Mobile connection** and choose **Remote access**.
-2. Confirm Cloudflare shows **Connection ready**.
-3. Select **Copy** in the pairing QR area (or copy the full pairing link shown on the page) and send it over a trusted channel. The link looks like `https://<host>/remote#pair=<one-time-code>`.
+:::steps
+1. Choose **Quick connection** for temporary use. For a stable address, [configure a fixed domain](./remote.md) with a Cloudflare tunnel.
+2. For a fixed domain, you can enter the public HTTPS origin under **Share this computer**. Leave the field blank for automatic discovery. If verification fails, check the domain and the tunnel's Service URL against the local gateway.
+3. Enable the connection. Once the endpoint is verified, click **Copy pairing link** next to the QR code.
+:::
+
+For a **standalone server**, run [`pair` on the server](./standalone.md).
 
 The pairing code is valid for **5 minutes and can be used only once**. It shares the same pairing material as the QR code. Do not post the link in public chats or issues.
 
 ## Step 2: Pair and switch from the other computer
 
-On the client computer (the one connecting in):
+:::steps
+1. Open **Settings → Remote hosts** on the client. Enter a **Host name**, paste the full pairing link and click **Request pairing**.
+2. On a desktop host, check the device name under **Share this computer** or **Phone connection** and click **Approve**. On a standalone server, use `status` to find the pending request, then `approve ID` or `reject ID` with the request ID.
+3. After pairing, click **Switch hosts**. Verify the name and address at the top before opening a session. You can use **Manage hosts** or **Return to this computer** at any time.
+:::
 
-1. Open **Settings → Remote hosts** (中文界面为「设置 → 远程主机」).
-2. Paste the full `https://…/remote#pair=…` link into **Pairing link** and submit.
-3. On the **host computer**, open **Settings → Mobile connection** and click **Approve** on the pending device request. The same person can do both steps.
-4. Once paired, the host is saved in your list. Click **Switch** to open its workspace. A top bar provides **Manage hosts** and **Return to this computer**.
+Device credentials last **30 days** by default. Pair again after expiry or revocation. The client saves credentials in secure system storage. If you see **This session only**, you will need to pair again after quitting the app.
 
-After pairing, the device credential lasts **30 days**. When it expires or is revoked on the host, pair again. The credential is encrypted with the operating system's secure storage on the client. On Linux systems that only offer an unencrypted `basic_text` keyring backend, the app refuses to save it and reports that pairing details could not be saved securely.
-
-Pairing does not switch automatically; click Switch yourself. Switching to a remote host does **not** stop a local server that is already running. On a cold start, the local server is not launched when the previously active target was remote and local phone-tunnel auto-start is off.
+Switching hosts keeps running local tasks and services active. If you quit while connected to a remote host and local phone-tunnel auto-start is off, the app connects directly to the remote host on the next cold start. Renaming changes only the display name. If the address changes, pair with a new link and switch manually.
 
 ## Permissions for paired devices
 
-With the host set to **This computer**, open **Settings → Remote hosts** and find **Paired device permissions**. Each paired device has three independent switches:
+Connect the desktop client once. On a desktop host, open **Settings → Remote hosts → Paired device permissions** and check the device name and ID. On a standalone server, use `standalone grants` locally to identify active devices and follow the [permission table](./standalone.md).
 
-- **Sign in to a provider** (`login`): allow remote provider sign-in from **Manage hosts**.
-- **Restart messaging services** (`im`): allow viewing adapter status and restarting messaging services.
-- **Sync extensions** (`extensions`): allow syncing skills and MCP servers. Without it, skills and MCP items show as unavailable to sync.
+- **Sign in to a provider** (`login`) allows provider sign-in on the host.
+- **Restart messaging services** (`im`) allows viewing and managing configured channels.
+- **Sync extensions** (`extensions`) allows transfer of skills and restricted MCP configurations.
 
-These three grants live **in memory on the host service**. When the host server stops or restarts, every device's grants reset and must be turned on again. Revoking a device token closes its active connections and aborts its running operations.
+Grant each permission separately as needed after pairing. **Restarting the host service clears all grants.** Reconnect after changing grants to refresh available actions. Revoking a device closes its active connections. The host authorizes browser toggles separately under [Browser Use](./settings.md).
 
 ## Sync local settings to a remote host
 
-Once connected to a remote host, click **Manage hosts** at the top and find **Sync**:
-
-1. Check the destination host name (the page reminds you to verify the destination before copying).
-2. Click **Select** to build a preview, choose the items you want, and click **Sync selected items**.
-3. Grant the client device the needed permissions on the **host computer** under **Settings → Remote hosts → Paired device permissions** first. Skills and MCP require **Sync extensions**.
-
-Sync runs only when you trigger it, and entries with the same name on the destination are kept. Item limits:
+On the client, open **Manage hosts → Sync selected items → Select**. Verify the destination and preview. Check ordinary entries and click **Sync selected items**. Matching names on the host are preserved by default. Selecting a third-party provider copies its API key to the host, so verify that you trust the destination.
 
 | Type | What can sync | Skipped or shown as "Sync unavailable for this item" |
 |---|---|---|
 | Model providers | Third-party providers with an explicit API key and a public `https://` base URL | Official OAuth accounts, Ollama / LM Studio, Magpie, EchoFlow built-in providers, private or loopback URLs, and `http://` URLs |
-| Skills | In `~/.claude/skills`: single `SKILL.md` files up to 512 KB, or market skills with `.market-meta.json` (reinstalled from source on the host) | Skill folders containing scripts or extra files; missing **Sync extensions** permission |
-| MCP servers | Remote HTTP/SSE with plain `url` only; STDIO with `command` + `args` only (arguments limited to `npx`, `bunx`, or `uvx` plus one package name), with the command present on the host | Configs with `headersHelper` or custom `env` variables; missing command on the host or missing permission |
+| Skills | Batch sync a single `SKILL.md` (up to 512 KiB). The host reinstalls market skills from their source. Confirm directories with scripts or attachments separately | Missing extension access, linked files or oversized directories |
+| MCP servers | Preflight restricted user-level STDIO commands or HTTP/SSE servers on public HTTPS endpoints | Tokens, authentication headers, `headersHelper`, private endpoints or unsupported arguments and environment variables |
 | General settings | Interface language, output style, message send behavior, thinking toggle, workflow keyword trigger, and auto-question | Default permission mode, effort level, and default working directory are not synced |
 
-Skills with extra files and MCP entries with custom headers or environment variables **cannot be force-synced**; set them up manually on the host. Providers with matching names are treated as conflicts and skipped.
+### Sync a skill directory
+
+Check the skill name, review the scripts and attachments, then click **Sync skill**. The directory needs a nonempty `SKILL.md` at its root. Limits are 256 files and subdirectories combined and 4 MiB of file contents. If names conflict, compare versions before choosing **Replace remote version**. After an interruption, **Retry** checks progress first. Select the skill again after a version change or a canceled replacement. While access and versions still match, **Roll back** restores the version you replaced.
+
+### Preflight an MCP configuration
+
+**Run preflight** sends the restricted configuration to the host and runs the command or connects to the service there. STDIO permits selected non-sensitive environment variables such as `LANG` and `LOG_LEVEL`. HTTP/SSE permits specific `Accept-Language` values. Set up any credentials directly on the destination host.
+
+Check the command, dependencies, network and connection results. After the checks pass, add the configuration. For a conflict, review the changed fields before confirming **Replace configuration**. Run preflight again if confirmation expires or the configuration changes. Within 15 minutes, **Undo sync** can restore the previous configuration or remove an addition while access and versions still match.
 
 ## Sign in to model providers on the remote host
 
-You do not need to copy login tokens from your local machine:
+:::steps
+1. Grant the client `login` access. Connect and open **Manage hosts → Sign in to a provider**, or use **Settings → Model Settings → Sign in to a provider** in the remote workspace.
+2. Choose Claude, ChatGPT, Grok or DeepSeek. Click **Sign in to a provider** and authorize in the client browser. Keep the panel open until the result appears. The client receives the callback and the host exchanges and stores the token.
+3. To open a browser yourself, choose **Sign in manually** and copy the authorization link. If the browser cannot return automatically, paste the full callback URL or `code#state` from this attempt and press Enter.
+:::
 
-1. On the host computer, turn on **Sign in to a provider** for this device under **Paired device permissions**.
-2. On the client, click **Manage hosts** and start sign-in under **Sign in to a provider** for Claude, ChatGPT, Grok, or DeepSeek.
-3. Your local browser opens the provider's authorization page. Localhost callback capture on the client (port `1455` for OpenAI, a random port for others) forwards the result to the host, and the **host computer** exchanges and stores the token.
+If the browser runs on a third computer, you can run `ssh -N -L PORT:127.0.0.1:PORT user@desktop` there before opening the link. Use the port shown in the panel in both places. Here `desktop` is the desktop client that started sign-in. Close the tunnel when done.
 
-Token exchange uses the host computer's network proxy settings. There is no "copy authorization URL" or manual callback-code input here. If the host network blocks the provider's token endpoint, configure a proxy on the host under **Settings → Network** and retry.
+If the callback is rejected, check that it belongs to the current attempt. Start again after cancellation or expiry. The token exchange uses the host's network settings. If the outcome is unclear, check sign-in status on the host before retrying.
 
 ## Remote messaging and browser control
 
-- **Messaging services**: under **Manage hosts → Messaging services**, **View status** and **Restart messaging services** require the `im` permission. They work only when the remote server is managed as a sidecar by the desktop app; a standalone command-line server does not expose these controls. Bind bot accounts and configure project allowlists on the host computer itself.
-- **Browser view**: when a remote session uses the browser, the remote workspace shows the browser frame stream and lets you take over clicks, scrolling, keys, text input, and navigation. The Browser Use enable switch and target browser can only be changed on the host computer under **Settings → Browser Use**.
-- **Computer Use**: the remote link only exposes global enabled state, grant flags, and the system permission card. It does not accept remote mouse or keyboard actions.
+Click **Status** under **Manage hosts → Messaging services** to see available channels. On a standalone server, [enable messaging](./standalone.md) first. Manage accounts, credentials and project access on the host itself.
+
+- On supported standalone servers, checking status reveals **Reconnect … only** for each configured platform. Choose the affected platform to keep the others running. If the result is unclear, refresh status and wait for the platform to come online. If remote controls offer only a group restart, check the desktop host's local [WeChat settings](../im/wechat.md) for a separate reconnect action.
+- **Restart messaging services** restarts the whole group. On standalone servers offering **Restart selected only**, unselected platforms stop. The selection applies only to this run.
+- **Browser view** lets you watch, take over and return tabs. The host can authorize a device to toggle an approved browser. Choose the target browser locally on the host. See [Workspace](./workspace.md) for live windows and connection recovery.
 
 ## Troubleshooting
 
 | Message or symptom | Cause and fix |
 |---|---|
-| Pairing expired or link rejected | Pairing codes last 5 minutes and work once. Copy a fresh pairing link from the host's Mobile connection page and approve it there |
-| Offline / check network and host status | Check client connectivity and confirm the host is online with Cloudflare showing Connection ready. A rebuilt Quick Tunnel has a new domain and needs a new link |
-| Incompatible host protocol | App versions differ too much. Update both computers to a current release |
-| Could not save pairing details securely | The system keyring is unavailable or unencrypted (common on minimal Linux sessions). Configure and unlock GNOME Keyring or KWallet, then retry |
-| Skills or MCP show "Sync unavailable for this item" | **Sync extensions** is off on the host, or the item exceeds the sync limits in the table above |
-| A paired device suddenly cannot sync or restart messaging | Restarting the host service clears in-memory grants. Turn them back on under **Settings → Remote hosts** on the host |
-| Host never receives a pairing approval prompt | Make sure the client pasted the complete `https://…/remote#pair=…` link, and approve on the host's **Mobile connection** page |
-| Remote edits to IM or Browser Use settings fail or return 403 | Both settings pages accept changes from the local desktop only. Change them on the host computer itself |
+| Link invalid or no approval request | Generate a fresh link and paste it in full, including `/remote#pair=…`. Check **Share this computer** on a desktop or `status` on a server |
+| Cannot connect | Check that the host is online, the HTTPS certificate matches and the proxy forwards WebSockets. Pair again if a quick connection changes domain |
+| Incompatible host protocol | Check both versions and use a client and host with compatible protocols |
+| Could not save pairing details securely | Configure or unlock the system keyring, such as GNOME Keyring or KWallet, then pair again |
+| Missing sign-in, sync or messaging controls | Check the device credential, host support and permissions, then reconnect. Check skill and MCP limits as well |
 
 For remote entry security details, see [Phone and IM relay](./remote.md) and [Troubleshoot by symptom](../start/troubleshooting.md).

@@ -211,6 +211,122 @@ test('a failed launch can be cancelled, which removes a team no member joined', 
   expect(notices).toEqual(['removed'])
 })
 
+test('interrupted end reserves one normalized receipt and rejects conflicting requests before cleanup', async () => {
+  let attempts = 0
+  const notices: string[] = []
+  const runtime = {
+    validate: async (item: TeamPlanRecord) => item,
+    launch: async () => { throw Object.assign(new Error('interrupted'), { executionStarted: true }) },
+    stop: async () => {},
+    end: async () => ++attempts === 2,
+    notifyLeader: async (_plan: TeamPlanRecord, kind: string) => { notices.push(kind) },
+  }
+  const service = new TeamPlanService(runtime)
+  await service.approve('review', identity(await ready(), 'approved'))
+  const interrupted = await settle('interrupted')
+  const action = { ...identity(interrupted, 'finish'), feedback: 'original' }
+  await expect(service.action('review', 'end', { ...action, requestId: ' approved ' })).rejects.toMatchObject({ status: 409 })
+  await expect(service.action('review', 'end', { ...action, requestId: ' ' })).rejects.toMatchObject({ status: 400 })
+  expect(await readTeamPlan('review')).toEqual(interrupted)
+  expect(attempts).toBe(0)
+  await expect(service.action('review', 'end', { ...action, requestId: ' finish ' })).rejects.toThrow('not confirmed')
+  const pending = (await readTeamPlan('review'))!
+  expect(pending).toMatchObject({
+    state: 'interrupted', revision: interrupted.revision + 1, pendingEnd: { ...action, version: 1 },
+    requestHistory: [{ operation: 'approve' }, {
+      requestId: 'finish', operation: 'end', state: 'interrupted', revision: interrupted.revision + 1,
+    }],
+  })
+  expect(notices).toEqual([])
+  const cold = new TeamPlanService(runtime)
+  for (const change of [{ feedback: 'changed' }, { requestId: 'other' }, { expectedRevision: pending.revision }]) {
+    await expect(cold.action('review', 'end', { ...action, ...change })).rejects.toMatchObject({ status: 409 })
+  }
+  await expect(cold.action('review', 'cancel', identity(pending, 'finish'))).rejects.toThrow('conflicts')
+  expect(await readTeamPlan('review')).toEqual(pending)
+  const result = await cold.action('review', 'end', action)
+  expect(result.state).toBe('cancelled')
+  expect(result.revision).toBe(pending.revision)
+  expect(result.requestHistory).toEqual(pending.requestHistory)
+  expect(attempts).toBe(2)
+  expect(notices).toEqual(['ended'])
+})
+
+test('interrupted end replays a mainline cancelled receipt without repeating cleanup or notification', async () => {
+  const plan = await ready()
+  const interrupted = await teamPlanStore.mutateTeamPlan('review', identity(plan), current => ({ ...current, state: 'interrupted' }))
+  const action = { ...identity(interrupted, 'finish'), feedback: 'done' }
+  const { plan: cancelled } = await teamPlanStore.mutateTeamPlanWithReceipt('review', action, current => ({
+    ...current, state: 'cancelled', feedback: action.feedback,
+  }), { operation: 'end', requestId: action.requestId, feedback: action.feedback })
+  const effects: string[] = []
+  const service = new TeamPlanService({
+    validate: async item => item, launch: async () => ({ memberIds: {} }), stop: async () => {},
+    end: async () => { effects.push('cleanup'); return true },
+    notifyLeader: async () => { effects.push('notify') },
+  })
+  expect(await service.action('review', 'end', action)).toEqual(cancelled)
+  await expect(service.action('review', 'end', { ...action, feedback: 'other' })).rejects.toMatchObject({ status: 409 })
+  await expect(service.action('review', 'end', { ...action, requestId: 'other' })).rejects.toMatchObject({ status: 409 })
+  expect(effects).toEqual([])
+  expect(await readTeamPlan('review')).toEqual(cancelled)
+})
+
+test('interrupted end accepts a legacy pending intent but refuses a conflicting durable receipt', async () => {
+  const plan = await ready()
+  const action = identity(plan, 'end')
+  const pending = await teamPlanStore.mutateTeamPlan('review', action, current => ({
+    ...current, state: 'interrupted', pendingEnd: { ...action, version: 1 },
+  }))
+  const service = new TeamPlanService({
+    validate: async item => item, launch: async () => ({ memberIds: {} }), stop: async () => {},
+    end: async () => true,
+  })
+  expect((await service.action('review', 'end', action)).state).toBe('cancelled')
+  const next = identity(pending, 'different')
+  await teamPlanStore.mutateTeamPlanWithReceipt('review', next, current => ({
+    ...current, pendingEnd: { ...next, version: 1 },
+  }), { operation: 'end', requestId: next.requestId, feedback: 'not the pending feedback' })
+  await expect(service.action('review', 'end', next)).rejects.toMatchObject({ status: 409 })
+})
+
+test('interrupted end rejects concurrent cleanup and a replacement plan after an unconfirmed stop', async () => {
+  const { mutateTeamPlan } = teamPlanStore
+  const plan = await ready()
+  const interrupted = await mutateTeamPlan('review', identity(plan), current => ({ ...current, state: 'interrupted' }))
+  const action = identity(interrupted)
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<boolean>()
+  let attempts = 0
+  const runtime = {
+    validate: async (item: TeamPlanRecord) => item,
+    launch: async () => ({ memberIds: {} }),
+    stop: async () => {},
+    end: async () => {
+      attempts++
+      entered.resolve()
+      return release.promise
+    },
+  }
+  const service = new TeamPlanService(runtime)
+  const ending = service.action('review', 'end', action)
+  await entered.promise
+  try {
+    await expect(service.action('review', 'end', action)).rejects.toThrow('already in progress')
+  } finally {
+    release.resolve(false)
+  }
+  await expect(ending).rejects.toThrow('not confirmed')
+  const pending = (await readTeamPlan('review'))!
+  expect(pending.state).toBe('interrupted')
+  await expect(service.action('review', 'cancel', identity(pending, 'cancel'))).rejects.toThrow('cleanup is pending')
+  await writeTeamFileAsync('review', { name: 'review', createdAt: 2, leadAgentId: 'lead', leadSessionId: 'session', members: [] })
+  const replacement = await ensureTeamDraft('review', 'session', plan.leaderRuntime)
+  await expect(new TeamPlanService(runtime).action('review', 'end', action)).rejects.toThrow('identity changed')
+  expect(await readTeamPlan('review')).toEqual(replacement)
+  expect(attempts).toBe(1)
+})
+
 test('only an interrupted team can be ended, and ending removes it', async () => {
   const notices: string[] = []
   const ended: Array<{ options?: { unlessStarted?: boolean } }> = []

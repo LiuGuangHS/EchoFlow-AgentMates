@@ -515,6 +515,71 @@ describe('Settings API', () => {
     expect(body).toEqual({ agentTeamsEnabled: true, leanModeEnabled: false, autoUpdateEnabled: true, maxConcurrentSubagents: null })
   })
 
+  it('round trips outputLimitRetry through the user API and reloads only the user choice', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const legacy = { env: { KEEP_ME: 'yes' }, futureSetting: { keep: true } }
+    await fs.writeFile(settingsPath, JSON.stringify(legacy))
+    const service = new SettingsService(path.join(tmpDir, 'project'))
+    await service.updateProjectSettings({ outputLimitRetry: 'off', theme: 'dark' })
+    expect((await service.getSettings()).outputLimitRetry).toBeUndefined()
+    expect(getSettingsForSource('userSettings')?.outputLimitRetry).toBeUndefined()
+    expect(await fs.readFile(settingsPath, 'utf8')).toBe(JSON.stringify(legacy))
+    for (const value of ['off', 'on', 'auto']) {
+      const put = makeRequest('PUT', '/api/settings/user', { outputLimitRetry: value })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      expect(getSettingsForSource('userSettings')?.outputLimitRetry).toBe(value)
+      resetSettingsCache()
+      expect(getSettingsForSource('userSettings')?.outputLimitRetry).toBe(value)
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({ ...legacy, outputLimitRetry: value })
+      expect(await service.getSettings()).toMatchObject({ theme: 'dark', outputLimitRetry: value })
+    }
+  })
+
+  it('ignores a damaged outputLimitRetry without losing the rest of the user settings', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const original = JSON.stringify({ outputLimitRetry: 'unknown', alwaysThinkingEnabled: false })
+    await fs.writeFile(settingsPath, original)
+    resetSettingsCache()
+    const settings = getSettingsForSource('userSettings')
+    expect(settings?.outputLimitRetry).toBeUndefined()
+    expect(settings?.alwaysThinkingEnabled).toBe(false)
+    expect(await fs.readFile(settingsPath, 'utf8')).toBe(original)
+  })
+
+  it.each([null, false, 1, '', 'ON', 'always', { enabled: true }])('rejects invalid outputLimitRetry %j atomically', async value => {
+    const service = new SettingsService()
+    await service.updateUserSettings({ outputLimitRetry: 'on', theme: 'dark' })
+    const put = makeRequest('PUT', '/api/settings/user', { outputLimitRetry: value, theme: 'light' })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await service.getUserSettings()).toEqual({ outputLimitRetry: 'on', theme: 'dark' })
+  })
+
+  it('round trips autoCompactPercent through user settings and the runtime cache', async () => {
+    const settingsPath = path.join(tmpDir, 'settings.json')
+    const legacy = { env: { KEEP_ME: 'unchanged' }, futureSetting: { keep: true } }
+    await fs.writeFile(settingsPath, JSON.stringify(legacy))
+    resetSettingsCache()
+    expect(getSettingsForSource('userSettings')?.autoCompactPercent).toBeUndefined()
+    for (const value of [1, 60, 100, null]) {
+      const put = makeRequest('PUT', '/api/settings/user', { autoCompactPercent: value })
+      expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
+      expect(getSettingsForSource('userSettings')?.autoCompactPercent).toBe(value)
+      resetSettingsCache()
+      const get = makeRequest('GET', '/api/settings/user')
+      const response = await handleSettingsApi(get.req, get.url, get.segments)
+      expect(await response.json()).toMatchObject({ ...legacy, autoCompactPercent: value })
+      expect(getSettingsForSource('userSettings')?.autoCompactPercent).toBe(value)
+    }
+  })
+
+  it.each([0, 101, -1, 1.5, '50', true])('rejects invalid autoCompactPercent %j', async value => {
+    const put = makeRequest('PUT', '/api/settings/user', { autoCompactPercent: value })
+    expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(400)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
   it('读取旧设置为不限，并通过 API 保存数量和恢复不限', async () => {
     const settingsPath = path.join(tmpDir, 'settings.json')
     const legacy = { env: { KEEP_ME: 'unchanged' }, futureSetting: { keep: true } }

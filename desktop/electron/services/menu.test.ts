@@ -11,6 +11,14 @@ import {
 } from './menu'
 
 describe('native menu readiness', () => {
+  it.each(['darwin', 'win32', 'linux'] as const)('opens provider quota from the %s application menu', platform => {
+    const navigate = vi.fn()
+    const template = buildApplicationMenuTemplate('Fixture', navigate, platform)
+    const items = template[0]!.submenu as MenuItemConstructorOptions[]
+    items.find(item => item.label === 'Provider quota')?.click?.({} as never, {} as never, {} as never)
+    expect(navigate).toHaveBeenCalledWith('quota')
+  })
+
   it('retains the latest destination until the renderer subscribes and takes it once', () => {
     const show = vi.fn()
     const notify = vi.fn()

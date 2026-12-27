@@ -213,9 +213,9 @@ async function writeReview(sessionId: string, suffix: string, request: ReviewPat
 }
 
 export const reviewApi = {
-  getGitStatus(sessionId: string, revision: string, options?: ApiRequestOptions) {
-    const query = new URLSearchParams({ pr: revision })
-    return api.get<GitStatus>(`/api/sessions/${sessionId}/workspace/git?${query}`, options)
+  getGitStatus(sessionId: string, revision: string | undefined, options?: ApiRequestOptions) {
+    const query = revision === undefined ? '' : `?${new URLSearchParams({ pr: revision })}`
+    return api.get<GitStatus>(`/api/sessions/${sessionId}/workspace/git${query}`, options)
   },
 
   getRevision(sessionId: string, source: GitReviewSource, options?: ApiRequestOptions) {

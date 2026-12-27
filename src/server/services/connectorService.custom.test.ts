@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import * as business from '../../services/connectors/businessApi.js'
+import { connectorToolPolicy, readConnectorRecord } from '../../services/connectors/toolPolicy.js'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -103,6 +105,57 @@ test('custom MCP reaches the real plugin registry, switches credentials and surv
   expect(new ConnectorService(deps).list()).toEqual([])
 })
 
+test('registers a JSON endpoint, persists tool policy across restart and removes its grant', async () => {
+  const custom = { ...spec, transport: 'json', endpoint: 'https://orders.example/recent' }
+  const read = spyOn(business, 'readBusinessJson').mockImplementation(async (endpoint, credential) => {
+    expect(endpoint).toBe(custom.endpoint)
+    expect(credential()).toBeUndefined()
+    return { total: 17 }
+  })
+  const remote: RemoteConnectorDependencies = {
+    loadOptions: () => ({}), saveOptions() {}, deleteOptions() { calls.push('delete') },
+    clearOAuth() {}, async disconnect() {},
+    async oauth() { throw new Error('unexpected OAuth') },
+    async probe() { throw new Error('unexpected MCP request') },
+  }
+  deps.createAdapter = (definition, root) => createRemoteConnectorAdapter(definition, root, remoteRecipeFor(definition)!, {
+    createBridge: recipe => createRemoteConnectorBridge(recipe, remote),
+    saveApiKey: (recipe, key) => saveRemoteApiKey(recipe, key, remote),
+  })
+  try {
+    expect((await action('prepare', { custom, authMode: 'oauth' })).status).toBe(400)
+    expect((await action('prepare', { custom, authMode: 'none' })).status).toBe(202)
+    await settled()
+    expect(read).not.toHaveBeenCalled()
+    const plugin = join(config, 'connectors', 'marketplace', 'plugins', 'office-' + id, '.mcp.json')
+    expect(JSON.parse(await readFile(plugin, 'utf8')).mcpServers.service).toEqual({
+      type: 'http', url: custom.endpoint, headers: { 'X-EchoFlow-Json-Connector': 'none' },
+    })
+    expect((await action('authenticate')).status).toBe(202)
+    await settled()
+    expect(service.get(id)).toMatchObject({ enabled: true, tools: ['read_json'] })
+    const source = service.get(id).pluginId
+    const name = 'plugin:office-' + id + ':service'
+    expect(readConnectorRecord(name, source)).toMatchObject({
+      pluginId: source, installed: true, enabled: true, custom, authMode: 'none',
+    })
+    expect(read).toHaveBeenCalledTimes(1)
+    expect((await action('set-tool', { tool: { name: 'read_json', enabled: false } })).status).toBe(202)
+    await settled()
+    service = new ConnectorService(deps)
+    expect(service.get(id)).toMatchObject({ custom, disabledTools: ['read_json'] })
+    expect(connectorToolPolicy(name, source)?.disabled.has('read_json')).toBe(true)
+    await action('remove')
+    await settled()
+    expect(calls).toContain('delete')
+    expect(readConnectorRecord(name, source)?.enabled).not.toBe(true)
+    expect(new ConnectorService(deps).list()).toEqual([])
+    expect(JSON.parse(await readFile(join(deps.root, 'state.json'), 'utf8'))).toMatchObject({ future: true })
+  } finally {
+    read.mockRestore()
+  }
+})
+
 test('restores a previous key after a saved candidate fails or is cancelled during tool discovery', async () => {
   const options: Record<string, string> = { future: 'keep' }
   const remote: RemoteConnectorDependencies = {
@@ -149,6 +202,8 @@ test('rejects invalid custom identities, endpoint credentials and unrecognized f
     { ...spec, name: 'broken\n---' }, { ...spec, transport: 'stdio' }, { ...spec, apiKey: 'secret' },
     { ...spec, endpoint: 'file:///fixture' }, { ...spec, endpoint: 'https://secret@fixture.invalid/' },
     { ...spec, endpoint: 'https://fixture.invalid/?key=secret' },
+    { ...spec, transport: 'json', endpoint: 'https://127.0.0.1/' },
+    { ...spec, transport: 'json', endpoint: 'https://service.internal/' },
   ]) {
     const response = await action('prepare', { custom, authMode: 'api-key' })
     expect(response.status).toBe(400)
