@@ -187,8 +187,10 @@ async function start(file: string, host: string, port: number, gatewayPort: numb
 
 export async function runStandalone(args: string[]) {
   try {
-    const { values, positionals } = parseArgs({
-      args, allowPositionals: true,
+    const dashedId = args.findIndex(value => /^-[\w-]{42}$/.test(value))
+    const { values, positionals, tokens } = parseArgs({
+      args: dashedId < 0 ? args : args.with(dashedId, 'ID'),
+      allowPositionals: true, tokens: true,
       options: {
         help: { type: 'boolean', short: 'h' },
         im: { type: 'boolean' },
@@ -199,6 +201,10 @@ export async function runStandalone(args: string[]) {
         'public-url': { type: 'string' },
       },
     })
+    if (dashedId >= 0) {
+      if (tokens.filter(token => token.kind === 'positional')[1]?.index !== dashedId) throw new CommandError(usage)
+      positionals[1] = args[dashedId]!
+    }
     if (values.help) {
       process.stdout.write(usage + '\n')
       return
