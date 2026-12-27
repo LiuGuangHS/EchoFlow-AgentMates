@@ -2,6 +2,7 @@ import type { PhoneMethod, PhonePage, WorkspaceEvent, WorkspaceRequest } from '.
 
 type NativePort = { postMessage(data: string): void }
 type Request = Extract<WorkspaceRequest, { type: 'request' }>
+type HostResponse = Extract<WorkspaceEvent, { type: 'response' }>
 export type SessionSocket = {
   readonly readyState: number
   send(data: string): void
@@ -32,7 +33,7 @@ export class PhoneWorkspace {
   name = ''
   projectRoot?: string
   private sequence = 0
-  private readonly pending = new Map<number, (event: Extract<WorkspaceEvent, { type: 'response' }>) => void>()
+  private readonly pending = new Map<number, { resolve(event: HostResponse): void }>()
   private readonly sockets = new Map<number, PhoneSocket>()
 
   constructor(private readonly port: NativePort) {}
@@ -43,7 +44,11 @@ export class PhoneWorkspace {
 
   start() {
     return new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('Android workspace did not respond')), 10000)
+      let connected = false
+      const timeout = window.setTimeout(() => {
+        window.removeEventListener('message', receive)
+        reject(new Error('Android workspace did not respond'))
+      }, 10000)
       const receive = (message: MessageEvent) => {
         if (message.source || typeof message.data !== 'string') return
         let event: WorkspaceEvent
@@ -52,25 +57,34 @@ export class PhoneWorkspace {
         } catch {
           return
         }
-        if (!event) return
-        switch (event.type) {
-          case 'welcome':
-            clearTimeout(timeout)
-            this.name = event.name
-            this.projectRoot = event.projectRoot
-            resolve()
-            break
-          case 'back':
-            window.history.back()
-            break
-          case 'response':
-            this.pending.get(event.id)?.(event)
-            break
-          case 'open':
-          case 'message':
-          case 'closed':
-            this.sockets.get(event.id)?.receive(event)
-            if (event.type === 'closed') this.sockets.delete(event.id)
+        if (!event || typeof event !== 'object') return
+        if (event.type === 'welcome') {
+          if (connected || typeof event.name !== 'string') return
+          if (event.projectRoot !== undefined && typeof event.projectRoot !== 'string') return
+          connected = true
+          clearTimeout(timeout)
+          this.name = event.name
+          this.projectRoot = event.projectRoot
+          resolve()
+          return
+        }
+        if (!connected) return
+        if (event.type === 'back') {
+          window.history.back()
+          return
+        }
+        const { id } = event
+        if (!Number.isSafeInteger(id) || id <= 0 || id > this.sequence) return
+        if (event.type === 'response') {
+          const { status } = event
+          if (status !== 0 && (!Number.isInteger(status) || status < 200 || status > 599)) return
+          this.pending.get(id)?.resolve(event)
+          return
+        }
+        if (event.type === 'open' || event.type === 'closed' ||
+            (event.type === 'message' && typeof event.data === 'string')) {
+          this.sockets.get(id)?.receive(event)
+          if (event.type === 'closed') this.sockets.delete(id)
         }
       }
       window.addEventListener('message', receive)
@@ -101,12 +115,12 @@ export class PhoneWorkspace {
     if (signal.aborted) throw new DOMException('Request aborted', 'AbortError')
     const cancel = () => {
       this.post({ type: 'cancel', id })
-      this.pending.get(id)?.({ type: 'response', id, status: 0 })
+      this.pending.get(id)?.resolve({ type: 'response', id, status: 0 })
     }
     signal.addEventListener('abort', cancel, { once: true })
     try {
-      const result = await new Promise<Extract<WorkspaceEvent, { type: 'response' }>>(resolve => {
-        this.pending.set(id, resolve)
+      const result = await new Promise<HostResponse>(resolve => {
+        this.pending.set(id, { resolve })
         this.post(request)
       })
       if (signal.aborted) throw new DOMException('Request aborted', 'AbortError')

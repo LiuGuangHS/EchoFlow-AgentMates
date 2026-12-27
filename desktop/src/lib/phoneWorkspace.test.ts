@@ -90,7 +90,8 @@ describe('phone workspace bootstrap', () => {
     expect(outbound).toEqual([{ type: 'hello' }])
     const wrongDevice = { type: 'welcome', name: 'Wrong device' }
     window.dispatchEvent(new MessageEvent('message', { source: window, data: JSON.stringify(wrongDevice) }))
-    for (const data of [wrongDevice, '{', 'null', '{"type":"unknown"}']) {
+    for (const data of [wrongDevice, '{', 'null', '{"type":"unknown"}', '{"type":"welcome","name":{}}',
+      '{"type":"welcome","name":"Wrong device","projectRoot":42}']) {
       window.dispatchEvent(new MessageEvent('message', { data }))
     }
     await vi.advanceTimersByTimeAsync(1)
@@ -98,6 +99,7 @@ describe('phone workspace bootstrap', () => {
     expect(renderer.getPhoneWorkspace()?.name).not.toBe(wrongDevice.name)
     receive({ type: 'welcome', ...localDevice })
     await started
+    receive({ type: 'welcome', name: 'Another device' })
     expect(renderer.getPhoneWorkspace()).toMatchObject(localDevice)
     expect(vi.getTimerCount()).toBe(0)
   })
@@ -106,6 +108,8 @@ describe('phone workspace bootstrap', () => {
     const timedOut = expect(renderer.initializePhoneWorkspace()).rejects.toThrow('Android workspace did not respond')
     await vi.advanceTimersByTimeAsync(10_000)
     await timedOut
+    receive({ type: 'welcome', ...localDevice })
+    expect(renderer.getPhoneWorkspace()?.name).toBe('')
     renderer.getPhoneWorkspace()!.startup('failed')
     expect(outbound).toEqual([{ type: 'hello' }, { type: 'failed' }])
   })
@@ -178,6 +182,17 @@ describe('desktop API over the native port', () => {
   beforeEach(async () => {
     await start()
     await renderer.initializeDesktopServerUrl()
+  })
+
+  it('ignores malformed receipts and accepts a valid response only for the pending request', async () => {
+    const models = renderer.api.get('/api/models')
+    const id = takeId('request')
+    for (const fields of [{ id: '1' }, { id: 0 }, { id: -1 }, { id: 1.5 }, { id, status: '200' }, { id, status: 600 }]) {
+      const data = JSON.stringify({ type: 'response', status: 200, body: 'wrong', ...fields })
+      window.dispatchEvent(new MessageEvent('message', { data }))
+    }
+    receive({ type: 'response', id, status: 200, body: { models: [] } })
+    await expect(models).resolves.toEqual({ models: [] })
   })
 
   it('matches concurrent reads and writes by id, preserving query, payload and empty responses', async () => {

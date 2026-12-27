@@ -100,8 +100,11 @@ it.each([true, false])('dismisses the project picker with Android back and keeps
   expect(screen.getByRole('dialog')).toBeVisible()
   expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(true)
   act(() => window.history.back())
-  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
-  expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
+  // The portal closes before the picker's effect releases the native back handler.
+  await waitFor(() => {
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
+  })
   expect(getComposerText()).toBe('Still editing')
 })
 
@@ -122,9 +125,11 @@ it('backs from a session through history to the same draft and reports each leve
   await waitFor(() => expect(window.history.state).toEqual({ agentMatesMobileGuard: true }))
   expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(true)
   fireEvent.click(screen.getByTestId('mobile-back'))
-  await waitFor(() => expect(draft).toBeVisible())
+  await waitFor(() => {
+    expect(draft).toBeVisible()
+    expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
+  })
   expect(getComposerText()).toBe('Unsent')
-  expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
   expect(window.history.state).toBeNull()
 })
 
@@ -139,8 +144,10 @@ it('opens provider details one step below settings and returns to the retained c
   expect(await screen.findByTestId('h5-settings-providers')).toBeVisible()
   await waitFor(() => expect(window.history.state).toEqual({ agentMatesMobileGuard: true }))
   fireEvent.click(screen.getByTestId('mobile-back'))
-  await waitFor(() => expect(draft).toBeVisible())
-  expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
+  await waitFor(() => {
+    expect(draft).toBeVisible()
+    expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
+  })
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
   expect(workspace.setBackEnabled).toHaveBeenLastCalledWith(true)
   view.unmount()
