@@ -357,6 +357,21 @@ describe('evaluateChangePolicy', () => {
     expect(result.checks.chatContract).toBe(false)
   })
 
+  test.each([
+    'src/server/services/echoFlowSiHubOAuthConfig.ts',
+    'src/server/services/echoFlowSiHubOAuthService.ts',
+    'src/server/services/conversationService.providerCredentials.test.ts',
+    'scripts/pr/run-provider-contract-tests.ts',
+    'src/server/api/echoflowsihub-app-oauth.ts',
+    'src/server/__tests__/echoflowsihub-app-oauth.test.ts',
+    'src/server/__tests__/fixtures/echoflowsihub-oauth-app.json',
+    'desktop/electron/services/echoFlowSiHubLogin.ts',
+    'site/cloud-functions/oauth/[action].js',
+    'site/middleware.js',
+  ])('runs the dedicated OAuth contract for %s even without a dependency graph', file => {
+    expect(evaluateChangePolicy([file]).checks.providerContract).toBe(true)
+  })
+
   test('routes persistence and policy changes to their dedicated checks', () => {
     const result = evaluateChangePolicy([
       'desktop/src/lib/persistenceMigrations.ts',
@@ -573,17 +588,18 @@ describe('agent guidance check selection', () => {
   )
 
   test.each([
-    ['desktop/src/pages/Settings.tsx', 'desktop/src/pages/Settings.test.tsx'],
-    ['desktop/electron/main.ts', 'desktop/electron/main.test.ts'],
-    ['native/cu-helper/Sources/cu-helper/VirtualCursor.swift'],
-  ])('preserves real source checks beside guidance: %j', (...sources) => {
+    { sources: ['desktop/src/pages/Settings.tsx', 'desktop/src/pages/Settings.test.tsx'] },
+    { sources: ['desktop/electron/main.ts', 'desktop/electron/main.test.ts'] },
+    { sources: ['native/cu-helper/Sources/cu-helper/VirtualCursor.swift'] },
+    { sources: ['site/cloud-functions/oauth/[action].js'] },
+  ])('preserves real source checks beside guidance: %j', ({ sources }) => {
     for (const name of ['AGENTS.md', 'AGENTS.override.md']) {
       const instructions = [
         `desktop/src/components/chat/ChatInput/${name}`,
         `desktop/electron/services/${name}`,
         `native/agent-desktop/src/${name}`,
       ]
-      const baseline = evaluateChangePolicy(sources)
+      const baseline = evaluateChangePolicy([...sources])
       const result = evaluateChangePolicy([...sources, ...instructions])
       expect(result.checks).toEqual({ ...baseline.checks, policy: true })
       expect(result.areas).toEqual(baseline.areas)
@@ -638,7 +654,7 @@ describe('independent harness check selection', () => {
     { files: ['docs/guide/install.md'] },
     { files: ['desktop/src/pages/Settings.test.tsx'] },
   ])('does not select the harness for unrelated changes %j', ({ files }) => {
-    expect(evaluateChangePolicy(files).checks).toMatchObject({ harness: false })
+    expect(evaluateChangePolicy([...files]).checks).toMatchObject({ harness: false })
   })
 
   test('selects harness importers of shared code without widening areas or blocking rules', () => {

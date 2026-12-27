@@ -388,7 +388,7 @@ export const en = {
   'echoflowsihub.createHint': 'Smart routing, no expiry or token limit. Usage is charged to your main account.',
   'echoflowsihub.waiting': 'Complete authorization in your browser.',
   'echoflowsihub.check': 'Check authorization',
-  'echoflowsihub.permissions': 'Grants access to your profile, model list, inference and offline refresh.',
+  'echoflowsihub.permissions': 'Allows access to your profile, email, app spending, and balance or subscription. The app can refresh access offline and obtain a long-lived API key. Using models in your group may incur charges.',
   'echoflowsihub.legacyRefresh': 'Refresh legacy account',
   'echoflowsihub.legacyDisconnect': 'Disconnect legacy account',
   'echoflowsihub.disconnectHint': 'Disconnect legacy account {id}? Saved channels will keep working. Sign in through your browser to authorize the app again.',

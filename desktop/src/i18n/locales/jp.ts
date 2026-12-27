@@ -390,7 +390,7 @@ export const jp: Record<TranslationKey, string> = {
   'echoflowsihub.createHint': '自動ルーティング、有効期限・上限なし。料金はメインアカウントに請求されます。',
   'echoflowsihub.waiting': 'ブラウザで認証を完了してください。',
   'echoflowsihub.check': '認証を確認',
-  'echoflowsihub.permissions': 'プロフィール、モデル一覧、推論、オフライン更新を許可します。',
+  'echoflowsihub.permissions': 'プロフィール、メールアドレス、アプリの利用額、残高または契約情報の参照、オフラインでの認可更新、長期 API キーの取得を許可します。グループ内のモデルの利用には料金が発生する場合があります。',
   'echoflowsihub.legacyRefresh': '旧連携を更新',
   'echoflowsihub.legacyDisconnect': '旧連携を解除',
   'echoflowsihub.disconnectHint': '以前の専用回線アカウント {id} の連携を解除しますか？保存済みのチャンネルは引き続き利用できます。再認証にはブラウザーを使用してください。',

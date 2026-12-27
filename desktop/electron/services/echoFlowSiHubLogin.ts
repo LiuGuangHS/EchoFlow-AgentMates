@@ -1,3 +1,4 @@
+import { ECHOFLOWSIHUB_APP } from '../../../src/server/services/echoFlowSiHubOAuthConfig'
 import { PRODUCT_IDENTITY } from '../../src/lib/productIdentity.generated'
 import { DEDICATED_LOGIN_PROFILE, type EchoFlowLoginResult } from './echoFlowLogin'
 
@@ -30,7 +31,8 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
   if (signal.aborted) return 'cancelled'
   const post = (action: 'browser-start' | 'cancel' | 'callback', body?: Record<string, string>) =>
     fetch(serverUrl + '/api/echoflowsihub-app-oauth/' + action, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(action === 'callback' ? 55_000 : 10_000),
+      // A callback can exchange the code, verify /me, get the channel key and list models.
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(action === 'callback' ? 70_000 : 10_000),
       headers: {
         Authorization: 'Bearer ' + localAccessToken,
         'x-echoflow-site-session-bridge': bridgeToken,
@@ -53,9 +55,8 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
     const redirect = new URL(start.redirectUri)
     const params = authorize.searchParams
     const expected = {
-      client_id: 'app_81d7e757b3248c5a7a2c', response_type: 'code', state,
+      ...ECHOFLOWSIHUB_APP, response_type: 'code', state,
       redirect_uri: redirect.href, code_challenge_method: 'S256',
-      scope: 'profile models:read inference:invoke offline_access',
     }
     if (authorize.origin !== DEDICATED_LOGIN_PROFILE.origin || authorize.pathname !== '/app-oauth/authorize' ||
         authorize.username || authorize.password || authorize.hash || !/^[\w-]{43}$/.test(state) ||

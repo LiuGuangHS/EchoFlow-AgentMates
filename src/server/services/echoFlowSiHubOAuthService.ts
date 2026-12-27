@@ -8,6 +8,7 @@ import { PRODUCT_IDENTITY } from '../../utils/productIdentity.generated.js'
 import { getAxiosProxyOptions } from '../../utils/proxy.js'
 import { EchoFlowSiHubModelSchema, type EchoFlowSiHubSource } from '../types/provider.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
+import { ECHOFLOWSIHUB_APP } from './echoFlowSiHubOAuthConfig.js'
 import { getNetworkProxyFetchOptions, getNetworkProxyUrl, loadNetworkSettings } from './networkSettings.js'
 
 const issuer = 'https://expapi.echoflowai.cc'
@@ -17,17 +18,17 @@ const oauthBase = new URL('/oauth/', PRODUCT_IDENTITY.legacyDocsUrls[0] ?? PRODU
 export const ECHOFLOWSIHUB_OAUTH = {
   issuer,
   authorization_endpoint: issuer + '/app-oauth/authorize',
-  client_id: 'app_81d7e757b3248c5a7a2c',
-  scope: 'profile models:read inference:invoke offline_access',
+  ...ECHOFLOWSIHUB_APP,
   // Both browser handoff and legacy clients use the same registered HTTPS URL.
   redirectUri: new URL('callback', oauthBase).href,
 } as const
 const client = { client_id: ECHOFLOWSIHUB_OAUTH.client_id }
+const legacyScope = 'profile models:read inference:invoke offline_access'
 const sessionLifetime = 5 * 60_000
 const timeout = 15_000
 
-// Sub2API v2.32.1 wraps /me in its API envelope, while /v1/models and
-// the OAuth endpoints return their own protocol responses directly.
+// Sub2API wraps /me and /channel in an API envelope. /v1/models and token
+// responses use their respective wire formats.
 const profileSchema = z.object({
   issuer: z.literal(issuer),
   client_id: z.literal(client.client_id),
@@ -37,7 +38,17 @@ const profileSchema = z.object({
   gateway_origin: z.literal(issuer).optional(),
   default_model: z.string().optional(),
   protocol: EchoFlowSiHubModelSchema.shape.protocol.optional(),
-  binding: z.object({ id: z.string().trim().min(1), status: z.literal('active') }),
+  binding: z.object({
+    id: z.string().trim().min(1), status: z.literal('active'),
+    group_id: z.number().int().positive().optional(), key_last4: z.string().length(4).optional(),
+  }),
+})
+const channelSchema = z.object({
+  client_id: z.literal(client.client_id),
+  base_url: z.literal(issuer),
+  group_id: z.number().int().positive(),
+  default_model: z.string().optional(),
+  api_key: z.string().regex(/^sk-app\.[A-Za-z0-9_-]+$/),
 })
 const tokenSchema = z.object({
   token_type: z.literal('bearer'),
@@ -56,12 +67,21 @@ const accountSchema = z.object({
   accessToken: z.string().min(1),
   refreshToken: z.string().min(1),
   expiresAt: z.number().int().positive(),
+  // Pre-channel grants used the OAuth bearer directly. Migrate on the next write.
+  scope: z.enum([legacyScope, ECHOFLOWSIHUB_APP.scope]).optional(),
   pendingValidation: z.boolean().optional(),
 }).passthrough()
 type Account = z.infer<typeof accountSchema>
+type Gateway = {
+  token: string
+  protocol?: EchoFlowSiHubSource['models'][number]['protocol']
+  defaultModel?: string
+}
+type AuthorizedAccount = { account: Account; gateway: Gateway }
 type PendingSync = {
   grant: ReturnType<typeof tokens>
   me: Awaited<ReturnType<typeof profile>>
+  gateway?: Gateway
 }
 type Session = {
   state: string
@@ -129,21 +149,21 @@ async function broker(action: 'start' | 'token' | 'refresh' | 'revoke', body: Re
   return data
 }
 
-function tokens(response: unknown, previous?: string) {
-  const data = tokenSchema.parse(response)
-  const refreshToken = data.refresh_token ?? previous
-  const granted = new Set((data.scope ?? ECHOFLOWSIHUB_OAUTH.scope).split(/\s+/))
-  if (!refreshToken || !ECHOFLOWSIHUB_OAUTH.scope.split(' ').every(scope => granted.has(scope))) {
+function tokens(data: z.infer<typeof tokenSchema>, previous?: Account) {
+  const refreshToken = data.refresh_token ?? previous?.refreshToken
+  const scope = previous ? previous.scope ?? legacyScope : ECHOFLOWSIHUB_APP.scope
+  const granted = new Set((data.scope ?? scope).split(/\s+/))
+  if (!refreshToken || !scope.split(' ').every(permission => granted.has(permission))) {
     throw new EchoFlowSiHubError('invalid_grant')
   }
-  return { accessToken: data.access_token, refreshToken, expiresAt: Date.now() + data.expires_in * 1000 }
+  return { accessToken: data.access_token, refreshToken, expiresAt: Date.now() + data.expires_in * 1000, scope }
 }
 
 const revoked = new Set(['invalid_grant', 'invalid_token', 'binding_disabled', 'app_disabled', 'insufficient_scope'])
 
-async function resource(endpoint: '/api/v1/app-oauth/me' | '/v1/models', accessToken: string, signal?: AbortSignal) {
+async function resource(endpoint: '/api/v1/app-oauth/me' | '/api/v1/app-oauth/channel' | '/v1/models', bearer: string, signal?: AbortSignal) {
   const response = await axios.get(issuer + endpoint, {
-    headers: { Authorization: 'Bearer ' + accessToken },
+    headers: { Authorization: 'Bearer ' + bearer },
     signal, timeout, maxRedirects: 0, validateStatus: () => true,
     ...getAxiosProxyOptions(getNetworkProxyUrl(await loadNetworkSettings())),
   }).catch(error => {
@@ -166,14 +186,32 @@ async function profile(accessToken: string, signal?: AbortSignal) {
   return parsed.data
 }
 
-async function modelCatalog(accessToken: string, signal?: AbortSignal, allowEmpty = false) {
-  const catalog = await resource('/v1/models', accessToken, signal)
-  const parsed = z.array(EchoFlowSiHubModelSchema).safeParse(catalog?.data)
+async function resolveGateway(grant: Pick<Account, 'accessToken' | 'scope'>, me: z.infer<typeof profileSchema>, signal?: AbortSignal): Promise<Gateway> {
+  if ((grant.scope ?? legacyScope) === legacyScope) return { token: grant.accessToken, defaultModel: me.default_model }
+  const body = await resource('/api/v1/app-oauth/channel', grant.accessToken, signal)
+  if (body?.code !== undefined && body.code !== 0) throw new EchoFlowSiHubError('unavailable')
+  const parsed = channelSchema.safeParse(body?.data ?? body)
+  if (!parsed.success || parsed.data.group_id !== me.binding.group_id ||
+      (me.binding.key_last4 && !parsed.data.api_key.endsWith(me.binding.key_last4))) {
+    throw new EchoFlowSiHubError('invalid_grant')
+  }
+  return { token: parsed.data.api_key, protocol: me.protocol, defaultModel: parsed.data.default_model || me.default_model }
+}
+
+async function modelCatalog(gateway: Gateway, signal?: AbortSignal, allowEmpty = false) {
+  const catalog = await resource('/v1/models', gateway.token, signal)
+  // Ordinary channel listings may omit the per-model protocol.
+  const modelSchema = gateway.protocol
+    ? EchoFlowSiHubModelSchema.extend({ protocol: EchoFlowSiHubModelSchema.shape.protocol.default(gateway.protocol) })
+    : EchoFlowSiHubModelSchema
+  const parsed = z.array(modelSchema).safeParse(catalog?.data)
   if (!parsed.success || (!allowEmpty && !parsed.data.length)) throw new EchoFlowSiHubError('invalid_catalog')
   const models = new Map<string, EchoFlowSiHubSource['models'][number]>()
   for (const model of parsed.data) {
     const existing = models.get(model.id)
-    if (existing && existing.protocol !== model.protocol) throw new EchoFlowSiHubError('invalid_catalog')
+    if (model.id.includes(gateway.token) || (existing && existing.protocol !== model.protocol)) {
+      throw new EchoFlowSiHubError('invalid_catalog')
+    }
     models.set(model.id, model)
   }
   return [...models.values()]
@@ -186,13 +224,16 @@ async function revoke(refreshToken: string) {
 export class EchoFlowSiHubOAuthService {
   private session?: Session
   private writes = Promise.resolve()
-  private refreshing?: { checkProfile: boolean; result: Promise<Account | null> }
+  private refreshing?: { checkProfile: boolean; result: Promise<AuthorizedAccount | null> }
+  // Never persist the long-lived channel key. Reacquire it after restart or rotation.
+  private cachedGateway?: { accessToken: string; subject: string; bindingId: string; gateway: Gateway }
   private generation = new AbortController()
 
   private invalidateAccountRequests() {
     this.generation.abort(new EchoFlowSiHubError('invalid_grant'))
     this.generation = new AbortController()
     this.refreshing = undefined
+    this.cachedGateway = undefined
   }
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
@@ -278,25 +319,29 @@ export class EchoFlowSiHubOAuthService {
     // keeps cancellation and failure from revoking the same grant twice.
     const pending = session.pendingSync
     session.pendingSync = undefined
-    let issued = pending?.grant
+    let refreshToRevoke = pending?.grant.refreshToken
     try {
-      if (!issued) {
+      let grant = pending?.grant
+      if (!grant) {
         const proof = { state: session.state, verifier: session.verifier, ticket: session.ticket! }
         const params = oauth.validateAuthResponse(ECHOFLOWSIHUB_OAUTH, client, url, session.state)
         const code = params.get('code')
         if (params.getAll('code').length !== 1 || !code) throw new EchoFlowSiHubError('invalid_callback')
-        const response = await broker('token', { code, ...proof }, signal)
+        const response = tokenSchema.parse(await broker('token', { code, ...proof }, signal))
         session.ticket = undefined
         session.verifier = ''
-        issued = tokens(response)
+        refreshToRevoke = response.refresh_token
+        grant = tokens(response)
       }
-      const grant = issued
       this.assertCurrent(session)
       const me = pending?.me ?? await profile(grant.accessToken, signal)
       this.assertCurrent(session)
+      let gateway = pending?.gateway
       let models: EchoFlowSiHubSource['models']
       try {
-        models = await modelCatalog(grant.accessToken, signal)
+        gateway ??= await resolveGateway(grant, me, signal)
+        this.assertCurrent(session)
+        models = await modelCatalog(gateway, signal)
       } catch (error) {
         if (!session.browser || !(error instanceof TemporaryResourceError)) throw error
         this.assertCurrent(session)
@@ -308,11 +353,11 @@ export class EchoFlowSiHubOAuthService {
           session.timer.unref?.()
           this.assertCurrent(session)
         }
-        session.pendingSync = { grant, me }
+        session.pendingSync = { grant, me, gateway }
         session.exchanging = false
         return 'syncFailed'
       }
-      const main = models.find(model => model.id === me.default_model) ?? models[0]!
+      const main = models.find(model => model.id === gateway.defaultModel) ?? models[0]!
       const source: EchoFlowSiHubSource = {
         kind: 'echoflowsihub-app-oauth', subject: me.sub, bindingId: me.binding.id, models,
       }
@@ -332,9 +377,10 @@ export class EchoFlowSiHubOAuthService {
           throw error
         }
         this.invalidateAccountRequests()
+        this.cachedGateway = { accessToken: grant.accessToken, subject: me.sub, bindingId: me.binding.id, gateway }
       })
     } catch (error) {
-      if (issued) await this.revokeUnused(issued.refreshToken)
+      if (refreshToRevoke) await this.revokeUnused(refreshToRevoke)
       if (signal.aborted || (error instanceof oauth.AuthorizationResponseError && error.error === 'access_denied')) {
         throw new EchoFlowSiHubError('cancelled')
       }
@@ -345,29 +391,42 @@ export class EchoFlowSiHubOAuthService {
     }
   }
 
-  private async refreshOrValidate(checkProfile: boolean): Promise<Account | null> {
+  private async refreshOrValidate(checkProfile: boolean): Promise<AuthorizedAccount | null> {
     let account = await readAccount()
-    if (!account) return null
+    if (!account) {
+      this.cachedGateway = undefined
+      return null
+    }
     try {
       if (account.expiresAt <= Date.now() + 30_000) {
-        const refreshed = await broker('refresh', { refreshToken: account.refreshToken })
+        const refreshed = tokenSchema.parse(await broker('refresh', { refreshToken: account.refreshToken }))
         // Refresh rotates both tokens. Persist that rotation before /me so a
         // transient outage retries validation without replaying the old grant.
-        account = { ...account, ...tokens(refreshed, account.refreshToken), pendingValidation: true }
+        account = { ...account, ...tokens(refreshed, account), pendingValidation: true }
         await writeAccount(account)
       }
-      if (checkProfile || account.pendingValidation) {
-        const me = await profile(account.accessToken)
-        if (account.subject !== me.sub || account.bindingId !== me.binding.id) throw new EchoFlowSiHubError('invalid_grant')
-        if (account.pendingValidation) {
-          account = { ...account, name: me.name, pendingValidation: false }
-          await writeAccount(account)
+      const { accessToken, subject, bindingId } = account
+      if (!checkProfile && !account.pendingValidation) {
+        // Existing direct grants already contain the gateway credential.
+        if ((account.scope ?? legacyScope) === legacyScope) return { account, gateway: { token: accessToken } }
+        const cached = this.cachedGateway
+        if (cached?.accessToken === accessToken && cached.subject === subject && cached.bindingId === bindingId) {
+          return { account, gateway: cached.gateway }
         }
       }
-      return account
+      const me = await profile(accessToken)
+      if (subject !== me.sub || bindingId !== me.binding.id) throw new EchoFlowSiHubError('invalid_grant')
+      const gateway = await resolveGateway(account, me)
+      if (account.pendingValidation) {
+        account = { ...account, name: me.name, pendingValidation: false }
+        await writeAccount(account)
+      }
+      this.cachedGateway = { accessToken, subject, bindingId, gateway }
+      return { account, gateway }
     } catch (error) {
       if (error instanceof EchoFlowSiHubError && error.code === 'not_configured') throw error
       if (error instanceof EchoFlowSiHubError && error.code === 'invalid_grant') {
+        this.cachedGateway = undefined
         await writeAccount(null)
         return null
       }
@@ -389,17 +448,17 @@ export class EchoFlowSiHubOAuthService {
   }
 
   async accessToken(source: EchoFlowSiHubSource) {
-    const account = await this.current()
-    if (!account || account.subject !== source.subject || account.bindingId !== source.bindingId) return null
-    return account.accessToken
+    const current = await this.current()
+    if (!current || current.account.subject !== source.subject || current.account.bindingId !== source.bindingId) return null
+    return current.gateway.token
   }
 
   async syncModels(subject: string, bindingId: string, request: AbortSignal,
     save?: (source: EchoFlowSiHubSource, signal: AbortSignal) => Promise<void>) {
     const signal = AbortSignal.any([request, this.generation.signal])
-    const account = await this.current(true)
-    if (!account || account.subject !== subject || account.bindingId !== bindingId) throw new EchoFlowSiHubError('invalid_grant')
-    const models = await modelCatalog(account.accessToken, signal, !!save)
+    const current = await this.current(true)
+    if (!current || current.account.subject !== subject || current.account.bindingId !== bindingId) throw new EchoFlowSiHubError('invalid_grant')
+    const models = await modelCatalog(current.gateway, signal, !!save)
     return this.serialize(async () => {
       const saved = await readAccount()
       signal.throwIfAborted()
@@ -412,7 +471,7 @@ export class EchoFlowSiHubOAuthService {
   }
 
   async status() {
-    const account = await this.current(true)
+    const account = (await this.current(true))?.account
     return account ? { loggedIn: true, subject: account.subject, bindingId: account.bindingId, name: account.name, expiresAt: account.expiresAt } : { loggedIn: false }
   }
 
@@ -420,6 +479,7 @@ export class EchoFlowSiHubOAuthService {
     const cleanup = this.cancel()
     this.invalidateAccountRequests()
     const account = await this.serialize(async () => {
+      this.cachedGateway = undefined
       const saved = await readAccount()
       if (saved) await writeAccount(null)
       return saved
