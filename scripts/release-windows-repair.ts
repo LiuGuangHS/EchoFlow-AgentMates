@@ -4,25 +4,46 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-// This authorization applies to one published release and one reviewed installer build.
+// Both repairs are pinned to the same public identity and distinct, reviewed inventories.
 const repo = 'LiuGuangHS/EchoFlow-AgentMates'
 const tag = 'v0.8.0'
 const tagSha = 'ccbbca5c80c8bcc4c62426b262c62fc94d96ec8a'
 const releaseId = 498136560
-const repairSha = '81e34b849023da581af450206ed9383c5eca6fc8'
-const buildRun = 52006655895
-// Original receipt 17900680599 cross-checked against the 21 public asset IDs, sizes and SHA-256s.
-const inventoryHash = 'ac06fe3f9e43fab24ca00953f788fc8d4a09cdba4494f113470ee620e483afeb'
-const installers = ['x64', 'arm64'].map(arch => `EchoFlow-AgentMates-0.8.0-win-${arch}.exe`)
-const names = [...installers.map(name => name + '.blockmap'), ...installers, 'latest.yml']
 const env = process.env
+const desktop = env.DESKTOP_REPAIR === 'true'
+const repairSha = desktop ? 'f54addb51d21490c6b628beb12f67709e6b2c7d5' : '81e34b849023da581af450206ed9383c5eca6fc8'
+const buildRun = desktop ? 52078815767 : 52006655895
+// 28 assets after receipt 17962525998 (including Android), or 21 before the Windows repair.
+const inventoryHash = desktop
+  ? 'bf8f3b0abf406ce32ead7a16a354f947d9eff8594aeb26cb1584f53a7ecb1beb'
+  : 'ac06fe3f9e43fab24ca00953f788fc8d4a09cdba4494f113470ee620e483afeb'
+const installers = ['x64', 'arm64'].map(arch => `EchoFlow-AgentMates-0.8.0-win-${arch}.exe`)
+const windows = [...installers.map(name => name + '.blockmap'), ...installers]
+const unix = [
+  { label: 'Linux-x64', metadata: 'latest-linux-Linux-x64.yml', files: ['linux-x86_64.AppImage', 'linux-amd64.deb', 'linux-x86_64.rpm'] },
+  { label: 'Linux-ARM64', metadata: 'latest-linux-arm64-Linux-ARM64.yml', files: ['linux-arm64.AppImage', 'linux-arm64.deb', 'linux-aarch64.rpm'] },
+  ...['x64', 'ARM64'].map(arch => ({
+    label: 'macOS-' + arch,
+    metadata: undefined, // Unsigned macOS has no public updater channel.
+    files: ['dmg', 'zip'].flatMap(ext => {
+      const base = `mac-${arch.toLowerCase()}.${ext}`
+      return [base + '.blockmap', base]
+    }),
+  })),
+]
+export const desktopNames = [
+  ...windows,
+  ...unix.flatMap(target => target.files.map(file => 'EchoFlow-AgentMates-0.8.0-' + file)),
+  'latest-linux.yml', 'latest-linux-arm64.yml', 'latest.yml',
+]
+const names = desktop ? desktopNames : [...windows, 'latest.yml']
 const temp = env.RUNNER_TEMP ?? ''
-const stage = join(temp, 'windows-repair')
+const stage = join(temp, 'repair')
 
 type FileInfo = { name: string, size: number, digest: string }
 type Asset = FileInfo & { id: number, state: string }
 type Artifact = { id: number, name: string, digest: string, expired: boolean, created_at: string }
-type Job = { name: string, conclusion: string, started_at: string, completed_at: string }
+type Job = { name: string, conclusion: string, started_at: string, completed_at: string, steps: { name: string, conclusion: string }[] }
 
 function api(path: string, ...args: string[]) {
   return JSON.parse(execFileSync('gh', ['api', `repos/${repo}/${path}`, ...args], { encoding: 'utf8' }))
@@ -66,9 +87,18 @@ function releaseAssets(): Asset[] {
   assert.equal(target.sha, tagSha)
   const release = api('releases/tags/' + tag)
   assert.equal(release.id, releaseId)
+  assert.equal(release.tag_name, tag)
   assert.equal(release.draft, false)
   assert.equal(release.prerelease, false)
-  return release.assets
+  const assets: Asset[] = release.assets
+  return desktop ? assets : assets.filter(asset => !asset.name.endsWith('.apk') && asset.name !== 'mobile-release-android.json')
+}
+
+function inventory(assets: Asset[]) {
+  return [...assets].sort((a, b) => a.id - b.id).map(({ id, name, size, digest, state }) => {
+    assert.equal(state, 'uploaded')
+    return { id, name, size, digest }
+  })
 }
 
 function files() {
@@ -88,6 +118,8 @@ function stageBuild() {
   }
   passed('release-verify-gate')
   passed('verify-full-quality / full-deterministic')
+  const originals = inventory(releaseAssets())
+  assert.equal(createHash('sha256').update(JSON.stringify(originals)).digest('hex'), inventoryHash)
   const artifacts: Artifact[] = api(`actions/runs/${buildRun}/artifacts?per_page=100`).artifacts
   function archive(name: string, job: Job) {
     // Failed attempts upload diagnostics with the same name as the successful retry.
@@ -98,11 +130,17 @@ function stageBuild() {
   }
   const metadata = join(temp, 'matrix')
   mkdirSync(metadata)
+  function build(label: string, upgradeStep: string) {
+    const job = passed(`Build (${label})`)
+    for (const name of ['Verify original v0.7.7 installer and fingerprint the candidate', upgradeStep, 'Verify packaged app structure']) {
+      assert(job.steps.some(step => step.name === name && step.conclusion === 'success'), label + ': ' + name)
+    }
+    return { job, zip: archive('desktop-release-artifacts-' + label, job) }
+  }
   for (const [index, label] of ['x64', 'ARM64'].entries()) {
     const arch = label.toLowerCase()
     const name = installers[index]!
-    const job = passed(`Build (Windows-${label})`)
-    const zip = archive('desktop-release-artifacts-Windows-' + label, job)
+    const { job, zip } = build('Windows-' + label, 'Verify Windows installer execution')
     const yml = `latest-Windows-${label}.yml`
     toFile('unzip', ['-p', zip, yml], join(metadata, yml))
     for (const file of [name, name + '.blockmap']) toFile('unzip', ['-p', zip, file], join(stage, file))
@@ -117,18 +155,22 @@ function stageBuild() {
     assert.equal(identity.installer, name)
     assert.equal('sha256:' + identity.sha256.toLowerCase(), sha256(join(stage, name)))
   }
+  if (desktop) {
+    for (const target of unix) {
+      const { zip } = build(target.label, 'Verify native Unix upgrade')
+      if (target.metadata) toFile('unzip', ['-p', zip, target.metadata], join(metadata, target.metadata))
+      for (const suffix of target.files) {
+        const name = 'EchoFlow-AgentMates-0.8.0-' + suffix
+        toFile('unzip', ['-p', zip, name], join(stage, name))
+      }
+    }
+  }
   execFileSync(process.execPath, ['--no-env-file', 'scripts/release-update-metadata.ts', '--metadata-dir', metadata,
     '--out-dir', stage, '--assets-dir', stage, '--version', '0.8.0'], { stdio: 'inherit' })
 
-  const originals = releaseAssets().filter(asset => !asset.name.endsWith('.apk') && asset.name !== 'mobile-release-android.json')
-    .sort((a, b) => a.id - b.id).map(({ id, name, size, digest, state }) => {
-      assert.equal(state, 'uploaded')
-      return { id, name, size, digest }
-    })
-  assert.equal(createHash('sha256').update(JSON.stringify(originals)).digest('hex'), inventoryHash)
   const receipt = { tag, tagSha, releaseId, repairSha, buildRun, workflowSha: env.GITHUB_SHA, runId: env.GITHUB_RUN_ID,
-    originals: originals.filter(asset => names.includes(asset.name)), files: files() }
-  assert.equal(receipt.originals.length, names.length)
+    originals, files: files() }
+  assert.equal(originals.filter(asset => names.includes(asset.name)).length, names.length)
   writeFileSync(join(stage, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n')
   appendFileSync(env.GITHUB_STEP_SUMMARY!, '~~~json\n' + JSON.stringify(receipt, null, 2) + '\n~~~\n')
 }
@@ -143,29 +185,32 @@ function approvedBatch(id: string) {
   assert.equal(source.head_branch, 'main')
   const run = successfulRun(source.id, 'release-please', env.GITHUB_SHA!)
   assert.equal(run.head_branch, 'main')
-  assert.equal(artifact.name, 'windows-repair-' + run.run_attempt)
+  assert.equal(artifact.name, (desktop ? 'desktop-repair-' : 'windows-repair-') + run.run_attempt)
   const zip = download(artifact)
   for (const name of [...names, 'receipt.json']) toFile('unzip', ['-p', zip, name], join(stage, name))
   const receipt = JSON.parse(readFileSync(join(stage, 'receipt.json'), 'utf8'))
   const originals: Pair['original'][] = receipt.originals
+  assert.equal(createHash('sha256').update(JSON.stringify(originals)).digest('hex'), inventoryHash)
   assert.deepEqual(receipt, { tag, tagSha, releaseId, repairSha, buildRun, workflowSha: env.GITHUB_SHA,
     runId: String(source.id), originals, files: files() })
-  return names.map((name, i) => {
+  const pairs = names.map((name, i) => {
     const original = originals.find(file => file.name === name)
     assert(original)
     return { original, replacement: receipt.files[i] as FileInfo }
   })
+  return { originals, pairs }
 }
 
 type Pair = { original: FileInfo & { id: number }, replacement: FileInfo }
 
 // A lost PATCH response or a stopped runner may leave either name on either ID.
-export function inspectPair({ original, replacement }: Pair, assets: Asset[]) {
+export function inspectPair({ original, replacement }: Pair, assets: Asset[], suffix = '.original') {
   const name = original.name
+  const archiveName = name + suffix
   const previous = assets.find(file => file.id === original.id)
-  assert(previous && (previous.name === name || previous.name === name + '.original'), name)
+  assert(previous && (previous.name === name || previous.name === archiveName), name)
   const current = assets.find(file => file.id !== original.id && (file.name === name || file.name === name + '.pending'))
-  assert.equal(assets.filter(file => [name, name + '.original', name + '.pending'].includes(file.name)).length, current ? 2 : 1)
+  assert.equal(assets.filter(file => [name, archiveName, name + '.pending'].includes(file.name)).length, current ? 2 : 1)
   function verify(actual: Asset, expected: FileInfo) {
     assert.equal(actual.state, 'uploaded')
     assert.equal(actual.size, expected.size)
@@ -173,7 +218,16 @@ export function inspectPair({ original, replacement }: Pair, assets: Asset[]) {
   }
   verify(previous, original)
   if (current) verify(current, replacement)
-  return { name, previous, current }
+  return { name, archiveName, previous, current }
+}
+
+// Reconstruct the pre-repair inventory by ID even during a partially completed switch.
+export function verifyInventory(originals: Pair['original'][], assets: Asset[], view: ReturnType<typeof inspectPair>[]) {
+  const priorNames = new Map(view.map(pair => [pair.previous.id, pair.name]))
+  const replacements = new Set(view.map(pair => pair.current?.id))
+  const restored = assets.filter(asset => !replacements.has(asset.id))
+    .map(asset => ({ ...asset, name: priorNames.get(asset.id) ?? asset.name }))
+  assert.deepEqual(inventory(restored), originals)
 }
 
 function renameAsset(asset: Asset, name: string) {
@@ -184,10 +238,12 @@ function renameAsset(asset: Asset, name: string) {
 }
 
 function promote(id: string) {
-  const pairs = approvedBatch(id)
+  const { originals, pairs } = approvedBatch(id)
   const snapshot = () => {
     const assets = releaseAssets()
-    return pairs.map(pair => inspectPair(pair, assets))
+    const view = pairs.map(pair => inspectPair(pair, assets, desktop ? '.before-workspace' : '.original'))
+    verifyInventory(originals, assets, view)
+    return view
   }
   const missing = snapshot().filter(pair => !pair.current)
   if (missing.length) {
@@ -198,19 +254,19 @@ function promote(id: string) {
     })
     execFileSync('gh', ['release', 'upload', tag, '--repo', repo, ...paths], { stdio: 'inherit' })
   }
-  switchWindowsAssets(snapshot, renameAsset)
+  switchRepairAssets(snapshot, renameAsset)
 }
 
-export function switchWindowsAssets(snapshot: () => ReturnType<typeof inspectPair>[], update: typeof renameAsset) {
+export function switchRepairAssets(snapshot: () => ReturnType<typeof inspectPair>[], update: typeof renameAsset) {
   function rename(asset: Asset, name: string) {
     if (asset.name !== name) update(asset, name)
   }
   const ready = snapshot()
   assert(ready.every(pair => pair.current))
   try {
-    // Switch the channel last, after both installers and blockmaps are available.
-    for (const { name, previous, current } of ready) {
-      rename(previous, name + '.original')
+    // All channels come after the installers and blockmaps in the approved batch.
+    for (const { name, archiveName, previous, current } of ready) {
+      rename(previous, archiveName)
       rename(current!, name)
     }
     for (const { name, previous, current } of snapshot()) {
@@ -235,6 +291,7 @@ export function switchWindowsAssets(snapshot: () => ReturnType<typeof inspectPai
 }
 
 if (import.meta.main) {
+  assert.notEqual(desktop, env.WINDOWS_REPAIR === 'true', 'Choose exactly one v0.8.0 repair')
   assert.equal(env.GITHUB_REPOSITORY, repo)
   assert.equal(env.GITHUB_REF, 'refs/heads/main')
   assert.equal(env.GITHUB_WORKFLOW_REF, repo + '/.github/workflows/release-please.yml@refs/heads/main')

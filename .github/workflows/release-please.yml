@@ -24,13 +24,17 @@ on:
         description: 'Stage or approve the v0.8.0 Windows repair for the original tag SHA'
         type: boolean
         default: false
+      desktop_repair:
+        description: 'Stage or approve the v0.8.0 workspace startup repair on all six desktop targets'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   resolve-release:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.windows_repair
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.windows_repair && !inputs.desktop_repair
     concurrency:
       group: desktop-release-mutation
       cancel-in-progress: false
@@ -97,10 +101,10 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
 
-  windows-repair:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.windows_repair
+  desktop-repair:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.windows_repair || inputs.desktop_repair)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       actions: read
       contents: write
@@ -118,7 +122,7 @@ jobs:
           bun-version-file: package.json
       - if: '!inputs.staged_artifact_id'
         run: bun install --frozen-lockfile --ignore-scripts
-      - name: Verify the approved Windows build and preserve the original assets by ID
+      - name: Verify the approved build and preserve the original assets by ID
         id: handoff
         env:
           GH_TOKEN: ${{ github.token }}
@@ -126,13 +130,15 @@ jobs:
           RELEASE_SHA: ${{ inputs.release_sha }}
           PREPARE_DRAFT: ${{ inputs.prepare_draft }}
           STAGED_ARTIFACT_ID: ${{ inputs.staged_artifact_id }}
+          WINDOWS_REPAIR: ${{ inputs.windows_repair }}
+          DESKTOP_REPAIR: ${{ inputs.desktop_repair }}
         run: bun --no-env-file scripts/release-windows-repair.ts
       - uses: actions/upload-artifact@v6
         id: receipt
         if: '!inputs.staged_artifact_id'
         with:
-          name: windows-repair-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/windows-repair/
+          name: ${{ inputs.desktop_repair && 'desktop' || 'windows' }}-repair-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/repair/
           compression-level: 0
           if-no-files-found: error
       - if: '!inputs.staged_artifact_id'
@@ -275,7 +281,7 @@ jobs:
 
   delivery-summary:
     needs: [promote-release, site-release-sync, release-mobile]
-    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.staged_artifact_id != '' && !inputs.windows_repair
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.staged_artifact_id != '' && !inputs.windows_repair && !inputs.desktop_repair
     runs-on: ubuntu-latest
     permissions: {}
     steps:
