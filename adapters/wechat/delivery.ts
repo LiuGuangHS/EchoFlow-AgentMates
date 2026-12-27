@@ -13,10 +13,21 @@ export type WechatPayload =
 export type WechatDeliveryItem = {
   clientId: string
   state: 'prepared' | 'confirmed' | 'rejected' | 'unknown' | 'skipped'
+  manualReview?: 'received' | 'missing'
   payload?: WechatPayload
+  uploadFailure?: { stage: 'ticket' | 'upload'; timeout: boolean }
 }
 
+const transferStages = {
+  preparing: '发送准备通知',
+  transcode: '转码',
+  ticket: '获取上传凭证',
+  upload: '文件上传',
+  receipt: '等待投递回执',
+} as const
+
 const transferReasons = {
+  notice: '文件发送准备通知失败。',
   ticket: '获取上传凭证失败，请检查微信连接后重试。',
   upload: '文件上传失败，未收到有效上传回执。',
   rejected: '微信拒绝投递。',
@@ -27,6 +38,8 @@ const transferReasons = {
 } as const
 
 export type WechatBatch = {
+  inboxKey?: string
+  transferStage?: keyof typeof transferStages
   transferReason?: keyof typeof transferReasons
   id: string
   sessionId: string | null
@@ -50,12 +63,30 @@ export function createBatch(sessionId: string | null, items: WechatDeliveryItem[
 
 function validItem(item: WechatDeliveryItem): boolean {
   if (!item || typeof item.clientId !== 'string' || !item.clientId) return false
+  if (item.manualReview !== undefined && (item.state !== 'unknown' ||
+    (item.manualReview !== 'received' && item.manualReview !== 'missing'))) return false
+  if (item.uploadFailure !== undefined && (!item.uploadFailure ||
+    !['ticket', 'upload'].includes(item.uploadFailure.stage) || typeof item.uploadFailure.timeout !== 'boolean')) return false
   if (['confirmed', 'skipped', 'unknown'].includes(item.state)) return true
   if (item.state !== 'prepared' && item.state !== 'rejected') return false
   const payload = item.payload
   if (payload?.kind === 'text') return typeof payload.text === 'string'
   return payload?.kind === 'media' && typeof payload.source === 'string' && typeof payload.image === 'boolean' &&
     (payload.mode === undefined || (['send', 'transcode'].includes(payload.mode) && typeof payload.digest === 'string'))
+}
+
+function needsReview(item: WechatDeliveryItem): boolean {
+  return item.state === 'unknown' && !item.manualReview
+}
+
+function retryableItems(batch: WechatBatch): number[] {
+  if (batch.requestId && batch.items.some(item => item.state === 'unknown')) return []
+  return batch.items.flatMap((item, index) =>
+    item.state === 'rejected' || item.state === 'prepared' ? [index + 1] : [])
+}
+
+function pendingItems(batch: WechatBatch): number[] {
+  return batch.items.flatMap((item, index) => needsReview(item) ? [index + 1] : [])
 }
 
 /** A message has an unknown result from the instant it may have left the process. */
@@ -72,8 +103,18 @@ export class WechatDeliveryJournal {
       const data = JSON.parse(readFileSync(this.file(chatId), 'utf8')) as DeliveryFile
       if (data.version !== 1 || !Array.isArray(data.batches) || !data.batches.every(batch =>
         typeof batch.id === 'string' && (batch.sessionId === null || typeof batch.sessionId === 'string') &&
+        (batch.inboxKey === undefined || typeof batch.inboxKey === 'string') &&
+        (batch.transferStage === undefined || Object.hasOwn(transferStages, batch.transferStage)) &&
         Number.isSafeInteger(batch.revision) && Array.isArray(batch.items) && batch.items.every(validItem),
       )) throw Error('Invalid delivery data')
+      for (const batch of data.batches) {
+        const item = batch.items[0]
+        if (!batch.transferStage && batch.items.length === 1 && item?.state === 'rejected' &&
+          item.payload?.kind === 'media' && item.payload.mode &&
+          (batch.transferReason === 'ticket' || batch.transferReason === 'upload' || batch.transferReason === 'timeout')) {
+          item.state = 'prepared'
+        }
+      }
       return data
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, batches: [] }
@@ -85,15 +126,21 @@ export class WechatDeliveryJournal {
     return this.read(chatId).batches.filter(batch => batch.sessionId === sessionId && !batch.closed)
   }
 
-  save(chatId: string, batch: WechatBatch): void {
+  save(chatId: string, batch: WechatBatch, action: 'delivery' | 'review' = 'delivery'): void {
     const file = this.file(chatId)
     const data = this.read(chatId)
-    const previous = data.batches.find(item => item.id === batch.id)
+    const position = data.batches.findIndex(item => item.id === batch.id)
+    const previous = data.batches[position]
     if ((previous?.revision ?? 0) !== batch.revision) throw Error('微信投递状态已更新，请先用 /delivery 查询。')
     const next = { ...batch, revision: batch.revision + 1 }
-    const others = data.batches.filter(item => item.id !== batch.id && !item.closed)
-    // Keep pending approval receipts until the owner settles them, even across restarts.
-    data.batches = [next, ...others.filter((item, index) => index < 19 || item.requestId)]
+    if (action === 'review' && previous) {
+      data.batches[position] = next
+    } else {
+      const others = data.batches.filter(item => item.id !== batch.id && !item.closed)
+      data.batches = [next, ...others.filter((item, index) =>
+        index < 19 || item.requestId || item.items.some(needsReview) ||
+        (item.transferStage && !item.transferReason && item.items[0]?.state === 'prepared'))]
+    }
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     const temporary = file + '.' + randomUUID() + '.tmp'
     try {
@@ -112,16 +159,44 @@ export class WechatDeliveryJournal {
   }
 }
 
+export function describePending(batches: WechatBatch[]): string {
+  const lines: string[] = []
+  for (const batch of batches) {
+    const pending = pendingItems(batch)
+    const retryable = retryableItems(batch)
+    if (!pending.length && !retryable.length) continue
+    lines.push([
+      `/delivery ${batch.id}`,
+      pending.length ? `待核对第 ${pending.join('、')} 项` : '',
+      retryable.length ? `可补发第 ${retryable.join('、')} 项` : '',
+    ].filter(Boolean).join('  '))
+  }
+  return lines.length ? lines.join('\n') : '当前会话暂无待核对或可补发的投递。'
+}
+
 export function describeDelivery(batch: WechatBatch): string {
   const count = (state: WechatDeliveryItem['state']) => batch.items.filter(item => item.state === state).length
-  const retryable = batch.items.flatMap((item, index) =>
-    item.state === 'rejected' || item.state === 'prepared' ? [index + 1] : [])
+  const retryable = retryableItems(batch)
+  const pending = pendingItems(batch)
+  const stage = batch.transferStage ? transferStages[batch.transferStage] : undefined
+  const reason = batch.transferReason && Object.hasOwn(transferReasons, batch.transferReason)
+    ? transferReasons[batch.transferReason] : undefined
   return [
     `微信投递批次 ${batch.id}`,
-    batch.transferReason && Object.hasOwn(transferReasons, batch.transferReason) ? transferReasons[batch.transferReason] : '',
-    `已确认 ${count('confirmed')}，明确拒绝 ${count('rejected')}，未知 ${count('unknown')}，未发送 ${count('prepared')}，跳过 ${count('skipped')}`,
+    stage ? `阶段：${stage}。` : '',
+    reason ?? (stage ? '文件发送已中断。' : ''),
+    ...batch.items.map(({ uploadFailure }, index) => {
+      if (!uploadFailure) return ''
+      const { stage, timeout } = uploadFailure
+      return `第 ${index + 1} 项：` + (timeout ? transferStages[stage] + '超时。' : transferReasons[stage])
+    }),
+    `平台回执：已确认 ${count('confirmed')}，明确拒绝 ${count('rejected')}，未知 ${count('unknown')}，未发送 ${count('prepared')}，跳过 ${count('skipped')}`,
     count('skipped') ? '部分附件不可用，请检查当前项目目录、格式和大小。' : '',
     retryable.length ? `可补发第 ${retryable.join('、')} 项。发送 /retry ${batch.id}，可在末尾加单项编号。` : '',
-    count('unknown') ? '缺少有效回执，请在微信聊天记录中核对。未知项已锁定。' : '',
+    pending.length ? '缺少有效回执，请在微信聊天记录中核对。未知项已锁定。' : '',
+    !pending.length && count('unknown') ? '未知项已锁定。' : '',
+    ...batch.items.map(({ manualReview }, index) => manualReview
+      ? `人工核对：第 ${index + 1} 项${manualReview === 'received' ? '已收到' : '未收到'}。` : ''),
+    pending.length ? `待核对第 ${pending.join('、')} 项。发送 /delivery mark ${batch.id} <编号> received（已收到）或 missing（未收到）。` : '',
   ].filter(Boolean).join('\n')
 }

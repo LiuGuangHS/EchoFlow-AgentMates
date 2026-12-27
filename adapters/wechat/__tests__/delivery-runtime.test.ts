@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { enqueue } from '../../common/chat-queue.js'
 import { createDecipheriv } from 'node:crypto'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
-import { textItems } from '../delivery.js'
+import { createBatch, textItems, WechatDeliveryJournal } from '../delivery.js'
 import { makeWav } from '../../../src/server/services/voice/__tests__/fakeProvider.js'
 import { runMediaTool } from '../media-tools.js'
 
@@ -289,22 +289,175 @@ it('reports upload and receipt stages and locks a cancelled submission', async (
     const status = await command('/channel')
     expect(status).toContain('正在上传 7 字节')
     expect(status).not.toContain('%')
-    const id = /微信投递批次 (\S+)/.exec(status)![1]
+    const id = /微信投递批次 (\S+)/.exec(status)![1]!
+    const notices = attempts.map(attempt => attempt.item_list[0].text_item.text)
+    expect(notices.find(text => text.includes('准备转码'))).toContain(id)
+    expect(notices.find(text => text.includes('准备上传'))).toContain(id)
     await runtime.handleServerMessage(chat, request)
     expect(await command('/delivery')).toContain('正在上传')
     stage.resolve(new Response(null, { headers: { 'x-encrypted-param': 'handle' } }))
     await eventually(() => submitted)
     expect(await command('/delivery ' + id)).toContain('等待投递回执')
-    await command('/cancel')
+    expect(await command('/delivery mark ' + id + ' 1 received')).toContain('等待投递回执')
+    expect(await command('/cancel')).toContain(id)
+    expect(await command('/delivery mark ' + id + ' 1 missing')).toContain('人工核对：第 1 项未收到')
     receipt.resolve(Response.json({ ret: 0 }))
     expect(await command('/retry ' + id)).toContain('未知 1')
     expect(await command('/delivery ' + id)).toContain('已取消')
+    await restart()
+    const checked = await command('/delivery ' + id)
+    expect(checked).toContain('人工核对：第 1 项未收到')
+    expect(checked).toContain('已确认 0')
+    expect(checked).toContain('未知 1')
+    expect(await command('/delivery pending')).not.toContain(id)
     expect(uploadRequests).toHaveLength(1)
   } finally {
     stage.resolve(new Response(null, { status: 503 }))
     receipt.resolve(Response.json({ ret: 0 }))
     globalThis.fetch = transport
   }
+})
+
+it('locks a timed-out submission while the next file completes and a rejection arrives late', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'late.pdf'), 'fixture')
+  const deadline = new AbortController()
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal)
+  const receipt = Promise.withResolvers<Response>()
+  replies.push(Response.json({ ret: 0 }), receipt.promise)
+  try {
+    await command('/send late.pdf')
+    await eventually(() => attempts.some(item => !item.item_list[0].text_item))
+    const id = /微信投递批次 (\S+)/.exec(await command('/delivery'))![1]!
+    deadline.abort(new DOMException('expired', 'TimeoutError'))
+    await eventually(() => attempts.some(item => item.item_list[0].text_item?.text.includes('超时')))
+    expect(attempts.at(-1)?.item_list[0].text_item.text).toContain(id)
+    timeout.mockRestore()
+    await command('/send late.pdf')
+    await waitForTransfer()
+    expect(await command('/delivery')).toContain('已确认 1')
+    expect(await command('/delivery pending')).toContain(id)
+    receipt.resolve(Response.json({ ret: 42 }))
+    await restart()
+    const status = await command('/retry ' + id + ' 1')
+    expect(status).toContain('等待投递回执')
+    expect(status).toContain('超时')
+    expect(status).toContain('未知 1')
+    expect(status).not.toContain('可补发')
+    expect(uploadRequests).toHaveLength(2)
+  } finally {
+    timeout.mockRestore()
+    receipt.resolve(Response.json({ ret: 42 }))
+  }
+})
+
+it('records one manual decision per unknown item without changing platform receipts or the latest batch', async () => {
+  runtime.sessionStore.set(chat, 'first', home)
+  replies.push(Error('lost'), Error('lost'), Response.json({ ret: 0 }))
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'X'.repeat(7100) })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const status = await command('/delivery')
+  const id = /微信投递批次 (\S+)/.exec(status)![1]!
+  expect(status).toContain('待核对第 1、2 项')
+  expect(status).toContain('/delivery mark ' + id)
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'next reply' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const newest = /微信投递批次 (\S+)/.exec(await command('/delivery'))![1]!
+  expect(newest).not.toBe(id)
+  await restart('another-account')
+  expect(await command('/delivery pending')).not.toContain(id)
+  expect(await command('/delivery mark ' + id + ' 1 received')).toContain('暂无')
+  await restart()
+  runtime.sessionStore.set(chat, 'second', home)
+  expect(await command('/delivery pending')).not.toContain(id)
+  expect(await command('/delivery mark ' + id + ' 1 received')).toContain('暂无')
+  runtime.sessionStore.set(chat, 'first', home)
+  expect(await command('/delivery pending')).toContain(id)
+  for (const suffix of ['0 received', '2.0 received', '1', '2 missing extra', '1 sent', '4 received']) {
+    expect(await command('/delivery mark ' + id + ' ' + suffix)).toContain('请发送')
+  }
+  expect(await command('/delivery mark ' + id + ' 3 received')).toContain('只可核对')
+  await Promise.all([
+    command('/delivery mark ' + id + ' 1 received'),
+    command('/delivery mark ' + id + ' 1 missing'),
+  ])
+  const partial = await command('/delivery ' + id)
+  expect(partial).toContain('人工核对：第 1 项已收到')
+  expect(partial).not.toContain('第 1 项未收到')
+  expect(partial).toContain('待核对第 2 项')
+  expect(await command('/delivery pending')).toContain(id)
+  expect(await command('/delivery mark ' + id + ' 2 missing')).toContain('人工核对：第 2 项未收到')
+  await restart()
+  expect(await command('/delivery')).toContain(newest)
+  expect(await command('/delivery pending')).not.toContain(id)
+  const checked = await command('/retry ' + id)
+  expect(checked).toContain('已确认 1')
+  expect(checked).toContain('未知 2')
+  expect(checked).toContain('第 1 项已收到')
+  expect(checked).toContain('第 2 项未收到')
+  expect(checked).not.toContain('可补发')
+  expect(attempts.filter(item => item.item_list[0].text_item.text.startsWith('X'))).toHaveLength(3)
+})
+
+it('keeps outstanding reviews beyond the history limit and retires settled records', async () => {
+  runtime.sessionStore.set(chat, 'first', home)
+  const journal = new WechatDeliveryJournal('fixture-account')
+  const pending = createBatch('first', [{ clientId: 'old-client', state: 'unknown' }])
+  const old = createBatch('first', [{ clientId: 'old-success', state: 'confirmed' }])
+  journal.save(chat, pending)
+  journal.save(chat, old)
+  const addSuccess = () => journal.save(chat, createBatch('first', [{ clientId: String(sequence++), state: 'confirmed' }]))
+  for (let count = 0; count < 22; count++) addSuccess()
+  await restart()
+  expect(await command('/delivery pending')).toContain(pending.id)
+  expect(await command('/delivery ' + old.id)).toContain('暂无')
+  expect(await command('/delivery mark ' + pending.id + ' 1 received')).toContain('人工核对')
+  expect(await command('/delivery ' + pending.id)).toContain('未知 1')
+  for (let count = 0; count < 20; count++) addSuccess()
+  expect(await command('/delivery ' + pending.id)).toContain('暂无')
+})
+
+it('reads old file failures and preserves unknown fields and locked payloads across manual review', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'legacy.pdf'), 'fixture')
+  const journal = new WechatDeliveryJournal('fixture-account')
+  journal.save(chat, createBatch('media-session', textItems('initial')))
+  const directory = join(getEchoFlowInternalDir(), 'wechat-delivery')
+  const file = join(directory, (await readdir(directory))[0]!)
+  const payload = { kind: 'media', mode: 'send', source: 'legacy.pdf', image: false, digest: 'legacy' }
+  const legacy = {
+    id: 'legacy', sessionId: 'media-session', revision: 1, extension: 'batch',
+    items: [{ clientId: 'old', state: 'unknown', payload, extension: 'item' }],
+  }
+  const unsent = {
+    ...legacy, id: 'unsent', transferReason: 'ticket',
+    items: [{ clientId: 'unsent-client', state: 'rejected', payload }],
+  }
+  await writeFile(file, JSON.stringify({ version: 1, extension: 'file', batches: [legacy, unsent] }))
+  await restart()
+  expect(await command('/delivery unsent')).toContain('未发送 1')
+  expect(await command('/delivery pending')).toContain('legacy')
+  expect(await command('/delivery mark legacy 1 missing')).toContain('第 1 项未收到')
+  expect(await command('/retry legacy 1')).toContain('未知 1')
+  expect(uploadRequests).toHaveLength(0)
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  expect(saved.extension).toBe('file')
+  expect(saved.batches[0].extension).toBe('batch')
+  expect(saved.batches[0].items[0]).toMatchObject({ state: 'unknown', extension: 'item' })
+  expect(saved.batches[1].items[0].state).toBe('prepared')
+})
+
+it('keeps manual review separate from a live approval, its replay and its settlement', async () => {
+  replies.push(Error('lost'))
+  await expect(runtime.handleServerMessage(chat, request)).rejects.toThrow()
+  const id = /微信投递批次 (\S+)/.exec(await command('/delivery'))![1]!
+  expect(await command('/delivery mark ' + id + ' 1 received')).toContain('人工核对：第 1 项已收到')
+  await runtime.handleServerMessage(chat, request)
+  expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)
+  expect(attempts.filter(attempt => attempt.item_list[0].text_item.text.includes('/allow approval'))).toHaveLength(1)
+  await runtime.handleServerMessage(chat, { ...snapshot, toolRequestIds: [] })
+  expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(0)
+  expect(await command('/delivery ' + id)).toContain('暂无')
 })
 
 it.each(['ticket', 'upload', 'timeout', 'rejected', 'unknown'] as const)('sanitizes and retains %s failures across restart', async failure => {
@@ -331,6 +484,11 @@ it.each(['ticket', 'upload', 'timeout', 'rejected', 'unknown'] as const)('saniti
     rejected: '微信拒绝投递', unknown: '投递回执未确认',
   }[failure])
   expect(JSON.stringify(attempts)).not.toContain(home)
+  if (failure === 'ticket' || failure === 'upload' || failure === 'timeout') {
+    expect(status).toContain('未发送 1')
+    expect(status).toContain('明确拒绝 0')
+    expect(status).toContain(failure === 'ticket' ? '获取上传凭证' : '文件上传')
+  }
   if (failure === 'unknown') {
     expect(await command('/retry')).toContain('未知 1')
   } else {
@@ -339,6 +497,74 @@ it.each(['ticket', 'upload', 'timeout', 'rejected', 'unknown'] as const)('saniti
     expect(await command('/delivery')).toContain('已确认 1')
     expect(await command('/delivery')).not.toMatch(/失败|拒绝投递/)
   }
+})
+
+it('reports the new preparation failure when retrying a rejected file', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'private.pdf'), 'fixture')
+  replies.push(Response.json({ ret: 0 }), Response.json({ ret: 42 }))
+  await command('/send private.pdf')
+  await waitForTransfer()
+  expect(await command('/delivery')).toContain('明确拒绝 1')
+  replies.push(Error(home))
+  await command('/retry')
+  await restart()
+  const status = await command('/delivery')
+  expect(status).toContain('准备通知失败')
+  expect(status).toContain('未发送 1')
+  expect(status).toContain('可补发第 1 项')
+  expect(status).not.toContain('微信拒绝投递')
+  expect(JSON.stringify(attempts)).not.toContain(home)
+  expect(uploads).toHaveLength(1)
+})
+
+it('preserves the upload failure when the final status notice loses its receipt', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'private.pdf'), 'fixture')
+  const transport = globalThis.fetch
+  globalThis.fetch = (async (input, init) => String(input).includes('/c2c/upload?')
+    ? new Response(null) : transport(input, init)) as typeof fetch
+  replies.push(Response.json({ ret: 0 }), Error('lost'))
+  await command('/send private.pdf')
+  await waitForTransfer()
+  await restart()
+  globalThis.fetch = transport
+  const status = await command('/delivery')
+  expect(status).toContain('文件上传失败')
+  expect(status).toContain('未发送 1')
+  expect(attempts).toHaveLength(3)
+})
+
+it('defers review of an open reply until all its chunks have settled', async () => {
+  runtime.sessionStore.set(chat, 'stream', home)
+  replies.push(Error('lost'))
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'X'.repeat(210) })
+  await eventually(() => attempts.some(item => item.item_list[0].text_item?.text.includes('未知 1')))
+  const id = /微信投递批次 (\S+)/.exec(await command('/delivery'))![1]!
+  expect(await command('/delivery mark ' + id + ' 1 received')).toContain('正在发送')
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'tail' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const checked = await command('/delivery mark ' + id + ' 1 missing')
+  expect(checked).toContain('人工核对：第 1 项未收到')
+  expect(checked).toContain('已确认 1')
+  expect(attempts.filter(item => item.item_list[0].text_item.text === 'tail')).toHaveLength(1)
+})
+
+it('keeps an attachment without an upload receipt unsent and retryable', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'fixture')
+  const transport = globalThis.fetch
+  globalThis.fetch = (async (input, init) => String(input).includes('/c2c/upload?')
+    ? new Response(null) : transport(input, init)) as typeof fetch
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '[文件](doc.pdf)' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  globalThis.fetch = transport
+  const status = await command('/delivery')
+  expect(status).toContain('文件上传失败')
+  expect(status).toContain('未发送 1')
+  expect(status).toContain('明确拒绝 0')
+  expect(await command('/retry')).toContain('已确认 1')
+  expect(await command('/delivery')).not.toContain('文件上传失败')
 })
 
 it('notifies before falling back to the original when FFmpeg is not installed', async () => {
@@ -470,7 +696,8 @@ it.skipIf(process.platform === 'win32')('locks an uncertain speech receipt and d
 
 async function waitForTransfer() {
   for (let count = 0; count < 150; count++) {
-    if (attempts.at(-1)?.item_list[0]?.text_item?.text?.includes('微信投递批次')) return
+    const text = attempts.at(-1)?.item_list[0]?.text_item?.text
+    if (text?.includes('微信投递批次') && text.includes('已确认 ')) return
     await Bun.sleep(10)
   }
   throw Error('Expected a final transfer report')
