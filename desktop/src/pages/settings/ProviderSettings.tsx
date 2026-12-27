@@ -31,6 +31,7 @@ import {
   Shrink,
   Wrench,
 } from 'lucide-react'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -320,7 +321,8 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
   const refreshMagpie = useMagpieStore((store) => store.refresh)
   const [showCcSwitchImport, setShowCcSwitchImport] = useState(false)
   /** Null until this visit's provider list arrives or the user picks a tab. */
-  const [selectedTab, setSelectedTab] = useState<ProviderListTab | null>(null)
+  const savedProvidersOnly = !!getPhoneWorkspace()?.projectRoot
+  const [selectedTab, setSelectedTab] = useState<ProviderListTab | null>(savedProvidersOnly ? 'api' : null)
   const [query, setQuery] = useState('')
   const [pendingDeleteProvider, setPendingDeleteProvider] = useState<SavedProvider | null>(null)
   const [isDeletingProvider, setIsDeletingProvider] = useState(false)
@@ -457,12 +459,13 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
   const matchedEntries = providerEntries.filter((entry) => entry.match !== null)
   const countIn = (target: ProviderListTab) => matchedEntries.filter((entry) => entry.tab === target).length
   const visibleEntries = matchedEntries.filter((entry) => entry.tab === tab)
-  const otherMatchCount = searching ? countIn(otherTab) : 0
+  const otherMatchCount = searching && !savedProvidersOnly ? countIn(otherTab) : 0
   const tabLabels: Record<ProviderListTab, string> = {
     api: t('settings.providers.tabs.apiKey'),
     official: t('settings.providers.tabs.official'),
   }
-  const showSearch = providerItems.length >= PROVIDER_SEARCH_MIN_ITEMS || query !== ''
+  const entryCount = savedProvidersOnly ? providers.length : providerItems.length
+  const showSearch = entryCount >= PROVIDER_SEARCH_MIN_ITEMS || query !== ''
 
   const openEchoFlowProviderModal = (draft: EchoFlowTokenSource) => {
     setEchoFlowDraft(draft)
@@ -651,7 +654,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
         </div>
       )}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-        <SegmentedControl
+        {!savedProvidersOnly && <SegmentedControl
           as="tablist"
           label={t('settings.providers.tabs.label')}
           value={tab}
@@ -667,7 +670,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
               />
             ),
           }))}
-        />
+        />}
         {showSearch && (
           <SearchField
             value={query}

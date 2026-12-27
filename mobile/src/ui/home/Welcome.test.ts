@@ -30,7 +30,9 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     const Platform = { OS: 'android' }
     mock.module('react-native', () => ({ Platform, View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', RefreshControl: 'RefreshControl' }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
-    const home = screen(require('./src/app/index').default)
+    stub('./src/ui/home/WorkspaceHome', 'WorkspaceHome')
+    const entry = screen(require('./src/app/index').default)
+    const home = screen(entry.render().type)
     const { Welcome } = require('./src/ui/home/Welcome')
     const page = screen(Welcome)
     const render = () => page.render(find(home.render(), Welcome).props)
@@ -90,6 +92,14 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     assert.equal(starts, 2)
     delete app.startPhone
     assert.equal(find(home.render(), 'Button', '返回本机'), undefined)
+    app.workspaceAvailable = true
+    registry.selectedId = 'desk'
+    assert.ok(find(entry.render(), 'WorkspaceHome'))
+    registry.selectedId = '@phone'
+    assert.equal(entry.render().key, '@phone')
+    app.phoneError = '启动失败'
+    assert.equal(find(entry.render(), 'WorkspaceHome'), undefined)
+    entry.dispose()
     composer.dispose()
     page.dispose()
     home.dispose()

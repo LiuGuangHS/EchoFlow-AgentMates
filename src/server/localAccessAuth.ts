@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { isLoopbackHost } from './h5AccessPolicy.js'
 import { currentEnvName, readEnvWithLegacy } from '../shared/brandCompatibility.js'
 import { isMobileSidecar, mobileInstanceId } from '../utils/desktopBundledCli.js'
-import { validateUuid } from '../utils/uuid.js'
+import { isPhoneWorkspaceRoute } from '../shared/phoneWorkspace.js'
 
 export const LOCAL_ACCESS_TOKEN_ENV = currentEnvName('LOCAL_ACCESS_TOKEN')
 export const PET_ACCESS_TOKEN_ENV = currentEnvName('PET_ACCESS_TOKEN')
@@ -56,29 +56,10 @@ export function isLocalAccessAuthorized(
   return candidate ? tokensEqual(candidate, expected) : false
 }
 
-const mobileReads = new Set([
-  '/api/status', '/api/providers', '/api/providers/presets', '/api/models', '/api/models/current',
-  '/api/providers/auth-status',
-  '/api/effort', '/api/permissions/mode', '/api/sessions', '/api/sessions/mobile-status',
-  '/api/sessions/recent-projects', '/api/skills/commands', '/api/skills/mentions',
-])
-
 function isMobileRuntimeRoute(method: string, path: string): boolean {
-  if (method === 'POST') {
-    return path === '/api/providers' || path === '/api/sessions' ||
-      /^\/api\/providers\/[\w~-]+\/activate$/.test(path) ||
-      /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path)
-  }
-  if (method === 'PUT') return path === '/api/models/current' || path === '/api/effort' ||
-    Boolean(validateUuid(/^\/api\/providers\/([^/]+)$/.exec(path)?.[1]))
-  const session = /^\/api\/sessions\/([^/]+)(?:\/(.+))?$/.exec(path)
-  if (session && validateUuid(session[1])) {
-    const part = session[2]
-    if (!part) return ['GET', 'PATCH', 'DELETE'].includes(method)
-    if (method === 'PATCH') return part === 'archive'
-    return method === 'GET' && /^(messages|summary|slash-commands|inspection|background-tasks|media-image|tool-images\/[\w-]+\/\d+|turn-checkpoints(?:\/diff)?|workspace\/(tree|file|status|download))$/.test(part)
-  }
-  return method === 'GET' && (mobileReads.has(path) || /^\/(?:ws|sdk)\/[\w-]{1,64}$/.test(path))
+  if (method === 'POST' && /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path)) return true
+  if (method === 'GET' && (path === '/api/status' || /^\/(?:ws|sdk)\/[\w-]{1,64}$/.test(path))) return true
+  return isPhoneWorkspaceRoute(method, path)
 }
 
 export function createMobileRuntimeAccess(host: string) {

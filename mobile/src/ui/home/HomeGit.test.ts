@@ -34,7 +34,7 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     let fresh = true
     mock.module('./src/state/AppContext', () => ({ useApp: () => ({ ready: true }), useConnection: () => ({ host: client.host, client }) }))
     mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({ snapshot, fresh, refresh() {} }) }))
-    const { default: Home } = require('./src/app/index')
+    const { Dashboard: Home } = require('./src/ui/home/Dashboard')
     const { GitSheet } = require('./src/ui/chat/ChatDetails')
     const page = screen(Home)
     const head = { state: 'ok', branch: 'topic', headSha: 'b'.repeat(40), revision: 'c'.repeat(64), repository: 'org/repo' }

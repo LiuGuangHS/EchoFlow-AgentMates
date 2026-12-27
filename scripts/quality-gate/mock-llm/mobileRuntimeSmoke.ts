@@ -132,7 +132,9 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
       assert.equal(snapshot.sessions.length, 1)
       const session = snapshot.sessions[0]!
       assert.equal(session.workDir, workDir)
-      assert.ok((await client.history(session.id)).messages.length > 0)
+      const { messages } = await client.history(session.id)
+      assert.ok(messages.some(message => message.type === 'user' && JSON.stringify(message.content).includes('请把待办清单写入 tasks.md')))
+      assert.ok(messages.some(message => message.type === 'assistant' && JSON.stringify(message.content).includes('已写入 tasks.md。')))
       assert.equal(readFileSync(file, 'utf8'), '# 待办清单\n\n- [ ] 确认本机运行\n')
       const fileView = await client.get<{ content: string }>('/api/sessions/' + session.id + '/workspace/file?path=tasks.md')
       assert.ok(fileView.content.includes('确认本机运行'))

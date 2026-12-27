@@ -34,6 +34,9 @@ export async function buildMobileRuntime(input: string, output: string) {
       entrypoints: [join(import.meta.dir, 'mobile-runtime.ts')],
       target: 'bun',
       features: ['TRANSCRIPT_CLASSIFIER'],
+      // A test runner's NODE_ENV otherwise gets compiled into the CLI and
+      // disables transcript persistence even after a production cold start.
+      define: { 'process.env.NODE_ENV': JSON.stringify('production') },
       minify: true,
       external,
       compile: {

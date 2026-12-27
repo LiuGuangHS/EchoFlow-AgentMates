@@ -25,6 +25,8 @@ import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
 import { useWorkspaceStore } from '../stores/workspaceStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../stores/tabStore'
+import { PhoneProjectPicker, phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { RepositoryLaunchControls, type RepositoryLaunchControlsHandle } from '@/components/chat/RepositoryLaunchControls'
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from '../components/controls/PermissionModeSelector'
 import { PERMISSION_MODE_LABEL_KEYS } from '../components/controls/permissionModeState'
@@ -200,7 +202,10 @@ type EmptySessionProps = {
   draftRevision?: number
 }
 
-export function EmptySession({ initialWorkDir = '', visible = true, draftRevision }: EmptySessionProps = {}) {
+export function EmptySession({ initialWorkDir: requestedWorkDir = '', visible = true, draftRevision }: EmptySessionProps = {}) {
+  const workspace = getPhoneWorkspace()
+  const projectRoot = workspace?.projectRoot
+  const initialWorkDir = projectRoot ? phoneProjectWorkDir(projectRoot, requestedWorkDir) : requestedWorkDir
   const t = useTranslation()
   const leanModeEnabled = useSettingsStore((state) => state.leanModeEnabled)
   const [selectedAgentProfile, setAgentProfile] = useState<AgentProfile>('standard')
@@ -333,7 +338,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   }, [workDir])
 
   const draftModelLabel = draftRuntimeSelection?.modelId ?? currentModel?.name ?? currentModel?.id
-  const isMobileComposer = useMobileViewport() && !isDesktopRuntime()
+  const isMobileComposer = (useMobileViewport() && !isDesktopRuntime()) || !!workspace
   // Picking the Agent mode is a row of the "+" menu (the phone's "+" sheet opens
   // its own sheet from a row); the toolbar only marks a lean draft.
   const changeAgentProfile = (profile: AgentProfile) => {
@@ -555,7 +560,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     input.trim().length > 0 ||
     attachments.length > 0 ||
     !!workDir
-  ) && !isSubmitting && repositoryLaunchReady
+  ) && !isSubmitting && (!!projectRoot || repositoryLaunchReady)
 
   useEffect(() => {
     setSlashSelectedIndex(0)
@@ -597,11 +602,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           t,
         )
         const modelName = explicitDraftSelection?.modelId ?? currentModel?.name ?? currentModel?.id
+        const message = modelName
+          ? t('empty.noCredentials', { model: modelName, provider: providerName })
+          : t('empty.noCredentialsProvider', { provider: providerName })
         addToast({
           type: 'warning',
-          message: modelName
-            ? t('empty.noCredentials', { model: modelName, provider: providerName })
-            : t('empty.noCredentialsProvider', { provider: providerName }),
+          message: projectRoot ? t('settings.providers.apiKeyEmpty.description') : message,
         })
         useUIStore.getState().setPendingSettingsTab('providers')
         useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
@@ -699,6 +705,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     draftPermissionMode,
     effortLevel,
     isLean,
+    projectRoot,
     providers,
     selectedBranch,
     t,
@@ -1252,7 +1259,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     },
   })
 
-  const heroProject = workDir ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir)) : null
+  const heroProject = workDir && workDir !== projectRoot
+    ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir))
+    : null
   // A draft already typed is kept: the suggestion goes on a new line.
   const insertSuggestion = (text: string) => {
     const next = input.trim() ? `${input}\n${text}` : text
@@ -1272,6 +1281,16 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     <div className="relative flex flex-1 flex-col overflow-hidden bg-[var(--color-surface)]">
       {isMobileComposer && (
         <div data-testid="empty-session-mobile-launch" className="flex shrink-0 justify-center px-4 pt-1">
+          {projectRoot ? (
+            visible && (
+              <PhoneProjectPicker
+                root={projectRoot}
+                workDir={workDir}
+                disabled={isSubmitting}
+                onSelect={handleWorkDirChange}
+              />
+            )
+          ) : (
             <RepositoryLaunchControls
               ref={repositoryLaunchRef}
               workDir={workDir}
@@ -1284,6 +1303,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               disabled={isSubmitting}
               visible={visible}
             />
+          )}
         </div>
       )}
       <div className={`flex flex-col items-center text-center ${
@@ -1296,7 +1316,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           <h1
             className={`mt-2 font-semibold leading-[1.3] tracking-tight text-[var(--color-text-primary)] ${
               isMobileComposer ? 'text-[22px]' : 'text-[26px]'
-            }`}
+            } ${projectRoot ? '[overflow-wrap:anywhere]' : ''}`}
           >
             {heroProject
               ? t('empty.heroTitle', { project: heroProject })

@@ -32,7 +32,7 @@ function replaceEnv(env: Record<string, string | undefined>) {
 
 beforeAll(async () => {
   sandbox = createQualityGateSandbox({
-    label: 'mobile-test-runtime',
+    label: 'mobile-test-runtime', seedProviders: false,
     source: { PATH: process.env.PATH, NODE_ENV: 'test' },
     sourceConfigDir: realUserConfigDir(),
     envOverrides: {
@@ -147,6 +147,38 @@ test('the workspace can check provider credentials at send time without reading 
   expect(JSON.stringify(status)).not.toContain('model-key')
   const missing = await fetch(path + '?providerId=' + crypto.randomUUID(), { headers })
   expect(await missing.json()).toMatchObject({ hasAuth: false })
+})
+
+test('the embedded desktop reads projected settings and can change only phone preferences', async () => {
+  const url = base + '/api/settings/user'
+  const put = (patch: object) => fetch(url, { headers, method: 'PUT', body: JSON.stringify(patch) })
+  expect((await fetch(url)).status).toBe(401)
+  expect((await put({ env: { PRIVATE_TOKEN: 'forbidden' } })).status).toBe(400)
+  expect((await put({ language: 'chinese', chatSendBehavior: 'modifierEnter' })).status).toBe(200)
+  const result = await fetch(url, { headers })
+  const settings = await result.json()
+  expect(settings).toMatchObject({ language: 'chinese', chatSendBehavior: 'modifierEnter' })
+  expect(settings).not.toHaveProperty('env')
+  expect(settings).not.toHaveProperty('permissions')
+  for (const path of ['/api/themes', '/api/sessions/live-status']) {
+    expect((await fetch(base + path, { headers })).status).toBe(200)
+    expect((await fetch(base + path)).status).toBe(401)
+  }
+  expect((await fetch(base + '/api/settings/project', { headers })).status).toBe(404)
+})
+
+test('prompt history stays within the selected phone session', async () => {
+  const url = base + '/api/sessions/prompt-history'
+  const created = await fetch(base + '/api/sessions', { method: 'POST', headers, body: JSON.stringify({ workDir: project }) })
+  const { sessionId } = await created.json() as { sessionId: string }
+  const save = (dir: string) => fetch(url, {
+    method: 'POST', headers, body: JSON.stringify({ sessionId, project: dir, display: 'Phone draft' }),
+  })
+  expect((await save(sandbox.home)).status).toBe(403)
+  expect((await save(project)).status).toBe(200)
+  expect((await fetch(url + '?project=' + encodeURIComponent(project), { headers })).status).toBe(403)
+  const history = await fetch(url + '?sessionId=' + sessionId, { headers })
+  expect(await history.json()).toMatchObject({ entries: [{ display: 'Phone draft' }] })
 })
 
 test('mobile sessions stay inside the persistent project directory', async () => {

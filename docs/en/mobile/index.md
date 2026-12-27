@@ -1,15 +1,15 @@
 ---
 title: Mobile App
 nav_title: Mobile
-description: Connect to your computer with the unified Expo and React Native app, continue sessions, handle approvals, and understand H5 support limits.
+description: Connect to a computer, resume sessions, handle approvals, and learn how the desktop workspace and model settings work in the Android ARM64 standalone development build.
 order: 0
 ---
 
 # Mobile App
 
-EchoFlow has one iOS / Android app mainline, built with Expo and React Native. When you connect to EchoFlow Desktop, your tasks and projects stay on your computer. The Android ARM64 development build with the embedded runtime also lets you create projects, chat, and approve file edits directly on your phone.
+Connect the EchoFlow app for iOS or Android to a computer to resume sessions and handle approvals from your phone. Projects stay on the selected computer, which runs the tasks. The Android ARM64 standalone version in development also offers **此手机** (This phone) for projects and tasks that run on the phone.
 
-The H5 browser entry shares the same UI and session protocol and is useful for temporary access. Remote browser access still requires a restricted entry configured on the computer and browser pairing. H5 is not a second app: it has no native scanner, push notifications, SecureStore, or OS-level background activities, but it can display and control tasks running on the computer.
+For temporary access, open the computer’s H5 site in your phone browser. Remote access requires a restricted entry on the computer and browser pairing. Native QR scanning, push notifications, secure storage, and OS-level background activities require the app.
 
 ## Choose an access method
 
@@ -23,12 +23,38 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 
 ## Work on this phone
 
-The Android ARM64 standalone development APK from GitHub Actions uses a test signature. Check the release notes for features available in each public build.
+The Android ARM64 standalone APK bundles the desktop app’s new session composer, chat, and model settings. You use the same workspace for **此手机** and paired computers. Choosing **此手机** lets you work without a connected computer.
 
-1. A fresh install opens the **此手机** (This phone) workspace. Enter your task and an optional project name. Leave the name blank to use the default project. The app remembers your last device. When viewing a computer, tap **返回本机** to switch back.
-2. Open **设置 → 模型配置** (Settings → Model configuration) at the top right. To add a provider, select OpenAI Chat, Responses, or Anthropic, then enter a service URL, model ID, and API key. Tap **保存并使用**. Online models require a network connection and receive the conversation and relevant file contents.
-3. If you send before setting up a model, the app opens the same settings. Save, return to the workspace, review the draft and send it. Resume existing sessions under **最近** (Recent) or **项目** (Projects). Projects, model configuration, and sessions stay in private app storage. Export any files you need before uninstalling.
-4. Tap the device name at the top left to select a paired computer or choose **添加电脑** (Add computer) to scan a code. Each device keeps its own projects, sessions, and running tasks. Keep the app in the foreground for local work. If Android stops it, reopen the session to check progress.
+:::info
+The standalone version uses a test signature. For development APKs, check the successful GitHub Actions run for the corresponding commit and its artifacts. Verification on a physical Android device is pending. Check the release notes for features available in each public build.
+:::
+
+### Configure a model and start a conversation
+
+:::steps
+1. A fresh install opens the new session composer on **此手机** (This phone). The app remembers your last device. Check the name at the top left before you start. Model settings and new tasks belong to that device.
+2. Tap the **Settings** gear at the top right. Under **Model Settings**, choose **Model provider → Add Model**. Pick a preset or **Custom API**. Enter the configuration name, base URL, and API key. Check **API Format** and enter the provider’s model ID under **Model Mapping → Main Model**.
+3. Tap **Add**. In the provider list, tap **Set default** on the new entry and return to the composer.
+4. On **此手机**, tap **Default project** or the current project name next to the composer. In **Project on this phone**, enter a name and tap **Select**. Reuse a name to reopen a project or leave it blank for the default project. Use up to 64 characters and avoid a leading dot or path separators.
+5. Send your task. If credentials are missing, the workspace opens model settings. After configuring the provider, return to the composer, check your model and draft, then send again. If an edit requires approval, review the target and proposed changes before deciding.
+:::
+
+Local projects, model settings, and sessions live in private app storage. Export files you need before uninstalling. Online models require a network connection and receive the conversation and relevant file contents. When editing a configuration, leave the key blank to keep the saved key. If you change the request URL or network proxy, re-enter the key when prompted.
+
+### Resume sessions, view files, and switch devices
+
+| Action | Where to go |
+| --- | --- |
+| Switch devices | Tap the device name at the top left of the home screen to open **切换设备** (Switch device). Choose **此手机**, a paired computer, or **添加电脑** (Add computer). In a computer workspace, the phone icon at the top also offers **Return to this phone**. Existing tasks stay on the device where they started. |
+| Resume a session | Tap the **Sessions** history icon on the home screen. Search, filter by project, or tap **New task**. After opening a session from history, go back twice to return through the list to your draft. |
+| View project files | Tap the **Files** folder at the top right of a session. The native files panel opens on **所有文件** (All files). Switch to **已修改** (Modified) for checkpoint changes when available. Open a file for a read-only preview and use **存储或分享文件** (Save or share file) where available. |
+| Open the phone task dashboard | Tap the four-square **Phone tools, notifications, files and management** icon on the home screen. Browse **最近** (Recent) or **项目** (Projects), or search for a task or project. Tap the back arrow to return to the workspace. |
+| Adjust workspace settings | Open **Settings** for **Appearance**, **Language**, and **Agent preferences**. The workspace supports English, 简体中文, 繁體中文, 日本語, and 한국어. When connected to a computer, you can also view **Token usage**. |
+| Manage phone options | Open **Settings → Phone settings** to manage notifications, permissions, and devices. Native screens currently use Chinese. |
+
+If the workspace fails to load, choose **重新打开工作区** (Reopen workspace), **切换设备** (Switch device), or **打开手机任务面板** (Open phone task dashboard). Keep the app in the foreground for local tasks. If Android stops it or the connection drops, check the original device’s session and files before retrying.
+
+The current on-device workspace uses app-managed projects and API key configurations. Desktop account sign-in, connection tests, fetching model lists, terminals, Git worktrees, scheduled tasks, and the team workbench are outside its current scope. Importing system files, sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
 
 ## Distribution and availability
 
@@ -38,11 +64,11 @@ The Android ARM64 standalone development APK from GitHub Actions uses a test sig
 | iPhone / iPad app | No EchoFlow distribution channel verified | This page does not link the upstream TestFlight group; use the phone browser instead |
 | Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
 
-Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible. The interface is currently Chinese only.
+Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible.
 
 ## Capabilities and boundaries
 
-The following describes the implementation at tag v0.7.7, not completed builds or device acceptance on every platform.
+The table covers computer connections and H5 at tag v0.7.7. The section above describes the Android standalone development build.
 
 | Capability | Current scope |
 | --- | --- |
@@ -66,4 +92,4 @@ If your phone is lost or credentials may have leaked, revoke the paired device a
 
 ## Support status
 
-Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Available downloads and installable versions depend on actual EchoFlow release artifacts; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.
+Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Public downloads and installable release versions depend on actual EchoFlow release artifacts; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.

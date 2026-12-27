@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync, readdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zipSync } from 'fflate'
 import { parse, parseDocument } from 'yaml'
 
 const workflowDir = '.github/workflows'
@@ -15,19 +18,76 @@ describe('workflow YAML', () => {
     })
     expect(workflow.permissions).toEqual({ contents: 'read' })
     expect(source).not.toMatch(/secrets\.|EXPO_TOKEN|eas-cli|gh release/)
-    const steps: { uses?: string; run?: string; with?: Record<string, unknown> }[] = workflow.jobs.android.steps
+    const steps: {
+      id?: string
+      uses?: string
+      run?: string
+      'working-directory'?: string
+      env?: Record<string, string>
+      with?: Record<string, unknown>
+    }[] = workflow.jobs.android.steps
     const sdk = steps.find(step => step.run?.includes('sdkmanager'))?.run
     // Google publishes API 37 with a minor version in the SDK package ID.
     expect(sdk).toContain("'platforms;android-37.0'")
     const upload = steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact@'))
+    const install = steps.findIndex(step => step['working-directory'] === 'desktop' && step.run === 'bun install --frozen-lockfile')
+    const workspace = steps.findIndex(step => step['working-directory'] === 'desktop' &&
+      step.run === 'bun --no-env-file --no-install run vite build --mode phone-workspace --outDir "$RUNNER_TEMP/workspace"')
     const prebuild = steps.findIndex(step => step.run?.includes('expo prebuild'))
     const build = steps.findIndex(step => step.run?.includes(':app:assembleRelease'))
+    const workspaceCheck = steps.findIndex(step => step.id === 'verify-workspace')
     const verify = steps.findIndex(step => step.run?.includes('apksigner'))
-    expect(prebuild).toBeGreaterThanOrEqual(0)
+    expect(install).toBeGreaterThanOrEqual(0)
+    expect(workspace).toBeGreaterThan(install)
+    expect(prebuild).toBeGreaterThan(workspace)
     expect(build).toBeGreaterThan(prebuild)
-    expect(verify).toBeGreaterThan(build)
+    for (const step of [steps[prebuild], steps[build]]) {
+      expect(step.env).toMatchObject({
+        ECHOFLOW_MOBILE_RUNTIME_DIR: '${{ runner.temp }}/runtime',
+        ECHOFLOW_MOBILE_WORKSPACE_DIR: '${{ runner.temp }}/workspace',
+      })
+    }
+    expect(workspaceCheck).toBeGreaterThan(build)
+    expect(verify).toBeGreaterThan(workspaceCheck)
     expect(upload).toBeGreaterThan(verify)
     expect(steps[upload].with).toMatchObject({ path: 'artifacts/mobile-dev', 'if-no-files-found': 'error' })
+  })
+
+  test('APK verification compares the complete Vite file list and bytes before upload', () => {
+    const { jobs } = parse(readFileSync(`${workflowDir}/build-mobile-dev.yml`, 'utf8'))
+    const check = jobs.android.steps.find((step: { id?: string }) => step.id === 'verify-workspace')
+    expect(check?.run).toContain('"$APK_PATH"')
+    expect(check['continue-on-error']).toBeUndefined()
+    expect(jobs.android.env.APK_PATH).toBe('mobile/android/app/build/outputs/apk/release/app-release.apk')
+    const root = mkdtempSync(join(tmpdir(), 'apk-workspace-'))
+    try {
+      const apk = join(root, 'test.apk')
+      const workspace = join(root, 'workspace')
+      mkdirSync(join(workspace, 'assets'), { recursive: true })
+      const index = Buffer.from('<head><script type="module" src="./assets/entry.js"></script></head>')
+      const script = Buffer.from('export default 1')
+      const icon = Buffer.from([0, 255, 1])
+      writeFileSync(join(workspace, 'index.html'), index)
+      writeFileSync(join(workspace, 'assets/entry.js'), script)
+      writeFileSync(join(workspace, 'app-icon.png'), icon)
+      const verify = (files: Record<string, Uint8Array>) => {
+        writeFileSync(apk, zipSync({ 'assets/index.android.bundle': script, ...files }))
+        return Bun.spawnSync(['bash', '-e', '-c', check.run], {
+          cwd: root,
+          env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: root, RUNNER_TEMP: root, APK_PATH: apk },
+        }).exitCode
+      }
+      const entry = 'assets/workspace/assets/entry.js'
+      const publicFiles = { 'assets/workspace/index.html': index, 'assets/workspace/app-icon.png': icon }
+      const valid = { ...publicFiles, [entry]: script }
+      expect(verify(valid)).toBe(0)
+      expect(verify(publicFiles)).not.toBe(0)
+      expect(verify({ 'assets/workspace/index.html': index, [entry]: script })).not.toBe(0)
+      expect(verify({ ...valid, [entry]: Buffer.from('export default 2') })).not.toBe(0)
+      expect(verify({ ...valid, 'assets/workspace/stale.js': script })).not.toBe(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('excludes private docs from deployment and patch notes from native builds', () => {

@@ -13,6 +13,11 @@ import { settingsApi } from '@/api/settings'
 import { modelsApi } from '@/api/models'
 import type { SavedProvider } from '@/types/provider'
 
+const phone = vi.hoisted(() => ({ embedded: false, projectRoot: '/private/project' as string | undefined, navigate: vi.fn() }))
+vi.mock('@/lib/phoneWorkspace', () => ({
+  getPhoneWorkspace: () => phone.embedded ? { name: 'Phone', projectRoot: phone.projectRoot, navigate: phone.navigate } : null,
+}))
+
 vi.mock('../ActivitySettings', () => ({
   ActivitySettings: ({ browserMode }: { browserMode?: boolean }) => <div>{browserMode ? 'Connected personal homepage' : 'Editable personal homepage'}</div>,
 }))
@@ -22,6 +27,9 @@ const saved: SavedProvider = {
   models: { main: 'fixture-model', haiku: 'fixture-model', sonnet: 'fixture-model', opus: 'fixture-model' },
 }
 beforeEach(() => {
+  phone.embedded = false
+  phone.projectRoot = '/private/project'
+  phone.navigate.mockClear()
   useSettingsStore.setState({ locale: 'en', outputStyle: 'default', responseLanguage: '', effortLevel: 'high', currentModel: { id: 'fixture-model', name: 'Fixture model', context: '', description: '', supportedReasoningEfforts: ['low', 'high'] } })
   useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
   useProviderStore.setState({ providers: [saved], activeId: null, hasLoadedProviders: true })
@@ -53,6 +61,39 @@ it('shows one grouped list: connection, provider, phone-editable preferences, an
   expect(desktopOnly).toHaveTextContent('MCP')
   expect(within(desktopOnly).queryAllByRole('button')).toHaveLength(0)
 })
+it('links to phone settings and keeps provider and agent preferences available in the embedded workspace', async () => {
+  phone.embedded = true
+  useUIStore.setState({ pendingSettingsTab: 'activity' })
+  render(<H5Settings />)
+  expect(screen.queryByRole('button', { name: /Token usage/ })).not.toBeInTheDocument()
+  expect(screen.queryByText('Connected personal homepage')).not.toBeInTheDocument()
+  expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Disconnect' })).not.toBeInTheDocument()
+  expect(screen.queryByTestId('h5-settings-desktop-only')).not.toBeInTheDocument()
+  expect(screen.queryByText(/only to this browser|shared with the desktop/)).not.toBeInTheDocument()
+  expect(screen.getByLabelText('Output Style')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /Phone settings/ }))
+  expect(phone.navigate).toHaveBeenCalledWith('settings')
+  fireEvent.click(screen.getByTestId('h5-settings-providers'))
+  expect(await screen.findByTestId('provider-fixture-provider')).toBeInTheDocument()
+  expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+  expect(screen.queryByTestId('claude-official-provider')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+  expect(within(screen.getByRole('dialog')).getByLabelText('API Key')).toHaveValue('')
+  expect(screen.queryByText(/available on the desktop/)).not.toBeInTheDocument()
+})
+
+it('keeps remote usage and phone settings together when the device supports statistics', () => {
+  phone.embedded = true
+  phone.projectRoot = undefined
+  render(<H5Settings />)
+  expect(screen.queryByRole('button', { name: 'Disconnect' })).not.toBeInTheDocument()
+  expect(screen.queryByTestId('h5-settings-desktop-only')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Phone settings' })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /Token usage/ }))
+  expect(screen.getByText('Connected personal homepage')).toBeInTheDocument()
+})
+
 it('explains thinking mode and Ultracode on the browser settings list too', () => {
   render(<H5Settings />)
   const thinking = screen.getByRole('button', { name: 'What is thinking mode?' })

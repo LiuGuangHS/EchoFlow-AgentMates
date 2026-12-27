@@ -1,3 +1,4 @@
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
 import { useCallback, useEffect, useState } from 'react'
@@ -54,7 +55,8 @@ export function AppShell() {
   const sidebarOpen = useUIStore((s) => s.sidebarOpen)
   const [ready, setReady] = useState(false)
   const [nativeNavigationReady, setNativeNavigationReady] = useState(false)
-  useScheduledTasksSync(ready)
+  const phone = getPhoneWorkspace()
+  useScheduledTasksSync(ready && !phone)
   const [startupError, setStartupError] = useState<string | null>(null)
   const [h5StartupError, setH5StartupError] = useState<H5ConnectionRequiredError | null>(null)
   const [bootstrapNonce, setBootstrapNonce] = useState(0)
@@ -66,7 +68,8 @@ export function AppShell() {
   }, [])
   const t = useTranslation()
   const desktopRuntime = isDesktopRuntime()
-  const shellLayout = useMobileShellLayout(desktopRuntime)
+  const layout = useMobileShellLayout(desktopRuntime)
+  const shellLayout = phone ? 'phone' : layout
   const tabs = useTabStore((s) => s.tabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const sessions = useSessionStore((s) => s.sessions)
@@ -83,7 +86,7 @@ export function AppShell() {
   const mobileHandoff = useMobileH5Handoff({
     ready,
     eligible: () =>
-      !desktopRuntime &&
+      !phone && !desktopRuntime &&
       shellLayout !== 'desktop' &&
       phoneAppCanAuthenticate({
         storagePersistent: isLocalStoragePersistent(),
@@ -151,6 +154,7 @@ export function AppShell() {
           .catch(() => undefined)
 
         setReady(true)
+        phone?.startup('ready')
 
         void (async () => {
           await useTabStore.getState().restoreTabs()
@@ -165,6 +169,7 @@ export function AppShell() {
         })
       } catch (error) {
         if (!cancelled) {
+          phone?.startup('failed')
           if (!desktopRuntime && isH5ConnectionRequiredError(error)) {
             setH5StartupError(error)
             setStartupError(null)
@@ -182,7 +187,7 @@ export function AppShell() {
     return () => {
       cancelled = true
     }
-  }, [bootstrapNonce, fetchSettings, desktopRuntime])
+  }, [bootstrapNonce, fetchSettings, desktopRuntime, phone])
 
   // Wait for tab restoration before consuming queued native navigation.
   useEffect(() => {

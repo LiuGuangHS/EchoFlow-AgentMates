@@ -36,6 +36,7 @@ import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
+import { useMobileBackStep } from '@/components/mobile/MobileTopBar'
 
 type Props = {
   workDir: string
@@ -446,6 +447,8 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     setNewBranchName('')
     setCreateBranchError(null)
   }, [])
+
+  useMobileBackStep(visible && menuOpen, closeMenu)
 
   // The directory list is one of this menu's own views now, so there is no
   // second portalled dropdown to exempt from outside-click handling.

@@ -1,7 +1,7 @@
 import { phoneId } from '../core/localRuntime'
 import { useCallback, useState } from 'react'
 import { Linking, Platform, ScrollView, View } from 'react-native'
-import { router, useFocusEffect } from 'expo-router'
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import Constants from 'expo-constants'
 import { isH5 } from '../state/h5'
 import { pushTokens, useApp, useConnection } from '../state/AppContext'
@@ -72,7 +72,8 @@ export default function Settings() {
   const colors = useColors()
   const { appearance, setAppearance } = useTheme()
   const { preferences, update, error: preferenceError, awakeIssue } = usePreferences()
-  const { registry, startPhone } = useApp()
+  const { registry, startPhone, workspaceAvailable } = useApp()
+  const { source } = useLocalSearchParams<{ source?: string }>()
   const { host, client } = useConnection()
   const push = usePushRegistration(host?.id)
   const retryPush = useRetryPushRegistration(host?.id)
@@ -202,7 +203,7 @@ export default function Settings() {
         <LargeTitle title="设置" style={{ paddingTop: 12, paddingBottom: 18 }} />
         <InlineError text={preferenceError} style={{ marginBottom: 8 }} />
 
-        {host ? (
+        {host && !(workspaceAvailable && source === 'workspace') ? (
           <Group style={{ marginBottom: 16 }}>
             <ListRow
               title="模型配置"

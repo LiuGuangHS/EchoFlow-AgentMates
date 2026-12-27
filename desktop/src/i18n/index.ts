@@ -1,4 +1,4 @@
-import { useCallback } from 'react'
+import { createContext, useCallback, useContext } from 'react'
 import { useSettingsStore } from '../stores/settingsStore'
 import { en, type TranslationKey } from './locales/en'
 import { zh } from './locales/zh'
@@ -37,6 +37,10 @@ export function translate(
   return text
 }
 
+// Shared settings panels describe the device hosting them. Keep those
+// substitutions local to the panel, including its portalled dialogs.
+export const TranslationOverrides = createContext<Partial<Record<TranslationKey, TranslationKey>>>({})
+
 /**
  * React hook that returns a `t()` function bound to the current locale.
  * Re-renders when the locale changes.
@@ -47,10 +51,11 @@ export function translate(
  */
 export function useTranslation() {
   const locale = useSettingsStore((s) => s.locale)
+  const overrides = useContext(TranslationOverrides)
   return useCallback(
     (key: TranslationKey, params?: Record<string, string | number>) =>
-      translate(locale, key, params),
-    [locale],
+      translate(locale, overrides[key] ?? key, params),
+    [locale, overrides],
   )
 }
 

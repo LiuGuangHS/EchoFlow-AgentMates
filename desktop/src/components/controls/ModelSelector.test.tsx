@@ -5,7 +5,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 
 const { runtimeMocks } = vi.hoisted(() => ({
-  runtimeMocks: { isMobileViewport: false, isDesktopRuntime: false },
+  runtimeMocks: { isMobileViewport: false, isDesktopRuntime: false, localPhone: false },
+}))
+
+vi.mock('../../lib/phoneWorkspace', () => ({
+  getPhoneWorkspace: () => runtimeMocks.localPhone ? { projectRoot: '/phone/project' } : null,
 }))
 
 vi.mock('../../hooks/useMobileViewport', () => ({
@@ -67,7 +71,7 @@ async function clickByRole(name: RegExp | string) {
 
 afterEach(() => {
   cleanup()
-  Object.assign(runtimeMocks, { isMobileViewport: false, isDesktopRuntime: false })
+  Object.assign(runtimeMocks, { isMobileViewport: false, isDesktopRuntime: false, localPhone: false })
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
   useSessionRuntimeStore.setState(useSessionRuntimeStore.getInitialState(), true)
@@ -446,6 +450,19 @@ describe('ModelSelector', () => {
     expect(onRuntimeChange).not.toHaveBeenCalledWith(expect.objectContaining({
       modelId: 'claude-sonnet-5',
     }))
+  })
+
+  it('opens provider settings directly on an unconfigured local phone', async () => {
+    runtimeMocks.localPhone = true
+    const fetchStatus = vi.fn(async () => {})
+    useHahaOAuthStore.setState({ fetchStatus })
+    useSettingsStore.setState({ locale: 'en' })
+    useProviderStore.setState({ providers: [], activeId: null, hasLoadedProviders: true, isLoading: false })
+    render(<ModelSelector runtimeKey="phone" />)
+    await clickByRole('Model Configuration')
+    expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+    expect(fetchStatus).not.toHaveBeenCalled()
   })
 
   it('does not query official OAuth status when mounted', () => {
