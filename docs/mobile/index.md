@@ -26,7 +26,7 @@ order: 0
 在 Android ARM64 独立版中，「此手机」和已配对的电脑共用同一套 React Native 工作区。选择「此手机」后，内置的 Server 和 CLI 在手机上执行任务，无需连接电脑。原生界面目前使用中文。
 
 :::info
-独立版采用测试签名。开发包以对应提交的 GitHub Actions 成功记录和附件为准，Android 真机待验收。正式安装包的功能以对应发布说明为准。
+本机开发版采用测试签名，Android 真机待验收。更新时，打开「设置 → 关于 → 获取本机版更新」，或直接查看 [GitHub Actions 成功构建](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess)。登录 GitHub 后，在构建页的 Artifacts 中下载 ARM64 压缩包，解压并打开 APK 覆盖安装。附件保留 7 天。正式版与本机开发版各自保存数据，无法互相覆盖升级。
 :::
 
 ### 配置模型并开始对话
@@ -61,7 +61,7 @@ order: 0
 
 | 手机上的打开方式 | 当前状态 | 如何使用 |
 |---|---|---|
-| Android App | EchoFlow 发布状态以发布页为准 | 查看 [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest) 实际列出的产物；上游 APK 不属于 EchoFlow 下载渠道 |
+| Android 正式版 | 扫码连接电脑，任务在电脑上运行 | 在[官网下载页](https://agentmates.echoflow.cn/download?platform=android)选择 Android，或查看 [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest) 的 APK。安装后在「设置 → 关于 → 检查应用更新」下载新版，按系统提示确认安装。 |
 | iPhone / iPad App | 尚未核验 EchoFlow 分发渠道 | 本页不提供上游 TestFlight 群组入口，可先用手机浏览器连接 |
 | 手机浏览器（H5） | 现在可用 | 在桌面端点击「先用浏览器连接」，按[桌面端远程访问](../desktop/remote.md)开启连接并扫码 |
 

@@ -14,14 +14,19 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readAndroidDownload } from '../site/src/lib/androidRelease.js'
 
 export type SiteReleaseAsset = {
   name: string
   id: number
+  size?: number
+  digest?: string | null
 }
 
 export type SiteReleaseInfo = {
   tagName: string
+  draft?: boolean
+  prerelease?: boolean
   assets: SiteReleaseAsset[]
 }
 
@@ -49,6 +54,7 @@ type DownloadManifest = {
   tag: string
   assets: Record<string, string>
   extras: Record<string, string>
+  android?: { version: string, asset: string }
   summary?: string
 }
 
@@ -192,11 +198,15 @@ function createGhApi(repo: string, token: string | null): SiteReleaseApi {
       const payload = runGh(['api', `repos/${repo}/${ref}`], token)
       const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
         tag_name: string
-        assets: Array<{ name: string, id: number }>
+        draft: boolean
+        prerelease: boolean
+        assets: SiteReleaseAsset[]
       }
       return {
         tagName: parsed.tag_name,
-        assets: parsed.assets.map(asset => ({ name: asset.name, id: asset.id })),
+        draft: parsed.draft,
+        prerelease: parsed.prerelease,
+        assets: parsed.assets,
       }
     },
     async downloadAsset(asset) {
@@ -240,6 +250,10 @@ export async function generateSiteReleaseManifest(
   }
 
   const manifest = buildDownloadManifest(release)
+  if (!release.draft && !release.prerelease) {
+    manifest.android = await readAndroidDownload(manifest.tag, release.assets, async (asset: SiteReleaseAsset) =>
+      JSON.parse(new TextDecoder().decode(await api.downloadAsset(asset))))
+  }
   manifest.summary = readReleaseSummary(release.tagName, options.releaseNotesDir ?? join(process.cwd(), 'release-notes'))
   if (!manifest.summary) delete manifest.summary
 

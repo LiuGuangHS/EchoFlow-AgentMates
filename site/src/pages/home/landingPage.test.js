@@ -53,13 +53,12 @@ test('the landing page renders independent task and feature tabs and localized d
     assert.ok(html.includes(content.taskSuggestions[0].prompt))
     assert.ok(html.includes(content.overview.title))
     assert.ok(html.includes(content.screenshotNote))
-    for (const label of [content.downloads.androidLabel, content.downloads.iphoneLabel]) {
-      assert.ok(html.includes(`href="${base}/desktop/remote" aria-label="${label}"`), label)
-    }
+    assert.ok(html.includes(`href="${base}/mobile" aria-label="${content.downloads.androidLabel}"`))
+    assert.ok(html.includes(`href="${base}/desktop/remote" aria-label="${content.downloads.iphoneLabel}"`))
     // Closed popovers are portaled on demand. Check the trigger and the rendered menu links.
     assert.ok(html.includes(`aria-label="${locale === 'en' ? 'Choose a platform' : '选择下载平台'}"`))
     const links = renderToStaticMarkup(createElement(PlatformLinks, { locale }))
-    for (const platform of ['mac', 'win', 'linux']) {
+    for (const platform of ['mac', 'win', 'linux', 'android']) {
       assert.ok(links.includes(`href="${base}/download?platform=${platform}"`), `${locale}: ${platform}`)
     }
     for (const path of ['/start', '/cases', '/desktop', '/desktop/remote', '/start/privacy']) {

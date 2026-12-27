@@ -258,14 +258,14 @@ async function main() {
   // 但要有自己的骨架和 canonical，否则直接访问 /download 会落到 SPA 的 404。
   await createRouteEntry('/download', shell, {
     alternate: '/en/download',
-    description: '下载 EchoFlow AgentMates 的 macOS、Windows 与 Linux 安装包。',
+    description: '下载 EchoFlow AgentMates 的 macOS、Windows、Linux 与 Android 安装包。',
     path: '/download',
     title: '下载 · EchoFlow AgentMates'
   })
 
   await createRouteEntry('/en/download', shell, {
     alternate: '/download',
-    description: 'Download EchoFlow AgentMates for macOS, Windows and Linux.',
+    description: 'Download EchoFlow AgentMates for macOS, Windows, Linux and Android.',
     path: '/en/download',
     title: 'Download · EchoFlow AgentMates'
   })

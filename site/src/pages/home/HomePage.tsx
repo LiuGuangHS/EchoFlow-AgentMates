@@ -15,8 +15,7 @@ import { PlatformSelector, type Platform } from '@/components/download/PlatformS
 import ImageViewer from '@/components/ImageViewer'
 import { toSiteHref } from '@/content/docs'
 import { setPageMeta } from '@/lib/meta'
-import { currentDesktopPlatform } from '@/lib/platform'
-import { DEFAULT_PLATFORM, downloadPagePath, normalizeDownloadPlatform, platformLabel } from '@/lib/releaseDownload'
+import { DEFAULT_PLATFORM, detectDownloadPlatform, downloadPagePath, platformLabel } from '@/lib/releaseDownload'
 import { landingContent, MOBILE_LINKS } from './landingContent'
 import type { FeatureId, LandingLocale } from './landingContent'
 import { ChoiceTabs, DesktopDownload, GuideLink } from './LandingControls'
@@ -167,9 +166,9 @@ function Mobile({ locale, enlarge }: GalleryProps) {
   const { mobile, downloads } = landingContent[locale]
   const en = locale === 'en'
 
-  // Unverified channels point to the pairing guide. Keep that guide in the visitor's language.
   function channelHref(url: string) {
     const { pathname } = new URL(url)
+    if (pathname === '/mobile') return toSiteHref(en ? '/en/mobile' : '/mobile')
     if (pathname === landingContent.zh.mobile.route || pathname === landingContent.en.mobile.route) {
       return toSiteHref(mobile.route)
     }
@@ -309,7 +308,7 @@ function Closing({ locale, platform, onPlatformChange }: LocaleProps & {
 
 export default function HomePage({ locale = 'en' }: { locale?: LandingLocale }) {
   const [image, setImage] = useState<EnlargedImage | null>(null)
-  const [platform, setPlatform] = useState<Platform | null>(() => normalizeDownloadPlatform(currentDesktopPlatform()))
+  const [platform, setPlatform] = useState<Platform | null>(() => detectDownloadPlatform())
   const enlarge: GalleryProps['enlarge'] = (src, alt) => event => {
     setImage({ src, alt, opener: event.currentTarget })
   }

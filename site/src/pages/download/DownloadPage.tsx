@@ -28,6 +28,7 @@ type Manifest = {
   version: string
   tag: string
   assets: Record<string, string>
+  android?: { version: string; asset: string }
   extras?: Record<string, string>
   summary?: string
 }
@@ -44,6 +45,9 @@ const copy = {
     platform: '操作系统',
     arch: '处理器架构',
     download: '下载安装包',
+    androidDownload: '下载 Android APK',
+    androidHint: '正式版需要扫码连接电脑，任务在电脑上运行。',
+    androidUpdating: '更新时，在手机上打开「设置 → 关于 → 检查应用更新」。',
     loading: '正在加载安装包…',
     downloading: '正在准备下载…',
     version: '最新版本',
@@ -61,6 +65,9 @@ const copy = {
     platform: 'Operating system',
     arch: 'Architecture',
     download: 'Download installer',
+    androidDownload: 'Download Android APK',
+    androidHint: 'Pair this release with a computer by scanning its QR code. Tasks run on that computer.',
+    androidUpdating: 'On your phone, go to Settings → About → Check for app updates.',
     loading: 'Loading installers…',
     downloading: 'Preparing download…',
     version: 'Latest version',
@@ -79,7 +86,7 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
   const en = locale === 'en'
   const c = copy[locale]
   const [manifest, setManifest] = useState<Manifest | null>()
-  const [selection, setSelection] = useState<{ platform: Platform; arch: Arch }>(resolveInitialSelection)
+  const [selection, setSelection] = useState<{ platform: Platform; arch: Arch | null }>(resolveInitialSelection)
   const [busy, setBusy] = useState(false)
   const localeHref = downloadPagePath(en ? 'zh' : 'en', selection.platform)
 
@@ -88,8 +95,8 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
       alternate: en ? '/download' : '/en/download',
       canonical: en ? '/en/download' : '/download',
       description: en
-        ? 'Download EchoFlow for macOS, Windows and Linux.'
-        : '下载 EchoFlow 的 macOS、Windows 与 Linux 安装包。',
+        ? 'Download EchoFlow for macOS, Windows, Linux and Android.'
+        : '下载 EchoFlow 的 macOS、Windows、Linux 与 Android 安装包。',
       lang: en ? 'en' : 'zh-CN',
       title: en ? 'Download · EchoFlow' : '下载 · EchoFlow',
     })
@@ -107,7 +114,9 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
 
   const candidates = manifest ? buildDownloadCandidates(manifest, selection.platform, selection.arch) : []
   const target = manifest ? resolveDownloadTarget(manifest, selection.platform, selection.arch) : null
-  const extras = manifest ? resolveExtraDownloads(manifest) : []
+  const android = selection.platform === 'android'
+  const extras = manifest && !android ? resolveExtraDownloads(manifest) : []
+  const version = android ? (target && manifest?.android?.version) : manifest?.version
   const loading = manifest === undefined
   const hasTarget = target !== null
 
@@ -133,9 +142,9 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
         <div className="dl-page__inner">
           <header className="dl-page__head">
             <h1>{c.title}</h1>
-            {manifest?.version && (
+            {version && (
               <a className="dl-version" href={GITHUB_RELEASES_URL} target="_blank" rel="noreferrer">
-                {c.version} v{manifest.version}
+                {c.version} v{version}
                 <ExternalLink size={15} aria-hidden="true" />
               </a>
             )}
@@ -156,22 +165,26 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
                 <PlatformSelector value={selection.platform} onChange={selectPlatform} label={c.platform} />
               </div>
 
-              <div className="dl-field">
-                <span className="dl-field__label">{c.arch}</span>
-                <div className="dl-arches" role="group" aria-label={c.arch}>
-                  {PLATFORM_ARCHES[selection.platform].map((arch) => (
-                    <button
-                      key={arch}
-                      type="button"
-                      aria-pressed={selection.arch === arch}
-                      onClick={() => setSelection({ platform: selection.platform, arch })}
-                    >
-                      {ARCH_LABEL[arch]}
-                    </button>
-                  ))}
+              {android ? (
+                <p className="dl-field__hint">{c.androidHint}</p>
+              ) : (
+                <div className="dl-field">
+                  <span className="dl-field__label">{c.arch}</span>
+                  <div className="dl-arches" role="group" aria-label={c.arch}>
+                    {PLATFORM_ARCHES[selection.platform].map((arch) => (
+                      <button
+                        key={arch}
+                        type="button"
+                        aria-pressed={selection.arch === arch}
+                        onClick={() => setSelection({ platform: selection.platform, arch })}
+                      >
+                        {ARCH_LABEL[arch]}
+                      </button>
+                    ))}
+                  </div>
+                  {selection.platform === 'mac' && <p className="dl-field__hint">{c.macHint}</p>}
                 </div>
-                {selection.platform === 'mac' && <p className="dl-field__hint">{c.macHint}</p>}
-              </div>
+              )}
 
               <div className="dl-field">
                 <Button
@@ -181,7 +194,7 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
                   aria-busy={loading || busy}
                 >
                   <Download size={18} aria-hidden="true" />
-                  {loading ? c.loading : busy ? c.downloading : c.download}
+                  {loading ? c.loading : busy ? c.downloading : android ? c.androidDownload : c.download}
                 </Button>
                 {!loading && !hasTarget && (
                   <p className="dl-field__hint" role="status">
@@ -216,9 +229,9 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
           )}
 
           <div className="dl-content__intro">
-            {manifest && <p>{c.sources}</p>}
-            <p>{c.updating}</p>
-            {!en && manifest?.summary && (
+            {manifest && !android && <p>{c.sources}</p>}
+            <p>{android ? c.androidUpdating : c.updating}</p>
+            {!en && manifest?.summary && !android && (
               <p className="dl-release-summary"><strong>{c.releaseNotes}</strong>{manifest.summary}</p>
             )}
           </div>

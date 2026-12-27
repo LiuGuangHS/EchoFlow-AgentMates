@@ -88,7 +88,7 @@ export function DesktopDownload({ locale, platform }: { locale: LandingLocale; p
       <ButtonLink href={toSiteHref(downloadPagePath(locale, platform))}>
         <Download size={18} />
         <span className="wander-download__label">{label}</span>
-        <span className="wander-download__compact">{en ? 'Desktop app' : '下载桌面端'}</span>
+        <span className="wander-download__compact">{platform === 'android' ? 'Android APK' : en ? 'Desktop app' : '下载桌面端'}</span>
       </ButtonLink>
       <Popover.Root>
         <Popover.Trigger render={<IconButton aria-label={pickerLabel} />}>

@@ -79,10 +79,29 @@ describe('downloadPagePath', () => {
     assert.equal(downloadPagePath('zh', 'BeOS'), '/download')
   })
 
-  test('leaves the automatic landing page link generic for mobile visitors', () => {
+  test('selects the Android APK on phones without treating them as Linux desktops', () => {
     const android = { userAgent: 'Mozilla/5.0 (Linux; Android 15; arm64) Mobile' }
     assert.equal(downloadPagePath('en', detectDesktopPlatform(android)), '/en/download')
-    assert.deepEqual(resolveInitialSelection('', android), { platform: 'win', arch: 'x64' })
+    assert.equal(downloadPagePath('en', 'Android'), '/en/download?platform=android')
+    assert.deepEqual(resolveInitialSelection('', android), { platform: 'android', arch: null })
+    assert.equal(resolveInitialSelection('', { userAgentData: { platform: 'Android' } }).platform, 'android')
+    assert.deepEqual(resolveInitialSelection('?platform=win', android), { platform: 'win', arch: 'x64' })
+    assert.deepEqual(resolveInitialSelection('?platform=android', { userAgent: 'Windows ARM64' }),
+      { platform: 'android', arch: null })
+  })
+
+  test('offers only an official APK on the selected release and tolerates desktop-only manifests', () => {
+    const asset = 'agentmates-mobile-0.1.7-6b6aceb7-01f1-4690-bdbd-18a96142ba6a.apk'
+    const manifest = { ...MANIFEST, android: { version: '0.1.7', asset } }
+    const url = DIRECT_BASE + asset
+    assert.deepEqual(resolveDownloadTarget(manifest, 'android', null), { fileName: asset, url, fallbackUrl: url })
+    assert.deepEqual(buildDownloadCandidates(manifest, 'android', null), [])
+    assert.equal(resolveDownloadTarget(MANIFEST, 'android', null), null)
+    for (const invalid of ['../' + asset, 'agentmates-standalone-arm64.apk', asset + '?token=1', 'https://example.org/a.apk']) {
+      const broken = { ...MANIFEST, android: { version: '0.1.7', asset: invalid } }
+      assert.equal(resolveDownloadTarget(broken, 'android', null), null)
+      assert.ok(resolveDownloadTarget(broken, 'win', 'x64'))
+    }
   })
 })
 

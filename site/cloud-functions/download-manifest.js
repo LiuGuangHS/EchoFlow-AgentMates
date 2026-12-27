@@ -1,3 +1,5 @@
+import { readAndroidDownload } from '../src/lib/androidRelease.js'
+
 const releaseApiBase = 'https://api.github.com/repos/LiuGuangHS/EchoFlow-AgentMates/releases'
 const releaseTagPattern = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 const assetPrefix = 'EchoFlow-AgentMates-'
@@ -89,7 +91,17 @@ export async function onRequest({ request, env, fetchImpl = fetch }) {
       signal: AbortSignal.timeout(8000),
     })
     if (!response.ok) return jsonResponse({ error: 'release_unavailable' }, 502)
-    const manifest = buildReleaseManifest(await response.json())
+    const release = await response.json()
+    const manifest = buildReleaseManifest(release)
+    if (!release.draft && !release.prerelease) {
+      manifest.android = await readAndroidDownload(manifest.tag, release.assets, async asset => {
+        const record = await fetchImpl(`${releaseApiBase}/assets/${asset.id}`, {
+          headers: { ...headers, Accept: 'application/octet-stream' },
+          signal: AbortSignal.timeout(4000),
+        })
+        return record.ok ? record.json() : null
+      })
+    }
     if (request.method === 'HEAD') {
       const result = jsonResponse(manifest)
       return new Response(null, { status: result.status, headers: result.headers })

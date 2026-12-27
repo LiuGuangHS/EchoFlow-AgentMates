@@ -1,4 +1,4 @@
-import { Command, Laptop, Monitor } from 'lucide-react'
+import { Command, Laptop, Monitor, Smartphone } from 'lucide-react'
 
 import { platformLabel } from '../../lib/releaseDownload'
 import './platform-selector.css'
@@ -7,6 +7,7 @@ export const platforms = [
   { id: 'mac', icon: Command },
   { id: 'win', icon: Monitor },
   { id: 'linux', icon: Laptop },
+  { id: 'android', icon: Smartphone },
 ] as const
 
 export type Platform = (typeof platforms)[number]['id']

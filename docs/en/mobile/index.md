@@ -26,7 +26,7 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer. The native app currently uses Chinese.
 
 :::info
-The standalone version uses a test signature. For development APKs, check the successful GitHub Actions run for the corresponding commit and its artifacts. Verification on a physical Android device is pending. Check the release notes for features available in each public build.
+The standalone development build uses a test signature. Verification on a physical Android device is pending. Open **设置 → 关于 → 获取本机版更新** or go to [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). Sign in to GitHub, download the ARM64 archive under Artifacts, then extract and open the APK to update the app. Artifacts expire after seven days. The public release and the standalone build store data separately and cannot update each other.
 :::
 
 ### Configure a model and start a conversation
@@ -61,7 +61,7 @@ Local tasks use app-managed projects and API keys. When connected to a computer,
 
 | How to open EchoFlow AgentMates on your phone | Availability | How to get started |
 |---|---|---|
-| Android app | Check the EchoFlow release page for availability | Use artifacts actually listed in [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest); upstream APKs are not an EchoFlow distribution channel |
+| Android release | Scan a QR code to pair with a computer. Tasks run on the computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the APK from [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). For updates, open Settings → About → Check for app updates and confirm installation in Android. |
 | iPhone / iPad app | No EchoFlow distribution channel verified | This page does not link the upstream TestFlight group; use the phone browser instead |
 | Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
 
