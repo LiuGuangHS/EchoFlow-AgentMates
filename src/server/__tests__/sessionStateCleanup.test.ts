@@ -53,7 +53,7 @@ const CONTAINERS: Record<string, Classification> = {
   cliRuntimeOverrides: { kind: 'cleared' },
   deferredCliRuntimeRestarts: { kind: 'cleared' },
   rejectedCliRuntimeConfigs: { kind: 'cleared' },
-  planApprovalTransitions: { kind: 'cleared' },
+  approvalTransitions: { kind: 'cleared' },
   deferredPermissionModes: { kind: 'cleared' },
   deferredRuntimeRestarts: { kind: 'cleared' },
   executingInputUuids: { kind: 'cleared' },
