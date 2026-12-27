@@ -366,6 +366,9 @@ describe('build-sidecars Windows x64 target mapping', () => {
       'ECHOFLOW_RUN_COMPILED_SIDECAR_SMOKE=1',
     )
     expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
+      'scripts/build-linux.test.ts',
+    )
+    expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
       'scripts/image-processor-packaging.test.ts',
     )
     expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
