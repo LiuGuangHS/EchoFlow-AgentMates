@@ -58,6 +58,7 @@ type WorkerRuntime = {
   autoContinueTimer?: ReturnType<typeof setTimeout>
   powerOperations?: number
   powerTurnPending?: boolean
+  unstartedMail?: Set<string>
   restartHistory: number[]
   /** Automatic restarts stopped after a crash loop; only an explicit message retries. */
   restartsExhausted: boolean
@@ -354,9 +355,13 @@ async function notifyLead(launch: TeamLaunch, worker: WorkerRuntime, options: { 
     ...(options.result ? { result: capText(options.result, RESULT_TEXT_LIMIT) } : {}),
     ...(options.failureReason ? { failureReason: options.failureReason } : {}),
   })
+  await writeLeadMessage(launch, worker, JSON.stringify(notification))
+}
+
+async function writeLeadMessage(launch: TeamLaunch, worker: WorkerRuntime, text: string): Promise<void> {
   const write = () => {
     if (launch.pausedAt || worker.frozen || !ownsWorker(launch, worker)) return
-    return writeToMailbox(TEAM_LEAD_NAME, { from: worker.member.name, timestamp: new Date().toISOString(), text: JSON.stringify(notification) }, launch.plan.teamName)
+    return writeToMailbox(TEAM_LEAD_NAME, { from: worker.member.name, timestamp: new Date().toISOString(), text }, launch.plan.teamName)
   }
   // A lost failure notice is exactly how a member silently drops out of a long
   // run, so a contended mailbox gets one more attempt.
@@ -401,12 +406,29 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
     await conversationService.stopSessionAndWait(worker.sessionId)
     throw error
   }
+  worker.unstartedMail = undefined
   conversationService.onOutput(worker.sessionId, message => {
+    if (message?.type === 'system' && message.subtype === 'input_turn_start' && !message.parent_tool_use_id &&
+        Array.isArray(message.message_uuids) && message.message_uuids.every((id: unknown) => typeof id === 'string')) {
+      worker.unstartedMail ??= new Set()
+      for (const id of message.message_uuids) worker.unstartedMail.delete(id)
+    } else if (message?.type === 'user' && message.isReplay === true && !message.parent_tool_use_id) {
+      worker.unstartedMail?.delete(message.uuid)
+    }
     if ((message?.type === 'control_request' && message.request?.subtype === 'can_use_tool') ||
         message?.type === 'control_cancel_request' || message?.type === 'control_response' || message?.type === 'result') {
       rememberApprovals(launch, worker)
     }
     if (message?.type !== 'result' || message.parent_tool_use_id) return
+    if (worker.unstartedMail?.size && conversationService.hasSession(worker.sessionId) &&
+        !launch.stopped && !launch.pausedAt && !worker.frozen && !worker.stoppedByUser) {
+      const summary = typeof message.result === 'string' ? capText(message.result, RESULT_TEXT_LIMIT) : ''
+      const status = message.is_error ? 'Previous turn failed' : 'Previous turn completed'
+      void migrationMaintenance.track(trackWorkerPowerOperation(worker, () =>
+        writeLeadMessage(launch, worker, `${status}; more instructions are queued.\n${summary}`)
+      )).catch(error => console.error(`[TeamPlanRuntime] cannot report ${member.name}'s progress`, error))
+      return
+    }
     const completed = worker.powerTurnPending && message.is_error === false && (!message.subtype || message.subtype === 'success')
     worker.powerTurnPending = false
     void migrationMaintenance.track(trackWorkerPowerOperation(worker, async () => {
@@ -713,6 +735,7 @@ async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, message
   try {
     accepted = await conversationService.sendMessage(worker.sessionId, text, undefined, {
       messageUuid: id,
+      onCommitted: () => worker.unstartedMail?.add(id),
       canSend: () => {
         const team = readTeamFile(launch.plan.teamName)
         const member = team?.members.find(candidate => candidate.sessionId === worker.sessionId)
@@ -995,6 +1018,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
       void migrationMaintenance.track(restartWorker(launch, worker, fromUser ? 'user' : 'message'))
       continue
     }
+    if (entry.isActive && !worker.unstartedMail && !messages.some(message => isShutdownRequest(message.text))) continue
     await deliverToWorker(launch, worker, messages)
   }
 }

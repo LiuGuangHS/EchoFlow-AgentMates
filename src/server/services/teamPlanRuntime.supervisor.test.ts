@@ -1815,6 +1815,67 @@ test("a slash command the user types in a member's conversation runs in the memb
   }
 }, 30_000)
 
+test.each(['batch', 'replay', 'earlier error'])('accepted follow-ups keep the member working until consumed: %s', async mode => {
+  const initial = Promise.withResolvers<void>()
+  const harness = await startHarness(['reader'], { initialMemberReply: initial.promise })
+  const release = harness.holdReplies()
+  const sessionId = harness.memberIds.reader!
+  const output = (frame: object) => harness.service.handleSdkPayload(sessionId, JSON.stringify(frame))
+  const start = (ids: string[]) => output({ type: 'system', subtype: 'input_turn_start', message_uuids: ids })
+  const send = spyOn(harness.service, 'sendMessage')
+  try {
+    start([])
+    for (const instruction of ['Check the build', 'Check the exports']) {
+      await messageMember(harness, 'reader', 'user', instruction)
+      await harness.waitFor(() => harness.memberRequests('reader').some(request => request.prompt.includes(instruction)), instruction)
+    }
+    const ids = send.mock.calls.filter(([target]) => target === sessionId).map(call => call[3]!.messageUuid!)
+    expect(ids).toHaveLength(2)
+    expect(new Set(ids).size).toBe(2)
+    start(['unrelated'])
+    const result = mode === 'earlier error' ? 'API Error: 502 Bad Gateway' : 'partial findings'
+    output({ type: 'result', is_error: mode === 'earlier error', result })
+    await harness.waitFor(async () => (await harness.leadNotifications()).length > 0 ||
+      (await harness.teamMember('reader'))?.isActive === false, 'first turn settled')
+    expect((await harness.teamMember('reader'))?.isActive).toBe(true)
+    const interim = await harness.leadNotifications()
+    expect(interim.some(item => item.type === 'idle_notification')).toBe(false)
+    expect(interim[0]?.text).toContain(result)
+    if (mode === 'replay') {
+      start(ids.slice(0, 1))
+      output({ type: 'user', isReplay: true, uuid: ids[1] })
+    } else start(ids)
+    output({ type: 'result', is_error: false, result: 'final findings' })
+    await harness.waitFor(async () => (await harness.leadNotifications()).some(item => item.result === 'final findings'), 'final idle notice')
+    expect((await harness.teamMember('reader'))?.isActive).toBe(false)
+    expect((await harness.leadNotifications()).filter(item => item.type === 'idle_notification')).toHaveLength(1)
+    expect(harness.memberRequests('reader')).toHaveLength(3)
+  } finally {
+    send.mockRestore()
+    await harness.cleanup()
+    initial.resolve()
+    release()
+  }
+}, 30_000)
+
+test('workers without input receipts keep follow-ups in the mailbox until the current turn finishes', async () => {
+  const initial = Promise.withResolvers<void>()
+  const harness = await startHarness(['reader'], { initialMemberReply: initial.promise })
+  try {
+    await messageMember(harness, 'reader', 'user', 'Review the second change')
+    await harness.waitFor(() => harness.leadRequests.length > 0, 'lead startup')
+    await Bun.sleep(700)
+    expect(harness.memberRequests('reader')).toHaveLength(1)
+    initial.resolve()
+    await harness.waitFor(async () => (await harness.leadNotifications()).length === 2, 'separate worker results')
+    expect(harness.memberRequests('reader')[1]?.prompt).toContain('Review the second change')
+    expect((await harness.teamMember('reader'))?.isActive).toBe(false)
+  } finally {
+    initial.resolve()
+    await harness.cleanup()
+  }
+}, 30_000)
+
 test('a command waits until the member is idle, and what the user sends after it waits for it', async () => {
   const h = await startHarness(['reader'])
   try {
