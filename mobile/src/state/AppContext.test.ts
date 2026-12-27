@@ -414,18 +414,18 @@ test('a saved pairing survives failed device selection, restart and retry withou
     stub('home/HomeSearch', 'HomeSearch')
     stub('home/ComputerCard', 'ComputerCard')
     stub('home/Welcome', 'Welcome')
-    stub('home/LightRows', 'FilterPills', 'FloatButton', 'FloatingComposer', 'MoreSessions', 'OfflineRow',
+    stub('home/LightRows', 'FilterPills', 'FloatingComposer', 'MoreSessions', 'OfflineRow',
       'ProjectHeader', 'ProjectSessionRow', 'RecentRow', 'SectionTitle')
     stub('chat/ChatDetails', 'GitSheet')
     mock.module('../src/ui/kit', () => ({
-      useColors: () => ({}), ScreenView: 'ScreenView', Icon: 'Icon', Button: 'Button',
+      useColors: () => ({}), ScreenView: 'ScreenView', Icon: 'Icon', Button: 'Button', FloatingButton: 'FloatingButton',
       InlineError: 'InlineError', EmptyState: 'EmptyState', Loading: 'Loading',
     }))
     mock.module('../src/state/DashboardContext', () => ({ useDashboard: () => ({
       fresh: true, snapshot: { hostId: '@phone', sessions: [], activity: [] },
     }) }))
-    mock.module('../src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => null }))
-    mock.module('../src/ui/home/useHomeGit', () => ({ useHomeGit: () => ({}) }))
+    mock.module('../src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
+    mock.module('../src/ui/home/useHomeGit', () => ({ useHomeGit: () => ({ groups: new Map(), refresh() {} }) }))
     mock.module('../src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
     const { Dashboard } = require('../src/ui/home/Dashboard')
     function nodes(node) {
