@@ -252,7 +252,7 @@ export class ApiClient {
       return await read(response)
     } catch (error) {
       if (timedOut === 'headers')
-        throw new ApiError('连接超时，请检查电脑是否在线', 0, 'TIMEOUT')
+        throw new ApiError(this.#localInstanceId ? '本机服务连接超时，请重试。' : '连接超时，请检查电脑是否在线', 0, 'TIMEOUT')
       if (timedOut === 'body')
         throw new ApiError('网络太慢，内容没能及时传完，请稍后重试', 0, 'TIMEOUT')
       if (options.signal?.aborted)
@@ -289,7 +289,7 @@ export class ApiClient {
     if (this.#localInstanceId) {
       const result = await this.get<{ status: string; instanceId: string }>('/api/status', options)
       if (result?.status !== 'ok' || result.instanceId !== this.#localInstanceId)
-        throw new ApiError('本机服务已更换，请重新启动测试', 0, 'LOCAL_INSTANCE_MISMATCH')
+        throw new ApiError('本机服务已更换，请重新连接本机。', 0, 'LOCAL_INSTANCE_MISMATCH')
       return { ok: true }
     }
     // An H5 page opened on the computer itself is trusted by its loopback

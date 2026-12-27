@@ -9,6 +9,7 @@ import * as Clipboard from 'expo-clipboard'
 import { getRandomValues } from 'expo-crypto'
 import { Text } from '../../ui/Text'
 import { useApp, useConnection } from '../../state/AppContext'
+import { phoneId } from '../../core/localRuntime'
 import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
 import { createChatState, type ChatState } from '../../core/chat'
@@ -184,7 +185,8 @@ function ChatSession({
   notificationRequestId?: string
 }) {
   const { client, host, credential, error: connectionError } = useConnection(hostId)
-  const { drafts } = useApp()
+  const { drafts, startPhone, phoneBusy, phoneError } = useApp()
+  const local = hostId === phoneId
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const draftKey = `${hostId}:${id}`
@@ -462,7 +464,7 @@ function ChatSession({
   const uncertain = approval && state.error?.permissionType === 'tool' &&
     state.error.requestId === approval.requestId && state.error.approvalOutcome === 'uncertain'
   const approvalWaiting = uncertain ? '审批结果待确认，请同步会话。'
-    : approval && submission?.requestId === approval.requestId ? '已提交，等待电脑确认。' : undefined
+    : approval && submission?.requestId === approval.requestId ? '已提交，等待确认。' : undefined
   const pendingUser = state.items.some((item) => item.type === 'user' && item.pending)
   const waitingForDecision =
     state.permissions.length > 0 || state.computerUsePermissions.length > 0
@@ -565,7 +567,7 @@ function ChatSession({
         if (transport.current !== channel || draftOwner.aborted || deleted.current) return
         const current = leaving.current
         restoreQueue({ ...current, queue: [item, ...current.queue.filter(entry => entry !== item)] }, [item.id])
-        showNotice('电脑未接受这次引导，消息已退回输入框。')
+        showNotice('这次引导未生效，消息已退回输入框。')
       },
     } : undefined
     if (channel.steer(item.message, guide)) {
@@ -600,7 +602,7 @@ function ChatSession({
   const permissionMode = state.permissionMode ?? (agy ? undefined : session?.permissionMode)
   const backgroundCount = state.backgroundTaskIds.length
   const title = state.title || session?.title || '会话'
-  const computer = useComputerUse(client)
+  const computer = useComputerUse(local ? null : client)
   const sendRaw = useCallback((message: ClientMessage) => transport.current?.send(message) ?? false, [])
   const registration = useRef<ReturnType<typeof registerSessionSender> | undefined>(undefined)
   useEffect(() => {
@@ -730,7 +732,7 @@ function ChatSession({
       if (desired && !runtimeMatches(state.runtime, desired)) {
         if (value.phase === 'config') {
           value.phase = 'failed'
-          setError('电脑没有换成所选模型，首条任务留在输入框里了。')
+          setError('未能切换到所选模型，首条任务已保留在输入框里。')
           return
         }
         value.phase = 'config'
@@ -1284,7 +1286,7 @@ function ChatSession({
       : showsReconnectBanner(connection)
         ? {
             tone: 'attention',
-            text: recoveryError || '和电脑的连接断开了，正在自动重连。',
+            text: recoveryError || '连接已断开，正在自动重连。',
             action: 'retry',
           }
         : recoveryError
@@ -1316,15 +1318,17 @@ function ChatSession({
               color: connectionProblem.tone === 'error' ? colors.err : colors.attnInk,
             }}
           >
-            {connectionProblem.text}
+            {local ? phoneError || '本机连接已断开，请重新连接。' : connectionProblem.text}
           </Text>
           <Button
-            title={connectionProblem.action === 'hosts' ? (isH5 ? '重新连接' : '管理电脑') : '重试'}
+            title={local ? '重新连接本机' : connectionProblem.action === 'hosts' ? (isH5 ? '重新连接' : '管理电脑') : '重试'}
+            busy={local && phoneBusy}
             size="sm"
             variant="outline"
             pill
             onPress={() => {
-              if (connectionProblem.action !== 'hosts') reconnect()
+              if (local) void startPhone?.()
+              else if (connectionProblem.action !== 'hosts') reconnect()
               else if (isH5) reconnectH5(host?.auth === 'remote')
               else router.push('/hosts')
             }}
@@ -1334,7 +1338,7 @@ function ChatSession({
     ) : null,
     workspaceMissing ? (
       <Callout key="workspace" tone="error">
-        这段会话的工作目录已经不可用。请在电脑上恢复目录后继续。
+        这段会话的工作目录已经不可用。请恢复目录后继续。
       </Callout>
     ) : null,
     error ? <InlineError key="error" text={error} /> : null,
@@ -1348,7 +1352,7 @@ function ChatSession({
     ) : null,
     state.configPending ? (
       <Callout key="config" tone="info">
-        正在等电脑确认新的运行配置…
+        正在等待确认新的运行配置…
       </Callout>
     ) : null,
     teamPlan.control?.state === 'partial' || teamPlan.control?.state === 'paused' ? (
@@ -1509,10 +1513,10 @@ function ChatSession({
         detail: busy
           ? '这一轮结束后才能用'
           : !persisted
-            ? '等电脑保存这条消息后可用'
+            ? '等这条消息保存后可用'
             : item.editableText === undefined
               ? '带材料的消息请复制文字后重新添加材料'
-              : '回退到这条消息，电脑上的文件不动',
+              : '回退到这条消息，保留当前文件',
         disabled: busy || working || !persisted || item.editableText === undefined || menuBusy === 'fork',
         busy: menuBusy === 'edit',
       })
@@ -1524,7 +1528,7 @@ function ChatSession({
       detail: lean
         ? '轻量档位不支持分叉'
         : !persisted
-          ? '等电脑保存这条消息后可用'
+          ? '等这条消息保存后可用'
           : '保留到这条，另开一段新会话',
       disabled: lean || !persisted || working || menuBusy === 'edit',
       busy: menuBusy === 'fork',
@@ -1548,9 +1552,9 @@ function ChatSession({
   const modeUnavailable = busy
     ? '这一轮结束后才能切换。'
     : state.configPending
-      ? '正在等电脑确认上一次修改。'
+      ? '正在等待确认上一次修改。'
       : !ready
-        ? '连上电脑后才能切换。'
+        ? '恢复连接后才能切换。'
         : undefined
 
   return (
@@ -1560,7 +1564,7 @@ function ChatSession({
         floating
         back
         title={title}
-        subtitle={connectionNotice.label ? connectionLabels[connection] : sessionSubtitle(session, branch) || host?.name}
+        subtitle={connectionNotice.label ? (local && connection === 'pairing_required' ? '需要重新连接本机' : connectionLabels[connection]) : sessionSubtitle(session, branch) || host?.name}
         right={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <ActivityCapsule
@@ -1794,7 +1798,7 @@ function ChatSession({
             disabled={!ready || state.configPending || workspaceMissing || working || agy?.state === 'resume'}
             run={runCapsule({
               mode: permissionMode,
-              model: runtime ? modelLabel : undefined,
+              model: runtime ? modelLabel : local ? '默认' : undefined,
               effort: runtime?.effortLevel,
               disabled: !ready || state.configPending || workspaceMissing,
               locked: busy && !agy,
@@ -1938,7 +1942,7 @@ function ChatSession({
         visible={panel === 'delete'}
         onClose={closePanel}
         title="删除这段会话？"
-        message="这会删除电脑上保存的这段会话，并停止它的任务。"
+        message={local ? '这会删除本机保存的这段会话，并停止它的任务。' : '这会删除电脑上保存的这段会话，并停止它的任务。'}
         confirmLabel="删除"
         destructive
         busy={working}
@@ -1958,7 +1962,7 @@ function ChatSession({
         confirmLabel="停止"
         destructive
         disabled={!ready}
-        error={sheetError || (!ready ? '连上电脑后才能停止。' : '')}
+        error={sheetError || (!ready ? '恢复连接后才能停止。' : '')}
         onConfirm={() => {
           if (dispatch({ type: 'stop_generation' }, setSheetError)) {
             setPanel(null)
@@ -1974,7 +1978,7 @@ function ChatSession({
         mode={state.permissionMode}
         model={state.runtimeModelId}
         workDir={session?.workDir ?? undefined}
-        blocked={!ready || workspaceMissing ? '请等待会话恢复' : state.configPending ? '等待电脑确认' : undefined}
+        blocked={!ready || workspaceMissing ? '请等待会话恢复' : state.configPending ? '等待确认' : undefined}
         error={sheetError}
         onChange={message => {
           if (transport.current?.state.antigravity === agy && runtimeAllows(agy, message)) dispatch(message, setSheetError)

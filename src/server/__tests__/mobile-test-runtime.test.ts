@@ -136,6 +136,19 @@ test('mobile API errors are JSON and local credentials do not authorize forwarde
   }
 })
 
+test('the workspace can check provider credentials at send time without reading the secrets', async () => {
+  const path = base + '/api/providers/auth-status'
+  expect((await fetch(path)).status).toBe(401)
+  expect((await fetch(path, { headers, method: 'POST' })).status).toBe(404)
+  const result = await fetch(path, { headers })
+  expect(result.status).toBe(200)
+  const status = await result.json()
+  expect(status).toMatchObject({ hasAuth: true })
+  expect(JSON.stringify(status)).not.toContain('model-key')
+  const missing = await fetch(path + '?providerId=' + crypto.randomUUID(), { headers })
+  expect(await missing.json()).toMatchObject({ hasAuth: false })
+})
+
 test('mobile sessions stay inside the persistent project directory', async () => {
   const create = (workDir?: string, repository?: object) =>
     fetch(base + '/api/sessions', { method: 'POST', headers, body: JSON.stringify({ workDir, repository }) })

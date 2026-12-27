@@ -10,6 +10,7 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
       Sheet: 'Sheet', TextButton: 'TextButton', Card: 'Card', Mono: 'Mono', Icon: 'Icon', Spinner: 'Spinner', Callout: 'Callout',
     }))
     stub('./src/ui/Logo', 'Logo')
+    stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
     stub('./src/ui/home/Welcome', 'Welcome')

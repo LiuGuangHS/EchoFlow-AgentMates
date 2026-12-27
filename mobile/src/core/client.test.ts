@@ -40,7 +40,9 @@ describe('host-scoped API transport', () => {
     const client = new ApiClient(host, 'fixture', { fetch, localInstanceId: 'abc' })
     expect(await client.verify()).toEqual({ ok: true })
     for (status of [{ status: 'ok' }, { status: 'ok', instanceId: 'other' }, { status: 'error', instanceId: 'abc' }]) {
-      await expect(client.verify()).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+      await expect(client.verify()).rejects.toMatchObject({
+        code: 'LOCAL_INSTANCE_MISMATCH', message: '本机服务已更换，请重新连接本机。',
+      })
     }
   })
 

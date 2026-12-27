@@ -14,7 +14,7 @@ order: 0
 ## 首版怎么用
 
 1. 新安装的独立版直接进入「此手机」。升级用户进入原来选中的设备。首页左上角的设备名打开设备列表，远程工作区顶部提供「返回本机」。不支持本机运行的设备仍可扫码或手动连接。
-2. 进入「此手机」时启动内置核心，展示启动状态。准备好后，用户选择服务商、填写 API 地址和密钥、选择模型。页面说明项目和会话保存在本机，以及在线模型会收到哪些内容。
+2. 启动内置核心后直接进入工作区。空工作区复用新任务输入框，有记录时显示项目和最近会话。模型从「设置 → 模型配置」管理。首次发送缺少凭据时进入同一设置，返回后保留草稿，由用户再次发送。
 3. 用户新建项目，或通过系统文件选择器把文件复制进项目。首次导入显示副本位置，原文件由用户主动导出时更新。默认工作区在应用私有目录。
 4. 用户发出「把这份会议纪要整理成待办清单，保存为 tasks.md」。界面显示执行设备、修改内容和审批动作。批准后可以查看、导出文件，拒绝后可以继续对话。
 5. 切换设备时，原任务留在发起设备。待审批、草稿、会话和附件按设备区分。用户返回原设备时先同步状态，送达结果不明时由用户核对后再决定是否重试。
@@ -181,7 +181,7 @@ EXPO_OFFLINE=1 EXPO_NO_DOTENV=1 bunx --no-install expo export --platform android
 
 ### A3　从「此手机」到首个文件写入
 
-进入「此手机」时，[本机连接](../../mobile/src/core/localRuntime.ts) 校验本次启动身份，再通过[模型设置](../../mobile/src/app/providers.tsx) 和标准新任务页进入聊天。
+进入「此手机」时，[本机连接](../../mobile/src/core/localRuntime.ts) 校验本次启动身份并打开工作区。[新任务输入框](../../mobile/src/ui/newtask/NewTask.tsx) 发送前通过桌面使用的 `/api/providers/auth-status` 检查所选服务商，缺少凭据时打开[模型设置](../../mobile/src/app/models.tsx)。
 
 | 调用位置 | 开发动作 | 可观察结果 |
 | --- | --- | --- |
@@ -222,7 +222,8 @@ type LocalRuntime = {
 
 ## C　补齐首次独立使用所需的功能
 
-- [ ] 让 [供应商路由](../../mobile/src/app/providers.tsx) 在本机打开配置页，在远程保留原模型选择行为。复用 [Provider API](../../src/server/api/providers.ts)、[模型目录](../../mobile/src/core/runtimeCatalog.ts) 和 [模型选择器](../../mobile/src/ui/RuntimePicker.tsx)。首批覆盖 Messages 与 Chat Completions，可手填模型 ID。配置失败时保留非敏感输入，允许更正后重试。
+- [x] 本机与远程共用[模型设置](../../mobile/src/app/models.tsx)、[模型选择器](../../mobile/src/ui/RuntimePicker.tsx)和 [Provider API](../../src/server/api/providers.ts)。桌面和手机共用[模型映射](../../src/shared/providerModelSlots.ts)，保留同一模型的不同上下文选项。旧供应商链接跳转到模型设置。
+- [ ] 验证桌面工作台直接运行在 Expo 应用中。复用 [MobileShell](../../desktop/src/components/mobile/MobileShell.tsx)、[ContentRouter](../../desktop/src/components/layout/ContentRouter.tsx) 和 [ProviderSettings](../../desktop/src/pages/settings/ProviderSettings.tsx)。内嵌入口加载随包资源，绕开两次跳转到 `/m/` 的逻辑。设备选择、凭据、HTTP 和 WebSocket 由原生连接层管理。切换前停止旧连接，按设备隔离缓存与草稿，拒绝迟到响应。先验证会话、设置、审批、文件和通知，再决定各平台旧入口的迁移。桌面终端、定时任务和团队依赖的服务能力需逐项核对。
 - [ ] 在 [供应商服务](../../src/server/services/providerService.ts) 明确移动凭据所有权。由系统安全存储保管密钥，服务持有引用，执行时按需取得。核对原供应商索引、托管设置、模型代理与子进程，防止同一密钥被另存进普通配置或日志。测试密钥轮换、删除、设备暂时锁定和重启。
 - [ ] [新建任务](../../mobile/src/app/new.tsx) 增加应用内创建项目和通过系统选择器导入文件。校验最终路径归属、同名冲突、空间不足和取消。没有 Git 时，普通目录可直接建会话。复用 [文件浏览](../../mobile/src/app/files.tsx)、[聊天与审批](../../mobile/src/app/chat/[id].tsx) 及现有导出能力。
 - [ ] 本机首批开放文件读写、编辑审批、会话停止、恢复和导出。通过实际执行端能力约束工具注册与 UI。测试模型要求 Shell、Git 或桌面操控时应明确反馈能力不可用。外部目录只处理用户授权的导入与导出。

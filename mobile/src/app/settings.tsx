@@ -202,19 +202,29 @@ export default function Settings() {
         <LargeTitle title="设置" style={{ paddingTop: 12, paddingBottom: 18 }} />
         <InlineError text={preferenceError} style={{ marginBottom: 8 }} />
 
-        <ProfileEntry />
+        {host ? (
+          <Group style={{ marginBottom: 16 }}>
+            <ListRow
+              title="模型配置"
+              subtitle={host.name}
+              trailing={<Chev />}
+              onPress={() => router.push({ pathname: '/models', params: { host: host.id } })}
+            />
+          </Group>
+        ) : null}
+        {host?.id !== phoneId ? <ProfileEntry /> : null}
 
         {/* 网页版收不到推送，也没有锁屏、系统权限：这些只在手机 App 里设置。 */}
         {isH5 ? null : (
           <>
-            <DeliveryCard
+            {host?.id !== phoneId ? <DeliveryCard
               delivery={delivery}
               busy={busy ?? (push?.status === 'loading' ? 'retry' : null)}
               note={testNote || note}
               error={deliveryError}
               onAction={(kind) => void runAction(kind)}
               onGuide={() => void open(aboutLinks.pushSetup)}
-            />
+            /> : null}
             <SectionHeader title="提醒我" />
             <Group>
               {notificationRows.map((item, index) => (
@@ -354,12 +364,7 @@ export default function Settings() {
 
         <SectionHeader title={startPhone ? '设备' : '电脑'} />
         <Group>
-          {host?.id === phoneId ? (
-            <>
-              <ListRow title="本机模型服务" trailing={<Chev />} onPress={() => router.push('/providers')} />
-              <Separator />
-            </>
-          ) : host && (
+          {host && host.id !== phoneId && (
             <>
               <ListRow
                 title={
@@ -401,7 +406,7 @@ export default function Settings() {
           {isH5 ? null : (
             <ListRow
               title={startPhone ? '切换设备' : '你的电脑'}
-              value={<Value text={computersValue(registry.hosts.filter(item => item.id !== phoneId).length)} />}
+              value={<Value text={startPhone && host ? host.name : computersValue(registry.hosts.length)} />}
               trailing={<Chev />}
               onPress={() => router.push('/hosts')}
             />

@@ -25,9 +25,9 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 
 The Android ARM64 standalone development APK from GitHub Actions uses a test signature. Check the release notes for features available in each public build.
 
-1. A fresh install opens **此手机** (This phone). The app remembers your last device. When viewing a computer, tap **返回本机** (Return to this phone) at the top of the home screen.
-2. Choose **配置模型并开始**, select OpenAI Chat, Responses, or Anthropic, then enter a service URL, model ID, and API key. Tap **保存并使用**. Online models require a network connection and receive the conversation and relevant file contents.
-3. Start a task with a project name and your own message. Reuse a name to work on the same files. Projects, model configuration, and sessions stay in private app storage. Export any files you need before uninstalling.
+1. A fresh install opens the **此手机** (This phone) workspace. Enter your task and an optional project name. Leave the name blank to use the default project. The app remembers your last device. When viewing a computer, tap **返回本机** to switch back.
+2. Open **设置 → 模型配置** (Settings → Model configuration) at the top right. To add a provider, select OpenAI Chat, Responses, or Anthropic, then enter a service URL, model ID, and API key. Tap **保存并使用**. Online models require a network connection and receive the conversation and relevant file contents.
+3. If you send before setting up a model, the app opens the same settings. Save, return to the workspace, review the draft and send it. Resume existing sessions under **最近** (Recent) or **项目** (Projects). Projects, model configuration, and sessions stay in private app storage. Export any files you need before uninstalling.
 4. Tap the device name at the top left to select a paired computer or choose **添加电脑** (Add computer) to scan a code. Each device keeps its own projects, sessions, and running tasks. Keep the app in the foreground for local work. If Android stops it, reopen the session to check progress.
 
 ## Distribution and availability
@@ -54,7 +54,7 @@ The following describes the implementation at tag v0.7.7, not completed builds o
 | H5 | Hosted at `/m/`. After successful LAN H5 verification, when the browser allows local storage, the server address and token are saved in that browser's localStorage. The token is used only for the same server and can be reused after a refresh or reopening. When storage is restricted or a write fails, the verified current connection still works, but a refresh or reopening may require reconnecting. Remote browser pairing uses a device Cookie, separate from native app Bearer credentials. |
 | iOS / Android | Source and configuration share one Expo build chain. Release, signing, device notification, and background activity status require evidence for the specific version and platform. |
 
-The mobile app is not a local execution engine. API keys, providers, MCP, plugins, project files, and high-risk system settings remain primarily managed on the desktop. Mobile approval actions must be validated against the current computer, session, and request ID.
+When connected to a computer, that computer runs its tasks and manages its credentials, project files, MCP, plugins, and system permissions. The standalone Android build uses the phone's own projects and model settings for local work. Approvals are checked against the execution device, session, and request ID.
 
 ## Connection and security
 

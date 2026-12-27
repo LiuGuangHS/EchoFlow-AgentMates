@@ -58,6 +58,7 @@ export function isLocalAccessAuthorized(
 
 const mobileReads = new Set([
   '/api/status', '/api/providers', '/api/providers/presets', '/api/models', '/api/models/current',
+  '/api/providers/auth-status',
   '/api/effort', '/api/permissions/mode', '/api/sessions', '/api/sessions/mobile-status',
   '/api/sessions/recent-projects', '/api/skills/commands', '/api/skills/mentions',
 ])

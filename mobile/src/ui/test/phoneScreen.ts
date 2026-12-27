@@ -61,7 +61,7 @@ export function phoneScreen(scenario: string) {
     }))
     const route = {}, navigation = []
     mock.module('expo-router', () => ({
-      router: { replace: input => navigation.push(input) }, useLocalSearchParams: () => route,
+      router: { replace: input => navigation.push(input), push: input => navigation.push(input) }, useLocalSearchParams: () => route,
       useFocusEffect: fn => effect(fn, [fn]),
     }))
     mock.module('react-native-safe-area-context', () => ({ SafeAreaView: 'SafeAreaView' }))

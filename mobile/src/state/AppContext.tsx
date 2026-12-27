@@ -68,8 +68,6 @@ type AppContextValue = {
   phoneError?: string
   phoneProject?: string
   phoneInstance?: string
-  phoneConfigured?: boolean
-  modelSaved?: (instanceId: string) => void
   registry: Registry
   ready: boolean
   error: string
@@ -217,9 +215,6 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
         phoneError,
         phoneProject: phone?.workDir,
         phoneInstance: phone?.instanceId,
-        phoneConfigured: phone?.configured,
-        modelSaved: instanceId => setPhone(current =>
-          current?.instanceId === instanceId ? { ...current, configured: true } : current),
         ready,
         error,
         drafts,

@@ -326,7 +326,6 @@ test('Android selects a verified phone without persisting a port or bearer and s
     assert.equal(selected, '@phone')
     assert.equal((await render()).client.credential, 'private-launch')
     assert.equal(connection.client.instanceId, 'local-id')
-    assert.equal(context.value.phoneConfigured, false)
     assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
     assert.equal(metadata.get('agentmates.phone.selected'), '1')
     assert.equal(metadata.get('agentmates.hosts'), originalMetadata)

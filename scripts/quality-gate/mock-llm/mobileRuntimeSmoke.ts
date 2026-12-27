@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { ApiClient } from '../../../mobile/src/core/client'
 import { startLocalRuntimeTest, type LocalRuntimeConnection } from './mobileScenario'
 import { loadDashboardSnapshot } from '../../../mobile/src/core/dashboardSync'
-import { openPhone, savePhoneModel, type LocalProviders } from '../../../mobile/src/core/localRuntime'
+import { openPhone } from '../../../mobile/src/core/localRuntime'
+import { savePhoneModel, type ProviderList } from '../../../mobile/src/core/runtimeCatalog'
 import { startMockLlmServer } from './server'
 import { writeOnce } from './mobileRuntime'
 import { SessionTransport, type SocketLike } from '../../../mobile/src/core/sessionTransport'
@@ -67,7 +68,7 @@ async function continueConversation(client: ApiClient, credential: string, sessi
       apiFormat: 'openai_chat', baseUrl: 'http://127.0.0.1:' + upstream.port + '/v1',
       apiKey: 'fixture-openai', model: 'custom-chat',
     })
-    const saved = await client.get<LocalProviders>('/api/providers')
+    const saved = await client.get<ProviderList>('/api/providers')
     assert.ok(saved.activeId)
     providerId = saved.activeId
     channel.start()
@@ -125,8 +126,9 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
     const host = phone.host
     const client = new ApiClient(host, credential, { localInstanceId: instanceId })
     const snapshot = await loadDashboardSnapshot(client, new AbortController().signal)
+    const providers = await client.get<ProviderList>('/api/providers')
     if (action === 'restart') {
-      assert.ok(phone.configured)
+      assert.ok(providers.providers.some(provider => provider.id === providers.activeId && provider.hasApiKey))
       assert.equal(snapshot.sessions.length, 1)
       const session = snapshot.sessions[0]!
       assert.equal(session.workDir, workDir)
@@ -139,13 +141,15 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
       failed = false
       return
     }
-    assert.equal(phone.configured, false)
+    assert.equal(providers.providers.length, 0)
+    assert.equal((await client.get<{ hasAuth: boolean }>('/api/providers/auth-status')).hasAuth, false)
     assert.equal(snapshot.sessions.length, 0)
     await savePhoneModel(client, {
       apiFormat: 'anthropic', baseUrl: fixture.url, apiKey: 'mock-key-for-local-research', model: 'mock-model',
     })
-    const saved = await client.get<LocalProviders>('/api/providers')
+    const saved = await client.get<ProviderList>('/api/providers')
     assert.ok(saved.activeId)
+    assert.equal((await client.get<{ hasAuth: boolean }>('/api/providers/auth-status?providerId=' + saved.activeId)).hasAuth, true)
     assert.equal(saved.providers.length, 1)
     assert.ok(!JSON.stringify(saved).includes('mock-key-for-local-research'))
     const connection: LocalRuntimeConnection = { ...launch, providerId: saved.activeId }

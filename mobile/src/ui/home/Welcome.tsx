@@ -60,7 +60,7 @@ export function Welcome({
         <View style={{ marginTop: 28, gap: 10 }}>
           <Button title="在本机使用" size="lg" busy={busy} onPress={onPhone} />
           <Text style={{ color: colors.ink3, fontSize: 14, lineHeight: 21 }}>
-            运行环境已内置。首次使用需配置模型服务，项目和会话保存在此手机。
+            运行环境已内置，项目和会话保存在此手机。
           </Text>
           {onDevices ? <Button title="切换设备" variant="secondary" onPress={onDevices} disabled={busy} /> : null}
         </View>

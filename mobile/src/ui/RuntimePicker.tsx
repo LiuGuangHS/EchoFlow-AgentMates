@@ -85,7 +85,7 @@ export function useRuntimeChoice({
     const target = request.client
     if (!active || !target) return
     const controller = new AbortController()
-    loadRuntimeDirectory(target, controller.signal)
+    loadRuntimeDirectory(target, controller.signal, defaultScope && request.initialProvider === undefined)
       .then((directory) => {
         if (controller.signal.aborted) return
         setLoaded({ request, directory })
@@ -94,15 +94,15 @@ export function useRuntimeChoice({
             ? directory.activeId
             : runtimeProviderIdentity(request.initialProvider)
         )
-        setModelId(request.initialModel ?? '')
-        setEffort(request.initialEffort)
+        setModelId(request.initialModel ?? directory.current?.modelId ?? '')
+        setEffort(request.initialEffort ?? directory.current?.effortLevel)
       })
       .catch((e) => {
         if (!controller.signal.aborted)
           setLoaded({ request, error: errorText(e) })
       })
     return () => controller.abort()
-  }, [request, active])
+  }, [request, active, defaultScope])
   const loading = Boolean(client) && loaded?.request !== request
   const directory = !loading ? (loaded?.directory ?? null) : null
   const error =
