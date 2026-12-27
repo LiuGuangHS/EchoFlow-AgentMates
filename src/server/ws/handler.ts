@@ -75,6 +75,7 @@ import { resolveClaudeCodeRuntimeId, resolveClaudeCodeRuntimePath, type ClaudeCo
 import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../../constants/messages.js'
 
 import * as os from 'node:os'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 
 import {
   ConversationStartupError,
@@ -5353,23 +5354,27 @@ function bindPrewarmMetadataCapture(sessionId: string) {
   })
 }
 
-async function resolveSessionWorkDir(sessionId: string, fallback = os.homedir()): Promise<string> {
-  let workDir = fallback
+async function resolveSessionWorkDir(sessionId: string): Promise<string> {
+  let resolved: string | null = null
   try {
-    const resolved = await sessionService.getSessionWorkDir(sessionId)
-    if (resolved) workDir = resolved
-    console.log(
-      `[WS] resolveSessionWorkDir: sessionId=${sessionId}, resolved workDir=${JSON.stringify(
-        resolved,
-      )}, will spawn CLI with workDir=${workDir}`,
-    )
+    resolved = await sessionService.getSessionWorkDir(sessionId)
   } catch (resolveErr) {
     console.warn(
-      `[WS] resolveSessionWorkDir: failed to resolve workDir for ${sessionId}, using fallback=${workDir}: ${
+      `[WS] resolveSessionWorkDir: failed to resolve workDir for ${sessionId}: ${
         resolveErr instanceof Error ? resolveErr.message : String(resolveErr)
       }`,
     )
   }
+  // Android sets HOME to the app root, one level above the projects.
+  if (!resolved && isMobileSidecar()) {
+    throw new ConversationStartupError('Mobile session project is unavailable', 'WORKDIR_INVALID')
+  }
+  const workDir = resolved || os.homedir()
+  console.log(
+    `[WS] resolveSessionWorkDir: sessionId=${sessionId}, resolved workDir=${JSON.stringify(
+      resolved,
+    )}, will spawn CLI with workDir=${workDir}`,
+  )
   return workDir
 }
 

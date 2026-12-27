@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
-import { appendFile, mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
 import { startMockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
@@ -13,6 +14,7 @@ import { H5AccessService } from '../services/h5AccessService.js'
 import { ProviderService } from '../services/providerService.js'
 import { sessionService } from '../services/sessionService.js'
 import { startServer, stopServerRuntimeForShutdown } from '../serverRuntime.js'
+import { ensureCliSessionStartedForControl } from '../ws/handler.js'
 
 const original = { ...process.env }
 const execPath = process.execPath
@@ -213,13 +215,13 @@ test('the phone saves the default permission mode through the dedicated settings
   expect(await saved.json()).toEqual({ mode: 'plan' })
 })
 
-async function createPhoneSession(rows: object[]) {
-  const created = await fetch(base + '/api/sessions', { method: 'POST', headers, body: '{}' })
+async function createPhoneSession(rows: object[], workDir?: string) {
+  const created = await fetch(base + '/api/sessions', { method: 'POST', headers, body: JSON.stringify({ workDir }) })
   expect(created.status).toBe(201)
   const { sessionId } = await created.json() as { sessionId: string }
   const { filePath } = (await sessionService.findSessionFile(sessionId))!
   const lines = rows.map(row => JSON.stringify({
-    sessionId, cwd: project, timestamp: new Date().toISOString(), uuid: crypto.randomUUID(), isSidechain: false, ...row,
+    sessionId, cwd: workDir ?? project, timestamp: new Date().toISOString(), uuid: crypto.randomUUID(), isSidechain: false, ...row,
   }))
   await appendFile(filePath, lines.join('\n') + '\n')
   return { sessionId, session: base + '/api/sessions/' + sessionId, filePath }
@@ -461,6 +463,73 @@ test('mobile sessions stay inside the persistent project directory', async () =>
     expect((await fetch(base + '/api/sessions/' + path, { headers })).status).toBe(200)
 })
 
+async function expectInvalidPhoneProject(sessionId: string) {
+  await expect(ensureCliSessionStartedForControl(sessionId, new URL(base))).rejects.toMatchObject({ code: 'WORKDIR_INVALID' })
+  expect(conversationService.hasSession(sessionId)).toBe(false)
+}
+
+test('a missing or unreadable phone session never starts a CLI in the app home', async () => {
+  const { sessionId, filePath } = await createPhoneSession([])
+  const start = spyOn(conversationService, 'startSession').mockRejectedValue(new Error('unexpected CLI start'))
+  const read = spyOn(sessionService, 'getSessionWorkDir')
+  try {
+    await expectInvalidPhoneProject(crypto.randomUUID())
+    read.mockRejectedValueOnce(new Error('fixture: project metadata unavailable'))
+    await expectInvalidPhoneProject(sessionId)
+    await writeFile(filePath, JSON.stringify({ type: 'custom-title', customTitle: 'No recorded directory' }) + '\n')
+    await expectInvalidPhoneProject(sessionId)
+    expect(start).not.toHaveBeenCalled()
+  } finally {
+    read.mockRestore()
+    start.mockRestore()
+  }
+})
+
+test('the ordinary desktop still uses its home when the session has no saved directory', async () => {
+  const sessionId = crypto.randomUUID()
+  const stop = new Error('fixture: captured desktop start')
+  const start = spyOn(conversationService, 'startSession').mockRejectedValue(stop)
+  try {
+    process.execPath = execPath
+    await expect(ensureCliSessionStartedForControl(sessionId, new URL(base))).rejects.toBe(stop)
+    expect(start.mock.calls[0]?.[1]).toBe(homedir())
+  } finally {
+    process.execPath = executable
+    start.mockRestore()
+  }
+})
+
+test('phone startup neither recreates a missing project nor follows its replacement link', async () => {
+  const workDir = join(project, 'original')
+  const { sessionId, filePath } = await createPhoneSession([], workDir)
+  const before = await readFile(filePath, 'utf8')
+  const moved = join(project, 'moved')
+  await rename(workDir, moved)
+  await expectInvalidPhoneProject(sessionId)
+  await expect(lstat(workDir)).rejects.toMatchObject({ code: 'ENOENT' })
+  if (process.platform !== 'win32') {
+    await symlink(moved, workDir)
+    await expectInvalidPhoneProject(sessionId)
+  }
+  expect(await readFile(filePath, 'utf8')).toBe(before)
+})
+
+test('phone resume rejects a conflicting project before launching in a previous transcript cwd', async () => {
+  const other = join(project, 'elsewhere')
+  await mkdir(other)
+  for (const metadata of [
+    { workDir: sandbox.home }, { workDir: other }, { workDir: project, repository: { worktree: true } },
+  ]) {
+    const { sessionId, filePath } = await createPhoneSession([
+      { type: 'user', parentUuid: null, message: { role: 'user', content: 'original turn' } },
+      { type: 'session-meta', ...metadata },
+    ])
+    const before = await readFile(filePath, 'utf8')
+    await expectInvalidPhoneProject(sessionId)
+    expect(await readFile(filePath, 'utf8')).toBe(before)
+  }
+})
+
 function openSocket(path: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const socket = new BunSocket(base.replace('http:', 'ws:') + path, { headers })
@@ -523,7 +592,7 @@ test('only the authenticated messages proxy reaches the loopback provider with i
   }
 })
 
-test.skipIf(process.platform === 'win32')('a spawned sidecar reaches the real SDK session through RemoteIO', async () => {
+test.skipIf(process.platform === 'win32')('the sidecar starts a default project and resumes a named project through RemoteIO', async () => {
   expect(resolveClaudeCliLauncher()?.command).toBe(executable)
   const created = await fetch(base + '/api/sessions', {
     method: 'POST', headers, body: JSON.stringify({ workDir: project }),
@@ -533,6 +602,10 @@ test.skipIf(process.platform === 'win32')('a spawned sidecar reaches the real SD
   expect((await fetch(base + '/api/sessions', { headers })).status).toBe(200)
   expect((await fetch(base + '/api/sessions/' + sessionId + '/messages?media=ref', { headers })).status).toBe(200)
   await openSocket('/ws/' + sessionId + '?media=ref')
+  const named = join(project, '周末 计划')
+  const resumed = await createPhoneSession([
+    { type: 'user', parentUuid: null, message: { role: 'user', content: 'saved turn' } },
+  ], named)
 
   // Emulate only the compiled entry point. ConversationService supplies the command,
   // cwd and credentials, and the child uses the real CLI transport.
@@ -542,7 +615,11 @@ test.skipIf(process.platform === 'win32')('a spawned sidecar reaches the real SD
     import { join } from 'node:path'
     const root = process.env.CLAUDE_APP_ROOT
     assert.deepEqual(process.argv.slice(2, 5), ['cli', '--app-root', root])
-    assert.equal(process.cwd(), join(root, 'project'))
+    const resume = process.env.ECHOFLOW_SESSION_ID === ${JSON.stringify(resumed.sessionId)}
+    const cwd = resume ? ${JSON.stringify(named)} : join(root, 'project')
+    if (resume) assert.equal(process.argv[process.argv.indexOf('--resume') + 1], process.env.ECHOFLOW_SESSION_ID)
+    assert.equal(process.cwd(), cwd)
+    assert.equal(process.env.CALLER_DIR, cwd)
     await import(${JSON.stringify(new URL('../../../preload.ts', import.meta.url).href)})
     process.execPath = join(root, 'libagentmates-sidecar.so')
     Bun.embeddedFiles = [new Blob(['compiled fixture'])]
@@ -554,6 +631,9 @@ test.skipIf(process.platform === 'win32')('a spawned sidecar reaches the real SD
     const sdk = base.replace('http:', 'ws:') + '/sdk/' + sessionId + '?token=' + crypto.randomUUID()
     await conversationService.startSession(sessionId, project, sdk, { cliRuntimeId: 'bundled' })
     expect(attached.mock.calls.map(([id]) => id)).toEqual([sessionId])
+    await ensureCliSessionStartedForControl(resumed.sessionId, new URL(base))
+    expect(attached.mock.calls.map(([id]) => id)).toEqual([sessionId, resumed.sessionId])
+    expect(conversationService.getSessionWorkDir(resumed.sessionId)).toBe(named)
   } finally {
     attached.mockRestore()
     await conversationService.stopAllSessionsAndWait(1_000)

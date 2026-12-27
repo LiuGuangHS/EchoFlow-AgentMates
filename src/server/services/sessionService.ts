@@ -9,6 +9,8 @@ import {
 import { z } from 'zod'
 import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
 import { normalizeAdditionalDirectories, validateProjectAdditionalDirectories } from './projectDirectories.js'
+import { canonicalizeExistingFilesystemPath } from './filesystemPathSecurity.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { getSideChat, isSideChatId, sideChatSummary } from './sideChatRegistry.js'
 import { readRuntimeHistory } from './runtimeHistory.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
@@ -1686,6 +1688,7 @@ export class SessionService {
         ...(state.repository ? { repository: state.repository } : {}),
         ...(state.worktreeSession !== undefined ? { worktreeSession: state.worktreeSession } : {}),
       })
+      const recordedWorkDir = launch.workDir ?? launch.cwd
       const result = {
         summary: {
           legacyArchived: scan.omittedRecords > 0 || scan.nextOffset < scan.scannedBytes ? null : legacyArchived,
@@ -1699,7 +1702,10 @@ export class SessionService {
         },
         launchInfo: {
           filePath, projectDir,
-          workDir: (launch.workDir !== undefined ? launch.workDir : launch.cwd ?? this.desanitizePath(projectDir)) || process.cwd(),
+          // Phone projects need a recorded path. The storage folder name is lossy.
+          workDir: isMobileSidecar()
+            ? recordedWorkDir ?? ''
+            : (recordedWorkDir ?? this.desanitizePath(projectDir)) || process.cwd(),
           customTitle: launch.customTitle,
           transcriptMessageCount: launch.launchCount,
           ...(nativeReader && !invalidHistory && !scan.projectedRecords && { [nativeHistory]: nativeReader.finish() }),
@@ -5232,6 +5238,23 @@ export class SessionService {
     return hash.digest('hex')
   }
 
+  async resolveMobileProjectDirectory(workDir: string | undefined, mode: 'create' | 'launch'): Promise<string> {
+    const root = process.env.CLAUDE_APP_ROOT
+    if (!root || !path.isAbsolute(root)) throw ApiError.badRequest('Missing mobile project root')
+    const projects = path.join(root, 'project')
+    const dir = mode === 'create' ? workDir ?? projects : workDir
+    if (!dir) throw ApiError.badRequest('Missing mobile project directory')
+    const name = path.basename(dir)
+    if ((dir !== projects && (
+      path.join(projects, name) !== dir || name.startsWith('.') || name.includes('\\') || name.length > 64
+    )) || await canonicalizeExistingFilesystemPath(projects) !== projects)
+      throw ApiError.badRequest('Invalid mobile project')
+    if (mode === 'create') await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+    if (!(await fs.lstat(dir)).isDirectory() || await canonicalizeExistingFilesystemPath(dir) !== dir)
+      throw ApiError.badRequest('Invalid mobile project directory')
+    return dir
+  }
+
   /**
    * Create a new session file for the given working directory.
    */
@@ -5440,7 +5463,7 @@ export class SessionService {
 
   /**
    * Get the actual working directory for a session.
-   * First checks for stored session-meta entry, then falls back to desanitizePath.
+   * Only desktop sessions can fall back to a decoded storage folder name.
    */
   async getSessionWorkDir(sessionId: string): Promise<string | null> {
     if (isSideChatId(sessionId)) return getSideChat(sessionId)?.launchInfo.workDir ?? null
@@ -5450,7 +5473,14 @@ export class SessionService {
     if (!found) return null
 
     const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
-    return projection.launchInfo.workDir
+    return projection.launchInfo.workDir || null
+  }
+
+  async matchesMobileSessionProject(info: SessionLaunchInfo | null, workDir: string): Promise<boolean> {
+    if (!info || info.workDir !== workDir || info.repository || info.worktreeSession ||
+        info.projectDir !== this.sanitizePath(workDir)) return false
+    const directory = await this.resolveMobileProjectDirectory(workDir, 'launch').catch(() => null)
+    return directory === workDir
   }
 
   /**

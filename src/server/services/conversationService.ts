@@ -57,6 +57,7 @@ import {
 } from './repositoryLaunchService.js'
 import {
   buildClaudeCliArgs,
+  isMobileSidecar,
   resolveClaudeCliLauncher,
 } from '../../utils/desktopBundledCli.js'
 import {
@@ -779,6 +780,10 @@ export class ConversationService {
         'SESSION_ENGINE_UNAVAILABLE',
       )
     }
+    const mobile = isMobileSidecar()
+    if (mobile && !await sessionService.matchesMobileSessionProject(launchInfo ?? parentLaunchInfo, workDir)) {
+      throw new ConversationStartupError('Mobile session project is unavailable', 'WORKDIR_INVALID')
+    }
     resolvedRuntime ??= parentSessionId ? this.sessions.get(parentSessionId)?.cliRuntime : undefined
     if (!resolvedRuntime) {
       const selected = resolveClaudeCodeRuntimeId(options?.cliRuntimeId ?? launchInfo?.cliRuntimeId ?? parentLaunchInfo?.cliRuntimeId)
@@ -874,10 +879,9 @@ export class ConversationService {
       )
     }
 
-    // `--resume` finds the conversation only from the folder that holds it.
-    // After EnterWorktree that is not where the CLI works; the resumed CLI
-    // re-enters the worktree itself from the transcript's worktree state.
-    const cliCwd = shouldResume && !side && !options?.teamWorker
+    // Phone sessions must start in the verified project. After EnterWorktree
+    // a desktop CLI starts where its transcript lives and re-enters the worktree.
+    const cliCwd = shouldResume && !mobile && !side && !options?.teamWorker
       ? await sessionService.resolveResumeLaunchDir(sessionId, launchWorkDir)
       : launchWorkDir
 
