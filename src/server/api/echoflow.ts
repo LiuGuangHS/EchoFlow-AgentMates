@@ -344,8 +344,9 @@ export async function handleEchoFlowApi(
       }
       if (req.method === 'DELETE') {
         const input = z.object({ endpoint: z.enum(['main', 'dedicated']).default('main') }).parse(await req.json().catch(() => ({})))
+        const { signal } = service.accountVersion(input.endpoint)
         if (input.endpoint === 'main') await echoFlowMainFreeService.revoke()
-        await service.disconnectAccount(input.endpoint)
+        if (!signal.aborted) await service.disconnectAccount(input.endpoint)
         return Response.json({ ok: true })
       }
       if (req.method === 'PATCH') {

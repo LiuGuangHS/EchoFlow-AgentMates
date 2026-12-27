@@ -32,7 +32,7 @@ afterEach(async () => {
   await fs.rm(temporaryConfigDir, { recursive: true, force: true })
 })
 
-function stubSite(options: { selfStatus?: number } = {}) {
+function stubSite(options: { selfStatus?: number; userId?: number; revoke?: () => Promise<Response> } = {}) {
   const calls: { url: string; headers: Headers }[] = []
   let tokens: unknown[] = []
   globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
@@ -45,8 +45,9 @@ function stubSite(options: { selfStatus?: number } = {}) {
           { status: options.selfStatus },
         )
       }
-      return Response.json({ success: true, data: { id: 851842, username: 'zhijun2003', quota: 1_000_000 } })
+      return Response.json({ success: true, data: { id: options.userId ?? 851842, username: 'zhijun2003', quota: 1_000_000 } })
     }
+    if (url.includes('/api/desktop/attest?') && init?.method === 'DELETE' && options.revoke) return options.revoke()
     if (url.endsWith('/api/desktop/attest') && init?.method === 'POST') {
       const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60 })).toString('base64url')
       return Response.json({ success: true, data: { key: `dsk-${payload}.signature` } })
@@ -85,6 +86,57 @@ function signIn(extra: Record<string, unknown> = {}): Promise<Response> {
 }
 
 describe('EchoFlow account routes', () => {
+  test.each([
+    [42, 200],
+    [851842, 200],
+    [42, 401],
+  ] as const)('a delayed DELETE returning for a replacement login %i with response %i cannot sign it out', async (userId, status) => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<Response>()
+    const site = {
+      userId: 851842,
+      revoke: () => {
+        started.resolve()
+        return release.promise
+      },
+    }
+    stubSite(site)
+    expect((await signIn()).ok).toBe(true)
+    expect((await route('/api/echoflow/free-tier')).ok).toBe(true)
+    const pending = route('/api/echoflow/account', { method: 'DELETE' })
+    await started.promise
+    try {
+      site.userId = userId
+      expect((await signIn({ userId: String(userId), cookie: 'session=new' })).ok).toBe(true)
+      expect((await route('/api/echoflow/free-tier?refresh=1')).ok).toBe(true)
+    } finally {
+      release.resolve(Response.json({ success: status === 200, message: 'invalid session' }, { status }))
+    }
+    expect((await pending).ok).toBe(true)
+    expect(await (await route('/api/echoflow')).json()).toMatchObject({ account: { userId: String(userId), live: true } })
+    expect(await echoFlowMainFreeService.hasLocalCredential(String(userId))).toBe(true)
+  })
+
+  test.each(['absent', 'rejected', 'revoke rejected'])('DELETE clears local account state when %s', async mode => {
+    const site = {
+      selfStatus: 200,
+      revoke: async () => Response.json({ success: false, message: 'invalid session' }, { status: 401 }),
+    }
+    stubSite(site)
+    if (mode !== 'absent') {
+      expect((await signIn()).ok).toBe(true)
+      await route('/api/echoflow/free-tier')
+    }
+    if (mode === 'rejected') {
+      site.selfStatus = 401
+      expect((await route('/api/echoflow/account', { method: 'PUT', body: '{}' })).ok).toBe(false)
+      expect(await echoFlowAccountService.getAccount()).toMatchObject({ live: false })
+    }
+    expect((await route('/api/echoflow/account', { method: 'DELETE' })).ok).toBe(true)
+    expect(await echoFlowAccountService.getAccount()).toBeNull()
+    expect(await echoFlowMainFreeService.hasLocalCredential()).toBe(false)
+  })
+
   test('exposes the free-tier allowance and creates a provider without persisting a call key in providers.json', async () => {
     stubSite()
     expect((await signIn()).status).toBe(200)
