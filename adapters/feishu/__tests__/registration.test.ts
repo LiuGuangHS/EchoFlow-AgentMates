@@ -12,6 +12,7 @@ import { gunzipSync } from 'node:zlib'
 import {
   assertFeishuVerificationUrl,
   beginFeishuRegistration,
+  cancelFeishuRegistration,
   encodeFeishuAddons,
   FEISHU_REQUIRED_CALLBACKS,
   FEISHU_REQUIRED_EVENTS,
@@ -20,16 +21,17 @@ import {
   resetFeishuRegistrationsForTest,
 } from '../registration.js'
 
-type Call = { url: string; params: Record<string, string> }
+type Call = { url: string; params: Record<string, string>; signal?: AbortSignal | null }
 
-function fakeFetch(responses: Array<Record<string, unknown>>, calls: Call[] = []) {
+function fakeFetch(responses: Array<Record<string, unknown> | Promise<Response>>, calls: Call[] = []) {
   let index = 0
   const impl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString()
     const params = Object.fromEntries(new URLSearchParams(String(init?.body ?? '')))
-    calls.push({ url, params })
+    calls.push({ url, params, signal: init?.signal })
     const body = responses[Math.min(index, responses.length - 1)]
     index += 1
+    if (body instanceof Promise) return body
     return new Response(JSON.stringify(body), {
       status: (body as { error?: string }).error ? 400 : 200,
       headers: { 'content-type': 'application/json' },
@@ -154,6 +156,62 @@ describe('pollFeishuRegistration', () => {
       domain: 'feishu',
       openId: 'ou_1',
     })
+  })
+
+  it('stops before switching to Lark when the first poll was cancelled', async () => {
+    const { sessionKey } = await begin([])
+    const pending = Promise.withResolvers<Response>()
+    const { impl, calls } = fakeFetch([pending.promise])
+
+    const poll = pollFeishuRegistration({ sessionKey, fetchImpl: impl })
+    cancelFeishuRegistration(sessionKey)
+    pending.resolve(Response.json({ user_info: { tenant_brand: 'lark' } }))
+
+    expect(await poll).toMatchObject({ status: 'not_started' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.signal?.aborted).toBe(true)
+  })
+
+  it('discards a late Lark success without retiring a new poll under the same key', async () => {
+    const { sessionKey } = await begin([])
+    const inLark = Promise.withResolvers<void>()
+    const late = Promise.withResolvers<Response>()
+    const fetchImpl = (async (input) => {
+      if (String(input).startsWith('https://accounts.feishu.cn/')) {
+        return Response.json({ user_info: { tenant_brand: 'lark' } })
+      }
+      inLark.resolve()
+      return late.promise
+    }) as typeof fetch
+    const old = pollFeishuRegistration({ sessionKey, fetchImpl })
+    await Promise.race([inLark.promise, old.then(() => { throw new Error('Poll ended before Lark') })])
+
+    const { impl, calls } = fakeFetch([
+      { ...BEGIN_OK, device_code: 'replacement' },
+      { client_id: 'new-app', client_secret: 'fixture-secret' },
+    ])
+    await beginFeishuRegistration({ sessionKey, fetchImpl: impl })
+    late.resolve(Response.json({ client_id: 'old-app', client_secret: 'stale-secret' }))
+    expect(await old).toMatchObject({ status: 'not_started' })
+
+    const current = await pollFeishuRegistration({ sessionKey, fetchImpl: impl })
+    expect(current).toMatchObject({ status: 'success', appId: 'new-app', domain: 'feishu' })
+    expect(calls[1]!.params.device_code).toBe('replacement')
+  })
+
+  it('keeps the attempt retryable after a transport error and consumes success only once', async () => {
+    const { sessionKey } = await begin([])
+    const offline = (async () => { throw new Error('offline') }) as unknown as typeof fetch
+    await expect(pollFeishuRegistration({ sessionKey, fetchImpl: offline })).rejects.toThrow('offline')
+
+    const { impl, calls } = fakeFetch([{ client_id: 'new-app', client_secret: 'fixture-secret' }])
+    const poll = () => pollFeishuRegistration({ sessionKey, fetchImpl: impl })
+    const results = await Promise.all([poll(), poll()])
+    expect(results.map(result => result.status)).toEqual(['success', 'waiting'])
+    cancelFeishuRegistration(sessionKey)
+    expect((await poll()).status).toBe('not_started')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.signal?.aborted).toBe(false)
   })
 
   it('keeps waiting while the user has not confirmed', async () => {

@@ -5,6 +5,8 @@ import * as path from 'node:path'
 import { handleAdaptersApi, cleanupStaleWhatsAppLoginDirectories } from '../api/adapters.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import * as whatsappProtocol from '../../../adapters/whatsapp/protocol.js'
+import { resetFeishuRegistrationsForTest } from '../../../adapters/feishu/registration.js'
+import { resetWecomQrLoginsForTest } from '../../../adapters/wecom/qr-auth.js'
 import { adapterService } from '../services/adapterService.js'
 
 let tmpDir: string
@@ -698,6 +700,138 @@ describe('Adapters API — WeCom / QQ / Slack', () => {
   it('rejects an unknown sub-route on a platform namespace', async () => {
     const req = makeRequest('POST', '/api/adapters/slack/nonsense')
     expect((await handleAdaptersApi(req.req, req.url, req.segments)).status).toBe(404)
+  })
+})
+
+describe('Adapters API — QR binding lifetime', () => {
+  beforeEach(setup)
+  afterEach(async () => {
+    resetFeishuRegistrationsForTest()
+    resetWecomQrLoginsForTest()
+    await teardown()
+  })
+
+  async function post(endpoint: string, sessionKey?: string) {
+    const { req, url, segments } = makeRequest('POST', '/api/adapters/' + endpoint, { sessionKey })
+    const response = await handleAdaptersApi(req, url, segments)
+    expect(response.status).toBe(200)
+    return await response.json() as Record<string, unknown> & { sessionKey?: string; status?: string }
+  }
+
+  const feishuCode = { device_code: 'fixture', verification_uri_complete: 'https://open.feishu.cn/page/launcher' }
+  const wecomCode = { data: { scode: 'fixture', auth_url: 'https://work.weixin.qq.com/ai/qc/confirm' } }
+  const feishuSuccess = { client_id: 'new-app', client_secret: 'fixture-secret' }
+  const wecomSuccess = { data: { status: 'success', bot_info: { botid: 'new-bot', secret: 'fixture-secret' } } }
+  const switchToLark = { user_info: { tenant_brand: 'lark' } }
+
+  function mockVendor(...responses: object[]) {
+    const vendor = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected QR request'))
+    for (const response of responses) vendor.mockResolvedValueOnce(Response.json(response))
+    return vendor
+  }
+
+  it.each(['feishu', 'lark', 'wecom'] as const)('unbind wins over an outstanding %s poll', async (scenario) => {
+    const wecom = scenario === 'wecom'
+    const platform = wecom ? 'wecom' : 'feishu'
+    const route = wecom ? 'wecom/login' : 'feishu/registration'
+    const previous = wecom ? { botId: 'old-bot', secret: 'old-secret' } : { appId: 'old-app', appSecret: 'old-secret' }
+    await writeRawConfig({ [platform]: { ...previous, defaultWorkDir: 'keep' }, other: { keep: true } })
+
+    const polling = Promise.withResolvers<AbortSignal | null | undefined>()
+    const delayed = Promise.withResolvers<Response>()
+    const vendor = mockVendor(wecom ? wecomCode : feishuCode)
+    if (scenario === 'lark') vendor.mockResolvedValueOnce(Response.json(switchToLark))
+    vendor.mockImplementationOnce((async (_input, init) => {
+      polling.resolve(init?.signal)
+      return delayed.promise
+    }) as typeof fetch)
+    const save = spyOn(adapterService, 'updateConfig')
+    let poll: ReturnType<typeof post> | undefined
+    try {
+      const { sessionKey } = await post(route + (wecom ? '/start' : '/begin'))
+      poll = post(route + '/poll', sessionKey)
+      const signal = await Promise.race([
+        polling.promise,
+        poll.then(() => { throw new Error('QR poll returned before the vendor request') }),
+      ])
+      // Desktop Feishu cancels its known key first. Direct API and WeCom unbind carry no key.
+      if (scenario === 'lark') expect(await post(route + '/cancel', sessionKey)).toMatchObject({ status: 'cancelled' })
+      await post(platform + '/unbind')
+      delayed.resolve(Response.json(wecom ? wecomSuccess : feishuSuccess))
+      expect(await poll).toMatchObject({ status: 'not_started' })
+      expect(signal?.aborted).toBe(true)
+      expect(await post(route + '/poll', sessionKey)).toMatchObject({ status: 'not_started' })
+      expect(save).toHaveBeenCalledTimes(1)
+      const raw = JSON.parse(await fs.readFile(path.join(tmpDir, 'adapters.json'), 'utf8'))
+      expect(raw).toEqual({
+        [platform]: { defaultWorkDir: 'keep', pairedUsers: [], allowedUsers: [] },
+        other: { keep: true },
+      })
+    } finally {
+      delayed.resolve(Response.json({}))
+      await poll?.catch(() => {})
+      save.mockRestore()
+      vendor.mockRestore()
+    }
+  })
+
+  it('persists a Lark success once and keeps it bound after a late cancel', async () => {
+    await writeRawConfig({
+      feishu: { appId: 'old', appSecret: 'old-secret', allowedUsers: ['old-id'], streamingCard: true },
+    })
+    const vendor = mockVendor(feishuCode, switchToLark, feishuSuccess)
+    try {
+      const { sessionKey } = await post('feishu/registration/begin')
+      expect(await post('feishu/registration/poll', sessionKey)).toEqual({
+        status: 'success',
+        config: {
+          feishu: {
+            appId: 'new-app', appSecret: '****cret', domain: 'lark', streamingCard: true,
+            encryptKey: '', verificationToken: '', pairedUsers: [], allowedUsers: [],
+          },
+        },
+      })
+      await post('feishu/registration/cancel', sessionKey)
+      expect(await post('feishu/registration/poll', sessionKey)).toMatchObject({ status: 'not_started' })
+      expect((await adapterService.getRawConfig()).feishu?.appSecret).toBe('fixture-secret')
+      expect(vendor).toHaveBeenCalledTimes(3)
+    } finally {
+      vendor.mockRestore()
+    }
+  })
+
+  it('keeps the other platform active and commits one masked result for concurrent polls', async () => {
+    const delayed = Promise.withResolvers<Response>()
+    const vendor = mockVendor(feishuCode, feishuCode, wecomCode)
+    const save = spyOn(adapterService, 'updateConfig')
+    const polls: Array<ReturnType<typeof post>> = []
+    try {
+      const first = await post('feishu/registration/begin')
+      const second = await post('feishu/registration/begin')
+      const wecom = await post('wecom/login/start')
+      await post('feishu/unbind')
+      for (const { sessionKey } of [first, second]) {
+        expect(await post('feishu/registration/poll', sessionKey)).toMatchObject({ status: 'not_started' })
+      }
+      vendor.mockReturnValueOnce(delayed.promise)
+      const poll = () => post('wecom/login/poll', wecom.sessionKey)
+      polls.push(poll(), poll())
+      expect(await Promise.race(polls)).toMatchObject({ connected: false, status: 'waiting' })
+      delayed.resolve(Response.json(wecomSuccess))
+      const replies = await Promise.all(polls)
+      expect(replies.filter(reply => !reply.status)).toEqual([
+        expect.objectContaining({ wecom: { botId: 'new-bot', secret: '****cret', pairedUsers: [] } }),
+      ])
+      await post('wecom/login/cancel', wecom.sessionKey)
+      expect((await adapterService.getRawConfig()).wecom?.botId).toBe('new-bot')
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(vendor).toHaveBeenCalledTimes(4)
+    } finally {
+      delayed.resolve(Response.json({}))
+      await Promise.allSettled(polls)
+      save.mockRestore()
+      vendor.mockRestore()
+    }
   })
 })
 

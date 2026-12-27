@@ -27,10 +27,12 @@ import {
 import { loadConfig } from '../../../adapters/common/config.js'
 import {
   beginFeishuRegistration,
+  cancelAllFeishuRegistrations,
   cancelFeishuRegistration,
   pollFeishuRegistration,
 } from '../../../adapters/feishu/registration.js'
 import {
+  cancelAllWecomQrLogins,
   cancelWecomQrLogin,
   pollWecomQrLogin,
   startWecomQrLogin,
@@ -641,15 +643,15 @@ async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Re
 
   if (req.method === 'POST' && tail[0] === 'registration' && tail[1] === 'poll') {
     const sessionKey = await readSessionKey(req)
-    const result = await pollFeishuRegistration({ sessionKey })
-    if (result.status === 'success') {
-      await adapterService.updateConfig({
+    const result = await pollFeishuRegistration({
+      sessionKey,
+      onSuccess: credentials => adapterService.updateConfig({
         feishu: {
-          appId: result.appId,
-          appSecret: result.appSecret,
+          appId: credentials.appId,
+          appSecret: credentials.appSecret,
           // An international tenant finishes the flow on Lark's domain, and a
           // bot provisioned there cannot authenticate against open.feishu.cn.
-          domain: result.domain,
+          domain: credentials.domain,
           // A freshly created app has neither, and the long-connection client
           // does not need them. Clearing stale values from a previous bot
           // keeps the adapter from validating events against the wrong app.
@@ -661,7 +663,9 @@ async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Re
           pairedUsers: [],
           allowedUsers: [],
         },
-      })
+      }),
+    })
+    if (result.status === 'success') {
       return Response.json({ status: 'success', config: await adapterService.getConfig() })
     }
     return Response.json(result)
@@ -674,6 +678,7 @@ async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Re
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
+    cancelAllFeishuRegistrations()
     await adapterService.updateConfig({
       feishu: {
         appId: undefined,
@@ -703,18 +708,20 @@ async function handleWecomAdaptersApi(req: Request, tail: string[]): Promise<Res
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
     const sessionKey = await readSessionKey(req)
-    const result = await pollWecomQrLogin({ sessionKey })
-    if (result.connected) {
-      await adapterService.updateConfig({
+    const result = await pollWecomQrLogin({
+      sessionKey,
+      onSuccess: credentials => adapterService.updateConfig({
         wecom: {
-          botId: result.botId,
-          secret: result.secret,
+          botId: credentials.botId,
+          secret: credentials.secret,
           // Paired ids were recorded against the old bot, so they go. Unlike
           // Feishu and QQ, a WeCom userid is scoped to the corp rather than the
           // bot, so a hand-written allowlist stays valid and is kept.
           pairedUsers: [],
         },
-      })
+      }),
+    })
+    if (result.connected) {
       return Response.json(await adapterService.getConfig())
     }
     return Response.json(result)
@@ -727,6 +734,7 @@ async function handleWecomAdaptersApi(req: Request, tail: string[]): Promise<Res
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
+    cancelAllWecomQrLogins()
     await adapterService.updateConfig({
       wecom: {
         botId: undefined,
