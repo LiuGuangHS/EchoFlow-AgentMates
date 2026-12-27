@@ -324,6 +324,96 @@ function CredentialDialog({ edit, dedicated, busy, createToken, close, changed }
   )
 }
 
+function MainFreeTier({ connected, busy, canSync }: { connected: boolean; busy: boolean; canSync: boolean }) {
+  const t = useTranslation()
+  const [freeTier, setFreeTier] = useState<EchoFlowFreeTierStatus>()
+  const [freeTierLoading, setFreeTierLoading] = useState(false)
+  const [freeTierError, setFreeTierError] = useState(false)
+  const [freeProviderBusy, setFreeProviderBusy] = useState(false)
+  const [freeProviderAdded, setFreeProviderAdded] = useState(false)
+  const requestedFreeTier = useRef(false)
+  const freeProviderSyncKey = useRef('')
+
+  const reloadFreeTier = useCallback(async (force = false) => {
+    requestedFreeTier.current = true
+    setFreeTierLoading(true)
+    setFreeTierError(false)
+    try {
+      const { status } = await echoflowApi.freeTier(force)
+      setFreeTier(status)
+    } catch {
+      setFreeTierError(true)
+    } finally {
+      setFreeTierLoading(false)
+    }
+  }, [])
+  const freeModels = freeTier?.freeModels
+
+  // The first catalog read needs the call tokens from the sign-in refresh.
+  useEffect(() => {
+    if (connected && !busy && !requestedFreeTier.current) void reloadFreeTier()
+  }, [connected, busy, reloadFreeTier])
+
+  const addFreeProvider = async () => {
+    setFreeProviderBusy(true)
+    setFreeProviderAdded(false)
+    setFreeTierError(false)
+    try {
+      await echoflowApi.createFreeProvider()
+      await useProviderStore.getState().fetchProviders()
+      setFreeProviderAdded(true)
+      await reloadFreeTier(true)
+      return true
+    } catch {
+      setFreeTierError(true)
+      return false
+    } finally {
+      setFreeProviderBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!canSync || busy || freeTierLoading || freeTierError || freeProviderBusy) return
+    if (!freeTier?.ready || !freeTier.enabled || !freeModels?.length) return
+    const syncKey = freeModels.join('\u0000')
+    if (freeProviderSyncKey.current === syncKey) return
+    freeProviderSyncKey.current = syncKey
+    void addFreeProvider().then(success => {
+      if (!success && freeProviderSyncKey.current === syncKey) freeProviderSyncKey.current = ''
+    })
+  }, [canSync, busy, freeModels, freeProviderBusy, freeTierLoading, freeTierError, freeTier?.enabled, freeTier?.ready])
+
+  return (
+    <section aria-label={t('settings.echoflowAPIOfficialLogin.freeTier')}
+      className="flex min-w-0 flex-col gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <h4 className="min-w-0 flex-1 text-sm font-semibold">{t('settings.echoflowAPIOfficialLogin.freeTier')}</h4>
+        {freeTier?.ready && freeTier.enabled && <Badge tone="success">{t('settings.echoflowAPIOfficialLogin.freeReady')}</Badge>}
+        <Button variant="ghost" size="sm" icon={<RefreshCw size={14} strokeWidth={1.75} />}
+          disabled={!connected || freeTierLoading || freeProviderBusy || busy} onClick={() => void reloadFreeTier(true)}>
+          {t('settings.echoflowAPIOfficialLogin.freeRefresh')}
+        </Button>
+      </div>
+      {!connected && <p className="text-xs text-[var(--color-text-secondary)]">{t('settings.echoflowAPIOfficialLogin.freeSignInHint')}</p>}
+      {freeTierLoading && !freeTier && <p role="status" className="text-xs text-[var(--color-text-secondary)]">{t('common.loading')}</p>}
+      {freeTier && <div className="flex min-w-0 flex-col gap-1 text-xs text-[var(--color-text-secondary)]">
+        <div className="flex flex-wrap gap-x-3 gap-y-1">
+          {freeTier.remainingToday !== undefined && <span>{t('settings.echoflowAPIOfficialLogin.freeRemaining', { remaining: String(freeTier.remainingToday) })}</span>}
+          {freeTier.perDay !== undefined && <span>{t('settings.echoflowAPIOfficialLogin.freeDaily', { limit: String(freeTier.perDay) })}</span>}
+          {freeTier.perMinute !== undefined && <span>{t('settings.echoflowAPIOfficialLogin.freeRpm', { limit: String(freeTier.perMinute) })}</span>}
+        </div>
+        {freeTier.freeModels.length > 0
+          ? <p className="break-words">{t('settings.echoflowAPIOfficialLogin.freeModels', { models: freeTier.freeModels.join('、') })}</p>
+          : <p>{t('settings.echoflowAPIOfficialLogin.freeNoModels')}</p>}
+        {freeTier.message && !freeTier.enabled && <p>{t('settings.echoflowAPIOfficialLogin.freeStatusFailed')}</p>}
+      </div>}
+      {freeTierError && <p role="alert" className="text-xs text-[var(--color-error)]">{t('settings.echoflowAPIOfficialLogin.freeStatusFailed')}</p>}
+      {freeProviderBusy && <p role="status" className="text-xs text-[var(--color-text-secondary)]">{t('settings.echoflowAPIOfficialLogin.freeSyncing')}</p>}
+      {freeProviderAdded && <p role="status" className="text-xs text-[var(--color-success)]">{t('settings.echoflowAPIOfficialLogin.freeAdded')}</p>}
+    </section>
+  )
+}
+
 export function EchoFlowChannels({
   endpoint, account, oauth, summary, login, actions, feedback, busy, refresh, createToken, onAddFromToken, onChannelSaved, currency,
 }: Props) {
@@ -342,12 +432,6 @@ export function EchoFlowChannels({
   const [panel, setPanel] = useState<'manage' | 'more' | null>(null)
   const [edit, setEdit] = useState<CredentialEdit>()
   const [consoleFailed, setConsoleFailed] = useState(false)
-  const [freeTier, setFreeTier] = useState<EchoFlowFreeTierStatus>()
-  const [freeTierLoading, setFreeTierLoading] = useState(false)
-  const [freeTierError, setFreeTierError] = useState(false)
-  const [freeProviderBusy, setFreeProviderBusy] = useState(false)
-  const [freeProviderAdded, setFreeProviderAdded] = useState(false)
-  const freeProviderSyncKey = useRef('')
   const [resetTarget, setResetTarget] = useState<EchoFlowTokenOption>()
   const [resetBusy, setResetBusy] = useState(false)
   const [resetError, setResetError] = useState(false)
@@ -369,26 +453,6 @@ export function EchoFlowChannels({
     setPersonal(items => items.map(item => item.id === token.id ? { ...item, group } : item))
     setFilter(current => current === token.group ? '' : current)
   }, [])
-  const reloadFreeTier = useCallback(async (force = false) => {
-    setFreeTierLoading(true)
-    setFreeTierError(false)
-    try {
-      const { status } = await echoflowApi.freeTier(force)
-      setFreeTier(status)
-    } catch {
-      setFreeTierError(true)
-    } finally {
-      setFreeTierLoading(false)
-    }
-  }, [])
-  const freeModels = freeTier?.freeModels
-  useEffect(() => {
-    if (dedicated) {
-      setFreeTier(undefined)
-      return
-    }
-    void reloadFreeTier()
-  }, [account?.live, account?.userId, dedicated, reloadFreeTier])
   useEffect(() => {
     if (!dedicated) return
     let cancelled = false
@@ -480,37 +544,6 @@ export function EchoFlowChannels({
     setConsoleFailed(false)
     void getDesktopHost().shell.open(url).catch(() => setConsoleFailed(true))
   }
-  const addFreeProvider = async () => {
-    setFreeProviderBusy(true)
-    setFreeProviderAdded(false)
-    setFreeTierError(false)
-    try {
-      await echoflowApi.createFreeProvider()
-      await useProviderStore.getState().fetchProviders()
-      setFreeProviderAdded(true)
-      await reloadFreeTier(true)
-      return true
-    } catch {
-      setFreeTierError(true)
-      return false
-    } finally {
-      setFreeProviderBusy(false)
-    }
-  }
-
-  useEffect(() => {
-    if (dedicated || !account?.live) {
-      freeProviderSyncKey.current = ''
-      return
-    }
-    if (!createToken || freeTierLoading || freeTierError || freeProviderBusy || !freeTier?.ready || !freeTier.enabled || !freeModels?.length) return
-    const syncKey = `${account.userId}:${freeModels.join('\u0000')}`
-    if (freeProviderSyncKey.current === syncKey) return
-    freeProviderSyncKey.current = syncKey
-    void addFreeProvider().then(success => {
-      if (!success && freeProviderSyncKey.current === syncKey) freeProviderSyncKey.current = ''
-    })
-  }, [account?.live, account?.userId, createToken, dedicated, freeModels, freeProviderBusy, freeTierLoading, freeTierError, freeTier?.enabled, freeTier?.ready])
   const resetAccountToken = async () => {
     if (!resetTarget) return
     setResetBusy(true)
@@ -620,33 +653,8 @@ export function EchoFlowChannels({
       </div>}
       {feedback}
       {consoleFailed && <p role="alert">{t('echoflowsihub.unavailable')}</p>}
-      {!dedicated && <section aria-label={t('settings.echoflowAPIOfficialLogin.freeTier')}
-        className="flex min-w-0 flex-col gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <h4 className="min-w-0 flex-1 text-sm font-semibold">{t('settings.echoflowAPIOfficialLogin.freeTier')}</h4>
-          {freeTier?.ready && freeTier.enabled && <Badge tone="success">{t('settings.echoflowAPIOfficialLogin.freeReady')}</Badge>}
-          <Button variant="ghost" size="sm" icon={<RefreshCw size={14} strokeWidth={1.75} />}
-            disabled={freeTierLoading || freeProviderBusy || busy} onClick={() => void reloadFreeTier(true)}>
-            {t('settings.echoflowAPIOfficialLogin.freeRefresh')}
-          </Button>
-        </div>
-        {freeTierLoading && !freeTier && <p role="status" className="text-xs text-[var(--color-text-secondary)]">{t('common.loading')}</p>}
-        {freeTier && <div className="flex min-w-0 flex-col gap-1 text-xs text-[var(--color-text-secondary)]">
-          <div className="flex flex-wrap gap-x-3 gap-y-1">
-            {freeTier.remainingToday !== undefined && <span>{t('settings.echoflowAPIOfficialLogin.freeRemaining', { remaining: String(freeTier.remainingToday) })}</span>}
-            {freeTier.perDay !== undefined && <span>{t('settings.echoflowAPIOfficialLogin.freeDaily', { limit: String(freeTier.perDay) })}</span>}
-            {freeTier.perMinute !== undefined && <span>{t('settings.echoflowAPIOfficialLogin.freeRpm', { limit: String(freeTier.perMinute) })}</span>}
-          </div>
-          {freeTier.freeModels.length > 0
-            ? <p className="break-words">{t('settings.echoflowAPIOfficialLogin.freeModels', { models: freeTier.freeModels.join('、') })}</p>
-            : <p>{t('settings.echoflowAPIOfficialLogin.freeNoModels')}</p>}
-          {!connected && <p>{t('settings.echoflowAPIOfficialLogin.freeSignInHint')}</p>}
-          {freeTier.message && !freeTier.enabled && connected && <p>{t('settings.echoflowAPIOfficialLogin.freeStatusFailed')}</p>}
-        </div>}
-        {freeTierError && <p role="alert" className="text-xs text-[var(--color-error)]">{t('settings.echoflowAPIOfficialLogin.freeStatusFailed')}</p>}
-        {freeProviderBusy && <p role="status" className="text-xs text-[var(--color-text-secondary)]">{t('settings.echoflowAPIOfficialLogin.freeSyncing')}</p>}
-        {freeProviderAdded && <p role="status" className="text-xs text-[var(--color-success)]">{t('settings.echoflowAPIOfficialLogin.freeAdded')}</p>}
-      </section>}
+      {!dedicated && <MainFreeTier key={connected ? account?.userId : undefined}
+        connected={connected} busy={busy} canSync={!!account?.live && !!createToken} />}
       {dedicated && oauth?.loggedIn && !oauth.bindingId && <p className="text-sm text-[var(--color-text-secondary)]">
         {t('echoflowsihub.auth')} · {t('echoflowsihub.unavailable')}
       </p>}

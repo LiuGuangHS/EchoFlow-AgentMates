@@ -105,12 +105,29 @@ describe('EchoFlowChannels', () => {
   })
 
   it('shows the full free-tier catalog and syncs the free provider automatically', async () => {
-    render(<EchoFlowChannels {...props} account={{ ...account, live: true }} createToken={vi.fn().mockResolvedValue(true)} />)
+    const signedIn = { ...props, account: { ...account, live: true }, createToken: vi.fn().mockResolvedValue(true) }
+    const { rerender } = render(<EchoFlowChannels {...signedIn} busy />)
+    expect(freeTier).not.toHaveBeenCalled()
+    rerender(<EchoFlowChannels {...signedIn} />)
     expect(await screen.findByText(l('settings.echoflowAPIOfficialLogin.freeRemaining').replace('{remaining}', '73'))).toBeVisible()
     expect(screen.getByText(/free-model-a、free-model-b/)).toBeVisible()
     await waitFor(() => expect(createFreeProvider).toHaveBeenCalledExactlyOnceWith())
     expect(fetchProviders).toHaveBeenCalled()
     expect(await screen.findByText(l('settings.echoflowAPIOfficialLogin.freeAdded'))).toBeVisible()
+  })
+
+  it('asks for sign-in instead of showing cached benefits when the main session expires', async () => {
+    const { rerender } = render(<EchoFlowChannels {...props} account={{ ...account, live: true }} createToken={vi.fn()} />)
+    expect(await screen.findByText(l('settings.echoflowAPIOfficialLogin.freeAdded'))).toBeVisible()
+
+    rerender(<EchoFlowChannels {...props} account={{ ...account, live: false }} createToken={vi.fn()} />)
+    const benefits = within(screen.getByRole('region', { name: l('settings.echoflowAPIOfficialLogin.freeTier') }))
+    expect(benefits.getByText(l('settings.echoflowAPIOfficialLogin.freeSignInHint'))).toBeVisible()
+    expect(benefits.queryByText(l('settings.echoflowAPIOfficialLogin.freeReady'))).not.toBeInTheDocument()
+    expect(benefits.queryByText(l('settings.echoflowAPIOfficialLogin.freeAdded'))).not.toBeInTheDocument()
+    expect(benefits.queryByText(/free-model-a/)).not.toBeInTheDocument()
+    expect(benefits.queryByText(l('settings.echoflowAPIOfficialLogin.freeNoModels'))).not.toBeInTheDocument()
+    expect(benefits.getByRole('button', { name: l('settings.echoflowAPIOfficialLogin.freeRefresh') })).toBeDisabled()
   })
 
   it('confirms a call-token key reset and refreshes the account afterwards', async () => {
