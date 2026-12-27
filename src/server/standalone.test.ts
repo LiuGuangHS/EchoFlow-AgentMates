@@ -229,6 +229,58 @@ test('standalone CLI and direct entry share the authenticated gateway and device
   }
 }, 45000)
 
+test('standalone treats leading dashes in pairing and device IDs as data, not command options', async () => {
+  const sandbox = createQualityGateSandbox({
+    label: 'standalone-ids', seedProviders: false,
+    source: createOfflineTestEnvironment({}), sourceConfigDir: process.env.CLAUDE_CONFIG_DIR,
+  })
+  const directory = getEchoFlowInternalDir(sandbox.home)
+  const pending = '-' + 'a'.repeat(42)
+  const device = '--' + 'b'.repeat(41)
+  const token = 'z'.repeat(43)
+  const writes: unknown[] = []
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(request) {
+      if (request.headers.get('Authorization') !== 'Bearer ' + token) return new Response(null, { status: 403 })
+      if (request.method !== 'GET') writes.push([new URL(request.url).pathname, await request.json()])
+      return Response.json({ devices: [{ id: device, grants: ['login'] }] })
+    },
+  })
+  const invoke = async (entry: string[], ...args: string[]) => {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', ...entry, ...args], {
+      cwd: sandbox.home, env: sandbox.env, stdout: 'ignore', stderr: 'pipe', timeout: 9000,
+    })
+    const [code, errors] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect(errors).not.toContain(token)
+    return { code, errors }
+  }
+  try {
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'standalone.run'), [process.pid, '127.0.0.1', server.port, token].join('\n'))
+    const data = ['--data-dir', sandbox.home]
+    const approved = await invoke(direct, 'approve', pending, ...data)
+    expect(approved.code, approved.errors).toBe(0)
+    const granted = await invoke(cli, ...data, 'grant-login', device)
+    expect(granted.code, granted.errors).toBe(0)
+    expect((await invoke(direct, 'revoke', ...data, '--', device)).code).toBe(0)
+    expect((await invoke(direct, 'approve', '--unknown', ...data)).code).toBe(1)
+    expect((await invoke(direct, pending, 'approve', ...data)).code).toBe(1)
+    expect((await invoke(direct, 'approve', '--data-dir', pending, 'other', ...data)).code).toBe(1)
+    expect((await invoke(direct, 'approve', pending, '--unknown', ...data)).code).toBe(1)
+    expect((await invoke(direct, 'approve', pending, device, ...data)).code).toBe(1)
+    expect(writes).toEqual([
+      ['/api/public-access/approve', { id: pending }],
+      ['/api/remote-host/grants', { deviceId: device, grant: 'login', enabled: true }],
+      ['/api/public-access/revoke', { id: device }],
+    ])
+    expect(sandbox.detectUserStateMutations()).toEqual([])
+  } finally {
+    await server.stop(true)
+    sandbox.cleanup()
+  }
+}, 20000)
+
 test('local permission commands request only the selected grant and print no private server fields', async () => {
   const sandbox = createQualityGateSandbox({
     label: 'standalone-grants-output', seedProviders: false,
