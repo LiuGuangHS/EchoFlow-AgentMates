@@ -39,6 +39,12 @@ describe('voice vocabulary product copy', () => {
 })
 
 describe('EchoFlow SiHub copy', () => {
+  it('discloses the dedicated channel API key before sign-in in every locale', () => {
+    for (const [name, locale] of Object.entries(LOCALES)) {
+      expect(locale['echoflowsihub.permissions'], name).toMatch(/API (Key|key|キー|키|金鑰|密钥)/)
+    }
+  })
+
   it('names both SiHub channels and keeps their account actions concise in every locale', () => {
     for (const [name, locale] of Object.entries(LOCALES)) {
       expect(locale['echoflowApiOfficialLogin.endpointDedicated'], name).toContain('EchoFlow SiHub')

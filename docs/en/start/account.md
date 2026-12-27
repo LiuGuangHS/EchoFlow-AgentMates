@@ -1,29 +1,35 @@
 ---
 title: Sign in to EchoFlow SiHub
 nav_title: EchoFlow SiHub
-description: Sign in to EchoFlow SiHub, choose or create a call token, configure and save a model, then test it and start your first session.
+description: Authorize EchoFlow SiHub Dedicated or choose a call token on the main site, then save and test your model configuration.
 order: 3
 ---
 
 # Sign in to EchoFlow SiHub
 
-Sign in to SiHub, choose a call token, and save a model configuration to start your first session.
+Open **Settings → Model Settings**. The dedicated line syncs models after you approve access. On the main site, you can select or create a call token.
 
 ## Before you start
 
-- An account registered at the [EchoFlow console](https://api.echoflowai.cc/console/personal), with credit on it
+- Use an account for your chosen line. Register for the main site at the [EchoFlow console](https://api.echoflowai.cc/console/personal). Check your balance or subscription before using paid models.
 - The desktop app installed — see [Download and install](./install.md)
 
 :::info Other access methods
 Official accounts, third-party API keys, local models, and Magpie are parallel alternatives; see [Connect a model](./models.md). Models and services are offered only where the laws and regulations of your region permit them. Check your local compliance requirements and availability before use.
 :::
 
-## Connection steps
+## Sign in to the dedicated line
+
+Click **Sign in** under **EchoFlow SiHub Dedicated** and sign in on the SiHub page that opens. The app requests permission to read your profile and email, obtain a long-lived API key, check app spending and your balance or subscription, and refresh access offline. Using models in your group may incur charges.
+
+Approve access and return to the desktop app. After the models sync, open **Default model** to review or change the selection. If authorization succeeds but syncing fails, click **Retry**. To disable the issued key, revoke access under **Authorized apps** in the dedicated console.
+
+## Sign in to the main site
 
 :::steps
 1. **Sign in**
 
-   Open **Settings → Model Settings**, pick a line tab in the EchoFlow SiHub area, and click **Sign in to EchoFlow SiHub**. Complete the site sign-in inside Settings; a third-party identity provider may open its own authorization window. When sign-in succeeds, the app returns to the selected line's account panel and shows the user ID, username, balance, and last refresh time. Select **Cancel** or press Esc to leave the sign-in page.
+   Click **Sign in to Main** in the EchoFlow SiHub area. Complete sign-in inside Settings. A third-party identity provider may open its own authorization window. The main site account panel shows your user ID, username, balance, and last refresh time. Select **Cancel** or press Esc to leave the sign-in page.
 
    No account yet? Click **Console** beside the sign-in button to register. Site sign-in uses your existing session without first generating a system access token.
 
@@ -48,14 +54,14 @@ Official accounts, third-party API keys, local models, and Magpie are parallel a
 
 ### Switching lines: main site and dedicated line
 
-EchoFlow SiHub has two entry points. A tab switcher at the top of the account area selects between them:
+Find both sign-in options in Model Settings.
 
 | Line | URL | When to pick it |
 |---|---|---|
 | **Main site** | `https://api.echoflowai.cc` | The default. Use this most of the time |
 | **Dedicated line** | `https://expapi.echoflowai.cc` | Try it when the main site is unstable or slow |
 
-**The two lines sign in independently and their credentials never overwrite each other.** You can sign in with one account on the main site and a different one on the dedicated line, then create a configuration for each. The dot on each tab shows its state: green means that line is signed in. Switching tabs changes the line you view and manage; it does not disconnect the other line.
+**The two lines sign in independently and their credentials never overwrite each other.** You can sign in with one account on the main site and a different one on the dedicated line, then create a configuration for each.
 
 ### Actions on a signed-in line
 
@@ -86,7 +92,9 @@ This is the easiest thing to mix up, so it gets its own section:
 
 ### Where credentials are stored
 
-`echoflow-account.json` stores the line and user ID, along with the username, balance, token list, and refresh time when available. Manual binding saves the system access token in this file. The file may also contain full call-token keys in plain text. Site sign-in cookies and dedicated-line access tokens stay in memory and the line’s browser storage. Treat the account file and any `.bak-before-migration-*` copies as credentials. Exclude them from diagnostic reports.
+`echoflow-account.json` stores the line and user ID, along with the username, balance, token list, and refresh time when available. Manual binding saves the system access token in this file. The file may also contain full call-token keys in plain text.
+
+`echoflowsihub-app-oauth.json` stores access and refresh tokens for dedicated line authorization. The desktop app keeps the issued channel key in memory and retrieves it again after a restart using your authorization. Treat account files and any `.bak-before-migration-*` copies as credentials. Exclude them from diagnostic reports.
 
 ### Upgrading from an older version
 

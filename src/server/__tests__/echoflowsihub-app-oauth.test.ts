@@ -4,23 +4,32 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { deliverEchoFlowSiHubCallback, openEchoFlowSiHubLogin } from '../../../desktop/electron/services/echoFlowSiHubLogin.js'
 import { onRequest } from '../../../site/cloud-functions/oauth/[action].js'
 import { middleware as echoflowsihubCallbackMiddleware } from '../../../site/middleware.js'
 import { handleProxyRequest } from '../proxy/handler.js'
 import { handleApiRequest } from '../router.js'
-import { echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
+import { EchoFlowSiHubOAuthService, echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
 import { ProviderService } from '../services/providerService.js'
 import { activeProviderNeedsProxy, readSavedProviderRuntime } from '../services/providerRuntimeEnv.js'
 import { CURRENT_PROVIDER_INDEX_SCHEMA_VERSION, resetPersistentStorageMigrationsForTests } from '../services/persistentStorageMigrations.js'
 import { legacyEnvName } from '../../shared/brandCompatibility.js'
+// Snapshot of the dedicated app's public registration. Update from the admin
+// console independently of the desktop request and the mocked token response.
+import registration from './fixtures/echoflowsihub-oauth-app.json'
 
 const issuer = 'https://expapi.echoflowai.cc'
 const clientId = 'app_81d7e757b3248c5a7a2c'
-const scope = 'profile models:read inference:invoke offline_access'
+const scope = 'profile email channel:read usage:read balance:read offline_access'
+const legacyScope = 'profile models:read inference:invoke offline_access'
+const channelKey = 'sk-app.fixture-key-1234'
 const profile = {
   issuer, client_id: clientId, sub: 'u_17', status: 'active', name: 'Fixture',
   gateway_origin: issuer, default_model: 'fixture-default', protocol: 'anthropic_messages',
-  binding: { id: 'b_1', status: 'active', group_id: 1 },
+  binding: { id: 'b_1', status: 'active', group_id: 1, key_last4: '1234' },
+}
+const channel = {
+  client_id: clientId, base_url: issuer, group_id: 1, api_key: channelKey, default_model: 'fixture-default',
 }
 const catalog = [
   { id: 'fixture-extra', protocol: 'openai_responses' },
@@ -39,7 +48,10 @@ let root: string
 let directory: string
 let credentials: string
 let me: Record<string, unknown>
-let models: typeof catalog
+let channelData: Record<string, unknown>
+let channelStatus: number
+let issuedScope: string
+let models: { id: string; protocol?: string }[]
 let profileStatus: number
 let catalogStatus: number
 let waitForCatalog: (() => Promise<void>) | undefined
@@ -67,6 +79,9 @@ beforeEach(async () => {
   siteEnv = { ECHOFLOWSIHUB_OAUTH_CLIENT_SECRET: clientSecret }
   delete process.env.ECHOFLOWSIHUB_OAUTH_REDIRECT_URI
   me = { ...profile }
+  channelData = { ...channel }
+  channelStatus = 200
+  issuedScope = scope
   models = catalog
   tokenError = undefined
   issuedRefreshToken = undefined
@@ -79,7 +94,11 @@ beforeEach(async () => {
     const url = new URL(config.url!)
     if (url.origin !== issuer || config.maxRedirects !== 0) throw new Error('Unexpected OAuth destination')
     resources.push({ path: url.pathname, bearer: config.headers.get('authorization') })
+    if (url.pathname === '/api/v1/app-oauth/channel') {
+      return { config, status: channelStatus, statusText: '', data: { code: 0, data: channelData }, headers: {} }
+    }
     const isProfile = url.pathname === '/api/v1/app-oauth/me'
+    if (!isProfile && url.pathname !== '/v1/models') throw new Error('Unexpected OAuth resource')
     if (!isProfile) await waitForCatalog?.()
     const profileResponse = profileError ? { code: profileStatus, reason: profileError } : { code: 0, data: me }
     const data = isProfile ? profileResponse : { object: 'list', data: models }
@@ -110,7 +129,7 @@ beforeEach(async () => {
       if (tokenError) return Response.json({ error: tokenError }, { status: 400 })
       return Response.json({
         token_type: 'Bearer', access_token: 'aat.fake-' + grants.length,
-        refresh_token: issuedRefreshToken ?? 'art_fake-' + grants.length, expires_in: 900, scope,
+        refresh_token: issuedRefreshToken ?? 'art_fake-' + grants.length, expires_in: 900, scope: issuedScope,
       })
     }
     inference.push({ url, authorization })
@@ -171,6 +190,8 @@ async function browserLogin() {
     const response = await echoflowsihubCallbackMiddleware({
       request: new Request(redirectUri + '?' + params),
       next: () => new Response(null, { status: 204 }),
+      rewrite: undefined,
+      redirect: undefined,
     })
     expect(response.status).toBe(200)
     const html = await response.text()
@@ -209,6 +230,131 @@ function send(model: string, id?: string) {
 }
 
 describe('echoflowsihub app OAuth', () => {
+  test('the URL opened by Electron satisfies the dedicated app registration before token exchange', async () => {
+    const serverUrl = 'http://127.0.0.1'
+    const upstream = globalThis.fetch
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(String(input))
+      if (url.origin !== serverUrl) return upstream(input, init)
+      return handleApiRequest(new Request(input, init), url, { localTrustedRequest: true })
+    }) as typeof fetch
+    let opened: URLSearchParams | undefined
+    const result = await openEchoFlowSiHubLogin({
+      serverUrl, localAccessToken: 'fixture-local', bridgeToken: 'fixture-bridge',
+      signal: AbortSignal.timeout(3000),
+      onCheck: () => () => {},
+      onSyncFailed: () => {},
+      async openExternal(url) {
+        opened = new URL(url).searchParams
+        const requested = opened.get('scope')?.split(/\s+/) ?? []
+        const allowed = [...registration.required, ...registration.optional]
+        const valid = registration.required.every(s => requested.includes(s)) &&
+          requested.every(s => allowed.includes(s))
+        const response = valid ? 'code=fixture-code' : 'error=access_denied'
+        deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?' + response + '&state=' + opened.get('state'))
+      },
+    })
+    expect(opened?.getAll('client_id')).toEqual([registration.client_id])
+    expect(opened?.getAll('redirect_uri')).toEqual([registration.redirect_uri])
+    expect(opened?.getAll('scope')).toHaveLength(1)
+    const requested = opened!.get('scope')!.split(/\s+/)
+    expect(requested).toEqual(expect.arrayContaining(registration.required))
+    for (const disabled of registration.disabled) expect(requested).not.toContain(disabled)
+    expect(result).toBe('authenticated')
+    expect(grants).toHaveLength(1)
+  })
+
+  test('uses the bound channel for plain model listings and reacquires its key after restart', async () => {
+    models = [{ id: 'plain' }, { id: 'fixture-default' }, catalog[0]!]
+    me.default_model = ''
+    const saved = await login()
+    expect(saved.models.main).toBe('fixture-default')
+    expect(saved.credentialSource).toMatchObject({ models: [
+      { id: 'plain', protocol: 'anthropic_messages' },
+      { id: 'fixture-default', protocol: 'anthropic_messages' },
+      catalog[0],
+    ] })
+    expect(await readFile(credentials, 'utf8')).not.toContain(channelKey)
+    expect(await readFile(join(directory, 'providers.json'), 'utf8')).not.toContain(channelKey)
+    if (saved.credentialSource?.kind !== 'echoflowsihub-app-oauth') throw new Error('Missing OAuth reference')
+    const restarted = new EchoFlowSiHubOAuthService()
+    resources.length = 0
+    expect(await restarted.accessToken(saved.credentialSource)).toBe(channelKey)
+    expect(resources.map(item => item.path)).toEqual(['/api/v1/app-oauth/me', '/api/v1/app-oauth/channel'])
+    const synced = await restarted.syncModels(profile.sub, profile.binding.id, new AbortController().signal)
+    expect(synced).toEqual(saved.credentialSource.models)
+    expect(resources.at(-1)).toEqual({ path: '/v1/models', bearer: 'Bearer ' + channelKey })
+    await restarted.logout()
+    expect(await restarted.accessToken(saved.credentialSource)).toBeNull()
+  })
+
+  test.each([
+    { client_id: 'other' }, { base_url: 'https://other.example' }, { group_id: 2 },
+    { api_key: '' }, { api_key: 'sk-app.other-9999' },
+  ])('rejects a mismatched channel %p before listing models or replacing the saved grant', async fields => {
+    await login()
+    const previous = await readFile(credentials, 'utf8')
+    resources.length = 0
+    channelData = { ...channel, ...fields }
+    expect(await (await complete((await start()).callback)).json()).toEqual({ error: 'invalid_grant' })
+    expect(resources.map(item => item.path)).toEqual(['/api/v1/app-oauth/me', '/api/v1/app-oauth/channel'])
+    expect(await readFile(credentials, 'utf8')).toBe(previous)
+    expect(revocations).toEqual(['art_fake-2'])
+  })
+
+  test('rejects a new grant without channel access before any resource call', async () => {
+    issuedScope = legacyScope
+    expect(await (await complete((await start()).callback)).json()).toEqual({ error: 'invalid_grant' })
+    expect(resources).toEqual([])
+    expect(revocations).toEqual(['art_fake-1'])
+    expect(await Bun.file(credentials).exists()).toBe(false)
+  })
+
+  test('keeps a rotated grant pending when channel retrieval fails and never uses the old key', async () => {
+    const saved = await login()
+    await expire()
+    channelStatus = 503
+    await expect(providers.checkAuthStatus(saved.id)).rejects.toThrow('unavailable')
+    expect(JSON.parse(await readFile(credentials, 'utf8'))).toMatchObject({ pendingValidation: true, accessToken: 'aat.fake-2' })
+    channelStatus = 200
+    channelData.api_key = 'sk-app.reissued-1234'
+    expect((await send('fixture-default', saved.id)).ok).toBe(true)
+    expect(inference.map(entry => entry.authorization)).toEqual(['Bearer sk-app.reissued-1234'])
+    expect(grants).toHaveLength(2)
+  })
+
+  test('can retry temporary channel lookup failures without exchanging the browser code twice', async () => {
+    const { claim, receive } = await browserLogin()
+    const callback = await receive()
+    channelStatus = 503
+    expect(await (await claim(callback)).json()).toEqual({ pending: true, syncFailed: true })
+    expect(await Bun.file(credentials).exists()).toBe(false)
+    channelStatus = 200
+    expect(await (await claim(callback)).json()).toEqual({ ok: true })
+    expect(grants).toHaveLength(1)
+    expect(resources.map(item => item.path)).toEqual([
+      '/api/v1/app-oauth/me', '/api/v1/app-oauth/channel', '/api/v1/app-oauth/channel', '/v1/models',
+    ])
+  })
+
+  test('keeps pre-channel OAuth sessions usable through refresh until reauthorization', async () => {
+    const saved = await login()
+    await expire()
+    const old = JSON.parse(await readFile(credentials, 'utf8'))
+    delete old.scope
+    await writeFile(credentials, JSON.stringify(old))
+    issuedScope = legacyScope
+    resources.length = 0
+    expect((await send('fixture-default', saved.id)).ok).toBe(true)
+    expect(inference[0]?.authorization).toBe('Bearer aat.fake-2')
+    expect(resources.map(item => item.path)).toEqual(['/api/v1/app-oauth/me'])
+    expect(JSON.parse(await readFile(credentials, 'utf8'))).toMatchObject({ future: { keep: true } })
+    issuedScope = scope
+    expect((await login()).id).toBe(saved.id)
+    expect((await send('fixture-default', saved.id)).ok).toBe(true)
+    expect(inference[1]?.authorization).toBe('Bearer ' + channelKey)
+  })
+
   test('edits only a verified binding, preserves the model on reauthorization and rejects protocol conflicts', async () => {
     const previous = await login()
     const selected = { subject: profile.sub, bindingId: profile.binding.id, model: 'fixture-extra' }
@@ -256,7 +402,9 @@ describe('echoflowsihub app OAuth', () => {
     expect(results.map(r => r.status).sort()).toEqual([200, 400])
     expect(await results.find(r => r.ok)!.json()).toEqual({ ok: true })
     expect((await claim(callback)).status).toBe(400)
-    expect(resources.map(item => item.path)).toEqual(['/api/v1/app-oauth/me', '/v1/models', '/v1/models', '/v1/models'])
+    expect(resources.map(item => item.path)).toEqual([
+      '/api/v1/app-oauth/me', '/api/v1/app-oauth/channel', '/v1/models', '/v1/models', '/v1/models',
+    ])
     expect(grants).toHaveLength(1)
     expect(revocations).toEqual([])
     expect((await providers.listProviders()).providers).toHaveLength(1)
@@ -499,10 +647,11 @@ describe('echoflowsihub app OAuth', () => {
     expect(form.get('redirect_uri')).toBe(session.redirectUri)
     expect(form.has('client_id')).toBe(false)
     expect(form.has('client_secret')).toBe(false)
-    expect(createHash('sha256').update(form.get('code_verifier')!).digest('base64url')).toBe(url.searchParams.get('code_challenge'))
+    expect(url.searchParams.get('code_challenge')).toBe(createHash('sha256').update(form.get('code_verifier')!).digest('base64url'))
     expect(resources).toEqual([
       { path: '/api/v1/app-oauth/me', bearer: 'Bearer aat.fake-1' },
-      { path: '/v1/models', bearer: 'Bearer aat.fake-1' },
+      { path: '/api/v1/app-oauth/channel', bearer: 'Bearer aat.fake-1' },
+      { path: '/v1/models', bearer: 'Bearer ' + channelKey },
     ])
   })
 
@@ -562,15 +711,15 @@ describe('echoflowsihub app OAuth', () => {
     expect(runtime.ANTHROPIC_BASE_URL).toContain('/proxy/providers/' + saved.id)
     const publicData = [index, runtime, await providers.getManagedSettings(), await (await api(route, 'GET')).json(),
       await (await api('/api/providers', 'GET')).json()]
-    for (const value of ['aat.fake-', 'art_fake-', clientSecret]) expect(JSON.stringify(publicData)).not.toContain(value)
+    for (const value of ['aat.fake-', 'art_fake-', clientSecret, channelKey]) expect(JSON.stringify(publicData)).not.toContain(value)
     const list = await (await api('/api/models', 'GET')).json() as { models: { id: string }[] }
     expect(list.models.map(it => it.id)).toEqual(['fixture-default', 'fixture-extra'])
     expect((await send('absent', saved.id)).status).toBe(400)
     expect((await send('fixture-default')).ok).toBe(true)
     expect((await send('fixture-extra', saved.id)).ok).toBe(true)
     expect(inference).toEqual([
-      { url: issuer + '/v1/messages', authorization: 'Bearer aat.fake-2' },
-      { url: issuer + '/v1/responses', authorization: 'Bearer aat.fake-2' },
+      { url: issuer + '/v1/messages', authorization: 'Bearer ' + channelKey },
+      { url: issuer + '/v1/responses', authorization: 'Bearer ' + channelKey },
     ])
     expect((await providers.testProvider(saved.id)).connectivity.success).toBe(true)
   })
@@ -601,7 +750,9 @@ describe('echoflowsihub app OAuth', () => {
     expect(results.every(result => result.ok)).toBe(true)
     expect(grants).toHaveLength(3)
     expect(grants[2]?.form.get('refresh_token')).toBe('art_fake-2')
-    expect(inference.every(request => request.authorization === 'Bearer aat.fake-3')).toBe(true)
+    expect(inference.every(request => request.authorization === 'Bearer ' + channelKey)).toBe(true)
+    expect(resources.filter(item => item.path === '/api/v1/app-oauth/channel').map(item => item.bearer))
+      .toEqual(['Bearer aat.fake-1', 'Bearer aat.fake-2', 'Bearer aat.fake-3'])
     expect(JSON.parse(await readFile(credentials, 'utf8'))).toMatchObject({
       refreshToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}\.art_fake-3$/), future: { keep: true },
     })
@@ -619,7 +770,7 @@ describe('echoflowsihub app OAuth', () => {
     expect(inference).toHaveLength(0)
     tokenError = undefined
     await login()
-    me.binding = { id: 'b_2', status: 'active' }
+    me.binding = { ...profile.binding, id: 'b_2' }
     await expire()
     expect((await providers.checkAuthStatus(saved.id)).hasAuth).toBe(false)
     await login()

@@ -93,13 +93,21 @@ const desktopWebExactPaths = new Set([
 ])
 
 const providerContractPrefixes = [
+  // The desktop browser, HTTPS callback and token broker communicate by URL.
+  'desktop/electron/services/echoFlowSiHubLogin',
+  'site/cloud-functions/oauth/',
+  'site/middleware.js',
+  'src/server/__tests__/echoflowsihub-app-oauth',
+  'src/server/__tests__/fixtures/echoflowsihub-oauth-app.json',
   'src/server/__tests__/network-settings',
   'src/server/__tests__/provider',
   'src/server/__tests__/providers',
   'src/server/__tests__/proxy-',
+  'src/server/api/echoflowsihub-app-oauth',
   'src/server/api/providers',
   'src/server/config/provider',
   'src/server/proxy/',
+  'src/server/services/echoFlowSiHubOAuth',
   'src/server/services/provider',
   'src/server/types/provider',
   'src/services/api/client',

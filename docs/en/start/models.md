@@ -23,9 +23,11 @@ Keep multiple configurations and switch the default in the list. After completin
 
 ## EchoFlow SiHub
 
-The recommended access card sits at the top of Model Settings. Sign in, choose a call token, and create a model configuration without applying for individual vendor keys.
+For **EchoFlow SiHub Dedicated**, click **Sign in**, approve access in your browser, and return to the desktop app to select your **Default model**.
 
-1. Click **Sign in to EchoFlow SiHub** and complete the site sign-in inside Settings.
+For the main site, choose a call token as follows.
+
+1. Click **Sign in to Main** and complete sign-in inside Settings.
 2. Choose a token from **Call tokens**. The Add Model dialog opens with the base URL fixed to the token's line and only a masked API key preview.
 3. Pick a model and click **Add**.
 
