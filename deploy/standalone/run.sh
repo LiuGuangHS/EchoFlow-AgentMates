@@ -33,11 +33,23 @@ case "${1:-start}" in
     printf '%s' "$status" | GATEWAY_PORT="$gateway_port" "$bun" --no-env-file --no-install -e '
       const status = await Bun.stdin.json()
       if (!status.enabled || status.port !== Number(process.env.GATEWAY_PORT)) process.exit(1)
-      const response = await fetch("http://127.0.0.1:" + status.port + "/health", {
-        proxy: false, redirect: "error", signal: AbortSignal.timeout(3000)
-      })
+      const origin = "http://127.0.0.1:" + status.port
+      const options = { proxy: false, redirect: "error", signal: AbortSignal.timeout(3000) }
+      const response = await fetch(origin + "/health", options)
       const health = await response.json()
-      if (!response.ok || health.status !== "ok" || !health.gatewayId || health.gatewayId !== status.gatewayId) process.exit(1)'
+      if (!response.ok || health.status !== "ok" || !health.gatewayId || health.gatewayId !== status.gatewayId) process.exit(1)
+      const page = await fetch(origin + "/remote", options)
+      if (!page.ok || !page.headers.get("content-type")?.startsWith("text/html")) process.exit(1)
+      let entry
+      await new HTMLRewriter().on("script[type=module][src]", {
+        element(script) { entry = script.getAttribute("src") }
+      }).transform(page).text()
+      if (!entry) process.exit(1)
+      const asset = new URL(entry, page.url)
+      if (asset.origin !== origin || !asset.pathname.startsWith("/assets/")) process.exit(1)
+      const script = await fetch(asset, { ...options, method: "HEAD" })
+      if (!script.ok || !script.headers.get("content-type")?.startsWith("text/javascript") ||
+          !(Number(script.headers.get("content-length")) > 0)) process.exit(1)'
     ;;
   *)
     exec "$bun" --no-env-file --no-install "$entry" "$@"

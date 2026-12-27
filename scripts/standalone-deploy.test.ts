@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { closeSync, cpSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { basename, join, relative, resolve, sep } from 'node:path'
 import { createServer } from 'node:tls'
@@ -119,6 +119,18 @@ test('user service upgrade preserves state and rolls back a failed health check'
     mkdirSync(config, { recursive: true })
     mkdirSync(bundle, { recursive: true })
     mkdirSync(join(fixture, 'node_modules'))
+    mkdirSync(join(fixture, 'desktop/node_modules/vite/bin'), { recursive: true })
+    writeFileSync(join(fixture, 'desktop/node_modules/vite/bin/vite.js'), '')
+    writeFileSync(join(fixture, 'node'), `#!/bin/sh
+set -eu
+test "$1" = ./node_modules/vite/bin/vite.js
+test "$2" = build
+test "$3" = --outDir
+test ! -e "$HOME/no-workspace"
+mkdir -p "$4/assets"
+echo '<script type="module" src="./assets/entry.js"></script>' >"$4/index.html"
+echo 'export {}' >"$4/assets/entry.js"
+`, { mode: 0o700 })
     writeFileSync(join(config, 'server.env'), 'PUBLIC_URL=https://fixture.test\n')
     symlinkSync(join(root, 'src'), join(fixture, 'src'))
     symlinkSync(join(deploy, 'systemd'), join(bundle, 'systemd'))
@@ -141,14 +153,24 @@ fi
     expect(install().exitCode).toBe(0)
     const data = join(base, 'state/user-data')
     writeFileSync(data, 'original')
+    const first = readlinkSync(join(base, 'current'))
+    expect(existsSync(join(first, 'workspace/index.html'))).toBe(true)
+    expect(readFileSync(join(sandbox.home, '.config/systemd/user/echoflow-server.service'), 'utf8'))
+      .toContain('CLAUDE_H5_DIST_DIR=%h/.local/share/echoflow-server/current/workspace')
+    writeFileSync(join(sandbox.home, 'no-workspace'), '')
+    expect(install().exitCode).toBe(1)
+    expect(readlinkSync(join(base, 'current'))).toBe(first)
+    renameSync(join(sandbox.home, 'no-workspace'), join(sandbox.home, 'recovered'))
     expect(install().exitCode).toBe(0)
     expect(readFileSync(data, 'utf8')).toBe('original')
     const previous = readlinkSync(join(base, 'current'))
+    expect(previous).not.toBe(first)
     writeFileSync(join(sandbox.home, 'fail-once'), 'failed upgrade')
     const failure = install()
     expect(failure.exitCode).toBe(1)
     expect(failure.stderr.toString()).toContain('Recovery files')
     expect(readlinkSync(join(base, 'current'))).toBe(previous)
+    expect(existsSync(join(previous, 'workspace/assets/entry.js'))).toBe(true)
     expect(readFileSync(data, 'utf8')).toBe('original')
     expect(sandbox.detectUserStateMutations()).toEqual([])
   } finally {
@@ -166,27 +188,66 @@ function stageDeployment(home: string) {
     const rule = rules.findLast(({ pattern }) => pattern.match(name) || pattern.match(name + '/'))
     return rule?.include ?? true
   }
+  for (const excluded of ['desktop/dist/index.html', 'desktop/node_modules', 'desktop/src/.env', 'desktop/public/test.key']) {
+    expect(filter(join(root, excluded)), excluded).toBe(false)
+  }
+  const stages = new Map<string, string>()
+  let stage = ''
   for (const line of read('Dockerfile').split(/\r?\n/)) {
+    const from = line.match(/^FROM (\S+) AS ([\w-]+)$/i)
+    if (from) {
+      stage = from[2] === 'runtime' ? app : join(home, from[2]!)
+      const parent = stages.get(from[1]!)
+      if (parent) cpSync(parent, stage, { recursive: true })
+      else mkdirSync(stage)
+      stages.set(from[2]!, stage)
+      continue
+    }
+    if (!stage || line.startsWith('FROM ')) throw new Error('Expected named standalone stage: ' + line)
+    if (line === 'RUN cd desktop && bun install --frozen-lockfile --ignore-scripts') {
+      for (const file of ['package.json', 'bun.lock']) expect(existsSync(join(stage, 'desktop', file))).toBe(true)
+      mkdirSync(join(stage, 'desktop/node_modules'))
+    }
+    if (line === 'RUN cd desktop && node ./node_modules/vite/bin/vite.js build') {
+      for (const input of [
+        'desktop/node_modules', 'desktop/index.html', 'desktop/vite.config.ts', 'desktop/tsconfig.json',
+        'desktop/src/main.tsx', 'desktop/public/app-icon.svg', 'desktop/scripts/vite-pdfjs-assets.ts',
+        'desktop/electron/ipc/channels.ts', 'desktop/electron/ipc/capabilities.ts',
+        'src/server/config/providerPresets.json', 'src/shared/teamPlan.ts',
+      ]) expect(existsSync(join(stage, input)), input).toBe(true)
+      const output = join(stage, 'desktop/dist')
+      expect(existsSync(output)).toBe(false)
+      mkdirSync(join(output, 'assets'), { recursive: true })
+      writeFileSync(join(output, 'index.html'), '<script type="module" crossorigin src="./assets/entry.js"></script>')
+      writeFileSync(join(output, 'assets/entry.js'), 'export {}')
+    }
     if (!/^\s*COPY\s/i.test(line)) continue
     const paths = line.trim().split(/\s+/).slice(1)
+    const sourceStage = paths[0]?.startsWith('--from=') ? paths.shift()!.slice(7) : undefined
+    if (sourceStage) {
+      if (!paths[0]?.startsWith('/opt/echoflow/')) throw new Error('Unexpected stage path: ' + line)
+      paths[0] = paths[0].slice('/opt/echoflow/'.length) || '.'
+    }
     if (paths.length < 2 || paths.some(path => !/^[\w./-]+$/.test(path) || path.startsWith('/') || path.split('/').includes('..'))) {
       throw new Error('Unsupported standalone COPY: ' + line)
     }
     const dest = paths.pop()!
     for (const source of paths) {
-      const input = join(root, source)
-      if (!filter(input)) throw new Error('Dockerfile.dockerignore excludes COPY source: ' + source)
+      const input = join(sourceStage ? stages.get(sourceStage)! : root, source)
+      if (!sourceStage && !filter(input)) throw new Error('Dockerfile.dockerignore excludes COPY source: ' + source)
       const target = dest.endsWith('/') && statSync(input).isFile() ? join(dest, basename(source)) : dest
-      cpSync(input, join(app, target), { recursive: true, filter })
+      cpSync(input, join(stage, target), { recursive: true, filter: sourceStage ? undefined : filter })
     }
   }
+  expect(existsSync(join(app, 'desktop/node_modules'))).toBe(false)
+  expect(existsSync(join(app, 'desktop/src'))).toBe(false)
   for (const directory of ['node_modules', 'adapters/node_modules']) {
     symlinkSync(join(root, directory), join(app, directory), 'junction')
   }
   return join(app, 'deploy/standalone/run.sh')
 }
 
-test('deployment entry pairs over HTTPS, opens WSS and disconnects revoked devices', async () => {
+test('deployment entry serves the workspace, pairs over HTTPS, opens WSS and disconnects revoked devices', async () => {
   const sandbox = sandboxFor('standalone-tls')
   const sockets = new Set<Socket>()
   const listeners = [0, 1].map(() => Bun.serve({
@@ -234,6 +295,35 @@ test('deployment entry pairs over HTTPS, opens WSS and disconnects revoked devic
     })
     service = child
     run('wait')
+    run('health')
+    const get = (address: string) => fetch(address, {
+      tls: { ca }, proxy: false, redirect: 'error', signal: AbortSignal.timeout(5000),
+    })
+    const workspace = await get(origin + '/remote')
+    expect(workspace.status).toBe(200)
+    expect(workspace.headers.get('content-type')).toStartWith('text/html')
+    let entry: string | null = null
+    await new HTMLRewriter().on('script[type="module"][src]', {
+      element(script) { entry = script.getAttribute('src') },
+    }).transform(workspace).text()
+    expect(entry).toBeTruthy()
+    const script = new URL(entry!, workspace.url)
+    expect(script.origin).toBe(origin)
+    expect(script.pathname).toMatch(/^\/assets\/[\w.-]+\.js$/)
+    const asset = await get(script.href)
+    expect(asset.status).toBe(200)
+    expect(asset.headers.get('content-type')).toStartWith('text/javascript')
+    expect((await asset.text()).length).toBeGreaterThan(0)
+    for (const file of ['index.html', script.pathname.slice(1)]) {
+      const path = join(sandbox.home, 'app/desktop/dist', file)
+      renameSync(path, path + '.missing')
+      try {
+        const check = Bun.spawnSync(['sh', runner, 'health'], { cwd: sandbox.home, env, timeout: 8000 })
+        expect(check.exitCode).toBe(1)
+      } finally {
+        renameSync(path + '.missing', path)
+      }
+    }
     run('health')
     const link = readRemotePairLink(run('pair'))
     expect(link?.baseUrl).toBe(origin)

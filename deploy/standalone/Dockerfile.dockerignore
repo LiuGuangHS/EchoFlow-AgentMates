@@ -7,6 +7,16 @@
 !LICENSE
 !THIRD_PARTY_LICENSES.md
 !src/**
+!desktop/package.json
+!desktop/bun.lock
+!desktop/index.html
+!desktop/tsconfig.json
+!desktop/vite.config.ts
+!desktop/scripts/vite-pdfjs-assets.ts
+!desktop/electron/ipc/channels.ts
+!desktop/electron/ipc/capabilities.ts
+!desktop/public/**
+!desktop/src/**
 !mobile/src/core/androidUpdateManifest.ts
 !mobile/src/config/productIdentity.generated.ts
 !adapters/**

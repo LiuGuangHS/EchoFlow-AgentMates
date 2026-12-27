@@ -18,6 +18,8 @@ unit_path="$HOME/.config/systemd/user/$unit"
 [[ -s $config ]] || fail "Prepare $config with PUBLIC_URL first"
 [[ -f $source_root/src/server/standalone.ts && -d $source_root/node_modules ]] ||
   fail 'Use a prepared release directory with frozen dependencies'
+[[ -f $source_root/desktop/node_modules/vite/bin/vite.js ]] && command -v node >/dev/null ||
+  fail 'Prepare frozen desktop dependencies and Node.js for the remote workspace'
 bun=${BUN_BIN:-$(command -v bun)}
 [[ -x $bun ]] || fail 'Bun 1.4.3 required'
 [[ $("$bun" --version) == 1.4.3 ]] || fail 'Bun 1.4.3 required'
@@ -35,6 +37,11 @@ elif [[ -e $base/current || -e $unit_path || -L $unit_path ]]; then
 fi
 
 release=$(mktemp -d "$base/releases/release.XXXXXXXX")
+if ! (cd desktop && node ./node_modules/vite/bin/vite.js build --outDir "$release/workspace") ||
+   [[ ! -s $release/workspace/index.html ]]; then
+  rm -rf -- "$release"
+  fail 'Remote workspace build failed; the current service was not changed'
+fi
 backup="$base/backups/${release##*/}"
 mkdir "$backup"
 ln -s "$source_root" "$release/app"
