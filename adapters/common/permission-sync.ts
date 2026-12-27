@@ -72,6 +72,19 @@ export function syncImPermissionState(
     if (!submitting?.size) options?.submittingPermissions.delete(chatId)
   }
 
+  if (options && message.type === 'permission_request' && message.submitting === true) {
+    // A different client already submitted this decision before we connected.
+    const pending = pendingPermissions.get(chatId) ?? new Set<string>()
+    const locked = submitting ?? new Set<string>()
+    pending.add(message.requestId)
+    locked.add(message.requestId)
+    pendingPermissions.set(chatId, pending)
+    options.submittingPermissions.set(chatId, locked)
+    runtime.pendingPermissionCount = pending.size
+    runtime.state = 'permission_pending'
+    return true
+  }
+
   if (options && message.type === 'error' && typeof message.requestId === 'string' &&
     (message.permissionType === 'tool' || message.permissionType === 'computer_use')) {
     if (message.permissionType === 'tool' &&

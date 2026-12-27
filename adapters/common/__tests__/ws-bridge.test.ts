@@ -262,6 +262,7 @@ describe('WsBridge: handler serialization', () => {
         { type: 'input_turn_snapshot', messageUuids: [3] },
         { type: 'user_message_replay', messageUuid: [], content: 'next' },
         { type: 'error', code: 'CLI_START_FAILED', message: 'failed', replyAnchor: [] },
+        { type: 'permission_request', requestId: 'approval', toolName: 'Read', submitting: 'true' },
         { type: 'status', state: 'idle' },
       ]) socket.send(JSON.stringify(msg))
       expect(await waitFor(() => received.includes('status'))).toBe(true)

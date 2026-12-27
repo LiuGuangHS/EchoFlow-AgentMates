@@ -51,6 +51,7 @@ function validServerMessage(message: ServerMessage): boolean {
       ) && typeof message.turnActive === 'boolean'
     case 'permission_request':
       return id(message.requestId) && typeof message.toolName === 'string' &&
+        (message.submitting === undefined || typeof message.submitting === 'boolean') &&
         (message.autoAnswerDeadline === undefined || message.autoAnswerDeadline === null ||
           (typeof message.autoAnswerDeadline === 'number' && Number.isFinite(message.autoAnswerDeadline)))
     case 'computer_use_permission_request':

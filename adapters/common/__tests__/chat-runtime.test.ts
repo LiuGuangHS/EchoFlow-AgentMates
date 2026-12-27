@@ -775,6 +775,24 @@ describe('ImChatRuntime server stream', () => {
     expect(bridge.permissionResponses).toEqual([{ requestId: 'req-1', allowed: true, rule: undefined }])
   })
 
+  it('locks an approval already submitted by another client on cold sync', async () => {
+    const { runtime, bridge, notices } = createRuntime()
+    await inbound(runtime, 'run something')
+    const request = { type: 'permission_request', requestId: 'req-1', toolName: 'Read', input: {}, submitting: true }
+    await runtime.handleServerMessage(CHAT_ID, request)
+    await runtime.handleServerMessage(CHAT_ID, { type: 'permission_requests_snapshot', toolRequestIds: ['req-1'], turnActive: true })
+    expect(notices).toEqual([])
+    await inbound(runtime, '/allow req-1')
+    expect(bridge.permissionResponses).toHaveLength(0)
+    expect(notices.at(-1)).toContain('等待')
+    await runtime.handleServerMessage(CHAT_ID, {
+      type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'rejected',
+      requestId: 'req-1', permissionType: 'tool', approvalOutcome: 'rejected',
+    })
+    await inbound(runtime, '/allow req-1')
+    expect(bridge.permissionResponses).toEqual([{ requestId: 'req-1', allowed: true, rule: undefined }])
+  })
+
   it('retains a sent decision until owner resolution and never reports it as approved', async () => {
     const { runtime, bridge, notices } = createRuntime()
     await inbound(runtime, 'run something')
