@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { RemoteConnection, RemoteHostsBridge } from '@/lib/desktopHost/remoteHosts'
@@ -63,6 +63,46 @@ it('requires a new selection and replacement confirmation after cancelling an ov
   expect(await screen.findByRole('dialog')).toBeVisible()
   expect(request.mock.calls.map(([command]) => command.action === 'syncSkill' && command.operation))
     .toEqual(['upload', 'replace', 'cancel', 'upload'])
+})
+
+it('offers a fresh upload independently of rollback and requires a new overwrite confirmation', async () => {
+  const request = vi.fn<RemoteHostsBridge['request']>().mockResolvedValue({
+    connection, skill: { ...initial, status: 'conflict', localVersion: 'new', remoteVersion: 'old' },
+  })
+  render(<RemoteSkillSync bridge={{ request, onChange: vi.fn() }} initial={{ ...initial, rollback: true }}
+    id="host" generation={3} busy={false} setBusy={vi.fn()} />)
+  const upload = screen.getByRole('button', { name: 'remoteHost.skillUpload' })
+  expect(upload).toBeDisabled()
+  const rollback = screen.getByRole('button', { name: 'remoteHost.skillRollback' })
+  expect(rollback).toBeEnabled()
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Example' }))
+  fireEvent.click(upload)
+  fireEvent.click(await screen.findByRole('button', { name: 'remoteHost.skillReplace' }))
+  expect(await screen.findByRole('dialog')).toBeVisible()
+  expect(rollback).not.toBeInTheDocument()
+  expect(request).toHaveBeenCalledExactlyOnceWith({
+    action: 'syncSkill', candidate: 'skill', operation: 'upload', id: 'host', generation: 3,
+  })
+})
+
+it('releases a revoked transfer immediately and ignores its reply after another operation starts', async () => {
+  const setBusy = vi.fn()
+  let finish!: () => void
+  const request = vi.fn<RemoteHostsBridge['request']>()
+    .mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ connection, skill: { ...initial, status: 'added' } })
+    }))
+    .mockResolvedValueOnce({ connection, cancelled: true })
+  const { unmount } = render(<RemoteSkillSync bridge={{ request, onChange: vi.fn() }} initial={initial}
+    id="host" generation={3} busy={false} setBusy={setBusy} />)
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Example' }))
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.skillUpload' }))
+  unmount()
+  expect(setBusy.mock.calls).toEqual([[true], [false]])
+  expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'cancel' }))
+  setBusy.mockClear()
+  await act(async () => finish())
+  expect(setBusy).not.toHaveBeenCalled()
 })
 
 it('allows cancellation during a pending transfer', async () => {

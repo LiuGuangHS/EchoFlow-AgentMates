@@ -20,7 +20,13 @@ export type RemoteConnection = {
   loginPanel?: number
   error?: RemoteError
 }
-export type RemoteSyncChoice = { id: string; kind: RemoteSyncEntry['kind']; name: string; status: RemoteSyncStatus }
+export type RemoteSyncChoice = {
+  id: string
+  kind: RemoteSyncEntry['kind']
+  name: string
+  status: RemoteSyncStatus | 'unknown' | 'skipped' | 'matched'
+  sameName?: boolean
+}
 export type RemoteMcpAction = 'preflight' | 'apply' | 'replace' | 'rollback'
 export type RemoteMcpCheck = 'command' | 'dependency' | 'environment' | 'network' | 'connection'
 export type RemoteMcpChoice = {
@@ -79,6 +85,7 @@ export type RemoteHostRequest =
   | ({ action: 'rename'; name: string } & Target)
   | ({ action: 'bounds'; bounds: RemoteHostBounds | null } & Target)
   | ({ action: 'apply'; selection: string[] } & Target)
+  | ({ action: 'cancelSync'; candidate: string } & Target)
   | ({ action: 'syncSkill'; candidate: string; operation: RemoteSkillAction } & Target)
   | ({ action: 'syncMcp'; candidate: string; operation: RemoteMcpAction } & Target)
   | ({ action: 'login'; provider: RemoteLoginProvider } & Target)
@@ -136,6 +143,7 @@ export function isRemoteHostRequest(value: unknown): value is RemoteHostRequest 
     case 'waitLogin': return keys(...target, 'provider', 'attempt') && provider && validRemoteId(input.attempt)
     case 'submitLogin': return keys(...target, 'provider', 'attempt', 'callback') && provider && validRemoteId(input.attempt) &&
       typeof input.callback === 'string' && input.callback.length > 0 && input.callback.length <= 16384
+    case 'cancelSync': return keys(...target, 'candidate') && validRemoteId(input.candidate)
     case 'syncMcp': return keys(...target, 'candidate', 'operation') && validRemoteId(input.candidate) &&
       (input.operation === 'preflight' || input.operation === 'apply' || input.operation === 'replace' || input.operation === 'rollback')
     case 'syncSkill': return keys(...target, 'candidate', 'operation') && validRemoteId(input.candidate) &&

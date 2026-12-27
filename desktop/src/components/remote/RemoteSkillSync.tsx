@@ -29,9 +29,11 @@ export function RemoteSkillSync({ bridge, id, generation, initial, busy, setBusy
 
   useEffect(() => () => {
     if (active.current) {
+      active.current = false
+      setBusy(false)
       void request({ action: 'syncSkill', id, generation, candidate, operation: 'cancel' }).catch(() => {})
     }
-  }, [request, id, generation, candidate])
+  }, [request, id, generation, candidate, setBusy])
 
   async function run(operation: RemoteSkillAction) {
     if (active.current) return
@@ -41,26 +43,30 @@ export function RemoteSkillSync({ bridge, id, generation, initial, busy, setBusy
     setRunning(true)
     try {
       const reply = await bridge.request({ ...target, operation }).catch(() => undefined)
+      if (!active.current) return
       if (reply?.connection.generation === generation && reply.connection.activeId === id && reply.skill?.id === candidate) {
         setChoice(reply.skill)
       } else {
         setChoice({ ...choice, status: 'failed' })
       }
     } finally {
-      active.current = false
-      setBusy(false)
-      setRunning(false)
+      if (active.current) {
+        active.current = false
+        setBusy(false)
+        setRunning(false)
+      }
     }
   }
 
   const { status, name } = choice
   const replace = status === 'conflict'
+  const canUpload = status === 'ready' || (status === 'failed' && !choice.rollback)
   const actionLabel = replace ? t('remoteHost.skillReplace') : t('remoteHost.skillRollback')
   return (
     <SettingsBlock>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">
-          {status === 'ready' || (status === 'failed' && !choice.rollback) ? (
+          {canUpload ? (
             <Checkbox label={name} description={t('remoteHost.skillContents')} checked={checked}
               disabled={busy} onChange={event => setChecked(event.target.checked)} />
           ) : <p>{name}</p>}
@@ -84,13 +90,18 @@ export function RemoteSkillSync({ bridge, id, generation, initial, busy, setBusy
           }}>
             {t('common.cancel')}
           </Button>
-        ) : (replace || choice.rollback) ? (
-          <Button variant="secondary" disabled={busy} aria-describedby={messageId}
-            onClick={() => setConfirm(replace ? 'replace' : 'rollback')}>{actionLabel}</Button>
-        ) : (status === 'ready' || status === 'failed') && (
-          <Button disabled={busy || !checked} aria-describedby={messageId} onClick={() => void run('upload')}>
-            {status === 'failed' ? t('common.retry') : t('remoteHost.skillUpload')}
-          </Button>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {(replace || choice.rollback) && (
+              <Button variant="secondary" disabled={busy} aria-describedby={messageId}
+                onClick={() => setConfirm(replace ? 'replace' : 'rollback')}>{actionLabel}</Button>
+            )}
+            {canUpload && (
+              <Button disabled={busy || !checked} aria-describedby={messageId} onClick={() => void run('upload')}>
+                {status === 'failed' ? t('common.retry') : t('remoteHost.skillUpload')}
+              </Button>
+            )}
+          </div>
         )}
       </div>
       {confirm && (

@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { isImPlatform, isImPlatformList, watchRemoteExpiry, type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
 import {
   readRemotePairLink, validRemoteId, type RemoteConnection, type RemoteError, type RemoteHostRequest,
@@ -25,6 +26,8 @@ type Pairing = {
   name: string
   baseUrl: string
   controller: AbortController
+  expiresAt: number
+  stopExpiry: () => void
   claim?: { id: string; claimSecret: string }
   approved?: HostCredential
   busy: boolean
@@ -35,6 +38,7 @@ type Login = {
   manual?: ManualLogin
   done?: Promise<Partial<RemoteHostResult>>
 }
+type SyncCandidate = { item: RemoteSyncEntry; key: string }
 type Connection = {
   lifetime: AbortController
   credential: HostCredential
@@ -46,13 +50,25 @@ type Connection = {
   loginPanel?: number
   im?: AbortController
   sync?: AbortController
-  selection?: Map<string, RemoteSyncEntry>
+  preview?: AbortController
+  batch?: { candidate: string; controller: AbortController }
+  selection?: Map<string, SyncCandidate>
   skills?: RemoteSkillTransfer
   mcp?: RemoteMcpTransfer
 }
 
 function failure(error: unknown): RemoteError {
   return error instanceof RemoteHostFault ? error.code : 'failed'
+}
+
+function syncCandidate(connection: Connection, item: RemoteSyncEntry): SyncCandidate {
+  const { hostId, deviceId } = connection.hello
+  const { baseUrl, token } = connection.credential
+  const payload = JSON.stringify([baseUrl, hostId, deviceId, item], (_key, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+    return Object.fromEntries(Object.keys(value).sort().map(field => [field, value[field]]))
+  })
+  return { item, key: createHmac('sha256', token).update(payload).digest('hex') }
 }
 
 const revokedIm = { im: false, imControl: false, imSelection: false, imReconnect: false }
@@ -118,12 +134,21 @@ export class RemoteHostManager {
     } catch { throw new RemoteHostFault('storage') }
   }
 
+  private cancelPair() {
+    this.pending?.stopExpiry()
+    this.pending?.controller.abort()
+    this.pending = undefined
+  }
+
   reset() {
+    this.cancelPair()
+    this.releaseConnection()
+  }
+
+  private releaseConnection() {
     this.generation++
     this.connecting?.abort()
     this.connecting = undefined
-    this.pending?.controller.abort()
-    this.pending = undefined
     const old = this.current
     this.current = undefined
     if (old) {
@@ -137,7 +162,8 @@ export class RemoteHostManager {
 
   private disconnect(connection: Connection, error: RemoteError) {
     if (this.current !== connection) return
-    this.reset()
+    if (error !== 'offline' || this.pending?.baseUrl === connection.credential.baseUrl) this.cancelPair()
+    this.releaseConnection()
     this.error = error
     this.notify()
   }
@@ -166,9 +192,11 @@ export class RemoteHostManager {
             connection.im?.abort()
             connection.im = undefined
           }
-          if (previous.settings !== next.settings || previous.extensions !== next.extensions) {
+          if (previous.settings !== next.settings || previous.extensions !== next.extensions || connection.hello.version !== hello.version) {
             connection.sync?.abort()
             connection.sync = undefined
+            connection.batch = undefined
+            connection.preview = undefined
             connection.selection = undefined
             connection.skills = undefined
             connection.mcp = undefined
@@ -222,16 +250,26 @@ export class RemoteHostManager {
   private async pair(request: Extract<RemoteHostRequest, { action: 'pair' }>) {
     const link = readRemotePairLink(request.link)
     if (!link) throw new RemoteHostFault('incompatible')
-    this.pending?.controller.abort()
+    if (this.pending?.attempt === request.attempt) throw new RemoteHostFault('failed')
+    this.cancelPair()
+    const expiresAt = Date.now() + 5 * 60_000
     const pending: Pairing = {
       attempt: request.attempt, name: request.name.trim(), baseUrl: link.baseUrl,
       controller: new AbortController(), busy: false,
+      expiresAt, stopExpiry: watchRemoteExpiry(expiresAt, () => {
+        if (this.pending === pending) this.cancelPair()
+      }),
     }
     this.pending = pending
-    const { id, claimSecret } = await hostRequest(this.deps.transport, link.baseUrl, '/api/public-access/pair',
-      pending.controller.signal, { name: 'EchoFlow Desktop · ' + pending.name, secret: link.secret, clientType: 'native' })
-    if (pending !== this.pending || !validRemoteId(id) || !validRemoteId(claimSecret)) throw new RemoteHostFault('failed')
-    pending.claim = { id, claimSecret }
+    try {
+      const { id, claimSecret } = await hostRequest(this.deps.transport, link.baseUrl, '/api/public-access/pair',
+        pending.controller.signal, { name: 'EchoFlow Desktop · ' + pending.name, secret: link.secret, clientType: 'native' })
+      if (pending !== this.pending || !validRemoteId(id) || !validRemoteId(claimSecret)) throw new RemoteHostFault('failed')
+      pending.claim = { id, claimSecret }
+    } catch (error) {
+      if (this.pending === pending) this.cancelPair()
+      throw error
+    }
   }
 
   private async claim(attempt: string) {
@@ -240,21 +278,29 @@ export class RemoteHostManager {
     pending.busy = true
     const { controller, baseUrl, name } = pending
     try {
+      if (pending.expiresAt <= Date.now()) throw new RemoteHostFault('expired')
       if (!pending.approved) {
         const response = await hostRequest(this.deps.transport, baseUrl, '/api/public-access/claim', controller.signal, pending.claim)
+        if (pending.expiresAt <= Date.now()) throw new RemoteHostFault('expired')
         if (response.status === 'pending') return 'pending'
         if (response.status !== 'approved' || !isNativeToken(response.token) || response.tokenType !== 'Bearer' ||
             response.deviceId !== pending.claim.id || typeof response.expiresAt !== 'number' ||
-            response.expiresAt <= Date.now()) throw new RemoteHostFault('expired')
+            !Number.isSafeInteger(response.expiresAt) || response.expiresAt <= Date.now()) throw new RemoteHostFault('expired')
+        pending.expiresAt = Math.min(pending.expiresAt, response.expiresAt)
         pending.approved = { baseUrl, token: response.token, deviceId: pending.claim.id }
       }
       const { hostId, deviceId, expiresAt } = await negotiateHost(this.deps.transport, pending.approved, controller.signal)
       if (this.pending !== pending) throw new RemoteHostFault('failed')
+      if (pending.expiresAt <= Date.now()) throw new RemoteHostFault('expired')
       const id = this.storage(store => store.pair({ hostId, name, deviceId, expiresAt, baseUrl }, pending.approved!.token))
+      pending.stopExpiry()
       this.pending = undefined
       if (id === this.activeId) await this.select(id)
       else this.notify()
       return 'approved'
+    } catch (error) {
+      if (this.pending === pending && (failure(error) === 'expired' || failure(error) === 'incompatible')) this.cancelPair()
+      throw error
     } finally {
       pending.busy = false
     }
@@ -272,17 +318,62 @@ export class RemoteHostManager {
     }
   }
 
-  private async sync(connection: Connection, selection?: string[]) {
+  private syncResult({ key }: SyncCandidate) {
+    return this.profiles?.get(this.activeId)?.syncResults?.[key]
+  }
+
+  private async checkSyncResults(connection: Connection, prior: Map<RemoteSyncChoice, SyncCandidate>, signal: AbortSignal) {
+    const catalogs = new Map<string, Record<string, unknown> | null>()
+    for (const [choice, { item }] of prior) {
+      const path = item.kind === 'settings' ? '/api/settings/user' : item.kind === 'provider' ? '/api/providers' : '/api/skills/mentions'
+      let catalog = catalogs.get(path)
+      if (catalog === undefined) {
+        try {
+          catalog = await hostRequest(this.deps.transport, connection.credential.baseUrl, path, signal, undefined, connection.credential)
+        } catch (error) {
+          signal.throwIfAborted()
+          if (failure(error) === 'expired') {
+            this.disconnect(connection, 'expired')
+            throw error
+          }
+          catalog = null
+        }
+        catalogs.set(path, catalog)
+      }
+      if (!catalog) continue
+      if (item.kind === 'settings') {
+        const fields = Object.entries(item.data as Record<string, unknown>)
+        const matches = fields.length && fields.every(([key, value]) => isDeepStrictEqual(catalog[key], value))
+        if (choice.status === 'unknown' && matches) choice.status = 'matched'
+        if (choice.status === 'added' && !matches) choice.status = 'ready'
+      } else {
+        const list = item.kind === 'provider' ? catalog.providers : catalog.skills
+        if (!Array.isArray(list)) continue
+        const exists = list.some(entry => entry?.name === item.name)
+        if (choice.status === 'unknown' && exists) choice.sameName = true
+        if (choice.status === 'added' && !exists) choice.status = 'ready'
+      }
+    }
+  }
+
+  private async previewSync(connection: Connection) {
+    if (connection.skills?.busy) throw new RemoteHostFault('failed')
+    connection.preview?.abort()
+    connection.selection = undefined
+    const preview = new AbortController()
+    connection.preview = preview
     const choices: RemoteSyncChoice[] = []
     connection.sync ??= new AbortController()
     const signal = AbortSignal.any([connection.lifetime.signal, connection.sync.signal])
-    if (!selection) {
-      if (connection.skills?.busy) throw new RemoteHostFault('failed')
+    const reading = AbortSignal.any([signal, preview.signal])
+    try {
       const { baseUrl, token } = await this.deps.local()
       const { items } = await hostRequest(this.deps.transport, baseUrl, '/api/remote-host/sync/export',
-        signal, undefined, undefined, token)
+        reading, undefined, undefined, token)
       if (!Array.isArray(items)) throw new RemoteHostFault('failed')
-      const entries = new Map<string, RemoteSyncEntry>()
+      const entries = new Map<string, SyncCandidate>()
+      const prior = new Map<RemoteSyncChoice, SyncCandidate>()
+      const saved = this.profiles?.get(this.activeId)?.syncResults
       const names: string[] = []
       const servers: RemoteSyncEntry[] = []
       for (const item of items as RemoteSyncEntry[]) {
@@ -297,8 +388,24 @@ export class RemoteHostManager {
           names.push(item.name)
           continue
         }
-        if (!blocked) entries.set(id, item)
-        choices.push({ id, kind: item.kind, name: item.name, status: blocked ? 'unsupported' : 'ready' })
+        const choice: RemoteSyncChoice = { id, kind: item.kind, name: item.name, status: 'unsupported' }
+        if (!blocked) {
+          const candidate = syncCandidate(connection, item)
+          choice.status = saved?.[candidate.key] ?? 'ready'
+          if (choice.status === 'ready') entries.set(id, candidate)
+          else prior.set(choice, candidate)
+        }
+        choices.push(choice)
+      }
+      if (prior.size) await this.checkSyncResults(connection, prior, reading)
+      reading.throwIfAborted()
+      const current = new Set<string>()
+      for (const [choice, candidate] of prior) {
+        if (choice.status === 'ready') entries.set(choice.id, candidate)
+        if (choice.status === 'added') current.add(candidate.key)
+      }
+      if (!connection.batch && saved && saved === this.profiles?.get(this.activeId)?.syncResults) {
+        this.storage(store => store.retainSyncResults(current))
       }
       connection.skills ??= new RemoteSkillTransfer(async (name, lifetime) => {
         const local = await this.deps.local()
@@ -311,22 +418,59 @@ export class RemoteHostManager {
       const mcpChoices = connection.mcp.list(servers)
       connection.selection = entries
       return { choices, skills, mcpChoices }
+    } finally {
+      if (connection.preview === preview) connection.preview = undefined
     }
+  }
+
+  private async applySync(connection: Connection, selection: string[]): Promise<Partial<RemoteHostResult>> {
     const entries = connection.selection
-    if (!entries || selection.some(id => !entries.has(id))) throw new RemoteHostFault('failed')
-    // Single use, even if the final response is lost. Only the items explicitly selected leave this process.
-    connection.selection = undefined
-    for (const id of selection) {
-      const item = entries.get(id)!
-      const choice: RemoteSyncChoice = { id, kind: item.kind, name: item.name, status: 'failed' }
-      choices.push(choice)
-      const preview = await this.operation(connection, '/sync/preview', item, signal)
-      if (preview.status === 'ready') {
-        const applied = await this.operation(connection, '/sync/apply', item, signal)
-        if (applied.status === 'added' || applied.status === 'conflict') choice.status = applied.status
-      } else if (preview.status === 'conflict' || preview.status === 'unsupported') choice.status = preview.status
+    if (!entries || !connection.sync || connection.batch || !selection.length || selection.some(id => !entries.has(id))) {
+      throw new RemoteHostFault('failed')
     }
-    return { choices }
+    const candidates = selection.map(id => entries.get(id)!)
+    if (candidates.some(candidate => this.syncResult(candidate)) || new Set(candidates.map(candidate => candidate.key)).size !== selection.length) {
+      throw new RemoteHostFault('failed')
+    }
+    connection.selection = undefined
+    const batch = { candidate: selection[0]!, controller: new AbortController() }
+    connection.batch = batch
+    const lifetime = AbortSignal.any([connection.lifetime.signal, connection.sync.signal])
+    const signal = AbortSignal.any([lifetime, batch.controller.signal])
+    const choices: RemoteSyncChoice[] = candidates.map(({ item }, index) => ({
+      id: selection[index]!, kind: item.kind, name: item.name, status: 'skipped',
+    }))
+    let processing: RemoteSyncChoice | undefined
+    try {
+      for (const [index, candidate] of candidates.entries()) {
+        signal.throwIfAborted()
+        const { key, item } = candidate
+        const choice = choices[index]!
+        processing = choice
+        const preview = await this.operation(connection, '/sync/preview', item, signal)
+        signal.throwIfAborted()
+        if (preview.status !== 'ready') {
+          choice.status = preview.status === 'conflict' || preview.status === 'unsupported' ? preview.status : 'failed'
+          continue
+        }
+        if (connection.hello.expiresAt <= Date.now()) throw new RemoteHostFault('expired')
+        this.storage(store => store.recordSync(key, 'unknown'))
+        choice.status = 'unknown'
+        const { status } = await this.operation(connection, '/sync/apply', item, signal)
+        signal.throwIfAborted()
+        if (status !== 'added' && status !== 'conflict' && status !== 'unsupported' && status !== 'failed') break
+        choice.status = status
+        this.storage(store => store.recordSync(key, status === 'added' ? 'added' : undefined))
+      }
+      return { choices }
+    } catch (error) {
+      lifetime.throwIfAborted()
+      if (batch.controller.signal.aborted) return { choices, cancelled: true }
+      if (processing?.status === 'skipped') processing.status = 'failed'
+      return { choices, error: failure(error) }
+    } finally {
+      if (connection.batch === batch) connection.batch = undefined
+    }
   }
 
   private async manageIm(request: RemoteImRequest, connection: Connection): Promise<Partial<RemoteHostResult>> {
@@ -393,7 +537,11 @@ export class RemoteHostManager {
       case 'preview':
       case 'apply':
         if (!connection.hello.capabilities.settings) throw new RemoteHostFault('failed')
-        return this.sync(connection, request.action === 'apply' ? request.selection : undefined)
+        return request.action === 'apply' ? this.applySync(connection, request.selection) : this.previewSync(connection)
+      case 'cancelSync':
+        if (connection.batch?.candidate !== request.candidate) throw new RemoteHostFault('failed')
+        connection.batch.controller.abort()
+        return {}
       case 'syncMcp':
         if (!connection.hello.capabilities.settings || !connection.hello.capabilities.extensions || !connection.mcp) {
           throw new RemoteHostFault('failed')
@@ -474,10 +622,7 @@ export class RemoteHostManager {
           extra.pairing = 'pending'
           break
         case 'cancelPair':
-          if (this.pending?.attempt === request.attempt) {
-            this.pending.controller.abort()
-            this.pending = undefined
-          }
+          if (this.pending?.attempt === request.attempt) this.cancelPair()
           break
         case 'claim':
           extra.pairing = await this.claim(request.attempt)

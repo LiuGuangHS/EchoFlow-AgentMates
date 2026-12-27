@@ -289,6 +289,63 @@ it('clears the one-use link, requires the owning desktop approval, and cancels t
   expect(request).toHaveBeenCalledWith({ action: 'cancelPair', attempt: expect.any(String) })
 })
 
+it('keeps a partial result alongside the transport error and only enables a fresh selection for unsent work', async () => {
+  const { request, connection } = setup()
+  render(<RemoteHostSettings />)
+  const select = await screen.findByRole('button', { name: 'common.select' })
+  const list = ['Done', 'Uncertain', 'Later'].map(name => ({ kind: 'provider', name, id: name, status: 'ready' } as const))
+  request.mockResolvedValueOnce({ connection, choices: list })
+  fireEvent.click(select)
+  for (const item of list) fireEvent.click(await screen.findByRole('checkbox', { name: item.name }))
+  const choices = [
+    { ...list[0]!, status: 'added' as const }, { ...list[1]!, status: 'unknown' as const },
+    { ...list[2]!, status: 'skipped' as const },
+  ]
+  request.mockResolvedValueOnce({ connection, choices, error: 'offline' })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.sync' }))
+  expect(await screen.findByText('remoteHost.syncUnknown')).toBeVisible()
+  expect(screen.getByText('echoflowApiOfficialLogin.added')).toBeVisible()
+  expect(screen.getByText('remoteHost.syncSkipped')).toBeVisible()
+  expect(screen.getByText('remoteHost.offline')).toBeVisible()
+  expect(screen.queryByRole('checkbox')).toBeNull()
+  request.mockResolvedValueOnce({ connection, choices: [choices[0]!, choices[1]!, { ...list[2]!, id: 'fresh' }] })
+  fireEvent.click(select)
+  const later = await screen.findByRole('checkbox', { name: 'Later' })
+  expect(screen.getAllByRole('checkbox')).toHaveLength(1)
+  expect(later).not.toBeChecked()
+  fireEvent.click(later)
+  request.mockResolvedValueOnce({ connection, choices: [{ ...list[2]!, id: 'fresh', status: 'added' }] })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.sync' }))
+  await waitFor(() => expect(screen.getAllByText('echoflowApiOfficialLogin.added')).toHaveLength(2))
+  expect(screen.getByText('remoteHost.syncUnknown')).toBeVisible()
+  expect(request).toHaveBeenLastCalledWith({ action: 'apply', selection: ['fresh'], id: 'a', generation: 7 })
+})
+
+it('cancels an in-flight batch on leaving and ignores a receipt after a grant is restored', async () => {
+  const { connection, request, change } = setup()
+  const { unmount } = render(<RemoteHostSettings />)
+  let finish!: (reply: RemoteHostResult) => void
+  const start = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'common.select' }))
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Test' }))
+    request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    fireEvent.click(screen.getByRole('button', { name: 'remoteHost.sync' }))
+    expect(screen.getByRole('button', { name: 'common.cancel' })).toBeEnabled()
+  }
+  await start()
+  const hello = connection.hello!
+  act(() => change({ ...connection, revision: 2, hello: { ...hello, capabilities: { ...hello.capabilities, settings: false } } }))
+  const restored = { ...connection, revision: 3 }
+  act(() => change(restored))
+  await act(async () => finish({ connection: restored, choices: [{ kind: 'provider', name: 'Test', id: 'key', status: 'added' }] }))
+  expect(screen.queryByText('echoflowApiOfficialLogin.added')).toBeNull()
+  request.mockResolvedValueOnce({ connection: restored, choices: [{ kind: 'provider', name: 'Test', id: 'other', status: 'ready' }] })
+  await start()
+  unmount()
+  expect(request).toHaveBeenLastCalledWith({ action: 'cancelSync', candidate: 'other', id: 'a', generation: 7 })
+  await act(async () => finish({ connection: restored, cancelled: true }))
+})
+
 it('requires a fresh selection after losing a sync receipt', async () => {
   const { request, connection } = setup()
   render(<RemoteHostSettings />)

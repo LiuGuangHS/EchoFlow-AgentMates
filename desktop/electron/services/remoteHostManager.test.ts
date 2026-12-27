@@ -54,8 +54,8 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function fixture(transport: HostFetch = async url => Response.json(hello(new URL(url).hostname[0]!))) {
-  const store = new RemoteHostProfiles(directory(), cipher)
+function fixture(transport: HostFetch = async url => Response.json(hello(new URL(url).hostname[0]!)),
+  store = new RemoteHostProfiles(directory(), cipher)) {
   const views: Array<{ origin: string; close: ReturnType<typeof vi.fn>; expired: () => void; offline: () => void }> = []
   const changed: RemoteConnection[] = []
   const local = vi.fn(async () => ({ baseUrl: 'http://127.0.0.1:8321', token: 'local-credential' }))
@@ -255,6 +255,77 @@ describe('host profiles and accepted selection', () => {
 })
 
 describe('paired workspace lifecycle', () => {
+  function pairingHost() {
+    const calls: Array<[string, string | null]> = []
+    let approve!: (response: Response) => void
+    const host = fixture(async (url, options) => {
+      calls.push([url, new Headers(options.headers).get('Authorization')])
+      if (url.endsWith('/pair')) return Response.json({ id: 'desktop-b', claimSecret: 'claim-fixture' })
+      if (url.endsWith('/claim')) return new Promise(resolve => { approve = resolve })
+      return Response.json(hello(new URL(url).hostname[0]!))
+    })
+    const attempt = 'pair-b'
+    const pair = async () => {
+      await host.select(host.store.pair(record('a'), native('a')))
+      await host.show()
+      const link = 'https://b.test/remote#pair=' + 's'.repeat(43)
+      return host.manager.request({ action: 'pair', link, name: 'New', attempt })
+    }
+    const claim = () => host.manager.request({ action: 'claim', attempt })
+    const accept = () => approve(Response.json({
+      status: 'approved', tokenType: 'Bearer', token: native('b'), deviceId: 'desktop-b', expiresAt: hello('b').expiresAt,
+    }))
+    return { ...host, calls, pair, claim, accept, attempt }
+  }
+
+  it('keeps a new origin pending through a passive disconnect and waits for a manual switch', async () => {
+    const host = pairingHost()
+    expect((await host.pair()).pairing).toBe('pending')
+    const oldTarget = host.target()
+    host.views[0]!.offline()
+    expect(host.views[0]!.close).toHaveBeenCalledOnce()
+    expect(host.manager.status()).toMatchObject({ activeId: oldTarget.id, error: 'offline' })
+    expect((await host.manager.request({ ...oldTarget, action: 'workspace' })).error).toBe('failed')
+    const pending = host.claim()
+    expect((await host.claim()).error).toBe('failed')
+    expect(host.calls.filter(([url]) => url.endsWith('/claim'))).toHaveLength(1)
+    host.accept()
+    expect((await pending).pairing).toBe('approved')
+    expect(host.manager.activeId).toBe(oldTarget.id)
+    const next = host.store.list().find(profile => profile.baseUrl === 'https://b.test')!
+    expect((await host.select(next.id)).connection.hello?.hostId).toBe('b')
+    expect(host.calls.filter(([url]) => url.startsWith('https://b.test')).map(([, auth]) => auth))
+      .toEqual([null, null, 'Bearer ' + native('b'), 'Bearer ' + native('b')])
+  })
+
+  it.each(['cancel', 'switch', 'revoke', 'expire'])('discards a late approval after %s', async reason => {
+    vi.useFakeTimers()
+    const host = pairingHost()
+    await host.pair()
+    const pending = host.claim()
+    if (reason === 'cancel') await host.manager.request({ action: 'cancelPair', attempt: host.attempt })
+    if (reason === 'switch') await host.select('local')
+    if (reason === 'revoke') host.views[0]!.expired()
+    if (reason === 'expire') await advanceTime(300_001)
+    host.accept()
+    expect((await pending).pairing).toBeUndefined()
+    expect(host.store.list().map(profile => profile.name)).toEqual(['a'])
+    expect(host.calls.filter(([url]) => url === 'https://b.test/api/remote-host')).toHaveLength(0)
+    expect((await host.claim()).error).toBe('failed')
+  })
+
+  it('retires a rejected claim instead of letting a later click accept it', async () => {
+    const host = fixture(async url => url.endsWith('/pair')
+      ? Response.json({ id: 'desktop-b', claimSecret: 'claim-fixture' })
+      : Response.json({ status: 'rejected' }))
+    const link = 'https://b.test/remote#pair=' + 's'.repeat(43)
+    await host.manager.request({ action: 'pair', link, name: 'New', attempt: 'b' })
+    const claim = () => host.manager.request({ action: 'claim', attempt: 'b' })
+    expect((await claim()).error).toBe('expired')
+    expect((await claim()).error).toBe('failed')
+    expect(host.store.list()).toEqual([])
+  })
+
   it('renames without reconnecting and rebinds only the explicitly paired origin', async () => {
     const calls: [string, string | null][] = []
     let key = 'b'
@@ -729,6 +800,341 @@ describe('paired workspace lifecycle', () => {
     expect(cleanup).toEqual([{ kind: 'skill', name: 'fixture', data: { action: 'cancel', version } }])
     version = 'b'.repeat(64)
     expect((await host.manager.request({ ...command, operation: 'upload' })).skill?.status).toBe('changed')
+  })
+
+  it('reopens a legacy host with only version-bound outcomes, never a reusable selection or exported credentials', async () => {
+    const dir = directory()
+    const file = join(dir, 'server-profiles.json')
+    writeFileSync(file, JSON.stringify({
+      extra: { keep: true }, activeProfileId: 'a',
+      profiles: [{ ...record('a'), id: 'a', token: native('a'), future: ['unknown'] }],
+    }))
+    const names = ['completed-config', 'unconfirmed-config', 'unstarted-config']
+    const written: string[] = []
+    const reads: string[] = []
+    let reversed = false
+    const transport: HostFetch = async (url, init) => {
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) return Response.json({ items: names.map(name => ({
+        kind: 'provider', name, data: reversed ? { name, apiKey: 'fixture-secret' } : { apiKey: 'fixture-secret', name },
+      })) })
+      if (url.endsWith('/api/providers')) {
+        reads.push(url)
+        return Response.json({ providers: [{ name: names[0] }] })
+      }
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      const { name } = JSON.parse(String(init.body))
+      written.push(name)
+      if (name === names[1]) throw new Error('lost')
+      return Response.json({ status: 'added' })
+    }
+    const run = async () => {
+      const host = fixture(transport, new RemoteHostProfiles(dir, cipher))
+      await host.manager.request({ action: 'status' })
+      return host
+    }
+    const first = await run()
+    const preview = await first.manager.request({ ...first.target(), action: 'preview' })
+    const selection = preview.choices!.map(choice => choice.id)
+    const original = { ...first.target(), action: 'apply' as const, selection }
+    await first.manager.request(original)
+    first.manager.reset()
+    reversed = true
+    const reopened = await run()
+    expect(reopened.target()).toEqual({ id: original.id, generation: original.generation })
+    expect((await reopened.manager.request(original)).error).toBe('failed')
+    expect(written).toEqual(names.slice(0, 2))
+    const refreshed = await reopened.manager.request({ ...reopened.target(), action: 'preview' })
+    expect(reads).toEqual(['https://a.test/api/providers'])
+    expect(refreshed.choices?.map(choice => choice.status)).toEqual(['added', 'unknown', 'ready'])
+    expect((await reopened.manager.request(original)).error).toBe('failed')
+    expect(written).toEqual(names.slice(0, 2))
+    const saved = readFileSync(file, 'utf8')
+    expect(JSON.parse(saved)).toMatchObject({ extra: { keep: true }, profiles: [{ future: ['unknown'] }] })
+    for (const secret of [...names, ...selection, 'fixture-secret', native('a')]) expect(saved).not.toContain(secret)
+    expect(JSON.stringify(refreshed.connection)).not.toContain('syncResults')
+    expect(readdirSync(dir)).toEqual(['server-profiles.json'])
+  })
+
+  it.each(['before', 'after'])('stops on a storage failure %s submitting and reconciles after restart', async stage => {
+    const dir = directory()
+    let blocked = false
+    const store = new RemoteHostProfiles(dir, cipher, (from, to) => {
+      if (blocked) throw new Error('disk unavailable')
+      renameSync(from, to)
+    })
+    const writes: string[] = []
+    const transport: HostFetch = async (url, init) => {
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) return Response.json({ items: ['first', 'later'].map(name => ({
+        kind: 'provider', name, data: { name },
+      })) })
+      if (url.endsWith('/api/providers')) return Response.json({ providers: [] })
+      if (url.endsWith('/sync/preview')) {
+        blocked = stage === 'before'
+        return Response.json({ status: 'ready' })
+      }
+      writes.push(JSON.parse(String(init.body)).name)
+      blocked = stage === 'after'
+      return Response.json({ status: 'added' })
+    }
+    const host = fixture(transport, store)
+    await host.select(store.pair(record('a'), native('a')))
+    const preview = await host.manager.request({ ...host.target(), action: 'preview' })
+    const selection = preview.choices!.map(choice => choice.id)
+    const batch = await host.manager.request({ ...host.target(), action: 'apply', selection })
+    expect(batch.error).toBe('storage')
+    expect(batch.choices?.map(choice => choice.status)).toEqual([stage === 'before' ? 'failed' : 'added', 'skipped'])
+    host.manager.reset()
+    const reopened = fixture(transport, new RemoteHostProfiles(dir, cipher))
+    await reopened.manager.request({ action: 'status' })
+    const refreshed = await reopened.manager.request({ ...reopened.target(), action: 'preview' })
+    expect(refreshed.choices?.map(choice => choice.status)).toEqual([stage === 'before' ? 'ready' : 'unknown', 'ready'])
+    expect(writes).toEqual(stage === 'before' ? [] : ['first'])
+    expect(readdirSync(dir)).toEqual(['server-profiles.json'])
+  })
+
+  it('allows a new manual sync after a remote edit or deletion, keeps missing receipts locked and retires obsolete successes', async () => {
+    const items = [
+      { kind: 'settings', name: 'preferences', data: { language: 'zh' } },
+      { kind: 'provider', name: 'service', data: { apiKey: 'fixture-key' } },
+      { kind: 'skill', name: 'tool', data: '# Tool' },
+      { kind: 'provider', name: 'lost', data: { apiKey: 'fixture-lost' } },
+    ]
+    const writes: string[] = []
+    let changed = false
+    let unavailable = false
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = true
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items })
+      if (url.endsWith('/api/settings/user')) {
+        if (unavailable) throw new Error('offline')
+        return Response.json({ language: changed ? 'en' : 'zh' })
+      }
+      if (url.endsWith('/api/providers')) return Response.json({ providers: changed ? [] : [{ name: 'service' }] })
+      if (url.endsWith('/api/skills/mentions')) return Response.json({ skills: changed ? [] : [{ name: 'tool' }] })
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      const { name } = JSON.parse(String(init.body))
+      writes.push(name)
+      if (name === 'lost') throw new Error('lost')
+      return Response.json({ status: 'added' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = async () => (await host.manager.request({ ...host.target(), action: 'preview' })).choices!
+    const apply = (selection: string[]) => host.manager.request({ ...host.target(), action: 'apply', selection })
+    await apply((await preview()).map(choice => choice.id))
+    expect((await preview()).map(choice => choice.status)).toEqual(['added', 'added', 'added', 'unknown'])
+    changed = true
+    const fresh = await preview()
+    expect(fresh.map(choice => choice.status)).toEqual(['ready', 'ready', 'ready', 'unknown'])
+    expect(writes).toEqual(['preferences', 'service', 'tool', 'lost'])
+    expect((await apply([fresh[3]!.id])).error).toBe('failed')
+    await apply(fresh.slice(0, 3).map(choice => choice.id))
+    expect(writes).toEqual(['preferences', 'service', 'tool', 'lost', 'preferences', 'service', 'tool'])
+    unavailable = true
+    expect((await preview()).map(choice => choice.status)).toEqual(['added', 'ready', 'ready', 'unknown'])
+    items.splice(0, 3)
+    await preview()
+    expect(Object.values(host.store.get(host.manager.activeId)!.syncResults!)).toEqual(['unknown'])
+  })
+
+  it('keeps partial receipts across reconnects and only retries explicitly reselected, unsent versions', async () => {
+    const items = ['first', 'second', 'third'].map(name => ({ kind: 'provider', name, data: { apiKey: 'fixture-secret' } }))
+    const written: string[] = []
+    const reads: string[] = []
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) return Response.json(hello(new URL(url).hostname[0]!))
+      if (url.endsWith('/sync/export')) return Response.json({ items })
+      if (url.endsWith('/api/providers')) {
+        reads.push(url)
+        expect(init.method).toBe('GET')
+        return Response.json({ providers: written.map(name => ({ name, hasApiKey: true })) })
+      }
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      const { name } = JSON.parse(String(init.body))
+      written.push(name)
+      if (name === 'second') throw new Error('lost reply')
+      return Response.json({ status: 'added' })
+    })
+    const original = host.store.pair(record('a'), native('a'))
+    await host.select(original)
+    const select = () => host.manager.request({ ...host.target(), action: 'preview' })
+    const apply = (selection: string[]) => host.manager.request({ ...host.target(), action: 'apply', selection })
+    const first = (await select()).choices!
+    const batch = await apply(first.map(choice => choice.id))
+    expect(batch.error).toBe('offline')
+    expect(batch.choices?.map(choice => choice.status)).toEqual(['added', 'unknown', 'skipped'])
+    expect((await apply([first[2]!.id])).error).toBe('failed')
+    await host.manager.request({ ...host.target(), action: 'reconnect' })
+    const again = await select()
+    expect(again.choices?.map(choice => choice.status)).toEqual(['added', 'unknown', 'ready'])
+    expect(again.choices![1]).toMatchObject({ sameName: true })
+    expect(reads).toEqual(['https://a.test/api/providers'])
+    expect(JSON.stringify([batch, again])).not.toContain('fixture-secret')
+    for (const blocked of again.choices!.slice(0, 2)) expect((await apply([blocked.id])).error).toBe('failed')
+    expect((await apply([again.choices![2]!.id])).choices?.[0]?.status).toBe('added')
+    expect(written).toEqual(['first', 'second', 'third'])
+    await host.select(host.store.pair(record('b'), native('b')))
+    expect((await select()).choices?.map(choice => choice.status)).toEqual(['ready', 'ready', 'ready'])
+    await host.select(original)
+    items[1]!.data.apiKey = 'changed-fixture'
+    expect((await select()).choices?.map(choice => choice.status)).toEqual(['added', 'ready', 'added'])
+    expect(reads).toEqual(['https://a.test/api/providers', 'https://a.test/api/providers'])
+  })
+
+  it('checks all submitted settings on the target without interpreting a ready preview as a receipt', async () => {
+    const data = { language: 'zh', autoQuestion: { enabled: true, timeoutMinutes: 5 } }
+    let matches = false
+    const writes = vi.fn()
+    const host = fixture(async url => {
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) return Response.json({ items: [{ kind: 'settings', name: 'preferences', data }] })
+      if (url.endsWith('/api/settings/user')) return Response.json({ ...data, language: matches ? 'zh' : 'en', extra: true })
+      if (url.endsWith('/sync/apply')) writes()
+      return Response.json({ status: 'ready' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = () => host.manager.request({ ...host.target(), action: 'preview' })
+    const selection = [(await preview()).choices![0]!.id]
+    const batch = await host.manager.request({ ...host.target(), action: 'apply', selection })
+    expect(batch.choices?.[0]?.status).toBe('unknown')
+    expect((await preview()).choices?.[0]?.status).toBe('unknown')
+    matches = true
+    expect((await preview()).choices?.[0]?.status).toBe('matched')
+    expect(writes).toHaveBeenCalledOnce()
+  })
+
+  it('distinguishes explicit rejection and a failed preflight from an unacknowledged write', async () => {
+    const items = ['rejected', 'preflight', 'later'].map(name => ({ kind: 'provider', name, data: { name } }))
+    const writes: string[] = []
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) return Response.json({ items })
+      const { name } = JSON.parse(String(init.body))
+      if (name === 'preflight') throw new Error('offline')
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      writes.push(name)
+      return Response.json({ status: 'failed' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const list = await host.manager.request({ ...host.target(), action: 'preview' })
+    const selection = list.choices!.map(choice => choice.id)
+    const batch = await host.manager.request({ ...host.target(), action: 'apply', selection })
+    expect(batch.choices?.map(choice => choice.status)).toEqual(['failed', 'failed', 'skipped'])
+    expect(writes).toEqual(['rejected'])
+    expect((await host.manager.request({ ...host.target(), action: 'preview' })).choices?.every(choice => choice.status === 'ready')).toBe(true)
+  })
+
+  it('cancels only the active batch and ignores a late write response', async () => {
+    const items = ['first', 'second'].map(name => ({ kind: 'provider', name, data: { name } }))
+    let start!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    let finish!: (response: Response) => void
+    const writes = vi.fn()
+    const host = fixture(async url => {
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) return Response.json({ items })
+      if (url.endsWith('/api/providers')) return Response.json({ providers: [] })
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      if (writes.mock.calls.length) return Response.json({ status: 'added' })
+      writes()
+      start()
+      return new Promise(resolve => { finish = resolve })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = () => host.manager.request({ ...host.target(), action: 'preview' })
+    const selection = (await preview()).choices!.map(choice => choice.id)
+    const pending = host.manager.request({ ...host.target(), action: 'apply', selection })
+    await started
+    const cancel = (candidate: string) => host.manager.request({ ...host.target(), action: 'cancelSync', candidate })
+    expect((await cancel('obsolete')).error).toBe('failed')
+    await cancel(selection[0]!)
+    finish(Response.json({ status: 'added' }))
+    const result = await pending
+    expect(result.cancelled).toBe(true)
+    expect(result.choices?.map(choice => choice.status)).toEqual(['unknown', 'skipped'])
+    expect(writes).toHaveBeenCalledOnce()
+    expect((await preview()).choices?.map(choice => choice.status)).toEqual(['unknown', 'ready'])
+  })
+
+  it.each(['switch', 'revoke', 'expiry'])('isolates a late write after %s and only reconciles it on the original target', async reason => {
+    vi.useFakeTimers()
+    let allowed = true
+    let start!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    let finish!: (response: Response) => void
+    const writes: string[] = []
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello(new URL(url).hostname[0]!)
+        response.capabilities.extensions = allowed
+        if (reason === 'expiry') response.expiresAt = Date.now() + 1000
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items: ['early', 'late', 'next'].map(name => ({
+        kind: 'skill', name, data: '# ' + name,
+      })) })
+      if (url.endsWith('/api/skills/mentions')) return Response.json({ skills: [{ name: 'early' }] })
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      const { name } = JSON.parse(String(init.body))
+      writes.push(name)
+      if (name !== 'late') return Response.json({ status: 'added' })
+      start()
+      return new Promise(resolve => { finish = resolve })
+    })
+    const original = host.store.pair(record('a'), native('a'))
+    await host.select(original)
+    const preview = async () => (await host.manager.request({ ...host.target(), action: 'preview' })).choices!
+    const selection = (await preview()).map(choice => choice.id)
+    const pending = host.manager.request({ ...host.target(), action: 'apply', selection })
+    await started
+    if (reason === 'switch') {
+      await host.select(host.store.pair(record('b'), native('b')))
+      expect((await preview()).map(choice => choice.status)).toEqual(['ready', 'ready', 'ready'])
+      await host.select(original)
+    } else if (reason === 'revoke') {
+      allowed = false
+      await advanceTime(20_000)
+      allowed = true
+      await advanceTime(20_000)
+    } else {
+      await advanceTime(1000)
+      expect(host.manager.status().error).toBe('expired')
+    }
+    finish(Response.json({ status: 'added' }))
+    const stale = await pending
+    expect(stale.cancelled).toBe(true)
+    expect(stale.choices).toBeUndefined()
+    expect(writes).toEqual(['early', 'late'])
+    if (reason === 'expiry') return
+    expect((await preview()).map(choice => choice.status)).toEqual(['added', 'unknown', 'ready'])
+    expect((await host.manager.request({ ...host.target(), action: 'apply', selection })).error).toBe('failed')
+  })
+
+  it('keeps the newest export when an earlier preview finishes late', async () => {
+    let finish!: (response: Response) => void
+    let exports = 0
+    const host = fixture(async url => {
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) {
+        if (++exports === 1) return new Promise(resolve => { finish = resolve })
+        return Response.json({ items: [{ kind: 'provider', name: 'new', data: {} }] })
+      }
+      return Response.json({ status: url.endsWith('/sync/preview') ? 'ready' : 'added' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = () => host.manager.request({ ...host.target(), action: 'preview' })
+    const pending = preview()
+    await Promise.resolve()
+    const recent = await preview()
+    finish(Response.json({ items: [{ kind: 'provider', name: 'old', data: {} }] }))
+    expect((await pending).choices).toBeUndefined()
+    const applied = await host.manager.request({ ...host.target(), action: 'apply', selection: [recent.choices![0]!.id] })
+    expect(applied.choices?.[0]).toMatchObject({ name: 'new', status: 'added' })
   })
 
   it('exports only selected settings with a single-use preview, regardless of an unknown apply response', async () => {

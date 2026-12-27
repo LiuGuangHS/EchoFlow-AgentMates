@@ -47,6 +47,14 @@ it('keeps MCP configuration and receipts out of renderer requests', () => {
   }
 })
 
+it('binds cancellation to one batch and its host generation', () => {
+  const request = { action: 'cancelSync', generation: 1, id: 'host', candidate: 'first' }
+  expect(isRemoteHostRequest(request)).toBe(true)
+  for (const change of [{ candidate: '' }, { candidate: undefined }, { selection: ['first'] }, { generation: -1 }]) {
+    expect(isRemoteHostRequest({ ...request, ...change })).toBe(false)
+  }
+})
+
 it('limits skill IPC to a candidate and a known operation', () => {
   const request = { action: 'syncSkill', generation: 1, id: 'host', candidate: 'known', operation: 'upload' }
   for (const operation of ['upload', 'replace', 'rollback', 'cancel']) {

@@ -89,6 +89,7 @@ const categories = {
 const results = {
   added: 'echoflowApiOfficialLogin.added', failed: 'remoteHost.syncFailed',
   conflict: 'remoteHost.syncConflict', unsupported: 'remoteHost.syncUnsupported',
+  skipped: 'remoteHost.syncSkipped', unknown: 'remoteHost.syncUnknown', matched: 'remoteHost.syncMatched',
 } as const
 
 export function RemoteHostSettings() {
@@ -98,7 +99,7 @@ export function RemoteHostSettings() {
   if (!connection) return actions.error
     ? <p role="alert">{t(remoteErrors[actions.error])}</p>
     : <LoadingState label={t('common.loading')} />
-  return <HostForm key={connection.generation} bridge={bridge} connection={connection} {...actions} />
+  return <HostForm key={connection.activeId} bridge={bridge} connection={connection} {...actions} />
 }
 
 function HostForm({ bridge, connection, send, error }: {
@@ -109,7 +110,9 @@ function HostForm({ bridge, connection, send, error }: {
   const [name, setName] = useState('')
   const [link, setLink] = useState('')
   const [rename, setRename] = useState<{ id: string; name: string }>()
-  const [attempt, setAttempt] = useState<string>()
+  const [pending, setPending] = useState<{ attempt: string; baseUrl: string }>()
+  const attempt = pending?.attempt
+  const pairOrigin = pending?.baseUrl ?? readRemotePairLink(link)?.baseUrl
   const [retryClaim, setRetryClaim] = useState(false)
   const [sharing, setSharing] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -117,6 +120,8 @@ function HostForm({ bridge, connection, send, error }: {
   const [skills, setSkills] = useState<RemoteSkillChoice[]>([])
   const [servers, setServers] = useState<RemoteMcpChoice[]>([])
   const [selection, setSelection] = useState<string[]>([])
+  const syncRequest = useRef<RemoteHostRequest | undefined>(undefined)
+  const [applying, setApplying] = useState<string>()
   const [im, setIm] = useState<RemoteImStatus>({})
   const imErrorId = useId()
   const [refresh, setRefresh] = useState<ImRefresh>()
@@ -137,12 +142,13 @@ function HostForm({ bridge, connection, send, error }: {
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
       const result = await send({ action: 'claim', attempt })
-      if (!active) return
+      if (!active || pairing.current !== attempt) return
       if (result?.pairing === 'pending') timer = setTimeout(poll, 1500)
-      else if (result?.pairing === 'approved') {
+      else if (result?.pairing === 'approved' || result?.cancelled || result?.error === 'expired' ||
+          result?.error === 'incompatible' || result?.error === 'failed') {
         pairing.current = undefined
-        setAttempt(undefined)
-        setName('')
+        setPending(undefined)
+        if (result.pairing === 'approved') setName('')
       } else setRetryClaim(true)
     }
     timer = setTimeout(poll, 1000)
@@ -153,29 +159,46 @@ function HostForm({ bridge, connection, send, error }: {
   const active = profiles.find(item => item.id === activeId)
   const target = { generation, id: activeId }
   const run = async (request: RemoteHostRequest) => {
+    const syncing = request.action === 'apply' || request.action === 'preview' || request.action === 'syncMcp'
+    if (syncing) {
+      if (syncRequest.current) return
+      syncRequest.current = request
+    }
     setBusy(true)
     if (request.action === 'preview') {
       setSkills([])
       setServers([])
     }
     if (request.action === 'apply' || request.action === 'preview') {
-      setChoices(undefined)
+      if (request.action === 'apply') setApplying(request.selection[0])
+      setChoices(previous => previous?.filter(choice => choice.status !== 'ready'))
       setSelection([])
     }
     try {
       const reply = await send(request)
-      if (reply?.choices) setChoices(reply.choices)
+      if (syncing && syncRequest.current !== request) return
+      const received = reply?.choices
+      if (received) setChoices(previous => request.action === 'apply' ? [...(previous ?? []), ...received] : received)
       if (reply?.skills) setSkills(reply.skills)
       if (reply?.mcpChoices) setServers(reply.mcpChoices)
       const updated = reply?.mcpChoice
       if (updated) setServers(current => current.map(item => item.id === updated.id ? updated : item))
       if (reply?.workspace) setWorkspace(reply.workspace)
       if (request.action === 'rename' && reply) setRename(undefined)
-      if (request.action === 'pair') {
-        if (reply?.pairing === 'pending') { setLink(''); setAttempt(request.attempt) }
-        else pairing.current = undefined
+      if (request.action === 'pair' && pairing.current === request.attempt) {
+        const parsed = readRemotePairLink(request.link)
+        if (reply?.pairing === 'pending' && parsed) {
+          setLink('')
+          setPending({ attempt: request.attempt, baseUrl: parsed.baseUrl })
+        } else pairing.current = undefined
       }
-    } finally { setBusy(false) }
+    } finally {
+      if (syncRequest.current === request) {
+        syncRequest.current = undefined
+        setApplying(undefined)
+        setBusy(false)
+      } else if (!syncing) setBusy(false)
+    }
   }
   const runIm = useCallback(async (request: RemoteImRequest, followUp?: ImRefresh) => {
     if (imRequest.current) return
@@ -206,11 +229,27 @@ function HostForm({ bridge, connection, send, error }: {
   const capabilities = hello?.capabilities
   const diagnostic = hello?.diagnostics
   useEffect(() => {
+    setWorkspace(undefined)
+    setRename(undefined)
+  }, [generation])
+  useEffect(() => {
+    setApplying(undefined)
     setChoices(undefined)
     setSkills([])
     setServers([])
     setSelection([])
-  }, [capabilities?.extensions, capabilities?.settings])
+    return () => {
+      const request = syncRequest.current
+      if (!request) return
+      syncRequest.current = undefined
+      setBusy(false)
+      if (request.action === 'apply') {
+        void bridge.request({
+          action: 'cancelSync', id: request.id, generation: request.generation, candidate: request.selection[0]!,
+        }).catch(() => {})
+      }
+    }
+  }, [bridge, capabilities?.extensions, capabilities?.settings, hello?.version, generation])
   useEffect(() => {
     if (imRequest.current) setBusy(false)
     imRequest.current = undefined
@@ -228,7 +267,7 @@ function HostForm({ bridge, connection, send, error }: {
   }, [refresh, busy, capabilities?.imReconnect, activeId, generation, runIm])
   return (
     <div className="min-w-0">
-      <SettingsPageHeader title={t('remoteHost.title')} description={active?.baseUrl ?? t('remoteHost.local')} />
+      <SettingsPageHeader title={t('remoteHost.title')} description={<span className="break-all">{active?.baseUrl ?? t('remoteHost.local')}</span>} />
       {error && <p role="alert" className="mt-3 text-sm text-[var(--color-error)]">{t(remoteErrors[error])}</p>}
       <SettingsSection title={t('remoteHost.switch')}>
         <SettingsGroup>
@@ -270,14 +309,15 @@ function HostForm({ bridge, connection, send, error }: {
           <SettingsRow title={t('remoteHost.name')} htmlFor="remote-host-name">
             <Input id="remote-host-name" value={name} maxLength={80} disabled={!!attempt || busy} onChange={event => setName(event.target.value)} />
           </SettingsRow>
-          <SettingsRow title={t('remoteHost.pairLink')} htmlFor="remote-host-link" layout="stack">
+          <SettingsRow title={t('remoteHost.pairLink')} htmlFor={attempt ? undefined : 'remote-host-link'} layout="stack"
+            description={pairOrigin && <span className="break-all">{pairOrigin}</span>}>
             {attempt ? (
               <div className="flex flex-wrap items-center gap-2">
                 {retryClaim ? <Button onClick={() => setRetryClaim(false)}>{t('common.retry')}</Button> : <span role="status">{t('publicAccess.phonePending')}</span>}
                 <Button variant="secondary" onClick={() => {
                   pairing.current = undefined
                   setRetryClaim(false)
-                  setAttempt(undefined)
+                  setPending(undefined)
                   void send({ action: 'cancelPair', attempt })
                 }}>{t('common.cancel')}</Button>
               </div>
@@ -285,7 +325,8 @@ function HostForm({ bridge, connection, send, error }: {
               <div className="flex items-center gap-2">
                 <Input id="remote-host-link" type="password" autoComplete="off" spellCheck={false} value={link} maxLength={2200}
                   className="grow" disabled={busy} onChange={event => setLink(event.target.value.trim())} />
-                <Button disabled={busy || !readRemotePairLink(link) || !validRemoteName(name)} onClick={() => {
+                <Button disabled={busy || !pairOrigin || !validRemoteName(name)} onClick={() => {
+                  if (pairing.current) return
                   pairing.current = crypto.randomUUID()
                   void run({ action: 'pair', link, name, attempt: pairing.current })
                 }}>{t('publicAccess.requestPair')}</Button>
@@ -388,8 +429,17 @@ function HostForm({ bridge, connection, send, error }: {
       {capabilities?.settings && (
         <SettingsSection title={t('remoteHost.sync')} description={t('remoteHost.syncHint')}>
           <SettingsGroup>
-            <SettingsRow title={active?.name} description={active?.baseUrl}>
-              <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'preview', ...target })}>{t('common.select')}</Button>
+            <SettingsRow title={active?.name} description={<span className="break-all">{active?.baseUrl}</span>}
+              footer={choices?.some(choice => ['unknown', 'failed', 'skipped'].includes(choice.status)) && (
+                <p className="text-sm text-[var(--color-text-secondary)]">{t('remoteHost.syncReview')}</p>
+              )}>
+              {applying ? (
+                <Button variant="secondary" onClick={() => void send({ action: 'cancelSync', candidate: applying, ...target })}>
+                  {t('common.cancel')}
+                </Button>
+              ) : (
+                <Button variant="secondary" disabled={busy} onClick={() => void run({ action: 'preview', ...target })}>{t('common.select')}</Button>
+              )}
             </SettingsRow>
             {capabilities.extensions && servers.map(server => (
               <RemoteMcpSync key={server.id} choice={server} busy={busy}
@@ -401,12 +451,21 @@ function HostForm({ bridge, connection, send, error }: {
             {choices?.map(choice => (
               <SettingsRow key={choice.id} title={choice.kind === 'provider'
                 ? t(categories.provider) + ' · ' + t('settings.providers.apiKey')
-                : t(categories[choice.kind])} description={choice.kind !== 'settings' && choice.name}>
+                : t(categories[choice.kind])} description={choice.kind !== 'settings' && (
+                  <span className="[overflow-wrap:anywhere]">{choice.name}</span>
+                )} footer={choice.status === 'unknown' && (
+                  <p role="status" className="text-sm">
+                    {choice.sameName && <span className="block">{t('remoteHost.syncConflict')}</span>}
+                    <span>{t('remoteHost.syncUnknown')}</span>
+                  </p>
+                )}>
                 {choice.status === 'ready' ? (
                   <Checkbox label={choice.kind === 'settings' ? t(categories.settings) : choice.name} labelHidden
                     checked={selection.includes(choice.id)} disabled={busy}
                     onChange={event => setSelection(event.target.checked ? [...selection, choice.id] : selection.filter(id => id !== choice.id))} />
-                ) : t(results[choice.status])}
+                ) : choice.status !== 'unknown' && (
+                  <span role={choice.status === 'failed' ? 'alert' : 'status'}>{t(results[choice.status])}</span>
+                )}
               </SettingsRow>
             ))}
             {choices?.some(choice => choice.status === 'ready') && (

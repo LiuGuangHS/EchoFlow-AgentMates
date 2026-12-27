@@ -39,7 +39,7 @@ function RemoteWorkspace({ bridge, id, generation }: { bridge: RemoteHostsBridge
 
 export function RemoteHostBoundary({ children }: { children: ReactNode }) {
   const { bridge, connection, send, error } = useRemoteHosts()
-  const [managedGeneration, setManagedGeneration] = useState<number>()
+  const [managed, setManaged] = useState<{ id: string; generation: number }>()
   const [dismissedLogin, setDismissedLogin] = useState<number>()
   const t = useTranslation()
   if (!bridge || connection?.activeId === 'local') return children
@@ -47,7 +47,7 @@ export function RemoteHostBoundary({ children }: { children: ReactNode }) {
     ? <p role="alert">{t(remoteErrors[error])}</p>
     : <LoadingState label={t('app.launching')} />
   const { activeId: id, generation, hello } = connection
-  const manage = managedGeneration === generation
+  const manage = managed?.id === id && (managed.generation === generation || connection.error === 'offline')
   const login = connection.loginPanel !== undefined && connection.loginPanel !== dismissedLogin
   const profile = connection.profiles.find(item => item.id === id)
   return (
@@ -60,7 +60,7 @@ export function RemoteHostBoundary({ children }: { children: ReactNode }) {
         </div>
         <Button size="sm" variant="ghost" onClick={() => {
           setDismissedLogin(connection.loginPanel)
-          setManagedGeneration(manage || login ? undefined : generation)
+          setManaged(manage || login ? undefined : { id, generation })
         }}>
           {t(manage || login ? 'remoteHost.workspace' : 'remoteHost.manage')}
         </Button>

@@ -9,6 +9,7 @@ type Candidate = {
   version?: string
   previous?: string
   replacing?: boolean
+  receipt?: { current: string; previous: string }
 }
 
 function version(value: unknown): value is string {
@@ -38,14 +39,13 @@ export class RemoteSkillTransfer {
 
   list(names: string[]) {
     if (this.busy) throw new RemoteHostFault('failed')
-    const previous = new Map(Array.from(this.candidates.values(), candidate => [candidate.choice.name, candidate]))
+    const receipts = new Map(Array.from(this.candidates.values(), candidate => [candidate.choice.name, candidate.receipt]))
     this.candidates.clear()
     return names.map(name => {
       const id = randomUUID()
-      const saved = previous.get(name)
-      const candidate: Candidate = saved?.choice.status === 'added' && saved.previous
-        ? { ...saved, choice: { ...saved.choice, id } }
-        : { choice: { id, name, status: 'ready' } }
+      const receipt = receipts.get(name)
+      const candidate: Candidate = { receipt, choice: { id, name, status: 'ready' } }
+      if (receipt) candidate.choice.rollback = true
       this.candidates.set(id, candidate)
       return candidate.choice
     })
@@ -74,8 +74,8 @@ export class RemoteSkillTransfer {
       return choice
     }
     if (this.busy || (action === 'replace' && choice.status !== 'conflict') ||
-        (action === 'rollback' && !choice.rollback) ||
-        (action === 'upload' && (choice.rollback || (choice.status !== 'ready' && choice.status !== 'failed')))) {
+        (action === 'rollback' && !candidate.receipt) ||
+        (action === 'upload' && choice.status !== 'ready' && (choice.status !== 'failed' || candidate.receipt))) {
       throw new RemoteHostFault('failed')
     }
     const controller = new AbortController()
@@ -85,6 +85,8 @@ export class RemoteSkillTransfer {
       if (action === 'rollback') {
         await this.rollback(candidate, signal)
       } else {
+        candidate.receipt = undefined
+        choice.rollback = false
         if (action === 'replace') candidate.replacing = true
         await this.upload(candidate, signal)
       }
@@ -138,7 +140,8 @@ export class RemoteSkillTransfer {
         (!replace || result.previous === replace) ? result.previous : undefined
       choice.status = 'added'
       choice.rollback = Boolean(previous)
-      candidate.previous = previous
+      candidate.receipt = previous ? { current: incoming, previous } : undefined
+      candidate.previous = undefined
       candidate.replacing = false
     } else {
       choice.status = result.status === 'unsupported' ? 'unsupported' : 'failed'
@@ -146,7 +149,8 @@ export class RemoteSkillTransfer {
   }
 
   private async rollback(candidate: Candidate, signal: AbortSignal) {
-    const { choice, previous, version: current } = candidate
+    const { choice } = candidate
+    const { current, previous } = candidate.receipt!
     const item = {
       kind: 'skill', name: choice.name,
       data: { action: 'rollback', confirmed: true, version: previous, replace: current },
@@ -158,6 +162,7 @@ export class RemoteSkillTransfer {
     if (result.status === 'conflict') choice.status = 'changed'
     else if (result.status === 'added' && result.version === previous) choice.status = 'restored'
     else throw new RemoteHostFault('failed')
+    candidate.receipt = undefined
     choice.rollback = false
   }
 }

@@ -62,6 +62,55 @@ it('recovers a verified replacement receipt on a new connection and waits for ex
   ])
 })
 
+it('exports a fresh selection of the same skill, confirms each replacement and restores only its immediate predecessor', async () => {
+  const next = 'c'.repeat(64)
+  let source = current
+  const exportSkill = vi.fn(async () => ({ items: [{ ...item, data: { ...item.data, version: source } }] }))
+  const remote = vi.fn()
+    .mockResolvedValueOnce({ status: 'conflict', version: previous })
+    .mockResolvedValueOnce({ status: 'ready', next: 0 })
+    .mockResolvedValueOnce({ status: 'added', version: current, previous })
+    .mockResolvedValueOnce({ status: 'conflict', version: current })
+    .mockResolvedValueOnce({ status: 'ready', next: 0 })
+    .mockResolvedValueOnce({ status: 'added', version: next, previous: current })
+    .mockResolvedValueOnce({ status: 'ready' })
+    .mockResolvedValueOnce({ status: 'added', version: current })
+  const transfer = new RemoteSkillTransfer(exportSkill, remote, new AbortController().signal)
+  const first = transfer.list(['example'])[0]!
+  expect((await transfer.run(first.id, 'upload')).status).toBe('conflict')
+  expect(await transfer.run(first.id, 'replace')).toMatchObject({ status: 'added', rollback: true })
+  source = next
+  const second = transfer.list(['example'])[0]!
+  expect(second.id).not.toBe(first.id)
+  await expect(transfer.run(first.id, 'rollback')).rejects.toThrow()
+  await expect(transfer.run(second.id, 'replace')).rejects.toThrow()
+  expect(await transfer.run(second.id, 'upload')).toMatchObject({
+    status: 'conflict', localVersion: next.slice(0, 12), remoteVersion: current.slice(0, 12),
+  })
+  expect(remote.mock.calls[3]![1].data).toEqual({ ...item.data, version: next })
+  expect(exportSkill).toHaveBeenCalledTimes(3)
+  await expect(transfer.run(second.id, 'rollback')).rejects.toThrow()
+  expect(await transfer.run(second.id, 'replace')).toMatchObject({ status: 'added', rollback: true })
+  expect(remote.mock.calls[5]![1].data).toEqual({ ...item.data, version: next, replace: current })
+  expect((await transfer.run(second.id, 'rollback')).status).toBe('restored')
+  expect(remote.mock.calls[7]![1].data).toEqual({ action: 'rollback', confirmed: true, version: current, replace: next })
+  await expect(transfer.run(second.id, 'rollback')).rejects.toThrow()
+})
+
+it('keeps rollback available on reselection but refuses to overwrite a remote edit', async () => {
+  const remote = vi.fn()
+    .mockResolvedValueOnce({ status: 'added', version: current, previous })
+    .mockResolvedValueOnce({ status: 'conflict', version: 'c'.repeat(64) })
+  const transfer = new RemoteSkillTransfer(local, remote, new AbortController().signal)
+  await transfer.run(transfer.list(['example'])[0]!.id, 'upload')
+  const fresh = transfer.list(['example'])[0]!
+  expect(fresh).toMatchObject({ status: 'ready', rollback: true })
+  expect(await transfer.run(fresh.id, 'rollback')).toMatchObject({ status: 'changed', rollback: false })
+  expect(remote.mock.calls[1]![1].data).toEqual({ action: 'rollback', confirmed: true, version: previous, replace: current })
+  expect(remote.mock.calls.map(call => call[0])).toEqual(['/sync/preview', '/sync/preview'])
+  await expect(transfer.run(fresh.id, 'rollback')).rejects.toThrow()
+})
+
 it.each([undefined, current, 'invalid'])('does not offer rollback for an unusable receipt: %s', async receipt => {
   const remote = async () => ({ status: 'added', version: current, previous: receipt })
   const transfer = new RemoteSkillTransfer(local, remote, new AbortController().signal)

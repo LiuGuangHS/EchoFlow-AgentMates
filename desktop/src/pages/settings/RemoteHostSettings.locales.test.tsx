@@ -20,7 +20,7 @@ afterEach(() => {
   delete window.desktopHost
 })
 
-it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders the restricted IM workflow in %s', async locale => {
+function setup(locale: keyof typeof dictionaries) {
   useSettingsStore.setState({ locale })
   const labels = dictionaries[locale]
   const connection: RemoteConnection = {
@@ -43,6 +43,11 @@ it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders the restricted IM w
     remoteHosts: { request, onChange: async handler => { change = handler; return () => {} } },
   }
   render(<RemoteHostSettings />)
+  return { request, connection, labels, change: (next: RemoteConnection) => change(next) }
+}
+
+it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders the restricted IM workflow in %s', async locale => {
+  const { request, connection, labels, change } = setup(locale)
   expect(await screen.findByText(labels['remoteHost.loadIm'])).toBeVisible()
   const status = screen.getByRole('button', { name: labels['trace.status'] })
   const apply = screen.getByRole('button', { name: labels['remoteHost.selectIm'] })
@@ -67,4 +72,33 @@ it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders the restricted IM w
   act(() => change({ ...connection, revision: 2, hello: { ...hello, capabilities: { ...hello.capabilities, im: false } } }))
   expect(apply).not.toBeInTheDocument()
   expect(slack).not.toBeInTheDocument()
+})
+
+it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders pairing guidance, partial results and both skill actions in %s', async locale => {
+  const { request, connection, labels, change } = setup(locale)
+  await screen.findByText(labels['remoteHost.pairHint'])
+  const hello = connection.hello!
+  const granted = { ...connection, revision: 2, hello: {
+    ...hello, capabilities: { ...hello.capabilities, settings: true, extensions: true },
+  } }
+  act(() => change(granted))
+  request.mockResolvedValueOnce({
+    connection: granted,
+    choices: [
+      { kind: 'settings', name: 'preferences', id: 'settings', status: 'matched' },
+      { kind: 'provider', name: 'Unknown', id: 'unknown', status: 'unknown', sameName: true },
+      { kind: 'skill', name: 'Skipped', id: 'skipped', status: 'skipped' },
+    ],
+    skills: [{ name: 'Update', id: 'update', status: 'ready', rollback: true }],
+  })
+  fireEvent.click(screen.getByRole('button', { name: labels['common.select'] }))
+  expect(await screen.findByText(labels['remoteHost.syncReview'])).toBeVisible()
+  for (const key of ['remoteHost.syncMatched', 'remoteHost.syncUnknown', 'remoteHost.syncConflict', 'remoteHost.syncSkipped'] as const) {
+    expect(screen.getByText(labels[key])).toBeVisible()
+  }
+  expect(screen.getByRole('button', { name: labels['remoteHost.skillRollback'] })).toBeEnabled()
+  const upload = screen.getByRole('button', { name: labels['remoteHost.skillUpload'] })
+  expect(upload).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Update' }))
+  expect(upload).toBeEnabled()
 })
