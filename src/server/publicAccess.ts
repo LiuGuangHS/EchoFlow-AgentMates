@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
 import { getEchoFlowInternalDir } from '../utils/echoFlowConfigRoot.js'
 import path from 'node:path'
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun'
 import { isLocalAccessAuthorized } from './localAccessAuth.js'
 import { isRemoteHostRoute } from './api/remoteHost.js'
+import { SYNC_APPLY_PATH, SYNC_ATTEMPT_HEADER, SYNC_NOT_EXECUTED_HEADER } from './publicAccessSync.js'
 import { isMobileUpdateRoute } from './api/mobileUpdate.js'
 import { browserWorkspacePath } from './api/sessionWorkspaceBrowser.js'
 import { setResponseHeaders } from './middleware/responseHeaders.js'
@@ -169,6 +170,7 @@ export class PublicAccessServer {
   private gatewayId: string | null = null
   private originGeneration = 0
   private stored: Stored = { version: 1, devices: [] }
+  private pendingRevocations: Array<Omit<Device, 'tokenHash'> & { revocationPending: true }> = []
   private loaded = false
   private pairing: { hash: string, expiresAt: number } | null = null
   private pending = new Map<string, Pending>()
@@ -198,8 +200,14 @@ export class PublicAccessServer {
   private persist() {
     mkdirSync(path.dirname(this.storePath), { recursive: true, mode: 0o700 })
     const temporary = `${this.storePath}.${secret()}.tmp`
-    writeFileSync(temporary, JSON.stringify(this.stored), { mode: 0o600 })
-    renameSync(temporary, this.storePath)
+    try {
+      writeFileSync(temporary, JSON.stringify(this.stored), { mode: 0o600, flag: 'wx' })
+      renameSync(temporary, this.storePath)
+      this.pendingRevocations = []
+    } catch (error) {
+      try { unlinkSync(temporary) } catch {}
+      throw error
+    }
   }
 
   status() {
@@ -210,17 +218,21 @@ export class PublicAccessServer {
       publicUrl: this.publicUrl,
       gatewayId: this.gatewayId,
       pending: [...this.pending.values()].filter(p => p.status === 'pending').map(({ id, name }) => ({ id, name })),
-      devices: this.stored.devices.map(({ id, name, createdAt, expiresAt }) => {
-        const signal = this.deviceRequests.get(id)?.signal
-        return { id, name, createdAt, expiresAt,
-          ...(signal && this.deps.browserSessions?.settingsGrant(signal) && { browserSettings: true }) }
-      }),
+      devices: [
+        ...this.stored.devices.map(({ id, name, createdAt, expiresAt }) => {
+          const signal = this.deviceRequests.get(id)?.signal
+          return { id, name, createdAt, expiresAt,
+            ...(signal && this.deps.browserSessions?.settingsGrant(signal) && { browserSettings: true }) }
+        }),
+        ...this.pendingRevocations,
+      ],
     }
   }
 
   private prune() {
     for (const [key, rate] of this.rates) if (this.now() - rate.start >= 60_000) this.rates.delete(key)
     for (const [id, p] of this.pending) if (p.expiresAt <= this.now()) this.pending.delete(id)
+    this.pendingRevocations = this.pendingRevocations.filter(device => device.expiresAt > this.now())
     const before = this.stored.devices
     this.stored.devices = before.filter(d => d.expiresAt > this.now())
     for (const device of before) if (!this.stored.devices.includes(device)) this.terminateDevice(device.id)
@@ -469,10 +481,17 @@ export class PublicAccessServer {
         return json(this.status())
       }
       if (route === 'revoke' && request.method === 'POST') {
-        this.stored.devices = this.stored.devices.filter(d => d.id !== id)
-        this.persist()
-        if (id) this.terminateDevice(id)
-        this.prune()
+        const device = this.stored.devices.find(item => item.id === id)
+        if (device) {
+          const { name, createdAt, expiresAt } = device
+          this.pendingRevocations.push({ id, name, createdAt, expiresAt, revocationPending: true })
+          this.stored.devices = this.stored.devices.filter(item => item.id !== id)
+          this.terminateDevice(id)
+          this.prune()
+        }
+        try { this.persist() } catch {
+          return json({ error: 'Revocation not saved. Check the device store and retry before restarting.' }, 503)
+        }
         return json(this.status())
       }
       if (['approve', 'reject'].includes(route) && request.method === 'POST') {
@@ -559,7 +578,16 @@ export class PublicAccessServer {
           try { patch = await request.clone().json() } catch { return json({ error: 'Invalid JSON body' }, 400) }
           if (!remoteComputerUseConsentPatch(patch)) return json({ error: 'Only global Computer Use consent can be changed remotely' }, 403)
         }
-        if (!this.rate(`api:${device.id}`, 1200)) return json({ error: 'Too many requests' }, 429)
+        if (!this.rate(`api:${device.id}`, 1200)) {
+          const response = json({ error: 'Too many requests' }, 429)
+          if (url.pathname === SYNC_APPLY_PATH && request.method === 'POST' && request.headers.has('Authorization')) {
+            const attempt = request.headers.get(SYNC_ATTEMPT_HEADER)
+            if (attempt && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(attempt)) {
+              response.headers.set(SYNC_NOT_EXECUTED_HEADER, attempt)
+            }
+          }
+          return response
+        }
         if (url.pathname.startsWith('/ws/')) {
           const upgraded = server.upgrade(request, { data: { sessionId: url.pathname.split('/').pop()!, connectedAt: this.now(), channel: 'client', clientKind: 'full', sdkToken: null, serverPort: this.deps.serverPort(), serverHost: '127.0.0.1', remoteDeviceId: device.id, mediaRefs: url.searchParams.get('media') === 'ref', resume: parseResumeRequest(url.searchParams) } })
           return upgraded ? undefined : json({ error: 'Upgrade failed' }, 400)

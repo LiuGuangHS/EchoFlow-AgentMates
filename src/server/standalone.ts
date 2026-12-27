@@ -81,6 +81,9 @@ async function control<Result = Status>(connection: Connection, action: string, 
     signal: AbortSignal.timeout(5000),
   })
   if (!response.ok) {
+    if (action === 'revoke' && response.status === 503) {
+      throw new CommandError('Revocation not saved. Check the device store and retry before restarting.')
+    }
     if (action === 'grants' && response.status === 403) {
       throw new CommandError('Access denied. Check the local service and connect the paired desktop before changing permissions.')
     }

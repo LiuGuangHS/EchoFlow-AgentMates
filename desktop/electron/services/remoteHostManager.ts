@@ -6,7 +6,7 @@ import {
   type RemoteHostResult, type RemoteImRequest, type RemoteImStatus, type RemoteSyncChoice,
 } from '../../src/lib/desktopHost/remoteHosts'
 import { RemoteHostProfiles, isNativeToken } from './remoteHostProfiles'
-import { RemoteHostFault, hostRequest, negotiateHost, type HostCredential, type HostFetch } from './remoteHostConnection'
+import { RemoteHostFault, RemoteSyncNotExecuted, hostRequest, negotiateHost, type HostCredential, type HostFetch } from './remoteHostConnection'
 import { relayRemoteLogin, type ManualLogin } from './remoteHostLogin'
 import { RemoteSkillTransfer } from './remoteSkillTransfer'
 import { RemoteMcpTransfer } from './remoteMcpTransfer'
@@ -456,7 +456,13 @@ export class RemoteHostManager {
         if (connection.hello.expiresAt <= Date.now()) throw new RemoteHostFault('expired')
         this.storage(store => store.recordSync(key, 'unknown'))
         choice.status = 'unknown'
-        const { status } = await this.operation(connection, '/sync/apply', item, signal)
+        const { status } = await this.operation(connection, '/sync/apply', item, signal).catch(error => {
+          if (error instanceof RemoteSyncNotExecuted && !signal.aborted) {
+            this.storage(store => store.recordSync(key, undefined))
+            choice.status = 'failed'
+          }
+          throw error
+        })
         signal.throwIfAborted()
         if (status !== 'added' && status !== 'conflict' && status !== 'unsupported' && status !== 'failed') break
         choice.status = status

@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { readRemotePairLink } from '../../desktop/src/lib/desktopHost/remoteHosts.js'
@@ -50,6 +50,7 @@ test('standalone CLI and direct entry share the authenticated gateway and device
       child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
     ])
     expect(code, errors).toBe(expected)
+    if (expected) expect(output + errors).not.toContain('#pair=')
     return expected ? errors : output.trim()
   }
   function launch(entry: string[]) {
@@ -196,6 +197,19 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     expect((await im()).status).toBe(403)
     expect((await select()).status).toBe(403)
     expect((await reconnect()).status).toBe(403)
+    const devices = join(getEchoFlowInternalDir(directory), 'public-access-devices.json')
+    renameSync(devices, devices + '.backup')
+    mkdirSync(devices)
+    try {
+      const failure = await invoke(['rotate', device.deviceId], 1)
+      expect(failure).toContain('retry before restarting')
+      expect(await session(device.token)).toEqual({ authenticated: false })
+      expect(await grants()).toEqual({ devices: [] })
+      expect(JSON.parse(await invoke(['status'])).devices).toMatchObject([{ id: device.deviceId, revocationPending: true }])
+    } finally {
+      rmdirSync(devices)
+      renameSync(devices + '.backup', devices)
+    }
     const rotated = readRemotePairLink(await invoke(['rotate', device.deviceId]))!
     expect(await session(device.token)).toEqual({ authenticated: false })
     const second = await approve(rotated.secret)
@@ -205,6 +219,7 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     expect(await invoke(['status'], 1)).toContain('No active')
     service = launch(direct)
     await service.link()
+    expect(await session(device.token)).toEqual({ authenticated: false })
     expect(await session(second.token)).toEqual({ authenticated: false })
     expect(await service.stop('SIGTERM')).toBe(0)
     expect(sandbox.detectUserStateMutations()).toEqual([])

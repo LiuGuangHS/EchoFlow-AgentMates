@@ -4,7 +4,7 @@ import { handleMobilePushApi } from './api/mobilePush.js'
 import { MobilePushService } from './services/mobilePushService.js'
 import { addressNotice, recoverHostAddress } from '../../mobile/src/state/hostAddress'
 import { HostRepository } from '../../mobile/src/state/storage'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createResumableSocketHandler } from './ws/resumableStreams.js'
@@ -80,6 +80,73 @@ function fixture(
   })
   return { service, storePath, base, control, remote, pair, pairNative, native, messages, advance: (ms: number) => { clock += ms } }
 }
+
+test('failed revocation closes access immediately and keeps the device available for a durable retry', async () => {
+  const signals = new Map<string, AbortSignal>()
+  const ended: string[] = []
+  const host = fixture(async (_request, _url, context) => {
+    signals.set(context!.remoteDeviceId!, context!.remoteHostAccess!.signal)
+    return Response.json({ ok: true })
+  }, undefined, {}, { websocket: { message() {} }, terminateDeviceStreams: id => ended.push(id) })
+  const { claim } = await host.pairNative()
+  const other = (await host.pairNative()).claim
+  const connect = (token: string) => host.native('/api/remote-host', token)
+  for (const device of [claim, other]) expect((await connect(device.token)).ok).toBe(true)
+  const revoke = () => host.control('revoke', { id: claim.deviceId })
+  const backup = host.storePath + '.backup'
+  renameSync(host.storePath, backup)
+  mkdirSync(host.storePath)
+  try {
+    expect((await revoke()).ok).toBe(false)
+    expect(signals.get(claim.deviceId)?.aborted).toBe(true)
+    expect(ended).toEqual([claim.deviceId])
+    expect(host.service.isDeviceActive(claim.deviceId)).toBe(false)
+    expect(host.service.isDevicePaired(claim.deviceId)).toBe(false)
+    expect((await connect(claim.token)).status).toBe(401)
+    expect(signals.get(other.deviceId)?.aborted).toBe(false)
+    expect((await connect(other.token)).ok).toBe(true)
+    expect((await revoke()).ok).toBe(false)
+    expect(host.service.status().devices).toContainEqual(expect.objectContaining({ id: claim.deviceId, revocationPending: true }))
+  } finally {
+    rmdirSync(host.storePath)
+    renameSync(backup, host.storePath)
+  }
+  expect(readdirSync(path.dirname(host.storePath))).toEqual(['devices.json'])
+  expect((await revoke()).ok).toBe(true)
+  expect(host.service.status().devices.map(device => device.id)).toEqual([other.deviceId])
+  expect(JSON.parse(readFileSync(host.storePath, 'utf8')).devices).toEqual([expect.objectContaining({ id: other.deviceId })])
+})
+
+test('only the gateway limiting a native sync apply before dispatch confirms the matching attempt', async () => {
+  let submitted = 0
+  const host = fixture(async (_request, url) => {
+    if (url.pathname.endsWith('/apply')) {
+      submitted++
+      return Response.json({ error: 'Too many requests' }, { status: 429 })
+    }
+    return new Response(null)
+  })
+  const { token } = (await host.pairNative()).claim
+  const attempt = 'ab3d15bd-c52f-409c-83fc-6366845f2056'
+  const receipt = 'X-EchoFlow-Sync-Not-Executed'
+  const send = (step: string, id = attempt) => host.native('/api/remote-host/sync/' + step, token, {
+    method: 'POST', headers: { 'X-EchoFlow-Sync-Attempt': id }, body: '{}',
+  })
+  const downstream = await send('apply')
+  expect(downstream.status).toBe(429)
+  expect(downstream.headers.has(receipt)).toBe(false)
+  const read = new Request(host.base + '/api/remote-host', { headers: { Authorization: 'Bearer ' + token } })
+  for (let count = 1; count < 1200; count++) await host.service.fetch(read, { upgrade: () => false })
+  const limited = await send('apply')
+  expect(limited.status).toBe(429)
+  expect(submitted).toBe(1)
+  expect(limited.headers.get(receipt)).toBe(attempt)
+  expect((await send('preview')).headers.has(receipt)).toBe(false)
+  expect((await send('apply', 'invalid')).headers.has(receipt)).toBe(false)
+  host.advance(60_000)
+  expect((await send('apply')).headers.has(receipt)).toBe(false)
+  expect(submitted).toBe(2)
+})
 
 test('only an explicitly granted device can toggle the locally selected browser until revocation', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'browser-grants-'))

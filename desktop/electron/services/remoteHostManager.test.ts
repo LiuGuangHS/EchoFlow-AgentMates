@@ -1008,6 +1008,55 @@ describe('paired workspace lifecycle', () => {
     expect(writes).toHaveBeenCalledOnce()
   })
 
+  it.each(['gateway', 'proxy', 'stale', 'wrong-status', 'storage'])('requires a current pre-dispatch receipt to retry a limited sync: %s', async reason => {
+    const dir = directory()
+    let blocked = false
+    const store = new RemoteHostProfiles(dir, cipher, (from, to) => {
+      if (blocked) throw new Error('disk unavailable')
+      renameSync(from, to)
+    })
+    const items = ['first', 'limited', 'later'].map(name => ({ kind: 'provider', name, data: { name } }))
+    const attempts: Array<string | null> = []
+    const submitted: string[] = []
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) return Response.json({ items })
+      if (url.endsWith('/api/providers')) return Response.json({ providers: [{ name: 'first' }] })
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      const attempt = new Headers(init.headers).get('X-EchoFlow-Sync-Attempt')
+      attempts.push(attempt)
+      submitted.push(JSON.parse(String(init.body)).name)
+      if (attempts.length !== 2) return Response.json({ status: 'added' })
+      blocked = reason === 'storage'
+      const receipt = reason === 'stale' ? attempts[0] : attempt
+      return Response.json({ error: 'Too many requests' }, {
+        status: reason === 'wrong-status' ? 503 : 429,
+        headers: reason === 'proxy' || !receipt ? {} : { 'X-EchoFlow-Sync-Not-Executed': receipt },
+      })
+    }, store)
+    await host.select(store.pair(record('a'), native('a')))
+    const preview = async () => (await host.manager.request({ ...host.target(), action: 'preview' })).choices!
+    const apply = (selection: string[]) => host.manager.request({ ...host.target(), action: 'apply', selection })
+    const selection = (await preview()).map(choice => choice.id)
+    const batch = await apply(selection)
+    blocked = false
+    const retry = reason === 'gateway'
+    expect(batch.choices?.map(choice => choice.status)).toEqual(['added', retry ? 'failed' : 'unknown', 'skipped'])
+    expect(batch.error).toBe(reason === 'storage' ? 'storage' : reason === 'wrong-status' ? 'offline' : 'failed')
+    expect((await apply([selection[1]!])).error).toBe('failed')
+    expect(submitted).toEqual(['first', 'limited'])
+    expect(attempts[0]).toBeTruthy()
+    expect(attempts[1]).not.toBe(attempts[0])
+    const reopened = new RemoteHostProfiles(dir, cipher)
+    expect(Object.values(reopened.get(host.manager.activeId)!.syncResults!)).toEqual(retry ? ['added'] : ['added', 'unknown'])
+    const next = await preview()
+    expect(next.map(choice => choice.status)).toEqual(['added', retry ? 'ready' : 'unknown', 'ready'])
+    const result = await apply([next[1]!.id])
+    if (retry) expect(result.choices?.[0]?.status).toBe('added')
+    else expect(result.error).toBe('failed')
+    expect(submitted).toEqual(retry ? ['first', 'limited', 'limited'] : ['first', 'limited'])
+  })
+
   it('distinguishes explicit rejection and a failed preflight from an unacknowledged write', async () => {
     const items = ['rejected', 'preflight', 'later'].map(name => ({ kind: 'provider', name, data: { name } }))
     const writes: string[] = []
@@ -1029,19 +1078,21 @@ describe('paired workspace lifecycle', () => {
     expect((await host.manager.request({ ...host.target(), action: 'preview' })).choices?.every(choice => choice.status === 'ready')).toBe(true)
   })
 
-  it('cancels only the active batch and ignores a late write response', async () => {
+  it.each(['added', 'limited'])('cancels only the active batch and ignores a late write response: %s', async reply => {
     const items = ['first', 'second'].map(name => ({ kind: 'provider', name, data: { name } }))
     let start!: () => void
     const started = new Promise<void>(resolve => { start = resolve })
     let finish!: (response: Response) => void
     const writes = vi.fn()
-    const host = fixture(async url => {
+    let attempt: string | null = null
+    const host = fixture(async (url, init) => {
       if (url.endsWith('/remote-host')) return Response.json(hello('a'))
       if (url.endsWith('/sync/export')) return Response.json({ items })
       if (url.endsWith('/api/providers')) return Response.json({ providers: [] })
       if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
       if (writes.mock.calls.length) return Response.json({ status: 'added' })
       writes()
+      attempt = new Headers(init.headers).get('X-EchoFlow-Sync-Attempt')
       start()
       return new Promise(resolve => { finish = resolve })
     })
@@ -1053,7 +1104,10 @@ describe('paired workspace lifecycle', () => {
     const cancel = (candidate: string) => host.manager.request({ ...host.target(), action: 'cancelSync', candidate })
     expect((await cancel('obsolete')).error).toBe('failed')
     await cancel(selection[0]!)
-    finish(Response.json({ status: 'added' }))
+    expect(attempt).toBeTruthy()
+    finish(reply === 'added' ? Response.json({ status: 'added' }) : new Response(null, {
+      status: 429, headers: { 'X-EchoFlow-Sync-Not-Executed': attempt! },
+    }))
     const result = await pending
     expect(result.cancelled).toBe(true)
     expect(result.choices?.map(choice => choice.status)).toEqual(['unknown', 'skipped'])

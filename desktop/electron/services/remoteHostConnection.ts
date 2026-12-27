@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { SYNC_APPLY_PATH, SYNC_ATTEMPT_HEADER, SYNC_NOT_EXECUTED_HEADER } from '../../../src/server/publicAccessSync'
 import {
   REMOTE_HOST_HEADER, REMOTE_HOST_PROTOCOL, REMOTE_PROTOCOL_HEADER, type RemoteHostHello,
 } from '../../../src/server/services/remoteHostProtocol'
@@ -5,6 +7,10 @@ import { validRemoteId, type RemoteError } from '../../src/lib/desktopHost/remot
 
 export class RemoteHostFault extends Error {
   constructor(readonly code: RemoteError, readonly status?: number) { super(code) }
+}
+
+export class RemoteSyncNotExecuted extends RemoteHostFault {
+  constructor() { super('failed', 429) }
 }
 
 export type HostFetch = (url: string, options: RequestInit) => Promise<Response>
@@ -55,6 +61,8 @@ export async function hostRequest(
     }
   }
   if (input !== undefined) headers['Content-Type'] = 'application/json'
+  const attempt = credential && path === SYNC_APPLY_PATH && input !== undefined ? randomUUID() : undefined
+  if (attempt) headers[SYNC_ATTEMPT_HEADER] = attempt
   try {
     const response = await transport(baseUrl + path, {
       method: input === undefined ? 'GET' : 'POST', signal, headers, redirect: 'error',
@@ -62,6 +70,10 @@ export async function hostRequest(
     })
     if (!response.ok) {
       await response.body?.cancel()
+      if (attempt && response.status === 429 && response.headers.get(SYNC_NOT_EXECUTED_HEADER) === attempt) {
+        signal.throwIfAborted()
+        throw new RemoteSyncNotExecuted()
+      }
       if (response.status === 401) throw new RemoteHostFault('expired')
       if ([404, 409, 426].includes(response.status)) throw new RemoteHostFault('incompatible')
       throw new RemoteHostFault(response.status >= 500 ? 'offline' : 'failed', response.status)
