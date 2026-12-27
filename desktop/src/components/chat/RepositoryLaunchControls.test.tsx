@@ -497,15 +497,73 @@ describe('RepositoryLaunchControls', () => {
   it('keeps keyboard branch selection working from the search field', async () => {
     const onBranchChange = vi.fn()
     renderControls({ onBranchChange })
-    await openBranchView()
+    const listbox = await openBranchView()
 
     const input = await screen.findByPlaceholderText('Search branches')
+    const feature = within(listbox).getByRole('option', { name: /feature\/h5/ })
+    await waitFor(() => expect(input).toHaveFocus())
+    expect(input).toHaveAttribute('aria-controls', listbox.id)
     fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(input).toHaveAttribute('aria-activedescendant', feature.id)
     fireEvent.keyDown(input, { key: 'Enter' })
 
     await waitFor(() => {
       expect(onBranchChange).toHaveBeenCalledWith('feature/h5')
     })
+  })
+
+  it('keeps the launch branch automatic when Enter confirms a Chinese search candidate', async () => {
+    const onBranchChange = vi.fn()
+    const onBranchAutomaticChange = vi.fn()
+    const candidate = { ...okRepositoryContext.branches[1], name: 'feature/中文' }
+    apiMocks.getRepositoryContext.mockResolvedValue({
+      ...okRepositoryContext,
+      branches: [...okRepositoryContext.branches, candidate],
+    })
+    renderControls({ branchAutomatic: true, onBranchChange, onBranchAutomaticChange })
+    const listbox = await openBranchView()
+    const input = screen.getByPlaceholderText('Search branches')
+
+    fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: 'zhongwen' } })
+    expect(input).not.toHaveAttribute('aria-activedescendant')
+    fireEvent.change(input, { target: { value: '中文' } })
+    const confirmationAllowed = fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onBranchChange).not.toHaveBeenCalled()
+    expect(confirmationAllowed).toBe(true)
+    fireEvent.compositionEnd(input, { data: '中文' })
+    // Safari can report the confirming key after compositionend.
+    expect(fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })).toBe(true)
+    expect(onBranchChange).not.toHaveBeenCalled()
+    expect(onBranchAutomaticChange).not.toHaveBeenCalledWith(false)
+    expect(screen.getByRole('combobox', { name: 'Search branches' })).toBe(input)
+    expect(input).toHaveAttribute('aria-expanded', 'true')
+    expect(input).toHaveValue('中文')
+    expect(input).toHaveAttribute('aria-activedescendant', within(listbox).getByRole('option').id)
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onBranchChange).toHaveBeenCalledTimes(1)
+    expect(onBranchChange).toHaveBeenCalledWith(candidate.name)
+    expect(onBranchAutomaticChange).toHaveBeenLastCalledWith(false)
+  })
+
+  it('leaves IME navigation, confirmation and cancellation to the mobile branch search', async () => {
+    viewportMocks.isMobile = true
+    const onBranchChange = vi.fn()
+    renderControls({ onBranchChange })
+    const listbox = await openBranchView()
+    const input = screen.getByPlaceholderText('Search branches')
+    const current = within(listbox).getByRole('option', { name: /^main/ })
+
+    for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'Escape']) {
+      expect(fireEvent.keyDown(input, { key, isComposing: true })).toBe(true)
+      expect(input).toHaveAttribute('aria-activedescendant', current.id)
+    }
+    expect(onBranchChange).not.toHaveBeenCalled()
+    expect(listbox).toBeInTheDocument()
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('uses the desktop dropdown, not the mobile sheet, on a wide viewport', async () => {

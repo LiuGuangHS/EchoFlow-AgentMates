@@ -11,7 +11,6 @@ import {
   GitBranch,
   GitFork,
   Plus,
-  Search,
 } from 'lucide-react'
 import {
   sessionsApi,
@@ -35,6 +34,7 @@ import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { Spinner } from '@/components/ui/Spinner'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
+import { SearchField } from '@/components/ui/SearchField'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 
 type Props = {
@@ -221,6 +221,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   const pillRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
+  const branchComposingRef = useRef(false)
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
   /** Read after an await to tell whether the directory moved on under us. */
   const latestWorkDirRef = useRef(workDir)
@@ -252,7 +253,6 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     branch: string
     context: RepositoryContextResult
   } | null>(null)
-  const searchInputId = useId()
   const listboxId = useId()
   const menuId = useId()
   // The cards show a title and a sentence of description. Pointing the
@@ -475,6 +475,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }, [menuOpen, view, updateMenuPos])
 
   useEffect(() => {
+    branchComposingRef.current = false
     if (!menuOpen || view !== 'branch') return
     requestAnimationFrame(() => searchRef.current?.focus())
   }, [menuOpen, view])
@@ -658,6 +659,11 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }
 
   const handleBranchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (branchComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+      // Escape cancels the IME candidate before it can dismiss the menu or sheet.
+      if (event.key === 'Escape') event.stopPropagation()
+      return
+    }
     if (event.key === 'ArrowDown') {
       event.preventDefault()
       setSelectedIndex((prev) => Math.min(prev + 1, Math.max(filteredBranches.length - 1, 0)))
@@ -902,23 +908,24 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     </form>
   )
 
-  // The menu-search row: a bare field on the menu, set off by the hairline its
-  // host draws under it — not a boxed input inside a box.
   const branchSearch = (
-    <div className="flex h-8 items-center gap-2 px-2">
-      <Search size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-      <input
-        id={searchInputId}
-        ref={searchRef}
-        value={branchFilter}
-        onChange={(event) => setBranchFilter(event.target.value)}
-        onKeyDown={handleBranchKeyDown}
-        aria-controls={listboxId}
-        aria-activedescendant={filteredBranches[selectedIndex] ? `${listboxId}-option-${selectedIndex}` : undefined}
-        placeholder={t('repoLaunch.searchBranch')}
-        className="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
-      />
-    </div>
+    <SearchField
+      ref={searchRef}
+      size={isMobileBrowser ? 'xl' : 'md'}
+      label={t('repoLaunch.searchBranch')}
+      placeholder={t('repoLaunch.searchBranch')}
+      clearable={false}
+      clearLabel={t('common.clearSearch')}
+      value={branchFilter}
+      onChange={setBranchFilter}
+      onCompositionStart={() => { branchComposingRef.current = true }}
+      onCompositionEnd={() => { branchComposingRef.current = false }}
+      onBlur={() => { branchComposingRef.current = false }}
+      onKeyDown={handleBranchKeyDown}
+      aria-autocomplete="list"
+      controlsId={listboxId}
+      activeDescendantId={filteredBranches[selectedIndex] ? `${listboxId}-option-${selectedIndex}` : undefined}
+    />
   )
 
   // Stands in for the branch row and the two worktree cards while the picked
