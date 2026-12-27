@@ -37,7 +37,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
 
 import * as path from 'node:path'
 import { lstat, mkdir } from 'node:fs/promises'
-import { mobileInstanceId } from '../../utils/desktopBundledCli.js'
+import { isMobileSidecar, mobileInstanceId } from '../../utils/desktopBundledCli.js'
 import * as os from 'node:os'
 import { handleSideQuestionRoute } from './sideQuestions.js'
 import { handlePromptHistory } from './promptHistory.js'
@@ -2001,6 +2001,19 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
     body = (await req.json()) as RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
   } catch {
     throw ApiError.badRequest('Invalid JSON body')
+  }
+
+  if (isMobileSidecar()) {
+    // Phone edits must match the saved prompt. An index fallback could trim a different turn.
+    if (body?.mode !== 'conversation') {
+      throw new ApiError(403, 'Only conversation rewind is available on this phone', 'FORBIDDEN')
+    }
+    if (body.userMessageIndex !== undefined || typeof body.expectedContent !== 'string' || !body.expectedContent.trim()) {
+      throw ApiError.badRequest('Phone edits require a message ID and its original text')
+    }
+    if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+      throw ApiError.badRequest('dryRun must be a boolean')
+    }
   }
 
   if (

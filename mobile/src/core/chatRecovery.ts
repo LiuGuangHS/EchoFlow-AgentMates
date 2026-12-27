@@ -41,7 +41,7 @@ export class ChatRecovery {
     if (this.#disposed) return
     if (
       error instanceof ApiError &&
-      ['NETWORK_ERROR', 'TIMEOUT', 'SYNC_TIMEOUT', 'PAIRING_REQUIRED'].includes(
+      ['NETWORK_ERROR', 'TIMEOUT', 'SYNC_TIMEOUT', 'PAIRING_REQUIRED', 'HISTORY_UNAVAILABLE'].includes(
         error.code ?? ''
       )
     ) {

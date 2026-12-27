@@ -209,6 +209,10 @@ describe('switching permission mode', () => {
     expect(copy.message).toContain('执行任意 Shell 命令')
     expect(copy.message).toContain('目录：/Users/me/project')
     expect(modeConfirmation('bypassPermissions').message).not.toContain('目录：')
+    const local = modeConfirmation('bypassPermissions', '/private/Notes', true)
+    expect(local.message).toContain('此应用')
+    expect(local.message).toContain('目录：/private/Notes')
+    expect(local.message).not.toContain('电脑')
   })
 
   test('auto confirmation warns it is not guaranteed safe', () => {

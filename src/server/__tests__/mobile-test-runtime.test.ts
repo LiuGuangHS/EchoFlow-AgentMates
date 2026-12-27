@@ -1,14 +1,16 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
-import { mkdir, symlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { appendFile, mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
 import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
 import { createMobileRuntimeAccess } from '../localAccessAuth.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import { conversationService } from '../services/conversationService.js'
 import { cronScheduler } from '../services/cronScheduler.js'
 import * as desktop from '../services/desktopCliLauncherService.js'
 import { H5AccessService } from '../services/h5AccessService.js'
 import { ProviderService } from '../services/providerService.js'
+import { sessionService } from '../services/sessionService.js'
 import { startServer, stopServerRuntimeForShutdown } from '../serverRuntime.js'
 
 const original = { ...process.env }
@@ -161,6 +163,9 @@ test('the phone API limits authenticated requests to supported methods and resou
   for (const [method, paths] of Object.entries({
     GET: ['/api/settings/user', '/api/models', '/api/providers/auth-status', '/api/sessions/live-status',
       '/api/sessions/project-history', '/api/sessions/prompt-history', session, session + '/chat/status',
+      '/api/tasks/lists/' + id, '/api/workflows/session-runs/' + id, session + '/trajectory',
+      session + '/background-tasks', session + '/background-tasks/shell-1/output',
+      session + '/subagents/by-tool/call_1?taskId=agent-1', session + '/subagents/by-agent/agent-1',
       session + '/workspace/stat', session + '/workspace/search', session + '/tool-images/call-1/0'],
     POST: ['/api/providers', '/api/providers/' + id + '/activate', '/api/sessions', '/api/sessions/prompt-history', '/api/themes/apply'],
     PUT: ['/api/settings/user', '/api/models/current', '/api/providers/reorder', '/api/providers/' + id],
@@ -172,14 +177,195 @@ test('the phone API limits authenticated requests to supported methods and resou
   for (const path of [
     '/api/providers/settings', '/api/providers/official', '/api/settings/project', '/api/remote-host',
     '/api/filesystem/browse', '/api/sessions/other/messages', '/api/sessions/live-status/messages',
+    '/api/tasks/lists', '/api/tasks/lists/other', '/api/tasks/lists/' + id + '/reset',
+    '/api/workflows/session-runs/other', '/api/workflows/runs/' + id, '/api/permissions/mode/extra',
+    '/api/sessions/other/branch', session + '/branch/extra', session + '/trajectory/snapshots/hash',
+    '/api/sessions/other/rewind', session + '/rewind/extra',
+    session + '/background-tasks/a%2Fb/output', session + '/background-tasks/shell-1/output/extra',
+    session + '/subagents/by-agent/..%2Fother', session + '/subagents/by-tool/call_1/messages',
+    session + '/workspace/diff/extra', session + '/workspace/raw',
     session + '/archive/extra', session + '/workspace/../file', session + '/tool-images/call/1/extra',
   ]) {
     for (const method of ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'])
       expect(rejection(method, path)?.status, path).toBe(404)
   }
   expect(rejection('POST', session + '/messages')?.status).toBe(404)
+  for (const method of ['GET', 'PUT', 'PATCH', 'DELETE'])
+    expect(rejection(method, session + '/rewind')?.status).toBe(404)
+  expect(rejection('POST', '/api/permissions/mode')?.status).toBe(404)
+  expect(rejection('POST', session + '/workspace/diff')?.status).toBe(404)
+  expect(rejection('POST', session + '/background-tasks/shell-1/output')?.status).toBe(404)
+  expect(rejection('POST', session + '/subagents/by-tool/call_1')?.status).toBe(404)
+  expect(rejection('DELETE', '/api/tasks/lists/' + id)?.status).toBe(404)
+  expect(rejection('POST', '/api/workflows/session-runs/' + id)?.status).toBe(404)
   expect(rejection('PATCH', session + '/workspace/file')?.status).toBe(404)
   expect(rejection('DELETE', '/api/providers/reorder')?.status).toBe(404)
+})
+
+test('the phone saves the default permission mode through the dedicated settings route', async () => {
+  const url = base + '/api/permissions/mode'
+  const put = (mode: string) => fetch(url, { method: 'PUT', headers, body: JSON.stringify({ mode }) })
+  expect((await fetch(url, { method: 'PUT' })).status).toBe(401)
+  expect((await put('plan')).status).toBe(200)
+  expect((await put('invalid')).status).toBe(400)
+  const saved = await fetch(url, { headers })
+  expect(await saved.json()).toEqual({ mode: 'plan' })
+})
+
+async function createPhoneSession(rows: object[]) {
+  const created = await fetch(base + '/api/sessions', { method: 'POST', headers, body: '{}' })
+  expect(created.status).toBe(201)
+  const { sessionId } = await created.json() as { sessionId: string }
+  const { filePath } = (await sessionService.findSessionFile(sessionId))!
+  const lines = rows.map(row => JSON.stringify({
+    sessionId, cwd: project, timestamp: new Date().toISOString(), uuid: crypto.randomUUID(), isSidechain: false, ...row,
+  }))
+  await appendFile(filePath, lines.join('\n') + '\n')
+  return { sessionId, session: base + '/api/sessions/' + sessionId, filePath }
+}
+
+async function createPhoneNote() {
+  const firstId = crypto.randomUUID()
+  const targetMessageId = crypto.randomUUID()
+  const replyId = crypto.randomUUID()
+  const input = { file_path: join(project, 'note.txt'), content: 'phone note\n' }
+  await writeFile(input.file_path, input.content)
+  const timestamp = new Date().toISOString()
+  const result = await createPhoneSession([
+    { type: 'user', uuid: firstId, parentUuid: null, message: { role: 'user', content: 'Keep this prompt' } },
+    {
+      type: 'file-history-snapshot', messageId: targetMessageId,
+      snapshot: {
+        messageId: targetMessageId, timestamp,
+        trackedFileBackups: { 'note.txt': { backupFileName: null, version: 1, backupTime: timestamp } },
+      },
+    },
+    { type: 'user', uuid: targetMessageId, parentUuid: firstId, message: { role: 'user', content: 'Write a note' } },
+    {
+      type: 'assistant', uuid: replyId, parentUuid: targetMessageId,
+      message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Write', id: 'write-1', input }] },
+    },
+  ])
+  return { ...result, firstId, targetMessageId, replyId }
+}
+
+test('phone project lists recorded changes without git and reports other git failures', async () => {
+  const { session } = await createPhoneNote()
+  const bin = join(sandbox.home, 'bin')
+  await mkdir(bin)
+  const status = () => fetch(session + '/workspace/status', { headers }).then(response => response.json())
+  const originalPath = process.env.PATH
+  try {
+    process.env.PATH = bin
+    expect(await status()).toMatchObject({
+      state: 'ok', isGitRepo: false,
+      changedFiles: [{ path: 'note.txt', status: 'added', additions: 1, deletions: 0 }],
+    })
+    for (const reader of ['getSessionHistoryRecovery', 'getSessionFileHistorySnapshots'] as const) {
+      const failure = spyOn(sessionService, reader).mockRejectedValueOnce(ApiError.internal('History unavailable'))
+      try {
+        expect((await fetch(session + '/workspace/status', { headers })).status).toBe(500)
+      } finally {
+        failure.mockRestore()
+      }
+    }
+    if (process.platform !== 'win32') {
+      for (const script of ['#!/bin/sh\nexit 1\n', '#!/missing-interpreter\n']) {
+        await writeFile(join(bin, 'git'), script, { mode: 0o700 })
+        expect(await status()).toMatchObject({ state: 'error', error: expect.stringContaining('Failed to inspect git repository') })
+      }
+    }
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH
+    else process.env.PATH = originalPath
+  }
+})
+
+test('phone edit and resend previews and trims only the matching conversation, preserving restorable files', async () => {
+  const { session, filePath, firstId, targetMessageId, replyId } = await createPhoneNote()
+  const before = await readFile(filePath, 'utf8')
+  const target = { targetUserMessageId: targetMessageId, expectedContent: 'Write a note' }
+  const edit = { ...target, mode: 'conversation' }
+  const rewind = (body: object) => fetch(session + '/rewind', { method: 'POST', headers, body: JSON.stringify(body) })
+  expect((await fetch(session + '/rewind', { method: 'POST' })).status).toBe(401)
+  for (const body of [target, { ...target, mode: 'code' }, { ...target, mode: 'both', dryRun: true }]) {
+    expect((await rewind(body)).status).toBe(403)
+  }
+  for (const body of [
+    { ...edit, expectedContent: undefined },
+    { ...edit, expectedContent: 'outdated' },
+    { ...edit, targetUserMessageId: undefined },
+    { ...edit, targetUserMessageId: crypto.randomUUID(), userMessageIndex: 1 },
+    { ...edit, dryRun: 0 },
+  ]) {
+    expect((await rewind(body)).status).toBe(400)
+  }
+  const preview = await rewind({ ...edit, dryRun: true })
+  expect(await preview.json()).toMatchObject({
+    target: { targetUserMessageId: targetMessageId }, conversation: { messagesRemoved: 2 }, restoreAvailable: true,
+  })
+  expect(await readFile(filePath, 'utf8')).toBe(before)
+  const result = await rewind(edit)
+  expect(await result.json()).toMatchObject({
+    mode: 'conversation', target: { targetUserMessageId: targetMessageId },
+    conversation: { messagesRemoved: 2, removedMessageIds: [targetMessageId, replyId] },
+  })
+  expect((await rewind(edit)).status).toBe(400)
+  const history = await fetch(session + '/messages', { headers })
+  expect(await history.json()).toMatchObject({ messages: [{ id: firstId }] })
+  expect(await readFile(join(project, 'note.txt'), 'utf8')).toBe('phone note\n')
+})
+
+test('phone chat can read recorded changes in a plain project and fork at a saved message', async () => {
+  const { sessionId, session, targetMessageId } = await createPhoneNote()
+
+  const diff = session + '/workspace/diff?path='
+  expect((await fetch(diff + 'note.txt')).status).toBe(401)
+  const response = await fetch(diff + 'note.txt', { headers })
+  expect(await response.json()).toMatchObject({ state: 'ok', path: 'note.txt', diff: expect.stringContaining('+phone note') })
+  expect((await fetch(diff + '..%2Foutside.txt', { headers })).status).toBe(403)
+  expect((await fetch(session + '/trajectory', { headers })).status).toBe(200)
+
+  const branchAt = (id: string) => fetch(session + '/branch', {
+    method: 'POST', headers, body: JSON.stringify({ targetMessageId: id }),
+  })
+  expect((await branchAt(crypto.randomUUID())).status).toBe(400)
+  const fork = await branchAt(targetMessageId)
+  expect(fork.status).toBe(201)
+  const branch = await fork.json() as { sessionId: string }
+  expect(branch.sessionId).not.toBe(sessionId)
+  const summary = await fetch(base + '/api/sessions/' + branch.sessionId + '/summary', { headers })
+  expect(await summary.json()).toMatchObject({ workDir: project })
+})
+
+test('phone activity resolves the session task list, workflow history and subagent output', async () => {
+  const tool = { type: 'tool_use', id: 'call_1', name: 'Agent', input: { prompt: 'Check the note' } }
+  const { sessionId, session, filePath } = await createPhoneSession([
+    { type: 'assistant', message: { role: 'assistant', content: [tool] } },
+  ])
+  const subagents = join(dirname(filePath), sessionId, 'subagents')
+  await mkdir(subagents, { recursive: true })
+  await writeFile(join(subagents, 'agent-worker1.jsonl'), JSON.stringify({
+    type: 'assistant', uuid: crypto.randomUUID(), timestamp: new Date().toISOString(),
+    message: { role: 'assistant', content: 'Note checked' },
+  }) + '\n')
+  for (const path of ['by-tool/call_1?taskId=worker1', 'by-agent/worker1']) {
+    const run = await fetch(session + '/subagents/' + path, { headers })
+    expect(await run.json()).toMatchObject({ sessionId, agentId: 'worker1', messages: [{ content: 'Note checked' }] })
+  }
+
+  const tasks = join(sandbox.configDir, 'tasks', sessionId)
+  await mkdir(tasks, { recursive: true })
+  await writeFile(join(tasks, '1.json'), JSON.stringify({ id: '1', subject: 'Phone task', status: 'in_progress' }))
+  const list = await fetch(base + '/api/tasks/lists/' + sessionId, { headers })
+  expect(await list.json()).toMatchObject({ tasks: [{ subject: 'Phone task', taskListId: sessionId }] })
+  const workflows = await fetch(base + '/api/workflows/session-runs/' + sessionId, { headers })
+  expect(await workflows.json()).toEqual({ runs: [] })
+  const background = session + '/background-tasks'
+  const snapshot = await fetch(background, { headers })
+  expect(await snapshot.json()).toMatchObject({ tasks: [] })
+  expect((await fetch(background + '/shell-1/output')).status).toBe(401)
+  expect((await fetch(background + '/shell-1/output?path=note.txt', { headers })).status).toBe(400)
 })
 
 test('the phone reads projected settings and can change only phone preferences', async () => {
@@ -187,10 +373,13 @@ test('the phone reads projected settings and can change only phone preferences',
   const put = (patch: object) => fetch(url, { headers, method: 'PUT', body: JSON.stringify(patch) })
   expect((await fetch(url)).status).toBe(401)
   expect((await put({ env: { PRIVATE_TOKEN: 'forbidden' } })).status).toBe(400)
+  expect((await put({ defaultMode: 'plan' })).status).toBe(400)
+  const autoQuestion = { enabled: false, timeoutMinutes: 10 }
+  expect((await put({ autoQuestion })).status).toBe(200)
   expect((await put({ language: 'chinese', chatSendBehavior: 'modifierEnter' })).status).toBe(200)
   const result = await fetch(url, { headers })
   const settings = await result.json()
-  expect(settings).toMatchObject({ language: 'chinese', chatSendBehavior: 'modifierEnter' })
+  expect(settings).toMatchObject({ language: 'chinese', chatSendBehavior: 'modifierEnter', autoQuestion })
   expect(settings).not.toHaveProperty('env')
   expect(settings).not.toHaveProperty('permissions')
   for (const path of ['/api/themes', '/api/sessions/live-status']) {

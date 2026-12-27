@@ -22,6 +22,7 @@ import { ApiError, type ApiClient } from '../../core/client'
 import {
   newTaskRepository,
   projectChoices,
+  projectNameFromPath,
   targetSummary,
   type RecentProject,
   type RepositoryContext,
@@ -40,9 +41,11 @@ import {
   type Model,
 } from '../../core/runtimeCatalog'
 import { phoneId, projectDirectory } from '../../core/localRuntime'
-import { FieldRow, Footnote, Group, InlineError, TextButton, goBack, useColors } from '../kit'
+import { FieldRow, Footnote, Group, InlineError, SectionHeader, Separator, TextButton, goBack, useColors } from '../kit'
 import { errorText } from '../theme'
+import { ChoiceRow } from './ChoiceRow'
 import { TargetCard } from './TargetCard'
+import { recentProjectRows } from './whereModel'
 import { simulatedPhoneChrome } from '../webChrome'
 
 const repositoryUrl = (path: string) =>
@@ -60,9 +63,18 @@ async function checkRepository(client: ApiClient, path: string, signal: AbortSig
 
 const unconfirmed = '任务创建结果尚未确认，请先核对当前设备的最近会话。'
 
-export function NewTask({ hostId, initialDir, onPosting }: {
+function phoneTarget(root: string | undefined, name: string) {
+  try {
+    return { workDir: root && projectDirectory(root, name), error: '' }
+  } catch (error) {
+    return { workDir: undefined, error: errorText(error) }
+  }
+}
+
+export function NewTask({ hostId, initialDir, onPosting, children }: {
   hostId: string
   initialDir: string
+  children?: React.ReactNode
   /** The empty workspace owns the header and keeps the composer mounted until the receipt arrives. */
   onPosting?(posting: boolean): void
 }) {
@@ -130,7 +142,7 @@ export function NewTask({ hostId, initialDir, onPosting }: {
     if (!client) return
     const controller = new AbortController()
     const signal = controller.signal
-    if (!local) client
+    client
       .get<{ projects: RecentProject[] }>(
         '/api/sessions/recent-projects?limit=10',
         { signal }
@@ -138,7 +150,7 @@ export function NewTask({ hostId, initialDir, onPosting }: {
       .then((data) => {
         if (signal.aborted) return
         setProjects(data.projects)
-        if (!touchedPath.current && data.projects[0])
+        if (!local && !touchedPath.current && data.projects[0])
           setPath(data.projects[0].realPath)
       })
       .catch((e) => {
@@ -209,6 +221,9 @@ export function NewTask({ hostId, initialDir, onPosting }: {
   }, [client, path, repoEpoch, local])
   const lean = profile === 'lean'
   const teamOn = team && !lean
+  const { workDir, error: projectError } = local
+    ? phoneTarget(phoneProject, project)
+    : { workDir: path || undefined, error: '' }
   function changePath(value: string) {
     touchedPath.current = true
     setPath(value)
@@ -234,7 +249,7 @@ export function NewTask({ hostId, initialDir, onPosting }: {
   async function create() {
     if (
       !client ||
-      (local && !phoneProject) ||
+      (local && !workDir) ||
       client !== owner.current ||
       client.host.id !== hostId ||
       draftOwner.aborted ||
@@ -266,14 +281,13 @@ export function NewTask({ hostId, initialDir, onPosting }: {
         }
       }
       // Refresh at submission: a checkout may have changed while this draft was open.
-      const workDir = local ? projectDirectory(phoneProject!, project) : path.trim() || undefined
       const context = local ? null : await checkRepository(client, path.trim(), request.signal)
       if (!request.isCurrent() || draftOwner.aborted) return
       if (!context && (branch || worktree)) throw new Error('电脑端暂不支持选择分支和工作树，请更新电脑端。')
       const repository = newTaskRepository(context, branch, worktree)
       creating.current = 'posting'
       const result = await client.createSession({
-        workDir,
+        workDir: local ? workDir : path.trim() || undefined,
         ...(lean ? { agentProfile: profile } : {}),
         permissionMode: mode,
         ...(repository ? { repository } : {}),
@@ -310,15 +324,24 @@ export function NewTask({ hostId, initialDir, onPosting }: {
     }
   }
   const target = targetSummary({ path, projects, repo, branch, worktree })
+  const choices = projectChoices(projects, local ? initialDir : path)
+  // Only offer directories that a phone session can reopen by name.
+  const phoneRows = local && phoneProject
+    ? recentProjectRows(choices, workDir ?? '').flatMap(row => {
+        const name = projectNameFromPath(row.realPath)
+        return phoneTarget(phoneProject, name).workDir === row.realPath ? [{ ...row, project: name }] : []
+      })
+    : []
   const failure =
     connectionError ||
+    projectError ||
     error ||
     (repo?.state === 'missing_workdir' ? '这个目录不存在，请重新选择。' : '')
   const run = runCapsule({
     mode,
     model: runtime?.name ?? (local ? '默认' : undefined),
     effort: runtime?.config.effortLevel,
-    disabled: busy,
+    disabled: busy || (local && (!client || !workDir)),
   })
   return (
     <SafeAreaView
@@ -360,13 +383,14 @@ export function NewTask({ hostId, initialDir, onPosting }: {
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{ paddingHorizontal: 16, gap: 12, paddingTop: onPosting ? 14 : 0, paddingBottom: 12 }}
         >
+          {children}
           {local ? (
             <>
               <Group>
                 <FieldRow label="本机项目" placeholder="默认项目" value={project}
                   maxLength={64} onChangeText={setProject} editable={!busy} />
               </Group>
-              <Footnote>填写名称创建项目，留空使用默认项目。</Footnote>
+              <Footnote>输入名称新建或复用项目，留空使用默认项目。</Footnote>
             </>
           ) : <TargetCard
             name={target.name}
@@ -377,10 +401,29 @@ export function NewTask({ hostId, initialDir, onPosting }: {
             onPress={() => setWhereOpen(true)}
           />}
           <InlineError text={failure} />
+          {phoneRows.length > 0 && (
+            <View>
+              <SectionHeader title="最近项目" style={{ paddingTop: 0 }} />
+              <Group>
+                <ChoiceRow title="默认项目" selected={workDir === phoneProject} disabled={busy} onPress={() => setProject('')} />
+                {phoneRows.map(row => (
+                  <View key={row.key}>
+                    <Separator inset={14} />
+                    <ChoiceRow
+                      title={row.name}
+                      selected={row.selected}
+                      disabled={busy}
+                      onPress={() => setProject(row.project)}
+                    />
+                  </View>
+                ))}
+              </Group>
+            </View>
+          )}
         </ScrollView>
         <ChatComposer
           client={client}
-          workDir={local ? phoneProject : path || undefined}
+          workDir={workDir}
           runtime={runtime?.config}
           draft={content}
           onDraft={changeContent}
@@ -390,11 +433,11 @@ export function NewTask({ hostId, initialDir, onPosting }: {
           onAttachments={setAttachments}
           team={teamOn}
           onTeam={setTeam}
-          computer={computer}
+          computer={local ? { ...computer, supported: false } : computer}
           lean={lean}
           empty
           busy={busy}
-          disabled={!client || busy || (local && !phoneProject) || repo?.state === 'missing_workdir'}
+          disabled={!client || busy || (local && !workDir) || repo?.state === 'missing_workdir'}
           run={run}
           onOpenRun={() => setRunOpen(true)}
           onSend={() => void create()}
@@ -419,13 +462,13 @@ export function NewTask({ hostId, initialDir, onPosting }: {
         lean={lean}
         disabled={busy ? { mode: '正在创建任务。', runtime: '正在创建任务。' } : undefined}
         profile={{ value: profile, onChange: changeProfile, disabled: busy ? '正在创建任务。' : undefined }}
-        workDir={local ? phoneProject : path || undefined}
+        workDir={workDir}
       />
 
-      <WherePage
+      {!local && <WherePage
         visible={whereOpen}
         onClose={() => setWhereOpen(false)}
-        projects={projectChoices(projects, path)}
+        projects={choices}
         path={path}
         onPath={changePath}
         repo={repo}
@@ -437,7 +480,7 @@ export function NewTask({ hostId, initialDir, onPosting }: {
         hostName={host?.name}
         busy={busy}
         onRetry={() => setRepoEpoch((value) => value + 1)}
-      />
+      />}
     </SafeAreaView>
   )
 }

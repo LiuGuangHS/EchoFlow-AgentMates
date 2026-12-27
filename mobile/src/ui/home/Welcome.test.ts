@@ -57,6 +57,10 @@ test('local startup and computer pairing open the same native home, settings and
     assert.equal(native.type, require('./src/ui/home/Dashboard').Dashboard, 'phone must use the native home')
     dashboard.snapshot = { hostId: '@phone', sessions: [], activity: [] }
     const local = home.render()
+    const card = tree => find(tree, 'ComputerCard').props
+    assert.equal(card(local).host.id, '@phone')
+    card(local).onOpen()
+    assert.deepEqual(navigation.pop(), { pathname: '/computer', params: { host: '@phone' } })
     const firstTask = find(local, 'NewTask')
     assert.equal(firstTask.props.hostId, '@phone')
     assert.equal(firstTask.props.initialDir, '')
@@ -78,6 +82,13 @@ test('local startup and computer pairing open the same native home, settings and
     ] }
     assert.ok(find(home.render(), 'NewTask'))
     firstTask.props.onPosting(false)
+    assert.equal(card(home.render()).host.id, '@phone')
+    const { ProjectHeader } = require('./src/ui/home/LightRows')
+    const group = find(home.render(), ProjectHeader)
+    group.props.onFiles()
+    assert.deepEqual(navigation.pop(), { pathname: '/files', params: { id: 'previous', host: '@phone', tab: 'all' } })
+    group.props.onNewTask()
+    assert.deepEqual(navigation.pop(), { pathname: '/new', params: { host: '@phone', dir: '/Notes' } })
     assert.match(find(task(), 'Pressable').props.accessibilityLabel, /本机/)
     assert.doesNotMatch(JSON.stringify(task()), /电脑/)
     find(task(), 'Pressable').props.onPress()
@@ -93,6 +104,7 @@ test('local startup and computer pairing open the same native home, settings and
     assert.notEqual(entry.render().key, native.key)
     dashboard.snapshot = { ...dashboard.snapshot, hostId: 'desk' }
     const remote = home.render()
+    assert.equal(card(remote).host.id, 'desk')
     settings(remote).props.onPress()
     assert.equal(navigation.pop(), '/settings')
     find(remote, RecentRow).props.onPress()
