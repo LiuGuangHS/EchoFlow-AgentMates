@@ -42,7 +42,7 @@ import {
 } from './sessionExecutionBinding.js'
 import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
-import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs'
+import { constants, createReadStream, createWriteStream, lstatSync, unlinkSync, type Stats } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import * as fs from 'node:fs/promises'
@@ -890,7 +890,10 @@ export class SessionService {
   // Creation or a valid runtime metadata update establishes a session lifetime
   // independently of its transcript. Cleanup can remove that file before the
   // next runtime update supplies memoryLaunchInfo.
-  private readonly knownSessionKeys = new Set<string>()
+  // A creation receipt permits automatic cleanup only while this server can
+  // still prove it owns the original, untouched placeholder. Other sessions
+  // remain known for history recovery without granting cleanup.
+  private readonly knownSessions = new Map<string, { bytes: number; digest: string } | SessionLaunchInfo | null>()
   private readonly privateTitles = new Map<string, Set<string>>()
 
   shouldPersistSession(): boolean {
@@ -4815,7 +4818,7 @@ export class SessionService {
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       const key = this.memorySessionKey(sessionId)
-      if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
+      if (this.memoryLaunchInfo.has(key) || this.knownSessions.has(key)) {
         return { sourceVersion: 'memory', status: 'ready', messages: [], taskNotifications: [], tokenUsage: null, omittedRecords: 0 }
       }
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4883,7 +4886,7 @@ export class SessionService {
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       const key = this.memorySessionKey(sessionId)
-      if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
+      if (this.memoryLaunchInfo.has(key) || this.knownSessions.has(key)) {
         return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'memory', scannedBytes: 0, omittedOversizedEntries: 0 } }
       }
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4922,7 +4925,7 @@ export class SessionService {
     const request = (async () => {
       const found = await this.findSessionFile(sessionId)
       if (!found) {
-        if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
+        if (this.memoryLaunchInfo.has(key) || this.knownSessions.has(key)) {
           return { messages: [], taskNotifications: [] }
         }
         throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4967,7 +4970,7 @@ export class SessionService {
       // still asks for turn checkpoints after each live reply; lack of saved
       // evidence is not a missing session, nor proof of an empty history.
       if (this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) ||
-        this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
+        this.knownSessions.has(this.memorySessionKey(sessionId))) {
         return { messages: [], transcriptEvidenceComplete: false }
       }
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -5357,18 +5360,26 @@ export class SessionService {
       timestamp: now,
     }
 
-    if (!persist || !this.shouldPersistSession()) this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
-      filePath, projectDir: sanitized, workDir: absWorkDir, additionalDirectories,
-      repository: preparedWorkspace.repository, transcriptMessageCount: 0,
-      customTitle: null,
-      agentProfile,
-      ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
-        ? { permissionMode } : {}),
-    })
+    const key = this.memorySessionKey(sessionId)
     if (persist && this.shouldPersistSession()) {
-      await fs.writeFile(filePath, JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry) + '\n', 'utf-8')
+      const content = JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry) + '\n'
+      await fs.writeFile(filePath, content, 'utf-8')
+      this.knownSessions.set(key, {
+        bytes: Buffer.byteLength(content),
+        digest: createHash('sha256').update(content).digest('hex'),
+      })
+    } else {
+      const info: SessionLaunchInfo = {
+        filePath, projectDir: sanitized, workDir: absWorkDir, additionalDirectories,
+        repository: preparedWorkspace.repository, transcriptMessageCount: 0,
+        customTitle: null,
+        agentProfile,
+        ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
+          ? { permissionMode } : {}),
+      }
+      this.memoryLaunchInfo.set(key, info)
+      this.knownSessions.set(key, info)
     }
-    this.knownSessionKeys.add(this.memorySessionKey(sessionId))
     this.invalidateSessionListCache()
 
     return { sessionId, workDir: absWorkDir, agentProfile }
@@ -5384,15 +5395,58 @@ export class SessionService {
   private async deleteSessionUnderLock(sessionId: string): Promise<void> {
     const found = await this.findSessionFile(sessionId)
     if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
-      !this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
+      !this.knownSessions.has(this.memorySessionKey(sessionId))) {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
     }
 
     if (found) await fs.unlink(found.filePath)
-    this.knownSessionKeys.delete(this.memorySessionKey(sessionId))
+    this.forgetDeletedSession(sessionId, found?.filePath)
+  }
+
+  // A renderer may still see an empty session after another window has written
+  // the first turn or bound a runtime. Check the source under the writer lock.
+  async discardPlaceholder(sessionId: string, assertUnused: () => void): Promise<void> {
+    if (!this.isValidSessionId(sessionId)) throw ApiError.notFound('Session not found')
+    const scope = this.getConfigDir()
+    const key = this.memorySessionKey(sessionId)
+    const claimed = ApiError.conflict('Session is no longer an unused placeholder')
+    await this.withMetadataMutation(sessionId, async () => {
+      const initial = this.knownSessions.get(key)
+      if (!initial) throw claimed
+      const matches = await this.findSessionFilesFromFiles(sessionId, true)
+      const file = matches[0]
+      let version: import('node:fs').BigIntStats | undefined
+      if ('digest' in initial) {
+        if (!file || matches.length !== 1 || this.memoryLaunchInfo.has(key)) throw claimed
+        version = await fs.lstat(file.filePath, { bigint: true })
+        if (!version.isFile() || version.size !== BigInt(initial.bytes)) throw claimed
+        const digest = createHash('sha256')
+        for await (const chunk of createReadStream(file.filePath, { end: initial.bytes - 1 })) digest.update(chunk)
+        if (digest.digest('hex') !== initial.digest) throw claimed
+      } else if (file || this.memoryLaunchInfo.get(key) !== initial) {
+        throw claimed
+      }
+      await withSessionArchiveLock(scope, async () => {
+        if (scope !== this.getConfigDir() || this.pendingTaskNotificationWrites.has(sessionId) ||
+            this.isSessionArchived(sessionId, false)) throw claimed
+        assertUnused()
+        // No async gap between the last activity/version checks and unlink.
+        if (file && version) {
+          const stat = lstatSync(file.filePath, { bigint: true })
+          if (!stat.isFile() || stat.dev !== version.dev || stat.ino !== version.ino ||
+              stat.size !== version.size || stat.mtimeNs !== version.mtimeNs || stat.ctimeNs !== version.ctimeNs) throw claimed
+          unlinkSync(file.filePath)
+        }
+        this.forgetDeletedSession(sessionId, file?.filePath)
+      })
+    })
+  }
+
+  private forgetDeletedSession(sessionId: string, filePath?: string): void {
+    this.knownSessions.delete(this.memorySessionKey(sessionId))
     this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
     this.privateTitles.delete(this.memorySessionKey(sessionId))
-    if (found) this.sessionListSummaryCache.delete(found.filePath)
+    if (filePath) this.sessionListSummaryCache.delete(filePath)
     this.invalidateSessionListCache()
   }
 
@@ -5437,28 +5491,30 @@ export class SessionService {
       throw ApiError.badRequest('title is required')
     }
 
-    const persist = this.shouldPersistSession()
-    const info = await this.getSessionLaunchInfo(sessionId)
-    if (!info) throw ApiError.notFound(`Session not found: ${sessionId}`)
-    if (!persist || !this.shouldPersistSession() || this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
-      this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), { ...info, customTitle: title })
-    }
-    if (!persist || !this.shouldPersistSession()) {
-      this.rememberPrivateTitle(sessionId, title)
-      return
-    }
-    const found = await this.findSessionFile(sessionId)
-    if (!found || !this.canPersistTitle(sessionId, title)) return
+    return this.withMetadataMutation(sessionId, async () => {
+      const persist = this.shouldPersistSession()
+      const info = await this.getSessionLaunchInfo(sessionId)
+      if (!info) throw ApiError.notFound(`Session not found: ${sessionId}`)
+      if (!persist || !this.shouldPersistSession() || this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
+        this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), { ...info, customTitle: title })
+      }
+      if (!persist || !this.shouldPersistSession()) {
+        this.rememberPrivateTitle(sessionId, title)
+        return
+      }
+      const found = await this.findSessionFile(sessionId)
+      if (!found || !this.canPersistTitle(sessionId, title)) return
 
-    const entry = {
-      type: 'custom-title',
-      customTitle: title,
-      timestamp: new Date().toISOString(),
-    }
+      const entry = {
+        type: 'custom-title',
+        customTitle: title,
+        timestamp: new Date().toISOString(),
+      }
 
-    await this.appendJsonlEntry(found.filePath, entry)
-    this.syncIndexedSessionTitle(sessionId, title)
-    this.invalidateSessionListCache()
+      await this.appendJsonlEntry(found.filePath, entry)
+      this.syncIndexedSessionTitle(sessionId, title)
+      this.invalidateSessionListCache()
+    })
   }
 
   /**
@@ -6100,7 +6156,9 @@ export class SessionService {
       }
       let additionalDirectories = normalizeAdditionalDirectories(metadata.additionalDirectories ?? storedInfo?.additionalDirectories)
       if (storedInfo?.agentProfile === 'lean' && metadata.permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
-      if (storedInfo) this.knownSessionKeys.add(this.memorySessionKey(sessionId))
+      if (storedInfo && !this.knownSessions.has(this.memorySessionKey(sessionId))) {
+        this.knownSessions.set(this.memorySessionKey(sessionId), null)
+      }
       const workDir = normalizeDriveRootPathForPlatform(metadata.workDir)
       const selection = updateExecutionBinding(sessionId, workDir, storedInfo, metadata)
       const binding = selection.executionBinding

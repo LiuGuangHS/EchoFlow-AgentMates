@@ -791,16 +791,18 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
             return corsRejectedResponse(cors)
           }
 
-          // Enforce authentication when required
-          if (!petAccessAuthorized && authRequired) {
-            const authError = await requireH5Token(req)
-            if (authError) {
-              return withCors(authError, cors)
+          // Keep the authorization identity across asynchronous request handling.
+          let deviceSignal: AbortSignal | undefined
+          if (!petAccessAuthorized && (authRequired || forceAuth)) {
+            const auth = await (authRequired ? validateH5RequestAuth : validateRequestAuth)(req)
+            if (!auth.valid) {
+              return withCors(Response.json({ error: 'Unauthorized', message: auth.error }, { status: 401 }), cors)
             }
-          } else if (!petAccessAuthorized && forceAuth) {
-            const authError = await requireAuth(req)
-            if (authError) {
-              return withCors(authError, cors)
+            if (auth.source === 'h5') {
+              if (!h5Revocations.isCurrent(h5AuthorizationIdentity)) {
+                return withCors(Response.json({ error: 'Unauthorized', message: 'H5 access revoked' }, { status: 401 }), cors)
+              }
+              deviceSignal = h5Requests.signal
             }
           }
 
@@ -813,6 +815,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
                 pathname === '/api/sessions/prompt-history'
               )),
               localTrustedRequest: requestKind === 'local-trusted',
+              deviceSignal,
               retireSession,
             }
             if (!petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride)) {

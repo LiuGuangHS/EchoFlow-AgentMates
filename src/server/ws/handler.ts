@@ -725,6 +725,15 @@ export function assertSessionCanArchive(sessionId: string): void {
   }
 }
 
+export function assertSessionCanDiscardPlaceholder(sessionId: string): void {
+  assertSessionCanArchive(sessionId)
+  if (hasActiveClients(sessionId) || runtimeTransitionPromises.has(sessionId) ||
+      sessionStartupPromises.has(sessionId) || sessionClearInProgress.has(sessionId) ||
+      (conversationService.hasSession(sessionId) && !prewarmedSessions.has(sessionId))) {
+    throw ApiError.conflict('Session is in use')
+  }
+}
+
 export function getSessionChatActivityState(sessionId: string): SessionChatActivityState {
   // An explicit stop wins over permission queues that the CLI has not emitted
   // cancellation events for yet. Otherwise the stopped pet would remain stuck

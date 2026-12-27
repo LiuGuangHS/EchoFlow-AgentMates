@@ -31,6 +31,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  *   POST   /api/sessions            — 创建新会话
  *   POST   /api/sessions/batch-delete — 批量删除会话
  *   DELETE /api/sessions/:id        — 删除会话
+ *   POST   /api/sessions/:id/discard-placeholder — 仅清理未使用的占位会话
  *   PATCH  /api/sessions/:id        — 重命名会话
  *   PATCH  /api/sessions/:id/archive — 归档或恢复会话（保留全部内容）
  */
@@ -73,6 +74,7 @@ import {
   getRuntimeSnapshot,
   listLiveSessionActivity,
   assertSessionCanArchive,
+  assertSessionCanDiscardPlaceholder,
 } from '../ws/handler.js'
 import { listSkillSlashCommands, type SkillSlashCommand } from './skills.js'
 import { WorkspaceService, type WorkspaceRawFile } from '../services/workspaceService.js'
@@ -258,6 +260,21 @@ export async function handleSessionsApi(
     // -----------------------------------------------------------------------
     // Sub-resource routes: /api/sessions/:id/messages
     // -----------------------------------------------------------------------
+    if (subResource === 'discard-placeholder') {
+      if (segments.length !== 4) throw ApiError.notFound('Placeholder route not found')
+      if (req.method !== 'POST') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+      await sessionService.discardPlaceholder(sessionId, () => {
+        if (context.deviceSignal?.aborted || context.isDeviceCurrent?.() === false) {
+          throw new ApiError(401, 'Remote access revoked', 'UNAUTHORIZED')
+        }
+        if (req.signal.aborted) throw new ApiError(499, 'Request cancelled', 'ABORTED')
+        assertSessionCanDiscardPlaceholder(sessionId)
+      })
+      // Marking a deletion stops the runtime and side chats. Only do it after a successful discard.
+      conversationService.markSessionDeleted(sessionId)
+      return await finishSessionDeletion(sessionId, context)
+    }
+
     if (subResource === 'archive') {
       if (segments.length !== 4) throw ApiError.notFound('Archive route not found')
       if (req.method !== 'PATCH') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
@@ -1447,6 +1464,10 @@ async function deleteSession(sessionId: string, context: ApiRequestContext): Pro
     conversationService.unmarkSessionDeleted(sessionId)
     throw error
   }
+  return finishSessionDeletion(sessionId, context)
+}
+
+async function finishSessionDeletion(sessionId: string, context: ApiRequestContext): Promise<Response> {
   closeSessionConnection(sessionId, 'session deleted')
   await context.retireSession?.(sessionId)
   emitSessionTurnEvent({ type: 'deleted', sessionId })

@@ -596,6 +596,10 @@ export class PublicAccessServer {
         if (route.endsWith('/optimize-draft') || route === 'api/sessions/prompt-history') {
           context.deviceSignal = this.deviceSignal(device.id)
         }
+        if (route.endsWith('/discard-placeholder')) {
+          const signal = this.deviceSignal(device.id)
+          context.isDeviceCurrent = () => !signal.aborted && this.authorizedDevice(device.id)
+        }
         if (url.pathname === '/api/browser-use') {
           const sessions = this.deps.browserSessions
           const signal = this.deviceSignal(device.id)

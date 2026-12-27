@@ -4,6 +4,7 @@ import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '..
 export type ApiRequestContext = {
   promptAssist?: { host: import('./runtime/controlPlane.js').RuntimeHost; signal: AbortSignal }
   deviceSignal?: AbortSignal
+  isDeviceCurrent?: () => boolean
   localRuntime?: import('./services/sessionExecutionBinding.js').LocalRuntime
   retireSession?: (sessionId: string) => Promise<void>
   remoteBrowser?: boolean

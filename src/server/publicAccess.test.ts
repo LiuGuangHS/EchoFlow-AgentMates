@@ -81,6 +81,33 @@ function fixture(
   return { service, storePath, base, control, remote, pair, pairNative, native, messages, advance: (ms: number) => { clock += ms } }
 }
 
+test.each(['paired', 'revoked', 'expired'] as const)('checks a %s device again before discarding a project placeholder', async state => {
+  const { handleApiRequest } = await import('./router.js')
+  const { sessionService } = await import('./services/sessionService.js')
+  const { conversationService } = await import('./services/conversationService.js')
+  const root = mkdtempSync(path.join(os.tmpdir(), 'paired-placeholder-'))
+  const oldConfig = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = root
+  cleanups.push(() => {
+    if (oldConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = oldConfig
+    rmSync(root, { recursive: true, force: true })
+  })
+  const { sessionId } = await sessionService.createSession(root)
+  cleanups.push(() => conversationService.unmarkSessionDeleted(sessionId))
+  const host = fixture(async (request, url, context) => {
+    if (state === 'revoked') await host.control('revoke', { id: context!.remoteDeviceId })
+    if (state === 'expired') host.advance(31 * 24 * 60 * 60_000)
+    return handleApiRequest(request, url, context)
+  })
+  const route = `/api/sessions/${sessionId}/discard-placeholder`
+  const response = state === 'revoked'
+    ? await host.remote(route, {}, (await host.pair()).cookie)
+    : await host.native(route, (await host.pairNative()).claim.token, { method: 'POST' })
+  expect(response.status).toBe(state === 'paired' ? 200 : 401)
+  expect(Boolean(await sessionService.findSessionFile(sessionId))).toBe(state !== 'paired')
+}, 20_000)
+
 test('failed revocation closes access immediately and keeps the device available for a durable retry', async () => {
   const signals = new Map<string, AbortSignal>()
   const ended: string[] = []
