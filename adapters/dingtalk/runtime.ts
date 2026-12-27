@@ -8,7 +8,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 
 import path from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
-import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -421,6 +421,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       await finishAndResetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText, finalize: () => flushToAiCard(chatId, '', true) }, chatId)
       break
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await sendText(chatId, `❌ ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
       aiCardBuffers.get(chatId)?.reset()

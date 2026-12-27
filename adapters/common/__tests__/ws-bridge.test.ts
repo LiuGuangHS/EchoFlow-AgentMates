@@ -621,6 +621,19 @@ describe('WsBridge: idle release', () => {
     })
   }
 
+  it.each(['RUNTIME_BUSY', 'RUNTIME_GUIDE_UNSUPPORTED'])('keeps the active turn after %s', async code => {
+    const chat = await openChat('busy', 'session')
+    expect(bridge.sendUserMessage('busy', 'first')).toBe(true)
+    await chat.say({ type: 'status', state: 'streaming' })
+    expect(bridge.sendUserMessage('busy', 'second')).toBe(true)
+    await chat.say({ type: 'error', code, message: 'busy' })
+    now += IDLE_MS
+    expect(bridge.releaseIdleSessions()).toEqual([])
+    await chat.say({ type: 'message_complete' })
+    now += IDLE_MS
+    expect(bridge.releaseIdleSessions()).toEqual(['busy'])
+  })
+
   it('closes a quiet chat, and its next message reconnects the same session', async () => {
     const chat = await openChat('chat-quiet', 'sess-quiet')
     expect(bridge.sendUserMessage('chat-quiet', 'hello')).toBe(true)

@@ -93,6 +93,30 @@ test('WhatsApp drops only the stopped reply when idle arrives without completion
   })
 })
 
+for (const code of ['RUNTIME_BUSY', 'RUNTIME_GUIDE_UNSUPPORTED']) {
+  test(`WhatsApp retains the active reply when an extra message gets ${code}`, async () => {
+    await withRuntime(async ({ handleServerMessage: frame, getRuntimeState, sessionStore }, socket, root) => {
+      sessionStore.set(chat, 'fixture', root)
+      const rejected = { type: 'error', code, message: 'busy' }
+      for (const suffix of ['B', '']) {
+        await frame(chat, { type: 'status', state: 'streaming', verb: 'writing' })
+        await frame(chat, { type: 'content_delta', text: 'A' })
+        await frame(chat, rejected)
+        if (suffix) await frame(chat, { type: 'content_delta', text: suffix })
+        expect(getRuntimeState(chat)).toMatchObject({ state: 'streaming', verb: 'writing' })
+        await frame(chat, { type: 'message_complete' })
+      }
+      expect(socket.sendMessage.mock.calls.map(([, msg]) => msg.text)).toEqual(['错误: busy', 'AB', '错误: busy', 'A'])
+      await frame(chat, { type: 'content_delta', text: '![photo](' })
+      await frame(chat, rejected)
+      await frame(chat, { type: 'content_delta', text: 'data:image/png;base64,AQ==)' })
+      await frame(chat, { type: 'message_complete' })
+      const images = socket.sendMessage.mock.calls.filter(([, msg]) => msg.image)
+      expect(images.map(([, msg]) => msg.caption)).toEqual(['photo'])
+    })
+  })
+}
+
 const failure = { type: 'error', code: 'CLI_ERROR', message: 'interrupted' }
 for (const { name, frames, notices } of [
   { name: 'a terminal error', frames: [failure], notices: ['错误: interrupted'] },

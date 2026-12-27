@@ -2,7 +2,7 @@ import { ProjectPicker, formatProjectPicker } from '../common/project-selection-
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 import * as path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -576,6 +576,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
     }
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await sendText(chatId, `错误: ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
       typingController.stop(chatId)

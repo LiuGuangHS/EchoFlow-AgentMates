@@ -13,7 +13,7 @@ import {
   normalizeMessageContent,
   type proto,
 } from '@whiskeysockets/baileys'
-import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
@@ -350,6 +350,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     }
 
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await sendWhatsAppText(chatId, `错误: ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
       clearReplyState(chatId)

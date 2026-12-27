@@ -39,7 +39,7 @@ import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRest
 import { SessionSelectionController } from './session-selection.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from './permission-sync.js'
 import type { SessionStore } from './session-store.js'
-import type { AttachmentRef, ServerMessage, WsBridge } from './ws-bridge.js'
+import { isRuntimeGuideRejection, type AttachmentRef, type ServerMessage, type WsBridge } from './ws-bridge.js'
 import { ImageBlockWatcher } from './attachment/image-block-watcher.js'
 import { loadSafeOutboundImage } from './attachment/outbound-image.js'
 import type { PendingUpload } from './attachment/attachment-types.js'
@@ -534,6 +534,10 @@ export class ImChatRuntime {
         break
 
       case 'error': {
+        if (isRuntimeGuideRejection(msg)) {
+          await this.port.sendNotice(chatId, `错误: ${msg.message}`)
+          break
+        }
         runtime.state = 'idle'
         runtime.verb = undefined
         this.port.setBusy?.(chatId, false)

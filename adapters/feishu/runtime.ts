@@ -10,7 +10,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 
 import * as Lark from '@larksuiteoapi/node-sdk'
 import * as path from 'node:path'
-import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { StreamingCard } from './streaming-card.js'
 import { loadConfig } from '../common/config.js'
@@ -891,6 +891,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await sendText(chatId, `❌ ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
       // Auto-recover from stale thinking block signatures by creating a fresh session.

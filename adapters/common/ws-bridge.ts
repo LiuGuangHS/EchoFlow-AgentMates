@@ -28,6 +28,11 @@ export type ServerMessage = {
   [key: string]: any
 }
 
+/** A refused follow-up leaves the original turn running. */
+export function isRuntimeGuideRejection(message: ServerMessage): boolean {
+  return message.type === 'error' && (message.code === 'RUNTIME_BUSY' || message.code === 'RUNTIME_GUIDE_UNSUPPORTED')
+}
+
 function validServerMessage(message: ServerMessage): boolean {
   const id = (value: unknown): value is string => typeof value === 'string' && value.length > 0
   const anchor = (value: unknown) => value === null || (id(value) && value.length <= 256)
@@ -425,7 +430,7 @@ export class WsBridge {
         session.turnActive = false
         break
       case 'error':
-        if (msg.requestId === undefined) session.turnActive = false
+        if (msg.requestId === undefined && !isRuntimeGuideRejection(msg)) session.turnActive = false
         break
       case 'permission_request':
         session.pendingRequests.add(msg.requestId)

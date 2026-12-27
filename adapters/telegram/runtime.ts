@@ -9,7 +9,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 
 import { Bot, InlineKeyboard, type Context } from 'grammy'
 import * as path from 'node:path'
-import { WsBridge, type ServerMessage } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
@@ -408,6 +408,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await bot.api.sendMessage(numericChatId, `❌ ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
       accumulatedThinkingText.delete(chatId)

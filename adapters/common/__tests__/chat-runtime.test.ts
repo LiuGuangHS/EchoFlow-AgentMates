@@ -263,6 +263,14 @@ describe('reply routing', () => {
     return { frame, delivered }
   }
 
+  it.each(['RUNTIME_BUSY', 'RUNTIME_GUIDE_UNSUPPORTED'])('retains the original thread and buffered text after %s', async code => {
+    const { delivered, frame } = await bufferedReply()
+    await frame({ type: 'error', code, message: 'busy' })
+    await frame({ type: 'content_delta', text: 'after' })
+    await frame({ type: 'message_complete' })
+    expect(delivered).toEqual([['thread-A', 'beforeafter']])
+  })
+
   it('does not reuse an active reply receipt after reconnect and completion', async () => {
     const { delivered, frame } = await bufferedReply()
     await frame({ type: 'connected', sessionId: 'reconnected' })
