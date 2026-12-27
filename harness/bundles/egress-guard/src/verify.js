@@ -6,13 +6,19 @@
  * guesses row boundaries, so a nested group, a `!!js` expression, or a later
  * patch layer is judged by what the tree actually runs.
  */
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-/** The harness-level policy file, three levels above this bundle's `src/`. */
-export const DEFAULT_BLOCKLIST_PATH = fileURLToPath(
-  new URL('../../../egress-blocklist.json', import.meta.url),
-)
+// npm normally links the bundle back to bundles/. Installers may ship a
+// physical scoped package. The layout alone selects the harness root.
+function harnessRoot() {
+  const bundle = new URL('../', import.meta.url)
+  if (bundle.pathname.endsWith('/bundles/egress-guard/')) return new URL('../../', bundle)
+  if (bundle.pathname.endsWith('/node_modules/@echoflow/egress-guard/')) return new URL('../../../', bundle)
+  throw new Error('egress-guard: unsupported bundle layout')
+}
+
+export const DEFAULT_BLOCKLIST_PATH = fileURLToPath(new URL('egress-blocklist.json', harnessRoot()))
 
 /**
  * @typedef {object} EffectiveEntry
@@ -38,6 +44,9 @@ export class EgressViolationError extends Error {
 
 /** @param {string} [path] - blocklist file; defaults to the harness policy. */
 export function readBlocklist(path = DEFAULT_BLOCKLIST_PATH) {
+  if (path === DEFAULT_BLOCKLIST_PATH && !lstatSync(path).isFile()) {
+    throw new Error('egress-guard: the harness policy must be a regular file')
+  }
   return JSON.parse(readFileSync(path, 'utf8'))
 }
 
