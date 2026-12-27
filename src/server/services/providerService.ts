@@ -1013,7 +1013,9 @@ export class ProviderService {
       proxyUrl: bridgePort === undefined ? proxyUrl : { kind: 'desktop-system-bridge' },
       noProxy: proxyUrl ? process.env.no_proxy || process.env.NO_PROXY || '' : '',
     })).digest('hex')
-    return { config, fingerprint, network, bridgePort }
+    // Recheck the exact desktop origin synchronously across the input fsync.
+    const isBridgeCurrent = () => bridgePort === undefined || nativeSystemBridgePort(network, proxyUrl) === bridgePort
+    return { config, fingerprint, network, bridgePort, isBridgeCurrent }
   }
 
   async nativeModelFingerprint(providerId: string, modelId: string): Promise<string> {
@@ -1025,7 +1027,7 @@ export class ProviderService {
     const read = { id: providerId, revoked: false, nativeModelId: modelId }
     pendingProviderReads.add(read)
     try {
-      const { config, fingerprint, network, bridgePort } = await this.resolveNativeModel(providerId, modelId)
+      const { config, fingerprint, network, bridgePort, isBridgeCurrent } = await this.resolveNativeModel(providerId, modelId)
       if (read.revoked) throw ApiError.conflict('Provider binding expired. Reopen the session.')
       const controller = new AbortController()
       const signal = controller.signal
@@ -1039,7 +1041,7 @@ export class ProviderService {
       }
       const route = serveNativeModelRoute({ config, modelId, network, validate, signal })
       registerProcessProxy(Symbol(), config, { controller, nativeModelId: modelId })
-      return { ...route, fingerprint, signal, close }
+      return { ...route, fingerprint, signal, close, isBridgeCurrent }
     } finally {
       pendingProviderReads.delete(read)
     }

@@ -442,6 +442,46 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     resumed.send({ type: 'open_native_agent' })
     await resumed.waitFor('native_agent_session', 'active')
     expect(readFileSync(info.filePath, 'utf8')).toBe(transcript)
+    // A desktop bridge rotation preserves the cold grant, but the live worker
+    // must retire before it can consume a new input on the old route.
+    const liveSend = spyOn(server.runtimeHost, 'send')
+    const beforeWrite = crypto.randomUUID()
+    const duringWrite = crypto.randomUUID()
+    const rotate = spyOn(sessionService, 'appendRuntimeMessage').mockImplementation(async (...args) => {
+      const result = await append(...args)
+      if ('text' in args[2] && args[2].uuid === duringWrite) {
+        process.env.ECHOFLOW_SYSTEM_PROXY_URL = 'http://127.0.0.1:49126'
+      }
+      return result
+    })
+    try {
+      process.env.ECHOFLOW_SYSTEM_PROXY_URL = 'http://127.0.0.1:49125'
+      for (const id of [beforeWrite, duringWrite]) {
+        resumed.send({ type: 'user_message', content: 'never replay after rotation', nativeMessageUuid: id })
+        await resumed.waitFor('status', 'idle')
+        expect(liveSend).not.toHaveBeenCalled()
+        await resumed.waitFor('native_agent_session', 'resume')
+        expect(await resumed.waitFor('native_delivery')).toMatchObject({ messageUuid: id, state: 'not_sent' })
+        const saved = readFileSync(info.filePath, 'utf8')
+        if (id === beforeWrite) expect(saved).toBe(transcript)
+        else {
+          expect(saved.startsWith(transcript)).toBe(true)
+          expect(saved.slice(transcript.length).trim().split('\n').map(line => JSON.parse(line))).toMatchObject([
+            { type: 'native-delivery', messageUuid: id, state: 'prepared' },
+            { type: 'user', uuid: id },
+            { type: 'native-delivery', messageUuid: id, state: 'not_sent' },
+          ])
+        }
+        resumed.send({ type: 'open_native_agent' })
+        await resumed.waitFor('native_agent_session', 'active')
+        expect(readFileSync(info.filePath, 'utf8')).toBe(saved)
+        expect(liveSend).not.toHaveBeenCalled()
+        expect(mock.requests).toHaveLength(3)
+      }
+    } finally {
+      rotate.mockRestore()
+      liveSend.mockRestore()
+    }
     resumed.send({ type: 'user_message', content: '/clear' })
     await resumed.waitFor('native_agent_session', 'resume')
     await resumed.waitFor('message_complete')

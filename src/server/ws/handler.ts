@@ -1561,11 +1561,14 @@ async function runBoundRuntimeTurn(
   let reply = ''
   let outcome: 'completed' | 'cancelled' | 'error' | 'not_sent' | undefined
   let inputRecorded = false
+  let bridgeChanged = false
   let settled = false
   try {
     if (!canSubmit()) return
     let inherited: string | undefined
     if (native) {
+      bridgeChanged = owner.isNativeBridgeCurrent?.() === false
+      if (bridgeChanged) return
       turn.nativeDispatch = 'writing'
       await sessionService.appendRuntimeMessage(sessionId, owner, {
         delivery: { messageUuid: uuid, state: 'prepared' },
@@ -1577,7 +1580,10 @@ async function runBoundRuntimeTurn(
         return turn.nativeDispatch
       })
       inputRecorded = true
-      if (turn.cancelled) {
+      // Keep ownership through the unsent receipt, then retire the stale route.
+      bridgeChanged = owner.isNativeBridgeCurrent?.() === false
+      if (bridgeChanged && canSubmit()) turn.nativeDispatch = 'stopped'
+      if (turn.cancelled || bridgeChanged) {
         await markUnsent()
         outcome = 'not_sent'
         settled = true
@@ -1702,7 +1708,8 @@ async function runBoundRuntimeTurn(
     if (turn.nativeDispatch && ownsTurn() && !sessionClearInProgress.has(sessionId)) {
       sendToSession(sessionId, { type: 'native_delivery', messageUuid: uuid, state: settled && outcome ? outcome : 'unknown' })
     }
-    if (inputRecorded && !settled && ownsTurn() && !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
+    if ((bridgeChanged || (inputRecorded && !settled)) && ownsTurn() &&
+        !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
       await host.closeSession(sessionId, true).catch(() => {})
       void notifyNativeAgentExit(sessionId)
     }

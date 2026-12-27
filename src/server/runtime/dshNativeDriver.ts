@@ -18,6 +18,7 @@ type NativeRoute = {
   apiKey: string
   fingerprint: string
   signal: AbortSignal
+  isBridgeCurrent?(): boolean
   close(): void
 }
 
@@ -323,6 +324,7 @@ async function connect(options: NativeOptions, input: RuntimeStartInput): Promis
     return {
       nativeSessionId: opened.nativeSessionId, modelId, accountFingerprint, snapshot, capabilities: capabilities(), send, close,
       nativeRecovery: opened.nativeRecovery,
+      isNativeBridgeCurrent: route?.isBridgeCurrent,
       interrupt: () => cancel(),
       onEngineTurn: () => () => {},
       async respondApproval() { throw new UnsupportedRuntimeCapabilityError('approval.tool') },

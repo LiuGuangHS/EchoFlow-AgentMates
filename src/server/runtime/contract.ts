@@ -356,6 +356,7 @@ export type RuntimeConnection = {
 
 export type RuntimeSession = {
   readonly nativeSessionId: string
+  isNativeBridgeCurrent?(): boolean
   readonly nativeRecovery?: {
     messageUuid: string
     outcome: 'completed' | 'cancelled' | 'error'
