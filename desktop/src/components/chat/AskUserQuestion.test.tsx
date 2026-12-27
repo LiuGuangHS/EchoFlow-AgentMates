@@ -403,6 +403,22 @@ describe('AskUserQuestion', () => {
     })
   })
 
+  it('reports activity once when editing resumes after an offline edit and sync', () => {
+    patchSession({ connectionState: 'reconnecting', connectionSnapshotReady: false })
+    render(<AskUserQuestion toolUseId="tool-1" input={{ question: 'Which?' }} />)
+    const answer = screen.getByRole('textbox')
+    fireEvent.change(answer, { target: { value: 'b' } })
+    act(() => patchSession({ connectionState: 'connected' }))
+    fireEvent.change(answer, { target: { value: 'bl' } })
+    act(() => patchSession({ connectionSnapshotReady: true }))
+    expect(sendMock).not.toHaveBeenCalled()
+
+    fireEvent.change(answer, { target: { value: 'blu' } })
+    fireEvent.change(answer, { target: { value: 'blue' } })
+    expect(sendMock.mock.calls).toEqual([[ACTIVE_TAB, { type: 'ask_user_question_activity', requestId: 'perm-1' }]])
+    expect(answer).toHaveValue('blue')
+  })
+
   it('reports the first user interaction once so the server cancels automatic answering', () => {
     render(<AskUserQuestion
       toolUseId="tool-1"

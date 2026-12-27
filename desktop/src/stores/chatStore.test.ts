@@ -11121,6 +11121,49 @@ describe('chatStore history mapping', () => {
     expect(session.chatState).toBe('permission_pending')
   })
 
+  it('shows an unknown Computer Use outcome on replay until rejection or an empty snapshot', () => {
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const connection = connectionStateHandlers.get(TEST_SESSION_ID)!
+    const receive = (frame: ServerMessage) => store.handleServerMessage(TEST_SESSION_ID, frame)
+    const request: ServerMessage = { type: 'computer_use_permission_request', requestId: 'cu', request: {
+      requestId: 'cu', reason: 'fixture', apps: [], requestedFlags: {}, screenshotFiltering: 'native',
+    } }
+    const snapshot = (ids: string[]) => receive({
+      type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: ids, turnActive: true,
+    })
+    const answer = () => store.respondToComputerUsePermission(TEST_SESSION_ID, 'cu', {
+      granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+    })
+    const pending = () => store.getSession(TEST_SESSION_ID)?.pendingComputerUsePermission
+    const responses = () => sendMock.mock.calls.filter(([, frame]) => frame.type === 'computer_use_permission_response')
+    try {
+      connection('connected')
+      snapshot([])
+      receive(request)
+      answer()
+      connection('reconnecting')
+      connection('connected')
+      receive(request)
+      snapshot(['cu'])
+      receive({ type: 'session_state', turnState: 'running', activeBackgroundTaskIds: [] })
+      expect(pending()).toMatchObject({ submitting: true, approvalError: 'permission.outcomeUnknown' })
+      answer()
+      expect(responses()).toHaveLength(1)
+
+      receive({ type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'retry', requestId: 'cu',
+        permissionType: 'computer_use', approvalOutcome: 'rejected' })
+      expect(pending()?.submitting).toBe(false)
+      expect(pending()?.approvalError).toBeUndefined()
+      answer()
+      expect(responses()).toHaveLength(2)
+      snapshot([])
+      expect(pending()).toBeNull()
+    } finally {
+      store.disconnectSession(TEST_SESSION_ID)
+    }
+  })
+
   it('unlocks only the rejected image attempt after reconnect and waits for a manual retry', () => {
     const store = useChatStore.getState()
     store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })

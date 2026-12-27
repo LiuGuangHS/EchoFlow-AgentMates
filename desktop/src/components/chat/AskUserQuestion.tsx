@@ -201,8 +201,9 @@ function QuestionCard({
       activitySentForRequest.current === pendingRequest.requestId) return
     if (!attachments.length && !Object.values(selections).some((labels) => labels.length > 0) &&
       !Object.values(freeTexts).some((value) => value.trim())) return
-    activitySentForRequest.current = pendingRequest.requestId
-    useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)
+    if (useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)) {
+      activitySentForRequest.current = pendingRequest.requestId
+    }
   }, [attachments.length, freeTexts, hasSubmitted, pendingRequest, requestSessionId, selections])
 
   const resultAnswers = useMemo(() => {
@@ -335,8 +336,9 @@ function QuestionCard({
   const markUserActivity = () => {
     if (!requestSessionId || !pendingRequest || submitted ||
       activitySentForRequest.current === pendingRequest.requestId) return
-    activitySentForRequest.current = pendingRequest.requestId
-    useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)
+    if (useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)) {
+      activitySentForRequest.current = pendingRequest.requestId
+    }
   }
 
   const handleSelect = (qIndex: number, label: string) => {

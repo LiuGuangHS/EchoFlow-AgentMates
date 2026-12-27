@@ -657,7 +657,7 @@ type ChatStore = {
       runtimeOverride?: RuntimeSelection
     },
   ) => boolean
-  recordAskUserQuestionActivity: (sessionId: string, requestId: string) => void
+  recordAskUserQuestionActivity: (sessionId: string, requestId: string) => boolean
   respondToComputerUsePermission: (
     sessionId: string,
     requestId: string,
@@ -4183,7 +4183,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   recordAskUserQuestionActivity: (sessionId, requestId) => {
-    sendApproval(sessionId, { type: 'ask_user_question_activity', requestId })
+    return sendApproval(sessionId, { type: 'ask_user_question_activity', requestId })
   },
 
   respondToComputerUsePermission: (sessionId, requestId, response) => {
@@ -6467,14 +6467,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           target: { type: 'session', sessionId },
         })
         update((session) => {
-          const pendingComputerUsePermission = {
-            ...getPendingComputerUsePermissionRecord(session)[msg.requestId],
+          const pendingComputerUsePermissions = getPendingComputerUsePermissionRecord(session)
+          const previous = pendingComputerUsePermissions[msg.requestId]
+          pendingComputerUsePermissions[msg.requestId] = {
+            ...previous,
+            ...(previous?.submitting && { approvalError: 'permission.outcomeUnknown' }),
             requestId: msg.requestId,
             request: msg.request,
-          }
-          const pendingComputerUsePermissions = {
-            ...getPendingComputerUsePermissionRecord(session),
-            [msg.requestId]: pendingComputerUsePermission,
           }
           return {
             pendingComputerUsePermission: getCurrentComputerUsePermission(
