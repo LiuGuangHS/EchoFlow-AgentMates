@@ -155,10 +155,10 @@ describe('ConnectorMarket install receipts', () => {
     return pending
   }
 
-  async function enterToken() {
+  async function enterToken(value = 'fake-notion') {
     fireEvent.click(installButton('notion'))
     const input = await screen.findByLabelText('Access token')
-    fireEvent.change(input, { target: { value: 'fake-notion' } })
+    fireEvent.change(input, { target: { value } })
     return input
   }
 
@@ -194,20 +194,33 @@ describe('ConnectorMarket install receipts', () => {
     const github = await startDirectInstall()
     const notion = Promise.withResolvers<ConnectorInstallResult>()
     api.installConnector.mockReturnValueOnce(notion.promise)
-    const input = await enterToken()
+    const input = await enterToken(' fake-notion ')
     const submit = screen.getByRole('button', { name: 'Install connector' })
+    expect(input).toBeEnabled()
     fireEvent.click(submit)
+    expect.soft(input).toBeDisabled()
     await act(async () => github.resolve(success('github')))
     expect(api.installConnector.mock.calls).toEqual([['github', {}], ['notion', { tokenValue: 'fake-notion' }]])
+    expect.soft(input).toBeDisabled()
     expect(submit).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
     expect(installButton('notion')).toBeDisabled()
     expect(installButton('github')).toBeEnabled()
     await act(async () => notion.reject(new ApiError(409, { error: 'CONNECTOR_MCP_CONFLICT' })))
     expect(screen.getByText(/already exists/)).toBeInTheDocument()
-    expect(input).toHaveValue('fake-notion')
+    expect(input).toHaveValue(' fake-notion ')
+    expect(input).toBeEnabled()
+    expect(submit).toBeEnabled()
     fireEvent.change(input, { target: { value: 'fake-retry' } })
+    expect(input).toHaveValue('fake-retry')
+    expect(api.installConnector).toHaveBeenCalledTimes(2)
+
+    const retry = Promise.withResolvers<ConnectorInstallResult>()
+    api.installConnector.mockReturnValueOnce(retry.promise)
     fireEvent.click(submit)
+    expect.soft(input).toBeDisabled()
+    expect.soft(submit).toBeDisabled()
+    await act(async () => retry.resolve(success('notion')))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     expect(api.installConnector).toHaveBeenCalledTimes(3)
     expect(api.installConnector).toHaveBeenLastCalledWith('notion', { tokenValue: 'fake-retry' })

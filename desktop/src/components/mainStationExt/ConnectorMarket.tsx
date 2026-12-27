@@ -230,6 +230,7 @@ export function ConnectorMarket() {
             type="password"
             label={t('mainStationExt.tokenLabel')}
             value={tokenInput}
+            disabled={submittingToken}
             onChange={event => setTokenInput(event.target.value)}
             placeholder={t('mainStationExt.tokenPlaceholder')}
             error={modalError ?? undefined}
