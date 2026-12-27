@@ -940,6 +940,11 @@ describe('evaluateChangePolicy dependent-file widening', () => {
       .toMatchObject({ harness: true, desktopNative: false, mobile: false })
   })
 
+  test('checks both compiled CLIs when the shared ZIP install smoke changes', () => {
+    const result = evaluateChangePolicy(['scripts/quality-gate/compiled-cli-zip.ts'])
+    expect(result.checks).toMatchObject({ desktopNative: true, mobile: true, policy: true })
+  })
+
   test('keeps shared mock infrastructure outside the mobile smoke script selection', () => {
     const smoke = 'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts'
     expect(evaluateChangePolicy([smoke]).checks).toMatchObject({ mobile: true, policy: true, agentE2e: true })

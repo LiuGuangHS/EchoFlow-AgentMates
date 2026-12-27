@@ -514,7 +514,9 @@ export function evaluateChangePolicy(
   const touchesDesktopWeb = selectionFiles.some((file) => (
     file.startsWith('desktop/src/') || desktopWebExactPaths.has(file)
   ))
-  const touchesDesktopNative = selectionFiles.some((file) => (
+  // Both native smoke suites run the same offline plugin installation.
+  const touchesCompiledCliZip = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts')
+  const touchesDesktopNative = touchesCompiledCliZip || selectionFiles.some((file) => (
     (file.startsWith('native/') && file !== nativePatchNotes) ||
     file.startsWith('desktop/electron/') ||
     file.startsWith('desktop/scripts/') ||
@@ -579,7 +581,7 @@ export function evaluateChangePolicy(
     checks: {
       desktop: touchesDesktopWeb,
       // The smoke shares its mock server and sandbox with unrelated suites.
-      mobile: changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
+      mobile: touchesCompiledCliZip || changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
         file === 'package.json' || file === 'bun.lock' ||
