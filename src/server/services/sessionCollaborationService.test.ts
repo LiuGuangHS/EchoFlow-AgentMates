@@ -130,6 +130,22 @@ describe('session collaboration', () => {
     expect((await service.status()).messages).toHaveLength(0)
   })
 
+  test('revoking a live reference rejects the same message ID on retry without persisting or dispatching it', async () => {
+    const scope = { callerSessionId: 'root' }
+    const send = () => service.send('root', 'refd', 'hello', 'reference-retry', scope)
+    deps.sessions.referencedSessionIds = () => ['refd']
+    await expect(service.read('refd', {}, scope)).resolves.toMatchObject({ messages: [] })
+    await expect(send()).rejects.toThrow('read-only')
+
+    deps.sessions.referencedSessionIds = () => []
+    await expect(service.read('refd', {}, scope)).rejects.toThrow('Session outside')
+    await expect(send()).rejects.toThrow('Session outside')
+    expect((await service.status()).messages).toHaveLength(0)
+    await expect(readFile(deps.statePath)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(started).toHaveLength(0)
+    expect(injected).toHaveLength(0)
+  })
+
   test('rechecks write access inside the serialized mutation', async () => {
     let referenceReads = 0
     deps.sessions.read = async id => ({ messages: id === 'root' && referenceReads++ === 0
