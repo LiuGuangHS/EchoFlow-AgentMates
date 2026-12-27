@@ -276,9 +276,8 @@ export type PerSessionState = {
   cliRunState?: 'running' | 'idle'
   permissionMode?: PermissionMode
   /**
-   * The first prompt is waiting for an empty placeholder session to be
-   * replaced with its selected branch/worktree session. This is UI-only turn
-   * state: no request has been sent to the old session.
+   * The first prompt is resolving the launch branch or waiting for the
+   * replacement session. No prompt has been sent to the placeholder.
    */
   isPreparingTurn?: boolean
   connectionState: ConnectionState
@@ -3524,6 +3523,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           composerPrefill: existing?.composerPrefill ?? null,
           repositoryLaunchDraft: existing?.repositoryLaunchDraft ?? null,
           isSwitchingProject: existing?.isSwitchingProject,
+          isPreparingTurn: existing?.isPreparingTurn ?? false,
           queuedUserMessages: existing?.queuedUserMessages ?? [],
           backgroundAgentTasks: existing?.backgroundAgentTasks ?? {},
           agentTaskNotifications: existing?.agentTaskNotifications ?? {},
@@ -4117,7 +4117,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
   openAntigravity: (sessionId, modelId) => {
     const current = get().sessions[sessionId]
-    if (usesNativeAgent(current)) return
+    if (usesNativeAgent(current) || current?.isSwitchingProject || current?.isPreparingTurn) return
     const draft = current?.antigravity?.state === 'resume' ? null : current?.repositoryLaunchDraft
     if (!current?.antigravity || current.antigravity.state === 'pending' || current.antigravity.state === 'active' ||
         (!current.antigravity.repositoryLaunch && hasRepositoryLaunchChoice(draft)) ||

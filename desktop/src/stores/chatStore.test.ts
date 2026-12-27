@@ -311,6 +311,36 @@ describe('native main chat', () => {
     expect(sendMock.mock.calls).toEqual([[id, { type: 'open_native_agent', ...selection }]])
   })
 
+  it('keeps native launch blocked when reconnecting during a first-turn branch read', () => {
+    chat().setPreparingTurn(id, true)
+    chat().disconnectSession(id, { keepTranscript: true })
+    chat().connectToSession(id)
+    connectionStateHandlers.get(id)!('connected')
+    const reconnected = vi.mocked(wsManager.onMessage).mock.lastCall![1]
+    reconnected({ type: 'native_agent_session', state: 'available' })
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    chat().setPreparingTurn(id, false)
+    chat().openNativeAgent(id)
+    expect(sendMock.mock.calls).toEqual([[id, { type: 'open_native_agent', ...selection }]])
+  })
+
+  it.each(['available', 'failed'] as const)('holds Antigravity launch (%s) through project selection and first-turn preparation', state => {
+    receive({ type: 'antigravity_session', state, repositoryLaunch: true })
+    chat().setSwitchingProject(id, true)
+    chat().openAntigravity(id, 'large')
+    expect(sendMock).not.toHaveBeenCalled()
+    chat().setSwitchingProject(id, false)
+
+    chat().setPreparingTurn(id, true)
+    chat().openAntigravity(id, 'large')
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().antigravity?.state).toBe(state)
+    chat().setPreparingTurn(id, false)
+    chat().openAntigravity(id, 'large')
+    expect(sendMock.mock.calls).toEqual([[id, { type: 'open_antigravity', modelId: 'large' }]])
+  })
+
   it('opens only an advertised empty session with a saved API key, then waits for active', () => {
     receive({ type: 'native_agent_session', state: 'available' })
     receive({ type: 'antigravity_session', state: 'available' })

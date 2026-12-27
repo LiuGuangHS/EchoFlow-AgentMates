@@ -2550,6 +2550,104 @@ describe('ChatInput file mentions', () => {
       }))
     }
 
+    async function startWorktreeSend() {
+      installElectronFileHost()
+      seedEmptySession({ workDir: '/repo', branch: 'main', branchAutomatic: true, useWorktree: true })
+      render(<ChatInput variant="hero" />)
+      await screen.findByRole('button', { name: 'Location: repo / main' })
+      let finish!: (context: ReturnType<typeof okRepositoryContext>) => void
+      mocks.getRepositoryContext.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      setComposerText('send once')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      return () => act(async () => { finish(okRepositoryContext()) })
+    }
+
+    it('holds runtime selection from the first branch read through replacement and releases it for retry', async () => {
+      const finish = await startWorktreeSend()
+      const chat = useChatStore.getState()
+      act(() => {
+        chat.handleServerMessage(sessionId, { type: 'antigravity_session', state: 'available', repositoryLaunch: true })
+        chat.openAntigravity(sessionId)
+      })
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(true)
+
+      mocks.create.mockRejectedValueOnce(new Error('worktree unavailable'))
+      await finish()
+      expect(mocks.create).toHaveBeenCalledTimes(1)
+      expect(getComposerText()).toBe('send once')
+      expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+      act(() => chat.openAntigravity(sessionId))
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'open_antigravity', repository: { worktree: true } })
+    })
+
+    it.each(['native_agent_session', 'antigravity_session'] as const)(
+      'keeps the %s binding received while reading the branch instead of replacing the chat',
+      async type => {
+        const finish = await startWorktreeSend()
+        act(() => useChatStore.getState().handleServerMessage(sessionId, { type, state: 'active' }))
+        await finish()
+        expect(mocks.create).not.toHaveBeenCalled()
+        expect(mocks.delete).not.toHaveBeenCalled()
+        expect(mocks.wsSend).not.toHaveBeenCalled()
+        expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft).toBeNull()
+        expect(getComposerText()).toBe('send once')
+        expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+      },
+    )
+
+    it.each(['runtime', 'message'])('discards a late project replacement when the original chat has a new %s', async change => {
+      installElectronFileHost()
+      seedEmptySession()
+      mocks.dialogOpen.mockResolvedValueOnce('/other')
+      let finish!: (result: { sessionId: string, workDir: string }) => void
+      mocks.create.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      mocks.list.mockImplementationOnce(async () => ({ sessions: useSessionStore.getState().sessions }))
+      render(<ChatInput variant="hero" />)
+      setComposerText('keep here')
+      await openLocationMenu()
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other' }))
+
+      act(() => {
+        if (change === 'runtime') {
+          useChatStore.getState().handleServerMessage(sessionId, { type: 'native_agent_session', state: 'active' })
+        } else {
+          // The session list can refresh before the new transcript arrives.
+          useSessionStore.setState(state => ({ sessions: state.sessions.map(row => ({ ...row, messageCount: 1 })) }))
+        }
+      })
+      await act(async () => { finish({ sessionId: 'unused-replacement', workDir: '/other' }) })
+      expect(mocks.delete.mock.calls).toEqual([['unused-replacement']])
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(useSessionStore.getState().activeSessionId).toBe(sessionId)
+      expect(getComposerText()).toBe('keep here')
+      expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+    })
+
+    it('ignores late Git info from the previous chat when launching an explicit branch', async () => {
+      let finishFirst!: (info: { workDir: string, branch: string }) => void
+      mocks.getGitInfo.mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve }))
+      seedEmptySession()
+      addEmptySession('second', { workDir: '/repo', branch: 'main', branchAutomatic: false, useWorktree: false })
+      render(<ChatInput variant="hero" />)
+      await screen.findByRole('button', { name: 'Location: repo / main' })
+
+      mocks.getRepositoryContext.mockResolvedValue(movedToFeatureA())
+      mocks.getGitInfo.mockResolvedValue({ workDir: '/repo', branch: 'feature/a' })
+      await act(async () => { useTabStore.setState({ activeTabId: 'second' }) })
+      expect(mocks.getGitInfo).toHaveBeenCalledWith('second')
+      await act(async () => { finishFirst({ workDir: '/repo', branch: 'main' }) })
+      setComposerText('use main')
+      expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.create).toHaveBeenCalledWith({
+        workDir: '/repo', repository: { branch: 'main', worktree: false },
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith('created-session', expect.objectContaining({ content: 'use main' }))
+    })
+
     it('keeps a pending project switch and its draft scoped to the originating chat', async () => {
       installElectronFileHost()
       mocks.dialogOpen.mockResolvedValueOnce('/other')
@@ -2558,6 +2656,7 @@ describe('ChatInput file mentions', () => {
       const draft = { workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic: true }
       seedEmptySession(draft)
       addEmptySession('session-second', draft, { input: 'second draft', attachments: [], mentions: [] })
+      mocks.list.mockResolvedValueOnce({ sessions: useSessionStore.getState().sessions })
       useTabStore.setState(state => ({
         tabs: [...state.tabs, { sessionId: 'session-second', title: 'Second', type: 'session', status: 'idle' }],
       }))
@@ -2568,11 +2667,15 @@ describe('ChatInput file mentions', () => {
       fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
       await waitFor(() => expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other' }))
 
-      act(() => useTabStore.setState({ activeTabId: 'session-second' }))
+      act(() => {
+        useTabStore.setState({ activeTabId: 'session-second' })
+        useSessionStore.getState().setActiveSession('session-second')
+      })
       expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeEnabled()
       expect(getComposerText()).toBe('second draft')
       await act(async () => { finishCreate({ sessionId: 'switched-first', workDir: '/other' }) })
       expect(useTabStore.getState().activeTabId).toBe('session-second')
+      expect(useSessionStore.getState().activeSessionId).toBe('session-second')
       expect(getComposerText()).toBe('second draft')
       expect(useChatStore.getState().sessions['switched-first']?.composerDraft?.input).toBe('first draft')
     })
@@ -2620,6 +2723,10 @@ describe('ChatInput file mentions', () => {
 
       act(() => { useTabStore.setState({ activeTabId: 'session-second' }) })
       await waitFor(() => expect(getComposerText()).toBe('half-written reply in the second chat'))
+      const tools = screen.getByRole('button', { name: 'Open composer tools' })
+      fireEvent.click(tools)
+      expect(tools).toHaveAttribute('aria-expanded', 'true')
+      expect(getComposerElement()).toHaveAttribute('contenteditable', 'true')
 
       await act(async () => { finishRead(okRepositoryContext()) })
 
@@ -2628,6 +2735,7 @@ describe('ChatInput file mentions', () => {
       })
       // The first chat's saved draft went with the send; the second chat's did not.
       expect(getComposerText()).toBe('half-written reply in the second chat')
+      expect(tools).toHaveAttribute('aria-expanded', 'true')
       expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeFalsy()
     })
 

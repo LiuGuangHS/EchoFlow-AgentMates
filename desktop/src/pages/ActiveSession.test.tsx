@@ -672,6 +672,11 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('durable-team-plan')).toBeInTheDocument()
     act(() => useChatStore.getState().handleServerMessage(sessionId, { type: 'antigravity_session', state: 'available' }))
     expect(screen.getByRole('button', { name: 'Antigravity CLI' })).toBeEnabled()
+    act(() => useChatStore.getState().setSwitchingProject(sessionId, true))
+    expect(screen.queryByRole('button', { name: 'Antigravity CLI' })).toBeNull()
+    expect(screen.getByTestId('empty-session-hero')).toBeInTheDocument()
+    act(() => useChatStore.getState().setSwitchingProject(sessionId, false))
+    expect(screen.getByRole('button', { name: 'Antigravity CLI' })).toBeEnabled()
     act(() => useChatStore.getState().setRepositoryLaunchDraft(sessionId, {
       workDir: '/repo', branch: 'main', branchAutomatic: true, useWorktree: true,
     }))

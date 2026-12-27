@@ -21,6 +21,7 @@ import {
   listPendingPermissions,
   useChatStore,
   usesNativeAgent,
+  type PerSessionState,
   type RepositoryLaunchDraftState,
 } from '../../stores/chatStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
@@ -109,8 +110,6 @@ import { useComposerDraftActions } from '@/components/chat/useComposerDraftActio
 import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
 import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
 
-type GitInfo = SessionGitInfo
-
 type Attachment = ComposerAttachment
 
 type ChatInputProps = {
@@ -128,6 +127,16 @@ const RUNTIME_EFFORT_LEVELS: ReadonlyArray<NonNullable<RuntimeSelection['effortL
 
 function isRuntimeEffortLevel(value: string | undefined): value is NonNullable<RuntimeSelection['effortLevel']> {
   return RUNTIME_EFFORT_LEVELS.some((level) => level === value)
+}
+
+function hasBoundEngine(session?: PerSessionState) {
+  const engine = session?.antigravity?.state
+  return usesNativeAgent(session) || engine === 'active' || engine === 'pending' || engine === 'resume'
+}
+
+function canReplaceEmptySession(sessionId: string, session: PerSessionState | undefined) {
+  return session?.chatState === 'idle' && !session.messages.length && !session.streamingText &&
+    !hasBoundEngine(session) && !useSessionStore.getState().sessions.some(row => row.id === sessionId && row.messageCount > 0)
 }
 
 /**
@@ -209,7 +218,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const [memberSlashCommands, setMemberSlashCommands] = useState<{ sessionId: string, commands: SlashCommandOption[] } | null>(null)
   const [memberRuntimeSaving, setMemberRuntimeSaving] = useState(false)
   const [launchReady, setLaunchReady] = useState(true)
-  const [branchTransitioning, setBranchTransitioning] = useState(false)
   const [editingQueuedMessageId, setEditingQueuedMessageId] = useState<string | null>(null)
   const [editingQueuedMessageText, setEditingQueuedMessageText] = useState('')
   const composingRef = useRef(false)
@@ -281,7 +289,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     s.tabs.find((tab) => tab.sessionId === (sessionId ?? s.activeTabId))?.type,
   )
   const sessionState = useChatStore((s) => activeTabId ? s.sessions[activeTabId] : undefined)
-  const launchTransitioning = branchTransitioning || !!sessionState?.isSwitchingProject
+  const launchTransitioning = !!(sessionState?.isPreparingTurn || sessionState?.isSwitchingProject)
   const repositoryLaunchDraft = sessionState?.repositoryLaunchDraft
   const launchWorkDir = repositoryLaunchDraft?.workDir ?? ''
   const launchBranch = repositoryLaunchDraft?.branch ?? null
@@ -294,7 +302,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   // "I already replied" is how questions get abandoned.
   const questionPending = useChatStore((s) =>
     activeTabId ? hasPendingAskUserQuestion(s.sessions[activeTabId]) : false)
-  const isPreparingTurn = Boolean(sessionState?.isPreparingTurn)
   const slashCommands = sessionState?.slashCommands ?? []
   const composerPrefill = sessionState?.composerPrefill ?? null
   const composerInsertion = sessionState?.composerInsertion ?? null
@@ -317,7 +324,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const loadedMessageCount = sessionState?.messages?.length ?? 0
   const messageCount = Math.max(loadedMessageCount, activeSession?.messageCount ?? 0)
   const memberInfo = useTeamStore((s) => activeTabId ? s.getMemberBySessionId(activeTabId) : null)
-  const [gitInfo, setGitInfo] = useState<GitInfo | null>(null)
+  const [sessionGitInfo, setSessionGitInfo] = useState<{ sessionId: string, info: SessionGitInfo } | null>(null)
+  const gitInfo = sessionGitInfo?.sessionId === activeTabId ? sessionGitInfo.info : null
   const workspaceReferences = useWorkspaceChatContextStore(
     (s) => activeTabId ? s.referencesBySession[activeTabId] ?? EMPTY_WORKSPACE_REFERENCES : EMPTY_WORKSPACE_REFERENCES,
   )
@@ -329,7 +337,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   ) => {
     if (!activeTabId) return
     const chatStore = useChatStore.getState()
-    const current = chatStore.sessions[activeTabId]?.repositoryLaunchDraft ?? {
+    const session = chatStore.sessions[activeTabId]
+    if (!session || session.isSwitchingProject || hasBoundEngine(session)) return
+    const current = session.repositoryLaunchDraft ?? {
       workDir: '',
       branch: null,
       useWorktree: false,
@@ -401,7 +411,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const nativeReady = sessionState?.nativeAgent?.state === 'active' && isDesktopRuntime() &&
     sessionState.connectionState === 'connected' && !sessionState.awaitingReconnectSync
   const retryNativeSelection = sessionState?.nativeAgent?.state === 'failed' && !sessionState.nativeAgent.resume
-  const composerDisabled = isWorkspaceMissing || launchTransitioning || isPreparingTurn || questionPending ||
+  const composerDisabled = isWorkspaceMissing || launchTransitioning || questionPending ||
     engineState === 'pending' || engineState === 'resume' || (native && !nativeReady)
   // A hidden composer keeps its state but is not where the user is looking, so
   // dictation started in it must not survive the switch.
@@ -420,7 +430,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const hasWorkspaceReferences = !isMemberSession && workspaceReferences.length > 0
   const isHeroComposer = variant === 'hero' && !isMemberSession && !compact
   const resolvedWorkDir = activeSession?.workDir || gitInfo?.workDir || undefined
-  const boundEngine = native || engineState === 'active' || engineState === 'pending' || engineState === 'resume'
+  const boundEngine = hasBoundEngine(sessionState)
   const showLaunchControls = !boundEngine && !isMemberSession && !sideChat && messageCount === 0
   const draftActions = useComposerDraftActions({
     editor: composerRef, text: input, mentions, update: setComposerInput,
@@ -691,15 +701,15 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   ])
 
   const refreshGitInfo = useCallback(() => {
-    if (!activeTabId) {
-      setGitInfo(null)
+    if (!activeTabId || isMemberSession) {
+      setSessionGitInfo(null)
       return
     }
-    if (isMemberSession) {
-      setGitInfo(null)
-      return
-    }
-    sessionsApi.getGitInfo(activeTabId).then(setGitInfo).catch(() => setGitInfo(null))
+    sessionsApi.getGitInfo(activeTabId).then(info => {
+      if (currentChatRef.current === activeTabId) setSessionGitInfo({ sessionId: activeTabId, info })
+    }).catch(() => {
+      if (currentChatRef.current === activeTabId) setSessionGitInfo(null)
+    })
   }, [activeTabId, isMemberSession])
 
   useEffect(() => {
@@ -993,6 +1003,20 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       workDir || undefined,
       isLean ? { ...createOptions, agentProfile: 'lean' } : createOptions,
     )
+    // Another window can bind or start the original chat while creation is in flight.
+    const origin = useChatStore.getState().sessions[oldId]
+    const stillPreparing = repository ? origin?.isPreparingTurn : origin?.isSwitchingProject
+    const shouldReplace = stillPreparing && canReplaceEmptySession(oldId, origin)
+    // createSession selected its result even if the user moved to a different chat.
+    const { tabs, activeTabId: selectedId } = useTabStore.getState()
+    if ((!shouldReplace || selectedId !== oldId) && useSessionStore.getState().activeSessionId === newId) {
+      const selected = tabs.find(tab => tab.sessionId === selectedId)
+      sessionStore.setActiveSession(selected?.type === 'session' ? selected.sessionId : null)
+    }
+    if (!shouldReplace) {
+      deleteSession(newId).catch(() => {})
+      return null
+    }
     // The editor may now belong to a different tab.
     const draft = currentChatRef.current === oldId
       ? { input: inputRef.current, attachments: attachmentsRef.current, mentions: mentionsRef.current }
@@ -1015,17 +1039,18 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (!activeTabId) return
     const chat = useChatStore.getState()
     const current = chat.sessions[activeTabId]
-    if (!current || current.isSwitchingProject || usesNativeAgent(current)) return
+    if (current?.isSwitchingProject || current?.isPreparingTurn || !canReplaceEmptySession(activeTabId, current)) return
 
     chat.setSwitchingProject(activeTabId, true)
     try {
       await replaceEmptySession(newWorkDir)
     } catch (error) {
-      chat.setSwitchingProject(activeTabId, false)
       useUIStore.getState().addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('empty.failedToCreate'),
       })
+    } finally {
+      chat.setSwitchingProject(activeTabId, false)
     }
   }, [activeTabId, replaceEmptySession, t])
 
@@ -1191,46 +1216,36 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     // the checkout to any launch branch that is not the current one. A branch the
     // controls chose on their own is decided again now, against the checkout as it
     // is, so a stale choice cannot put the repository back where it was.
-    let resolvedLaunchBranch = launchBranch
-    if (showLaunchControls && activeLaunchWorkDir && launchBranch && launchControlsRef.current) {
-      setBranchTransitioning(true)
+    if (showLaunchControls && activeLaunchWorkDir && launchBranch) {
+      const placeholderSessionId = targetSessionId
+      const current = useChatStore.getState().sessions[placeholderSessionId]
+      if (current?.isSwitchingProject || current?.isPreparingTurn) return
+      const controls = launchControlsRef.current
+      setPreparingTurn(placeholderSessionId, true)
       try {
-        resolvedLaunchBranch = await launchControlsRef.current.resolveLaunchBranch()
-      } finally {
-        setBranchTransitioning(false)
-      }
-    }
-    if (showLaunchControls && activeLaunchWorkDir && resolvedLaunchBranch) {
-      const shouldReplaceForRepositoryLaunch =
-        launchUseWorktree ||
-        (gitInfo?.branch ? resolvedLaunchBranch !== gitInfo.branch : true)
-      if (shouldReplaceForRepositoryLaunch) {
-        setBranchTransitioning(true)
-        const placeholderSessionId = targetSessionId
-        setPreparingTurn(placeholderSessionId, true)
-        try {
+        const resolvedLaunchBranch = controls ? await controls.resolveLaunchBranch() : launchBranch
+        const origin = useChatStore.getState().sessions[placeholderSessionId]
+        if (!origin?.isPreparingTurn || hasBoundEngine(origin) || isEngineUnresolved(origin)) return
+        if (resolvedLaunchBranch && (launchUseWorktree || resolvedLaunchBranch !== gitInfo?.branch)) {
+          if (!canReplaceEmptySession(placeholderSessionId, origin)) return
           const newSessionId = await replaceEmptySession(activeLaunchWorkDir, {
             branch: resolvedLaunchBranch,
             worktree: launchUseWorktree,
           })
-          if (!newSessionId) {
-            setPreparingTurn(placeholderSessionId, false)
-            return
-          }
+          if (!newSessionId) return
           targetSessionId = newSessionId
           // Keep the placeholder continuous across the old-id -> new-id swap.
           // sendMessage clears it in the same turn that appends the user row.
           setPreparingTurn(targetSessionId, true)
-        } catch (error) {
-          setPreparingTurn(placeholderSessionId, false)
-          useUIStore.getState().addToast({
-            type: 'error',
-            message: error instanceof Error ? error.message : t('empty.failedToCreate'),
-          })
-          return
-        } finally {
-          setBranchTransitioning(false)
         }
+      } catch (error) {
+        useUIStore.getState().addToast({
+          type: 'error',
+          message: error instanceof Error ? error.message : t('empty.failedToCreate'),
+        })
+        return
+      } finally {
+        if (targetSessionId === placeholderSessionId) setPreparingTurn(placeholderSessionId, false)
       }
     }
 
@@ -1264,6 +1279,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       invalidatePendingPastes()
       setComposerInput('', [])
       setComposerAttachments([])
+      setPlusMenuOpen(false)
+      setSlashMenuOpen(false)
+      setFileSearchOpen(false)
+      setLocalSlashPanel(null)
     }
     const chatStore = useChatStore.getState()
     chatStore.clearComposerDraft(activeTabId!)
@@ -1276,10 +1295,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       clearWorkspaceReferences(activeTabId!)
       if (targetSessionId !== activeTabId) clearWorkspaceReferences(targetSessionId)
     }
-    setPlusMenuOpen(false)
-    setSlashMenuOpen(false)
-    setFileSearchOpen(false)
-    setLocalSlashPanel(null)
   }
 
   const handleComposerKeyDown = (event: KeyboardEvent): boolean => {

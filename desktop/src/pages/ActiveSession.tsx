@@ -782,8 +782,9 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     chatState === 'idle' && (native.resume || native.state === 'resume' ||
       (nativeProjectReady && nativeAgentSelection(selectedModel, providers, activeProviderId, activeProviderName, currentModelId)))
   const hideEngineLaunch = (engine?.state === 'available' && !isEmpty) ||
-    ((engine?.state === 'available' || engine?.state === 'failed') && !engine.repositoryLaunch &&
-      hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))
+    ((engine?.state === 'available' || engine?.state === 'failed') &&
+      (sessionState?.isSwitchingProject || isPreparingTurn ||
+        (!engine.repositoryLaunch && hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))))
   const runtimeSelector = (
     <CliRuntimeSelector
       key={activeTabId}
