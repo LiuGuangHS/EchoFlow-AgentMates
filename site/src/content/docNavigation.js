@@ -128,7 +128,7 @@ const groups = [
         zh: '手机与远程主机',
         en: 'Phones and remote hosts',
         pages: [
-          ['/mobile', '选择手机接入方式', 'Choose phone access'],
+          ['/mobile', '在手机上运行或连接电脑', 'Run on your phone or connect to a computer'],
           ['/desktop/remote', '浏览器扫码与外出连接', 'Browser pairing and remote access'],
           ['/desktop/remote-hosts', '远程主机', 'Remote hosts'],
           ['/desktop/standalone', '部署独立服务', 'Deploy a standalone server']

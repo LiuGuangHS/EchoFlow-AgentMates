@@ -62,6 +62,8 @@ for (const locale of ['zh', 'en']) {
 
   test(`${locale} phone Git help offers logs and a repair note for failed checks`, async () => {
     const mobile = await guide(locale, 'mobile/index')
+    const localLimit = locale === 'en' ? /does not support Git, PR, or CI queries/ : /不提供 Git、PR 或 CI 查询/
+    assert.match(mobile, localLimit)
     for (const label of ['查看日志', '打开日志', '复制修复说明']) {
       assert.ok(mobile.includes(label), `missing phone action ${label}`)
     }

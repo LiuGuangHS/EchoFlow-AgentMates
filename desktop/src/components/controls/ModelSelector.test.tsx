@@ -462,6 +462,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={runtimeChange} />)
     await clickByRole(/, AruHub$/)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
+    expect(dropdown.getAllByRole('option', { name: /^claude-opus-5-5/ })).toHaveLength(1)
     const search = dropdown.getByRole('combobox', { name: 'Search models' })
     for (const query of ['Aru', 'Fable Model', 'claude-fable-5-1']) {
       fireEvent.change(search, { target: { value: query } })

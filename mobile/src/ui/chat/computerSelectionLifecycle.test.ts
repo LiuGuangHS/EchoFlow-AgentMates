@@ -335,6 +335,19 @@ test('chat Git opens the selected log and copies a repair note without touching 
   `)
 })
 
+test('chat on this phone never queries or offers a computer Git checkout', () => {
+  runChat(`
+    host.id = route.host = '@phone'
+    const requests = []
+    client = { host, async get(path) { requests.push(path); return { id: route.id } } }
+    await flushEffects()
+    await flushEffects()
+    assert.ok(composer().catalogEpoch > 0)
+    assert.equal(requests.some(path => path.endsWith('/workspace/git')), false)
+    assert.doesNotMatch(JSON.stringify(view('ActionMenu').header), /查看 Git/)
+  `, 'android')
+})
+
 test('chat reconnects open workbench panels on stream resume and drops the previous host capabilities', () => {
   runChat(runtimeScenario + `
     const { GitSheet, WorkflowSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})

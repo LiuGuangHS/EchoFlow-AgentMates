@@ -1,3 +1,5 @@
+import { phoneId } from './localRuntime'
+import { baseProviderModelId, mappedProviderModels, MODEL_SLOTS, resolveProviderSlotModelId } from '../../../src/shared/providerModelSlots'
 import {
   MODEL_REASONING_EFFORTS,
   getModelReasoningCapabilityOverride,
@@ -18,6 +20,14 @@ export type Provider = {
   models: Record<string, string>
   model1mSupport?: Record<string, boolean>
 }
+export type LocalModel = {
+  apiFormat: 'anthropic' | 'openai_chat' | 'openai_responses'
+  baseUrl: string
+  model: string
+  apiKey: string
+}
+export type ProviderList = { activeId: string | null; providers: Provider[] }
+
 export type Model = {
   id: string
   name: string
@@ -42,6 +52,7 @@ export type RuntimeDirectory = {
   presets: ProviderPreset[]
   activeId: string | null
   defaults: { models: Model[]; provider: { id: string; name: string } | null }
+  current?: { modelId: string; effortLevel: string }
   sources: RuntimeSource[]
 }
 
@@ -65,12 +76,83 @@ export function runtimeSourceName(
 export const runtimeProviderIdentity = (id: string | null) =>
   id === 'claude-official' ? null : id
 
+export function modelInput(value: LocalModel, existing?: Provider) {
+  const baseUrl = value.baseUrl.trim().replace(/\/+$/, '')
+  let url: URL
+  try {
+    url = new URL(baseUrl)
+  } catch {
+    throw new Error('请输入完整的模型服务地址。')
+  }
+  const loopback = url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+  if ((!loopback && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash)
+    throw new Error('请使用 HTTPS 服务地址，密钥请单独填写。手机本机地址可使用 HTTP。')
+  const apiKey = value.apiKey.trim()
+  const model = value.model.trim()
+  const apiFormat = value.apiFormat
+  if (!model) throw new Error('请输入模型 ID。')
+  if (!apiKey && (!existing?.hasApiKey || existing.baseUrl !== baseUrl || existing.apiFormat !== apiFormat))
+    throw new Error('请填写这个服务的 API 密钥。')
+  const models: Provider['models'] = existing ? { ...existing.models } : { main: model, haiku: model, sonnet: model, opus: model }
+  if (existing) {
+    // Only aliases that followed the old main model should follow the edit.
+    for (const slot of MODEL_SLOTS) {
+      if (models[slot] === existing.models.main) models[slot] = model
+    }
+    models.main = model
+  }
+  return {
+    presetId: existing?.presetId ?? 'custom',
+    name: existing && existing.name !== existing.models.main ? existing.name : model,
+    baseUrl, apiKey, apiFormat, models,
+    ...(existing?.apiFormat === apiFormat ? {} : {
+      authStrategy: apiFormat === 'anthropic' ? 'api_key' : 'auth_token',
+    }),
+  }
+}
+
+export async function savePhoneModel(client: ApiClient, value: LocalModel, existing?: Provider) {
+  if (client.host.id !== phoneId) throw new Error('请先切换到此手机。')
+  const input = modelInput(value, existing)
+  const result = existing
+    ? await client.put<{ provider: Provider }>('/api/providers/' + encodeURIComponent(existing.id), input)
+    : await client.post<{ provider: Provider }>('/api/providers', input)
+
+  const providerId = result.provider.id
+  const modelId = resolveProviderSlotModelId(result.provider, 'main')
+  if (!providerId || !modelId) throw new Error('请检查本机模型配置。')
+  await saveRuntimeDefaults(client, { providerId, modelId })
+}
+
+export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConfig) {
+  const { providerId, modelId, effortLevel } = config
+  if (client.host.id === phoneId && !providerId) throw new Error('请选择本机模型服务。')
+  const { activeId } = await client.get<ProviderList>('/api/providers')
+  if (runtimeProviderIdentity(activeId) !== providerId) {
+    const path = providerId === null
+      ? '/api/providers/official'
+      : '/api/providers/' + encodeURIComponent(providerId) + '/activate'
+    await client.post(path, {})
+  }
+  await client.put('/api/models/current', { modelId })
+  if (effortLevel) await client.put('/api/effort', { level: effortLevel })
+}
+
+export async function readDefaultModel(client: ApiClient, signal: AbortSignal) {
+  const [model, effort] = await Promise.all([
+    client.get<{ model: { id: string } }>('/api/models/current', { signal }),
+    client.get<{ level: string }>('/api/effort', { signal }),
+  ])
+  return { modelId: model.model.id, effortLevel: effort.level }
+}
+
 export async function loadRuntimeDirectory(
   client: ApiClient,
-  signal: AbortSignal
+  signal: AbortSignal,
+  includeCurrent = false
 ): Promise<RuntimeDirectory> {
-  const [saved, defaults, presets, official] = await Promise.all([
-    client.get<{ providers: Provider[]; activeId: string | null }>(
+  const [saved, defaults, presets, current, official] = await Promise.all([
+    client.get<ProviderList>(
       '/api/providers',
       { signal }
     ),
@@ -78,8 +160,9 @@ export async function loadRuntimeDirectory(
     client.get<{ presets: ProviderPreset[] }>('/api/providers/presets', {
       signal,
     }),
+    includeCurrent ? readDefaultModel(client, signal) : undefined,
     Promise.all(
-      OFFICIAL_RUNTIME_SOURCES.map(async (source) => {
+      (client.host?.id === phoneId ? [] : OFFICIAL_RUNTIME_SOURCES).map(async (source) => {
         let auth: RuntimeSource['auth']
         try {
           const status = await client.get<{ hasAuth: boolean }>(
@@ -99,6 +182,7 @@ export async function loadRuntimeDirectory(
     presets: presets.presets,
     activeId: runtimeProviderIdentity(saved.activeId),
     defaults,
+    current,
     sources: [
       ...official,
       ...saved.providers
@@ -118,33 +202,19 @@ export async function loadRuntimeDirectory(
   }
 }
 
-const SLOTS = ['main', 'fable', 'haiku', 'sonnet', 'opus'] as const
-
 /** Same preset capability resolver and context suffix semantics as the desktop model selector. */
 export function savedProviderModels(
   provider: Provider,
   presets: ProviderPreset[]
 ): Model[] {
   const preset = presets.find((value) => value.id === provider.presetId)
-  const mapping = Object.fromEntries(
-    SLOTS.map((slot) => {
-      const raw = provider.models[slot]?.trim() ?? ''
-      const enabled = provider.model1mSupport?.[slot]
-      return [
-        slot,
-        !raw || enabled === undefined
-          ? raw
-          : raw.replace(/(?:\[1m\]|:1m)$/i, '').trim() +
-            (enabled ? '[1m]' : ''),
-      ]
-    })
-  )
+  const { mapping, byId } = mappedProviderModels(provider, slot => slot)
   const apiFormat = ['anthropic', 'openai_chat', 'openai_responses'].includes(
     provider.apiFormat
   )
     ? (provider.apiFormat as ModelReasoningApiFormat)
     : undefined
-  return [...new Set(Object.values(mapping).filter(Boolean))].map((id) => {
+  return [...byId.values()].map(({ id, labels }) => {
     const profile = resolveModelReasoningProfile(
       id,
       apiFormat,
@@ -158,7 +228,7 @@ export function savedProviderModels(
     return {
       id,
       name: id,
-      description: SLOTS.filter((slot) => mapping[slot] === id).join(' · '),
+      description: labels.join(' · '),
       supportedReasoningEfforts: [
         ...(profile?.supportedReasoningEfforts ?? []),
       ],
@@ -263,9 +333,6 @@ export function runtimeModelSelection(
   }
 }
 
-/** Why the effort control has nothing to offer, in the words shown beside it. */
-/** 去掉 1M 上下文后缀：`x[1m]` 和 `x` 是同一个模型，思考强度一样。 */
-const contextBase = (id: string) => id.replace(/(?:\[1m\]|:1m)$/i, '').trim()
 /** 当前模型不在列表里时给的通用档位，和桌面端一致：去掉只有少数模型支持的「超高」，由电脑校验。 */
 const FALLBACK_EFFORTS: readonly string[] = MODEL_REASONING_EFFORTS.filter((value) => value !== 'xhigh')
 
@@ -279,7 +346,7 @@ export function currentModelEfforts(
 ): { efforts: string[]; defaultEffort?: string } {
   const model =
     models.find((value) => value.id === modelId) ??
-    models.find((value) => contextBase(value.id) === contextBase(modelId))
+    models.find((value) => baseProviderModelId(value.id) === baseProviderModelId(modelId))
   return {
     efforts: [...(model?.supportedReasoningEfforts ?? FALLBACK_EFFORTS)],
     ...(model?.defaultReasoningEffort ? { defaultEffort: model.defaultReasoningEffort } : {}),

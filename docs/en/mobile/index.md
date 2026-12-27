@@ -7,7 +7,7 @@ order: 0
 
 # Mobile App
 
-EchoFlow has one iOS / Android app mainline, built with Expo and React Native. It connects to a running EchoFlow Desktop or local service. Your phone displays sessions, handles approvals and questions, submits tasks, and shows results; model execution, project files, and the desktop runtime remain on your computer.
+EchoFlow has one iOS / Android app mainline, built with Expo and React Native. When you connect to EchoFlow Desktop, your tasks and projects stay on your computer. The Android ARM64 development build with the embedded runtime also lets you create projects, chat, and approve file edits directly on your phone.
 
 The H5 browser entry shares the same UI and session protocol and is useful for temporary access. Remote browser access still requires a restricted entry configured on the computer and browser pairing. H5 is not a second app: it has no native scanner, push notifications, SecureStore, or OS-level background activities, but it can display and control tasks running on the computer.
 
@@ -20,6 +20,15 @@ The H5 browser entry shares the same UI and session protocol and is useful for t
 | Quick task submission, reminders, and lightweight approvals | A configured [IM adapter](../im/index.md) |
 
 See [desktop remote access](../desktop/remote.md) for enabling connections on the computer, browser pairing, and the remote entry. See [IM integrations](../im/index.md) for platform credentials, pairing codes, and access boundaries. This page covers user operations and support limits; development, Expo configuration, platform differences, and build commands belong in `mobile/README.md` at the repository root.
+
+## Work on this phone
+
+The Android ARM64 standalone development APK from GitHub Actions uses a test signature. Check the release notes for features available in each public build.
+
+1. A fresh install opens the **此手机** (This phone) workspace. Enter your task and an optional project name. Leave the name blank to use the default project. The app remembers your last device. When viewing a computer, tap **返回本机** to switch back.
+2. Open **设置 → 模型配置** (Settings → Model configuration) at the top right. To add a provider, select OpenAI Chat, Responses, or Anthropic, then enter a service URL, model ID, and API key. Tap **保存并使用**. Online models require a network connection and receive the conversation and relevant file contents.
+3. If you send before setting up a model, the app opens the same settings. Save, return to the workspace, review the draft and send it. Resume existing sessions under **最近** (Recent) or **项目** (Projects). Projects, model configuration, and sessions stay in private app storage. Export any files you need before uninstalling.
+4. Tap the device name at the top left to select a paired computer or choose **添加电脑** (Add computer) to scan a code. Each device keeps its own projects, sessions, and running tasks. Keep the app in the foreground for local work. If Android stops it, reopen the session to check progress.
 
 ## Distribution and availability
 
@@ -45,11 +54,11 @@ The following describes the implementation at tag v0.7.7, not completed builds o
 | H5 | Hosted at `/m/`. After successful LAN H5 verification, when the browser allows local storage, the server address and token are saved in that browser's localStorage. The token is used only for the same server and can be reused after a refresh or reopening. When storage is restricted or a write fails, the verified current connection still works, but a refresh or reopening may require reconnecting. Remote browser pairing uses a device Cookie, separate from native app Bearer credentials. |
 | iOS / Android | Source and configuration share one Expo build chain. Release, signing, device notification, and background activity status require evidence for the specific version and platform. |
 
-The mobile app is not a local execution engine. API keys, providers, MCP, plugins, project files, and high-risk system settings remain primarily managed on the desktop. Mobile approval actions must be validated against the current computer, session, and request ID.
+When connected to a computer, that computer runs its tasks and manages its credentials, project files, MCP, plugins, and system permissions. The standalone Android build uses the phone's own projects and model settings for local work. Approvals are checked against the execution device, session, and request ID.
 
 ## Inspect Git and failed checks on your phone
 
-These steps apply to development versions with check details and log actions. On the home screen, tap a project's branch or worktree. From a chat, open the session menu and tap the directory and branch row at the top. The phone interface uses Chinese labels.
+First switch to the computer running the project. The 此手机 (This phone) workspace shows the local project directory but does not support Git, PR, or CI queries. On development builds with check details and log actions, tap a project's branch or worktree on the home screen. From a chat, open the session menu and tap the directory and branch row at the top. The phone interface uses Chinese labels.
 
 :::steps
 1. In **Git**, verify the repository, branch, commit and PR. Opening details requests PR and CI results. Tap **刷新** (Refresh) to check again. If GitHub CLI is missing or signed out, check the computer running the task.

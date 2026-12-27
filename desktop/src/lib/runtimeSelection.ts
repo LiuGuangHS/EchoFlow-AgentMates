@@ -1,4 +1,5 @@
 import { supportsClaudeFast, supportsClaudeXHigh } from '../../../src/shared/runtimeModes'
+import { baseProviderModelId, resolveProviderSlotModelId } from '../../../src/shared/providerModelSlots'
 import { OFFICIAL_DEFAULT_MODEL_ID } from '../constants/modelCatalog'
 import {
   OPENAI_OFFICIAL_DEFAULT_MODEL_ID,
@@ -30,21 +31,7 @@ import type { ReasoningEffortLevel } from '../types/settings'
 
 const PROVIDER_MODEL_SLOTS = ['main', 'haiku', 'sonnet', 'opus', 'fable'] as const
 
-function baseProviderModelId(modelId: string): string {
-  return modelId.trim().replace(/\[1m\]$/i, '').replace(/:1m$/i, '').trim()
-}
-
-export function resolveProviderSlotModelId(
-  provider: SavedProvider,
-  slot: keyof SavedProvider['models'],
-): string {
-  const modelId = provider.models[slot]?.trim() ?? ''
-  const enabled = provider.model1mSupport?.[slot]
-  // Missing flags are legacy configuration: preserve explicit model suffixes.
-  if (!modelId || enabled === undefined) return modelId
-  const baseModelId = baseProviderModelId(modelId)
-  return enabled ? `${baseModelId}[1m]` : baseModelId
-}
+export { resolveProviderSlotModelId }
 
 const PROVIDER_PRESET_DEFAULT_ENVS = new Map(
   BUNDLED_PROVIDER_PRESETS.map(preset => [preset.id, preset.defaultEnv ?? {}]),

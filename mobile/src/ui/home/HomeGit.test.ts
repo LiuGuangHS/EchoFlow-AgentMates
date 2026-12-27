@@ -11,10 +11,12 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     mock.module('./src/ui/kit', () => ({
-      ScreenView: 'ScreenView', EmptyState: 'EmptyState', InlineError: 'InlineError', Loading: 'Loading', useColors: () => ({}),
-      Sheet: 'Sheet', Button: 'Button', TextButton: 'TextButton', Card: 'Card', Mono: 'Mono', Icon: 'Icon', Spinner: 'Spinner', Callout: 'Callout',
+      Button: 'Button', Group: 'Group', ListRow: 'ListRow', ScreenView: 'ScreenView', EmptyState: 'EmptyState',
+      InlineError: 'InlineError', Loading: 'Loading', useColors: () => ({}), Sheet: 'Sheet', TextButton: 'TextButton',
+      Card: 'Card', Mono: 'Mono', Icon: 'Icon', Spinner: 'Spinner', Callout: 'Callout',
     }))
     stub('./src/ui/Logo', 'Logo')
+    stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
     stub('./src/ui/home/Welcome', 'Welcome')
@@ -127,6 +129,15 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     fresh = false
     page.render()
     assert.ok(requests.slice(count).every(r => r.signal.aborted))
+    const beforePhone = requests.length
+    fresh = true
+    client = host('@phone')
+    snapshot = { ...snapshot, hostId: '@phone' }
+    assert.equal(find(page.render(), GitSheet), undefined)
+    oldClick()
+    await tick()
+    assert.equal(find(page.render(), GitSheet), undefined)
+    assert.equal(requests.length, beforePhone)
     sheet.dispose()
     page.dispose()
   `)

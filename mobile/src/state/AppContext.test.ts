@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { test } from 'bun:test'
 
 /** Isolated process: native modules are mocked before AppContext can load them. */
-function runCase(body: string, platform = 'ios') {
+function runCase(body: string, platform: 'ios' | 'android' = 'ios', setup = '') {
   const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-credential-recovery-'))
   const script = `
     globalThis.__DEV__ = false
@@ -20,6 +20,8 @@ function runCase(body: string, platform = 'ios') {
       useContext: context => context.value,
       useState(initial) { const id = cursor++; if (!(id in slots)) slots[id] = typeof initial === 'function' ? initial() : initial; const owner = slots; return [slots[id], next => { owner[id] = typeof next === 'function' ? next(owner[id]) : next }] },
       useMemo(make, deps) { const id = cursor++; if (!slots[id] || !same(slots[id].deps, deps)) slots[id] = { deps, value: make() }; return slots[id].value },
+      useCallback(value, deps) { const id = cursor++; if (!slots[id] || !same(slots[id].deps, deps)) slots[id] = { deps, value }; return slots[id].value },
+      useRef(initial) { const id = cursor++; return slots[id] ??= { current: initial } },
       useEffect(effect, deps) {
         const id = cursor++, owner = slots
         if (!slots[id] || !same(slots[id].deps, deps)) {
@@ -51,6 +53,10 @@ function runCase(body: string, platform = 'ios') {
     mock.module(${JSON.stringify(import.meta.resolve('./androidUpdates'))}, () => ({
       startAndroidUpdateChecks() { updates++; return () => { updates-- } },
     }))
+    let launches = 0
+    const receipt = { instanceId: 'local-id', port: 40111, credential: 'private-launch', workDir: '/project' }
+    const runtime = { available: true, async start() { launches++; return receipt }, async stop() {} }
+    mock.module(${JSON.stringify(import.meta.resolve('../../modules/echoflow-local-runtime'))}, () => ({ localRuntime: runtime }))
     mock.module('expo-notifications', () => ({}))
     mock.module('expo-network', () => ({
       addNetworkStateListener: () => ({ remove() {} }),
@@ -60,6 +66,7 @@ function runCase(body: string, platform = 'ios') {
     const hostB = { id: 'fixture-b', name: 'Fixture B', url: 'http://127.0.0.1:3456', auth: 'lan' }
     const metadata = new Map([['agentmates.hosts', JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })]])
     const secrets = new Map([['agentmates.host.fixture-a', 'native_fake-a'], ['agentmates.host.fixture-b', 'fake-lan-b']])
+    ${setup}
     const originalMetadata = metadata.get('agentmates.hosts')
     const reads = [], writes = []
     let read = async key => secrets.get(key) ?? null
@@ -89,7 +96,10 @@ function runCase(body: string, platform = 'ios') {
     mock.module(${JSON.stringify(import.meta.resolve('./backgroundDuty'))}, () => ({ BackgroundDuty: class { setAppActive() {} retain() {} } }))
     mock.module(${JSON.stringify(import.meta.resolve('./devicePushToken'))}, () => ({ getDevicePushToken() {}, getExpoPushToken() {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./h5'))}, () => ({ isH5: false, h5Location: () => null }))
-    mock.module(${JSON.stringify(import.meta.resolve('./api'))}, () => ({ createApiClient: (host, credential) => ({ host, credential }) }))
+    mock.module(${JSON.stringify(import.meta.resolve('./api'))}, () => ({ createApiClient: (host, credential, instanceId) => ({
+      host, credential, instanceId, async verify() { assert.equal(instanceId, receipt.instanceId) },
+      async get() { return { providers: [], activeId: null } },
+    }) }))
     const module = await import(${JSON.stringify(import.meta.resolve('./AppContext'))})
     const flushEffects = async () => { const pending = effects; effects = []; pending.forEach(effect => effect()); await flush() }
     let context
@@ -152,6 +162,34 @@ test('native provider publishes address progress and repair only for the verifie
     assert.equal(context.value.addressRecovery.get(hostA.id)?.status, 'repair')
     assert.equal(context.value.registry.hosts[0].url, hostA.url)
   `)
+})
+
+test('a late address check for a computer cannot change the selected phone or its credential', () => {
+  runCase(`
+    const started = Promise.withResolvers()
+    const response = Promise.withResolvers()
+    mock.module('expo/fetch', () => ({ fetch: async url => {
+      started.resolve()
+      await response.promise
+      return { url, status: 200, ok: true, text: async () => '{"authenticated":false}' }
+    } }))
+    const probe = context.value.recoverAddress({ hostId: hostA.id, addressProof: 'fixture' }, new AbortController().signal)
+    await Promise.race([started.promise, probe])
+    assert.equal(await context.value.startPhone(), true)
+    await renderProvider()
+    selected = context.value.registry.selectedId
+    assert.equal(selected, '@phone')
+    assert.equal(context.value.addressRecovery.get(hostA.id).status, 'checking')
+    response.resolve()
+    await assert.rejects(probe, { status: 401 })
+    await renderProvider()
+    assert.equal(context.value.addressRecovery.get(hostA.id).status, 'repair')
+    assert.equal(context.value.addressRecovery.has('@phone'), false)
+    assert.equal(context.value.registry.selectedId, '@phone')
+    assert.equal((await render()).client.credential, receipt.credential)
+    assert.equal(launches, 1)
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
+  `, 'android')
 })
 
 test('native app startup owns one automatic update watcher on Android only', () => {
@@ -301,4 +339,75 @@ test('a failed reread cannot reuse a previous credential for the same host', () 
     assert.equal(connection.credential, undefined)
     assert.equal(connection.credentialIssue, 'unavailable')
   `)
+})
+
+test('a fresh standalone install opens the verified phone workspace without going through pairing', () => {
+  runCase(`
+    assert.equal(launches, 1)
+    assert.equal(context.value.ready, true)
+    selected = context.value.registry.selectedId
+    assert.equal(selected, '@phone')
+    assert.equal((await render()).client.instanceId, receipt.instanceId)
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.deepEqual(reads, [])
+  `, 'android', "metadata.clear()")
+})
+
+test('standalone startup keeps a failed local selection distinct from a saved remote computer', () => {
+  runCase(`
+    assert.equal(context.value.ready, true)
+    assert.equal(launches, 1)
+    assert.equal(context.value.registry.selectedId, '@phone')
+    assert.match(context.value.phoneError, /启动失败/)
+    selected = undefined
+    assert.equal((await render()).client, null)
+    assert.deepEqual(reads, [])
+    assert.equal(await context.value.startPhone(), false)
+  `, 'android', `
+    metadata.set('agentmates.phone.selected', '1')
+    runtime.start = async () => { launches++; throw Error('boot failed') }
+  `)
+})
+
+test('a bundled app reopens a saved computer and a failed switch leaves it selected', () => {
+  runCase(`
+    assert.equal(launches, 0)
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(await context.value.startPhone(), false)
+    await renderProvider()
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.match(context.value.phoneError, /启动失败/)
+    assert.equal((await render()).client.credential, 'native_fake-a')
+  `, 'android', "runtime.start = async () => { launches++; throw Error('boot failed') }")
+})
+
+test('an ordinary Android install still starts on pairing', () => {
+  runCase(`
+    assert.equal(launches, 0)
+    assert.equal(context.value.registry.selectedId, null)
+    assert.equal(context.value.startPhone, undefined)
+  `, 'android', "metadata.clear(); runtime.available = false")
+})
+
+test('Android selects a verified phone without persisting a port or bearer and switches back to a paired computer', () => {
+  runCase(`
+    await Promise.all([context.value.startPhone(), context.value.startPhone()])
+    await renderProvider()
+    assert.equal(launches, 1)
+    selected = context.value.registry.selectedId
+    assert.equal(selected, '@phone')
+    assert.equal((await render()).client.credential, 'private-launch')
+    assert.equal(connection.client.instanceId, 'local-id')
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.equal(metadata.get('agentmates.hosts'), originalMetadata)
+    await context.value.select(hostA.id)
+    await renderProvider()
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(metadata.has('agentmates.phone.selected'), false)
+    selected = hostA.id
+    assert.equal((await render()).client.credential, 'native_fake-a')
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.hosts'], ['metadata-remove', 'agentmates.phone.selected']])
+  `, 'android')
 })
