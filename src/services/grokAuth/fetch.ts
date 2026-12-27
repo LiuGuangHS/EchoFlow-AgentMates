@@ -3,13 +3,13 @@ import { anthropicToOpenaiResponses } from '../../server/proxy/transform/anthrop
 import { openaiResponsesStreamToAnthropic } from '../../server/proxy/streaming/openaiResponsesStreamToAnthropic.js'
 import { openaiResponsesStreamToAnthropicResponse } from '../../server/proxy/streaming/openaiResponsesStreamToAnthropicResponse.js'
 import type { AnthropicRequest } from '../../server/proxy/transform/types.js'
-import { ensureFreshGrokTokens, forceRefreshGrokTokens } from './refresh.js'
+import { getFreshGrokGrant } from './refresh.js'
 import {
   getGrokRuntimeModelCatalog,
   resolveGrokModel,
   resolveGrokReasoningEffort,
 } from './models.js'
-import { getGrokOAuthTokens } from './storage.js'
+import { getGrokOAuthGrant, getGrokOAuthTokens, type GrokOAuthGrant } from './storage.js'
 import { assertDirectTransportAllowed } from '../localRedactionGuard.js'
 
 export const GROK_CLI_BASE_URL = 'https://cli-chat-proxy.grok.com/v1'
@@ -59,11 +59,14 @@ export function buildGrokFetch(
   const inner = fetchOverride ?? globalThis.fetch
 
   return async (input, init) => {
+    const url = input instanceof Request ? new URL(input.url) : new URL(String(input))
+    const isMessages = url.pathname.endsWith('/v1/messages')
+    // Capture the login before the first await, including the redaction check.
+    const expectedGeneration = isMessages ? getGrokOAuthGrant()?.generation : undefined
     // Fail closed before ANY passthrough to `inner`. The old placement was
     // after the non-messages early return, which left that path unguarded.
     await assertDirectTransportAllowed()
-    const url = input instanceof Request ? new URL(input.url) : new URL(String(input))
-    if (!url.pathname.endsWith('/v1/messages')) return inner(input, init)
+    if (!isMessages) return inner(input, init)
 
     const originalBody = await readAnthropicBody(input, init)
     const requestedModel = resolveGrokModel(originalBody.model)
@@ -91,41 +94,53 @@ export function buildGrokFetch(
       delete transformedBody.reasoning
     }
 
-    const tokens = await ensureFreshGrokTokens({ fetchOverride: inner })
-    if (!tokens) {
+    if (!expectedGeneration) {
       throw new Error(
         'Grok OAuth token is missing or expired. Authorize Grok again in the desktop app.',
       )
     }
-    const applyRequestIdentity = (requestHeaders: Headers): Headers => {
-      requestHeaders.set('x-grok-model-override', requestedModel)
-      if (cacheKey) requestHeaders.set('x-grok-conv-id', cacheKey)
-      return requestHeaders
+    let grant = await getFreshGrokGrant({ fetchOverride: inner, expectedGeneration })
+    if (!grant || getGrokOAuthGrant()?.generation !== grant.generation) {
+      return Response.json(
+        { type: 'error', error: { type: 'api_error', message: 'Grok authorization changed before sending' } },
+        { status: 401, headers: { 'x-should-retry': 'false' } },
+      )
     }
-    const headers = applyRequestIdentity(
-      buildGrokIdentityHeaders(tokens.accessToken),
-    )
 
     void source
-    const requestUpstream = (requestHeaders: Headers) => inner(GROK_CLI_API_ENDPOINT, {
-      ...init,
-      method: 'POST',
-      headers: requestHeaders,
-      body: JSON.stringify(transformedBody),
-      signal: init?.signal,
-    })
-    let upstream = await requestUpstream(headers)
+    const requestUpstream = async (current: GrokOAuthGrant) => {
+      const headers = buildGrokIdentityHeaders(current.tokens.accessToken)
+      headers.set('x-grok-model-override', requestedModel)
+      if (cacheKey) headers.set('x-grok-conv-id', cacheKey)
+      try {
+        return await inner(GROK_CLI_API_ENDPOINT, {
+          ...init,
+          method: 'POST',
+          headers,
+          body: JSON.stringify(transformedBody),
+          signal: init?.signal,
+        })
+      } catch (error) {
+        // The SDK retries thrown transport errors, including ambiguous writes.
+        if (init?.signal?.aborted || getGrokOAuthGrant()?.generation === current.generation) throw error
+        return new Response('Grok authorization changed during transport. Delivery is unknown.', { status: 502 })
+      }
+    }
+    let upstream = await requestUpstream(grant)
     if (upstream.status === 401) {
-      const refreshed = await forceRefreshGrokTokens({ fetchOverride: inner })
-      if (refreshed) {
-        upstream = await requestUpstream(
-          applyRequestIdentity(buildGrokIdentityHeaders(refreshed.accessToken)),
-        )
+      const refreshed = await getFreshGrokGrant({
+        fetchOverride: inner, expectedGeneration: grant.generation, force: true,
+      })
+      if (refreshed && getGrokOAuthGrant()?.generation === refreshed.generation) {
+        void upstream.body?.cancel().catch(() => {})
+        grant = refreshed
+        upstream = await requestUpstream(grant)
       }
     }
 
     if (!upstream.ok) {
       const errorText = await upstream.text().catch(() => '')
+      const stopRetry = upstream.status === 401 || getGrokOAuthGrant()?.generation !== grant.generation
       return Response.json(
         {
           type: 'error',
@@ -134,7 +149,7 @@ export function buildGrokFetch(
             message: `Grok upstream returned HTTP ${upstream.status}: ${errorText.slice(0, 500)}`,
           },
         },
-        { status: upstream.status },
+        { status: upstream.status, headers: stopRetry ? { 'x-should-retry': 'false' } : undefined },
       )
     }
     if (!upstream.body) {
