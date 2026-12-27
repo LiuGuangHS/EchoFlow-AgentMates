@@ -832,6 +832,47 @@ describe('full quality workflow', () => {
     expect(steps[audit].if).toContain("!cancelled() && steps.dependencies.outcome == 'success'")
   })
 
+  test('nightly distinguishes skipped UI checks from a successful CLI exit', () => {
+    const job = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))['full-deterministic']
+    const summary = job.steps!.find(step => step.name === 'Summarize every nightly lane')!
+    const root = mkdtempSync(join(tmpdir(), 'nightly-ui-results-'))
+    try {
+      const output = join(root, 'outputs')
+      const env = createSandboxedTestEnvironment(join(root, 'home'), {
+        GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: join(root, 'summary.md'),
+      })
+      const cli = spawnSync(process.execPath, ['--no-env-file', join(process.cwd(), 'scripts/quality-gate/desktop-smoke/deterministic-cli.ts')], {
+        cwd: root, env, encoding: 'utf8',
+      })
+      expect(cli.status, cli.stderr).toBe(0)
+      const lanes = JSON.parse(readFileSync(output, 'utf8').trim().split('ui_results=')[1]!)
+      expect(lanes.map((lane: {id: string}) => lane.id)).toEqual(['desktop-ui-smoke', 'desktop-ui-replay'])
+      const summarize = (outcome: string, results: unknown) => {
+        const steps = { coverage: { outcome: 'success' }, 'desktop-ui-smoke': { outcome, outputs: { ui_results: JSON.stringify(results) } } }
+        const script = summary.run!.split("<<'NODE'\n")[1]!.split('\nNODE')[0]!
+        const result = spawnSync('node', ['--input-type=module'], {
+          cwd: root, env: { ...env, LANE_RESULTS: JSON.stringify(steps) }, encoding: 'utf8', input: script,
+        })
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(readFileSync(join(root, 'artifacts/nightly-summary.json'), 'utf8'))
+      }
+      expect(summarize('success', lanes)).toEqual([
+        { id: 'coverage', outcome: 'success' },
+        { id: 'desktop-ui-smoke', outcome: 'skipped', reason: expect.stringContaining('desktop dependencies') },
+        { id: 'desktop-ui-replay', outcome: 'skipped', reason: expect.stringContaining('desktop dependencies') },
+      ])
+      expect(readFileSync(join(root, 'summary.md'), 'utf8')).toContain('desktop dependencies')
+      expect(summarize('failure', [{ id: 'desktop-ui-smoke', status: 'passed' }, { id: 'desktop-ui-replay', status: 'failed' }]).slice(1))
+        .toEqual([{ id: 'desktop-ui-smoke', outcome: 'success' }, { id: 'desktop-ui-replay', outcome: 'failure' }])
+      expect(summarize('success', undefined).slice(-2).map((lane: { outcome: string }) => lane.outcome))
+        .toEqual(['unverified', 'unverified'])
+      expect(summarize('failure', undefined)[1]).toEqual({ id: 'desktop-ui-command', outcome: 'failure' })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('continues independent lanes after failures without masking their outcomes', () => {
     const workflow = readFileSync('.github/workflows/nightly-quality.yml', 'utf8')
     const job = workflowJobs(workflow)['full-deterministic']
