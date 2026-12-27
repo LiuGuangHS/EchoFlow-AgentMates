@@ -28,13 +28,14 @@ test('draft optimization uses the computer character and time limits and explain
   phoneScreen(`
     const { DraftTools } = require('./src/ui/compose/DraftTools')
     const { ApiError } = require('./src/core/client')
-    for (const [status, code, hint] of [
+    for (const [status, code, hint, id = 'computer'] of [
       [400, 'BAD_REQUEST', '草稿'], [401, 'PROMPT_OPTIMIZE_AUTH', '模型服务'],
       [401, 'UNAUTHORIZED', '配对'], [409, 'CONFLICT', '稍后'],
       [404, 'NOT_FOUND', '更新电脑端'], [504, 'PROMPT_OPTIMIZE_TIMEOUT', '超时'],
+      [401, 'UNAUTHORIZED', '重新连接本机', '@phone'], [404, 'NOT_FOUND', '本机', '@phone'],
     ]) {
       let options
-      const client = { async post(_, __, request) {
+      const client = { host: { id }, async post(_, __, request) {
         options = request
         throw new ApiError('raw error', status, code)
       } }

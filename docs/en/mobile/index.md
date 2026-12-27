@@ -39,6 +39,8 @@ The standalone development build uses a test signature. Verification on a physic
 5. Enter your task and tap Send. If model credentials are missing, the app opens **模型配置**. Save your settings, return to the draft, review it, and tap Send again. If an edit requires approval, review the target and proposed changes before deciding.
 :::
 
+In an empty new task, tap **相册** (Photos), **拍照** (Camera), or **文件** (Files) to add material. Tap **+** to reference a session or choose skills, agents, workflows, and commands available in the project. After typing, tap **+ → 优化草稿** (Optimize draft) to preview a suggestion before replacing your draft. In-app voice transcription requires a connected computer with a configured speech model.
+
 Use **添加服务商** (Add provider) or **编辑服务商** (Edit provider) to manage local providers. Leave the key blank to keep the saved key when the service URL and protocol match the saved configuration. Enter the key again if you change either one. To switch to an existing provider or model, select it and tap **保存** (Save) to set the default for new tasks.
 
 Local projects, model settings, and sessions live in private app storage. Export files you need before uninstalling. Online models require a network connection and receive the conversation and relevant file contents.

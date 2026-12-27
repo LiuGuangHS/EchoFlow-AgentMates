@@ -216,7 +216,7 @@ export function NoteInput({
 }
 
 /** 已发出、等电脑回执：占住按钮区高度，避免底座跳动。 */
-export function SubmittedRow({ text = '已提交，正在等待电脑确认。' }: { text?: string }) {
+export function SubmittedRow({ text = '已提交，等待确认。' }: { text?: string }) {
   const colors = useColors()
   return (
     <View

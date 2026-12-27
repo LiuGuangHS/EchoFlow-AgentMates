@@ -411,7 +411,7 @@ export const Message = memo(function Message({
         {browserActions}
         {item.pending ? (
           <Text style={{ fontSize: 12.5, lineHeight: 17, color: colors.ink3 }}>
-            已发出，等待电脑处理
+            已发出，等待处理
           </Text>
         ) : null}
         {item.delivery === 'uncertain' ? (

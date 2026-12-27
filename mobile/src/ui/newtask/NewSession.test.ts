@@ -156,6 +156,26 @@ test('new task invalidates preflight and late create receipts when the paired tr
   `)
 })
 
+test('the empty phone composer offers direct attachment picking and uses the same draft as the plus menu', () => {
+  phoneScreen("route.host = '@phone'; route.embedded = true\n" + setup + `
+    const composer = screen(ChatComposer)
+    const render = () => composer.render(box())
+    box().onDraft('')
+    const empty = render()
+    assert.equal(find(empty, 'VoiceMicrophone'), undefined)
+    const { MaterialActions } = require('./src/ui/compose/MaterialActions')
+    const shortcuts = MaterialActions(find(empty, MaterialActions).props).props.children
+    assert.deepEqual(shortcuts.map(item => item.props.accessibilityLabel), ['从相册添加', '拍照添加', '从文件添加'])
+    shortcuts[2].props.onPress()
+    await tick()
+    assert.deepEqual(box().attachments, [file])
+    assert.equal(find(render(), MaterialActions), undefined)
+    assert.ok(find(render(), 'BringSheet'))
+    composer.dispose()
+    page.dispose()
+  `)
+})
+
 test('a first local task accepts input before setup and keeps it through a visit to model settings', () => {
   phoneScreen("route.host = '@phone'; route.missing = true; route.embedded = true\n" + setup + `
     const project = () => view('FieldRow')
@@ -164,6 +184,12 @@ test('a first local task accepts input before setup and keeps it through a visit
     assert.equal(alerts.length, 0)
     assert.equal(navigation.length, 0)
     assert.equal(view('InlineError').text, '')
+    const composer = screen(ChatComposer)
+    const actions = find(composer.render(box()), 'BringSheet').props.actions
+    find(actions, 'TextButton', '优化草稿').props.onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/models', params: { host: '@phone' } })
+    assert.equal(box().draft, 'start')
+    composer.dispose()
     box().onOpenRun()
     const sheet = screen(RunSheet)
     assert.equal(find(sheet.render(view(RunSheet)), 'Pressable').props.accessibilityLabel, '模型：本机默认模型')

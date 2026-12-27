@@ -806,9 +806,11 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
               localTrustedRequest: requestKind === 'local-trusted',
               retireSession,
             }
-            if (!mobile && !petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride)) {
-              context.localRuntime = { host: runtimeHost, browsers: browserSessions, tools: localTools }
-              context.remoteHostApi = remoteHostApi
+            if (!petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride)) {
+              if (!mobile) {
+                context.localRuntime = { host: runtimeHost, browsers: browserSessions, tools: localTools }
+                context.remoteHostApi = remoteHostApi
+              }
               context.promptAssist = { host: runtimeHost, signal: browserSessions.signal }
             } else if (!petAccessAuthorized && authRequired && h5Revocations.isCurrent(h5AuthorizationIdentity)) {
               context.promptAssist = { host: runtimeHost, signal: h5Requests.signal }

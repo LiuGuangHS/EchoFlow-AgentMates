@@ -11,7 +11,7 @@ export async function optimizeDraft(client: Pick<ApiClient, 'post'>, text: strin
   const body = target && !sessionId ? { text, providerId: target.providerId, modelId: target.modelId } : { text }
   const result = await client.post<{ text: string }>('/api/sessions' + path + '/optimize-draft', body,
     { signal, timeoutMs: 125_000 })
-  if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error('电脑没有返回可用的草稿。')
+  if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error('没有返回可用的草稿。')
   return result.text
 }
 
@@ -201,7 +201,7 @@ export function persistedMessageId(item: ChatItem): string | null {
 }
 export function withSkill(text: string, skill: SkillCommand): string {
   if (!skill.name.trim() || /[\r\n\s]/.test(skill.name))
-    throw new Error('电脑返回的技能名称无效。')
+    throw new Error('返回的技能名称无效。')
   return `/${skill.name.replace(/^\//, '')}${text.trim() ? ` ${text.trim()}` : ' '}`
 }
 

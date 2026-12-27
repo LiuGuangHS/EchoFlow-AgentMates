@@ -246,6 +246,8 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     setContent(value)
     drafts.set(draftKey, value)
   }
+  const configureModel = () => router.push({ pathname: '/models', params: { host: hostId } })
+
   async function create() {
     if (
       !client ||
@@ -276,7 +278,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         )
         if (!request.isCurrent() || draftOwner.aborted) return
         if (!hasAuth) {
-          router.push({ pathname: '/models', params: { host: hostId } })
+          configureModel()
           return
         }
       }
@@ -440,6 +442,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
           disabled={!client || busy || (local && !workDir) || repo?.state === 'missing_workdir'}
           run={run}
           onOpenRun={() => setRunOpen(true)}
+          onConfigureModel={local && !runtime ? configureModel : undefined}
           onSend={() => void create()}
           onError={setError}
         />

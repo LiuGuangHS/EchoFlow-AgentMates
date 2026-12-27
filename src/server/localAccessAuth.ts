@@ -67,6 +67,7 @@ const mobileReads = new Set([
   '/api/providers/auth-status', '/api/sessions/live-status', '/api/sessions/project-history',
   '/api/effort', '/api/permissions/mode', '/api/sessions', '/api/sessions/mobile-status',
   '/api/sessions/prompt-history', '/api/sessions/recent-projects', '/api/skills/commands', '/api/skills/mentions',
+  '/api/agents', '/api/workflows',
 ])
 const mobilePuts = new Set([
   '/api/models/current', '/api/effort', '/api/permissions/mode', '/api/settings/user', '/api/providers/reorder',
@@ -77,7 +78,7 @@ function isMobileRuntimeRoute(method: string, path: string): boolean {
   if (session && validateUuid(session[1])) {
     const part = session[2]
     if (!part) return ['GET', 'PATCH', 'DELETE'].includes(method)
-    if (method === 'POST') return part === 'branch' || part === 'rewind'
+    if (method === 'POST') return part === 'branch' || part === 'rewind' || part === 'optimize-draft'
     if (method === 'PATCH') return part === 'archive'
     if (method !== 'GET') return false
     return sessionReads.has(part) || /^tool-images\/[\w-]+\/\d+$/.test(part) ||
@@ -86,6 +87,7 @@ function isMobileRuntimeRoute(method: string, path: string): boolean {
   }
   if (method === 'POST') {
     return path === '/api/providers' || path === '/api/sessions' || path === '/api/sessions/prompt-history' ||
+      path === '/api/sessions/optimize-draft' ||
       /^\/api\/providers\/[\w~-]+\/activate$/.test(path) ||
       /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path) ||
       /^\/api\/themes\/(save|apply|delete)$/.test(path)

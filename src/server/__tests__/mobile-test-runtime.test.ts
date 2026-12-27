@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
 import { appendFile, mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
+import { startMockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
 import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
 import { createMobileRuntimeAccess } from '../localAccessAuth.js'
 import { ApiError } from '../middleware/errorHandler.js'
@@ -387,6 +388,40 @@ test('the phone reads projected settings and can change only phone preferences',
     expect((await fetch(base + path)).status).toBe(401)
   }
   expect((await fetch(base + '/api/settings/project', { headers })).status).toBe(404)
+})
+
+test('the phone composer lists agents and workflows for the selected project', async () => {
+  const query = '?cwd=' + encodeURIComponent(project)
+  const agents = await fetch(base + '/api/agents' + query, { headers })
+  expect(agents.status).toBe(200)
+  expect(await agents.json()).toMatchObject({ activeAgents: expect.any(Array) })
+  const workflows = await fetch(base + '/api/workflows' + query, { headers })
+  expect(workflows.status).toBe(200)
+  expect(await workflows.json()).toMatchObject({ workflows: expect.any(Array) })
+})
+
+test('phone draft optimization uses the chosen provider and respects the session binding', async () => {
+  const mock = startMockLlmServer(() => ({
+    kind: 'message', stopReason: 'end_turn', content: [{ type: 'text', text: 'Optimized prompt: write the notes' }],
+  }))
+  try {
+    const provider = await new ProviderService().addProvider({
+      presetId: 'custom', name: 'Draft fixture', baseUrl: mock.url, apiKey: 'fixture',
+      apiFormat: 'anthropic', authStrategy: 'api_key',
+      models: { main: 'main-model', sonnet: 's', haiku: 'h', opus: 'o' },
+    })
+    const body = JSON.stringify({ text: 'notes', providerId: provider.id, modelId: 'phone-model' })
+    const newDraft = await fetch(base + '/api/sessions/optimize-draft', { method: 'POST', headers, body })
+    expect(newDraft.status).toBe(200)
+    expect(await newDraft.json()).toEqual({ text: 'write the notes' })
+    expect(mock.requests[0]?.body.model).toBe('phone-model')
+    const { session } = await createPhoneSession([])
+    const override = await fetch(session + '/optimize-draft', { method: 'POST', headers, body })
+    expect(override.status).toBe(400)
+    expect(mock.requests).toHaveLength(1)
+  } finally {
+    await mock.stop()
+  }
 })
 
 test('prompt history stays within the selected phone session', async () => {

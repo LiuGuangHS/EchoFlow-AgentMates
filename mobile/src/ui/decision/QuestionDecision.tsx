@@ -74,7 +74,7 @@ export function QuestionPrompt({
     >
       {sent ? <Spinner size={16} /> : <HaloDot size={9} />}
       <Text numberOfLines={1} style={{ flex: 1, fontSize: 15, fontWeight: '600', color: colors.ink }}>
-        {sent ? '已提交，正在等待电脑确认。' : label}
+        {sent ? '已提交，等待确认。' : label}
       </Text>
       {!sent && clock?.state === 'counting' ? (
         <Text style={{ fontSize: 13, color: colors.attn }}>{clock.label} 后 AI 代答</Text>
@@ -485,7 +485,7 @@ export function QuestionPage({
                 </>
               ) : (
                 <Text style={{ fontSize: 16, lineHeight: 24, color: colors.ink2 }}>
-                  电脑没有提供可以回答的问题，请在电脑上处理。
+                  没有可回答的问题，请检查当前任务。
                 </Text>
               )}
             </ScrollView>
@@ -591,7 +591,7 @@ export function QuestionPage({
           }
         >
           <Text style={{ fontSize: 14, lineHeight: 21, color: colors.ink2 }}>
-            说明会发给电脑上的任务，这一轮提问先不作答。
+            说明会发给当前任务，这一轮提问先不作答。
           </Text>
           <NoteInput
             accessibilityLabel="告诉它还需要澄清什么"
