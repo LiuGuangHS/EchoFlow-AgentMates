@@ -28,7 +28,7 @@ Object.assign(process.env, {
 process.argv = [process.argv[0]!, process.argv[1]!, ...args]
 
 if (mode === 'cli') {
-  await import('../src/entrypoints/cli.tsx')
+  await import('../src/entrypoints/cli')
 } else if (mode === 'server') {
   const temp = join(appRoot, 'run-' + instanceId)
   const ready = join(temp, 'ready.json')
@@ -43,7 +43,7 @@ if (mode === 'cli') {
   }
   const { ensureEchoFlowConfigRoot } = await import('../src/utils/echoFlowConfigRoot')
   await ensureEchoFlowConfigRoot(configDir)
-  const { startServer } = await import('../src/server/index.ts')
+  const { startServer } = await import('../src/server/index')
   const server = startServer(0, '127.0.0.1')
   // The native parent owns stdin. Its death also shuts down the CLI.
   process.stdin.once('end', () => process.kill(process.pid, 'SIGTERM'))

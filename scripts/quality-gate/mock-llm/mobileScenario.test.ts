@@ -148,6 +148,23 @@ test('another model or file never receives the test message or an approval', asy
   }
 })
 
+test('a replacement Write cannot inherit the first approval even for the same file and content', async () => {
+  const { run, states, sent, receive, ready } = fixture(null)
+  try {
+    await ready()
+    receive({ type: 'runtime_config_applied', ...model })
+    receive(approval)
+    expect(states.at(-1)?.phase).toBe('approval')
+    receive({ type: 'permission_resolved', requestId: 'write', permissionType: 'tool' })
+    receive({ ...approval, requestId: 'replacement' })
+    expect(states.at(-1)?.phase).toBe('failed')
+    expect(run.decide('allow')).toBe(false)
+    expect(sent.some(message => message.type === 'permission_response')).toBe(false)
+  } finally {
+    run.dispose()
+  }
+})
+
 test('a completion alone, wrong contents, a file after denial and a malformed result all fail', async () => {
   for (const [decision, result] of [
     [null, { exists: true, matches: true }],

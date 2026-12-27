@@ -213,9 +213,26 @@ test('the Expo AES adapter authenticates a Node-produced device envelope and rej
         name: 'AES-GCM', iv: packet.subarray(0, 12),
       }, deviceKey, packet.subarray(12))),
     }))
-    const { openAddressProof } = await import(${JSON.stringify(import.meta.resolve('./hostAddress'))})
+    const { openAddressProof, recoverHostAddress } = await import(${JSON.stringify(import.meta.resolve('./hostAddress'))})
     const proof = bytes.toString('base64')
     assert.deepEqual(await openAddressProof(proof, credential), address)
+    const saved = ${JSON.stringify(host)}
+    const pairing = new AbortController()
+    const repository = {
+      pairingSignal: () => pairing.signal,
+      credential: async () => credential,
+      load: async () => ({ hosts: [saved] }),
+      move: async (id, token, next) => {
+        assert.equal(id, saved.id)
+        assert.equal(token, credential)
+        return { hosts: [{ ...saved, url: next.url, addressUpdatedAt: next.issuedAt }] }
+      },
+    }
+    const moved = await recoverHostAddress(saved, { hostId: saved.id, addressProof: proof }, repository, async url => {
+      assert.equal(url, address.url + '/api/public-access/session')
+      return { url, ok: true, status: 200, redirected: false, text: async () => '{"authenticated":true}' }
+    }, { now: () => address.issuedAt })
+    assert.equal(moved.hosts[0].url, address.url)
     await assert.rejects(openAddressProof(proof, 'native_other'))
     bytes[12] ^= 1
     await assert.rejects(openAddressProof(bytes.toString('base64'), credential))

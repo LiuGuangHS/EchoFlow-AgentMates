@@ -1,4 +1,4 @@
-import type { LocalConnection, LocalRuntime } from '../../modules/echoflow-local-runtime'
+import type { LocalConnection, LocalRuntime } from '../../modules/echoflow-local-runtime/contract'
 import type { ApiClient } from './client'
 import type { Host } from './types'
 

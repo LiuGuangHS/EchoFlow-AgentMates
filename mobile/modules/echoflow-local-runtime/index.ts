@@ -1,16 +1,6 @@
 import { requireOptionalNativeModule } from 'expo'
+import type { LocalRuntime } from './contract'
 
-export type LocalConnection = Readonly<{
-  instanceId: string
-  port: number
-  credential: string
-  workDir: string
-}>
-
-export type LocalRuntime = {
-  readonly available: boolean
-  start(): Promise<LocalConnection>
-  stop(instanceId: string): Promise<void>
-}
+export type { LocalConnection, LocalRuntime } from './contract'
 
 export const localRuntime = requireOptionalNativeModule<LocalRuntime>('EchoFlowLocalRuntime')

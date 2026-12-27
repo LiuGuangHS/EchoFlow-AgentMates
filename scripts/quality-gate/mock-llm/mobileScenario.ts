@@ -1,4 +1,4 @@
-import type { LocalConnection } from '../../../mobile/modules/echoflow-local-runtime'
+import type { LocalConnection } from '../../../mobile/modules/echoflow-local-runtime/contract'
 import type { ChatState } from '../../../mobile/src/core/chat'
 import { notificationPermissionResponse, runtimeMatches } from '../../../mobile/src/core/chatActions'
 import type { ApiClient } from '../../../mobile/src/core/client'
@@ -98,9 +98,10 @@ export function startLocalRuntimeTest(
         fail('本机测试消息发送失败')
       return
     }
-    const [request] = chat.permissions
+    const [pending] = chat.permissions
+    const request = pending && expectedWrite(pending, workDir) ? pending : undefined
     if (chat.computerUsePermissions.length || chat.permissions.length > 1 ||
-        (request && (!expectedWrite(request, workDir) || (requestId && requestId !== request.requestId))))
+        (pending && !request) || (request && requestId && requestId !== request.requestId))
       return fail('收到与本次测试不符的审批请求')
     // 只有 message_complete 会递增 usageRevision，停止或断线后的 idle 不算完成。
     if (chat.usageRevision !== baseline) {
