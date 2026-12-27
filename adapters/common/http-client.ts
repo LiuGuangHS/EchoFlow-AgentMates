@@ -1,7 +1,7 @@
 import * as fs from 'node:fs'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { readLegacyProductEnv } from '../../src/shared/brandCompatibility'
+import { expandHomePath } from './expand-home-path.js'
 
 export type RecentProject = {
   projectPath: string
@@ -543,11 +543,7 @@ function inspectProjectPath(query: string, roots?: string[]): ProjectPathResult 
   const trimmed = query.trim()
   if (!trimmed) return {}
 
-  const expanded = trimmed === '~'
-    ? os.homedir()
-    : trimmed.startsWith('~/')
-      ? path.join(os.homedir(), trimmed.slice(2))
-      : trimmed
+  const expanded = expandHomePath(trimmed)
 
   if (!path.isAbsolute(expanded) && !isWindowsAbsolutePath(expanded)) {
     return isPathLikeQuery(trimmed) ? { issue: 'invalid_path' } : {}
