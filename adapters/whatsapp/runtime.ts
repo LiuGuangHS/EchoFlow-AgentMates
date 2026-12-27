@@ -127,10 +127,15 @@ function getImageWatcher(chatId: string): ImageBlockWatcher {
   return watcher
 }
 
-function clearTransientChatState(chatId: string): void {
+function clearReplyState(chatId: string): void {
   accumulatedText.delete(chatId)
   accumulatedThinkingText.delete(chatId)
   thinkingNotices.delete(chatId)
+  imageWatchers.delete(chatId)
+}
+
+function clearTransientChatState(chatId: string): void {
+  clearReplyState(chatId)
   const runtime = getRuntimeState(chatId)
   runtime.state = 'idle'
   runtime.verb = undefined
@@ -138,7 +143,6 @@ function clearTransientChatState(chatId: string): void {
   pendingPermissions.delete(chatId)
   promptedPermissions.delete(chatId)
   submittingPermissions.delete(chatId)
-  imageWatchers.delete(chatId)
 }
 
 async function sendWhatsAppText(jid: string, text: string): Promise<void> {
@@ -261,16 +265,6 @@ async function dispatchOutboundMedia(chatId: string, pending: PendingUpload): Pr
   }
 }
 
-async function flushAccumulatedText(chatId: string): Promise<void> {
-  const text = accumulatedText.get(chatId)
-  if (!text?.trim()) {
-    accumulatedText.delete(chatId)
-    return
-  }
-  await sendWhatsAppText(chatId, formatWhatsAppOutboundText(text))
-  accumulatedText.delete(chatId)
-}
-
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
   const runtime = getRuntimeState(chatId)
   const settled: string[] = []
@@ -283,6 +277,8 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       settled.push(id)
     },
   })) {
+    // A reconnect can miss the terminal frame while other approvals are still pending.
+    if (msg.type === 'permission_requests_snapshot' && msg.turnActive === false) clearReplyState(chatId)
     if (msg.type === 'error') await sendWhatsAppText(chatId, msg.message)
     for (const id of settled) await sendWhatsAppText(chatId, `权限请求 ${id} 已不再等待确认。`)
     return
@@ -296,6 +292,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     case 'status':
       runtime.state = msg.state
       runtime.verb = typeof msg.verb === 'string' ? msg.verb : undefined
+      if (msg.state === 'idle') clearReplyState(chatId)
       if (msg.state === 'thinking' && !thinkingNotices.has(chatId)) {
         thinkingNotices.add(chatId)
         await sendWhatsAppText(chatId, '思考中...')
@@ -343,19 +340,19 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
     }
 
-    case 'message_complete':
+    case 'message_complete': {
       runtime.state = 'idle'
       runtime.verb = undefined
-      thinkingNotices.delete(chatId)
-      accumulatedThinkingText.delete(chatId)
-      await flushAccumulatedText(chatId)
+      const text = accumulatedText.get(chatId)
+      clearReplyState(chatId)
+      if (text?.trim()) await sendWhatsAppText(chatId, formatWhatsAppOutboundText(text))
       break
+    }
 
     case 'error':
       runtime.state = 'idle'
       runtime.verb = undefined
-      thinkingNotices.delete(chatId)
-      accumulatedThinkingText.delete(chatId)
+      clearReplyState(chatId)
       if (msg.message && /Invalid.*signature.*thinking/i.test(msg.message)) {
         const stored = sessionStore.get(chatId)
         const workDir = stored?.workDir || defaultWorkDir
@@ -394,15 +391,12 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 
   bridge.resetSession(chatId)
   sessionStore.delete(chatId)
-  accumulatedText.delete(chatId)
-  accumulatedThinkingText.delete(chatId)
-  thinkingNotices.delete(chatId)
+  clearReplyState(chatId)
   pendingProjectSelection.delete(chatId)
   pendingPermissions.delete(chatId)
   promptedPermissions.delete(chatId)
   submittingPermissions.delete(chatId)
   runtimeStates.delete(chatId)
-  imageWatchers.delete(chatId)
 
   const workDir = project?.realPath ?? defaultWorkDir
   if (!workDir) return showProjectPicker(chatId)
