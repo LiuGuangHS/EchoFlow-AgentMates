@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentType, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties } from 'react'
 import { Highlight, type PrismTheme } from 'prism-react-renderer'
 import { DetailCopyButton, DetailToggle } from '@/components/chat/ChatDetailActions'
 import { MAX_PREVIEW_CHARS, previewHead } from './toolTextPreview'
@@ -211,7 +211,6 @@ function CodeArea({
 
   useEffect(() => {
     let cancelled = false
-    setLoaded(false)
     loadShikiRuntime().then((nextRuntime) => {
       if (!cancelled) setRuntime(nextRuntime)
     })
@@ -220,25 +219,18 @@ function CodeArea({
     }
   }, [])
 
-  useEffect(() => {
-    setLoaded(false)
-  }, [code, language])
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!runtime) return
     const el = containerRef.current
     if (!el) return
     const check = () => {
-      const shikiContainer = el.querySelector('[data-testid="shiki-container"]')
-      if (shikiContainer?.querySelector('code')) {
-        setLoaded(true)
-      }
+      setLoaded(!!el.querySelector('[data-testid="shiki-container"] code'))
     }
     check()
     const observer = new MutationObserver(check)
     observer.observe(el, { childList: true, subtree: true })
     return () => observer.disconnect()
-  }, [runtime, code, language])
+  }, [runtime, code, language, showLineNumbers])
 
   const ShikiHighlighter = runtime?.Highlighter
 
@@ -261,6 +253,7 @@ function CodeArea({
         <div
           data-code-viewer-content=""
           data-highlight-engine="shiki"
+          aria-hidden={!loaded}
           style={
             loaded
               ? { padding: CODE_AREA_PADDING }
@@ -274,6 +267,7 @@ function CodeArea({
           }
         >
           <ShikiHighlighter
+            key={JSON.stringify([language, showLineNumbers, code])}
             language={language || 'text'}
             theme={warmShikiTheme}
             engine={runtime.engine}

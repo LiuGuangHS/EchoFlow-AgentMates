@@ -1050,9 +1050,9 @@ export async function performMCPOAuthFlow(
     }
 
     // Setup a server to receive the callback
-    const authorizationCode = await new Promise<string>((resolve, reject) => {
+    const authorizationCode = await new Promise<string | undefined>((resolve, reject) => {
       let resolved = false
-      const resolveOnce = (code: string) => {
+      const resolveOnce = (code?: string) => {
         if (resolved) return
         resolved = true
         resolve(code)
@@ -1065,7 +1065,6 @@ export async function performMCPOAuthFlow(
 
       if (abortSignal) {
         abortHandler = () => {
-          cleanup()
           rejectOnce(new AuthenticationCancelledError())
         }
         if (abortSignal.aborted) {
@@ -1088,7 +1087,6 @@ export async function performMCPOAuthFlow(
             if (error) {
               const errorDescription =
                 parsed.searchParams.get('error_description') || ''
-              cleanup()
               rejectOnce(
                 new Error(`OAuth error: ${error} - ${errorDescription}`),
               )
@@ -1101,7 +1099,6 @@ export async function performMCPOAuthFlow(
             }
 
             if (state !== oauthState) {
-              cleanup()
               rejectOnce(
                 new Error('OAuth state mismatch - possible CSRF attack'),
               )
@@ -1112,7 +1109,6 @@ export async function performMCPOAuthFlow(
               serverName,
               `Received auth code via manual callback URL`,
             )
-            cleanup()
             resolveOnce(code)
           } catch {
             // Invalid URL, ignore so the user can try again
@@ -1120,11 +1116,12 @@ export async function performMCPOAuthFlow(
         })
       }
 
+      if (resolved) return
       server = createServer((req, res) => {
         const parsedUrl = parse(req.url || '', true)
 
         if (parsedUrl.pathname === '/callback') {
-          const code = parsedUrl.query.code as string
+          const code = parsedUrl.query.code
           const state = parsedUrl.query.state as string
           const error = parsedUrl.query.error
           const errorDescription = parsedUrl.query.error_description as string
@@ -1136,7 +1133,6 @@ export async function performMCPOAuthFlow(
             res.end(
               `<h1>Authentication Error</h1><p>Invalid state parameter. Please try again.</p><p>You can close this window.</p>`,
             )
-            cleanup()
             rejectOnce(new Error('OAuth state mismatch - possible CSRF attack'))
             return
           }
@@ -1151,7 +1147,6 @@ export async function performMCPOAuthFlow(
             res.end(
               `<h1>Authentication Error</h1><p>${sanitizedError}: ${sanitizedErrorDescription}</p><p>You can close this window.</p>`,
             )
-            cleanup()
             let errorMessage = `OAuth error: ${error}`
             if (errorDescription) {
               errorMessage += ` - ${errorDescription}`
@@ -1163,19 +1158,24 @@ export async function performMCPOAuthFlow(
             return
           }
 
-          if (code) {
+          if (typeof code === 'string' && code) {
             res.writeHead(200, { 'Content-Type': 'text/html' })
             res.end(
               `<h1>Authentication Successful</h1><p>You can close this window. Return to Claude Code.</p>`,
             )
-            cleanup()
             resolveOnce(code)
+          } else {
+            res.writeHead(400)
+            res.end('Missing authorization code')
+            rejectOnce(new Error('OAuth callback missing code'))
           }
+        } else {
+          res.writeHead(404)
+          res.end()
         }
       })
 
       server.on('error', (err: NodeJS.ErrnoException) => {
-        cleanup()
         if (err.code === 'EADDRINUSE') {
           const findCmd =
             getPlatform() === 'windows'
@@ -1206,15 +1206,10 @@ export async function performMCPOAuthFlow(
           })
           logMCPDebug(serverName, `Initial auth result: ${result}`)
 
-          if (result !== 'REDIRECT') {
-            logMCPDebug(
-              serverName,
-              `Unexpected auth result, expected REDIRECT: ${result}`,
-            )
-          }
+          if (result === 'AUTHORIZED') resolveOnce()
+          else if (result !== 'REDIRECT') rejectOnce(new Error('Unexpected auth result: ' + result))
         } catch (error) {
           logMCPDebug(serverName, `SDK auth error: ${error}`)
-          cleanup()
           rejectOnce(new Error(`SDK auth failed: ${errorMessage(error)}`))
         }
       })
@@ -1226,26 +1221,21 @@ export async function performMCPOAuthFlow(
       server.unref()
 
       timeoutId = setTimeout(
-        (cleanup, rejectOnce) => {
-          cleanup()
-          rejectOnce(new Error('Authentication timeout'))
-        },
+        () => rejectOnce(new Error('Authentication timeout')),
         5 * 60 * 1000, // 5 minutes
-        cleanup,
-        rejectOnce,
       )
       timeoutId.unref()
-    })
+    }).finally(cleanup)
 
-    authorizationCodeObtained = true
+    authorizationCodeObtained = authorizationCode !== undefined
 
-    // Now complete the auth flow with the received code
-    logMCPDebug(serverName, `Completing auth flow with authorization code`)
-    const result = await sdkAuth(provider, {
-      serverUrl: serverConfig.url,
-      authorizationCode,
-      resourceMetadataUrl: wwwAuthParams.resourceMetadataUrl,
-    })
+    const result = authorizationCode === undefined
+      ? 'AUTHORIZED'
+      : await sdkAuth(provider, {
+          serverUrl: serverConfig.url,
+          authorizationCode,
+          resourceMetadataUrl: wwwAuthParams.resourceMetadataUrl,
+        })
 
     logMCPDebug(serverName, `Auth result: ${result}`)
 

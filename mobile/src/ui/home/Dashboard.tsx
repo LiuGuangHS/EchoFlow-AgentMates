@@ -47,7 +47,7 @@ const offlineRecent = 5
 export function Dashboard() {
   const colors = useColors()
   const insets = useSafeAreaInsets()
-  const { ready, registry, error: storageError, startPhone, phoneBusy, phoneError, phoneProject } = useApp()
+  const { ready, registry, error: storageError, addressRecovery, startPhone, phoneBusy, phoneError, phoneProject } = useApp()
   const { host, client, error: credentialError, credentialIssue } = useConnection()
   const { snapshot: latest, loading, fresh, error, failure, refresh } = useDashboard()
   const local = host?.id === phoneId
@@ -167,6 +167,7 @@ export function Dashboard() {
   const deviceCard = host ? (
     <ComputerCard
       name={local ? '本机设置' : host.name}
+      recovery={local ? undefined : addressRecovery?.get(host.id)?.status}
       host={host}
       link={link}
       lastSyncedAt={snapshot?.checkedAt}

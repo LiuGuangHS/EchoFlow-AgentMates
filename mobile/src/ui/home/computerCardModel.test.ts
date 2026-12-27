@@ -14,6 +14,25 @@ const day = 86400000
 const joined = (view: ReturnType<typeof computerCardView>) =>
   view.text.map((part) => part.text).join('')
 
+test('换址进度、失效重配和网络失败分别展示，不影响局域网或已恢复的电脑', () => {
+  const card = { host: remote, link: 'offline', now } as const
+  const checking = computerCardView({ ...card, recovery: 'checking' })
+  expect(checking.lead).toBe('spinner')
+  expect(computerCardLabel('电脑', checking)).toContain('正在验证新地址')
+  expect(checking.buttons).toEqual([])
+  const repair = computerCardView({ ...card, recovery: 'repair' })
+  expect(repair.trailing).toBe('repair')
+  expect(joined(repair)).toContain('重新扫码')
+  for (const recovery of ['failed', 'expired'] as const) {
+    const failed = computerCardView({ ...card, recovery })
+    expect(failed.trailing).toBe('repair')
+    expect(failed.detail).toContain('重新配对')
+    expect(joined(failed)).not.toContain('授权已失效')
+    expect(computerCardView({ ...card, link: 'online', recovery }).trailing).toBe('chevron')
+  }
+  expect(computerCardView({ ...card, host: lan, recovery: 'repair' }).detail).toBe(offlineDetail)
+})
+
 describe('在线', () => {
   test('本机显示实际模型和设置入口，断线时由首页负责重连', () => {
     const view = computerCardView({ link: 'online', host: phone, now, model: 'custom-chat' })

@@ -51,7 +51,7 @@ import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyMode } from '../../types/provider'
-import { groupProviderModels, providerModelsErrorKey } from '../../lib/providerModels'
+import { groupProviderModels, needsSiHubLogin, providerModelsErrorKey } from '../../lib/providerModels'
 import { resolveModelApiFormat } from '../../../../src/shared/modelApiFormats'
 import { apply1mSupportToContextInput, apply1mSupportToContextInputs, getAutoCompactWindowErrorKey, getModelContextWindowErrorKey, MODEL_SLOTS, parseAutoCompactWindowInput, parseModelContextWindowsInput, type ModelContextInputs, type ModelSlot } from '../../lib/providerModelContext'
 import type { ProviderPreset } from '../../types/providerPreset'
@@ -517,9 +517,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
     const test = testResults[provider.id]
     const preset = presetMap.get(provider.presetId)
     const badge = providerBadge(provider, preset, t)
-    const source = provider.credentialSource
-    const needsLogin = source?.kind === 'echoflowsihub-app-oauth' && oauthAccount !== null &&
-      (!oauthAccount.loggedIn || oauthAccount.subject !== source.subject || oauthAccount.bindingId !== source.bindingId)
+    const needsLogin = needsSiHubLogin(provider.credentialSource, oauthAccount)
     const formatBadge = providerFormatBadge(provider, preset, t)
     const isMagpie = isMagpieProvider(provider)
 
@@ -559,7 +557,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
             ) : badge && (
               <Badge tone="neutral"><HighlightedText text={badge} terms={terms} /></Badge>
             )}
-            {needsLogin && <Badge tone="warning">{t('echoflowsihub.loginRequired')}</Badge>}
+            {needsLogin && <Badge tone="warning">{t(oauthAccount ? 'echoflowsihub.loginRequired' : 'echoflowsihub.unavailable')}</Badge>}
             {formatBadge && <Badge tone="warning">{formatBadge}</Badge>}
             {isActive && (
               <Badge tone="brand">{t('settings.providers.default')}</Badge>
@@ -2347,9 +2345,14 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
           <div>
             <span className={cx(FORM_SECTION_LABEL, 'mb-2')}>{t('settings.providers.preset')}</span>
             <div className="flex flex-col gap-2">
-              <div className="flex flex-wrap gap-1.5">
-                {regularPresets.map(renderPresetButton)}
-              </div>
+              {apiFormatItems.map(({ value, label }) => {
+                const group = regularPresets.filter(preset => preset.apiFormat === value)
+                if (!group.length) return null
+                return <div key={value} role="group" aria-label={label} className="space-y-1.5">
+                  <div className="text-xs text-[var(--color-text-secondary)]">{t('settings.providers.preset')} · {label}</div>
+                  <div className="flex flex-wrap gap-1.5">{group.map(renderPresetButton)}</div>
+                </div>
+              })}
               {featuredPresets.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 border-t border-[var(--color-border)] pt-2">
                   {featuredPresets.map(renderPresetButton)}

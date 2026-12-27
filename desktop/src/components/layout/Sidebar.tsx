@@ -22,6 +22,7 @@ import { GlobalSearchModal } from '../search/GlobalSearchModal'
 import { FindInPageModal } from '../search/FindInPageModal'
 import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEditorModal'
 import { SidebarTaskList } from './SidebarTaskList'
+import { SidebarGitStatus } from '@/components/workbench/GitReviewStatus'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
 import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
@@ -1498,6 +1499,9 @@ export function Sidebar({
                     </div>
                     {!projectCollapsed && (
                       <div className="mt-px">
+                        {sidebarOpen && !isBatchMode && activeTabId && project.sessions.some(row => row.id === activeTabId) && (
+                          <SidebarGitStatus key={activeTabId} sessionId={activeTabId} />
+                        )}
                         <ProjectSessionList
                           projectKey={project.key}
                           outerScrollRef={sessionScrollAreaRef}

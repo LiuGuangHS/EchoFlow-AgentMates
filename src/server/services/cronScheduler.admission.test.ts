@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { setProjectDirectoryWorkerFactoryForTests } from '../../services/mcp/projectDirectoryIo.js'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { handleScheduledTasksApi } from '../api/scheduled-tasks.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import { CronService, type CronTask } from './cronService.js'
-import { CronScheduler, type TaskRun } from './cronScheduler.js'
+import { CronScheduler, cronScheduler, type TaskRun } from './cronScheduler.js'
+import { readScheduledTaskReceipts } from './scheduledTaskReceipts.js'
 import { resetScheduledRunReadModelForTests } from './localIndex/scheduledRunReadModel.js'
 import { configureScheduledTaskHost } from './scheduledTaskHost.js'
 import { sessionService } from './sessionService.js'
@@ -181,8 +183,106 @@ function installSessionHost(blockProcesses = true) {
   restores.push(...[state, runtime, validate, resolve, source, summary, directory, send].map(spy => () => spy.mockRestore()))
   restores.push(configureScheduledTaskHost('127.0.0.1', 1))
   if (blockSpawn) restores.push(() => blockSpawn.mockRestore())
-  return { deliveries, blockSpawn }
+  return { deliveries, blockSpawn, state }
 }
+
+function runNow(taskId: string) {
+  const url = new URL(`http://localhost/api/scheduled-tasks/${taskId}/run`)
+  return handleScheduledTasksApi(new Request(url, { method: 'POST' }), url, url.pathname.slice(1).split('/'))
+}
+
+test('manual runs report busy admission and accept one retry before the model finishes', async () => {
+  const cron = new CronService()
+  const task = await cron.createTask({
+    cron: '* * * * *', prompt: 'fixture only', recurring: true,
+    execution: { kind: 'session', targetSessionId: 'fixture-target' },
+  })
+  const { deliveries, state } = installSessionHost()
+  state.mockReturnValue('running')
+  try {
+    const refused = await runNow(task.id)
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'SCHEDULED_SESSION_BUSY' })
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(await cronScheduler.getTaskRuns(task.id)).toHaveLength(0)
+    expect((await cron.getTask(task.id))?.lastFiredAt).toBeUndefined()
+    expect(deliveries).toHaveLength(0)
+
+    state.mockReturnValue('idle')
+    const accepted = await runNow(task.id)
+    expect(accepted.status).toBe(200)
+    expect(await accepted.json()).toEqual({ ok: true })
+    expect(await cronScheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'running' }])
+    const duplicate = await runNow(task.id)
+    expect(duplicate.status).toBe(409)
+    expect(await duplicate.json()).toMatchObject({ error: 'SCHEDULED_TASK_RUNNING' })
+    const other = await cron.createTask({
+      cron: '* * * * *', prompt: 'second fixture', recurring: true, execution: task.execution,
+    })
+    const conflict = await runNow(other.id)
+    expect(conflict.status).toBe(409)
+    expect(await conflict.json()).toMatchObject({ error: 'SCHEDULED_SESSION_BUSY' })
+    expect((await cron.getTask(other.id))?.lastFiredAt).toBeUndefined()
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect(await cronScheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'completed' }])
+    expect(await readScheduledTaskReceipts()).toHaveLength(1)
+  } finally {
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('manual runs fail before claiming when the session executor is unavailable', async () => {
+  const task = await new CronService().createTask({
+    cron: '* * * * *', prompt: 'fixture only', execution: { kind: 'new-session' }, folderPath: root,
+  })
+  const unavailable = await runNow(task.id)
+  expect(unavailable.status).toBe(503)
+  expect(await unavailable.json()).toMatchObject({ error: 'SCHEDULED_TASK_UNAVAILABLE' })
+  expect(await readScheduledTaskReceipts()).toHaveLength(0)
+  expect(await cronScheduler.getTaskRuns(task.id)).toHaveLength(0)
+})
+
+test('manual preparation failures keep their failed log and never acknowledge a launch', async () => {
+  const task = await new CronService().createTask({
+    cron: '* * * * *', prompt: 'fixture only', recurring: true, folderPath: root,
+  })
+  const cli = stubCli(cronScheduler)
+  const directories = spyOn(DesktopUiPreferencesService.prototype, 'getProjectDirectories')
+    .mockRejectedValue(new Error('fixture directory unavailable'))
+  restores.push(() => directories.mockRestore())
+  try {
+    const refused = await runNow(task.id)
+    expect(refused.status).toBe(503)
+    expect(await refused.json()).toMatchObject({ error: 'SCHEDULED_TASK_UNAVAILABLE' })
+    expect(cli.launched).toHaveLength(0)
+    expect(await cronScheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+  } finally {
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    cronScheduler.stop()
+  }
+})
+
+test('manual standalone runs acknowledge launch once while the CLI is still running', async () => {
+  const task = await new CronService().createTask({
+    cron: '* * * * *', prompt: 'fixture only', recurring: true, folderPath: root,
+  })
+  const cli = stubCli(cronScheduler)
+  try {
+    const accepted = await runNow(task.id)
+    expect(accepted.status).toBe(200)
+    expect(cli.launched).toEqual([root])
+    expect((await runNow(task.id)).status).toBe(409)
+    expect(cli.launched).toEqual([root])
+  } finally {
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    cronScheduler.stop()
+  }
+})
 
 test.each(['new-session', 'session'] as const)('one tick admits all %s tasks through the real session host without serializing turns', async kind => {
   const cron = new CronService()

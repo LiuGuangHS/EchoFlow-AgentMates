@@ -4965,6 +4965,30 @@ describe('OpenCode Go preset request contract', () => {
     }
   })
 
+  test('preserves the scoped request identity in gateway headers without trusting unrelated metadata', async () => {
+    const { provider } = await createProvider()
+    const calls: UpstreamCall[] = []
+    const restore = stubUpstream(calls)
+    const first = crypto.randomUUID()
+    const second = crypto.randomUUID()
+    try {
+      for (const [session, user, expected] of [
+        [first, first, first], [second, second, second], [first, first, first],
+        [first, second, SESSION_ID], ['unverified', 'unverified', SESSION_ID],
+      ] as const) {
+        calls.length = 0
+        const response = await proxy(provider.id, {
+          model: 'glm-5.3', max_tokens: 32, messages: [{ role: 'user', content: 'hello' }],
+          metadata: { session_id: session, user_id: JSON.stringify({ session_id: user }) },
+        })
+        expect(response.status).toBe(200)
+        expect(calls[0].headers.get('x-opencode-session')).toBe(expected)
+      }
+    } finally {
+      restore()
+    }
+  })
+
   test('sends the per-conversation session id and own client id on every path', async () => {
     const { provider } = await createProvider()
     const calls: UpstreamCall[] = []

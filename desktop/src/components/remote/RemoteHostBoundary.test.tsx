@@ -71,6 +71,60 @@ it('removes the live view slot on expiry, dropping a previous generation that ar
   await waitFor(() => expect(f.unsubscribe).toHaveBeenCalledOnce())
 })
 
+it('opens a trusted provider panel without starting authorization and restores the workspace on return', async () => {
+  const host = fixture()
+  render(<RemoteHostBoundary>local shell</RemoteHostBoundary>)
+  await screen.findByRole('alert')
+  const active = { ...host.previous, generation: 2, hello: { capabilities: { login: true } } } as RemoteConnection
+  act(() => host.change(active))
+  act(() => host.change({ ...active, revision: 2, loginPanel: 2 }))
+  expect(screen.getAllByRole('button', { name: 'remoteHost.manualLogin' })).toHaveLength(4)
+  expect(host.request).toHaveBeenLastCalledWith({ action: 'bounds', id: 'a', generation: 2, bounds: null })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.workspace' }))
+  expect(host.request).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'bounds', bounds: expect.any(Object) }))
+  act(() => host.change({ ...active, revision: 3, loginPanel: 2 }))
+  expect(screen.queryByText('remoteHost.manualLogin')).toBeNull()
+})
+
+it('keeps the new address and claim visible when the old workspace goes offline mid-pairing', async () => {
+  const host = fixture()
+  const listeners = new Set<(value: RemoteConnection) => void>()
+  const connected = {
+    ...host.previous, generation: 2, hello: { hostId: 'a', capabilities: {}, diagnostics: {} },
+  } as RemoteConnection
+  const disconnected = { ...host.previous, generation: 3, revision: 2, error: 'offline' } as const
+  let finish!: (reply: RemoteHostResult) => void
+  window.desktopHost!.remoteHosts = {
+    request: host.request,
+    onChange: async listener => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  host.request.mockImplementation(async input => {
+    if (input.action === 'pair') return new Promise(resolve => { finish = resolve })
+    if (input.action === 'claim') return { connection: disconnected, pairing: 'approved' }
+    return { connection: connected }
+  })
+  const { unmount } = render(<RemoteHostBoundary>local shell</RemoteHostBoundary>)
+  fireEvent.click(await screen.findByRole('button', { name: 'remoteHost.manage' }))
+  fireEvent.change(await screen.findByLabelText('remoteHost.name'), { target: { value: 'New' } })
+  const link = 'https://b.test/remote#pair=' + 's'.repeat(43)
+  fireEvent.change(screen.getByLabelText('remoteHost.pairLink'), { target: { value: link } })
+  fireEvent.click(screen.getByRole('button', { name: 'publicAccess.requestPair' }))
+  act(() => listeners.forEach(listener => listener(disconnected)))
+  await act(async () => finish({ connection: disconnected, pairing: 'pending' }))
+  expect(screen.getByText('publicAccess.phonePending')).toBeVisible()
+  expect(screen.getByText('https://b.test')).toBeVisible()
+  expect(screen.queryByDisplayValue(link)).toBeNull()
+  expect(host.request).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'cancelPair' }))
+  await waitFor(() => expect(host.request).toHaveBeenCalledWith(expect.objectContaining({ action: 'claim' })), { timeout: 2000 })
+  await waitFor(() => expect(screen.getByLabelText('remoteHost.name')).toHaveValue(''))
+  expect(host.request).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'switch' }))
+  unmount()
+  await waitFor(() => expect(listeners.size).toBe(0))
+})
+
 it('passes browser and H5 children through without reading a desktop profile', () => {
   render(<RemoteHostBoundary><span>browser shell</span></RemoteHostBoundary>)
   expect(screen.getByText('browser shell')).toBeVisible()

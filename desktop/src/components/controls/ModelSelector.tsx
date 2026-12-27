@@ -1,6 +1,8 @@
 import { supportsClaudeFast, supportsClaudeXHigh } from '../../../../src/shared/runtimeModes'
 import { mappedProviderModels, type ModelSlot } from '../../../../src/shared/providerModelSlots'
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { formatTokenCount } from '@/lib/formatTokenCount'
+import { useDismissable } from '@/hooks/useDismissable'
+import { forwardRef, useCallback, useEffect, type KeyboardEvent, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, Check, ChevronDown } from 'lucide-react'
 import {
@@ -17,7 +19,9 @@ import {
 import { useTranslation } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useProviderStore } from '../../stores/providerStore'
+import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
 import { providersApi } from '@/api/providers'
+import { needsSiHubLogin } from '@/lib/providerModels'
 import { formatTokenLimit, isMagpieProvider, magpieProviderDisplayName } from '../../stores/magpieStore'
 import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -60,22 +64,25 @@ import {
   resolveModelReasoningProfile,
 } from '../../../../src/shared/modelReasoning'
 
+type SelectorModel = ModelInfo & { unavailableReason?: string }
+
 export type ModelProviderChoice = {
   providerId: string | null
   providerName: string
   isDefault: boolean
-  models: ModelInfo[]
+  models: SelectorModel[]
 }
 
 type Props = {
   value?: string
   onChange?: (modelId: string) => void
+  onModelSelected?: () => void
   /**
    * Overrides the settings-store catalog for controlled pickers. This keeps
    * the shared search, portal, and viewport positioning while allowing a
    * feature to prepend semantic choices such as an inherited model.
    */
-  models?: ModelInfo[]
+  models?: SelectorModel[]
   /** Server-authoritative catalog for delegation, without changing global provider state. */
   runtimeChoices?: ModelProviderChoice[]
   ariaLabel?: string
@@ -180,7 +187,8 @@ function buildProviderModels(
   provider: SavedProvider,
   labels: Record<ModelSlot, string>,
   freeBadge?: string,
-): ModelInfo[] {
+  nonChatReason?: string,
+): SelectorModel[] {
   const { byId } = mappedProviderModels(provider, slot => labels[slot])
 
   if (provider.credentialSource?.kind === 'echoflowsihub-app-oauth') {
@@ -196,14 +204,15 @@ function buildProviderModels(
       if (!byId.has(id)) byId.set(id, { id, labels: [] })
     }
   }
-  return [...byId.values()].map((entry) =>
-    buildProviderModelRow(
-      provider,
-      entry.id,
-      entry.id,
-      entry.labels.join(' · '),
-      provider.credentialSource?.kind === 'echoflow-main-free' ? freeBadge : undefined,
-    ))
+  const free = provider.credentialSource?.kind === 'echoflow-main-free' ? provider.credentialSource : undefined
+  return [...byId.values()].map(entry => {
+    const row = buildProviderModelRow(provider, entry.id, entry.id, entry.labels.join(' · '), free ? freeBadge : undefined)
+    const id = baseModelId(entry.id)
+    if (free?.freeModels.length && !free.freeModels.some(model => baseModelId(model) === id)) {
+      return { ...row, unavailableReason: nonChatReason }
+    }
+    return row
+  })
 }
 
 /**
@@ -216,7 +225,11 @@ function buildMagpieProviderModels(
   catalog: readonly MagpieModel[],
   describe: (model: MagpieModel) => string,
 ): ModelInfo[] {
-  const rows = catalog.map((model) => buildProviderModelRow(provider, model.runtimeId, model.id, describe(model)))
+  const rows: ModelInfo[] = catalog.map(model => ({
+    ...buildProviderModelRow(provider, model.runtimeId, model.id, describe(model)),
+    context: '',
+    maxOutputTokens: model.maxOutputTokens ?? provider.modelMaxOutputTokens?.[model.id],
+  }))
   const listed = new Set(rows.map((row) => row.id))
   return [...rows, ...buildProviderModels(provider, labels).filter((row) => !listed.has(row.id))]
 }
@@ -228,6 +241,7 @@ function buildProviderModelRow(
   description: string,
   badge?: string,
 ): ModelInfo {
+  const contextWindow = provider.modelContextWindows?.[id] ?? provider.modelContextWindows?.[baseModelId(id)]
   const reasoningProfile = resolveModelReasoningProfile(
     id,
     getProviderModelApiFormat(provider, id),
@@ -238,7 +252,8 @@ function buildProviderModelRow(
     id,
     name,
     description,
-    context: '',
+    context: contextWindow ? formatTokenCount(contextWindow) : '',
+    maxOutputTokens: provider.modelMaxOutputTokens?.[id] ?? provider.modelMaxOutputTokens?.[baseModelId(id)],
     supportedReasoningEfforts: [...(reasoningProfile?.supportedReasoningEfforts ?? [])],
     ...(reasoningProfile?.defaultReasoningEffort
       ? { defaultReasoningEffort: reasoningProfile.defaultReasoningEffort }
@@ -264,6 +279,7 @@ function buildProviderChoices(
   magpieCatalogs: ReadonlyMap<SavedProvider, MagpieModel[]>,
   describeMagpieModel: (model: MagpieModel) => string = (model) => model.displayName,
   freeBadge = '',
+  nonChatReason = '',
 ): ModelProviderChoice[] {
   const claudeOfficialModels = activeId === null && availableModels.length > 0
     ? mergeOfficialModels(availableModels)
@@ -308,7 +324,7 @@ function buildProviderChoices(
       isDefault: activeId === provider.id,
       models: magpieCatalog?.length
         ? buildMagpieProviderModels(provider, labels, magpieCatalog, describeMagpieModel)
-        : buildProviderModels(provider, labels, freeBadge),
+        : buildProviderModels(provider, labels, freeBadge, nonChatReason),
     })
   }
 
@@ -323,6 +339,7 @@ function modelMatchesSearch(model: ModelInfo, query: string): boolean {
 export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function ModelSelector({
   value,
   onChange,
+  onModelSelected,
   models,
   runtimeChoices,
   ariaLabel,
@@ -369,6 +386,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     runtimeKey ? state.selections[runtimeKey] : undefined,
   )
   const [open, setOpen] = useState(false)
+  const [pendingOpen, setPendingOpen] = useState<{ runtimeKey?: string; lockedProviderId?: string | null }>()
   const [effortOpen, setEffortOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [providerRetryTick, setProviderRetryTick] = useState(0)
@@ -420,22 +438,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
   }, [clearProviderRetryTimer])
 
-  useEffect(() => {
-    if (hasLoadedProviders) {
-      providerRetryAttemptRef.current = 0
-      setProviderRetryScheduled(false)
-      setProviderLoadError(false)
-      clearProviderRetryTimer()
-      return
-    }
-    if (
-      runtimeChoices !== undefined ||
-      !isRuntimeScoped ||
-      providersLoading ||
-      requestedProvidersRef.current ||
-      providerRetryTimerRef.current !== null ||
-      providerRetryAttemptRef.current > PROVIDER_RETRY_DELAYS_MS.length
-    ) return
+  const requestProviders = useCallback(() => {
+    const current = useProviderStore.getState()
+    if (current.hasLoadedProviders || current.isLoading || requestedProvidersRef.current || providerRetryTimerRef.current !== null) return
     requestedProvidersRef.current = true
     setProviderRetryScheduled(false)
     setProviderLoadError(false)
@@ -449,6 +454,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       requestedProvidersRef.current = false
       if (!mountedRef.current) return
       const latest = useProviderStore.getState()
+      if (latest.isLoading) return
       if (latest.hasLoadedProviders) {
         providerRetryAttemptRef.current = 0
         setProviderLoadError(false)
@@ -460,7 +466,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       const delayMs = PROVIDER_RETRY_DELAYS_MS[providerRetryAttemptRef.current]
       providerRetryAttemptRef.current += 1
       setProviderLoadError(true)
-      if (delayMs === undefined) return
+      if (delayMs === undefined) {
+        setPendingOpen(undefined)
+        return
+      }
 
       setProviderRetryScheduled(true)
       providerRetryTimerRef.current = setTimeout(() => {
@@ -470,7 +479,20 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         setProviderRetryTick((tick) => tick + 1)
       }, delayMs)
     })
-  }, [clearProviderRetryTimer, fetchProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
+  }, [fetchProviders])
+
+  useEffect(() => {
+    if (hasLoadedProviders) {
+      providerRetryAttemptRef.current = 0
+      setProviderRetryScheduled(false)
+      setProviderLoadError(false)
+      clearProviderRetryTimer()
+      return
+    }
+    if (runtimeChoices !== undefined || !isRuntimeScoped || providersLoading ||
+      providerRetryAttemptRef.current > PROVIDER_RETRY_DELAYS_MS.length) return
+    requestProviders()
+  }, [clearProviderRetryTimer, requestProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
 
   const fetchAllOAuthStatuses = useCallback((): Promise<void> => {
     requestedOAuthStatusRef.current = true
@@ -489,13 +511,18 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     fetchOpenAIOAuthStatus,
   ])
 
-  const { position: dropdownPosition, closePicker } = usePickerPopover({
+  const searchRef = useRef<HTMLInputElement>(null)
+  const listboxId = useId()
+  const [activeKey, setActiveKey] = useState<string | null>(null)
+
+  const closePanel = () => setOpen(false)
+  const { position: dropdownPosition, closePicker: closeAndRestoreFocus } = usePickerPopover({
     open,
     sheet: isMobileBrowser,
     anchorRef: ref,
     triggerRef: modelButtonRef,
     panelRef: dropdownRef,
-    onClose: () => setOpen(false),
+    onClose: closePanel,
     align: 'end',
     width: 360,
     margin: 16,
@@ -503,10 +530,26 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     preferredHeight: 180,
     maxHeight: 420,
   })
+  // ChatInput restores focus to its composer after a model selection.
+  const closePicker = onModelSelected ? closePanel : closeAndRestoreFocus
+
+  // A pending open has no panel for the popover to measure or restore focus from.
+  useDismissable({
+    open: !!pendingOpen && !open,
+    refs: [ref],
+    stopEscapePropagation: true,
+    onDismiss: reason => {
+      setPendingOpen(undefined)
+      if (reason === 'escape') modelButtonRef.current?.focus({ preventScroll: true })
+    },
+  })
 
   useEffect(() => {
-    if (!open && searchQuery) setSearchQuery('')
-  }, [open, searchQuery])
+    if (!open) {
+      setSearchQuery('')
+      setActiveKey(null)
+    }
+  }, [open])
 
   const roleLabels = useMemo(
     () => ({
@@ -546,6 +589,21 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     model.reasoningEfforts.length > 0 ? t('settings.providers.magpie.reasoningTag') : null,
   ].filter(Boolean).join(' · '), [t])
 
+  const siHubProviders = useMemo(() => {
+    if (!open || !isRuntimeScoped || runtimeChoices !== undefined) return []
+    return providers.filter(provider => provider.credentialSource?.kind === 'echoflowsihub-app-oauth' &&
+      (lockedProviderId === undefined || provider.id === lockedProviderId))
+  }, [open, isRuntimeScoped, runtimeChoices, providers, lockedProviderId])
+  const [siHubCheck, setSiHubCheck] = useState<{ providers: SavedProvider[]; account: EchoFlowSiHubStatus | null }>()
+  useEffect(() => {
+    if (!siHubProviders.length) return
+    let active = true
+    void echoflowApi.echoflowsihubStatus().catch(() => null).then(account => {
+      if (active) setSiHubCheck({ providers: siHubProviders, account })
+    })
+    return () => { active = false }
+  }, [siHubProviders])
+
   const providerChoices = useMemo(
     () => [...(leadingChoices ?? []), ...(runtimeChoices ?? buildProviderChoices(
       savedProvidersOnly
@@ -566,6 +624,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       magpieCatalogs,
       describeMagpieModel,
       t('settings.echoflowAPIOfficialLogin.freeTier'),
+      t('model.notForChat'),
     ))],
     [
       magpieCatalogs,
@@ -586,7 +645,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     ],
   )
   const normalizedSearchQuery = searchQuery.trim().toLocaleLowerCase()
-  const selectableModels = isControlled && models ? models : availableModels
+  const selectableModels: SelectorModel[] = isControlled && models ? models : availableModels
   const filteredProviderChoices = useMemo(() => {
     const choices = lockedProviderId === undefined ? providerChoices : providerChoices.filter(choice => choice.providerId === lockedProviderId)
     if (!normalizedSearchQuery) return choices
@@ -650,7 +709,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               : null)
     : null
 
-  const selectedRuntimeModel = activeRuntimeSelection
+  const selectedRuntimeModel: SelectorModel | null = activeRuntimeSelection
     ? {
       ...(selectedProviderChoice?.models.find((model) => model.id === activeRuntimeSelection.modelId)
         // Account defaults can change their 1M marker without changing the
@@ -667,13 +726,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
     : null
 
-  const selectedRuntimeProvider = activeRuntimeSelection?.providerId
-    ? providers.find((provider) => provider.id === activeRuntimeSelection.providerId) ?? null
-    : null
-  const runtimeEffortSuppressedByProvider =
-    selectedRuntimeProvider?.disableExperimentalBetas === true &&
-    (selectedRuntimeProvider.apiFormat ?? 'anthropic') === 'anthropic' &&
-    !isOpenAIReasoningModel(selectedRuntimeModel?.id ?? '')
+  const suppressedEffortProviders = useMemo(() => new Set(providers
+    .filter(provider => provider.disableExperimentalBetas && (provider.apiFormat ?? 'anthropic') === 'anthropic')
+    .map(provider => provider.id)), [providers])
+  const effortSuppressed = (providerId: string | null | undefined, modelId: string) =>
+    !!providerId && suppressedEffortProviders.has(providerId) && !isOpenAIReasoningModel(modelId)
+  const runtimeEffortSuppressedByProvider = effortSuppressed(activeRuntimeSelection?.providerId, selectedRuntimeModel?.id ?? '')
 
   // 冷启动时，只有 providers 已加载完且为空、且没有任何官方登录态时，
   // 才需要提前查 OAuth 状态，否则「配置模型供应商」会在状态未就绪时闪现。
@@ -691,12 +749,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     deepSeekOAuthStatus === null,
   )
 
-  useEffect(() => {
-    if (runtimeChoices !== undefined || !isRuntimeScoped || requestedOAuthStatusRef.current) return
-    if (!open && !shouldFetchOAuthForColdStart) return
-    void fetchAllOAuthStatuses()
-  }, [fetchAllOAuthStatuses, isRuntimeScoped, open, runtimeChoices, shouldFetchOAuthForColdStart])
-
   const allOAuthStatusesKnown =
     savedProvidersOnly ||
     (
@@ -706,6 +758,14 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       deepSeekOAuthStatus !== null
     )
   const oauthCheckReady = allOAuthStatusesKnown || oauthStatusCheckSettled
+  const checkLoginBeforeOpen = pendingOpen && hasLoadedProviders && !providersLoading && !providers.length && !oauthCheckReady
+
+  useEffect(() => {
+    if (runtimeChoices !== undefined || !isRuntimeScoped || requestedOAuthStatusRef.current) return
+    if (!open && !shouldFetchOAuthForColdStart && !checkLoginBeforeOpen) return
+    void fetchAllOAuthStatuses()
+  }, [fetchAllOAuthStatuses, isRuntimeScoped, open, runtimeChoices, shouldFetchOAuthForColdStart, checkLoginBeforeOpen])
+
   const providerChecksComplete =
     runtimeChoices !== undefined ||
     (hasLoadedProviders && !providersLoading && oauthCheckReady)
@@ -776,60 +836,32 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     if (disabled) return
     setEffortOpen(false)
     if (runtimeChoices !== undefined || !isRuntimeScoped || providerChoices.length > 0) {
+      setPendingOpen(undefined)
       setOpen(true)
       return
     }
 
-    const claudeStatus = useHahaOAuthStore.getState().status
-    const openAIStatus = useHahaOpenAIOAuthStore.getState().status
-    const grokStatus = useHahaGrokOAuthStore.getState().status
-    const deepSeekStatus = useHahaDeepSeekOAuthStore.getState().status
-    const statuses = [claudeStatus, openAIStatus, grokStatus, deepSeekStatus]
-    const providerState = useProviderStore.getState()
-    if (providerState.providers.length > 0) {
-      setOpen(true)
+    setPendingOpen({ runtimeKey, lockedProviderId })
+    requestProviders()
+  }, [disabled, isRuntimeScoped, lockedProviderId, providerChoices.length, requestProviders, runtimeChoices, runtimeKey])
+
+  useEffect(() => {
+    if (!pendingOpen) return
+    if (disabled || !isRuntimeScoped || runtimeChoices !== undefined ||
+      pendingOpen.runtimeKey !== runtimeKey || pendingOpen.lockedProviderId !== lockedProviderId) {
+      setPendingOpen(undefined)
       return
     }
-    if (statuses.some((status) => status?.loggedIn === true)) {
+    if (!hasLoadedProviders || providersLoading) return
+    if (providerChoices.length || providers.length) {
+      setPendingOpen(undefined)
       setOpen(true)
-      return
-    }
-    if (providerState.hasLoadedProviders && statuses.every((status) => status !== null)) {
+    } else if (oauthCheckReady) {
+      setPendingOpen(undefined)
       navigateToProviderSettings()
-      return
     }
-
-    void (async () => {
-      const latestProviderState = useProviderStore.getState()
-      if (!latestProviderState.hasLoadedProviders) {
-        await latestProviderState.fetchProviders()
-      }
-      if (useProviderStore.getState().providers.length > 0) {
-        setOpen(true)
-        return
-      }
-
-      await fetchAllOAuthStatuses()
-      const hasOfficialLogin = [
-        useHahaOAuthStore.getState().status,
-        useHahaOpenAIOAuthStore.getState().status,
-        useHahaGrokOAuthStore.getState().status,
-        useHahaDeepSeekOAuthStore.getState().status,
-      ].some((status) => status?.loggedIn === true)
-      if (hasOfficialLogin) {
-        setOpen(true)
-      } else {
-        navigateToProviderSettings()
-      }
-    })()
-  }, [
-    disabled,
-    fetchAllOAuthStatuses,
-    isRuntimeScoped,
-    navigateToProviderSettings,
-    providerChoices.length,
-    runtimeChoices,
-  ])
+  }, [pendingOpen, disabled, isRuntimeScoped, runtimeChoices, runtimeKey, lockedProviderId, hasLoadedProviders,
+    providersLoading, providerChoices.length, providers.length, oauthCheckReady, navigateToProviderSettings])
 
   useImperativeHandle(selectorRef, () => ({
     open: openSelector,
@@ -874,13 +906,159 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     if (showClaudeModes) handleRuntimeSelect({ ...activeRuntimeSelection, claudeFastMode: enabled })
   }
 
-  const hasMatchingModels = isRuntimeScoped
-    ? filteredProviderChoices.length > 0
-    : filteredAvailableModels.length > 0
+  const describeModel = (model: SelectorModel, providerId?: string | null) => [
+    model.context && t('model.contextLimit', { size: model.context }),
+    model.maxOutputTokens && t('model.outputLimit', { size: model.maxOutputTokens }),
+    model.supportedReasoningEfforts?.length && !model.unavailableReason && !effortSuppressed(providerId, model.id)
+      ? t('model.effortLevels', { levels: model.supportedReasoningEfforts.map(level => effortLabels[level]).join(' / ') })
+      : null,
+    model.unavailableReason && t('model.unavailable', { reason: model.unavailableReason }),
+  ].filter(Boolean).join(' · ')
+
+  const current = isRuntimeScoped ? selectedRuntimeModel : selectedModel
+  const sourceLabel = buttonProviderLabel ?? (!isRuntimeScoped && !models ? activeProviderName : null)
+  const summary = [
+    sourceLabel, buttonModelLabel, current?.description,
+    current && describeModel(current, activeRuntimeSelection?.providerId),
+  ].filter(Boolean).join(' · ')
+
+  const groups = useMemo(() => {
+    if (!open) return []
+    const choices = isRuntimeScoped ? filteredProviderChoices : [null]
+    const account = siHubCheck?.providers === siHubProviders ? siHubCheck.account : undefined
+    return choices.map((choice, groupIndex) => {
+      const provider = siHubProviders.find(entry => entry.id === choice?.providerId)
+      let unavailableReason: string | undefined
+      if (needsSiHubLogin(provider?.credentialSource, account)) {
+        if (account === undefined) unavailableReason = t('common.loading')
+        else if (account === null) unavailableReason = t('echoflowApiOfficialLogin.loadFailed')
+        else unavailableReason = t('echoflowsihub.loginRequired')
+      }
+      return {
+        choice,
+        rows: (choice?.models ?? filteredAvailableModels).map((model, index) => ({
+          model: unavailableReason ? { ...model, unavailableReason } : model,
+          choice,
+          key: JSON.stringify([choice?.providerId, model.id]),
+          id: `${listboxId}-${groupIndex}-${index}`,
+        })),
+      }
+    })
+  }, [open, filteredProviderChoices, filteredAvailableModels, isRuntimeScoped, listboxId, siHubCheck, siHubProviders, t])
+  const enabledRows = groups.flatMap(group => group.rows.filter(row => !row.model.unavailableReason))
+  const activeIndex = enabledRows.findIndex(row => row.key === activeKey)
+  const activeOptionId = enabledRows[activeIndex]?.id
+
+  useEffect(() => {
+    if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView?.({ block: 'nearest' })
+    else setActiveKey(null)
+  }, [activeOptionId])
+
+  const selectRow = ({ model, choice }: typeof enabledRows[number]) => {
+    if (disabled || model.unavailableReason) return
+    if (!choice) {
+      if (isControlled) onChange?.(model.id)
+      else void setModel(model.id)
+      closePicker()
+      onModelSelected?.()
+      return
+    }
+    const supportedEfforts = model.supportedReasoningEfforts
+    const explicitEffort = activeRuntimeSelection?.effortLevel
+    const selectedProvider = providers.find(
+      (provider) => provider.id === choice.providerId,
+    )
+    const normalizedProviderEffort = explicitEffort &&
+      isModelReasoningEffort(explicitEffort)
+      ? normalizeModelReasoningEffort(
+          model.id,
+          explicitEffort,
+          getProviderModelApiFormat(selectedProvider, model.id),
+          selectedProvider
+            ? getProviderModelCapabilityOverride(selectedProvider, model.id)
+            : undefined,
+          selectedProvider
+            ? getBundledPresetReasoningProviderKind(selectedProvider.presetId)
+            : undefined,
+        )
+      : undefined
+    const supportedProviderEffort = normalizedProviderEffort && (
+      supportedEfforts === undefined ||
+      supportedEfforts.includes(normalizedProviderEffort)
+    )
+      ? normalizedProviderEffort
+      : undefined
+    const nextEffort = supportedEfforts === undefined
+      ? explicitEffort ?? effortLevel
+      : supportedEfforts.length
+        ? supportedProviderEffort
+          ?? (explicitEffort && supportedEfforts.includes(explicitEffort)
+          ? explicitEffort
+          : supportedEfforts.includes(effortLevel)
+            ? effortLevel
+            : model.defaultReasoningEffort ?? supportedEfforts[0])
+        : undefined
+    handleRuntimeSelect({
+      providerId: choice.providerId,
+      modelId: model.id,
+      ...(nextEffort ? { effortLevel: nextEffort } : {}),
+      ...(choice.providerId === null && showClaudeModes ? {
+        ...(activeRuntimeSelection?.claudeFastMode !== undefined && supportsClaudeFast(model.id)
+          ? { claudeFastMode: activeRuntimeSelection.claudeFastMode } : {}),
+        ...(activeRuntimeSelection?.ultracode !== undefined && supportsClaudeXHigh(model.id)
+          ? { ultracode: activeRuntimeSelection.ultracode } : {}),
+      } : {}),
+      ...(choice.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
+        activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
+        activeRuntimeSelection.openAIFastMode !== undefined
+        ? { openAIFastMode: activeRuntimeSelection.openAIFastMode }
+        : {}),
+    })
+    onModelSelected?.()
+  }
+
+  const handleSearchKey = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
+    const count = enabledRows.length
+    let nextIndex: number
+    switch (event.key) {
+      case 'Enter': {
+        event.preventDefault()
+        const row = enabledRows[activeIndex]
+        if (row) selectRow(row)
+        return
+      }
+      case 'ArrowDown':
+        nextIndex = activeIndex + 1
+        break
+      case 'ArrowUp':
+        nextIndex = activeIndex <= 0 ? count - 1 : activeIndex - 1
+        break
+      case 'Home':
+        nextIndex = 0
+        break
+      case 'End':
+        nextIndex = count - 1
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    if (count) setActiveKey(enabledRows[nextIndex % count]!.key)
+  }
+
   const searchField = (
     <SearchField
+      ref={searchRef}
       value={searchQuery}
-      onChange={setSearchQuery}
+      onChange={query => {
+        setSearchQuery(query)
+        setActiveKey(null)
+      }}
+      onClear={() => searchRef.current?.focus()}
+      controlsId={listboxId}
+      activeDescendantId={activeOptionId}
+      onKeyDown={handleSearchKey}
       label={t('model.searchPlaceholder')}
       placeholder={t('model.searchPlaceholder')}
       clearLabel={t('model.clearSearch')}
@@ -905,7 +1083,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         </div>
       )}
       <div className={`overflow-y-auto ${isMobileBrowser ? 'p-1' : 'min-h-0 flex-1 p-1'}`}>
-        {!hasMatchingModels && (
+        {(groups.length === 0 || (!isRuntimeScoped && !filteredAvailableModels.length)) && (
           <div
             role="status"
             className={`flex items-center justify-center px-4 text-center text-[13px] text-[var(--color-text-tertiary)] ${isMobileBrowser ? 'min-h-28' : 'min-h-24'}`}
@@ -914,161 +1092,80 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           </div>
         )}
 
-        {isRuntimeScoped ? (
-          <div className="space-y-1">
-            {filteredProviderChoices.map((choice) => (
-              <div key={choice.providerId ?? 'official'}>
-                <div className={`flex items-center justify-between gap-2 ${COMPOSER_MENU_SECTION}`}>
-                  <span className="truncate">
-                    {choice.providerName}
-                  </span>
+        <div role="listbox" id={listboxId} aria-label={t('model.configuration')} className="space-y-1">
+          {groups.map(({ choice, rows }) => (
+            <div
+              key={JSON.stringify(choice?.providerId ?? null)}
+              role={choice ? 'group' : undefined}
+              aria-label={choice?.providerName}
+              className="space-y-px"
+            >
+              {choice && (
+                <div aria-hidden="true" className={`flex items-center justify-between gap-2 ${COMPOSER_MENU_SECTION}`}>
+                  <span className="truncate">{choice.providerName}</span>
                   {choice.isDefault && (
-                    <span className="flex-shrink-0 font-normal">
-                      {t('settings.providers.default')}
-                    </span>
+                    <span className="flex-shrink-0 font-normal">{t('settings.providers.default')}</span>
                   )}
                 </div>
-
-                <div className="space-y-px">
-                  {choice.models.map((model) => {
-                    const isSelected =
-                      activeRuntimeSelection?.providerId === choice.providerId &&
-                      activeRuntimeSelection.modelId === model.id
-                    return (
-                      <button
-                        type="button"
-                        key={`${choice.providerId ?? 'official'}:${model.id}`}
-                        onClick={() => {
-                          const supportedEfforts = model.supportedReasoningEfforts
-                          const explicitEffort = activeRuntimeSelection?.effortLevel
-                          const selectedProvider = providers.find(
-                            (provider) => provider.id === choice.providerId,
-                          )
-                          const normalizedProviderEffort = explicitEffort &&
-                            isModelReasoningEffort(explicitEffort)
-                            ? normalizeModelReasoningEffort(
-                                model.id,
-                                explicitEffort,
-                                getProviderModelApiFormat(selectedProvider, model.id),
-                                selectedProvider
-                                  ? getProviderModelCapabilityOverride(selectedProvider, model.id)
-                                  : undefined,
-                                selectedProvider
-                                  ? getBundledPresetReasoningProviderKind(selectedProvider.presetId)
-                                  : undefined,
-                              )
-                            : undefined
-                          const supportedProviderEffort = normalizedProviderEffort && (
-                            supportedEfforts === undefined ||
-                            supportedEfforts.includes(normalizedProviderEffort)
-                          )
-                            ? normalizedProviderEffort
-                            : undefined
-                          const nextEffort = supportedEfforts === undefined
-                            ? explicitEffort ?? effortLevel
-                            : supportedEfforts.length
-                              ? supportedProviderEffort
-                                ?? (explicitEffort && supportedEfforts.includes(explicitEffort)
-                                ? explicitEffort
-                                : supportedEfforts.includes(effortLevel)
-                                  ? effortLevel
-                                  : model.defaultReasoningEffort ?? supportedEfforts[0])
-                              : undefined
-                          handleRuntimeSelect({
-                            providerId: choice.providerId,
-                            modelId: model.id,
-                            ...(nextEffort ? { effortLevel: nextEffort } : {}),
-                            ...(choice.providerId === null && showClaudeModes ? {
-                              ...(activeRuntimeSelection?.claudeFastMode !== undefined && supportsClaudeFast(model.id)
-                                ? { claudeFastMode: activeRuntimeSelection.claudeFastMode } : {}),
-                              ...(activeRuntimeSelection?.ultracode !== undefined && supportsClaudeXHigh(model.id)
-                                ? { ultracode: activeRuntimeSelection.ultracode } : {}),
-                            } : {}),
-                            ...(choice.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
-                              activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID &&
-                              activeRuntimeSelection.openAIFastMode !== undefined
-                              ? { openAIFastMode: activeRuntimeSelection.openAIFastMode }
-                              : {}),
-                          })
-                        }}
-                        aria-current={isSelected || undefined}
-                        className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${isSelected ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
-                      >
-                        <div className="grid min-w-0 flex-1 gap-px">
-                          {/* Model ids are identifiers, so they sit in the
-                              mono face alongside paths and token counts. */}
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
-                              {model.name}
-                            </span>
-                            {model.badge && (
-                              <Badge tone="success" size="xs" className="flex-shrink-0">
-                                {model.badge}
-                              </Badge>
-                            )}
-                          </div>
-                          {model.description && (
-                            <div className="truncate pr-[6px] text-xs text-[var(--color-text-tertiary)]">
-                              {model.description}
-                            </div>
-                          )}
-                        </div>
-
-                        {isSelected && (
-                          <Check aria-hidden="true" size={14} strokeWidth={2} className="flex-shrink-0 text-[var(--color-brand)]" />
-                        )}
-                      </button>
-                    )
-                  })}
+              )}
+              {choice && rows.length === 0 && (
+                <div role="option" aria-disabled="true" className={COMPOSER_MENU_ITEM}>
+                  {t('model.noConfiguredModels')}
                 </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="space-y-px">
-            {filteredAvailableModels.map((model) => {
-              const isSelected = model.id === selectedModel?.id
-              return (
-                <button
-                  type="button"
-                  key={model.id}
-                  onClick={() => {
-                    if (isControlled) {
-                      onChange?.(model.id)
-                    } else {
-                      void setModel(model.id)
-                    }
-                    closePicker()
-                  }}
-                  aria-current={isSelected || undefined}
-                  className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${isSelected ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
-                >
-                  <div className="grid min-w-0 flex-1 gap-px">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
-                        {model.name}
-                      </span>
-                      {model.badge && (
-                        <Badge tone="success" size="xs" className="flex-shrink-0">
-                          {model.badge}
-                        </Badge>
+              )}
+              {rows.map(row => {
+                const { model } = row
+                const isSelected = choice
+                  ? activeRuntimeSelection?.providerId === choice.providerId && activeRuntimeSelection.modelId === model.id
+                  : model.id === selectedModel?.id
+                const details = describeModel(model, choice?.providerId)
+                return (
+                  <button
+                    type="button"
+                    role="option"
+                    key={row.key}
+                    id={row.id}
+                    tabIndex={-1}
+                    disabled={disabled || !!model.unavailableReason}
+                    aria-disabled={disabled || !!model.unavailableReason}
+                    aria-selected={isSelected}
+                    aria-describedby={details ? `${row.id}-details` : undefined}
+                    aria-current={isSelected || undefined}
+                    onClick={() => selectRow(row)}
+                    className={`${COMPOSER_MENU_ITEM} ${isMobileBrowser ? 'min-h-[56px] py-3' : ''} ${isSelected ? COMPOSER_MENU_ITEM_ACTIVE : ''} ${row.id === activeOptionId ? 'ring-2 ring-inset ring-[var(--color-border-focus)]' : ''}`}
+                  >
+                    <div className="grid min-w-0 flex-1 gap-px">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">
+                          {model.name}
+                        </span>
+                        {model.badge && (
+                          <Badge tone="success" size="xs" className="flex-shrink-0">
+                            {model.badge}
+                          </Badge>
+                        )}
+                      </div>
+                      {model.description && (
+                        <div className={`truncate text-xs text-[var(--color-text-tertiary)] ${choice ? 'pr-[6px]' : ''}`}>
+                          {model.description}
+                        </div>
+                      )}
+                      {details && (
+                        <div id={`${row.id}-details`} className="break-words text-xs text-[var(--color-text-secondary)]">
+                          {details}
+                        </div>
                       )}
                     </div>
-                    {model.description && (
-                      <div className="truncate text-xs text-[var(--color-text-tertiary)]">
-                        {model.description}
-                      </div>
-                    )}
-                  </div>
 
-                  {isSelected && (
-                    <Check aria-hidden="true" size={14} strokeWidth={2} className="flex-shrink-0 text-[var(--color-brand)]" />
-                  )}
-                </button>
-              )
-            })}
-          </div>
-        )}
+                    {isSelected && (
+                      <Check aria-hidden="true" size={14} strokeWidth={2} className="flex-shrink-0 text-[var(--color-brand)]" />
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          ))}
+        </div>
       </div>
 
     </>
@@ -1136,7 +1233,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           }}
           disabled={disabled}
           aria-label={ariaLabel ?? (buttonProviderLabel ? `${buttonModelLabel}, ${buttonProviderLabel}` : buttonModelLabel)}
-          title={buttonProviderLabel ? `${buttonProviderLabel} · ${buttonModelLabel}` : buttonModelLabel}
+          aria-haspopup="listbox"
+          aria-controls={open ? listboxId : undefined}
+          title={summary}
           // `focus-visible:rounded-*` restores the other pair of corners while
           // focused. The ring traces `border-radius`, so on the half-rounded
           // halves of this segmented control it otherwise drew a box that was

@@ -48,7 +48,7 @@ function LaunchSettings() {
 
 export function WorkbenchSettings({ mobile = false }: { mobile?: boolean }) {
   const t = useTranslation()
-  const { sidebarPosition, activityDisplay, completionSound } = useWorkbenchPreferences()
+  const { sidebarPosition, activityDisplay, completionSound, fileLinkAction } = useWorkbenchPreferences()
   const desktop = !mobile && getDesktopHost().isDesktop
   return <>
     {!mobile && <SettingsRow title={t('settings.general.sidebarPosition')}>
@@ -61,6 +61,15 @@ export function WorkbenchSettings({ mobile = false }: { mobile?: boolean }) {
         options={[{ value: 'compact', label: t('settings.general.compact') }, { value: 'detailed', label: t('settings.general.detailed') }]}
         onChange={mode => setWorkbenchPreference('activityDisplay', mode)} />
     </SettingsRow>
+    {!mobile && <SettingsRow title={t('settings.general.fileLinkAction')}>
+      <SelectField<typeof fileLinkAction> labelHidden label={t('settings.general.fileLinkAction')} value={fileLinkAction}
+        options={[
+          { value: 'auto', label: t('settings.general.fileLinkAuto') },
+          { value: 'preview', label: t('openWith.workspacePreview') },
+          ...(desktop ? [{ value: 'system' as const, label: t('openWith.systemDefault') }] : []),
+        ]}
+        onChange={action => setWorkbenchPreference('fileLinkAction', action)} />
+    </SettingsRow>}
     <SettingsSwitchRow title={t('settings.general.completionSound')} checked={completionSound}
       onChange={enabled => {
         setWorkbenchPreference('completionSound', enabled)

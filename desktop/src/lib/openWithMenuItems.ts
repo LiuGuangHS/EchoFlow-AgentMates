@@ -5,6 +5,7 @@ import {
   type OpenWithItem,
 } from './openWithItems'
 import { openWithContextForHref } from './openWithContextForHref'
+import { isAbsoluteLocalPath } from './handlePreviewLink'
 import { getServerBaseUrl } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
 import { copyTextToClipboard } from './clipboard'
@@ -12,6 +13,7 @@ import { sessionsApi } from '../api/sessions'
 import type { OpenTarget } from '../stores/openTargetStore'
 import { workspaceOpen } from './workspace/openTarget'
 import { useOpenTargetStore } from '../stores/openTargetStore'
+import { useUIStore } from '@/stores/uiStore'
 import { reportOpenFailure } from './systemFileOpen'
 import type { PreviewLinkTarget } from './previewLinkRouter'
 
@@ -107,7 +109,14 @@ export async function buildOpenWithMenuItemsForHref(
     serverBaseUrl: getServerBaseUrl(),
     workDir: opts.workDir,
   })
-  if (!ctx) return []
+  if (!ctx) {
+    const path = typeof href === 'string' ? href.trim() : href.path
+    if (!path || path.startsWith('#')) return []
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(path)?.[1]
+    if (scheme && scheme.toLowerCase() !== 'file' && !isAbsoluteLocalPath(path)) return []
+    useUIStore.getState().addToast({ type: 'error', message: opts.t('workspace.document.unsupported') })
+    return []
+  }
 
   if (ctx.kind !== 'file') return buildOpenWithMenuItems(ctx, [], opts)
 

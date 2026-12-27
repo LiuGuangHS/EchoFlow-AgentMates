@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { ProjectPicker, formatProjectPicker } from '../common/project-selection-router.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 import { waitForWhatsAppCredsSave } from './session.js'
@@ -32,6 +33,7 @@ import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
+import { buildWhatsAppPairingNotice } from './pairing-notice.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import { checkAttachmentLimit } from '../common/attachment/attachment-limits.js'
 import { ImageBlockWatcher } from '../common/attachment/image-block-watcher.js'
@@ -424,12 +426,7 @@ async function routeUserMessage(
     const success = attachments.length === 0
       ? tryPair(text.trim(), { userId, displayName }, 'whatsapp')
       : false
-    await sendWhatsAppText(
-      chatId,
-      success
-        ? '配对成功！现在可以开始聊天了。\n\n发送消息即可与 Claude 对话。'
-        : '未授权。请在 EchoFlow AgentMates 桌面端生成配对码后发送给我。',
-    )
+    await sendWhatsAppText(chatId, buildWhatsAppPairingNotice(success))
     return
   }
 
@@ -607,12 +604,14 @@ async function startSocket(): Promise<void> {
 
   sock.ev.on('connection.update', (update) => {
     if (update.connection === 'open') {
+      reportChannelState('online')
       reconnectAttempts = 0
       const connectedId = sock.user?.id ?? config.whatsapp.accountJid ?? 'unknown'
       console.log(`[WhatsApp] Connected as ${connectedId}`)
       return
     }
     if (update.connection !== 'close' || shuttingDown) return
+    reportChannelState('reconnecting')
     if (isWhatsAppLoggedOut(update.lastDisconnect?.error)) {
       console.error('[WhatsApp] Account logged out. Rebind with QR in Desktop Settings.')
       process.exit(1)

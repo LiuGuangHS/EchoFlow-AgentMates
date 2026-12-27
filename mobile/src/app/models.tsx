@@ -137,7 +137,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
   const banner = (
     <>
       <ErrorCallout text={error} style={{ marginTop: 8 }} />
-      <ErrorCallout text={choice.error} onRetry={choice.reload} style={{ marginTop: 8 }} />
+      <ErrorCallout text={choice.error} onRetry={choice.directory ? choice.recheck : choice.reload} style={{ marginTop: 8 }} />
       {status ? <Callout tone="info" icon="circle-check" style={{ marginTop: 8 }}>{status}</Callout> : null}
     </>
   )
@@ -190,7 +190,11 @@ function DefaultPicker({ client }: { client: ApiClient }) {
         contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 24 }}
       >
         {banner}
-        <SectionHeader title="服务商" style={{ paddingTop: 22 }} />
+        <SectionHeader
+          title="服务商"
+          style={{ paddingTop: 22 }}
+          action={!local && !busy ? { label: '重新读取', onPress: choice.recheck } : undefined}
+        />
         <Group>
           <SettingRow
             title={provider.name || '选择服务商'}

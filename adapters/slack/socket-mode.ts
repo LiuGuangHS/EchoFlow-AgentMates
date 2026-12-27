@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 /**
  * Slack Socket Mode connection.
  *
@@ -97,6 +98,7 @@ export class SlackSocketMode {
     this.socket = socket
 
     socket.on('open', () => {
+      reportChannelState('online')
       this.attempts = 0
       console.log(`${this.logPrefix} Socket Mode connected`)
     })
@@ -147,6 +149,7 @@ export class SlackSocketMode {
   }
 
   private scheduleReconnect(): void {
+    reportChannelState('reconnecting')
     if (this.stopped || this.reconnectTimer) return
     this.attempts += 1
     const delay = Math.min(RECONNECT_BASE_MS * 2 ** (this.attempts - 1), RECONNECT_MAX_MS)

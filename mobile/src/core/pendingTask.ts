@@ -13,7 +13,6 @@ const tasks = new Map<string, PendingTask>()
 const key = (hostId: string, sessionId: string) =>
   JSON.stringify([hostId, sessionId])
 
-/** One in-memory handoff per created session. Clear only after its first send succeeds. */
 export function putPendingTask(
   hostId: string,
   sessionId: string,
@@ -29,6 +28,10 @@ export function putPendingTask(
 }
 export function peekPendingTask(hostId: string, sessionId: string) {
   return tasks.get(key(hostId, sessionId))
+}
+export function takePendingTask(hostId: string, sessionId: string, expected: PendingTask) {
+  const identity = key(hostId, sessionId)
+  return tasks.get(identity) === expected && tasks.delete(identity)
 }
 export function clearPendingTask(hostId: string, sessionId: string) {
   tasks.delete(key(hostId, sessionId))

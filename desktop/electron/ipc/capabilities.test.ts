@@ -9,6 +9,18 @@ import {
 } from './capabilities'
 
 describe('Electron IPC capabilities', () => {
+  it('accepts exactly one known IM platform on the dedicated reconnect channel', () => {
+    const channel = ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar
+    for (const platform of ['telegram', 'feishu', 'wechat', 'dingtalk', 'whatsapp', 'wecom', 'qq', 'slack']) {
+      expect(validateElectronIpcPayload(channel, platform)).toBe(true)
+    }
+    for (const payload of [undefined, null, '', 'all', '--wechat', 'wechat ', ['wechat'], { platform: 'wechat' }]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+    expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+    expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, 'wechat')).toBe(false)
+  })
+
   it('validates the login attempt and only accepts settings geometry, not site data', () => {
     const { echoFlowLoginOpen: open, echoFlowLoginSetBounds: resize, echoFlowLoginCancel: cancel } = ELECTRON_IPC_CHANNELS
     const attemptId = 'inline-1'

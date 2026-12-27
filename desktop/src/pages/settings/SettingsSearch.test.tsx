@@ -11,6 +11,27 @@ afterEach(() => {
 })
 
 describe('SettingsSearch', () => {
+  it('keeps the search field active when the terms span the group and its options', () => {
+    const select = vi.fn()
+    const locate = vi.fn()
+    render(<SettingsSearch onSelect={select} onLocate={locate} />)
+    const input = screen.getByRole('combobox')
+    fireEvent.change(input, { target: { value: 'preferences sidebar' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(select).toHaveBeenCalledWith('general')
+    expect(locate).not.toHaveBeenCalled()
+    expect(input).toHaveFocus()
+  })
+
+  it('provides the exact setting title for keyboard navigation', () => {
+    const locate = vi.fn()
+    render(<SettingsSearch onSelect={vi.fn()} onLocate={locate} />)
+    const input = screen.getByRole('combobox')
+    fireEvent.change(input, { target: { value: 'start hidden' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(locate).toHaveBeenCalledWith('general', 'Start with the window hidden')
+  })
+
   it.each([
     ['Model Settings', 'providers'], ['start hidden', 'general'], ['Capabilities Memory', 'memory'],
     ['Remote Access IM', 'adapters'], ['Tools Terminal', 'terminal'],

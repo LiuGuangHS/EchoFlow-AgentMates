@@ -299,8 +299,16 @@ test('a real SDK socket can optimize during main tool approval, with shared cont
     }
     const pending = runtime.getPendingPermissionRequests(sessionId)
     expect(pending).toMatchObject([{ toolName: 'Bash', toolUseId: 'main_tool' }])
-    const file = (await sessionService.findSessionFile(sessionId))!.filePath
-    const before = await readFile(file, 'utf8')
+    let file = ''
+    let before = ''
+    const snapshotDeadline = Date.now() + 3000
+    do {
+      file ||= (await sessionService.findSessionFile(sessionId))?.filePath ?? ''
+      if (file) before = await readFile(file, 'utf8')
+      if (before.endsWith('\n') && before.split('\n').some(line => line && JSON.parse(line).type === 'file-history-snapshot')) break
+      await Bun.sleep(10)
+    } while (Date.now() < snapshotDeadline)
+    expect(before.trim().split('\n').map(line => JSON.parse(line).type)).toContain('file-history-snapshot')
     const result = await optimizeSessionDraft(sessionId, 'improve that', AbortSignal.timeout(5000))
     expect(result).toBe('Verify the login refresh.')
     expect(requests).toHaveLength(2)

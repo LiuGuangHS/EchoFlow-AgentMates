@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -11,6 +11,8 @@ import {
 } from '../services/market/installService.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { MARKET_LIMITS } from '../services/market/types.js'
+import { createRemoteHostApi } from '../api/remoteHost.js'
+import { REMOTE_HOST_HEADER, REMOTE_HOST_PROTOCOL, REMOTE_PROTOCOL_HEADER } from '../services/remoteHostProtocol.js'
 
 let tmpHome: string
 let originalClaudeConfigDir: string | undefined
@@ -88,6 +90,113 @@ afterEach(async () => {
 })
 
 describe('installMarketSkill', () => {
+  it('revoking extensions during a market download prevents publication even after a new grant', async () => {
+    const originalToken = process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
+    process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'fixture-local'
+    const device = new AbortController()
+    const handler = createRemoteHostApi({
+      identity: () => 'fixture',
+      diagnostics: async () => ({ headless: true, systemBrowser: false, chineseFonts: 'missing' }),
+    })
+    const context = {
+      remoteBrowser: true, remoteDeviceId: 'desktop', remoteDeviceExpiresAt: Date.now() + 60_000,
+      remoteHostAccess: { signal: device.signal },
+    }
+    async function request(route: string, body?: unknown) {
+      const local = route === '/grants'
+      const url = new URL('https://fixture.test/api/remote-host' + route)
+      const response = await handler(new Request(url, {
+        method: local ? 'PUT' : body ? 'POST' : 'GET',
+        headers: {
+          Authorization: local ? 'Bearer fixture-local' : 'Bearer native_' + 'x'.repeat(43),
+          [REMOTE_PROTOCOL_HEADER]: String(REMOTE_HOST_PROTOCOL), [REMOTE_HOST_HEADER]: 'fixture',
+        },
+        body: JSON.stringify(body),
+      }), url, local ? {} : context)
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    const grant = (enabled: boolean) => request('/grants', { deviceId: 'desktop', grant: 'extensions', enabled })
+    const item = { kind: 'skill', name: 'demo', data: {
+      id: 'clawhub:demo', source: 'clawhub', slug: 'demo', installedAt: '2026-01-01', fileCount: 2,
+    } }
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }, { path: 'helper.py', content: HELPER_PY }])
+    const fixture = globalThis.fetch
+    let download: AbortSignal | null | undefined
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!download && String(input).includes('/file?')) {
+        download = init?.signal
+        await grant(false)
+        await grant(true)
+      }
+      return fixture(input, init)
+    }) as typeof fetch
+    try {
+      await request('')
+      await grant(true)
+      expect(await request('/sync/preview', item)).toEqual({ status: 'ready' })
+      expect(await request('/sync/apply', item)).toEqual({ status: 'failed' })
+      expect(download?.aborted).toBe(true)
+      expect(requestedUrls.filter(url => url.includes('/file?'))).toHaveLength(1)
+      const config = path.join(tmpHome, '.claude')
+      const target = path.join(config, 'skills', 'demo')
+      expect(await fs.stat(target).catch(() => null)).toBeNull()
+      expect(await fs.readdir(path.join(config, 'echoflow-code', 'tmp'))).toEqual([])
+      expect(await request('/sync/apply', item)).toEqual({ status: 'added' })
+      expect(await fs.readFile(path.join(target, 'helper.py'), 'utf8')).toBe(HELPER_PY)
+    } finally {
+      device.abort()
+      if (originalToken === undefined) delete process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
+      else process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = originalToken
+    }
+  })
+
+  it('cancels a pending response body without retrying the download or leaving staging behind', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const fixture = globalThis.fetch
+    const grant = new AbortController()
+    let cancelled = false
+    let downloads = 0
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!String(input).includes('/file?')) return fixture(input, init)
+      downloads++
+      return new Response(new ReadableStream<Uint8Array>({
+        pull() { setTimeout(() => grant.abort(), 0) },
+        cancel() { cancelled = true },
+      }))
+    }) as typeof fetch
+    await expect(installMarketSkill('clawhub', 'demo', undefined, grant.signal)).rejects.toThrow()
+    expect(cancelled).toBe(true)
+    expect(downloads).toBe(1)
+    expect(await fs.readdir(path.join(tmpHome, '.claude', 'echoflow-code', 'tmp'))).toEqual([])
+    expect(await fs.stat(path.join(tmpHome, '.claude', 'skills', 'demo')).catch(() => null)).toBeNull()
+  })
+
+  it.each([true, false])('publishes cross-device copies only while still authorized (revoke=%s)', async revoke => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const grant = new AbortController()
+    const skills = path.join(tmpHome, '.claude', 'skills')
+    const target = path.join(skills, 'demo')
+    const originalCopy = fs.cp
+    const rename = spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('cross-device'), { code: 'EXDEV' }))
+    const copy = spyOn(fs, 'cp').mockImplementationOnce(async (from, to, options) => {
+      await originalCopy(from, to, options)
+      expect(await fs.stat(target).catch(() => null)).toBeNull()
+      if (revoke) grant.abort()
+    })
+    try {
+      const result = installMarketSkill('clawhub', 'demo', undefined, grant.signal)
+      if (revoke) await expect(result).rejects.toThrow()
+      else expect((await result).installedPath).toBe(target)
+      expect(copy).toHaveBeenCalledTimes(1)
+      expect(await fs.readdir(skills)).toEqual(revoke ? [] : ['demo'])
+      expect(await fs.readdir(path.join(tmpHome, '.claude', 'echoflow-code', 'tmp'))).toEqual([])
+    } finally {
+      copy.mockRestore()
+      rename.mockRestore()
+    }
+  })
+
   it.each([false, true])('keeps installation staging inside the selected root and cleans it (checksum failure=%s)', async fail => {
     stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }], fail ? { corruptPath: 'SKILL.md' } : {})
     const fetchFixture = globalThis.fetch

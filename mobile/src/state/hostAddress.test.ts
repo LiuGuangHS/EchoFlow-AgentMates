@@ -51,6 +51,101 @@ test('unverified, expired, local, foreign, superseded and cancelled addresses ca
   expect(requests).toEqual([signed.url + '/api/public-access/session'])
 })
 
+test('only verified notices report progress, distinguishing network failure, denied pairing and recovery', async () => {
+  const repository = new HostRepository(memory(), memory())
+  await repository.add(host, 'native_fixture')
+  const states: unknown[] = []
+  const options = {
+    now: () => now, open: async () => signed,
+    onStatus: (status: unknown) => states.push(status),
+  }
+  const offline: FetchAdapter = async () => { throw new Error('offline') }
+  await recoverHostAddress(host, packet, repository, offline, {
+    ...options, open: async () => ({ ...signed, hostId: 'other' }),
+  })
+  expect(states).toEqual([])
+  await recoverHostAddress(host, packet, repository, offline, {
+    ...options, open: async () => ({ ...signed, issuedAt: now - 310000 }),
+  })
+  expect(states.splice(0)).toEqual(['expired'])
+  await expect(recoverHostAddress(host, packet, repository, offline, options)).rejects.toThrow()
+  expect(states.splice(0)).toEqual(['checking', 'failed'])
+  const verify = (authenticated: boolean): FetchAdapter => async url => ({
+    url, ok: true, status: 200, redirected: false, text: async () => JSON.stringify({ authenticated }),
+  })
+  await expect(recoverHostAddress(host, packet, repository, verify(false), options)).rejects.toThrow()
+  expect(states.splice(0)).toEqual(['checking', 'repair'])
+  expect((await repository.load()).hosts).toEqual([host])
+  const controller = new AbortController()
+  await expect(recoverHostAddress(host, packet, repository, async () => {
+    controller.abort()
+    throw new Error('cancelled')
+  }, { ...options, signal: controller.signal })).rejects.toThrow()
+  expect(states.splice(0)).toStrictEqual(['checking', undefined])
+  await recoverHostAddress(host, packet, repository, verify(true), options)
+  expect(states.splice(0)).toStrictEqual(['checking', undefined])
+  await recoverHostAddress(host, packet, repository, offline, options)
+  expect(states).toEqual([])
+})
+
+for (const exit of ['cancel', 'load error'] as const) {
+  test(`a queued replacement clears inherited progress on ${exit} before its own probe`, async () => {
+    const repository = new HostRepository(memory(), memory())
+    await repository.add(host, 'native_fixture')
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const states: unknown[] = []
+    const options = { now: () => now, onStatus: (status: unknown) => states.push(status) }
+    const first = recoverHostAddress(host, packet, repository, async url => {
+      started.resolve()
+      await gate.promise
+      return { url, ok: true, status: 200, redirected: false, text: async () => '{"authenticated":true}' }
+    }, { ...options, open: async () => signed })
+    await started.promise
+    const controller = new AbortController()
+    const next = recoverHostAddress(host, packet, repository, async () => {
+      throw new Error('unexpected probe')
+    }, { ...options, open: async () => ({ ...signed, issuedAt: now }), signal: controller.signal })
+    await Bun.sleep(0)
+    if (exit === 'cancel') controller.abort()
+    else repository.load = async () => { throw new Error('read failed') }
+    gate.resolve()
+    expect(await first).toBeUndefined()
+    if (exit === 'cancel') expect(await next).toBeUndefined()
+    else await expect(next).rejects.toThrow('read failed')
+    expect(states).toStrictEqual(['checking', undefined])
+  })
+}
+
+for (const authenticated of [true, false]) {
+  test(`a removed pairing cannot update a reused ID after late verification: ${authenticated}`, async () => {
+    const repository = new HostRepository(memory(), memory())
+    await repository.add(host, 'native_fixture')
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const states: unknown[] = []
+    const options = { now: () => now, onStatus: (status: unknown) => states.push(status) }
+    const first = recoverHostAddress(host, packet, repository, async url => {
+      started.resolve()
+      await gate.promise
+      return { url, ok: true, status: 200, redirected: false, text: async () => JSON.stringify({ authenticated }) }
+    }, { ...options, open: async () => signed })
+    await started.promise
+    await repository.remove(host.id)
+    await repository.add(host, 'native_fixture')
+    states.length = 0
+    const next = recoverHostAddress(host, packet, repository, async url => ({
+      url, ok: true, status: 200, redirected: false, text: async () => '{"authenticated":true}',
+    }), { ...options, open: async () => ({ ...signed, url: 'https://replacement.test', issuedAt: now - 200 }) })
+    await Bun.sleep(0)
+    gate.resolve()
+    await first.catch(() => undefined)
+    await next
+    expect((await repository.load()).hosts[0]?.url).toBe('https://replacement.test')
+    expect(states).toStrictEqual(['checking', undefined])
+  })
+}
+
 test('a newer signed address supersedes an outstanding probe and an old notification cannot probe again', async () => {
   const repository = new HostRepository(memory(), memory())
   await repository.add(host, 'native_fixture')
@@ -63,11 +158,14 @@ test('a newer signed address supersedes an outstanding probe and an old notifica
     if (requests.length === 1) await gate.promise
     return { url, ok: true, redirected: false, status: 200, text: async () => '{"authenticated":true}' }
   }
+  const states: unknown[] = []
   const run = (url: string, issuedAt: number) => recoverHostAddress(host, packet, repository, fetch, {
+    onStatus: status => states.push(status),
     open: async () => ({ ...signed, url, issuedAt }), now: () => now,
   })
   const first = run('https://first.test', now - 30)
   await started.promise
+  expect(states).toEqual(['checking'])
   const last = run('https://latest.test', now)
   const stale = run('https://older.test', now - 20)
   await Bun.sleep(0)
@@ -79,6 +177,7 @@ test('a newer signed address supersedes an outstanding probe and an old notifica
   expect(results[1]?.hosts[0]?.url).toBe('https://latest.test')
   expect(results[2]).toBeUndefined()
   await run('https://old.test', now - 10)
+  expect(states).toStrictEqual(['checking', 'checking', undefined])
   expect(requests.map(value => new URL(value).hostname)).toEqual(['first.test', 'latest.test'])
 })
 

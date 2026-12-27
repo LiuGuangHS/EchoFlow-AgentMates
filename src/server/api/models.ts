@@ -14,6 +14,8 @@ import { ProviderService } from '../services/providerService.js'
 import type { SavedProvider } from '../types/provider.js'
 import { attributionHeaderEnvForModel } from '../services/attributionHeaderPolicy.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
+import { hasSavedModelCatalog, type ApiRequestContext } from '../remoteBrowserPolicy.js'
+import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
 import { hasOpenAIAuthLogin } from '../../utils/auth.js'
 import { getOpenAICodexModelCatalog } from '../../services/openaiAuth/modelCatalog.js'
 import { getDesktopOpenAICodexModelCatalog } from '../services/openaiModelCatalog.js'
@@ -109,11 +111,12 @@ function buildProviderModelList(
   apiFormat?: ModelReasoningApiFormat,
   presetDefaultEnv: Record<string, string> = {},
   providerKind?: ModelReasoningProviderKind,
-  echoflowsihub?: Extract<SavedProvider['credentialSource'], { kind: 'echoflowsihub-app-oauth' }>,
+  source?: SavedProvider['credentialSource'],
 ): ApiModelInfo[] {
   const modelList: ApiModelInfo[] = []
 
-  const buildModel = (id: string, description: string, format = apiFormat): ApiModelInfo => {
+  const buildModel = (id: string, description: string): ApiModelInfo => {
+    const format = resolveEchoFlowSiHubFormat(source, id) ?? apiFormat
     const reasoningProfile = format
       ? resolveModelReasoningProfile(
           id,
@@ -152,11 +155,13 @@ function buildProviderModelList(
     ? buildModel(models.fable, 'Fable model')
     : null)
 
-  for (const entry of echoflowsihub?.models ?? []) {
-    const format = entry.protocol === 'anthropic_messages' ? 'anthropic' : 'openai_responses'
-    addUniqueModel(modelList, buildModel(entry.id, '', format))
-  }
-  return modelList
+  const ids = source?.kind === 'echoflowsihub-app-oauth'
+    ? source.models.map(entry => entry.id)
+    : source?.kind === 'echoflow-main-free' ? source.freeModels : undefined
+  if (!ids) return modelList
+  const available = new Set(ids)
+  for (const id of available) addUniqueModel(modelList, buildModel(id, ''))
+  return modelList.filter(model => available.has(model.id))
 }
 
 function buildOpenAIModelList(catalog: OpenAIModelCatalogEntry[]): ApiModelInfo[] {
@@ -269,6 +274,7 @@ export async function handleModelsApi(
   req: Request,
   url: URL,
   segments: string[],
+  context: ApiRequestContext = {},
 ): Promise<Response> {
   try {
     const resource = segments[1] // 'models' | 'effort'
@@ -284,14 +290,14 @@ export async function handleModelsApi(
       case undefined:
         // GET /api/models — 优先从激活的 Provider 读取模型列表
         if (req.method !== 'GET') throw methodNotAllowed(req.method)
-        return await handleModelsList()
+        return await handleModelsList(context)
 
       case 'current':
         return await handleCurrentModel(req)
 
       case 'catalog':
         if (req.method !== 'GET') throw methodNotAllowed(req.method)
-        return await handleModelCatalog(url)
+        return await handleModelCatalog(url, context)
 
       default:
         throw ApiError.notFound(`Unknown models endpoint: ${sub}`)
@@ -348,7 +354,7 @@ async function buildActiveProviderModelList(provider: SavedProvider): Promise<Ap
     provider.apiFormat,
     getPresetDefaultEnv(provider.presetId),
     getPresetReasoningProviderKind(provider.presetId),
-    provider.credentialSource?.kind === 'echoflowsihub-app-oauth' ? provider.credentialSource : undefined,
+    provider.credentialSource,
   )
   if (!isDeepSeekAccountProviderId(provider.id)) return mapped
   return withDeepSeekAccountCatalog(
@@ -359,7 +365,15 @@ async function buildActiveProviderModelList(provider: SavedProvider): Promise<Ap
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
-async function handleModelsList(): Promise<Response> {
+async function savedModelCatalog(provider: SavedProvider) {
+  const status = await providerService.checkAuthStatus(provider.id).catch(() => null)
+  return {
+    hasAuth: status?.hasAuth ?? null,
+    models: status?.hasAuth ? await buildActiveProviderModelList(provider) : [],
+  }
+}
+
+async function handleModelsList(context: ApiRequestContext): Promise<Response> {
   const { providers, activeId } = await providerService.listProviders()
   if (isOpenAIOfficialProviderId(activeId)) {
     return Response.json({
@@ -382,9 +396,11 @@ async function handleModelsList(): Promise<Response> {
 
   const activeProvider = await resolveActiveProvider(providers, activeId)
   if (activeProvider) {
-    const modelList = await buildActiveProviderModelList(activeProvider)
+    const catalog = context.remoteBrowser && hasSavedModelCatalog(activeProvider)
+      ? await savedModelCatalog(activeProvider)
+      : { models: await buildActiveProviderModelList(activeProvider) }
     return Response.json({
-      models: modelList,
+      ...catalog,
       provider: { id: activeProvider.id, name: activeProvider.name },
     })
   }
@@ -397,9 +413,14 @@ async function handleModelsList(): Promise<Response> {
 // The models one built-in OAuth provider's account can use, whichever provider
 // is active: the settings card of an inactive provider must not list the
 // active provider's models.
-async function handleModelCatalog(url: URL): Promise<Response> {
+async function handleModelCatalog(url: URL, context: ApiRequestContext): Promise<Response> {
   const providerId = url.searchParams.get('provider')
   if (!providerId || !isBuiltInProviderId(providerId)) {
+    if (context.remoteBrowser && providerId && url.pathname === '/api/models/catalog' && url.searchParams.size === 1) {
+      const { providers } = await providerService.listProviders()
+      const saved = providers.find(provider => provider.id === providerId)
+      if (saved && hasSavedModelCatalog(saved)) return Response.json(await savedModelCatalog(saved))
+    }
     throw ApiError.notFound(`Official provider not found: ${providerId ?? ''}`)
   }
   const forceRefresh = url.searchParams.get('refresh') === 'true'

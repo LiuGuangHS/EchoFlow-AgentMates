@@ -433,6 +433,16 @@ class DutyService : Service() {
         val id = item.optString("id")
         if (id.isEmpty()) continue
         if (id !in seen) {
+          val data = item.optJSONObject("data")
+          if (data != null && data.optString("eventType") == "host_address") {
+            val proof = data.optString("addressProof")
+            if (data.optString("hostId") != host.hostId || !proof.matches(Regex("[A-Za-z0-9+/]{40,4096}={0,2}"))) {
+              ack = id
+              continue
+            }
+            if (stopped) return
+            DutyStore.keepAddress(this@DutyService, host, proof)
+          }
           post(host, item)
           seen.addLast(id)
           if (seen.size > 64) seen.removeFirst()

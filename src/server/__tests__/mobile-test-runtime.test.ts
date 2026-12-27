@@ -18,6 +18,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
 import * as handler from '../ws/handler.js'
 import { startServer, stopServerRuntimeForShutdown } from '../serverRuntime.js'
 import { ensureCliSessionStartedForControl } from '../ws/handler.js'
+import { StandaloneIm } from '../services/standaloneIm.js'
 
 const original = { ...process.env }
 const execPath = process.execPath
@@ -93,6 +94,17 @@ test('mobile startup skips desktop CLI installation and scheduling', () => {
   expect(desktopStarts).toBe(0)
 })
 
+test('a phone process cannot own standalone messaging workers', async () => {
+  const channels = new StandaloneIm(base)
+  let unexpected: typeof server | undefined
+  try {
+    expect(() => { unexpected = startServer(0, '127.0.0.1', undefined, channels) }).toThrow(/standalone messaging/i)
+  } finally {
+    await unexpected?.stop(true)
+    await channels.close()
+  }
+})
+
 test('mobile startup requires a launch UUID, the IPv4 loopback host and explicit process auth', async () => {
   let unexpected: typeof server | undefined
   try {
@@ -126,12 +138,12 @@ test('the mobile API requires the process bearer and excludes desktop routes bef
   for (const path of [
     '/health', '/api/status/diagnostics', '/api/providers/settings', '/api/mobile-test/result', '/api/h5-access', '/api/settings',
     '/api/public-access/status', '/api/public-access/p2p/endpoint', '/api/remote-host', '/api/runtime/migration/preview',
-    '/api/scheduled-task-tools', '/api/sessions/recent-projects/messages', '/local-file/test',
+    '/api/remote-host/grants', '/api/scheduled-task-tools', '/api/sessions/recent-projects/messages', '/local-file/test',
     '/ws/extra/' + instanceId, '/sdk/extra/' + instanceId, '/m/', '/callback',
   ]) {
     expect((await fetch(base + path, { headers })).status, path).toBe(404)
   }
-  for (const path of ['/api/status', '/api/mobile-test/result', '/api/providers/test']) {
+  for (const path of ['/api/status', '/api/mobile-test/result', '/api/providers/test', '/api/remote-host/im/reconnect']) {
     expect((await fetch(base + path, { method: 'POST', headers })).status).toBe(404)
   }
 })

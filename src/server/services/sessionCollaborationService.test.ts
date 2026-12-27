@@ -56,6 +56,42 @@ describe('session collaboration', () => {
     expect(injected.some(message => message.targetSessionId === 'other-root')).toBe(false)
   })
 
+  test('scoped lists merge unindexed children once before filtering and paging after restart', async () => {
+    const scope = { callerSessionId: 'root' }
+    const child = await service.create('root', { prompt: 'work', title: 'Offline reviewer' })
+    const rows = [
+      { id: 'private', title: 'Reviewer' },
+      { id: 'root', title: 'Main' },
+      { id: 'ref', title: 'Reviewer' },
+      { id: 'ref', title: 'Reviewer' },
+    ]
+    deps.sessions.list = async ({ offset, limit }) => ({ sessions: rows.slice(offset, offset + limit), total: rows.length })
+    deps.sessions.referencedSessionIds = () => ['ref']
+    const restarted = new SessionCollaborationService(deps)
+    const first = await restarted.list({ query: 'reviewer', limit: 1 }, scope)
+    expect(first).toMatchObject({ total: 2, hasMore: true, sessions: [{ id: 'ref' }] })
+    const second = await restarted.list({ query: 'reviewer', limit: 1, offset: 1 }, scope)
+    expect(second).toMatchObject({ total: 2, hasMore: false, sessions: [{ id: child.sessionId, title: 'Offline reviewer' }] })
+    expect(await restarted.list({ query: 'absent' }, scope)).toEqual({ total: 0, hasMore: false, sessions: [] })
+    expect(await restarted.list({ limit: 1, offset: 3 }, scope)).toEqual({ total: 3, hasMore: false, sessions: [] })
+    await expect(restarted.send('root', 'ref', 'start', 'retry', scope)).rejects.toThrow('read-only')
+  })
+
+  test('a scoped list cancelled during authorization never starts the metadata lookup', async () => {
+    const controller = new AbortController()
+    let reads = 0
+    deps.sessions.list = async () => {
+      reads++
+      return { sessions: [] }
+    }
+    deps.sessions.referencedSessionIds = () => {
+      controller.abort(new Error('Query replaced'))
+      return ['ref']
+    }
+    await expect(service.list({ signal: controller.signal }, { callerSessionId: 'root' })).rejects.toThrow('Query replaced')
+    expect(reads).toBe(0)
+  })
+
   test('tool API scope: explicit references and established message relations allow cross-group access', async () => {
     deps.sessions.read = async id => ({ messages: id === 'root'
       ? [{ id: 'u1', type: 'user', content: 'look at this', sessionReferences: [{ sessionId: 'refd' }] }]

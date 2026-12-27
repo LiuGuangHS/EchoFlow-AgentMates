@@ -429,6 +429,42 @@ describe('Workflows API', () => {
     expect(detail.agents[0]?.key).not.toContain('scan')
   })
 
+  it('keeps other workflow histories usable when one transcript is unfinished or damaged', async () => {
+    const project = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
+    for (const session of ['healthy', 'partial']) {
+      const scripts = path.join(project, session, 'workflows')
+      await fs.mkdir(scripts, { recursive: true })
+      await fs.writeFile(path.join(scripts, 'audit.wf_shared.js'), VALID_SCRIPT)
+      await fs.writeFile(path.join(project, session + '.jsonl'), session === 'partial' ? '{"type":' : '{}\n')
+    }
+    const file = path.join(project, 'partial.jsonl')
+    const journal = path.join(project, 'partial', 'subagents', 'workflows', 'wf_shared')
+    await fs.mkdir(journal, { recursive: true })
+    await fs.writeFile(path.join(journal, 'journal.jsonl'), JSON.stringify({ type: 'result', key: 'one', agentId: 'a1' }))
+    const list = await call('/api/workflows/runs')
+    expect(list.status).toBe(200)
+    const { runs } = await list.json() as { runs: Array<{ sessionId: string; status: string }> }
+    expect(runs).toHaveLength(2)
+    expect(runs.find(run => run.sessionId === 'healthy')).toMatchObject({ status: 'running' })
+    expect(runs.find(run => run.sessionId === 'partial')).toMatchObject({ status: 'unknown', completedAgents: 1 })
+    expect((await call('/api/workflows/runs/partial/wf_shared')).status).toBe(503)
+
+    const filtered = '/api/workflows/runs?sessionId=partial'
+    await fs.appendFile(file, '"user"}\n')
+    expect(await (await call(filtered)).json()).toMatchObject({ runs: [{ status: 'running' }] })
+    await fs.appendFile(file, 'invalid\n')
+    expect(await (await call(filtered)).json()).toMatchObject({ runs: [{ status: 'unknown' }] })
+  })
+
+  it('cancels a workflow listing without turning cancellation into unknown statuses', async () => {
+    const { req, url, segments } = request('/api/workflows/runs')
+    const cancelled = new Request(req, { signal: AbortSignal.abort() })
+    expect((await handleWorkflowsApi(cancelled, url, segments)).status).toBe(499)
+    const expired = new Request(req, { signal: AbortSignal.abort(new DOMException('expired', 'TimeoutError')) })
+    expect((await handleWorkflowsApi(expired, url, segments)).status).toBe(504)
+    expect((await call('/api/workflows/runs')).status).toBe(200)
+  })
+
   it('deduplicates renamed scripts before applying the history limit and returns the latest result per journal key', async () => {
     const session = 'history-renamed'
     const dir = path.join(tmpHome, 'claude', 'projects', '-tmp-project', session)
@@ -485,6 +521,31 @@ describe('Workflows API', () => {
     expect(byId.get('wf_first01')).toMatchObject({ status: 'running' })
     expect(byId.get('wf_second1')).toMatchObject({ status: 'stopped', endedAt: Date.parse('2026-04-01T00:00:01Z') })
     expect(byId.get('wf_resume1')).toMatchObject({ taskId: 'new', status: 'running' })
+  })
+
+  it('uses the resumed tool identity when a workflow reuses its task and timestamp', async () => {
+    const session = 'workflow-reused-task'
+    const project = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
+    const scripts = path.join(project, session, 'workflows')
+    await fs.mkdir(scripts, { recursive: true })
+    await fs.writeFile(path.join(scripts, 'again.wf_reused1.js'), VALID_SCRIPT)
+    const timestamp = '2026-04-01T00:00:00Z'
+    const file = path.join(project, session + '.jsonl')
+    const start = (tool: string) => JSON.stringify({ type: 'user', timestamp, message: { role: 'user', content: [{
+      type: 'tool_result', tool_use_id: tool, content: { status: 'async_launched', taskId: 'same', runId: 'wf_reused1' },
+    }] } })
+    const end = (toolUseId: string, status: string) => JSON.stringify({
+      type: 'agentmates-task-notification', timestamp,
+      taskNotification: { toolUseId, taskId: 'same', workflowRunId: 'wf_reused1', status },
+    })
+    await fs.writeFile(file, [start('old'), start('new'), end('old', 'failed'), ''].join('\n'))
+    for (const status of ['running', 'completed']) {
+      if (status === 'completed') await fs.appendFile(file, end('new', status) + '\n' + end('old', 'stopped') + '\n')
+      for (const route of ['session-runs/' + session, 'runs?sessionId=' + session]) {
+        expect(await (await call('/api/workflows/' + route)).json()).toMatchObject({ runs: [{ runId: 'wf_reused1', status }] })
+      }
+      expect(await (await call('/api/workflows/runs/' + session + '/wf_reused1')).json()).toMatchObject({ status })
+    }
   })
 
   it('recovers queued XML receipts and deduplicates terminal progress before trimming', async () => {

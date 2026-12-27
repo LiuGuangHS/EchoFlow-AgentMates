@@ -416,7 +416,7 @@ describe('plan mode permission UI', () => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
     // Anchored so the official catalog's "Sonnet 5.5" is not also matched.
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on approve')
@@ -488,7 +488,7 @@ describe('plan mode permission UI', () => {
       render(<PermissionDialog sessionId="session-1" requestId="perm-plan" toolName="ExitPlanMode" input={{ plan: PLAN }} />)
       fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
       await waitFor(() => expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy())
-      fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+      fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
       await waitFor(() => expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on approve'))
       fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }))
 
@@ -536,7 +536,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on approve')
     })
@@ -546,7 +546,7 @@ describe('plan mode permission UI', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy()
     })
-    fireEvent.click(screen.getByRole('button', { name: /Opus 4\.8/ }))
+    fireEvent.click(screen.getByRole('option', { name: /Opus 4\.8/ }))
 
     await waitFor(() => {
       expect(screen.getByTestId('plan-execution-model').textContent).not.toContain('applies on approve')

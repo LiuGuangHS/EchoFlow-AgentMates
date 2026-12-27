@@ -57,7 +57,7 @@ describe('OfficialProviderModelSettings', () => {
     expect(await screen.findByText('SuperGrok')).toBeVisible()
     expect(screen.getByText(/75%/)).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: /Refresh quota/ }))
-    await waitFor(() => expect(getQuota).toHaveBeenLastCalledWith('grok-official', true))
+    await waitFor(() => expect(getQuota).toHaveBeenLastCalledWith('grok-official', true, expect.any(AbortSignal)))
     expect(modelsApi.catalog).toHaveBeenCalledTimes(1)
     await act(async () => useHahaGrokOAuthStore.setState({ status: { loggedIn: false } }))
     expect(screen.queryByText('SuperGrok')).toBeNull()

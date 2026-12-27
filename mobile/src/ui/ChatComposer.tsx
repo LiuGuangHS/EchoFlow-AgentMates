@@ -313,6 +313,7 @@ type Catalog = {
  */
 export function ChatComposer({
   client,
+  catalogEpoch,
   sessionId,
   workDir,
   runtime,
@@ -345,6 +346,7 @@ export function ChatComposer({
   onHeight,
 }: {
   client: ApiClient | null
+  catalogEpoch?: number
   sessionId?: string
   workDir?: string
   runtime?: RuntimeConfig
@@ -435,25 +437,27 @@ export function ChatComposer({
   const providerId = runtime?.providerId
   const hasRuntime = !!runtime
   const scope = JSON.stringify([sessionId, workDir, providerId, runtime?.modelId, hasRuntime, lean, runtimeCommands !== undefined])
+  const catalogScope = JSON.stringify([scope, catalogEpoch])
   const currentTool = tool?.client === client && tool?.scope === scope && tool.draft === draft && !disabled ? tool : undefined
+  if (tool?.kind === 'optimize' && !currentTool) setTool(undefined)
   const canUndo = !!undo && undo.tool.client === client && undo.tool.scope === scope && undo.result === draft
   const showCandidates = !voice.live && !bringOpen && !currentTool && !disabled && !!trigger
-  const needsCatalog = bringOpen || showCandidates
-  const loaded = catalog?.client === client && catalog?.scope === scope ? catalog : undefined
+  const needsCatalog = !disabled && (bringOpen || showCandidates)
+  const loaded = catalog?.client === client && catalog?.scope === catalogScope ? catalog : undefined
   const candidates = runtimeCommands ?? loaded?.entries ?? []
   const catalogError = runtimeCommands === undefined ? loaded?.error ?? '' : ''
   const loading = !!client && needsCatalog && runtimeCommands === undefined && !loaded
   const lookup = !!client && showCandidates && trigger.kind === '@' && runtimeCommands === undefined
-  const choices = lookup && sessions?.client === client && sessions.scope === scope ? sessions : undefined
+  const choices = lookup && sessions?.client === client && sessions.scope === catalogScope ? sessions : undefined
   const matches = filterComposerCandidates(choices ? [...candidates, ...choices.entries] : candidates, trigger)
   const afterBring = useRef<{ open?: () => void }>({})
-  const referenceState = useRef({ references, onReferences, client, scope, runtimeCommands, currentTool, draft, undo,
+  const referenceState = useRef({ references, onReferences, client, catalogScope, runtimeCommands, currentTool, draft, undo,
     disabled, attachments, onAttachments, selection, showCandidates, choices, loaded })
   useEffect(() => {
-    referenceState.current = { references, onReferences, client, scope, runtimeCommands, currentTool, draft, undo,
+    referenceState.current = { references, onReferences, client, catalogScope, runtimeCommands, currentTool, draft, undo,
       disabled, attachments, onAttachments, selection, showCandidates, choices, loaded }
     return () => { referenceState.current.currentTool = undefined }
-  }, [references, onReferences, client, scope, runtimeCommands, currentTool, draft, undo, disabled, attachments, onAttachments,
+  }, [references, onReferences, client, catalogScope, runtimeCommands, currentTool, draft, undo, disabled, attachments, onAttachments,
     selection, showCandidates, choices, loaded])
   useEffect(() => {
     const owner = picker.current
@@ -465,7 +469,7 @@ export function ChatComposer({
   }, [client, scope, runtimeImage])
   function currentCatalog() {
     const current = referenceState.current
-    return picker.current.active && current.client === client && current.scope === scope && current.runtimeCommands === runtimeCommands
+    return picker.current.active && current.client === client && current.catalogScope === catalogScope && current.runtimeCommands === runtimeCommands
   }
   useEffect(() => {
     if (!client || !needsCatalog || runtimeCommands !== undefined) return
@@ -479,13 +483,13 @@ export function ChatComposer({
       controller.signal
     )
       .then((value) => {
-        if (!controller.signal.aborted) setCatalog({ client, scope, entries: value })
+        if (!controller.signal.aborted) setCatalog({ client, scope: catalogScope, entries: value })
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setCatalog({ client, scope, entries: [], error: errorText(e) })
+        if (!controller.signal.aborted) setCatalog({ client, scope: catalogScope, entries: [], error: errorText(e) })
       })
     return () => controller.abort()
-  }, [client, sessionId, workDir, providerId, hasRuntime, lean, needsCatalog, runtimeCommands, scope])
+  }, [client, sessionId, workDir, providerId, hasRuntime, lean, needsCatalog, runtimeCommands, catalogScope])
   useEffect(() => {
     if (!client || !lookup) return
     const controller = new AbortController()
@@ -495,15 +499,15 @@ export function ChatComposer({
       const entries = rows.map(reference => ({
         kind: reference.kind, name: reference.id, description: reference.description, reference,
       }))
-      setSessions({ client, scope, entries })
+      setSessions({ client, scope: catalogScope, entries })
     }).catch(error => {
-      if (!signal.aborted) setSessions({ client, scope, entries: [], error: errorText(error) })
+      if (!signal.aborted) setSessions({ client, scope: catalogScope, entries: [], error: errorText(error) })
     })
     return () => {
       controller.abort()
       setSessions(undefined)
     }
-  }, [client, sessionId, scope, lookup])
+  }, [client, sessionId, catalogScope, lookup])
 
   const hasContent = !!draft.trim() || attachments.length > 0 || references.length > 0
   const slot = sendSlot({
@@ -781,7 +785,8 @@ export function ChatComposer({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="添加：技能、命令、材料"
-            accessibilityState={{ expanded: bringOpen }}
+            accessibilityState={{ expanded: bringOpen && !disabled, disabled }}
+            disabled={disabled}
             onPress={openBring}
             style={({ pressed }) => ({
               width: 44,
@@ -836,8 +841,8 @@ export function ChatComposer({
         </View>}
       </View>
       <BringSheet
-        key={JSON.stringify([client?.host.id, scope, runtimeCommands?.map(item => item.name)])}
-        visible={bringOpen}
+        key={JSON.stringify([client?.host.id, catalogScope, runtimeCommands?.map(item => item.name)])}
+        visible={bringOpen && !disabled}
         onClose={() => setBringOpen(false)}
         onDismiss={() => {
           const { open } = afterBring.current
@@ -879,12 +884,12 @@ export function ChatComposer({
         onTeam={onTeam}
         computer={computer}
         onComputerSelected={(value) => {
-          if (!currentCatalog()) return
+          if (!currentCatalog() || referenceState.current.disabled) return
           const current = referenceState.current
           current.onReferences(withComputerUseReference(current.references, value))
         }}
         onApply={(next) => {
-          if (!currentCatalog()) return
+          if (!currentCatalog() || referenceState.current.disabled) return
           onDraft(next.draft)
           onReferences(mergeComposerReferences(next.references, references.filter(ref => ref.kind === 'session')))
           moveCaret(next.draft.length)

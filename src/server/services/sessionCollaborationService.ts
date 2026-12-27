@@ -3,8 +3,13 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { ApiError } from '../middleware/errorHandler.js'
 import { powerActivityClock } from './powerActivityClock.js'
+import { requireDelegationWorktree } from './sessionDelegationWorktrees.js'
 import { ControlRequestOutcomeUnknownError } from './conversationService.js'
-import type { SessionRuntimeSelection, SessionModelOption, SessionUserInstruction, SessionDelegationInput, SessionDelegationBatch, SessionModelChangeInput, SessionModelChange } from '../../shared/sessionDelegation.js'
+import type {
+  DelegationWorktree, SessionDelegationBatch, SessionDelegationEntry, SessionDelegationInput,
+  SessionModelChange, SessionModelChangeInput, SessionModelOption, SessionRuntimeSelection,
+  SessionUserInstruction, WorktreeSelection,
+} from '../../shared/sessionDelegation.js'
 
 export type CollaborationState = 'queued' | 'running' | 'idle' | 'blocked' | 'completed' | 'failed' | 'stopped'
 export type CollaborationMessage = {
@@ -56,7 +61,7 @@ export type CollaborationMember = {
   continuationId?: string
   continuationSourceSessionId?: string
 }
-export type CollaborationCreateInput = {
+export type CollaborationCreateInput = Pick<SessionDelegationEntry, 'worktreePath' | 'worktreeRevision'> & {
   requestId?: string
   prompt: string
   title?: string
@@ -76,12 +81,13 @@ type DeliveryReceipt = 'queued' | 'consumed' | void
 export type SessionCollaborationDependencies = {
   statePath: string
   sessions: {
-    list(options: { query?: string; limit: number; offset: number; signal?: AbortSignal }): Promise<unknown>
+    list(options: { query?: string; limit: number; offset: number; signal?: AbortSignal; allowedIds?: ReadonlySet<string> }): Promise<unknown>
     read(sessionId: string, options: { cursor?: string; limit: number; signal?: AbortSignal }): Promise<unknown>
     exists(sessionId: string): Promise<boolean>
     /** False must prove absence; unreadable caller storage must reject. */
     existsForPower?(sessionId: string): Promise<boolean>
-    /** Must use the caller's effective runtime and an isolated Git worktree. */
+    worktrees?(callerSessionId: string, selected?: string, proposedDir?: string): Promise<DelegationWorktree[]>
+    prepareReusedSession?(sessionId: string, path: string, title: string, runtime: SessionRuntimeSelection): Promise<void>
     create(callerSessionId: string, input: CollaborationCreateInput): Promise<{ sessionId: string; workDir?: string }>
     /** Optional display titles for snapshot members; keyed by session id. */
     titles?(sessionIds: string[]): Promise<Record<string, string>> | Record<string, string>
@@ -346,7 +352,7 @@ export class SessionCollaborationService {
     })
     let explicit = true
     const explicitIds = new Set<string>()
-    const sessions = await Promise.all(input.sessions.map(async (item, index) => {
+    const sessions: SessionDelegationEntry[] = await Promise.all(input.sessions.map(async (item, index) => {
       let runtime: SessionRuntimeSelection | undefined
       let error: string | undefined
       try {
@@ -389,17 +395,75 @@ export class SessionCollaborationService {
     return (await this.listBatches(callerSessionId)).find(item => item.id === id)!
   }
 
-  async updateBatch(callerSessionId: string, id: string, revision: number, selections: Array<{ id: string; runtime: SessionRuntimeSelection }>): Promise<SessionDelegationBatch> {
+  private reservedWorktrees(exceptBatch?: string) {
+    const reserved = new Set<string>()
+    for (const batch of Object.values(this.store.batches ?? {})) {
+      if (batch.id === exceptBatch || batch.state === 'cancelled') continue
+      const caller = this.store.members[batch.callerSessionId]
+      if (!caller || (this.store.stopEpochs?.[caller.rootSessionId] ?? 0) !== batch.stopEpoch) continue
+      for (const entry of batch.sessions) {
+        if (!entry.worktreePath) continue
+        const member = entry.sessionId && this.store.members[entry.sessionId]
+        if (entry.launched && (!member || member.stopped || ['completed', 'failed'].includes(member.state))) continue
+        reserved.add(entry.worktreePath)
+      }
+    }
+    return reserved
+  }
+
+  async listWorktrees(callerSessionId: string, batchId?: string): Promise<DelegationWorktree[]> {
+    await this.ready
+    await this.tail
+    if (batchId !== undefined) this.batch(callerSessionId, batchId)
+    const candidates = await this.deps.sessions.worktrees?.(callerSessionId) ?? []
+    await this.tail
+    const reserved = this.reservedWorktrees(batchId)
+    return candidates.map(item => reserved.has(item.path) ? { ...item, available: false, reason: 'occupied' } : item)
+  }
+
+  private checkReservations(batch: StoredBatch) {
+    const reserved = this.reservedWorktrees(batch.id)
+    for (const entry of batch.sessions) {
+      if (!entry.worktreePath) continue
+      if (reserved.has(entry.worktreePath)) throw ApiError.conflict('Worktree is occupied by another task')
+      reserved.add(entry.worktreePath)
+    }
+  }
+
+  private async reviewWorkspace(callerSessionId: string, entry: SessionDelegationEntry, path: string, revision?: string) {
+    const candidates = await this.deps.sessions.worktrees?.(callerSessionId, path, entry.workDir) ?? []
+    return requireDelegationWorktree(candidates, path, revision)
+  }
+
+  async updateBatch(callerSessionId: string, id: string, revision: number, selections: Array<WorktreeSelection & {
+    id: string; runtime: SessionRuntimeSelection
+  }>): Promise<SessionDelegationBatch> {
     if (!this.deps.models) throw ApiError.conflict('Model selection is unavailable')
-    const resolved = await Promise.all(selections.map(async item => ({ ...item, runtime: await this.deps.models!.validate(item.runtime) })))
+    if (new Set(selections.map(item => item.id)).size !== selections.length) throw ApiError.badRequest('Task ids must be unique')
+    await this.ready
+    await this.tail
+    const snapshot = this.batch(callerSessionId, id, revision)
+    const resolved = await Promise.all(selections.map(async item => {
+      const entry = snapshot.sessions.find(entry => entry.id === item.id)
+      if (!entry || entry.launched) throw ApiError.conflict('Task is unavailable or already launched')
+      const path = item.worktreePath === undefined ? entry.worktreePath : item.worktreePath
+      if (entry.sessionId && (path ?? undefined) !== entry.worktreePath) throw ApiError.conflict('Session workspace is already assigned')
+      const expected = item.worktreePath === undefined || entry.sessionId ? entry.worktreeRevision : item.worktreeRevision
+      const workspace = path ? await this.reviewWorkspace(callerSessionId, entry, path, expected) : undefined
+      return { id: item.id, workspace, runtime: await this.deps.models!.validate(item.runtime) }
+    }))
     await this.mutate(() => {
       const batch = this.batch(callerSessionId, id, revision)
       if (batch.state !== 'review' && batch.state !== 'failed') throw ApiError.conflict('This batch cannot be edited')
       for (const item of resolved) {
         const entry = batch.sessions.find(entry => entry.id === item.id)
         if (!entry || entry.launched) throw ApiError.conflict('Task is unavailable or already launched')
+        delete entry.worktreePath
+        delete entry.worktreeRevision
+        if (item.workspace) Object.assign(entry, item.workspace)
         entry.runtime = item.runtime; delete entry.error
       }
+      this.checkReservations(batch)
       batch.state = 'review'; batch.revision++; delete batch.error
     })
     return (await this.listBatches(callerSessionId)).find(item => item.id === id)!
@@ -430,15 +494,20 @@ export class SessionCollaborationService {
     const snapshot = structuredClone(this.batch(callerSessionId, id))
     if (snapshot.state === 'launched') return (await this.listBatches(callerSessionId)).find(item => item.id === id)!
     if (snapshot.state !== 'review' && snapshot.state !== 'failed') throw ApiError.conflict('Batch cannot be started')
-    const runtimes = await Promise.all(snapshot.sessions.map(item => {
+    const runtimes = await Promise.all(snapshot.sessions.map(async item => {
       if (!item.runtime) throw ApiError.badRequest('Choose a model for every task')
-      return item.launched ? Promise.resolve(item.runtime) : this.deps.models!.validate(item.runtime)
+      if (!item.launched && item.worktreePath !== undefined) {
+        if (!item.worktreePath || !item.worktreeRevision) throw ApiError.conflict('Review the selected worktree again')
+        await this.reviewWorkspace(callerSessionId, item, item.worktreePath, item.worktreeRevision)
+      }
+      return item.launched ? item.runtime : this.deps.models!.validate(item.runtime)
     }))
     await this.mutate(() => {
       const batch = this.batch(callerSessionId, id, revision)
       const caller = this.ensureMember(callerSessionId)
       if (caller.stopped || (this.store.stopEpochs?.[caller.rootSessionId] ?? 0) !== batch.stopEpoch) throw ApiError.conflict('Delegation was stopped; submit a new batch')
       if (batch.state !== 'review' && batch.state !== 'failed') throw ApiError.conflict('Batch cannot be started')
+      this.checkReservations(batch)
       batch.state = 'launching'; batch.revision++; delete batch.error
       batch.sessions.forEach((item, index) => { item.runtime = runtimes[index]! })
     })
@@ -468,12 +537,22 @@ export class SessionCollaborationService {
         })
         this.heldCreations.add(`${callerSessionId}:${requestId}`)
         try {
-          const created = await this.create(callerSessionId, { requestId, title: entry.title, prompt: entry.prompt, workDir: entry.workDir, model: runtime.modelId, providerId: runtime.providerId, runtime }, { id, stopEpoch: snapshot.stopEpoch })
+          const created = await this.create(callerSessionId, {
+            requestId, title: entry.title, prompt: entry.prompt, workDir: entry.workDir,
+            worktreePath: entry.worktreePath, worktreeRevision: entry.worktreeRevision,
+            model: runtime.modelId, providerId: runtime.providerId, runtime,
+          }, { id, stopEpoch: snapshot.stopEpoch })
           await this.mutate(() => { const target = this.batch(callerSessionId, id).sessions.find(item => item.id === entry.id)!; target.sessionId = created.sessionId; target.messageId = created.messageId })
+          entry.sessionId = created.sessionId
         } finally { this.heldCreations.delete(`${callerSessionId}:${requestId}`) }
       }
-      // Revalidate after workspace creation; a deleted provider must never fall back.
-      await Promise.all(runtimes.filter((_, index) => !snapshot.sessions[index]!.launched).map(runtime => this.deps.models!.validate(runtime)))
+      const validated = await Promise.all(snapshot.sessions.map((entry, index) =>
+        entry.launched ? runtimes[index]! : this.deps.models!.validate(runtimes[index]!)))
+      for (const [index, entry] of snapshot.sessions.entries()) {
+        if (entry.launched || !entry.worktreePath) continue
+        await this.reviewWorkspace(callerSessionId, entry, entry.worktreePath, entry.worktreeRevision)
+        await this.deps.sessions.prepareReusedSession?.(entry.sessionId!, entry.worktreePath, entry.title ?? entry.prompt.slice(0, 80), validated[index]!)
+      }
       await this.mutate(() => {
         const batch = this.batch(callerSessionId, id)
         const caller = this.ensureMember(callerSessionId)
@@ -611,23 +690,44 @@ export class SessionCollaborationService {
   }
 
   async list(options: { query?: string; limit?: number; offset?: number; signal?: AbortSignal } = {}, scope?: CollaborationCallerScope): Promise<unknown> {
-    options.signal?.throwIfAborted()
-    const result = await this.deps.sessions.list({ ...options, limit: Math.min(100, Math.max(1, options.limit ?? 30)), offset: Math.max(0, options.offset ?? 0) })
-    options.signal?.throwIfAborted()
-    if (!scope) return result
-    const allowed = await this.readableSessionIds(scope)
-    const page = result as { sessions?: Array<Record<string, unknown>>; total?: number; hasMore?: boolean }
-    const sessions = (page.sessions ?? []).filter(session => allowed.has(String(session.sessionId ?? session.id)))
-    const listed = new Set(sessions.map(session => String(session.sessionId ?? session.id)))
+    const { query, signal } = options
+    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const offset = Math.max(0, options.offset ?? 0)
+    signal?.throwIfAborted()
+    if (!scope) {
+      const result = await this.deps.sessions.list({ query, limit, offset, signal })
+      signal?.throwIfAborted()
+      return result
+    }
+    await this.ready
+    await this.tail
+    const allowedIds = await this.readableSessionIds(scope, signal)
+    signal?.throwIfAborted()
+    if (!allowedIds.size) return { sessions: [], total: 0, hasMore: false }
+    const page = await this.deps.sessions.list({ query, allowedIds, limit: allowedIds.size, offset: 0, signal }) as {
+      sessions?: Array<Record<string, unknown>>; truncated?: boolean; missingIds?: ReadonlySet<string>
+    }
+    signal?.throwIfAborted()
+    const rows = new Map<string, Record<string, unknown>>()
+    for (const row of page.sessions ?? []) {
+      const id = String(row.sessionId ?? row.id)
+      if (allowedIds.has(id) && !rows.has(id)) rows.set(id, row)
+    }
     // Delegated children are collaboration members before the session index
     // lists them; they must stay visible to their group.
-    const titles = this.deps.sessions.titles ? await Promise.resolve(this.deps.sessions.titles([...allowed])).catch(() => undefined) : undefined
-    for (const id of allowed) {
+    const root = this.store.members[scope.callerSessionId]?.rootSessionId ?? scope.callerSessionId
+    for (const id of page.missingIds ?? allowedIds) {
       const member = this.store.members[id]
-      if (!member || listed.has(id) || member.rootSessionId !== (this.store.members[scope.callerSessionId]?.rootSessionId ?? scope.callerSessionId)) continue
-      sessions.push({ id, sessionId: id, title: member.title ?? titles?.[id] ?? '', modifiedAt: '' })
+      if (!allowedIds.has(id) || !member || rows.has(id) || member.rootSessionId !== root) continue
+      rows.set(id, { id, sessionId: id, title: member.title ?? '', modifiedAt: '' })
     }
-    return { ...page, sessions, total: sessions.length, hasMore: false }
+    const needle = query?.trim().toLowerCase() ?? ''
+    const matches = [...rows.values()].filter(row => !needle ||
+      [row.sessionId ?? row.id, row.title, row.workDir, row.projectPath, row.cwd]
+        .some(value => typeof value === 'string' && value.toLowerCase().includes(needle)))
+    const sessions = matches.slice(offset, offset + limit)
+    return { sessions, total: matches.length, hasMore: offset + sessions.length < matches.length,
+      ...(page.truncated && { truncated: true, totalIsLowerBound: true }) }
   }
 
   // Check group membership and established peers again inside the serialized write.
@@ -643,18 +743,19 @@ export class SessionCollaborationService {
     return ids
   }
 
-  private async readableSessionIds(scope: CollaborationCallerScope): Promise<Set<string>> {
+  private async readableSessionIds(scope: CollaborationCallerScope, signal?: AbortSignal): Promise<Set<string>> {
+    signal?.throwIfAborted()
     const ids = this.writableSessionIds(scope)
     const references = this.deps.sessions.referencedSessionIds
       ? await Promise.resolve(this.deps.sessions.referencedSessionIds(scope.callerSessionId)).catch(() => [])
-      : await this.transcriptReferenceIds(scope.callerSessionId)
+      : await this.transcriptReferenceIds(scope.callerSessionId, signal)
     for (const id of references) ids.add(id)
     return ids
   }
 
   /** Live turns have no reference registry here; genuine user messages are the durable grant. */
-  private async transcriptReferenceIds(sessionId: string): Promise<string[]> {
-    const page = await this.deps.sessions.read(sessionId, { limit: 100 }) as { messages?: Array<Record<string, unknown>> }
+  private async transcriptReferenceIds(sessionId: string, signal?: AbortSignal): Promise<string[]> {
+    const page = await this.deps.sessions.read(sessionId, { limit: 100, signal }) as { messages?: Array<Record<string, unknown>> }
     const ids = new Set<string>()
     for (const message of page.messages ?? []) {
       if (message.type !== 'user') continue
@@ -784,6 +885,7 @@ export class SessionCollaborationService {
 
   async create(callerSessionId: string, input: CollaborationCreateInput, batchFence?: { id: string; stopEpoch: number }): Promise<CollaborationCreateResult> {
     if (!input.prompt?.trim()) throw ApiError.badRequest('prompt is required')
+    if (input.worktreePath !== undefined && !batchFence) throw ApiError.badRequest('Worktree reuse requires delegation review')
     if (!await this.deps.sessions.exists(callerSessionId)) throw ApiError.notFound('Caller session not found')
     const creationFence = await this.mutate(() => {
       const caller = this.ensureMember(callerSessionId)
@@ -1192,6 +1294,13 @@ export class SessionCollaborationService {
       try {
         const selectedRuntime = this.store.members[targetSessionId]?.runtime
         if (selectedRuntime && this.deps.models) await this.deps.models.validate(selectedRuntime)
+        if (admission.message.kind === 'assignment') {
+          const entry = Object.values(this.store.batches ?? {}).flatMap(batch => batch.sessions)
+            .find(item => item.messageId === admission.message.id && item.sessionId === targetSessionId)
+          if (entry?.worktreePath) {
+            await this.reviewWorkspace(admission.message.sourceSessionId, entry, entry.worktreePath, entry.worktreeRevision)
+          }
+        }
         receipt = admission.running
           ? await this.deps.runtime.enqueue(targetSessionId, admission.message)
           : await this.deps.runtime.start(targetSessionId, admission.message)

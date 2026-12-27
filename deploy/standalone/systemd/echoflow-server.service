@@ -1,0 +1,29 @@
+[Unit]
+Description=EchoFlow standalone server
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/echoflow-server/current/app
+EnvironmentFile=%h/.config/echoflow-server/server.env
+Environment=HOME=%h/.local/share/echoflow-server/state
+Environment=CLAUDE_CONFIG_DIR=%h/.local/share/echoflow-server/state/data
+Environment=CLAUDE_H5_DIST_DIR=%h/.local/share/echoflow-server/current/workspace
+Environment=BUN_BIN=%h/.local/share/echoflow-server/current/bun
+Environment=PATH=%h/.local/share/echoflow-server/current:/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME CALLER_DIR
+ExecStart=/bin/sh deploy/standalone/run.sh start
+ExecStartPost=/bin/sh deploy/standalone/run.sh wait
+TimeoutStartSec=75
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=default.target

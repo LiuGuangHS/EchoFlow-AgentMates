@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 vi.mock('../../api/websocket', () => ({
@@ -73,6 +73,34 @@ describe('StreamingIndicator', () => {
   afterEach(() => {
     cleanup()
     useChatStore.getState().disconnectSession(ACTIVE_TAB)
+    vi.useRealTimers()
+  })
+
+  it('shows first output and estimated speed for the current attempt only', () => {
+    vi.useFakeTimers()
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSession({ chatState: 'idle' }) } })
+    const send = useChatStore.getState().handleServerMessage
+    render(<StreamingIndicator />)
+    act(() => {
+      send(ACTIVE_TAB, { type: 'status', state: 'thinking', attemptStart: true })
+      vi.advanceTimersByTime(750)
+      send(ACTIVE_TAB, { type: 'content_start', blockType: 'text' })
+      send(ACTIVE_TAB, { type: 'content_delta', text: 'a'.repeat(40) })
+    })
+    expect(screen.getByTestId('live-ttft')).toHaveTextContent('750ms')
+    expect(screen.queryByTestId('live-speed')).toBeNull()
+    act(() => vi.advanceTimersByTime(1000))
+    expect(screen.getByTestId('live-speed')).toHaveTextContent('≈10 tok/s')
+    act(() => send(ACTIVE_TAB, { type: 'streaming_fallback', cause: 'stream_retry' }))
+    expect(screen.queryByTestId('live-ttft')).toBeNull()
+    expect(screen.queryByTestId('live-speed')).toBeNull()
+    act(() => {
+      vi.advanceTimersByTime(5000)
+      send(ACTIVE_TAB, { type: 'status', state: 'thinking', attemptStart: true })
+      vi.advanceTimersByTime(100)
+      send(ACTIVE_TAB, { type: 'thinking', text: 'again' })
+    })
+    expect(screen.getByTestId('live-ttft')).toHaveTextContent('100ms')
   })
 
   // issue #757: token usage is rendered with the shared compact notation and

@@ -56,11 +56,29 @@ export async function readHistoryContexts(options: {
   const targetSize = Number(size)
   const identity = `${dev}:${ino}`
   let scannedBytes = 0
-  const ensure = async (signal: AbortSignal) => withHistoryReadBudget(signal, async () => {
+  const validateSource = async () => {
     const current = await stat(options.filePath, { bigint: true })
+    if (Number(current.size) === 0) {
+      const previous = cache.get(options.filePath)
+      if (previous) {
+        cache.delete(options.filePath)
+        previous.database.close()
+        await rm(previous.directory, { recursive: true, force: true })
+      }
+    }
     if (`${current.dev}:${current.ino}` !== identity || Number(current.size) < targetSize || (Number(current.size) === targetSize && String(current.mtimeNs) !== mtime)) {
       throw new ApiError(409, 'Session history changed during context lookup', 'HISTORY_CHANGED')
     }
+    return current
+  }
+  if (targetSize === 0) {
+    await withHistoryReadBudget(options.signal, validateSource, 'context')
+    options.signal?.throwIfAborted()
+    if (options.offsets.length) throw new ApiError(409, 'Empty history has no records', 'HISTORY_CHANGED')
+    return { contexts: new Map(), scannedBytes: 0 }
+  }
+  const ensure = async (signal: AbortSignal) => withHistoryReadBudget(signal, async () => {
+    const current = await validateSource()
     let state = cache.get(options.filePath)
     const rewrittenGrowth = state?.fingerprint && Number(current.size) > state.size
       ? state.fingerprint !== await sourceAnchors(options.filePath, state.size, signal) : false

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
+import { adaptersApi } from '../api/adapters'
+import { browserHost } from '@/lib/desktopHost/browserHost'
 import { AdapterSettings } from './AdapterSettings'
 import { useAdapterStore } from '../stores/adapterStore'
 import { useSettingsStore } from '../stores/settingsStore'
@@ -403,7 +405,114 @@ describe('AdapterSettings config saving', () => {
   })
 })
 
+function pendingResult<Value>() {
+  let resolve!: (value: Value) => void
+  const promise = new Promise<Value>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+describe('AdapterSettings WeChat connection controls', () => {
+  function openChannel(reconnectSidecar?: (platform: string) => Promise<void>) {
+    const restartSidecar = vi.fn(async () => {})
+    vi.stubGlobal('desktopHost', { ...browserHost, isDesktop: true, adapters: { restartSidecar, reconnectSidecar } })
+    renderAdapterSettings({ wechat: { accountId: 'wx-account' } })
+    fireEvent.click(screen.getByRole('tab', { name: 'WeChat' }))
+    return restartSidecar
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('reconnects WeChat once and displays only the status read back from the channel', async () => {
+    const pending = pendingResult<void>()
+    const reconnect = vi.fn(() => pending.promise)
+    const status = vi.spyOn(adaptersApi, 'wechatStatus').mockResolvedValueOnce({ state: 'online' })
+      .mockResolvedValueOnce({ state: 'connecting' }).mockResolvedValueOnce({ state: 'expired' })
+    const restart = openChannel(reconnect)
+    expect(await screen.findByText('WeChat online')).toBeVisible()
+    const single = screen.getByRole('button', { name: 'Reconnect WeChat only' })
+    const all = screen.getByRole('button', { name: 'Reconnect all messaging services' })
+    single.focus()
+    expect(single).toHaveFocus()
+    fireEvent.click(single)
+    expect(single).toBeDisabled()
+    expect(single).toHaveAttribute('aria-busy', 'true')
+    expect(all).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Refresh status' })).toBeDisabled()
+    expect(screen.queryByText('WeChat online')).toBeNull()
+    expect(reconnect).toHaveBeenCalledExactlyOnceWith('wechat')
+    expect(restart).not.toHaveBeenCalled()
+    expect(status).toHaveBeenCalledTimes(1)
+    await act(async () => pending.resolve())
+    expect(await screen.findByText('Connecting to WeChat')).toBeVisible()
+    fireEvent.click(all)
+    expect(await screen.findByText('Sign-in expired. Scan again to reconnect.')).toBeVisible()
+    expect(restart).toHaveBeenCalledTimes(1)
+    expect(reconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps only the existing restart action on a legacy desktop', async () => {
+    vi.spyOn(adaptersApi, 'wechatStatus').mockResolvedValue({ state: 'offline' })
+    const restart = openChannel()
+    expect(await screen.findByText('WeChat offline')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Reconnect WeChat only' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect all messaging services' }))
+    await waitFor(() => expect(restart).toHaveBeenCalledTimes(1))
+  })
+
+  it('reports an unconfirmed reconnect and permits a status check without restarting all platforms', async () => {
+    const status = vi.spyOn(adaptersApi, 'wechatStatus').mockResolvedValueOnce({ state: 'online' })
+      .mockResolvedValueOnce({ state: 'offline' })
+    const restart = openChannel(vi.fn().mockRejectedValue(new Error('private-fixture')))
+    await screen.findByText('WeChat online')
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect WeChat only' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm the WeChat reconnect')
+    expect(screen.queryByText('WeChat online')).toBeNull()
+    expect(screen.queryByText(/private-fixture/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    expect(await screen.findByText('WeChat offline')).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(status).toHaveBeenCalledTimes(2)
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late reconnect receipt after switching away and back', async () => {
+    const pending = pendingResult<void>()
+    const status = vi.spyOn(adaptersApi, 'wechatStatus').mockResolvedValueOnce({ state: 'offline' })
+      .mockResolvedValueOnce({ state: 'online' })
+    openChannel(() => pending.promise)
+    await screen.findByText('WeChat offline')
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect WeChat only' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Telegram' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'WeChat' }))
+    expect(await screen.findByText('WeChat online')).toBeVisible()
+    await act(async () => pending.resolve())
+    expect(status).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('WeChat online')).toBeVisible()
+  })
+})
+
 describe('AdapterSettings account unbind confirmation', () => {
+  it('separates binding from connection health and cancels a pending status on tab change', async () => {
+    const pending = pendingResult<{ state: 'online' }>()
+    const status = vi.spyOn(adaptersApi, 'wechatStatus').mockResolvedValueOnce({ state: 'expired' })
+      .mockImplementationOnce(() => pending.promise)
+    try {
+      renderAdapterSettings({ wechat: { accountId: 'wx-account' } })
+      fireEvent.click(screen.getByRole('tab', { name: 'WeChat' }))
+      expect(await screen.findByText('Sign-in expired. Scan again to reconnect.')).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+      fireEvent.click(screen.getByRole('tab', { name: 'Telegram' }))
+      expect(status.mock.calls[1]![0].aborted).toBe(true)
+      await act(async () => pending.resolve({ state: 'online' }))
+      expect(screen.queryByText('WeChat online')).toBeNull()
+    } finally {
+      status.mockRestore()
+    }
+  })
+
   it('confirms before unbinding a WeChat account', async () => {
     const unbindWechatAccount = vi.fn(async () => {})
     renderAdapterSettings(

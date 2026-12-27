@@ -36,7 +36,7 @@ type OfficialProviderModelSettingsProps = {
   providerId: string
 }
 
-function useOfficialAccountKey(providerId: string): string {
+export function useOfficialAccountKey(providerId: string): string {
   const claude = useHahaOAuthStore((state) => providerId === CLAUDE_OFFICIAL_PROVIDER_ID ? state.status : null)
   const openai = useHahaOpenAIOAuthStore((state) => providerId === OPENAI_OFFICIAL_PROVIDER_ID ? state.status : null)
   const grok = useHahaGrokOAuthStore((state) => providerId === GROK_OFFICIAL_PROVIDER_ID ? state.status : null)

@@ -85,6 +85,7 @@ describe('team plan sync', () => {
     let ids = 0
     let read = 0
     const sync = new TeamPlanSync({
+      host: { auth: 'lan' },
       get: async () => ({ plan: running, control: statuses[read] }),
       post: async (path: string, body: Record<string, unknown>) => {
         posts.push({ path, method: 'POST', body })
@@ -115,6 +116,69 @@ describe('team plan sync', () => {
     await sync.load()
     expect(sync.snapshot.control?.revision).toBe(2)
   })
+
+  test('interrupted cleanup reuses the original receipt after refresh and reopening without automatic submission', async () => {
+    const interrupted = plan({ state: 'interrupted' })
+    const pendingEnd = {
+      version: 1, sessionId: 'session-1', planId: 'plan-1', incarnationId: 'inc-1',
+      expectedRevision: 2, requestId: 'request-1', feedback: 'done',
+    }
+    const pending = plan({ state: 'interrupted', revision: 3, pendingEnd })
+    const failure = new ApiError('Team cleanup was not confirmed', 409, 'TEAM_PLAN_CONFLICT')
+    const first = harness([interrupted, failure, pending, failure, pending])
+    await first.sync.load()
+    expect(await first.sync.act('end', 'done')).toBe(false)
+    await settle()
+    expect(first.sync.snapshot.plan).toEqual(pending)
+    expect(first.calls.map(call => call.method)).toEqual(['GET', 'POST', 'GET'])
+    expect(await first.sync.act('end')).toBe(false)
+    await settle()
+    expect(first.calls[3]?.body).toEqual(first.calls[1]?.body)
+
+    const restarted = harness([pending, plan({ state: 'cancelled', revision: 3 })])
+    await restarted.sync.load()
+    expect(restarted.calls).toHaveLength(1)
+    const retry = restarted.sync.act('end')
+    expect(await restarted.sync.act('end')).toBe(false)
+    expect(await retry).toBe(true)
+    expect(restarted.calls.slice(1)).toEqual([first.calls[1]!])
+    expect(restarted.sync.snapshot.plan?.state).toBe('cancelled')
+  })
+
+  test('invalid or replaced cleanup identities never submit a new end request', async () => {
+    const receipt = {
+      version: 1, sessionId: 'session-1', planId: 'plan-1', incarnationId: 'inc-1',
+      expectedRevision: 2, requestId: 'original',
+    }
+    for (const pendingEnd of [
+      null, { ...receipt, version: 2 }, { ...receipt, future: true }, { ...receipt, incarnationId: 'previous-team' },
+      { ...receipt, sessionId: 'other' }, { ...receipt, planId: 'other' }, { ...receipt, expectedRevision: 1 },
+      { ...receipt, requestId: ' ' }, { ...receipt, requestId: 'x'.repeat(257) }, { ...receipt, feedback: 42 },
+    ]) {
+      const { sync, calls } = harness([plan({ state: 'interrupted', revision: 3, pendingEnd })])
+      await sync.load()
+      expect(await sync.act('end')).toBe(false)
+      expect(calls.map(call => call.method)).toEqual(['GET'])
+      expect(sync.snapshot.error).toContain('核对')
+    }
+  })
+
+  test('an uncertain end response refreshes the plan without replaying the cleanup', async () => {
+    for (const status of [0, 500]) {
+      const interrupted = plan({ state: 'interrupted' })
+      const pending = plan({ state: 'interrupted', revision: 3, pendingEnd: {
+        version: 1, sessionId: 'session-1', planId: 'plan-1', incarnationId: 'inc-1',
+        expectedRevision: 2, requestId: 'request-1',
+      } })
+      const { sync, calls } = harness([interrupted, new ApiError('Unknown outcome', status), pending])
+      await sync.load()
+      expect(await sync.act('end')).toBe(false)
+      await settle()
+      expect(calls.map(call => call.method)).toEqual(['GET', 'POST', 'GET'])
+      expect(sync.snapshot.plan).toEqual(pending)
+    }
+  })
+
   test('a retried approval reuses its request id so the computer cannot launch the team twice', async () => {
     const { sync, calls } = harness([plan(), new ApiError('无法连接服务器', 0, 'NETWORK_ERROR'), plan({ state: 'running', revision: 3 })])
     await sync.load()

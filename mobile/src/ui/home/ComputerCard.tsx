@@ -4,6 +4,7 @@ import { type } from '../palette'
 import { Button, Dot, Icon, Spinner, useColors } from '../kit'
 import { useNow, useToneColor } from './parts'
 import type { HostLink } from './homeModel'
+import type { AddressRecovery } from '../../state/hostAddress'
 import { computerCardLabel, computerCardView } from './computerCardModel'
 import { phoneId } from '../../core/localRuntime'
 
@@ -15,6 +16,7 @@ export function ComputerCard({
   name,
   host,
   link,
+  recovery,
   lastSyncedAt,
   model,
   expiresAt,
@@ -26,6 +28,7 @@ export function ComputerCard({
   name: string
   host: { id: string; auth: 'lan' | 'remote' }
   link: HostLink
+  recovery?: AddressRecovery
   lastSyncedAt?: number
   /** 新任务默认模型名；读不到就不传。 */
   model?: string
@@ -40,7 +43,7 @@ export function ComputerCard({
   const colors = useColors()
   const toneColor = useToneColor()
   const now = useNow(30000, link !== 'online')
-  const view = computerCardView({ link, host, lastSyncedAt, now, model, expiresAt })
+  const view = computerCardView({ link, host, recovery, lastSyncedAt, now, model, expiresAt })
   const statusColor =
     view.textTone === 'attn' ? colors.attn : view.textTone === 'err' ? colors.err : colors.ink3
   // 设计稿里空心圈和转圈的灰是 ink3，不是更浅的 faint。

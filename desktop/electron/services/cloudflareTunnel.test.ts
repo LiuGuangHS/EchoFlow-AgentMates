@@ -430,6 +430,17 @@ describe('named tunnel diagnostics', () => {
   // A dashboard tunnel created moments ago: only the catch-all rule, no hostname yet.
   const unroutedConfiguration = String.raw`2026-10-30T08:46:21Z INF Updated to new configuration config="{\"ingress\":[{\"service\":\"http_status:404\"}],\"warp-routing\":{\"enabled\":false}}" version=1`
 
+  it('never substitutes another gateway or a later wildcard for an explicit hostname', () => {
+    const requested = 'https://phone.example.com'
+    const other = { hostname: 'other.example.com', service: 'http://127.0.0.1:17463' }
+    const wildcard = { ...other, hostname: '*.example.com' }
+    const wrong = { hostname: 'phone.example.com', service: 'http://localhost:8080' }
+    expect(publishedGatewayOrigin([other], 17463, requested, true)).toBeNull()
+    expect(publishedGatewayOrigin([wrong, wildcard], 17463, requested, true)).toBeNull()
+    expect(publishedGatewayOrigin([other, wildcard], 17463, requested, true)).toBe(requested)
+    expect(publishedGatewayOrigin([{ service: other.service }], 17463, requested, true)).toBe(requested)
+  })
+
   it('reads the routes Cloudflare pushes to a named connector after it is ready', async () => {
     const f = fixture()
     const pending = f.start({ mode: 'named', token })

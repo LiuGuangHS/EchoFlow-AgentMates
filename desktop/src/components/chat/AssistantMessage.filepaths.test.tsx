@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const { openBrowser } = vi.hoisted(() => ({ openBrowser: vi.fn() }))
@@ -87,10 +87,14 @@ vi.mock('../../stores/settingsStore', () => ({
 }))
 
 import { AssistantMessage } from './AssistantMessage'
+import { ToastContainer } from '@/components/layout/Toast'
+import { useUIStore } from '@/stores/uiStore'
 import { resetDiskListingCacheForTests } from '../../hooks/useDiskConfirmedTargets'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
 
 afterEach(() => {
+  cleanup()
+  useUIStore.setState({ toasts: [] })
   openPath.mockClear()
   openBrowser.mockReset()
   ensureTargets.mockReset().mockResolvedValue(undefined)
@@ -501,6 +505,20 @@ describe('AssistantMessage file references', () => {
   it('does not linkify a bare path mid-stream', () => {
     render(<AssistantMessage sessionId="s1" content={'越界在 desktop/src/lib/foo.ts:42'} isStreaming />)
     expect(screen.queryByRole('link', { name: 'desktop/src/lib/foo.ts:42' })).toBeNull()
+  })
+
+  it('reports an unsupported Markdown file on right-click without offering to open it', async () => {
+    render(<AssistantMessage sessionId="s1" content="[dataset](reports/data.parquet)" />)
+    render(<ToastContainer />)
+    fireEvent.contextMenu(screen.getByRole('link', { name: 'dataset' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('workspace.document.unsupported')
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(getTargetsForPath).not.toHaveBeenCalled()
+    expect(getWorkspaceFile).not.toHaveBeenCalled()
+    expect(openTargetFn).not.toHaveBeenCalled()
+    expect(openPath).not.toHaveBeenCalled()
+    expect(openBrowser).not.toHaveBeenCalled()
+    expect(openPreviewFn).not.toHaveBeenCalled()
   })
 
   it('offers the open-with menu on right-click, including the copy entries', async () => {

@@ -5,6 +5,7 @@
  * PUT  /api/adapters  → 更新配置（浅合并），返回更新后的脱敏配置
  */
 
+import { remoteImRequest } from '../services/remoteHostIm.js'
 import { adapterService, type AdapterFileConfig, type PairedUser } from '../services/adapterService.js'
 import * as crypto from 'node:crypto'
 import { lstatSync } from 'node:fs'
@@ -571,6 +572,10 @@ export async function handleAdaptersApi(
   try {
     const tail = _segments.slice(2)
     if (tail[0] === 'wechat') {
+      if (req.method === 'GET' && tail.length === 2 && tail[1] === 'status') {
+        const result = await remoteImRequest('wechat-status', req.signal).catch(() => null)
+        return Response.json(result?.wechat ?? { state: 'unavailable' }, { headers: { 'Cache-Control': 'no-store' } })
+      }
       return await handleWechatAdaptersApi(req, tail.slice(1))
     }
     if (tail[0] === 'whatsapp') {

@@ -128,6 +128,25 @@ describe('ProviderSettings EchoFlow official account entry', () => {
     expect(screen.getByTestId('echoflow-api-official-provider')).toBeInTheDocument()
   })
 
+  it('keeps a saved SiHub channel disabled until its binding is confirmed', async () => {
+    const channel = {
+      id: 'sihub', name: 'Saved channel', presetId: 'echoflowsihub', baseUrl: 'https://fixture.invalid',
+      apiKey: '', apiFormat: 'anthropic' as const, models: { main: 'model', sonnet: 'model', haiku: 'model', opus: 'model' },
+      credentialSource: { kind: 'echoflowsihub-app-oauth' as const, subject: 'user', bindingId: 'binding', models: [] },
+    }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [channel], activeId: null })
+    const status = Promise.withResolvers<void>()
+    apiMocks.echoflowsihubStatus.mockReturnValueOnce(status.promise)
+    render(<ProviderSettings />)
+    fireEvent.click(screen.getByRole('tab', { name: /Official sign-in/ }))
+    const card = within(await screen.findByTestId('provider-sihub'))
+    const activate = card.getByRole('button', { name: L('settings.providers.setDefault') })
+    expect(activate).toBeDisabled()
+    await act(async () => status.reject(new Error('offline')))
+    expect(activate).toBeDisabled()
+    expect(card.getByRole('button', { name: L('settings.providers.test') })).toBeDisabled()
+  })
+
   it('labels and searches the main account separately and opens the authorized channel after sign-in', async () => {
     const main = {
       id: 'main-channel', presetId: 'echoflowai', baseUrl: 'https://api.echoflowai.cc', name: 'Daily',

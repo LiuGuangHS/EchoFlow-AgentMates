@@ -612,6 +612,82 @@ describe('chatStore session CLI runtime', () => {
     expect(state().browserActivities).toBeUndefined()
   })
 
+  it('discards failed streams, child events and waits before counting one timed completion', () => {
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const start = () => receive({ type: 'status', state: 'thinking', attemptStart: true })
+    const finish = () => receive({
+      type: 'message_complete', usage: { input_tokens: 10, output_tokens: 80 },
+      timing: { duration_ms: 60000, duration_api_ms: 3000, decode_ms: 2000, ttft_ms: 900 },
+    })
+    start()
+    receive({ type: 'content_delta', text: 'failed' })
+    expect(state().liveGeneration?.firstAt).toBeDefined()
+    receive({ type: 'streaming_fallback', cause: 'stream_retry' })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'thinking', text: 'partial' })
+    receive({ type: 'api_retry', attempt: 1, maxRetries: 3, retryDelayMs: 5000, errorStatus: 429 })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'tool_use_complete', toolName: 'Read', toolUseId: 'tool', input: {} })
+    expect(state().liveGeneration).toBeUndefined()
+    receive({ type: 'agent_run_event', runAgentId: 'child', streamId: 'child-stream', targetAgentId: 'child',
+      event: { type: 'content_delta', text: 'child only' } })
+    expect(state().liveGeneration).toBeUndefined()
+    receive({ type: 'tool_result', toolUseId: 'tool', content: 'ok', isError: false })
+    expect(state().lastGeneration).toBeUndefined()
+    start()
+    receive({ type: 'content_start', blockType: 'text' })
+    receive({ type: 'content_delta', text: 'success' })
+    finish()
+    finish()
+    expect(state().lastGeneration).toEqual({ count: 1, waitMs: 900, tokensPerSecond: 40 })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'error', message: 'failed', code: 'CLI_ERROR' })
+    finish()
+    start()
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    finish()
+    expect(state().lastGeneration?.count).toBe(1)
+    expect(state().liveGeneration).toBeUndefined()
+  })
+
+  it('pairs Antigravity completion with the same run output delta and skips missing baselines', () => {
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const snapshot = { runId: 'agy', seq: 1, sessionUsage: { inputTokens: 123, outputTokens: 400 } }
+    receive({ type: 'antigravity_session', state: 'active', snapshot })
+    const turn = (seq: number, outputTokens?: number, reason = 'end_turn') => {
+      receive({ type: 'status', state: 'thinking' })
+      receive({ type: 'content_start', blockType: 'text' })
+      receive({ type: 'content_delta', text: 'answer' })
+      const runtime = {
+        sessionId: TEST_SESSION_ID, runId: 'agy', turnId: String(seq), eventId: String(seq), at: 500,
+        origin: 'user' as const, source: 'engine' as const, kind: 'turn.completed' as const, seq, reason,
+        sessionUsage: outputTokens === undefined ? undefined : { inputTokens: 500, outputTokens },
+      }
+      receive({ type: 'runtime_turn', runtime })
+      receive({ type: 'runtime_turn', runtime })
+      receive({ type: 'message_complete', usageScope: 'unavailable', usage: { input_tokens: 0, output_tokens: 0 },
+        timing: { duration_ms: 30000, duration_api_ms: 4000, ttft_ms: 300, decode_ms: 2000 } })
+    }
+    turn(2, 500)
+    expect(state().lastGeneration).toEqual({ count: 1, waitMs: 300, tokensPerSecond: 50 })
+    turn(3, 530, 'cancelled')
+    turn(4, 540, 'error')
+    turn(5, 580)
+    expect(state().lastGeneration).toEqual({ count: 2, waitMs: 300, tokensPerSecond: 20 })
+    turn(6)
+    expect(state().lastGeneration).toMatchObject({ estimated: true, tokensPerSecond: 0.75 })
+    turn(7, 900)
+    expect(state().lastGeneration?.tokensPerSecond).toBeNull()
+    turn(8, 5)
+    expect(state().lastGeneration?.tokensPerSecond).toBeNull()
+    receive({ type: 'antigravity_session', state: 'active', snapshot: { runId: 'replacement', seq: 0 } })
+    turn(9, 999)
+    expect(state().lastGeneration).toBeUndefined()
+  })
+
   it('replaces ACP catalogs and session totals only for newer events of the bound session and run', () => {
     const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
     const snapshot = { runId: 'first', seq: 3, commands: [{ name: 'review', description: 'Review' }] }
@@ -705,6 +781,71 @@ describe('chatStore session CLI runtime', () => {
       { content: 'First', transcriptMessageId: 'first' }, { content: 'Second', transcriptMessageId: 'second' },
     ])
     expect(state().streamingMessageUuid).toBeUndefined()
+  })
+
+  it('keeps unacknowledged ACP attachments for review without resending at completion', () => {
+    const store = useChatStore.getState()
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    receive({ type: 'antigravity_session', state: 'active', image: true })
+    const attachments = [{ type: 'image' as const, path: '/photo.png' }]
+    vi.mocked(wsManager.isConnected).mockReturnValueOnce(false)
+    expect(store.sendMessage(TEST_SESSION_ID, 'look', attachments)).toBe(false)
+    expect(state().messages).toEqual([])
+    store.sendMessage(TEST_SESSION_ID, 'look', attachments)
+    const attachmentRequestId = sendMock.mock.calls.at(-1)![1].attachmentRequestId
+    expect(attachmentRequestId).toBeTruthy()
+    receive({ type: 'user_message_replay', content: 'look', messageUuid: 'other', attachmentRequestId: 'other-window' })
+    expect(state().pendingRuntimeAttachment?.id).toBe(attachmentRequestId)
+    receive({ type: 'user_message_replay', content: 'look', messageUuid: 'normal', attachmentRequestId })
+    const id = store.queueUserMessage(TEST_SESSION_ID, { content: '', displayContent: '', attachments })
+    sendMock.mockImplementationOnce(() => { throw new Error('closed') })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(false)
+    expect(state().queuedUserMessages).toMatchObject([{ id, attachments }])
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    connectionStateHandlers.get(TEST_SESSION_ID)!('reconnecting')
+    connectionStateHandlers.get(TEST_SESSION_ID)!('connected')
+    sendMock.mockClear()
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(state().queuedUserMessages).toMatchObject([{ id, attachments, delivery: 'uncertain' }])
+    expect(state().messages.some(item => item.id === id)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ type: 'user_message' }))
+    receive({ type: 'user_message_replay', content: '', guideId: id, messageUuid: 'received' })
+    expect(state().queuedUserMessages).toEqual([])
+    expect(state().messages.at(-1)).toMatchObject({ transcriptMessageId: 'received', attachments })
+  })
+
+  it('retains rejected files and rechecks image support before a manual retry', () => {
+    const store = useChatStore.getState()
+    const attachments = [{ type: 'image' as const, path: '/photo.png' }]
+    receive({ type: 'antigravity_session', state: 'active', image: true })
+    store.sendMessage(TEST_SESSION_ID, 'photo', attachments)
+    receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'Upload failed' })
+    const queue = () => useChatStore.getState().sessions[TEST_SESSION_ID]!.queuedUserMessages!
+    expect(queue()).toMatchObject([{ attachments, delivery: 'uncertain' }])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]!.messages.map(item => item.type)).toEqual(['error'])
+    receive({ type: 'antigravity_session', state: 'active', image: false })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, queue()[0]!.id)).toBe(false)
+    expect(queue()).toHaveLength(1)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('never drains a refused ACP guide automatically and uses a fresh id on manual retry', () => {
+    const store = useChatStore.getState()
+    receive({ type: 'antigravity_session', state: 'active' })
+    receive({ type: 'status', state: 'thinking' })
+    const guide = { content: 'inspect', displayContent: 'inspect', attachments: [{ type: 'file' as const, path: '/report.txt' }] }
+    const id = store.queueUserMessage(TEST_SESSION_ID, guide)
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    receive({ type: 'error', code: 'RUNTIME_GUIDE_UNSUPPORTED', guideId: id, message: 'unsupported' })
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    receive({ type: 'status', state: 'thinking' })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    const retry = sendMock.mock.calls.at(-1)![1]
+    expect(retry).toMatchObject({ content: guide.content, attachments: guide.attachments, guideId: expect.any(String) })
+    expect(retry.guideId).not.toBe(id)
+    receive({ type: 'error', code: 'RUNTIME_BUSY', guideId: id, message: 'late' })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.queuedUserMessages).toEqual([])
   })
 
   it('restores only the refused guide without ending the active ACP turn or clearing its approval', () => {

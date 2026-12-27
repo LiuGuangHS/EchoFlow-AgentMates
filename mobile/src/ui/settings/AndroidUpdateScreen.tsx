@@ -7,6 +7,7 @@ import type { AndroidUpdateState } from '../../core/androidUpdate'
 import type { UpdateIssue } from '../../core/androidUpdateDownload'
 import { formatBytes } from '../../core/changesView'
 import { useConnection } from '../../state/AppContext'
+import { watchAndroidUpdates } from '../../state/androidUpdates'
 import { Button, Card, InlineError, ListRow, Mono, NavBar, ScreenView, Separator, useColors } from '../kit'
 import { Text } from '../Text'
 import { type } from '../palette'
@@ -46,8 +47,7 @@ export function AndroidUpdateScreen() {
   const [updater] = useState(() => createAndroidUpdater(setState))
   useFocusEffect(useCallback(() => {
     if (!updater) return
-    void updater.focus(host && credential !== undefined ? { host, credential } : undefined)
-    return () => updater.blur()
+    return watchAndroidUpdates(updater, host && credential !== undefined ? { host, credential } : undefined)
   }, [host, credential, updater]))
 
   const { apk, phase, bytes, issue, source } = state
@@ -120,7 +120,7 @@ export function AndroidUpdateScreen() {
                 )}
               />
             ) : !busy && (
-              <Button title="重新检查" variant="secondary" onPress={() => void updater.check()} />
+              <Button title="重新检查" variant="secondary" onPress={() => void updater.checkOnce()} />
             )}
           </>
         )}

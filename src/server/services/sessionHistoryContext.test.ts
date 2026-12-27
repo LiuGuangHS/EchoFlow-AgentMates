@@ -18,6 +18,27 @@ const messageAgentToolId = (entry: Record<string, unknown>) => {
   return blocks.find(block => block.type === 'tool_use' && ['Agent', 'Task'].includes(block.name))?.id as string | undefined
 }
 
+test('an empty snapshot finishes without scanning and a later append can establish ownership', async () => {
+  await writeFile(file, '')
+  const empty = { filePath: file, sourceVersion: await version(), offsets: [], agentToolId }
+  const signal = AbortSignal.timeout(1500)
+  const results = await Promise.all([readHistoryContexts({ ...empty, signal }), readHistoryContexts({ ...empty, signal })])
+  for (const result of results) {
+    expect(result.scannedBytes).toBe(0)
+    expect(result.contexts.size).toBe(0)
+  }
+  await expect(readHistoryContexts({ ...empty, offsets: [0], signal })).rejects.toMatchObject({ statusCode: 409 })
+  await appendFile(file, row('first', { parent_tool_use_id: 'tool' }) + '\n')
+  const populated = { ...empty, sourceVersion: await version(), offsets: [0] }
+  expect((await readHistoryContexts(populated)).contexts.get(0)?.owner).toBe('tool')
+  await writeFile(file, '')
+  expect((await readHistoryContexts({ ...empty, sourceVersion: await version(), signal })).contexts.size).toBe(0)
+  await writeFile(file + '.next', '')
+  await rename(file + '.next', file)
+  await expect(readHistoryContexts({ ...empty, signal })).rejects.toMatchObject({ statusCode: 409 })
+  await expect(readHistoryContexts({ ...empty, signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'AbortError' })
+})
+
 test('a failed first history read releases the scratch database and a retry can rebuild the context', async () => {
   await writeFile(file, row('first') + '\n')
   const options = { filePath: file, sourceVersion: await version(), offsets: [0], agentToolId }

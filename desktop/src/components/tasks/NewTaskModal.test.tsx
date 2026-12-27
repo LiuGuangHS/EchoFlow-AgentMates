@@ -17,9 +17,11 @@ import { invalidateRecentProjectsCache, setCachedRecentProjects } from '../../li
 beforeEach(() => {
   // Scheduling uses the mounted model picker with a local provider snapshot.
   useProviderStore.setState({ hasLoadedProviders: true })
-  for (const store of [useHahaOAuthStore, useHahaOpenAIOAuthStore, useHahaGrokOAuthStore, useHahaDeepSeekOAuthStore]) {
-    vi.spyOn(store.getState(), 'fetchStatus').mockResolvedValue(undefined)
-  }
+  const signedOut = { status: { loggedIn: false }, fetchStatus: async () => {} } as const
+  useHahaOAuthStore.setState(signedOut)
+  useHahaOpenAIOAuthStore.setState(signedOut)
+  useHahaGrokOAuthStore.setState(signedOut)
+  useHahaDeepSeekOAuthStore.setState(signedOut)
 })
 
 afterEach(() => {
@@ -28,6 +30,10 @@ afterEach(() => {
   invalidateRecentProjectsCache()
   useAdapterStore.setState(useAdapterStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
+  useHahaOAuthStore.setState(useHahaOAuthStore.getInitialState(), true)
+  useHahaOpenAIOAuthStore.setState(useHahaOpenAIOAuthStore.getInitialState(), true)
+  useHahaGrokOAuthStore.setState(useHahaGrokOAuthStore.getInitialState(), true)
+  useHahaDeepSeekOAuthStore.setState(useHahaDeepSeekOAuthStore.getInitialState(), true)
   useSessionStore.setState(useSessionStore.getInitialState(), true)
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useTaskStore.setState(useTaskStore.getInitialState(), true)
@@ -114,7 +120,7 @@ describe('NewTaskModal', () => {
       await Promise.resolve()
     })
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /provider-fast/i }))
+      fireEvent.click(screen.getByRole('option', { name: /provider-fast/i }))
       await Promise.resolve()
     })
     await act(async () => {

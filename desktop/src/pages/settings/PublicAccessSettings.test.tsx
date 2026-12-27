@@ -76,6 +76,63 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.clearAllMocks() })
 
+it('only saves a normalized HTTPS route after confirmation from the local host panel', async () => {
+  mocks.getStatus.mockResolvedValue(savedStatus('named'))
+  render(<PublicAccessSettings allowOriginSelection />)
+  const field = await screen.findByLabelText('Public address (optional)')
+  for (const value of ['http://phone.example.com', fixedAddress + '/remote', fixedAddress + '?secret=test', 'https://user@phone.example.com']) {
+    fireEvent.change(field, { target: { value } })
+    expect(enableButton()).toBeDisabled()
+  }
+  fireEvent.change(field, { target: { value: fixedAddress + '/' } })
+  fireEvent.click(enableButton())
+  expect(mocks.configure).not.toHaveBeenCalled()
+  await confirm()
+  await waitFor(() => expect(mocks.configure).toHaveBeenCalledWith({ mode: 'named', customUrl: fixedAddress, localPort: 17463, requireCustomUrl: true }))
+  await waitFor(() => expect(mocks.qr).toHaveBeenCalled())
+  expect(mocks.qr.mock.calls[0]![0]).toBe(fixedAddress + '/remote#pair=one-time')
+})
+
+it('keeps a legacy preference until the user explicitly edits the same origin', async () => {
+  mocks.getStatus.mockResolvedValue({ ...savedStatus('named'), customUrl: fixedAddress })
+  render(<PublicAccessSettings allowOriginSelection />)
+  const field = await screen.findByLabelText('Public address (optional)')
+  expect(field).toHaveValue(fixedAddress)
+  fireEvent.change(field, { target: { value: fixedAddress + '/' } })
+  fireEvent.click(enableButton())
+  await confirm()
+  await screen.findByAltText('Scan to pair this phone')
+  expect(mocks.configure).toHaveBeenCalledWith({ mode: 'named', customUrl: fixedAddress, localPort: 17463, requireCustomUrl: true })
+})
+
+it('does not start if the host fails to save the manual route requirement', async () => {
+  const previous = savedStatus('named')
+  mocks.getStatus.mockResolvedValue(previous)
+  mocks.configure.mockResolvedValue({ ...previous, customUrl: fixedAddress })
+  render(<PublicAccessSettings allowOriginSelection />)
+  fireEvent.change(await screen.findByLabelText('Public address (optional)'), { target: { value: fixedAddress } })
+  fireEvent.click(enableButton())
+  await confirm()
+  expect(await screen.findByRole('alert')).toBeVisible()
+  expect(mocks.start).not.toHaveBeenCalled()
+  expect(mocks.pairing).not.toHaveBeenCalled()
+})
+
+it('rejects a different online origin instead of issuing a pairing code for it', async () => {
+  mocks.getStatus.mockResolvedValue(savedStatus('named'))
+  render(<PublicAccessSettings allowOriginSelection />)
+  const field = await screen.findByLabelText('Public address (optional)')
+  fireEvent.change(field, { target: { value: 'https://chosen.example.com' } })
+  fireEvent.click(enableButton())
+  await confirm()
+  expect(await screen.findByRole('alert')).toBeVisible()
+  expect(mocks.start).toHaveBeenCalled()
+  expect(mocks.pairing).not.toHaveBeenCalled()
+  expect(mocks.qr).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: 'Copy pairing link' })).toBeNull()
+  expect(qrImage()).toBeNull()
+})
+
 it.each(['quick', 'named'] as const)('copies a complete %s pairing link that the mobile scanner can use', async mode => {
   const publicUrl = mode === 'quick' ? quickAddress : fixedAddress
   mocks.getStatus.mockResolvedValue({ ...savedStatus(mode), state: 'online', publicUrl })

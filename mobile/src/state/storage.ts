@@ -82,10 +82,19 @@ export function migrateRegistry(raw: string | null): Registry {
 
 export class HostRepository {
   private queue: Promise<unknown> = Promise.resolve()
+  private pairings = new Map<string, AbortController>()
   constructor(
     private metadata: Storage,
     private secrets: Storage
   ) {}
+  pairingSignal(id: string) {
+    let pairing = this.pairings.get(id)
+    if (!pairing) {
+      pairing = new AbortController()
+      this.pairings.set(id, pairing)
+    }
+    return pairing.signal
+  }
   private transaction<T>(task: () => Promise<T>): Promise<T> {
     const result = this.queue.then(task)
     this.queue = result.catch(() => {})
@@ -156,7 +165,9 @@ export class HostRepository {
   }
   /** Only called after the device-bound notice and the new session have both been verified. */
   move(id: string, credential: string, address: { url: string; issuedAt: number }) {
+    const pairing = this.pairingSignal(id)
     return this.transaction(async () => {
+      if (pairing.aborted) return
       const next = migrateRegistry(await this.readRegistryRaw())
       const index = next.hosts.findIndex(host => host.id === id)
       const host = next.hosts[index]
@@ -203,6 +214,8 @@ export class HostRepository {
           await this.secrets.setItem(credentialKey(id), credential)
         throw error
       }
+      this.pairings.get(id)?.abort()
+      this.pairings.delete(id)
       return next
     })
   }

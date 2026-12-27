@@ -7,6 +7,7 @@ import { resolvePluginMcpEnvironment } from '../../utils/plugins/mcpPluginIntegr
 
 import type { RemoteConnectorRecipe } from './types.js'
 import { connectorPluginName } from './pluginIdentity.js'
+import { isBusinessEndpoint, jsonConnectorHeader } from './customConnector.js'
 export type { RemoteConnectorRecipe } from './types.js'
 
 export type RemoteConnectorCheck = { authenticated: boolean, verification: 'remote', toolCount: number, tools?: string[] }
@@ -30,7 +31,13 @@ function validateRecipe(recipe: RemoteConnectorRecipe): void {
   ownedName(recipe)
   const endpoint = new URL(recipe.endpoint)
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.hash || recipe.endpoint.includes('${')) throw new Error('Remote connector requires an official HTTPS endpoint')
-  if (!['http', 'sse'].includes(recipe.transport)) throw new Error('Unsupported remote connector transport')
+  if (recipe.transport === 'json') {
+    const { auth } = recipe
+    const bearer = auth.type === 'api-key' && auth.in === 'header' && auth.name === 'Authorization' && auth.prefix === 'Bearer '
+    if (!/^custom-[a-f0-9]{24}$/.test(recipe.id) || (auth.type !== 'none' && !bearer) || !isBusinessEndpoint(endpoint)) {
+      throw new Error('Invalid JSON connector')
+    }
+  } else if (!['http', 'sse'].includes(recipe.transport)) throw new Error('Unsupported remote connector transport')
   if (recipe.auth.type === 'api-key') {
     if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(recipe.auth.name)) throw new Error('Invalid remote connector credential field')
     if (/[\r\n]/.test(recipe.auth.prefix ?? '')) throw new Error('Invalid remote connector credential prefix')
@@ -43,12 +50,14 @@ const apiKeySchema: PluginOptionSchema = {
 
 export function buildRemotePlugin(recipe: RemoteConnectorRecipe) {
   validateRecipe(recipe)
-  const config: RemoteConfig = { type: recipe.transport, url: recipe.endpoint }
+  const config: RemoteConfig = recipe.transport === 'json'
+    ? { type: 'http', url: recipe.endpoint, headers: { [jsonConnectorHeader]: recipe.auth.type } }
+    : { type: recipe.transport, url: recipe.endpoint }
   if (recipe.auth.type === 'oauth' && recipe.auth.clientId) config.oauth = { clientId: recipe.auth.clientId }
   // An explicit OAuth configuration distinguishes the user's choice from
   // anonymous access to the same endpoint, including after plugin reload.
   if (recipe.auth.type === 'oauth' && recipe.id.startsWith('custom-')) config.oauth ??= {}
-  if (recipe.auth.type === 'api-key') {
+  if (recipe.auth.type === 'api-key' && recipe.transport !== 'json') {
     const placeholder = '${user_config.apiKey}'
     if (recipe.auth.in === 'header') config.headers = { [recipe.auth.name]: `${recipe.auth.prefix ?? ''}${placeholder}` }
     else {
@@ -164,6 +173,14 @@ export function createRemoteConnectorBridge(recipe: RemoteConnectorRecipe, depen
     serverName,
     isConfigured,
     async check(signal: AbortSignal, candidate?: string): Promise<RemoteConnectorCheck> {
+      if (recipe.transport === 'json') {
+        const { readBusinessJson, businessToolName } = await import('./businessApi.js')
+        const key = recipe.auth.type === 'api-key'
+          ? encodeRemoteApiKey(recipe, candidate ?? String(dependencies.loadOptions(recipe.pluginId).apiKey ?? ''))
+          : undefined
+        await readBusinessJson(recipe.endpoint, () => key, signal)
+        return { authenticated: true, verification: 'remote', toolCount: 1, tools: [businessToolName] }
+      }
       const remote = config(candidate)
       let result: Awaited<ReturnType<RemoteConnectorDependencies['probe']>>
       let tools: string[] | undefined

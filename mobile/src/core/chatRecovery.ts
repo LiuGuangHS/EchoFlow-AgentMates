@@ -5,7 +5,7 @@ import type { Session } from './types'
 type ChatRecoveryOptions = {
   loadSummary(signal: AbortSignal): Promise<Session>
   onSummary(session: Session): void
-  onConnectionError(message: string): void
+  onConnectionError(message: string, summaryFailed: boolean): void
   onBusinessError(error: Error): void
 }
 
@@ -85,6 +85,6 @@ export class ChatRecovery {
   }
 
   #publish() {
-    this.#options.onConnectionError(this.#transportError || this.#summaryError)
+    this.#options.onConnectionError(this.#transportError || this.#summaryError, !!this.#summaryError)
   }
 }

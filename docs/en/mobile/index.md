@@ -71,6 +71,8 @@ Local tasks use app-managed projects and API keys. When connected to a computer,
 | iPhone / iPad app | No EchoFlow distribution channel verified | This page does not link the upstream TestFlight group; use the phone browser instead |
 | Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
 
+If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
+
 Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible.
 
 ## Capabilities and boundaries
@@ -89,6 +91,34 @@ The table covers computer connections and H5 at tag v0.7.7. The section above de
 
 When connected to a computer, that computer runs its tasks and manages its credentials, project files, MCP, plugins, and system permissions. The standalone Android build uses the phone's own projects and model settings for local work. Approvals are checked against the execution device, session, and request ID.
 
+### Choose a computer's model and recover a draft
+
+Open **模型配置** (Model configuration) to see the computer's providers. Compatible computers list authorized SiHub and free models even when the provider is not the default. Viewing the list does not change the computer's defaults. If access expires, sign in again on the computer, then tap **重新读取** (Reload). Older computers may only show configured models.
+
+If the selected provider's catalog fails to load, **Reload** retries that provider without switching back to the computer's default. If the connection drops during draft optimization, tap **优化草稿** (Optimize draft) again to request a new suggestion.
+
+If the server temporarily cannot read history before the first message goes out, the app waits for one automatic reconnect. Editing the draft, leaving the page, or changing networks cancels automatic sending.
+
+If the first message fails, open the session on the original device and check the composer. Reopening the chat or reconnecting does not automatically send the old draft. If you are unsure whether the computer received it, check the session history before editing and sending it manually. Attachments and references are kept only while the app is running. Keep the original files.
+
+If pairing was saved but switching failed, tap the device name on the home screen and select the computer again under **切换设备** (Switch device). No new scan is needed.
+
+### Check team progress and finish cleanup
+
+With remote pairing, check team progress on the phone and pause or resume members on the computer. If cleanup stops while ending a team, reopen the original session and tap **重试结束团队** (Retry ending team). Do not create a replacement team with the same name.
+
+## Inspect Git and failed checks on your phone
+
+First switch to the computer running the project. The 此手机 (This phone) workspace shows the local project directory but does not support Git, PR, or CI queries. On development builds with check details and log actions, tap a project's branch or worktree on the home screen. From a chat, open the session menu and tap the directory and branch row at the top. The phone interface uses Chinese labels.
+
+:::steps
+1. In **Git**, verify the repository, branch, commit and PR. Opening details requests PR and CI results. Tap **刷新** (Refresh) to check again. If GitHub CLI is missing or signed out, check the computer running the task.
+2. Find a check with an eligible HTTPS link. In the native app, tap **打开日志** (Open log). In H5, tap **查看日志** (View log) first. After the branch and commit are verified, choose **打开日志** (Open log) or **复制链接** (Copy link). If opening fails, retry or long-press to copy the link.
+3. For an open PR with failed check details, tap **复制修复说明** (Copy fix instructions). The text includes the repository, PR, branch, commit, failed checks and available log links. If copying fails, long-press to select the text. To ask the assistant for help, paste it into the intended chat, review it and send it yourself.
+:::
+
+Copying writes only to the clipboard. It sends no message, runs no command and makes no repository changes. Recheck the commit after switching computers, sessions or branches. Older hosts may only show the branch. When offline or without an available session, you can read existing information. Checks without log links still show their names and status.
+
 ## Connection and security
 
 :::steps
@@ -100,6 +130,15 @@ When connected to a computer, that computer runs its tasks and manages its crede
 `127.0.0.1` and `localhost` in a QR code refer to the phone itself and usually cannot reach your computer from a physical phone. Use the computer's LAN address, VPN address, or HTTPS domain. Do not expose the desktop's primary service port directly to the Internet.
 
 If your phone is lost or credentials may have leaked, revoke the paired device and rotate the relevant credentials on the computer. In v0.7.7, disabling LAN H5 or regenerating its token revokes existing connections and rejects later resume of detached streams. Re-enabling LAN H5 reuses the original token; regenerate it when rotation is needed. For immediate isolation, turn off LAN H5 and the remote entry. A network interruption or sleeping computer does not mean a task completed; check the session state after reconnecting.
+
+### Changing networks or host addresses
+
+When switching networks or returning to the foreground, let the app reconnect and check the session status. For remote access, a native app that supports address notices verifies the new address pushed by a paired computer. Wait while its home screen card says **正在验证新地址** (Verifying new address).
+
+- If the notice expired or the address could not update, check that the computer is online and the phone has network access. Scan the new QR code if the connection still fails.
+- If pairing at the new address fails, expires or is revoked, scan again and approve on the computer. Browser clients also need to pair again on a new domain.
+
+When the Android background service receives an address notice through the old connection, open the app to verify the new address. Notices expire quickly. If the old address stopped working before the notice arrived, scan the new QR code instead.
 
 ## Support status
 

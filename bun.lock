@@ -76,6 +76,7 @@
         "zod": "^4.3.6",
       },
       "devDependencies": {
+        "@types/ws": "8.18.1",
         "bun-types": "1.4.3",
         "mermaid": "^11.14.0",
         "release-please": "17.6.0",
@@ -136,6 +137,8 @@
     "@types/npm-package-arg": ["@types/npm-package-arg@6.1.4","https://registry.npmmirror.com/@types/npm-package-arg/-/npm-package-arg-6.1.4.tgz",{},"sha512-vDgdbMy2QXHnAruzlv68pUtXCjmqUk3WrBAsRboRovsOmxbfn/WiYCjmecyKjGztnMps5dWp4Uq2prp+Ilo17Q=="],
 
     "@types/unist": ["@types/unist@2.0.11","https://registry.npmmirror.com/@types/unist/-/unist-2.0.11.tgz",{},"sha512-CmBKiL6NNo/OqgmMn95Fk9Whlp2mtvIv+KNpQKN2F4SjvrEesubTRWGYSg+BnWZOnlCaSTU1sMpsBOzgbYhnsA=="],
+
+    "@types/ws": ["@types/ws@8.18.1", "https://registry.npmmirror.com/@types/ws/-/ws-8.18.1.tgz", { "dependencies": { "@types/node": "*" } }, "sha512-ThVF6DCVhA8kUGy+aazFQ4kXQ7E1Ty7A3ypFOe0IcJV8O/M511G99AW24irKrW56Wt44yG9+ij8FaqoBGkuBXg=="],
 
     "@types/yargs": ["@types/yargs@16.0.11","https://registry.npmmirror.com/@types/yargs/-/yargs-16.0.11.tgz",{"dependencies":{"@types/yargs-parser":"*"}},"sha512-sbtvk8wDN+JvEdabmZExoW/HNr1cB7D/j4LT08rMiuikfA7m/JNJg7ATQcgzs34zHnoScDkY0ZRSl29Fkmk36g=="],
 

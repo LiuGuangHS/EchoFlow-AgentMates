@@ -51,6 +51,25 @@ it('cancels the attempt when the host changes or a supplied account URL is not t
   }
 })
 
+it('expires the manual listener, rejects late input and cancels the pending host state', async () => {
+  const expiry = new AbortController()
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(expiry.signal)
+  let port = 0
+  const request = vi.fn(async (path: string, input: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    path === '/login/start' ? flow(Number(input.port)) : { ok: true })
+  const open = vi.fn()
+  try {
+    await expect(relayRemoteLogin('grok', new AbortController().signal, request, open, ready => {
+      port = ready.port
+      expiry.abort()
+      expect(ready.submit('late#' + state)).toBe(false)
+    })).rejects.toThrow('Sign-in cancelled')
+    expect(open).not.toHaveBeenCalled()
+    expect(request).toHaveBeenLastCalledWith('/login/cancel', { state }, expect.any(AbortSignal))
+    await expect(fetch('http://127.0.0.1:' + port)).rejects.toThrow()
+  } finally { timeout.mockRestore() }
+})
+
 it('reports a lost sign-in receipt after exchange without submitting the code again', async () => {
   const calls: string[] = []
   const request = async (path: string, input: Record<string, unknown>) => {

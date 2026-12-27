@@ -37,14 +37,20 @@ export function useRemoteHosts() {
 
   const send = useCallback(async (command: RemoteHostRequest) => {
     if (!bridge) return
-    const generation = 'generation' in command ? command.generation : latest.current?.generation
+    const origin = latest.current
+    const generation = 'generation' in command ? command.generation : origin?.generation
+    const pairing = command.action === 'pair' || command.action === 'claim'
     setError(undefined)
     try {
       const result = await bridge.request(command)
       // IPC returns the latest snapshot even for a rejected command from an older host.
-      if (!receive(result.connection) || generation !== result.connection.generation) return
+      const accepted = receive(result.connection)
+      const current = latest.current
+      const independent = pairing && current?.activeId === origin?.activeId &&
+        (current?.generation === generation || current?.error === 'offline')
+      if (!independent && (!accepted || generation !== result.connection.generation)) return
       if (result.error) setError(result.error)
-      else return result
+      if (!result.error || result.choices || pairing) return result
     } catch { if (latest.current?.generation === generation) setError('failed') }
   }, [bridge, receive])
   return { bridge, connection, send, error: error ?? connection?.error }

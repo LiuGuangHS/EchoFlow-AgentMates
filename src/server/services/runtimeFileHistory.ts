@@ -126,7 +126,7 @@ function nameKey(name: string) {
 }
 
 /** Breadth first: exhausting a child directory cannot invalidate its siblings. */
-async function inventory(root: RuntimeRoot, recordVersions: boolean): Promise<Inventory> {
+async function inventory(root: RuntimeRoot, recordVersions: 'all' | 'overflow' | 'none'): Promise<Inventory> {
   const names = new Set<string>()
   const complete = new Set<string>()
   const unsafe = new Set<string>()
@@ -158,7 +158,7 @@ async function inventory(root: RuntimeRoot, recordVersions: boolean): Promise<In
             if (pending.length < MAX_DIRECTORIES && entry.name !== 'node_modules') pending.push(name)
           } else if (entry.isFile()) {
             files.push(name)
-            if (recordVersions) {
+            if (recordVersions === 'all' || (recordVersions === 'overflow' && files.length > MAX_FILES)) {
               const stats = await lstat(join(root.path, name)).catch(() => null)
               if (stats?.isFile() && stats.nlink === 1 && stats.size <= MAX_FILE_BYTES) versions.set(nameKey(name), stats)
               else unsafe.add(nameKey(name))
@@ -254,6 +254,7 @@ type Baseline = {
   git: GitState | null
   initial: Inventory
   before: Map<string, Boundary | undefined>
+  unread: Map<string, Stats>
   pending: Set<string>
   budget: ReadBudget
 }
@@ -264,15 +265,33 @@ async function captureStart(workDir: string): Promise<Baseline | undefined> {
   if (scope.blocked) return
   const root = { ...await pinDirectory(await realpath(workDir)), scope }
   const git = await gitState(root)
-  const initial = await inventory(root, !!git)
+  if (git && git.dirty.size > MAX_ENTRIES) return
+  const initial = await inventory(root, git ? 'all' : 'overflow')
   const budget: ReadBudget = { remaining: MAX_BYTES }
   const before = new Map<string, Boundary | undefined>()
+  const unread = new Map<string, Stats>()
   for (const name of git ? git.dirty.keys() : initial.files) {
-    if (before.size >= MAX_FILES || budget.exhausted) break
+    if (budget.exhausted) return
+    if (before.size >= MAX_FILES) {
+      const version = initial.versions.get(nameKey(name))
+      if (version) {
+        unread.set(name, version)
+      } else {
+        const presence = initialPresence(initial, name)
+        if (presence === 'unknown') return
+        if (presence === 'absent') before.set(name, null)
+      }
+      continue
+    }
     before.set(name, await readRuntimeFile(root, name, budget))
   }
   await verifyDirectory(root)
-  return { root, git, initial, before, pending: new Set(), budget }
+  return { root, git, initial, before, unread, pending: new Set(), budget }
+}
+
+async function unchangedSinceStart(root: RuntimeRoot, name: string, version: Stats) {
+  const current = await lstat(join(root.path, name)).catch(() => null)
+  return current !== null && sameVersion(version, current)
 }
 
 async function capturePending(state: Baseline, input: unknown, signal: AbortSignal) {
@@ -289,13 +308,17 @@ async function capturePending(state: Baseline, input: unknown, signal: AbortSign
     const presence = initialPresence(initial, name)
     if (presence === 'unsafe') continue
     const bytes = await readRuntimeFile(root, name, budget)
+    const unreadVersion = state.unread.get(name)
+    if (unreadVersion) {
+      if (!(await unchangedSinceStart(root, name, unreadVersion))) continue
+      state.unread.delete(name)
+    }
     before.set(name, bytes !== undefined && presence === 'absent' ? null : bytes)
     const original = initial.versions.get(nameKey(name))
     if (bytes === undefined || !git || !original || git.dirty.has(name)) continue
     // An earlier command may already have edited this path. Retain the
     // pending bytes for ignored files, which have no Git baseline.
-    const current = await lstat(join(root.path, name)).catch(() => null)
-    if (current && sameVersion(original, current)) continue
+    if (await unchangedSinceStart(root, name, original)) continue
     const clean = await cleanGitBytes(root.path, git, name, original.size)
     if (clean) {
       budget.remaining += (bytes?.length ?? 0) - clean.length
@@ -310,7 +333,10 @@ async function captureEnd(state: Baseline, signal: AbortSignal) {
   if (state.budget.exhausted || !root.scope.current()) return
   await verifyDirectory(root)
   const candidates = new Set([...pending, ...before.keys()])
-  const discovered = git ? await changedInGit(root, git) : (await inventory(root, false)).files
+  for (const [name, version] of state.unread) {
+    if (signal.aborted || !(await unchangedSinceStart(root, name, version))) return
+  }
+  const discovered = git ? await changedInGit(root, git) : (await inventory(root, 'none')).files
   for (const name of discovered) candidates.add(name)
   const pairs = new Map<string, { start: Boundary; end: Boundary }>()
   const budget: ReadBudget = { remaining: MAX_BYTES }

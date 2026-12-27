@@ -1,4 +1,4 @@
-import { runtimeCatalog, serializeComposer, sessionTargets, type ComposerReference } from '../../core/composerReferences'
+import { runtimeCatalog, serializeComposer, sessionTargets } from '../../core/composerReferences'
 import { runtimeAllows, runtimeInputError, runtimeTarget } from '../../core/chatRuntime'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
@@ -21,7 +21,6 @@ import {
   persistedMessageId,
   validateMessageSize,
   visibleMessageText,
-  type ComposerAttachment,
 } from '../../core/chatComposer'
 import {
   acceptsRuntimeResponse,
@@ -30,7 +29,7 @@ import {
   runtimeChoices,
   runtimeMatches,
 } from '../../core/chatActions'
-import { clearPendingTask, peekPendingTask, pendingTaskDraft } from '../../core/pendingTask'
+import { clearPendingTask, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
 import { SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
 import { sessionHistory } from '../../core/historyCache'
 import { foregroundTransitions } from '../../core/appVisibility'
@@ -106,9 +105,9 @@ import {
   composerLifetime,
   parkedComposer,
   queuePauseReason,
+  saveComposerDraft,
   withdrawQueuedComposer,
   type ComposerQueueState,
-  type QueuedMessage,
   type QueueGate,
 } from '../../ui/chat/queue'
 import { MessageMenu, type MessageAction } from '../../ui/chat/MessageMenu'
@@ -142,6 +141,17 @@ type EditPreview = RewindPreview & {
   expectedContent: string
   submitted?: boolean
 }
+type TaskHandoff = {
+  task?: PendingTask
+  phase: 'initial' | 'history' | 'config' | 'done' | 'failed'
+  /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
+  edit?: EditPreview
+}
+
+function cancelFirstTask(value: TaskHandoff) {
+  if (!value.edit && value.phase !== 'done') value.phase = 'failed'
+}
+
 /** 离最新处（倒置列表的起点）不到这么远就算停在最新处。 */
 const LATEST_SLOP = 120
 
@@ -194,37 +204,35 @@ function ChatSession({
   const [draftOwner] = useState(() => composerLifetime(hostId))
   const deleted = useRef(false)
   const [initialTask] = useState(() => peekPendingTask(hostId, id))
-  const handoff = useRef<{
-    task: typeof initialTask
-    phase: 'initial' | 'config' | 'done' | 'failed'
-    /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
-    edit?: EditPreview
-  }>({
-    task: initialTask,
-    phase: 'initial',
+  const handoff = useRef<TaskHandoff>({ phase: 'initial' })
+  const [composer, setComposer] = useState<ComposerQueueState>(() => {
+    const initial = initialTask && pendingTaskDraft(initialTask)
+    const parked = initialTask ? undefined : parkedComposer(draftKey)
+    return {
+      draft: initial?.text ?? drafts.get(draftKey) ?? '',
+      attachments: initialTask?.attachments ?? parked?.attachments ?? [],
+      references: initialTask?.references ?? parked?.references ?? [],
+      team: initial?.team ?? parked?.team ?? false,
+      queue: [],
+    }
   })
-  // 新任务移交的内容可能带团队标记：输入框只显示用户的话，团队开关替代标记。
-  const [initialDraft] = useState(() => (initialTask ? pendingTaskDraft(initialTask) : null))
-  const [draft, setDraft] = useState(initialDraft?.text ?? drafts.get(draftKey) ?? '')
-  // 上次离开时排队消息里的材料和团队开关（文字已经在草稿里）。
-  const [parked] = useState(() => (initialTask ? undefined : parkedComposer(draftKey)))
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>(
-    initialTask?.attachments ?? parked?.attachments ?? []
-  )
-  const [references, setReferences] = useState<ComposerReference[]>(initialTask?.references ?? parked?.references ?? [])
-  const [team, setTeam] = useState(initialDraft?.team ?? parked?.team ?? false)
-  // 运行中追加的消息先在手机上排队，这一轮结束后按顺序发出。
-  const [queue, setQueue] = useState<QueuedMessage[]>([])
+  const { draft, attachments, references = [], team, queue } = composer
   const queueSeq = useRef(0)
-  const leaving = useRef<ComposerQueueState>({ queue, draft, attachments, team, references })
+  const leaving = useRef(composer)
+  const firstDelivery = useRef<{
+    id: string
+    submitted: ComposerQueueState
+    restored: boolean
+  } | undefined>(undefined)
   const focused = useRef(false)
   // 在模型弹层里选过的模型：用它的显示名和上下文大小，其余时候只有模型 id。
   const [chosenModel, setChosenModel] = useState<Model | null>(null)
   const [loaded, setState] = useState<ChatState & { owner?: ApiClient; taskNotifications?: unknown[] }>(() => createChatState(id))
   const state = loaded.owner && loaded.owner !== client ? createChatState(id) : loaded
   const [connection, setConnection] = useState<ConnectionState>('connecting')
-  // 真正和电脑对齐（读过历史）的次数：续传、换路接回不变，分支和检查点只跟它重读。
+  // 续传、换路接回不重读历史和检查点。
   const [syncEpoch, setSyncEpoch] = useState(0)
+  const [workbench, setWorkbench] = useState<{ client: ApiClient; epoch: number }>()
   // 连着失败的建连次数：两次就不再等满十秒才提示。
   const [failures, setFailures] = useState(0)
   const [session, setSession] = useState<Session | null>(null)
@@ -284,6 +292,46 @@ function ChatSession({
   const notificationSeen = useRef(new Set<string>())
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const mounted = useRef(true)
+  const replaceComposer = useCallback((next: ComposerQueueState) => {
+    firstDelivery.current = undefined
+    leaving.current = next
+    if (mounted.current) setComposer(next)
+  }, [])
+  function changeDraft(changes: Partial<ComposerQueueState>) {
+    if (!mounted.current || draftOwner.aborted || deleted.current) return
+    cancelFirstTask(handoff.current)
+    const next = { ...leaving.current, ...changes }
+    replaceComposer(next)
+    saveComposerDraft(draftKey, next, drafts)
+  }
+  function clearDraft(nextQueue = leaving.current.queue) {
+    changeDraft({ draft: '', attachments: [], references: [], team: false, queue: nextQueue })
+  }
+  const checkFirstDelivery = useEffectEvent((value: ChatState) => {
+    const receipt = firstDelivery.current
+    if (!receipt) return
+    const item = value.items.findLast(item => item.id === receipt.id)
+    if (item?.pending) return
+    if (item?.delivery === 'uncertain') {
+      if (!receipt.restored) {
+        changeDraft(receipt.submitted)
+        firstDelivery.current = { ...receipt, restored: true }
+      }
+      return
+    }
+    firstDelivery.current = undefined
+    if (receipt.restored && item?.delivery === 'confirmed') clearDraft()
+  })
+  useEffect(() => {
+    if (!initialTask || draftOwner.aborted || deleted.current) return
+    if (takePendingTask(hostId, id, initialTask)) {
+      handoff.current.task = initialTask
+      saveComposerDraft(draftKey, leaving.current, drafts)
+    }
+  }, [initialTask, draftOwner, hostId, id, draftKey, drafts])
+  useEffect(() => {
+    if (connectionError) cancelFirstTask(handoff.current)
+  }, [connectionError])
   useEffect(() => {
     mounted.current = true
     return () => {
@@ -326,8 +374,10 @@ function ChatSession({
       onSummary: (value) => {
         if (alive) setSession(value)
       },
-      onConnectionError: (message) => {
-        if (alive) setRecoveryError(message)
+      onConnectionError: (message, summaryFailed) => {
+        if (!alive) return
+        if (summaryFailed) cancelFirstTask(handoff.current)
+        setRecoveryError(message)
       },
       onBusinessError: (value) => {
         if (alive) setError(value.message)
@@ -350,6 +400,8 @@ function ChatSession({
           : (link?.socketFactory ?? nativeSocketFactory)(options),
       onState: (value) => {
         if (alive) {
+          checkFirstDelivery(value)
+          if (value.error) cancelFirstTask(handoff.current)
           setState({ ...value, owner: client, taskNotifications: channel.historyPage?.taskNotifications })
           setSubmission(previous => {
             if (!previous || !value.permissions.some(p => p.requestId === previous.requestId)) return undefined
@@ -369,12 +421,14 @@ function ChatSession({
           setFailures(channel.failures)
           // 重新连上后，之前因为断线没翻成的可以再自动翻。
           if (value === 'ready') {
+            setWorkbench(previous => ({ client, epoch: (previous?.epoch ?? 0) + 1 }))
             olderFailedRef.current = false
             setOlderFailed(false)
           }
           recovery.onConnection(value)
-          if (value !== 'ready' && value !== 'syncing' && handoff.current.phase === 'config')
-            handoff.current.phase = 'failed'
+          if (value === 'reconnecting' && handoff.current.phase === 'history' && channel.failures === 1) return
+          if (value !== 'ready' && value !== 'syncing' && value !== 'connecting')
+            cancelFirstTask(handoff.current)
         }
       },
       onError: (value) => {
@@ -383,22 +437,27 @@ function ChatSession({
             setSheetError('回退后同步失败，修改内容未发送。请复制保存后核对会话。')
           }
           const waitingForHistory = handoff.current.phase === 'initial' && !handoff.current.edit &&
-            value instanceof ApiError && value.code === 'HISTORY_UNAVAILABLE'
-          if (!waitingForHistory) handoff.current.phase = 'failed'
+            connectionRef.current === 'connecting' && value instanceof ApiError && value.code === 'HISTORY_UNAVAILABLE'
+          handoff.current.phase = waitingForHistory ? 'history' : 'failed'
           recovery.onTransportError(value)
         }
       },
     })
     transport.current = channel
-    recovery.start()
-    channel.start()
     const transition = foregroundTransitions(AppState.currentState)
     let hiddenAt = AppState.currentState === 'background' ? Date.now() : undefined
+    if (hiddenAt === undefined) recovery.start()
+    else cancelFirstTask(handoff.current)
+    channel.start(hiddenAt !== undefined)
     const listener = AppState.addEventListener('change', (value) => {
+      if (!alive) return
       const change = transition(value)
-      if (change === 'left') hiddenAt = Date.now()
-      if (!alive || change !== 'returned') return
-      // 离开多久都先探活；连接还活着就接着用，不拆掉重来。
+      if (change === 'left') {
+        cancelFirstTask(handoff.current)
+        hiddenAt = Date.now()
+        channel.pause()
+      }
+      if (change !== 'returned') return
       channel.resume(hiddenAt)
       hiddenAt = undefined
     })
@@ -412,10 +471,14 @@ function ChatSession({
     })
     // 换了网络：不等心跳漏掉，马上探一次。
     const stopNetwork = watchDeviceNetwork(() => {
-      if (alive && hiddenAt === undefined) channel.resume()
+      if (!alive || hiddenAt !== undefined) return
+      cancelFirstTask(handoff.current)
+      channel.resume(undefined, true)
     })
     return () => {
       alive = false
+      if (mounted.current) cancelFirstTask(handoff.current)
+      firstDelivery.current = undefined
       recovery.dispose()
       listener.remove()
       stopNetwork()
@@ -426,27 +489,32 @@ function ChatSession({
   }, [client, credential, hostId, id, revision])
 
   const ready = connection === 'ready'
+  const workbenchClient = ready && workbench?.client === client ? client : null
+  const workbenchEpoch = workbench?.epoch ?? 0
+  const browserAvailable = !!workbenchClient && state.browserTabs !== undefined && (!local || state.browserTabs.length > 0)
   const agy = state.antigravity
   const target = runtimeTarget(state)
   const [discovery, setDiscovery] = useState<{
     client: ApiClient
+    epoch: number
     owner: ChatState['runtimeCommands']
     commands: NonNullable<ChatState['runtimeCommands']>
   }>()
   const commandOwner = agy?.needsCommands ? state.runtimeCommands : undefined
   useEffect(() => {
-    if (!ready || !client || !commandOwner) return
+    if (!workbenchClient || !commandOwner) return
     const controller = new AbortController()
-    client.get<{ commands: ChatState['runtimeCommands'] }>(sessionPath(id) + '/slash-commands', { signal: controller.signal })
+    workbenchClient.get<{ commands: ChatState['runtimeCommands'] }>(sessionPath(id) + '/slash-commands', { signal: controller.signal })
       .then(({ commands }) => {
         if (!controller.signal.aborted && Array.isArray(commands) &&
             transport.current?.state.runtimeCommands === commandOwner)
-          setDiscovery({ client, owner: commandOwner, commands: runtimeCatalog(commands) })
+          setDiscovery({ client: workbenchClient, epoch: workbenchEpoch, owner: commandOwner, commands: runtimeCatalog(commands) })
       })
       .catch(() => {}) // Keep the runtime's empty catalog until the next snapshot.
     return () => controller.abort()
-  }, [ready, client, id, commandOwner])
-  const runtimeCommands = commandOwner && discovery?.client === client && discovery.owner === commandOwner
+  }, [workbenchClient, workbenchEpoch, id, commandOwner])
+  const runtimeCommands = commandOwner && discovery?.client === workbenchClient &&
+    discovery.epoch === workbenchEpoch && discovery.owner === commandOwner
     ? discovery.commands : state.runtimeCommands
   const connectionNotice = useConnectionNotice(connection, failures)
   const busy =
@@ -485,11 +553,15 @@ function ChatSession({
     deliveryUncertain: lastUser?.delivery === 'uncertain',
   }
   const queuePaused = queue.length ? queuePauseReason(queueGate) : ''
+  function removeQueued(itemId: string) {
+    const current = leaving.current
+    replaceComposer({ ...current, queue: current.queue.filter(item => item.id !== itemId) })
+  }
   const flushQueue = useEffectEvent(() => {
     const next = queue[0]
     if (!next || next.target !== target || !canFlushQueue(queueGate, focused.current)) return
     if (dispatch(next.message, () => {})) {
-      setQueue((items) => items.filter((item) => item.id !== next.id))
+      removeQueued(next.id)
       showLatest()
     }
   })
@@ -513,36 +585,23 @@ function ChatSession({
     state.error,
     lastUser?.delivery,
   ])
-  useEffect(() => {
-    leaving.current = { queue, draft, attachments, team, references }
-  }, [queue, draft, attachments, team, references])
-  useEffect(() => {
-    clearParkedComposer(draftKey)
-  }, [draftKey])
   const restoreQueue = useCallback((current: ComposerQueueState, ids?: string[]) => {
     if (draftOwner.aborted || deleted.current) return
     const restored = withdrawQueuedComposer(draftKey, current, drafts, ids)
-    // 先同步 ref 和内存草稿，停止后紧接着离开也不会丢稿或重复归还附件。
-    leaving.current = restored
-    if (restored !== current && mounted.current) {
-      setQueue(restored.queue)
-      setDraft(restored.draft)
-      setAttachments(restored.attachments)
-      setTeam(restored.team)
-      setReferences(restored.references ?? [])
-    }
-  }, [draftKey, drafts, draftOwner])
+    if (restored !== current) replaceComposer(restored)
+  }, [draftKey, drafts, draftOwner, replaceComposer])
   useEffect(() => {
     if (!queue.some(item => item.target !== target)) return
-    restoreQueue({ queue, draft, attachments, team, references })
+    restoreQueue(leaving.current)
     queueMicrotask(() => setNotice('会话运行环境已变化，排队消息已退回输入框。'))
-  }, [target, queue, draft, attachments, team, references, restoreQueue])
+  }, [target, queue, restoreQueue])
   useFocusEffect(
     useCallback(() => {
       focused.current = true
       return () => {
         // push 工作区等页面时聊天仍挂载；失焦即停止自动续发并退回输入框。
         focused.current = false
+        if (mounted.current) cancelFirstTask(handoff.current)
         restoreQueue(leaving.current)
       }
     }, [restoreQueue])
@@ -551,7 +610,7 @@ function ChatSession({
     const item = queue.find((value) => value.id === itemId)
     if (!item || item.target !== target || !ready || state.turnActive || waitingForDecision || pendingUser) return
     if (dispatch(item.message)) {
-      setQueue((items) => items.filter((value) => value.id !== itemId))
+      removeQueued(itemId)
       showLatest()
     }
   }
@@ -574,20 +633,19 @@ function ChatSession({
       },
     } : undefined
     if (channel.steer(item.message, guide)) {
-      leaving.current = { ...leaving.current, queue: leaving.current.queue.filter(entry => entry !== item) }
-      setQueue((items) => items.filter((value) => value.id !== itemId))
+      removeQueued(itemId)
       showLatest()
       return
     }
     if (!guide && !state.turnActive && dispatch(item.message)) {
-      setQueue((items) => items.filter((value) => value.id !== itemId))
+      removeQueued(itemId)
       showLatest()
       return
     }
     showNotice('现在还不能引导，等上一条确认或当前决定处理完再试。', true)
   }
   function withdrawQueued(ids?: string[]) {
-    restoreQueue({ queue, draft, attachments, team, references }, ids)
+    restoreQueue(leaving.current, ids)
   }
   const runtime = agy
     ? { providerId: null, modelId: state.runtimeModelId ?? 'Antigravity', effortLevel: agy.configuration?.effort?.current }
@@ -676,7 +734,9 @@ function ChatSession({
     (teamPlan.plan?.state === 'launching' || teamPlan.plan?.state === 'running') &&
     !teamMembersAllStopped(activity.team)
 
-  const { branch, git, reload: reloadGit } = useChatGit({ client: local ? null : client, sessionId: id, syncEpoch, details: panel === 'git' })
+  const { branch, git, reload: reloadGit } = useChatGit({
+    client: local ? null : workbenchClient, sessionId: id, syncEpoch: workbenchEpoch, details: panel === 'git',
+  })
   const projectLabel = local && phoneProject && session?.workDir === phoneProject ? '默认项目' : sessionSubtitle(session, branch)
 
   // 本轮改动卡和菜单里的文件数都来自最新一轮检查点；运行中不读，一轮结束或重新对齐后再读。
@@ -725,7 +785,8 @@ function ChatSession({
       client !== edit.client || session.id !== id ||
       state.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId)
     )
-    if (busy || workspaceMissing || staleEdit || (agy && !edit)) {
+    if (busy || workspaceMissing || staleEdit ||
+        (!edit && (agy || session.id !== id || client?.host.id !== hostId || queueGate.deliveryUncertain))) {
       value.phase = 'failed'
       if (edit) setSheetError('会话或回退目标已变化，修改内容未发送。请复制保存后核对会话。')
       else setNotice('首条任务留在输入框里了，确认会话状态后再发送。')
@@ -759,12 +820,11 @@ function ChatSession({
         setRewindPreview(null)
         return
       }
-      clearPendingTask(hostId, id)
-      setTeam(false)
-      setDraft('')
-      setReferences([])
-      setAttachments([])
-      drafts.delete(draftKey)
+      const pending = transport.current.state.items.at(-1)
+      const submitted = leaving.current
+      clearDraft()
+      if (pending?.type === 'user' && pending.pending)
+        firstDelivery.current = { id: pending.id, submitted, restored: false }
     } catch (e) {
       value.phase = 'failed'
       if (edit) setSheetError(errorText(e))
@@ -961,7 +1021,8 @@ function ChatSession({
 
   /** Returns true when the draft was sent or queued (and is being cleared). */
   function submit(): boolean {
-    if (workspaceMissing || draftOwner.aborted || deleted.current) return false
+    if (!mounted.current || workspaceMissing || draftOwner.aborted || deleted.current || leaving.current !== composer) return false
+    cancelFirstTask(handoff.current)
     try {
       if (agy && (references.length || team)) throw new Error('请移除引用和团队选项，再发送给 Antigravity。')
       const message = buildComposerMessage(serializeComposer(draft, references), attachments, team, sessionTargets(references, hostId, id))
@@ -970,8 +1031,8 @@ function ChatSession({
       validateMessageSize(message, host?.auth ?? 'lan')
       if (busy) {
         if (approval) return false
-        setQueue((items) => [
-          ...items,
+        clearDraft([
+          ...queue,
           {
             id: `queued-${++queueSeq.current}`,
             target,
@@ -982,22 +1043,11 @@ function ChatSession({
             message,
           },
         ])
-        setDraft('')
-        setReferences([])
-        setAttachments([])
-        setTeam(false)
-        drafts.delete(draftKey)
         setError('')
         return true
       }
       if (dispatch(message)) {
-        setDraft('')
-        setReferences([])
-        setAttachments([])
-        setTeam(false)
-        drafts.delete(draftKey)
-        clearPendingTask(hostId, id)
-        handoff.current.phase = 'done'
+        clearDraft()
         showLatest()
         setNotice('')
         setError('')
@@ -1273,7 +1323,10 @@ function ChatSession({
 
   // 连接问题只在这一处说明并给出重试；导航栏副标题只显示状态。
   // 回到前台、切网这类短暂断线通常自己就恢复了，过一会儿还没好才提示。
-  const reconnect = () => transport.current?.reconnect()
+  const reconnect = () => {
+    cancelFirstTask(handoff.current)
+    transport.current?.reconnect()
+  }
   const connectionProblem: {
     tone: 'attention' | 'error'
     text: string
@@ -1478,7 +1531,7 @@ function ChatSession({
       onPress: () => openFiles('changed'),
     },
     { key: 'files', label: '文件', icon: 'folder', onPress: () => openFiles('all') },
-    ...(!local || state.browserTabs?.length ? [{
+    ...(browserAvailable ? [{
       key: 'browser', label: '浏览器实况与回放', icon: 'globe' as const,
       count: liveTabs?.length || undefined, onPress: () => openPanel('browser'),
     }] : []),
@@ -1772,34 +1825,31 @@ function ChatSession({
           <ChatComposer
             runtimeCommands={runtimeCommands}
             runtimeImage={agy?.image}
-            onBrowser={!local || state.browserTabs?.length ? () => openPanel('browser') : undefined}
+            onBrowser={browserAvailable ? () => openPanel('browser') : undefined}
             client={client}
+            catalogEpoch={workbenchEpoch}
             sessionId={id}
             workDir={session?.workDir ?? undefined}
             runtime={runtime}
             references={references}
-            onReferences={setReferences}
+            onReferences={(value) => changeDraft({ references: value })}
             draft={draft}
-            onDraft={(value) => {
-              if (draftOwner.aborted || deleted.current) return
-              setDraft(value)
-              drafts.set(draftKey, value)
-            }}
+            onDraft={(value) => changeDraft({ draft: value })}
             attachments={attachments}
             onAttachments={(value) => {
               // 换了材料，之前关于材料的错误就过时了。
-              setAttachments(value)
+              changeDraft({ attachments: value })
               setError('')
             }}
             team={team}
-            onTeam={setTeam}
+            onTeam={(value) => changeDraft({ team: value })}
             computer={computer}
             lean={lean}
             empty={!hasItems}
             busy={busy}
             background={teamWorking}
             queueing={busy}
-            disabled={!ready || state.configPending || workspaceMissing || working || agy?.state === 'resume'}
+            disabled={!workbenchClient || state.configPending || workspaceMissing || working || agy?.state === 'resume'}
             run={runCapsule({
               mode: permissionMode,
               model: runtime ? modelLabel : local ? '默认' : undefined,
@@ -1860,22 +1910,23 @@ function ChatSession({
           </>
         }
       />
-      {panel === 'git' ? (
-        <GitSheet client={client} sessionId={id} git={client ? git : { state: 'error' }} reload={reloadGit} onClose={closePanel} />
+      {!local && panel === 'git' ? (
+        <GitSheet client={workbenchClient} sessionId={id} git={git} reload={reloadGit} onClose={closePanel} />
       ) : null}
       {panel === 'team' ? (
         <TeamControlSheet key={JSON.stringify([teamPlan.plan?.incarnationId, teamPlan.plan?.planId, teamPlan.plan?.revision, teamPlan.control?.revision])}
           team={teamPlan} ready={ready} onClose={closePanel} />
       ) : null}
       {panel === 'browser' ? (
-        <BrowserSheet client={client} tabs={state.browserTabs} ready={ready} initialKey={browserSelection} onClose={closePanel}
+        <BrowserSheet client={client} tabs={state.browserTabs} ready={!!workbenchClient} syncEpoch={workbenchEpoch}
+          initialKey={browserSelection} onClose={closePanel}
           onSync={reconnect} onStop={() => openPanel('stop')} />
       ) : null}
       {panel === 'workflows' ? (
         <WorkflowSheet
-          client={client}
+          client={workbenchClient}
           sessionId={id}
-          syncEpoch={syncEpoch}
+          syncEpoch={workbenchEpoch}
           backgroundKey={backgroundKey}
           runs={state.workflowRuns}
           notifications={loaded.owner === client ? loaded.taskNotifications : undefined}

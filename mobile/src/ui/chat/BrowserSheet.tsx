@@ -193,7 +193,7 @@ function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, on
                   onPress={() => void viewer.current?.control('cancel', current.revision)}
                 />
               ) : null}
-              <Button variant="danger" title="停止整个任务…" onPress={onStop} />
+              {view.canControl ? <Button variant="danger" title="停止整个任务…" onPress={onStop} /> : null}
             </>
           ) : (
             <View style={{ gap: 8 }}>
@@ -222,11 +222,12 @@ function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, on
   )
 }
 
-export function BrowserSheet({ client, tabs, ready, initialKey, onClose, onStop, onSync }: {
+export function BrowserSheet({ client, tabs, ready, syncEpoch, initialKey, onClose, onStop, onSync }: {
   client?: ApiClient | null
   tabs?: BrowserTab[]
   initialKey?: string
   ready: boolean
+  syncEpoch?: number
   onClose(): void
   onStop(): void
   onSync(): void
@@ -265,7 +266,7 @@ export function BrowserSheet({ client, tabs, ready, initialKey, onClose, onStop,
         <Callout>等待重新连接到当前电脑…</Callout>
       ) : !active || !focused ? null : tab && current ? (
         <BrowserScreen
-          key={JSON.stringify([current.key, replay, revision])}
+          key={JSON.stringify([current.key, replay, revision, syncEpoch])}
           client={client} tab={tab} replay={replay}
           endedLive={!current.replay && tab.state === 'closed'}
           onReplay={value => setSelected({ ...current, replay: value })}

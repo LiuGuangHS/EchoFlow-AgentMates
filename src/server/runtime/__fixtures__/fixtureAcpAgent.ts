@@ -479,6 +479,7 @@ app.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
       await send('review complete')
       return { stopReason: 'end_turn' as const }
     }
+    case 'question-hold':
     case 'question': {
       const result = await ctx.client.request(CLIENT_METHODS.elicitation_create, {
         sessionId, mode: 'form', message: 'Choose a target',
@@ -494,6 +495,7 @@ app.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
       })
       record('elicitation/result', result)
       await send('question ' + result.action)
+      if (text === 'question-hold') await new Promise<void>(resolve => { cancelCurrentTurn = resolve })
       return { stopReason: 'end_turn' as const }
     }
 

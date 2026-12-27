@@ -26,32 +26,19 @@ export async function flushDingTalkAiCard(
   if (!fullText.trim()) return
 
   const cardPromise = delivery.getOrCreateCard()
+  if (isComplete) resetDingTalkStreamingState(state, chatId)
   const card = cardPromise ? await cardPromise : null
-  if (!card) {
-    if (isComplete) {
-      await delivery.sendText(fullText)
-      // Terminal markdown delivery consumes the same state as a finished card.
-      // Otherwise finishAndReset will finalize this text a second time.
-      resetDingTalkStreamingState(state, chatId)
-    }
-    return
-  }
-
-  try {
-    if (isComplete) {
-      await delivery.aiCards.finish(card, fullText)
-      resetDingTalkStreamingState(state, chatId)
-    } else {
-      await delivery.aiCards.stream(card, `${fullText} ▍`, false)
-    }
-  } catch (err) {
-    console.warn('[DingTalk][AICard] stream failed, falling back to markdown:', err instanceof Error ? err.message : err)
-    state.streamingCards.delete(chatId)
-    if (isComplete) {
-      await delivery.sendText(fullText)
-      resetDingTalkStreamingState(state, chatId)
+  if (card) {
+    try {
+      if (isComplete) await delivery.aiCards.finish(card, fullText)
+      else await delivery.aiCards.stream(card, `${fullText} ▍`, false)
+      return
+    } catch (err) {
+      console.warn('[DingTalk][AICard] stream failed, falling back to markdown:', err instanceof Error ? err.message : err)
+      if (state.streamingCards.get(chatId) === cardPromise) state.streamingCards.delete(chatId)
     }
   }
+  if (isComplete) await delivery.sendText(fullText)
 }
 
 export function resetDingTalkStreamingState(
@@ -68,9 +55,11 @@ export async function finishAndResetDingTalkStreamingState(
   state: DingTalkStreamingState,
   chatId: string,
 ): Promise<void> {
-  await state.aiCardBuffers.get(chatId)?.complete()
+  const buffer = state.aiCardBuffers.get(chatId)
+  await buffer?.complete()
+  if (state.aiCardBuffers.get(chatId) !== buffer) return
   if (state.finalize && (state.streamingCards.has(chatId) || state.streamingCardText.has(chatId))) {
     await state.finalize()
   }
-  resetDingTalkStreamingState(state, chatId)
+  if (state.aiCardBuffers.get(chatId) === buffer) resetDingTalkStreamingState(state, chatId)
 }

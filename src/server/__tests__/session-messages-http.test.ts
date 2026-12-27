@@ -252,6 +252,38 @@ describe('session messages HTTP surface', () => {
     expect(body.page.nextCursor).toBeNull()
   })
 
+  it('batches full-history continuations without widening normal pages or mixing revisions', async () => {
+    const sessionId = crypto.randomUUID()
+    const file = path.join(tmpDir, 'projects', '-tmp-http-invariant', `${sessionId}.jsonl`)
+    const records = Array.from({ length: 1450 }, (_, index) => ({
+      type: 'user', uuid: `row-${index}`, timestamp: new Date(1700000000000 + index * 1000).toISOString(),
+      message: { role: 'user', content: `question ${index}` },
+    }))
+    await writeJsonl(file, records)
+    const endpoint = `/api/sessions/${sessionId}/messages`
+    const read = async (query: string) => {
+      const response = await api('GET', endpoint + query)
+      expect(response.status).toBe(200)
+      return await response.json() as { messages: { id: string }[]; page: { nextCursor: string | null; sourceVersion: string } }
+    }
+    const first = await read('')
+    const query = `?cursor=${encodeURIComponent(first.page.nextCursor!)}`
+    const normal = await read(query)
+    const batch = await read(query + '&batch=1')
+    expect(first.messages).toHaveLength(200)
+    expect(normal.messages).toHaveLength(200)
+    expect(batch.messages).toHaveLength(1000)
+    expect(batch.page.sourceVersion).toBe(first.page.sourceVersion)
+    const last = await read(`?batch=1&cursor=${encodeURIComponent(batch.page.nextCursor!)}`)
+    expect(last.page.nextCursor).toBeNull()
+    expect([...last.messages, ...batch.messages, ...first.messages].map(row => row.id)).toEqual(records.map(row => row.uuid))
+    for (const invalid of ['?batch=1', query + '&batch=5000', query + '&media=ref&batch=1', query + '&mode=full&batch=1']) {
+      expect((await api('GET', endpoint + invalid)).status).toBe(400)
+    }
+    await fs.truncate(file, 0)
+    expect((await api('GET', endpoint + query + '&batch=1')).status).toBe(409)
+  })
+
   it('adds only a tail cursor to the paged response, and nothing to mode=full', async () => {
     const sessionId = await seedSessionWithSubagent()
     const paged = await (await api('GET', `/api/sessions/${sessionId}/messages`)).json() as { page: Record<string, unknown> }

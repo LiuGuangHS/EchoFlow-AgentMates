@@ -45,10 +45,11 @@ export function TeamPlanCard({
     )
   }
   const failed = surface === 'failed'
+  const retryEnd = plan.pendingEnd !== undefined
   // 启动失败的原因具体到成员和退出码，要给人看；中断的原因是固定说法，标题已经讲清楚。
   const detail = failed ? plan.launch?.error : undefined
   const end = () =>
-    Alert.alert('结束这个团队？', '会停掉所有成员并删除团队，成员的对话记录会保留。', [
+    Alert.alert(retryEnd ? '继续结束这个团队？' : '结束这个团队？', '会停掉所有成员并删除团队，成员的对话记录会保留。', [
       { text: '再想想', style: 'cancel' },
       { text: '结束团队', style: 'destructive', onPress: () => void team.act('end') },
     ])
@@ -91,7 +92,7 @@ export function TeamPlanCard({
             </>
           ) : (
             <Button
-              title="结束团队"
+              title={retryEnd ? '重试结束团队' : '结束团队'}
               size="sm"
               variant="danger"
               pill

@@ -29,11 +29,26 @@ export type SessionDelegationInput = {
     userInstruction?: SessionUserInstruction
   }>
 }
+export type DelegationWorktree = {
+  path: string
+  branch: string | null
+  available: boolean
+  revision?: string
+  reason?: 'locked' | 'occupied' | 'dirty' | 'unavailable'
+}
+
+export type WorktreeSelection = {
+  worktreePath?: string | null
+  worktreeRevision?: string
+}
+
 export type SessionDelegationEntry = {
   id: string
   title?: string
   prompt: string
   workDir?: string
+  worktreePath?: string
+  worktreeRevision?: string
   runtime?: SessionRuntimeSelection
   error?: string
   sessionId?: string

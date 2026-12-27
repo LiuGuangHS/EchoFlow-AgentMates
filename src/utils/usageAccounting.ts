@@ -2,6 +2,8 @@ import type { z } from 'zod/v4'
 import type { ModelUsageSchema } from '../entrypoints/sdk/coreSchemas.js'
 import {
   COST_FABLE_51,
+  COST_FABLE_52,
+  COST_FABLE_52_FAST,
   COST_HAIKU_35,
   COST_HAIKU_45,
   COST_HAIKU_55,
@@ -125,6 +127,7 @@ const MODEL_TIERS: ReadonlyArray<readonly [prefix: string, costs: ModelCosts]> =
   ['claude-opus-4', COST_TIER_15_75],
   ['claude-fable-5', COST_TIER_10_50],
   ['claude-fable-5-1', COST_FABLE_51],
+  ['claude-fable-5-2', COST_FABLE_52],
   ['claude-mythos-5', COST_TIER_10_50],
   ['claude-sonnet-5-5', COST_TIER_2_10],
   ['claude-sonnet-5', COST_TIER_2_10],
@@ -146,6 +149,7 @@ const FAST_MODE_TIERS: ReadonlyArray<readonly [prefix: string, costs: ModelCosts
   ['claude-opus-5', COST_TIER_10_50],
   ['claude-opus-4-8', COST_TIER_10_50],
   ['claude-opus-4-7', COST_TIER_30_150],
+  ['claude-fable-5-2', COST_FABLE_52_FAST],
 ]
 
 /**
@@ -153,11 +157,13 @@ const FAST_MODE_TIERS: ReadonlyArray<readonly [prefix: string, costs: ModelCosts
  * model id: `claude-opus-4-8-20260101`, `claude-opus-4-8-r`, `anthropic/claude-sonnet-5`.
  */
 function normalizeModelId(model: string): string {
-  const trimmed = model.trim().toLowerCase()
+  const trimmed = model.trim().toLowerCase().replace(/\[1m\]$/, '')
   if (!trimmed) return ''
-  const withoutVendor = trimmed.slice(trimmed.lastIndexOf('/') + 1)
-  return withoutVendor
-    .replace(/-\d{8}$/, '')
+  return trimmed.slice(trimmed.lastIndexOf('/') + 1)
+    .replace(/^(?:(?:global|us|eu|apac|jp|au)\.)?anthropic\./, '')
+    .replace(/^(claude-[a-z]+-\d+)\.(\d+)\b/, '$1-$2')
+    .replace(/-v\d+(?::\d+)?$/, '')
+    .replace(/[-@]\d{8}$/, '')
     .replace(/-(r|thinking|latest)$/, '')
 }
 

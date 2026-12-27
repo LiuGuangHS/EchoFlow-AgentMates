@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { EchoFlowApiError, type EchoFlowApiService } from './echoflowApiService.js'
+import { EchoFlowApiError, EchoFlowApiService } from './echoflowApiService.js'
 import { EchoFlowMainFreeService } from './echoFlowMainFreeService.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { EchoFlowMainFreeSourceSchema, ProvidersIndexSchema } from '../types/provider.js'
@@ -37,24 +37,31 @@ function attestKey(lifetimeMs = 7 * 24 * 60 * 60_000) {
 
 function createService(options: {
   attestStatus?: number
+  waitForAttest?: () => Promise<void>
+  waitForRevoke?: () => Promise<void>
   tokenId?: string
   tokenKey?: string
 } = {}) {
-  const session = { kind: 'session' as const, userId: '851842', cookie: 'session=live' }
+  let credential = new AbortController()
   const requests: { pathname: string; method: string }[] = []
   const account = {
-    userId: session.userId, live: true,
+    userId: '851842', live: true,
     tokens: [{ id: options.tokenId ?? '9', name: 'primary', keyPreview: 'sk-••••test', status: 'enabled' }],
   }
   const accounts = {
-    liveSessionCredential: mock(() => session),
+    accountVersion: () => ({ signal: credential.signal, pending: false }),
+    liveSessionCredential: mock(() => account.live ? { kind: 'session', userId: account.userId, cookie: 'session=live' } : null),
     requestWithSession: mock(async (pathname: string, init: { method?: string }) => {
       requests.push({ pathname, method: init.method ?? 'GET' })
-      if (init.method === 'DELETE') return { status: 200, data: { success: true } }
+      if (init.method === 'DELETE') {
+        await options.waitForRevoke?.()
+        return { status: 200, data: { success: true } }
+      }
+      await options.waitForAttest?.()
       if (options.attestStatus && options.attestStatus !== 200) {
         throw new EchoFlowApiError('service_unavailable', options.attestStatus, 'station response')
       }
-      return { status: 200, data: { success: true, data: { key: attestKey() } } }
+      return { status: 200, data: { success: true, data: { key: attestKey() + requests.length } } }
     }),
     getAccount: mock(async () => account),
     selectAccountToken: mock(async (_endpoint: string, id: string) => ({
@@ -62,7 +69,13 @@ function createService(options: {
     })),
     createAccountToken: mock(async () => account),
   } as unknown as EchoFlowApiService
-  return { service: new EchoFlowMainFreeService(accounts), accounts, requests }
+  function login(userId: string, live = true) {
+    credential.abort(new EchoFlowApiError('token_invalid'))
+    credential = new AbortController()
+    account.userId = userId
+    account.live = live
+  }
+  return { service: new EchoFlowMainFreeService(accounts), accounts, requests, login }
 }
 
 function stubDelivery(models: string[], delivery?: { chatModels?: string[]; intentChatModels?: string[] }) {
@@ -173,6 +186,52 @@ describe('main free-tier service', () => {
     expect(JSON.parse(raw)).not.toHaveProperty('attest')
   })
 
+  test.each(['other', '851842'])('a delayed revoke cannot remove a replacement device credential for %s', async userId => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { service, login } = createService({
+      waitForRevoke: () => {
+        started.resolve()
+        return release.promise
+      },
+    })
+    await service.ensureAttest()
+    const pending = service.revoke()
+    await started.promise
+    try {
+      login(userId)
+      await service.ensureAttest(true)
+    } finally {
+      release.resolve()
+      await pending
+    }
+    expect(await service.hasLocalCredential(userId)).toBe(true)
+  })
+
+  test('a cold logout cannot issue another device credential while revocation is pending', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { service, accounts, requests } = createService({
+      waitForRevoke: () => {
+        started.resolve()
+        return release.promise
+      },
+    })
+    await service.ensureAttest()
+    const restored = new EchoFlowMainFreeService(accounts)
+    const pending = restored.revoke()
+    await started.promise
+    try {
+      stubDelivery(['previous'])
+      expect(await restored.status()).toMatchObject({ ready: false, freeModels: [] })
+    } finally {
+      release.resolve()
+      await pending
+    }
+    expect(requests.filter(request => request.method === 'POST')).toHaveLength(1)
+    expect(await restored.hasLocalCredential()).toBe(false)
+  })
+
   test('records the complete free model catalog on the configured provider', async () => {
     stubDelivery(['model-free-a', 'model-free-b'], { chatModels: ['model-free-b'] })
     const { service } = createService()
@@ -213,14 +272,14 @@ describe('main free-tier stored provider shape', () => {
 })
 
 describe('free-tier status cache and stale fallback', () => {
-  function stubStatusSequence(handlers: Array<() => Response | Promise<Response>>) {
+  function stubStatusSequence(handlers: Array<() => Response | Promise<Response>>, model = 'model-free-a') {
     let idx = 0
     let deliveryCalls = 0
     globalThis.fetch = mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith('/api/desktop-config/model-delivery')) {
         deliveryCalls += 1
-        return Response.json({ success: true, data: { free_models: ['model-free-a'], chat_models: ['model-free-a'] } })
+        return Response.json({ success: true, data: { free_models: [model], chat_models: [model] } })
       }
       if (url.endsWith('/desktop/v1/free-tier/status')) {
         const next = handlers[Math.min(idx, handlers.length - 1)]!
@@ -231,6 +290,227 @@ describe('free-tier status cache and stale fallback', () => {
     }) as typeof fetch
     return { deliveryCount: () => deliveryCalls, statusCalls: () => idx }
   }
+
+  test.each(['other', '851842'])('refreshes both catalog and quota after signing in as %s', async userId => {
+    const { service, login } = createService()
+    stubDelivery(['previous'])
+    expect((await service.status()).remainingToday).toBe(93)
+    login(userId)
+    const counts = stubStatusSequence([() => Response.json({
+      success: true, data: { enabled: true, remaining_today: 7 },
+    })], 'current')
+    const summary = await service.status()
+    expect(summary).toMatchObject({ freeModels: ['current'], chatFreeModels: ['current'], remainingToday: 7 })
+    expect(await service.status()).toEqual(summary)
+    expect(counts.deliveryCount()).toBe(1)
+    expect(counts.statusCalls()).toBe(1)
+  })
+
+  test.each(['http', 'offline'])('keeps the previous account out of the %s fallback', async failure => {
+    const { service, login } = createService()
+    stubDelivery(['previous'])
+    await service.status()
+    login('other')
+    stubStatusSequence([() => {
+      if (failure === 'offline') throw new Error('offline')
+      return Response.json({ success: false }, { status: 502 })
+    }], 'current')
+    const summary = await service.status(true)
+    expect(summary).toMatchObject({ ready: false, freeModels: ['current'], chatFreeModels: ['current'] })
+    expect(summary.remainingToday).toBeUndefined()
+    expect(summary.perDay).toBeUndefined()
+    expect(summary.perMinute).toBeUndefined()
+  })
+
+  test('only a matching saved account can recover a device credential without a live session', async () => {
+    const { service, login, accounts } = createService()
+    await service.ensureAttest()
+    login('851842', false)
+    const calls = stubDelivery(['restored'])
+    expect(await new EchoFlowMainFreeService(accounts).status()).toMatchObject({
+      signedIn: false, ready: true, freeModels: ['restored'],
+    })
+    login('other', false)
+    expect(await new EchoFlowMainFreeService(accounts).status()).toMatchObject({
+      signedIn: false, ready: false, freeModels: [],
+    })
+    expect(calls).toHaveLength(1)
+  })
+
+  test('an offline account recovers through its saved device after the previous catalog was cached', async () => {
+    const accounts = new EchoFlowApiService()
+    const service = new EchoFlowMainFreeService(accounts)
+    const session = { kind: 'session' as const, userId: '851842', cookie: 'session=fixture' }
+    let model = 'old'
+    let issued = 0
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const pathname = new URL(String(input)).pathname
+      if (pathname === '/api/user/self') return Response.json({ success: true, data: { id: 851842, username: 'fixture' } })
+      if (pathname === '/api/desktop/attest') {
+        issued += 1
+        return Response.json({ success: true, data: { key: attestKey() + issued } })
+      }
+      if (pathname === '/desktop/v1/free-tier/status') {
+        return Response.json({ success: true, data: { enabled: true, free_models: [model] } })
+      }
+      throw new Error('Unexpected request')
+    }) as typeof fetch
+    await accounts.setCredential('main', session)
+    expect((await service.status()).freeModels).toEqual(['old'])
+    accounts.clearCredential('main')
+    model = 'recovered'
+    expect(await service.status()).toMatchObject({
+      signedIn: false, ready: true, freeModels: ['recovered'], chatFreeModels: ['recovered'],
+    })
+    expect(await service.hasLocalCredential('851842')).toBe(true)
+    expect(issued).toBe(1)
+    await accounts.setCredential('main', { ...session, cookie: 'session=renewed' })
+    model = 'refreshed'
+    expect(await service.status(true)).toMatchObject({ signedIn: true, ready: true, freeModels: ['refreshed'] })
+    expect(issued).toBe(2)
+    await accounts.disconnectAccount('main')
+    expect(await service.status()).toMatchObject({ signedIn: false, ready: false, freeModels: [] })
+  })
+
+  test('a pending replacement login cannot use the previous device as an offline account', async () => {
+    const accounts = new EchoFlowApiService()
+    const service = new EchoFlowMainFreeService(accounts)
+    const verification = Promise.withResolvers<Response>()
+    let replacing = false
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const pathname = new URL(String(input)).pathname
+      if (pathname === '/api/user/self') {
+        if (replacing) return verification.promise
+        return Response.json({ success: true, data: { id: 851842, username: 'fixture' } })
+      }
+      if (pathname === '/api/desktop/attest') return Response.json({ success: true, data: { key: attestKey() } })
+      if (pathname === '/desktop/v1/free-tier/status') {
+        return Response.json({ success: true, data: { enabled: true, free_models: ['previous'] } })
+      }
+      throw new Error('Unexpected request')
+    }) as typeof fetch
+    await accounts.setCredential('main', { kind: 'session', userId: '851842', cookie: 'session=fixture' })
+    await service.ensureAttest()
+    replacing = true
+    const pending = accounts.setCredential('main', { kind: 'session', userId: '42', cookie: 'session=new' })
+    try {
+      expect(await service.status()).toMatchObject({ signedIn: false, ready: false, freeModels: [] })
+    } finally {
+      verification.resolve(Response.json({ success: true, data: { id: 42, username: 'new' } }))
+      await pending
+    }
+  })
+
+  test('a failed forced renewal does not block concurrent reuse of a valid device credential', async () => {
+    const options = { attestStatus: 200 }
+    const { service } = createService(options)
+    const stored = await service.ensureAttest()
+    options.attestStatus = 502
+    const [renewal, reuse] = await Promise.allSettled([service.ensureAttest(true), service.ensureAttest()])
+    expect(renewal).toMatchObject({ status: 'rejected', reason: { code: 'attest_failed' } })
+    expect(reuse).toEqual({ status: 'fulfilled', value: stored })
+  })
+
+  test('a failed renewal can use the same account device but a legacy provider cannot borrow it after switching', async () => {
+    const options = { attestStatus: 200 }
+    const { service, login } = createService(options)
+    stubDelivery(['current'])
+    await service.ensureAttest()
+    options.attestStatus = 502
+    expect(await service.status(true)).toMatchObject({ ready: true, freeModels: ['current'] })
+    const legacy = { kind: 'echoflow-main-free' as const, tokenId: '9', tokenName: 'old', freeModels: ['current'] }
+    await expect(service.resolveInference(legacy, 'current')).resolves.toMatchObject({ skKey: 'sk-call-key' })
+    login('other')
+    await expect(service.resolveInference(legacy, 'current')).rejects.toMatchObject({ code: 'attest_failed' })
+  })
+
+  test('a failed device grant cannot borrow the previous account credential', async () => {
+    const options = { attestStatus: 200 }
+    const { service, login } = createService(options)
+    await service.ensureAttest()
+    login('other')
+    options.attestStatus = 502
+    const calls = stubDelivery(['current'])
+    expect(await service.status()).toMatchObject({ signedIn: true, ready: false, freeModels: ['current'] })
+    expect(calls.some(url => url.endsWith('/free-tier/status'))).toBe(false)
+  })
+
+  test('a new login does not join an old status request or accept its late success', async () => {
+    const { service, login } = createService()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<Response>()
+    stubStatusSequence([() => {
+      started.resolve()
+      return release.promise
+    }], 'previous')
+    const previous = service.status()
+    await started.promise
+    login('851842')
+    stubDelivery(['current'])
+    const current = service.status()
+    release.resolve(Response.json({ success: true, data: { enabled: true, remaining_today: 47 } }))
+    expect(await current).toMatchObject({ ready: true, freeModels: ['current'], remainingToday: 93 })
+    expect(await previous).toMatchObject({ ready: false, freeModels: [] })
+    expect(await service.status()).toEqual(await current)
+  })
+
+  test('a late device grant cannot replace a new login or start another status lookup', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const options = { waitForAttest: () => {
+      started.resolve()
+      return release.promise
+    } }
+    const { service, login } = createService(options)
+    const calls = stubDelivery(['current'])
+    const previous = service.status()
+    await started.promise
+    login('other')
+    options.waitForAttest = async () => {}
+    const current = service.status()
+    release.resolve()
+    expect(await current).toMatchObject({ ready: true, freeModels: ['current'] })
+    expect(await previous).toMatchObject({ ready: false, freeModels: [] })
+    expect(await service.hasLocalCredential('other')).toBe(true)
+    expect(calls.filter(url => url.endsWith('/free-tier/status'))).toHaveLength(1)
+  })
+
+  test('a late 401 for the old device key preserves a refreshed key on the same login', async () => {
+    const { service } = createService()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<Response>()
+    stubStatusSequence([() => {
+      started.resolve()
+      return release.promise
+    }])
+    const pending = service.status()
+    await started.promise
+    await service.ensureAttest(true)
+    release.resolve(Response.json({ success: false }, { status: 401 }))
+    expect((await pending).ready).toBe(false)
+    expect(await service.hasLocalCredential('851842')).toBe(true)
+  })
+
+  test.each([200, 401])('logout discards a late %i without overwriting a new login', async status => {
+    const { service, login } = createService()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<Response>()
+    stubStatusSequence([() => {
+      started.resolve()
+      return release.promise
+    }], 'previous')
+    const previous = service.status()
+    await started.promise
+    await service.revoke()
+    login('other')
+    stubDelivery(['current'])
+    const current = await service.status()
+    release.resolve(Response.json({ success: true, data: { enabled: true, remaining_today: 47 } }, { status }))
+    expect(await previous).toMatchObject({ ready: false, freeModels: [] })
+    expect(current).toMatchObject({ ready: true, freeModels: ['current'] })
+    expect(await service.status()).toEqual(current)
+    expect(await service.hasLocalCredential('other')).toBe(true)
+  })
 
   test('throttles status to one request per 30s, clamps remainingToday and coalesces concurrent calls', async () => {
     const counts = stubStatusSequence([() => Response.json({ success: true, data: { enabled: true, free_models: ['model-free-a'], remaining_today: -3, per_user_daily_requests: 50 } })])

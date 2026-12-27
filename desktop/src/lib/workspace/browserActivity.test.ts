@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { setAuthToken } from '../../api/client'
 import { endConnection } from '../../api/connectionLifetime'
-import { browserReplay, controlBrowserTab, loadBrowserReplay, sendBrowserInput, watchBrowserActivity, type BrowserActivity } from './browserActivity'
+import { browserReplay, controlBrowserTab, loadBrowserReplay, sendBrowserInput, watchBrowserActivity, type BrowserActivity, type BrowserHold } from './browserActivity'
 
 const activity: BrowserActivity = {
   hostId: 'local', sessionId: 'a/b', turnId: 'turn', messageId: 'message', runId: 'run', tabId: 'tab',
@@ -28,6 +28,121 @@ function feed() {
   }
   return { send, fetch, cancel }
 }
+
+it('expires the handshake, renews only the GET and blocks a previous viewer through recovery', async () => {
+  vi.useFakeTimers()
+  const first = feed()
+  const second = feed()
+  const owner = new AbortController()
+  const update = vi.fn()
+  const fetch = vi.fn()
+    .mockImplementationOnce((_, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))))
+    .mockResolvedValueOnce(await first.fetch())
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(await second.fetch())
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+  vi.stubGlobal('fetch', fetch)
+  const done = watchBrowserActivity(activity, owner.signal, update, true)
+  const last = () => update.mock.calls[update.mock.calls.length - 1]![0]
+  await vi.advanceTimersByTimeAsync(6500)
+  expect(last().reconnecting).toBe(true)
+  const frame = { ...activity, documentId: 1, action: 'frame', image: 'YWJj' }
+  const history = { type: 'history', viewerId: 'one', canControl: true, events: [frame] }
+  first.send(history)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(last().canControl).toBe(false)
+  first.send({ type: 'event', canControl: true, event: { ...frame, sequence: 2 } })
+  await vi.advanceTimersByTimeAsync(0)
+  await controlBrowserTab(last().events.at(-1), 'takeover', owner.signal)
+  const packet = { type: 'event', canInput: true, canControl: true,
+    event: { ...frame, sequence: 3, state: 'paused', revision: 2 } }
+  first.send(packet)
+  await vi.advanceTimersByTimeAsync(0)
+  const old = last().events.at(-1)
+  await sendBrowserInput(old, { kind: 'click', x: 0.1, y: 0.2 }, owner.signal)
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(first.cancel).toHaveBeenCalledOnce()
+  expect(last()).toMatchObject({ connected: false, canControl: false, reconnecting: true })
+  await expect(controlBrowserTab(old, 'resume', owner.signal)).rejects.toThrow()
+  await vi.advanceTimersByTimeAsync(500)
+  second.send({ ...history, viewerId: 'two', events: [packet.event] })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(last().canRejoin).toBeFalsy()
+  second.send({ ...packet, canInput: false, canRejoin: true, event: { ...packet.event, sequence: 4 } })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(last().canRejoin).toBe(true)
+  expect(last().canInput).toBeFalsy()
+  expect(fetch.mock.calls.map(call => call[1].method ?? 'GET')).toEqual(['GET', 'GET', 'POST', 'POST', 'GET'])
+  const paused = last().events.at(-1)
+  await expect(sendBrowserInput(paused, { kind: 'key', key: 'Enter' }, owner.signal)).rejects.toThrow()
+  await controlBrowserTab(paused, 'rejoin', owner.signal)
+  expect(JSON.parse(fetch.mock.lastCall![1].body)).toEqual({
+    action: 'rejoin', revision: 2, viewerId: 'two', originalViewerId: 'one',
+  })
+  expect(last().canInput).toBeFalsy()
+  second.send({ ...packet, event: { ...packet.event, revision: 3, sequence: 5 } })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(last().canInput).toBe(true)
+  await expect(sendBrowserInput(old, { kind: 'text', text: 'old' }, owner.signal)).rejects.toThrow()
+  second.send({ type: 'revoked' })
+  await done
+  expect(last().events).toEqual([])
+  expect(fetch.mock.calls.map(call => call[1].method ?? 'GET')).toEqual(['GET', 'GET', 'POST', 'POST', 'GET', 'POST'])
+  expect(fetch.mock.calls.map(call => call[0]).join(' ')).not.toContain('one')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('retains rejoin only for a retry of the same viewer on the same host connection', async () => {
+  const hold: BrowserHold = {}
+  const subscribe = async (memory: BrowserHold, viewerId: string, paused = true) => {
+    const { send, fetch } = feed()
+    const owner = new AbortController()
+    const update = vi.fn()
+    const done = watchBrowserActivity(activity, owner.signal, update, true, memory)
+    send({ type: 'history', events: [activity], viewerId, canControl: true })
+    send({ type: 'event', canControl: true, canRejoin: paused,
+      event: { ...activity, sequence: 2, state: paused ? 'paused' : 'active', action: 'frame', image: 'YWJj' } })
+    await vi.waitFor(() => expect(update.mock.lastCall?.[0].connected).toBe(true))
+    return { owner, done, fetch, latest: update.mock.lastCall![0] }
+  }
+  const first = await subscribe(hold, 'original', false)
+  first.fetch.mockResolvedValueOnce(Response.json({ ok: true }))
+  await controlBrowserTab(first.latest.events.at(-1), 'takeover', first.owner.signal)
+  first.owner.abort()
+  await first.done
+  const sibling = await subscribe({}, 'sibling')
+  expect(sibling.latest.canRejoin).toBeFalsy()
+  sibling.owner.abort()
+  await sibling.done
+  const retry = await subscribe(hold, 'retry')
+  expect(retry.latest.canRejoin).toBe(true)
+  endConnection()
+  await retry.done
+  const changed = await subscribe(hold, 'new-host')
+  expect(changed.latest.canRejoin).toBeFalsy()
+  await expect(controlBrowserTab(changed.latest.events.at(-1), 'rejoin', changed.owner.signal)).rejects.toThrow()
+  expect(changed.fetch).toHaveBeenCalledTimes(1)
+  changed.owner.abort()
+  await changed.done
+})
+
+it('does not extend first frame timeout on history or heartbeat and cancels backoff on host change', async () => {
+  vi.useFakeTimers()
+  const { send, fetch, cancel } = feed()
+  const update = vi.fn()
+  const done = watchBrowserActivity(activity, new AbortController().signal, update, true)
+  await vi.advanceTimersByTimeAsync(5000)
+  send({ type: 'history', events: [activity] })
+  send({ type: 'heartbeat' })
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(cancel).toHaveBeenCalledOnce()
+  endConnection()
+  await done
+  expect(update).toHaveBeenLastCalledWith(expect.objectContaining({ events: [] }))
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
 
 it('reads a scoped replay without granting control and respects an expired history', async () => {
   const frame = { ...activity, action: 'frame', image: 'YWJj', sequence: 2 }

@@ -157,7 +157,7 @@ async function routeApiRequest(req: Request, url: URL, context: ApiRequestContex
 
     case 'models':
     case 'effort':
-      return handleModelsApi(req, url, segments)
+      return handleModelsApi(req, url, segments, context)
 
     case 'permissions':
       return handleSettingsApi(req, url, segments) // permissions under settings

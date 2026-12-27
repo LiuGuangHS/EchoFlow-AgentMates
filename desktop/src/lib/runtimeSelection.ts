@@ -81,6 +81,23 @@ export function resolveProviderRuntimeModelId(provider: SavedProvider, modelId: 
   return candidates.find((candidate) => candidate === modelId.trim()) ?? candidates[0] ?? modelId
 }
 
+export function resolveConfiguredProviderModelId(provider: SavedProvider, modelId?: string): string {
+  const main = resolveProviderSlotModelId(provider, 'main')
+  const source = provider.credentialSource
+  if (source?.kind === 'echoflow-main-free') {
+    const catalog = source.freeModels
+    if (!catalog?.length) return modelId || main
+    if (modelId && catalog.includes(modelId)) return modelId
+    return catalog.includes(main) ? main : catalog[0]!
+  }
+  if (!modelId) return main
+  if (source?.kind === 'echoflowsihub-app-oauth') {
+    return resolveEchoFlowSiHubFormat(source, modelId) ? modelId : main
+  }
+  const resolved = resolveProviderRuntimeModelId(provider, modelId)
+  return PROVIDER_MODEL_SLOTS.some(slot => resolveProviderSlotModelId(provider, slot) === resolved) ? resolved : main
+}
+
 export function resolveActiveProviderRuntimeSelection(
   activeId: string | null,
   activeProviderName: string | null,
@@ -95,16 +112,11 @@ export function resolveActiveProviderRuntimeSelection(
   const inferredProviderId = activeId ?? activeProvider?.id ?? null
   if (!inferredProviderId) return null
 
-  const providerMainModelId = activeProvider ? resolveProviderSlotModelId(activeProvider, 'main') : undefined
-  const configuredModelId = activeProvider && currentModelId && (
-    resolveEchoFlowSiHubFormat(activeProvider.credentialSource, currentModelId) ||
-    PROVIDER_MODEL_SLOTS.some(slot => activeProvider.models[slot]?.trim() &&
-      baseProviderModelId(activeProvider.models[slot]!) === baseProviderModelId(currentModelId))
-  ) ? resolveProviderRuntimeModelId(activeProvider, currentModelId) : undefined
+  const configuredModelId = activeProvider && resolveConfiguredProviderModelId(activeProvider, currentModelId)
 
   return {
     providerId: inferredProviderId,
-    modelId: configuredModelId || providerMainModelId || currentModelId || (
+    modelId: configuredModelId || currentModelId || (
       inferredProviderId === OPENAI_OFFICIAL_PROVIDER_ID
         ? OPENAI_OFFICIAL_DEFAULT_MODEL_ID
         : inferredProviderId === GROK_OFFICIAL_PROVIDER_ID
@@ -162,7 +174,12 @@ export function reconcileRuntimeSelection(
       fallbackProvider ? getBundledPresetReasoningProviderKind(fallbackProvider.presetId) : undefined,
     )
   }
-  const modelId = provider ? resolveProviderRuntimeModelId(provider, selection.modelId) : selection.modelId
+  let modelId = selection.modelId
+  if (provider?.credentialSource?.kind === 'echoflow-main-free') {
+    if (context.hasLoadedProviders) modelId = resolveConfiguredProviderModelId(provider, modelId)
+  } else if (provider) {
+    modelId = resolveProviderRuntimeModelId(provider, modelId)
+  }
   return normalizeRuntimeSelection(
     modelId === selection.modelId ? selection : { ...selection, modelId },
     getProviderModelApiFormat(provider, modelId),

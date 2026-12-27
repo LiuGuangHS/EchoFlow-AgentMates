@@ -13,7 +13,7 @@ Click **Settings** at the bottom of the sidebar. For your first session, connect
 
 Model access. The **Official sign-in** tab signs you in to Claude, ChatGPT, Grok, or DeepSeek with an account (no API key required); **Add Model** at the top right adds any Anthropic- or OpenAI-compatible service with an API key.
 
-You'll come here once during setup and rarely again. Full steps in [Connecting a model](../start/models.md).
+For manual OpenRouter selection, model discovery and connection tests, see [Connect a model](../start/models.md).
 
 ## General
 
@@ -35,10 +35,13 @@ General covers four areas: appearance and replies, how the agent works, notifica
 ### Appearance and input
 
 - **Color theme:** Pure White, Paper, Warm Classic, Celadon, Ink Night, or Ink Blue. **Follow the system** lets you choose separate light and dark themes.
+- **Custom themes:** When editing an existing theme, you can keep working after clicking **Save and apply**. Save again to apply your later edits. If another window changed the theme, reopen the latest version or save a copy to keep your edits.
 - **Language:** changes only the interface, with English, Simplified and Traditional Chinese, Japanese, and Korean choices. It does not set the response language.
 - **UI Zoom:** scales the whole window. Use `⌘+` / `⌘-` on macOS or `Ctrl+` / `Ctrl-` on Windows; press `0` to reset to 100%.
 - **Message sending:** defaults to Enter to send and Shift+Enter for a newline. If you write long prompts, choose `Ctrl/Cmd+Enter` to send.
 - **Default editor:** chooses which detected local editor appears as the default under a file's **Open with** menu.
+
+Use **General → Agent preferences** to set the auto-compaction threshold and retry policy for truncated responses. See [Connect a model](../start/models.md) for limits and usage.
 
 ### For more involved agent workflows
 
@@ -100,9 +103,9 @@ Turn speech into text locally on this computer. Optional **AI correction** uses 
 
 Connect to EchoFlow AgentMates on another computer, or share this computer with another desktop app:
 
-- **Switch host:** switch between **This computer** and saved remote hosts, and rename or delete entries. After switching to a remote host, the window shows its workspace with **Manage hosts** and **Return to this computer** in the top bar.
-- **Pairing link:** paste `https://<host>/remote#pair=…` from the remote host to request pairing, then approve the device on the host's **Mobile connection** page. Paired credentials last 30 days.
-- **Paired device permissions** (visible when **This computer** is active): toggle **Sign in to a provider**, **Restart messaging services**, and **Sync extensions** per device. These grants live in memory; **grant access again after the host service stops**.
+- **Switch hosts** to move between **This computer** and saved hosts. Rename or delete entries here. Once connected, use **Manage hosts** or **Return to this computer** in the top bar.
+- **Share this computer** to enable remote access, copy a pairing link or show the QR code. When the client submits the link, verify the device on the host and click **Approve**. For headless Linux, see [Deploy a standalone server](./standalone.md).
+- **Paired device permissions** appear in the local view after a client connects. Grant **Sign in to a provider**, **Restart messaging services** and **Sync extensions** individually. **Renew grants after restarting the host service.**
 - Full steps for sync, remote sign-in, messaging status, and troubleshooting are in [Remote hosts](./remote-hosts.md).
 
 ## Browser Use
@@ -110,8 +113,9 @@ Connect to EchoFlow AgentMates on another computer, or share this computer with 
 Allow built-in Claude and Antigravity to open pages, read content, click, and type, and let you take over a tab in chat.
 
 - Turning on **Allow browser use** shows a consent dialog explaining that page text and screenshots are sent to the active model. Turning it off stops current browser actions immediately.
-- **Target browser** switches between the built-in browser and system Chrome/Chromium, based on what this computer actually has available. On a headless Linux host without a graphical desktop, system Chromium runs headless in the background.
-- Paired remote devices can view and take over browser frames in a remote workspace, but enabling Browser Use or changing the target browser works only **on the local computer**.
+- **Browser target** lets you choose the built-in or system browser. For the system browser, use automatic selection or pick an installed app. It runs in a separate temporary profile and can run headless on Linux. Switching ends current browser tasks.
+- **Dedicated test Chrome** appears when browser use is off. Enter the WebSocket address of a dedicated local test instance, click **Connect test browser** and confirm. The connection lasts for this session. Disconnecting closes test tabs created during it.
+- **Devices allowed to toggle browser control** lets you grant access per paired device after enabling and confirming the regular browser locally. Devices can toggle only that browser. Changing local settings or disconnecting the pairing revokes access. See [Workspace](./workspace.md) for viewing, takeover and replay.
 
 ## Phone connection
 

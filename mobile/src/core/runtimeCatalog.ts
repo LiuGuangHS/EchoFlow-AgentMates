@@ -17,6 +17,7 @@ export type Provider = {
   apiFormat: string
   baseUrl: string
   hasApiKey?: boolean
+  hasModelCatalog?: boolean
   models: Record<string, string>
   model1mSupport?: Record<string, boolean>
 }
@@ -47,12 +48,14 @@ export type RuntimeSource = {
   name: string
   auth: 'ready' | 'missing' | 'error'
   builtin: boolean
+  models?: Model[]
 }
+type ModelCatalog = { models: Model[]; hasAuth?: boolean | null }
 export type RuntimeDirectory = {
   providers: Provider[]
   presets: ProviderPreset[]
   activeId: string | null
-  defaults: { models: Model[]; provider: { id: string; name: string } | null }
+  defaults: ModelCatalog & { provider: { id: string; name: string } | null }
   current?: { modelId: string; effortLevel: string }
   sources: RuntimeSource[]
 }
@@ -173,6 +176,36 @@ export async function readDefaultModel(client: ApiClient, signal: AbortSignal) {
   return { modelId: model.model.id, effortLevel: effort.level }
 }
 
+async function sourceAccess(
+  client: ApiClient,
+  signal: AbortSignal,
+  provider: Pick<Provider, 'id' | 'hasModelCatalog' | 'hasApiKey'>,
+  defaults?: RuntimeDirectory['defaults']
+): Promise<Pick<RuntimeSource, 'auth' | 'models'>> {
+  if (client.host?.id === phoneId) return { auth: 'ready' }
+  if (provider.hasModelCatalog === undefined && provider.hasApiKey === true) return { auth: 'ready' }
+  const id = encodeURIComponent(provider.id)
+  try {
+    if (provider.hasModelCatalog) {
+      const catalog = defaults?.provider?.id === provider.id
+        ? defaults
+        : await client.get<ModelCatalog>(`/api/models/catalog?provider=${id}`, { signal })
+      if (catalog.hasAuth === false) return { auth: 'missing' }
+      if (catalog.hasAuth !== true || !Array.isArray(catalog.models)) return { auth: 'error' }
+      return { auth: 'ready', models: catalog.models }
+    }
+    const status = await client.get<{ hasAuth: boolean }>(
+      `/api/providers/auth-status?providerId=${id}`,
+      { signal }
+    )
+    if (typeof status.hasAuth !== 'boolean') return { auth: 'error' }
+    return { auth: status.hasAuth ? 'ready' : 'missing' }
+  } catch (error) {
+    if (signal.aborted) throw error
+    return { auth: 'error' }
+  }
+}
+
 export async function loadRuntimeDirectory(
   client: ApiClient,
   signal: AbortSignal,
@@ -193,43 +226,31 @@ export async function loadRuntimeDirectory(
       : client.get<{ presets: ProviderPreset[] }>('/api/providers/presets', { signal }),
     includeCurrent && configured ? readDefaultModel(client, signal) : undefined,
     Promise.all(
-      (client.host?.id === phoneId ? [] : OFFICIAL_RUNTIME_SOURCES).map(async (source) => {
-        let auth: RuntimeSource['auth']
-        try {
-          const status = await client.get<{ hasAuth: boolean }>(
-            `/api/providers/auth-status?providerId=${source.authId}`,
-            { signal }
-          )
-          auth = status.hasAuth ? 'ready' : 'missing'
-        } catch {
-          auth = 'error'
-        }
-        return { id: source.id, name: source.name, auth, builtin: true }
-      })
+      (client.host?.id === phoneId ? [] : OFFICIAL_RUNTIME_SOURCES).map(async (source) => ({
+        id: source.id,
+        name: source.name,
+        builtin: true,
+        ...await sourceAccess(client, signal, { id: source.authId }),
+      }))
     ),
   ])
+  const savedSources = await Promise.all(
+    saved.providers
+      .filter(provider => !official.some(source => source.id === runtimeProviderIdentity(provider.id)))
+      .map(async provider => ({
+        id: provider.id,
+        name: provider.name,
+        builtin: false,
+        ...await sourceAccess(client, signal, provider, defaults),
+      }))
+  )
   return {
     providers: phone?.providers ?? saved.providers,
     presets: presets.presets,
     activeId: runtimeProviderIdentity(saved.activeId),
     defaults,
     current,
-    sources: [
-      ...official,
-      ...saved.providers
-        .filter(
-          (provider) =>
-            !official.some(
-              (source) => source.id === runtimeProviderIdentity(provider.id)
-            )
-        )
-        .map((provider) => ({
-          id: provider.id,
-          name: provider.name,
-          auth: 'ready' as const,
-          builtin: false,
-        })),
-    ],
+    sources: [...official, ...savedSources],
   }
 }
 
@@ -278,6 +299,7 @@ export async function loadRuntimeModels(
 ): Promise<Model[]> {
   const source = directory.sources.find((value) => value.id === providerId)
   if (!source || source.auth !== 'ready') return []
+  if (source.models) return source.models
   if (
     providerId ===
     runtimeProviderIdentity(directory.defaults.provider?.id ?? null)
@@ -285,7 +307,6 @@ export async function loadRuntimeModels(
     return directory.defaults.models
   const saved = directory.providers.find((value) => value.id === providerId)
   if (saved) return savedProviderModels(saved, directory.presets)
-  // The real endpoint rejects saved-provider IDs. Never temporarily activate one to inspect it.
   return (
     await client.get<{ models: Model[] }>(
       `/api/models/catalog?provider=${encodeURIComponent(providerId ?? 'claude-official')}`,

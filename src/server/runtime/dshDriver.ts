@@ -190,6 +190,7 @@ type TurnState = {
   beforeTool?: UserTurn['beforeTool']
   resolveLocalTool?: UserTurn['resolveLocalTool']
   interruptRequested?: boolean
+  interrupting?: Promise<InterruptResult>
   channel: TurnChannel
   finished: Promise<void>
   settle(): void
@@ -1186,6 +1187,13 @@ function createAcpDriver(engineId: 'dsh' | 'antigravity', options: DshDriverOpti
 
       async function interruptTurn(state: TurnState): Promise<InterruptResult> {
         if (activeTurn !== state) return { status: 'not-running', forcedTerminate: false }
+        state.interrupting ??= requestInterrupt(state).finally(() => {
+          state.interrupting = undefined
+        })
+        return state.interrupting
+      }
+
+      async function requestInterrupt(state: TurnState): Promise<InterruptResult> {
         state.interruptRequested = true
         if (state.retryTimer) {
           completeTurn(state, 'cancelled')

@@ -10,7 +10,7 @@ import { middleware as echoflowsihubCallbackMiddleware } from '../../../site/mid
 import { handleProxyRequest } from '../proxy/handler.js'
 import { handleApiRequest } from '../router.js'
 import { EchoFlowSiHubOAuthService, echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
-import { ProviderService } from '../services/providerService.js'
+import { ProviderService, type ProviderProcessBinding } from '../services/providerService.js'
 import { activeProviderNeedsProxy, readSavedProviderRuntime } from '../services/providerRuntimeEnv.js'
 import { CURRENT_PROVIDER_INDEX_SCHEMA_VERSION, resetPersistentStorageMigrationsForTests } from '../services/persistentStorageMigrations.js'
 import { legacyEnvName } from '../../shared/brandCompatibility.js'
@@ -59,6 +59,7 @@ let profileError: string | undefined
 let tokenError: string | undefined
 let issuedRefreshToken: string | undefined
 let inferenceStatus: number
+let waitForInference: (() => Promise<void>) | undefined
 let waitForToken: (() => Promise<void>) | undefined
 const grants: { form: URLSearchParams; authorization: string | null }[] = []
 const inference: { url: string; authorization: string | null }[] = []
@@ -88,6 +89,7 @@ beforeEach(async () => {
   profileError = undefined
   profileStatus = inferenceStatus = catalogStatus = 200
   waitForCatalog = undefined
+  waitForInference = undefined
   waitForToken = undefined
   grants.length = inference.length = resources.length = revocations.length = 0
   axios.defaults.adapter = async config => {
@@ -133,6 +135,7 @@ beforeEach(async () => {
       })
     }
     inference.push({ url, authorization })
+    await waitForInference?.()
     if (inferenceStatus !== 200) return Response.json({ error: { type: 'invalid_token' } }, { status: inferenceStatus })
     if (url === issuer + '/v1/messages') return Response.json({ type: 'message', content: [{ type: 'text', text: 'ok' }] })
     if (url === issuer + '/v1/responses') return Response.json({
@@ -221,12 +224,33 @@ async function expire() {
   const account = JSON.parse(await readFile(credentials, 'utf8'))
   await writeFile(credentials, JSON.stringify({ ...account, expiresAt: 1, future: { keep: true } }))
 }
-function send(model: string, id?: string) {
+function send(model: string, id?: string, messages: unknown[] = [{ role: 'user', content: 'hi' }]) {
   const url = new URL('http://127.0.0.1/proxy' + (id ? '/providers/' + id : '') + '/v1/messages')
   return handleProxyRequest(new Request(url, {
     method: 'POST', headers: { Authorization: 'Bearer proxy-managed' },
-    body: JSON.stringify({ model, max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }),
+    body: JSON.stringify({ model, max_tokens: 64, messages }),
   }), url)
+}
+
+async function openProcess(providerId: string) {
+  const capture: { binding?: ProviderProcessBinding } = {}
+  const { env } = await providers.resolveProcessProvider(providerId, capture)
+  const reference = new URL(env.ANTHROPIC_BASE_URL!).pathname.split('/').pop()!
+  return { reference, binding: capture.binding! }
+}
+
+function pauseInference() {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  waitForInference = () => {
+    started.resolve()
+    return release.promise
+  }
+  return { started: started.promise, release: release.resolve }
+}
+
+function syncCatalog() {
+  return api(route + '/models', 'POST', { subject: profile.sub, bindingId: profile.binding.id, sync: true })
 }
 
 describe('echoflowsihub app OAuth', () => {
@@ -515,6 +539,93 @@ describe('echoflowsihub app OAuth', () => {
     expect(grants).toHaveLength(1)
     expect(revocations).toEqual(['art_fake-1'])
     expect(await Bun.file(credentials).exists()).toBe(false)
+  })
+
+  test('equivalent sync keeps the in-flight response, tool continuation and next turn on the bound process', async () => {
+    const saved = await login()
+    const { reference, binding } = await openProcess(saved.id)
+    const { started, release } = pauseInference()
+    try {
+      const pending = send(saved.models.main, reference)
+      await started
+      expect((await syncCatalog()).status).toBe(200)
+      release()
+      expect((await pending).status).toBe(200)
+      expect((await syncCatalog()).status).toBe(200)
+      expect((await send(saved.models.main, reference, [
+        { role: 'user', content: 'start' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'fixture', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'done' }] },
+      ])).status).toBe(200)
+      expect((await send(saved.models.main, reference)).status).toBe(200)
+      expect(inference).toHaveLength(3)
+    } finally {
+      release()
+      binding.controller.abort()
+    }
+  })
+
+  test('cancellation during inference keeps the old route retired when the session reopens', async () => {
+    const saved = await login()
+    const { reference, binding } = await openProcess(saved.id)
+    const { started, release } = pauseInference()
+    const pending = send(saved.models.main, reference)
+    try {
+      await started
+      expect((await syncCatalog()).ok).toBe(true)
+      expect(binding.controller.signal.aborted).toBe(false)
+    } finally {
+      binding.controller.abort()
+      release()
+    }
+    expect((await pending).status).toBe(410)
+    const reopened = await openProcess(saved.id)
+    try {
+      expect((await send(saved.models.main, reference)).status).toBe(410)
+      expect((await send(saved.models.main, reopened.reference)).status).toBe(200)
+      expect(inference).toHaveLength(2)
+    } finally {
+      reopened.binding.controller.abort()
+    }
+  })
+
+  test('a pending SiHub process cannot inherit a replacement grant during startup', async () => {
+    const saved = await login()
+    const paused = Promise.withResolvers<typeof saved>()
+    const lookup = spyOn(providers, 'getProvider').mockReturnValueOnce(paused.promise)
+    const capture: { binding?: ProviderProcessBinding } = {}
+    try {
+      const opening = providers.resolveProcessProvider(saved.id, capture)
+      await login()
+      paused.resolve(saved)
+      await expect(opening).rejects.toThrow('Provider binding expired')
+      expect(capture.binding).toBeUndefined()
+    } finally {
+      paused.resolve(saved)
+      lookup.mockRestore()
+      capture.binding?.controller.abort()
+    }
+  })
+
+  test.each(['reauthorize', 'switch', 'logout', 'protocol'])('%s retires the previous SiHub route without replay', async action => {
+    const saved = await login()
+    const { reference, binding } = await openProcess(saved.id)
+    try {
+      expect((await send(saved.models.main, reference)).status).toBe(200)
+      if (action === 'logout') {
+        expect((await api(route, 'DELETE')).ok).toBe(true)
+      } else if (action === 'protocol') {
+        models = catalog.map(model => ({ ...model, protocol: 'openai_responses' }))
+        expect((await syncCatalog()).ok).toBe(true)
+      } else {
+        if (action === 'switch') me.sub = 'u_18'
+        expect(await (await complete((await start()).callback)).json()).toEqual({ ok: true })
+      }
+      expect((await send(saved.models.main, reference)).status).toBe(410)
+      expect(inference).toHaveLength(1)
+    } finally {
+      binding.controller.abort()
+    }
   })
 
   test('sync refreshes the verified catalog and protocol without changing the selected model or default channel', async () => {

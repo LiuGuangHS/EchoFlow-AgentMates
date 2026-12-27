@@ -54,6 +54,7 @@ type PermissionSyncOptions = {
   submittingPermissions: Map<string, Set<string>>
   requestSyncState: (chatId: string) => boolean
   onSettled?: (requestId: string) => void
+  onToolSnapshot?: (pending: ReadonlySet<string>) => void
 }
 
 /** Reconcile approvals handled by another client or while this IM was offline. */
@@ -119,8 +120,8 @@ export function syncImPermissionState(
     message[key] === undefined || (Array.isArray(message[key]) &&
       message[key].every((id: unknown) => typeof id === 'string' && id.length > 0)),
   )) return true
-  if (Array.isArray(message.toolRequestIds)) {
-    const pending = new Set<string>(message.toolRequestIds)
+  const pending = Array.isArray(message.toolRequestIds) ? new Set<string>(message.toolRequestIds) : undefined
+  if (pending) {
     for (const id of new Set([...(pendingPermissions.get(chatId) ?? []), ...(submitting ?? [])])) {
       if (!pending.has(id)) settle(id)
     }
@@ -135,5 +136,6 @@ export function syncImPermissionState(
   } else if (runtime.state === 'idle' || runtime.state === 'permission_pending') {
     runtime.state = 'thinking'
   }
+  if (pending) options?.onToolSnapshot?.(pending)
   return true
 }

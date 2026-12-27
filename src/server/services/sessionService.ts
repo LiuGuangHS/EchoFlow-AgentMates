@@ -40,7 +40,7 @@ import {
   type ExecutionMetadata,
   type SessionExecutionBinding,
 } from './sessionExecutionBinding.js'
-import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
+import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
 import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -106,6 +106,7 @@ import type {
 } from './localIndex/types.js'
 import { localIndexCoordinator } from './localIndex/coordinator.js'
 import { readSessionEntriesByLocator } from './localIndex/sessionEntries.js'
+import { SESSION_SUMMARY_PARSER_VERSION } from './localIndex/sessionProjector.js'
 import type {
   IndexedSessionRow,
   IndexedSessionSearchCandidate,
@@ -730,8 +731,7 @@ function normalizeMessageUsage(usage: RawMessageUsage): MessageUsage | undefined
 }
 
 type SessionListSummaryCacheEntry = {
-  mtimeMs: number
-  size: number
+  signature: string
   summary: SessionListSummary
 }
 
@@ -1328,33 +1328,64 @@ export class SessionService {
       modes.ultracode === launchInfo.ultracode
   }
 
+  private async readIndexedListSummary(filePath: string, projectDir: string, stat: Stats): Promise<SessionListSummary | null> {
+    const gateway = this.localIndexGateway
+    if (!gateway.getSessionSummaryCandidate || this.getUsableIndexMode() !== 'on') return null
+    const epoch = getSharedSessionMutationState(gateway).epoch
+    try {
+      const revision = gateway.getSessionReadRevision?.()
+      const candidate = gateway.getSessionSummaryCandidate(filePath, projectDir, path.basename(filePath, '.jsonl'))
+      if (!candidate) return null
+      const { page, summary } = candidate
+      if (page.source.parserVersion !== SESSION_SUMMARY_PARSER_VERSION ||
+          page.source.size !== stat.size || page.source.mtimeMs !== stat.mtimeMs) return null
+      const result = await readSessionEntriesByLocator({
+        transcriptPath: filePath, projectsRoot: this.getProjectsDir(), expectedProjectDir: projectDir, page,
+      })
+      const entry = result?.entries[0] as RawEntry | undefined
+      if (!entry || epoch !== getSharedSessionMutationState(gateway).epoch ||
+          revision !== gateway.getSessionReadRevision?.() || this.getUsableIndexMode() !== 'on') return null
+      let title: string | null = null
+      if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') title = entry.customTitle
+      if (entry.type === 'ai-title' && entry.aiTitle) title = cleanSessionTitleSource(String(entry.aiTitle))
+      if (entry.type === 'user' && !entry.isMeta && !entry.isSynthetic && entry.message?.role === 'user') {
+        title = extractTranscriptUserTitle(entry.message.content)
+      }
+      return title === summary.title ? summary : null
+    } catch {
+      return null
+    }
+  }
+
   private async getCachedSessionListSummary(
     filePath: string,
     projectDir: string,
     stat: Stats,
     scope: string,
   ): Promise<SessionListSummary> {
+    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
     const cached = this.sessionListSummaryCache.get(filePath)
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    if (cached?.signature === signature) {
       this.sessionListSummaryCache.delete(filePath)
       this.sessionListSummaryCache.set(filePath, cached)
       return this.cloneSessionListSummary(cached.summary)
     }
 
-    const requestKey = `${filePath}:${stat.mtimeMs}:${stat.size}`
+    const generation = this.sessionListCacheGeneration
+    const requestKey = `${generation}:${filePath}:${signature}`
     const inFlight = this.sessionListSummaryRequests.get(requestKey)
     if (inFlight) {
       return this.cloneSessionListSummary(await inFlight)
     }
 
-    const request = this.scanSessionListSummary(filePath, projectDir, stat)
+    const request = this.readIndexedListSummary(filePath, projectDir, stat)
+      .then(summary => summary ?? this.scanSessionListSummary(filePath, projectDir, stat))
     this.sessionListSummaryRequests.set(requestKey, request)
     try {
       const summary = await request
-      if (this.activeSessionListCacheScope === scope) {
+      if (this.activeSessionListCacheScope === scope && this.sessionListCacheGeneration === generation) {
         this.sessionListSummaryCache.set(filePath, {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
+          signature,
           summary: this.cloneSessionListSummary(summary),
         })
         this.enforceSessionListSummaryCacheCapacity()
@@ -1580,7 +1611,7 @@ export class SessionService {
 
   private async getMetadataProjection(filePath: string, projectDir: string): Promise<SessionMetadataProjection> {
     const stat = await fs.stat(filePath, { bigint: true })
-    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
+    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
     const key = `${this.getConfigDir()}\0${filePath}`
     const cached = this.metadataProjectionCache.get(key)
     if (cached?.signature === signature) {
@@ -1724,7 +1755,7 @@ export class SessionService {
         transcriptMetadata: { ...transcriptMetadata, cwd: launch.cwd },
       }
       this.metadataProjectionCache.delete(key)
-      this.metadataProjectionCache.set(key, { signature: scan.sourceVersion, ...result })
+      this.metadataProjectionCache.set(key, { signature: `${scan.sourceVersion}:${stat.ctimeNs}`, ...result })
       while (this.metadataProjectionCache.size > 32) this.metadataProjectionCache.delete(this.metadataProjectionCache.keys().next().value!)
       return result
     }, 'metadata')
@@ -1745,16 +1776,6 @@ export class SessionService {
     workDir: string | null
     projectPath: string
   }> {
-    const sessionId = path.basename(filePath, '.jsonl')
-    const indexedMeta = this.getIndexedSessionMetaById(sessionId)
-    if (indexedMeta) {
-      return {
-        title: indexedMeta.title,
-        modifiedAt: indexedMeta.modifiedAt,
-        workDir: indexedMeta.workDir,
-        projectPath: indexedMeta.projectPath,
-      }
-    }
     this.syncSharedMutationEpoch()
     const scope = this.getConfigDir()
     this.prepareSessionListCaches(scope)
@@ -4024,13 +4045,19 @@ export class SessionService {
   }
 
   /** Metadata-only reference lookup: no per-result transcript or workspace hydration. */
-  async searchSessionMetadata(query: string, options: { limit?: number; offset?: number; signal?: AbortSignal; deadlineMs?: number } = {}): Promise<{ sessions: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>; total: number; truncated?: boolean }> {
+  async searchSessionMetadata(query: string, options: {
+    limit?: number; offset?: number; signal?: AbortSignal; deadlineMs?: number; allowedIds?: ReadonlySet<string>
+  } = {}): Promise<{
+    sessions: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>
+    total: number; truncated?: boolean; missingIds?: ReadonlySet<string>
+  }> {
     options.signal?.throwIfAborted()
     this.syncSharedMutationEpoch()
-    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const remaining = options.allowedIds && new Set(options.allowedIds)
+    const limit = Math.min(remaining?.size ?? 100, Math.max(1, options.limit ?? 30))
     const offset = Math.max(0, options.offset ?? 0)
     const epoch = getSharedSessionMutationState(this.localIndexGateway).epoch
-    if (this.getUsableIndexMode() === 'on') {
+    if (!remaining && this.getUsableIndexMode() === 'on') {
       try {
         const result = this.localIndexGateway.searchSessionMetadata?.(query, { limit, offset })
         if (result && epoch === getSharedSessionMutationState(this.localIndexGateway).epoch && this.indexStatusRemainsUsable()) {
@@ -4044,8 +4071,21 @@ export class SessionService {
     this.prepareSessionListCaches(scope)
     const rows: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }> = []
     let truncated = false
-    for (const file of await this.discoverSessionFiles(undefined, scope)) {
+    if (remaining && this.getUsableIndexMode() === 'on') {
+      const ids = [...remaining]
+      for (let start = 0; start < ids.length; start += 100) {
+        options.signal?.throwIfAborted()
+        if (options.deadlineMs !== undefined && Date.now() > options.deadlineMs) { truncated = true; break }
+        for (const row of this.getSessionSuggestionMetadata(ids.slice(start, start + 100))) {
+          if (remaining.delete(row.id)) rows.push(row)
+        }
+      }
+    }
+    options.signal?.throwIfAborted()
+    const files = truncated || remaining?.size === 0 ? [] : await this.discoverSessionFiles(undefined, scope)
+    for (const file of files) {
       options.signal?.throwIfAborted()
+      if (remaining && !remaining.has(file.sessionId)) continue
       // The picker shares this process with every other request. Stop walking
       // transcripts once its budget is spent and return the rows already read.
       if (options.deadlineMs !== undefined && Date.now() > options.deadlineMs) { truncated = true; break }
@@ -4054,15 +4094,19 @@ export class SessionService {
         rows.push({ id: file.sessionId, title: summary.title, workDir: summary.workDir, projectPath: file.projectDir, modifiedAt: summary.modifiedAt })
       } catch { /* Match sidebar behavior for unreadable transcripts. */ }
     }
+    options.signal?.throwIfAborted()
     const needle = query.trim().toLowerCase()
     const rank = (row: typeof rows[number]) => {
       if (!needle) return 0
       const names = [row.title.toLowerCase(), row.id.toLowerCase()]
       return names.includes(needle) ? 3 : names.some(value => value.startsWith(needle)) ? 2 : names.some(value => value.includes(needle)) ? 1 : 0
     }
-    const matches = rows.filter(row => [row.title, row.id, row.workDir ?? '', row.projectPath].some(value => value.toLowerCase().includes(needle)))
+    const missingIds = options.allowedIds && new Set(options.allowedIds)
+    if (missingIds) rows.sort((left, right) => Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt) || left.projectPath.localeCompare(right.projectPath))
+    const matches = rows.filter(row => (!missingIds || missingIds.delete(row.id)) &&
+      [row.title, row.id, row.workDir ?? '', row.projectPath].some(value => value.toLowerCase().includes(needle)))
     matches.sort((a, b) => rank(b) - rank(a) || Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt) || a.id.localeCompare(b.id) || a.projectPath.localeCompare(b.projectPath))
-    return { sessions: matches.slice(offset, offset + limit), total: matches.length, ...(truncated ? { truncated } : {}) }
+    return { sessions: matches.slice(offset, offset + limit), total: matches.length, ...(truncated && { truncated }), ...(missingIds && { missingIds }) }
   }
 
   /** List all sessions, optionally filtered by physical project path. */
@@ -4823,6 +4867,7 @@ export class SessionService {
 
   async getSessionHistoryPage(sessionId: string, options: {
     cursor?: string; limit?: number; signal?: AbortSignal; full?: boolean; projectContext?: boolean
+    budget?: HistoryPageBudget
     /** Replace tool-result image bytes with references and page by the projected size. */
     mediaRefs?: boolean
   } = {}): Promise<{

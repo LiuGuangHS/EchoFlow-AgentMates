@@ -71,7 +71,7 @@ export type SettingsSectionProps = {
  */
 export function SettingsSection({ title, description, action, className, children }: SettingsSectionProps) {
   return (
-    <section className={cx('mt-7 min-w-0', className)}>
+    <section data-setting-section={typeof title === 'string' ? title : undefined} className={cx('mt-7 min-w-0 scroll-mt-4', className)}>
       <div className="mb-2 flex flex-wrap items-end justify-between gap-x-3 gap-y-2 px-0.5">
         <div className="min-w-0 flex-1 basis-48">
           <h3 className="text-[13px] font-semibold leading-5 text-[var(--color-text-secondary)]">{title}</h3>
@@ -180,7 +180,8 @@ export function SettingsRow({
     </TitleTag>
   )
   return (
-    <div data-testid={testId} className={cx('min-h-[52px] px-4 py-3', className)}>
+    <div data-testid={testId} data-setting-title={typeof title === 'string' ? title : undefined}
+      className={cx('min-h-[52px] px-4 py-3', className)}>
       <div className={cx('flex gap-x-6 gap-y-2.5', ROW_LAYOUT[layout])}>
         <div className="min-w-0 flex-1">
           {help ? (
@@ -197,7 +198,7 @@ export function SettingsRow({
           ) : null}
         </div>
         {children ? (
-          <div className={cx('flex min-w-0 flex-wrap items-center gap-2', CONTROL_LAYOUT[layout])}>{children}</div>
+          <div data-setting-controls="" className={cx('flex min-w-0 flex-wrap items-center gap-2', CONTROL_LAYOUT[layout])}>{children}</div>
         ) : null}
       </div>
       {footer ? <div className="mt-3">{footer}</div> : null}

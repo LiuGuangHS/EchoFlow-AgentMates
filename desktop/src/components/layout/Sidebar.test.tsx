@@ -1,6 +1,7 @@
 import { ContentRouter } from './ContentRouter'
 import { useSessionPins } from './useSessionPins'
 import { endConnection } from '@/api/connectionLifetime'
+import { reviewApi } from '@/api/review'
 vi.mock('../../pages/ActiveSession', () => ({ ActiveSession: () => null }))
 vi.mock('../../pages/Settings', () => ({ Settings: () => null }))
 vi.mock('../../pages/ScheduledTasks', () => ({ ScheduledTasks: () => null }))
@@ -540,6 +541,30 @@ describe('Sidebar', () => {
     window.localStorage.removeItem(PROJECT_COLLAPSED_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_ORGANIZATION_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_SORT_STORAGE_KEY)
+  })
+
+  it('offers Git status only for the active session project and cancels when collapsed', async () => {
+    const query = vi.spyOn(reviewApi, 'getGitStatus').mockImplementation(() => new Promise(() => {}))
+    try {
+      useSessionStore.setState({ sessions: [
+        makeSession('alpha-1', 'First', '/workspace/alpha', '2026-01-01'),
+        makeSession('beta-1', 'Second', '/workspace/beta', '2026-01-02'),
+      ] })
+      useTabStore.setState({ activeTabId: 'alpha-1' })
+      render(<Sidebar />)
+      const group = within(screen.getByTestId('sidebar-project-group-workspace-alpha'))
+      const button = group.getByRole('button', { name: 'workspace.review.git.query' })
+      expect(screen.getAllByRole('button', { name: 'workspace.review.git.query' })).toHaveLength(1)
+      expect(query).not.toHaveBeenCalled()
+      button.focus()
+      expect(button).toHaveFocus()
+      fireEvent.click(button)
+      expect(query.mock.calls[0]?.[0]).toBe('alpha-1')
+      fireEvent.click(group.getByRole('button', { expanded: true }))
+      await waitFor(() => expect(query.mock.calls[0]?.[2]?.signal?.aborted).toBe(true))
+    } finally {
+      query.mockRestore()
+    }
   })
 
   it('keeps an archive-only project as a quiet row and browses its archive in place of the list', async () => {

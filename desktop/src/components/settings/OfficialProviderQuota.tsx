@@ -11,17 +11,21 @@ function walletAmounts(wallets: ProviderWallet[]) {
   }).format(Number(wallet.balance))).join(' · ')
 }
 
-export function OfficialProviderQuota({ providerId }: { providerId: QuotaProviderId }) {
+export function OfficialProviderQuota({ providerId, floating = false }: { providerId: QuotaProviderId; floating?: boolean }) {
   const t = useTranslation()
   const [quota, setQuota] = useState<ProviderQuota>()
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
   const generation = useRef(0)
+  const pending = useRef<AbortController>()
   const load = useCallback(async (refresh: boolean) => {
     const current = ++generation.current
+    pending.current?.abort()
+    const controller = new AbortController()
+    pending.current = controller
     setLoading(true)
     try {
-      const result = await providersApi.quota(providerId, refresh)
+      const result = await providersApi.quota(providerId, refresh, controller.signal)
       if (generation.current !== current) return
       setQuota(result)
       setFailed(result.status === 'unavailable' || result.status === 'unauthorized')
@@ -34,10 +38,13 @@ export function OfficialProviderQuota({ providerId }: { providerId: QuotaProvide
 
   useEffect(() => {
     void load(false)
-    return () => { generation.current++ }
+    return () => {
+      generation.current++
+      pending.current?.abort()
+    }
   }, [load])
 
-  if (quota?.signedIn === false) return null
+  if (quota?.signedIn === false && !floating) return null
   const period = quota?.windows[0]
   const balance = quota?.balance
   return (
@@ -61,7 +68,10 @@ export function OfficialProviderQuota({ providerId }: { providerId: QuotaProvide
         {quota?.rateLimitedUntil && <p>{t('settings.providers.quotaRateLimited', {
           time: new Date(quota.rateLimitedUntil).toLocaleString(),
         })}</p>}
-        {failed && <p className="text-[var(--color-error)]">{t('settings.providers.quotaUnavailable')}</p>}
+        {quota?.signedIn === false
+          ? <p>{t('quota.signIn')}</p>
+          : (failed || (floating && quota && !period && !balance && !quota.noticeCode && !quota.rateLimitedUntil)) &&
+            <p className="text-[var(--color-error)]">{t('settings.providers.quotaUnavailable')}</p>}
         {(failed || quota?.rateLimitedUntil) && quota?.fetchedAt && (
           <p>{t('session.lastUpdated', { time: new Date(quota.fetchedAt).toLocaleString() })}</p>
         )}

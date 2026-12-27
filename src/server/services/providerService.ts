@@ -9,6 +9,7 @@
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { isLoopbackHost } from '../h5AccessPolicy.js'
 import { isVertexEndpointUrl } from '../proxy/geminiEndpoint.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
@@ -33,6 +34,7 @@ import {
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { ECHOFLOWSIHUB_OAUTH, echoFlowSiHubOAuthService } from './echoFlowSiHubOAuthService.js'
+import { echoFlowAccountService } from './echoflowApiService.js'
 import { ECHOFLOW_MAIN_FREE_BASE_URL, echoFlowMainFreeService } from './echoFlowMainFreeService.js'
 import {
   GROK_MODEL_CATALOG_ENV_KEY,
@@ -167,7 +169,14 @@ type ProcessBinding = Pick<ProviderProcessBinding, 'controller' | 'onRevoke'> & 
 // Native grants share revocation with CLI bindings, but a symbol can never
 // be resolved by the desktop's /proxy/providers/:id HTTP endpoint.
 const processProxies = new Map<string | symbol, { config: ProxyProvider; binding: ProcessBinding }>()
-const pendingProviderReads = new Set<{ id: string; revoked: boolean; nativeModelId?: string }>()
+const pendingProviderReads = new Set<{ id: string; revoked: boolean; siHubRevoked?: boolean; nativeModelId?: string }>()
+
+type EchoFlowProviderChange = 'authorize' | 'sync' | 'select'
+
+function revokeProcessBinding(binding: ProcessBinding) {
+  binding.controller.abort()
+  binding.onRevoke?.()
+}
 
 function registerProcessProxy(reference: string | symbol, config: ProxyProvider, binding: ProcessBinding) {
   processProxies.set(reference, { config, binding })
@@ -181,8 +190,7 @@ function revokeProcessProxies(providerId: string, nativeChanged?: (modelId: stri
   }
   for (const { config, binding } of processProxies.values()) {
     if (config.id !== providerId || !revoked(binding.nativeModelId)) continue
-    binding.controller.abort()
-    binding.onRevoke?.()
+    revokeProcessBinding(binding)
   }
 }
 
@@ -464,11 +472,23 @@ export class ProviderService {
     return normalized
   }
 
-  async configureEchoFlowSiHub(source: EchoFlowSiHubSource, main: string, signal: AbortSignal, explicit = false): Promise<void> {
+  revokeEchoFlowSiHubBindings() {
+    for (const read of pendingProviderReads) read.siHubRevoked = true
+    for (const { config, binding } of processProxies.values()) {
+      if (config.echoflowsihub) revokeProcessBinding(binding)
+    }
+  }
+
+  async configureEchoFlowSiHub(
+    source: EchoFlowSiHubSource,
+    main: string,
+    signal: AbortSignal,
+    change: EchoFlowProviderChange = 'authorize',
+  ): Promise<void> {
     const index = await this.readIndex()
     const existing = index.providers.find(provider =>
       provider.credentialSource?.kind === source.kind && provider.credentialSource.subject === source.subject)
-    if (!explicit && existing && resolveEchoFlowSiHubFormat(source, existing.models.main)) main = existing.models.main
+    if (change === 'authorize' && existing && resolveEchoFlowSiHubFormat(source, existing.models.main)) main = existing.models.main
     const apiFormat = resolveEchoFlowSiHubFormat(source, main)
     if (!apiFormat) throw ApiError.badRequest('Unknown EchoFlow SiHub model')
     const provider: SavedProvider = {
@@ -484,25 +504,28 @@ export class ProviderService {
       models: { main, sonnet: main, opus: main, haiku: main },
       credentialSource: { ...existing?.credentialSource, ...source },
     }
-    await this.saveEchoFlowProvider(index, existing, provider, signal)
+    await this.saveEchoFlowProvider(index, existing, provider, signal, change)
   }
 
   async configureEchoFlowMainFree(
     source: EchoFlowMainFreeSource,
     main: string,
     signal: AbortSignal,
-    displayName: string,
+    displayName: string | undefined,
+    change: 'sync' | 'select' = 'select',
   ): Promise<string> {
     const index = await this.readIndex()
     const existing = index.providers.find(provider =>
       provider.credentialSource?.kind === source.kind &&
       provider.credentialSource.tokenId === source.tokenId &&
       provider.credentialSource.accountId === source.accountId)
-    if (existing && !main) main = existing.models.main
+    if (existing && (!main || (change === 'sync' && source.freeModels.includes(existing.models.main)))) {
+      main = existing.models.main
+    }
     const provider: SavedProvider = {
       ...existing,
       id: existing?.id ?? crypto.randomUUID(),
-      name: displayName,
+      name: displayName ?? existing?.name ?? 'EchoFlow SiHub 福利模型',
       presetId: 'echoflowai',
       baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
       apiKey: '',
@@ -510,9 +533,9 @@ export class ProviderService {
       apiFormat: 'openai_chat',
       runtimeKind: 'anthropic_compatible',
       models: { main, sonnet: main, opus: main, haiku: main },
-      credentialSource: source,
+      credentialSource: { ...existing?.credentialSource, ...source },
     }
-    await this.saveEchoFlowProvider(index, existing, provider, signal)
+    await this.saveEchoFlowProvider(index, existing, provider, signal, change)
     return provider.id
   }
 
@@ -523,6 +546,14 @@ export class ProviderService {
     apiKey: string,
   ): Promise<void> {
     const index = await this.readIndex()
+    if (endpoint === 'main') {
+      for (const provider of index.providers) {
+        const source = provider.credentialSource
+        if (source?.kind === 'echoflow-main-free' && source.tokenId === tokenId && source.accountId === accountId) {
+          revokeProcessProxies(provider.id)
+        }
+      }
+    }
     const linked = index.providers.filter(provider => {
       const source = provider.credentialSource
       return source?.kind === 'echoflow-token' && source.personal !== true &&
@@ -561,14 +592,21 @@ export class ProviderService {
     return provider.id
   }
 
-  private async saveEchoFlowProvider(index: ProvidersIndex, existing: SavedProvider | undefined, provider: SavedProvider, signal: AbortSignal) {
+  private async saveEchoFlowProvider(
+    index: ProvidersIndex,
+    existing: SavedProvider | undefined,
+    provider: SavedProvider,
+    signal: AbortSignal,
+    change: EchoFlowProviderChange = 'select',
+  ) {
+    signal.throwIfAborted()
+    if (change === 'sync' && isDeepStrictEqual(existing, provider)) return
     if (existing) {
       index.providers[index.providers.indexOf(existing)] = provider
     } else {
       index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
       index.providers.push(provider)
     }
-    signal.throwIfAborted()
     const active = existing && index.activeId === existing.id
     const previous = active && existing.models.main !== provider.models.main ? await this.readSettings() : undefined
     if (active) {
@@ -577,7 +615,8 @@ export class ProviderService {
     try {
       await this.writeIndex(index, signal)
       // A new authorization supersedes the previous grant even for the same subject.
-      if (existing) revokeProcessProxies(existing.id)
+      if (change === 'authorize') this.revokeEchoFlowSiHubBindings()
+      else if (existing) revokeProcessProxies(existing.id)
     } catch (error) {
       if (active) {
         await this.syncToSettings(existing, previous ? { model: previous.model, modelContext: previous.modelContext } : undefined)
@@ -925,11 +964,13 @@ export class ProviderService {
   }
 
   async resolveProcessProvider(id: string, capture?: { binding?: ProviderProcessBinding }) {
-    const read = { id, revoked: false }
+    const read = { id, revoked: false, siHubRevoked: false }
     pendingProviderReads.add(read)
     try {
       const provider = await this.getProvider(id)
-      if (read.revoked) throw ApiError.conflict('Provider binding expired. Reopen the session.')
+      if (read.revoked || (read.siHubRevoked && provider.credentialSource?.kind === 'echoflowsihub-app-oauth')) {
+        throw ApiError.conflict('Provider binding expired. Reopen the session.')
+      }
       return { provider, env: this.buildProviderRuntimeEnv(provider, capture) }
     } finally {
       pendingProviderReads.delete(read)
@@ -959,8 +1000,13 @@ export class ProviderService {
       const key = resolveProviderApiKey(current, getPresetDefaultEnv(current.presetId))
       return () => { config.apiKey = key }
     }
-    capture.binding = { controller, proxy: config.proxy, prepareKeyRefresh }
-    registerProcessProxy(reference, config, capture.binding)
+    const binding: ProviderProcessBinding = { controller, proxy: config.proxy, prepareKeyRefresh }
+    if (config.echoflowMainFree) {
+      const credential = echoFlowAccountService.accountCredentialSignal('main')
+      credential.addEventListener('abort', () => revokeProcessBinding(binding), { once: true, signal: controller.signal })
+    }
+    capture.binding = binding
+    registerProcessProxy(reference, config, binding)
     env.ANTHROPIC_BASE_URL = origin + '/proxy/providers/' + reference
     return env
   }

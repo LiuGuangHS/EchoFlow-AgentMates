@@ -5,9 +5,10 @@ import {
   peekPendingTask,
   pendingTaskDraft,
   putPendingTask,
+  takePendingTask,
 } from './pendingTask'
 
-test('new-task handoff stays isolated by host and session and survives a failed send', () => {
+test('new-task handoff stays isolated by host and session', () => {
   putPendingTask('a', 'same', {
     content: 'A',
     attachments: [],
@@ -21,6 +22,19 @@ test('new-task handoff stays isolated by host and session and survives a failed 
   expect(peekPendingTask('a', 'same')).toBeUndefined()
   expect(peekPendingTask('b', 'same')?.content).toBe('B')
   clearPendingTask('b', 'same')
+})
+
+test('a mounted chat can claim its handoff once and cannot consume a newer task', () => {
+  putPendingTask('host', 'session', { content: 'original', attachments: [] })
+  const original = peekPendingTask('host', 'session')!
+  expect(peekPendingTask('host', 'session')).toBe(original)
+  putPendingTask('host', 'session', { content: 'replacement', attachments: [] })
+  expect(takePendingTask('host', 'session', original)).toBe(false)
+  const replacement = peekPendingTask('host', 'session')!
+  expect(replacement.content).toBe('replacement')
+  expect(takePendingTask('host', 'session', replacement)).toBe(true)
+  expect(takePendingTask('host', 'session', replacement)).toBe(false)
+  expect(peekPendingTask('host', 'session')).toBeUndefined()
 })
 
 test('handoff snapshots the submitted draft instead of following later form edits', () => {

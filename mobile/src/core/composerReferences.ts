@@ -1,4 +1,4 @@
-import type { ApiClient } from './client'
+import { ApiError, type ApiClient } from './client'
 import type { RuntimeConfig } from './types'
 import type { SkillCommand } from './chatComposer'
 import { isCommandVisible, isReferenceVisible } from './capabilityVisibility'
@@ -127,17 +127,23 @@ export async function loadComposerCandidates(client: ApiClient, context: {
   if (context.workDir) query.set('cwd', context.workDir)
   if (context.runtime) query.set('providerId', context.runtime.providerId ?? 'claude-official')
   if (context.lean) query.set('agentProfile', 'lean')
+  function unsupported(error: unknown) {
+    if (signal.aborted || !(error instanceof ApiError) || ![404, 405].includes(error.status)) throw error
+    return undefined
+  }
+  const commandPath = context.sessionId
+    ? `/api/sessions/${encodeURIComponent(context.sessionId)}/slash-commands`
+    : `/api/skills/commands?${query}`
   const [references, commands] = await Promise.all([
-    client.get<{ skills: ComposerReference[]; plugins: ComposerReference[] }>(`/api/skills/mentions?${query}`, { signal }),
-    context.sessionId
-      ? client.get<{ commands: SkillCommand[] }>(`/api/sessions/${encodeURIComponent(context.sessionId)}/slash-commands`, { signal })
-      : client.get<{ commands: SkillCommand[] }>(`/api/skills/commands?${query}`, { signal }),
+    client.get<{ skills: ComposerReference[]; plugins?: ComposerReference[] }>(`/api/skills/mentions?${query}`, { signal }).catch(unsupported),
+    client.get<{ commands: SkillCommand[] }>(commandPath, { signal }).catch(unsupported),
   ])
-  const candidates: ComposerCandidate[] = [...references.skills, ...references.plugins].filter(isReferenceVisible).flatMap((reference): ComposerCandidate[] =>
+  const entries = [...(references?.skills ?? []), ...(references?.plugins ?? [])]
+  const candidates: ComposerCandidate[] = entries.filter(isReferenceVisible).flatMap((reference): ComposerCandidate[] =>
     reference.kind === 'session' ? [] : [{
     name: reference.name, description: reference.description, kind: reference.kind, reference,
   }])
-  for (const command of commands.commands.filter(isCommandVisible)) {
+  for (const command of (commands?.commands ?? []).filter(isCommandVisible)) {
     if (!candidates.some((candidate) => candidate.name === command.name)) candidates.push(command)
   }
   for (const command of [{ name: 'model', description: '选择这次任务的模型' }, { name: 'permissions', description: '选择权限模式' }]) {

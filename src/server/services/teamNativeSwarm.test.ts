@@ -79,13 +79,12 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-test('a real ACP fixture cancellation drains the outstanding permission and only the acknowledged turn stops the swarm', async () => {
+async function withSwarmHost(run: (host: ReturnType<typeof createRuntimeHost>, calls: string) => Promise<void>) {
   const host = createRuntimeHost({ onTurnEvent: emitRuntimeTurnEvent })
   host.registerDriver(createAntigravityDriver({
     resolveCommand: installation => [process.execPath, installation.executablePath, 'acp', '--stdio'],
   }))
   const calls = join(root, 'calls')
-  const url = `/api/teams/session/${sessionId}/workbench`
   try {
     await host.connect({
       installation: {
@@ -98,6 +97,13 @@ test('a real ACP fixture cancellation drains the outstanding permission and only
       }) },
     })
     await host.resumeSession({ sessionId, installationId: 'fixture', cwd: root, nativeSessionId: 'agy-1' })
+    await run(host, calls)
+  } finally { await host.close() }
+}
+
+test('a real ACP fixture cancellation drains the outstanding permission and only the acknowledged turn stops the swarm', async () => {
+  const url = `/api/teams/session/${sessionId}/workbench`
+  await withSwarmHost(async (host, calls) => {
     const kinds: string[] = []
     for await (const event of host.send(sessionId, { text: 'stop-tools' })) {
       kinds.push(event.kind)
@@ -124,8 +130,59 @@ test('a real ACP fixture cancellation drains the outstanding permission and only
     await host.closeSession(sessionId, true)
     expect(host.hasSession(sessionId)).toBe(false)
     expect((await readFile(calls, 'utf8')).split('\n').filter(row => row.includes('session/prompt'))).toHaveLength(1)
-  } finally { await host.close() }
+  })
 }, 20_000)
+
+test('two concurrent cancellations interrupt the same swarm task only once and leave the next turn independent', async () => {
+  const url = `/api/teams/session/${sessionId}/workbench`
+  await withSwarmHost(async (host, calls) => {
+    for (const turn of [1, 2]) {
+      const kinds: string[] = []
+      for await (const event of host.send(sessionId, { text: 'stop-tools' })) {
+        kinds.push(event.kind)
+        if (event.kind !== 'approval.requested') continue
+        const first = host.interrupt(sessionId)
+        const second = host.interrupt(sessionId)
+        await expect(host.respondApproval(sessionId, event.request.requestId, 'allow')).rejects.toThrow()
+        const results = await Promise.all([first, second])
+        expect(results.map(result => result.status)).toEqual(['cancelled', 'cancelled'])
+      }
+      expect(kinds.filter(kind => kind === 'approval.resolved')).toHaveLength(1)
+      expect(kinds.filter(kind => kind === 'turn.completed')).toHaveLength(1)
+      expect(host.pendingApprovals(sessionId)).toEqual([])
+      await watcher.checkNow()
+      const terminal = (await get(url)).data.snapshots.at(-1)
+      expect(terminal.native).toMatchObject({ state: 'stopped', pendingApprovalIds: [] })
+      expect(terminal.team.activeMemberCount).toBe(0)
+      const records = (await readFile(calls, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      expect(records.filter(call => call.method === 'session/prompt')).toHaveLength(turn)
+      expect(records.filter(call => call.method === 'session/cancel').map(call => call.params.sessionId))
+        .toEqual(Array(turn).fill('agy-1'))
+    }
+  })
+}, 20_000)
+
+test('a closed runtime rejects late swarm approvals and archives the terminal state once', async () => {
+  const event = { sessionId, runId: 'departed', source: 'engine' as const, at: Date.now(), eventId: 'event' }
+  const request = { requestId: 'approval', kind: 'tool' as const, title: 'Check', details: {}, options: [], native: {} }
+  emitRuntimeTurnEvent({ ...event, seq: 1, kind: 'approval.requested', request }, 'active', 'user')
+  await watcher.checkNow()
+  emitRuntimeTurnEvent({ ...event, seq: 2, kind: 'turn.completed', reason: 'cancelled', native: null }, 'other', 'user')
+  emitRuntimeTurnEvent({ ...event, seq: 3, kind: 'engine.exited', code: 1, signal: null }, 'other', 'user')
+  await watcher.checkNow()
+  registered.length = 0
+  emitRuntimeTurnEvent({ ...event, seq: 4, kind: 'approval.requested', request }, 'late', 'user')
+  await watcher.checkNow()
+  expect(registered).toHaveLength(0)
+  const timeline = await new TeamService().getWorkbenchForSession(sessionId)
+  expect(timeline?.snapshots.at(-1)?.native).toEqual({ state: 'unknown', pendingApprovalIds: [] })
+  expect(timeline?.snapshots.filter(frame => frame.native?.state === 'unknown')).toHaveLength(1)
+  expect(timeline?.snapshots.at(-1)?.team.activeMemberCount).toBe(0)
+  emitRuntimeTurnEvent({ ...event, runId: 'new', seq: 1, kind: 'turn.started', origin: 'engine', native: {} }, 'next', 'engine')
+  await watcher.checkNow()
+  const live = await get('/api/teams/session/' + sessionId + '/workbench')
+  expect(live.data.snapshots.at(-1).native).toEqual({ state: 'running', pendingApprovalIds: [] })
+})
 
 test('an orphaned native approval survives re-opening, while host retirement by itself cannot confirm engine cancellation', async () => {
   const event = { sessionId, runId: 'old', source: 'engine' as const, at: Date.now(), eventId: 'event', seq: 1 }

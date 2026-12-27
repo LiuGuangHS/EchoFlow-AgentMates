@@ -344,8 +344,9 @@ export async function handleEchoFlowApi(
       }
       if (req.method === 'DELETE') {
         const input = z.object({ endpoint: z.enum(['main', 'dedicated']).default('main') }).parse(await req.json().catch(() => ({})))
+        const { signal } = service.accountVersion(input.endpoint)
         if (input.endpoint === 'main') await echoFlowMainFreeService.revoke()
-        await service.disconnectAccount(input.endpoint)
+        if (!signal.aborted) await service.disconnectAccount(input.endpoint)
         return Response.json({ ok: true })
       }
       if (req.method === 'PATCH') {
@@ -392,7 +393,7 @@ export async function handleEchoFlowApi(
       const input = FreeProviderSchema.parse(await req.json())
       const prepareSignal = AbortSignal.any([req.signal, service.accountCredentialSignal('main')])
       const prepared = await echoFlowMainFreeService.prepareProvider(input, prepareSignal)
-      const signal = AbortSignal.any([req.signal, service.accountSignal('main')])
+      const signal = AbortSignal.any([prepareSignal, service.accountSignal('main')])
       signal.throwIfAborted()
       const account = await service.getAccount('main')
       if (!account || account.live === false || account.userId !== prepared.source.accountId) {
@@ -404,7 +405,8 @@ export async function handleEchoFlowApi(
         prepared.source,
         prepared.main,
         signal,
-        input.name ?? 'EchoFlow SiHub 福利模型',
+        input.name,
+        input.model ? 'select' : 'sync',
       ))
       const provider = await providerService.getProvider(id)
       return Response.json({ provider: toPublicProvider(provider) }, { status: 201 })

@@ -251,6 +251,10 @@ export class EchoFlowApiService {
     return this.credentialSignal(endpoint)
   }
 
+  accountVersion(endpoint: EchoFlowEndpoint) {
+    return { signal: this.credentialVersions[endpoint].signal, pending: this.pendingCredentials.has(endpoint) }
+  }
+
   private getBaseUrl(endpoint?: EchoFlowEndpoint): string {
     if (!endpoint) return this.defaultBaseUrl
     return ECHOFLOW_BASE_URLS[endpoint] || this.defaultBaseUrl
@@ -306,7 +310,7 @@ export class EchoFlowApiService {
   /** Main-station request with the live session cookie and browser fingerprint, through the desktop network bridge when active. */
   async requestWithSession<T>(
     pathname: string,
-    init: { method?: string; body?: string; headers?: Record<string, string>; signal?: AbortSignal } = {},
+    init: { method?: string; body?: string; headers?: Record<string, string>; signal?: AbortSignal; clearOnInvalid?: boolean } = {},
   ): Promise<{ status: number; data: T }> {
     const credential = this.liveSessionCredential('main')
     if (!credential) throw new EchoFlowApiError('token_invalid')
@@ -318,6 +322,11 @@ export class EchoFlowApiService {
     const baseUrl = this.getBaseUrl('main')
     const bridge = siteNetworkBridgeConfig(credential)
     const extraHeaders = init.headers ?? {}
+    const sessionFailure = (status: number, text: string) => {
+      const failure = failureFromUpstream(status, text, credential)
+      if (failure.code === 'token_invalid' && !signal.aborted && init.clearOnInvalid !== false) this.clearCredential('main')
+      return failure
+    }
     if (bridge) {
       const response = await fetch(`${bridge.url}/fetch`, {
         method: 'POST',
@@ -337,11 +346,7 @@ export class EchoFlowApiService {
       const relay = await response.json().catch(() => null) as { status?: unknown; body?: unknown } | null
       const status = typeof relay?.status === 'number' ? relay.status : 0
       const text = typeof relay?.body === 'string' ? relay.body : ''
-      if (status === 401 || status === 403) {
-        const failure = failureFromUpstream(status, text, credential)
-        if (failure.code === 'token_invalid') this.clearCredential('main')
-        throw failure
-      }
+      if (status === 401 || status === 403) throw sessionFailure(status, text)
       if (status < 200 || status >= 300) {
         if (status === 503) {
           const message = parseUpstreamMessage(text)
@@ -367,11 +372,7 @@ export class EchoFlowApiService {
       throw new EchoFlowApiError('service_unavailable')
     })
     const text = await response.text().catch(() => '')
-    if (response.status === 401 || response.status === 403) {
-      const failure = failureFromUpstream(response.status, text, credential)
-      if (failure.code === 'token_invalid') this.clearCredential('main')
-      throw failure
-    }
+    if (response.status === 401 || response.status === 403) throw sessionFailure(response.status, text)
     if (!response.ok) {
       if (response.status === 503) {
         const message = parseUpstreamMessage(text)

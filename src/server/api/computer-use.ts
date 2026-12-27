@@ -3,6 +3,8 @@
  */
 
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
+import { isInBundledMode } from '../../utils/bundledMode.js'
+import { execFileNoThrow } from '../../utils/execFileNoThrow.js'
 import { join } from 'path'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import { normalizeIconSize, readAppIconPng } from '../services/macAppIcon.js'
@@ -19,7 +21,7 @@ import {
 import {
   callCuHelper,
   isMacosComputerUseRuntimeSupported,
-  resolveCuHelperLaunchStatus,
+  type CuHelperLaunchStatus,
   resolveLaunchableCuHelperBinary,
 } from '../../utils/computerUse/cuHelperBridge.js'
 import type { CuHelperUnavailableReason } from '../../utils/computerUse/cuHelperInstall.js'
@@ -232,6 +234,7 @@ export async function checkCuHelperPermissions(
   // Injected the same way `callCuHelper` injects its own exec, so the failure
   // branch below is reachable from a test without a real helper binary.
   call: typeof callCuHelper = callCuHelper,
+  signal?: AbortSignal,
 ): Promise<{
   accessibility: boolean | null
   screenRecording: boolean | null
@@ -239,12 +242,14 @@ export async function checkCuHelperPermissions(
 }> {
   try {
     const result = await call<CuHelperPermissions>('check_permissions')
+    signal?.throwIfAborted()
     return {
       accessibility: result.accessibility ?? null,
       screenRecording: result.screenRecording ?? null,
       error: null,
     }
   } catch (error) {
+    signal?.throwIfAborted()
     // Nulls reach the settings page as a permanent "checking…" — the UI cannot
     // tell "not probed yet" from "probe failed". Swallowing the reason silently
     // once cost a long investigation to rediscover that the shipped sidecar had
@@ -400,30 +405,73 @@ export function parsePermissionSnapshot(stdout: string): {
   return { accessibility: null, screenRecording: null }
 }
 
-async function detectMacosProductVersion(): Promise<string | null> {
+async function detectMacosProductVersion(signal: AbortSignal): Promise<string | null> {
   if (process.platform !== 'darwin') return null
-  const result = await runCommand('/usr/bin/sw_vers', ['-productVersion'])
-  return result.ok && result.stdout ? result.stdout : null
+  const result = await execFileNoThrow('/usr/bin/sw_vers', ['-productVersion'], {
+    useCwd: false, abortSignal: signal, timeout: 3_000,
+  })
+  return result.code === 0 && result.stdout.trim() ? result.stdout.trim() : null
+}
+
+async function resolveStatusHelper(signal: AbortSignal): Promise<CuHelperLaunchStatus> {
+  const args = isInBundledMode() || import.meta.url.startsWith('file:///$bunfs/')
+    ? ['--computer-use-status-worker']
+    : ['--no-env-file', join(import.meta.dir, '../../utils/computerUse/cuHelperStatusWorker.ts')]
+  const result = await execFileNoThrow(process.execPath, args, { useCwd: false, abortSignal: signal })
+  signal.throwIfAborted()
+  const failed = { binary: null, reason: 'helper_prepare_failed' } as const
+  if (result.code !== 0) return failed
+  try {
+    const status = JSON.parse(result.stdout) as CuHelperLaunchStatus
+    if (typeof status.binary === 'string' && status.binary.startsWith('/') && status.reason === null) return status
+    if (status.binary === null && (status.reason === 'helper_missing' || status.reason === 'helper_signature_invalid')) return status
+    return failed
+  } catch {
+    return failed
+  }
 }
 
 type CheckStatusDependencies = {
   platform?: string
   arch?: string
-  detectMacosProductVersion?: () => Promise<string | null>
+  timeoutMs?: number
+  detectMacosProductVersion?: typeof detectMacosProductVersion
   isMacosRuntimeSupported?: (platform: string) => boolean
-  resolveCuHelper?: typeof resolveCuHelperLaunchStatus
+  resolveCuHelper?: (signal: AbortSignal) => CuHelperLaunchStatus | Promise<CuHelperLaunchStatus>
   checkPermissions?: typeof checkCuHelperPermissions
   getAgentDesktopStatus?: typeof getAgentDesktopStatus
 }
 
-export async function checkStatus(
-  dependencies: CheckStatusDependencies = {},
-): Promise<EnvStatus> {
+const statusDefaults: CheckStatusDependencies = {}
+const pendingChecks = new WeakMap<CheckStatusDependencies, Promise<EnvStatus>>()
+class StatusTimeoutError extends Error {}
+
+export function checkStatus(dependencies: CheckStatusDependencies = statusDefaults): Promise<EnvStatus> {
+  const pending = pendingChecks.get(dependencies)
+  if (pending) return pending
+  const controller = new AbortController()
+  const { signal } = controller
+  const deadline = Promise.withResolvers<never>()
+  const timer = setTimeout(() => {
+    const error = new StatusTimeoutError('Computer Use status timed out')
+    deadline.reject(error)
+    controller.abort(error)
+  }, dependencies.timeoutMs ?? 15_000)
+  const check = Promise.race([probeStatus(dependencies, signal), deadline.promise]).finally(() => {
+    clearTimeout(timer)
+    if (pendingChecks.get(dependencies) === check) pendingChecks.delete(dependencies)
+  })
+  pendingChecks.set(dependencies, check)
+  return check
+}
+
+async function probeStatus(dependencies: CheckStatusDependencies, signal: AbortSignal): Promise<EnvStatus> {
   const platform = dependencies.platform ?? process.platform
   const arch = dependencies.arch ?? process.arch
   const systemVersion = platform === 'darwin'
-    ? await (dependencies.detectMacosProductVersion ?? detectMacosProductVersion)()
+    ? await (dependencies.detectMacosProductVersion ?? detectMacosProductVersion)(signal)
     : null
+  signal.throwIfAborted()
   const kernelVersionEligible = platform === 'darwin'
     && (dependencies.isMacosRuntimeSupported ?? isMacosComputerUseRuntimeSupported)(platform)
   const macosEligible = platform === 'darwin'
@@ -431,8 +479,9 @@ export async function checkStatus(
       ? isVersionAtLeast(systemVersion, MIN_MACOS_COMPUTER_USE_VERSION)
       : kernelVersionEligible)
   const helper = macosEligible
-    ? (dependencies.resolveCuHelper ?? resolveCuHelperLaunchStatus)()
+    ? await (dependencies.resolveCuHelper ?? resolveStatusHelper)(signal)
     : null
+  signal.throwIfAborted()
   const capability = resolveComputerUseCapability(
     platform,
     systemVersion,
@@ -447,8 +496,12 @@ export async function checkStatus(
   // macOS has a self-contained native runtime. Its status must never wait for
   // a stale custom Python executable or expose the retired setup flow.
   if (platform === 'darwin') {
+    const exec: typeof execFileNoThrow = (file, args, options) =>
+      execFileNoThrow(file, args, { ...options, abortSignal: signal })
+    const call: typeof callCuHelper = (command, payload) =>
+      callCuHelper(command, payload, exec, () => helper?.binary ?? null)
     const permissions = capability.cuHelper.available
-      ? await (dependencies.checkPermissions ?? checkCuHelperPermissions)()
+      ? await (dependencies.checkPermissions ?? checkCuHelperPermissions)(call, signal)
       : { accessibility: null, screenRecording: null, error: null }
     return {
       platform,
@@ -465,7 +518,7 @@ export async function checkStatus(
   }
 
   const agentDesktop = platform === 'win32' || platform === 'linux'
-    ? await (dependencies.getAgentDesktopStatus ?? getAgentDesktopStatus)({ platform })
+    ? await (dependencies.getAgentDesktopStatus ?? getAgentDesktopStatus)({ platform }, signal)
     : undefined
   return {
     platform,
@@ -754,8 +807,14 @@ export async function handleComputerUseApi(
   const action = segments[2]
 
   if (action === 'status' && req.method === 'GET') {
-    const status = await checkStatus()
-    return Response.json(status)
+    try {
+      return Response.json(await checkStatus())
+    } catch (error) {
+      if (error instanceof StatusTimeoutError) {
+        return Response.json({ error: error.message }, { status: 504 })
+      }
+      throw error
+    }
   }
 
   if (action === 'setup' && req.method === 'POST') {
@@ -915,6 +974,7 @@ export async function handleComputerUseApi(
     req.method === 'POST'
   ) {
     const result = await openNativePermissionCard()
+    if (process.platform === 'darwin') pendingChecks.delete(statusDefaults)
     return Response.json(result)
   }
 

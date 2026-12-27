@@ -70,13 +70,11 @@ export function hostLinkFor(host: Host, credential: string) {
   const rtc = nativeRtc()
   if (!rtc) return undefined
   watchLinks()
-  return hostLinks.for(host, credential, () => new HostLink({
-    host,
-    credential,
-    cfFetch: cloudflareFetch,
-    cfSocket: nativeSocketFactory,
-    rtc,
-  }))
+  return hostLinks.for(host, credential, () => {
+    const link = new HostLink({ host, credential, cfFetch: cloudflareFetch, cfSocket: nativeSocketFactory, rtc })
+    if (AppState.currentState === 'background') link.background()
+    return link
+  })
 }
 
 export function createApiClient(host: Host, credential: string, localInstanceId?: string) {
