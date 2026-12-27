@@ -12,7 +12,7 @@ function runChat(scenario: string, platform = 'ios') {
     const route = { id: 'computer-lifecycle', host: 'fixture' }
     const listeners = new Map(), resumes = []
     let network
-    let effects = [], mountedEffects = [], connections = 0
+    let effects = [], mountedEffects = [], connections = 0, initialConnection = 'ready'
     globalThis.requestAnimationFrame = () => 0
     globalThis.cancelAnimationFrame = () => {}
     let cursor = 0, slots = [], running = false, accepted = false
@@ -60,7 +60,7 @@ function runChat(scenario: string, platform = 'ios') {
           const event = chat.parseServerEvent(frame)
           if (event) this.options.onState(this.state = chat.chatReducer(this.state, event))
         }
-        start() { connections++; this.options.onConnection('ready') }
+        start() { connections++; this.options.onConnection(initialConnection) }
         pause() { this.pauses = (this.pauses ?? 0) + 1 }
         resume(time) { resumes.push(time) }
         send(message) { return native.send(message) }
@@ -102,6 +102,7 @@ function runChat(scenario: string, platform = 'ios') {
     const chat = require(${JSON.stringify(import.meta.resolve('../../core/chat'))})
     const { putPendingTask, peekPendingTask } = require(${JSON.stringify(import.meta.resolve('../../core/pendingTask'))})
     const { buildComposerMessage } = require(${JSON.stringify(import.meta.resolve('../../core/chatComposer'))})
+    const { ApiError } = require(${JSON.stringify(import.meta.resolve('../../core/client'))})
     const { computerUseReference } = require(${JSON.stringify(import.meta.resolve('../../core/computerUse'))})
     function find(node, type) {
       if (!node || typeof node !== 'object') return
@@ -283,6 +284,50 @@ test.each(['offline', 'summary', 'timeout', 'blur', 'client', 'network', 'backgr
     assert.deepEqual(composer().attachments, task.attachments)
     assert.deepEqual(composer().references, task.references)
     assert.equal(composer().team, true)
+  `)
+})
+
+test.each(['ready', 'edited', 'network', 'second failure', 'summary failure', 'left'])('first read-only history failure followed by %s', outcome => {
+  runChat(firstTask + `
+    const outcome = ${JSON.stringify(outcome)}
+    let rejectSummary
+    initialConnection = 'connecting'
+    if (outcome === 'summary failure') client.get = () => new Promise((resolve, reject) => { rejectSummary = reject })
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    const historyFailure = () => {
+      channel.options.onError(new ApiError('history unavailable', 500, 'HISTORY_UNAVAILABLE'))
+      channel.failures = (channel.failures ?? 0) + 1
+      channel.options.onConnection('reconnecting')
+      channel.options.onConnection('reconnecting')
+    }
+    historyFailure()
+    await flushEffects()
+    assert.deepEqual(sends, [])
+    if (outcome === 'edited') composer().onDraft('revised')
+    if (outcome === 'network') network()
+    if (outcome === 'second failure') historyFailure()
+    if (outcome === 'summary failure') {
+      rejectSummary(new Error('summary failed'))
+      await Bun.sleep(0)
+      client.get = async () => ({ id: route.id })
+    }
+    if (outcome === 'left') {
+      leaveChat()
+      initialConnection = 'ready'
+      await enterChat()
+    }
+    channel.options.onConnection('syncing')
+    channel.options.onConnection('ready')
+    await enterChat()
+    const expected = outcome === 'ready' ? [buildComposerMessage('old-draft', [attachment], true, [{ sessionId: reference.id }])] : []
+    assert.deepEqual(sends, expected)
+    assert.equal(composer().draft, outcome === 'ready' ? '' : outcome === 'edited' ? 'revised' : 'old-draft')
+    channel.options.onConnection('reconnecting')
+    channel.options.onConnection('ready')
+    await enterChat()
+    assert.deepEqual(sends, expected)
   `)
 })
 

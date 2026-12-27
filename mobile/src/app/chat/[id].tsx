@@ -142,7 +142,7 @@ type EditPreview = RewindPreview & {
 }
 type TaskHandoff = {
   task?: PendingTask
-  phase: 'initial' | 'config' | 'done' | 'failed'
+  phase: 'initial' | 'history' | 'config' | 'done' | 'failed'
   /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
   edit?: EditPreview
 }
@@ -373,9 +373,9 @@ function ChatSession({
       onSummary: (value) => {
         if (alive) setSession(value)
       },
-      onConnectionError: (message) => {
+      onConnectionError: (message, summaryFailed) => {
         if (!alive) return
-        if (message) cancelFirstTask(handoff.current)
+        if (summaryFailed) cancelFirstTask(handoff.current)
         setRecoveryError(message)
       },
       onBusinessError: (value) => {
@@ -425,6 +425,7 @@ function ChatSession({
             setOlderFailed(false)
           }
           recovery.onConnection(value)
+          if (value === 'reconnecting' && handoff.current.phase === 'history' && channel.failures === 1) return
           if (value !== 'ready' && value !== 'syncing' && value !== 'connecting')
             cancelFirstTask(handoff.current)
         }
@@ -435,8 +436,8 @@ function ChatSession({
             setSheetError('回退后同步失败，修改内容未发送。请复制保存后核对会话。')
           }
           const waitingForHistory = handoff.current.phase === 'initial' && !handoff.current.edit &&
-            value instanceof ApiError && value.code === 'HISTORY_UNAVAILABLE'
-          if (!waitingForHistory) handoff.current.phase = 'failed'
+            connectionRef.current === 'connecting' && value instanceof ApiError && value.code === 'HISTORY_UNAVAILABLE'
+          handoff.current.phase = waitingForHistory ? 'history' : 'failed'
           recovery.onTransportError(value)
         }
       },
@@ -1321,7 +1322,10 @@ function ChatSession({
 
   // 连接问题只在这一处说明并给出重试；导航栏副标题只显示状态。
   // 回到前台、切网这类短暂断线通常自己就恢复了，过一会儿还没好才提示。
-  const reconnect = () => transport.current?.reconnect()
+  const reconnect = () => {
+    cancelFirstTask(handoff.current)
+    transport.current?.reconnect()
+  }
   const connectionProblem: {
     tone: 'attention' | 'error'
     text: string
