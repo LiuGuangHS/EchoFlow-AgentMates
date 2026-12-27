@@ -9,8 +9,8 @@ const repo = 'LiuGuangHS/EchoFlow-AgentMates'
 const tag = 'v0.8.0'
 const tagSha = 'ccbbca5c80c8bcc4c62426b262c62fc94d96ec8a'
 const releaseId = 498136560
-const repairSha = '803eaae6b0fa045da319562f8bf5af1b28e0a307'
-const buildRun = 51991726589
+const repairSha = '81e34b849023da581af450206ed9383c5eca6fc8'
+const buildRun = 52006655895
 // Original receipt 17900680599 cross-checked against the 21 public asset IDs, sizes and SHA-256s.
 const inventoryHash = 'ac06fe3f9e43fab24ca00953f788fc8d4a09cdba4494f113470ee620e483afeb'
 const installers = ['x64', 'arm64'].map(arch => `EchoFlow-AgentMates-0.8.0-win-${arch}.exe`)
