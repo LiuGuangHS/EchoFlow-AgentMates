@@ -1,6 +1,7 @@
 import { useRef } from 'react'
 import { Popover } from '@base-ui/react/popover'
-import type { KeyboardEvent, ReactNode } from 'react'
+import { Tabs } from '@base-ui/react/tabs'
+import type { ReactNode } from 'react'
 import { ArrowUpRight, ChevronDown, Download } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { platforms, type Platform } from '@/components/download/PlatformSelector'
@@ -28,41 +29,44 @@ type TabsProps = {
 }
 
 export function ChoiceTabs({ id, label, options, selected, onSelect }: TabsProps) {
-  const buttons = useRef<(HTMLButtonElement | null)[]>([])
-
-  function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
-    const count = options.length
-    const target: Record<string, number> = {
-      ArrowRight: (index + 1) % count,
-      ArrowLeft: (index + count - 1) % count,
-      Home: 0,
-      End: count - 1
-    }
-    const next = target[event.key]
-    if (next === undefined) return
-    event.preventDefault()
-    onSelect(next)
-    buttons.current[next]?.focus()
-  }
-
   return (
-    <div className="wander-tabs" role="tablist" aria-label={label}>
+    <Tabs.Root
+      value={selected}
+      onValueChange={value => {
+        if (typeof value === 'number') onSelect(value)
+      }}
+      render={<Tabs.List className="wander-tabs" aria-label={label} activateOnFocus loopFocus />}
+    >
+      {/* Each group updates one persistent panel in its parent. */}
       {options.map(({ label, icon: Symbol }, index) => (
-        <button
+        <Tabs.Tab
           key={label}
-          ref={button => { buttons.current[index] = button }}
-          role="tab"
+          value={index}
           id={`${id}-${index}`}
           aria-controls={`${id}-panel`}
-          aria-selected={index === selected}
-          tabIndex={index === selected ? 0 : -1}
-          onClick={() => onSelect(index)}
-          onKeyDown={event => onKeyDown(event, index)}
+          onKeyDown={event => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+            // Base UI prevents page scrolling only when it moves focus.
+            if ((event.key === 'Home' && index === 0) || (event.key === 'End' && index === options.length - 1)) {
+              event.preventDefault()
+            }
+          }}
+          onMouseDown={event => {
+            // A press can still be dragged away. Leave touch gestures to the browser.
+            if (event.button === 0) event.preventDefault()
+          }}
+          onClick={event => {
+            const tab = event.currentTarget
+            if (tab === tab.ownerDocument.activeElement) return
+            tab.focus({ preventScroll: true })
+            // activateOnFocus already handles this click.
+            event.preventBaseUIHandler()
+          }}
         >
           <Symbol size={17} />{label}
-        </button>
+        </Tabs.Tab>
       ))}
-    </div>
+    </Tabs.Root>
   )
 }
 

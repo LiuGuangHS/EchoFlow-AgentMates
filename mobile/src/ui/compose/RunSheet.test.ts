@@ -4,7 +4,7 @@ import { phoneScreen } from '../test/phoneScreen'
 test('操作电脑只在配对电脑上提供，本机可以打开团队开关', () => {
   phoneScreen(`
     stub('./src/ui/ComputerUseControl', 'ComputerUseRow', 'ComputerUseConsent')
-    mock.module('./src/ui/kit', () => ({ useColors: () => ({}), Switch: 'Switch', Button: 'Button', Sheet: 'Sheet' }))
+    mock.module('./src/ui/kit', () => ({ useColors: () => ({}), Switch: 'Switch', Group: 'Group', Button: 'Button', Sheet: 'Sheet' }))
     mock.module('./src/ui/compose/useTeamsSetting', () => ({ useTeamsSetting: () => 'on' }))
     const page = screen(require('./src/ui/compose/RunToggles').RunToggles)
     const props = { client: { host: { id: '@phone' } }, computer: { refresh() {} }, visible: true }

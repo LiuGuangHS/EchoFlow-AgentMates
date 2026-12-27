@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { View } from 'react-native'
 import { Text } from '../Text'
-import { Button, Sheet, Switch, useColors } from '../kit'
+import { type } from '../palette'
+import { Button, Group, Sheet, Switch, useColors } from '../kit'
 import type { ApiClient } from '../../core/client'
 import { phoneId } from '../../core/localRuntime'
 import type { ComputerUse } from '../../core/useComputerUse'
@@ -65,11 +66,11 @@ export function RunToggles({
 
   return (
     <>
-      <View style={{ backgroundColor: colors.card, borderRadius: 16, overflow: 'hidden' }}>
+      <Group>
         <View style={{ minHeight: 60, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 14 }}>
           <View style={{ flex: 1, gap: 2, paddingVertical: 8 }}>
             <Text style={{ fontSize: 16, color: colors.ink }}>Agent 团队</Text>
-            <Text style={{ fontSize: 13, lineHeight: 18, color: colors.ink3 }}>{teamNote(reasons.team)}</Text>
+            <Text style={{ ...type.meta, color: colors.ink3 }}>{teamNote(reasons.team)}</Text>
           </View>
           <Switch label="Agent 团队" value={team} disabled={!!reasons.team} onValueChange={toggleTeam} />
         </View>
@@ -79,9 +80,9 @@ export function RunToggles({
             <ComputerUseRow computer={computer} selected={computerSelected} onSelected={onComputerSelected} />
           </>
         )}
-      </View>
+      </Group>
       <Sheet visible={teamConsent} onClose={() => setTeamConsent(false)} title="使用 Agent 团队">
-        <Text style={{ fontSize: 15, lineHeight: 23, color: colors.ink }}>
+        <Text style={{ ...type.callout, color: colors.ink }}>
           队长会拆分任务并协调多个成员。每个成员会独立调用模型，可能增加用量和费用。
         </Text>
         <Button

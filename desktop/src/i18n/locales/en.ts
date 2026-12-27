@@ -1400,6 +1400,7 @@ export const en = {
   'openProject.openProject': 'Open project',
   'openProject.openIn': 'Open in {target}',
   'openProject.openFailed': 'Could not open project',
+  'openProject.retryTargets': 'Retry loading apps',
 
   // ─── Open With ─────────────────────────────────────
   'openWith.title': 'Open with',

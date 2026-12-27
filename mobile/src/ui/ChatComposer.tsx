@@ -3,6 +3,7 @@ import { Image, Keyboard, Platform, Pressable, ScrollView, TextInput, View } fro
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient'
 import { Text } from './Text'
+import { type } from './palette'
 import type { ApiClient } from '../core/client'
 import { phoneId } from '../core/localRuntime'
 import { formatBytes, type ComposerAttachment, type SkillCommand } from '../core/chatComposer'
@@ -240,7 +241,7 @@ function CandidateCard({
                 </Text>
                 {active ? <Icon name="check" size={16} color={colors.run} strokeWidth={2.4} /> : null}
                 <View style={{ height: 22, paddingHorizontal: 7, borderRadius: 7, backgroundColor: colors.fill, justifyContent: 'center' }}>
-                  <Text style={{ fontSize: 12, lineHeight: 16, color: colors.ink2 }}>{candidateTypeLabel(candidate)}</Text>
+                  <Text style={{ ...type.caption, color: colors.ink2 }}>{candidateTypeLabel(candidate)}</Text>
                 </View>
               </Pressable>
             )
@@ -661,7 +662,7 @@ export function ChatComposer({
       )}
       {caption ? (
         typeof caption === 'string' ? (
-          <Text style={{ paddingHorizontal: 8, fontSize: 12, lineHeight: 16, color: colors.ink3 }}>{caption}</Text>
+          <Text style={{ paddingHorizontal: 8, ...type.caption, color: colors.ink3 }}>{caption}</Text>
         ) : (
           caption
         )
@@ -771,8 +772,7 @@ export function ChatComposer({
             paddingHorizontal: 10,
             paddingTop: 10,
             paddingBottom: 10,
-            fontSize: 16,
-            lineHeight: 23,
+            ...type.body,
             color: colors.ink,
           }}
         />

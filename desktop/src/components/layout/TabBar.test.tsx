@@ -170,6 +170,7 @@ vi.mock('../../i18n', () => ({
     const translations: Record<string, string> = {
       'sidebar.extensions': 'Extension Market',
       'sidebar.sessionNeedsAttention': 'Waiting for your approval',
+      'workspace.tabMenu': 'Tab actions',
       'tabs.close': 'Close',
       'tabs.closeOthers': 'Close Others',
       'tabs.closeLeft': 'Close Left',
@@ -1833,6 +1834,19 @@ describe('TabBar', () => {
     }
   })
 
+  it('assigns titlebar clicks to the visible workspace menu, excluding its portal and scrolling rows', async () => {
+    const { resolveAppRegion } = await import('../../test/appRegion')
+    const { WorkspaceAddMenu } = await import('../workbench/WorkspaceAddMenu')
+    render(<WorkspaceAddMenu dock="side" open onOpenChange={vi.fn()} onSelect={vi.fn()} />)
+    const menu = await screen.findByRole('menu')
+    const portal = menu.closest('[data-base-ui-portal]')!
+    expect(resolveAppRegion(menu)).toBe('no-drag')
+    expect(resolveAppRegion(portal)).toBe('none')
+    for (const item of within(menu).getAllByRole('menuitem')) {
+      expect(resolveAppRegion(item)).toBe('none')
+    }
+  })
+
   it('keeps the desktop tab strip at a roomier titlebar height', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
@@ -3448,6 +3462,17 @@ describe('TabBar', () => {
     await act(async () => {
       render(<TabBar />)
     })
+
+    const previous = screen.getByRole('button', { name: 'Close Session B' })
+    previous.focus()
+    fireEvent.contextMenu(screen.getByText('Session B'))
+    const menu = screen.getByRole('menu', { name: 'Tab actions' })
+    expect(screen.getByRole('menuitem', { name: 'Close' })).toHaveFocus()
+    fireEvent.keyDown(menu, { key: 'ArrowUp' })
+    expect(screen.getByRole('menuitem', { name: 'Close All' })).toHaveFocus()
+    fireEvent.keyDown(menu, { key: 'Escape' })
+    expect(menu).not.toBeInTheDocument()
+    expect(previous).toHaveFocus()
 
     fireEvent.contextMenu(screen.getByText('Session B'))
     expect(screen.getByText('Reopen Closed Tab')).toBeDisabled()

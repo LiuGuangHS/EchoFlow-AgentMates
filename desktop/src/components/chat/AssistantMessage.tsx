@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
@@ -61,7 +61,10 @@ export const AssistantMessage = memo(function AssistantMessage({
   const t = useTranslation()
   const workDir = useWorkspaceContentStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
 
-  const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect } | null>(null)
+  const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect; link: HTMLAnchorElement } | null>(null)
+  const pendingMenu = useRef<AbortController | null>(null)
+  useEffect(() => () => pendingMenu.current?.abort(), [sessionId, workDir])
+
   const [viewer, setViewer] = useState<{ images: Array<{ src: string; name: string; path?: string }>; index: number } | null>(null)
 
   const handleLinkClick = useCallback(
@@ -92,20 +95,40 @@ export const AssistantMessage = memo(function AssistantMessage({
       if (!sessionId) return
       const target = event.target as HTMLElement | null
       const link = target?.closest<HTMLAnchorElement>('a[data-file-path], a[href]')
-      const href = fileRefFromElement(link) ?? link?.getAttribute('href')
+      if (!link) return
+      const href = fileRefFromElement(link) ?? link.getAttribute('href')
       if (!href) return
 
       event.preventDefault()
-      const anchor = link!.getBoundingClientRect()
+      const anchor = link.getBoundingClientRect()
+
+      // The menu takes focus on mount. Watch only while targets load, including
+      // interactions in other messages and keystrokes with no change of focus.
+      pendingMenu.current?.abort()
+      const request = new window.AbortController()
+      pendingMenu.current = request
+      const cancel = () => request.abort()
+      for (const type of ['pointerdown', 'contextmenu', 'keydown', 'input', 'focusin']) {
+        window.addEventListener(type, cancel, { capture: true, signal: request.signal })
+      }
+      window.addEventListener('blur', cancel, { signal: request.signal })
+
       void (async () => {
-        const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content), {
-          sessionId,
-          workDir,
-          // Cast t: useTranslation takes TranslationKey, the builder takes string.
-          // Every key it looks up is a valid TranslationKey, so this is safe.
-          t: (key, vars) => t(key as TranslationKey, vars),
-        })
-        if (items.length > 0) setOpenWith({ items, anchor })
+        try {
+          const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content), {
+            sessionId,
+            workDir,
+            // Cast t: useTranslation takes TranslationKey, the builder takes string.
+            // Every key it looks up is a valid TranslationKey, so this is safe.
+            t: (key, vars) => t(key as TranslationKey, vars),
+          })
+          if (!request.signal.aborted && items.length > 0 && link.isConnected) {
+            setOpenWith({ items, anchor, link })
+          }
+        } finally {
+          request.abort()
+          if (pendingMenu.current === request) pendingMenu.current = null
+        }
       })()
     },
     [content, sessionId, t, workDir],
@@ -254,6 +277,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           <OpenWithMenu
             items={openWith.items}
             anchor={openWith.anchor}
+            returnFocusEl={openWith.link}
             onClose={() => setOpenWith(null)}
           />
         )}

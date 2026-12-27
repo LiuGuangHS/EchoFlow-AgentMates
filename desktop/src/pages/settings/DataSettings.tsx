@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { Input } from '@/components/ui/Input'
 import { TextArea } from '@/components/ui/TextArea'
 import { Switch } from '@/components/ui/Switch'
 import { SettingsGroup, SettingsPageHeader, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
@@ -194,7 +195,7 @@ export function DataSettings() {
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.sessionRetentionDescription')}</p>
 
         <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div className="mb-2 flex items-center justify-between gap-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <label htmlFor="session-retention-days" className="text-sm font-medium text-[var(--color-text-primary)]">
               {t('settings.general.sessionRetentionLabel')}
             </label>
@@ -204,56 +205,42 @@ export function DataSettings() {
                 : t('settings.general.sessionRetentionCurrent', { days: String(effectiveRetentionDays) })}
             </span>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="relative min-w-0 flex-1">
-              <input
-                id="session-retention-days"
-                type="number"
-                min={0}
-                max={MAX_CLEANUP_PERIOD_DAYS}
-                step={1}
-                inputMode="numeric"
-                value={retentionInput}
-                aria-invalid={retentionInputError ? true : undefined}
-                aria-describedby="session-retention-help"
-                onChange={(event) => {
-                  const nextValue = event.currentTarget.value
-                  if (!/^\d*$/.test(nextValue)) return
-                  setRetentionInput(nextValue)
-                  setRetentionSaveError(null)
-                }}
-                className={`h-10 w-full rounded-[var(--radius-md)] border bg-[var(--color-surface)] px-3 pr-14 text-sm text-[var(--color-text-primary)] outline-none transition-colors duration-150 placeholder:text-[var(--color-text-tertiary)] ${
-                  retentionInputError
-                    ? 'border-[var(--color-error)] focus:shadow-[var(--shadow-error-ring)]'
-                    : 'border-[var(--color-border)] focus:border-[var(--color-border-focus)] focus:shadow-[var(--shadow-focus-ring)]'
-                }`}
-              />
-              <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-[var(--color-text-tertiary)]">
-                {t('settings.general.sessionRetentionUnit')}
-              </span>
-            </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              className="min-w-[72px] px-4 whitespace-nowrap"
-              disabled={
-                !retentionDirty ||
-                !!retentionInputError ||
-                retentionActionRunning ||
-                retentionPreviewLoading
-              }
-              loading={retentionPreviewLoading || retentionActionRunning}
-              onClick={() => void openRetentionConfirm()}
-            >
-              {t('settings.general.sessionRetentionSave')}
-            </Button>
-          </div>
-          <p
-            id="session-retention-help"
-            className={`mt-2 text-xs leading-5 ${retentionInputError ? 'text-[var(--color-error)]' : 'text-[var(--color-text-tertiary)]'}`}
-          >
-            {retentionInputError ?? t('settings.general.sessionRetentionHint')}
-          </p>
+          <Input
+            id="session-retention-days"
+            hint={t('settings.general.sessionRetentionHint')}
+            error={retentionInputError ?? undefined}
+            type="number"
+            min={0}
+            max={MAX_CLEANUP_PERIOD_DAYS}
+            step={1}
+            inputMode="numeric"
+            value={retentionInput}
+            onChange={(event) => {
+              const nextValue = event.currentTarget.value
+              if (!/^\d*$/.test(nextValue)) return
+              setRetentionInput(nextValue)
+              setRetentionSaveError(null)
+            }}
+            className="min-w-0 tabular-nums"
+            unit={t('settings.general.sessionRetentionUnit')}
+            actions={(
+              <Button
+                size="lg"
+                variant="secondary"
+                className="min-w-[72px] whitespace-nowrap"
+                disabled={
+                  !retentionDirty ||
+                  !!retentionInputError ||
+                  retentionActionRunning ||
+                  retentionPreviewLoading
+                }
+                loading={retentionPreviewLoading || retentionActionRunning}
+                onClick={() => void openRetentionConfirm()}
+              >
+                {t('settings.general.sessionRetentionSave')}
+              </Button>
+            )}
+          />
           {retentionSaveError && (
             <p className="mt-2 text-[11px] leading-4 text-[var(--color-error)]">{retentionSaveError}</p>
           )}

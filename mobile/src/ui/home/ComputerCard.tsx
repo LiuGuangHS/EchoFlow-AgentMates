@@ -1,5 +1,6 @@
 import { Pressable, View } from 'react-native'
 import { Text } from '../Text'
+import { type } from '../palette'
 import { Button, Dot, Icon, Spinner, useColors } from '../kit'
 import { useNow, useToneColor } from './parts'
 import type { HostLink } from './homeModel'
@@ -91,9 +92,7 @@ export function ComputerCard({
             <Text
               numberOfLines={1}
               style={{
-                fontSize: 16,
-                lineHeight: 21,
-                fontWeight: '600',
+                ...type.headline,
                 color: view.dimName ? colors.ink2 : colors.ink,
               }}
             >
@@ -115,7 +114,7 @@ export function ComputerCard({
               )}
               <Text
                 numberOfLines={1}
-                style={{ flexShrink: 1, fontSize: 13, lineHeight: 18, color: statusColor }}
+                style={{ flexShrink: 1, ...type.meta, color: statusColor }}
               >
                 {view.text.map((part, index) => (
                   <Text
@@ -140,7 +139,7 @@ export function ComputerCard({
         <View style={{ paddingHorizontal: 12, paddingBottom: 12, gap: 12 }}>
           <Text
             accessibilityRole="alert"
-            style={{ paddingLeft: 52, fontSize: 14, lineHeight: 21, color: colors.ink2 }}
+            style={{ paddingLeft: 52, ...type.sub, color: colors.ink2 }}
           >
             {view.detail}
           </Text>

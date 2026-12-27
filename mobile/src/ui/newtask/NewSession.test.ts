@@ -346,7 +346,10 @@ test('RunSheet uses the phone defaults, confirms the project and hands off the s
     render()
     await tick()
     assert.equal(find(render(), 'Pressable').props.accessibilityLabel, '模型：本机服务 · 测试模型')
-    const permissions = find(render(), 'View').props.children
+    const group = find(render(), 'Group').props
+    assert.equal(group.accessibilityRole, 'radiogroup')
+    assert.equal(group.accessibilityLabel, '权限')
+    const permissions = group.children
     const full = permissions.flatMap(row => row.props.children).find(item => item?.props.id === 'bypassPermissions')
     full.props.onPress()
     const [, message, buttons] = alerts.pop()

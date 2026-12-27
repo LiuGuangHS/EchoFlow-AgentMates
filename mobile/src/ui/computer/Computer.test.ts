@@ -38,7 +38,7 @@ const setup = `
   mock.module('./src/state/h5', () => ({ isH5: false }))
   mock.module('./src/ui/kit', () => ({
     useColors: () => ({}), type: {}, Button: 'Button', Mono: 'Mono', ListRow: 'ListRow', Spinner: 'Spinner',
-    Chevron: 'Chevron', EmptyState: 'EmptyState', Loading: 'Loading',
+    Chevron: 'Chevron', DangerRowButton: 'DangerRowButton', EmptyState: 'EmptyState', Loading: 'Loading',
     Footnote: 'Footnote', Group: 'Group', Icon: 'Icon', InlineError: 'InlineError', NavBar: 'NavBar',
     ScreenView: 'ScreenView', SectionHeader: 'SectionHeader', Separator: 'Separator', Sheet: 'Sheet',
   }))
@@ -328,6 +328,8 @@ test('公网电脑保留连接信息、定时任务和只读权限', () => {
     assert.ok(reads.includes('/api/scheduled-tasks'))
     assert.ok(!reads.includes('/api/providers'))
     assert.doesNotMatch(JSON.stringify(page.render()), /private/)
+    const remove = find(page.render(), 'DangerRowButton', '从这台手机移除')
+    assert.equal(remove.props.accessibilityLabel, '从这台手机移除 书房电脑')
     assert.equal(row('方式').value, '公网访问')
     assert.equal(row('地址').value, 'desk.example.com')
     assert.equal(row('权限').onPress, undefined)

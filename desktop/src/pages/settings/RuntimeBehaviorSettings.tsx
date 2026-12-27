@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo } from 'react'
 import { Brain, ChevronDown, Paintbrush } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
+import { Checkbox } from '@/components/ui/Checkbox'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { PermissionModeSelector } from '@/components/controls/PermissionModeSelector'
 import { ReasoningEffortPopover } from '@/components/controls/ReasoningEffortPopover'
@@ -11,7 +12,6 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { useUIStore } from '../../stores/uiStore'
 import type { OutputStyleSource, ReasoningEffortLevel } from '../../types/settings'
 import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
-import { SETTINGS_CHECKBOX_INPUT_CLASS, SettingsCheckboxMark } from './shared'
 
 const BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS = {
   default: {
@@ -49,8 +49,6 @@ export function RuntimeBehaviorSettings() {
   const activeSessionId = useSessionStore((state) => state.activeSessionId)
   const t = useTranslation()
   const addToast = useUIStore((state) => state.addToast)
-  const [effortOpen, setEffortOpen] = useState(false)
-  const effortButtonRef = useRef<HTMLButtonElement>(null)
   const activeSession = useMemo(
     () => sessions.find((session) => session.id === activeSessionId),
     [activeSessionId, sessions],
@@ -196,53 +194,39 @@ export function RuntimeBehaviorSettings() {
                 {currentModel ? t('settings.general.effortModelHint', { model: currentModel.name || currentModel.id }) : t('settings.general.effortNoModelHint')}
               </div>
             </div>
-            <Button
-              ref={effortButtonRef}
-              variant="secondary"
-              size="base"
-              disabled={!selectedEffort}
-              aria-label={selectedEffort ? t('settings.general.effortSelectLabel', { level: effortLabels[selectedEffort] }) : t('settings.general.effortUnavailable')}
-              aria-expanded={selectedEffort ? effortOpen : undefined}
-              onClick={() => setEffortOpen((open) => !open)}
-              icon={<Brain size={16} strokeWidth={1.75} aria-hidden="true" />}
-              iconPosition="start"
+            <ReasoningEffortPopover
+              options={effortOptions}
+              value={selectedEffort ?? null}
+              labels={effortLabels}
+              ariaLabel={t('settings.general.effortDefaultLabel')}
+              onChange={(level) => void setEffort(level)}
             >
-              {selectedEffort ? effortLabels[selectedEffort] : t('settings.general.effortUnavailable')}
-              <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-            </Button>
+              <Button
+                variant="secondary"
+                size="base"
+                disabled={!selectedEffort}
+                aria-label={selectedEffort ? t('settings.general.effortSelectLabel', { level: effortLabels[selectedEffort] }) : t('settings.general.effortUnavailable')}
+                icon={<Brain size={16} strokeWidth={1.75} aria-hidden="true" />}
+                iconPosition="start"
+              >
+                {selectedEffort ? effortLabels[selectedEffort] : t('settings.general.effortUnavailable')}
+                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+              </Button>
+            </ReasoningEffortPopover>
           </div>
         </Card>
-        {selectedEffort && (
-          <ReasoningEffortPopover
-            open={effortOpen}
-            anchorRef={effortButtonRef}
-            options={effortOptions}
-            value={selectedEffort}
-            labels={effortLabels}
-            ariaLabel={t('settings.general.effortDefaultLabel')}
-            onChange={(level) => void setEffort(level)}
-            onClose={() => setEffortOpen(false)}
-          />
-        )}
       </div>
 
       <div className="mt-8">
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.thinkingTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.thinkingDescription')}</p>
-        <label className="relative flex items-start gap-3 rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 cursor-pointer hover:border-[var(--color-border-focus)] transition-colors">
-          <input
-            type="checkbox"
-            aria-label={t('settings.general.thinkingEnabled')}
-            checked={thinkingEnabled}
-            onChange={(event) => void setThinkingEnabled(event.target.checked)}
-            className={SETTINGS_CHECKBOX_INPUT_CLASS}
-          />
-          <SettingsCheckboxMark checked={thinkingEnabled} />
-          <div className="min-w-0">
-            <div className="text-sm font-medium text-[var(--color-text-primary)]">{t('settings.general.thinkingEnabled')}</div>
-            <div className="text-xs text-[var(--color-text-tertiary)] mt-1 leading-5">{t('settings.general.thinkingHint')}</div>
-          </div>
-        </label>
+        <Checkbox
+          label={t('settings.general.thinkingEnabled')}
+          description={t('settings.general.thinkingHint')}
+          checked={thinkingEnabled}
+          onChange={(event) => void setThinkingEnabled(event.target.checked)}
+          containerClassName="rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 hover:border-[var(--color-border-focus)] transition-colors"
+        />
       </div>
     </>
   )

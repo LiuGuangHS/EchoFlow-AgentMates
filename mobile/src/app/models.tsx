@@ -19,6 +19,7 @@ import { EffortTrack } from '../ui/computer/EffortTrack'
 import { ModelOption, SettingRow, ErrorCallout } from '../ui/computer/parts'
 import { effortIndex, modelRow, providerSummary } from '../ui/computer/computerModel'
 import { Text } from '../ui/Text'
+import { type } from '../ui/palette'
 import {
   BottomBar,
   Button,
@@ -205,7 +206,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
 
         <SectionHeader title="思考强度" style={{ paddingTop: 20 }} />
         {!choice.model ? (
-          <Text style={{ paddingHorizontal: 4, fontSize: 14, lineHeight: 20, color: colors.ink3 }}>
+          <Text style={{ paddingHorizontal: 4, ...type.sub, color: colors.ink3 }}>
             选好模型后可以调整。
           </Text>
         ) : segments.length ? (

@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { router, useFocusEffect } from 'expo-router'
 import { Text } from '../Text'
+import { type } from '../palette'
 import { useApp, useConnection } from '../../state/AppContext'
 import type { PermissionMode, RuntimeConfig } from '../../core/types'
 import { FocusedRequests } from '../../core/focusedRequests'
@@ -370,9 +371,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
             style={{
               flex: 1,
               textAlign: 'center',
-              fontSize: 17,
-              lineHeight: 22,
-              fontWeight: '600',
+              ...type.nav,
               color: colors.ink,
             }}
           >

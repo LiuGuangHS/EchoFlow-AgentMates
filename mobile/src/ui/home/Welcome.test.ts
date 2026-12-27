@@ -25,7 +25,7 @@ test('local startup and computer pairing open the same native home, settings and
     mock.module('./src/ui/kit', () => ({
       useColors: () => ({}), ScreenView: 'ScreenView', EmptyState: 'EmptyState', Loading: 'Loading',
       Button: 'Button', Group: 'Group', ListRow: 'ListRow', InlineError: 'InlineError', Icon: 'Icon',
-      IconButton: 'IconButton', Mono: 'Mono', StatusGlyph: 'StatusGlyph',
+      IconButton: 'IconButton', FloatingButton: 'FloatingButton', Mono: 'Mono', StatusGlyph: 'StatusGlyph',
     }))
     const Platform = { OS: 'android' }
     mock.module('react-native', () => ({ Platform, View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', RefreshControl: 'RefreshControl' }))
@@ -69,8 +69,8 @@ test('local startup and computer pairing open the same native home, settings and
     const switcher = tree => find(tree, 'Pressable')
     assert.match(switcher(local).props.accessibilityLabel, /此手机.*切换设备/)
     switcher(local).props.onPress()
-    const { FloatingComposer, FloatButton } = require('./src/ui/home/LightRows')
-    const settings = tree => find(tree, FloatButton, '设置')
+    const { FloatingComposer } = require('./src/ui/home/LightRows')
+    const settings = tree => find(tree, 'FloatingButton', '设置')
     settings(local).props.onPress()
     assert.equal(navigation.pop(), '/settings')
     const composer = screen(FloatingComposer)

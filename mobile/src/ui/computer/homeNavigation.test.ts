@@ -50,7 +50,7 @@ function run(body: string) {
       useConnection: () => ({ host, client: null, error: '' }),
     }))
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => ({
-      ...Object.fromEntries(['Button', 'EmptyState', 'Footnote', 'Group', 'Icon', 'InlineError', 'ListRow', 'Loading', 'Mono', 'NavBar', 'ScreenView', 'SectionHeader', 'Separator', 'Spinner'].map(name => [name, name])),
+      ...Object.fromEntries(['Button', 'DangerRowButton', 'EmptyState', 'Footnote', 'Group', 'Icon', 'InlineError', 'ListRow', 'Loading', 'Mono', 'NavBar', 'ScreenView', 'SectionHeader', 'Separator', 'Spinner'].map(name => [name, name])),
       useColors: () => ({}),
       goBack: record('goBack'),
     }))

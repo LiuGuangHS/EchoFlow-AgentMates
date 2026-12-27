@@ -11,7 +11,7 @@ import { listCheckpoints, sessionPath } from '../core/operations'
 import type { Session } from '../core/types'
 import { useFocusedResource } from '../core/useFocusedResource'
 import { latestCheckpoint, translateReason } from '../core/changesView'
-import { EmptyState, Icon, InlineError, Loading, useColors } from '../ui/kit'
+import { EmptyState, FloatingButton, Icon, InlineError, Loading, useColors } from '../ui/kit'
 import { KeyboardViewport } from '../ui/KeyboardViewport'
 import { useCheckpointFileSummaries } from '../ui/results/hooks'
 import { checkpointLists, sessionKey } from '../ui/results/resultsCache'
@@ -23,7 +23,6 @@ import {
   LinkRow,
   SearchResultRow,
   TreeFileRow,
-  floatShadow,
 } from '../ui/files/FileRows'
 import {
   changedRows,
@@ -298,26 +297,11 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
               {project.value ? `文件 · ${project.value}` : '文件'}
             </Text>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭"
-            onPress={close}
-            style={({ pressed }) => ({
-              position: 'absolute',
-              top: 14,
-              right: 16,
-              width: 44,
-              height: 44,
-              borderRadius: 22,
-              backgroundColor: colors.card,
-              boxShadow: floatShadow(colors.hair),
-              alignItems: 'center',
-              justifyContent: 'center',
-              opacity: pressed ? 0.7 : 1,
-            })}
-          >
-            <Icon name="x" size={20} color={colors.ink} strokeWidth={2.2} />
-          </Pressable>
+          <View style={{ position: 'absolute', top: 14, right: 16 }}>
+            <FloatingButton label="关闭" onPress={close} hitSlop={0}>
+              <Icon name="x" size={20} color={colors.ink} strokeWidth={2.2} />
+            </FloatingButton>
+          </View>
           <View style={{ paddingTop: 14, paddingBottom: 10 }}>
             <FilesTabs value={tab} onChange={setTab} />
           </View>

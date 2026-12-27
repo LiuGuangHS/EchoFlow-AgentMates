@@ -29,6 +29,7 @@ import {
   useColors,
 } from '../ui/kit'
 import { LinkRow } from '../ui/files/FileRows'
+import { type } from '../ui/palette'
 import { FileChangeRow, SubtitleLine, TreeRow } from '../ui/results/parts'
 import {
   sessionKey,
@@ -290,8 +291,7 @@ function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
                     >
                       <Mono
                         style={{
-                          fontSize: 13,
-                          lineHeight: 18,
+                          ...type.meta,
                           color: last ? colors.ink : colors.ink3,
                           fontWeight: last ? '500' : '400',
                         }}

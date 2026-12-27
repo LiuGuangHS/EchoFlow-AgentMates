@@ -371,7 +371,7 @@ export default function Settings() {
                 title={
                   <Text
                     numberOfLines={1}
-                    style={{ fontSize: 16, lineHeight: 21, fontWeight: '600', color: colors.ink }}
+                    style={{ ...type.headline, color: colors.ink }}
                   >
                     {local ? '本机设置' : computerSettingsTitle(host.name)}
                   </Text>
@@ -418,12 +418,12 @@ export default function Settings() {
         <Group>
           <ListRow
             title={
-              <Text style={{ fontSize: 16, lineHeight: 21, fontWeight: '600', color: colors.ink }}>
+              <Text style={{ ...type.headline, color: colors.ink }}>
                 {PRODUCT_NAME}
               </Text>
             }
             subtitle={
-              <Mono style={{ fontSize: 13, lineHeight: 18, color: colors.ink3 }}>
+              <Mono style={{ ...type.meta, color: colors.ink3 }}>
                 {versionLabel(Constants.expoConfig?.version, Constants.nativeBuildVersion)}
               </Mono>
             }

@@ -7,7 +7,7 @@ import { useApp, useConnection } from '../../state/AppContext'
 import { useDashboard } from '../../state/DashboardContext'
 import { isH5, reconnectH5 } from '../../state/h5'
 import { groupDashboard, type DashboardRow } from '../../core/dashboard'
-import { Button, EmptyState, Icon, InlineError, Loading, ScreenView, useColors } from '../kit'
+import { Button, EmptyState, FloatingButton, Icon, InlineError, Loading, ScreenView, useColors } from '../kit'
 import { Logo } from '../Logo'
 import { canStartTask, hostLink, projectsOf } from './homeModel'
 import {
@@ -28,7 +28,6 @@ import { phoneId } from '../../core/localRuntime'
 import { Welcome } from './Welcome'
 import {
   FilterPills,
-  FloatButton,
   FloatingComposer,
   MoreSessions,
   OfflineRow,
@@ -217,16 +216,17 @@ export function Dashboard() {
           {host && startPhone && !local ? (
             <Button title="返回本机" variant="plain" size="sm" style={{ paddingHorizontal: 4, height: 44 }} busy={phoneBusy} onPress={startPhone} />
           ) : null}
-          <FloatButton
+          <FloatingButton
+            hitSlop={0}
             label="搜索任务或项目"
             disabled={!host || disconnected}
             onPress={() => setSearching(true)}
           >
             <Icon name="search" size={20} color={colors.ink} strokeWidth={2} />
-          </FloatButton>
-          <FloatButton label="设置" onPress={() => router.push('/settings')}>
+          </FloatingButton>
+          <FloatingButton hitSlop={0} label="设置" onPress={() => router.push('/settings')}>
             <Icon name="settings" size={21} color={colors.ink} strokeWidth={1.9} />
-          </FloatButton>
+          </FloatingButton>
         </View>
         {firstTask ? (
           <NewTask hostId={phoneId} initialDir="" onPosting={setPosting}>

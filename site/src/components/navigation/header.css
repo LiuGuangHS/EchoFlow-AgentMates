@@ -41,6 +41,13 @@
 }
 
 .site-brand span { color: var(--ui-accent); }
+.site-header .site-brand {
+  flex-shrink: 1;
+  flex-wrap: wrap;
+  align-content: center;
+  row-gap: 0;
+}
+
 .site-nav, .site-header__actions, .header-tools {
   display: flex;
   align-items: center;
@@ -83,7 +90,7 @@
 }
 
 @media (max-width: 620px) {
-  .site-header__inner { width: 100%; padding-inline: var(--sp-4) var(--sp-2); gap: 0; }
+  .site-header__inner { width: 100%; padding-inline: var(--sp-4) var(--sp-2); }
   .site-brand {
     flex-shrink: 1;
     flex-wrap: wrap;

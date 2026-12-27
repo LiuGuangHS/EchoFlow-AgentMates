@@ -47,8 +47,8 @@ const setup = `
   }}))
   mock.module('./src/ui/kit', () => ({
     useColors: () => ({}), Button: 'Button', Icon: 'Icon', InlineError: 'InlineError', Callout: 'Callout',
-    Group: 'Group', Footnote: 'Footnote', Mono: 'Mono', Segmented: 'Segmented', Spinner: 'Spinner',
-    EmptyState: 'EmptyState', NavBar: 'NavBar', ScreenView: 'ScreenView', IconButton: 'IconButton',
+    Group: 'Group', SearchField: 'SearchField', Footnote: 'Footnote', Mono: 'Mono', Segmented: 'Segmented', Spinner: 'Spinner',
+    EmptyState: 'EmptyState', NavBar: 'NavBar', ScreenView: 'ScreenView', IconButton: 'IconButton', FloatingButton: 'FloatingButton',
     DiffView: 'DiffView', Loading: 'Loading', Separator: 'Separator', type: {}, BottomBar: 'BottomBar', DiffStat: 'DiffStat',
   }))
   stub('./src/ui/results/parts', 'ReaderScreen', 'TreeRow', 'SubtitleLine', 'FileChangeRow')
