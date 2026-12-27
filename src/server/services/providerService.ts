@@ -132,7 +132,7 @@ import { LEGACY_PERSISTED_TAGS, readEnvWithLegacy } from '../../shared/brandComp
 
 type ProviderAuthStatus = {
   hasAuth: boolean
-  source: 'agentmates-provider' | typeof LEGACY_PERSISTED_TAGS.providerSource | 'claude-oauth' | 'openai-oauth' | 'grok-oauth' | 'deepseek-oauth' | 'echoflowsihub-app-oauth' | 'original-settings' | 'env' | 'none'
+  source: 'agentmates-provider' | typeof LEGACY_PERSISTED_TAGS.providerSource | 'claude-oauth' | 'openai-oauth' | 'grok-oauth' | 'deepseek-oauth' | 'echoflowsihub-app-oauth' | 'echoflow-main-free' | 'original-settings' | 'env' | 'none'
   activeProvider?: string
 }
 

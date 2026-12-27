@@ -4635,6 +4635,10 @@ function replayAgentStopFailures(
   }
 }
 
+function unrefTimer(timer: number | NodeJS.Timeout) {
+  if (timer !== null && typeof timer === 'object') timer.unref?.()
+}
+
 function scheduleAgentStopFinalizationRetry(
   sessionId: string,
   task: ActiveAgentTaskState,
@@ -4658,9 +4662,7 @@ function scheduleAgentStopFinalizationRetry(
       current.stopFailureMessage = undefined
       void migrationMaintenance.track(emitAuthoritativeAgentStopped(sessionId, current))
     }, delayMs)
-    if (typeof task.finalizationRetryTimer === 'object') {
-      task.finalizationRetryTimer.unref?.()
-    }
+    unrefTimer(task.finalizationRetryTimer)
   }
   scheduleDisconnectedSessionCleanupIfIdle(sessionId)
 }
@@ -4916,7 +4918,7 @@ function emitAuthoritativeNonAgentStopped(
         task.finalizationRetryTimer = undefined
         if (!migrationMaintenance.isActive) void emitAuthoritativeNonAgentStopped(sessionId, task)
       }, delay)
-      if (typeof task.finalizationRetryTimer === 'object') task.finalizationRetryTimer.unref?.()
+      unrefTimer(task.finalizationRetryTimer)
     }
     scheduleDisconnectedSessionCleanupIfIdle(sessionId)
     return false
@@ -6742,7 +6744,7 @@ function boundTaskNotificationPersistence(
     const timer = setTimeout(() => {
       reject(new Error(`Timed out saving task notification after ${timeoutMs}ms`))
     }, timeoutMs)
-    if (typeof timer === 'object') timer.unref?.()
+    unrefTimer(timer)
 
     persistence.then(
       () => {

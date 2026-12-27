@@ -22,7 +22,7 @@ afterEach(async () => {
   if (failures.length) throw new AggregateError(failures, 'Native agent fixture cleanup failed')
 }, 30_000)
 
-function restore(env: NodeJS.ProcessEnv) {
+function restore(env: Readonly<Record<string, string | undefined>>) {
   for (const name of Object.keys(process.env)) delete process.env[name]
   Object.assign(process.env, env)
 }
@@ -109,12 +109,13 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
   const original = { ...process.env }
   const node = process.env.ECHOFLOW_TEST_NODE ?? resolveTestNodeExecutable()
   const acpFixture = join(import.meta.dir, '../runtime/__fixtures__/fixtureAcpAgent.ts')
+  const source = { ...createOfflineTestEnvironment({}, original), NODE_ENV: 'test' } satisfies NodeJS.ProcessEnv
   const sandbox = createQualityGateSandbox({
     label: 'native-agent',
-    source: createOfflineTestEnvironment({}, original),
+    source,
     sourceConfigDir: original.CLAUDE_CONFIG_DIR,
     envOverrides: {
-      NODE_ENV: 'test', ECHOFLOW_LOCAL_ACCESS_TOKEN: 'offline-desktop',
+      NODE_ENV: source.NODE_ENV, ECHOFLOW_LOCAL_ACCESS_TOKEN: 'offline-desktop',
       ECHOFLOW_SYSTEM_PROXY_URL: 'http://127.0.0.1:49123',
       NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1',
       ECHOFLOW_AGY_EXECUTABLE: acpFixture, ECHOFLOW_DISABLE_TERMINAL_SHELL_ENV: '1',

@@ -81,7 +81,7 @@ export type TaskRun = {
 
 export function buildCronTaskSpawnOptions(
   cwd: string,
-  env: NodeJS.ProcessEnv,
+  env: Record<string, string | undefined>,
 ) {
   return {
     stdin: 'pipe',
@@ -584,14 +584,14 @@ async function acquireTaskPreparation(): Promise<() => void> {
 type TaskExecutionOptions = { createSession?: boolean; onStarted?: () => void }
 
 export class CronScheduler {
-  private intervalId: Timer | null = null
+  private intervalId: ReturnType<typeof setInterval> | null = null
   private sessionTasks = new Map<string, AbortController>()
   private sessionTaskPromises = new Set<Promise<TaskRun | undefined>>()
   private standaloneTaskPromises = new Map<string, Promise<TaskRun>>()
   private stopGeneration = 0
   private runningTasks = new Map<
     string,
-    { proc: ReturnType<typeof Bun.spawn>; startedAt: number; runId: string; resultReceived?: boolean; resultSucceeded?: boolean; migrationInterrupted?: boolean }
+    { proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>; startedAt: number; runId: string; resultReceived?: boolean; resultSucceeded?: boolean; migrationInterrupted?: boolean }
   >()
   /** Track which minute each task last fired (prevents same-process duplicate within a minute). */
   private lastFiredMinuteKey = new Map<string, string>()

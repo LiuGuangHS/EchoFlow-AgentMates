@@ -43,7 +43,7 @@ beforeEach(async () => {
   retryWaits = []
   freeModels = ['main-free-model']
   setEchoFlowMainFreeRetryWaitForTests(compressRetryWaits)
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = Object.assign(mock(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     const headers = new Headers(init?.headers)
     if (url.endsWith('/api/user/self')) {
@@ -71,7 +71,7 @@ beforeEach(async () => {
       })
     }
     throw new Error(`Unexpected upstream request ${url}`)
-  }) as typeof fetch
+  }), { preconnect() {} })
 })
 
 afterEach(async () => {
@@ -142,14 +142,14 @@ function streamingInferenceRequest(providerId: string, model: string) {
 function scriptUpstream(answers: (() => Response)[]) {
   const original = globalThis.fetch
   let index = 0
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = Object.assign(mock(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     if (!url.endsWith('/desktop/v1/chat/completions')) return original(input, init)
     inferenceCalls.push({ url, headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) as Record<string, unknown> })
     const answer = answers[Math.min(index, answers.length - 1)]!
     index += 1
     return answer()
-  }) as typeof fetch
+  }), { preconnect() {} })
 }
 
 function sseResponse(frames: string[]) {
@@ -177,6 +177,9 @@ describe('main free-tier provider proxy', () => {
       expect(sync.status).toBe(201)
       expect(await sync.json()).toMatchObject({ provider: { id: providerId, name: 'Fixture', models: { main: 'other-free-model' } } })
       expect((await inferenceRequest(reference, 'other-free-model')).status).toBe(200)
+      expect(await new ProviderService().checkAuthStatus(providerId)).toEqual({
+        hasAuth: true, source: 'echoflow-main-free', activeProvider: 'Fixture',
+      })
       expect(await configuredProvider()).toBe(providerId)
       expect((await inferenceRequest(reference, 'other-free-model')).status).toBe(410)
       expect(inferenceCalls).toHaveLength(1)
