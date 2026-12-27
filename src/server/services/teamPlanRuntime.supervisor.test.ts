@@ -363,6 +363,54 @@ test('pause reports partial when a member process has not confirmed exit', async
   }
 }, 30_000)
 
+test('a late worker exit releases only the pending pause, never an unrelated unknown hold', async () => {
+  const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const { ProcessExitUnconfirmedError } = await import('./conversationService.js')
+  const h = await startHarness(['reader', 'writer'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 2, 'initial results')
+    await mutateTeamFileAsync(h.teamName, team => ({
+      ...team, members: team.members.map(entry => entry.name === 'writer' ? { ...entry, hold: 'unknown' } : entry),
+    }))
+    const { plan } = await planRequest(h)
+    const identity = { sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId, expectedRevision: plan.revision }
+    const shutdown = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async id => {
+      throw new ProcessExitUnconfirmedError(id)
+    })
+    try {
+      const pause = await planRequest(h, 'pause', { ...identity, requestId: 'pause', controlRevision: 0 })
+      expect(pause.control).toMatchObject({ state: 'partial', members: [
+        { id: 'reader', state: 'unknown', selectable: false },
+        { id: 'writer', state: 'unknown', selectable: false },
+      ] })
+      expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+    } finally {
+      shutdown.mockRestore()
+    }
+    const reader = { id: 'reader', sessionId: h.memberIds.reader! }
+    const writer = { id: 'writer', sessionId: h.memberIds.writer! }
+    await h.service.stopSessionAndWait(writer.sessionId, undefined, { requireExit: true })
+    await h.service.stopSessionAndWait(reader.sessionId, undefined, { requireExit: true })
+    await h.waitFor(async () => (await planRequest(h)).control.members.some(member =>
+      member.id === reader.id && member.selectable), 'late exit reconciled')
+    const { control } = await planRequest(h)
+    expect(control.members).toMatchObject([
+      { ...reader, state: 'paused', selectable: true },
+      { ...writer, state: 'unknown', selectable: false },
+    ])
+    expect(await h.teamMember('reader')).toMatchObject({ terminated: true, isActive: false })
+    expect(h.requests).toHaveLength(2)
+    const resume = { ...identity, controlRevision: control.revision }
+    expect((await planRequest(h, 'resume', { ...resume, requestId: 'blocked', members: [writer] })).status).toBe(409)
+    expect((await planRequest(h, 'resume', { ...resume, requestId: 'continue', members: [reader] })).status).toBe(200)
+    await messageMember(h, 'reader', 'user', 'Continue after late exit')
+    await h.waitFor(() => h.memberRequests('reader').length === 2, 'selected reader resumed')
+    expect(h.memberRequests('writer')).toHaveLength(1)
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
 test('end retains the original intent and roster until the worker confirms exit', async () => {
   const { mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
   const tasks = await import('../../utils/tasks.js')
@@ -1262,6 +1310,45 @@ test('a member being restarted counts as running until its process is up', async
       release()
       spy.mockRestore()
     }
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
+test.each(['model', 'stop'])('an unconfirmed restart shutdown keeps its process registered (%s)', async phase => {
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    const id = h.memberIds.reader!
+    await h.service.stopSessionAndWait(id, undefined, { requireExit: true })
+    const control = h.service.requestControl.bind(h.service)
+    const model = spyOn(h.service, 'requestControl').mockImplementation(async (...args) => {
+      if (args[0] === id && args[1].subtype === 'set_model') {
+        if (phase === 'model') throw new Error('model setup failed')
+        const result = await control(...args)
+        h.service.sendInterrupt(h.parentId)
+        return result
+      }
+      return control(...args)
+    })
+    const shutdown = spyOn(h.service, 'stopSessionAndWait').mockRejectedValue(new Error('exit unconfirmed'))
+    try {
+      await messageMember(h, 'reader', 'user', 'Keep this queued')
+      await h.waitFor(async () => shutdown.mock.calls.length > 0 &&
+        (await h.teamMember('reader'))?.restarting === false, 'failed shutdown recorded')
+      await h.service.waitForTeamWorkersStopped(h.parentId)
+      expect(h.service.hasSession(id)).toBe(true)
+      expect(await h.teamMember('reader')).toMatchObject({ sessionId: id, terminated: false, hold: 'unknown' })
+      expect((await planRequest(h)).control.members[0]).toMatchObject({ state: 'unknown', selectable: false })
+      expect(h.memberRequests('reader')).toHaveLength(1)
+    } finally {
+      shutdown.mockRestore()
+      model.mockRestore()
+    }
+    const { stopTeamPlanRuntime } = await import('./teamPlanRuntime.js')
+    await stopTeamPlanRuntime(h.planId)
+    expect(h.service.hasSession(id)).toBe(false)
+    expect((await h.teamMember('reader'))?.terminated).toBe(true)
   } finally {
     await h.cleanup()
   }

@@ -423,6 +423,13 @@ export type SessionStartOptions = RuntimeModes & {
   prewarm?: boolean
 }
 
+export class ProcessExitUnconfirmedError extends Error {
+  constructor(readonly sessionId: string) {
+    super(`CLI process did not confirm exit for session: ${sessionId}`)
+    this.name = 'ProcessExitUnconfirmedError'
+  }
+}
+
 export class ConversationStartupError extends Error {
   constructor(
     message: string,
@@ -2416,7 +2423,7 @@ export class ConversationService {
     if (!session) {
       const retired = options?.worker && this.revokedProviderSessions.get(sessionId)
       if (retired && !await waitForMigrationExit(retired.drained, timeoutMs)) {
-        throw new Error(`CLI process did not confirm exit for session: ${sessionId}`)
+        throw new ProcessExitUnconfirmedError(sessionId)
       }
       return
     }
@@ -2480,7 +2487,7 @@ export class ConversationService {
         session.proc.exited.then(() => true, () => !requireExit),
         new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500)),
       ])
-      if (requireExit && !killed) throw new Error(`CLI process did not confirm exit for session: ${sessionId}`)
+      if (requireExit && !killed) throw new ProcessExitUnconfirmedError(sessionId)
     }
     await this.waitForProcessOutputDrain(session, timeoutMs)
   }

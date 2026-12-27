@@ -4,7 +4,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanAction, type TeamPlanRecord, type TeamPlanMember, type TeamPlanTask } from '../../shared/teamPlan.js'
-import { conversationService, type TeamInterrupt } from './conversationService.js'
+import { conversationService, ProcessExitUnconfirmedError, type TeamInterrupt } from './conversationService.js'
 import type { TeamPlanLeaderNotice, TeamRuntimeAction } from './teamPlanService.js'
 import { heldState, memberControl, receiptKey, runtimeControl, type MemberEntry, type RuntimeControl } from './teamRuntimeControl.js'
 import { teamLaunchFailedNotice, teamLaunchedNotice, teamPlanNotice, teamStoppedNotice } from '../../utils/swarm/teamLeadNotice.js'
@@ -88,6 +88,8 @@ type WorkerRuntime = {
   commandTurnPending?: boolean
   /** Accepted by this member's SDK, awaiting the locked mailbox update. */
   pendingAcknowledgement?: { deliveryId?: string; keys: Set<string> }
+  /** Only this process knows which unknown hold came solely from an exit timeout. */
+  pendingPauseExit?: boolean
   frozen?: boolean
   changePending?: boolean
   uncertainDelivery?: boolean
@@ -408,7 +410,8 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
     })
     await conversationService.requestControl(worker.sessionId, { subtype: 'set_model', model: member.runtime.modelId }, 30_000)
   } catch (error) {
-    await stopWorkerProcess(launch, worker)
+    if (resume) await stopRestartingWorker(launch, worker)
+    else await stopWorkerProcess(launch, worker)
     throw error
   }
   worker.unstartedMail = undefined
@@ -441,6 +444,16 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
       if (completed && !launch.stopped && !launch.pausedAt && !worker.stoppedByUser) powerActivityClock.completed()
     })).catch(error => console.error(`[TeamPlanRuntime] cannot record ${member.name}'s turn`, error))
   })
+}
+
+class RestartExitUnconfirmed extends Error {}
+
+async function stopRestartingWorker(launch: TeamLaunch, worker: WorkerRuntime): Promise<void> {
+  try {
+    await stopWorkerProcess(launch, worker)
+  } catch (error) {
+    throw new RestartExitUnconfirmed(error instanceof Error ? error.message : String(error), { cause: error })
+  }
 }
 
 /**
@@ -487,7 +500,7 @@ async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 
       // The team was ended, or the user pressed Stop while this process was
       // starting and Stop's kill pass could not see it yet.
       if (!ownsWorker(launch, worker) || worker.stoppedByUser || (worker.frozen && reason !== 'resume')) {
-        await stopWorkerProcess(launch, worker)
+        await stopRestartingWorker(launch, worker)
         if (!launch.stopped) await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false, terminated: true, restarting: false }))
         return false
       }
@@ -497,11 +510,13 @@ async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       console.error(`[TeamPlanRuntime] cannot restart ${worker.member.name}:`, message)
-      // No worker instruction has been sent. This is the only restart failure
-      // that can be selected for a retry without guessing SDK acceptance.
+      // An unconfirmed stop still owns a process. TeamDelete relies on terminated,
+      // and start_failed would authorize a fresh start once the session disappears.
+      const unconfirmed = error instanceof RestartExitUnconfirmed
       worker.frozen = true
       await updateWorkerEntry(launch, worker, entry => ({
-        ...entry, isActive: false, terminated: true, restarting: false, hold: 'start_failed',
+        ...entry, isActive: unconfirmed, terminated: !unconfirmed, restarting: false,
+        hold: unconfirmed ? 'unknown' : 'start_failed',
         lastError: firstLine(`Restart failed: ${message}`),
       }))
       return false
@@ -934,6 +949,24 @@ function hasPausedLaunchResumeMessage(launch: TeamLaunch, messages: TeammateMess
   })
 }
 
+async function reconcilePauseExit(launch: TeamLaunch, worker: WorkerRuntime): Promise<void> {
+  if (controlOperations.has(launch.plan.incarnationId) || conversationService.hasSession(worker.sessionId)) return
+  // No live process to signal. The strict worker check also covers a detached
+  // provider process whose output and exit may still be draining.
+  try {
+    await stopWorkerProcess(launch, worker, 0)
+  } catch {
+    return
+  }
+  const updated = await updateWorkerEntry(launch, worker, entry => {
+    if (!worker.pendingPauseExit || !worker.frozen || controlOperations.has(launch.plan.incarnationId) ||
+        conversationService.hasSession(worker.sessionId)) throw new TeamPlanError('Pause changed during exit confirmation')
+    if (entry.hold !== 'unknown' || entry.mailDelivery || entry.approvalIds?.length || worker.uncertainDelivery) return entry
+    return { ...entry, hold: 'paused', isActive: false, terminated: true }
+  })
+  if (updated) worker.pendingPauseExit = false
+}
+
 async function superviseLaunch(launch: TeamLaunch): Promise<void> {
   if (migrationMaintenance.isActive) return
   const team = readTeamFile(launch.plan.teamName)
@@ -949,6 +982,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     if (!worker.released || launch.stopped || worker.starting) continue
     // The SDK already accepted this batch. Recover its receipt before looking for more work.
     if (worker.pendingAcknowledgement && !await trackWorkerPowerOperation(worker, () => acknowledgeWorkerMail(launch, worker))) continue
+    if (worker.pendingPauseExit) await reconcilePauseExit(launch, worker)
     if (worker.frozen || worker.changePending || worker.uncertainDelivery) continue
     // A worker can be stopped without a result (its lead's session was closed
     // or reaped); keep the roster honest so the UI shows it as stopped.
@@ -1358,12 +1392,18 @@ async function applyTeamControl(plan: TeamPlanRecord, kind: 'pause' | 'resume', 
   })
   // Do not hold the lifecycle lock while waiting for another process.
   const operations: Promise<unknown>[] = []
+  const failedStops = new Map<string, unknown>()
   if (kind === 'pause') {
     if (conversationService.hasSession(plan.sessionId)) {
       operations.push(conversationService.requestControl(plan.sessionId, { subtype: 'team_plan_pause' }, 10_000,
         undefined, () => workers.every(({ launch, worker }) => ownsWorker(launch, worker))))
     }
-    for (const { launch, worker } of targets) operations.push(stopWorkerProcess(launch, worker))
+    for (const { launch, worker } of targets) {
+      operations.push(stopWorkerProcess(launch, worker).catch(error => {
+        failedStops.set(worker.sessionId, error)
+        throw error
+      }))
+    }
   } else {
     for (const target of selected.values()) operations.push(resumeSelectedWorker(target))
   }
@@ -1376,7 +1416,16 @@ async function applyTeamControl(plan: TeamPlanRecord, kind: 'pause' | 'resume', 
       }
       const members = current.members.map(raw => {
         if (kind !== 'pause' || !raw.sessionId || !sessions.has(raw.sessionId)) return raw
-        if (conversationService.hasSession(raw.sessionId)) return { ...raw, hold: 'unknown' }
+        if (failedStops.has(raw.sessionId) || conversationService.hasSession(raw.sessionId)) {
+          const error = failedStops.get(raw.sessionId)
+          const entry = memberControl(raw)
+          const target = targets.find(({ worker }) => matchesWorker(worker, entry))
+          if (target && entry.hold === 'paused' && !entry.mailDelivery && !entry.approvalIds?.length &&
+              error instanceof ProcessExitUnconfirmedError && error.sessionId === raw.sessionId) {
+            target.worker.pendingPauseExit = true
+          }
+          return { ...raw, hold: 'unknown' }
+        }
         return { ...raw, isActive: false, terminated: true }
       })
       const held = members.some(member => {
@@ -1629,8 +1678,8 @@ async function applyMemberChange(launch: TeamLaunch, worker: WorkerRuntime, agen
   return { agentId, name, model: resolved.runtime.modelId, providerId, providerName: resolved.providerName }
 }
 
-function stopWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime): Promise<void> {
-  return conversationService.stopSessionAndWait(worker.sessionId, undefined, {
+function stopWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, timeoutMs?: number): Promise<void> {
+  return conversationService.stopSessionAndWait(worker.sessionId, timeoutMs, {
     requireExit: true, keepTeamWorkers: true,
     worker: { parentSessionId: launch.parentId, planId: launch.plan.planId, memberId: worker.member.id },
   })
