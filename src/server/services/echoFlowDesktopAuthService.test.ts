@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { EchoFlowDesktopAuthService, DESKTOP_AUTH_USER_AGENT } from './echoFlowDesktopAuthService.js'
 import { EchoFlowApiService } from './echoflowApiService.js'
+import { EchoFlowMainFreeService } from './echoFlowMainFreeService.js'
 
 const originalFetch = globalThis.fetch
 const REQUEST_ID = 'req-0123456789abcdef'
@@ -44,12 +48,27 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
   let service: EchoFlowDesktopAuthService
   let accountService: EchoFlowApiService
   let calls: { url: string; init?: RequestInit }[] = []
+  let configDir: string
+  let previousEnv: Record<string, string | undefined>
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    configDir = await mkdtemp(join(tmpdir(), 'echoflow-browser-auth-'))
+    previousEnv = {
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+      ECHOFLOW_SITE_NETWORK_BRIDGE_URL: process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL,
+      ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN: process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN,
+    }
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    delete process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL
+    delete process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN
     calls = []
     accountService = new EchoFlowApiService()
     globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
+      if (url === 'http://127.0.0.1:4567/fetch') {
+        calls.push({ url, init })
+        return Response.json({ status: 401, body: '{"success":false,"message":"session expired"}' })
+      }
       if (url.startsWith('http://127.0.0.1:')) {
         return originalFetch(input, init)
       }
@@ -69,16 +88,31 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
       if (url.endsWith('/api/status')) {
         return Response.json({ success: true, data: {} })
       }
+      if (url.endsWith('/api/desktop/attest')) {
+        return Response.json({ success: true, data: { key: 'dsk-fixture', expires_at: Date.now() / 1000 + 86400 } })
+      }
+      if (url.endsWith('/desktop/v1/free-tier/status')) {
+        return Response.json({ success: true, data: { enabled: true, free_models: ['fixture-model'], remaining_today: 7 } })
+      }
       return Response.json({ success: true, data: { items: [] } })
     }) as typeof fetch
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     service?.dispose()
     globalThis.fetch = originalFetch
+    for (const [name, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    await rm(configDir, { recursive: true, force: true })
   })
 
-  test('completes request, loopback callback, exchange, cookie extraction and fixed browser fingerprint', async () => {
+  test.each(['browser', 'desktop'])('keeps the exchanged session for sign-in, refresh and free models on %s', async host => {
+    if (host === 'desktop') {
+      process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL = 'http://127.0.0.1:4567'
+      process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN = 'fixture-bridge'
+    }
     service = new EchoFlowDesktopAuthService(accountService, { main: 'https://api.echoflowai.cc' })
     const started = await service.startDesktopAuth()
     expect(started.authUrl).toBe(`https://api.echoflowai.cc/desktop-login?request=${REQUEST_ID}`)
@@ -124,6 +158,19 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     expect(live?.browser?.userAgent).toBe(DESKTOP_AUTH_USER_AGENT)
     expect(live?.browser?.acceptLanguage).toBe('zh-CN')
     expect(live?.cookie).toBe('session=sess-token-abc; new_api_user=851842')
+
+    expect(await accountService.refreshAccount('main')).toMatchObject({ live: true, balance: 1 })
+    expect(await new EchoFlowMainFreeService(accountService).status()).toMatchObject({
+      signedIn: true, ready: true, freeModels: ['fixture-model'], remainingToday: 7,
+    })
+    expect(calls.some(call => call.url.endsWith('/fetch'))).toBe(false)
+    for (const { url, init } of calls) {
+      if (!/\/api\/(user\/self|token\/|desktop\/attest)/.test(url)) continue
+      const headers = new Headers(init?.headers)
+      expect(headers.get('cookie')).toBe(live!.cookie)
+      expect(headers.get('user-agent')).toBe(DESKTOP_AUTH_USER_AGENT)
+      expect(headers.get('accept-language')).toBe('zh-CN')
+    }
 
     await expect(httpGet(`${baseCallback}/desktop-login/callback?request=${REQUEST_ID}&code=${code}`)).rejects.toThrow()
     await expect(connectTcp(requestBody.callback_port)).rejects.toThrow()

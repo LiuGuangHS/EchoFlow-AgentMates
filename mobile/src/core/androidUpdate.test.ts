@@ -180,6 +180,23 @@ describe('Android release selection', () => {
     ]) expect(isAndroidUpdate({ ...apk, ...delta })).toBe(false)
   })
 
+  test('the standalone development package uses manual updates even when paired', async () => {
+    const calls: string[] = []
+    const f = fixture(async url => {
+      calls.push(url)
+      return Response.json(apk)
+    })
+    f.installed.packageName += '.standalone'
+    f.cache.saveNotice?.(apk)
+    expect(await f.updater.notice()).toBeUndefined()
+    await f.updater.focus(relay)
+    await f.updater.download()
+    await f.updater.install()
+    expect(f.state()).toEqual({ phase: 'manual', bytes: 0 })
+    expect(calls).toEqual([])
+    expect(f.launches).toEqual([])
+  })
+
   test('refuses old identity and wrong signers, skips installed or newer builds', async () => {
     for (const [change, expected] of [
       [{ packageName: 'app.cchaha.mobile' }, { phase: 'failed', issue: 'identity' }],

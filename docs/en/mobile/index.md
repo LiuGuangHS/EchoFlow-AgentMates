@@ -1,15 +1,15 @@
 ---
 title: Mobile App
 nav_title: Mobile
-description: Connect to your computer with the unified Expo and React Native app, continue sessions, handle approvals, and understand H5 support limits.
+description: Connect to a computer, resume sessions, and handle approvals in the native mobile workspace. Configure a model and run tasks on the phone with the Android ARM64 standalone development build.
 order: 0
 ---
 
 # Mobile App
 
-EchoFlow has one iOS / Android app mainline, built with Expo and React Native. When you connect to EchoFlow Desktop, your tasks and projects stay on your computer. The Android ARM64 development build with the embedded runtime also lets you create projects, chat, and approve file edits directly on your phone.
+Connect the EchoFlow app for iOS or Android to a computer to resume sessions and handle approvals from your phone. Projects stay on the selected computer, which runs the tasks. The Android ARM64 standalone version in development also offers **此手机** (This phone) for projects and tasks that run on the phone.
 
-The H5 browser entry shares the same UI and session protocol and is useful for temporary access. Remote browser access still requires a restricted entry configured on the computer and browser pairing. H5 is not a second app: it has no native scanner, push notifications, SecureStore, or OS-level background activities, but it can display and control tasks running on the computer.
+For temporary access, open the computer’s H5 site in your phone browser to manage that computer’s tasks in the same mobile interface. Remote access requires a restricted entry on the computer and browser pairing. Native QR scanning, push notifications, secure storage, and OS-level background activities require the app.
 
 ## Choose an access method
 
@@ -23,26 +23,53 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 
 ## Work on this phone
 
-The Android ARM64 standalone development APK from GitHub Actions uses a test signature. Check the release notes for features available in each public build.
+The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer. The native app currently uses Chinese.
 
-1. A fresh install opens the **此手机** (This phone) workspace. Enter your task and an optional project name. Leave the name blank to use the default project. The app remembers your last device. When viewing a computer, tap **返回本机** to switch back.
-2. Open **设置 → 模型配置** (Settings → Model configuration) at the top right. To add a provider, select OpenAI Chat, Responses, or Anthropic, then enter a service URL, model ID, and API key. Tap **保存并使用**. Online models require a network connection and receive the conversation and relevant file contents.
-3. If you send before setting up a model, the app opens the same settings. Save, return to the workspace, review the draft and send it. Resume existing sessions under **最近** (Recent) or **项目** (Projects). Projects, model configuration, and sessions stay in private app storage. Export any files you need before uninstalling.
-4. Tap the device name at the top left to select a paired computer or choose **添加电脑** (Add computer) to scan a code. Each device keeps its own projects, sessions, and running tasks. Keep the app in the foreground for local work. If Android stops it, reopen the session to check progress.
+:::info
+The standalone development build uses a test signature. Verification on a physical Android device is pending. Open **设置 → 关于 → 获取本机版更新** or go to [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). Sign in to GitHub, download the ARM64 archive under Artifacts, then extract and open the APK to update the app. Artifacts expire after seven days. The public release and the standalone build store data separately and cannot update each other.
+:::
+
+### Configure a model and start a conversation
+
+:::steps
+1. A fresh install defaults to **此手机** (This phone). The app remembers your last device. Check that the top left of the home screen shows **此手机**.
+2. At the top right, open **设置 → 模型配置** (Settings → Model configuration). If the phone has no saved providers, the **添加服务商** (Add provider) form opens directly. Select OpenAI Chat, Responses, or Anthropic. Enter the service URL, model ID, and API key, then tap **保存并使用** (Save and use).
+3. Return home. If you have no local tasks yet, the home screen shows the new task composer. If you already have tasks, tap **想在本机做什么** at the bottom to open the composer.
+4. Enter a name in **本机项目** (Local project). Leave it blank for the default project or reuse a name to work in an existing project. Use up to 64 characters and avoid a leading dot or path separators.
+5. Enter your task and tap Send. If model credentials are missing, the app opens **模型配置**. Save your settings, return to the draft, review it, and tap Send again. If an edit requires approval, review the target and proposed changes before deciding.
+:::
+
+Use **添加服务商** (Add provider) or **编辑服务商** (Edit provider) to manage local providers. Leave the key blank to keep the saved key when the service URL and protocol match the saved configuration. Enter the key again if you change either one. To switch to an existing provider or model, select it and tap **保存** (Save) to set the default for new tasks.
+
+Local projects, model settings, and sessions live in private app storage. Export files you need before uninstalling. Online models require a network connection and receive the conversation and relevant file contents.
+
+### Resume sessions, view files, and switch devices
+
+| Action | Where to go |
+| --- | --- |
+| Resume a session | Once you have tasks, the home screen shows **最近** (Recent) and **项目** (Projects). Tap a task to resume it or use the magnifying glass in the top bar to search for a task or project. |
+| Start a task | Tap **想在本机做什么** (This phone) or **想让电脑做什么** (Computer) at the bottom of the home screen. To use a specific project, tap the new task button on its row. |
+| View project files | Tap **…** at the top right of a session. In **会话操作** (Session actions), choose **文件** (Files) for **所有文件** (All files) or **更改** (Changes) for **已修改** (Modified) files from the latest checkpoint. Open a read-only preview and use **存储或分享文件** (Save or share file) where available. |
+| Switch devices | Tap the device name on the home screen to open **切换设备** (Switch device). Choose **此手机**, a paired computer, or **添加电脑** (Add computer). Tap **返回本机** (Return to this phone) in the top bar to switch back. Tasks stay on the device where they started. |
+| Manage alerts and permissions | Open **设置** (Settings) at the top right of the home screen for **提醒我** (Reminders), **系统权限** (System permissions), and **设备** (Devices). |
+
+If startup fails, tap **在本机使用** (Use this phone) on the welcome screen to retry, or scan a code to connect to a computer. Keep the app in the foreground for local tasks. If Android stops it or the connection drops, check the original device’s session and files before retrying.
+
+Local tasks use app-managed projects and API keys. When connected to a computer, you can select a provider and model configured on that computer for new tasks. Importing system files into a local project, sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
 
 ## Distribution and availability
 
 | How to open EchoFlow AgentMates on your phone | Availability | How to get started |
 |---|---|---|
-| Android app | Check the EchoFlow release page for availability | Use artifacts actually listed in [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest); upstream APKs are not an EchoFlow distribution channel |
+| Android release | Scan a QR code to pair with a computer. Tasks run on the computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the APK from [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). For updates, open Settings → About → Check for app updates and confirm installation in Android. |
 | iPhone / iPad app | No EchoFlow distribution channel verified | This page does not link the upstream TestFlight group; use the phone browser instead |
 | Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
 
-Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible. The interface is currently Chinese only.
+Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible.
 
 ## Capabilities and boundaries
 
-The following describes the implementation at tag v0.7.7, not completed builds or device acceptance on every platform.
+The table covers computer connections and H5 at tag v0.7.7. The section above describes the Android standalone development build.
 
 | Capability | Current scope |
 | --- | --- |
@@ -70,7 +97,11 @@ Copying writes only to the clipboard. It sends no message, runs no command and m
 
 ## Connection and security
 
-Start EchoFlow Desktop or the local service on your computer, then follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or the remote connection and generate a QR code or pairing link. After scanning or pasting connection information into the native app, confirm the host and complete verification; remote pairing requires approving the device on the computer.
+:::steps
+1. Start EchoFlow Desktop or the local service on your computer. Follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or remote access and generate a QR code or pairing link.
+2. Tap **扫码连接** (Scan to connect) on the app’s welcome screen, or tap the device name in the standalone app’s top bar and choose **添加电脑** (Add computer). Scan the code or paste the pairing link, then check the host.
+3. For a LAN connection, tap **连接** (Connect). For remote pairing, tap **请求电脑授权** (Request approval) and approve the device on the computer. After verification, the app takes you straight to the native workspace for that computer.
+:::
 
 `127.0.0.1` and `localhost` in a QR code refer to the phone itself and usually cannot reach your computer from a physical phone. Use the computer's LAN address, VPN address, or HTTPS domain. Do not expose the desktop's primary service port directly to the Internet.
 
@@ -85,4 +116,4 @@ When switching networks or returning to the foreground, let the app reconnect an
 
 ## Support status
 
-Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Available downloads and installable versions depend on actual EchoFlow release artifacts; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.
+Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Public downloads and installable release versions depend on actual EchoFlow release artifacts; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.

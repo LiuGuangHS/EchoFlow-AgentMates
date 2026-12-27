@@ -803,7 +803,10 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
             const requestKind = classifyH5Request(req, url, h5RequestContext)
             const context: import('./remoteBrowserPolicy.js').ApiRequestContext = {
               // Apply the existing phone projection to keep saved API keys out of responses.
-              remoteBrowser: requestKind === 'h5-browser' || (!!mobile && pathname.startsWith('/api/providers')),
+              remoteBrowser: requestKind === 'h5-browser' || (!!mobile && (
+                pathname.startsWith('/api/providers') || pathname === '/api/settings/user' ||
+                pathname === '/api/sessions/prompt-history'
+              )),
               localTrustedRequest: requestKind === 'local-trusted',
               retireSession,
             }

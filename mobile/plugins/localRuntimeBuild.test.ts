@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from 'bun:test'
+import type { ExportedConfig } from 'expo/config-plugins'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import app from '../app.json'
 import { withLocalRuntime } from '../app.config'
-import { installLocalRuntime } from './withLocalRuntime'
+import localRuntimePlugin, { installLocalRuntime } from './withLocalRuntime'
 import { androidBunSha256 } from './localRuntimeArtifact'
 
 const roots: string[] = []
@@ -35,14 +36,74 @@ function fixture(arch = 183) {
   return { dir, android, dest, binary, filename }
 }
 
+// Run the registered Android mod against a fixture, without generating a native project.
+async function prebuild(android: string, runtime?: string, legacyWorkspace?: string) {
+  const previous = process.env
+  try {
+    process.env = { ...previous }
+    delete process.env.ECHOFLOW_MOBILE_RUNTIME_DIR
+    delete process.env.ECHOFLOW_MOBILE_WORKSPACE_DIR
+    if (runtime) process.env.ECHOFLOW_MOBILE_RUNTIME_DIR = runtime
+    if (legacyWorkspace) process.env.ECHOFLOW_MOBILE_WORKSPACE_DIR = legacyWorkspace
+    const config = withLocalRuntime(app.expo as never, { ECHOFLOW_MOBILE_RUNTIME_DIR: runtime })
+    const registered: ExportedConfig = localRuntimePlugin(config)
+    const mod = registered.mods?.android?.dangerous
+    if (!mod) throw new Error('Missing Android local runtime mod')
+    await mod({
+      ...registered,
+      modRequest: {
+        projectRoot: dirname(android), platformProjectRoot: android,
+        platform: 'android', modName: 'dangerous', introspect: false,
+      },
+      modRawConfig: registered,
+      modResults: {},
+    })
+  } finally {
+    process.env = previous
+  }
+}
+
+test('standalone prebuild installs the runtime without a desktop build and ignores legacy workspace input', async () => {
+  const { android, dir, dest, binary } = fixture()
+  await prebuild(android, dir)
+  expect(readFileSync(dest)).toEqual(binary)
+  const legacy = join(dir, 'workspace')
+  mkdirSync(join(legacy, 'assets'), { recursive: true })
+  writeFileSync(join(legacy, 'index.html'), '<head><script src="./assets/entry.js"></script></head>')
+  writeFileSync(join(legacy, 'assets/entry.js'), 'export default 1')
+  await prebuild(android, dir, legacy)
+  expect(readFileSync(dest)).toEqual(binary)
+  expect(existsSync(join(android, 'app/src/main/assets/workspace'))).toBe(false)
+})
+
+test('standalone and ordinary prebuilds remove stale workspace files and preserve other assets', async () => {
+  const { android, dir, dest, binary } = fixture()
+  const assets = join(android, 'app/src/main/assets')
+  const workspace = join(assets, 'workspace')
+  mkdirSync(assets, { recursive: true })
+  writeFileSync(join(assets, 'other.txt'), 'preserve')
+  for (const runtime of [dir, undefined]) {
+    mkdirSync(join(workspace, 'assets'), { recursive: true })
+    writeFileSync(join(workspace, 'index.html'), '<head></head>')
+    writeFileSync(join(workspace, 'assets/stale.js'), 'stale')
+    await prebuild(android, runtime)
+    expect(existsSync(workspace)).toBe(false)
+    expect(readFileSync(join(assets, 'other.txt'), 'utf8')).toBe('preserve')
+    if (runtime) expect(readFileSync(dest)).toEqual(binary)
+    else expect(existsSync(dest)).toBe(false)
+  }
+})
+
 test('prebuild validates the ARM64 binary, including the embedded application', () => {
   const { dir, android, dest, binary, filename } = fixture()
   installLocalRuntime(android, dir)
   installLocalRuntime(android, dir)
   expect(readFileSync(dest)).toEqual(binary)
-  binary[binary.length - 1] = 1
-  writeFileSync(join(dir, filename), binary)
+  const corrupted = Buffer.from(binary)
+  corrupted[corrupted.length - 1] = 1
+  writeFileSync(join(dir, filename), corrupted)
   expect(() => installLocalRuntime(android, dir)).toThrow('SHA-256')
+  expect(readFileSync(dest)).toEqual(binary)
   installLocalRuntime(android, undefined)
   expect(existsSync(dest)).toBe(false)
 })
@@ -63,7 +124,9 @@ test('prebuild rejects missing inputs, the host binary and a mismatched manifest
 test('only the isolated local build opts into native executable packaging', () => {
   const config = app.expo as never
   const enabled = { ECHOFLOW_MOBILE_RUNTIME_DIR: join(tmpdir(), 'input') }
-  expect(withLocalRuntime(config, {}).android?.package).toBe(app.expo.android.package)
+  const ordinary = withLocalRuntime(config, {})
+  expect(ordinary.android?.package).toBe(app.expo.android.package)
+  expect(ordinary.plugins).toContain('./plugins/withLocalRuntime')
   expect(() => withLocalRuntime(config, { ...enabled, EAS_BUILD: 'true' })).toThrow()
   const testConfig = withLocalRuntime(config, enabled)
   expect(withLocalRuntime(testConfig, enabled)).toEqual(testConfig)

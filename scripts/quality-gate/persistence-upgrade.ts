@@ -44,7 +44,13 @@ const checks: Check[] = [
   },
   {
     title: 'Installer storage bridge uses the shared durable transaction before uninstall',
-    command: ['bun', '--no-env-file', 'test', './desktop/sidecars/installerStorageRecovery.test.ts', './scripts/pr/windows-installer-process-check.test.ts', './scripts/pr/windows-installer-recovery.test.ts'],
+    command: [
+      'bun', '--no-env-file', 'test',
+      './desktop/sidecars/installerStorageRecovery.test.ts',
+      './scripts/pr/windows-installer-process-check.test.ts',
+      './scripts/pr/windows-installer-recovery.test.ts',
+      './src/services/storageMigration.windowsSplit.test.ts',
+    ],
   },
   {
     title: 'Project auxiliary directories and legacy session snapshots',

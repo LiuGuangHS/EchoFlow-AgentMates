@@ -155,6 +155,8 @@ describe('this repository', () => {
       .toContain('desktop/sidecars/agentmates-sidecar.ts')
     expect(dependentsOf(['preload.ts'], graph))
       .toContain('desktop/sidecars/agentmates-sidecar.ts')
+    expect(dependentsOf(['site/src/lib/androidRelease.js'], graph))
+      .toContain('scripts/site-release-manifest.ts')
   })
 
   test('resolves every repo-local module specifier so selection stays trustworthy', () => {

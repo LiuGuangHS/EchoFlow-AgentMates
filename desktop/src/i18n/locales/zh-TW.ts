@@ -390,7 +390,7 @@ export const zh: Record<TranslationKey, string> = {
   'echoflowsihub.createHint': '智慧路由，長期有效，不限權杖額度。費用從主站帳戶扣除。',
   'echoflowsihub.waiting': '請在瀏覽器中完成授權。',
   'echoflowsihub.check': '檢查授權結果',
-  'echoflowsihub.permissions': '授權範圍包括個人資料、模型清單、模型呼叫和離線更新。',
+  'echoflowsihub.permissions': '授權後可讀取個人資料和電子郵件、查詢應用程式用量與餘額或訂閱、離線更新授權，並取得長期 API 金鑰。使用群組內的模型可能產生費用。',
   'echoflowsihub.legacyRefresh': '重新整理舊綁定',
   'echoflowsihub.legacyDisconnect': '中斷舊綁定',
   'echoflowsihub.disconnectHint': '要中斷舊專線帳戶 {id} 的綁定嗎？已儲存的渠道可繼續使用，中斷後需透過瀏覽器重新授權。',

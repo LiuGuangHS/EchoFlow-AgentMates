@@ -32,10 +32,14 @@ test('Android route drives a real cache file through interruption, resume and an
       addEventListener(name, fn) { listeners.add(fn); return { remove: () => listeners.delete(fn) } },
     }
     const change = state => { AppState.currentState = state; for (const fn of listeners) fn(state) }
-    mock.module('react-native', () => ({ Platform, AppState, View: 'View', ScrollView: 'ScrollView' }))
     mock.module('../../state/api', () => ({
       watchDeviceNetwork(fn) { networks.add(fn); return () => networks.delete(fn) },
     }))
+    const links = []
+    const alerts = []
+    const Alert = { alert: title => { alerts.push(title) } }
+    const Linking = { openURL: async url => { links.push(url) } }
+    mock.module('react-native', () => ({ Platform, AppState, Alert, Linking, View: 'View', ScrollView: 'ScrollView' }))
     mock.module('expo-router', () => ({ Redirect: 'Redirect', useFocusEffect(fn) { focus = fn } }))
     mock.module('expo-constants', () => ({ default: { expoConfig: { version: '0.1.4' }, nativeBuildVersion: '14' } }))
     mock.module('../../state/h5', () => ({ isH5: false }))
@@ -169,6 +173,28 @@ test('Android route drives a real cache file through interruption, resume and an
     stop()
     assert.equal(listeners.size, 0)
     assert.equal(networks.size, 0)
+
+    const previousChecks = checks
+    native.installed = async () => ({ ...apk, packageName: apk.packageName + '.standalone' })
+    const stopManual = startAndroidUpdateChecks()
+    updater = undefined
+    tree()
+    const leave = focus()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(state.phase, 'manual')
+    assert.deepEqual(tree().filter(n => n.type === 'Button').map(n => n.props.title), ['查看本机版构建'])
+    assert.equal(links.length, 0)
+    await press('查看本机版构建')
+    assert.deepEqual(links, [PRODUCT_IDENTITY.repoUrl + '/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess'])
+    Linking.openURL = async () => { throw new Error('no browser') }
+    await press('查看本机版构建')
+    assert.deepEqual(alerts, ['无法打开 GitHub'])
+    leave()
+    assert.equal(checks, previousChecks)
+    assert.equal(installed, 1)
+    assert.equal(listeners.size, 0)
+    assert.equal(networks.size, 0)
+    stopManual()
   `
   try {
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', script], {

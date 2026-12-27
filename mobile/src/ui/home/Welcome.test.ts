@@ -1,7 +1,7 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
-test('a bundled phone offers real local use alongside computer pairing', () => {
+test('local startup and computer pairing open the same native home, settings and chat routes', () => {
   phoneScreen(`
     stub('./src/ui/Logo', 'Logo')
     stub('./src/ui/newtask/NewTask', 'NewTask')
@@ -30,7 +30,8 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     const Platform = { OS: 'android' }
     mock.module('react-native', () => ({ Platform, View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', RefreshControl: 'RefreshControl' }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
-    const home = screen(require('./src/app/index').default)
+    const entry = screen(require('./src/app/index').default)
+    const home = screen(entry.render().type)
     const { Welcome } = require('./src/ui/home/Welcome')
     const page = screen(Welcome)
     const render = () => page.render(find(home.render(), Welcome).props)
@@ -51,6 +52,9 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     app.error = ''
     app.phoneBusy = false
     connection.host = { id: '@phone', name: '此手机', auth: 'lan' }
+    registry.selectedId = connection.host.id
+    const native = entry.render()
+    assert.equal(native.type, require('./src/ui/home/Dashboard').Dashboard, 'phone must use the native home')
     dashboard.snapshot = { hostId: '@phone', sessions: [], activity: [] }
     const local = home.render()
     const firstTask = find(local, 'NewTask')
@@ -61,7 +65,10 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     const switcher = tree => find(tree, 'Pressable')
     assert.match(switcher(local).props.accessibilityLabel, /此手机.*切换设备/)
     switcher(local).props.onPress()
-    const { FloatingComposer } = require('./src/ui/home/LightRows')
+    const { FloatingComposer, FloatButton } = require('./src/ui/home/LightRows')
+    const settings = tree => find(tree, FloatButton, '设置')
+    settings(local).props.onPress()
+    assert.equal(navigation.pop(), '/settings')
     const composer = screen(FloatingComposer)
     const task = () => composer.render(find(home.render(), FloatingComposer).props)
     assert.equal(find(local, FloatingComposer), undefined)
@@ -81,7 +88,15 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     recent.props.onPress()
     assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { host: '@phone', id: 'previous' } })
     connection.host = { id: 'desk', name: '书房电脑', auth: 'remote' }
+    registry.selectedId = connection.host.id
+    assert.equal(entry.render().type, native.type, 'the paired computer must use the same native home')
+    assert.notEqual(entry.render().key, native.key)
+    dashboard.snapshot = { ...dashboard.snapshot, hostId: 'desk' }
     const remote = home.render()
+    settings(remote).props.onPress()
+    assert.equal(navigation.pop(), '/settings')
+    find(remote, RecentRow).props.onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { host: 'desk', id: 'previous' } })
     assert.match(find(task(), 'Pressable').props.accessibilityLabel, /电脑/)
     assert.match(switcher(remote).props.accessibilityLabel, /书房电脑.*切换设备/)
     switcher(remote).props.onPress()
@@ -90,6 +105,7 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     assert.equal(starts, 2)
     delete app.startPhone
     assert.equal(find(home.render(), 'Button', '返回本机'), undefined)
+    entry.dispose()
     composer.dispose()
     page.dispose()
     home.dispose()

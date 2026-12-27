@@ -83,7 +83,10 @@ test('editing the main model preserves a named preset and independent model mapp
 
 test('named projects stay directly inside the private project root', () => {
   expect(projectDirectory(launch.workDir, '')).toBe(launch.workDir)
+  expect(projectDirectory(launch.workDir, '  ')).toBe(launch.workDir)
   expect(projectDirectory(launch.workDir, ' 笔记 ')).toBe('/private/project/笔记')
-  for (const name of ['..', '.claude', 'a/b', 'a\\b', 'a'.repeat(65)])
+  expect(projectDirectory(launch.workDir, '周末 计划')).toBe('/private/project/周末 计划')
+  expect(projectDirectory(launch.workDir, 'x'.repeat(64))).toBe('/private/project/' + 'x'.repeat(64))
+  for (const name of ['..', '.claude', ' .hidden', 'a/b', 'a\\b', 'nul\0', 'a'.repeat(65)])
     expect(() => projectDirectory(launch.workDir, name)).toThrow()
 })

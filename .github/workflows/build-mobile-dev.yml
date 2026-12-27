@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
+      APK_PATH: mobile/android/app/build/outputs/apk/release/app-release.apk
       EXPO_NO_DOTENV: '1'
       EXPO_NO_TELEMETRY: '1'
       EXPO_OFFLINE: '1'
@@ -84,11 +85,23 @@ jobs:
             '-Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1536m' \
             --max-workers=4 --stacktrace
 
+      - name: Reject leftover embedded workspace assets in the APK
+        id: verify-workspace
+        run: |
+          python3 - "$APK_PATH" <<'PY'
+          import sys, zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              for name in apk.namelist():
+                  if name == 'assets/workspace' or name.startswith('assets/workspace/'):
+                      sys.exit(f'Unexpected embedded workspace in APK: {name}')
+          PY
+
       - name: Verify the signed APK, bundled JavaScript and embedded runtime
         shell: bash
         run: |
           set -euo pipefail
-          apk=mobile/android/app/build/outputs/apk/release/app-release.apk
+          apk="$APK_PATH"
           tools="$ANDROID_HOME/build-tools/37.0.0"
           "$tools/apksigner" verify --print-certs "$apk"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"

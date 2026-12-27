@@ -436,6 +436,7 @@ export function versionLabel(version: string | undefined, build?: string | null)
 
 export const repoUrl = 'https://github.com/LiuGuangHS/EchoFlow-AgentMates'
 export const aboutLinks = {
+  standalone: `${repoUrl}/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess`,
   guide: repoUrl,
   issues: `${repoUrl}/issues`,
   license: `${repoUrl}/blob/main/LICENSE`,

@@ -445,7 +445,12 @@ export default function Settings() {
           <Separator />
           {Platform.OS === 'android' && !isH5 && (
             <>
-              <ListRow title="检查应用更新" value={available} chevron onPress={() => router.push('/android-update')} />
+              <ListRow
+                title={startPhone ? '获取本机版更新' : '检查应用更新'}
+                value={available}
+                chevron
+                onPress={() => router.push('/android-update')}
+              />
               <Separator />
             </>
           )}

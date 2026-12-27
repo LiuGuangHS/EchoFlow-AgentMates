@@ -27,7 +27,7 @@ export type ApkCache = {
 }
 
 export type AndroidUpdateState = {
-  phase: 'checking' | 'current' | 'available' | 'downloading' | 'verifying' |
+  phase: 'checking' | 'manual' | 'current' | 'available' | 'downloading' | 'verifying' |
     'ready' | 'permission' | 'installer' | 'failed'
   apk?: AndroidUpdate
   source?: UpdateSource
@@ -168,6 +168,10 @@ export class AndroidUpdater {
     try {
       const installed = await this.deps.native.installed()
       if (!request.isCurrent()) return
+      if (installed.packageName === `${PRODUCT_IDENTITY.mobilePackage}.standalone`) {
+        this.show({ phase: 'manual', bytes: 0 })
+        return
+      }
       if (installed.packageName !== PRODUCT_IDENTITY.mobilePackage) throw new UpdateError('identity')
       this.installedCode = installed.versionCode
       if (!this.automatic) this.cached()

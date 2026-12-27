@@ -163,6 +163,38 @@ test('a first local task accepts input before setup and keeps it through a visit
   `)
 })
 
+test('returning to the phone restores the draft project until the task is created', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    view('FieldRow').onChangeText('周末计划')
+    box().onDraft('整理纪要')
+    page.render()
+    page.dispose()
+
+    route.dir = ''
+    const home = () => {
+      const tree = NewSession()
+      return tree.type(tree.props)
+    }
+    const resumed = screen(home)
+    const project = () => find(resumed.render(), 'FieldRow').props
+    const compose = () => find(resumed.render(), 'ChatComposer').props
+    assert.equal(compose().draft, '整理纪要')
+    assert.equal(project().value, '周末计划')
+    await tick()
+    compose().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.equal(creates[0].input.workDir, '/private/project/周末计划')
+    creates[0].resolve({ sessionId: 'saved' })
+    await tick()
+    resumed.dispose()
+    const next = screen(home)
+    assert.equal(find(next.render(), 'FieldRow').props.value, '')
+    assert.equal(find(next.render(), 'ChatComposer').props.draft, '')
+    next.dispose()
+  `)
+})
+
 test('a local user draft opens normal chat with the configured model and a persistent named project', () => {
   phoneScreen("route.host = '@phone'\n" + setup + `
     view('FieldRow').onChangeText('旅行计划')

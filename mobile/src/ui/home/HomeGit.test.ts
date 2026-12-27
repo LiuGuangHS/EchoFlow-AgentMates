@@ -38,14 +38,15 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     ]
     let snapshot = { hostId: 'A', activity: [], sessions }
     let fresh = true
-    mock.module('./src/state/AppContext', () => ({ useApp: () => ({ ready: true }), useConnection: () => ({ host: client.host, client }) }))
+    const addressRecovery = new Map([['A', { issuedAt: 1, status: 'checking' }]])
+    mock.module('./src/state/AppContext', () => ({ useApp: () => ({ ready: true, addressRecovery }), useConnection: () => ({ host: client.host, client }) }))
     mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({ snapshot, fresh, refresh() {} }) }))
-    const { default: Home } = require('./src/app/index')
+    const { Dashboard: Home } = require('./src/ui/home/Dashboard')
     const { GitSheet } = require('./src/ui/chat/ChatDetails')
     const page = screen(Home)
     const head = { state: 'ok', branch: 'topic', headSha: 'b'.repeat(40), revision: 'c'.repeat(64), repository: 'org/repo' }
     const show = () => JSON.stringify(page.render())
-    page.render()
+    assert.equal(find(page.render(), 'ComputerCard').props.recovery, 'checking')
     assert.equal(requests.length, 2)
     const reply = async () => {
       for (let i = 0; i < requests.length; i++) {
@@ -114,6 +115,7 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     const late = requests.at(-1)
     assert.ok(late.path.includes('?pr='))
     client = host('B')
+    assert.equal(find(page.render(), 'ComputerCard').props.recovery, undefined)
     assert.doesNotMatch(show(), /main-branch|tree-branch/)
     assert.equal(find(page.render(), GitSheet), undefined)
     assert.equal(late.signal.aborted, true)
