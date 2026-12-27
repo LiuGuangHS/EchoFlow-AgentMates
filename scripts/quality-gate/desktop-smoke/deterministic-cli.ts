@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { executeDeterministicDesktopSmoke } from './deterministic'
 import { executeReplayDesktopSmoke } from './replay'
@@ -20,6 +21,11 @@ const results = [
   ),
   await executeReplayDesktopSmoke(rootDir, join(artifactDir, 'replay')),
 ]
+
+if (process.env.GITHUB_OUTPUT) {
+  const outcomes = results.map(({ id, status, skipReason }) => ({ id, status, skipReason }))
+  appendFileSync(process.env.GITHUB_OUTPUT, `ui_results=${JSON.stringify(outcomes)}\n`)
+}
 
 let failed = false
 for (const result of results) {
