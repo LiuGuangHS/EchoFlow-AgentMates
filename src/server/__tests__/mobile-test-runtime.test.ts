@@ -3,6 +3,7 @@ import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
 import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
+import { withTimeout } from '../../utils/sleep.js'
 import { createMobileRuntimeAccess } from '../localAccessAuth.js'
 import { conversationService } from '../services/conversationService.js'
 import { cronScheduler } from '../services/cronScheduler.js'
@@ -337,10 +338,17 @@ test.skipIf(process.platform === 'win32')('a spawned sidecar reaches the real SD
     const { RemoteIO } = await import(${JSON.stringify(new URL('../../cli/remoteIO.ts', import.meta.url).href)})
     new RemoteIO(process.argv[process.argv.indexOf('--sdk-url') + 1])
   `)
-  const attached = spyOn(conversationService, 'attachSdkConnection')
+  const connected = Promise.withResolvers<boolean>()
+  const attach = conversationService.attachSdkConnection.bind(conversationService)
+  const attached = spyOn(conversationService, 'attachSdkConnection').mockImplementation((id, socket) => {
+    const accepted = attach(id, socket)
+    if (id === sessionId) connected.resolve(accepted)
+    return accepted
+  })
   try {
     const sdk = base.replace('http:', 'ws:') + '/sdk/' + sessionId + '?token=' + crypto.randomUUID()
     await conversationService.startSession(sessionId, project, sdk, { cliRuntimeId: 'bundled' })
+    expect(await withTimeout(connected.promise, 7_000, 'Mobile CLI did not attach to its SDK session')).toBe(true)
     expect(attached.mock.calls.map(([id]) => id)).toEqual([sessionId])
   } finally {
     attached.mockRestore()
