@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const sessionsApiMock = vi.hoisted(() => ({
   delete: vi.fn(() => Promise.resolve()),
+  discardPlaceholder: vi.fn(() => Promise.resolve()),
   batchDelete: vi.fn(async (ids: string[]) => ({ successes: ids, failures: [] })),
   list: vi.fn(async () => ({ sessions: [] })),
   getSummary: vi.fn(),
@@ -9,7 +10,8 @@ const sessionsApiMock = vi.hoisted(() => ({
 vi.mock('../api/sessions', () => ({ sessionsApi: sessionsApiMock }))
 
 import { ApiError } from '../api/client'
-import { createDefaultSessionState, useChatStore } from './chatStore'
+import { endConnection } from '../api/connectionLifetime'
+import { createDefaultSessionState, useChatStore, type PerSessionState } from './chatStore'
 import { useSessionStore } from './sessionStore'
 import { closeTabsWithPolicy, reopenClosedSessionTab } from './tabClose'
 import { useTabStore } from './tabStore'
@@ -17,6 +19,17 @@ import { useUIStore } from './uiStore'
 
 const initialSessionState = useSessionStore.getState()
 const connectToSession = vi.fn()
+const disconnectSession = vi.fn(useChatStore.getInitialState().disconnectSession)
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
 
 function summary(id: string, title = id) {
   return {
@@ -31,14 +44,24 @@ function summary(id: string, title = id) {
   }
 }
 
+function openPlaceholder(id: string, patch: Partial<PerSessionState> = {}) {
+  useSessionStore.setState({ sessions: [{ ...summary(id, 'New Session'), messageCount: 0 }] })
+  useTabStore.getState().openTab(id, 'New Session')
+  useChatStore.setState({
+    sessions: { [id]: { ...createDefaultSessionState(), historyStatus: 'ready', ...patch } },
+  })
+}
+
 beforeEach(() => {
   sessionsApiMock.delete.mockReset().mockResolvedValue(undefined)
+  sessionsApiMock.discardPlaceholder.mockReset().mockResolvedValue(undefined)
+  disconnectSession.mockClear()
   useUIStore.setState({ toasts: [] })
   sessionsApiMock.getSummary.mockReset()
   connectToSession.mockReset()
   useTabStore.setState({ tabs: [], activeTabId: null, closedSessionTabs: [] })
   useSessionStore.setState({ ...initialSessionState, sessions: [], historicalSessionIds: new Set() })
-  useChatStore.setState({ sessions: {}, connectToSession, disconnectSession: vi.fn() } as never)
+  useChatStore.setState({ sessions: {}, connectToSession, disconnectSession })
 })
 
 describe('reopening a closed chat tab', () => {
@@ -88,6 +111,30 @@ describe('reopening a closed chat tab', () => {
     expect(useTabStore.getState().closedSessionTabs).toEqual([{ sessionId: 'a', title: 'A' }])
   })
 
+  it.each(['success', 'missing', 'offline'])('ignores a late summary %s after switching connections', async outcome => {
+    const read = deferred<ReturnType<typeof summary>>()
+    sessionsApiMock.getSummary.mockReturnValueOnce(read.promise)
+    useTabStore.getState().rememberClosedSessionTab({ sessionId: 'previous', title: 'Previous' })
+    const reopening = reopenClosedSessionTab()
+    expect(sessionsApiMock.getSummary).toHaveBeenCalledOnce()
+    const { signal } = sessionsApiMock.getSummary.mock.calls[0]![1]
+
+    endConnection()
+    expect(signal.aborted).toBe(true)
+    const current = { sessionId: 'current', title: 'Current' }
+    useTabStore.getState().rememberClosedSessionTab(current)
+    useSessionStore.setState({ sessions: [summary(current.sessionId)] })
+    if (outcome === 'success') read.resolve(summary('previous'))
+    else read.reject(outcome === 'missing' ? new ApiError(404, 'Missing') : new Error('Offline'))
+
+    await expect(reopening).resolves.toBe(false)
+    expect(useTabStore.getState().closedSessionTabs).toEqual([current])
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(useSessionStore.getState().sessions.map(row => row.id)).toEqual(['current'])
+    expect(connectToSession).not.toHaveBeenCalled()
+    expect(sessionsApiMock.getSummary).toHaveBeenCalledOnce()
+  })
+
   it('does nothing when no chat tab was closed', async () => {
     await expect(reopenClosedSessionTab()).resolves.toBe(false)
     expect(connectToSession).not.toHaveBeenCalled()
@@ -97,16 +144,21 @@ describe('reopening a closed chat tab', () => {
 describe('deleted sessions are not offered back', () => {
   const closedIds = () => useTabStore.getState().closedSessionTabs.map((tab) => tab.sessionId)
 
-  it('keeps a failed empty-session deletion reopenable and reports the failure', async () => {
+  it.each([
+    new Error('offline'),
+    new ApiError(405, 'Old server'),
+    new ApiError(409, 'Claimed by another client'),
+  ])('keeps a failed placeholder cleanup reopenable and reports %s', async (error) => {
     const id = 'failed-placeholder'
-    useSessionStore.setState({ sessions: [{ ...summary(id, 'New Session'), messageCount: 0 }] as never })
-    useTabStore.getState().openTab(id, 'New Session')
-    useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), historyStatus: 'ready' } } } as never)
-    sessionsApiMock.delete.mockRejectedValueOnce(new Error('offline'))
+    openPlaceholder(id)
+    sessionsApiMock.discardPlaceholder.mockRejectedValueOnce(error)
 
     closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
 
     await vi.waitFor(() => expect(useUIStore.getState().toasts).toHaveLength(1))
+    expect(sessionsApiMock.discardPlaceholder.mock.calls).toEqual([[id]])
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+    expect(useSessionStore.getState().sessions.map(session => session.id)).toEqual([id])
     expect(closedIds()).toEqual([id])
     await expect(reopenClosedSessionTab()).resolves.toBe(true)
     expect(useTabStore.getState().activeTabId).toBe(id)
@@ -114,19 +166,65 @@ describe('deleted sessions are not offered back', () => {
 
   it.each([true, false])('waits for pending placeholder deletion before reopening (success=%s)', async (success) => {
     const id = `pending-placeholder-${success}`
-    useSessionStore.setState({ sessions: [{ ...summary(id, 'New Session'), messageCount: 0 }] as never })
-    useTabStore.getState().openTab(id, 'New Session')
-    useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), historyStatus: 'ready' } } } as never)
+    openPlaceholder(id)
     let finish!: () => void
-    sessionsApiMock.delete.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+    sessionsApiMock.discardPlaceholder.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
       finish = () => success ? resolve() : reject(new Error('offline'))
     }))
     closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
     const reopening = reopenClosedSessionTab()
+    await vi.waitFor(() => expect(sessionsApiMock.discardPlaceholder).toHaveBeenCalledWith(id))
     expect(connectToSession).not.toHaveBeenCalled()
     finish()
     await expect(reopening).resolves.toBe(!success)
     expect(useTabStore.getState().activeTabId).toBe(success ? null : id)
+  })
+
+  it('reopens on the same connection if socket closure was not confirmed, without retrying deletion', async () => {
+    const id = 'unconfirmed-close'
+    const remove = vi.fn().mockRejectedValue(new DOMException('Disconnect unconfirmed', 'AbortError'))
+    useSessionStore.setState({ deleteSession: remove })
+    openPlaceholder(id)
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(remove.mock.calls).toEqual([[id, 'placeholder']])
+    expect(connectToSession.mock.calls).toEqual([[id]])
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it.each(['success', 'failure', 'abort'])('isolates a late cleanup %s from a second close of the same id', async outcome => {
+    const old = deferred<void>()
+    const current = deferred<void>()
+    const remove = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+    useSessionStore.setState({ deleteSession: remove })
+    const id = 'same-id'
+    openPlaceholder(id)
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+    const reopening = reopenClosedSessionTab()
+    await Promise.resolve()
+    expect(remove).toHaveBeenCalledWith(id, 'placeholder')
+
+    endConnection()
+    openPlaceholder(id)
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+    await Promise.resolve()
+    expect(remove).toHaveBeenCalledTimes(2)
+
+    if (outcome === 'success') old.resolve()
+    else old.reject(outcome === 'abort' ? new DOMException('Expired', 'AbortError') : new Error('Offline'))
+    await expect(reopening).resolves.toBe(false)
+    expect(useUIStore.getState().toasts).toEqual([])
+    expect(closedIds()).toEqual([id])
+
+    // Settling the old cleanup must not remove the new wait for this id.
+    const retry = reopenClosedSessionTab()
+    expect(connectToSession).not.toHaveBeenCalled()
+    current.reject(new ApiError(409, 'In use'))
+    await expect(retry).resolves.toBe(true)
+    expect(connectToSession.mock.calls).toEqual([[id]])
+    expect(useUIStore.getState().toasts).toHaveLength(1)
+    expect(remove.mock.calls).toEqual([[id, 'placeholder'], [id, 'placeholder']])
   })
 
   it('drops a closed tab once its session is deleted from the sidebar', async () => {
@@ -138,6 +236,8 @@ describe('deleted sessions are not offered back', () => {
 
     await useSessionStore.getState().deleteSession('del-closed-first')
 
+    expect(sessionsApiMock.delete).toHaveBeenCalledWith('del-closed-first')
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
     expect(closedIds()).toEqual(['del-kept'])
   })
 
@@ -155,16 +255,96 @@ describe('deleted sessions are not offered back', () => {
     expect(useTabStore.getState().tabs).toEqual([])
   })
 
-  it('does not offer back an unused "New session" deleted when its tab closes', async () => {
-    useSessionStore.setState({ sessions: [{ ...summary('del-placeholder', 'New Session'), messageCount: 0 }] as never })
-    useTabStore.getState().openTab('del-placeholder', 'New Session')
-    useChatStore.setState({
-      sessions: { 'del-placeholder': { ...createDefaultSessionState(), historyStatus: 'ready' } },
-    } as never)
+  it('disconnects before discarding an unused placeholder and skips it on reopen', async () => {
+    const id = 'del-placeholder'
+    openPlaceholder(id, {
+      repositoryLaunchDraft: { workDir: '/repo', branch: 'main', branchAutomatic: true, useWorktree: false },
+    })
 
     closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
 
-    expect(sessionsApiMock.delete).toHaveBeenCalledWith('del-placeholder')
     await vi.waitFor(() => expect(closedIds()).toEqual([]))
+    expect(disconnectSession).toHaveBeenCalledBefore(sessionsApiMock.discardPlaceholder)
+    expect(sessionsApiMock.discardPlaceholder.mock.calls).toEqual([[id]])
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+    await expect(reopenClosedSessionTab()).resolves.toBe(false)
+  })
+
+  it.each<[string, Partial<PerSessionState>]>([
+    ['draft', { composerDraft: { input: 'unfinished', attachments: [] } }],
+    ['attachment', { composerDraft: { input: '', attachments: [{ id: 'a', name: 'a.txt', type: 'file' }] } }],
+    ['queue', { queuedUserMessages: [{ id: 'q', content: 'next', displayContent: 'next', createdAt: 1 }] }],
+    ['branch', { repositoryLaunchDraft: { workDir: '/repo', branch: 'feature', useWorktree: false } }],
+  ])('retains the %s when reopening a closed tab', async (name, patch) => {
+    const id = 'saved-' + name
+    openPlaceholder(id, patch)
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(useChatStore.getState().sessions[id]).toMatchObject(patch)
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+  })
+
+  it.each(['isSwitchingProject', 'isPreparingTurn'] as const)('cancels %s while retaining the draft on close', async flag => {
+    const id = 'closing-' + flag
+    openPlaceholder(id, { [flag]: true, composerDraft: { input: 'keep', attachments: [] } })
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(useChatStore.getState().sessions[id]?.[flag]).toBe(false)
+    expect(useChatStore.getState().sessions[id]?.composerDraft?.input).toBe('keep')
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+  })
+
+  it.each<[string, Partial<PerSessionState>]>([
+    ['incomplete history', { historyStatus: 'error' }],
+    ['switching project', { isSwitchingProject: true }],
+    ['runtime startup', { antigravity: { state: 'pending' } }],
+    ['native session', { nativeAgent: { state: 'active' } }],
+  ])('skips cleanup for %s despite an empty list entry', async (name, patch) => {
+    const id = 'protected-' + name
+    openPlaceholder(id, patch)
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+  })
+
+  it('preserves a placeholder that another open tab depends on', async () => {
+    const id = 'parent'
+    openPlaceholder(id)
+    const parent = useTabStore.getState().tabs[0]!
+    useTabStore.getState().openSubagentTab(id, 'tool', 'Subagent')
+    closeTabsWithPolicy([parent], [], false)
+
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+  })
+
+  it('does not dispatch a queued cleanup to a different connection', async () => {
+    openPlaceholder('previous-host')
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+    endConnection()
+    await Promise.resolve()
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+    await expect(reopenClosedSessionTab()).resolves.toBe(false)
+    expect(connectToSession).not.toHaveBeenCalled()
+    expect(sessionsApiMock.getSummary).not.toHaveBeenCalled()
+  })
+
+  it('keeps the draft saved by the mounted composer as the tab closes', async () => {
+    const id = 'last-edit'
+    openPlaceholder(id)
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+    useChatStore.getState().setComposerDraft(id, { input: 'last edit', attachments: [] })
+
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(useChatStore.getState().sessions[id]?.composerDraft?.input).toBe('last edit')
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
   })
 })

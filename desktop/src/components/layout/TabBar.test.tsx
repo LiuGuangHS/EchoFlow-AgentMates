@@ -18,12 +18,17 @@ const windowControlsMock = vi.hoisted(() => ({
   show: true,
 }))
 const scrollIntoViewMock = vi.hoisted(() => vi.fn())
-const deleteSessionMock = vi.hoisted(() => vi.fn())
 const openProjectMenuMock = vi.hoisted(() => ({
   paths: [] as Array<string | null | undefined>,
 }))
 const sessionsApiMock = vi.hoisted(() => ({
+  batchDelete: vi.fn(),
+  branch: vi.fn(),
+  create: vi.fn(),
+  list: vi.fn(),
+  rename: vi.fn(),
   delete: vi.fn(() => Promise.resolve()),
+  discardPlaceholder: vi.fn(() => Promise.resolve()),
 }))
 const teamsApiMock = vi.hoisted(() => ({
   getWorkbenchForSession: vi.fn<() => Promise<TeamWorkbenchSessionTimeline>>(),
@@ -154,17 +159,6 @@ vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: getCurrentWindowMock,
 }))
 
-vi.mock('../../api/sessions', () => ({
-  sessionsApi: {
-    batchDelete: vi.fn(),
-    branch: vi.fn(),
-    create: vi.fn(),
-    delete: deleteSessionMock,
-    list: vi.fn(),
-    rename: vi.fn(),
-  },
-}))
-
 vi.mock('../../i18n', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) => {
     const translations: Record<string, string> = {
@@ -289,11 +283,10 @@ describe('TabBar', () => {
     startDraggingMock.mockClear()
     getCurrentWindowMock.mockClear()
     scrollIntoViewMock.mockClear()
-    deleteSessionMock.mockReset()
-    deleteSessionMock.mockResolvedValue(undefined)
     openProjectMenuMock.paths = []
     sessionsApiMock.delete.mockClear()
     sessionsApiMock.delete.mockResolvedValue(undefined)
+    sessionsApiMock.discardPlaceholder.mockClear()
     teamsApiMock.getWorkbenchForSession.mockReset()
     windowControlsMock.show = true
     vi.resetModules()
@@ -2709,6 +2702,7 @@ describe('TabBar', () => {
 
     fireEvent.click(screen.getByLabelText('Close Recovered Session'))
 
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
     expect(sessionsApiMock.delete).not.toHaveBeenCalled()
     expect(useTabStore.getState().tabs).toEqual([])
   })
@@ -2750,11 +2744,13 @@ describe('TabBar', () => {
     })
 
     fireEvent.click(screen.getByLabelText('Close New Session'))
+    await Promise.resolve()
 
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
     expect(sessionsApiMock.delete).not.toHaveBeenCalled()
   })
 
-  it('deletes a confirmed empty placeholder session when closing its tab', async () => {
+  it('requests conditional cleanup of a confirmed empty placeholder when closing its tab', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
     const { useChatStore } = await import('../../stores/chatStore')
@@ -2783,7 +2779,6 @@ describe('TabBar', () => {
       sessions: {
         [sessionId]: { ...makeChatSession('idle'), historyStatus: 'ready' },
       },
-      disconnectSession: vi.fn(),
     } as Partial<ReturnType<typeof useChatStore.getState>>)
 
     await act(async () => {
@@ -2793,8 +2788,9 @@ describe('TabBar', () => {
     fireEvent.click(screen.getByLabelText('Close New Session'))
 
     await waitFor(() => {
-      expect(sessionsApiMock.delete).toHaveBeenCalledWith(sessionId)
+      expect(sessionsApiMock.discardPlaceholder).toHaveBeenCalledWith(sessionId)
     })
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
   })
 
   it('closes terminal tabs without disconnecting chat sessions', async () => {

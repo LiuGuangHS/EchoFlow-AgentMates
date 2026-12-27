@@ -28,6 +28,8 @@ import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/compo
 import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
 import { SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
 import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { isSessionDeleteAbort } from '@/stores/tabClose'
 import {
   buildSidebarTaskGroups,
   getSessionProjectKey,
@@ -200,7 +202,7 @@ export function Sidebar({
   const [projectHeaderSubmenu, setProjectHeaderSubmenu] = useState<{ type: 'organize' | 'sort'; x: number; y: number } | null>(null)
   const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null)
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
-  const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+  const [isDeleting, setIsDeleting] = useState(false)
   const [isBatchArchiving, setIsBatchArchiving] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
@@ -885,6 +887,12 @@ export function Sidebar({
     }
   }, [addToast, t])
 
+  useEffect(() => subscribeConnection(() => {
+    setPendingDeleteSessionId(null)
+    setPendingBatchDeleteSessionIds(null)
+    setIsDeleting(false)
+  }), [])
+
   const handleDelete = useCallback((id: string) => {
     setContextMenu(null)
     setPendingDeleteSessionId(id)
@@ -916,14 +924,26 @@ export function Sidebar({
   }, [addToast, restoreArchivedSessions, sessions, setSessionArchived, t])
 
   const confirmDelete = useCallback(async () => {
-    if (!pendingDeleteSessionId) return
-    await deleteSession(pendingDeleteSessionId)
+    if (!pendingDeleteSessionId || isDeleting) return
+    const owner = connectionSignal()
+    setIsDeleting(true)
+    try {
+      await deleteSession(pendingDeleteSessionId)
+    } catch (error) {
+      if (owner.aborted) return
+      if (isSessionDeleteAbort(error)) setPendingDeleteSessionId(null)
+      else addToast({ type: 'error', message: t('mobile.session.deleteFailed') })
+      return
+    } finally {
+      if (!owner.aborted) setIsDeleting(false)
+    }
+    if (owner.aborted) return
     forgetPins([pendingDeleteSessionId])
     disconnectSession(pendingDeleteSessionId)
     releaseWorkspaceSession(pendingDeleteSessionId)
     closeTab(pendingDeleteSessionId)
     setPendingDeleteSessionId(null)
-  }, [closeTab, deleteSession, disconnectSession, forgetPins, pendingDeleteSessionId])
+  }, [addToast, closeTab, deleteSession, disconnectSession, forgetPins, isDeleting, pendingDeleteSessionId, t])
 
   const handleBatchSessionClick = useCallback((event: React.MouseEvent, id: string) => {
     if (event.shiftKey && lastSelectedSessionId) {
@@ -999,11 +1019,13 @@ export function Sidebar({
 
   const confirmBatchDelete = useCallback(async () => {
     const ids = pendingBatchDeleteSessionIds ?? []
-    if (ids.length === 0) return
+    if (ids.length === 0 || isDeleting) return
 
-    setIsBatchDeleting(true)
+    const owner = connectionSignal()
+    setIsDeleting(true)
     try {
       const result = await deleteSessions(ids)
+      if (owner.aborted) return
       forgetPins(result.successes)
       for (const sessionId of result.successes) {
         disconnectSession(sessionId)
@@ -1025,14 +1047,19 @@ export function Sidebar({
       }
       setPendingBatchDeleteSessionIds(null)
     } catch (error) {
+      if (owner.aborted) return
+      if (isSessionDeleteAbort(error)) {
+        setPendingBatchDeleteSessionIds(null)
+        return
+      }
       addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('sidebar.batchDeleteFailed', { count: ids.length }),
       })
     } finally {
-      setIsBatchDeleting(false)
+      if (!owner.aborted) setIsDeleting(false)
     }
-  }, [addToast, closeTab, deleteSessions, disconnectSession, forgetPins, handleExitBatchMode, pendingBatchDeleteSessionIds, t])
+  }, [addToast, closeTab, deleteSessions, disconnectSession, forgetPins, handleExitBatchMode, isDeleting, pendingBatchDeleteSessionIds, t])
 
   const toggleGroupSelection = useCallback((ids: string[]) => {
     const allSelected = ids.every((id) => selectedSessionIds.has(id))
@@ -1857,6 +1884,7 @@ export function Sidebar({
         open={pendingDeleteSessionId !== null}
         onClose={() => setPendingDeleteSessionId(null)}
         onConfirm={confirmDelete}
+        loading={isDeleting}
         title={t('common.delete')}
         body={pendingDeleteSessionId ? t('sidebar.confirmDelete') : ''}
         confirmLabel={t('common.delete')}
@@ -1866,7 +1894,7 @@ export function Sidebar({
       <ConfirmDialog
         open={pendingBatchDeleteSessionIds !== null}
         onClose={() => {
-          if (!isBatchDeleting) setPendingBatchDeleteSessionIds(null)
+          if (!isDeleting) setPendingBatchDeleteSessionIds(null)
         }}
         onConfirm={confirmBatchDelete}
         title={t('common.delete')}
@@ -1897,7 +1925,7 @@ export function Sidebar({
         confirmLabel={t('common.delete')}
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"
-        loading={isBatchDeleting}
+        loading={isDeleting}
       />
 
       <GlobalSearchModal open={activeModal === 'globalSearch'} onClose={closeModal} projects={visibleProjectGroups} onProject={showProject} />

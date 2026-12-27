@@ -636,6 +636,11 @@ export const sessionsApi = {
     return api.delete<{ ok: true }>(`/api/sessions/${sessionId}`)
   },
 
+  // Older servers reject this POST instead of ignoring a condition on DELETE.
+  discardPlaceholder(sessionId: string) {
+    return api.post<{ ok: true }>(`/api/sessions/${sessionId}/discard-placeholder`, undefined, { signal: connectionSignal() })
+  },
+
   batchDelete(sessionIds: string[]) {
     return api.post<BatchDeleteSessionsResponse>('/api/sessions/batch-delete', { sessionIds })
   },

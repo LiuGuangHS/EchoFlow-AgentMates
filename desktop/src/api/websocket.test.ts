@@ -38,7 +38,14 @@ class FakeWebSocket {
     this.sent.push(data)
   }
 
+  delayClose = false
+
   close() {
+    this.readyState = FakeWebSocket.CLOSING
+    if (!this.delayClose) this.finishClose()
+  }
+
+  finishClose() {
     this.readyState = FakeWebSocket.CLOSED
     ;(this.onclose as (() => void) | null)?.()
   }
@@ -76,6 +83,83 @@ describe('wsManager reconnect buffering', () => {
     wsManager.disconnectAll()
     globalThis.WebSocket = originalWebSocket
     vi.useRealTimers()
+  })
+
+  it('waits only for the requested intentional close and shares its confirmation', async () => {
+    const id = 'delayed-close'
+    wsManager.connect(id)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    socket.delayClose = true
+    wsManager.disconnect(id)
+    expect(wsManager.getConnectedSessionIds()).toEqual([])
+    expect(wsManager.getDisconnectSignal('unopened')).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+
+    const pending = wsManager.getDisconnectSignal(id)
+    expect(pending).toBeInstanceOf(Promise)
+    expect(wsManager.getDisconnectSignal(id)).toBe(pending)
+    const confirmed = vi.fn()
+    void Promise.resolve(pending).then(confirmed)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(confirmed).not.toHaveBeenCalled()
+    socket.finishClose()
+    expect(await pending).toBe(true)
+    expect(wsManager.getDisconnectSignal(id)).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps a timed-out close unconfirmed until the late close arrives', async () => {
+    const id = 'late-close'
+    wsManager.connect(id)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    socket.delayClose = true
+    wsManager.disconnect(id)
+    const pending = wsManager.getDisconnectSignal(id)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(await pending).toBe(false)
+    expect(await wsManager.getDisconnectSignal(id)).toBe(false)
+    socket.finishClose()
+    expect(await pending).toBe(false)
+    expect(wsManager.getDisconnectSignal(id)).toBe(true)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
+  it('invalidates a close on reconnect and ignores its callback during the next close', async () => {
+    const id = 'reopened'
+    wsManager.connect(id)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    first.delayClose = true
+    wsManager.disconnect(id)
+    const previous = wsManager.getDisconnectSignal(id)
+    wsManager.connect(id)
+    expect(wsManager.getDisconnectSignal(id)).toBe(false)
+    expect(await previous).toBe(false)
+    const second = FakeWebSocket.instances[1]!
+    second.open()
+    second.delayClose = true
+    wsManager.disconnect(id)
+    const current = wsManager.getDisconnectSignal(id)
+    first.finishClose()
+    expect(wsManager.getDisconnectSignal(id)).toBe(current)
+    second.finishClose()
+    expect(await current).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('preserves a replacement opened by a disconnected state listener', () => {
+    const id = 'reentrant-close'
+    wsManager.connect(id)
+    wsManager.onConnectionState(id, state => {
+      if (state === 'disconnected') wsManager.connect(id)
+    })
+    wsManager.disconnect(id)
+    expect(wsManager.getDisconnectSignal(id)).toBe(false)
+    expect(wsManager.getConnectedSessionIds()).toEqual([id])
+    wsManager.disconnect(id)
+    expect(wsManager.getDisconnectSignal(id)).toBe(true)
   })
 
   it('replays queued messages after an unexpected reconnect', async () => {

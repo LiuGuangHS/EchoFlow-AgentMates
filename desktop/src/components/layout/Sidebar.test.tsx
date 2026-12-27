@@ -2549,6 +2549,57 @@ describe('Sidebar', () => {
     expect(useTabStore.getState().activeTabId).toBeNull()
   })
 
+  describe.each(['single', 'batch'])('%s session deletion', mode => {
+    it.each(['late success', 'late failure', 'abort', 'failure'])('handles %s without replaying or closing the current tab', async outcome => {
+      const pending = createDeferred<unknown>()
+      const remove = mode === 'batch' ? deleteSessions : deleteSession
+      remove.mockReturnValueOnce(pending.promise)
+      const row = makeSession('shared', 'Shared session', '/workspace/project', new Date().toISOString())
+      useSessionStore.setState({ sessions: [row] })
+      useTabStore.setState({
+        tabs: [{ sessionId: row.id, type: 'session', title: row.title, status: 'idle' }],
+        activeTabId: row.id,
+      })
+      render(<Sidebar />)
+      if (mode === 'batch') {
+        fireEvent.click(screen.getByRole('button', { name: 'Batch manage' }))
+        fireEvent.click(screen.getByRole('button', { name: /Shared session/ }))
+        fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }))
+      } else {
+        fireEvent.contextMenu(screen.getByRole('button', { name: /Shared session/ }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      }
+      const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' })
+      fireEvent.click(confirm)
+      expect(confirm).toBeDisabled()
+
+      const switched = outcome === 'late success' || outcome === 'late failure'
+      if (switched) {
+        act(() => {
+          endConnection()
+          useSessionStore.setState({ isBatchMode: true, selectedSessionIds: new Set(['current']) })
+        })
+      }
+      await act(async () => {
+        if (outcome === 'late success') pending.resolve(mode === 'batch' ? { successes: [row.id], failures: [] } : undefined)
+        else if (outcome === 'abort') pending.reject(new DOMException('Expired', 'AbortError'))
+        else pending.reject(new Error('Unavailable'))
+      })
+
+      expect(remove).toHaveBeenCalledOnce()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBe(row.id)
+      if (switched) expect(useSessionStore.getState().selectedSessionIds).toEqual(new Set(['current']))
+      if (outcome === 'failure') {
+        expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }))
+        expect(confirm).toBeEnabled()
+      } else {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+        expect(addToast).not.toHaveBeenCalled()
+      }
+    })
+  })
+
   it('selects and deletes multiple sessions from batch mode', async () => {
     deleteSessions.mockResolvedValue({
       ok: true,

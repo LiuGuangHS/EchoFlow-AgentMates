@@ -28,6 +28,7 @@ import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
+import { isPlaceholderSessionTitle } from '../../lib/sessionTitle'
 import { useTeamStore } from '../../stores/teamStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { isTouchH5Document } from '../../lib/touchH5'
@@ -136,7 +137,8 @@ function hasBoundEngine(session?: PerSessionState) {
 
 function canReplaceEmptySession(sessionId: string, session: PerSessionState | undefined) {
   return session?.chatState === 'idle' && !session.messages.length && !session.streamingText &&
-    !hasBoundEngine(session) && !useSessionStore.getState().sessions.some(row => row.id === sessionId && row.messageCount > 0)
+    !session.queuedUserMessages?.length && !hasBoundEngine(session) &&
+    !useSessionStore.getState().sessions.some(row => row.id === sessionId && (row.messageCount > 0 || row.archived))
 }
 
 /**
@@ -1003,18 +1005,22 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       workDir || undefined,
       isLean ? { ...createOptions, agentProfile: 'lean' } : createOptions,
     )
-    // Another window can bind or start the original chat while creation is in flight.
-    const origin = useChatStore.getState().sessions[oldId]
-    const stillPreparing = repository ? origin?.isPreparingTurn : origin?.isSwitchingProject
-    const shouldReplace = stillPreparing && canReplaceEmptySession(oldId, origin)
-    // createSession selected its result even if the user moved to a different chat.
+    // A list refresh can expose the new id to another tab before createSession returns.
     const { tabs, activeTabId: selectedId } = useTabStore.getState()
+    const chats = useChatStore.getState().sessions
+    const replacement = useSessionStore.getState().sessions.find(row => row.id === newId)
+    const unused = !chats[newId] && !tabs.some(tab => tab.sessionId === newId) &&
+      replacement?.messageCount === 0 && !replacement.archived && isPlaceholderSessionTitle(replacement.title)
+    const origin = chats[oldId]
+    const stillPreparing = repository ? origin?.isPreparingTurn : origin?.isSwitchingProject
+    const shouldReplace = unused && stillPreparing && canReplaceEmptySession(oldId, origin)
+    // createSession selected its result even if the user moved to a different chat.
     if ((!shouldReplace || selectedId !== oldId) && useSessionStore.getState().activeSessionId === newId) {
       const selected = tabs.find(tab => tab.sessionId === selectedId)
       sessionStore.setActiveSession(selected?.type === 'session' ? selected.sessionId : null)
     }
     if (!shouldReplace) {
-      deleteSession(newId).catch(() => {})
+      if (unused) deleteSession(newId, 'placeholder').catch(() => {})
       return null
     }
     // The editor may now belong to a different tab.
@@ -1031,7 +1037,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     disconnectSession(oldId)
     replaceTabSession(oldId, newId)
     connectToSession(newId)
-    deleteSession(oldId).catch(() => {})
+    deleteSession(oldId, 'placeholder').catch(() => {})
     return newId
   }, [activeTabId, isLean])
 

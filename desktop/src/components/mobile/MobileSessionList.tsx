@@ -1,5 +1,7 @@
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
-import { useCallback, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { isSessionDeleteAbort } from '@/stores/tabClose'
 import { ChevronRight, PencilLine, Pin, PinOff, Trash2 } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { Button } from '@/components/ui/Button'
@@ -91,16 +93,21 @@ export function MobileSessionList({
     }
   }
 
+  useEffect(() => subscribeConnection(() => setPendingDelete(null)), [])
+
   const confirmDelete = async () => {
     if (!pendingDelete) return
+    const owner = connectionSignal()
     const sessionId = pendingDelete.id
     setPendingDelete(null)
     try {
       await deleteSession(sessionId)
-    } catch {
+    } catch (error) {
+      if (owner.aborted || isSessionDeleteAbort(error)) return
       addToast({ type: 'error', message: t('mobile.session.deleteFailed') })
       return
     }
+    if (owner.aborted) return
     pins.forget([sessionId])
     useChatStore.getState().disconnectSession(sessionId)
     releaseWorkspaceSession(sessionId)

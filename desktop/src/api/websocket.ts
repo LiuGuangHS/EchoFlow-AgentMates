@@ -8,6 +8,12 @@ type ConnectionStateHandler = (state: WebSocketConnectionState) => void
 
 const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
+const DISCONNECT_TIMEOUT_MS = 2_000
+
+type PendingClose = {
+  signal?: Promise<boolean>
+  finish?: (confirmed: boolean) => void
+}
 
 type Connection = {
   ws: WebSocket
@@ -49,6 +55,24 @@ function isValidApprovalMessage(message: ServerMessage): boolean {
 
 class WebSocketManager {
   private connections = new Map<string, Connection>()
+  private closing = new Map<string, PendingClose>()
+
+  // Only placeholder cleanup waits. A live or reconnecting socket vetoes it.
+  getDisconnectSignal(sessionId: string): boolean | Promise<boolean> {
+    if (this.connections.has(sessionId)) return false
+    const pending = this.closing.get(sessionId)
+    if (!pending) return true
+
+    // Timeout ends this wait, but only the socket's close event confirms closure.
+    pending.signal ??= new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => resolve(false), DISCONNECT_TIMEOUT_MS)
+      pending.finish = confirmed => {
+        clearTimeout(timer)
+        resolve(confirmed)
+      }
+    })
+    return pending.signal
+  }
 
   isConnected(sessionId: string): boolean {
     const conn = this.connections.get(sessionId)
@@ -87,6 +111,8 @@ class WebSocketManager {
       intentionalClose: false,
       pendingMessages: existing?.pendingMessages ?? [],
     }
+    this.closing.get(sessionId)?.finish?.(false)
+    this.closing.delete(sessionId)
     this.connections.set(sessionId, conn)
     this.emitConnectionState(conn, conn.state)
 
@@ -149,10 +175,19 @@ class WebSocketManager {
       conn.reconnectTimer = null
     }
     conn.pendingMessages = []
-    this.emitConnectionState(conn, 'disconnected')
-
-    conn.ws.close()
     this.connections.delete(sessionId)
+    if (conn.ws.readyState !== WebSocket.CLOSED) {
+      const pending: PendingClose = {}
+      this.closing.set(sessionId, pending)
+      conn.ws.onclose = () => {
+        if (this.closing.get(sessionId) !== pending) return
+        this.closing.delete(sessionId)
+        pending.finish?.(true)
+      }
+    }
+    // Listeners may synchronously reconnect. Close only the detached socket.
+    this.emitConnectionState(conn, 'disconnected')
+    conn.ws.close()
   }
 
   disconnectAll() {

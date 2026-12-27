@@ -30,6 +30,15 @@ describe('sessionsApi', () => {
     ])
   })
 
+  it.each([401, 403, 404, 405, 409])('never falls back to an explicit delete on a %i placeholder response', async status => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}, { status }))
+    await expect(sessionsApi.discardPlaceholder('placeholder')).rejects.toMatchObject({ status })
+    const sessions = request.mock.calls.filter(([url]) => String(url).includes('/api/sessions/'))
+    expect(sessions.map(([url, init]) => [init?.method, url])).toEqual([
+      ['POST', 'http://127.0.0.1:3456/api/sessions/placeholder/discard-placeholder'],
+    ])
+  })
+
   it('queries archived sessions separately and changes archive state without deleting history', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', {
       headers: { 'Content-Type': 'application/json' },

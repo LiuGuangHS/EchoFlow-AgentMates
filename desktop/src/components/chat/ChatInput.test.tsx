@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
   sideOpen: vi.fn(),
   create: vi.fn(),
   delete: vi.fn(),
+  discardPlaceholder: vi.fn(),
   list: vi.fn(),
   getMessages: vi.fn(),
   getGitInfo: vi.fn(),
@@ -69,6 +70,7 @@ vi.mock('../../api/sessions', () => ({
     optimizeDraft: mocks.optimizeDraft,
     create: mocks.create,
     delete: mocks.delete,
+    discardPlaceholder: mocks.discardPlaceholder,
     list: mocks.list,
     getMessages: mocks.getMessages,
     getGitInfo: mocks.getGitInfo,
@@ -120,6 +122,7 @@ vi.mock('../../api/filesystem', () => ({
 vi.mock('../../api/websocket', () => ({
   wsManager: {
     isConnected: vi.fn(() => true),
+    getDisconnectSignal: vi.fn(() => true),
     connect: vi.fn(),
     disconnect: vi.fn(),
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
@@ -360,6 +363,7 @@ describe('ChatInput file mentions', () => {
     mocks.getRecentProjects.mockResolvedValue({ projects: [] })
     mocks.create.mockResolvedValue({ sessionId: 'created-session', workDir: '/repo' })
     mocks.delete.mockResolvedValue({ ok: true })
+    mocks.discardPlaceholder.mockResolvedValue({ ok: true })
     mocks.list.mockResolvedValue({ sessions: [], total: 0 })
     mocks.getMessages.mockResolvedValue({ messages: [] })
     mocks.getSlashCommands.mockResolvedValue({ commands: [] })
@@ -734,6 +738,7 @@ describe('ChatInput file mentions', () => {
     expect(location).toBeEnabled()
     expect(getComposerText()).toBe('keep this draft')
     expect(mocks.delete).not.toHaveBeenCalled()
+    expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
     expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
 
     fireEvent.keyDown(document, { key: 'Escape' })
@@ -2250,7 +2255,8 @@ describe('ChatInput file mentions', () => {
       })
     })
     expect(useChatStore.getState().sessions['created-direct']?.isPreparingTurn).toBe(false)
-    expect(mocks.delete).toHaveBeenCalledWith(sessionId)
+    expect(mocks.discardPlaceholder).toHaveBeenCalledWith(sessionId)
+    expect(mocks.delete).not.toHaveBeenCalled()
   })
 
   it('launches on a branch created from the picker instead of falling back to the current branch', async () => {
@@ -2589,6 +2595,7 @@ describe('ChatInput file mentions', () => {
         await finish()
         expect(mocks.create).not.toHaveBeenCalled()
         expect(mocks.delete).not.toHaveBeenCalled()
+        expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
         expect(mocks.wsSend).not.toHaveBeenCalled()
         expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft).toBeNull()
         expect(getComposerText()).toBe('send once')
@@ -2619,11 +2626,70 @@ describe('ChatInput file mentions', () => {
         }
       })
       await act(async () => { finish({ sessionId: 'unused-replacement', workDir: '/other' }) })
-      expect(mocks.delete.mock.calls).toEqual([['unused-replacement']])
+      expect(mocks.discardPlaceholder.mock.calls).toEqual([['unused-replacement']])
+      expect(mocks.delete).not.toHaveBeenCalled()
       expect(useTabStore.getState().activeTabId).toBe(sessionId)
       expect(useSessionStore.getState().activeSessionId).toBe(sessionId)
       expect(getComposerText()).toBe('keep here')
       expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+    })
+
+    it.each([
+      { originChanged: true, claim: 'message' },
+      { originChanged: true, claim: 'antigravity_session' },
+      { originChanged: false, claim: 'message' },
+      { originChanged: false, claim: 'native_agent_session' },
+    ] as const)('keeps both chats when the replacement already has a $claim (origin changed: $originChanged)', async ({ originChanged, claim }) => {
+      const finishRead = await startWorktreeSend()
+      const newId = 'claimed-replacement'
+      let finishCreate!: (result: { sessionId: string, workDir: string }) => void
+      mocks.create.mockReturnValueOnce(new Promise(resolve => { finishCreate = resolve }))
+      mocks.list.mockImplementationOnce(async () => ({ sessions: useSessionStore.getState().sessions }))
+      await finishRead()
+      expect(mocks.create).toHaveBeenCalledTimes(1)
+
+      // The sidebar can discover the newly persisted id before the POST response arrives.
+      act(() => {
+        if (originChanged) {
+          useChatStore.getState().handleServerMessage(sessionId, { type: 'native_agent_session', state: 'active' })
+        }
+        useSessionStore.setState(state => ({
+          sessions: [...state.sessions, {
+            ...state.sessions[0]!, id: newId, title: 'Untitled Session', messageCount: claim === 'message' ? 1 : 0,
+          }],
+        }))
+        if (claim !== 'message') {
+          useChatStore.setState(state => ({ sessions: { ...state.sessions, [newId]: state.getSession(newId) } }))
+          useChatStore.getState().handleServerMessage(newId, { type: claim, state: 'resume' })
+        }
+      })
+      await act(async () => { finishCreate({ sessionId: newId, workDir: '/repo' }) })
+
+      expect(mocks.delete).not.toHaveBeenCalled()
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(useSessionStore.getState().activeSessionId).toBe(sessionId)
+      expect(useSessionStore.getState().sessions.map(row => row.id)).toContain(newId)
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(false)
+      expect(getComposerText()).toBe('send once')
+    })
+
+    it('keeps the original queue and respects a server refusal to discard the replacement', async () => {
+      const finishRead = await startWorktreeSend()
+      mocks.list.mockImplementationOnce(async () => ({ sessions: useSessionStore.getState().sessions }))
+      mocks.discardPlaceholder.mockRejectedValueOnce(new Error('session already claimed'))
+      mocks.create.mockImplementationOnce(async () => {
+        useChatStore.getState().queueUserMessage(sessionId, { content: 'keep in queue', displayContent: 'keep in queue' })
+        return { sessionId: 'created-session', workDir: '/repo' }
+      })
+      await finishRead()
+      expect(mocks.discardPlaceholder.mock.calls).toEqual([['created-session']])
+      expect(mocks.delete).not.toHaveBeenCalled()
+      expect(useSessionStore.getState().sessions.map(row => row.id)).toContain('created-session')
+      expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages?.[0]?.content).toBe('keep in queue')
+      expect(getComposerText()).toBe('send once')
+      expect(mocks.wsSend).not.toHaveBeenCalled()
     })
 
     it('ignores late Git info from the previous chat when launching an explicit branch', async () => {
@@ -2874,7 +2940,8 @@ describe('ChatInput file mentions', () => {
         repository: { branch: 'feature/a', worktree: true },
       })
     })
-    expect(mocks.delete).toHaveBeenCalledWith(sessionId)
+    expect(mocks.discardPlaceholder).toHaveBeenCalledWith(sessionId)
+    expect(mocks.delete).not.toHaveBeenCalled()
     expect(mocks.wsSend).toHaveBeenCalledWith('created-worktree', {
       type: 'user_message',
       content: 'run in a worktree',
