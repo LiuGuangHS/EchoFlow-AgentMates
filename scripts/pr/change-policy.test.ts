@@ -56,6 +56,36 @@ test('platform-specific builds retain native packaging while shared changes also
 })
 
 describe('evaluateChangePolicy', () => {
+  test('routes each Windows upgrade helper to its offline regressions and native packaging', () => {
+    for (const file of [
+      'desktop/scripts/windows-installer-smoke.ps1',
+      'desktop/scripts/verify-desktop-upgrade.ts',
+    ]) {
+      expect(evaluateChangePolicy([file]).checks, file).toMatchObject({ policy: true, desktopNative: true })
+    }
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+    expect(scripts['check:policy'].split(/\s+/)).toContain('./scripts/pr/windows-installer-upgrade.test.ts')
+  })
+
+  test('routes standalone templates to offline checks without running the service suite', () => {
+    for (const file of [
+      'deploy/standalone/Dockerfile',
+      'deploy/standalone/Dockerfile.dockerignore',
+      'deploy/standalone/install.sh',
+      'deploy/standalone/run.sh',
+      'deploy/standalone/systemd/echoflow-server.service',
+      'deploy/standalone/docker-compose.yml',
+      'deploy/standalone/nginx/echoflow.conf.example',
+      'deploy/standalone/caddy/Caddyfile.example',
+    ]) {
+      expect(evaluateChangePolicy([file]).checks.policy, file).toBe(true)
+    }
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+    const tests = scripts['check:policy'].split(/\s+/)
+    expect(tests).toContain('./scripts/standalone-deploy-policy.test.ts')
+    expect(tests).not.toContain('./scripts/standalone-deploy.test.ts')
+  })
+
   test('Windows setup changes select the storage bridge and split-profile regressions', () => {
     for (const file of [
       'desktop/build/installer.nsh',
@@ -884,6 +914,39 @@ describe('change-policy CLI owner exemption', () => {
 })
 
 describe('evaluateChangePolicy dependent-file widening', () => {
+  test('follows the shared Node version check into both bundled server launchers', () => {
+    const files = ['harness/src/nodeFloor.js']
+    const { dependents, degraded } = dependentFilesForChangeSet(process.cwd(), files)
+    expect(degraded).toBe(false)
+    expect(dependents).toContain('desktop/sidecars/agentmates-sidecar.ts')
+    expect(dependents).toContain('scripts/mobile-runtime.ts')
+
+    const result = evaluateChangePolicy(files, [], dependents)
+    expect(result.checks).toMatchObject({ harness: true, server: true, desktopNative: true, mobile: true })
+    expect(result.areas).toEqual([])
+    expect(result.requiredApprovalLabels).toEqual([])
+  })
+
+  test('keeps desktop sidecars and mobile runtime scripts independently selectable', () => {
+    expect(evaluateChangePolicy(['desktop/sidecars/installerStorageRecoveryMain.ts']).checks)
+      .toMatchObject({ desktopNative: true, persistence: true, mobile: false })
+    for (const file of [
+      'scripts/mobile-runtime.ts',
+      'scripts/build-mobile-runtime.ts',
+    ]) {
+      expect(evaluateChangePolicy([file]).checks, file).toMatchObject({ mobile: true, policy: true, desktopNative: false })
+    }
+    expect(evaluateChangePolicy(['harness/src/acpClient.js']).checks)
+      .toMatchObject({ harness: true, desktopNative: false, mobile: false })
+  })
+
+  test('keeps shared mock infrastructure outside the mobile smoke script selection', () => {
+    const smoke = 'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts'
+    expect(evaluateChangePolicy([smoke]).checks).toMatchObject({ mobile: true, policy: true, agentE2e: true })
+    const shared = evaluateChangePolicy(['scripts/quality-gate/mock-llm/server.ts'], [], [smoke])
+    expect(shared.checks).toMatchObject({ mobile: false, policy: true, agentE2e: true })
+  })
+
   test('selects the desktop lane when a root change is imported by desktop code', () => {
     const pathOnly = evaluateChangePolicy(['src/shared/modelReasoning.ts'])
     const withDependents = evaluateChangePolicy(

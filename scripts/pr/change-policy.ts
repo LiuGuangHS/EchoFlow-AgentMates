@@ -260,6 +260,7 @@ const persistencePrefixes = [
 
 const policyPrefixes = [
   '.github/workflows/',
+  'deploy/standalone/',
   // `scripts/pr/dead-imports.ts` owns these three source roots — every root no
   // compiler checks for unreferenced imports. The lane is selected by prefix, and
   // that check reads its files rather than importing them, so the import graph
@@ -289,6 +290,8 @@ const policyExactPaths = new Set([
   'scripts/pr/brand-policy-audit.ts',
   'scripts/pr/brand-policy-allowlist.ts',
   'scripts/pr/brand-policy-audit.test.ts',
+  'desktop/scripts/verify-desktop-upgrade.ts',
+  'desktop/scripts/windows-installer-smoke.ps1',
   'site/src/lib/androidRelease.js',
 ])
 
@@ -515,6 +518,7 @@ export function evaluateChangePolicy(
     (file.startsWith('native/') && file !== nativePatchNotes) ||
     file.startsWith('desktop/electron/') ||
     file.startsWith('desktop/scripts/') ||
+    file.startsWith('desktop/sidecars/') ||
     file.startsWith('desktop/src-tauri/') ||
     desktopNativeExactPaths.has(file)
   ))
@@ -574,10 +578,14 @@ export function evaluateChangePolicy(
     missingTestSignals: missingTests,
     checks: {
       desktop: touchesDesktopWeb,
-      mobile: selectionFiles.some((file) => (
+      // The smoke shares its mock server and sandbox with unrelated suites.
+      mobile: changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
         file === 'package.json' || file === 'bun.lock' ||
+        // Bun.build receives the launcher as a path, so both entry points need a rule.
+        file === 'scripts/mobile-runtime.ts' ||
+        file === 'scripts/build-mobile-runtime.ts' ||
         file === 'scripts/pr/run-mobile-checks.ts' ||
         file === '.github/workflows/pr-quality.yml' ||
         file === '.github/workflows/nightly-quality.yml'
