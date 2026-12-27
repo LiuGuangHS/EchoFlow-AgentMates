@@ -23,15 +23,49 @@ function check(value: unknown, message: string): asserts value { if (!value) thr
 try {
   const enabled = await (await control('enable', { publicUrl: origin })).json()
   const remote = `http://127.0.0.1:${enabled.port}`
-  const code = await (await control('pairing', {})).json()
-  const pair = await (await fetch(`${remote}/api/public-access/pair`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ secret: code.secret, name: 'Settings fixture' }) })).json()
-  await control('approve', { id: pair.id })
-  const claimed = await fetch(`${remote}/api/public-access/claim`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify(pair) })
+  const pairDevice = async (clientType: 'browser' | 'native') => {
+    const code = await (await control('pairing', {})).json()
+    const pair = await (await fetch(`${remote}/api/public-access/pair`, {
+      method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ secret: code.secret, name: 'Settings fixture', clientType }),
+    })).json()
+    await control('approve', { id: pair.id })
+    return fetch(`${remote}/api/public-access/claim`, { method: 'POST', headers: { Origin: origin }, body: JSON.stringify(pair) })
+  }
+  const claimed = await pairDevice('browser')
   const cookie = claimed.headers.get('set-cookie')!.split(';')[0]!
+  const native = await (await pairDevice('native')).json()
   const h5 = new H5AccessService()
   const { token } = await h5.enable()
   await h5.updateSettings({ allowedOrigins: [origin] })
   const providerService = new ProviderService()
+  const freeId = await providerService.configureEchoFlowMainFree({
+    kind: 'echoflow-main-free', tokenId: 'private-token', tokenName: 'private-name', accountId: 'private-user',
+    freeModels: ['model-one', 'model-two'],
+  }, 'model-one', new AbortController().signal, 'Free')
+  const statePath = path.join(getEchoFlowInternalDir(), 'echoflow-main-free.json')
+  const state = { schemaVersion: 1, deviceId: 'fixture-device' }
+  const catalogPath = '/api/models/catalog?provider=' + freeId
+  check((await fetch(remote + catalogPath)).status === 401, 'Unpaired catalog read allowed')
+  for (const signedIn of [true, false]) {
+    const attest = signedIn ? { userId: 'private-user', key: 'dsk-private-key', expiresAt: Date.now() + 60000, savedAt: Date.now() } : undefined
+    await writeFile(statePath, JSON.stringify({ ...state, attest }))
+    for (const [transport, base, headers] of [
+      ['native', remote, { Origin: origin, Authorization: `Bearer ${native.token}` }],
+      ['browser', remote, { Origin: origin, Cookie: cookie }],
+      ['lan', local, { Origin: origin, Authorization: `Bearer ${token}` }],
+    ] as const) {
+      const list = await (await fetch(base + '/api/providers', { headers })).text()
+      check(!list.includes('private-') && JSON.parse(list).providers.some((item: { id: string; hasModelCatalog?: boolean }) =>
+        item.id === freeId && item.hasModelCatalog), `${transport}: missing public catalog capability or exposed binding`)
+      const response = await fetch(base + catalogPath, { headers })
+      const body = await response.text()
+      check(response.ok && !body.includes('private-'), `${transport}: failed or unsafe catalog response`)
+      const catalog = JSON.parse(body)
+      check(catalog.hasAuth === signedIn && catalog.models.map((model: { id: string }) => model.id).join(',') ===
+        (signedIn ? 'model-one,model-two' : ''), `${transport}: incorrect account catalog`)
+    }
+  }
+  check((await providerService.listProviders()).activeId === null, 'A catalog read changed the default')
   for (const transport of ['public', 'lan'] as const) {
     const base = transport === 'public' ? remote : local
     const headers = { Origin: origin, ...(transport === 'public' ? { Cookie: cookie } : { Authorization: `Bearer ${token}` }) }

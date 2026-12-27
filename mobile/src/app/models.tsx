@@ -144,7 +144,11 @@ function DefaultPicker({ client }: { client: ApiClient }) {
         contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 24 }}
       >
         {banner}
-        <SectionHeader title="服务商" style={{ paddingTop: 22 }} />
+        <SectionHeader
+          title="服务商"
+          style={{ paddingTop: 22 }}
+          action={!local && !busy ? { label: '重新读取', onPress: choice.recheck } : undefined}
+        />
         <Group>
           <SettingRow
             title={provider.name || '选择服务商'}

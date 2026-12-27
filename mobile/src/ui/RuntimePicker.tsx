@@ -60,21 +60,18 @@ export function useRuntimeChoice({
     id: string | null
     message: string
   } | null>(null)
-  const [revision, setRevision] = useState(0)
   const [catalogRevision, setCatalogRevision] = useState(0)
   const initialProvider = initial?.providerId
   const initialModel = initial?.modelId
   const initialEffort = initial?.effortLevel
+  const scope = useMemo(
+    () => ({ client, initialProvider, initialModel, initialEffort, epoch }),
+    [client, initialProvider, initialModel, initialEffort, epoch]
+  )
+  const [revision, setRevision] = useState<{ preserve?: typeof scope }>({})
   const request = useMemo(
-    () => ({
-      client,
-      initialProvider,
-      initialModel,
-      initialEffort,
-      revision,
-      epoch,
-    }),
-    [client, initialProvider, initialModel, initialEffort, revision, epoch]
+    () => ({ ...scope, keepSelection: revision.preserve === scope }),
+    [scope, revision]
   )
   const [loaded, setLoaded] = useState<{
     request: typeof request
@@ -89,6 +86,7 @@ export function useRuntimeChoice({
       .then((directory) => {
         if (controller.signal.aborted) return
         setLoaded({ request, directory })
+        if (request.keepSelection) return
         setProviderId(
           request.initialProvider === undefined
             ? directory.activeId
@@ -158,7 +156,8 @@ export function useRuntimeChoice({
     setEffort,
     canSetEffort,
     selectConfig: (next: Model) => runtimeModelSelection(providerId, next, { ...initial, effortLevel: effort } as RuntimeConfig, defaultScope),
-    reload: () => setRevision((value) => value + 1),
+    reload: () => setRevision({}),
+    recheck: () => setRevision({ preserve: scope }),
     /** 可以应用的选择；来源未授权或还没选模型时为 null。 */
     selection:
       model && source?.auth === 'ready'
@@ -254,7 +253,7 @@ export function RuntimeChoiceView({
         />
       )}
       {warning ? <Callout>{warning}</Callout> : null}
-      <TextButton title="重新读取" disabled={busy || choice.loading} onPress={choice.reload} />
+      <TextButton title="重新读取" disabled={busy || choice.loading} onPress={choice.directory ? choice.recheck : choice.reload} />
     </View>
   )
 }

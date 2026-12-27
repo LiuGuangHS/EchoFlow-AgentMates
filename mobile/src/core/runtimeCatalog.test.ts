@@ -46,10 +46,13 @@ function clientFixture(
   options: {
     missing?: string[]
     failAuth?: string[]
+    failCatalog?: string
+    globalAuthOnly?: boolean
     providers?: Provider[]
   } = {}
 ) {
   const requests: string[] = []
+  const providers = options.providers ?? [provider('custom-active'), provider('inactive')]
   const available = [
     {
       id: 'server-model',
@@ -67,10 +70,7 @@ function clientFixture(
     let body: unknown
     if (url.pathname === '/api/providers')
       body = {
-        providers: options.providers ?? [
-          provider('custom-active'),
-          provider('inactive'),
-        ],
+        providers,
         activeId: 'custom-active',
       }
     else if (url.pathname === '/api/models/current') body = { model: { id: 'active-model' } }
@@ -90,10 +90,12 @@ function clientFixture(
       body = { presets: providerPresets }
     else if (url.pathname === '/api/providers/auth-status') {
       const id = url.searchParams.get('providerId')!
-      expect([...BUILT_IN_PROVIDER_IDS] as string[]).toContain(id)
+      expect([...BUILT_IN_PROVIDER_IDS, ...providers.map(item => item.id)]).toContain(id)
       if (options.failAuth?.includes(id)) throw new Error('offline')
-      body = { hasAuth: !options.missing?.includes(id), source: 'none' }
+      body = { hasAuth: !options.globalAuthOnly && !options.missing?.includes(id), source: 'none' }
     } else if (url.pathname === '/api/models/catalog') {
+      if (options.failCatalog && url.searchParams.get('provider') === options.failCatalog)
+        return Response.json({ error: 'unavailable' }, { status: 502 })
       expect([...BUILT_IN_PROVIDER_IDS] as string[]).toContain(
         url.searchParams.get('provider')!
       )
@@ -285,6 +287,52 @@ describe('runtime choices use desktop provider identities and capability contrac
     ])
     expect(standardModels[0].defaultReasoningEffort).toBe('max')
     expect(fixture.requests).toHaveLength(before)
+  })
+
+  test('older computers check saved providers individually before offering defaults or mapped models', async () => {
+    const fixture = clientFixture({
+      providers: [provider('custom-active'), provider('signed out'), provider('check-failed'), provider('working')],
+      missing: ['custom-active', 'signed out'],
+      failAuth: ['check-failed'],
+    })
+    const directory = await loadRuntimeDirectory(fixture.client, signal())
+    expect(fixture.requests).toContain('/api/providers/auth-status?providerId=signed%20out')
+    expect(directory.sources.filter(source => !source.builtin).map(source => source.auth))
+      .toEqual(['missing', 'missing', 'error', 'ready'])
+    for (const id of ['custom-active', 'signed out', 'check-failed']) {
+      expect(await loadRuntimeModels(fixture.client, directory, id, signal())).toEqual([])
+    }
+    const models = await loadRuntimeModels(fixture.client, directory, 'working', signal())
+    expect(models.map(model => model.id)).toEqual(['deepseek-flash'])
+    expect(fixture.requests.some(path => path.startsWith('/api/models/catalog'))).toBe(false)
+  })
+
+  test('an unavailable or unconfirmed saved catalog cannot fall back to mapped models', async () => {
+    const account = { ...provider('account'), hasModelCatalog: true }
+    const fixture = clientFixture({ providers: [account, provider('ordinary')], failCatalog: account.id })
+    const directory = await loadRuntimeDirectory(fixture.client, signal())
+    expect(fixture.requests).toContain('/api/models/catalog?provider=account')
+    expect(directory.sources.find(source => source.id === 'account')?.auth).toBe('error')
+    expect(await loadRuntimeModels(fixture.client, directory, account.id, signal())).toEqual([])
+    expect(directory.sources.find(source => source.id === 'ordinary')?.auth).toBe('ready')
+  })
+
+  test('a computer with only global auth status still offers its independently keyed saved provider', async () => {
+    const saved = { ...provider('keyed'), hasApiKey: true }
+    const fixture = clientFixture({ providers: [provider('custom-active'), saved], globalAuthOnly: true })
+    const directory = await loadRuntimeDirectory(fixture.client, signal())
+    expect(await loadRuntimeModels(fixture.client, directory, 'custom-active', signal())).toEqual([])
+    const models = await loadRuntimeModels(fixture.client, directory, saved.id, signal())
+    expect(models.map(model => model.id)).toEqual(['deepseek-flash'])
+    expect(fixture.requests.some(path => path.startsWith('/api/models/catalog'))).toBe(false)
+  })
+
+  test('a current computer’s explicit auth result takes precedence over a saved key indicator', async () => {
+    const saved = { ...provider('keyed'), hasApiKey: true, hasModelCatalog: false }
+    const fixture = clientFixture({ providers: [saved], missing: [saved.id] })
+    const directory = await loadRuntimeDirectory(fixture.client, signal())
+    expect(directory.sources.find(source => source.id === saved.id)?.auth).toBe('missing')
+    expect(await loadRuntimeModels(fixture.client, directory, saved.id, signal())).toEqual([])
   })
 
   test('saved mappings retain context variants and apply preset capability overrides instead of treating metadata as models', () => {
