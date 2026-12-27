@@ -71,7 +71,8 @@ export function observeSwarmTurn(runtime: NativeSwarmRuntime, event: RuntimeTurn
     runtime.activeTurns.clear()
     runtime.closedTurns.clear()
   }
-  if (event.seq <= runtime.seq || runtime.closedTurns.has(event.turnId)) return
+  const closed = event.kind === 'engine.exited' || (event.kind === 'session.state' && event.state === 'closed')
+  if (event.seq <= runtime.seq || (!closed && runtime.closedTurns.has(event.turnId))) return
   runtime.seq = event.seq
   const id = `runtime:${event.turnId}:${event.requestId}`
   if (event.kind === 'approval.requested' && event.requestId) runtime.approvals.set(id, event.turnId)
@@ -92,7 +93,8 @@ export function observeSwarmTurn(runtime: NativeSwarmRuntime, event: RuntimeTurn
       else runtime.state = event.reason === 'cancelled' ? 'stopped' : 'observed'
     }
   }
-  if (event.kind === 'engine.exited' || (event.kind === 'session.state' && event.state === 'closed')) {
+  if (closed) {
+    runtime.retiredRuns.add(event.runId)
     runtime.approvals.clear()
     runtime.activeTurns.clear()
     if (runtime.state !== 'stopped') runtime.state = 'unknown'

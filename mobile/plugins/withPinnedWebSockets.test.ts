@@ -28,6 +28,19 @@ describe('pinned native WebSockets config plugin', () => {
     )
   })
 
+  test('limits connect time per route only for same-origin paired API and WebSocket requests', () => {
+    const output = pinWebSockets(template, 'kt')
+    expect(output).toContain('val paired = url.isHttps &&')
+    expect(output).toContain('url.encodedPath.startsWith("/api/") || url.encodedPath.startsWith("/ws/")')
+    expect(output).toContain('request.header("Origin") == url.resolve("/")?.toString()?.removeSuffix("/")')
+    expect(output).toContain('Bearer native_[A-Za-z0-9_-]{43}')
+    expect(output).toContain('if (paired && (timeout == 0 || timeout > 3000))')
+    expect(output).toContain('withConnectTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS)')
+    expect(output).not.toMatch(/hostnameVerifier|sslSocketFactory|\.dns\(|retryOnConnectionFailure/)
+    expect(() => pinWebSockets(template + '\nsetOkHttpClientFactory(other)', 'kt')).toThrow('Another HTTP')
+    expect(() => pinWebSockets(output.replace('url.isHttps', 'true'), 'kt')).toThrow('modified or moved')
+  })
+
   test('repeated generation is byte-for-byte idempotent, including existing imports and CRLF', () => {
     for (const source of [
       template,

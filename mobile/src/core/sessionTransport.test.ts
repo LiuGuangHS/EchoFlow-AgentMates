@@ -56,7 +56,7 @@ class FakeSocket implements SocketLike {
   onmessage: SocketLike['onmessage'] = null
   onclose: SocketLike['onclose'] = null
   onerror: SocketLike['onerror'] = null
-  sent: (ClientMessage | Record<string, unknown>)[] = []
+  sent: ((ClientMessage & { cseq?: number }) | Record<string, unknown>)[] = []
   closed = false
   send(data: string) {
     if (this.readyState !== 1) throw new Error('Socket closed')
@@ -1779,6 +1779,37 @@ describe('incremental sync from the tail', () => {
 })
 
 describe('returning to the foreground', () => {
+  test('a network switch replaces a stalled connection and rejects its late callbacks', async () => {
+    const host = harness()
+    await flush()
+    const stale = host.sockets[0]!
+    const lateClose = stale.onclose
+    host.transport.resume(undefined, true)
+    await host.ready()
+    lateClose?.({ code: 1008 })
+    expect(stale.closed).toBe(true)
+    expect(host.sockets).toHaveLength(2)
+    expect(host.transport.connection).toBe('ready')
+    host.transport.dispose()
+  })
+
+  test('pausing cancels backoff and ignores a late socket until the foreground resumes', async () => {
+    const host = harness()
+    const first = await host.ready()
+    const late = first.onclose
+    first.drop()
+    host.transport.pause()
+    late?.({ code: 1008 })
+    host.timers.advance(90_000)
+    expect(host.transport.connection).toBe('offline')
+    expect(host.timers.jobs.size).toBe(0)
+    expect(host.sockets).toHaveLength(1)
+    host.transport.resume()
+    await host.ready()
+    expect(host.sockets).toHaveLength(2)
+    host.transport.dispose()
+  })
+
   test('a socket that answers the probe is kept, with no new socket and no history read', async () => {
     const h = harness()
     const socket = await h.ready()
@@ -2010,6 +2041,28 @@ describe('resumable streams', () => {
     expect(h.transport.connection).toBe('ready')
     return { socket, next }
   }
+
+  test('background detaches without ending a synced stream and resumes from its last frame', async () => {
+    const host = harness(undefined, undefined, undefined, { streams: true })
+    const { socket, next } = await readyStream(host)
+    const reads = host.historyCalls()
+    const initialFrames = [...socket.sent]
+    host.transport.pause()
+    host.transport.pause()
+    host.timers.advance(60_000)
+    expect(socket.closed).toBe(true)
+    expect(socket.sent).toEqual(initialFrames)
+    expect(host.sockets).toHaveLength(1)
+    host.transport.resume()
+    const resumed = host.sockets[1]!
+    expect(streamParams(resumed).get('ack')).toBe(String(next - 1))
+    resumed.open()
+    resumed.attach({ resumed: true, next, last: next - 1 })
+    await flush()
+    expect(host.transport.connection).toBe('ready')
+    expect(host.historyCalls()).toBe(reads)
+    host.transport.dispose()
+  })
 
   test('a guide only belongs to its original turn, so a lost receipt never injects it into a later turn', async () => {
     const h = harness(undefined, undefined, undefined, { streams: true })

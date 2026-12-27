@@ -26,6 +26,7 @@ import { readStoredDedicatedCredential } from './services/echoFlowDedicatedResto
 import { readSiteRestoreIdentity, readStoredSiteCredential } from './services/echoFlowSiteRestore'
 import { startSiteNetworkBridge, SITE_NETWORK_FORWARD_TIMEOUT_MS, type SiteNetworkBridge } from './services/siteNetworkBridge'
 import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostWanted, P2PTerminator } from './services/p2pTerminator'
+import type { BrowserWindowTarget } from '../src/lib/desktopHost/types'
 import type { AntigravityRequest, DesktopLaunchAtLogin, DesktopPublicAccessConfiguration, DesktopPublicAccessStatus } from '../src/lib/desktopHost/types'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
 import { autoUpdater } from 'electron-updater'
@@ -39,6 +40,7 @@ import {
   validateElectronIpcPayload,
 } from './ipc/capabilities'
 import { ElectronServerRuntime } from './services/serverRuntime'
+import type { AdapterPlatform } from '../../adapters/common/config'
 import {
   claudeCodeRuntimeConfigPath,
   claudeCodeRuntimeStatus,
@@ -346,6 +348,94 @@ async function loadRendererEntry(
   } else {
     await window.loadFile(entry, query ? { query } : undefined)
   }
+}
+
+const browserWindows = new Map<BrowserWindow, { target: BrowserWindowTarget; ready?: Promise<void> }>()
+const browserChannels = new Set<ElectronIpcChannel>([
+  ELECTRON_IPC_CHANNELS.browserWindowTarget, ELECTRON_IPC_CHANNELS.runtimeGetServerUrl,
+  ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken, ELECTRON_IPC_CHANNELS.appGetLocalePreference,
+  ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages, ELECTRON_IPC_CHANNELS.zoomSet,
+])
+
+function closeBrowserWindows() {
+  for (const viewer of browserWindows.keys()) if (!viewer.isDestroyed()) viewer.destroy()
+}
+
+function browserWindowTarget(event: Electron.IpcMainInvokeEvent) {
+  const viewer = BrowserWindow.fromWebContents(event.sender)
+  const entry = viewer && browserWindows.get(viewer)
+  if (!entry || event.senderFrame !== event.sender.mainFrame || getRemoteHosts().activeId !== 'local') {
+    throw new Error('Local browser viewer required')
+  }
+  return entry.target
+}
+
+function openBrowserWindow(event: Electron.IpcMainInvokeEvent, payload: unknown) {
+  const owner = desktopSettingsWindow(event)
+  if (getRemoteHosts().activeId !== 'local') throw new Error('Local desktop required')
+  const target = payload as BrowserWindowTarget
+  for (const [viewer, entry] of browserWindows) {
+    if (!viewer.isDestroyed() && Object.entries(target).every(([key, value]) => entry.target[key as keyof BrowserWindowTarget] === value)) {
+      if (entry.ready) return entry.ready
+      showMainWindow(viewer, app)
+      return
+    }
+  }
+  const viewer = new BrowserWindow({
+    parent: owner, width: 860, height: 720, minWidth: 360, minHeight: 380,
+    autoHideMenuBar: true, show: false, backgroundColor: resolveStartupWindowBackground(),
+    webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  })
+  const entry: { target: BrowserWindowTarget; ready?: Promise<void> } = { target }
+  browserWindows.set(viewer, entry)
+  viewer.once('closed', () => browserWindows.delete(viewer))
+  viewer.webContents.once('render-process-gone', () => { if (!viewer.isDestroyed()) viewer.destroy() })
+  entry.ready = (async () => {
+    installMainWindowNavigationGuards(viewer.webContents, {
+      openExternal: openExternalUrl, rendererEntry: rendererEntry(),
+    })
+    await loadRendererEntry(viewer, { browserWindow: '1' })
+    if (!viewer.isDestroyed()) showMainWindow(viewer, app)
+  })().catch(error => {
+    if (!viewer.isDestroyed()) viewer.destroy()
+    throw error
+  }).finally(() => { entry.ready = undefined })
+  return entry.ready
+}
+
+let themeWindow: BrowserWindow | undefined
+let openingTheme: Promise<void> | undefined
+
+function openThemeWindow(event: Electron.IpcMainInvokeEvent) {
+  const owner = desktopSettingsWindow(event)
+  if (getRemoteHosts().activeId !== 'local') throw new Error('Local desktop required')
+  if (openingTheme) return openingTheme
+  if (themeWindow && !themeWindow.isDestroyed()) {
+    showMainWindow(themeWindow, app)
+    return
+  }
+  const editor = new BrowserWindow({
+    parent: owner, width: 880, height: 760, minWidth: 360, minHeight: 440,
+    autoHideMenuBar: true, show: false, backgroundColor: resolveStartupWindowBackground(),
+    webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  })
+  themeWindow = editor
+  editor.once('closed', () => {
+    if (themeWindow === editor) themeWindow = undefined
+  })
+  installMainWindowNavigationGuards(editor.webContents, {
+    openExternal: openExternalUrl, rendererEntry: rendererEntry(),
+  })
+  openingTheme = (async () => {
+    await installRendererContextMenu(editor, () => readLocalePreference(app) ?? resolveSupportedLocale(app.getPreferredSystemLanguages()))
+    if (editor.isDestroyed()) return
+    await loadRendererEntry(editor, { themeWindow: '1' })
+    if (!editor.isDestroyed()) showMainWindow(editor, app)
+  })().catch(error => {
+    if (!editor.isDestroyed()) editor.destroy()
+    throw error
+  }).finally(() => { openingTheme = undefined })
+  return openingTheme
 }
 
 async function openTraceWindow(sessionId: string) {
@@ -801,6 +891,8 @@ function getRemoteHosts() {
     },
     changed: connection => {
       if (connection.activeId !== 'local') {
+        if (themeWindow && !themeWindow.isDestroyed()) themeWindow.close()
+        closeBrowserWindows()
         workspaceBrowserAutomation?.reset()
         workspaceBrowserService?.closeAll()
       }
@@ -1075,6 +1167,10 @@ function registerHandler<T>(
       throw new Error(`Invalid Electron IPC payload for ${channel}`)
     }
     const senderWindow = BrowserWindow.fromWebContents(event.sender)
+    if (senderWindow && browserWindows.has(senderWindow) &&
+        (event.senderFrame !== event.sender.mainFrame || !browserChannels.has(channel))) {
+      throw new Error('Browser viewer channel unavailable')
+    }
     if (channel.startsWith('desktop:power:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame || isQuitting)) {
       throw new Error('Power settings require the main desktop window')
     }
@@ -1320,6 +1416,9 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpenPath, (_event, payload) => openSystemPath(resolveRelocatedAttachmentPath(String(payload))))
   registerHandler(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, (_event, payload) => showItemInFolder(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.traceOpenWindow, (_event, payload) => openTraceWindow(String(payload)))
+  registerHandler(ELECTRON_IPC_CHANNELS.browserOpenWindow, openBrowserWindow)
+  registerHandler(ELECTRON_IPC_CHANNELS.browserWindowTarget, browserWindowTarget)
+  registerHandler(ELECTRON_IPC_CHANNELS.themeOpenWindow, openThemeWindow)
   registerHandler(ELECTRON_IPC_CHANNELS.petsList, () => listCustomPets())
   registerHandler(ELECTRON_IPC_CHANNELS.petsCreateFromImage, async (event, payload) => {
     const input = payload as {
@@ -1693,6 +1792,11 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.appModePrepareRestart, () => getServerRuntime().stopAll(true))
   registerHandler(ELECTRON_IPC_CHANNELS.appModeRestart, restartDesktop)
   registerHandler(ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, () => getServerRuntime().restartAdaptersSidecars())
+  registerHandler(ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar, (event, platform) => {
+    desktopSettingsWindow(event)
+    if (getRemoteHosts().activeId !== 'local') throw new Error('Local desktop required')
+    return getServerRuntime().reconnectAdapterSidecar(platform as AdapterPlatform)
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.deepSeekHarnessGetStatus, event => {
     requireMainWindow(event)
     return getDeepSeekHarnessRuntime().getStatus()
@@ -1806,6 +1910,9 @@ async function createMainWindow() {
   mainWindow.webContents.once('destroyed', () => antigravityCli.cancelLogin())
   const browserOwner = mainWindow
   const browserContents = browserOwner.webContents
+  browserContents.on('did-start-loading', closeBrowserWindows)
+  browserContents.on('render-process-gone', closeBrowserWindows)
+  browserContents.once('destroyed', closeBrowserWindows)
   const clearBadge = () => {
     if (mainWindow === browserOwner) setNotificationBadge(app, browserOwner, nativeImage, 0)
   }
@@ -2005,6 +2112,7 @@ app.whenReady().then(async () => {
       serviceStatus: trayServiceStatus,
       openSettings: () => nativeMenuNavigation.navigate('settings'),
       openMobileConnection: () => nativeMenuNavigation.navigate('mobile-connection'),
+      openQuota: () => nativeMenuNavigation.navigate('quota'),
       show: requestMainWindow,
       quit: () => {
         isQuitting = true

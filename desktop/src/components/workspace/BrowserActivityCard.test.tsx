@@ -30,6 +30,31 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+it('pins one non-modal viewer, seeks a recorded action and masks disconnected controls', () => {
+  render(<BrowserActivityCard activity={newest} liveRunId="r" />)
+  fireEvent.click(button('pin'))
+  const [, signal, update] = watch.mock.calls[0]!
+  act(() => update({ events: replay, connected: true, canControl: true }))
+  expect(screen.getByRole('complementary')).toBeVisible()
+  fireEvent.click(screen.getByText('trail'))
+  fireEvent.click(button('#2 click'))
+  expect(screen.queryByRole('button', { name: 'takeover' })).toBeNull()
+  fireEvent.click(button('live'))
+  act(() => update({ events: replay, connected: false, canControl: false, reconnecting: true }))
+  expect(screen.getByText('reconnecting')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'takeover' })).toBeNull()
+  fireEvent.click(button('close'))
+  expect(signal.aborted).toBe(true)
+  expect(button('pin')).toHaveFocus()
+})
+
+it('identifies an expired recording without opening a stream', () => {
+  render(<BrowserActivityCard activity={newest} replay={[]} />)
+  fireEvent.click(button('replay'))
+  expect(screen.getByText('expired')).toBeVisible()
+  expect(watch).not.toHaveBeenCalled()
+})
+
 it('collapses screenshots and the optional summary, associates the message, and plays archived frames read-only', () => {
   vi.useFakeTimers()
   const message = vi.fn()
@@ -84,6 +109,32 @@ it('associates a rejected control with its button and cancels a closed viewer', 
   fireEvent.keyDown(document, { key: 'Escape' })
   expect(signal.aborted).toBe(true)
   expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('requires explicit rejoin after disconnect and keeps input locked until a new owned frame', async () => {
+  render(<BrowserActivityCard activity={newest} liveRunId="r" />)
+  fireEvent.click(button('watch'))
+  const [, signal, update] = watch.mock.calls[0]!
+  const held: BrowserActivity = { ...newest, state: 'paused', sequence: 4, revision: 2 }
+  const timeline = { events: [...replay, held], connected: true, canControl: true }
+  act(() => update({ ...timeline, canInput: true }))
+  expect(button('interact')).toBeVisible()
+  act(() => update({ ...timeline, connected: false, canControl: false, reconnecting: true }))
+  expect(screen.queryByRole('button', { name: 'interact' })).toBeNull()
+  act(() => update(timeline))
+  expect(screen.queryByRole('button', { name: 'takeover' })).toBeNull()
+  act(() => update({ ...timeline, canRejoin: true }))
+  expect(control).not.toHaveBeenCalled()
+  fireEvent.click(button('previous'))
+  expect(screen.queryByRole('button', { name: 'takeover' })).toBeNull()
+  fireEvent.click(button('live'))
+  await act(async () => { fireEvent.click(button('takeover')) })
+  expect(control).toHaveBeenCalledExactlyOnceWith(held, 'rejoin', signal)
+  expect(screen.queryByRole('button', { name: 'interact' })).toBeNull()
+  act(() => update({ ...timeline, canInput: true, events: [{ ...held, sequence: 6, revision: 3 }] }))
+  expect(button('interact')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'takeover' })).toBeNull()
+  expect(input).not.toHaveBeenCalled()
 })
 
 it('sends scaled pointer, key, scroll, composed text and address changes from a held live tab only', async () => {

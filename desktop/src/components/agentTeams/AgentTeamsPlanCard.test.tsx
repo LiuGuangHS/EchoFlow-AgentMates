@@ -306,6 +306,19 @@ describe('AgentTeamsPlanCard', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it('recovers interrupted work into a paused team without launching members', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state: 'interrupted' } })
+    vi.mocked(teamPlansApi.act).mockResolvedValue({
+      plan: { ...fixture(), state: 'running', revision: 2 },
+      control: { revision: 1, state: 'paused', members: [] },
+    })
+    render(<AgentTeamsPlanCard sessionId="session" />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Review configuration' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Restore paused team' }))
+    await waitFor(() => expect(useTeamPlanStore.getState().bySession.session?.control?.state).toBe('paused'))
+    expect(vi.mocked(teamPlansApi.act).mock.calls.map(call => call[1])).toEqual(['recover'])
+  })
+
   it('lets an interrupted team be ended', async () => {
     vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state: 'interrupted', launch: { status: 'failed', error: 'The worker runtime was interrupted.' } } })
     const { container } = render(<AgentTeamsPlanCard sessionId="session" />)

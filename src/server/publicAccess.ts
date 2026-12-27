@@ -44,6 +44,8 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
   const parts = url.pathname.split('/').filter(Boolean)
   if (parts[0] === 'ws') return parts.length === 2 && /^[\w-]{1,64}$/.test(parts[1]!)
   if (parts[0] !== 'api') return false
+  if (parts[1] === 'browser-use') return url.pathname === '/api/browser-use' && !url.search &&
+    (method === 'GET' || method === 'PUT')
   if (parts[1] === 'remote-host') return isRemoteHostRoute(url, method)
   if (parts[1] === 'mobile-update') return isMobileUpdateRoute(url, method)
   if (parts[1] === 'themes') {
@@ -157,6 +159,7 @@ type Dependencies = {
   now?: () => number
   resolveProxy?: () => Promise<{ proxyUrl: string | null }>
   verifyGateway?: (origin: string, gatewayId: string) => Promise<boolean>
+  mobilePush?: () => import('./services/mobilePushService.js').MobilePushService
 }
 
 /** The listener, not attacker-controlled headers, establishes the remote trust boundary. */
@@ -164,6 +167,7 @@ export class PublicAccessServer {
   private server: Server<RemoteData> | null = null
   private publicUrl: string | null = null
   private gatewayId: string | null = null
+  private originGeneration = 0
   private stored: Stored = { version: 1, devices: [] }
   private loaded = false
   private pairing: { hash: string, expiresAt: number } | null = null
@@ -206,7 +210,11 @@ export class PublicAccessServer {
       publicUrl: this.publicUrl,
       gatewayId: this.gatewayId,
       pending: [...this.pending.values()].filter(p => p.status === 'pending').map(({ id, name }) => ({ id, name })),
-      devices: this.stored.devices.map(({ id, name, createdAt, expiresAt }) => ({ id, name, createdAt, expiresAt })),
+      devices: this.stored.devices.map(({ id, name, createdAt, expiresAt }) => {
+        const signal = this.deviceRequests.get(id)?.signal
+        return { id, name, createdAt, expiresAt,
+          ...(signal && this.deps.browserSessions?.settingsGrant(signal) && { browserSettings: true }) }
+      }),
     }
   }
 
@@ -297,7 +305,17 @@ export class PublicAccessServer {
       for (const ws of this.sockets) this.closeTerminal(ws, 1008, 'Remote origin changed')
       this.terminateAllStreams()
     }
+    if (this.publicUrl !== url.origin) this.originGeneration++
     this.publicUrl = url.origin
+  }
+
+  private async notifyAddress(url: string, generation: number) {
+    const push = this.deps.mobilePush ?? (await import('./services/mobilePushRuntime.js')).getMobilePushService
+    if (generation !== this.originGeneration) return
+    await push().notifyHostAddress(url, id => {
+      if (generation !== this.originGeneration || !this.server) return
+      return this.stored.devices.find(device => device.id === id && device.expiresAt > this.now())?.tokenHash
+    })
   }
 
   /**
@@ -360,6 +378,7 @@ export class PublicAccessServer {
   disable(options: { restart?: boolean } = {}) {
     const listener = this.server
     this.server = null
+    this.originGeneration++
     this.publicUrl = null
     this.gatewayId = null
     this.pairing = null
@@ -424,7 +443,11 @@ export class PublicAccessServer {
       if (route === 'origin' && request.method === 'PUT') { this.setOrigin(input.publicUrl); return json(this.status()) }
       if (route === 'verify' && request.method === 'POST') {
         if (!this.server || !this.publicUrl || !this.gatewayId || !this.deps.verifyGateway) return json({ ok: false })
-        return json({ ok: await this.deps.verifyGateway(this.publicUrl, this.gatewayId) })
+        const generation = this.originGeneration
+        const url = this.publicUrl
+        const ok = await this.deps.verifyGateway(url, this.gatewayId) && generation === this.originGeneration
+        if (ok) void this.notifyAddress(url, generation).catch(() => {})
+        return json({ ok })
       }
       if (route === 'disable' && request.method === 'POST') return json(this.disable({ restart: input.reason === 'restart' }))
       if (route === 'pairing' && request.method === 'POST') {
@@ -434,6 +457,17 @@ export class PublicAccessServer {
         return json({ secret: token, expiresAt: this.pairing.expiresAt })
       }
       const id = typeof input.id === 'string' ? input.id : ''
+      if (route === 'browser-settings' && request.method === 'PUT') {
+        if (!this.deps.browserSessions || !this.authorizedDevice(id) || typeof input.enabled !== 'boolean' ||
+            typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) ||
+            Object.keys(input).some(key => !['id', 'enabled', 'revision'].includes(key))) {
+          return json({ error: 'Browser settings grant denied' }, 403)
+        }
+        if (!this.deps.browserSessions.allowSettings(this.deviceSignal(id), input.enabled, input.revision)) {
+          return json({ error: 'Browser settings changed' }, 409)
+        }
+        return json(this.status())
+      }
       if (route === 'revoke' && request.method === 'POST') {
         this.stored.devices = this.stored.devices.filter(d => d.id !== id)
         this.persist()
@@ -534,7 +568,16 @@ export class PublicAccessServer {
         if (route.endsWith('/optimize-draft') || route === 'api/sessions/prompt-history') {
           context.deviceSignal = this.deviceSignal(device.id)
         }
-        if (this.deps.browserSessions && browserWorkspacePath.test(url.pathname)) {
+        if (url.pathname === '/api/browser-use') {
+          const sessions = this.deps.browserSessions
+          const signal = this.deviceSignal(device.id)
+          const grant = sessions?.settingsGrant(signal)
+          if (!sessions || !grant) return json({ error: 'Browser settings grant required' }, 403)
+          context.browserAccess = {
+            sessions, local: false, signal,
+            settingsAllowed: () => this.authorizedDevice(device.id) && sessions.settingsGrant(signal) === grant,
+          }
+        } else if (this.deps.browserSessions && browserWorkspacePath.test(url.pathname)) {
           context.browserAccess = {
             sessions: this.deps.browserSessions, local: false, signal: this.deviceSignal(device.id),
           }

@@ -7,7 +7,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { SessionDelegationDialog } from './SessionDelegationDialog'
 import type { RuntimeSelection } from '@/types/runtime'
 
-vi.mock('@/api/sessionCollaboration', () => ({ sessionCollaborationApi: { get: vi.fn(), update: vi.fn(), act: vi.fn(), change: vi.fn(), cancelChange: vi.fn() } }))
+vi.mock('@/api/sessionCollaboration', () => ({ sessionCollaborationApi: { get: vi.fn(), worktrees: vi.fn(), update: vi.fn(), act: vi.fn(), change: vi.fn(), cancelChange: vi.fn() } }))
 vi.mock('@/components/controls/ModelSelector', () => ({ ModelSelector: (props: { ariaLabel: string; runtimeSelection: RuntimeSelection; runtimeChoices: unknown[]; onRuntimeSelectionChange: (selection: RuntimeSelection) => void; disabled?: boolean }) => <button aria-label={props.ariaLabel} disabled={props.disabled} data-catalog={JSON.stringify(props.runtimeChoices)} onClick={() => props.onRuntimeSelectionChange({ providerId: 'economy', modelId: 'same' })}>{props.runtimeSelection?.providerId} / {props.runtimeSelection?.modelId}</button> }))
 
 function fixture(): SessionDelegationSnapshot {
@@ -49,10 +49,125 @@ function openDialog(snapshot: SessionDelegationSnapshot) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(sessionCollaborationApi.worktrees).mockResolvedValue({ worktrees: [] })
   useSettingsStore.setState({ locale: 'en' })
   useSessionDelegationStore.setState({ bySession: {} })
 })
 afterEach(cleanup)
+
+describe('worktree review', () => {
+  const tree = { path: '/repo/task A', branch: 'feature', available: true, revision: 'a'.repeat(64) }
+  const start = () => screen.getByRole('button', { name: 'Start sessions' })
+  const builder = () => screen.getByRole('combobox', { name: /^Builder ·/ })
+
+  it('combines model and worktree edits, excludes duplicates and confirms the saved revision', async () => {
+    const data = fixture()
+    vi.mocked(sessionCollaborationApi.worktrees).mockResolvedValue({ worktrees: [
+      tree, { path: '/repo/dirty', branch: null, available: false, reason: 'dirty' },
+    ] })
+    vi.mocked(sessionCollaborationApi.update).mockResolvedValueOnce({ ...data.batches[0]!, revision: 2 })
+    openDialog(data)
+    await screen.findByRole('combobox', { name: /^Builder ·/ })
+    expect(sessionCollaborationApi.worktrees).toHaveBeenCalledWith('parent', 'batch', { signal: expect.any(AbortSignal) })
+    expect(screen.getAllByRole('option', { name: /dirty/i })[0]).toBeDisabled()
+    fireEvent.change(builder(), { target: { value: tree.path } })
+    expect(screen.getAllByRole('option', { name: /feature.*task A/ })[1]).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Builder · Provider and model' }))
+    expect(builder()).toHaveValue(tree.path)
+    expect(sessionCollaborationApi.update).not.toHaveBeenCalled()
+    fireEvent.click(start())
+    await waitFor(() => expect(sessionCollaborationApi.act).toHaveBeenCalledWith('parent', expect.objectContaining({ revision: 2 }), 'confirm'))
+    expect(sessionCollaborationApi.update).toHaveBeenCalledWith('parent', data.batches[0], [
+      { id: 'build', runtime: { providerId: 'economy', modelId: 'same' }, worktreePath: tree.path, worktreeRevision: tree.revision },
+    ])
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
+  it('preserves a saved path when unavailable and resets only by explicit choice', async () => {
+    const data = fixture()
+    const entry = data.batches[0]!.sessions[0]!
+    entry.worktreePath = tree.path
+    entry.worktreeRevision = tree.revision
+    vi.mocked(sessionCollaborationApi.worktrees).mockRejectedValueOnce(new Error('offline'))
+    vi.mocked(sessionCollaborationApi.update).mockResolvedValueOnce({ ...fixture().batches[0]!, revision: 2 })
+    openDialog(data)
+    await screen.findByRole('button', { name: 'Retry' })
+    expect(builder()).toHaveValue(tree.path)
+    expect(start()).toBeDisabled()
+    vi.mocked(sessionCollaborationApi.worktrees).mockResolvedValue({ worktrees: [{ ...tree, revision: 'b'.repeat(64) }] })
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(builder()).toHaveAttribute('aria-invalid', 'true'))
+    expect(start()).toBeDisabled()
+    fireEvent.change(builder(), { target: { value: '' } })
+    fireEvent.click(start())
+    await waitFor(() => expect(sessionCollaborationApi.update).toHaveBeenCalledWith('parent', data.batches[0], [
+      { id: 'build', runtime: data.batches[0]!.sessions[0]!.runtime, worktreePath: null },
+    ]))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
+  it('aborts pending scans on close and skips scans for launched sessions', () => {
+    vi.mocked(sessionCollaborationApi.worktrees).mockReturnValueOnce(new Promise(() => {}))
+    const view = openDialog(fixture())
+    const signal = vi.mocked(sessionCollaborationApi.worktrees).mock.calls[0]![2]!.signal
+    fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
+    expect(signal?.aborted).toBe(true)
+    view.unmount()
+    openDialog(launchedFixture())
+    expect(sessionCollaborationApi.worktrees).toHaveBeenCalledTimes(1)
+    expect(sessionCollaborationApi.update).not.toHaveBeenCalled()
+    expect(sessionCollaborationApi.act).not.toHaveBeenCalled()
+  })
+
+  it('retries confirmation with the saved worktree and revision without replaying the update', async () => {
+    const saved = fixture()
+    saved.batches[0]!.revision = 2
+    saved.batches[0]!.sessions[0]!.worktreePath = tree.path
+    saved.batches[0]!.sessions[0]!.worktreeRevision = tree.revision
+    vi.mocked(sessionCollaborationApi.worktrees).mockResolvedValue({ worktrees: [tree] })
+    vi.mocked(sessionCollaborationApi.update).mockResolvedValueOnce(saved.batches[0]!)
+    vi.mocked(sessionCollaborationApi.act).mockRejectedValueOnce(new Error('Confirm failed'))
+    openDialog(fixture())
+    vi.mocked(sessionCollaborationApi.get).mockResolvedValue(saved)
+    fireEvent.change(await screen.findByRole('combobox', { name: /^Builder ·/ }), { target: { value: tree.path } })
+    fireEvent.click(start())
+    await screen.findByText('Confirm failed')
+    await waitFor(() => expect(start()).toBeEnabled())
+    expect(builder()).toHaveValue(tree.path)
+    fireEvent.click(start())
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(sessionCollaborationApi.update).toHaveBeenCalledExactlyOnceWith('parent', expect.objectContaining({ revision: 1 }), [
+      { id: 'build', runtime: { providerId: 'premium', modelId: 'same' }, worktreePath: tree.path, worktreeRevision: tree.revision },
+    ])
+    expect(sessionCollaborationApi.act).toHaveBeenCalledTimes(2)
+    expect(sessionCollaborationApi.act).toHaveBeenLastCalledWith('parent', saved.batches[0], 'confirm')
+  })
+
+  it('keeps a worktree-only draft on failure, detects stale review and never launches on cancel', async () => {
+    const data = fixture()
+    data.batches[0]!.sessions[1]!.sessionId = 'allocated'
+    vi.mocked(sessionCollaborationApi.worktrees).mockResolvedValue({ worktrees: [tree] })
+    vi.mocked(sessionCollaborationApi.update).mockRejectedValueOnce(new Error('Worktree changed'))
+    openDialog(data)
+    await screen.findByRole('combobox', { name: /^Builder ·/ })
+    expect(screen.queryByRole('combobox', { name: /^Reviewer ·/ })).toBeNull()
+    fireEvent.change(builder(), { target: { value: tree.path } })
+    fireEvent.click(start())
+    await screen.findByText('Worktree changed')
+    expect(sessionCollaborationApi.act).not.toHaveBeenCalled()
+    expect(builder()).toHaveValue(tree.path)
+    const newer = { ...data, batches: [{ ...data.batches[0]!, revision: 3 }] }
+    act(() => useSessionDelegationStore.getState().setSnapshot('parent', newer))
+    expect(start()).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Reload assignment' }))
+    await waitFor(() => expect(builder()).toHaveValue(''))
+    fireEvent.change(builder(), { target: { value: tree.path } })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel assignment' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(sessionCollaborationApi.act).toHaveBeenCalledExactlyOnceWith('parent', newer.batches[0], 'cancel')
+    expect(sessionCollaborationApi.update).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('SessionDelegationDialog', () => {
   it('stays closed until the rail or the decision bar opens it', () => {

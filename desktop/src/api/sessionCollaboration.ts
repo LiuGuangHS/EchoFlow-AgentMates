@@ -1,5 +1,13 @@
 import { api, type ApiRequestOptions } from '@/api/client'
-import type { SessionDelegationBatch, SessionModelChange, SessionModelChangeInput, SessionModelChoice, SessionRuntimeSelection } from '../../../src/shared/sessionDelegation'
+import type {
+  DelegationWorktree,
+  SessionDelegationBatch,
+  SessionModelChange,
+  SessionModelChangeInput,
+  SessionModelChoice,
+  SessionRuntimeSelection,
+  WorktreeSelection,
+} from '../../../src/shared/sessionDelegation'
 
 export type SessionCandidate = {
   sessionId: string
@@ -21,7 +29,10 @@ export const sessionCollaborationApi = {
   get(sessionId: string) {
     return api.get<SessionDelegationSnapshot>(`${base(sessionId)}/delegation`)
   },
-  update(sessionId: string, batch: SessionDelegationBatch, selections: Array<{ id: string; runtime: SessionRuntimeSelection }>) {
+  worktrees(sessionId: string, batchId: string, options?: ApiRequestOptions) {
+    return api.get<{ worktrees: DelegationWorktree[] }>(`${base(sessionId)}/worktrees?batchId=${encodeURIComponent(batchId)}`, options)
+  },
+  update(sessionId: string, batch: SessionDelegationBatch, selections: Array<{ id: string; runtime: SessionRuntimeSelection } & WorktreeSelection>) {
     return api.post<SessionDelegationBatch>(`${base(sessionId)}/batches/${encodeURIComponent(batch.id)}/update`, { expectedRevision: batch.revision, selections })
   },
   act(sessionId: string, batch: SessionDelegationBatch, action: 'confirm' | 'cancel') {

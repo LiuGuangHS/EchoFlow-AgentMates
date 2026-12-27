@@ -81,7 +81,7 @@ describe('Windows installer recovery prerequisites', () => {
     expect(settle).not.toContain('Stop-Process')
   })
 
-  test.skipIf(!Bun.which('powershell.exe'))('only retries a clean v0.7.7 fixture crash once with identical packages', () => {
+  test.skipIf(!Bun.which('powershell.exe'))('only retries a clean v0.7.7 fixture crash once, never a newer installer', () => {
     const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
     const setup = smoke.match(/function Install-PreviousFixture \{[\s\S]*?^\}/m)?.[0]
     expect(setup).toBeDefined()
@@ -106,22 +106,30 @@ function Get-FileHash($LiteralPath) {
 function Invoke-CheckedProcess($FilePath, $Stage, $Arguments) {
   if ($FilePath -ne $PreviousInstaller -or $Arguments[-1] -ne '/D=fixture') { throw 'Unexpected invocation' }
   $script:calls++
-  if ($scenario -eq 'ok' -or ($calls -eq 2 -and $scenario -eq 'recover')) { return }
+  $script:lastStage = $Stage
+  if ($scenario -in @('ok', 'newer-ok') -or ($calls -eq 2 -and $scenario -eq 'recover')) { return }
   if ($scenario -eq 'timeout') { throw 'timeout' }
   $errorCase = [Exception]::new('setup')
   $errorCase.Data['ExitCode'] = if ($scenario -eq 'refusal') { 20 } else { -1073741819 }
   $errorCase.Data['ProcessId'] = 123
   throw $errorCase
 }
-foreach ($scenario in 'ok', 'recover', 'again', 'refusal', 'timeout', 'partial', 'data', 'child', 'changed') {
+foreach ($scenario in 'ok', 'recover', 'again', 'refusal', 'timeout', 'partial', 'data', 'child', 'changed', 'newer-crash', 'newer-ok') {
+  $previousPackage = if ($scenario -like 'newer-*') {
+    @{ version = '1.9.0'; legacy = $false }
+  } else {
+    @{ version = '0.7.7'; legacy = $true }
+  }
   $calls = 0
+  $lastStage = ''
   $logged = $false
   $passed = $false
   try { Install-PreviousFixture; $passed = $true } catch {}
   $retry = $scenario -in @('recover', 'again')
-  if ($calls -ne (1 + [int]$retry) -or $passed -ne ($scenario -in @('ok', 'recover')) -or ($retry -and !$logged)) {
+  if ($calls -ne (1 + [int]$retry) -or $passed -ne ($scenario -in @('ok', 'recover', 'newer-ok')) -or $retry -ne $logged) {
     throw "Unexpected result for $scenario ($calls attempts, passed=$passed)"
   }
+  if ($lastStage -notlike "Original v$($previousPackage.version) install*") { throw "Wrong installer label: $lastStage" }
 }
 'fixture checks passed'`
     const encoded = Buffer.from(script, 'utf16le').toString('base64')
@@ -875,6 +883,7 @@ SectionEnd
     expect(installerSmoke).toContain('must-survive-failed-upgrade')
     expect(installerSmoke).toContain('Invoke-NoClrProfileSmoke')
     expect(installerSmoke).toContain('./scripts/pr/windows-installer-recovery.test.ts')
+    expect(installerSmoke).toContain('./scripts/pr/windows-installer-upgrade.test.ts')
     for (const fixture of ['default-absent-other', 'default-empty-other', 'dual-root', 'other-root-content', 'portable-mode', 'bad-mode', 'journal']) {
       expect(installerSmoke).toContain(`'${fixture}'`)
     }

@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * 企业微信 (Enterprise WeChat / WeCom) Adapter for EchoFlow AgentMates Desktop
@@ -246,6 +247,8 @@ client.on('message', (frame) => {
   })
 })
 
+client.on('authenticated', () => reportChannelState('online'))
+client.on('disconnected', () => reportChannelState('reconnecting'))
 client.on('authenticated', () => console.log('[WeCom] Authenticated, bot is running!'))
 client.on('disconnected', (reason: string) => console.warn(`[WeCom] Disconnected: ${reason}`))
 client.on('reconnecting', (attempt: number) => console.log(`[WeCom] Reconnecting (attempt ${attempt})`))

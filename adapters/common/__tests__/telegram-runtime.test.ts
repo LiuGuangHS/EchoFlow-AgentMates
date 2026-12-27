@@ -19,13 +19,13 @@ test('only a private Telegram message can redeem a pairing code', async () => {
       pairing: { code, expiresAt: Date.now() + 60_000 },
       whatsapp: { authDir: join(root, '..', 'unowned-whatsapp-auth') },
     }))
-    runtime = await import(`../../telegram/runtime.ts?fixture=${encodeURIComponent(root)}`)
+    runtime = await import(`../../telegram/runtime.ts?fixture=${encodeURIComponent(root)}`) as typeof import('../../telegram/runtime.js')
     const { bot } = runtime
     const replies: unknown[] = []
     bot.api.config.use(async (_previous, method, payload): Promise<{ ok: true; result: any }> => {
       if (method === 'getMe') return { ok: true, result: { id: 12345, is_bot: true, first_name: 'Fixture', username: 'fixture_bot' } }
-      if (method === 'sendMessage' && 'chat_id' in payload) {
-        replies.push(payload.chat_id)
+      if (method === 'sendMessage' && 'chat_id' in payload && 'text' in payload) {
+        replies.push([payload.chat_id, payload.text])
         return { ok: true, result: { message_id: 10 } }
       }
       throw new Error(`Unexpected Telegram method: ${method}`)
@@ -41,7 +41,7 @@ test('only a private Telegram message can redeem a pairing code', async () => {
     const saved = JSON.parse(await readFile(configPath, 'utf8'))
     expect(saved.telegram.pairedUsers).toEqual([{ userId: from.id, displayName: 'Fixture User', pairedAt: expect.any(Number) }])
     expect(saved.pairing.code).toBeNull()
-    expect(replies).toEqual([from.id])
+    expect(replies).toEqual([[from.id, expect.stringContaining('AgentMates')]])
   } finally {
     runtime?.stopTelegramAdapter()
     for (const [key, value] of previousEnv) {

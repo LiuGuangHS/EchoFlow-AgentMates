@@ -277,6 +277,22 @@ test('on the web the composer leaves the caret to the browser while typing and m
     await tickOnce()
     assert.deepEqual(catalog().candidates, [])
     props.runtimeCommands = undefined
+    type('@')
+    catalog()
+    await tickOnce()
+    const oldSkill = catalog()
+    assert.equal(oldSkill.candidates[0].name, 'review')
+    props.disabled = true
+    commit()
+    assert.ok(searches[3].signal.aborted)
+    props.catalogEpoch = 2
+    props.disabled = false
+    assert.deepEqual(catalog().candidates, [])
+    oldSkill.onChoose(oldSkill.candidates[0])
+    assert.equal(props.draft, '@')
+    searches[3].resolve({ sessions: [{ id: 'stale' }] })
+    await tickOnce()
+    assert.deepEqual(catalog().candidates.map(item => item.name), ['review'])
     type('later')
     commit()
     const errors = []

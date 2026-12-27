@@ -120,6 +120,21 @@ const SETTINGS_NAV_GROUPS: { label: TranslationKey; entries: SettingsNavEntry[] 
 /** Set apart below a rule, the way the reference rail ends. */
 const SETTINGS_NAV_ABOUT: SettingsNavEntry = { tab: 'about', icon: Info, label: 'settings.tab.about' }
 
+function locateSetting(content: HTMLElement, title: string) {
+  const row = Array.from(content.querySelectorAll<HTMLElement>('[data-setting-title]'))
+    .find(element => element.dataset.settingTitle === title)
+  const target = row ?? Array.from(content.querySelectorAll<HTMLElement>('[data-setting-section]'))
+    .find(element => element.dataset.settingSection === title)
+  if (!target) return false
+
+  target.scrollIntoView?.({ block: row ? 'center' : 'start' })
+  const controls = row?.querySelector('[data-setting-controls]') ?? target
+  controls.querySelector<HTMLElement>(
+    ':is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])',
+  )?.focus({ preventScroll: true })
+  return true
+}
+
 export function DesktopSettings() {
   const activeTab = useUIStore((s) => s.activeSettingsTab)
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
@@ -127,7 +142,37 @@ export function DesktopSettings() {
   const contentRef = useRef<HTMLDivElement>(null)
   const loginPaneHost = useRef<HTMLDivElement>(null)
   const [loginActive, setLoginActive] = useState(false)
+  const [target, setTarget] = useState<{ tab: SettingsTab; title: string }>()
   const t = useTranslation()
+
+  useEffect(() => {
+    if (!target || pendingSettingsTab) return
+    const content = contentRef.current
+    if (target.tab !== activeTab || !content || locateSetting(content, target.title)) {
+      setTarget(undefined)
+      return
+    }
+
+    const cancel = () => {
+      observer.disconnect()
+      setTarget(current => current === target ? undefined : current)
+    }
+    const observer = new MutationObserver(() => {
+      if (locateSetting(content, target.title)) cancel()
+    })
+    observer.observe(content, { childList: true, subtree: true })
+    const timeout = window.setTimeout(cancel, 3000)
+    document.addEventListener('pointerdown', cancel, true)
+    document.addEventListener('keydown', cancel, true)
+    document.addEventListener('input', cancel, true)
+    return () => {
+      observer.disconnect()
+      window.clearTimeout(timeout)
+      document.removeEventListener('pointerdown', cancel, true)
+      document.removeEventListener('keydown', cancel, true)
+      document.removeEventListener('input', cancel, true)
+    }
+  }, [activeTab, pendingSettingsTab, target])
 
   useEffect(() => {
     if (!pendingSettingsTab) return
@@ -155,7 +200,11 @@ export function DesktopSettings() {
         >
           <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)]">{t('settings.title')}</div>
           <div className="mb-3 shrink-0">
-            <SettingsSearch onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)} />
+            <SettingsSearch onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
+              onLocate={(tab, title) => {
+                setTarget({ tab, title })
+                useUIStore.getState().setPendingSettingsTab(tab)
+              }} />
           </div>
           <div className="flex flex-col gap-3">
             {SETTINGS_NAV_GROUPS.map(({ label, entries }) => (

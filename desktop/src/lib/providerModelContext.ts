@@ -2,8 +2,8 @@
 
 import type { Model1mSupport } from '../types/provider'
 
-export const MODEL_SLOTS = ['main', 'fable', 'haiku', 'sonnet', 'opus'] as const
-export type ModelSlot = typeof MODEL_SLOTS[number]
+import { MODEL_SLOTS, type ModelSlot } from '../../../src/shared/providerModelSlots'
+export { MODEL_SLOTS, type ModelSlot }
 export type ModelContextInputs = Record<ModelSlot, string>
 
 export const MODEL_CONTEXT_WINDOW_MIN = 16000

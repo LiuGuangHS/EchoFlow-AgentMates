@@ -18,6 +18,25 @@ function channel() {
   return { child, parent }
 }
 
+it('exposes only current WeChat status fields and detaches old output listeners', async () => {
+  const { parent, child } = channel()
+  const host = new RemoteImHost(async () => {})
+  const adapter = Object.assign(new EventEmitter(), { stdout: new EventEmitter() })
+  const read = () => remoteImRequest('wechat-status', new AbortController().signal, child as never)
+  host.attach(parent as never)
+  host.track(adapter as never, 'wechat')
+  expect((await read()).wechat?.state).toBe('connecting')
+  adapter.stdout.emit('data', '{"type":"wechat_channel","state":"exp')
+  adapter.stdout.emit('data', 'ired","secret":"fixture","sentAt":123}\n')
+  expect((await read()).wechat).toEqual({ state: 'expired', sentAt: 123 })
+  adapter.emit('exit')
+  expect((await read()).wechat?.state).toBe('offline')
+  expect(adapter.stdout.listenerCount('data')).toBe(0)
+  host.track(adapter as never, 'wechat')
+  host.dispose()
+  expect(adapter.stdout.listenerCount('data')).toBe(0)
+})
+
 it('tracks only running adapter children and delegates an explicit restart once to the spawning desktop', async () => {
   const { parent, child } = channel()
   const restart = vi.fn(async () => {})

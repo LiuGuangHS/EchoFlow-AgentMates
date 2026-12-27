@@ -92,6 +92,8 @@ export function pushEvent(previous: MobileActivity | undefined, current: MobileA
 }
 
 export class MobilePushService {
+  private address?: { url: string; issuedAt: number; pending: Map<Registration, number> }
+  private readonly addressSends = new Set<Promise<void>>()
   private stored?: Stored
   private key?: Buffer
   private previous = new Map<string, Map<string, MobileActivity>>()
@@ -185,6 +187,62 @@ export class MobilePushService {
     }
     return removed.length
   }
+  async notifyHostAddress(url: string, tokenHashFor: (deviceId: string) => string | undefined) {
+    this.load()
+    if (this.address?.url !== url) {
+      const issuedAt = Math.max(this.now(), (this.address?.issuedAt ?? 0) + 1)
+      const pending = new Map<Registration, number>()
+      for (const row of this.stored!.registrations) {
+        if (row.kind === 'notification' && row.owner.startsWith('remote:') && /^[\w-]{1,100}$/.test(row.hostId)) pending.set(row, 0)
+      }
+      this.address = { url, issuedAt, pending }
+    }
+    const address = this.address
+    if (address.issuedAt <= this.now() - 300_000) {
+      address.pending.clear()
+      return
+    }
+    const sends: Promise<void>[] = []
+    for (const [row, attempts] of address.pending) {
+      address.pending.delete(row)
+      if (!this.stored!.registrations.includes(row) || !this.active(row) || !this.configured(row)) continue
+      const tokenHash = tokenHashFor(row.owner.slice(7))
+      if (!tokenHash) continue
+      const send = this.sendAddress(row, tokenHash, url, address.issuedAt).then(() => {
+        if (this.address === address) this.recordExpo(row)
+      }, error => {
+        if (this.address !== address) return
+        this.recordExpo(row, error)
+        if (attempts < 2) address.pending.set(row, attempts + 1)
+      })
+      this.addressSends.add(send)
+      void send.then(() => this.addressSends.delete(send))
+      sends.push(send)
+    }
+    await Promise.all(sends)
+  }
+
+  private async sendAddress(row: Registration, tokenHash: string, url: string, issuedAt: number) {
+    const key = Buffer.from(hash('EchoFlow/mobile/host_address/v1:' + tokenHash), 'hex')
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', key, iv)
+    const address = JSON.stringify({ hostId: row.hostId, url, issuedAt })
+    const addressProof = Buffer.concat([iv, cipher.update(address), cipher.final(), cipher.getAuthTag()]).toString('base64')
+    const payload = alertPayload(row, {
+      title: PRODUCT_NAME, body: '打开应用自动更新电脑地址。若仍无法连接，请重新扫码配对。', category: 'agentmatesResult',
+      channel: androidChannel(row.delivery, 'completed'), timeSensitive: false,
+      data: { hostId: row.hostId, eventType: 'host_address', addressProof },
+    })
+    const result = await this.deps.transport.send({
+      platform: row.platform, kind: 'notification', provider: row.provider, token: this.decrypt(row.encryptedToken), payload,
+    })
+    if (result === 'invalidToken' && this.stored!.registrations.includes(row)) {
+      this.stored!.registrations = this.stored!.registrations.filter(item => item !== row)
+      this.previous.delete(row.id)
+      this.persist()
+    }
+  }
+
   /** Explicit test from the phone: bypasses preferences and quiet hours, never reveals tokens. */
   async sendTest(token: string, hostId: string | undefined, context: PushOwner): Promise<{ status: 'sent' | 'notConfigured' | 'noRegistration' | 'failed'; error?: string }> {
     this.load()
@@ -235,7 +293,16 @@ export class MobilePushService {
     this.timer = setInterval(() => { void this.tick() }, 5000)
     this.timer.unref?.()
   }
-  async stop() { if (this.timer) clearInterval(this.timer); this.timer = undefined; this.generation++; this.previous.clear(); this.retries.clear(); this.liveDeliveredAt.clear(); await Promise.all([this.lanes.pull.done, this.lanes.relay.done]) }
+  async stop() {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = undefined
+    this.generation++
+    this.address = undefined
+    this.previous.clear()
+    this.retries.clear()
+    this.liveDeliveredAt.clear()
+    await Promise.all([this.lanes.pull.done, this.lanes.relay.done, ...this.addressSends])
+  }
   private active(row: Registration) { return row.expiresAt > this.now() && (!row.owner.startsWith('remote:') || this.remoteActive(row.owner.slice(7))) }
   private retained(row: Registration) { return row.expiresAt > this.now() && (!row.owner.startsWith('remote:') || this.remotePaired(row.owner.slice(7))) }
   /**

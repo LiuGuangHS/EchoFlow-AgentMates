@@ -2345,9 +2345,14 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
           <div>
             <span className={cx(FORM_SECTION_LABEL, 'mb-2')}>{t('settings.providers.preset')}</span>
             <div className="flex flex-col gap-2">
-              <div className="flex flex-wrap gap-1.5">
-                {regularPresets.map(renderPresetButton)}
-              </div>
+              {apiFormatItems.map(({ value, label }) => {
+                const group = regularPresets.filter(preset => preset.apiFormat === value)
+                if (!group.length) return null
+                return <div key={value} role="group" aria-label={label} className="space-y-1.5">
+                  <div className="text-xs text-[var(--color-text-secondary)]">{t('settings.providers.preset')} · {label}</div>
+                  <div className="flex flex-wrap gap-1.5">{group.map(renderPresetButton)}</div>
+                </div>
+              })}
               {featuredPresets.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 border-t border-[var(--color-border)] pt-2">
                   {featuredPresets.map(renderPresetButton)}

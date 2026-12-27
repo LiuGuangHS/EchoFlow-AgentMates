@@ -5,7 +5,7 @@ import { formatDuration } from '../../core/dashboard'
 
 /** 电脑没连上时，导航栏副标题只显示这一处连接状态。 */
 export const connectionLabels: Record<ConnectionState, string> = {
-  connecting: '正在连接电脑…',
+  connecting: '正在连接…',
   syncing: '正在同步…',
   ready: '已连接',
   resuming: '正在恢复连接…',

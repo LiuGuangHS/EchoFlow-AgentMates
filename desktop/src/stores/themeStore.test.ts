@@ -56,6 +56,17 @@ async function start(host = 'host-a') {
 }
 
 describe('theme store connection lifetime', () => {
+  it('preserves the draft, original revision and preview on empty undo and unrelated studio cleanup', async () => {
+    await start()
+    read().edit('ocean')
+    const draft = read().draft
+    read().undo()
+    expect(read()).toMatchObject({ draft, preview: true, targetId: 'ocean', editRevision: 8 })
+    read().start('paper', 'New draft')
+    read().applyStudioPreview(null)
+    expect(read().draft?.name).toBe('New draft')
+  })
+
   it('rejects a manual selection for an obsolete URL before the host change notification', async () => {
     const original = getBaseUrl()
     vi.mocked(api.get).mockResolvedValueOnce({ ...snapshot(8), activeId: null })

@@ -9,7 +9,7 @@ order: 0
 
 A session running in the Desktop app can be reached from a private chat on your phone. Once bound, a message in Feishu, Telegram, WeChat, DingTalk, WhatsApp, WeCom, QQ, or Slack drives the AgentMates session on your own machine: start a long task before you leave, then follow the progress, approve permissions, and switch projects from the road.
 
-The chat partner is a bot or account you bound yourself. Messages reach your local Desktop app; no intermediate service holds your code.
+The messaging platform delivers messages to the host running EchoFlow. The steps below use desktop binding. To run configured channels on Linux, see [standalone messaging setup](../desktop/standalone.md).
 
 ![Settings → IM Adapters: the unpaired Telegram setup form](../../images/app/en/settings-im.webp)
 
@@ -117,6 +117,10 @@ Entry points differ slightly per platform — Feishu can expose commands as a bo
 
 Feishu, WeChat, DingTalk, WeCom, QQ, and Slack also accept Chinese aliases such as `帮助`, `状态`, `项目列表`, `新会话`, `清空`, and `停止`.
 
+## Reconnect a single platform
+
+For WeChat, refresh status in **Settings → IM Adapters → WeChat**. Where available, **Reconnect WeChat only** keeps other platforms running. For remote controls, click **Status** in **Manage hosts → Messaging services**, then use the reconnect button for the affected platform. **Restart selected only** stops unselected platforms. A group restart on older hosts also affects other platforms. See [Remote hosts](../desktop/remote-hosts.md).
+
 ## Security
 
 ::: warning This is a remote control for your computer
@@ -125,7 +129,7 @@ A paired account can make Claude read files, write files, and run commands on yo
 
 Authorization is the union of **Allowed Users** and paired users. When both are empty, every sender is rejected. Binding a bot or a linked account does not authorize its contacts.
 
-Platform credentials, pairing state, and allowlists live in `~/.claude/adapters.json`; chat-to-session mappings live in `~/.claude/adapter-sessions.json`. Both stay on your machine, both contain material that can drive it, and neither should be shared. Sensitive fields are masked when the settings page reads the configuration back. Both paths follow `CLAUDE_CONFIG_DIR` when a custom data directory is active.
+In the host's active data directory, `adapters.json` stores platform credentials, pairing state and allowed users. `adapter-sessions.json` maps chats to sessions. Keep both files private. Settings masks sensitive fields when reading the configuration.
 
 For a full mobile interface rather than a chat window, see [H5 access](../desktop/remote.md).
 
@@ -133,7 +137,7 @@ For a full mobile interface rather than a chat window, see [H5 access](../deskto
 
 - [Feishu](./feishu.md) — scan to create a bot, card approval
 - [Telegram](./telegram.md) — BotFather token, button approval
-- [WeChat](./wechat.md) — QR-bound account, text approval
+- [WeChat](./wechat.md) — QR binding, file transfers, video, speech, delivery checks and reconnection
 - [DingTalk](./dingtalk.md) — QR authorization, AI Card streaming
 - [WhatsApp](./whatsapp.md) — personal linked device, text approval
 - [WeCom](./wecom.md) — scan to create an AI bot, streaming replies

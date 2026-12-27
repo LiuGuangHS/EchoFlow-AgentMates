@@ -5,6 +5,9 @@ import { api } from '@/api/client'
 import { parseTheme, type ThemeSnapshot } from '@/api/themes'
 import { ThemeRuntime } from '@/features/theme/ThemeRuntime'
 import { useThemeStore } from '@/stores/themeStore'
+import { useSideChatStore } from '@/stores/sideChatStore'
+import { createElectronHost } from '@/lib/desktopHost/electronHost'
+import { ELECTRON_IPC_CHANNELS } from '../../../electron/ipc/channels'
 import { useUIStore } from '@/stores/uiStore'
 import { THEME_PREFERENCES_STORAGE_KEY } from '@/theme/systemAppearance'
 import { ThemeSettings } from './ThemeSettings'
@@ -52,6 +55,53 @@ afterEach(() => {
 })
 
 describe('theme settings with the desktop runtime', () => {
+  it('opens the desktop editor without passing the local draft or changing its preview', async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined)
+    const original = window.desktopHost
+    window.desktopHost = createElectronHost({ invoke, subscribe: vi.fn() })
+    try {
+      render(page())
+      fireEvent.click(await screen.findByRole('button', { name: 'settings.themes.new' }))
+      fireEvent.change(screen.getByLabelText('settings.mcp.form.name'), { target: { value: 'Window-local' } })
+      click('trace.openWindow')
+      expect(invoke).toHaveBeenCalledExactlyOnceWith(ELECTRON_IPC_CHANNELS.themeOpenWindow, undefined)
+      expect(useThemeStore.getState().draft?.name).toBe('Window-local')
+      expect(root.dataset.customTheme).toBe('preview')
+    } finally {
+      window.desktopHost = original
+    }
+  })
+
+  it.each(['unmount', 'pagehide', 'escape', 'switch'])('releases a late studio session after %s', async reason => {
+    let finish!: (id: string) => void
+    vi.spyOn(useSideChatStore.getState(), 'open').mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const close = vi.spyOn(useSideChatStore.getState(), 'close').mockResolvedValue()
+    const view = render(page())
+    fireEvent.click(await screen.findByRole('button', { name: 'settings.themes.studio' }))
+    expect(screen.getByRole('status')).toHaveTextContent('common.loading')
+    if (reason === 'unmount') view.unmount()
+    if (reason === 'pagehide') fireEvent(window, new Event('pagehide'))
+    if (reason === 'escape') fireEvent.keyDown(document, { key: 'Escape' })
+    if (reason === 'switch') view.rerender(page('other'))
+    await act(async () => finish('side-late'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(close).toHaveBeenCalledExactlyOnceWith('side-late')
+  })
+
+  it('keeps the workshop open while previewing and releases it once on Escape', async () => {
+    vi.spyOn(useSideChatStore.getState(), 'open').mockResolvedValue('side-live')
+    const close = vi.spyOn(useSideChatStore.getState(), 'close').mockResolvedValue()
+    const view = render(page())
+    fireEvent.click(await screen.findByRole('button', { name: 'settings.themes.studio' }))
+    await screen.findByRole('dialog')
+    act(() => useThemeStore.getState().applyStudioPreview(manifest))
+    expect(screen.getByRole('dialog')).toBeVisible()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    view.unmount()
+    expect(close).toHaveBeenCalledExactlyOnceWith('side-live')
+  })
+
   it('imports from the file picker as an editable copy and keeps the active theme on a rejected file', async () => {
     vi.mocked(api.get).mockResolvedValueOnce(saved)
     render(page())
@@ -123,6 +173,7 @@ describe('theme settings with the desktop runtime', () => {
     click('common.undo')
     expect(root.dataset.theme).toBe('ink-blue')
     expect(screen.getByRole('button', { name: 'common.undo' })).toBeDisabled()
+    expect(root.dataset.customTheme).toBe('preview')
     click('settings.themes.redo')
     expect(root.dataset.theme).toBe('white')
     click('settings.themes.redo')

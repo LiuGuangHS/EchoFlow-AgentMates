@@ -1,13 +1,15 @@
 import { sessionService } from './sessionService.js'
 import { z } from 'zod/v4'
 import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
-import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
+import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, TeamPlanError, verifyPendingEndReceipt } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
 
 const identitySchema = z.object({
   sessionId: z.string().min(1), planId: z.string().min(1), incarnationId: z.string().min(1), expectedRevision: z.number().int().positive(),
 })
 export const teamPlanActionSchema = identitySchema.extend({ requestId: z.string().trim().min(1).max(256), feedback: z.string().optional() })
+export const teamRecoverySchema = identitySchema.extend({ requestId: z.string().trim().min(1).max(256) }).strict()
+const pendingEndSchema = teamPlanActionSchema.extend({ version: z.literal(1) }).strict()
 export const teamRuntimeActionSchema = identitySchema.extend({
   requestId: z.string().trim().min(1).max(256),
   controlRevision: z.number().int().nonnegative(),
@@ -51,11 +53,12 @@ const defaultRuntime: TeamPlanRuntimeAdapter = {
 
 /** Only trusted HTTP/UI actions call approve; model tools import the draft store only. */
 export class TeamPlanService {
+  private endings = new Set<string>()
   private launches = new Map<string, Promise<void>>()
   /** Approvals whose plan may already read `launching` before its launch is registered. */
   private approving = new Set<string>()
   constructor(private runtime: TeamPlanRuntimeAdapter = defaultRuntime) {}
-  hasActiveOperations(): boolean { return this.approving.size > 0 || this.launches.size > 0 }
+  hasActiveOperations(): boolean { return this.approving.size > 0 || this.launches.size > 0 || this.endings.size > 0 }
   async getForSession(sessionId: string): Promise<TeamPlanRecord | null> {
     const plan = await findTeamPlanForSession(sessionId)
     // A server restart lost ownership of an unfinished launch. Never silently replay it.
@@ -159,6 +162,53 @@ export class TeamPlanService {
       this.approving.delete(current.planId)
     }
   }
+  private async endInterrupted(teamName: string, input: TeamPlanAction): Promise<TeamPlanRecord> {
+    const parsed = teamPlanActionSchema.safeParse(input)
+    if (!parsed.success) throw new TeamPlanError('Invalid team plan action', 400)
+    const action = parsed.data
+    if (this.endings.has(action.incarnationId)) throw new TeamPlanError('Team cleanup is already in progress')
+    this.endings.add(action.incarnationId)
+    try {
+      let plan = await readTeamPlan(teamName)
+      if (!plan || plan.teamName !== teamName || plan.sessionId !== action.sessionId ||
+          plan.planId !== action.planId || plan.incarnationId !== action.incarnationId) {
+        throw new TeamPlanError('Team identity changed')
+      }
+      const replay = plan.state === 'cancelled' && plan.pendingEnd === undefined &&
+        plan.requestHistory?.some(item => item.requestId === action.requestId && item.operation === 'end' && item.state === 'cancelled')
+      if (plan.state !== 'interrupted' && !replay) throw new TeamPlanError('Only an interrupted team can be ended')
+      if (plan.approvedSnapshot?.requestId.trim() === action.requestId) {
+        throw new TeamPlanError('Team cleanup conflicts with an earlier approval')
+      }
+      if (plan.pendingEnd !== undefined) {
+        const pending = pendingEndSchema.safeParse(plan.pendingEnd).data
+        if (!pending || pending.sessionId !== action.sessionId || pending.planId !== action.planId ||
+            pending.incarnationId !== action.incarnationId || pending.requestId !== action.requestId ||
+            pending.expectedRevision !== action.expectedRevision || plan.revision !== action.expectedRevision + 1 ||
+            pending.feedback !== action.feedback) throw new TeamPlanError('Retry the original team cleanup request')
+        verifyPendingEndReceipt(plan, action)
+      } else {
+        const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
+          if (replay || current.state !== 'interrupted' || current.pendingEnd !== undefined ||
+              current.requestHistory?.some(item => item.operation === 'end')) {
+            throw new TeamPlanError('Team cleanup state changed')
+          }
+          return { ...current, pendingEnd: { ...action, version: 1 } }
+        }, { operation: 'end', requestId: action.requestId, feedback: action.feedback })
+        if (!result.committed) {
+          if (replay && result.plan.state === 'cancelled') return result.plan
+          throw new TeamPlanError('Team cleanup request already recorded')
+        }
+        plan = result.plan
+      }
+      if (!await this.runtime.end?.(plan)) throw new TeamPlanError('Team cleanup was not confirmed')
+      const cancelled: TeamPlanRecord = { ...plan, state: 'cancelled', pendingEnd: undefined, feedback: action.feedback }
+      await this.runtime.notifyLeader?.(cancelled, 'ended').catch(() => {})
+      return cancelled
+    } finally {
+      this.endings.delete(action.incarnationId)
+    }
+  }
   /**
    * `cancel` ends a team no member joined (a plan under review, or a launch that
    * failed before any member started) together with its plan; `end` ends an
@@ -166,6 +216,7 @@ export class TeamPlanService {
    * would still read as a team in progress.
    */
   async action(teamName: string, kind: 'return' | 'cancel' | 'retry' | 'end', action: TeamPlanAction): Promise<TeamPlanRecord> {
+    if (kind === 'end') return this.endInterrupted(teamName, action)
     const request = { requestId: action.requestId, operation: kind, feedback: action.feedback }
     if (kind === 'retry') {
       const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
@@ -177,7 +228,7 @@ export class TeamPlanService {
     const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
       if (kind === 'return' && current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
       if (kind === 'cancel' && current.state === 'running') throw new TeamPlanError('Use the running team stop control')
-      if (kind === 'end' && current.state !== 'interrupted') throw new TeamPlanError('Only an interrupted team can be ended')
+      if (current.pendingEnd !== undefined) throw new TeamPlanError('Team cleanup is pending')
       return { ...current, state: kind === 'return' ? 'draft' : 'cancelled', feedback: action.feedback }
     }, request)
     if (!result.committed) return result.plan
@@ -187,17 +238,13 @@ export class TeamPlanService {
       await this.runtime.stop(plan.planId)
       if (await this.runtime.end?.(plan, { unlessStarted: true })) notice = 'removed'
     }
-    if (kind === 'end') {
-      await this.runtime.end?.(plan)
-      notice = 'ended'
-    }
     try {
       await this.runtime.notifyLeader?.(plan, notice)
     } catch (error) {
       // The control transition already committed. Preserve the delivery failure
       // on the durable draft instead of inviting a duplicate control action; a
       // removed team has no record left to keep it on.
-      if (notice === 'removed' || notice === 'ended') return plan
+      if (notice === 'removed') return plan
       return mutateTeamPlan(teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError: error instanceof Error ? error.message : String(error) }))
     }
     return plan

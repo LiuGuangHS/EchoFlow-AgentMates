@@ -1,7 +1,7 @@
 ---
 title: Connect a model
 nav_title: Connect a model
-description: Connect a model to EchoFlow AgentMates through EchoFlow SiHub, official Claude/ChatGPT/Grok sign-in, a third-party API key, LM Studio or Ollama, or the local Magpie gateway.
+description: Connect official accounts, EchoFlow SiHub, OpenRouter and other APIs or local models, select a model and configure auto-compaction.
 order: 2
 ---
 
@@ -60,11 +60,12 @@ After sign-in, **OAuth model mapping** appears under the default card. Choose th
 
 With an API key in hand, this is the fastest route. Click **Add Model**, pick something under **Preset**, and the base URL and default models are filled in for you — all you supply is the key.
 
-The built-in presets, as they appear in the dialog:
+The presets available in your version appear under **Add Model**.
 
 - **EchoFlow SiHub** — the access service above, also available here with a direct key.
 - **DeepSeek** · **Zhipu GLM** · **Kimi** · **MiniMax** — model vendors; the base URLs point at each one's Anthropic-compatible endpoint.
-- **OpenCode Go** — an aggregator for GLM, DeepSeek, Kimi, Grok, Gemini, and more.
+- **OpenCode Go** — an aggregator for models from several vendors.
+- **OpenRouter** — select this preset manually and use your own OpenRouter API key.
 - **LM Studio** · **Ollama** — local models; see the next section.
 - **Custom API** — anything not listed above.
 
@@ -72,7 +73,15 @@ When a preset has a signup page for API keys, a "Get API Key" button appears und
 
 Prefilled model IDs are a starting point. To choose another, enter the base URL and key, then click **Fetch models** beside Model Mapping and pick from the live upstream list. If the provider publishes no model list endpoint, enter the exact ID from its console.
 
-Aggregators such as OpenCode Go choose the protocol from the model ID prefix, so the preset fixes **API Format**. Reaching a non-Anthropic vendor through it can hit differences in tool calling, thinking, or parameter shape. On a 400, check **Disable experimental beta headers** first, then try another model.
+OpenCode Go chooses the protocol from the model ID prefix, so its preset fixes **API Format**. If a request fails with HTTP 400 due to tool or reasoning parameters, try **Disable experimental beta headers** before switching models.
+
+### Use OpenRouter
+
+:::steps
+1. Open **Settings → Model Settings → Add Model** and choose **OpenRouter**. Keep the preset base URL `https://openrouter.ai/api` and Anthropic Messages format.
+2. Click **Get API Key** and enter a separate key issued by OpenRouter. Use **Fetch models** to select an available model or enter its full ID, keeping the vendor prefix such as `anthropic/`.
+3. Test the connection and add the configuration. Click **Set default** separately if you want new sessions to use it. You can keep using existing custom configurations.
+:::
 
 ## Local models
 
@@ -114,7 +123,7 @@ How the Magpie address is resolved:
 
 **Base URL** (required) — the provider's API root, not its marketing site. Presets get this right. When entering it yourself, watch for duplicated path segments: if the URL already ends in `/anthropic`, don't also append `/v1/messages`.
 
-**API Key** (required except for local models) — copied from the provider's console. Watch for leading or trailing whitespace when pasting. The key stays on your machine. Configurations created from an EchoFlow SiHub token show only a masked preview.
+**API Key** (required except for local models) — Copy it from the provider's console and check for extra spaces. The key authenticates requests to the configured endpoint. Manually [syncing a third-party provider to a remote host](../desktop/remote-hosts.md) also transfers the selected configuration's key. EchoFlow SiHub token configurations show only a masked preview.
 
 **Model Mapping** — five slots, each taking a **model ID**, not a product name:
 
@@ -169,11 +178,22 @@ Back in the model configuration list, on the entry you just created:
 
 :::steps
 1. Click "Test". Anthropic-native providers run one step, "① Connectivity"; OpenAI formats add "② Proxy pipeline". Both must pass.
-2. Click "Set default" so new sessions use it.
+2. Click **Set default** if you want new sessions to use it.
 3. Multiple configurations can be dragged to reorder. Order only affects how the list is displayed.
 :::
 
-Then start a new session and **pick the specific model from the model selector at the bottom right of the composer** — that list reflects what the active configuration actually offers. The control next to it sets reasoning effort; leave it at the default if you're unsure.
+Start a session and open the model picker at the bottom right of the composer. Search by name and check the source, capabilities and reasons a model is unavailable. Use ↑ / ↓ to move between available options, Home / End to jump to the first or last, Enter to select and Esc to close. Finish composing text in your input method first. The adjacent control sets reasoning effort.
+
+## Auto-compaction and truncated responses
+
+On desktop versions with these options, open **Settings → General → Agent preferences**.
+
+- **Auto-compaction threshold (%)** accepts whole numbers from 1 to 100. For example, `80` targets 80% of the current model's usable context after reserving space for the summary. A safety margin may trigger compaction earlier. A valid `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` takes precedence. Clear the field and save to restore the default threshold.
+- **Retry truncated responses** offers Auto, On and Off. When a reply reaches its output limit, supported models can retry once with a higher limit. This may increase usage. The setting applies to individual replies independently of context compaction.
+
+## Usage and quotas
+
+Open session usage details to see the last turn's time to first output and generation speed. Activity estimates costs locally using known prices, including separate estimates for standard and fast modes on Fable 5.2. An unknown price leaves a gap in the estimate and should never be counted as free. For supported accounts, **Provider quota** shows data returned by the provider. Check the provider's bill for actual charges.
 
 :::tip
 A passing test isn't a guarantee. It proves the endpoint is reachable and the credentials work — not that the model can sustain tool calls and long context. The real check is asking for a task that edits a file, and seeing whether it actually does.

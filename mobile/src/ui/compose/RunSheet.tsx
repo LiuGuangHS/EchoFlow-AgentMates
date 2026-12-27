@@ -6,6 +6,7 @@ import { Button, Callout, Footnote, Icon, InlineError, Segmented, Spinner, useCo
 import { Glyph } from './glyphs'
 import { EffortSlider } from './EffortSlider'
 import type { ApiClient } from '../../core/client'
+import { phoneId } from '../../core/localRuntime'
 import type { ClientMessage, PermissionMode, RuntimeConfig } from '../../core/types'
 import type { AntigravityView } from '../../core/chatRuntime'
 import { currentModelEfforts, effortUnavailableReason } from '../../core/runtimeCatalog'
@@ -282,6 +283,10 @@ export function RunSheet({
   const effortWaiting =
     !!runtime && (choice.loading || (!choice.catalogReady && !choice.error && choice.source?.auth === 'ready'))
   const effortValue = runtime?.effortLevel ?? current?.defaultEffort
+  const modelLabel = modelRowLabel({
+    source: choice.source?.name,
+    model: choice.model?.name ?? runtime?.modelId ?? (client?.host?.id === phoneId ? '本机默认模型' : undefined),
+  })
 
   return (
     <DetentSheet
@@ -313,7 +318,7 @@ export function RunSheet({
       <Section title="模型">
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`模型：${modelRowLabel({ source: choice.source?.name, model: choice.model?.name ?? runtime?.modelId })}`}
+          accessibilityLabel={`模型：${modelLabel}`}
           accessibilityState={{ disabled: !!reasons.runtime || !client }}
           disabled={!!reasons.runtime || !client}
           onPress={() => setModelOpen(true)}
@@ -330,7 +335,7 @@ export function RunSheet({
         >
           <Icon name="cpu" size={20} color={colors.ink2} />
           <Text numberOfLines={1} style={{ flex: 1, fontSize: 16, color: colors.ink }}>
-            {modelRowLabel({ source: choice.source?.name, model: choice.model?.name ?? runtime?.modelId })}
+            {modelLabel}
           </Text>
           <Icon name="chevron-right" size={16} color={colors.chevron} strokeWidth={2.2} />
         </Pressable>

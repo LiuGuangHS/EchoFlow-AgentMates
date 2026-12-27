@@ -37,14 +37,16 @@ export function watchNetwork(
   let pending: unknown
   const changed = (state: NetworkSnapshot) => {
     // 断网时探也探不通；等网络回来那一次再探。
-    if (state.isConnected === false) return
     timers.clear(pending)
+    pending = undefined
+    if (state.isConnected === false) return
     pending = timers.set(() => {
       pending = undefined
       onChange()
     }, NETWORK_SETTLE_MS)
   }
   const subscription = subscribe((state) => {
+    if (stopped) return
     const next = { type: state.type, isConnected: state.isConnected }
     const before = previous
     previous = next

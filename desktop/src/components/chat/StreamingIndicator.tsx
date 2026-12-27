@@ -6,6 +6,7 @@ import { useChatStore } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { formatTokenCount } from '../../lib/formatTokenCount'
+import { formatTtft, formatTokensPerSecond, liveGenerationSpeed } from '@/lib/sessionUsageMetrics'
 import { formatDurationSeconds } from '../../lib/backgroundTasks'
 
 function translateServerVerb(
@@ -53,10 +54,10 @@ function formatErrorType(errorType: string | undefined): string | null {
     .trim()
 }
 
-export function StreamingIndicator() {
+export function StreamingIndicator({ sessionId }: { sessionId?: string | null }) {
   const t = useTranslation()
   const [now, setNow] = useState(() => Date.now())
-  const activeTabId = useTabStore((s) => s.activeTabId)
+  const activeTabId = useTabStore((s) => sessionId ?? s.activeTabId)
   const sessionState = useChatStore((s) => activeTabId ? s.sessions[activeTabId] : undefined)
   const chatState = sessionState?.isPreparingTurn
     ? 'thinking'
@@ -67,6 +68,8 @@ export function StreamingIndicator() {
   const elapsedSeconds = sessionState?.elapsedSeconds ?? 0
   // chars ÷ 4 estimates output tokens for this turn, mirroring the CLI spinner.
   const streamingTokens = Math.round((sessionState?.streamingResponseChars ?? 0) / 4)
+  const sample = chatState === 'streaming' || chatState === 'thinking' ? sessionState?.liveGeneration : undefined
+  const speed = sample ? liveGenerationSpeed(sample, sessionState?.streamingResponseChars ?? 0, Date.now()) : null
 
   useEffect(() => {
     if (!apiRetry) return undefined
@@ -179,7 +182,7 @@ export function StreamingIndicator() {
         aria-live="polite"
         // Bare line, not a pill: it sits at the end of the live turn, and a
         // bordered chip here would read as a second, competing status object.
-        className="flex h-7 w-fit max-w-full items-center gap-2 text-[13px] text-[var(--color-text-secondary)]"
+        className="flex min-h-7 w-fit max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-[var(--color-text-secondary)]"
       >
         {/* The ring a running tool row spins, in the running colour: the
             turn is working, and it says so the way the rest of the timeline
@@ -201,6 +204,16 @@ export function StreamingIndicator() {
               ↓ {t('common.tokens', { count: formatTokenCount(streamingTokens) })}
             </span>
           </>
+        )}
+        {sample?.firstAt !== undefined && (
+          <span className={STATUS_META_CLASS} data-testid="live-ttft">
+            {t('contextIndicator.liveTtft')} {formatTtft(sample.firstAt - sample.startedAt)}
+          </span>
+        )}
+        {speed !== null && (
+          <span className={STATUS_META_CLASS} data-testid="live-speed">
+            ≈{formatTokensPerSecond(speed)} {t('contextIndicator.sessionSpeedUnit')}
+          </span>
         )}
       </div>
     </>

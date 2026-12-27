@@ -88,9 +88,9 @@ export async function selectNativeFileAttachments(): Promise<ComposerAttachment[
   }
 }
 
-export async function filesToComposerAttachments(files: FileList | File[]): Promise<ComposerAttachment[]> {
+export async function filesToComposerAttachments(files: FileList | File[], inline = false): Promise<ComposerAttachment[]> {
   const entries = Array.from(files)
-  const attachments = await Promise.all(entries.map(fileToComposerAttachment))
+  const attachments = await Promise.all(entries.map(file => fileToComposerAttachment(file, inline)))
   return attachments.filter((attachment): attachment is ComposerAttachment => !!attachment)
 }
 
@@ -105,8 +105,8 @@ function getNativeFilePath(file: File): string | undefined {
   return path.length > 0 ? path : undefined
 }
 
-async function fileToComposerAttachment(file: File): Promise<ComposerAttachment | null> {
-  const nativePath = isDesktopRuntime() ? getNativeFilePath(file) : undefined
+async function fileToComposerAttachment(file: File, inline: boolean): Promise<ComposerAttachment | null> {
+  const nativePath = !inline && isDesktopRuntime() ? getNativeFilePath(file) : undefined
   if (nativePath) {
     return pathToComposerAttachment(nativePath)
   }

@@ -162,6 +162,7 @@ export function runtimeTurnOutput(
         usageChanged ||= Boolean(event.cost || (event.contextUsed !== undefined && event.contextSize))
         break
       case 'turn.completed':
+        usageChanged ||= Boolean(event.sessionUsage)
         reason = event.reason
         timing = event.timing
         usageChanged ||= Boolean(event.sessionUsage)

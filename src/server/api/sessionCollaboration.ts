@@ -30,7 +30,11 @@ const delegationEntrySchema = z.strictObject({
 }).refine(value => !value.runtime || (value.model === undefined && value.providerId === undefined), 'Use runtime or legacy model/providerId, not both')
 const delegationSchema = z.strictObject({ requestId: identifier, sessions: z.array(delegationEntrySchema).min(1).max(8) })
 const revisionSchema = z.strictObject({ expectedRevision: z.number().int().nonnegative() })
-const updateSchema = revisionSchema.extend({ selections: z.array(z.strictObject({ id: identifier, runtime: runtimeSchema })).min(1).max(8) })
+const updateSchema = revisionSchema.extend({ selections: z.array(z.strictObject({
+  id: identifier, runtime: runtimeSchema,
+  worktreePath: z.string().min(1).max(4096).nullable().optional(),
+  worktreeRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).refine(item => !item.worktreeRevision || !!item.worktreePath, 'Choose a worktree for this revision')).min(1).max(8) })
 const changeSchema = z.strictObject({
   requestId: identifier, mode: z.enum(['after_turn', 'immediate']).optional(), resume: z.boolean().optional(),
   selections: z.array(z.strictObject({ sessionId: identifier, runtime: runtimeSchema })).min(1).max(8),
@@ -90,6 +94,9 @@ export async function handleSessionCollaborationUiApi(req: Request, url: URL, se
     if (!parts.length && req.method === 'GET') return Response.json(await service.candidates(url.searchParams.get('query') || undefined, req.signal))
     const sessionId = parts[0]
     if (!sessionId) throw ApiError.notFound('Session id required')
+    if (parts.length === 2 && parts[1] === 'worktrees' && req.method === 'GET') {
+      return Response.json({ worktrees: await service.listWorktrees(sessionId, url.searchParams.get('batchId') ?? undefined) })
+    }
     if (parts.length === 2 && parts[1] === 'delegation' && req.method === 'GET') {
       const [batches, models, changes, status, sessions] = await Promise.all([service.listBatches(sessionId), service.getModels(), service.listModelChanges(sessionId), service.groupStatus(sessionId), service.getMemberRuntimes(sessionId)])
       return Response.json({ batches, models, changes, status, sessions })

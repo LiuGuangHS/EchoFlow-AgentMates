@@ -8,7 +8,7 @@ import { getClaudeConfigHomeDir } from '../envUtils.js'
 import { getCwd } from '../cwd.js'
 import { registerCleanup } from '../cleanupRegistry.js'
 import { isComputerUseEnabledForDispatch } from './skillGate.js'
-import { resolveAgentDesktopBinary, type AgentDesktopBinaryOptions } from './agentDesktopBinary.js'
+import { resolveAgentDesktopBinary, resolveStatusBinary, type AgentDesktopBinaryOptions } from './agentDesktopBinary.js'
 import { AgentDesktopInputError, agentDesktopAction, isAgentDesktopHelp, prepareAgentDesktopArguments, validateAgentDesktopInput } from './agentDesktopArguments.js'
 import { AgentDesktopProcessError, runAgentDesktopProcess, type AgentDesktopRunner } from './agentDesktopProcess.js'
 import {
@@ -130,12 +130,15 @@ async function rawCommand(
   })
 }
 
-export async function getAgentDesktopStatus(options: AgentDesktopBackendOptions = {}): Promise<AgentDesktopStatus> {
-  const binaryPath = await resolveAgentDesktopBinary(options)
-  if (!binaryPath) return { available: false, binaryPath: null, reason: 'binary_missing' }
+export async function getAgentDesktopStatus(options: AgentDesktopBackendOptions = {}, signal?: AbortSignal): Promise<AgentDesktopStatus> {
+  let binaryPath: string | null = null
   try {
+    binaryPath = await resolveStatusBinary(options, signal)
+    signal?.throwIfAborted()
+    if (!binaryPath) return { available: false, binaryPath: null, reason: 'binary_missing' }
     const args = isWindows(options) ? ['status', checkSessionStorage] : ['status']
-    const result = await rawCommand({ ...options, timeoutMs: options.timeoutMs ?? 10_000 }, binaryPath, args)
+    const result = await rawCommand({ ...options, timeoutMs: options.timeoutMs ?? 10_000 }, binaryPath, args, signal)
+    signal?.throwIfAborted()
     const envelope = parseAgentDesktopProcessEnvelope(result, 'status')
     if (!envelope.ok || result.exitCode !== 0) {
       const message = envelope.error?.message
@@ -162,6 +165,7 @@ export async function getAgentDesktopStatus(options: AgentDesktopBackendOptions 
     }
     return { available: true, binaryPath, reason: null, detail }
   } catch (error) {
+    if (signal?.aborted) return { available: false, binaryPath, reason: 'aborted' }
     return { available: false, binaryPath, reason: error instanceof AgentDesktopProcessError ? error.reason : 'invalid_response', detail: error instanceof Error ? error.message : String(error) }
   }
 }

@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * QQ Adapter for EchoFlow AgentMates Desktop
@@ -254,6 +255,7 @@ bot.on('message', async (_ctx, message) => {
   })
 })
 
+bot.on('ready', () => reportChannelState('online'))
 bot.on('ready', () => console.log('[QQ] Gateway ready, bot is running!'))
 bot.on('resumed', () => console.log('[QQ] Gateway session resumed'))
 bot.on('error', (err: Error) => console.error('[QQ] Connection error:', err.message))

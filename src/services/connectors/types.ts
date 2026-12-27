@@ -3,7 +3,7 @@ export type ConnectorId = string
 export type ConnectorCategory = 'office' | 'development' | 'search' | 'maps' | 'data' | 'design' | 'productivity' | 'finance' | 'legal'
 export type ConnectorAction = 'prepare' | 'authenticate' | 'check' | 'cancel' | 'deactivate' | 'remove' | 'set-tool' | 'revoke'
 export type ConnectorAuthMode = 'none' | 'oauth' | 'api-key'
-export type CustomConnector = { name: string; endpoint: string; transport: 'http' | 'sse' }
+export type CustomConnector = { name: string; endpoint: string; transport: 'http' | 'sse' | 'json' }
 export type ConnectorStatus = 'not-installed' | 'preparing' | 'needs-auth' | 'authorizing' | 'configured' | 'ready' | 'disabled' | 'error'
 
 export type ConnectorDefinition = {
@@ -98,7 +98,7 @@ export type RemoteConnectorRecipe = {
   pluginId: string
   version: string
   endpoint: string
-  transport: 'http' | 'sse'
+  transport: CustomConnector['transport']
   auth: { type: 'none' } | { type: 'oauth', clientId?: string } | { type: 'api-key', in: 'header' | 'query', name: string, prefix?: string }
 }
 

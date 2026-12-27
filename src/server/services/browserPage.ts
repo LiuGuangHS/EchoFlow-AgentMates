@@ -1,3 +1,6 @@
+export const browserIds = ['chrome', 'edge', 'chromium'] as const
+export type SystemBrowserId = typeof browserIds[number]
+
 /** Browser operations shared by the Electron guest and a private Chromium pipe. */
 export type BrowserOwner = Readonly<{
   hostId: string

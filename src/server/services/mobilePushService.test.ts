@@ -28,6 +28,58 @@ test('configuration absence is normal unavailability and never records successfu
 
 const expoToken = 'ExponentPushToken[fixture-device-a]'
 const pullToken = 'p'.repeat(43)
+
+test('address retries stop on expiry, revocation or three failed attempts', async () => {
+  const host = fixture()
+  const owner = { remoteDeviceId: 'phone' }
+  const send = host.transport.send
+  host.transport.send = async delivery => {
+    await send(delivery)
+    throw new Error('offline')
+  }
+  const notify = (url: string) => host.service.notifyHostAddress(url, () => 'b'.repeat(64))
+  host.service.register(input(), owner)
+  await notify('https://sleep.test')
+  host.advance(300_000)
+  await notify('https://sleep.test')
+  expect(host.sent).toHaveLength(1)
+  for (let attempt = 0; attempt < 4; attempt++) await notify('https://offline.test')
+  expect(host.sent).toHaveLength(4)
+  await notify('https://revoked.test')
+  host.revoke()
+  await notify('https://revoked.test')
+  expect(host.sent).toHaveLength(5)
+})
+
+test('address changes retry only failed remote notifications and discard superseded retries', async () => {
+  const host = fixture()
+  const owner = { remoteDeviceId: 'phone' }
+  const resolve = (id: string) => id === 'phone' ? 'a'.repeat(64) : undefined
+  host.service.register(input(), {})
+  host.service.register(input(), { remoteDeviceId: 'other' })
+  host.service.register(input({ kind: 'liveActivity', sessionId: 'session', activityId: 'activity' }), owner)
+  host.service.register(input(), owner)
+  host.service.register(input({ platform: 'android', provider: 'expo', token: expoToken }), owner)
+  const send = host.transport.send
+  host.transport.send = async delivery => {
+    await send(delivery)
+    if (delivery.provider === 'expo') throw new Error('offline')
+    return 'sent'
+  }
+  const notify = (url = 'https://first.test') => host.service.notifyHostAddress(url, resolve)
+  await notify()
+  await notify()
+  expect(host.sent.map(item => item.provider)).toEqual([undefined, 'expo', 'expo'])
+  expect(host.sent[0]?.payload.eventType).toBe('host_address')
+  host.transport.send = send
+  await notify('https://second.test')
+  await notify('https://second.test')
+  expect(host.sent).toHaveLength(5)
+  host.revoke()
+  await notify('https://third.test')
+  expect(host.sent).toHaveLength(5)
+})
+
 function relayFixture() {
   const directory = mkdtempSync(path.join(tmpdir(), 'mobile-push-relay-'))
   let activities: MobileActivity[] = [], remoteActive = true

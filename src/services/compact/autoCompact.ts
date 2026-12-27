@@ -13,6 +13,7 @@ import type { CacheSafeParams } from '../../utils/forkedAgent.js'
 import { logError } from '../../utils/log.js'
 import { findLastCompactBoundaryIndex } from '../../utils/messages.js'
 import { roughContextTokenCountEstimation } from '../../services/tokenEstimation.js'
+import { getSettingsForSource } from '../../utils/settings/settings.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import { getToolSchemaCache } from '../../utils/toolSchemaCache.js'
 import {
@@ -157,19 +158,14 @@ export function getAutoCompactThreshold(model: string): number {
   )
   const autocompactThreshold = effectiveContextWindow - autoCompactBuffer
 
-  // Override for easier testing of autocompact
-  const envPercent = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
-  if (envPercent) {
-    const parsed = parseFloat(envPercent)
-    if (!isNaN(parsed) && parsed > 0 && parsed <= 100) {
-      const percentageThreshold = Math.floor(
-        effectiveContextWindow * (parsed / 100),
-      )
-      return Math.min(percentageThreshold, autocompactThreshold)
-    }
-  }
+  const override = Number(process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE)
+  const percent = override > 0 && override <= 100
+    ? override
+    : getSettingsForSource('userSettings')?.autoCompactPercent
+  if (percent == null) return autocompactThreshold
 
-  return autocompactThreshold
+  const target = Math.floor(effectiveContextWindow * percent / 100)
+  return Math.min(Math.max(1, target), autocompactThreshold)
 }
 
 export function calculateTokenWarningState(

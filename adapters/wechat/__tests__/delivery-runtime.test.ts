@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, expect, it, spyOn } from 'bun:test'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { enqueue } from '../../common/chat-queue.js'
 import { createDecipheriv } from 'node:crypto'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
+import { textItems } from '../delivery.js'
+import { makeWav } from '../../../src/server/services/voice/__tests__/fakeProvider.js'
+import { runMediaTool } from '../media-tools.js'
 
 const chat = 'fixture-user'
 const base = 'https://wechat.fixture.invalid'
@@ -23,6 +26,7 @@ let savedEnv: Map<string, string | undefined>
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'wechat-approval-'))
   const env = {
+    PATH: home,
     HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: home,
     ADAPTER_DEFAULT_PROJECT_DIR: home, ADAPTER_ALLOWED_PROJECT_ROOTS: home, ADAPTER_SERVER_URL: 'ws://fixture.invalid',
     WECHAT_ACCOUNT_ID: 'fixture-account', WECHAT_BOT_TOKEN: 'fixture-token', WECHAT_BASE_URL: base,
@@ -33,6 +37,8 @@ beforeEach(async () => {
   await writeFile(join(home, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: [chat] } }))
   globalThis.fetch = (async (input, init) => {
     const url = String(input)
+    if (url.startsWith('https://novac2c.cdn.weixin.qq.com/c2c/download?')) return new Response('movie')
+    if (url === 'http://fixture.invalid/api/voice/transcribe') return Response.json({ text: '转写样本' })
     if (url === 'http://fixture.invalid/api/sessions/power-activity-lease') return Response.json({ ok: true })
     if (url === base + '/ilink/bot/getuploadurl') {
       uploadRequests.push(JSON.parse(String(init?.body)))
@@ -85,6 +91,23 @@ async function restart(account = 'fixture-account') {
   runtime = await import(`../runtime.ts?fixture=${encodeURIComponent(home)}-${sequence++}`)
 }
 
+it.each([
+  [3498, '🙂🙂', [3500, 2]],
+  [3499, '🙂🙂𠮷', [3499, 6]],
+  [3500, '. tail', [3500, 6]],
+] as const)('preserves WeChat text items after a prefix of %i characters', (length, suffix, sizes) => {
+  const text = 'a'.repeat(length) + suffix
+  const payloads = textItems(text).map(item => item.payload)
+  const chunks = payloads.map(payload => {
+    if (payload?.kind !== 'text') throw new Error('Expected text payload')
+    return payload.text
+  })
+
+  expect(chunks.map(chunk => chunk.length)).toEqual([...sizes])
+  expect(chunks.map(chunk => Buffer.from(chunk).toString()).join('')).toBe(text)
+  expect(textItems(text).map(item => item.payload)).toEqual(payloads)
+})
+
 it('preserves approval outcomes through a restart and never replays an uncertain chunk', async () => {
   replies.push(Response.json({ ret: 0 }), Response.json({ ret: 42 }))
   await expect(runtime.handleServerMessage(chat, longRequest)).rejects.toThrow('returned 42')
@@ -134,6 +157,324 @@ it('does not send approval data to a different WeChat account or leave typing ru
     expect(typing).not.toHaveBeenCalled()
   } finally { open.mockRestore(); send.mockRestore(); typing.mockRestore() }
 })
+
+it('sends only files in the bound project and never reveals the requested path in errors', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'test doc.pdf'), 'contents')
+  await symlink(join(home, 'test doc.pdf'), join(home, 'link.pdf'))
+  for (const [source, reason] of [['link.pdf', '链接'], ['missing.pdf', '不存在'], ['../other.pdf', '项目'], ['.env', '隐藏']]) {
+    expect(await command('/send ' + source)).toContain(reason)
+  }
+  expect(uploads).toHaveLength(0)
+  await command('/send test doc.pdf')
+  await waitForTransfer()
+  expect(uploads).toHaveLength(1)
+  expect(JSON.stringify(attempts)).not.toContain(home)
+  expect(await command('/delivery')).toContain('已确认 1')
+})
+
+it('aborts a held file upload and does not deliver late bytes after cancellation', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'cancel.pdf'), 'contents')
+  const transport = globalThis.fetch
+  const started = Promise.withResolvers<AbortSignal>()
+  const late = Promise.withResolvers<Response>()
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/getuploadurl')) {
+      started.resolve(init!.signal!)
+      return late.promise
+    }
+    return transport(input, init)
+  }) as typeof fetch
+  try {
+    await command('/send cancel.pdf')
+    const signal = await started.promise
+    const status = await command('/delivery')
+    expect(status).toContain('正在获取上传凭证')
+    expect(status).not.toContain('可补发')
+    expect(await command('/retry')).toContain('正在发送文件')
+    expect(await command('/cancel')).toContain('已停止')
+    expect(signal.aborted).toBe(true)
+    late.resolve(Response.json({ ret: 0, upload_param: 'late' }))
+    await Bun.sleep(20)
+    expect(uploads).toHaveLength(0)
+    expect(await command('/delivery')).toContain('可补发')
+    await restart()
+    expect(await command('/delivery')).toContain('已取消')
+    await writeFile(join(home, 'cancel.pdf'), 'changed')
+    expect(await command('/retry')).toContain('已改变')
+    expect(uploads).toHaveLength(0)
+  } finally {
+    late.resolve(Response.json({ ret: 1 }))
+    globalThis.fetch = transport
+  }
+})
+
+it('isolates an old upload across a binding change and a concurrent send', async () => {
+  runtime.sessionStore.set(chat, 'old', home)
+  await writeFile(join(home, 'old.pdf'), 'first')
+  await writeFile(join(home, 'new.pdf'), 'second')
+  const transport = globalThis.fetch
+  const pending = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()]
+  const signals: AbortSignal[] = []
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/c2c/upload?')) {
+      const request = pending[signals.length]!
+      signals.push(init!.signal!)
+      return request.promise
+    }
+    return transport(input, init)
+  }) as typeof fetch
+  try {
+    await command('/send old.pdf')
+    await eventually(() => signals.length === 1)
+    const old = await command('/delivery')
+    expect(old).toContain('正在上传 5 字节')
+    expect(await command('/send new.pdf')).toContain('正在发送文件')
+    runtime.clearTransientChatState(chat)
+    runtime.sessionStore.set(chat, 'new', home)
+    expect(signals[0]?.aborted).toBe(true)
+    expect(await command('/delivery')).toContain('暂无')
+    await command('/send new.pdf')
+    await eventually(() => signals.length === 2)
+    pending[0]!.resolve(new Response(null, { headers: { 'x-encrypted-param': 'late' } }))
+    await Bun.sleep(10)
+    expect(await command('/delivery')).toContain('正在上传 6 字节')
+    expect(await command('/delivery ' + old.split('\n')[0]!.split(' ')[1])).toContain('暂无')
+    pending[1]!.resolve(new Response(null, { headers: { 'x-encrypted-param': 'fresh' } }))
+    await eventually(() => JSON.stringify(attempts).includes('已确认 1'))
+    expect(JSON.stringify(attempts)).not.toContain('old.pdf')
+    expect(JSON.stringify(attempts)).toContain('new.pdf')
+  } finally {
+    for (const request of pending) request.resolve(new Response(null, { status: 503 }))
+    globalThis.fetch = transport
+  }
+})
+
+it.skipIf(process.platform === 'win32')('queries and cancels a running transcoder before requesting a ticket', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'audio.wav'), 'fixture')
+  await executable('ffmpeg', 'echo started > "$PATH/started"\nexec /bin/sleep 3')
+  await command('/transcode audio.wav')
+  for (let count = 0; count < 100 && !(await readdir(home)).includes('started'); count++) await Bun.sleep(10)
+  expect(await readdir(home)).toContain('started')
+  expect(await command('/delivery')).toContain('正在转码')
+  await command('/cancel')
+  expect(await command('/delivery')).toContain('已取消')
+  expect(uploadRequests).toHaveLength(0)
+})
+
+it('reports upload and receipt stages and locks a cancelled submission', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'audio.wav'), 'fixture')
+  const transport = globalThis.fetch
+  const stage = Promise.withResolvers<Response>()
+  const receipt = Promise.withResolvers<Response>()
+  let uploading = false
+  let submitted = false
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/c2c/upload?')) {
+      uploading = true
+      return stage.promise
+    }
+    if (String(input).endsWith('/sendmessage') && JSON.parse(String(init?.body)).msg.item_list[0].type !== 1) {
+      submitted = true
+      return receipt.promise
+    }
+    return transport(input, init)
+  }) as typeof fetch
+  try {
+    await command('/transcode audio.wav')
+    await eventually(() => uploading)
+    const status = await command('/channel')
+    expect(status).toContain('正在上传 7 字节')
+    expect(status).not.toContain('%')
+    const id = /微信投递批次 (\S+)/.exec(status)![1]
+    await runtime.handleServerMessage(chat, request)
+    expect(await command('/delivery')).toContain('正在上传')
+    stage.resolve(new Response(null, { headers: { 'x-encrypted-param': 'handle' } }))
+    await eventually(() => submitted)
+    expect(await command('/delivery ' + id)).toContain('等待投递回执')
+    await command('/cancel')
+    receipt.resolve(Response.json({ ret: 0 }))
+    expect(await command('/retry ' + id)).toContain('未知 1')
+    expect(await command('/delivery ' + id)).toContain('已取消')
+    expect(uploadRequests).toHaveLength(1)
+  } finally {
+    stage.resolve(new Response(null, { status: 503 }))
+    receipt.resolve(Response.json({ ret: 0 }))
+    globalThis.fetch = transport
+  }
+})
+
+it.each(['ticket', 'upload', 'timeout', 'rejected', 'unknown'] as const)('sanitizes and retains %s failures across restart', async failure => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'private.pdf'), 'fixture')
+  const transport = globalThis.fetch
+  const secret = join(home, 'private.pdf')
+  globalThis.fetch = (async (input, init) => {
+    if (failure === 'ticket' && String(input).endsWith('/getuploadurl')) return Response.json({ ret: 42, errmsg: secret })
+    if (failure === 'upload' && String(input).includes('/c2c/upload?')) throw Error(secret)
+    if (failure === 'timeout' && String(input).includes('/c2c/upload?')) throw new DOMException(secret, 'TimeoutError')
+    return transport(input, init)
+  }) as typeof fetch
+  if (failure === 'rejected' || failure === 'unknown') {
+    replies.push(Response.json({ ret: 0 }), failure === 'unknown' ? Error(secret) : Response.json({ ret: 42, errmsg: secret }))
+  }
+  await command('/send private.pdf')
+  await waitForTransfer()
+  globalThis.fetch = transport
+  await restart()
+  const status = await command('/delivery')
+  expect(status).toContain({
+    ticket: '获取上传凭证失败', upload: '文件上传失败', timeout: '文件发送超时',
+    rejected: '微信拒绝投递', unknown: '投递回执未确认',
+  }[failure])
+  expect(JSON.stringify(attempts)).not.toContain(home)
+  if (failure === 'unknown') {
+    expect(await command('/retry')).toContain('未知 1')
+  } else {
+    await command('/retry')
+    await waitForTransfer()
+    expect(await command('/delivery')).toContain('已确认 1')
+    expect(await command('/delivery')).not.toMatch(/失败|拒绝投递/)
+  }
+})
+
+it('notifies before falling back to the original when FFmpeg is not installed', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'audio.wav'), 'fixture')
+  const original = process.env.PATH
+  try {
+    process.env.PATH = home
+    await command('/transcode audio.wav')
+    await waitForTransfer()
+    expect(JSON.stringify(attempts)).toContain('将发送原文件')
+    expect(uploads).toHaveLength(1)
+  } finally {
+    if (original === undefined) delete process.env.PATH
+    else process.env.PATH = original
+  }
+})
+
+async function eventually(predicate: () => boolean) {
+  for (let count = 0; count < 200; count++) {
+    if (predicate()) return
+    await Bun.sleep(10)
+  }
+  throw Error('Media operation did not settle')
+}
+
+async function videoInput() {
+  await runtime.routeUserMessage({
+    message_id: sequence++, from_user_id: chat, item_list: [
+      { type: 1, text_item: { text: '描述画面' } },
+      { type: 5, video_item: { media: { encrypt_query_param: 'video-ticket' } } },
+    ],
+  })
+}
+
+async function executable(name: string, script: string) {
+  await writeFile(join(home, name), '#!/bin/sh\n' + script + '\n', { mode: 0o700 })
+}
+
+it('preserves the original video and prompt without FFmpeg and handles missing TTS locally', async () => {
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.typingController, 'start').mockImplementation(() => {})
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  await videoInput()
+  await eventually(() => JSON.stringify(attempts).includes('FFmpeg'))
+  expect(send).toHaveBeenCalledWith(chat, '描述画面', [expect.objectContaining({ type: 'file', mimeType: 'video/mp4' })])
+  await command('/speak 你好')
+  await eventually(() => JSON.stringify(attempts).includes('eSpeak NG'))
+  expect(await command('/speak ' + '字'.repeat(501))).toContain('500')
+  await command('继续')
+  expect(send).toHaveBeenCalledTimes(2)
+})
+
+it.skipIf(process.platform === 'win32')('delivers the video, extracted image and transcript together through the chat route', async () => {
+  await executable('ffprobe', 'echo \'{"format":{"duration":"5"},"streams":[{"codec_type":"video"},{"codec_type":"audio"}]}\'')
+  await executable('ffmpeg', 'case "$*" in *s16le*) printf "%160960s" "";; *) printf "jpeg";; esac')
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.typingController, 'start').mockImplementation(() => {})
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  await videoInput()
+  await eventually(() => send.mock.calls.length > 0)
+  expect(send).toHaveBeenCalledWith(chat, expect.stringContaining('描述画面'), [
+    expect.objectContaining({ type: 'file', mimeType: 'video/mp4' }),
+    expect.objectContaining({ type: 'image', mimeType: 'image/jpeg', data: Buffer.from('jpeg').toString('base64') }),
+  ])
+  expect(send.mock.calls[0]?.[1]).toContain('转写样本')
+  expect(send.mock.calls[0]?.[1]).toContain('[0.00–5.00 秒]')
+})
+
+it.skipIf(process.platform === 'win32')('allows text while probing, cancels the child, and bounds tool output', async () => {
+  await executable('ffprobe', 'exec /bin/sleep 30')
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.typingController, 'start').mockImplementation(() => {})
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  await videoInput()
+  await command('先处理文字')
+  expect(send).toHaveBeenCalledWith(chat, '先处理文字', undefined)
+  expect(await command('/cancel')).toContain('已取消媒体')
+  await expect(runMediaTool('ffprobe', [], AbortSignal.timeout(50), 64)).rejects.toMatchObject({ name: 'TimeoutError' })
+  await executable('ffmpeg', 'echo oversized')
+  await expect(runMediaTool('ffmpeg', [], new AbortController().signal, 2)).rejects.toThrow('size limit')
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+it.skipIf(process.platform === 'win32')('synthesizes stdin once per completed reply and supports one-shot speech after disabling', async () => {
+  await writeFile(join(home, 'sample.wav'), makeWav(0.01))
+  await executable('espeak-ng', '/bin/cat > "$PATH/espeak-ng.input"\n/bin/cat "$PATH/sample.wav"')
+  runtime.sessionStore.set(chat, 'session', home)
+  expect(await command('/voice on')).toContain('已开启')
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '你好' })
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '世界' })
+  expect(uploads).toHaveLength(0)
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  await eventually(() => JSON.stringify(attempts).includes('speech.wav'))
+  expect(await readFile(join(home, 'espeak-ng.input'), 'utf8')).toBe('你好世界')
+  expect(JSON.stringify(attempts)).toContain('你好世界')
+  expect(uploadRequests[0]?.media_type).toBe(3)
+  const decipher = createDecipheriv('aes-128-ecb', Buffer.from(String(uploadRequests[0]!.aeskey), 'hex'), null)
+  expect(Buffer.concat([decipher.update(uploads[0]!), decipher.final()])).toEqual(Buffer.from(makeWav(0.01)))
+  expect(await command('/voice off')).toContain('已关闭')
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '只发送文字' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  await command('/speak --help')
+  await eventually(() => attempts.filter(item => JSON.stringify(item).includes('speech.wav')).length === 2)
+  expect(await readFile(join(home, 'espeak-ng.input'), 'utf8')).toBe('--help')
+  expect(uploads).toHaveLength(2)
+})
+
+it.skipIf(process.platform === 'win32')('locks an uncertain speech receipt and drops synthesis on a session change', async () => {
+  await writeFile(join(home, 'sample.wav'), makeWav(0.01))
+  await executable('espeak-ng', '/bin/cat > /dev/null\n/bin/cat "$PATH/sample.wav"')
+  runtime.sessionStore.set(chat, 'session', home)
+  replies.push(new Error('missing receipt'))
+  await command('/speak 测试')
+  await eventually(() => JSON.stringify(attempts).includes('语音投递未确认'))
+  expect(await command('/retry')).toContain('未知 1')
+  expect(uploads).toHaveLength(1)
+  await executable('espeak-ng', '/bin/cat > /dev/null\n/bin/sleep 0.1\n/bin/cat "$PATH/sample.wav"')
+  await command('/voice on')
+  await command('/speak 旧会话')
+  runtime.sessionStore.set(chat, 'another', home)
+  expect(await command('/voice')).toContain('已关闭')
+  await Bun.sleep(200)
+  expect(uploads).toHaveLength(1)
+})
+
+async function waitForTransfer() {
+  for (let count = 0; count < 150; count++) {
+    if (attempts.at(-1)?.item_list[0]?.text_item?.text?.includes('微信投递批次')) return
+    await Bun.sleep(10)
+  }
+  throw Error('Expected a final transfer report')
+}
 
 it('never resends different local bytes after a rejected attachment or leaks the path in a notice', async () => {
   runtime.sessionStore.set(chat, 'media-session', home)

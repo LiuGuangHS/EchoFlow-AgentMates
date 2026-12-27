@@ -1,9 +1,17 @@
-import { Fragment, useEffect, useState, type ReactNode } from 'react'
+import { Fragment, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { useLocalSearchParams } from 'expo-router'
-import { useConnection } from '../state/AppContext'
-import type { ApiClient } from '../core/client'
-import { effortUnavailableReason } from '../core/runtimeCatalog'
+import { useApp, useConnection } from '../state/AppContext'
+import { ApiError, type ApiClient } from '../core/client'
+import { phoneId } from '../core/localRuntime'
+import {
+  effortUnavailableReason,
+  savePhoneModel,
+  saveRuntimeDefaults,
+  type LocalModel,
+  type Provider,
+} from '../core/runtimeCatalog'
+import { KeyboardViewport } from '../ui/KeyboardViewport'
 import { useRuntimeChoice } from '../ui/RuntimePicker'
 import { effortSegments } from '../ui/compose/runLogic'
 import { ChoiceRow } from '../ui/newtask/ChoiceRow'
@@ -15,156 +23,79 @@ import {
   BottomBar,
   Button,
   Callout,
+  FieldRow,
   Footnote,
   Group,
   Loading,
   NavBar,
   ScreenView,
   SectionHeader,
+  Segmented,
   Separator,
   Sheet,
   useColors,
 } from '../ui/kit'
 import { errorText } from '../ui/theme'
-import type { RuntimeConfig } from '../core/types'
 
-/** 电脑设置 → 新任务默认：改电脑的默认服务商、模型和思考强度（设计稿 P2）。 */
 export default function Models() {
-  const { host: id } = useLocalSearchParams<{ host: string }>()
-  const { host, client, error: connectionError } = useConnection(id)
-  const [error, setError] = useState('')
-  const [status, setStatus] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [currentConfig, setCurrentConfig] = useState<RuntimeConfig | null>(null)
-  const [revision, setRevision] = useState(0)
-  useEffect(() => {
-    const controller = new AbortController()
-    if (client)
-      Promise.all([
-        client.get<{ activeId: string | null }>('/api/providers', {
-          signal: controller.signal,
-        }),
-        client.get<{ model: { id: string } }>('/api/models/current', {
-          signal: controller.signal,
-        }),
-        client.get<{ level: string }>('/api/effort', {
-          signal: controller.signal,
-        }),
-      ])
-        .then(([provider, model, effort]) => {
-          if (!controller.signal.aborted)
-            setCurrentConfig({
-              providerId: provider.activeId,
-              modelId: model.model.id,
-              effortLevel: effort.level,
-            })
-        })
-        .catch((e) => {
-          if (!controller.signal.aborted) setError(errorText(e))
-        })
-    return () => controller.abort()
-  }, [client, revision])
-  async function save(config: RuntimeConfig) {
-    if (!client || busy) return
-    setBusy(true)
-    setError('')
-    setStatus('')
-    try {
-      const current = await client.get<{ activeId: string | null }>(
-        '/api/providers'
-      )
-      if (current.activeId !== config.providerId) {
-        if (config.providerId === null)
-          await client.post('/api/providers/official', {})
-        else
-          await client.post(
-            `/api/providers/${encodeURIComponent(config.providerId)}/activate`,
-            {}
-          )
-      }
-      await client.put('/api/models/current', { modelId: config.modelId })
-      if (config.effortLevel)
-        await client.put('/api/effort', { level: config.effortLevel })
-      setStatus(`已保存 ${host?.name} 的默认模型。已有会话保持各自的运行配置。`)
-      setRevision((value) => value + 1)
-    } catch (e) {
-      setError(`${errorText(e)}。已完成的设置可能已保存，请重新读取后确认。`)
-    } finally {
-      setBusy(false)
-    }
-  }
-  const reload = () => {
-    setError('')
-    setRevision((value) => value + 1)
-  }
-  const banner = (
-    <Banner
-      error={connectionError || error}
-      status={status}
-      onReload={reload}
-    />
-  )
+  const { host: id } = useLocalSearchParams<{ host?: string }>()
+  const { host, client, error } = useConnection(id)
+  const { phoneInstance, ready } = useApp()
   return (
     <ScreenView>
-      <NavBar floating title="新任务默认" subtitle={host?.name ?? '所选电脑'} />
-      {client && currentConfig ? (
-        <DefaultPicker
-          key={JSON.stringify(currentConfig)}
-          client={client}
-          initial={currentConfig}
-          busy={busy}
-          onSave={(value) => {
-            void save(value)
-          }}
-          banner={banner}
-        />
-      ) : (
-        <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 8, gap: 12 }}>
-          {banner}
-          {!connectionError && !error && <Loading />}
-        </ScrollView>
-      )}
+      <NavBar floating title="模型配置" subtitle={host?.name} />
+      {client ? (
+        <DefaultPicker key={host?.id === phoneId ? phoneInstance : host?.id} client={client} />
+      ) : error || (ready && !host) ? (
+        <ErrorCallout text={error || '设备已断开，请返回工作区重新选择。'} />
+      ) : <Loading />}
     </ScreenView>
   )
 }
 
-function Banner({
-  error,
-  status,
-  onReload,
-}: {
-  error: string
-  status: string
-  onReload(): void
-}) {
-  return (
-    <>
-      <ErrorCallout text={error} onRetry={onReload} style={{ marginTop: 8 }} />
-      {status ? (
-        <Callout tone="info" icon="circle-check" style={{ marginTop: 8 }}>
-          {status}
-        </Callout>
-      ) : null}
-    </>
-  )
-}
-
-function DefaultPicker({
-  client,
-  initial,
-  busy,
-  onSave,
-  banner,
-}: {
-  client: ApiClient
-  initial: RuntimeConfig
-  busy: boolean
-  onSave(value: RuntimeConfig): void
-  banner: ReactNode
-}) {
+function DefaultPicker({ client }: { client: ApiClient }) {
   const colors = useColors()
-  const choice = useRuntimeChoice({ client, initial, defaultScope: true })
+  const choice = useRuntimeChoice({ client, defaultScope: true })
+  const local = client.host.id === phoneId
+  const [editing, setEditing] = useState<'new' | Provider>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [status, setStatus] = useState('')
+  const saving = useRef(false)
+  const selected = choice.directory?.providers.find(item => item.id === choice.providerId)
+  const first = local && choice.directory?.providers.length === 0
   const [providerOpen, setProviderOpen] = useState(false)
+
+  function edit(provider?: Provider) {
+    setStatus('')
+    setError('')
+    setEditing(provider ?? 'new')
+  }
+
+  async function save(write: () => Promise<void>) {
+    if (saving.current) return
+    saving.current = true
+    setBusy(true)
+    setError('')
+    setStatus('')
+    try {
+      await write()
+      setStatus('已保存' + client.host.name + '的默认模型。')
+      setEditing(undefined)
+      choice.reload()
+    } catch (e) {
+      if (e instanceof ApiError) {
+        // A lost response can follow a successful create. Reload before another write.
+        setEditing(undefined)
+        choice.reload()
+        setError(errorText(e) + '。请核对已保存的设置。')
+      } else setError(errorText(e))
+    } finally {
+      saving.current = false
+      setBusy(false)
+    }
+  }
+
   const sources = choice.directory?.sources ?? []
   const provider = providerSummary(sources, choice.providerId)
   const authReady = choice.source?.auth === 'ready'
@@ -178,6 +109,33 @@ function DefaultPicker({
     choice.effort,
     defaultEffort
   )
+  const banner = (
+    <>
+      <ErrorCallout text={error} style={{ marginTop: 8 }} />
+      <ErrorCallout text={choice.error} onRetry={choice.reload} style={{ marginTop: 8 }} />
+      {status ? <Callout tone="info" icon="circle-check" style={{ marginTop: 8 }}>{status}</Callout> : null}
+    </>
+  )
+  if (!choice.directory) return choice.loading ? <Loading /> : banner
+  if (local && (first || editing)) {
+    const existing = editing === 'new' ? undefined : editing
+    return (
+      <KeyboardViewport style={{ flex: 1 }}>
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 12 }}>
+          {banner}
+          <ProviderFields
+            selected={existing}
+            busy={busy}
+            onSave={form => void save(() => savePhoneModel(client, form, existing))}
+          />
+          {!first && <Button title="取消" variant="plain" disabled={busy} onPress={() => {
+            setEditing(undefined)
+            setError('')
+          }} />}
+        </ScrollView>
+      </KeyboardViewport>
+    )
+  }
   return (
     <View style={{ flex: 1 }}>
       <ScrollView
@@ -186,32 +144,27 @@ function DefaultPicker({
         contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 24 }}
       >
         {banner}
-        <ErrorCallout text={choice.error} onRetry={choice.reload} style={{ marginTop: 8 }} />
-
-        {/* 设计稿 P2：服务商头 22，其余分组头 20；行高 52 / 58，分隔线缩进 48。 */}
         <SectionHeader title="服务商" style={{ paddingTop: 22 }} />
         <Group>
-          {choice.loading ? (
-            <View style={{ minHeight: 52, justifyContent: 'center' }}>
-              <Loading />
+          <SettingRow
+            title={provider.name || '选择服务商'}
+            value={provider.others}
+            valueSize={14}
+            titleGrow
+            disabled={busy || !sources.length}
+            onPress={() => setProviderOpen(true)}
+            label={['服务商', provider.name || '请选择', provider.others].filter(Boolean).join('，')}
+          />
+          {local && (
+            <View style={{ flexDirection: 'row', justifyContent: 'space-evenly' }}>
+              {selected && <Button title="编辑服务商" variant="plain" disabled={busy} onPress={() => edit(selected)} />}
+              <Button title="添加服务商" variant="plain" disabled={busy} onPress={() => edit()} />
             </View>
-          ) : (
-            <SettingRow
-              title={provider.name || '供应商已不可用'}
-              value={provider.others}
-              valueSize={14}
-              titleGrow
-              disabled={busy || !sources.length}
-              onPress={() => setProviderOpen(true)}
-              label={`服务商：${provider.name || '已不可用'}${provider.others ? `，${provider.others}` : ''}`}
-            />
           )}
         </Group>
 
         <SectionHeader title="模型" style={{ paddingTop: 20 }} />
-        {choice.loading ? (
-          <Loading />
-        ) : !authReady ? (
+        {!authReady ? (
           <Callout>
             {choice.source?.auth === 'missing'
               ? '请先在电脑上登录或配置此供应商，再重新读取。'
@@ -276,7 +229,8 @@ function DefaultPicker({
           busy={busy}
           disabled={!choice.selection}
           onPress={() => {
-            if (choice.selection) onSave(choice.selection)
+            const config = choice.selection
+            if (config) void save(() => saveRuntimeDefaults(client, config))
           }}
         />
       </BottomBar>
@@ -306,5 +260,48 @@ function DefaultPicker({
         </Group>
       </Sheet>
     </View>
+  )
+}
+
+function ProviderFields({ selected, busy, onSave }: {
+  selected?: Provider
+  busy: boolean
+  onSave(value: LocalModel): void
+}) {
+  const [form, setForm] = useState<LocalModel>(() => ({
+    baseUrl: selected?.baseUrl ?? '',
+    apiFormat: (selected?.apiFormat ?? 'openai_chat') as LocalModel['apiFormat'],
+    model: selected?.models.main ?? '',
+    apiKey: '',
+  }))
+  return (
+    <>
+      <SectionHeader title={selected ? '编辑服务商' : '添加服务商'} />
+      <Segmented<LocalModel['apiFormat']>
+        label="接口协议"
+        value={form.apiFormat}
+        options={[
+          { label: 'OpenAI Chat', value: 'openai_chat' },
+          { label: 'Responses', value: 'openai_responses' },
+          { label: 'Anthropic', value: 'anthropic' },
+        ]}
+        disabled={busy}
+        onChange={apiFormat => setForm({ ...form, apiFormat, apiKey: '' })}
+      />
+      <Group>
+        <FieldRow label="服务地址" keyboardType="url" value={form.baseUrl} editable={!busy}
+          placeholder={form.apiFormat === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'}
+          onChangeText={baseUrl => setForm({ ...form, baseUrl, apiKey: '' })} />
+        <Separator />
+        <FieldRow label="模型 ID" value={form.model} editable={!busy} placeholder="服务商提供的模型名称"
+          onChangeText={model => setForm({ ...form, model })} />
+        <Separator />
+        <FieldRow label="API 密钥" secureTextEntry autoComplete="off" editable={!busy}
+          placeholder={selected?.hasApiKey ? '留空沿用原密钥' : '输入 API Key'}
+          value={form.apiKey} onChangeText={apiKey => setForm({ ...form, apiKey })} />
+      </Group>
+      <Footnote>项目和会话保存在手机上。发送消息时，对话和相关文件内容会发给你配置的模型服务。</Footnote>
+      <Button title="保存并使用" size="lg" busy={busy} onPress={() => onSave(form)} />
+    </>
   )
 }

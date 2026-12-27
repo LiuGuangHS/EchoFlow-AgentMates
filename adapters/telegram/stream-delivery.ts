@@ -1,7 +1,9 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { withDeadline } from '../common/transport.js'
 import { splitMessage } from '../common/format.js'
 import {
+  buildTelegramThinkingUpdate,
   formatTelegramOutboundText,
   formatTelegramStreamingText,
   splitTelegramStreamingChunk,
@@ -29,6 +31,10 @@ type FinalDeliveryPlan = {
 }
 
 type DeliveryState = {
+  controller: AbortController
+  buffer: MessageBuffer
+  opening?: Promise<{ message_id: number }>
+  thinkingText?: string
   fullText: string
   immutableOffset: number
   placeholderMessageId?: number
@@ -42,6 +48,7 @@ export type TelegramStreamDeliveryOptions = {
   bufferCharThreshold?: number
   maxAttempts?: number
   sleep?: (ms: number) => Promise<void>
+  discardPlaceholder?: (chatId: number, messageId: number) => void
   warn?: (message: string) => void
 }
 
@@ -53,46 +60,38 @@ export type TelegramDeliveryStateSnapshot = {
 }
 
 export class TelegramStreamDelivery {
-  private readonly requests = new Map<string, AbortController>()
-  private readonly api: TelegramDeliveryApi
   private readonly states = new Map<string, DeliveryState>()
-  private readonly buffers = new Map<string, MessageBuffer>()
   private readonly maxAttempts: number
-  private readonly sleep: (ms: number) => Promise<void>
   private readonly warn: (message: string) => void
 
   constructor(
-    api: TelegramDeliveryApi,
+    private readonly api: TelegramDeliveryApi,
     private readonly options: TelegramStreamDeliveryOptions = {},
   ) {
-    this.api = {
-      sendMessage: (chat, text) => this.request(chat, signal => api.sendMessage(chat, text, undefined, signal)),
-      editMessageText: (chat, id, text) => this.request(chat, signal => api.editMessageText(chat, id, text, undefined, signal)),
-    }
     this.maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS)
-    this.sleep = options.sleep ?? (async (ms) => {
-      await new Promise<void>((resolve) => setTimeout(resolve, ms))
-    })
     this.warn = options.warn ?? ((message) => console.warn(message))
   }
 
-  private async request<T>(chat: number, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const chatId = String(chat)
-    let controller = this.requests.get(chatId)
-    if (!controller) {
-      controller = new AbortController()
-      this.requests.set(chatId, controller)
-    }
+  private async request<T>(chatId: string, state: DeliveryState, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const { signal } = state.controller
     try {
-      return await withDeadline('Telegram stream', operation, {
-        timeoutMs: this.options.timeoutMs ?? 15_000, signal: controller.signal,
+      const result = await withDeadline('Telegram stream', operation, {
+        timeoutMs: this.options.timeoutMs ?? 15_000, signal,
       })
+      signal.throwIfAborted()
+      return result
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'TimeoutError' && this.requests.get(chatId) === controller) {
-        this.clear(chatId)
-      }
+      if (error instanceof DOMException && error.name === 'TimeoutError') this.release(chatId, state)
       throw error
     }
+  }
+
+  private send(chatId: string, state: DeliveryState, text: string) {
+    return this.request(chatId, state, signal => this.api.sendMessage(Number(chatId), text, undefined, signal))
+  }
+
+  private edit(chatId: string, state: DeliveryState, messageId: number, text: string) {
+    return this.request(chatId, state, signal => this.api.editMessageText(Number(chatId), messageId, text, undefined, signal))
   }
 
   async handleEvent(chatId: string, event: TelegramStreamEvent): Promise<void> {
@@ -128,75 +127,97 @@ export class TelegramStreamDelivery {
     }
   }
 
-  async ensurePlaceholder(chatId: string, text: string): Promise<number> {
-    const existing = this.states.get(chatId)?.placeholderMessageId
-    if (existing !== undefined) return existing
-
-    const sent = await this.api.sendMessage(Number(chatId), text)
-    this.states.set(chatId, {
+  private getOrCreateState(chatId: string): DeliveryState {
+    const existing = this.states.get(chatId)
+    if (existing) return existing
+    const state: DeliveryState = {
+      controller: new AbortController(),
+      buffer: new MessageBuffer(
+        (text, isComplete) => this.acceptBufferedText(chatId, state, text, isComplete),
+        this.options.bufferIntervalMs,
+        this.options.bufferCharThreshold,
+      ),
+      thinkingText: '',
       fullText: '',
       immutableOffset: 0,
-      placeholderMessageId: sent.message_id,
       placeholderDeliveredText: '',
-    })
-    this.getBuffer(chatId)
-    return sent.message_id
+    }
+    this.states.set(chatId, state)
+    return state
+  }
+
+  async ensurePlaceholder(chatId: string, text: string): Promise<number> {
+    const state = this.getOrCreateState(chatId)
+    if (state.placeholderMessageId !== undefined) return state.placeholderMessageId
+    state.opening ??= this.send(chatId, state, text)
+    try {
+      const sent = await state.opening
+      state.controller.signal.throwIfAborted()
+      state.placeholderMessageId = sent.message_id
+      return sent.message_id
+    } catch (error) {
+      this.release(chatId, state)
+      throw error
+    } finally {
+      state.opening = undefined
+    }
+  }
+
+  async updateThinking(chatId: string, text: string): Promise<void> {
+    const state = this.states.get(chatId)
+    if (state?.placeholderMessageId === undefined || state.thinkingText === undefined) return
+    const update = buildTelegramThinkingUpdate(state.thinkingText, text)
+    state.thinkingText = update.fullText
+    await this.edit(chatId, state, state.placeholderMessageId, update.messageText).catch(() => {})
   }
 
   async append(chatId: string, text: string): Promise<void> {
-    if (!this.states.has(chatId)) await this.ensurePlaceholder(chatId, '▍')
-    this.getBuffer(chatId).append(text)
+    const state = this.getOrCreateState(chatId)
+    if (state.placeholderMessageId === undefined && !state.immutableOffset) await this.ensurePlaceholder(chatId, '▍')
+    if (state.controller.signal.aborted) return
+    state.thinkingText = undefined
+    state.buffer.append(text)
   }
 
-  async complete(chatId: string): Promise<void> {
+  async complete(chatId: string, options: { discardOnFailure?: boolean } = {}): Promise<void> {
     const state = this.states.get(chatId)
-    const buffer = this.buffers.get(chatId)
-    if (buffer) await buffer.complete()
-
-    if (!state || this.states.get(chatId) !== state) return
-    if (!state.fullText.trim()) {
-      this.clear(chatId)
-      return
+    if (!state) return
+    try {
+      await state.buffer.complete()
+      if (!state.controller.signal.aborted && state.fullText.trim()) await this.deliverFinal(chatId, state)
+    } catch (error) {
+      if (options.discardOnFailure) this.release(chatId, state)
+      throw error
     }
-
-    await this.deliverFinal(chatId, state)
-    if (this.states.get(chatId) === state) this.clear(chatId)
+    this.release(chatId, state)
   }
 
   clear(chatId: string): void {
-    this.requests.get(chatId)?.abort()
-    this.requests.delete(chatId)
-    this.buffers.get(chatId)?.reset()
-    this.buffers.delete(chatId)
+    const state = this.states.get(chatId)
+    if (state) this.release(chatId, state)
+  }
+
+  private release(chatId: string, state: DeliveryState): void {
+    if (this.states.get(chatId) !== state) return
     this.states.delete(chatId)
+    state.buffer.reset()
+    state.controller.abort()
+    if (state.placeholderMessageId !== undefined && !state.fullText.trim()) {
+      this.options.discardPlaceholder?.(Number(chatId), state.placeholderMessageId)
+    }
   }
 
   destroy(): void {
-    for (const chatId of this.requests.keys()) this.clear(chatId)
-  }
-
-  private getBuffer(chatId: string): MessageBuffer {
-    let buffer = this.buffers.get(chatId)
-    if (!buffer) {
-      buffer = new MessageBuffer(
-        async (text, isComplete) => {
-          await this.acceptBufferedText(chatId, text, isComplete)
-        },
-        this.options.bufferIntervalMs,
-        this.options.bufferCharThreshold,
-      )
-      this.buffers.set(chatId, buffer)
-    }
-    return buffer
+    for (const chatId of this.states.keys()) this.clear(chatId)
   }
 
   private async acceptBufferedText(
     chatId: string,
+    state: DeliveryState,
     text: string,
     isComplete: boolean,
   ): Promise<void> {
-    const state = this.states.get(chatId)
-    if (!state) return
+    if (this.states.get(chatId) !== state) return
 
     state.fullText += text
     if (isComplete) return
@@ -204,22 +225,21 @@ export class TelegramStreamDelivery {
     try {
       await this.deliverStreaming(chatId, state)
     } catch (err) {
+      if (state.controller.signal.aborted) return
       this.warn(`[Telegram] streaming update failed for ${chatId}; retaining buffered text: ${formatError(err)}`)
     }
   }
 
   private async deliverStreaming(chatId: string, state: DeliveryState): Promise<void> {
-    const numericChatId = Number(chatId)
-
-    while (true) {
+    while (!state.controller.signal.aborted) {
       const remaining = state.fullText.slice(state.immutableOffset)
       if (formatTelegramOutboundText(remaining).length <= TELEGRAM_STREAMING_TEXT_LIMIT) {
         const messageText = formatTelegramStreamingText(remaining)
         if (state.placeholderMessageId === undefined) {
-          const sent = await this.api.sendMessage(numericChatId, messageText)
+          const sent = await this.send(chatId, state, messageText)
           state.placeholderMessageId = sent.message_id
         } else {
-          await this.api.editMessageText(numericChatId, state.placeholderMessageId, messageText)
+          await this.edit(chatId, state, state.placeholderMessageId, messageText)
         }
         state.placeholderDeliveredText = remaining
         return
@@ -228,9 +248,9 @@ export class TelegramStreamDelivery {
       const sealed = splitTelegramStreamingChunk(remaining, TELEGRAM_STREAMING_TEXT_LIMIT)
       const messageText = formatTelegramOutboundText(sealed.text)
       if (state.placeholderMessageId === undefined) {
-        await this.api.sendMessage(numericChatId, messageText)
+        await this.send(chatId, state, messageText)
       } else {
-        await this.api.editMessageText(numericChatId, state.placeholderMessageId, messageText)
+        await this.edit(chatId, state, state.placeholderMessageId, messageText)
       }
 
       state.immutableOffset += sealed.consumedLength
@@ -240,7 +260,6 @@ export class TelegramStreamDelivery {
   }
 
   private async deliverFinal(chatId: string, state: DeliveryState): Promise<void> {
-    const numericChatId = Number(chatId)
     if (!state.finalPlan) {
       const remaining = state.fullText.slice(state.immutableOffset)
       const chunks = splitMessage(formatTelegramOutboundText(remaining), TELEGRAM_TEXT_LIMIT)
@@ -254,13 +273,7 @@ export class TelegramStreamDelivery {
 
     if (plan.mode === 'edit' && plan.nextChunkIndex === 0) {
       try {
-        await this.withFinalRetry(
-          () => this.api.editMessageText(
-            numericChatId,
-            state.placeholderMessageId!,
-            plan.chunks[0]!,
-          ),
-        )
+        await this.withFinalRetry(state, () => this.edit(chatId, state, state.placeholderMessageId!, plan.chunks[0]!))
         state.placeholderDeliveredText = plan.chunks[0]!
         plan.nextChunkIndex = 1
       } catch (err) {
@@ -273,20 +286,23 @@ export class TelegramStreamDelivery {
     while (plan.nextChunkIndex < plan.chunks.length) {
       if (this.states.get(chatId) !== state) return
       const chunk = plan.chunks[plan.nextChunkIndex]!
-      await this.withFinalRetry(() => this.api.sendMessage(numericChatId, chunk))
+      await this.withFinalRetry(state, () => this.send(chatId, state, chunk))
       plan.nextChunkIndex += 1
     }
   }
 
-  private async withFinalRetry<T>(operation: () => Promise<T>): Promise<T> {
+  private async withFinalRetry<T>(state: DeliveryState, operation: () => Promise<T>): Promise<T> {
+    const { signal } = state.controller
     let attempt = 1
     while (true) {
+      signal.throwIfAborted()
       try {
         return await operation()
       } catch (err) {
         const retryDelayMs = getRetryDelayMs(err, attempt)
         if (attempt >= this.maxAttempts || retryDelayMs === null) throw err
-        await this.sleep(retryDelayMs)
+        if (this.options.sleep) await this.options.sleep(retryDelayMs)
+        else await delay(retryDelayMs, undefined, { signal })
         attempt += 1
       }
     }

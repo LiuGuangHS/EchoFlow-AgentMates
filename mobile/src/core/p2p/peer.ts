@@ -51,6 +51,8 @@ export class P2PPeer {
   #peer?: RtcPeer
   #channels?: Record<P2PChannel, RtcChannel>
   #closed = false
+  #paused = false
+  #cancelConnect?: () => void
   #ping = 0
   #misses = 0
   #awaiting?: number
@@ -75,6 +77,7 @@ export class P2PPeer {
 
   async connect(): Promise<'lan' | 'direct'> {
     const info = await this.options.signaling.info()
+    if (this.#closed) throw new Error('Direct connection closed')
     if (!info.available) throw new P2PUnavailable('Direct connections are off on this computer')
     const peer = this.options.rtc({ iceServers: info.iceServers })
     this.#peer = peer
@@ -90,6 +93,7 @@ export class P2PPeer {
     })
     let failed: (error: Error) => void = () => {}
     const failure = new Promise<never>((_, reject) => { failed = reject })
+    this.#cancelConnect = () => failed(new Error('Direct connection closed'))
     failure.catch(() => {})
     peer.onState((state) => {
       if (state === 'failed' || state === 'closed') {
@@ -111,23 +115,23 @@ export class P2PPeer {
       channels[label].on('message', (data) => this.#receive(data))
       channels[label].on('close', () => this.close())
     }
-    const deadline = new Promise<never>((_, reject) => {
-      const timer = this.options.timers.set(() => reject(new Error('Direct connection timed out')), P2P_CONNECT_MS)
-      opened.finally(() => this.options.timers.clear(timer))
-    })
-    deadline.catch(() => {})
+    const deadline = this.options.timers.set(() => failed(new Error('Direct connection timed out')), P2P_CONNECT_MS)
+    let gathering: unknown
     const negotiate = async () => {
       const sdp = await peer.createOffer()
+      if (this.#closed) return
       await new Promise<void>((resolve) => {
         if (localComplete) return resolve()
-        const timer = this.options.timers.set(resolve, info.gatherMs ?? 800)
+        gathering = this.options.timers.set(resolve, info.gatherMs ?? 800)
         wake = () => {
           if (!localComplete) return
-          this.options.timers.clear(timer)
+          this.options.timers.clear(gathering)
           resolve()
         }
       })
+      if (this.#closed) return
       const answer = await this.options.signaling.offer({ v: 1, sdp, candidates: local.splice(0), complete: localComplete })
+      if (this.#closed) return
       await peer.setAnswer(answer.sdp)
       for (const candidate of answer.candidates) await peer.addCandidate(candidate).catch(() => {})
       // 两边还没收集完就在后台互相补发，直到都收集完或通道打开；连上不等它。
@@ -148,13 +152,17 @@ export class P2PPeer {
       }
     }
     try {
-      await Promise.race([Promise.all([negotiate(), opened]), failure, deadline])
-      const path = await peer.selectedPath().catch(() => 'direct' as const)
+      await Promise.race([Promise.all([negotiate(), opened]), failure])
+      const path = await Promise.race([peer.selectedPath().catch(() => 'direct' as const), failure])
       this.#heartbeat()
       return path
     } catch (error) {
       this.close()
       throw error
+    } finally {
+      this.#cancelConnect = undefined
+      this.options.timers.clear(deadline)
+      this.options.timers.clear(gathering)
     }
   }
 
@@ -169,11 +177,26 @@ export class P2PPeer {
     }
   }
 
+  pause() {
+    this.#paused = true
+    this.#awaiting = undefined
+    this.#misses = 0
+    this.options.timers.clear(this.#health)
+    this.options.timers.clear(this.#pongTimer)
+  }
+
+  resume() {
+    if (this.#closed || !this.#paused) return
+    this.#paused = false
+    this.#probe()
+    this.#heartbeat()
+  }
+
   close() {
     if (this.#closed) return
     this.#closed = true
-    this.options.timers.clear(this.#health)
-    this.options.timers.clear(this.#pongTimer)
+    this.#cancelConnect?.()
+    this.pause()
     try {
       this.#peer?.close()
     } catch {
@@ -183,7 +206,7 @@ export class P2PPeer {
   }
 
   #receive(data: unknown) {
-    if (typeof data !== 'string') return
+    if (this.#closed || typeof data !== 'string') return
     // 收到任何一帧都说明这条路还通：pong 和大量补发帧挤在同一条有序通道里时会排在后面，
     // 不能因为它晚到就判断开。pong 只是没有别的帧时的兜底。
     this.#awaiting = undefined
@@ -194,15 +217,16 @@ export class P2PPeer {
   }
 
   #heartbeat() {
+    if (this.#paused || this.#closed) return
     this.#health = this.options.timers.set(() => {
-      if (this.#closed) return
+      if (this.#paused || this.#closed) return
       this.#probe()
       this.#heartbeat()
     }, P2P_HEALTH_MS)
   }
 
   #probe() {
-    if (this.#awaiting !== undefined) return
+    if (this.#paused || this.#awaiting !== undefined) return
     const n = ++this.#ping
     this.#awaiting = n
     if (!this.send('ctl', encodeFrame({ t: 'ping', n }))) return

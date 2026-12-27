@@ -4,6 +4,7 @@ import { isLocalAccessAuthorized } from '../localAccessAuth.js'
 import type { ApiRequestContext } from '../remoteBrowserPolicy.js'
 import { remoteHostDiagnostics, remoteHostIdentity } from '../services/remoteHostDiagnostics.js'
 import { remoteImRequest } from '../services/remoteHostIm.js'
+import type { StandaloneIm } from '../services/standaloneIm.js'
 import {
   REMOTE_HOST_HEADER, REMOTE_HOST_PROTOCOL, REMOTE_PROTOCOL_HEADER, watchRemoteExpiry,
   type RemoteHostGrant, type RemoteHostHello,
@@ -11,7 +12,11 @@ import {
 
 const prefix = '/api/remote-host'
 export type RemoteHostAccess = { signal: AbortSignal }
-const actions = new Set(['/login/start', '/login/complete', '/login/cancel', '/im/restart', '/sync/preview', '/sync/apply'])
+const imActions = new Map<string, 'start' | 'stop' | 'restart' | 'select' | 'reconnect'>([
+  ['/im/start', 'start'], ['/im/stop', 'stop'], ['/im/restart', 'restart'], ['/im/select', 'select'],
+  ['/im/reconnect', 'reconnect'],
+])
+const actions = new Set<string>(['/login/start', '/login/complete', '/login/cancel', ...imActions.keys(), '/sync/preview', '/sync/apply'])
 const permission = z.strictObject({
   deviceId: z.string().min(1).max(128), grant: z.enum(['login', 'im', 'extensions']), enabled: z.boolean(),
 })
@@ -56,6 +61,7 @@ export function createRemoteHostApi(deps: {
   identity?: () => string
   diagnostics?: typeof remoteHostDiagnostics
   im?: typeof remoteImRequest
+  standaloneIm?: StandaloneIm
 } = {}) {
   const devices = new Map<string, Device>()
   let handleLogin: ReturnType<typeof import('../services/remoteHostLogin.js').createRemoteLogin> | undefined
@@ -85,6 +91,12 @@ export function createRemoteHostApi(deps: {
     if (path === '/sync/export' && request.method === 'GET') {
       const { exportRemoteSync } = await import('../services/remoteHostSync.js')
       return json({ items: await exportRemoteSync() })
+    }
+    if (path === '/sync/skill-export' && request.method === 'POST') {
+      const selection = z.strictObject({ name: z.string().min(1).max(100), confirmed: z.literal(true) })
+      const { name, confirmed } = selection.parse(await body(request))
+      const { exportSkillBundle } = await import('../services/remoteHostSkillSync.js')
+      return json({ items: await exportSkillBundle(name, confirmed, request.signal) })
     }
     if (path !== '/grants' || !['GET', 'PUT'].includes(request.method)) return denied()
     if (request.method === 'PUT') {
@@ -130,7 +142,8 @@ export function createRemoteHostApi(deps: {
           capabilities: {
             projects: true, git: true, browser: true, settings: true, localRuntimeControl: false,
             login: device.grants.has('login'), extensions: device.grants.has('extensions'),
-            im: device.grants.has('im') && Boolean(deps.im || process.connected && process.send),
+            im: device.grants.has('im') && Boolean(deps.standaloneIm || deps.im || process.connected && process.send),
+            ...(device.grants.has('im') && deps.standaloneIm && { imControl: true, imSelection: true, imReconnect: true }),
           },
           diagnostics: status,
         } satisfies RemoteHostHello)
@@ -146,8 +159,16 @@ export function createRemoteHostApi(deps: {
       if (path.startsWith('/sync/')) {
         const extensions = device.grants.get('extensions')?.signal
         const input = await body(request, 2 * 1024 * 1024)
+        const mcp = input && typeof input === 'object' && 'kind' in input && input.kind === 'mcp'
+        if (mcp) {
+          if (!extensions || extensions.aborted || 'scope' in input) return denied()
+          const data = 'data' in input ? input.data : undefined
+          if (data && typeof data === 'object' && ('action' in data || 'scope' in data) &&
+              (!('scope' in data) || data.scope !== 'user')) return denied()
+        }
         const { applyRemoteSync } = await import('../services/remoteHostSync.js')
-        return json(await applyRemoteSync(path === '/sync/apply', input, active, extensions))
+        const result = await applyRemoteSync(path === '/sync/apply', input, active, extensions)
+        return mcp && extensions?.aborted ? denied() : json(result)
       }
       const login = path.startsWith('/login/')
       const grant = device.grants.get(login ? 'login' : 'im')
@@ -160,8 +181,31 @@ export function createRemoteHostApi(deps: {
         handleLogin ??= createRemoteLogin()
         return json(await handleLogin(path, input, id, grant.signal, signal))
       }
-      const result = await (deps.im ?? remoteImRequest)(path === '/im' ? 'status' : 'restart', signal)
-      return signal.aborted ? denied() : json(result)
+      const action = path === '/im' ? 'status' : imActions.get(path)
+      if (!action || (!deps.standaloneIm && action !== 'status' && action !== 'restart')) return denied()
+      let confirmed = false
+      try {
+        let target: string | string[] | undefined
+        if (action === 'select') {
+          target = z.strictObject({ platforms: z.array(z.string()) }).parse(await body(request)).platforms
+        } else if (action === 'reconnect') {
+          target = z.strictObject({ platform: z.string() }).parse(await body(request)).platform
+        } else if (action !== 'status' && (deps.standaloneIm || request.body)) {
+          z.strictObject({}).parse(await body(request))
+        }
+        if (signal.aborted) return denied()
+        const result = deps.standaloneIm
+          ? await deps.standaloneIm.request(action, signal, target)
+          : await (deps.im ?? remoteImRequest)(action === 'status' ? 'status' : 'restart', signal)
+        if (signal.aborted) return denied()
+        confirmed = true
+        return json(result)
+      } catch (error) {
+        if (signal.aborted) return denied()
+        throw error
+      } finally {
+        console.error(JSON.stringify({ event: 'remote-im', deviceId: id, action, confirmed }))
+      }
     } catch {
       return json({ error: 'Host request failed' }, 400)
     }
