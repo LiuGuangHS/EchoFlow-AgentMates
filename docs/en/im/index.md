@@ -93,6 +93,8 @@ A per-platform setting **replaces** (does not add to) the global one: in the con
 
 Running an adapter standalone (without the Desktop app) also accepts the `ADAPTER_ALLOWED_PROJECT_ROOTS` environment variable, with directories separated by the platform path delimiter (`:` on macOS / Linux, `;` on Windows). This environment variable outranks both file layers.
 
+After you narrow access, existing chats no longer list out-of-scope sessions or paths. If only a worktree is allowed, its own history remains available without granting access to the entire repository. Use `/projects` to switch projects.
+
 A few boundary rules:
 
 - A directory must be an existing absolute path (`~` is expanded). Paths that do not exist are ignored and logged; if none resolve, the default is used rather than locking the bot out.

@@ -24,6 +24,8 @@ Click **Sign in** under **EchoFlow SiHub Dedicated** and sign in on the SiHub pa
 
 Approve access and return to the desktop app. After the models sync, open **Default model** to review or change the selection. If authorization succeeds but syncing fails, click **Retry**. To disable the issued key, revoke access under **Authorized apps** in the dedicated console.
 
+If you cancel and start again, approve access on the new page. A late response from the previous page cannot replace the new sign-in. If only the model sync failed, use **Retry** without authorizing again.
+
 ## Sign in to the main site
 
 :::steps

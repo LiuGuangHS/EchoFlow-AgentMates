@@ -33,6 +33,8 @@ For the main site, choose a call token as follows.
 
 Refreshing the model list keeps sessions running when authorization and configuration are unchanged. Signing out or granting access again invalidates the old connection. Check the last task's result before reopening the session. On desktop restart, a previously selected free model stays selected if it is still available.
 
+After you switch dedicated accounts, models from the previous account stay unavailable even if their names match. Check that the current account is authorized, then reopen the model list.
+
 For the full flow, token management, and credential storage, see [Sign in to EchoFlow SiHub](./account.md).
 
 > Models and services are offered only where the laws and regulations of your region permit them. Check your local compliance requirements and availability before use.

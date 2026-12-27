@@ -68,7 +68,7 @@ const groups = [
         en: 'Sessions and workspace',
         pages: [
           ['/desktop', '桌面功能总览', 'Desktop overview'],
-          ['/desktop/sessions', '会话、权限与审阅', 'Sessions and permissions'],
+          ['/desktop/sessions', '会话、引用与权限', 'Sessions, references and permissions'],
           ['/desktop/workspace', '工作区与差异审阅', 'Workspace and diffs']
         ],
         next: '/desktop/settings'
@@ -140,7 +140,7 @@ const groups = [
         zh: '聊天软件',
         en: 'Messaging apps',
         pages: [
-          ['/im', '选择聊天平台', 'Choose a messaging app'],
+          ['/im', '选择平台与项目范围', 'Messaging apps and project access'],
           ['/im/wechat', '微信投递、核对与补发', 'WeChat delivery, review and retry'],
           ['/im/wecom', '企业微信', 'WeCom'],
           ['/im/feishu', '飞书', 'Feishu'],

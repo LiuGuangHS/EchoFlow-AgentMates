@@ -41,6 +41,8 @@ Click **View log** when a link is available. For an open PR with failures, use *
 
 Any file can have its path copied, or be pushed back into the composer as context with **Add to chat**.
 
+If you right-click a file link in an assistant reply and see an unsupported file type notice, the menu won’t launch an external app. Check the path and extension in **Files**.
+
 ### Previewing PDFs, Word, Excel, and images
 
 Reports, papers, and spreadsheets Claude produces no longer need another app to read. Select one in a Files tab, or click a link or file card that points at it in the conversation, and it opens right in the workspace:

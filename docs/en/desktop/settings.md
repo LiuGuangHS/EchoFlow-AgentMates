@@ -35,6 +35,7 @@ General covers four areas: appearance and replies, how the agent works, notifica
 ### Appearance and input
 
 - **Color theme:** Pure White, Paper, Warm Classic, Celadon, Ink Night, or Ink Blue. **Follow the system** lets you choose separate light and dark themes.
+- **Custom themes:** When editing an existing theme, you can keep working after clicking **Save and apply**. Save again to apply your later edits. If another window changed the theme, reopen the latest version or save a copy to keep your edits.
 - **Language:** changes only the interface, with English, Simplified and Traditional Chinese, Japanese, and Korean choices. It does not set the response language.
 - **UI Zoom:** scales the whole window. Use `⌘+` / `⌘-` on macOS or `Ctrl+` / `Ctrl-` on Windows; press `0` to reset to 100%.
 - **Message sending:** defaults to Enter to send and Shift+Enter for a newline. If you write long prompts, choose `Ctrl/Cmd+Enter` to send.
