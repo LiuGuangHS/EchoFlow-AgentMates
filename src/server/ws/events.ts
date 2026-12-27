@@ -128,6 +128,8 @@ export type ServerMessage =
   | {
       type: 'permission_request'
       requestId: string
+      /** The owner is applying a decision or cannot yet confirm its delivery. */
+      submitting?: boolean
       toolName: string
       toolUseId?: string
       parentToolUseId?: string
