@@ -218,12 +218,13 @@ function Hosts() {
         {startPhone ? (
           <Group style={{ marginBottom: 16 }}>
             <ListRow
-              title="在本机使用"
-              subtitle={phoneBusy ? '正在启动…' : registry.selectedId === phoneId ? '当前设备' : '使用手机上的项目与模型'}
+              title="此手机"
+              subtitle={phoneBusy ? '正在启动…' : phoneError ? '重新连接本机' : '使用手机上的项目与模型'}
+              trailing={registry.selectedId === phoneId && !phoneError ? <Icon name="check" size={18} color={colors.ink} /> : undefined}
               onPress={async () => {
                 if (busy || phoneBusy) return
-                if (registry.selectedId !== phoneId || phoneError) await startPhone()
-                goHome()
+                const current = registry.selectedId === phoneId && !phoneError
+                if (current || await startPhone()) goHome()
               }}
             />
           </Group>

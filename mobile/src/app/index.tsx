@@ -134,7 +134,17 @@ export default function Home() {
       </ScreenView>
     )
 
-  // 还没有电脑：整页是欢迎页，没有顶栏（≡ 和搜索在没有电脑时哪里也去不了）。
+  if (!ready && phoneBusy)
+    return (
+      <ScreenView>
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+          <Loading />
+          <Text accessibilityLiveRegion="polite" style={{ color: colors.ink2 }}>正在启动本机…</Text>
+        </View>
+      </ScreenView>
+    )
+
+  // 普通版首次配对，或本机启动失败后重试、改选电脑。
   if (ready && !host)
     return (
       <ScreenView>
@@ -161,16 +171,36 @@ export default function Home() {
             paddingHorizontal: 16,
           }}
         >
-          {/* 品牌只是标识，不可点；设置在右侧。 */}
           <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 9 }}>
             <Logo size={35} />
-            <Text
-              accessibilityRole="header"
-              style={{ fontSize: 20, lineHeight: 24, fontWeight: '700', letterSpacing: -0.2, color: colors.ink }}
-            >
-              {PRODUCT_NAME}
-            </Text>
+            {host && startPhone ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`${local ? '本机' : '远程'}，${host.name}，切换设备`}
+                disabled={phoneBusy}
+                onPress={() => router.push('/hosts')}
+                style={({ pressed }) => ({
+                  flexShrink: 1, minHeight: 44, flexDirection: 'row', alignItems: 'center',
+                  gap: 4, opacity: pressed ? 0.6 : 1,
+                })}
+              >
+                <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 17, fontWeight: '600', color: colors.ink }}>
+                  {local ? '此手机' : `远程 · ${host.name}`}
+                </Text>
+                <Icon name="chevron-down" size={16} color={colors.ink2} />
+              </Pressable>
+            ) : (
+              <Text
+                accessibilityRole="header"
+                style={{ fontSize: 20, lineHeight: 24, fontWeight: '700', letterSpacing: -0.2, color: colors.ink }}
+              >
+                {PRODUCT_NAME}
+              </Text>
+            )}
           </View>
+          {host && startPhone && !local ? (
+            <Button title="返回本机" variant="plain" size="sm" busy={phoneBusy} onPress={startPhone} />
+          ) : null}
           <FloatButton
             label="搜索任务或项目"
             disabled={!host || disconnected}
@@ -196,17 +226,16 @@ export default function Home() {
             ) : undefined
           }
         >
-          {host ? (
+          {host && (!local || phoneConfigured) ? (
             <View style={{ marginBottom: 14 }}>
               {local ? (
                 <Group>
                   <ListRow
-                    title="此手机"
-                    subtitle={disconnected ? '本机服务已断开' : phoneConfigured ? cardInfo?.model || '本机项目与会话' : '配置模型服务'}
+                    title="本机模型服务"
+                    subtitle={disconnected ? '本机服务已断开' : cardInfo?.model}
                     onPress={() => router.push('/providers')}
                     trailing={<Icon name="chevron-right" size={18} color={colors.ink3} />}
                   />
-                  <ListRow title="切换设备" onPress={() => router.push('/hosts')} />
                 </Group>
               ) : <ComputerCard
                 name={host.name}
@@ -218,7 +247,7 @@ export default function Home() {
                 onOpen={() =>
                   router.push({ pathname: '/computer', params: { host: host.id } })
                 }
-                onSwitch={isH5 ? undefined : () => router.push('/hosts')}
+                onSwitch={isH5 || startPhone ? undefined : () => router.push('/hosts')}
                 onReconnect={() => void refresh()}
                 onRepair={() => (isH5 ? reconnectH5(host.auth === 'remote') : router.push('/connect'))}
               />}
@@ -235,7 +264,12 @@ export default function Home() {
               {local && (disconnected || phoneError) ? (
                 <Button title="重新连接本机" onPress={startPhone} busy={phoneBusy} />
               ) : local && !phoneConfigured ? (
-                <Button title="配置模型并开始" onPress={() => router.push('/providers')} />
+                <View style={{ gap: 14 }}>
+                  <Text style={{ fontSize: 16, lineHeight: 24, color: colors.ink2 }}>
+                    项目和会话保存在此手机。使用在线模型时，对话和相关文件内容会发送给你选择的服务商。
+                  </Text>
+                  <Button title="配置模型并开始" onPress={() => router.push('/providers')} />
+                </View>
               ) : disconnected ? (
                 <>
                   {all.length ? (

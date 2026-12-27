@@ -12,8 +12,10 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     stub('react-native-svg', 'default', 'Path', 'Rect')
     const registry = { hosts: [] }
     const app = { ready: true, registry }
-    mock.module('./src/state/AppContext', () => ({ useApp: () => app, useConnection: () => ({}) }))
-    mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({}) }))
+    const connection = {}
+    mock.module('./src/state/AppContext', () => ({ useApp: () => app, useConnection: () => connection }))
+    mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({ fresh: true }) }))
+    mock.module('expo-router', () => ({ router: { push: path => navigation.push(path) } }))
     mock.module('./src/state/h5', () => ({ isH5: false, reconnectH5() {} }))
     mock.module('./src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
     mock.module('./src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
@@ -43,6 +45,24 @@ test('a bundled phone offers real local use alongside computer pairing', () => {
     assert.equal(button(render()).props.busy, true)
     app.error = 'unknown future storage'
     assert.equal(button(render()), undefined)
+    app.error = ''
+    app.phoneBusy = false
+    connection.host = { id: '@phone', name: '此手机', auth: 'lan' }
+    const local = home.render()
+    assert.ok(find(local, 'Button', '配置模型并开始'))
+    assert.equal(find(local, Welcome), undefined)
+    const switcher = tree => find(tree, 'Pressable')
+    assert.match(switcher(local).props.accessibilityLabel, /此手机.*切换设备/)
+    switcher(local).props.onPress()
+    connection.host = { id: 'desk', name: '书房电脑', auth: 'remote' }
+    const remote = home.render()
+    assert.match(switcher(remote).props.accessibilityLabel, /书房电脑.*切换设备/)
+    switcher(remote).props.onPress()
+    assert.deepEqual(navigation, ['/hosts', '/hosts'])
+    find(remote, 'Button', '返回本机').props.onPress()
+    assert.equal(starts, 2)
+    delete app.startPhone
+    assert.equal(find(home.render(), 'Button', '返回本机'), undefined)
     page.dispose()
     home.dispose()
   `)

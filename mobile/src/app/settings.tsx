@@ -72,7 +72,7 @@ export default function Settings() {
   const colors = useColors()
   const { appearance, setAppearance } = useTheme()
   const { preferences, update, error: preferenceError, awakeIssue } = usePreferences()
-  const { registry } = useApp()
+  const { registry, startPhone } = useApp()
   const { host, client } = useConnection()
   const push = usePushRegistration(host?.id)
   const retryPush = useRetryPushRegistration(host?.id)
@@ -352,7 +352,7 @@ export default function Settings() {
           </>
         )}
 
-        <SectionHeader title={host?.id === phoneId ? "设备" : "电脑"} />
+        <SectionHeader title={startPhone ? '设备' : '电脑'} />
         <Group>
           {host?.id === phoneId ? (
             <>
@@ -400,7 +400,7 @@ export default function Settings() {
           )}
           {isH5 ? null : (
             <ListRow
-              title={host?.id === phoneId ? '切换设备' : '你的电脑'}
+              title={startPhone ? '切换设备' : '你的电脑'}
               value={<Value text={computersValue(registry.hosts.filter(item => item.id !== phoneId).length)} />}
               trailing={<Chev />}
               onPress={() => router.push('/hosts')}

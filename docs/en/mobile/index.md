@@ -25,10 +25,10 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 
 The Android ARM64 standalone development APK from GitHub Actions uses a test signature. Check the release notes for features available in each public build.
 
-1. Choose **在本机使用** (Use this phone). If you already paired a computer, open **设置 → 你的电脑** to switch devices.
+1. A fresh install opens **此手机** (This phone). The app remembers your last device. When viewing a computer, tap **返回本机** (Return to this phone) at the top of the home screen.
 2. Choose **配置模型并开始**, select OpenAI Chat, Responses, or Anthropic, then enter a service URL, model ID, and API key. Tap **保存并使用**. Online models require a network connection and receive the conversation and relevant file contents.
 3. Start a task with a project name and your own message. Reuse a name to work on the same files. Projects, model configuration, and sessions stay in private app storage. Export any files you need before uninstalling.
-4. Tap **切换设备** on the home screen to connect to a computer. Each device keeps its own projects and sessions. Keep the app in the foreground for local work. If Android stops it, reopen the session to check progress.
+4. Tap the device name at the top left to select a paired computer or choose **添加电脑** (Add computer) to scan a code. Each device keeps its own projects, sessions, and running tasks. Keep the app in the foreground for local work. If Android stops it, reopen the session to check progress.
 
 ## Distribution and availability
 

@@ -63,7 +63,7 @@ const phoneSelection = 'agentmates.phone.selected'
 const runtime = Platform.OS === 'android' && localRuntime?.available ? localRuntime : null
 
 type AppContextValue = {
-  startPhone?: () => Promise<void>
+  startPhone?: () => Promise<boolean>
   phoneBusy?: boolean
   phoneError?: string
   phoneProject?: string
@@ -107,21 +107,22 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
   const opening = useRef(false)
   const targetVersion = useRef(0)
   const startPhone = useCallback(async () => {
-    if (!runtime || opening.current) return
+    if (!runtime || opening.current) return false
     const version = ++targetVersion.current
     opening.current = true
     setPhoneBusy(true)
     setPhoneError('')
     try {
       const connection = await openPhone(runtime, createApiClient)
-      if (version !== targetVersion.current) return
+      if (version !== targetVersion.current) return false
       await AsyncStorage.setItem(phoneSelection, '1')
-      if (version !== targetVersion.current) return
+      if (version !== targetVersion.current) return false
       setPhone(connection)
       setPhoneSelected(true)
+      return true
     } catch {
-      if (version !== targetVersion.current) return
-      setPhoneError('手机运行环境启动失败，请重试或切换设备。')
+      if (version === targetVersion.current) setPhoneError('手机运行环境启动失败，请重试或切换设备。')
+      return false
     } finally {
       opening.current = false
       setPhoneBusy(false)
@@ -179,8 +180,10 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
     repository
       .load()
       .then(async saved => {
-        const usePhone = runtime && await AsyncStorage.getItem(phoneSelection) === '1'
-        if (usePhone) {
+        const selection = runtime && await AsyncStorage.getItem(phoneSelection)
+        // A saved computer stays selected even if it is offline. Only a fresh
+        // standalone install defaults to this phone.
+        if (runtime && (selection === '1' || (selection === null && !saved.hosts.length))) {
           setPhoneSelected(true)
           await startPhone()
         }

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { test } from 'bun:test'
 
 /** Isolated process: native modules are mocked before AppContext can load them. */
-function runCase(body: string, platform: 'ios' | 'android' = 'ios') {
+function runCase(body: string, platform: 'ios' | 'android' = 'ios', setup = '') {
   const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-credential-recovery-'))
   const script = `
     globalThis.__DEV__ = false
@@ -51,9 +51,8 @@ function runCase(body: string, platform: 'ios' | 'android' = 'ios') {
     mock.module('react-native', () => ({ Platform: { OS: ${JSON.stringify(platform)} }, AppState }))
     let launches = 0
     const receipt = { instanceId: 'local-id', port: 40111, credential: 'private-launch', workDir: '/project' }
-    mock.module(${JSON.stringify(import.meta.resolve('../../modules/echoflow-local-runtime'))}, () => ({
-      localRuntime: { available: true, async start() { launches++; return receipt }, async stop() {} }
-    }))
+    const runtime = { available: true, async start() { launches++; return receipt }, async stop() {} }
+    mock.module(${JSON.stringify(import.meta.resolve('../../modules/echoflow-local-runtime'))}, () => ({ localRuntime: runtime }))
     mock.module('expo-notifications', () => ({}))
     mock.module('expo-network', () => ({
       addNetworkStateListener: () => ({ remove() {} }),
@@ -63,6 +62,7 @@ function runCase(body: string, platform: 'ios' | 'android' = 'ios') {
     const hostB = { id: 'fixture-b', name: 'Fixture B', url: 'http://127.0.0.1:3456', auth: 'lan' }
     const metadata = new Map([['agentmates.hosts', JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })]])
     const secrets = new Map([['agentmates.host.fixture-a', 'native_fake-a'], ['agentmates.host.fixture-b', 'fake-lan-b']])
+    ${setup}
     const originalMetadata = metadata.get('agentmates.hosts')
     const reads = [], writes = []
     let read = async key => secrets.get(key) ?? null
@@ -266,6 +266,55 @@ test('a failed reread cannot reuse a previous credential for the same host', () 
     assert.equal(connection.credential, undefined)
     assert.equal(connection.credentialIssue, 'unavailable')
   `)
+})
+
+test('a fresh standalone install opens the verified phone workspace without going through pairing', () => {
+  runCase(`
+    assert.equal(launches, 1)
+    assert.equal(context.value.ready, true)
+    selected = context.value.registry.selectedId
+    assert.equal(selected, '@phone')
+    assert.equal((await render()).client.instanceId, receipt.instanceId)
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.deepEqual(reads, [])
+  `, 'android', "metadata.clear()")
+})
+
+test('standalone startup keeps a failed local selection distinct from a saved remote computer', () => {
+  runCase(`
+    assert.equal(context.value.ready, true)
+    assert.equal(launches, 1)
+    assert.equal(context.value.registry.selectedId, '@phone')
+    assert.match(context.value.phoneError, /启动失败/)
+    selected = undefined
+    assert.equal((await render()).client, null)
+    assert.deepEqual(reads, [])
+    assert.equal(await context.value.startPhone(), false)
+  `, 'android', `
+    metadata.set('agentmates.phone.selected', '1')
+    runtime.start = async () => { launches++; throw Error('boot failed') }
+  `)
+})
+
+test('a bundled app reopens a saved computer and a failed switch leaves it selected', () => {
+  runCase(`
+    assert.equal(launches, 0)
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(await context.value.startPhone(), false)
+    await renderProvider()
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.match(context.value.phoneError, /启动失败/)
+    assert.equal((await render()).client.credential, 'native_fake-a')
+  `, 'android', "runtime.start = async () => { launches++; throw Error('boot failed') }")
+})
+
+test('an ordinary Android install still starts on pairing', () => {
+  runCase(`
+    assert.equal(launches, 0)
+    assert.equal(context.value.registry.selectedId, null)
+    assert.equal(context.value.startPhone, undefined)
+  `, 'android', "metadata.clear(); runtime.available = false")
 })
 
 test('Android selects a verified phone without persisting a port or bearer and switches back to a paired computer', () => {
