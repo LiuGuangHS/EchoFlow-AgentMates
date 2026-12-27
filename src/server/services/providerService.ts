@@ -126,7 +126,7 @@ import {
   isBuiltInProviderId,
   supportsEnvironmentAuth,
 } from '../types/provider.js'
-import { LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
+import { LEGACY_PERSISTED_TAGS, readEnvWithLegacy } from '../../shared/brandCompatibility.js'
 
 type ProviderAuthStatus = {
   hasAuth: boolean
@@ -184,6 +184,15 @@ function revokeProcessProxies(providerId: string, nativeChanged?: (modelId: stri
     binding.controller.abort()
     binding.onRevoke?.()
   }
+}
+
+// Only Electron's SystemProxyBridge advertises this exact listen(0) origin
+// through the dedicated variable. A loopback HTTP(S)_PROXY is an ordinary proxy.
+function nativeSystemBridgePort(network: NetworkSettings, proxyUrl: string | null): number | undefined {
+  if (network.proxy.mode !== 'system' || !proxyUrl ||
+      proxyUrl !== readEnvWithLegacy(process.env, 'SYSTEM_PROXY_URL') || !URL.canParse(proxyUrl)) return
+  const port = Number(new URL(proxyUrl).port)
+  return port >= 1024 && proxyUrl === `http://127.0.0.1:${port}` ? port : undefined
 }
 
 const DEFAULT_INDEX: ProvidersIndex = {
@@ -996,11 +1005,15 @@ export class ProviderService {
     readLocalRedactionState()
     const network = resolveProviderNetworkSettings(await loadNetworkSettings(), config.proxy)
     const proxyUrl = getNetworkProxyUrl(network)
+    const bridgePort = nativeSystemBridgePort(network, proxyUrl)
+    // Persist the bridge identity across launches. Keep the original serialized
+    // fields and order for every other route so existing grants still match.
     const fingerprint = createHash('sha256').update(JSON.stringify({
-      identity, network, proxyUrl,
+      identity, network,
+      proxyUrl: bridgePort === undefined ? proxyUrl : { kind: 'desktop-system-bridge' },
       noProxy: proxyUrl ? process.env.no_proxy || process.env.NO_PROXY || '' : '',
     })).digest('hex')
-    return { config, fingerprint, network }
+    return { config, fingerprint, network, bridgePort }
   }
 
   async nativeModelFingerprint(providerId: string, modelId: string): Promise<string> {
@@ -1012,15 +1025,16 @@ export class ProviderService {
     const read = { id: providerId, revoked: false, nativeModelId: modelId }
     pendingProviderReads.add(read)
     try {
-      const { config, fingerprint, network } = await this.resolveNativeModel(providerId, modelId)
+      const { config, fingerprint, network, bridgePort } = await this.resolveNativeModel(providerId, modelId)
       if (read.revoked) throw ApiError.conflict('Provider binding expired. Reopen the session.')
       const controller = new AbortController()
       const signal = controller.signal
       const close = () => controller.abort()
       const validate = async () => {
         signal.throwIfAborted()
-        const current = await this.nativeModelFingerprint(providerId, modelId).catch(() => null)
-        if (current !== fingerprint) close()
+        // A live route must still use the exact bridge it opened with, even on retries.
+        const current = await this.resolveNativeModel(providerId, modelId).catch(() => null)
+        if (!current || current.fingerprint !== fingerprint || current.bridgePort !== bridgePort) close()
         signal.throwIfAborted()
       }
       const route = serveNativeModelRoute({ config, modelId, network, validate, signal })

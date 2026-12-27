@@ -299,6 +299,7 @@ type ActiveUserTurnState = {
   steer?: (message: RuntimeInputMessage, historyText: string) => Promise<void>
   powerCompletionRecorded?: boolean
   admissionPending?: boolean
+  nativeDispatch?: 'writing' | 'stopped' | 'started'
   messageSent: boolean
   collaborationAck?: 'queued' | 'consumed'
   sendStarted?: boolean
@@ -997,6 +998,14 @@ async function reportNativeDelivery(ws: SessionConnection, messageUuid: string, 
     return
   }
   let state: NativeDelivery['state'] = 'unknown'
+  const turn = activeUserTurns.get(sessionId)
+  const pending = turn?.expectedReplayUuid === messageUuid
+  // A line may be visible before its sync completes. The owner publishes the
+  // durable result to the current connections before releasing the turn.
+  if (pending && (turn?.nativeDispatch === 'writing' || turn?.nativeDispatch === 'stopped')) {
+    sendMessage(ws, { type: 'native_delivery', messageUuid, state })
+    return
+  }
   try {
     const receipt = await sessionService.getNativeDelivery(sessionId, messageUuid)
     // The reservation precedes the write. Only report it as unsent once its owner has exited.
@@ -1004,7 +1013,9 @@ async function reportNativeDelivery(ws: SessionConnection, messageUuid: string, 
       sendMessage(ws, { type: 'native_delivery', ...receipt })
       return
     }
-    if ((receipt || beforeDispatch) && activeUserTurns.get(sessionId)?.expectedReplayUuid !== messageUuid) state = 'not_sent'
+    if (!pending && (receipt || beforeDispatch) && activeUserTurns.get(sessionId)?.expectedReplayUuid !== messageUuid) {
+      state = 'not_sent'
+    }
   } catch {
     // A torn, removed or replaced transcript cannot attest to the absence of a dispatch.
   }
@@ -1225,7 +1236,9 @@ export const handleWebSocket = {
             }
           }).finally(() => {
             releaseAcceptedPowerLease(ws, powerLeaseId)
-            if (id && !activeTurn.messageSent) void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+            if (id && !activeTurn.messageSent && !activeTurn.nativeDispatch) {
+              void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+            }
           })
           break
         }
@@ -1546,25 +1559,41 @@ async function runBoundRuntimeTurn(
     frame => sendToSession(sessionId, frame), canWrite, uuid)
   let completed = false
   let reply = ''
-  let outcome: 'completed' | 'cancelled' | 'error' | undefined
+  let outcome: 'completed' | 'cancelled' | 'error' | 'not_sent' | undefined
   let inputRecorded = false
   let settled = false
   try {
     if (!canSubmit()) return
+    let inherited: string | undefined
     if (native) {
+      turn.nativeDispatch = 'writing'
       await sessionService.appendRuntimeMessage(sessionId, owner, {
         delivery: { messageUuid: uuid, state: 'prepared' },
       }, canSubmit)
       if (!canSubmit()) return
+      const markUnsent = await sessionService.appendNativeInput(sessionId, owner, { text: historyText, uuid }, () => {
+        if (!ownsTurn() || sessionClearInProgress.has(sessionId) || !isCurrentRuntime(host, sessionId, owner)) return
+        if (turn.nativeDispatch === 'started' || (turn.cancelled && turn.nativeDispatch !== 'stopped')) return
+        return turn.nativeDispatch
+      })
+      inputRecorded = true
+      if (turn.cancelled) {
+        await markUnsent()
+        outcome = 'not_sent'
+        settled = true
+        return
+      }
+    } else if (!isAgyCompact) {
+      inherited = await sessionService.appendRuntimeMessage(sessionId, owner, {
+        text: historyText, uuid, content,
+      }, canSubmit)
     }
-    const inherited = isAgyCompact ? undefined : await sessionService.appendRuntimeMessage(sessionId, owner, {
-      text: historyText, uuid, content,
-    }, canSubmit)
-    inputRecorded = native
     if (!canSubmit()) return
     const browserTurn = native ? undefined : browsers?.begin(sessionId, owner, uuid)
     const localTurn = controller && localTools?.begin(sessionId, owner, uuid, controller.signal, message.sessionReferences)
     try {
+      // Revoke proof before entering the host, including a synchronous throw.
+      if (native) turn.nativeDispatch = 'started'
       const events = host.send(sessionId, {
         ...prompt,
         ...(native && { messageUuid: uuid }),
@@ -1659,14 +1688,25 @@ async function runBoundRuntimeTurn(
       })
       else sendToSession(sessionId, output.error)
     }
-    const notifyIdle = ownsTurn() && (!turn.cancelled || sessionStopRequested.has(sessionId))
-    if (native && turn.messageSent && ownsTurn()) {
-      sendMessage(ws, { type: 'native_delivery', messageUuid: uuid, state: settled && outcome ? outcome : 'unknown' })
+    if ((turn.nativeDispatch === 'writing' || turn.nativeDispatch === 'stopped') && !inputRecorded && ownsTurn() &&
+        !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
+      // A failed input append can leave just the reservation, or an uncertain user row.
+      const receipt = await sessionService.getNativeDelivery(sessionId, uuid).catch(() => undefined)
+      if (receipt?.state === 'not_sent') {
+        outcome = 'not_sent'
+        settled = true
+      } else if (receipt?.state === 'unknown') {
+        inputRecorded = true
+      }
     }
-    if (inputRecorded && !settled && !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
+    if (turn.nativeDispatch && ownsTurn() && !sessionClearInProgress.has(sessionId)) {
+      sendToSession(sessionId, { type: 'native_delivery', messageUuid: uuid, state: settled && outcome ? outcome : 'unknown' })
+    }
+    if (inputRecorded && !settled && ownsTurn() && !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
       await host.closeSession(sessionId, true).catch(() => {})
       void notifyNativeAgentExit(sessionId)
     }
+    const notifyIdle = ownsTurn() && (!turn.cancelled || sessionStopRequested.has(sessionId))
     releaseUserTurnWithoutResult(sessionId, turn)
     if (notifyIdle) sendToSession(sessionId, { type: 'status', state: 'idle' })
     if (!native && notifyIdle && completed && !turn.cancelled && !isSideChatId(sessionId)) {
@@ -4132,7 +4172,8 @@ function handleStopGeneration(
   if (stoppedTurn && !stoppedTurn.messageSent) {
     stoppedTurn.cancelled = true
     stoppedTurn.replacementAfterStop = false
-    releaseUserTurnWithoutResult(sessionId, stoppedTurn)
+    if (stoppedTurn.nativeDispatch === 'writing') stoppedTurn.nativeDispatch = 'stopped'
+    if (!stoppedTurn.nativeDispatch) releaseUserTurnWithoutResult(sessionId, stoppedTurn)
   } else if (stoppedTurn) {
     stoppedTurn.cancelled = !queuedOrdinaryTurn
     stoppedTurn.replacementAfterStop = queuedOrdinaryTurn === true
@@ -4215,7 +4256,7 @@ function handleStopGeneration(
 
   // A bound turn drains tool results and commits history before releasing admission.
   // Clients can send their next queued message as soon as they see idle.
-  if (!stoppedTurn?.runtimeHost || !stoppedTurn.messageSent) {
+  if (!stoppedTurn?.runtimeHost || (!stoppedTurn.messageSent && !stoppedTurn.nativeDispatch)) {
     sendToSession(sessionId, { type: 'status', state: 'idle' })
   }
 }
@@ -6197,7 +6238,8 @@ function hasPendingOrActiveUserTurn(sessionId: string): boolean {
 
 function hasLiveUserTurnForClient(sessionId: string): boolean {
   const activeTurn = activeUserTurns.get(sessionId)
-  return Boolean(activeTurn && (!activeTurn.cancelled || (activeTurn.runtimeHost && activeTurn.messageSent)))
+  return Boolean(activeTurn && (!activeTurn.cancelled || activeTurn.nativeDispatch ||
+    (activeTurn.runtimeHost && activeTurn.messageSent)))
 }
 
 export function scheduleDisconnectedRuntimeApprovalCleanup(sessionId: string, host: RuntimeHost): void {

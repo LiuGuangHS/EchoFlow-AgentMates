@@ -858,6 +858,9 @@ export function hasMalformedFileHistoryBefore(snapshot: FileHistorySnapshot): bo
   return (snapshot as FileHistorySnapshot & { [malformedFileHistoryBefore]?: true })[malformedFileHistoryBefore] === true
 }
 
+// Only the continuation of a successful user append can attest to a pre-send Stop.
+const stoppedBeforeDispatch = Symbol('stoppedBeforeDispatch')
+
 export class SessionService {
   // Startup and init may use different instances; cleanup must wait for metadata transfer.
   private static readonly metadataMutations = new Map<string, Promise<void>>()
@@ -5785,7 +5788,7 @@ export class SessionService {
         !info[runtimeTranscriptVersion] || !info[nativeHistory]) throw new NativeHistoryMismatchError()
     const history = info[nativeHistory]
     if (history.last?.messageUuid === messageUuid) return history.last
-    if (history.prepared === messageUuid) return { messageUuid, state: 'not_sent' }
+    if (history.prepared === messageUuid || history.unsent === messageUuid) return { messageUuid, state: 'not_sent' }
     const reader = nativeHistoryReader(binding.nativeSessionId, messageUuid)
     const scan = await streamSessionMetadata(info.filePath, reader.consume)
     if (scan.sourceVersion !== info[runtimeTranscriptVersion] || scan.omittedRecords || scan.projectedRecords ||
@@ -5793,10 +5796,25 @@ export class SessionService {
     return reader.finish().found
   }
 
+  async appendNativeInput(
+    sessionId: string,
+    owner: RuntimeSession,
+    input: { text: string; uuid: string },
+    phase: () => 'writing' | 'stopped' | undefined,
+  ) {
+    const messageUuid = input.uuid
+    await this.appendRuntimeMessage(sessionId, owner, input, () => phase() === 'writing')
+    return () => this.appendRuntimeMessage(sessionId, owner, {
+      delivery: { messageUuid, state: 'not_sent' },
+      [stoppedBeforeDispatch]: true,
+    }, () => phase() === 'stopped')
+  }
+
   async appendRuntimeMessage(
     sessionId: string,
     owner: Pick<RuntimeSession, 'nativeSessionId' | 'accountFingerprint' | 'modelId'>,
-    message: { text: string; uuid: string; content?: Record<string, unknown>[] } | { delivery: NativeReceipt } |
+    message: { text: string; uuid: string; content?: Record<string, unknown>[] } |
+      { delivery: NativeReceipt; [stoppedBeforeDispatch]?: true } |
       { blocks: RuntimeTranscriptBlock[]; parentUuid?: string; usage?: RuntimeUsage; fileHistory?: FileHistorySnapshot;
         compactBoundary?: { preTokens?: number; contextUsed?: number; contextSize?: number } },
     current?: () => boolean,
@@ -5822,7 +5840,11 @@ export class SessionService {
         if (state === 'prepared') {
           if ((history.tracked && history.last && !terminalDelivery(history.last.state)) ||
               await this.getNativeDelivery(sessionId, messageUuid)) throw new NativeHistoryMismatchError()
-        } else validateReceipt(history.last, { messageUuid, state })
+        } else {
+          if (history.unsent || (state === 'not_sent' && (!message[stoppedBeforeDispatch] || !current ||
+              !history.tracked || launch.runtimeTail?.uuid !== messageUuid))) throw new NativeHistoryMismatchError()
+          validateReceipt(history.last, { messageUuid, state })
+        }
         await this.appendJsonlEntry(launch.filePath, {
           type: 'native-delivery', schemaVersion: 1, nativeSessionId: binding.nativeSessionId,
           messageUuid, state, timestamp: new Date().toISOString(),
@@ -5830,7 +5852,7 @@ export class SessionService {
         return
       }
       if (native && !('text' in message) && (message.compactBoundary || message.blocks.some(block => block.type !== 'text') ||
-          (history?.last && terminalDelivery(history.last.state)) ||
+          history?.unsent || (history?.last && terminalDelivery(history.last.state)) ||
           (message.parentUuid !== undefined && message.parentUuid !== launch.runtimeTail?.uuid))) {
         throw ApiError.conflict('Native runtime output does not match the active transcript')
       }

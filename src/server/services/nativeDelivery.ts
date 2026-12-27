@@ -11,7 +11,7 @@ const receipt = z.object({
   schemaVersion: z.literal(1),
   nativeSessionId: z.string(),
   messageUuid: z.string().min(1).max(512),
-  state: z.enum(['prepared', 'accepted', 'consumed', 'completed', 'cancelled', 'error']),
+  state: z.enum(['prepared', 'not_sent', 'accepted', 'consumed', 'completed', 'cancelled', 'error']),
   recovered: z.boolean().optional(),
 })
 
@@ -19,12 +19,17 @@ type StoredReceipt = Pick<z.infer<typeof receipt>, 'messageUuid' | 'state' | 're
 export type NativeReceipt = Omit<StoredReceipt, 'recovered'>
 
 export function terminalDelivery(state: NativeDelivery['state'] | 'prepared') {
-  return state === 'completed' || state === 'cancelled' || state === 'error'
+  return state === 'completed' || state === 'cancelled' || state === 'error' || state === 'not_sent'
 }
 
 export function validateReceipt(previous: NativeDelivery | undefined, next: StoredReceipt) {
-  if (!previous || previous.messageUuid !== next.messageUuid || terminalDelivery(previous.state) ||
-      previous.state === 'not_sent') throw new NativeHistoryMismatchError()
+  if (!previous || previous.messageUuid !== next.messageUuid || terminalDelivery(previous.state)) {
+    throw new NativeHistoryMismatchError()
+  }
+  if (next.state === 'not_sent') {
+    if (previous.state === 'unknown' && !next.recovered) return
+    throw new NativeHistoryMismatchError()
+  }
   if (next.recovered) {
     if (terminalDelivery(next.state)) return
     throw new NativeHistoryMismatchError()
@@ -46,19 +51,43 @@ export function nativeHistoryReader(nativeSessionId: string, lookup?: string) {
   let prepared: string | undefined
   let tracked = false
   let found: NativeDelivery | undefined
+  let pending: { messageUuid: string; text: string; tracked: boolean } | undefined
+  let unsent: string | undefined
+
+  // Defer one input until its next record. EOF is uncertain and must include it.
+  function includeInput() {
+    if (!pending) return
+    const { messageUuid, text } = pending
+    tracked = pending.tracked
+    pending = undefined
+    inputs.update(JSON.stringify([messageUuid, text]))
+    reply = createHash('sha256')
+    replyLength = 0
+    last = { messageUuid, state: 'unknown' }
+    if (lookup === messageUuid) found = last
+  }
 
   function consume(entry: Record<string, unknown>) {
     if (entry.type === 'native-delivery') {
       const parsed = receipt.safeParse(entry)
       if (!parsed.success || parsed.data.nativeSessionId !== nativeSessionId) throw new NativeHistoryMismatchError()
       const { messageUuid, state, recovered } = parsed.data
+      if (state === 'not_sent') {
+        if (!pending?.tracked || pending.messageUuid !== messageUuid || recovered) throw new NativeHistoryMismatchError()
+        pending = undefined
+        unsent = messageUuid
+        if (lookup === messageUuid) found = { messageUuid, state }
+        return
+      }
+      includeInput()
       if (state === 'prepared') {
-        if (recovered || prepared === messageUuid || last?.messageUuid === messageUuid ||
+        if (recovered || prepared === messageUuid || unsent === messageUuid || last?.messageUuid === messageUuid ||
             (tracked && last && !terminalDelivery(last.state))) throw new NativeHistoryMismatchError()
         prepared = messageUuid
         if (lookup === messageUuid) found = { messageUuid, state: 'not_sent' }
         return
       }
+      if (unsent) throw new NativeHistoryMismatchError()
       validateReceipt(last, parsed.data)
       last = { messageUuid, state, ...(recovered && { recovered }) }
       if (lookup === messageUuid) found = last
@@ -72,21 +101,18 @@ export function nativeHistoryReader(nativeSessionId: string, lookup?: string) {
     tail = entry.uuid
     const message = entry.message as { role?: unknown; content?: unknown } | undefined
     if (message?.role !== entry.type) throw new NativeHistoryMismatchError()
+    includeInput()
     if (entry.type === 'user') {
       if (typeof message.content !== 'string' || (prepared && prepared !== tail) ||
           (tracked && last && !terminalDelivery(last.state))) {
         throw new NativeHistoryMismatchError()
       }
-      tracked = prepared === tail
+      unsent = undefined
+      pending = { messageUuid: tail, text: message.content, tracked: prepared === tail }
       prepared = undefined
-      inputs.update(JSON.stringify([tail, message.content]))
-      reply = createHash('sha256')
-      replyLength = 0
-      last = { messageUuid: tail, state: 'unknown' }
-      if (lookup === tail) found = last
       return
     }
-    if (!last || terminalDelivery(last.state) || !Array.isArray(message.content)) throw new NativeHistoryMismatchError()
+    if (unsent || !last || terminalDelivery(last.state) || !Array.isArray(message.content)) throw new NativeHistoryMismatchError()
     for (const block of message.content) {
       if (block?.type !== 'text' || typeof block.text !== 'string') throw new NativeHistoryMismatchError()
       reply.update(block.text)
@@ -95,9 +121,10 @@ export function nativeHistoryReader(nativeSessionId: string, lookup?: string) {
   }
 
   function finish() {
+    includeInput()
     const checkpoint: NativeCheckpoint = { inputsHash: inputs.digest('hex') }
     if (last) checkpoint.last = { messageUuid: last.messageUuid, replyLength, replyHash: reply.digest('hex') }
-    return { checkpoint, last, prepared, tracked, found }
+    return { checkpoint, last, prepared, tracked, found, unsent }
   }
   return { consume, finish }
 }

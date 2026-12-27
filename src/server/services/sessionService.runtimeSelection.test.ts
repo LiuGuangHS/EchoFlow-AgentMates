@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
+import { nativeHistory } from './nativeDelivery.js'
 import { prepareRuntimeBinding } from './sessionExecutionBinding.js'
 import { runtimeTurnOutput, RUNTIME_TEXT_CHECKPOINT_CHARS } from './runtimeTurnOutput.js'
 import { createRuntimeHost } from '../runtime/controlPlane.js'
@@ -141,6 +142,71 @@ test('native text turns share a single parent chain and retain the verified rout
   const restart = new SessionService()
   expect((await restart.getSessionMessages(id)).map(row => row.id)).toEqual(rows.map(row => row.uuid))
   expect((await restart.getSessionLaunchInfo(id))?.runtimeTail).toEqual({ uuid: 'final', inherited: false })
+})
+
+test('only a stopped, reserved input can be excluded from cold recovery, without changing the message chain', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const empty = (await service.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint
+  const messageUuid = crypto.randomUUID()
+  const stopped = { delivery: { messageUuid, state: 'not_sent' as const } }
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'prepared' } })
+  let phase: 'writing' | 'stopped' | undefined = 'writing'
+  const stop = await service.appendNativeInput(id, owner, { text: 'stopped', uuid: messageUuid }, () => phase)
+  const before = await readFile(file, 'utf8')
+  const cold = new SessionService()
+  expect(await cold.getNativeDelivery(id, messageUuid)).toEqual({ messageUuid, state: 'unknown' })
+  expect((await cold.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint.last?.messageUuid).toBe(messageUuid)
+  await expect(service.appendRuntimeMessage(id, owner, stopped, () => false)).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, stopped)).rejects.toThrow()
+  await expect(cold.appendRuntimeMessage(id, owner, stopped, () => true)).rejects.toThrow()
+  await expect(cold.appendNativeInput(id, owner, { text: 'stopped', uuid: messageUuid }, () => 'writing')).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, stopped, () => true)).rejects.toThrow()
+  await expect(stop()).rejects.toThrow()
+  expect(await readFile(file, 'utf8')).toBe(before)
+  phase = 'stopped'
+  await stop()
+  const restart = new SessionService()
+  expect((await restart.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint).toEqual(empty)
+  expect(await restart.getNativeDelivery(id, messageUuid)).toEqual({ messageUuid, state: 'not_sent' })
+  expect((await restart.getSessionMessages(id)).map(row => row.id)).toEqual([messageUuid])
+  await expect(stop()).rejects.toThrow()
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid: 'next', state: 'prepared' } })
+  phase = 'writing'
+  const stopNext = await service.appendNativeInput(id, owner, { text: 'next', uuid: 'next' }, () => phase)
+  phase = undefined // host.send started, even if the first acknowledgement was lost
+  await expect(stopNext()).rejects.toThrow()
+  expect((await restart.getNativeDelivery(id, 'next'))?.state).toBe('unknown')
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid: 'next', state: 'accepted' } })
+  phase = 'stopped'
+  await expect(stop()).rejects.toThrow()
+  await expect(stopNext()).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, {
+    delivery: { messageUuid: 'next', state: 'not_sent' },
+  }, () => true)).rejects.toThrow()
+})
+
+test('a delayed pre-send Stop cannot write across clear and rebind even with the same UUID', async () => {
+  const { id, cwd, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const uuid = crypto.randomUUID()
+  const reserve = { delivery: { messageUuid: uuid, state: 'prepared' as const } }
+  await service.appendRuntimeMessage(id, owner, reserve)
+  let stopped = false
+  const lateStop = await service.appendNativeInput(id, owner, { text: 'before', uuid }, () => stopped ? 'stopped' : 'writing')
+  stopped = true
+  await service.clearSessionTranscript(id, cwd)
+  const reopen = await prepareRuntimeBinding(service, installation, input, account)
+  const replacement = { ...owner, nativeSessionId: 'new-thread' }
+  await reopen!(replacement)
+  await service.appendRuntimeMessage(id, replacement, reserve)
+  await service.appendRuntimeMessage(id, replacement, { text: 'after', uuid })
+  const before = await readFile(file, 'utf8')
+  await expect(lateStop()).rejects.toThrow()
+  expect(await readFile(file, 'utf8')).toBe(before)
+  expect((await service.getNativeDelivery(id, uuid))?.state).toBe('unknown')
 })
 
 test('native receipts reject out-of-order writes and preserve unreadable or future history', async () => {

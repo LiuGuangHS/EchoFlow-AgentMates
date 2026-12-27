@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
+import { envNamesWithLegacy, legacyEnvName } from '../../shared/brandCompatibility.js'
 import { handleProxyRequest, withStreamIdleTimeout } from '../proxy/handler.js'
 import { ProviderService } from '../services/providerService.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
@@ -260,6 +261,112 @@ describe('native model routes', () => {
     await service.deleteProvider(provider.id)
     expect(d.signal.aborted).toBe(true)
     expect(calls).toHaveLength(0)
+  })
+
+  describe('desktop system proxy bridge', () => {
+    const keys = [
+      ...envNamesWithLegacy('SYSTEM_PROXY_URL'), ...envNamesWithLegacy('SYSTEM_PROXY_ERROR'),
+      'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy',
+    ]
+    let previous: Record<string, string | undefined>
+    beforeEach(() => {
+      previous = Object.fromEntries(keys.map(key => [key, process.env[key]]))
+      for (const key of keys) delete process.env[key]
+    })
+    afterEach(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+
+    test('a new bridge port permits reopening but retires the live route before its next send', async () => {
+      const target = upstream()
+      const { id } = await save(target)
+      process.env.ECHOFLOW_SYSTEM_PROXY_URL = upstream()
+      const original = await open(id)
+      process.env.ECHOFLOW_SYSTEM_PROXY_URL = upstream()
+      expect(await send(original).then(res => res.ok, () => false)).toBe(false)
+      expect(original.signal.aborted).toBe(true)
+      expect(calls).toHaveLength(0)
+
+      const reopened = await open(id)
+      expect(reopened.fingerprint).toBe(original.fingerprint)
+      expect((await send(reopened)).ok).toBe(true)
+      expect(calls.map(call => call.url)).toEqual([target + '/v1/messages'])
+      process.env.NO_PROXY = 'other.invalid'
+      expect(await service.nativeModelFingerprint(id, model)).not.toBe(reopened.fingerprint)
+    })
+
+    test('the same loopback URL cannot transfer a live grant from an inherited proxy to the desktop bridge', async () => {
+      const { id } = await save(upstream())
+      const url = upstream()
+      process.env.NO_PROXY = 'localhost,127.0.0.1,::1'
+      process.env.no_proxy = process.env.NO_PROXY
+      process.env.HTTPS_PROXY = url
+      const inherited = await open(id)
+      delete process.env.HTTPS_PROXY
+      process.env.ECHOFLOW_SYSTEM_PROXY_URL = url
+      expect(await service.nativeModelFingerprint(id, model)).not.toBe(inherited.fingerprint)
+      expect(await send(inherited).then(res => res.ok, () => false)).toBe(false)
+      expect(inherited.signal.aborted).toBe(true)
+      expect(calls).toHaveLength(0)
+    })
+
+    test('only an exact desktop bridge origin can change ports, including across launcher prefix upgrades', async () => {
+      const { id } = await save(upstream())
+      const fingerprint = () => service.nativeModelFingerprint(id, model)
+      const first = 'http://127.0.0.1:49123'
+      const legacy = legacyEnvName('SYSTEM_PROXY_URL')
+      process.env[legacy] = 'http://127.0.0.1:49124'
+      const bridge = await fingerprint()
+      delete process.env[legacy]
+      process.env.ECHOFLOW_SYSTEM_PROXY_URL = first
+      expect(await fingerprint()).toBe(bridge)
+      for (const url of [
+        'http://localhost:49123', 'http://127.1:49123', 'http://127.0.0.2:49123', 'https://127.0.0.1:49123',
+        'http://127.0.0.1:0', 'http://127.0.0.1:80', 'http://127.0.0.1:65536',
+        'http://127.0.0.1:049123', 'http://fixture@127.0.0.1:49123',
+        ' ' + first, first + '/', first + '/proxy', first + '?route=other', first + '#other',
+      ]) {
+        process.env.ECHOFLOW_SYSTEM_PROXY_URL = url
+        expect(await fingerprint()).not.toBe(bridge)
+      }
+    })
+
+    test('preserves pre-fix fingerprints and binds ordinary environment and manual proxies to their ports', async () => {
+      // 09db68846 stored only the effective proxy URL. At the same endpoint
+      // a system bridge and an inherited proxy produced the same old digest.
+      const id = '00000000-0000-4000-8000-000000000001'
+      const provider = await save('http://127.0.0.1:46000')
+      const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+      const index = JSON.parse(await fs.readFile(file, 'utf8'))
+      index.providers[0].id = id
+      index.providerOrder = index.providerOrder.map((entry: string) => entry === provider.id ? id : entry)
+      await fs.writeFile(file, JSON.stringify(index))
+      const fingerprint = () => service.nativeModelFingerprint(id, model)
+      const setProxy = (mode: 'direct' | 'manual', url = '') => fs.writeFile(
+        path.join(tmpDir, 'settings.json'), JSON.stringify({ network: { proxy: { mode, url } } }),
+      )
+      const first = 'http://127.0.0.1:49123'
+      const second = 'http://127.0.0.1:49124'
+      expect(await fingerprint()).toBe('d446fe1a9b23938a20a55e3a96b3c4a32d067ca89117775160f0dcf7148edc68')
+      process.env.HTTPS_PROXY = first
+      const inherited = await fingerprint()
+      expect(inherited).toBe('8e4edd70924de20eb502c54e422479aed50d9ff389b188e8caac9497ed3ee201')
+      process.env.HTTPS_PROXY = second
+      expect(await fingerprint()).not.toBe(inherited)
+      delete process.env.HTTPS_PROXY
+      process.env.ECHOFLOW_SYSTEM_PROXY_URL = first
+      expect(await fingerprint()).not.toBe(inherited)
+      await setProxy('direct')
+      expect(await fingerprint()).toBe('7738394e0a9562dee0270a705e50d46b6c3b4fd040f8fbe9ee5b1e8eec0538c7')
+      await setProxy('manual', first)
+      const manual = await fingerprint()
+      expect(manual).toBe('1770a52c5aa19646d376010949db27ca2db6eedf5eb0a3dd05abfe503c544de6')
+      await setProxy('manual', second)
+      expect(await fingerprint()).not.toBe(manual)
+    })
   })
 
   test('keeps loopback credentials off an inherited HTTP proxy even when Bun reads the environment', async () => {
