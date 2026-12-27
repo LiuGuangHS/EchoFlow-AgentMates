@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AdapterHttpClient } from '../http-client.js'
+import { AdapterHttpClient, type SessionListItem } from '../http-client.js'
 import { SessionSelectionController } from '../session-selection.js'
 import { SessionStore } from '../session-store.js'
 
@@ -12,6 +12,7 @@ let allowed: string
 let outside: string
 let client: AdapterHttpClient
 let projects: Array<{ projectName: string; realPath: string }>
+let sessions: Partial<SessionListItem>[]
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'project-scope-'))
@@ -21,9 +22,11 @@ beforeEach(() => {
   mkdirSync(outside)
   symlinkSync(outside, join(allowed, 'alias'), 'junction')
   projects = [{ projectName: 'public', realPath: allowed }, { projectName: 'private-name', realPath: outside }]
+  sessions = []
   client = new AdapterHttpClient('ws://scope.invalid', { allowedProjectRoots: [allowed] })
   globalThis.fetch = (async input => {
     if (String(input).endsWith('/recent-projects')) return Response.json({ projects })
+    if (String(input).startsWith('http://scope.invalid/api/sessions?')) return Response.json({ sessions, total: sessions.length })
     throw Error('Unexpected request')
   }) as typeof fetch
 })
@@ -33,11 +36,13 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function history() {
+function history(workDir?: string) {
   const notices: string[] = []
+  const sessionStore = new SessionStore(join(root, 'sessions.json'))
+  if (workDir) sessionStore.set('room', 'current', workDir)
   const controller = new SessionSelectionController({
     httpClient: client,
-    sessionStore: new SessionStore(join(root, 'sessions.json')),
+    sessionStore,
     bridge: { resetSession() {}, connectSession: () => true, onServerMessage() {}, waitForOpen: async () => true },
     sendNotice: async (_, message) => { notices.push(message) },
     clearTransientState() {}, clearProjectSelection() {}, onServerMessage() {},
@@ -47,6 +52,26 @@ function history() {
     return notices.at(-1)!
   }
 }
+
+it('keeps a stored project private after its allowed root is removed', async () => {
+  const send = history(outside)
+  for (const input of ['/sessions', '/resume']) {
+    const notice = await send(input)
+    expect(notice).not.toContain(outside)
+    expect(notice).toContain('访问范围')
+  }
+  expect(new SessionStore(join(root, 'sessions.json')).get('room')?.sessionId).toBe('current')
+})
+
+it('shows allowed worktree history without disclosing its excluded logical root', async () => {
+  sessions = [{
+    id: 'current', workDir: allowed, projectRoot: outside, title: 'visible session',
+    modifiedAt: '2026-08-01', messageCount: 1, workDirExists: true,
+  }]
+  const notice = await history(allowed)('/sessions')
+  expect(notice).toContain('visible session')
+  expect(notice).not.toContain(outside)
+})
 
 it.each(['/sessions', '/sessions projects', '/resume'])('%s explains mixed scope without exposing filtered projects', async command => {
   const send = history()

@@ -172,9 +172,10 @@ async function sendItem(chatId: string, clientId: string, item: WechatMessageIte
 }
 
 // Commands and delivery reports never replace the reply they describe.
-async function sendText(chatId: string, text: string): Promise<void> {
+async function sendText(chatId: string, text: string, current = () => true): Promise<void> {
   for (const chunk of splitMessage(text, 3500)) {
-    await sendItem(chatId, createWechatClientId(), { type: 1, text_item: { text: chunk } })
+    if (!current()) return
+    await sendItem(chatId, createWechatClientId(), { type: 1, text_item: { text: chunk } }, current)
   }
 }
 
@@ -224,7 +225,9 @@ async function deliverBatch(chatId: string, batch: WechatBatch, selected?: numbe
       if (payload.kind === 'text') {
         message = { type: 1, text_item: { text: payload.text } }
       } else {
-        const upload = payload.mode ? transfer?.upload : await loadWechatUpload(payload, sessionStore.get(chatId)?.workDir).catch(() => null)
+        const root = httpClient.resolveAllowedProjectPath(sessionStore.get(chatId)?.workDir)
+        if (!root) return
+        const upload = payload.mode ? transfer?.upload : await loadWechatUpload(payload, root).catch(() => null)
         if (!current()) return
         delete item.uploadFailure
         if (!upload) {
@@ -432,13 +435,31 @@ async function deliveryCommand(chatId: string, input: string, tasks: FileTasks):
   const command = match[1]!.toLowerCase()
   const args = (match[2] ?? '').split(/\s+/)
   const [id, number, extra] = args
-  const batches = journal.list(chatId, sessionId(chatId))
+  const session = sessionStore.get(chatId)
+  const target = session?.sessionId ?? null
+  const root = httpClient.resolveAllowedProjectPath(session?.workDir)
+  const current = () => {
+    const active = sessionStore.get(chatId)
+    return isAllowedUser('wechat', chatId) && (active?.sessionId ?? null) === target &&
+      httpClient.resolveAllowedProjectPath(active?.workDir) === root
+  }
+  const reply = (text: string) => sendText(chatId, text, current)
+  if (session && !root) {
+    const status = command === 'channel' ? '微信通道在线。' : ''
+    await reply(status + '当前项目不在允许访问的范围内。')
+    return true
+  }
+  const batches = journal.list(chatId, target)
   if (command === 'delivery' && id === 'pending') {
-    await sendText(chatId, describePending(batches.filter(batch => !busyDelivery(chatId, batch))))
+    if (extra || (number && !/^[1-9]\d*$/.test(number))) {
+      await reply('页码无效，请发送 /delivery pending [页码]，从 1 开始。')
+      return true
+    }
+    await reply(describePending(batches.filter(batch => !busyDelivery(chatId, batch)), Number(number ?? 1)))
     return true
   }
   if (command === 'delivery' && id === 'mark') {
-    await sendText(chatId, reviewDelivery(chatId, batches, args.slice(1)))
+    await reply(reviewDelivery(chatId, batches, args.slice(1)))
     return true
   }
   const active = transfers.get(chatId)
@@ -448,21 +469,21 @@ async function deliveryCommand(chatId: string, input: string, tasks: FileTasks):
     ? describeTransfer(transfer) : batch ? describeDelivery(batch) : '暂无投递记录。'
   if (command === 'channel') {
     const connection = bridge.isSessionOpen(chatId) ? '已连接' : '未连接'
-    await sendText(chatId, `微信通道在线，当前会话${connection}。待审批 ${pendingPermissions.get(chatId)?.size ?? 0} 项。\n` +
+    await reply(`微信通道在线，当前会话${connection}。待审批 ${pendingPermissions.get(chatId)?.size ?? 0} 项。\n` +
       report())
     return true
   }
   if (!batch) {
-    await sendText(chatId, '当前会话暂无对应的投递记录。')
+    await reply('当前会话暂无对应的投递记录。')
     return true
   }
   if (command === 'retry') {
     if (busyDelivery(chatId, batch)) {
-      await sendText(chatId, transfer ? '正在发送文件。' + report() : '该批次正在发送，请结束后再查询。')
+      await reply(transfer ? '正在发送文件。' + report() : '该批次正在发送，请结束后再查询。')
       return true
     }
     if (extra || (number && (!/^[1-9]\d*$/.test(number) || Number(number) > batch.items.length))) {
-      await sendText(chatId, '请发送 /retry <批次> [单项编号]，可用 /delivery 查询。')
+      await reply('请发送 /retry <批次> [单项编号]，可用 /delivery 查询。')
       return true
     }
     const first = batch.items[0]
@@ -477,19 +498,19 @@ async function deliveryCommand(chatId: string, input: string, tasks: FileTasks):
       const active = permissionNotices.get(chatId)?.get(requestId)
       if (!active || active.id !== batch.id || !pendingPermissions.get(chatId)?.has(requestId) ||
         submittingPermissions.get(chatId)?.has(requestId) || active.items.some(item => item.state === 'unknown')) {
-        await sendText(chatId, '审批投递状态待核对，请先查看当前会话。')
+        await reply('审批投递状态待核对，请先查看当前会话。')
         return true
       }
       batch = active
     }
     try {
-      await deliverBatch(chatId, batch, number ? Number(number) : undefined)
+      await deliverBatch(chatId, batch, number ? Number(number) : undefined, current)
     } catch {
       // Re-read the persisted result, including a rejection or unknown send.
     }
-    batch = journal.list(chatId, sessionId(chatId)).find(entry => entry.id === batch?.id)
+    batch = journal.list(chatId, target).find(entry => entry.id === batch?.id)
   }
-  await sendText(chatId, batch ? report() : '该批次已结束。')
+  await reply(batch ? report() : '该批次已结束。')
   return true
 }
 
@@ -750,15 +771,20 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 }
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+  const snapshot = msg.type === 'permission_requests_snapshot'
+  const owner = snapshot ? bridge.getSessionId(chatId) : null
+  if (owner && owner !== sessionId(chatId)) return
   const runtime = getRuntimeState(chatId)
   const settled: string[] = []
   if (syncImPermissionState(chatId, msg, runtime, pendingPermissions, {
     submittingPermissions,
     requestSyncState: (id) => bridge.requestSyncState(id),
+    onToolSnapshot: pending => journal.reconcileApprovals(chatId, owner ?? sessionId(chatId), pending),
     onSettled: (id) => {
       const notices = permissionNotices.get(chatId)
       const batch = notices?.get(id)
-      if (batch) journal.close(chatId, batch)
+      if (batch && snapshot) batch.closed = true
+      else if (batch) journal.close(chatId, batch)
       notices?.delete(id)
       if (!notices?.size) permissionNotices.delete(chatId)
       settled.push(id)
@@ -895,7 +921,7 @@ async function routeUserMessage(
     if (!hasAttachments && await speech.command(chatId, text, background)) return
     if (!hasAttachments && await deliveryCommand(chatId, text, { background, inboxKey })) return
     if (!hasAttachments && (text === '/help' || text === '帮助')) {
-      await sendText(chatId, formatImHelp() + '\n/send <路径> 发送项目文件\n/transcode <路径> 转码并发送音视频\n发送视频自动抽帧并转写音轨（需 FFmpeg、FFprobe 和本地语音模型）\n/voice [on|off] 查看或切换当前会话语音回复\n/speak <文字> 用 eSpeak NG 合成 WAV\n/cancel 取消媒体处理或文件发送\n/channel 查看微信通道状态\n/delivery [批次] 查询投递\n/delivery pending 列出待核对或可补发的批次\n/delivery mark <批次> <编号> received|missing 记录已收到或未收到，未知项仍锁定\n/retry [批次] [编号] 补发明确未送达的内容')
+      await sendText(chatId, formatImHelp() + '\n/send <路径> 发送项目文件\n/transcode <路径> 转码并发送音视频\n发送视频自动抽帧并转写音轨（需 FFmpeg、FFprobe 和本地语音模型）\n/voice [on|off] 查看或切换当前会话语音回复\n/speak <文字> 用 eSpeak NG 合成 WAV\n/cancel 取消媒体处理或文件发送\n/channel 查看微信通道状态\n/delivery [批次] 查询投递\n/delivery pending [页码] 查看待核对或可补发的批次，每页 10 批，从 1 开始\n/delivery mark <批次> <编号> received|missing 记录已收到或未收到，未知项仍锁定\n/retry [批次] [编号] 补发明确未送达的内容')
       return
     }
     if (!hasAttachments && (text === '/status' || text === '状态')) {

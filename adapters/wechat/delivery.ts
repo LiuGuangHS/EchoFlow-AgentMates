@@ -98,7 +98,7 @@ export class WechatDeliveryJournal {
     return resolveManagedStoragePath(join(getEchoFlowInternalDir(), 'wechat-delivery', key + '.json'), 'WeChat delivery')
   }
 
-  private read(chatId: string): DeliveryFile {
+  private readRaw(chatId: string): DeliveryFile {
     try {
       const data = JSON.parse(readFileSync(this.file(chatId), 'utf8')) as DeliveryFile
       if (data.version !== 1 || !Array.isArray(data.batches) || !data.batches.every(batch =>
@@ -107,14 +107,6 @@ export class WechatDeliveryJournal {
         (batch.transferStage === undefined || Object.hasOwn(transferStages, batch.transferStage)) &&
         Number.isSafeInteger(batch.revision) && Array.isArray(batch.items) && batch.items.every(validItem),
       )) throw Error('Invalid delivery data')
-      for (const batch of data.batches) {
-        const item = batch.items[0]
-        if (!batch.transferStage && batch.items.length === 1 && item?.state === 'rejected' &&
-          item.payload?.kind === 'media' && item.payload.mode &&
-          (batch.transferReason === 'ticket' || batch.transferReason === 'upload' || batch.transferReason === 'timeout')) {
-          item.state = 'prepared'
-        }
-      }
       return data
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, batches: [] }
@@ -122,12 +114,31 @@ export class WechatDeliveryJournal {
     }
   }
 
+  private read(chatId: string): DeliveryFile {
+    const data = this.readRaw(chatId)
+    for (const batch of data.batches) {
+      const item = batch.items[0]
+      if (!batch.transferStage && batch.items.length === 1 && item?.state === 'rejected' &&
+        item.payload?.kind === 'media' && item.payload.mode &&
+        (batch.transferReason === 'ticket' || batch.transferReason === 'upload' || batch.transferReason === 'timeout')) {
+        item.state = 'prepared'
+      }
+    }
+    return data
+  }
+
   list(chatId: string, sessionId: string | null): WechatBatch[] {
     return this.read(chatId).batches.filter(batch => batch.sessionId === sessionId && !batch.closed)
   }
 
+  reconcileApprovals(chatId: string, sessionId: string | null, pending: ReadonlySet<string>): void {
+    const data = this.readRaw(chatId)
+    const retained = data.batches.filter(batch =>
+      batch.sessionId !== sessionId || typeof batch.requestId !== 'string' || !batch.requestId || pending.has(batch.requestId))
+    if (retained.length !== data.batches.length) this.write(chatId, { ...data, batches: retained })
+  }
+
   save(chatId: string, batch: WechatBatch, action: 'delivery' | 'review' = 'delivery'): void {
-    const file = this.file(chatId)
     const data = this.read(chatId)
     const position = data.batches.findIndex(item => item.id === batch.id)
     const previous = data.batches[position]
@@ -141,12 +152,17 @@ export class WechatDeliveryJournal {
         index < 19 || item.requestId || item.items.some(needsReview) ||
         (item.transferStage && !item.transferReason && item.items[0]?.state === 'prepared'))]
     }
+    this.write(chatId, data)
+    batch.revision = next.revision
+  }
+
+  private write(chatId: string, data: DeliveryFile): void {
+    const file = this.file(chatId)
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     const temporary = file + '.' + randomUUID() + '.tmp'
     try {
       writeFileSync(temporary, JSON.stringify(data), { mode: 0o600, flag: 'wx', flush: true })
       renameSync(temporary, file)
-      batch.revision = next.revision
     } finally {
       rmSync(temporary, { force: true })
     }
@@ -159,19 +175,41 @@ export class WechatDeliveryJournal {
   }
 }
 
-export function describePending(batches: WechatBatch[]): string {
+const PENDING_PAGE_SIZE = 10
+
+function pendingSummary(label: string, items: number[]): string {
+  if (!items.length) return ''
+  return items.length <= 10 ? `${label}第 ${items.join('、')} 项` : `${label} ${items.length} 项`
+}
+
+export function describePending(batches: WechatBatch[], page = 1): string {
   const lines: string[] = []
+  const start = (page - 1) * PENDING_PAGE_SIZE
+  let total = 0
   for (const batch of batches) {
     const pending = pendingItems(batch)
     const retryable = retryableItems(batch)
     if (!pending.length && !retryable.length) continue
+    total++
+    if (total <= start || total > start + PENDING_PAGE_SIZE) continue
     lines.push([
       `/delivery ${batch.id}`,
-      pending.length ? `待核对第 ${pending.join('、')} 项` : '',
-      retryable.length ? `可补发第 ${retryable.join('、')} 项` : '',
+      pendingSummary('待核对', pending),
+      pendingSummary('可补发', retryable),
     ].filter(Boolean).join('  '))
   }
-  return lines.length ? lines.join('\n') : '当前会话暂无待核对或可补发的投递。'
+  const pages = Math.ceil(total / PENDING_PAGE_SIZE)
+  if (!total && page === 1) return '当前会话暂无待核对或可补发的投递。'
+  if (!Number.isSafeInteger(page) || page < 1 || page > pages) {
+    return '页码无效，请发送 /delivery pending 查看第一页。'
+  }
+  const reply = [
+    `第 ${page}/${pages} 页，发送对应的 /delivery 命令查看详情。`,
+    ...lines,
+    page > 1 ? `上一页：/delivery pending ${page - 1}` : '',
+    page < pages ? `下一页：/delivery pending ${page + 1}` : '',
+  ].filter(Boolean).join('\n')
+  return reply.length <= 3500 ? reply : '投递批次号过长，无法显示本页。'
 }
 
 export function describeDelivery(batch: WechatBatch): string {

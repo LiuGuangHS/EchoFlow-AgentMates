@@ -36,6 +36,7 @@ function harness() {
   const controller = new SessionSelectionController({
     sessionStore: store,
     httpClient: {
+      resolveAllowedProjectPath(value) { return value ?? null },
       async listSessions(options) {
         if (state.fetchError) throw new Error('offline')
         const offset = options?.offset ?? 0

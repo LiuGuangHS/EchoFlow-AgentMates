@@ -15,7 +15,9 @@ export type SessionRestoreDeps = {
 }
 
 export type SessionSelectionDeps = SessionRestoreDeps & {
-  httpClient: Pick<AdapterHttpClient, 'sessionExists' | 'listRecentProjects' | 'matchProject' | 'listSessions'>
+  httpClient: Pick<AdapterHttpClient,
+    'sessionExists' | 'listRecentProjects' | 'matchProject' | 'listSessions' | 'resolveAllowedProjectPath'>
+    & Partial<Pick<AdapterHttpClient, 'listRecentProjectsWithScope' | 'matchProjectWithScope'>>
   sendNotice: (chatId: string, text: string) => Promise<void>
   clearProjectSelection: (chatId: string) => void
   now?: () => number
@@ -195,11 +197,18 @@ export class SessionSelectionController {
     }
     const current = this.deps.sessionStore.get(chatId)
     if (current) {
+      const { httpClient } = this.deps
+      const workDir = httpClient.resolveAllowedProjectPath(current.workDir)
+      if (!workDir) {
+        await this.deps.sendNotice(chatId, projectMatchNotice({ issue: 'outside' }, true))
+        return
+      }
       // Recent projects collapse worktrees into their root. Find the stored
       // session's logical root before choosing the default history list.
-      const sessions = await loadSessionHistory(this.deps.httpClient)
+      const sessions = await loadSessionHistory(httpClient)
       const active = sessions.find((session) => session.id === current.sessionId)
-      return this.openProject(chatId, active?.projectRoot || current.workDir, sessions)
+      const project = httpClient.resolveAllowedProjectPath(active?.projectRoot)
+      return this.openProject(chatId, project || workDir, sessions)
     }
     await this.openProjects(chatId)
   }

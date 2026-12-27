@@ -417,13 +417,152 @@ it('keeps outstanding reviews beyond the history limit and retires settled recor
   expect(await command('/delivery ' + pending.id)).toContain('暂无')
 })
 
-it('reads old file failures and preserves unknown fields and locked payloads across manual review', async () => {
-  runtime.sessionStore.set(chat, 'media-session', home)
-  await writeFile(join(home, 'legacy.pdf'), 'fixture')
+it('pages pending deliveries in single messages without changing the journal', async () => {
+  runtime.sessionStore.set(chat, 'first', home)
+  const journal = new WechatDeliveryJournal('fixture-account')
+  const batches = Array.from({ length: 101 }, (_, index) =>
+    createBatch('first', [{ clientId: String(index), state: 'unknown' }, ...textItems('private')]))
+  const file = await deliveryFile()
+  await writeFile(file, JSON.stringify({ version: 1, batches: [
+    createBatch('first', [{ clientId: 'success', state: 'confirmed' }]),
+    ...batches,
+    createBatch('second', [{ clientId: 'unrelated', state: 'unknown' }]),
+  ] }))
+  const before = journal.list(chat, 'first')
+  const ids: string[] = []
+  for (let page = 1; page <= 11; page++) {
+    const reply = await command(page === 1 ? '/delivery pending' : '/delivery pending ' + page)
+    expect(attempts).toHaveLength(page)
+    expect(reply.length).toBeLessThanOrEqual(3500)
+    expect(reply).toContain('第 ' + page + '/11 页')
+    expect(reply).toContain('待核对第 1 项')
+    expect(reply).toContain('可补发第 2 项')
+    expect(reply).not.toContain('private')
+    if (page < 11) expect(reply).toContain('/delivery pending ' + (page + 1))
+    else expect(reply).not.toContain('/delivery pending 12')
+    ids.push(...Array.from(reply.matchAll(/^\/delivery ([\w-]+)/gm), match => match[1]!))
+  }
+  expect(ids).toEqual(batches.map(batch => batch.id))
+  expect(journal.list(chat, 'first')).toEqual(before)
+  expect(await command('/help')).toContain('/delivery pending [页码]')
+})
+
+it('bounds a pending page even with thousands of items per batch and rejects invalid pages', async () => {
+  const journal = new WechatDeliveryJournal('fixture-account')
+  const batch = createBatch(null, Array.from({ length: 2000 }, (_, index) => ({
+    clientId: String(index), state: 'unknown' as const,
+  })))
+  journal.save(chat, batch)
+  const page = await command('/delivery pending 1')
+  expect(attempts).toHaveLength(1)
+  expect(page.length).toBeLessThanOrEqual(3500)
+  expect(page).toContain('/delivery ' + batch.id)
+  expect(page).toContain('2000')
+  for (const invalid of ['0', '-1', '01', '1.0', 'next', '1 extra', '9007199254740993', '2']) {
+    const response = await command('/delivery pending ' + invalid)
+    expect(response).toContain('页码')
+    expect(response).toContain('/delivery pending')
+    expect(response).not.toContain(batch.id)
+  }
+})
+
+it.each(['revoked', 'switched'])('stops pending context fallback when access is %s', async change => {
+  runtime.sessionStore.set(chat, 'first', home)
+  const journal = new WechatDeliveryJournal('fixture-account')
+  journal.save(chat, createBatch('first', [{ clientId: 'old', state: 'unknown' }]))
+  await setContext()
+  const held = Promise.withResolvers<Response>()
+  replies.push(held.promise)
+  const pending = command('/delivery pending')
+  try {
+    await eventually(() => attempts.length === 1)
+    if (change === 'revoked') await writeFile(join(home, 'adapters.json'), '{}')
+    else runtime.sessionStore.set(chat, 'second', home)
+  } finally {
+    held.resolve(Response.json({ ret: -14 }))
+    await pending
+  }
+  expect(attempts).toHaveLength(1)
+  expect(attempts[0]?.context_token).toBe('fixture-context')
+})
+
+it('reconciles persisted approvals only with a valid tool snapshot for the restored session', async () => {
+  runtime.sessionStore.set(chat, 'first', home)
+  const journal = new WechatDeliveryJournal('fixture-account')
+  replies.push(Response.json({ ret: 42 }))
+  await expect(runtime.handleServerMessage(chat, request)).rejects.toThrow()
+  const stale = journal.list(chat, 'first')[0]!
+  const live = createBatch('first', [{ clientId: 'locked', state: 'unknown' }], 'live')
+  const ordinary = createBatch('first', textItems('reply'))
+  const other = createBatch('second', textItems('second'), request.requestId)
+  journal.save(chat, live)
+  journal.save(chat, ordinary)
+  journal.save(chat, other)
+  journal.save('another-chat', createBatch('first', textItems('other chat'), request.requestId))
+  await restart()
+  for (const partial of [
+    { type: snapshot.type, turnActive: false },
+    { type: snapshot.type, toolRequestIds: [] },
+    { ...snapshot, toolRequestIds: [null] },
+    { ...snapshot, toolRequestIds: [], computerUseRequestIds: [1] },
+  ]) await runtime.handleServerMessage(chat, partial)
+  expect(await command('/delivery pending')).toContain(stale.id)
+  const active = { ...snapshot, toolRequestIds: ['live'] }
+  const count = attempts.length
+  await runtime.handleServerMessage(chat, active)
+  await runtime.handleServerMessage(chat, active)
+  expect(attempts).toHaveLength(count)
+  expect(journal.list(chat, 'first')).toEqual([ordinary, live])
+  expect(journal.list(chat, 'second')).toEqual([other])
+  expect(journal.list('another-chat', 'first')).toHaveLength(1)
+  expect(await command('/delivery pending')).not.toContain(stale.id)
+  expect(await command('/retry ' + stale.id)).toContain('暂无')
+  await runtime.handleServerMessage(chat, { ...request, requestId: 'live' })
+  expect(attempts).toHaveLength(count + 2)
+  await restart()
+  await runtime.handleServerMessage(chat, { ...snapshot, turnActive: false, toolRequestIds: [] })
+  expect(journal.list(chat, 'first')).toEqual([ordinary])
+})
+
+async function deliveryFile() {
   const journal = new WechatDeliveryJournal('fixture-account')
   journal.save(chat, createBatch('media-session', textItems('initial')))
   const directory = join(getEchoFlowInternalDir(), 'wechat-delivery')
-  const file = join(directory, (await readdir(directory))[0]!)
+  return join(directory, (await readdir(directory))[0]!)
+}
+
+it.each(['online', 'restarted'])('preserves unrelated legacy receipts when retiring approvals (%s)', async state => {
+  runtime.sessionStore.set(chat, 'first', home)
+  const file = await deliveryFile()
+  replies.push(Response.json({ ret: 42 }))
+  await expect(runtime.handleServerMessage(chat, request)).rejects.toThrow()
+  const stale = new WechatDeliveryJournal('fixture-account').list(chat, 'first')[0]!
+  const legacy = {
+    id: 'unsent', sessionId: 'second', revision: 1, extension: 'batch', transferReason: 'upload',
+    items: [{
+      clientId: 'original', state: 'rejected', extension: 'item',
+      payload: { kind: 'media', mode: 'send', source: 'doc.pdf', image: false, digest: 'legacy' },
+    }],
+  }
+  const data = { version: 1, extension: 'file', batches: [stale, legacy] }
+  await writeFile(file, JSON.stringify(data))
+  if (state === 'restarted') await restart()
+  const owner = spyOn(runtime.bridge, 'getSessionId').mockReturnValue('second')
+  try {
+    await runtime.handleServerMessage(chat, { ...snapshot, toolRequestIds: [] })
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(data)
+    owner.mockReturnValue('first')
+    await runtime.handleServerMessage(chat, { ...snapshot, toolRequestIds: [] })
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ ...data, batches: [legacy] })
+  } finally {
+    owner.mockRestore()
+  }
+})
+
+it('reads old file failures and preserves unknown fields and locked payloads across manual review', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'legacy.pdf'), 'fixture')
+  const file = await deliveryFile()
   const payload = { kind: 'media', mode: 'send', source: 'legacy.pdf', image: false, digest: 'legacy' }
   const legacy = {
     id: 'legacy', sessionId: 'media-session', revision: 1, extension: 'batch',
@@ -702,6 +841,39 @@ async function waitForTransfer() {
   }
   throw Error('Expected a final transfer report')
 }
+
+it('blocks an attachment retry after project access narrows and preserves it for renewed access', async () => {
+  const original = await mkdtemp(join(home, 'private-'))
+  const allowed = await mkdtemp(join(home, 'allowed-'))
+  runtime.sessionStore.set(chat, 'media-session', original)
+  await writeFile(join(original, 'doc.pdf'), 'original')
+  replies.push(Response.json({ ret: 42 }))
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '[文件](doc.pdf)' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const journal = new WechatDeliveryJournal('fixture-account')
+  const before = journal.list(chat, 'media-session')
+  const retry = '/retry ' + before[0]!.id + ' 1'
+  expect(uploads).toHaveLength(1)
+  process.env.ADAPTER_ALLOWED_PROJECT_ROOTS = allowed
+  await restart()
+  const hidden = await command('/delivery pending')
+  expect(hidden).not.toContain(before[0]!.id)
+  expect(hidden).toContain('范围')
+  const channel = await command('/channel')
+  expect(channel).toContain('微信通道在线')
+  expect(channel).not.toContain(before[0]!.id)
+  const denied = await command(retry)
+  expect(uploadRequests).toHaveLength(1)
+  expect(uploads).toHaveLength(1)
+  expect(denied).toContain('范围')
+  expect(denied).not.toContain(original)
+  expect(journal.list(chat, 'media-session')).toEqual(before)
+  process.env.ADAPTER_ALLOWED_PROJECT_ROOTS = original
+  await restart()
+  expect(await command('/delivery pending')).toContain(before[0]!.id)
+  expect(await command(retry)).toContain('已确认 1')
+  expect(uploads).toHaveLength(2)
+})
 
 it('never resends different local bytes after a rejected attachment or leaks the path in a notice', async () => {
   runtime.sessionStore.set(chat, 'media-session', home)

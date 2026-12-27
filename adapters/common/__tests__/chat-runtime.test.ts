@@ -126,6 +126,10 @@ class FakeHttpClient {
     return this.existingSessions.has(sessionId)
   }
 
+  resolveAllowedProjectPath(value?: string | null) {
+    return value ?? null
+  }
+
   async listRecentProjects() {
     return this.projects
   }
