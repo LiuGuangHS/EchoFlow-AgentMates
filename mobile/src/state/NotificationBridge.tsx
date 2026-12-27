@@ -11,6 +11,7 @@ import { usePreferences } from './PreferencesContext'
 import { useDashboard } from './DashboardContext'
 import { notificationData, routeNotificationResponse, type NotificationRequestData } from '../core/notifications'
 import { addressNotice } from './hostAddress'
+import AgentMatesDuty from '../../modules/agentmates-duty'
 import { NotificationFallback } from '../core/notificationFallback'
 import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/shared/brandCompatibility'
 
@@ -33,16 +34,31 @@ export function NotificationBridge() {
     if (Platform.OS === 'web' || !ready) return
     const lifetime = new AbortController()
     const active = new Set<string>()
-    const receive = (request: NotificationRequestData) => {
-      const notice = addressNotice(notificationData(request))
+    const duty = Platform.OS === 'android' ? AgentMatesDuty : null
+    const recover = (data: Record<string, unknown> | null, pulled = false) => {
+      const notice = addressNotice(data)
       if (!notice || !recovery.current || active.has(notice.addressProof) || lifetime.signal.aborted) return
       active.add(notice.addressProof)
       void recovery.current(notice, lifetime.signal)
+        .then(() => {
+          if (pulled && !lifetime.signal.aborted) duty?.confirmAddress?.(notice.hostId, notice.addressProof)
+        })
         .catch(() => {}) // A stale notice or locked credential store must not replace the saved host.
         .finally(() => active.delete(notice.addressProof))
     }
+    const receive = (request: NotificationRequestData) => recover(notificationData(request))
+    const pulled = () => {
+      if (AppState.currentState !== 'active' || lifetime.signal.aborted) return
+      try {
+        for (const [hostId, addressProof] of Object.entries(duty?.pendingAddresses?.() ?? {})) {
+          recover({ eventType: 'host_address', hostId, addressProof }, true)
+        }
+      } catch {}
+    }
+    const subscription = duty?.pendingAddresses ? duty.addListener?.('onAddressChange', pulled) : undefined
     const presented = () => {
       if (AppState.currentState !== 'active') return
+      pulled()
       void Notifications.getPresentedNotificationsAsync()
         .then(entries => entries.forEach(entry => receive(entry.request)))
         .catch(() => {})
@@ -55,6 +71,7 @@ export function NotificationBridge() {
     presented()
     return () => {
       lifetime.abort()
+      subscription?.remove()
       incoming.remove()
       tapped.remove()
       listener.remove()

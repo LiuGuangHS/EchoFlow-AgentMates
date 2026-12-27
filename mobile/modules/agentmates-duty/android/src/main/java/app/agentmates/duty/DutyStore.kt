@@ -31,6 +31,7 @@ internal object DutyStore {
   private const val PREFS = "agentmates_duty"
   private const val LEGACY_PREFS = "cchaha_duty"
   private const val CONFIG = "config"
+  const val ADDRESS_PREFIX = "address:"
   private const val KEY_ALIAS = "agentmates_duty_config"
   private const val LEGACY_KEY_ALIAS = "cchaha_duty_config"
 
@@ -48,9 +49,41 @@ internal object DutyStore {
 
   @Synchronized
   fun update(context: Context, change: (List<DutyHost>) -> List<DutyHost>): List<DutyHost> {
-    val next = change(load(context))
+    val previous = load(context)
+    val next = change(previous)
     save(context, next)
+    val pending = pendingAddresses(context)
+    if (pending.isNotEmpty()) {
+      val current = next.associateBy { it.hostId }
+      val original = previous.associateBy { it.hostId }
+      for ((id, proof) in pending) {
+        val host = current[id]
+        if (host == null || host.headers != original[id]?.headers || host.token != original[id]?.token) {
+          confirmAddress(context, id, proof)
+        }
+      }
+    }
     return next
+  }
+
+  fun preferences(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+  @Synchronized
+  fun keepAddress(context: Context, host: DutyHost, proof: String) {
+    if (host !in load(context)) return
+    check(preferences(context).edit().putString(ADDRESS_PREFIX + host.hostId, proof).commit())
+  }
+
+  fun pendingAddresses(context: Context): Map<String, String> =
+    preferences(context).all.entries.mapNotNull { (key, value) ->
+      if (key.startsWith(ADDRESS_PREFIX) && value is String) key.removePrefix(ADDRESS_PREFIX) to value else null
+    }.toMap()
+
+  @Synchronized
+  fun confirmAddress(context: Context, id: String, proof: String) {
+    val prefs = preferences(context)
+    val key = ADDRESS_PREFIX + id
+    if (prefs.getString(key, null) == proof) prefs.edit().remove(key).apply()
   }
 
   @Synchronized
