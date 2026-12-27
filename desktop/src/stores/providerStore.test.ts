@@ -271,6 +271,46 @@ describe('providerStore runtime refresh', () => {
     expect(resolveDefaultRuntimeSelection(provider.id, null, [provider], 'extra')).toEqual(runtimeStoreState.selections.restored)
   })
 
+  it('keeps free catalog selections across reload, then reconciles only idle choices when the model disappears', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const source = {
+      kind: 'echoflow-main-free' as const, tokenId: '9', tokenName: 'fixture',
+      freeModels: ['free-a', 'free-b'], chatFreeModels: ['free-a'],
+    }
+    const provider = makeProvider({
+      presetId: 'echoflowai', apiKey: '', apiFormat: 'openai_chat',
+      models: { main: 'free-a', haiku: 'free-a', sonnet: 'free-a', opus: 'free-a' },
+      credentialSource: source,
+    })
+    const selection = { providerId: provider.id, modelId: 'free-b', effortLevel: 'high' as const }
+    chatStoreState.sessions = {
+      idle: { connectionState: 'connected', chatState: 'idle' },
+      offline: { connectionState: 'disconnected', chatState: 'idle' },
+      busy: { connectionState: 'connected', chatState: 'streaming' },
+    }
+    runtimeStoreState.selections = { idle: selection, offline: selection, __draft__: selection, busy: selection }
+    useProviderStore.setState({ providers: [], activeId: null, hasLoadedProviders: false })
+    providersApiMock.list.mockRejectedValueOnce(new Error('offline'))
+    await useProviderStore.getState().fetchProviders()
+    expect(useProviderStore.getState().hasLoadedProviders).toBe(false)
+    providersApiMock.list.mockResolvedValue({ providers: [provider], activeId: provider.id })
+    await useProviderStore.getState().fetchProviders()
+    expect(setSelectionMock).not.toHaveBeenCalled()
+    expect(setSessionRuntimeMock).not.toHaveBeenCalled()
+
+    const changed = { ...provider, credentialSource: { ...source, freeModels: ['free-a'] } }
+    providersApiMock.list.mockResolvedValue({ providers: [changed], activeId: provider.id })
+    await useProviderStore.getState().fetchProviders()
+    const fallback = { ...selection, modelId: 'free-a' }
+    expect(setSelectionMock).toHaveBeenCalledTimes(3)
+    for (const sessionId of ['idle', 'offline', '__draft__']) {
+      expect(setSelectionMock).toHaveBeenCalledWith(sessionId, fallback)
+    }
+    expect(setSessionRuntimeMock).toHaveBeenCalledExactlyOnceWith('idle', fallback)
+    expect(settingsFetchAllMock).not.toHaveBeenCalled()
+    expect(settingsSetModelMock).not.toHaveBeenCalled()
+  })
+
   it('reconciles restored selections when provider capabilities arrive after connection', async () => {
     const provider = makeProvider({ model1mSupport: { main: true, fable: false, haiku: false, sonnet: false, opus: false } })
     providersApiMock.list.mockResolvedValue({ providers: [provider], activeId: provider.id })

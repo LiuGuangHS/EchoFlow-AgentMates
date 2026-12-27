@@ -235,6 +235,49 @@ describe('provider 1M runtime selection', () => {
   })
 })
 
+describe('free provider runtime selection', () => {
+  const source = {
+    kind: 'echoflow-main-free' as const, tokenId: '9', tokenName: 'fixture',
+    freeModels: ['free-a', 'free-b'],
+  }
+  const provider: SavedProvider = {
+    id: 'free', name: 'Fixture', presetId: 'echoflowai', apiKey: '',
+    baseUrl: 'http://127.0.0.1:9999', apiFormat: 'openai_chat',
+    models: { main: 'free-a', haiku: 'free-a', sonnet: 'free-a', opus: 'free-a' },
+    credentialSource: source,
+  }
+  const selection = { providerId: provider.id, modelId: 'free-b', effortLevel: 'high' as const }
+
+  it.each([
+    { chatFreeModels: undefined },
+    { chatFreeModels: ['free-a'] },
+  ])('restores a delivered model with legacy chat list $chatFreeModels', ({ chatFreeModels }) => {
+    const saved = { ...provider, credentialSource: { ...source, chatFreeModels } }
+    expect(resolveDefaultRuntimeSelection(provider.id, null, [saved], selection.modelId))
+      .toEqual({ providerId: provider.id, modelId: selection.modelId })
+    expect(reconcileRuntimeSelection(selection, { providers: [saved], activeId: null, hasLoadedProviders: true }))
+      .toEqual(selection)
+  })
+
+  it('waits for a nonempty catalog before replacing a removed model on reconnect', () => {
+    const changed = { ...provider, credentialSource: { ...source, freeModels: ['free-a'] } }
+    const context = { providers: [changed], activeId: null, hasLoadedProviders: false }
+    expect(reconcileRuntimeSelection(selection, context)).toEqual(selection)
+    const empty = { ...provider, credentialSource: { ...source, freeModels: [] } }
+    expect(reconcileRuntimeSelection(selection, { ...context, providers: [empty], hasLoadedProviders: true })).toEqual(selection)
+    expect(resolveDefaultRuntimeSelection(provider.id, null, [empty], selection.modelId))
+      .toEqual({ providerId: provider.id, modelId: selection.modelId })
+    expect(reconcileRuntimeSelection(selection, { ...context, hasLoadedProviders: true }))
+      .toEqual({ ...selection, modelId: 'free-a' })
+  })
+
+  it('uses a delivered fallback when the saved main slot is stale too', () => {
+    const changed = { ...provider, credentialSource: { ...source, freeModels: ['free-c'] } }
+    expect(reconcileRuntimeSelection(selection, { providers: [changed], activeId: null, hasLoadedProviders: true }))
+      .toEqual({ ...selection, modelId: 'free-c' })
+  })
+})
+
 describe('built-in DeepSeek Account runtime selection', () => {
   const saved: SavedProvider = {
     id: 'saved', name: 'Saved', presetId: 'custom', apiKey: 'fixture',

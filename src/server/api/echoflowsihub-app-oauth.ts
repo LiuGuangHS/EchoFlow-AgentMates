@@ -25,7 +25,10 @@ export async function handleEchoFlowSiHubOAuthApi(req: Request, segments: string
   try {
     if (!context.localTrustedRequest && !isLocalAccessAuthorized(req)) return reply({ error: 'desktop_only' }, 403)
     if (!action && req.method === 'GET') return reply(await service.status())
-    if (!action && req.method === 'DELETE') return reply(await service.logout())
+    if (!action && req.method === 'DELETE') {
+      providers.revokeEchoFlowSiHubBindings()
+      return reply(await service.logout())
+    }
     if (req.method !== 'POST' || segments.length !== 3) return reply({ error: 'not_found' }, 404)
     if (action === 'models') {
       const { subject, bindingId, model, sync } = modelsSchema.parse(await req.json().catch(() => null))
@@ -44,7 +47,7 @@ export async function handleEchoFlowSiHubOAuthApi(req: Request, segments: string
           throw new EchoFlowSiHubError(sync ? 'model_unavailable' : 'invalid_catalog')
         }
         signal.throwIfAborted()
-        await providers.configureEchoFlowSiHub(source, selected, signal, true)
+        await providers.configureEchoFlowSiHub(source, selected, signal, sync ? 'sync' : 'select')
       }) : undefined)
       return reply({ models })
     }
