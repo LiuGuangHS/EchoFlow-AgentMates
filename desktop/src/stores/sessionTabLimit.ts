@@ -1,7 +1,9 @@
 import { connectionSignal } from '../api/connectionLifetime'
 import { useChatStore } from './chatStore'
 import { hasForegroundWork, hasSessionDraft, isCliStillWorking } from './hiddenSessionRelease'
-import { closeTabsWithPolicy, getRunningSessionIds, hasSessionDependents, isSessionTab } from './tabClose'
+import {
+  closeTabsWithPolicy, getRunningSessionIds, hasDeferredRuntimeChoice, hasSessionDependents, isSessionTab,
+} from './tabClose'
 import { useTabBehaviorStore } from './tabBehaviorStore'
 import { getTabLastViewed, useTabStore, type Tab } from './tabStore'
 
@@ -13,6 +15,7 @@ export function isProtectedSessionTab(tab: Tab, tabs: Tab[]): boolean {
   const sessionId = tab.sessionId
   const session = useChatStore.getState().sessions[sessionId]
   if (session && (session.isSwitchingProject || hasForegroundWork(session) || isCliStillWorking(session))) return true
+  if (hasDeferredRuntimeChoice(sessionId, session)) return true
   return hasSessionDraft(sessionId, session) || hasSessionDependents(sessionId, tabs) || getRunningSessionIds([tab]).length > 0
 }
 

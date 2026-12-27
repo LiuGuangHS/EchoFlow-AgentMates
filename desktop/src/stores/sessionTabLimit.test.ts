@@ -12,8 +12,12 @@ const sessionsApiMock = vi.hoisted(() => ({
 vi.mock('../api/sessions', () => ({ sessionsApi: sessionsApiMock }))
 
 import { endConnection } from '../api/connectionLifetime'
+import { OPENAI_OFFICIAL_DEFAULT_MODEL_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '../constants/openaiOfficialProvider'
 import { createDefaultSessionState, useChatStore, type PerSessionState } from './chatStore'
+import { useProviderStore } from './providerStore'
+import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
+import { useSettingsStore } from './settingsStore'
 import { installSessionTabLimit } from './sessionTabLimit'
 import { useTabBehaviorStore } from './tabBehaviorStore'
 import { SETTINGS_TAB_ID, useTabStore } from './tabStore'
@@ -30,6 +34,13 @@ function setSession(sessionId: string, patch: Partial<PerSessionState> = {}) {
   useChatStore.setState((state) => ({
     sessions: { ...state.sessions, [sessionId]: { ...createDefaultSessionState(), historyStatus: 'ready', ...patch } },
   }))
+}
+
+function placeholder(id: string) {
+  return {
+    id, title: 'New Session', messageCount: 0, projectPath: '/repo', workDir: '/repo', workDirExists: true,
+    createdAt: '2026-10-01T00:00:00.000Z', modifiedAt: '2026-10-01T00:00:00.000Z',
+  }
 }
 
 /** Opens chat tabs one after another, each becoming the active tab. */
@@ -55,6 +66,9 @@ beforeEach(() => {
 afterEach(() => {
   uninstall?.()
   uninstall = undefined
+  useSessionRuntimeStore.setState({ selections: {} })
+  useProviderStore.setState(useProviderStore.getInitialState())
+  useSettingsStore.setState(useSettingsStore.getInitialState())
 })
 
 describe('session tab limit', () => {
@@ -88,10 +102,7 @@ describe('session tab limit', () => {
     setSession('draft', { composerDraft: { input: 'keep me', attachments: [] } })
     setSession('empty')
     useSessionStore.setState({
-      sessions: ['draft', 'empty', 'active'].map(id => ({
-        id, title: 'New Session', messageCount: 0, projectPath: '/repo', workDir: '/repo', workDirExists: true,
-        createdAt: '2026-10-01T00:00:00.000Z', modifiedAt: '2026-10-01T00:00:00.000Z',
-      })),
+      sessions: ['draft', 'empty', 'active'].map(placeholder),
       activeSessionId: 'active',
     })
 
@@ -103,6 +114,59 @@ describe('session tab limit', () => {
     expect(useChatStore.getState().sessions.draft?.composerDraft?.input).toBe('keep me')
     expect(disconnectSession.mock.calls).toEqual([['empty']])
     expect(sessionsApiMock.discardPlaceholder.mock.calls).toEqual([['empty']])
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+  })
+
+  it('keeps a deferred model moved to a background tab when a project switch finishes over the limit', async () => {
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    uninstall = installSessionTabLimit()
+    await openSessions('b', 'c', 'd', 'e', 'origin')
+    for (const id of ['b', 'c', 'd', 'e']) setSession(id, { chatState: 'streaming' })
+    setSession('origin', { deferRuntimeConfig: true, isSwitchingProject: true })
+    const runtime = useSessionRuntimeStore.getState()
+    const choice = { providerId: 'local-provider', modelId: 'chosen-model' }
+    runtime.setSelection('origin', choice)
+    await openSessions('active')
+    expect(tabIds()).toHaveLength(6)
+
+    setSession('b')
+    useSessionStore.setState({ sessions: ['origin', 'replacement', 'active'].map(placeholder), activeSessionId: 'active' })
+    runtime.moveSelection('origin', 'replacement')
+    useChatStore.getState().disconnectSession('origin')
+    useTabStore.getState().replaceTabSession('origin', 'replacement')
+    setSession('replacement', {
+      deferRuntimeConfig: true, historyStatus: 'loading',
+      repositoryLaunchDraft: { workDir: '/other', branch: null, useWorktree: false },
+    })
+    await useSessionStore.getState().deleteSession('origin', 'placeholder')
+
+    expect(tabIds()).toEqual(['c', 'd', 'e', 'replacement', 'active'])
+    expect(useTabStore.getState().activeTabId).toBe('active')
+    expect(useSessionRuntimeStore.getState().selections).toEqual({ replacement: choice })
+    expect(sessionsApiMock.discardPlaceholder.mock.calls).toEqual([['origin']])
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+  })
+
+  it('protects effort and Fast changes but can evict a pending automatic model default', async () => {
+    useProviderStore.setState({ activeId: OPENAI_OFFICIAL_PROVIDER_ID })
+    useSettingsStore.setState({ currentModel: null, effortLevel: 'low' })
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    uninstall = installSessionTabLimit()
+    await openSessions('effort', 'fast', 'automatic', 'd', 'e')
+    useSessionStore.setState({ sessions: ['effort', 'fast', 'automatic'].map(placeholder) })
+    for (const id of ['effort', 'fast', 'automatic']) setSession(id, { deferRuntimeConfig: true })
+    const runtime = useSessionRuntimeStore.getState()
+    const model = { providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: OPENAI_OFFICIAL_DEFAULT_MODEL_ID }
+    runtime.setSelection('effort', { ...model, effortLevel: 'high' })
+    runtime.setSelection('fast', { ...model, effortLevel: 'low', openAIFastMode: true })
+    runtime.setSelection('automatic', { ...model, effortLevel: 'low' })
+
+    await openSessions('active')
+
+    expect(tabIds()).toEqual(['effort', 'fast', 'd', 'e', 'active'])
+    expect(disconnectSession.mock.calls).toEqual([['automatic']])
+    await vi.waitFor(() => expect(useSessionStore.getState().sessions.map(row => row.id)).toEqual(['effort', 'fast']))
+    expect(sessionsApiMock.discardPlaceholder.mock.calls).toEqual([['automatic']])
     expect(sessionsApiMock.delete).not.toHaveBeenCalled()
   })
 

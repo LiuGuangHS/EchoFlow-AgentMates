@@ -13,6 +13,7 @@ import { ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
 import { createDefaultSessionState, useChatStore, type PerSessionState } from './chatStore'
+import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
 import { closeTabsWithPolicy, reopenClosedSessionTab } from './tabClose'
 import { useTabStore } from './tabStore'
@@ -89,6 +90,75 @@ describe('Stop & Close', () => {
       expect(send).toHaveBeenCalledTimes(1)
     } finally {
       toast.mockRestore()
+      send.mockRestore()
+    }
+  })
+
+  it.each([false, true])('retires Stop & Close when Keep Running closes the original tab (reopened=%s)', async reopened => {
+    const id = 'kept-during-stop-' + reopened
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    try {
+      openPlaceholder(id, { connectionState: 'connected', chatState: 'thinking', stopTurnId: 'A' })
+      closeTabsWithPolicy(useTabStore.getState().tabs, [id], true)
+      closeTabsWithPolicy(useTabStore.getState().tabs, [id], false)
+      expect(useTabStore.getState().tabs).toHaveLength(0)
+      if (reopened) await expect(reopenClosedSessionTab()).resolves.toBe(true)
+
+      useChatStore.getState().handleServerMessage(id, { type: 'stop_accepted' })
+      await Promise.resolve()
+
+      expect(useChatStore.getState().sessions[id]?.chatState).toBe('idle')
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBe(reopened ? id : null)
+      if (!reopened) await expect(reopenClosedSessionTab()).resolves.toBe(true)
+      expect(useTabStore.getState().closedSessionTabs).toEqual([])
+      expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      send.mockRestore()
+    }
+  })
+
+  it('ignores an accepted Stop when the connection changes before the close callback', async () => {
+    const id = 'stop-host-change'
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    try {
+      openPlaceholder(id, { connectionState: 'connected', chatState: 'thinking', stopTurnId: 'A' })
+      closeTabsWithPolicy(useTabStore.getState().tabs, [id], true)
+      useChatStore.getState().handleServerMessage(id, { type: 'stop_accepted' })
+      endConnection()
+      openPlaceholder(id, { connectionState: 'connected' })
+      await Promise.resolve()
+
+      expect(useTabStore.getState().activeTabId).toBe(id)
+      expect(useTabStore.getState().closedSessionTabs).toEqual([])
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      send.mockRestore()
+    }
+  })
+
+  it('honors Stop & Close across title and status updates without discarding a just-stopped session', async () => {
+    const id = 'stop-without-output'
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    try {
+      openPlaceholder(id, { connectionState: 'connected', chatState: 'thinking', stopTurnId: 'A' })
+      closeTabsWithPolicy(useTabStore.getState().tabs, [id], true)
+      useTabStore.getState().updateTabTitle(id, 'Updated title')
+      useTabStore.getState().updateTabStatus(id, 'running')
+      useChatStore.getState().handleServerMessage(id, { type: 'stop_accepted' })
+      await Promise.resolve()
+
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith(id)
+      expect(useTabStore.getState().tabs).toHaveLength(0)
+      expect(useTabStore.getState().closedSessionTabs).toEqual([{ sessionId: id, title: 'Updated title' }])
+      await expect(reopenClosedSessionTab()).resolves.toBe(true)
+      expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+      expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
       send.mockRestore()
     }
   })
@@ -331,6 +401,46 @@ describe('deleted sessions are not offered back', () => {
     expect(sessionsApiMock.discardPlaceholder.mock.calls).toEqual([[id]])
     expect(sessionsApiMock.delete).not.toHaveBeenCalled()
     await expect(reopenClosedSessionTab()).resolves.toBe(false)
+  })
+
+  it.each(['before', 'during'] as const)('keeps a deferred model picked %s tab close until explicit deletion', async timing => {
+    const id = 'desktop-choice-' + timing
+    const choice = { providerId: 'local-provider', modelId: 'chosen-model' }
+    const runtime = useSessionRuntimeStore.getState()
+    openPlaceholder(id, { deferRuntimeConfig: true, connectionState: 'connected' })
+    if (timing === 'before') runtime.setSelection(id, choice)
+
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+    if (timing === 'during') {
+      runtime.setSelection(id, choice)
+    } else {
+      // A pending project switch checks this entry before claiming its replacement id.
+      expect(useChatStore.getState().sessions[id]?.connectionState).toBe('disconnected')
+    }
+
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(useTabStore.getState().activeTabId).toBe(id)
+    expect(useSessionRuntimeStore.getState().selections[id]).toEqual(choice)
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
+
+    await useSessionStore.getState().deleteSession(id)
+    expect(sessionsApiMock.delete).toHaveBeenCalledWith(id)
+    expect(useSessionRuntimeStore.getState().selections[id]).toBeUndefined()
+  })
+
+  it.each(['confirmed', 'immediate'])('still discards an unused placeholder with a %s runtime', async kind => {
+    const id = kind + '-choice'
+    openPlaceholder(id, { deferRuntimeConfig: kind === 'confirmed' })
+    const runtime = useSessionRuntimeStore.getState()
+    runtime.setSelection(id, { providerId: 'local-provider', modelId: 'chosen-model' })
+    if (kind === 'confirmed') runtime.settleSelection(id)
+
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+
+    await expect(reopenClosedSessionTab()).resolves.toBe(false)
+    expect(sessionsApiMock.discardPlaceholder.mock.calls).toEqual([[id]])
+    expect(sessionsApiMock.delete).not.toHaveBeenCalled()
   })
 
   it.each<[string, Partial<PerSessionState>]>([

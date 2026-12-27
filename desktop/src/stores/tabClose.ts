@@ -1,15 +1,20 @@
+import { sameRuntimeModes } from '../../../src/shared/runtimeModes'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { t } from '../i18n'
 import { useUIStore } from './uiStore'
 import { sessionsApi } from '../api/sessions'
 import { hasRunningBackgroundTasks, listRunningBackgroundTasks } from '../lib/backgroundTasks'
+import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '../lib/runtimeSelection'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { isTeamRunning } from '../lib/teamRunning'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
-import { useChatStore, usesNativeAgent } from './chatStore'
+import { useChatStore, usesNativeAgent, type PerSessionState } from './chatStore'
 import { hasForegroundWork, hasSessionDraft, isCliStillWorking } from './hiddenSessionRelease'
+import { useProviderStore } from './providerStore'
+import { isPendingRuntime, useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
+import { useSettingsStore } from './settingsStore'
 import { useTeamPlanStore } from './teamPlanStore'
 import { useTeamStore } from './teamStore'
 import {
@@ -86,7 +91,25 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
     .map((tab) => tab.sessionId)
 }
 
-async function discardClosedPlaceholder(sessionId: string, owner: AbortSignal): Promise<boolean> {
+// Desktop defers the model until the first turn. EmptySession also seeds the
+// default as pending, so only a local override makes this an unfinished chat.
+export function hasDeferredRuntimeChoice(sessionId: string, session: PerSessionState | undefined): boolean {
+  if (!session?.deferRuntimeConfig || session.messages.length) return false
+  const choice = useSessionRuntimeStore.getState().selections[sessionId]
+  if (!choice || !isPendingRuntime(choice)) return false
+
+  const providers = useProviderStore.getState()
+  const { activeProviderName, currentModel, effortLevel } = useSettingsStore.getState()
+  const fallback = resolveDefaultRuntimeSelection(
+    providers.activeId, activeProviderName, providers.providers, currentModel?.id,
+  )
+  const automatic = reconcileRuntimeSelection({ ...fallback, effortLevel }, providers)
+  return choice.providerId !== automatic.providerId || choice.modelId !== automatic.modelId ||
+    (choice.effortLevel !== undefined && choice.effortLevel !== automatic.effortLevel) ||
+    !sameRuntimeModes(choice, automatic)
+}
+
+async function discardClosedPlaceholder(sessionId: string, closed: PerSessionState, owner: AbortSignal): Promise<boolean> {
   // ChatInput saves the mounted editor on tab change or unmount. A draft or
   // reconnect can recreate the chat entry that disconnectSession just removed.
   await Promise.resolve()
@@ -94,6 +117,8 @@ async function discardClosedPlaceholder(sessionId: string, owner: AbortSignal): 
   if (owner.aborted || useChatStore.getState().sessions[sessionId] ||
       tabs.some(tab => tab.sessionId === sessionId) || hasSessionDependents(sessionId, tabs)) return false
 
+  // A last model pick updates the runtime store without recreating the chat entry.
+  if (hasDeferredRuntimeChoice(sessionId, closed)) return false
   const store = useSessionStore.getState()
   const row = store.sessions.find(session => session.id === sessionId)
   if (row?.messageCount !== 0 || row.archived || !isPlaceholderSessionTitle(row.title)) return false
@@ -111,6 +136,35 @@ async function discardClosedPlaceholder(sessionId: string, owner: AbortSignal): 
   }
 }
 
+// Stop waits on the session socket, which can outlive a tab closed with Keep
+// Running. Retire the close on the first removal, even if the same id returns.
+// A title or status update (including Stop acceptance) replaces the tab object.
+function closeAfterStop(
+  sessionId: string,
+  owner: AbortSignal,
+  result: Promise<string | undefined>,
+  close: () => void,
+) {
+  const matches = (tab: Tab) => tab.sessionId === sessionId && isSessionTab(tab)
+  if (owner.aborted || !useTabStore.getState().tabs.some(matches)) return
+
+  let pending = true
+  const unsubscribe = useTabStore.subscribe((state, previous) => {
+    if (state.tabs !== previous.tabs && !state.tabs.some(matches)) cancel()
+  })
+  function cancel() {
+    pending = false
+    unsubscribe()
+    owner.removeEventListener('abort', cancel)
+  }
+  owner.addEventListener('abort', cancel, { once: true })
+  void result.then(failure => {
+    if (!pending) return
+    cancel()
+    if (failure === undefined) close()
+  })
+}
+
 /**
  * Everything closing a tab does. A running chat listed in `runningSessionIds`
  * keeps its socket so the work can finish, unless `stopRunning` stops it first.
@@ -120,39 +174,28 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
   const owner = connectionSignal()
   const runningSessionSet = new Set(runningSessionIds)
 
-  for (const tab of targetTabs) {
-    let discardPlaceholder = false
+  // Keep the original running classification: after acceptance the store
+  // already reads idle, but this was never an unused placeholder.
+  const finishClose = (tab: Tab) => {
+    if (owner.aborted) return
+    let emptySession: PerSessionState | undefined
     if (isSessionTab(tab)) {
       const isRunning = runningSessionSet.has(tab.sessionId)
-      if (isRunning && stopRunning) {
-        const chat = useChatStore.getState()
-        const runningTasks = listRunningBackgroundTasks(chat.sessions[tab.sessionId]?.backgroundAgentTasks)
-        if (!chat.stopGeneration(tab.sessionId)) continue
-        const pending = useChatStore.getState().sessions[tab.sessionId]?.pendingStop
-        if (pending) {
-          // The targeted server stop already includes this turn's background tasks.
-          void pending.result.then(failure => {
-            if (!failure) closeTabsWithPolicy([tab], [], false)
-          })
-          continue
-        }
-        // Keep this tab open if any remaining task stop failed before disconnect.
-        // stopBackgroundTask skips agents already marked by stopGeneration.
-        if (!runningTasks.every(task => chat.stopBackgroundTask(tab.sessionId, task.taskId))) continue
-      }
       if (!isRunning || stopRunning) {
         const chat = useChatStore.getState()
         const session = chat.sessions[tab.sessionId]
-        if (hasSessionDraft(tab.sessionId, session)) {
+        if (hasSessionDraft(tab.sessionId, session) || hasDeferredRuntimeChoice(tab.sessionId, session)) {
           // A kept draft must not let an outstanding launch resume after close.
           if (session?.isPreparingTurn) chat.setPreparingTurn(tab.sessionId, false)
           if (session?.isSwitchingProject) chat.setSwitchingProject(tab.sessionId, false)
           chat.disconnectSession(tab.sessionId, { keepTranscript: true })
         } else {
-          discardPlaceholder = !isRunning && session?.historyStatus === 'ready' &&
+          if (!isRunning && session?.historyStatus === 'ready' &&
             session.messages.length === 0 && !session.streamingText && !session.isSwitchingProject &&
             !hasForegroundWork(session) && !isCliStillWorking(session) && !usesNativeAgent(session) &&
-            (!session.antigravity || session.antigravity.state === 'available')
+            (!session.antigravity || session.antigravity.state === 'available')) {
+            emptySession = session
+          }
           chat.disconnectSession(tab.sessionId)
         }
       }
@@ -160,12 +203,31 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
     }
     useTabStore.getState().closeTab(tab.sessionId)
     if (owner.aborted) return
-    if (discardPlaceholder && !pendingEmptySessionDeletions.has(tab.sessionId)) {
-      const deletion = discardClosedPlaceholder(tab.sessionId, owner).finally(() => {
+    if (emptySession && !pendingEmptySessionDeletions.has(tab.sessionId)) {
+      const deletion = discardClosedPlaceholder(tab.sessionId, emptySession, owner).finally(() => {
         if (!owner.aborted) pendingEmptySessionDeletions.delete(tab.sessionId)
       })
       pendingEmptySessionDeletions.set(tab.sessionId, deletion)
     }
+  }
+
+  for (const tab of targetTabs) {
+    if (owner.aborted) return
+    if (stopRunning && isSessionTab(tab) && runningSessionSet.has(tab.sessionId)) {
+      const chat = useChatStore.getState()
+      const runningTasks = listRunningBackgroundTasks(chat.sessions[tab.sessionId]?.backgroundAgentTasks)
+      if (!chat.stopGeneration(tab.sessionId)) continue
+      const pending = useChatStore.getState().sessions[tab.sessionId]?.pendingStop
+      if (pending) {
+        // The targeted server stop already includes this turn's background tasks.
+        closeAfterStop(tab.sessionId, owner, pending.result, () => finishClose(tab))
+        continue
+      }
+      // Keep this tab open if any remaining task stop failed before disconnect.
+      // stopBackgroundTask skips agents already marked by stopGeneration.
+      if (!runningTasks.every(task => chat.stopBackgroundTask(tab.sessionId, task.taskId))) continue
+    }
+    finishClose(tab)
   }
 }
 
