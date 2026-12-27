@@ -596,6 +596,73 @@ describe('EchoFlowAPIOfficialLogin', () => {
     expect(mainAction('signIn')).toBeInTheDocument()
   })
 
+  it('cancels a browser attempt that arrives after closing the login panel', async () => {
+    mockAccounts(null, null)
+    let resolveStart!: (attempt: Awaited<ReturnType<typeof echoflowApi.startDesktopAuth>>) => void
+    vi.mocked(echoflowApi.startDesktopAuth).mockReturnValueOnce(new Promise(resolve => { resolveStart = resolve }))
+    const view = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
+    fireEvent.click(line('main').getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') }))
+    view.unmount()
+
+    await act(async () => {
+      resolveStart({
+        attemptId: 'late', authUrl: 'https://api.echoflowai.cc/desktop-login?request=late', expiresAt: Date.now() + 600000,
+      })
+    })
+    expect(echoflowApi.cancelDesktopAuth).toHaveBeenCalledExactlyOnceWith('late')
+    expect(hostMocks.open).not.toHaveBeenCalled()
+  })
+
+  it('allows another attempt when browser authorization fails to start', async () => {
+    mockAccounts(null, null)
+    vi.mocked(echoflowApi.startDesktopAuth).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
+    const signIn = line('main').getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') })
+    fireEvent.click(signIn)
+
+    expect(await line('main').findByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.browserAuthFailed'))
+    expect(signIn).toBeEnabled()
+    expect(hostMocks.open).not.toHaveBeenCalled()
+  })
+
+  it('explains a rejected browser login and refreshes the account and benefits after a retry', async () => {
+    vi.useFakeTimers()
+    try {
+      mockAccounts({ ...mainAccount, live: false }, null)
+      vi.mocked(echoflowApi.startDesktopAuth).mockResolvedValue({
+        attemptId: 'browser', authUrl: 'https://api.echoflowai.cc/desktop-login?request=fixture', expiresAt: Date.now() + 600000,
+      })
+      const signedIn = { ...mainAccount, live: true }
+      vi.mocked(echoflowApi.desktopAuthStatus)
+        .mockResolvedValueOnce({ status: 'failed', message: 'token_invalid' })
+        .mockResolvedValueOnce({ status: 'authorized', account: signedIn })
+      vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: { ...signedIn, username: 'Refreshed user' } })
+      const authorize = async () => {
+        fireEvent.click(line('main').getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') }))
+        await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+      }
+
+      render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      await authorize()
+      expect(line('main').getByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.browserAuthFailed'))
+      expect(screen.queryByText(/token_invalid/)).not.toBeInTheDocument()
+      expect(screen.getByText(L('echoflowApiOfficialLogin.needsRelogin'))).toBeVisible()
+
+      mockAccounts(signedIn, null)
+      vi.mocked(echoflowApi.freeTier).mockResolvedValue({ status: {
+        signedIn: true, ready: true, enabled: true, freeModels: [], chatFreeModels: [], remainingToday: 7,
+      } })
+      await authorize()
+      expect(line('main').queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByText(L('echoflowApiOfficialLogin.needsRelogin'))).not.toBeInTheDocument()
+      expect(screen.getByText(/Refreshed user/)).toBeVisible()
+      expect(screen.getByText(translate('en', 'settings.echoflowAPIOfficialLogin.freeRemaining', { remaining: '7' }))).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   // The desktop restores the stored session in the background after a restart,
   // so the first read can land before the account has a live credential. The
   // card has to read again once the restore settles, or a signed-in account
@@ -945,6 +1012,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
       vi.mocked(echoflowApi.desktopAuthStatus)
         .mockResolvedValueOnce({ status: 'pending' })
         .mockResolvedValueOnce({ status: 'authorized', account: mainAccount })
+      vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: mainAccount })
       const { unmount } = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
       const button = screen.getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') })
@@ -957,6 +1025,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
       await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
       expect(screen.queryByText(L('echoflowApiOfficialLogin.browserAuthWaiting'))).not.toBeInTheDocument()
+      expect(screen.getByText(L('echoflowApiOfficialLogin.browserAuthSuccess'))).toBeVisible()
       unmount()
     } finally {
       vi.useRealTimers()

@@ -253,6 +253,7 @@ export class EchoFlowDesktopAuthService {
       try {
         const account = await this.accountService.setCredential('main', {
           kind: 'session',
+          source: 'desktop-auth',
           userId: String(userId),
           cookie,
           browser: { userAgent: DESKTOP_AUTH_USER_AGENT, acceptLanguage: DESKTOP_AUTH_ACCEPT_LANGUAGE },

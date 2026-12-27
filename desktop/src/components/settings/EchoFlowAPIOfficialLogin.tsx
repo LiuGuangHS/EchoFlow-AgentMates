@@ -575,7 +575,7 @@ export function EchoFlowAPIOfficialLogin({
       if (isCurrent()) storeAccount(endpoint, refreshed)
     } catch (caught) {
       if (!isCurrent()) return
-      setLineFeedback(endpoint, { error: withReason(t('echoflowApiOfficialLogin.refreshFailed'), caught) })
+      setLineFeedback(endpoint, { notice: undefined, error: withReason(t('echoflowApiOfficialLogin.refreshFailed'), caught) })
       // The server can drop a rejected credential, so re-read its line locally.
       await loadAccounts.current?.([endpoint], false)
     } finally {
@@ -748,16 +748,21 @@ export function EchoFlowAPIOfficialLogin({
   const startBrowserAuth = async () => {
     if (browserAuth?.waiting || isWriting) return
     stopBrowserAuthPolling()
-    setLineFeedback('main', { busy: 'browserAuth', error: undefined, notice: undefined })
+    const isCurrent = startOperation('main', 'browserAuth')
     try {
       const { attemptId, authUrl } = await echoflowApi.startDesktopAuth()
+      if (!isCurrent()) {
+        void echoflowApi.cancelDesktopAuth(attemptId).catch(() => {})
+        return
+      }
       browserAuthAttemptRef.current = attemptId
       browserAuthStatusErrors.current = 0
       setBrowserAuth({ attemptId, waiting: true })
       await getDesktopHost().shell.open(authUrl).catch(() => {})
+      if (browserAuthAttemptRef.current !== attemptId || !isCurrent()) return
       browserAuthTimer.current = setInterval(() => {
         void echoflowApi.desktopAuthStatus(attemptId).then(async result => {
-          if (browserAuthAttemptRef.current !== attemptId) return
+          if (browserAuthAttemptRef.current !== attemptId || !isCurrent()) return
           if (result.status === 'pending') {
             browserAuthStatusErrors.current = 0
             return
@@ -768,13 +773,17 @@ export function EchoFlowAPIOfficialLogin({
           setBrowserAuth(null)
           if (result.status === 'authorized' && result.account) {
             storeAccount('main', result.account)
-            setLineFeedback('main', { busy: undefined, notice: t('echoflowApiOfficialLogin.browserAuthSuccess') })
-            await loadAccounts.current?.(['main'], false)
+            const { userId } = result.account
+            setCredentials(current => current.userIdEdited ? current : { ...current, userId })
+            setLineFeedback('main', { busy: 'refresh', notice: t('echoflowApiOfficialLogin.browserAuthSuccess') })
+            await refreshLine('main', isCurrent)
           } else {
-            setLineFeedback('main', { busy: undefined, error: result.message || t('echoflowApiOfficialLogin.browserAuthFailed') })
+            const error = result.message && result.message !== 'token_invalid'
+              ? result.message : t('echoflowApiOfficialLogin.browserAuthFailed')
+            setLineFeedback('main', { busy: undefined, error })
           }
         }).catch(caught => {
-          if (browserAuthAttemptRef.current !== attemptId) return
+          if (browserAuthAttemptRef.current !== attemptId || !isCurrent()) return
           browserAuthStatusErrors.current += 1
           if (browserAuthStatusErrors.current < BROWSER_AUTH_STATUS_ERROR_LIMIT) return
           stopBrowserAuthPolling()
@@ -786,6 +795,7 @@ export function EchoFlowAPIOfficialLogin({
         })
       }, 2000)
     } catch (caught) {
+      if (!isCurrent()) return
       browserAuthAttemptRef.current = null
       setBrowserAuth(null)
       setLineFeedback('main', { busy: undefined, error: withReason(t('echoflowApiOfficialLogin.browserAuthFailed'), caught) })

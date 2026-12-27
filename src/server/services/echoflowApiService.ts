@@ -160,7 +160,7 @@ export type EchoFlowAccount = {
 
 export type EchoFlowCredential =
   | { kind: 'token'; userId: string; managementToken: string }
-  | { kind: 'session'; userId: string; cookie: string; browser?: EchoFlowBrowserProfile }
+  | { kind: 'session'; userId: string; cookie: string; browser?: EchoFlowBrowserProfile; source?: 'desktop-auth' }
   | { kind: 'bearer'; userId: string; accessToken: string }
 
 /**
@@ -316,7 +316,7 @@ export class EchoFlowApiService {
       ...(init.signal ? [init.signal] : []),
     ])
     const baseUrl = this.getBaseUrl('main')
-    const bridge = siteNetworkBridgeConfig()
+    const bridge = siteNetworkBridgeConfig(credential)
     const extraHeaders = init.headers ?? {}
     if (bridge) {
       const response = await fetch(`${bridge.url}/fetch`, {
@@ -1354,12 +1354,9 @@ export class EchoFlowApiService {
     timeoutMs = SESSION_TIMEOUT_MS,
   ): Promise<T> {
     const baseUrl = this.getBaseUrl(endpoint)
-    // Both browser logins are bound to the client that created them. Bearer
-    // means the dedicated page's JWT here, not a caller-supplied API key.
-    const bridge = siteNetworkBridgeConfig()
-    const throughBrowser = bridge && (credential.kind === 'session' || credential.kind === 'bearer')
+    const bridge = siteNetworkBridgeConfig(credential)
     const method = init.method ?? 'GET'
-    const transport = throughBrowser ? 'chromium-bridge' : 'direct'
+    const transport = bridge ? 'chromium-bridge' : 'direct'
     console.info('[echoflow-api] gateway-request:', JSON.stringify({
       endpoint,
       kind: credential.kind,
@@ -1368,7 +1365,7 @@ export class EchoFlowApiService {
       transport,
     }))
     try {
-      if (throughBrowser && bridge) {
+      if (bridge) {
         return await fetchThroughSiteBridge<T>(bridge, `${baseUrl}${pathname}`, credential, init)
       }
       // The site console sends `New-Api-User`, `X-Forwarded-Host` and
@@ -1385,6 +1382,9 @@ export class EchoFlowApiService {
         headers: { 'content-type': 'application/json', ...headers, ...init.headers },
         ...(init.body === undefined ? {} : { body: init.body }),
         signal: AbortSignal.timeout(timeoutMs),
+        ...(credential.kind === 'session' && credential.source === 'desktop-auth'
+          ? getNetworkProxyFetchOptions(await loadNetworkSettings(), `${baseUrl}${pathname}`)
+          : {}),
       }).catch(() => { throw new EchoFlowApiError('service_unavailable') })
 
       if (!response.ok) throw failureFromUpstream(response.status, await response.text().catch(() => ''), credential)
@@ -1411,7 +1411,10 @@ export class EchoFlowApiService {
   }
 }
 
-function siteNetworkBridgeConfig(): { url: string; token: string } | null {
+function siteNetworkBridgeConfig(credential: EchoFlowCredential): { url: string; token: string } | null {
+  // The bridge uses Chromium's own cookie jar. The server exchanges desktop
+  // authorization codes itself and must keep using the resulting session.
+  if (credential.kind === 'token' || (credential.kind === 'session' && credential.source === 'desktop-auth')) return null
   const url = process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL
   const token = process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN
   return url && token ? { url, token } : null
