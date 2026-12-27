@@ -42,7 +42,7 @@ export function ScheduleLine({
   const parts = taskScheduleParts(task)
   const tail = [task.schedule?.timeZone, ...extras].filter(Boolean).map((item) => ` · ${item}`).join('')
   return (
-    <Text numberOfLines={1} style={{ fontSize: size, lineHeight: size + 5, color: color ?? colors.ink2 }}>
+    <Text numberOfLines={2} style={{ fontSize: size, lineHeight: size + 5, color: color ?? colors.ink2 }}>
       {parts ? `${parts.repeat} ` : null}
       <Mono style={{ fontSize: size }}>{parts ? parts.time : task.schedule?.kind === 'cron' ? task.schedule.expression : task.cron}</Mono>
       {tail}

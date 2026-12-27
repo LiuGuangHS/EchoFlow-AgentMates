@@ -22,7 +22,12 @@ export async function saveFocusedWorkspaceFile(
   try {
     directory = await Directory.pickDirectoryAsync()
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ERR_PICKER_CANCELLED') return
+    // Android can wrap PickerCancelledException in a function error without the picker code.
+    if (error && typeof error === 'object') {
+      if ('code' in error && error.code === 'ERR_PICKER_CANCELLED') return
+      if ('message' in error && typeof error.message === 'string' &&
+          error.message.includes('The file picker was cancelled by the user')) return
+    }
     throw new Error('无法打开文件夹选择器，请检查系统文件管理器后重试。')
   }
   if (!request.isCurrent()) return

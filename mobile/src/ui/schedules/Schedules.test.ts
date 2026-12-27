@@ -213,6 +213,30 @@ test('远程电脑从列表新建，保留手动路径、模型、工作树和�
   `)
 })
 
+test('单次任务显示完整的时区和项目，立即运行前说明原计划将关闭', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    const { ScheduleLine } = require('./src/ui/schedules/parts')
+    const { ConfirmSheet } = require('./src/ui/activity/ConfirmSheet')
+    route.id = taskId
+    tasks.push({
+      id: taskId, prompt: '检查', enabled: true, revision: 1,
+      folderPath: app.phoneProject + '/笔记', execution: { kind: 'new-session' },
+      schedule: { kind: 'once', runAt: '2030-09-01T10:00:00Z', timeZone: 'Asia/Shanghai' },
+    })
+    const routeDetail = Detail()
+    const detail = screen(routeDetail.type)
+    const view = () => detail.render(routeDetail.props)
+    view()
+    await tick()
+    const line = ScheduleLine(find(view(), ScheduleLine).props)
+    assert.match(JSON.stringify(line), /Asia\\/Shanghai.*笔记/)
+    assert.notEqual(line.props.numberOfLines, 1)
+    find(view(), 'Button', '现在跑一次').props.onPress()
+    assert.match(find(view(), ConfirmSheet).props.detail, /原定时间/)
+    detail.dispose()
+  `)
+})
+
 test.each(['@phone', 'desk'])('%s 从列表进入详情，启停、改时间、运行、查看结果和删除都使用原设备', id => {
   phoneScreen('route.host = ' + JSON.stringify(id) + '\n' + setup + `
     const { ScheduleRow } = require('./src/ui/schedules/ScheduleRow')

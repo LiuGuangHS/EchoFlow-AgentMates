@@ -190,6 +190,9 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   // 弹层打开时错误显示在弹层里，页面不再重复。
   const sheetOpen = !!confirm || editing
   const pageError = connectionError || (sheetOpen ? '' : resource.error)
+  const phoneRunDetail = task.schedule?.kind === 'once' && task.enabled !== false
+    ? '将在此手机上立即运行一次，原定时间不会再次执行。'
+    : '将在此手机上立即运行。可在「最近运行」中查看结果。'
   return (
     <ScreenView>
       <NavBar backLabel="定时任务" />
@@ -271,7 +274,7 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
         visible={!!confirm}
         title={confirmCopy[copy].title}
         subject={name}
-        detail={local && copy === 'run' ? '将在此手机上立即运行。可在「最近运行」中查看结果。' : confirmCopy[copy].detail}
+        detail={local && copy === 'run' ? phoneRunDetail : confirmCopy[copy].detail}
         confirmTitle={confirmCopy[copy].action}
         destructive={copy === 'delete'}
         busy={resource.busy}
