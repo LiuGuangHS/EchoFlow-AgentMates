@@ -149,6 +149,19 @@ describe('evaluateChangePolicy', () => {
     expect(persistence).toContain("['bun', '--no-env-file', 'test', './scripts/issue-router/persistence.test.ts']")
   })
 
+  test('runs local runtime module tests alongside mobile app and plugin tests', () => {
+    const { scripts } = JSON.parse(readFileSync('mobile/package.json', 'utf8'))
+    expect(evaluateChangePolicy(['mobile/modules/echoflow-local-runtime/index.ts']).checks.mobile).toBe(true)
+    expect(scripts.test.split(/\s+/)).toEqual(expect.arrayContaining(['src', 'plugins', 'modules']))
+  })
+
+  test('runs the offline mobile scenario regression in policy checks', () => {
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+    const { checks } = evaluateChangePolicy(['scripts/quality-gate/mock-llm/mobileScenario.ts'])
+    expect(checks).toMatchObject({ policy: true, agentE2e: true })
+    expect(scripts['check:policy'].split(/\s+/)).toContain('./scripts/quality-gate/mock-llm/mobileScenario.test.ts')
+  })
+
   test('validates mobile archive selection changes without desktop packaging', () => {
     const result = evaluateChangePolicy(['.easignore'])
     expect(result.areas).toEqual(['release'])
@@ -252,6 +265,12 @@ describe('evaluateChangePolicy', () => {
     const labelled = evaluateChangePolicy(['src/utils/context.ts'], ['allow-cli-core-change', 'allow-missing-tests'])
     expect(labelled.cliCoreOverride).toBe('label')
     expect(labelled.requiredApprovalLabels).toEqual(['allow-cli-core-change', 'allow-missing-tests'])
+  })
+
+  test('checks both release manifests and the site for shared Android asset changes', () => {
+    const { checks } = evaluateChangePolicy(['site/src/lib/androidRelease.js'])
+    expect(checks.policy).toBe(true)
+    expect(checks.docs).toBe(true)
   })
 
   test('keeps docs-only changes on the docs lane', () => {
@@ -663,6 +682,19 @@ describe('agent guidance check selection', () => {
 })
 
 describe('independent harness check selection', () => {
+  test('selects server checks for the native worker and its dependencies', () => {
+    const worker = 'harness/src/nativeWorker.js'
+    const direct = evaluateChangePolicy([worker])
+    expect(direct.checks).toMatchObject({ harness: true, server: true })
+    expect(direct.requiredApprovalLabels).toEqual([])
+
+    const files = ['harness/src/boot.js']
+    const { dependents } = dependentFilesForChangeSet(process.cwd(), files, { roots: ['harness/src'] })
+    expect(dependents).toContain(worker)
+    expect(evaluateChangePolicy(files, [], dependents).checks).toMatchObject({ harness: true, server: true })
+    expect(evaluateChangePolicy(['harness/src/acpClient.js']).checks).toMatchObject({ harness: true, server: false })
+  })
+
   test.each([
     'harness/src/boot.js',
     'harness/test/boot.test.ts',

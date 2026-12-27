@@ -275,6 +275,7 @@ const policyExactPaths = new Set([
   'scripts/pr/brand-policy-audit.ts',
   'scripts/pr/brand-policy-allowlist.ts',
   'scripts/pr/brand-policy-audit.test.ts',
+  'site/src/lib/androidRelease.js',
 ])
 
 const docsExactPaths = new Set([
@@ -567,7 +568,11 @@ export function evaluateChangePolicy(
         file === '.github/workflows/pr-quality.yml' ||
         file === '.github/workflows/nightly-quality.yml'
       )),
-      server: selectionFiles.some((file) => file.startsWith('src/') && !isAgentInstructionPath(file)),
+      server: selectionFiles.some((file) => (
+        (file.startsWith('src/') && !isAgentInstructionPath(file)) ||
+        // nativeAgentRuntime starts the worker by path, outside the import graph.
+        file === 'harness/src/nativeWorker.js'
+      )),
       adapters: selectionFiles.some((file) => file.startsWith('adapters/') && !isAgentInstructionPath(file)),
       desktopNative: touchesDesktopNative,
       providerContract: touchesProviderContract,
