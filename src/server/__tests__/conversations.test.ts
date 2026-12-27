@@ -3166,6 +3166,23 @@ describe('WebSocket Chat Integration', () => {
       const { sessionId } = await createRes.json() as { sessionId: string }
       const sdkAttached = withResolvers<void>()
       const inspectionStarted = withResolvers<void>()
+      // Complete prewarm while the SDK has answered but the inspection still owns
+      // its listener. This is the same ordering as a reconnect before the reply.
+      const contextReply = withResolvers<() => void>()
+      const originalStart = conversationService.startSession.bind(conversationService)
+      const originalPayload = conversationService.handleSdkPayload.bind(conversationService)
+      const startSpy = spyOn(conversationService, 'startSession').mockImplementation(async (...args) => {
+        await originalStart(...args)
+        if (args[0] === sessionId) setImmediate(await contextReply.promise)
+      })
+      const payloadSpy = spyOn(conversationService, 'handleSdkPayload').mockImplementation((...args) => {
+        const message = args[0] === sessionId ? JSON.parse(args[1]) : null
+        if (message?.type === 'control_response' && message.response?.response?.gridRows) {
+          contextReply.resolve(() => originalPayload(...args))
+        } else {
+          originalPayload(...args)
+        }
+      })
       const originalAttach = conversationService.attachSdkConnection.bind(conversationService)
       const originalRequestControl = conversationService.requestControl.bind(conversationService)
       let releaseSdkConnection: (() => void) | undefined
@@ -3232,6 +3249,9 @@ describe('WebSocket Chat Integration', () => {
         expect(elapsedMs).toBeLessThan(2_000)
       } finally {
         inspectionAbort.abort()
+        contextReply.resolve(() => {})
+        startSpy.mockRestore()
+        payloadSpy.mockRestore()
         attachSpy.mockRestore()
         controlSpy.mockRestore()
         ws.close()

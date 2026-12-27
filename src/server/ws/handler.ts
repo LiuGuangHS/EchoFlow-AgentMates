@@ -1072,9 +1072,7 @@ export const handleWebSocket = {
 
     addActiveClient(sessionId, ws)
     if (isSideChatId(sessionId)) getSideChat(sessionId)?.runtime?.onClientAttached?.()
-    if (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) {
-      bindPrewarmMetadataCapture(sessionId)
-    } else {
+    if (!prewarmPendingSessions.has(sessionId) && !prewarmedSessions.has(sessionId)) {
       bindClientSessionOutput(sessionId, ws)
     }
 
@@ -2276,6 +2274,12 @@ function bindSessionTurnObserver(sessionId: string): void {
   const previous = sessionTurnObservers.get(sessionId)
   if (previous) conversationService.removeOutputCallback(sessionId, previous)
   const callback = (message: any) => {
+    // Reuse the session observer during prewarm. Replacing all output callbacks
+    // here or on reconnect can drop a pending control response.
+    if (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) {
+      cacheSessionInitMetadata(sessionId, message)
+      return
+    }
     // The observer is independent of renderer subscriptions, so background
     // sessions keep their task/permission lifecycle when no page is open.
     const cliRunState = trackCliRunState(sessionId, message)
@@ -2708,7 +2712,10 @@ async function handlePrewarmSession(ws: SessionConnection) {
       if (hasPendingOrActiveUserTurn(sessionId)) {
         return
       }
-      bindPrewarmMetadataCapture(sessionId)
+      // Init may arrive before startSession installs the session observer.
+      for (const msg of conversationService.getRecentSdkMessages(sessionId)) {
+        cacheSessionInitMetadata(sessionId, msg)
+      }
       markPrewarmed(sessionId)
     })
     .catch((err) => {
@@ -5442,18 +5449,6 @@ function isDuplicateOfLastApiError(
     resultMessage.includes(lastApiError.message) &&
     /CLI (?:process exited unexpectedly|exited during startup)/i.test(resultMessage)
   )
-}
-
-function bindPrewarmMetadataCapture(sessionId: string) {
-  for (const msg of conversationService.getRecentSdkMessages(sessionId)) {
-    cacheSessionInitMetadata(sessionId, msg)
-  }
-  if (!conversationService.hasSession(sessionId)) return
-
-  conversationService.clearOutputCallbacks(sessionId)
-  conversationService.onOutput(sessionId, (cliMsg) => {
-    cacheSessionInitMetadata(sessionId, cliMsg)
-  })
 }
 
 function allowSideChatConnection(ws: SessionConnection) {
