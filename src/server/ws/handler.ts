@@ -1787,6 +1787,7 @@ async function handleUserMessage(
   // Keep a stopped-turn fence until the replacement replay proves that later
   // output belongs to this turn, while allowing validated input to start its
   // own activity lifecycle.
+  sessionService.claimPlaceholder(sessionId)
   beginSessionChatActivity(sessionId)
   clearPrewarmState(sessionId)
 
@@ -2735,11 +2736,11 @@ async function handlePrewarmSession(ws: SessionConnection) {
       if (hasPendingOrActiveUserTurn(sessionId)) {
         return
       }
-      // Init may arrive before startSession installs the session observer.
+      // A buffered init belongs to the same prewarm as a live init.
+      markPrewarmed(sessionId)
       for (const msg of conversationService.getRecentSdkMessages(sessionId)) {
         cacheSessionInitMetadata(sessionId, msg)
       }
-      markPrewarmed(sessionId)
     })
     .catch((err) => {
       prewarmPendingSessions.delete(sessionId)
@@ -3396,6 +3397,7 @@ async function applyPermissionModeToActiveSession(
   deferredPermissionModes.delete(sessionId)
   const currentMode = conversationService.getSessionPermissionMode(sessionId)
   if (currentMode === mode) {
+    sessionService.claimPlaceholder(sessionId)
     sendToSession(sessionId, { type: 'permission_mode_changed', mode })
     return
   }
@@ -3889,6 +3891,7 @@ async function handleSetRuntimeConfig(
       return
     }
 
+    sessionService.claimPlaceholder(sessionId)
     const nextOverride = normalized.override
     const side = getSideChat(sessionId)
     if (side?.started) {
@@ -5455,10 +5458,12 @@ function markPrewarmed(sessionId: string) {
     // CLI-startup window, so a turn racing through startup is protected even if
     // the client has briefly disconnected. The prewarm idle timer is only meant
     // to reclaim truly idle prewarmed sessions — not to interrupt a conversation.
-    if (turnActive || hasClients) {
+    if (turnActive) {
       prewarmedSessions.delete(sessionId)
       return
     }
+    // Disconnect cleanup takes over when the last observing client leaves.
+    if (hasClients) return
     console.log(`[WS] Prewarmed session ${sessionId} idle for ${timeoutMs}ms, stopping CLI subprocess`)
     conversationService.stopSession(sessionId)
     prewarmedSessions.delete(sessionId)
@@ -5469,13 +5474,17 @@ function markPrewarmed(sessionId: string) {
 function cacheSessionInitMetadata(sessionId: string, cliMsg: any) {
   if (cliMsg?.type !== 'system' || cliMsg.subtype !== 'init') return
   if (typeof cliMsg.cwd === 'string' && cliMsg.cwd.trim()) {
+    const unchangedPrewarm = (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) &&
+      conversationService.getSessionWorkDir(sessionId) === cliMsg.cwd
     conversationService.updateSessionWorkDir(sessionId, cliMsg.cwd)
-    void migrationMaintenance.track((async () => {
-      await sessionService.appendSessionMetadata(sessionId, {
-        workDir: cliMsg.cwd,
-      })
-      await sessionService.deletePlaceholderSessionFiles(sessionId, cliMsg.cwd)
-    })())
+    if (!unchangedPrewarm) {
+      void migrationMaintenance.track((async () => {
+        await sessionService.appendSessionMetadata(sessionId, {
+          workDir: cliMsg.cwd,
+        })
+        await sessionService.deletePlaceholderSessionFiles(sessionId, cliMsg.cwd)
+      })())
+    }
   }
   if (cliMsg.slash_commands && Array.isArray(cliMsg.slash_commands)) {
     updateSessionSlashCommands(sessionId, cliMsg.slash_commands, { notifyClient: false })
@@ -5556,8 +5565,9 @@ async function ensureCliSessionStarted(
     const workDir = await resolveSessionWorkDir(sessionId)
     lastResolvedStartupWorkDirs.set(sessionId, workDir)
     const runtimeSettings = await getRuntimeSettings(sessionId)
-    const startupSettings = reason === 'prewarm_session' || hasStoppedTurnBoundary(sessionId) || interruptedSessionChats.has(sessionId)
-      ? { ...runtimeSettings, resumeInterruptedTurn: false }
+    const prewarm = reason === 'prewarm_session'
+    const startupSettings = prewarm || hasStoppedTurnBoundary(sessionId) || interruptedSessionChats.has(sessionId)
+      ? { ...runtimeSettings, resumeInterruptedTurn: false, ...(prewarm && { prewarm }) }
       : runtimeSettings
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await sendRepositoryStartupStatus(ws, sessionId, reason)
@@ -5583,6 +5593,7 @@ export async function ensureCliSessionStartedForControl(
   sessionId: string,
   requestUrl: URL,
 ): Promise<void> {
+  sessionService.claimPlaceholder(sessionId)
   while (runtimeTransitionPromises.has(sessionId)) {
     await runtimeTransitionPromises.get(sessionId)
   }

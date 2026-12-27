@@ -11,6 +11,7 @@ import {
   __markPrewarmedForTests,
   __resetWebSocketHandlerStateForTests,
   __resolveRuntimeRestartWorkDirForTests,
+  assertSessionCanDiscardPlaceholder,
   closeSessionConnection,
   ensureCliSessionStartedForControl,
   getActiveSessionIds,
@@ -6842,6 +6843,18 @@ describe('prewarm idle timer active-turn guard (issue #865 follow-up)', () => {
     fire()
 
     expect(stopSession).not.toHaveBeenCalled()
+  })
+
+  it('keeps an unclaimed prewarm eligible when its idle timer fires before disconnect', () => {
+    const sessionId = crypto.randomUUID()
+    const client = makeClientSocket(sessionId)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    const fire = armPrewarmIdleTimer(sessionId)
+    handleWebSocket.open(client)
+    fire()
+    expect(() => assertSessionCanDiscardPlaceholder(sessionId)).toThrow()
+    handleWebSocket.close(client, 1000, 'closed')
+    expect(() => assertSessionCanDiscardPlaceholder(sessionId)).not.toThrow()
   })
 
   it('still reclaims a truly idle prewarmed session with no turn and no clients', () => {

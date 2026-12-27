@@ -411,6 +411,7 @@ export type SessionStartOptions = RuntimeModes & {
   cliRuntimeId?: ClaudeCodeRuntimeId
   persistCliRuntimeId?: boolean
   resumeInterruptedTurn?: boolean
+  prewarm?: boolean
 }
 
 export class ConversationStartupError extends Error {
@@ -821,7 +822,11 @@ export class ConversationService {
       )
     }
 
-    if (shouldReplacePlaceholder) {
+    // A web prewarm has no turn to reset. Keep the original snapshot and
+    // any records added since the launch projection was read.
+    const prewarm = options?.prewarm && shouldReplacePlaceholder && !launchInfo.repository
+    if (!prewarm) sessionService.claimPlaceholder(sessionId)
+    if (shouldReplacePlaceholder && !prewarm) {
       // A collaboration session is named before its first turn starts. Replacing
       // that empty launch placeholder must not erase the only title copy before
       // the CLI creates the real worktree transcript. User-initiated /clear does
@@ -1139,7 +1144,7 @@ export class ConversationService {
       await sessionService.appendSessionMetadata(sessionId, {
         workDir: metadataWorkDir,
         additionalDirectories,
-        customTitle: launchInfo?.customTitle ?? null,
+        customTitle: prewarm ? null : launchInfo?.customTitle ?? null,
         repository: launchRepository,
         permissionMode: options?.permissionMode || launchInfo?.permissionMode,
         ...(options?.providerId !== undefined
@@ -1151,7 +1156,7 @@ export class ConversationService {
         ...(options?.persistCliRuntimeId && options.cliRuntimeId
           ? { cliRuntimeId: resolvedRuntime.cliRuntimeId }
           : {}),
-      })
+      }, undefined, prewarm ? 'prewarm' : undefined)
       // Startup resumes once the SDK socket attaches, usually before init, so
       // init can move the session while this write is in flight. If it lands
       // after init's own write, restore init's cwd and drop the placeholder.
@@ -1213,6 +1218,7 @@ export class ConversationService {
   ): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (!session || migrationMaintenance.isActive) return false
+    sessionService.claimPlaceholder(sessionId)
     const userContent = await this.buildUserContent(content, sessionId, attachments)
     // A migration or process replacement can start while attachments are written.
     if (migrationMaintenance.isActive || this.sessions.get(sessionId) !== session) return false

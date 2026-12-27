@@ -3646,6 +3646,55 @@ describe('SessionService', () => {
     })
   }
 
+  for (const memory of [false, true]) {
+    for (const change of ['none', 'rename', 'explicit model', 'task notification'] as const) {
+      it(`checks prewarm ownership after ${change}, memory=${memory}`, async () => {
+        if (memory) {
+          await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
+          resetSettingsCache()
+        }
+        const { sessionId, workDir } = await sessionService.createSession(tmpDir)
+        try {
+          const metadata = { workDir, runtimeModelId: 'mock-default', runtimeProviderId: null }
+          if (change === 'rename') await sessionService.renameSession(sessionId, 'Keep my project')
+          await sessionService.appendSessionMetadata(sessionId, metadata, undefined, 'prewarm')
+          if (change === 'explicit model') await sessionService.appendSessionMetadata(sessionId, metadata)
+          if (change === 'task notification') {
+            await sessionService.appendSessionTaskNotification(sessionId, {
+              taskId: 'task', toolUseId: 'tool', status: 'completed',
+            })
+          }
+          expect((await discardPlaceholder(sessionId)).status).toBe(change === 'none' ? 200 : 409)
+          const info = await sessionService.getSessionLaunchInfo(sessionId)
+          if (change === 'none') expect(info).toBeNull()
+          else expect(info?.runtimeModelId).toBe('mock-default')
+          if (change === 'rename') expect(info?.customTitle).toBe('Keep my project')
+        } finally {
+          conversationService.unmarkSessionDeleted(sessionId)
+        }
+      })
+    }
+  }
+
+  it('rechecks an input claim that leaves the prewarmed transcript unchanged', async () => {
+    const { sessionId, workDir } = await sessionService.createSession(tmpDir)
+    await sessionService.appendSessionMetadata(sessionId, { workDir, runtimeModelId: 'mock' }, undefined, 'prewarm')
+    await expect(sessionService.discardPlaceholder(sessionId, () => {
+      sessionService.claimPlaceholder(sessionId)
+    })).rejects.toMatchObject({ statusCode: 409 })
+    expect(await sessionService.getSessionLaunchInfo(sessionId)).toMatchObject({ runtimeModelId: 'mock' })
+  })
+
+  it('does not adopt unrelated transcript bytes when prewarm appends its defaults', async () => {
+    const { sessionId, workDir } = await sessionService.createSession(tmpDir)
+    const { filePath } = (await sessionService.findSessionFile(sessionId))!
+    const extra = JSON.stringify({ type: 'extension', value: 'keep' }) + '\n'
+    await fs.appendFile(filePath, extra)
+    await sessionService.appendSessionMetadata(sessionId, { workDir, runtimeModelId: 'mock' }, undefined, 'prewarm')
+    expect((await discardPlaceholder(sessionId)).status).toBe(409)
+    expect(await fs.readFile(filePath, 'utf8')).toContain(extra)
+  })
+
   it('requires local creation evidence to discard a project placeholder after restart', async () => {
     const { sessionId } = await service.createSession(tmpDir)
     const response = await discardPlaceholder(sessionId)

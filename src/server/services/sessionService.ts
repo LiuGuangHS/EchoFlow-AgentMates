@@ -43,7 +43,7 @@ import {
 import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
 import { constants, createReadStream, createWriteStream, lstatSync, unlinkSync, type Stats } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, type Hash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
@@ -890,10 +890,9 @@ export class SessionService {
   // Creation or a valid runtime metadata update establishes a session lifetime
   // independently of its transcript. Cleanup can remove that file before the
   // next runtime update supplies memoryLaunchInfo.
-  // A creation receipt permits automatic cleanup only while this server can
-  // still prove it owns the original, untouched placeholder. Other sessions
-  // remain known for history recovery without granting cleanup.
-  private readonly knownSessions = new Map<string, { bytes: number; digest: string } | SessionLaunchInfo | null>()
+  // Only the original content and this writer's prewarm defaults qualify
+  // for cleanup. A null receipt keeps history readable after first use.
+  private readonly knownSessions = new Map<string, { bytes: number; hash: Hash; filePath: string } | SessionLaunchInfo | null>()
   private readonly privateTitles = new Map<string, Set<string>>()
 
   shouldPersistSession(): boolean {
@@ -2020,7 +2019,7 @@ export class SessionService {
     signal?: AbortSignal,
     current?: () => boolean,
     expectedVersion?: string,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     if (!expectedVersion && !this.shouldPersistSession()) return
     const entries = Array.isArray(input) ? input : [input]
     const entry = entries[0]
@@ -2048,6 +2047,7 @@ export class SessionService {
       if (current && !current()) throw ApiError.conflict('Runtime no longer owns this session')
       await handle.writeFile(line, { encoding: 'utf-8', signal })
       if (expectedVersion) await handle.sync()
+      return line
     } finally {
       await handle.close()
     }
@@ -5366,7 +5366,8 @@ export class SessionService {
       await fs.writeFile(filePath, content, 'utf-8')
       this.knownSessions.set(key, {
         bytes: Buffer.byteLength(content),
-        digest: createHash('sha256').update(content).digest('hex'),
+        filePath,
+        hash: createHash('sha256').update(content),
       })
     } else {
       const info: SessionLaunchInfo = {
@@ -5403,6 +5404,11 @@ export class SessionService {
     this.forgetDeletedSession(sessionId, found?.filePath)
   }
 
+  claimPlaceholder(sessionId: string): void {
+    const key = this.memorySessionKey(sessionId)
+    if (this.knownSessions.get(key)) this.knownSessions.set(key, null)
+  }
+
   // A renderer may still see an empty session after another window has written
   // the first turn or bound a runtime. Check the source under the writer lock.
   async discardPlaceholder(sessionId: string, assertUnused: () => void): Promise<void> {
@@ -5416,13 +5422,13 @@ export class SessionService {
       const matches = await this.findSessionFilesFromFiles(sessionId, true)
       const file = matches[0]
       let version: import('node:fs').BigIntStats | undefined
-      if ('digest' in initial) {
-        if (!file || matches.length !== 1 || this.memoryLaunchInfo.has(key)) throw claimed
+      if ('hash' in initial) {
+        if (!file || file.filePath !== initial.filePath || matches.length !== 1 || this.memoryLaunchInfo.has(key)) throw claimed
         version = await fs.lstat(file.filePath, { bigint: true })
         if (!version.isFile() || version.size !== BigInt(initial.bytes)) throw claimed
         const digest = createHash('sha256')
         for await (const chunk of createReadStream(file.filePath, { end: initial.bytes - 1 })) digest.update(chunk)
-        if (digest.digest('hex') !== initial.digest) throw claimed
+        if (digest.digest('hex') !== initial.hash.copy().digest('hex')) throw claimed
       } else if (file || this.memoryLaunchInfo.get(key) !== initial) {
         throw claimed
       }
@@ -5430,6 +5436,7 @@ export class SessionService {
         if (scope !== this.getConfigDir() || this.pendingTaskNotificationWrites.has(sessionId) ||
             this.isSessionArchived(sessionId, false)) throw claimed
         assertUnused()
+        if (this.knownSessions.get(key) !== initial) throw claimed
         // No async gap between the last activity/version checks and unlink.
         if (file && version) {
           const stat = lstatSync(file.filePath, { bigint: true })
@@ -6077,6 +6084,7 @@ export class SessionService {
       openingCurrent?: () => boolean
       nativeOwner?: RuntimeSession
     },
+    source?: 'prewarm',
   ): Promise<void> {
     return this.withMetadataMutation(sessionId, async () => {
       if (expectedRuntime?.openingCurrent && !expectedRuntime.openingCurrent()) throw ApiError.conflict('Runtime installation changed')
@@ -6167,6 +6175,13 @@ export class SessionService {
            (metadata.runtimeModelId !== undefined && metadata.runtimeModelId !== binding.modelId))) {
         throw ApiError.conflict('Model selection conflicts with the native runtime binding')
       }
+      const key = this.memorySessionKey(sessionId)
+      const prewarm = source === 'prewarm' && !expectedRuntime && !binding && !metadata.customTitle &&
+        !metadata.repository && storedInfo?.workDir === workDir && !storedInfo.customTitle &&
+        !storedInfo.repository && storedInfo.transcriptMessageCount === 0 &&
+        isDeepStrictEqual(additionalDirectories, storedInfo.additionalDirectories ?? [])
+      if (!prewarm) this.claimPlaceholder(sessionId)
+      const receipt = this.knownSessions.get(key)
       const projectDir = this.sanitizePath(workDir)
       const previousInfo = storedInfo ?? (!persist ? {
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
@@ -6175,7 +6190,7 @@ export class SessionService {
       if (previousInfo && (!persist || !this.shouldPersistSession() || this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)))) {
         const normalizedWorkDir = normalizeDriveRootPathForPlatform(metadata.workDir)
         const projectDir = this.sanitizePath(normalizedWorkDir)
-        this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
+        const updated = {
           ...previousInfo,
           ...selection,
           additionalDirectories,
@@ -6189,7 +6204,9 @@ export class SessionService {
           ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
           effortLevel: resolveSessionEffortLevel(metadata, previousInfo.effortLevel),
           ...resolveSessionModes(metadata, previousInfo),
-        })
+        }
+        if (receipt && this.memoryLaunchInfo.get(key) === receipt) this.knownSessions.set(key, updated)
+        this.memoryLaunchInfo.set(key, updated)
       }
       if (!persist || !this.shouldPersistSession()) {
         if (metadata.customTitle) this.rememberPrivateTitle(sessionId, metadata.customTitle)
@@ -6297,7 +6314,7 @@ export class SessionService {
         throw ApiError.conflict('Runtime changed during configuration')
       }
 
-      await this.appendJsonlEntry(targetFilePath, {
+      const line = await this.appendJsonlEntry(targetFilePath, {
         type: 'session-meta',
         isMeta: true,
         workDir: normalizedWorkDir,
@@ -6318,6 +6335,14 @@ export class SessionService {
         ...readRuntimeModes(metadata),
         timestamp: new Date().toISOString(),
       }, undefined, native ? expectedRuntime?.openingCurrent : undefined, native ? version : undefined)
+
+      // Extend the expected bytes only. Reading the file back as a new baseline
+      // could silently adopt a concurrent title, notification or foreign write.
+      if (line && receipt && 'hash' in receipt && receipt.filePath === targetFilePath &&
+          this.knownSessions.get(key) === receipt) {
+        receipt.hash.update(line)
+        receipt.bytes += Buffer.byteLength(line)
+      }
 
       if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
         await this.appendJsonlEntry(targetFilePath, {
@@ -6689,8 +6714,9 @@ export class SessionService {
       notification,
       notification.timestamp ?? new Date(this.now()).toISOString(),
     )
-    if (!normalized || !this.shouldPersistSession()) return
-    if (this.clearingTaskNotificationSessions.has(sessionId)) return
+    if (!normalized || this.clearingTaskNotificationSessions.has(sessionId)) return
+    this.claimPlaceholder(sessionId)
+    if (!this.shouldPersistSession()) return
 
     const epoch = this.taskNotificationMutationEpochs.get(sessionId) ?? 0
     const controller = new AbortController()
