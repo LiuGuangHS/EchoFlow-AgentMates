@@ -3,16 +3,13 @@ import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
-import { basename, join, relative, resolve, sep } from 'node:path'
+import { basename, join } from 'node:path'
 import { createServer } from 'node:tls'
-import { parse } from 'yaml'
 import { createOfflineTestEnvironment } from './pr/test-environment.js'
 import { createQualityGateSandbox } from './quality-gate/sandbox.js'
 import { readRemotePairLink } from '../desktop/src/lib/desktopHost/remoteHosts.js'
+import { assertStandaloneTemplates, deploy, dockerContextFilter, parseDeploymentCopy, read, root } from './standalone-deploy-fixture.js'
 
-const root = resolve(import.meta.dir, '..')
-const deploy = join(root, 'deploy/standalone')
-const read = (name: string) => readFileSync(join(deploy, name), 'utf8')
 const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): WebSocket }
 
 function sandboxFor(label: string) {
@@ -24,34 +21,7 @@ function sandboxFor(label: string) {
 }
 
 test('standalone deployment exposes only TLS and keeps local control private', () => {
-  const compose = parse(read('docker-compose.yml'))
-  const { server, proxy } = compose.services
-  expect(server.ports).toEqual(['443:8443'])
-  expect(server.volumes).toContain('state:/state')
-  expect(server.read_only && proxy.read_only).toBe(true)
-  expect(proxy.network_mode).toBe('service:server')
-  expect(proxy.ports).toBeUndefined()
-  expect(proxy.secrets).toEqual(['fullchain', 'privkey'])
-  expect(proxy.user).toBe('1000:1000')
-  const dockerfile = read('Dockerfile')
-  const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).packageManager.split('@')[1]
-  expect(dockerfile).toContain('FROM oven/bun:' + version)
-  expect(dockerfile).toContain('USER bun')
-  expect(dockerfile).toContain('--frozen-lockfile')
-  expect(dockerfile).not.toContain('COPY . ')
-  const nginx = read('nginx/echoflow.conf.example')
-  const caddy = read('caddy/Caddyfile.example')
-  for (const config of [nginx, caddy]) {
-    expect(config).toContain('127.0.0.1:17463')
-    expect(config).not.toContain('3456')
-    expect(config).toContain('/api/remote-host/sync/')
-    expect(config).not.toMatch(/\$request_uri|\$http_authorization/)
-  }
-  expect(nginx).toContain('proxy_set_header Upgrade $http_upgrade')
-  expect(nginx).toContain('client_max_body_size 16m')
-  expect(nginx).toContain('client_max_body_size 2m')
-  expect(caddy).toContain('max_size 16777216')
-  expect(caddy).toContain('max_size 2097152')
+  assertStandaloneTemplates()
   execFileSync('bash', ['-n', join(deploy, 'install.sh')])
   execFileSync('sh', ['-n', join(deploy, 'run.sh')])
 })
@@ -142,13 +112,41 @@ if [ "$1" = --version ]; then echo 1.4.3; else echo "$0"; fi
     writeFileSync(join(fixture, 'systemctl'), `#!/bin/sh
 set -eu
 test "$1" = --user
-if [ "$2" = start ] && [ -f "$HOME/fail-once" ]; then
-  mv "$HOME/fail-once" "$HOME/.local/share/echoflow-server/state/user-data"
-  exit 1
+if [ "$2" = show ]; then
+  case "$3" in
+    --property=ActiveState) cat "$HOME/active" ;;
+    --property=UnitFileState) cat "$HOME/enablement" ;;
+    *) exit 2 ;;
+  esac
+  exit 0
 fi
+echo "$2" >>"$HOME/operations"
+case "$2" in
+  stop)
+    echo inactive >"$HOME/active"
+    case "$STOP_EVENT" in
+      fail) exit 1 ;;
+      cancel) kill -TERM "$PPID" ;;
+    esac
+    ;;
+  start)
+    if [ -f "$HOME/fail-once" ]; then
+      mv "$HOME/fail-once" "$HOME/.local/share/echoflow-server/state/user-data"
+      exit 1
+    fi
+    echo active >"$HOME/active"
+    ;;
+  enable) echo enabled >"$HOME/enablement" ;;
+  disable) echo disabled >"$HOME/enablement" ;;
+  daemon-reload|reset-failed) ;;
+  *) exit 2 ;;
+esac
 `, { mode: 0o700 })
-    const install = () => Bun.spawnSync(['bash', join(bundle, 'install.sh')], {
-      cwd: fixture, env: { ...sandbox.env, PATH: fixture + ':/usr/bin:/bin' },
+    const active = join(sandbox.home, 'active')
+    const enablement = join(sandbox.home, 'enablement')
+    const operations = join(sandbox.home, 'operations')
+    const install = (stopEvent = '') => Bun.spawnSync(['bash', join(bundle, 'install.sh')], {
+      cwd: fixture, env: { ...sandbox.env, PATH: fixture + ':/usr/bin:/bin', STOP_EVENT: stopEvent },
     })
     expect(install().exitCode).toBe(0)
     const data = join(base, 'state/user-data')
@@ -165,12 +163,43 @@ fi
     expect(readFileSync(data, 'utf8')).toBe('original')
     const previous = readlinkSync(join(base, 'current'))
     expect(previous).not.toBe(first)
+
+    for (const event of ['fail', 'cancel']) {
+      writeFileSync(operations, '')
+      const stopped = install(event)
+      expect(stopped.exitCode).toBe(1)
+      expect(stopped.stderr.toString()).toContain('Recovery files')
+      expect(readFileSync(operations, 'utf8')).toBe('stop\nstart\n')
+      expect(readFileSync(active, 'utf8').trim()).toBe('active')
+      expect(readlinkSync(join(base, 'current'))).toBe(previous)
+      expect(readFileSync(data, 'utf8')).toBe('original')
+    }
+
     writeFileSync(join(sandbox.home, 'fail-once'), 'failed upgrade')
     const failure = install()
     expect(failure.exitCode).toBe(1)
     expect(failure.stderr.toString()).toContain('Recovery files')
     expect(readlinkSync(join(base, 'current'))).toBe(previous)
     expect(existsSync(join(previous, 'workspace/assets/entry.js'))).toBe(true)
+    expect(readFileSync(active, 'utf8').trim()).toBe('active')
+    expect(readFileSync(data, 'utf8')).toBe('original')
+
+    writeFileSync(active, 'unknown\n')
+    writeFileSync(operations, '')
+    expect(install().exitCode).toBe(1)
+    expect(readFileSync(operations, 'utf8')).toBe('')
+
+    writeFileSync(active, 'inactive\n')
+    writeFileSync(enablement, 'disabled\n')
+    writeFileSync(operations, '')
+    expect(install('cancel').exitCode).toBe(1)
+    expect(readFileSync(operations, 'utf8')).toBe('stop\n')
+    writeFileSync(join(sandbox.home, 'fail-once'), 'failed upgrade')
+    expect(install().exitCode).toBe(1)
+    expect(existsSync(join(sandbox.home, 'fail-once'))).toBe(false)
+    expect(readFileSync(active, 'utf8').trim()).toBe('inactive')
+    expect(readFileSync(enablement, 'utf8').trim()).toBe('disabled')
+    expect(readlinkSync(join(base, 'current'))).toBe(previous)
     expect(readFileSync(data, 'utf8')).toBe('original')
     expect(sandbox.detectUserStateMutations()).toEqual([])
   } finally {
@@ -180,14 +209,7 @@ fi
 
 function stageDeployment(home: string) {
   const app = join(home, 'app')
-  const rules = read('Dockerfile.dockerignore').split(/\r?\n/).map(line => line.trim())
-    .filter(line => line && !line.startsWith('#'))
-    .map(line => ({ include: line.startsWith('!'), pattern: new Bun.Glob(line.replace(/^!/, '')) }))
-  const filter = (path: string) => {
-    const name = relative(root, path).split(sep).join('/')
-    const rule = rules.findLast(({ pattern }) => pattern.match(name) || pattern.match(name + '/'))
-    return rule?.include ?? true
-  }
+  const filter = dockerContextFilter()
   for (const excluded of ['desktop/dist/index.html', 'desktop/node_modules', 'desktop/src/.env', 'desktop/public/test.key']) {
     expect(filter(join(root, excluded)), excluded).toBe(false)
   }
@@ -222,16 +244,7 @@ function stageDeployment(home: string) {
       writeFileSync(join(output, 'assets/entry.js'), 'export {}')
     }
     if (!/^\s*COPY\s/i.test(line)) continue
-    const paths = line.trim().split(/\s+/).slice(1)
-    const sourceStage = paths[0]?.startsWith('--from=') ? paths.shift()!.slice(7) : undefined
-    if (sourceStage) {
-      if (!paths[0]?.startsWith('/opt/echoflow/')) throw new Error('Unexpected stage path: ' + line)
-      paths[0] = paths[0].slice('/opt/echoflow/'.length) || '.'
-    }
-    if (paths.length < 2 || paths.some(path => !/^[\w./-]+$/.test(path) || path.startsWith('/') || path.split('/').includes('..'))) {
-      throw new Error('Unsupported standalone COPY: ' + line)
-    }
-    const dest = paths.pop()!
+    const { sourceStage, paths, dest } = parseDeploymentCopy(line)
     for (const source of paths) {
       const input = join(sourceStage ? stages.get(sourceStage)! : root, source)
       if (!sourceStage && !filter(input)) throw new Error('Dockerfile.dockerignore excludes COPY source: ' + source)
@@ -239,6 +252,8 @@ function stageDeployment(home: string) {
       cpSync(input, join(stage, target), { recursive: true, filter: sourceStage ? undefined : filter })
     }
   }
+  expect(readFileSync(join(app, 'harness/src/nodeFloor.js'))).toEqual(readFileSync(join(root, 'harness/src/nodeFloor.js')))
+  expect(existsSync(join(app, 'harness/src/nativeWorker.js'))).toBe(false)
   expect(existsSync(join(app, 'desktop/node_modules'))).toBe(false)
   expect(existsSync(join(app, 'desktop/src'))).toBe(false)
   for (const directory of ['node_modules', 'adapters/node_modules']) {

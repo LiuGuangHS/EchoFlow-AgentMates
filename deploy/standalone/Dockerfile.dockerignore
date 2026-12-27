@@ -17,6 +17,7 @@
 !desktop/electron/ipc/capabilities.ts
 !desktop/public/**
 !desktop/src/**
+!harness/src/nodeFloor.js
 !mobile/src/core/androidUpdateManifest.ts
 !mobile/src/config/productIdentity.generated.ts
 !adapters/**

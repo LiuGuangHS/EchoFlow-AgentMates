@@ -21,6 +21,7 @@ RUN cd desktop && node ./node_modules/vite/bin/vite.js build
 FROM base AS runtime
 COPY bunfig.toml preload.ts tsconfig.json LICENSE THIRD_PARTY_LICENSES.md ./
 COPY src/ src/
+COPY harness/src/nodeFloor.js harness/src/
 COPY mobile/src/core/androidUpdateManifest.ts mobile/src/core/
 COPY mobile/src/config/productIdentity.generated.ts mobile/src/config/
 COPY adapters/ adapters/

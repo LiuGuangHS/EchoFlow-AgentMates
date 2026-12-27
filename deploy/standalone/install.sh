@@ -56,9 +56,11 @@ activate() {
   systemctl --user daemon-reload
 }
 
+was_running=false
 started=false
 rollback() {
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' HUP INT TERM
   echo "Upgrade failed. Recovery files: $backup" >&2
   if [[ $started == true ]]; then
     systemctl --user stop "$unit" || fail 'Stop failed. Restore the backup after stopping the service.'
@@ -67,9 +69,17 @@ rollback() {
     mv "$backup/restored-state" "$base/state"
   fi
   if [[ -n $previous ]]; then
-    activate "$previous" restore
-    systemctl --user reset-failed "$unit"
-    systemctl --user start "$unit"
+    # A failed or interrupted stop can leave the old unit in place but inactive.
+    if [[ $base/current -ef $release ]]; then
+      activate "$previous" restore
+      if [[ $previous_enablement == disabled ]]; then
+        systemctl --user disable "$unit"
+      fi
+      systemctl --user reset-failed "$unit"
+    fi
+    if [[ $was_running == true ]]; then
+      systemctl --user start "$unit"
+    fi
   else
     if [[ -f $unit_path ]]; then
       systemctl --user disable "$unit"
@@ -84,10 +94,19 @@ rollback() {
 mkdir -p "$base/state"
 if [[ -n $previous ]]; then
   ln -s "$previous" "$backup/previous"
-  systemctl --user stop "$unit"
+  active_state=$(systemctl --user show --property=ActiveState --value "$unit")
+  case "$active_state" in
+    active|activating|reloading|refreshing) was_running=true ;;
+    inactive|failed|deactivating) ;;
+    *) fail 'Cannot determine previous service state' ;;
+  esac
+  previous_enablement=$(systemctl --user show --property=UnitFileState --value "$unit")
 fi
 trap rollback EXIT
-trap 'exit 1' INT TERM
+trap 'exit 1' HUP INT TERM
+if [[ -n $previous ]]; then
+  systemctl --user stop "$unit"
+fi
 if ! cp -a "$base/state" "$backup/state"; then
   fail 'Backup failed'
 fi
@@ -95,5 +114,5 @@ activate "$release" next
 systemctl --user enable "$unit"
 started=true
 systemctl --user start "$unit"
-trap - EXIT INT TERM
+trap - EXIT HUP INT TERM
 echo "Service started. Backup: $backup"
