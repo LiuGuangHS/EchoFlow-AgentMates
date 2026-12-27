@@ -45,7 +45,7 @@ import { PRODUCT_NAME } from '../../config/productIdentity.generated'
 const projectPage = 6
 const offlineRecent = 5
 
-export function Dashboard({ onBack }: { onBack?: () => void } = {}) {
+export function Dashboard() {
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const { ready, registry, error: storageError, startPhone, phoneBusy, phoneError } = useApp()
@@ -174,11 +174,7 @@ export function Dashboard({ onBack }: { onBack?: () => void } = {}) {
           }}
         >
           <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-            {onBack ? (
-              <FloatButton label="返回工作区" onPress={onBack}>
-                <Icon name="chevron-left" size={22} color={colors.ink} />
-              </FloatButton>
-            ) : local || !startPhone ? <Logo size={35} /> : null}
+            {local || !startPhone ? <Logo size={35} /> : null}
             {host && startPhone ? (
               <Pressable
                 accessibilityRole="button"

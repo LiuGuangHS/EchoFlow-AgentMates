@@ -30,7 +30,6 @@ const mocks = vi.hoisted(() => ({
   dialogOpen: vi.fn(),
   webviewDragHandlers: [] as Array<(event: { payload: unknown }) => void>,
   webviewUnlisten: vi.fn(),
-  phoneWorkspace: null as { name: string; projectRoot?: string } | null,
   isMobile: false,
   isTauriRuntime: false,
   voiceSupported: vi.fn(() => false),
@@ -129,10 +128,6 @@ vi.mock('../api/websocket', () => ({
     send: mocks.wsSend,
     disconnect: mocks.wsDisconnect,
   },
-}))
-
-vi.mock('@/lib/phoneWorkspace', () => ({
-  getPhoneWorkspace: () => mocks.phoneWorkspace,
 }))
 
 vi.mock('../hooks/useMobileViewport', () => ({
@@ -314,7 +309,6 @@ describe('EmptySession', () => {
       }) },
     })
     mocks.webviewDragHandlers.length = 0
-    mocks.phoneWorkspace = null
     mocks.isMobile = false
     mocks.isTauriRuntime = false
     mocks.voiceSupported.mockReturnValue(false)
@@ -419,75 +413,6 @@ describe('EmptySession', () => {
     expect(launch.compareDocumentPosition(screen.getByRole('heading', { level: 1 })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.getByTestId('empty-session-composer-shell')).not.toContainElement(pill)
     expect(screen.getAllByRole('button', { name: /^Location:/ })).toHaveLength(1)
-  })
-
-  it('uses the phone project root for the default project and rejects stale paths from other devices', async () => {
-    mocks.phoneWorkspace = { name: 'Phone', projectRoot: '/private/project' }
-    mocks.createSession.mockResolvedValue({ sessionId: 'phone-default' })
-    render(<EmptySession initialWorkDir="/other/project" />)
-
-    expect(screen.getByRole('button', { name: /Default project/ })).toBeInTheDocument()
-    expect(mocks.getRepositoryContext).not.toHaveBeenCalled()
-    setComposerText('Hello', 5)
-    fireEvent.click(screen.getByRole('button', { name: /Run/i }))
-    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledWith({
-      workDir: '/private/project', permissionMode: 'default',
-    }))
-  })
-
-  it('opens the shared settings with API key guidance and keeps the first local draft unsent', async () => {
-    mocks.phoneWorkspace = { name: 'Phone', projectRoot: '/private/project' }
-    mocks.getProviderAuthStatus.mockResolvedValue({ hasAuth: false, source: 'none' })
-    useProviderStore.setState({ providers: [], activeId: null, hasLoadedProviders: true })
-    render(<EmptySession />)
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('What should we work on today?')
-    setComposerText('Weekend', 7)
-    fireEvent.click(screen.getByRole('button', { name: /Run/i }))
-    await waitFor(() => expect(useTabStore.getState().activeTabId).toBe('__settings__'))
-    expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
-    expect(useUIStore.getState().toasts).toContainEqual(expect.objectContaining({
-      message: 'Pick a provider and paste its API key to get started.',
-    }))
-    expect(mocks.createSession).not.toHaveBeenCalled()
-    expect(getComposerText()).toBe('Weekend')
-  })
-
-  it('selects a named local project without a repository probe and keeps the draft when changing it', async () => {
-    mocks.phoneWorkspace = { name: 'Phone', projectRoot: '/private/project' }
-    mocks.createSession.mockResolvedValue({ sessionId: 'phone-notes' })
-    useUIStore.getState().startNewSessionDraft('/private/project/Old')
-    const draft = useUIStore.getState().newSessionDraft!
-    render(<EmptySession initialWorkDir={draft.workDir} draftRevision={draft.revision} />)
-    setComposerText('Hello', 5)
-
-    fireEvent.click(screen.getByRole('button', { name: /Old/ }))
-    const input = screen.getByRole('textbox', { name: 'Project name' })
-    expect(input).toHaveValue('Old')
-    fireEvent.change(input, { target: { value: '   ' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
-    expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/private/project')
-
-    fireEvent.click(screen.getByRole('button', { name: /Default project/ }))
-    fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), { target: { value: ' 笔记 ' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
-    expect(useUIStore.getState().newSessionDraft).toMatchObject({
-      revision: draft.revision, workDir: '/private/project/笔记', hasContent: true,
-    })
-    expect(getComposerText()).toBe('Hello')
-    expect(mocks.getRepositoryContext).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole('button', { name: /Run/i }))
-    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledWith({
-      workDir: '/private/project/笔记', permissionMode: 'default',
-    }))
-    await waitFor(() => expect(mocks.wsSend).toHaveBeenCalledWith('phone-notes', expect.objectContaining({ content: 'Hello' })))
-  })
-
-  it('keeps the repository picker when the embedded device is remote', async () => {
-    mocks.isMobile = true
-    mocks.phoneWorkspace = { name: 'Computer' }
-    render(<EmptySession initialWorkDir="/workspace/project" />)
-    expect(await screen.findByRole('button', { name: 'Location: project / main' })).toBeInTheDocument()
-    expect(mocks.getRepositoryContext).toHaveBeenCalledWith('/workspace/project')
   })
 
   it('starts in the folder it is given, holding Run until that repository is read', async () => {

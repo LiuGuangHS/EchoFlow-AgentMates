@@ -1,4 +1,3 @@
-import { getPhoneWorkspace } from './phoneWorkspace'
 import { copyLegacyStorageValue, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import {
   api,
@@ -185,13 +184,6 @@ export async function initializeDesktopServerUrl() {
 }
 
 async function initializeBrowserServerUrl(fallbackUrl: string) {
-  if (getPhoneWorkspace()) {
-    // Expo already authenticated the selected host. The renderer only sees its own asset origin.
-    setBaseUrl(window.location.origin)
-    setAuthToken(null)
-    markDesktopServerReady()
-    return window.location.origin
-  }
   if (isPublicAccessRuntime()) {
     const origin = window.location.origin
     setBaseUrl(origin)

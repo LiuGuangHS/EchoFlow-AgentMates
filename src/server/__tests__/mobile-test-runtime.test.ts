@@ -3,6 +3,7 @@ import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
 import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
+import { createMobileRuntimeAccess } from '../localAccessAuth.js'
 import { conversationService } from '../services/conversationService.js'
 import { cronScheduler } from '../services/cronScheduler.js'
 import * as desktop from '../services/desktopCliLauncherService.js'
@@ -149,7 +150,39 @@ test('the workspace can check provider credentials at send time without reading 
   expect(await missing.json()).toMatchObject({ hasAuth: false })
 })
 
-test('the embedded desktop reads projected settings and can change only phone preferences', async () => {
+test('the phone API limits authenticated requests to supported methods and resources', () => {
+  const access = createMobileRuntimeAccess('127.0.0.1')!
+  const id = crypto.randomUUID()
+  const session = '/api/sessions/' + id
+  function rejection(method: string, path: string) {
+    const url = new URL(path, base)
+    return access.reject(new Request(url, { method, headers }), url, '127.0.0.1', server.port)
+  }
+  for (const [method, paths] of Object.entries({
+    GET: ['/api/settings/user', '/api/models', '/api/providers/auth-status', '/api/sessions/live-status',
+      '/api/sessions/project-history', '/api/sessions/prompt-history', session, session + '/chat/status',
+      session + '/workspace/stat', session + '/workspace/search', session + '/tool-images/call-1/0'],
+    POST: ['/api/providers', '/api/providers/' + id + '/activate', '/api/sessions', '/api/sessions/prompt-history', '/api/themes/apply'],
+    PUT: ['/api/settings/user', '/api/models/current', '/api/providers/reorder', '/api/providers/' + id],
+    PATCH: [session, session + '/archive'],
+    DELETE: [session, '/api/providers/' + id],
+  })) {
+    for (const path of paths) expect(rejection(method, path), path).toBeNull()
+  }
+  for (const path of [
+    '/api/providers/settings', '/api/providers/official', '/api/settings/project', '/api/remote-host',
+    '/api/filesystem/browse', '/api/sessions/other/messages', '/api/sessions/live-status/messages',
+    session + '/archive/extra', session + '/workspace/../file', session + '/tool-images/call/1/extra',
+  ]) {
+    for (const method of ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'])
+      expect(rejection(method, path)?.status, path).toBe(404)
+  }
+  expect(rejection('POST', session + '/messages')?.status).toBe(404)
+  expect(rejection('PATCH', session + '/workspace/file')?.status).toBe(404)
+  expect(rejection('DELETE', '/api/providers/reorder')?.status).toBe(404)
+})
+
+test('the phone reads projected settings and can change only phone preferences', async () => {
   const url = base + '/api/settings/user'
   const put = (patch: object) => fetch(url, { headers, method: 'PUT', body: JSON.stringify(patch) })
   expect((await fetch(url)).status).toBe(401)

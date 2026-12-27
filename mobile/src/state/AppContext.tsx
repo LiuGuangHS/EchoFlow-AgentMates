@@ -68,7 +68,6 @@ type AppContextValue = {
   phoneError?: string
   phoneProject?: string
   phoneInstance?: string
-  workspaceAvailable?: boolean
   registry: Registry
   ready: boolean
   error: string
@@ -216,7 +215,6 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
         phoneError,
         phoneProject: phone?.workDir,
         phoneInstance: phone?.instanceId,
-        workspaceAvailable: runtime?.workspaceAvailable,
         ready,
         error,
         drafts,

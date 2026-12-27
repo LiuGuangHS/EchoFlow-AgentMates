@@ -1,8 +1,6 @@
-import { useCallback, useEffect, useId, useState } from 'react'
-import { ChevronLeft, ChevronRight, Lock, Server, Smartphone, Unplug, UserRound, type LucideIcon } from 'lucide-react'
-import { TranslationOverrides, useTranslation, type TranslationKey } from '@/i18n'
-import { useMobileBackStep } from '@/components/mobile/MobileTopBar'
-import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { useEffect, useState } from 'react'
+import { ChevronLeft, ChevronRight, Lock, Server, Unplug, UserRound } from 'lucide-react'
+import { useTranslation, type TranslationKey } from '@/i18n'
 import { useUIStore } from '@/stores/uiStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { SettingsGroup, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
@@ -14,10 +12,7 @@ import { H5GeneralSettings } from './H5GeneralSettings'
 import { ActivitySettings } from '../ActivitySettings'
 
 type DetailPage = 'providers' | 'activity' | null
-function detailPage(tab: string | null, showActivity: boolean): DetailPage {
-  if (tab === 'providers') return tab
-  return showActivity && tab === 'activity' ? tab : null
-}
+const detailPage = (tab: string | null): DetailPage => tab === 'providers' || tab === 'activity' ? tab : null
 
 /**
  * The settings a computer keeps that a phone can see but not change: they
@@ -37,80 +32,37 @@ const DESKTOP_ONLY_SETTINGS: TranslationKey[] = [
   'settings.tab.voice',
 ]
 
-const PHONE_COPY = {
-  'h5Settings.browserOnly': 'mobile.workspace.appearanceHint',
-  'h5Settings.agentPreferencesHint': 'mobile.workspace.preferencesHint',
-  'h5Settings.providerPrivacy': 'mobile.workspace.providerPrivacy',
-  'h5Settings.credentialRequired': 'mobile.workspace.credentialRequired',
-} as const
-
+/**
+ * Settings on a phone or tablet: one grouped list, everything visible. Which
+ * computer this is connected to sits on top (with a way to disconnect), the
+ * model provider opens its own page, the preferences a phone may change
+ * follow, and the computer-only ones close the list, read-only.
+ */
 export function H5Settings() {
-  const workspace = getPhoneWorkspace()
-  if (!workspace) return <SettingsPages />
-  return (
-    <TranslationOverrides.Provider value={PHONE_COPY}>
-      <SettingsPages
-        showActivity={!workspace.projectRoot}
-        onPhoneSettings={() => workspace.navigate('settings')}
-      />
-    </TranslationOverrides.Provider>
-  )
-}
-
-function SettingsEntry({ icon: Icon, title, description, onClick }: {
-  icon: LucideIcon
-  title: string
-  description: string
-  onClick: () => void
-}) {
-  const titleId = useId()
-  const descriptionId = useId()
-  return (
-    <button
-      type="button"
-      aria-labelledby={titleId}
-      aria-describedby={descriptionId}
-      onClick={onClick}
-      className="flex min-h-16 w-full items-center gap-3 px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] active:bg-[var(--color-surface-hover)]"
-    >
-      <Icon size={22} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
-      <span className="min-w-0 flex-1">
-        <span id={titleId} className="block text-[14px] font-semibold text-[var(--color-text-primary)]">{title}</span>
-        <span id={descriptionId} className="mt-1 block text-xs text-[var(--color-text-tertiary)]">{description}</span>
-      </span>
-      <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-    </button>
-  )
-}
-
-function SettingsPages({ onPhoneSettings, showActivity = true }: {
-  onPhoneSettings?: () => void
-  showActivity?: boolean
-}) {
   const t = useTranslation()
   const pending = useUIStore((state) => state.pendingSettingsTab)
   const providerName = useProviderStore((state) => (
     state.providers.find((provider) => provider.id === state.activeId)?.name ?? null
   ))
   const fetchProviders = useProviderStore((state) => state.fetchProviders)
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   // Settings always opens on the list. Each detail page is a step into it,
   // kept here rather than in the remembered settings tab, so coming back to
   // Settings later starts from the list again. An explicit link still lands
   // directly on the requested page.
-  const [page, setPage] = useState<DetailPage>(() => detailPage(pending, showActivity))
+  const [page, setPage] = useState<DetailPage>(() => detailPage(pending))
 
   useEffect(() => {
     if (!pending) return
-    setPage(detailPage(pending, showActivity))
+    setPage(detailPage(pending))
     useUIStore.getState().setPendingSettingsTab(null)
-  }, [pending, showActivity])
+  }, [pending])
 
   useEffect(() => {
     void fetchProviders().catch(() => undefined)
   }, [fetchProviders])
 
-  const openList = useCallback(() => setPage(null), [])
-  useMobileBackStep(page !== null, openList)
+  const openList = () => setPage(null)
 
   if (page) {
     return (
@@ -132,28 +84,45 @@ function SettingsPages({ onPhoneSettings, showActivity = true }: {
     )
   }
 
+  const host = (() => {
+    try {
+      return new URL(getServerBaseUrl()).host
+    } catch {
+      return getServerBaseUrl()
+    }
+  })()
+
   return (
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--color-surface)] px-4 py-5">
       <SettingsGroup>
-        {onPhoneSettings && (
-          <SettingsEntry
-            icon={Smartphone}
-            title={t('mobile.workspace.phoneSettings')}
-            description={t('mobile.workspace.phoneSettingsHint')}
-            onClick={onPhoneSettings}
-          />
-        )}
-        {showActivity && (
-          <SettingsEntry
-            icon={UserRound}
-            title={t('settings.tab.activity')}
-            description={t('settings.activity.entryDescription')}
-            onClick={() => setPage('activity')}
-          />
-        )}
+        <button
+          type="button"
+          onClick={() => setPage('activity')}
+          className="flex min-h-16 w-full items-center gap-3 px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] active:bg-[var(--color-surface-hover)]"
+        >
+          <UserRound size={22} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-[14px] font-semibold text-[var(--color-text-primary)]">{t('settings.tab.activity')}</span>
+            <span className="mt-1 block text-xs text-[var(--color-text-tertiary)]">{t('settings.activity.entryDescription')}</span>
+          </span>
+          <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+        </button>
       </SettingsGroup>
 
-      {!onPhoneSettings && <BrowserConnection />}
+      <SettingsSection title={t('h5Settings.connection')}>
+        <SettingsGroup>
+          <SettingsRow title={t('h5Settings.connectedTo')} description={<span className="font-mono">{host}</span>}>
+            <Button
+              variant="danger-ghost"
+              size="md"
+              icon={<Unplug size={16} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => setConfirmDisconnect(true)}
+            >
+              {t('h5Settings.disconnect')}
+            </Button>
+          </SettingsRow>
+        </SettingsGroup>
+      </SettingsSection>
 
       <SettingsSection title={t('settings.tab.providers')}>
         <SettingsGroup>
@@ -173,47 +142,14 @@ function SettingsPages({ onPhoneSettings, showActivity = true }: {
 
       <H5GeneralSettings />
 
-      {!onPhoneSettings && (
-        <SettingsSection title={t('h5Settings.desktopOnly')} description={t('h5Settings.desktopOnlyHint')}>
-          <SettingsGroup data-testid="h5-settings-desktop-only">
-            {DESKTOP_ONLY_SETTINGS.map((key) => (
-              <div key={key} className="flex min-h-11 items-center gap-3 px-4 text-[14px] text-[var(--color-text-tertiary)]">
-                <span className="min-w-0 flex-1 truncate">{t(key)}</span>
-                <Lock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
-              </div>
-            ))}
-          </SettingsGroup>
-        </SettingsSection>
-      )}
-    </div>
-  )
-}
-
-function BrowserConnection() {
-  const t = useTranslation()
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false)
-  const host = (() => {
-    try {
-      return new URL(getServerBaseUrl()).host
-    } catch {
-      return getServerBaseUrl()
-    }
-  })()
-
-  return (
-    <>
-      <SettingsSection title={t('h5Settings.connection')}>
-        <SettingsGroup>
-          <SettingsRow title={t('h5Settings.connectedTo')} description={<span className="font-mono">{host}</span>}>
-            <Button
-              variant="danger-ghost"
-              size="md"
-              icon={<Unplug size={16} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={() => setConfirmDisconnect(true)}
-            >
-              {t('h5Settings.disconnect')}
-            </Button>
-          </SettingsRow>
+      <SettingsSection title={t('h5Settings.desktopOnly')} description={t('h5Settings.desktopOnlyHint')}>
+        <SettingsGroup data-testid="h5-settings-desktop-only">
+          {DESKTOP_ONLY_SETTINGS.map((key) => (
+            <div key={key} className="flex min-h-11 items-center gap-3 px-4 text-[14px] text-[var(--color-text-tertiary)]">
+              <span className="min-w-0 flex-1 truncate">{t(key)}</span>
+              <Lock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+            </div>
+          ))}
         </SettingsGroup>
       </SettingsSection>
 
@@ -230,6 +166,6 @@ function BrowserConnection() {
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"
       />
-    </>
+    </div>
   )
 }

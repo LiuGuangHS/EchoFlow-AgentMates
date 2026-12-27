@@ -77,7 +77,7 @@ export function phoneScreen(scenario: string) {
     }))
     function find(node, type, title) {
       if (!node || typeof node !== 'object') return
-      if (node.type === type && (!title || node.props?.title === title)) return node
+      if (node.type === type && (!title || (node.props?.title ?? node.props?.label) === title)) return node
       for (const child of [node.props?.children].flat(Infinity)) {
         const result = find(child, type, title)
         if (result) return result

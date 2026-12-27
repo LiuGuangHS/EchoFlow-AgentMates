@@ -1,7 +1,7 @@
 ---
 title: Mobile App
 nav_title: Mobile
-description: Connect to a computer, resume sessions, handle approvals, and learn how the desktop workspace and model settings work in the Android ARM64 standalone development build.
+description: Connect to a computer, resume sessions, and handle approvals in the native mobile workspace. Configure a model and run tasks on the phone with the Android ARM64 standalone development build.
 order: 0
 ---
 
@@ -9,7 +9,7 @@ order: 0
 
 Connect the EchoFlow app for iOS or Android to a computer to resume sessions and handle approvals from your phone. Projects stay on the selected computer, which runs the tasks. The Android ARM64 standalone version in development also offers **此手机** (This phone) for projects and tasks that run on the phone.
 
-For temporary access, open the computer’s H5 site in your phone browser. Remote access requires a restricted entry on the computer and browser pairing. Native QR scanning, push notifications, secure storage, and OS-level background activities require the app.
+For temporary access, open the computer’s H5 site in your phone browser to manage that computer’s tasks in the same mobile interface. Remote access requires a restricted entry on the computer and browser pairing. Native QR scanning, push notifications, secure storage, and OS-level background activities require the app.
 
 ## Choose an access method
 
@@ -23,7 +23,7 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 
 ## Work on this phone
 
-The Android ARM64 standalone APK bundles the desktop app’s new session composer, chat, and model settings. You use the same workspace for **此手机** and paired computers. Choosing **此手机** lets you work without a connected computer.
+The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer. The native app currently uses Chinese.
 
 :::info
 The standalone version uses a test signature. For development APKs, check the successful GitHub Actions run for the corresponding commit and its artifacts. Verification on a physical Android device is pending. Check the release notes for features available in each public build.
@@ -32,29 +32,30 @@ The standalone version uses a test signature. For development APKs, check the su
 ### Configure a model and start a conversation
 
 :::steps
-1. A fresh install opens the new session composer on **此手机** (This phone). The app remembers your last device. Check the name at the top left before you start. Model settings and new tasks belong to that device.
-2. Tap the **Settings** gear at the top right. Under **Model Settings**, choose **Model provider → Add Model**. Pick a preset or **Custom API**. Enter the configuration name, base URL, and API key. Check **API Format** and enter the provider’s model ID under **Model Mapping → Main Model**.
-3. Tap **Add**. In the provider list, tap **Set default** on the new entry and return to the composer.
-4. On **此手机**, tap **Default project** or the current project name next to the composer. In **Project on this phone**, enter a name and tap **Select**. Reuse a name to reopen a project or leave it blank for the default project. Use up to 64 characters and avoid a leading dot or path separators.
-5. Send your task. If credentials are missing, the workspace opens model settings. After configuring the provider, return to the composer, check your model and draft, then send again. If an edit requires approval, review the target and proposed changes before deciding.
+1. A fresh install defaults to **此手机** (This phone). The app remembers your last device. Check that the top left of the home screen shows **此手机**.
+2. At the top right, open **设置 → 模型配置** (Settings → Model configuration). If the phone has no saved providers, the **添加服务商** (Add provider) form opens directly. Select OpenAI Chat, Responses, or Anthropic. Enter the service URL, model ID, and API key, then tap **保存并使用** (Save and use).
+3. Return home. If you have no local tasks yet, the home screen shows the new task composer. If you already have tasks, tap **想在本机做什么** at the bottom to open the composer.
+4. Enter a name in **本机项目** (Local project). Leave it blank for the default project or reuse a name to work in an existing project. Use up to 64 characters and avoid a leading dot or path separators.
+5. Enter your task and tap Send. If model credentials are missing, the app opens **模型配置**. Save your settings, return to the draft, review it, and tap Send again. If an edit requires approval, review the target and proposed changes before deciding.
 :::
 
-Local projects, model settings, and sessions live in private app storage. Export files you need before uninstalling. Online models require a network connection and receive the conversation and relevant file contents. When editing a configuration, leave the key blank to keep the saved key. If you change the request URL or network proxy, re-enter the key when prompted.
+Use **添加服务商** (Add provider) or **编辑服务商** (Edit provider) to manage local providers. Leave the key blank to keep the saved key when the service URL and protocol match the saved configuration. Enter the key again if you change either one. To switch to an existing provider or model, select it and tap **保存** (Save) to set the default for new tasks.
+
+Local projects, model settings, and sessions live in private app storage. Export files you need before uninstalling. Online models require a network connection and receive the conversation and relevant file contents.
 
 ### Resume sessions, view files, and switch devices
 
 | Action | Where to go |
 | --- | --- |
-| Switch devices | Tap the device name at the top left of the home screen to open **切换设备** (Switch device). Choose **此手机**, a paired computer, or **添加电脑** (Add computer). In a computer workspace, the phone icon at the top also offers **Return to this phone**. Existing tasks stay on the device where they started. |
-| Resume a session | Tap the **Sessions** history icon on the home screen. Search, filter by project, or tap **New task**. After opening a session from history, go back twice to return through the list to your draft. |
-| View project files | Tap the **Files** folder at the top right of a session. The native files panel opens on **所有文件** (All files). Switch to **已修改** (Modified) for checkpoint changes when available. Open a file for a read-only preview and use **存储或分享文件** (Save or share file) where available. |
-| Open the phone task dashboard | Tap the four-square **Phone tools, notifications, files and management** icon on the home screen. Browse **最近** (Recent) or **项目** (Projects), or search for a task or project. Tap the back arrow to return to the workspace. |
-| Adjust workspace settings | Open **Settings** for **Appearance**, **Language**, and **Agent preferences**. The workspace supports English, 简体中文, 繁體中文, 日本語, and 한국어. When connected to a computer, you can also view **Token usage**. |
-| Manage phone options | Open **Settings → Phone settings** to manage notifications, permissions, and devices. Native screens currently use Chinese. |
+| Resume a session | Once you have tasks, the home screen shows **最近** (Recent) and **项目** (Projects). Tap a task to resume it or use the magnifying glass in the top bar to search for a task or project. |
+| Start a task | Tap **想在本机做什么** (This phone) or **想让电脑做什么** (Computer) at the bottom of the home screen. To use a specific project, tap the new task button on its row. |
+| View project files | Tap **…** at the top right of a session. In **会话操作** (Session actions), choose **文件** (Files) for **所有文件** (All files) or **更改** (Changes) for **已修改** (Modified) files from the latest checkpoint. Open a read-only preview and use **存储或分享文件** (Save or share file) where available. |
+| Switch devices | Tap the device name on the home screen to open **切换设备** (Switch device). Choose **此手机**, a paired computer, or **添加电脑** (Add computer). Tap **返回本机** (Return to this phone) in the top bar to switch back. Tasks stay on the device where they started. |
+| Manage alerts and permissions | Open **设置** (Settings) at the top right of the home screen for **提醒我** (Reminders), **系统权限** (System permissions), and **设备** (Devices). |
 
-If the workspace fails to load, choose **重新打开工作区** (Reopen workspace), **切换设备** (Switch device), or **打开手机任务面板** (Open phone task dashboard). Keep the app in the foreground for local tasks. If Android stops it or the connection drops, check the original device’s session and files before retrying.
+If startup fails, tap **在本机使用** (Use this phone) on the welcome screen to retry, or scan a code to connect to a computer. Keep the app in the foreground for local tasks. If Android stops it or the connection drops, check the original device’s session and files before retrying.
 
-The current on-device workspace uses app-managed projects and API key configurations. Desktop account sign-in, connection tests, fetching model lists, terminals, Git worktrees, scheduled tasks, and the team workbench are outside its current scope. Importing system files, sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
+Local tasks use app-managed projects and API keys. When connected to a computer, you can select a provider and model configured on that computer for new tasks. Importing system files into a local project, sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
 
 ## Distribution and availability
 
@@ -84,7 +85,11 @@ When connected to a computer, that computer runs its tasks and manages its crede
 
 ## Connection and security
 
-Start EchoFlow Desktop or the local service on your computer, then follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or the remote connection and generate a QR code or pairing link. After scanning or pasting connection information into the native app, confirm the host and complete verification; remote pairing requires approving the device on the computer.
+:::steps
+1. Start EchoFlow Desktop or the local service on your computer. Follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or remote access and generate a QR code or pairing link.
+2. Tap **扫码连接** (Scan to connect) on the app’s welcome screen, or tap the device name in the standalone app’s top bar and choose **添加电脑** (Add computer). Scan the code or paste the pairing link, then check the host.
+3. For a LAN connection, tap **连接** (Connect). For remote pairing, tap **请求电脑授权** (Request approval) and approve the device on the computer. After verification, the app takes you straight to the native workspace for that computer.
+:::
 
 `127.0.0.1` and `localhost` in a QR code refer to the phone itself and usually cannot reach your computer from a physical phone. Use the computer's LAN address, VPN address, or HTTPS domain. Do not expose the desktop's primary service port directly to the Internet.
 

@@ -9,7 +9,6 @@ export type LocalConnection = Readonly<{
 
 export type LocalRuntime = {
   readonly available: boolean
-  readonly workspaceAvailable?: boolean
   start(): Promise<LocalConnection>
   stop(instanceId: string): Promise<void>
 }

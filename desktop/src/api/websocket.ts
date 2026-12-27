@@ -1,5 +1,4 @@
 import type { ClientMessage, ServerMessage } from '../types/chat'
-import { getPhoneWorkspace, type SessionSocket } from '../lib/phoneWorkspace'
 import { getAuthToken, getBaseUrl } from './client'
 import { isTouchH5Document } from '../lib/touchH5'
 
@@ -11,7 +10,7 @@ const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
 
 type Connection = {
-  ws: SessionSocket
+  ws: WebSocket
   handlers: Set<MessageHandler>
   stateHandlers: Set<ConnectionStateHandler>
   state: WebSocketConnectionState
@@ -74,7 +73,7 @@ class WebSocketManager {
       return
     }
 
-    const ws: SessionSocket = getPhoneWorkspace()?.connect(sessionId) ?? new WebSocket(buildSessionWebSocketUrl(sessionId))
+    const ws = new WebSocket(buildSessionWebSocketUrl(sessionId))
 
     const conn: Connection = {
       ws,

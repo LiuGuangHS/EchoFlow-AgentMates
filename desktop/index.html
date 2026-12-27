@@ -76,14 +76,11 @@
         var swapped = []
         var names = ['localStorage', 'sessionStorage']
         for (var i = 0; i < names.length; i++) {
-          // Each packaged workspace belongs to one device for the life of the view.
-          if ('%MODE%' !== 'phone-workspace') {
-            try {
-              window[names[i]].getItem('agentmates-storage-probe')
-              continue
-            } catch (_) {
-              /* Denied: replace it below. */
-            }
+          try {
+            window[names[i]].getItem('agentmates-storage-probe')
+            continue
+          } catch (_) {
+            /* Denied: replace it below. */
           }
           try {
             Object.defineProperty(window, names[i], { configurable: true, value: memoryStorage() })
@@ -114,7 +111,7 @@
       */
       (function () {
         try {
-          if ('%MODE%' === 'phone-workspace' || window.desktopHost || window.__TAURI_INTERNALS__) return
+          if (window.desktopHost || window.__TAURI_INTERNALS__) return
           if (window.location.pathname !== '/' || window.location.search || window.location.hash) return
           var narrow = window.matchMedia('(max-width: 767px)').matches
           var coarse = window.matchMedia('(pointer: coarse)').matches

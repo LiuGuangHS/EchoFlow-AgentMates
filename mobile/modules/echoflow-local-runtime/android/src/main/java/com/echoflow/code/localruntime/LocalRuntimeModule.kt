@@ -6,7 +6,6 @@ import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
-import java.io.IOException
 
 class LocalRuntimeModule : Module() {
   private val manager = LocalRuntime()
@@ -19,22 +18,6 @@ class LocalRuntimeModule : Module() {
     Name("EchoFlowLocalRuntime")
 
     Property("available") { binary.isFile }
-    Property("workspaceAvailable") {
-      try {
-        context.assets.open(WorkspaceAssets.INDEX).use { true }
-      } catch (_: IOException) {
-        false
-      }
-    }
-
-    View(WorkspaceView::class) {
-      Events("onMessage", "onFailure")
-      AsyncFunction("postMessage") { view: WorkspaceView, data: String ->
-        view.postMessage(data)
-      }
-      OnViewDestroys { view -> view.destroy() }
-    }
-
     AsyncFunction("start") Coroutine { -> manager.start(binary, context.noBackupFilesDir) }
     AsyncFunction("stop") Coroutine { instanceId: String -> manager.stop(instanceId) }
 

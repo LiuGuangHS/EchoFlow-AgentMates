@@ -34,7 +34,6 @@ import {
   reconcileRuntimeSelection,
   resolveDefaultRuntimeSelection,
 } from '../../lib/runtimeSelection'
-import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '../../stores/hahaOpenAIOAuthStore'
 import { useHahaGrokOAuthStore } from '../../stores/hahaGrokOAuthStore'
@@ -348,7 +347,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   effortEditable = false,
   onEffortChange,
   leadingChoices,
-  savedProvidersOnly = !!getPhoneWorkspace()?.projectRoot,
+  savedProvidersOnly = false,
   disabled = false,
   compact = false,
   fluid = false,
@@ -488,7 +487,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }, [clearProviderRetryTimer, fetchProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
 
   const fetchAllOAuthStatuses = useCallback((): Promise<void> => {
-    if (savedProvidersOnly) return Promise.resolve()
     requestedOAuthStatusRef.current = true
     return Promise.allSettled([
       fetchClaudeOAuthStatus(),
@@ -503,7 +501,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     fetchDeepSeekOAuthStatus,
     fetchGrokOAuthStatus,
     fetchOpenAIOAuthStatus,
-    savedProvidersOnly,
   ])
 
   const closeSelector = useCallback(() => setOpen(false), [])
@@ -792,7 +789,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         isCheckingProviders
           ? t('common.loading')
           : needsProviderConfiguration
-            ? t(getPhoneWorkspace() ? 'model.configuration' : 'model.configureProvider')
+            ? t('model.configureProvider')
             : t('model.selectModel')
       )
     : selectedModel?.name ?? t('model.selectModel')
@@ -856,7 +853,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       setOpen(true)
       return
     }
-    if (providerState.hasLoadedProviders && (savedProvidersOnly || statuses.every((status) => status !== null))) {
+    if (providerState.hasLoadedProviders && statuses.every((status) => status !== null)) {
       navigateToProviderSettings()
       return
     }
@@ -889,7 +886,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     fetchAllOAuthStatuses,
     isRuntimeScoped,
     navigateToProviderSettings,
-    savedProvidersOnly,
     providerChoices.length,
     runtimeChoices,
   ])

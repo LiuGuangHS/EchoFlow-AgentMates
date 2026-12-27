@@ -1,5 +1,4 @@
 import React from 'react'
-import { getPhoneWorkspace, initializePhoneWorkspace } from './lib/phoneWorkspace'
 import ReactDOM from 'react-dom/client'
 import '@xterm/xterm/css/xterm.css'
 import './theme/globals.css'
@@ -64,7 +63,6 @@ export async function bootstrapDesktopApp(
   loadModules: () => Promise<DesktopBootstrapModules> = loadDesktopBootstrapModules,
 ) {
   try {
-    if (import.meta.env?.MODE === 'phone-workspace') await initializePhoneWorkspace()
     await initializeLocale(getDesktopHost().app)
     const [{ App }, { ErrorBoundary }, { installClientDiagnosticsCapture }, { initializeTheme }] = await loadModules()
     initializeTheme()
@@ -83,7 +81,6 @@ export async function bootstrapDesktopApp(
     )
     window.__AGENTMATES_BOOTSTRAPPED__ = true
   } catch (error) {
-    getPhoneWorkspace()?.startup('failed')
     console.error('[desktop] Failed to bootstrap app', error)
     if (root) {
       if (window.__AGENTMATES_SHOW_STARTUP_ERROR__) {

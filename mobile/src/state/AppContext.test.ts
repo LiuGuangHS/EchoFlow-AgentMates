@@ -64,6 +64,7 @@ function runCase(body: string, platform: 'ios' | 'android' = 'ios', setup = '') 
     const secrets = new Map([['agentmates.host.fixture-a', 'native_fake-a'], ['agentmates.host.fixture-b', 'fake-lan-b']])
     ${setup}
     const originalMetadata = metadata.get('agentmates.hosts')
+    let expectedMetadata = originalMetadata
     const reads = [], writes = []
     let read = async key => secrets.get(key) ?? null
     mock.module('@react-native-async-storage/async-storage', () => ({ default: {
@@ -114,7 +115,7 @@ function runCase(body: string, platform: 'ios' | 'android' = 'ios', setup = '') 
     unmount()
     assert.equal(timers.size, 0, 'unmount cancels retry timers')
     assert.equal(writes.length, 0, 'recovery must not mutate metadata or secrets')
-    assert.equal(metadata.get('agentmates.hosts'), originalMetadata)
+    assert.equal(metadata.get('agentmates.hosts'), expectedMetadata)
   `
   try {
     const path = join(directory, 'recovery.ts')
@@ -279,6 +280,36 @@ test('a fresh standalone install opens the verified phone workspace without goin
     assert.equal(metadata.get('agentmates.phone.selected'), '1')
     assert.deepEqual(reads, [])
   `, 'android', "metadata.clear()")
+})
+
+test('pairing from this phone selects the computer and returning reuses the local connection', () => {
+  runCase(`
+    selected = undefined
+    assert.equal((await render()).client.credential, 'private-launch')
+    await context.value.add(hostA, 'native_paired')
+    await renderProvider()
+    const paired = (await render()).client
+    assert.equal(paired.host.id, hostA.id)
+    assert.equal(paired.credential, 'native_paired')
+    assert.equal(paired.instanceId, undefined)
+    assert.equal(metadata.has('agentmates.phone.selected'), false)
+    assert.equal(await context.value.startPhone(), true)
+    await renderProvider()
+    const local = (await render()).client
+    assert.equal(local.host.id, '@phone')
+    assert.equal(local.instanceId, receipt.instanceId)
+    assert.equal(local.credential, 'private-launch')
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.deepEqual(context.value.registry.hosts.map(host => host.id), ['@phone', hostA.id])
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostA], selectedId: hostA.id })
+    assert.deepEqual(writes.splice(0), [
+      ['metadata-set', 'agentmates.phone.selected'],
+      ['secret-set', 'agentmates.host.fixture-a'],
+      ['metadata-set', 'agentmates.hosts'],
+      ['metadata-remove', 'agentmates.phone.selected'],
+      ['metadata-set', 'agentmates.phone.selected'],
+    ])
+  `, 'android', 'metadata.clear(); secrets.clear()')
 })
 
 test('standalone startup keeps a failed local selection distinct from a saved remote computer', () => {

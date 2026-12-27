@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { isLoopbackHost } from './h5AccessPolicy.js'
 import { currentEnvName, readEnvWithLegacy } from '../shared/brandCompatibility.js'
 import { isMobileSidecar, mobileInstanceId } from '../utils/desktopBundledCli.js'
-import { isPhoneWorkspaceRoute } from '../shared/phoneWorkspace.js'
+import { validateUuid } from '../utils/uuid.js'
 
 export const LOCAL_ACCESS_TOKEN_ENV = currentEnvName('LOCAL_ACCESS_TOKEN')
 export const PET_ACCESS_TOKEN_ENV = currentEnvName('PET_ACCESS_TOKEN')
@@ -56,10 +56,39 @@ export function isLocalAccessAuthorized(
   return candidate ? tokensEqual(candidate, expected) : false
 }
 
+const sessionReads = new Set([
+  'messages', 'summary', 'chat/status', 'history-recovery', 'slash-commands', 'inspection',
+  'background-tasks', 'media-image', 'turn-checkpoints', 'turn-checkpoints/diff',
+  'workspace/tree', 'workspace/file', 'workspace/status', 'workspace/download', 'workspace/stat', 'workspace/search',
+])
+const mobileReads = new Set([
+  '/api/status', '/api/themes', '/api/settings/user', '/api/providers', '/api/providers/presets', '/api/models', '/api/models/current',
+  '/api/providers/auth-status', '/api/sessions/live-status', '/api/sessions/project-history',
+  '/api/effort', '/api/permissions/mode', '/api/sessions', '/api/sessions/mobile-status',
+  '/api/sessions/prompt-history', '/api/sessions/recent-projects', '/api/skills/commands', '/api/skills/mentions',
+])
+
 function isMobileRuntimeRoute(method: string, path: string): boolean {
-  if (method === 'POST' && /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path)) return true
-  if (method === 'GET' && (path === '/api/status' || /^\/(?:ws|sdk)\/[\w-]{1,64}$/.test(path))) return true
-  return isPhoneWorkspaceRoute(method, path)
+  if (method === 'POST') {
+    return path === '/api/providers' || path === '/api/sessions' || path === '/api/sessions/prompt-history' ||
+      /^\/api\/providers\/[\w~-]+\/activate$/.test(path) ||
+      /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path) ||
+      /^\/api\/themes\/(save|apply|delete)$/.test(path)
+  }
+  if (method === 'PUT' && ['/api/models/current', '/api/effort', '/api/settings/user', '/api/providers/reorder'].includes(path))
+    return true
+  if (method === 'PUT' || method === 'DELETE') {
+    const provider = /^\/api\/providers\/([^/]+)$/.exec(path)
+    if (provider) return Boolean(validateUuid(provider[1]))
+  }
+  const session = /^\/api\/sessions\/([^/]+)(?:\/(.+))?$/.exec(path)
+  if (session && validateUuid(session[1])) {
+    const part = session[2]
+    if (!part) return ['GET', 'PATCH', 'DELETE'].includes(method)
+    if (method === 'PATCH') return part === 'archive'
+    return method === 'GET' && (sessionReads.has(part) || /^tool-images\/[\w-]+\/\d+$/.test(part))
+  }
+  return method === 'GET' && (mobileReads.has(path) || /^\/(?:ws|sdk)\/[\w-]{1,64}$/.test(path))
 }
 
 export function createMobileRuntimeAccess(host: string) {

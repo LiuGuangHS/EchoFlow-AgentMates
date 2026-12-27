@@ -46,9 +46,6 @@ jobs:
       - name: Install mobile dependencies
         working-directory: mobile
         run: bun install --frozen-lockfile
-      - name: Install desktop dependencies
-        working-directory: desktop
-        run: bun install --frozen-lockfile
 
       - name: Check the local launcher and the approval flow
         run: |
@@ -66,10 +63,6 @@ jobs:
       - name: Compile the standalone ARM64 runtime
         run: bun --no-env-file --no-install scripts/build-mobile-runtime.ts "$RUNNER_TEMP/bun-android" "$RUNNER_TEMP/runtime"
 
-      - name: Build the desktop workspace for Android
-        working-directory: desktop
-        run: bun --no-env-file --no-install run vite build --mode phone-workspace --outDir "$RUNNER_TEMP/workspace"
-
       - name: Prepare Android SDK and NDK
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
@@ -79,14 +72,12 @@ jobs:
         working-directory: mobile
         env:
           ECHOFLOW_MOBILE_RUNTIME_DIR: ${{ runner.temp }}/runtime
-          ECHOFLOW_MOBILE_WORKSPACE_DIR: ${{ runner.temp }}/workspace
         run: bunx --no-install expo prebuild --platform android --no-install --template ./node_modules/expo/template.tgz
 
       - name: Run Kotlin tests and bundle the APK using the Expo template test key
         working-directory: mobile
         env:
           ECHOFLOW_MOBILE_RUNTIME_DIR: ${{ runner.temp }}/runtime
-          ECHOFLOW_MOBILE_WORKSPACE_DIR: ${{ runner.temp }}/workspace
           NODE_ENV: production
         run: |
           ./android/gradlew -p android :echoflow-local-runtime:testDebugUnitTest :app:assembleRelease \
@@ -94,30 +85,16 @@ jobs:
             '-Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1536m' \
             --max-workers=4 --stacktrace
 
-      - name: Compare the APK workspace with the desktop build
+      - name: Reject leftover embedded workspace assets in the APK
         id: verify-workspace
         run: |
-          python3 - "$APK_PATH" "$RUNNER_TEMP/workspace" <<'PY'
+          python3 - "$APK_PATH" <<'PY'
           import sys, zipfile
-          from pathlib import Path
 
-          root = Path(sys.argv[2])
-          prefix = 'assets/workspace/'
-          expected = {prefix + path.relative_to(root).as_posix(): path
-                      for path in root.rglob('*') if path.is_file()}
-          if prefix + 'index.html' not in expected:
-              sys.exit('Missing desktop workspace index.html')
           with zipfile.ZipFile(sys.argv[1]) as apk:
-              for entry in apk.infolist():
-                  if entry.is_dir() or not entry.filename.startswith(prefix):
-                      continue
-                  source = expected.pop(entry.filename, None)
-                  if source is None:
-                      sys.exit(f'Unexpected or duplicate APK asset: {entry.filename}')
-                  if apk.read(entry) != source.read_bytes():
-                      sys.exit(f'APK asset differs from desktop build: {entry.filename}')
-          if expected:
-              sys.exit(f'Missing APK assets: {sorted(expected)}')
+              for name in apk.namelist():
+                  if name == 'assets/workspace' or name.startswith('assets/workspace/'):
+                      sys.exit(f'Unexpected embedded workspace in APK: {name}')
           PY
 
       - name: Verify the signed APK, bundled JavaScript and embedded runtime

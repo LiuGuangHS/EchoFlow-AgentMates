@@ -1,9 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import type { ExportedConfig } from 'expo/config-plugins'
 import { createHash } from 'node:crypto'
-import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import app from '../app.json'
@@ -38,31 +36,15 @@ function fixture(arch = 183) {
   return { dir, android, dest, binary, filename }
 }
 
-const desktopIndex = '<head><script type="module" src="./assets/entry.js"></script></head>'
-
-function desktopFixture() {
-  const runtime = fixture()
-  const workspace = join(runtime.dir, 'workspace')
-  const assets = join(runtime.android, 'app/src/main/assets')
-  const installed = join(assets, 'workspace')
-  mkdirSync(join(workspace, 'assets'), { recursive: true })
-  mkdirSync(join(workspace, 'fonts'))
-  writeFileSync(join(workspace, 'index.html'), desktopIndex)
-  writeFileSync(join(workspace, 'assets/entry.js'), 'import "./lazy.js"')
-  writeFileSync(join(workspace, 'assets/lazy.js'), 'export default 42')
-  writeFileSync(join(workspace, 'fonts/ui.woff2'), Buffer.from([0, 255, 1]))
-  return { ...runtime, workspace, assets, installed }
-}
-
 // Run the registered Android mod against a fixture, without generating a native project.
-async function prebuild(android: string, runtime?: string, workspace?: string) {
+async function prebuild(android: string, runtime?: string, legacyWorkspace?: string) {
   const previous = process.env
   try {
     process.env = { ...previous }
     delete process.env.ECHOFLOW_MOBILE_RUNTIME_DIR
     delete process.env.ECHOFLOW_MOBILE_WORKSPACE_DIR
     if (runtime) process.env.ECHOFLOW_MOBILE_RUNTIME_DIR = runtime
-    if (workspace) process.env.ECHOFLOW_MOBILE_WORKSPACE_DIR = workspace
+    if (legacyWorkspace) process.env.ECHOFLOW_MOBILE_WORKSPACE_DIR = legacyWorkspace
     const config = withLocalRuntime(app.expo as never, { ECHOFLOW_MOBILE_RUNTIME_DIR: runtime })
     const registered: ExportedConfig = localRuntimePlugin(config)
     const mod = registered.mods?.android?.dangerous
@@ -81,57 +63,35 @@ async function prebuild(android: string, runtime?: string, workspace?: string) {
   }
 }
 
-test('standalone prebuild replaces the whole desktop output and ordinary prebuild cleans only local assets', async () => {
-  const { android, dir, workspace, assets, installed, dest, binary } = desktopFixture()
-  await prebuild(android)
-  expect(existsSync(assets)).toBe(false)
-  await prebuild(android, dir, workspace)
+test('standalone prebuild installs the runtime without a desktop build and ignores legacy workspace input', async () => {
+  const { android, dir, dest, binary } = fixture()
+  await prebuild(android, dir)
   expect(readFileSync(dest)).toEqual(binary)
-  for (const path of ['index.html', 'assets/entry.js', 'assets/lazy.js', 'fonts/ui.woff2']) {
-    expect(readFileSync(join(installed, path))).toEqual(readFileSync(join(workspace, path)))
-  }
+  const legacy = join(dir, 'workspace')
+  mkdirSync(join(legacy, 'assets'), { recursive: true })
+  writeFileSync(join(legacy, 'index.html'), '<head><script src="./assets/entry.js"></script></head>')
+  writeFileSync(join(legacy, 'assets/entry.js'), 'export default 1')
+  await prebuild(android, dir, legacy)
+  expect(readFileSync(dest)).toEqual(binary)
+  expect(existsSync(join(android, 'app/src/main/assets/workspace'))).toBe(false)
+})
+
+test('standalone and ordinary prebuilds remove stale workspace files and preserve other assets', async () => {
+  const { android, dir, dest, binary } = fixture()
+  const assets = join(android, 'app/src/main/assets')
+  const workspace = join(assets, 'workspace')
+  mkdirSync(assets, { recursive: true })
   writeFileSync(join(assets, 'other.txt'), 'preserve')
-  rmSync(join(workspace, 'assets/lazy.js'))
-  writeFileSync(join(workspace, 'assets/entry.js'), 'export default 7')
-  await prebuild(android, dir, workspace)
-  expect(existsSync(join(installed, 'assets/lazy.js'))).toBe(false)
-  expect(readFileSync(join(installed, 'assets/entry.js'), 'utf8')).toBe('export default 7')
-  await prebuild(android)
-  expect(existsSync(dest)).toBe(false)
-  expect(existsSync(installed)).toBe(false)
-  expect(readFileSync(join(assets, 'other.txt'), 'utf8')).toBe('preserve')
-})
-
-test('standalone prebuild requires a built workspace and rejects links outside the output', async () => {
-  const { android, dir, workspace, installed, dest, filename } = desktopFixture()
-  await expect(prebuild(android, dir)).rejects.toThrow('WORKSPACE_DIR')
-  await expect(prebuild(android, dir, 'workspace')).rejects.toThrow('WORKSPACE_DIR')
-  const link = join(workspace, 'assets/linked.js')
-  symlinkSync(join(dir, filename), link)
-  await expect(prebuild(android, dir, workspace)).rejects.toThrow('linked.js')
-  rmSync(link)
-  writeFileSync(join(workspace, 'index.html'), '<script src="./assets/entry.js"></script>')
-  await expect(prebuild(android, dir, workspace)).rejects.toThrow('index.html')
-  writeFileSync(join(workspace, 'index.html'), desktopIndex)
-  rmSync(join(workspace, 'assets/entry.js'))
-  await expect(prebuild(android, dir, workspace)).rejects.toThrow('entry script')
-  rmSync(join(workspace, 'assets'), { recursive: true })
-  await expect(prebuild(android, dir, workspace)).rejects.toThrow('assets')
-  expect(existsSync(dest)).toBe(false)
-  expect(existsSync(installed)).toBe(false)
-})
-
-test('a failed runtime replacement restores the previously packaged desktop workspace', async () => {
-  const { android, dir, workspace, installed, dest } = desktopFixture()
-  await prebuild(android, dir, workspace)
-  const entry = 'assets/entry.js'
-  const original = readFileSync(join(installed, entry))
-  writeFileSync(join(workspace, entry), 'export default 9')
-  // Block the final binary rename after the updated workspace has been staged.
-  rmSync(dest)
-  mkdirSync(dest)
-  await expect(prebuild(android, dir, workspace)).rejects.toThrow()
-  expect(readFileSync(join(installed, entry))).toEqual(original)
+  for (const runtime of [dir, undefined]) {
+    mkdirSync(join(workspace, 'assets'), { recursive: true })
+    writeFileSync(join(workspace, 'index.html'), '<head></head>')
+    writeFileSync(join(workspace, 'assets/stale.js'), 'stale')
+    await prebuild(android, runtime)
+    expect(existsSync(workspace)).toBe(false)
+    expect(readFileSync(join(assets, 'other.txt'), 'utf8')).toBe('preserve')
+    if (runtime) expect(readFileSync(dest)).toEqual(binary)
+    else expect(existsSync(dest)).toBe(false)
+  }
 })
 
 test('prebuild validates the ARM64 binary, including the embedded application', () => {
@@ -139,9 +99,11 @@ test('prebuild validates the ARM64 binary, including the embedded application', 
   installLocalRuntime(android, dir)
   installLocalRuntime(android, dir)
   expect(readFileSync(dest)).toEqual(binary)
-  binary[binary.length - 1] = 1
-  writeFileSync(join(dir, filename), binary)
+  const corrupted = Buffer.from(binary)
+  corrupted[corrupted.length - 1] = 1
+  writeFileSync(join(dir, filename), corrupted)
   expect(() => installLocalRuntime(android, dir)).toThrow('SHA-256')
+  expect(readFileSync(dest)).toEqual(binary)
   installLocalRuntime(android, undefined)
   expect(existsSync(dest)).toBe(false)
 })
