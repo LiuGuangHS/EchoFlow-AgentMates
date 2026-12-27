@@ -69,14 +69,17 @@ export function NewTask({ hostId, initialDir, onPosting }: {
   const { host, client, error: connectionError } = useConnection(hostId)
   const { drafts, phoneProject } = useApp()
   const local = hostId === phoneId
-  const [project, setProject] = useState(() =>
-    local && phoneProject && initialDir.startsWith(phoneProject + '/') ? initialDir.slice(phoneProject.length + 1) : ''
-  )
   const colors = useColors()
   const draftKey = `${hostId}:new`
   const [draftOwner] = useState(() => composerLifetime(hostId))
   const [content, setContent] = useState(drafts.get(draftKey) ?? '')
   const [parked] = useState(() => parkedComposer(draftKey))
+  const [project, setProject] = useState(() => {
+    if (!local) return ''
+    if (!initialDir) return parked?.project ?? ''
+    // A project selected from the home list takes precedence over the saved draft.
+    return phoneProject && initialDir.startsWith(phoneProject + '/') ? initialDir.slice(phoneProject.length + 1) : ''
+  })
   const [references, setReferences] = useState<ComposerReference[]>(parked?.references ?? [])
   const [repoEpoch, setRepoEpoch] = useState(0)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(parked?.attachments ?? [])
@@ -99,8 +102,10 @@ export function NewTask({ hostId, initialDir, onPosting }: {
   const creating = useRef<'checking' | 'posting' | 'unknown' | undefined>(undefined)
   // A directory passed from the home filter is an explicit choice, like picking one here.
   const submitted = useRef(false)
-  const leaving = useRef({ attachments, references, team })
-  useEffect(() => { leaving.current = { attachments, references, team } }, [attachments, references, team])
+  const leaving = useRef({ attachments, references, team, project })
+  useEffect(() => {
+    leaving.current = { attachments, references, team, project }
+  }, [attachments, references, team, project])
   useEffect(() => {
     clearParkedComposer(draftKey)
     return () => { if (!submitted.current && !draftOwner.aborted) parkComposer(draftKey, leaving.current) }
