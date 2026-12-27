@@ -827,6 +827,7 @@ describe('non-sponsored gateway selection', () => {
   })
 
   it('keeps DeepSeek independent of other available providers', async () => {
+    const open = vi.spyOn(getDesktopHost().shell, 'open').mockResolvedValue()
     const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
       provider: { ...input, id: 'saved-deepseek', apiFormat: input.apiFormat ?? 'anthropic' },
     }))
@@ -837,6 +838,8 @@ describe('non-sponsored gateway selection', () => {
     expect(dialog.getByRole('button', { name: 'OpenRouter' })).toBeEnabled()
     expect(dialog.queryByDisplayValue('https://openrouter.ai/api')).not.toBeInTheDocument()
     fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
+    fireEvent.click(dialog.getByRole('button', { name: /Get API Key/ }))
+    expect(open.mock.calls).toEqual([['https://platform.deepseek.com/api_keys']])
     fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'sk-or-v1-fake' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
     await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({

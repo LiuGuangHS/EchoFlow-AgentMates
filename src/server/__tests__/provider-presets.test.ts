@@ -53,11 +53,20 @@ describe('provider presets API', () => {
     expect(await response.json()).toEqual({ presets: PROVIDER_PRESETS })
   })
 
-  test('keeps stable entry points and distinct provider IDs', () => {
-    const ids = PROVIDER_PRESETS.map(preset => preset.id)
-    expect(new Set(ids).size).toBe(ids.length)
-    expect(ids[0]).toBe('official')
-    expect(ids.slice(-3)).toEqual(['lmstudio', 'ollama', 'custom'])
+  test('exposes the exact built-in provider list in order', () => {
+    expect(PROVIDER_PRESETS.map(preset => preset.id)).toEqual([
+      'official',
+      'echoflowai',
+      'deepseek',
+      'zhipuglm',
+      'kimi',
+      'minimax',
+      'opencode-go',
+      'openrouter',
+      'lmstudio',
+      'ollama',
+      'custom',
+    ])
   })
 
   test('uses OpenRouter bearer authentication without an ambient API key', () => {

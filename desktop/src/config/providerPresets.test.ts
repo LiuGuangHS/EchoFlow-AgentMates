@@ -37,12 +37,12 @@ describe('selectableProviderPresets', () => {
 })
 
 describe('bundled provider presets', () => {
-  it('keeps existing providers selectable alongside neutral integrations', () => {
+  it('offers the exact built-in provider list in order', () => {
     const bundledIds = BUNDLED_PROVIDER_PRESETS.map((preset) => preset.id)
     const selectableIds = selectableProviderPresets(BUNDLED_PROVIDER_PRESETS)
       .map((preset) => preset.id)
 
-    expect(bundledIds).toEqual(expect.arrayContaining([
+    expect(bundledIds).toEqual([
       'official',
       'echoflowai',
       'deepseek',
@@ -54,7 +54,7 @@ describe('bundled provider presets', () => {
       'lmstudio',
       'ollama',
       'custom',
-    ]))
+    ])
     expect(selectableIds).toEqual(bundledIds)
   })
 
