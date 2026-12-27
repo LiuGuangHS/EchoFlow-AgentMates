@@ -435,6 +435,75 @@ test('a stale approval for the same plan cannot stop its current worker', async 
   }
 }, 30_000)
 
+test('a legacy Stop revokes a waiting approval and admission rejects a second copy', async () => {
+  const store = await import('../../utils/swarm/teamPlanStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  const drain = Promise.withResolvers<void>()
+  const wait = spyOn(h.service, 'waitForTeamWorkersStopped').mockImplementation(() => drain.promise)
+  try {
+    const { plan } = await planRequest(h)
+    const addition = await store.stageMember(h.teamName, { ...plan.members[0]!, id: 'writer', name: 'writer' })
+    const draft = await store.replaceTeamPlan(h.teamName, { ...addition, expectedRevision: addition.revision }, {
+      tasks: [{ id: 'write', subject: 'Write', ownerId: 'writer', dependencies: [] }],
+    })
+    const review = await store.submitTeamPlan(h.teamName, { ...draft, expectedRevision: draft.revision })
+    const { plan: next } = await store.approveTeamPlan(h.teamName,
+      { ...review, expectedRevision: review.revision }, 'before-stop', review)
+    const attempts = Promise.allSettled([
+      runtime.launchTeamPlanRuntime(next),
+      runtime.launchTeamPlanRuntime(structuredClone(next)),
+    ])
+    const admissions = wait.mock.calls.length
+    wait.mockRestore()
+    h.service.sendInterrupt(h.parentId)
+    drain.resolve()
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    const [first, duplicate] = await attempts
+    expect(admissions).toBe(1)
+    expect(first).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: 'Team launch authorization has been revoked' }) })
+    expect(duplicate).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: 'Team plan already has a launch in progress' }) })
+    expect(await store.readTeamPlan(h.teamName)).toMatchObject({ planId: next.planId, state: 'cancelled' })
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    expect(h.memberRequests('writer')).toHaveLength(0)
+  } finally {
+    drain.resolve()
+    wait.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a legacy Stop cannot revoke an addition approved while the earlier stop drains', async () => {
+  const store = await import('../../utils/swarm/teamPlanStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  const drain = Promise.withResolvers<void>()
+  const stop = runtime.stopTeamPlanRuntimesForParent
+  const delayed = spyOn(runtime, 'stopTeamPlanRuntimesForParent').mockImplementationOnce(async (...args) => {
+    await drain.promise
+    return stop(...args)
+  })
+  try {
+    const { plan } = await planRequest(h)
+    const addition = await store.stageMember(h.teamName, { ...plan.members[0]!, id: 'writer', name: 'writer' })
+    const draft = await store.replaceTeamPlan(h.teamName, { ...addition, expectedRevision: addition.revision }, {
+      tasks: [{ id: 'write', subject: 'Write', ownerId: 'writer', dependencies: [] }],
+    })
+    const review = await store.submitTeamPlan(h.teamName, { ...draft, expectedRevision: draft.revision })
+    h.service.sendInterrupt(h.parentId)
+    const { plan: next } = await store.approveTeamPlan(h.teamName,
+      { ...review, expectedRevision: review.revision }, 'explicit-after-stop', review)
+    drain.resolve()
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    expect(await store.readTeamPlan(h.teamName)).toEqual(next)
+  } finally {
+    drain.resolve()
+    delayed.mockRestore()
+    await h.cleanup()
+  }
+}, 30_000)
+
 test.each(['approved', 'released'])('targeted Stop preserves a later %s plan under the same lead', async phase => {
   const store = await import('../../utils/swarm/teamPlanStore.js')
   const runtime = await import('./teamPlanRuntime.js')

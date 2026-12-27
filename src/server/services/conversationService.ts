@@ -399,6 +399,7 @@ export type TeamWorkerStart = {
  */
 export type TeamInterrupt = {
   plan?: TeamPlanRecord
+  cancelStartup: (plan: TeamPlanRecord) => void
   stopWorker: (sessionId: string, memberId: string, planId?: string) => Promise<void>
 }
 
@@ -1633,8 +1634,13 @@ export class ConversationService {
   sendInterrupt(sessionId: string, plan?: TeamPlanRecord): boolean {
     if (plan && plan.sessionId !== sessionId) return false
     const exits = new Map<string, Promise<void>>()
+    // A legacy Stop has no explicit target. Capture only the approvals that
+    // already own a launch here, before the previous stop finishes draining.
+    const startups = new Set<TeamPlanRecord>()
+    if (plan?.state === 'launching') startups.add(plan)
     const interrupt: TeamInterrupt = {
       plan,
+      cancelStartup: current => { if (!plan) startups.add(current) },
       stopWorker: (id, memberId, planId) => {
         const exit = exits.get(id) ?? this.stopSessionAndWait(id, undefined, {
           requireExit: true, keepTeamWorkers: true, worker: { parentSessionId: sessionId, memberId, planId },
@@ -1662,13 +1668,15 @@ export class ConversationService {
     }
     const draining = Promise.allSettled(exits.values())
     const stop = (this.teamStopOperations.get(sessionId) ?? Promise.resolve()).then(async () => {
-      const runtime = await import('./teamPlanRuntime.js')
-      try {
-        await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true, plan })
-      } finally {
-        const failed = (await draining).find(result => result.status === 'rejected')
-        if (failed) throw failed.reason
+      const results = await draining
+      if (startups.size) {
+        const runtime = await import('./teamPlanRuntime.js')
+        for (const plan of startups) {
+          await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true, plan })
+        }
       }
+      const failed = results.find(result => result.status === 'rejected')
+      if (failed) throw failed.reason
     }).catch(error => {
       console.error('[ConversationService] Failed to revoke interrupted team launch', error)
     }).finally(() => {

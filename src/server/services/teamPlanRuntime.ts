@@ -121,6 +121,8 @@ type TeamLaunch = {
 }
 
 const launches = new Map<string, TeamLaunch>()
+// Only covers the wait for the preceding stop and the durable approval read.
+const admitting = new Map<string, { plan: TeamPlanRecord; cancelled: boolean }>()
 const stoppingOperations = new Set<Promise<void>>()
 
 /** Keep async handoffs owned after a retry timer fires and before a roster write. */
@@ -1056,6 +1058,12 @@ function sameApproval(plan: TeamPlanRecord, target: TeamPlanRecord): boolean {
 function pauseLaunchesForLead(parentSessionId: string, interrupt?: TeamInterrupt): boolean {
   let paused = false
   const target = interrupt?.plan
+  for (const admission of admitting.values()) {
+    const { plan } = admission
+    if (plan.sessionId !== parentSessionId || (target && !sameApproval(plan, target))) continue
+    admission.cancelled = true
+    interrupt?.cancelStartup(plan)
+  }
   // An incremental plan also owns its already running ancestors, never a later addition.
   const ancestors = new Set<string>()
   let parent = target?.parentPlanId
@@ -1064,7 +1072,14 @@ function pauseLaunchesForLead(parentSessionId: string, interrupt?: TeamInterrupt
     parent = launches.get(parent)?.plan.parentPlanId
   }
   for (const launch of launches.values()) {
-    if (launch.parentId !== parentSessionId || launch.stopped || !launch.running) continue
+    if (launch.parentId !== parentSessionId || launch.stopped) continue
+    if (!launch.running) {
+      if (!target || sameApproval(launch.plan, target)) {
+        launch.stopped = true
+        interrupt?.cancelStartup(launch.plan)
+      }
+      continue
+    }
     if (target && !sameApproval(launch.plan, target) &&
         !(launch.plan.incarnationId === target.incarnationId && launch.plan.teamName === target.teamName &&
           ancestors.has(launch.plan.planId))) continue
@@ -1687,9 +1702,19 @@ export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ mem
   const approved = plan.approvedSnapshot
   if (!approved || approved.revision !== plan.revision - 1 || plan.state !== 'launching') throw new Error('Team plan is not approved for launch')
   ensureRuntimeHooks()
-  await conversationService.waitForTeamWorkersStopped(plan.sessionId)
-  const durable = await readTeamPlan(plan.teamName)
-  if (!durable || durable.planId !== plan.planId || durable.incarnationId !== plan.incarnationId || durable.state !== 'launching' || durable.revision !== plan.revision || durable.approvedSnapshot?.requestId !== approved.requestId) throw new Error('Team launch authorization has been revoked')
+  if (admitting.has(plan.planId)) throw new Error('Team plan already has a launch in progress')
+  const admission = { plan, cancelled: false }
+  admitting.set(plan.planId, admission)
+  try {
+    await conversationService.waitForTeamWorkersStopped(plan.sessionId)
+    const durable = await readTeamPlan(plan.teamName)
+    if (admission.cancelled || !durable || !sameApproval(durable, plan) ||
+        durable.state !== 'launching' || durable.revision !== plan.revision) {
+      throw new Error('Team launch authorization has been revoked')
+    }
+  } finally {
+    admitting.delete(plan.planId)
+  }
   if (launches.has(plan.planId)) throw new Error('Team plan already has a launch in progress')
   if (!conversationService.hasSession(plan.sessionId)) throw new Error('Team leader must be connected before launching')
   const members = approved.members
@@ -1826,6 +1851,7 @@ export async function reclaimUnstartedLaunch(plan: TeamPlanRecord): Promise<bool
 /** Keep released teams resumable while preventing every supervisor wake. */
 export async function quiesceTeamPlanRuntimesForMigration(): Promise<void> {
   const parents = new Set([...launches.values()].map(launch => launch.parentId))
+  for (const { plan } of admitting.values()) parents.add(plan.sessionId)
   for (const parent of parents) pauseLaunchesForLead(parent)
   for (const launch of launches.values()) {
     if (launch.timer) clearInterval(launch.timer)
@@ -2027,7 +2053,7 @@ export function hasActiveTeamWorkForParent(parentSessionId: string): boolean {
 
 /** Include queued mail and dependency-ready work before the supervisor admits it. */
 export async function hasPendingTeamPowerWork(): Promise<boolean> {
-  if (controlOperations.size > 0 || stoppingOperations.size > 0 || teamService.hasPendingMemberMessages()) return true
+  if (admitting.size || controlOperations.size || stoppingOperations.size || teamService.hasPendingMemberMessages()) return true
   for (const launch of launches.values()) {
     // Stopping can still be draining worker I/O; do not call that completed.
     if ([...launch.workers.values()].some(worker => worker.starting || worker.powerOperations)) return true
