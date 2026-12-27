@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse } from 'yaml'
+import { desktopNames, inspectPair, switchRepairAssets, verifyInventory } from '../release-windows-repair'
 
 const workflow = () => parse(readFileSync('.github/workflows/release-please.yml', 'utf8'))
 const desktop = () => parse(readFileSync('.github/workflows/release-desktop.yml', 'utf8'))
@@ -182,7 +183,7 @@ test('release recovery uses the main trusted publisher without creating a new ve
   expect(on.workflow_dispatch.inputs.prepare_draft).toMatchObject({ type: 'boolean', default: false })
   expect(Object.keys(on)).toEqual(['workflow_dispatch'])
   expect(jobs['release-please']).toBeUndefined()
-  expect(jobs['resolve-release'].if).toBe("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'")
+  expect(jobs['resolve-release'].if).toBe("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.windows_repair && !inputs.desktop_repair")
   expect(jobs['publish-release'].if).toBe("always() && needs.resolve-release.result == 'success' && !inputs.staged_artifact_id")
   expect(jobs['publish-release'].uses).toBe('./.github/workflows/release-desktop.yml')
   expect(jobs['publish-release'].with).toMatchObject({ official_release: true, draft: false })
@@ -193,6 +194,96 @@ test('release recovery uses the main trusted publisher without creating a new ve
   expect(resolver.env.EVENT_NAME).toBe('${{ github.event_name }}')
   expect(resolver.env.WORKFLOW_REF).toBe('${{ github.ref }}')
   expect(resolver.env.STAGED_ARTIFACT_ID).toBe('${{ inputs.staged_artifact_id }}')
+})
+
+test('the v0.8.0 repair handoffs are mutually exclusive with draft publication and share its lock', () => {
+  const { on, jobs } = workflow()
+  expect(on.workflow_dispatch.inputs.windows_repair).toMatchObject({ type: 'boolean', default: false })
+  expect(on.workflow_dispatch.inputs.desktop_repair).toMatchObject({ type: 'boolean', default: false })
+  const job = jobs['desktop-repair']
+  expect(job.if).toBe("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.windows_repair || inputs.desktop_repair)")
+  expect(job.concurrency).toEqual(jobs['promote-release'].concurrency)
+  expect(job.steps.find((step: any) => step.id === 'handoff').env).toMatchObject({
+    DESKTOP_REPAIR: '${{ inputs.desktop_repair }}',
+    WINDOWS_REPAIR: '${{ inputs.windows_repair }}',
+    STAGED_ARTIFACT_ID: '${{ inputs.staged_artifact_id }}',
+    RELEASE_SHA: '${{ inputs.release_sha }}',
+    RELEASE_TAG: '${{ inputs.release_tag }}',
+    PREPARE_DRAFT: '${{ inputs.prepare_draft }}',
+  })
+  expect(job.steps.find((step: any) => step.uses?.startsWith('actions/upload-artifact@')).if).toBe('!inputs.staged_artifact_id')
+  expect(jobs['delivery-summary'].if).toContain('!inputs.windows_repair && !inputs.desktop_repair')
+})
+
+test('the workspace repair preserves earlier Windows originals and switches all feeds last', () => {
+  expect(new Set(desktopNames).size).toBe(21)
+  expect(desktopNames.slice(-3)).toEqual(['latest-linux.yml', 'latest-linux-arm64.yml', 'latest.yml'])
+  expect(desktopNames).not.toContain('latest-mac.yml')
+  const originals = desktopNames.map((name, id) => ({ name, id, size: 1, digest: 'old-' + id }))
+  const retained = ['latest.yml.original', 'mobile-release-android.json', 'mobile.apk'].map((name, i) =>
+    ({ name, id: i + 100, size: 1, digest: 'retained-' + i, state: 'uploaded' }))
+  const pairs = originals.map(original => ({
+    original, replacement: { name: original.name, digest: 'new-' + original.id, size: 2 },
+  }))
+  const old = [...originals.map(item => ({ ...item, state: 'uploaded' })), ...retained]
+  const inventory = old.map(({ id, name, size, digest }) => ({ id, name, size, digest }))
+  const assets = [...structuredClone(old), ...pairs.map(({ original, replacement }) => ({
+    ...replacement, id: original.id + 200, name: original.name + '.pending', state: 'uploaded',
+  }))]
+  const snapshot = () => {
+    const view = pairs.map(pair => inspectPair(pair, assets, '.before-workspace'))
+    verifyInventory(inventory, assets, view)
+    return view
+  }
+  const rename = (asset: { name: string }, name: string) => { asset.name = name }
+  expect(() => switchRepairAssets(snapshot, (asset, name) => {
+    rename(asset, name)
+    if (name === 'latest-linux-arm64.yml' && asset.id >= 200) throw new Error('feed interrupted')
+  })).toThrow('feed interrupted')
+  expect(assets.slice(0, old.length)).toEqual(old)
+  switchRepairAssets(snapshot, rename)
+  expect(assets.slice(originals.length, old.length)).toEqual(retained)
+  expect(snapshot().every(item => item.previous.name === item.name + '.before-workspace')).toBe(true)
+  switchRepairAssets(snapshot, () => { throw new Error('unexpected write') })
+  assets[originals.length + 1]!.digest = 'changed'
+  expect(snapshot).toThrow()
+})
+
+test('Windows handoff preserves both IDs, recovers lost responses and switches the channel last', () => {
+  const pairs = ['x64.exe', 'arm64.exe', 'latest.yml'].map((name, id) => ({
+    original: { name, id, digest: 'old-' + id, size: 1 },
+    replacement: { name, digest: 'new-' + id, size: 2 },
+  }))
+  const assets = pairs.flatMap(({ original, replacement }) => [
+    { ...original, state: 'uploaded' },
+    { ...replacement, id: original.id + 10, name: replacement.name + '.pending', state: 'uploaded' },
+  ])
+  const snapshot = () => pairs.map(pair => inspectPair(pair, assets))
+  const before = structuredClone(assets)
+  const calls: string[] = []
+  function rename(asset: { id: number, name: string }, name: string) {
+    if (asset.name === name) return
+    expect(assets.some(item => item.name === name)).toBe(false)
+    asset.name = name
+    calls.push(name)
+  }
+  expect(() => switchRepairAssets(snapshot, (asset, name) => {
+    rename(asset, name)
+    if (name === 'arm64.exe') throw new Error('lost response')
+  })).toThrow('lost response')
+  expect(assets).toEqual(before)
+  assets[0]!.name += '.original'
+  switchRepairAssets(snapshot, rename)
+  expect(calls.at(-1)).toBe('latest.yml')
+  for (const { previous, current, name } of snapshot()) {
+    expect(previous.name).toBe(name + '.original')
+    expect(current?.name).toBe(name)
+  }
+  switchRepairAssets(snapshot, () => { throw new Error('unexpected write') })
+  for (const change of [{ digest: 'changed' }, { size: 0 }, { state: 'starter' }]) {
+    expect(() => inspectPair(pairs[0]!, [assets[0]!, { ...assets[1]!, ...change }])).toThrow()
+  }
+  expect(() => inspectPair(pairs[0]!, [{ ...assets[0]!, id: 123 }, assets[1]!])).toThrow()
 })
 
 test('official recovery preserves signed macOS notarization and Gatekeeper checks', () => {

@@ -125,7 +125,7 @@ import type { IdlePowerSettings } from '../src/lib/idlePower'
 import { IdlePowerService, readIdlePowerActivity } from './services/idlePower'
 import { createIdlePowerHost, installIdlePowerLifecycle } from './services/idlePowerHost'
 import { installPreventSleepLifecycle, PreventSleepService, readPreventSleepActivity } from './services/preventSleep'
-import { writeWindowSmokeSnapshot } from './services/windowSmoke'
+import { recordWorkspaceSmoke, writeWindowSmokeSnapshot } from './services/windowSmoke'
 import { loadAndRevealMainWindow } from './services/windowStartup'
 import { createLaunchAtLogin, withoutLoginSwitch } from './services/launchAtLogin'
 import { setNotificationBadge } from './services/notificationBadge'
@@ -1901,7 +1901,7 @@ async function createMainWindow() {
   if (hiddenLogin && !window.isDestroyed() && !window.isVisible()) {
     window.once('show', () => restoreWindowMaximized(window, restoredState))
   }
-  writeWindowSmokeSnapshot(mainWindow, 'after-final-show')
+  void recordWorkspaceSmoke(window).catch(error => recordRendererDiagnostic(`[workspace-smoke] ${String(error)}`))
 }
 
 if (!acquireSingleInstanceLock(app, () => mainWindow, url => deepLinkHandler.handle(url))) {

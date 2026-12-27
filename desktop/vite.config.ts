@@ -15,6 +15,9 @@ export default defineConfig({
     target: ['es2021', 'safari15'],
     chunkSizeWarningLimit: 2200,
     rollupOptions: {
+      // The workspace and tab chunks import the entry's Zustand factory during
+      // module evaluation. Preserve dependency order across split chunks.
+      output: { strictExecutionOrder: true },
       onwarn(warning, warn) {
         if (warning.code === 'INEFFECTIVE_DYNAMIC_IMPORT') return
         warn(warning)
