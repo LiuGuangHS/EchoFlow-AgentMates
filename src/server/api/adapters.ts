@@ -16,6 +16,7 @@ import { expandTilde } from '../../utils/permissions/pathValidation.js'
 import * as path from 'node:path'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import {
+  cancelAllWechatLogins,
   pollWechatLoginWithQr,
   startWechatLoginWithQr,
   WECHAT_DEFAULT_BASE_URL,
@@ -868,29 +869,24 @@ async function handleWechatAdaptersApi(req: Request, tail: string[]): Promise<Re
   }
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
-    const body = await req.json().catch(() => {
-      throw ApiError.badRequest('Request body must be valid JSON')
-    })
-    const sessionKey = isRecord(body) ? body.sessionKey : undefined
-    if (typeof sessionKey !== 'string' || !sessionKey || sessionKey.length > 256) {
-      throw ApiError.badRequest('Missing or invalid sessionKey')
-    }
-    const result = await pollWechatLoginWithQr({ sessionKey })
-    if (result.connected) {
-      await adapterService.updateConfig({
+    const sessionKey = await readSessionKey(req)
+    const result = await pollWechatLoginWithQr({
+      sessionKey,
+      onSuccess: credentials => adapterService.updateConfig({
         wechat: {
-          accountId: result.accountId,
-          botToken: result.botToken,
-          baseUrl: result.baseUrl || WECHAT_DEFAULT_BASE_URL,
-          userId: result.userId,
+          accountId: credentials.accountId,
+          botToken: credentials.botToken,
+          baseUrl: credentials.baseUrl || WECHAT_DEFAULT_BASE_URL,
+          userId: credentials.userId,
           pairedUsers: [],
         },
-      })
-    }
+      }),
+    })
     return Response.json(result.connected ? await adapterService.getConfig() : result)
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
+    cancelAllWechatLogins()
     await adapterService.updateConfig({
       wechat: {
         accountId: undefined,

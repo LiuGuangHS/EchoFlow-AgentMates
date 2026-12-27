@@ -146,6 +146,7 @@ type ChatRuntimeState = {
   verb?: string
   model?: string
   pendingPermissionCount: number
+  stopping?: boolean
 }
 
 function getRuntimeState(chatId: string): ChatRuntimeState {
@@ -526,7 +527,7 @@ function getBlockBuffer(chatId: string): MessageBuffer {
     if (!additions.length) return
     const first = batch.items.length
     for (const item of additions) {
-      if (item.payload?.kind === 'text') speech.append(chatId, item.payload.text)
+      if (item.payload?.kind === 'text' && !getRuntimeState(chatId).stopping) speech.append(chatId, item.payload.text)
     }
     batch.items.push(...additions)
     journal.save(chatId, batch)
@@ -593,6 +594,14 @@ async function getTypingTicket(chatId: string, status: 'typing' | 'cancel'): Pro
   return typingTicket || null
 }
 
+// An interrupted turn can end with idle or a snapshot instead of message_complete.
+function discardStoppedReply(chatId: string, runtime: ChatRuntimeState): void {
+  if (!runtime.stopping) return
+  runtime.stopping = false
+  blockBuffers.get(chatId)?.buffer.reset()
+  blockBuffers.delete(chatId)
+}
+
 function clearTransientChatState(chatId: string): void {
   speech.clear(chatId)
   videoJobs.get(chatId)?.abort()
@@ -608,6 +617,7 @@ function clearTransientChatState(chatId: string): void {
   runtime.state = 'idle'
   runtime.verb = undefined
   runtime.pendingPermissionCount = 0
+  runtime.stopping = false
 }
 
 function enqueueWechat(chatId: string, task: () => Promise<void>, begin: () => void): Promise<void> {
@@ -790,6 +800,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       settled.push(id)
     },
   })) {
+    if (snapshot && msg.turnActive === false) discardStoppedReply(chatId, runtime)
     if (msg.type === 'error') await sendText(chatId, msg.message)
     for (const id of settled) await sendText(chatId, `权限请求 ${id} 已不再等待确认。`)
     return
@@ -799,12 +810,17 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     case 'connected':
       break
 
+    case 'input_turn_start':
+      discardStoppedReply(chatId, runtime)
+      break
+
     case 'status':
       runtime.state = msg.state
       runtime.verb = typeof msg.verb === 'string' ? msg.verb : undefined
       if (msg.state === 'thinking' || msg.state === 'tool_executing') {
         typingController.start(chatId)
       } else if (msg.state === 'idle') {
+        discardStoppedReply(chatId, runtime)
         typingController.stop(chatId)
       }
       break
@@ -861,8 +877,9 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       typingController.stop(chatId)
       const buffer = blockBuffers.get(chatId)?.buffer
       await buffer?.complete()
-      if (!buffer || blockBuffers.get(chatId)?.buffer !== buffer) break
-      speech.finish(chatId)
+      if (blockBuffers.get(chatId)?.buffer !== buffer) break
+      if (buffer && !runtime.stopping) speech.finish(chatId)
+      runtime.stopping = false
       blockBuffers.delete(chatId)
       break
     }
@@ -872,6 +889,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         break
       }
       speech.cancel(chatId)
+      runtime.stopping = false
       runtime.state = 'idle'
       runtime.verb = undefined
       typingController.stop(chatId)
@@ -943,13 +961,16 @@ async function routeUserMessage(
     }
     if (!hasAttachments && (text === '/stop' || text === '停止')) {
       videoJobs.get(chatId)?.abort()
-      speech.cancel(chatId)
       const result = await ensureExistingSession(chatId)
       if (result.status !== 'restored') {
         await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
         return
       }
       const sent = bridge.sendStopGeneration(chatId)
+      if (sent) {
+        getRuntimeState(chatId).stopping = true
+        speech.cancel(chatId)
+      }
       await sendText(chatId, sent ? '已发送停止信号。' : '停止信号发送失败，请检查连接后重试。')
       return
     }
@@ -1004,8 +1025,10 @@ async function submitInput(chatId: string, text: string, attachments: Attachment
   const effectiveText = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
   if (!effectiveText) return
   if (bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)) {
+    const runtime = getRuntimeState(chatId)
+    discardStoppedReply(chatId, runtime)
     typingController.start(chatId)
-    getRuntimeState(chatId).state = 'thinking'
+    runtime.state = 'thinking'
   } else {
     typingController.stop(chatId)
     await sendText(chatId, '消息发送失败，连接可能已断开。请发送 /new 重新开始。')

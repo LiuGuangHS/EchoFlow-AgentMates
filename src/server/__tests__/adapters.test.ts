@@ -160,6 +160,79 @@ describe('Adapters API', () => {
     expect(raw.dingtalk.permissionCardTemplateId).toBe('permission-template')
   })
 
+  it('revokes a WeChat QR start before the session key reaches the client', async () => {
+    const delayed = Promise.withResolvers<Response>()
+    const vendor = spyOn(globalThis, 'fetch').mockReturnValueOnce(delayed.promise)
+    const start = makeRequest('POST', '/api/adapters/wechat/login/start')
+    const unbind = makeRequest('POST', '/api/adapters/wechat/unbind')
+    const pending = handleAdaptersApi(start.req, start.url, start.segments)
+    try {
+      expect(vendor).toHaveBeenCalledTimes(1)
+      expect((await handleAdaptersApi(unbind.req, unbind.url, unbind.segments)).status).toBe(200)
+      delayed.resolve(Response.json({ qrcode: 'fixture', qrcode_img_content: 'obsolete' }))
+      const response = await pending
+      expect(response.status).toBe(499)
+      expect(await response.text()).not.toContain('obsolete')
+      expect(vendor.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+    } finally {
+      delayed.resolve(Response.json({}))
+      await pending
+      vendor.mockRestore()
+    }
+  })
+
+  it('revokes an outstanding WeChat poll on unbind and keeps the next gateway binding', async () => {
+    const code = { qrcode: 'fixture', qrcode_img_content: 'fixture-url' }
+    const pending = Promise.withResolvers<Response>()
+    const polling = Promise.withResolvers<AbortSignal | null | undefined>()
+    const vendor = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected QR request'))
+      .mockResolvedValueOnce(Response.json(code))
+      .mockImplementationOnce((async (_input, init) => {
+        polling.resolve(init?.signal)
+        return pending.promise
+      }) as typeof fetch)
+      .mockResolvedValueOnce(Response.json(code))
+      .mockResolvedValueOnce(Response.json({ status: 'scaned_but_redirect', redirect_host: 'gateway.fixture.invalid' }))
+      .mockRejectedValueOnce(new Error('temporary outage'))
+      .mockResolvedValueOnce(Response.json({ status: 'scaned' }))
+      .mockResolvedValueOnce(Response.json({ status: 'confirmed', ilink_bot_id: 'new', bot_token: 'fixture-token' }))
+    async function post(action: string, sessionKey?: string) {
+      const { req, url, segments } = makeRequest('POST', '/api/adapters/wechat/' + action, { sessionKey })
+      const response = await handleAdaptersApi(req, url, segments)
+      expect(response.status).toBe(200)
+      return await response.json() as { sessionKey?: string; status?: string }
+    }
+    let late: ReturnType<typeof post> | undefined
+    try {
+      await writeRawConfig({ wechat: { defaultWorkDir: 'keep' }, other: { keep: true } })
+      const old = await post('login/start')
+      late = post('login/poll', old.sessionKey)
+      const signal = await polling.promise
+      const concurrent = await post('login/poll', old.sessionKey)
+      expect(concurrent).toMatchObject({ connected: false, status: 'wait' })
+      expect(vendor).toHaveBeenCalledTimes(2)
+      await post('unbind')
+      const next = await post('login/start')
+      const poll = () => post('login/poll', next.sessionKey)
+      expect((await poll()).status).toBe('scaned_but_redirect')
+      expect((await poll()).status).toBe('wait')
+      expect((await poll()).status).toBe('scaned')
+      expect(await poll()).toMatchObject({
+        wechat: { accountId: 'new', botToken: '****oken', baseUrl: 'https://gateway.fixture.invalid', defaultWorkDir: 'keep' },
+      })
+      expect(new URL(String(vendor.mock.calls.at(-1)?.[0])).hostname).toBe('gateway.fixture.invalid')
+      pending.resolve(Response.json({ status: 'confirmed', ilink_bot_id: 'old', bot_token: 'fixture-old' }))
+      expect(await late).toMatchObject({ connected: false, status: 'not_started' })
+      expect(signal?.aborted).toBe(true)
+      expect((await post('login/poll', old.sessionKey)).status).toBe('not_started')
+      expect(await adapterService.getRawConfig()).toMatchObject({ wechat: { accountId: 'new' }, other: { keep: true } })
+    } finally {
+      pending.resolve(Response.json({ status: 'expired' }))
+      await late?.catch(() => {})
+      vendor.mockRestore()
+    }
+  })
+
   it('clears WeChat credentials on unbind', async () => {
     await writeRawConfig({
       wechat: {

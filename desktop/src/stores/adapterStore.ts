@@ -64,6 +64,11 @@ type QrPollOutcome = {
   qrDataUrl?: string
 }
 
+function wechatConfig(result: Awaited<ReturnType<typeof adaptersApi.pollWechatLogin>>): AdapterFileConfig | undefined {
+  if ('connected' in result && result.connected === false) return
+  if ('wechat' in result || 'telegram' in result || 'feishu' in result || 'dingtalk' in result) return result
+}
+
 function whatsAppConfig(result: WhatsAppLoginPoll): AdapterFileConfig | undefined {
   if ('connected' in result && result.connected === false) return
   if ('whatsapp' in result || 'wechat' in result || 'telegram' in result || 'feishu' in result || 'dingtalk' in result) {
@@ -71,7 +76,7 @@ function whatsAppConfig(result: WhatsAppLoginPoll): AdapterFileConfig | undefine
   }
 }
 
-function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp') {
+function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp' | 'wechat') {
   // An initial poll may resume an existing session. Once revoked, only start can reopen it.
   let attempt: { sessionKey?: string } | undefined
   let revision = 0
@@ -142,6 +147,7 @@ function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp') {
 
 const feishuBinding = createQrBinding('feishu')
 const wecomBinding = createQrBinding('wecom')
+const wechatBinding = createQrBinding('wechat')
 const whatsappBinding = createQrBinding('whatsapp')
 
 function generateCode(): string {
@@ -254,22 +260,15 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     return code
   },
 
-  startWechatLogin: async () => {
-    return adaptersApi.startWechatLogin()
-  },
+  startWechatLogin: () => wechatBinding.start(adaptersApi.startWechatLogin),
 
   pollWechatLogin: async (sessionKey) => {
-    const result = await adaptersApi.pollWechatLogin(sessionKey)
+    const result = await wechatBinding.poll(sessionKey, adaptersApi.pollWechatLogin, wechatConfig)
+    if (!result) return { connected: false, status: 'not_started' }
     if ('connected' in result && result.connected === false) {
       return { connected: false, status: result.status, message: result.message }
     }
-    if ('wechat' in result || 'telegram' in result || 'feishu' in result || 'dingtalk' in result) {
-      configRequestVersion += 1
-      set({ config: result })
-      void notifyDesktopRestartAdapters().then((restartWarning) => set({ restartWarning }))
-      return { connected: true }
-    }
-    return { connected: false }
+    return { connected: Boolean(wechatConfig(result)) }
   },
 
   startWhatsAppLogin: () => whatsappBinding.start(adaptersApi.startWhatsAppLogin),
@@ -295,12 +294,7 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     return result
   },
 
-  unbindWechatAccount: async () => {
-    configRequestVersion += 1
-    const config = await adaptersApi.unbindWechat()
-    set({ config })
-    set({ restartWarning: await notifyDesktopRestartAdapters() })
-  },
+  unbindWechatAccount: () => wechatBinding.unbind(adaptersApi.unbindWechat),
 
   unbindDingtalkBot: async () => {
     configRequestVersion += 1

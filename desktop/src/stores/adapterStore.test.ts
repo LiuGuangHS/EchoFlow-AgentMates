@@ -251,6 +251,7 @@ describe('adapterStore scan-to-bind flows', () => {
   it.each([
     ['pollFeishuRegistration', 'unbindFeishuApp', 'unbindFeishu', { status: 'success', config: { feishu: { appId: 'old' } } }, { status: 'not_started' }],
     ['pollWecomLogin', 'unbindWecomBot', 'unbindWecom', { wecom: { botId: 'old' } }, { connected: false, status: 'not_started' }],
+    ['pollWechatLogin', 'unbindWechatAccount', 'unbindWechat', { wechat: { accountId: 'old' } }, { connected: false, status: 'not_started' }],
     ['pollWhatsAppLogin', 'unbindWhatsAppAccount', 'unbindWhatsApp', { whatsapp: { accountJid: 'old' } }, { connected: false, status: 'expired' }],
   ] as const)('ignores a late %s success after unbind', async (poll, unbind, apiCall, success, inactive) => {
     const restart = installDesktop()
@@ -268,6 +269,26 @@ describe('adapterStore scan-to-bind flows', () => {
     expect(await store[poll]('old')).toEqual(inactive)
     expect(adaptersApi[poll]).toHaveBeenCalledTimes(1)
     expect(useAdapterStore.getState().config).toEqual(cleared)
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps WeChat gateway progress and applies only the replacement account', async () => {
+    const restart = installDesktop()
+    const old = deferred<unknown>()
+    adaptersApi.startWechatLogin.mockResolvedValueOnce({ sessionKey: 'new' })
+    adaptersApi.pollWechatLogin.mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ connected: false, status: 'scaned_but_redirect', message: 'switch' })
+      .mockResolvedValueOnce({ wechat: { accountId: 'new' }, wecom: { botId: 'stale' } })
+    const { useAdapterStore } = await import('./adapterStore')
+    useAdapterStore.setState({ config: { wecom: { botId: 'keep' } } })
+    const store = useAdapterStore.getState()
+    const pending = store.pollWechatLogin('old')
+    const { sessionKey } = await store.startWechatLogin()
+    expect(await store.pollWechatLogin(sessionKey)).toEqual({ connected: false, status: 'scaned_but_redirect', message: 'switch' })
+    expect(await store.pollWechatLogin(sessionKey)).toEqual({ connected: true })
+    old.resolve({ wechat: { accountId: 'old' } })
+    expect(await pending).toEqual({ connected: false, status: 'not_started' })
+    expect(useAdapterStore.getState().config).toEqual({ wechat: { accountId: 'new' }, wecom: { botId: 'keep' } })
     expect(restart).toHaveBeenCalledTimes(1)
   })
 

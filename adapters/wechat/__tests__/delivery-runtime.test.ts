@@ -7,7 +7,7 @@ import { createDecipheriv } from 'node:crypto'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
 import { createBatch, textItems, WechatDeliveryJournal } from '../delivery.js'
 import { makeWav } from '../../../src/server/services/voice/__tests__/fakeProvider.js'
-import { runMediaTool } from '../media-tools.js'
+import * as mediaTools from '../media-tools.js'
 
 const chat = 'fixture-user'
 const base = 'https://wechat.fixture.invalid'
@@ -785,10 +785,59 @@ it.skipIf(process.platform === 'win32')('allows text while probing, cancels the 
   await command('先处理文字')
   expect(send).toHaveBeenCalledWith(chat, '先处理文字', undefined)
   expect(await command('/cancel')).toContain('已取消媒体')
-  await expect(runMediaTool('ffprobe', [], AbortSignal.timeout(50), 64)).rejects.toMatchObject({ name: 'TimeoutError' })
+  await expect(mediaTools.runMediaTool('ffprobe', [], AbortSignal.timeout(50), 64)).rejects.toMatchObject({ name: 'TimeoutError' })
   await executable('ffmpeg', 'echo oversized')
-  await expect(runMediaTool('ffmpeg', [], new AbortController().signal, 2)).rejects.toThrow('size limit')
+  await expect(mediaTools.runMediaTool('ffmpeg', [], new AbortController().signal, 2)).rejects.toThrow('size limit')
   expect(send).toHaveBeenCalledTimes(1)
+})
+
+it.each(['message_complete', 'idle', 'snapshot'])('silences a stopped WeChat reply through %s and speaks the next reply', async end => {
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  const stop = spyOn(runtime.bridge, 'sendStopGeneration').mockReturnValue(true)
+  const synth = spyOn(mediaTools, 'synthesizeSpeech').mockResolvedValue(Buffer.from(makeWav(0.01)))
+  const frame = runtime.handleServerMessage
+  try {
+    await command('/voice on')
+    await frame(chat, { type: 'content_delta', text: '未刷出' })
+    await command('/stop')
+    expect(stop).toHaveBeenCalledWith(chat)
+    await frame(chat, { type: 'content_delta', text: '迟到' })
+    if (end === 'message_complete') await frame(chat, { type: 'message_complete' })
+    if (end === 'idle') await frame(chat, { type: 'status', state: 'idle' })
+    if (end === 'snapshot') await frame(chat, { ...snapshot, turnActive: false, toolRequestIds: [] })
+    expect(synth).not.toHaveBeenCalled()
+
+    await frame(chat, { type: 'input_turn_start', messageUuids: ['next'] })
+    await frame(chat, { type: 'content_delta', text: '正常' })
+    await frame(chat, { type: 'error', code: 'RUNTIME_BUSY', message: 'busy' })
+    await frame(chat, { type: 'content_delta', text: '回复' })
+    await frame(chat, { type: 'message_complete' })
+    await frame(chat, { type: 'status', state: 'idle' })
+    await eventually(() => JSON.stringify(attempts).includes('speech.wav'))
+    expect(synth.mock.calls.map(([text]) => text)).toEqual(['正常回复'])
+    expect(uploads).toHaveLength(1)
+    expect(JSON.stringify(attempts)).toContain('正常回复')
+  } finally {
+    synth.mockRestore()
+  }
+})
+
+it('keeps speaking the original WeChat reply when stop was not sent', async () => {
+  runtime.sessionStore.set(chat, 'session', home)
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.bridge, 'sendStopGeneration').mockReturnValue(false)
+  const synth = spyOn(mediaTools, 'synthesizeSpeech').mockResolvedValue(Buffer.from(makeWav(0.01)))
+  try {
+    await command('/voice on')
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: '保留' })
+    expect(await command('/stop')).toContain('发送失败')
+    await runtime.handleServerMessage(chat, { type: 'message_complete' })
+    await eventually(() => JSON.stringify(attempts).includes('speech.wav'))
+    expect(synth.mock.calls.map(([text]) => text)).toEqual(['保留'])
+  } finally {
+    synth.mockRestore()
+  }
 })
 
 it.skipIf(process.platform === 'win32')('synthesizes stdin once per completed reply and supports one-shot speech after disabling', async () => {
