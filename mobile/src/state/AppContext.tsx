@@ -118,6 +118,21 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
   const [phoneError, setPhoneError] = useState('')
   const opening = useRef(false)
   const targetVersion = useRef(0)
+  const selectionWrite = useRef(Promise.resolve())
+  const saveSelection = useCallback((version: number, local: boolean) => {
+    const write = selectionWrite.current.then(async () => {
+      if (version !== targetVersion.current) return
+      try {
+        if (local) await AsyncStorage.setItem(phoneSelection, '1')
+        else await AsyncStorage.removeItem(phoneSelection)
+      } catch (failure) {
+        const saved = await AsyncStorage.getItem(phoneSelection)
+        if (saved !== (local ? '1' : null)) throw failure
+      }
+    })
+    selectionWrite.current = write.catch(() => {})
+    return write
+  }, [])
   const startPhone = useCallback(async () => {
     if (!runtime || opening.current) return false
     const version = ++targetVersion.current
@@ -127,7 +142,7 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
     try {
       const connection = await openPhone(runtime, createApiClient)
       if (version !== targetVersion.current) return false
-      await AsyncStorage.setItem(phoneSelection, '1')
+      await saveSelection(version, true)
       if (version !== targetVersion.current) return false
       setPhone(connection)
       setPhoneSelected(true)
@@ -139,13 +154,25 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
       opening.current = false
       setPhoneBusy(false)
     }
-  }, [])
-  const chooseComputer = async (next: Registry) => {
-    targetVersion.current++
-    if (runtime) await AsyncStorage.removeItem(phoneSelection)
+  }, [saveSelection])
+  const chooseComputer = async (saving: Promise<Registry>, pairing = false) => {
+    const version = ++targetVersion.current
+    const next = await saving
+    setRegistry(next)
+    if (version !== targetVersion.current) return
+    if (runtime) {
+      try {
+        await saveSelection(version, false)
+      } catch {
+        if (version !== targetVersion.current) return
+        if (!pairing) throw new Error('切换电脑失败，请重试。')
+        setPhoneError('电脑配对已保存，切换失败。请点首页顶部的设备名，在“切换设备”中重试。')
+        return
+      }
+      if (version !== targetVersion.current) return
+    }
     setPhoneSelected(false)
     setPhoneError('')
-    setRegistry(next)
   }
   const activeRegistry = useMemo(() => {
     if (!phoneSelected) return registry
@@ -197,17 +224,19 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
     }))
   }, [registry.hosts])
   useEffect(() => {
+    const version = targetVersion.current
     repository
       .load()
       .then(async saved => {
         const selection = runtime && await AsyncStorage.getItem(phoneSelection)
+        if (version !== targetVersion.current) return
+        setRegistry(saved)
         // A saved computer stays selected even if it is offline. Only a fresh
         // standalone install defaults to this phone.
         if (runtime && (selection === '1' || (selection === null && !saved.hosts.length))) {
           setPhoneSelected(true)
           await startPhone()
         }
-        setRegistry(saved)
       })
       .catch((e) => setError(e.message))
       .finally(() => setReady(true))
@@ -245,9 +274,9 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
         addressRecovery,
         add: async (host, credential, signal) => {
           if (error) throw new Error(error)
-          await chooseComputer(await repository.add(host, credential, signal))
+          await chooseComputer(repository.add(host, credential, signal), true)
         },
-        select: async (id) => chooseComputer(await repository.select(id)),
+        select: (id) => chooseComputer(repository.select(id)),
         remove: async (id) => {
           const host = registry.hosts.find((value) => value.id === id)
           if (!host) return

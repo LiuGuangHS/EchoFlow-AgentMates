@@ -1,6 +1,7 @@
 import { mergeComposerReferences, type ComposerReference } from '../../core/composerReferences'
 import type { ComposerAttachment } from '../../core/chatComposer'
 import type { ClientMessage } from '../../core/types'
+import type { Drafts } from '../../state/storage'
 
 /**
  * 运行中追加的消息。手机端的传输层不在一轮进行中发送 user_message，
@@ -77,10 +78,7 @@ export type ComposerQueueState = {
 export function withdrawQueuedComposer(
   key: string,
   current: ComposerQueueState,
-  drafts: {
-    set(key: string, value: string): unknown
-    delete(key: string): unknown
-  },
+  drafts: Pick<Drafts, 'set' | 'delete'>,
   ids?: string[]
 ): ComposerQueueState {
   const taken = current.queue.filter((item) => !ids || ids.includes(item.id))
@@ -91,10 +89,18 @@ export function withdrawQueuedComposer(
     team: current.team || taken.some((item) => item.team),
     ...(current.references?.length || taken.some((item) => item.references?.length) ? { references: mergeComposerReferences(...taken.map((item) => item.references), current.references) } : {}),
   } : current
-  if (next.draft) drafts.set(key, next.draft)
-  else drafts.delete(key)
-  parkComposer(key, next)
+  saveComposerDraft(key, next, drafts)
   return next
+}
+
+export function saveComposerDraft(
+  key: string,
+  current: ComposerQueueState,
+  drafts: Pick<Drafts, 'set' | 'delete'>
+) {
+  if (current.draft) drafts.set(key, current.draft)
+  else drafts.delete(key)
+  parkComposer(key, current)
 }
 
 /**
