@@ -1,3 +1,4 @@
+import type { ServerMessage } from '../../types/chat'
 import { t } from '@/i18n'
 import { endConnection } from '@/api/connectionLifetime'
 import { useUIStore } from '@/stores/uiStore'
@@ -119,6 +120,7 @@ vi.mock('../../api/filesystem', () => ({
 vi.mock('../../api/websocket', () => ({
   wsManager: {
     connect: vi.fn(),
+    isConnected: vi.fn(() => true),
     disconnect: vi.fn(),
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
       handler('connecting')
@@ -1180,6 +1182,78 @@ describe('ChatInput file mentions', () => {
     expect(mocks.promptHistory.mock.calls[0]![1].aborted).toBe(true)
     await act(async () => finish({ entries: [{ display: 'old', timestamp: 1 }] }))
     expect(getComposerText()).toBe('edited')
+  })
+
+  it('restores unsent native text only into an empty editor and shows uncertain delivery', () => {
+    installElectronFileHost()
+    const receive = (message: ServerMessage) => act(() => useChatStore.getState().handleServerMessage(sessionId, message))
+    render(<ChatInput compact />)
+    receive({ type: 'native_agent_session', state: 'active' })
+    for (const next of ['', 'new draft']) {
+      setComposerText('original  ')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      const messageUuid = mocks.wsSend.mock.lastCall![1].nativeMessageUuid
+      receive({ type: 'native_delivery', state: 'unknown', messageUuid })
+      expect(screen.getByText(t('settings.runtime.native.unknown'))).toBeVisible()
+      expect(getComposerText()).toBe('')
+      if (next) setComposerText(next)
+      receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+      expect(getComposerText()).toBe(next || 'original  ')
+    }
+  })
+
+  it('restores a late native refusal in its own tab only', () => {
+    installElectronFileHost()
+    const chat = useChatStore.getState()
+    const { rerender } = render(<ChatInput sessionId={sessionId} compact />)
+    act(() => chat.handleServerMessage(sessionId, { type: 'native_agent_session', state: 'active' }))
+    setComposerText('original')
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    const messageUuid = mocks.wsSend.mock.lastCall![1].nativeMessageUuid
+    rerender(<ChatInput sessionId="other" compact />)
+    setComposerText('elsewhere')
+    act(() => chat.handleServerMessage(sessionId, { type: 'native_delivery', state: 'not_sent', messageUuid }))
+    expect(getComposerText()).toBe('elsewhere')
+    rerender(<ChatInput sessionId={sessionId} compact />)
+    expect(getComposerText()).toBe('original')
+  })
+
+  it('keeps the native draft through resume, blocks extra controls and sends only plain text after active', async () => {
+    installElectronFileHost()
+    const chat = useChatStore.getState()
+    render(<ChatInput compact />)
+    setComposerText('saved text', 10)
+    act(() => chat.handleServerMessage(sessionId, { type: 'native_agent_session', state: 'resume' }))
+    expect(getComposerElement()).toHaveAttribute('contenteditable', 'false')
+    expect(getComposerText()).toBe('saved text')
+    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Open composer tools' })).toBeNull()
+    expect(screen.queryByTestId('model-selector-shell')).toBeNull()
+    expect(screen.queryByRole('button', { name: /^Permission mode/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: t('chat.promptOptimize.action') })).toBeNull()
+    act(() => chat.handleServerMessage(sessionId, { type: 'native_agent_session', state: 'active' }))
+    const editor = getComposerElement()
+    expect(editor).toHaveAttribute('contenteditable', 'true')
+    const file = new File(['test'], 'file.png', { type: 'image/png' })
+    fireEvent.paste(editor, { clipboardData: { files: [file], items: [], getData: () => '' } })
+    expect(screen.queryByText('file.png')).toBeNull()
+    setComposerText('/btw question', 13)
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(mocks.sideOpen).not.toHaveBeenCalled()
+    expect(getComposerText()).toBe('/btw question')
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+    setComposerText('hello @me', 9)
+    expect(screen.queryByRole('combobox')).toBeNull()
+    mocks.wsSend.mockImplementationOnce(() => { throw new Error('closed') })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(getComposerText()).toBe('hello @me')
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, { type: 'user_message', content: 'hello @me', nativeMessageUuid: expect.any(String) })
+    expect(getComposerText()).toBe('')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled()
+    act(() => chat.handleServerMessage(sessionId, { type: 'status', state: 'idle' }))
+    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
   })
 
   it('optimizes an Antigravity draft, undoes it, and discards stale results after editing or switching hosts', async () => {

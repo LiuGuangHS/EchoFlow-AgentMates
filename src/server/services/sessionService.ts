@@ -1,6 +1,11 @@
 import { readRuntimeModes, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { LEGACY_TASK_NOTIFICATION_ENTRY_TYPES } from '../../shared/brandCompatibility.js'
-import type { RuntimeUsage } from '../runtime/contract.js'
+import type { RuntimeSession, RuntimeUsage } from '../runtime/contract.js'
+import { NativeHistoryMismatchError } from '../runtime/contract.js'
+import {
+  nativeHistory, nativeHistoryReader, terminalDelivery, validateReceipt,
+  type NativeDelivery, type NativeHistory, type NativeReceipt,
+} from './nativeDelivery.js'
 import { z } from 'zod'
 import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
 import { normalizeAdditionalDirectories, validateProjectAdditionalDirectories } from './projectDirectories.js'
@@ -24,8 +29,12 @@ import { normalizeTranscriptRole, streamSessionMetadata } from './sessionMetadat
 import {
   applyExecutionMetadata,
   clearedExecutionBinding,
+  ownsNativeBinding,
   readExecutionBinding,
+  runtimeTranscriptVersion,
   updateExecutionBinding,
+  usesRuntimeTranscript,
+  verifyNativeWorkspace,
   type ExecutionMetadata,
   type SessionExecutionBinding,
 } from './sessionExecutionBinding.js'
@@ -241,6 +250,8 @@ export type SessionDetail = SessionListItem & {
 }
 
 export type SessionLaunchInfo = RuntimeModes & {
+  [runtimeTranscriptVersion]?: string
+  [nativeHistory]?: NativeHistory
   runtimeTail?: { uuid: string; inherited: boolean }
   cliRuntimeId?: ClaudeCodeRuntimeId
   executionBinding?: SessionExecutionBinding
@@ -1596,6 +1607,9 @@ export class SessionService {
       const launch = makeState()
       const summary = makeState()
       let runtimeTail: SessionLaunchInfo['runtimeTail']
+      let hasUnboundHistory = false
+      let nativeReader: ReturnType<typeof nativeHistoryReader> | undefined
+      let invalidHistory = false
       const transcriptMetadata: TranscriptMetadataSnapshot = {}
       const apply = (state: ReturnType<typeof makeState>, entry: RawEntry) => {
         if (!state.createdAt && entry.timestamp) state.createdAt = entry.timestamp
@@ -1637,6 +1651,20 @@ export class SessionService {
         if (completeLine) legacyArchived = reduceLegacyArchive(legacyArchived, entry)
         const record = entry as RawEntry
         apply(launch, record)
+        const binding = launch.rawExecutionBinding as Partial<SessionExecutionBinding> | undefined
+        if (binding?.driverId === 'dsh-native' && binding.nativeSessionId && !invalidHistory) {
+          nativeReader ??= nativeHistoryReader(binding.nativeSessionId)
+          try {
+            nativeReader.consume(entry)
+          } catch (error) {
+            if (!(error instanceof NativeHistoryMismatchError)) throw error
+            invalidHistory = true
+          }
+        }
+        // Even metadata-only user turns belong to the prior writer.
+        if (launch.rawExecutionBinding === undefined && (record.type === 'user' || record.type === 'assistant')) {
+          hasUnboundHistory = true
+        }
         if ((record.type === 'user' || record.type === 'assistant') && record.uuid &&
             !record.isMeta && !record.isSynthetic && !record.isSidechain) {
           runtimeTail = { uuid: record.uuid, inherited: Boolean(record.forkedFrom) }
@@ -1646,6 +1674,7 @@ export class SessionService {
         if (typeof model === 'string' && model.length <= 512) transcriptMetadata.model = model
         if (typeof record.version === 'string' && record.version.length <= 512) transcriptMetadata.version = record.version
       })
+      const driverId = (launch.rawExecutionBinding as { driverId?: unknown } | undefined)?.driverId
       const shared = (state: typeof summary) => ({
         ...(state.additionalDirectories !== undefined ? { additionalDirectories: state.additionalDirectories } : {}),
         agentProfile: state.agentProfile,
@@ -1673,8 +1702,11 @@ export class SessionService {
           workDir: (launch.workDir !== undefined ? launch.workDir : launch.cwd ?? this.desanitizePath(projectDir)) || process.cwd(),
           customTitle: launch.customTitle,
           transcriptMessageCount: launch.launchCount,
-          ...(runtimeTail && (launch.rawExecutionBinding as { driverId?: string } | undefined)?.driverId === 'antigravity-acp'
-            ? { runtimeTail } : {}),
+          ...(nativeReader && !invalidHistory && !scan.projectedRecords && { [nativeHistory]: nativeReader.finish() }),
+          ...(!hasUnboundHistory && !invalidHistory && !(nativeReader && scan.projectedRecords) &&
+            scan.omittedRecords === 0 && scan.nextOffset === scan.scannedBytes &&
+            { [runtimeTranscriptVersion]: scan.sourceVersion }),
+          ...(runtimeTail && usesRuntimeTranscript(driverId) ? { runtimeTail } : {}),
           ...(launch.cliRuntimeId ? { cliRuntimeId: launch.cliRuntimeId } : {}),
           ...shared(launch),
         },
@@ -1954,8 +1986,9 @@ export class SessionService {
     input: Record<string, unknown> | Record<string, unknown>[],
     signal?: AbortSignal,
     current?: () => boolean,
+    expectedVersion?: string,
   ): Promise<void> {
-    if (!this.shouldPersistSession()) return
+    if (!expectedVersion && !this.shouldPersistSession()) return
     const entries = Array.isArray(input) ? input : [input]
     const entry = entries[0]
     if (!entry) return
@@ -1965,16 +1998,23 @@ export class SessionService {
     let handle: fs.FileHandle
     try {
       handle = await fs.open(filePath, constants.O_WRONLY | constants.O_APPEND |
-        (entry.type === 'session-meta' ? constants.O_CREAT : 0))
+        (entry.type === 'session-meta' && !expectedVersion ? constants.O_CREAT : 0))
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && entry.type !== 'user' && entry.type !== 'assistant') return
+      if (!expectedVersion && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.type !== 'user' && entry.type !== 'assistant') return
       throw error
     }
     try {
-      if (!this.shouldPersistSession()) return
+      if (expectedVersion) {
+        const stat = await handle.stat({ bigint: true })
+        if (expectedVersion !== `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}` ||
+            !this.shouldPersistSession()) {
+          throw ApiError.conflict('Runtime transcript changed before append')
+        }
+      } else if (!this.shouldPersistSession()) return
       // Ownership can change while opening the transcript for append.
       if (current && !current()) throw ApiError.conflict('Runtime no longer owns this session')
       await handle.writeFile(line, { encoding: 'utf-8', signal })
+      if (expectedVersion) await handle.sync()
     } finally {
       await handle.close()
     }
@@ -5284,6 +5324,10 @@ export class SessionService {
    * Delete a session's JSONL file.
    */
   async deleteSession(sessionId: string): Promise<void> {
+    return this.withMetadataMutation(sessionId, () => this.deleteSessionUnderLock(sessionId))
+  }
+
+  private async deleteSessionUnderLock(sessionId: string): Promise<void> {
     const found = await this.findSessionFile(sessionId)
     if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
       !this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
@@ -5515,10 +5559,12 @@ export class SessionService {
   }
 
   async deleteSessionFile(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found) return
-    await fs.unlink(found.filePath)
-    this.invalidateSessionListCache()
+    return this.withMetadataMutation(sessionId, async () => {
+      const found = await this.findSessionFile(sessionId)
+      if (!found) return
+      await fs.unlink(found.filePath)
+      this.invalidateSessionListCache()
+    })
   }
 
   async clearSessionTranscript(
@@ -5719,10 +5765,25 @@ export class SessionService {
     }
   }
 
+  async getNativeDelivery(sessionId: string, messageUuid: string): Promise<NativeDelivery | undefined> {
+    const info = await this.getSessionLaunchInfo(sessionId)
+    const binding = info?.executionBinding
+    if (!info || binding?.driverId !== 'dsh-native' || !binding.nativeSessionId ||
+        !info[runtimeTranscriptVersion] || !info[nativeHistory]) throw new NativeHistoryMismatchError()
+    const history = info[nativeHistory]
+    if (history.last?.messageUuid === messageUuid) return history.last
+    if (history.prepared === messageUuid) return { messageUuid, state: 'not_sent' }
+    const reader = nativeHistoryReader(binding.nativeSessionId, messageUuid)
+    const scan = await streamSessionMetadata(info.filePath, reader.consume)
+    if (scan.sourceVersion !== info[runtimeTranscriptVersion] || scan.omittedRecords || scan.projectedRecords ||
+        scan.scannedBytes !== scan.nextOffset) throw new NativeHistoryMismatchError()
+    return reader.finish().found
+  }
+
   async appendRuntimeMessage(
     sessionId: string,
-    owner: { nativeSessionId: string; accountFingerprint?: string },
-    message: { text: string; uuid: string; content?: Record<string, unknown>[] } |
+    owner: Pick<RuntimeSession, 'nativeSessionId' | 'accountFingerprint' | 'modelId'>,
+    message: { text: string; uuid: string; content?: Record<string, unknown>[] } | { delivery: NativeReceipt } |
       { blocks: RuntimeTranscriptBlock[]; parentUuid?: string; usage?: RuntimeUsage; fileHistory?: FileHistorySnapshot;
         compactBoundary?: { preTokens?: number; contextUsed?: number; contextSize?: number } },
     current?: () => boolean,
@@ -5730,9 +5791,35 @@ export class SessionService {
     return this.withMetadataMutation(sessionId, async () => {
       const launch = await this.getSessionLaunchInfo(sessionId)
       const binding = launch?.executionBinding
-      if (!launch || binding?.driverId !== 'antigravity-acp' || !owner.accountFingerprint || (current && !current()) ||
+      if (!launch || !binding || !usesRuntimeTranscript(binding.driverId) || !owner.accountFingerprint || (current && !current()) ||
           binding.accountFingerprint !== owner.accountFingerprint || binding.nativeSessionId !== owner.nativeSessionId) {
         throw ApiError.conflict('Runtime no longer owns this session')
+      }
+      const native = binding.driverId === 'dsh-native'
+      const version = launch[runtimeTranscriptVersion]
+      if (native && (!version || !ownsNativeBinding(sessionId, owner, binding) || owner.modelId !== binding.modelId ||
+          launch.runtimeTail?.inherited || isSideChatId(sessionId) || !this.shouldPersistSession())) {
+        throw ApiError.conflict('Native runtime no longer owns this session')
+      }
+      const expectedVersion = native ? version : undefined
+      const history = launch[nativeHistory]
+      if ('delivery' in message) {
+        if (!native || !history || !expectedVersion) throw new NativeHistoryMismatchError()
+        const { messageUuid, state } = message.delivery
+        if (state === 'prepared') {
+          if ((history.tracked && history.last && !terminalDelivery(history.last.state)) ||
+              await this.getNativeDelivery(sessionId, messageUuid)) throw new NativeHistoryMismatchError()
+        } else validateReceipt(history.last, { messageUuid, state })
+        await this.appendJsonlEntry(launch.filePath, {
+          type: 'native-delivery', schemaVersion: 1, nativeSessionId: binding.nativeSessionId,
+          messageUuid, state, timestamp: new Date().toISOString(),
+        }, undefined, current, expectedVersion)
+        return
+      }
+      if (native && !('text' in message) && (message.compactBoundary || message.blocks.some(block => block.type !== 'text') ||
+          (history?.last && terminalDelivery(history.last.state)) ||
+          (message.parentUuid !== undefined && message.parentUuid !== launch.runtimeTail?.uuid))) {
+        throw ApiError.conflict('Native runtime output does not match the active transcript')
       }
       if (isSideChatId(sessionId)) {
         const side = getSideChat(sessionId)
@@ -5747,6 +5834,16 @@ export class SessionService {
       }
       const base = { sessionId, cwd: launch.workDir, timestamp: new Date().toISOString(), isSidechain: false }
       if ('text' in message) {
+        if (native) {
+          if ((history?.prepared && history.prepared !== message.uuid) ||
+              (history?.tracked && history.last && !terminalDelivery(history.last.state))) throw new NativeHistoryMismatchError()
+          await verifyNativeWorkspace(launch.workDir)
+          if (message.content || !message.text.trim()) throw ApiError.conflict('Native runtime requires plain text')
+          if (!message.uuid || (history?.prepared !== message.uuid && launch.transcriptMessageCount &&
+              await this.getSessionMessageCwd(sessionId, message.uuid))) {
+            throw ApiError.conflict('Missing or duplicate native input identity')
+          }
+        }
         await verifyRuntimeWorkspace(sessionId, launch)
         // The first non-inherited user record consumes the seed, even if the
         // process subsequently exits or the turn is interrupted after output.
@@ -5757,7 +5854,7 @@ export class SessionService {
         await this.appendJsonlEntry(launch.filePath, {
           ...base, type: 'user', uuid: message.uuid, parentUuid: tail?.uuid ?? null,
           message: { role: 'user', content: message.content ?? message.text },
-        })
+        }, undefined, current, expectedVersion)
         this.invalidateSessionListCache()
         return seed?.text
       } else if (message.compactBoundary && !message.blocks.length && !message.usage) {
@@ -5818,7 +5915,7 @@ export class SessionService {
           if (!this.shouldPersistSession()) throw ApiError.conflict('File history requires persistence')
           records.push({ ...base, type: 'file-history-snapshot', messageId: message.fileHistory.messageId, snapshot: message.fileHistory })
         }
-        if (records.length) await this.appendJsonlEntry(launch.filePath, records, undefined, current)
+        if (records.length) await this.appendJsonlEntry(launch.filePath, records, undefined, current, expectedVersion)
       }
       this.invalidateSessionListCache()
       return undefined
@@ -5839,13 +5936,19 @@ export class SessionService {
       runtimeModelId?: string
       effortLevel?: string
     },
-    expectedRuntime?: Pick<SessionLaunchInfo, 'workDir' | 'executionBinding' | 'transcriptMessageCount' | 'repository'> & {
+    expectedRuntime?: Pick<SessionLaunchInfo, 'workDir' | 'executionBinding' | 'transcriptMessageCount' | 'repository' | typeof runtimeTranscriptVersion> & {
       currentOwner?: () => boolean
       openingCurrent?: () => boolean
+      nativeOwner?: RuntimeSession
     },
   ): Promise<void> {
     return this.withMetadataMutation(sessionId, async () => {
       if (expectedRuntime?.openingCurrent && !expectedRuntime.openingCurrent()) throw ApiError.conflict('Runtime installation changed')
+      const requested = metadata.executionBinding
+      const native = requested?.driverId === 'dsh-native'
+      if (native && !ownsNativeBinding(sessionId, expectedRuntime?.nativeOwner, requested)) {
+        throw ApiError.conflict('Native binding requires a verified runtime')
+      }
       if (isSideChatId(sessionId)) {
         const side = getSideChat(sessionId)
         if (expectedRuntime && (!side?.runtime || side.closed ||
@@ -5867,7 +5970,11 @@ export class SessionService {
       }
       const persist = this.shouldPersistSession()
       const storedInfo = await this.getSessionLaunchInfo(sessionId)
-      // Opening ACP can take long enough for another client to clear or move the session.
+      const version = storedInfo?.[runtimeTranscriptVersion]
+      if (native && (!persist || !this.shouldPersistSession() || !version || version !== expectedRuntime?.[runtimeTranscriptVersion])) {
+        throw ApiError.conflict('Native runtime binding requires the original persisted session')
+      }
+      // A clear can replace an empty transcript without changing its message count.
       if (expectedRuntime) {
         if (!storedInfo || storedInfo.workDir !== expectedRuntime.workDir || storedInfo.cliRuntimeId ||
             (expectedRuntime.currentOwner ? !expectedRuntime.currentOwner()
@@ -5876,13 +5983,52 @@ export class SessionService {
             !isDeepStrictEqual(storedInfo.executionBinding, expectedRuntime.executionBinding)) {
           throw ApiError.conflict('Session binding changed during runtime startup')
         }
-        if (expectedRuntime.executionBinding?.nativeSessionId && !expectedRuntime.currentOwner) return
+        if (expectedRuntime.executionBinding?.nativeSessionId && !expectedRuntime.currentOwner) {
+          const recovery = expectedRuntime.nativeOwner?.nativeRecovery
+          if (!native || !recovery || !version) return
+          const last = storedInfo[nativeHistory]?.last
+          const { messageUuid, outcome, missingText } = recovery
+          if (!last || last.messageUuid !== messageUuid || (missingText && outcome !== 'completed')) {
+            throw new NativeHistoryMismatchError()
+          }
+          if (terminalDelivery(last.state)) {
+            if (last.state !== outcome || missingText) throw new NativeHistoryMismatchError()
+            return
+          }
+          // The worker verified the entire input sequence and the saved reply prefix.
+          // Append under the same version check as the binding, before publishing the session.
+          const timestamp = new Date().toISOString()
+          const entries: Record<string, unknown>[] = []
+          if (missingText) {
+            const uuid = crypto.randomUUID()
+            const sessionUsage = expectedRuntime.nativeOwner?.snapshot?.sessionUsage
+            entries.push({
+              type: 'assistant', sessionId, cwd: storedInfo.workDir, timestamp, isSidechain: false,
+              uuid, parentUuid: storedInfo.runtimeTail?.uuid,
+              message: { role: 'assistant', type: 'message', id: uuid, content: [{ type: 'text', text: missingText }] },
+              ...(sessionUsage && { runtimeUsage: runtimeUsageRecord.parse({ nativeSessionId: requested.nativeSessionId, sessionUsage }) }),
+            })
+          }
+          entries.push({
+            type: 'native-delivery', schemaVersion: 1, nativeSessionId: requested.nativeSessionId,
+            messageUuid, state: outcome, recovered: true, timestamp,
+          })
+          await this.appendJsonlEntry(storedInfo.filePath, entries, undefined, expectedRuntime.openingCurrent, version)
+          this.invalidateSessionListCache()
+          return
+        }
       }
       let additionalDirectories = normalizeAdditionalDirectories(metadata.additionalDirectories ?? storedInfo?.additionalDirectories)
       if (storedInfo?.agentProfile === 'lean' && metadata.permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
       if (storedInfo) this.knownSessionKeys.add(this.memorySessionKey(sessionId))
       const workDir = normalizeDriveRootPathForPlatform(metadata.workDir)
       const selection = updateExecutionBinding(sessionId, workDir, storedInfo, metadata)
+      const binding = selection.executionBinding
+      if (binding?.driverId === 'dsh-native' &&
+          ((metadata.runtimeProviderId !== undefined && metadata.runtimeProviderId !== binding.providerId) ||
+           (metadata.runtimeModelId !== undefined && metadata.runtimeModelId !== binding.modelId))) {
+        throw ApiError.conflict('Model selection conflicts with the native runtime binding')
+      }
       const projectDir = this.sanitizePath(workDir)
       const previousInfo = storedInfo ?? (!persist ? {
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
@@ -5932,9 +6078,9 @@ export class SessionService {
       // A session has one transcript. Startup can still name the directory it was
       // launched from after the CLI has moved into its worktree and written the
       // conversation there; metadata belongs on that file, not on a second copy.
-      // ACP owns no separate CLI transcript. Keep the original snapshot and
+      // Bound runtimes use the product transcript. Keep the original snapshot and
       // unknown metadata in the same file when binding a new checkout.
-      let targetFilePath = storedInfo && (expectedRuntime || selection.executionBinding?.driverId === 'antigravity-acp')
+      let targetFilePath = storedInfo && (expectedRuntime || usesRuntimeTranscript(binding?.driverId))
         ? storedInfo.filePath : requestedFilePath
       for (const match of matches) {
         if (match.filePath === requestedFilePath) continue
@@ -6033,7 +6179,7 @@ export class SessionService {
           : {}),
         ...readRuntimeModes(metadata),
         timestamp: new Date().toISOString(),
-      })
+      }, undefined, native ? expectedRuntime?.openingCurrent : undefined, native ? version : undefined)
 
       if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
         await this.appendJsonlEntry(targetFilePath, {
@@ -6078,6 +6224,12 @@ export class SessionService {
         if (entries.length === 0) continue
 
         if (this.hasConversationTranscript(entries)) continue
+        // A prewarmed CLI may deliver init after a different runtime has claimed the placeholder.
+        if (entries.some(entry => {
+          if (entry.type !== 'session-meta' || entry.executionBinding === undefined) return false
+          const binding = entry.executionBinding as Partial<SessionExecutionBinding> | null
+          return binding?.schemaVersion !== 1 || binding.driverId !== 'legacy-echoflow-runtime'
+        })) continue
         if (keepFile && isSameFileIdentity(keepFile, await statFileIdentity(filePath))) continue
 
         await fs.rm(filePath, { force: true })

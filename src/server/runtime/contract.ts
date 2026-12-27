@@ -9,7 +9,7 @@
 
 export type EngineId = 'echoflow-agent' | 'dsh' | 'claude-code' | 'codex' | 'antigravity'
 
-export type DriverId = 'dsh-acp' | 'dsh-host' | 'claude-agent-sdk' | 'codex-app-server' | 'antigravity-acp' | 'legacy-echoflow-runtime'
+export type DriverId = 'dsh-native' | 'dsh-acp' | 'dsh-host' | 'claude-agent-sdk' | 'codex-app-server' | 'antigravity-acp' | 'legacy-echoflow-runtime'
 
 export type RuntimeLocation = { kind: 'local' } | { kind: 'wsl'; distro: string }
 
@@ -142,7 +142,13 @@ export type NewSessionInput = {
   permissionMode?: string
 }
 
-export type ResumeSessionInput = NewSessionInput & { nativeSessionId: string }
+export type ResumeSessionInput = NewSessionInput & {
+  nativeSessionId: string
+  nativeCheckpoint?: {
+    inputsHash: string
+    last?: { messageUuid: string; replyLength: number; replyHash: string }
+  }
+}
 
 export type ListSessionsQuery = { cwd?: string }
 
@@ -164,6 +170,8 @@ export type RuntimeReference = {
 
 export type UserTurn = {
   text: string
+  /** Stable product message identity for drivers that acknowledge input consumption. */
+  messageUuid?: string
   /** Only the active desktop binding can recognize a tool mounted for this turn. */
   resolveLocalTool?: (name: unknown) => string | undefined
   /** Capture the pre-edit state before resolving an engine permission. */
@@ -348,6 +356,11 @@ export type RuntimeConnection = {
 
 export type RuntimeSession = {
   readonly nativeSessionId: string
+  readonly nativeRecovery?: {
+    messageUuid: string
+    outcome: 'completed' | 'cancelled' | 'error'
+    missingText: string
+  }
   readonly snapshot?: RuntimeSnapshot
   readonly modelId?: string
   readonly accountFingerprint?: string
@@ -369,6 +382,13 @@ export type RuntimeSession = {
 }
 
 // --- Errors ---
+
+export class NativeHistoryMismatchError extends Error {
+  constructor(message = 'Native history requires reconciliation') {
+    super(message)
+    this.name = 'NativeHistoryMismatchError'
+  }
+}
 
 export class RuntimeConfigurationUnknownError extends Error {
   constructor() {

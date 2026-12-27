@@ -108,6 +108,27 @@ describe('wsManager reconnect buffering', () => {
     expect(states).toEqual(['connecting', 'connected', 'reconnecting', 'reconnecting', 'connected'])
   })
 
+  it('drops superseded socket frames and never queues a native launch across a disconnect', async () => {
+    wsManager.connect('native')
+    const receive = vi.fn()
+    wsManager.onMessage('native', receive)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    first.fail()
+    expect(() => wsManager.send('native', { type: 'open_native_agent' })).toThrow()
+    expect(() => wsManager.send('native', { type: 'user_message', content: 'ask', nativeMessageUuid: 'original' })).toThrow()
+    expect(() => wsManager.send('native', { type: 'get_native_delivery', messageUuid: 'original' })).toThrow()
+    first.receive({ type: 'native_agent_session', state: 'available' })
+    await vi.advanceTimersByTimeAsync(1000)
+    const second = FakeWebSocket.instances[1]!
+    second.open()
+    second.receive({ type: 'native_agent_session', state: 'resume' })
+    first.receive({ type: 'content_delta', text: 'late' })
+    first.receive({ type: 'status', state: 'idle' })
+    expect(receive.mock.calls).toEqual([[{ type: 'native_agent_session', state: 'resume' }]])
+    expect(second.sent.map(payload => JSON.parse(payload))).toEqual([{ type: 'sync_state' }])
+  })
+
   it('never queues offline approvals ahead of owner reconciliation', async () => {
     wsManager.connect('offline-approval')
     const first = FakeWebSocket.instances[0]!

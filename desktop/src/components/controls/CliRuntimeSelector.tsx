@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type { PerSessionState } from '@/stores/chatStore'
 import { Input } from '../ui/Input'
 import { SelectField } from '../ui/SelectField'
@@ -15,6 +15,9 @@ type CliRuntimeSelectorProps = {
   status: CliRuntimeStatus | undefined
   hasInstalledRuntime: boolean
   disabled?: boolean
+  nativeAgent?: PerSessionState['nativeAgent']
+  nativeProviderName?: string
+  onOpenNativeAgent?: () => void
   antigravity?: PerSessionState['antigravity']
   configuration?: NonNullable<PerSessionState['runtimeSnapshot']>['configuration']
   onConfig?: (key: 'model' | 'effort', value: string) => void
@@ -66,6 +69,9 @@ export function CliRuntimeSelector({
   status,
   hasInstalledRuntime,
   disabled,
+  nativeAgent,
+  nativeProviderName,
+  onOpenNativeAgent,
   antigravity,
   configuration,
   onConfig,
@@ -75,7 +81,43 @@ export function CliRuntimeSelector({
   const t = useTranslation()
   const [editing, setEditing] = useState(false)
   const [model, setModel] = useState('')
+  const nativeHintId = useId()
   const engine = t('settings.runtime.antigravity.name')
+  const nativeName = t('settings.runtime.native.name')
+  const nativeResume = nativeAgent?.state === 'resume' || nativeAgent?.resume
+  const nativeBusy = nativeAgent?.state === 'pending' || nativeAgent?.state === 'syncing'
+  const nativeError = nativeAgent?.state === 'failed'
+  const nativeControls = nativeAgent && (
+    <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-[var(--color-text-secondary)]"
+      data-testid="native-agent-session" data-state={nativeAgent.state}>
+      {nativeAgent.state === 'active' || nativeBusy ? (
+        <span role="status" className="break-all text-sm">
+          {[nativeName, nativeProviderName ?? nativeAgent.providerId, nativeAgent.modelId,
+            nativeBusy && t('settings.runtime.applying')].filter(Boolean).join(' · ')}
+        </span>
+      ) : (
+        <Button type="button" variant="secondary" size="sm" data-testid="open-native-agent"
+          aria-describedby={nativeHintId} disabled={disabled || status === 'pending' || !onOpenNativeAgent}
+          onClick={onOpenNativeAgent}>
+          {nativeResume ? t('settings.runtime.native.resume') : nativeName}
+        </Button>
+      )}
+      <span id={nativeHintId} className="min-w-0 break-words">
+        {t('settings.runtime.native.textOnly')}
+        {nativeResume && (nativeAgent.state === 'resume' || nativeError) && (
+          <span className="block break-all">{[nativeProviderName ?? nativeAgent.providerId, nativeAgent.modelId].filter(Boolean).join(' · ')}</span>
+        )}
+        {nativeError ? (
+          <span className="block text-[var(--color-error)]" role="alert">
+            {t(`settings.runtime.native.${nativeAgent.reason ?? 'startup'}`)}
+          </span>
+        ) : nativeAgent.state === 'available' && !onOpenNativeAgent && (
+          <span className="block">{t('settings.runtime.native.selectProvider')}</span>
+        )}
+      </span>
+    </div>
+  )
+  if (nativeAgent && nativeAgent.state !== 'available') return nativeControls
   if (antigravity?.state === 'active') {
     return <AntigravityControls antigravity={antigravity} configuration={configuration} onConfig={onConfig} disabled={disabled} />
   }
@@ -113,8 +155,11 @@ export function CliRuntimeSelector({
       : value === 'installed' ? t('settings.runtime.external') : value === 'bundled' ? t('settings.runtime.managed') : label
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {nativeControls}
       <Dropdown<ClaudeCodeRuntimeId | ''>
+        label={label}
+        width="min(320px, calc(100vw - 16px))"
         items={items}
         value={value}
         onChange={(next) => { if (next) onChange(next) }}

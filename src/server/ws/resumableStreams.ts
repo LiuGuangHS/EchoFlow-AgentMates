@@ -133,7 +133,8 @@ export function createResumableSocketHandler<T extends InnerHandler>(inner: T, o
   const byPhysical = new WeakMap<object, Stream>()
 
   const identityOf = (data: ResumeData) => data.remoteDeviceId ? `device:${data.remoteDeviceId}`
-    : data.h5Authorization ? `h5:${data.h5Authorization}` : 'main'
+    : data.h5Authorization ? `h5:${data.h5Authorization}`
+    : data.nativeAgentNode ? 'local-desktop' : 'main'
   const write = (physical: Physical | undefined, text: string) => {
     if (!physical) return 0
     try { return physical.send(text) } catch { return 0 }

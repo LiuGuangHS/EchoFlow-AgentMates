@@ -6840,6 +6840,7 @@ describe('Antigravity deferred configuration lifecycle', () => {
     let current: RuntimeSession | undefined = owner
     const host = {
       hasSession: (id: string) => id === sessionId && current !== undefined,
+      driverOf: (id: string) => id === sessionId && current ? 'antigravity-acp' : undefined,
       getSession: (id: string) => {
         if (id !== sessionId || !current) throw new Error('missing fixture session')
         return current

@@ -1,3 +1,5 @@
+import { PRODUCT_NAME } from '../../lib/productIdentity.generated'
+
 import type { TranslationKey } from './en'
 
 export const zh: Record<TranslationKey, string> = {
@@ -77,6 +79,24 @@ export const zh: Record<TranslationKey, string> = {
   'settings.runtime.discovery.checkedAgo': "{minutes} 分钟前检查",
   'settings.runtime.discovery.showInFolder': "在文件夹中显示",
   'settings.runtime.managed': 'EchoFlow 内置',
+  'settings.runtime.native.choose': '选择运行时',
+  'settings.runtime.native.name': `${PRODUCT_NAME} 内置 Agent`,
+  'settings.runtime.native.textOnly': '仅纯文本 · 不支持工具和附件',
+  'settings.runtime.native.resume': '恢复内置 Agent',
+  'settings.runtime.native.selectProvider': '请在模型选择器中选择使用自配 API 密钥的服务商和模型。',
+  'settings.runtime.native.provider': '请核对服务商、API 密钥和模型后重试。',
+  'settings.runtime.native.unavailable': '内置 Agent 暂不可用，请重新连接后重试。',
+  'settings.runtime.native.binding': '无法确认会话绑定，请重新打开会话。',
+  'settings.runtime.native.history': '无法核对内置 Agent 的历史记录，请查看会话后再继续。',
+  'settings.runtime.native.not_sent': '消息未发出，请核对草稿后再发送。',
+  'settings.runtime.native.unknown': '投递状态未知，系统不会自动重发。再次发送前请核对会话记录。',
+  'settings.runtime.native.accepted': '内置 Agent 已接收消息，等待处理。',
+  'settings.runtime.native.consumed': '内置 Agent 已开始处理消息。',
+  'settings.runtime.native.cancelled': '本轮已取消，再次发送前请核对会话记录。',
+  'settings.runtime.native.error': '本轮出错，消息可能已处理。再次发送前请核对会话记录。',
+  'settings.runtime.native.startup': '内置 Agent 启动失败，请重试。',
+  'settings.runtime.native.placeholder': '输入纯文本消息',
+  'settings.runtime.native.removeExtras': '请移除附件、引用和命令后发送纯文本。',
   'settings.runtime.external': '本机外部 Agent 运行时',
   'settings.runtime.applying': '正在应用…',
   'settings.runtime.changeFailed': '运行时切换失败',

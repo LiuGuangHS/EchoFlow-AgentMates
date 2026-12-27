@@ -13,7 +13,7 @@ import { createPortal, flushSync } from 'react-dom'
 import { ArrowDown, BookMarked, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleStop, FileStack, LoaderCircle, Settings, Target, Undo2, XCircle } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { sessionsApi, type SessionRewindMode, type SessionTurnCheckpoint, type WorkspaceChangedFile } from '../../api/sessions'
-import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
+import { listPendingPermissions, useChatStore, usesNativeAgent } from '../../stores/chatStore'
 import { BrowserActivityCard } from '../workspace/BrowserActivityCard'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
@@ -570,6 +570,7 @@ function SelectableChatMessage({
   children: ReactNode
 }) {
   const isLean = useSessionStore(state => state.sessions.some(session => session.id === sessionId && session.agentProfile === 'lean'))
+  const native = useChatStore(state => !!sessionId && usesNativeAgent(state.sessions[sessionId]))
   const rootRef = useRef<HTMLDivElement>(null)
   const selectionMenuRef = useRef<HTMLDivElement>(null)
   const lastSelectionPointerRef = useRef<SelectionPointer | null>(null)
@@ -738,7 +739,7 @@ function SelectableChatMessage({
       }}
     >
       {children}
-      <ChatSelectionMenu selection={currentSelectionMenu} onAdd={addCurrentSelectionToChat} onSideChat={isLean ? undefined : askSelectionInSideChat} popoverRef={selectionMenuRef} />
+      {!native && <ChatSelectionMenu selection={currentSelectionMenu} onAdd={addCurrentSelectionToChat} onSideChat={isLean ? undefined : askSelectionInSideChat} popoverRef={selectionMenuRef} />}
     </div>
   )
 }
@@ -2676,7 +2677,8 @@ export function MessageList({
     Boolean(sessionState?.activeToolUseId) ||
     Boolean(sessionState?.activeToolName)
   const isLean = useSessionStore(state => state.sessions.some(session => session.id === resolvedSessionId && session.agentProfile === 'lean'))
-  const branchActionsDisabled = isLean || isDirectAgentSession || isSideChatSession || turnInProgress || hasRunningBackgroundTasks
+  const native = usesNativeAgent(sessionState)
+  const branchActionsDisabled = native || isLean || isDirectAgentSession || isSideChatSession || turnInProgress || hasRunningBackgroundTasks
   const hasCompactingDivider = messages.some((message) =>
     message.type === 'compact_summary' && message.phase === 'compacting')
 
@@ -3457,7 +3459,7 @@ export function MessageList({
   }, [renderItemKeys, virtualItemHeights, virtualItemMetricCache])
 
   useEffect(() => {
-    if (!resolvedSessionId || !checkpointHistoryReady || completedTurnTargets.length === 0 || isDirectAgentSession) {
+    if (!resolvedSessionId || !checkpointHistoryReady || completedTurnTargets.length === 0 || isDirectAgentSession || native) {
       setTurnChangeCards([])
       setTurnChangeLoadError(null)
       setWorkspaceChangesFallback(null)
@@ -3546,7 +3548,7 @@ export function MessageList({
       cancelled = true
       controller.abort()
     }
-  }, [chatState, completedTurnTargets, hasRunningBackgroundTasks, historyMutationEpoch, isDirectAgentSession, latestCompletedTurnId, resolvedSessionId, checkpointHistoryReady])
+  }, [chatState, completedTurnTargets, hasRunningBackgroundTasks, historyMutationEpoch, isDirectAgentSession, native, latestCompletedTurnId, resolvedSessionId, checkpointHistoryReady])
 
   const handleUndoCurrentTurn = useCallback(async (mode: SessionRewindMode = 'both') => {
     if (!resolvedSessionId || !confirmTurnCard || rewindingTurnId || hasRunningBackgroundTasks) return
@@ -3733,7 +3735,7 @@ export function MessageList({
     completedMessageIds: completedTurnMessageIds,
     blockedReason: editBlockedReason,
     pendingReason: editPendingReason,
-    disabled: isDirectAgentSession || isSideChatSession || Boolean(turnUndoConfirmTargetId),
+    disabled: native || isDirectAgentSession || isSideChatSession || Boolean(turnUndoConfirmTargetId),
     rewindingTurnId,
     setRewindingTurnId,
     t,

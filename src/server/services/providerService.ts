@@ -8,6 +8,9 @@
 
 import * as fs from 'fs/promises'
 import * as path from 'path'
+import { createHash } from 'node:crypto'
+import { isLoopbackHost } from '../h5AccessPolicy.js'
+import { isVertexEndpointUrl } from '../proxy/geminiEndpoint.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { buildOpenaiEndpoint } from '../proxy/openaiEndpoint.js'
@@ -45,7 +48,7 @@ import {
   CLAUDE_OFFICIAL_DEFAULT_MODELS,
 } from './claudeOfficialRuntime.js'
 import { SettingsService } from './settingsService.js'
-import { shouldForceProxyForRedaction } from '../../services/localRedactionGuard.js'
+import { readLocalRedactionState, shouldForceProxyForRedaction } from '../../services/localRedactionGuard.js'
 import {
   fetchMagpieModels,
   isMagpieProvider,
@@ -85,6 +88,7 @@ import { resolveModelReasoningProfile } from '../../shared/modelReasoning.js'
 import { applyUpstreamHeaders, resolveUpstreamHeaders } from '../proxy/upstreamHeaders.js'
 import {
   getNetworkProxyFetchOptions,
+  getNetworkProxyUrl,
   loadNetworkSettings,
   type NetworkSettings,
 
@@ -130,7 +134,7 @@ type ProviderAuthStatus = {
   activeProvider?: string
 }
 
-type ProxyProvider = {
+export type ProxyProvider = {
   echoflowsihub?: EchoFlowSiHubSource
   echoflowMainFree?: EchoFlowMainFreeSource
   id: string
@@ -159,15 +163,24 @@ export type ProviderProcessBinding = {
   prepareKeyRefresh: () => Promise<(() => void) | undefined>
   onRevoke?: () => void
 }
-const processProxies = new Map<string, { config: ProxyProvider; binding: ProviderProcessBinding }>()
-const pendingProviderReads = new Set<{ id: string; revoked: boolean }>()
+type ProcessBinding = Pick<ProviderProcessBinding, 'controller' | 'onRevoke'> & { nativeModelId?: string }
+// Native grants share revocation with CLI bindings, but a symbol can never
+// be resolved by the desktop's /proxy/providers/:id HTTP endpoint.
+const processProxies = new Map<string | symbol, { config: ProxyProvider; binding: ProcessBinding }>()
+const pendingProviderReads = new Set<{ id: string; revoked: boolean; nativeModelId?: string }>()
 
-function revokeProcessProxies(providerId: string) {
+function registerProcessProxy(reference: string | symbol, config: ProxyProvider, binding: ProcessBinding) {
+  processProxies.set(reference, { config, binding })
+  binding.controller.signal.addEventListener('abort', () => processProxies.delete(reference), { once: true })
+}
+
+function revokeProcessProxies(providerId: string, nativeChanged?: (modelId: string) => boolean) {
+  const revoked = (modelId?: string) => !nativeChanged || (modelId !== undefined && nativeChanged(modelId))
   for (const read of pendingProviderReads) {
-    if (read.id === providerId) read.revoked = true
+    if (read.id === providerId && revoked(read.nativeModelId)) read.revoked = true
   }
   for (const { config, binding } of processProxies.values()) {
-    if (config.id !== providerId) continue
+    if (config.id !== providerId || !revoked(binding.nativeModelId)) continue
     binding.controller.abort()
     binding.onRevoke?.()
   }
@@ -675,6 +688,10 @@ export class ProviderService {
         (existing.credentialSource?.kind === 'echoflow-token' && updated.credentialSource?.kind === 'echoflow-token' &&
           (existing.credentialSource.tokenId !== updated.credentialSource.tokenId || existing.credentialSource.endpoint !== updated.credentialSource.endpoint))) {
       revokeProcessProxies(id)
+    } else {
+      // A native grant cannot refresh credentials or switch endpoints between turns.
+      revokeProcessProxies(id, modelId =>
+        this.nativeModelScope(existing, modelId)?.identity !== this.nativeModelScope(updated, modelId)?.identity)
     }
 
     if (index.activeId === id) {
@@ -934,10 +951,84 @@ export class ProviderService {
       return () => { config.apiKey = key }
     }
     capture.binding = { controller, proxy: config.proxy, prepareKeyRefresh }
-    processProxies.set(reference, { config, binding: capture.binding })
-    controller.signal.addEventListener('abort', () => processProxies.delete(reference), { once: true })
+    registerProcessProxy(reference, config, capture.binding)
     env.ANTHROPIC_BASE_URL = origin + '/proxy/providers/' + reference
     return env
+  }
+
+  private nativeModelScope(provider: SavedProvider, modelId: string) {
+    if (provider.runtimeKind !== 'anthropic_compatible' || provider.credentialSource !== undefined ||
+        isBuiltInProviderId(provider.presetId) || provider.presetId === 'official' ||
+        provider.presetId === 'echoflowsihub' || isMagpieProvider(provider)) return null
+    const model = normalizeModelStringForAPI(modelId)
+    if (!model.trim() || !Object.values(provider.models).some(id => normalizeModelStringForAPI(id) === model)) return null
+    const config = this.toProxyConfig(provider)
+    if (!config || config.authStrategy === 'dual_dummy' || !URL.canParse(config.baseUrl)) return null
+    const rule = resolveModelApiRule(config.modelApiFormats, model)
+    const format = rule?.apiFormat ?? config.apiFormat
+    const target = new URL(resolveModelApiBaseUrl(config.baseUrl, rule))
+    if (!ApiFormatSchema.safeParse(format).success || supportsEnvironmentAuth(format) ||
+        (format === 'gemini' && isVertexEndpointUrl(target.href)) ||
+        !['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.hash ||
+        (format === 'anthropic' && target.search) ||
+        (!provider.apiKey.trim() && !isLoopbackHost(target.hostname))) return null
+
+    // The selected model must still be authorized. Display fields, other model
+    // slots and image-generation credentials have no part in a text grant.
+    const identity = JSON.stringify({
+      id: provider.id, presetId: provider.presetId, modelId, format, endpoint: target.href,
+      principal: provider.apiKey.trim() ? 'api_key' : 'local', key: config.apiKey,
+      authStrategy: config.authStrategy, upstreamHeaders: config.upstreamHeaders,
+      requestCompatibility: format === 'anthropic' ? undefined : config.requestCompatibility,
+      proxy: config.proxy?.mode === 'follow_global' ? undefined : config.proxy,
+    })
+    return { config, identity }
+  }
+
+  private async resolveNativeModel(providerId: string, modelId: string) {
+    if (!providerId || isBuiltInProviderId(providerId) || isProcessProxyReference(providerId)) {
+      throw ApiError.badRequest('Native sessions require an API key or a loopback endpoint')
+    }
+    const scope = this.nativeModelScope(await this.getProvider(providerId), modelId)
+    if (!scope) throw ApiError.badRequest('Unsupported native provider or model')
+    const { config, identity } = scope
+    // Validate redaction before the general settings reader can recover a damaged file.
+    readLocalRedactionState()
+    const network = resolveProviderNetworkSettings(await loadNetworkSettings(), config.proxy)
+    const proxyUrl = getNetworkProxyUrl(network)
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      identity, network, proxyUrl,
+      noProxy: proxyUrl ? process.env.no_proxy || process.env.NO_PROXY || '' : '',
+    })).digest('hex')
+    return { config, fingerprint, network }
+  }
+
+  async nativeModelFingerprint(providerId: string, modelId: string): Promise<string> {
+    return (await this.resolveNativeModel(providerId, modelId)).fingerprint
+  }
+
+  async openNativeModelRoute(providerId: string, modelId: string) {
+    const { serveNativeModelRoute } = await import('../proxy/nativeModelRoute.js')
+    const read = { id: providerId, revoked: false, nativeModelId: modelId }
+    pendingProviderReads.add(read)
+    try {
+      const { config, fingerprint, network } = await this.resolveNativeModel(providerId, modelId)
+      if (read.revoked) throw ApiError.conflict('Provider binding expired. Reopen the session.')
+      const controller = new AbortController()
+      const signal = controller.signal
+      const close = () => controller.abort()
+      const validate = async () => {
+        signal.throwIfAborted()
+        const current = await this.nativeModelFingerprint(providerId, modelId).catch(() => null)
+        if (current !== fingerprint) close()
+        signal.throwIfAborted()
+      }
+      const route = serveNativeModelRoute({ config, modelId, network, validate, signal })
+      registerProcessProxy(Symbol(), config, { controller, nativeModelId: modelId })
+      return { ...route, fingerprint, signal, close }
+    } finally {
+      pendingProviderReads.delete(read)
+    }
   }
 
   private async syncToSettings(provider: SavedProvider, selection?: { model: unknown; modelContext: unknown }): Promise<void> {

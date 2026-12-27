@@ -3,11 +3,15 @@ import { parseScheduledTaskResult, validScheduledTaskTrigger } from '@/lib/sched
 import type { ScheduledTaskTrigger } from '@/types/task'
 import { isInlineImagePath } from '@/lib/attachmentImages'
 import { isSideChatSession } from '@/lib/sideChatSessions'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { BUILT_IN_PROVIDER_IDS } from '@/constants/openaiOfficialProvider'
+import type { SavedProvider } from '@/types/provider'
 import { CHAT_HISTORY_CACHE_BYTES, historyCacheBytes } from '../lib/chatHistoryCache'
 import { normalizeSessionReferences, splitSessionReferenceContext } from '@/lib/sessionReferences'
 import { create } from 'zustand'
 import { boundActivityText, CHAT_TERMINAL_ACTIVITY_MAX_PER_SESSION, CHAT_TERMINAL_ACTIVITY_MAX_TOTAL } from '../lib/chatHistoryBudget'
 import { wsManager } from '../api/websocket'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { checkUserMessageBudget, userMessageFrame } from '../lib/userMessageBudget'
 import { hasWorkflowKeyword } from '../../../src/utils/workflows/keyword'
 import { PRODUCT_NAME } from '../lib/productIdentity.generated'
@@ -23,7 +27,7 @@ import { isPendingRuntime, useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
 import type { ClaudeCodeRuntimeId } from '../lib/desktopHost'
 import { useProviderStore } from './providerStore'
-import { reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection } from '../lib/runtimeSelection'
+import { reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection, resolveProviderSlotModelId } from '../lib/runtimeSelection'
 import { useSettingsStore } from './settingsStore'
 import { isModelReasoningEffort } from '../../../src/shared/modelReasoning'
 import { readRuntimeModes, sameRuntimeModes, type FastModeStatus, type RuntimeConfig } from '../../../src/shared/runtimeModes'
@@ -127,7 +131,58 @@ export function hasRepositoryLaunchChoice(draft?: RepositoryLaunchDraftState | n
   return Boolean(draft?.useWorktree || (draft?.branch && !draft.branchAutomatic))
 }
 
+function repositoryLaunchOptions(draft?: RepositoryLaunchDraftState | null) {
+  if (!draft || !hasRepositoryLaunchChoice(draft)) return
+  return {
+    ...(!draft.branchAutomatic && draft.branch ? { branch: draft.branch } : {}),
+    worktree: draft.useWorktree,
+  }
+}
+
+type NativeDelivery = {
+  messageUuid: string
+  state: Extract<ServerMessage, { type: 'native_delivery' }>['state'] | 'pending'
+  draft?: string
+  queried?: boolean
+  recovered?: boolean
+}
+
+function awaitingDelivery(delivery?: NativeDelivery) {
+  return delivery && ['pending', 'unknown', 'accepted', 'consumed'].includes(delivery.state)
+}
+
+type NativeAgentReceipt = Extract<ServerMessage, { type: 'native_agent_session' }>
+type NativeAgentState = Omit<NativeAgentReceipt, 'type' | 'state'> & {
+  state: NativeAgentReceipt['state'] | 'pending' | 'syncing'
+  resume?: boolean
+}
+
+export function usesNativeAgent(session?: PerSessionState) {
+  return !!session?.nativeAgent && session.nativeAgent.state !== 'available'
+}
+
+export function nativeAgentSelection(
+  selection: RuntimeSelection | undefined,
+  providers: SavedProvider[],
+  activeId: string | null,
+  activeProviderName: string | null,
+  currentModelId?: string,
+) {
+  const selected = selection ?? resolveActiveProviderRuntimeSelection(activeId, activeProviderName, providers, currentModelId)
+  const provider = providers.find(item => item.id === selected?.providerId)
+  const modelId = selected?.modelId.trim()
+  if (!provider?.id || !modelId || !provider.apiKey?.trim() || provider.credentialSource ||
+      BUILT_IN_PROVIDER_IDS.some(id => id === provider.id || id === provider.presetId) ||
+      ['official', 'echoflowsihub', 'magpie'].includes(provider.presetId) || provider.authStrategy === 'dual_dummy' ||
+      provider.apiFormat === 'google_vertex' || provider.apiFormat === 'bedrock_converse' ||
+      (provider.runtimeKind && provider.runtimeKind !== 'anthropic_compatible')) return
+  const slots = Object.keys(provider.models) as Array<keyof SavedProvider['models']>
+  if (!slots.some(slot => resolveProviderSlotModelId(provider, slot) === modelId)) return
+  return { providerId: provider.id, modelId }
+}
+
 export function isEngineUnresolved(session?: PerSessionState) {
+  if (usesNativeAgent(session)) return session?.nativeAgent?.state !== 'active'
   const state = session?.antigravity?.state
   return state === 'failed' || state === 'pending' || state === 'resume'
 }
@@ -182,6 +237,10 @@ type PendingComputerUsePermission = {
 type PendingComputerUsePermissions = Record<string, PendingComputerUsePermission>
 
 export type PerSessionState = {
+  nativeAgent?: NativeAgentState
+  nativeStopPending?: boolean
+  nativeDelivery?: NativeDelivery
+  deferRuntimeConfig?: boolean
   antigravity?: {
     state: Extract<ServerMessage, { type: 'antigravity_session' }>['state'] | 'pending'
     modelId?: string
@@ -504,8 +563,8 @@ type ChatStore = {
     sessionId: string,
     content: string,
     attachments?: AttachmentRef[],
-    options?: { ultracode?: boolean; sessionReferences?: Array<{ sessionId: string }>; displayContent?: string; displayAttachments?: AttachmentRef[]; hideDisplayContent?: boolean },
-  ) => void
+    options?: { nativeDraft?: string; ultracode?: boolean; sessionReferences?: Array<{ sessionId: string }>; displayContent?: string; displayAttachments?: AttachmentRef[]; hideDisplayContent?: boolean },
+  ) => void | false
   /** True only when this call sent a response; server acceptance is still pending. */
   respondToPermission: (
     sessionId: string,
@@ -529,6 +588,7 @@ type ChatStore = {
   ) => void
   setSessionRuntime: (sessionId: string, selection: RuntimeSelection) => void
   setSessionCliRuntime: (sessionId: string, runtimeId: ClaudeCodeRuntimeId) => void
+  openNativeAgent: (sessionId: string) => void
   openAntigravity: (sessionId: string, modelId?: string) => void
   setAntigravityConfig: (sessionId: string, key: 'model' | 'effort', value: string) => void
   setSessionPermissionMode: (sessionId: string, mode: PermissionMode) => void
@@ -3250,6 +3310,45 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       return sessions === patch.sessions ? patch : { ...patch, sessions }
     })
   }
+  const deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  function stopDeliveryCheck(sessionId: string) {
+    clearTimeout(deliveryTimers.get(sessionId))
+    deliveryTimers.delete(sessionId)
+  }
+
+  function queryDelivery(sessionId: string) {
+    stopDeliveryCheck(sessionId)
+    const session = get().sessions[sessionId]
+    const delivery = session?.nativeDelivery
+    if (!delivery || !awaitingDelivery(delivery) || session.connectionState !== 'connected' || !usesNativeAgent(session)) return
+    const { messageUuid } = delivery
+    set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({
+      nativeDelivery: { ...delivery, queried: true, state: delivery.state === 'pending' ? 'unknown' : delivery.state },
+    })) }))
+    try {
+      wsManager.send(sessionId, { type: 'get_native_delivery', messageUuid })
+    } catch {
+      // The next connected socket will query this id again.
+    }
+  }
+
+  function scheduleDeliveryCheck(sessionId: string, messageUuid: string, delay: number) {
+    stopDeliveryCheck(sessionId)
+    deliveryTimers.set(sessionId, setTimeout(() => {
+      deliveryTimers.delete(sessionId)
+      if (get().sessions[sessionId]?.nativeDelivery?.messageUuid === messageUuid) queryDelivery(sessionId)
+    }, delay))
+  }
+
+  subscribeConnection(() => {
+    for (const [id, session] of Object.entries(get().sessions)) {
+      if (!session.nativeDelivery) continue
+      stopDeliveryCheck(id)
+      advanceHistoryLifecycle(id)
+      set(state => ({ sessions: updateSessionIn(state.sessions, id, () => ({ nativeDelivery: undefined })) }))
+    }
+  })
+
   return ({
   applyBoundedUpdate: set,
   markHistoryRowsDurable,
@@ -3329,12 +3428,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
     advanceHistoryLifecycle(sessionId)
 
+    // A desktop tab can reopen a bound session before its owner snapshot arrives.
+    // Keep the CLI selection local until a CLI turn actually needs it.
+    const deferRuntimeConfig = isDesktopRuntime() && !options?.minimalBootstrap &&
+      !sessionId.startsWith('__') && !useTeamStore.getState().getMemberBySessionId(sessionId)
     set((s) => ({
       sessions: {
         ...s.sessions,
         [sessionId]: {
           ...createDefaultSessionState(),
           connectionState: 'connecting',
+          deferRuntimeConfig,
+          ...(usesNativeAgent(existing) && { nativeAgent: { ...existing?.nativeAgent, state: 'syncing' as const } }),
           ...(options?.engine === 'antigravity' && { antigravity: { state: 'active' as const } }),
           connectionSnapshotReady: false,
           messages: existing?.messages ?? [],
@@ -3347,6 +3452,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           preHydrationSocketGapPending: false,
           historyBootstrapDisabled: options?.minimalBootstrap === true,
           activeGoal: existing?.activeGoal ?? null,
+          nativeDelivery: existing?.nativeDelivery,
           composerDraft: existing?.composerDraft ?? null,
           composerPrefill: existing?.composerPrefill ?? null,
           repositoryLaunchDraft: existing?.repositoryLaunchDraft ?? null,
@@ -3363,6 +3469,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       const currentSession = get().sessions[sessionId]
       if (!currentSession) return
       if (connectionState === 'reconnecting' || connectionState === 'disconnected') {
+        stopDeliveryCheck(sessionId)
         // The receipt may have been lost. Do not replay the selection on the next socket.
         useSessionCliRuntimeStore.getState().fail(sessionId)
       }
@@ -3469,6 +3576,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           connectionState,
           connectionSnapshotReady: false,
           ...(connectionState !== 'connected' && { browserActivities: undefined, pendingRuntimeGuides: undefined }),
+          ...(connectionState !== 'connected' && session.nativeAgent && {
+            nativeAgent: usesNativeAgent(session) ? { ...session.nativeAgent, state: 'syncing' as const } : undefined,
+            nativeStopPending: false,
+          }),
           ...(connectionState !== 'connected' && session.antigravity?.state === 'pending'
             ? { antigravity: { state: 'failed' as const } } : {}),
           ...(automaticReconnectStarted
@@ -3502,8 +3613,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               : {},
         })),
       }))
+      if (connectionState === 'connected') queryDelivery(sessionId)
     })
+    const owner = connectionSignal()
     wsManager.onMessage(sessionId, (msg) => {
+      if (owner.aborted && (msg.type === 'native_delivery' || msg.type === 'native_agent_session' ||
+          (msg.type === 'user_message_replay' && usesNativeAgent(get().sessions[sessionId])))) return
       if (msg.type === 'connected') {
         set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, () => ({
           connectionState: 'connected',
@@ -3514,11 +3629,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     })
 
     const runtimeSelection = useSessionRuntimeStore.getState().selections[sessionId]
-    if (runtimeSelection && options?.applyRuntimeSelection !== false) {
+    if (!deferRuntimeConfig && runtimeSelection && options?.applyRuntimeSelection !== false) {
       get().setSessionRuntime(sessionId, runtimeSelection)
     }
     if (
-      options?.prewarm !== false &&
+      !deferRuntimeConfig && options?.prewarm !== false &&
       !sessionId.startsWith('__') &&
       !useTeamStore.getState().getMemberBySessionId(sessionId) &&
       shouldPrewarmSession(sessionId)
@@ -3543,6 +3658,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   disconnectSession: (sessionId, options) => {
+    stopDeliveryCheck(sessionId)
     const session = get().sessions[sessionId]
     if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
     if (pendingDeltaBySession.has(sessionId)) {
@@ -3573,7 +3689,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   sendMessage: (sessionId, content, attachments, options) => {
-    if (isEngineUnresolved(get().sessions[sessionId])) return
+    const current = get().sessions[sessionId]
+    if (isEngineUnresolved(current)) return false
+    const native = current?.nativeAgent?.state === 'active'
     const isMemberSession = !!useTeamStore.getState().getMemberBySessionId(sessionId)
     const subagentTab = useTabStore.getState().tabs.find(
       (tab) => tab.sessionId === sessionId && tab.type === 'subagent',
@@ -3582,8 +3700,24 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       subagentTab?.sourceSessionId && subagentTab.subagentToolUseId,
     )
     const isDirectAgentSession = isMemberSession || isSubagentSession
-    const frame = userMessageFrame(content, attachments, options?.sessionReferences, options?.ultracode)
-    if (!isDirectAgentSession && !checkUserMessageBudget(frame)) return
+    const frame = native
+      ? { ...userMessageFrame(content), nativeMessageUuid: crypto.randomUUID() }
+      : userMessageFrame(content, attachments, options?.sessionReferences, options?.ultracode)
+    if (!isDirectAgentSession && !checkUserMessageBudget(frame, native ? 4 : undefined)) return false
+    if (native) {
+      if (!isDesktopRuntime() || isDirectAgentSession || current.chatState !== 'idle' || current.awaitingReconnectSync ||
+          current.connectionState !== 'connected' || !wsManager.isConnected(sessionId) || !content.trim() ||
+          content.trimStart().startsWith('/') || attachments?.length || options?.displayAttachments?.length ||
+          options?.sessionReferences?.length || options?.ultracode || options?.hideDisplayContent ||
+          (options?.displayContent && options.displayContent !== content)) return false
+      // Only record the optimistic row after a successful transport write.
+      try {
+        wsManager.send(sessionId, frame)
+      } catch {
+        useUIStore.getState().addToast({ type: 'error', message: t('settings.runtime.native.unavailable') })
+        return false
+      }
+    }
     const hideDisplayContent = !isDirectAgentSession && options?.hideDisplayContent === true
     const userFacingContent =
       hideDisplayContent
@@ -3646,7 +3780,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         })
       }
       newMessages.push({
-        id: nextId(),
+        id: frame.nativeMessageUuid ?? nextId(),
         type: 'user_text',
         ...(options?.sessionReferences?.length ? { sessionReferences: options.sessionReferences } : {}),
         content: userFacingContent,
@@ -3670,6 +3804,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           [sessionId]: {
             ...session,
             messages: newMessages,
+            ...(frame.nativeMessageUuid && {
+              nativeDelivery: {
+                messageUuid: frame.nativeMessageUuid, state: 'pending' as const,
+                draft: options?.nativeDraft ?? content,
+              },
+            }),
+            deferRuntimeConfig: false,
+            ...(session.nativeAgent?.state === 'available' && { nativeAgent: undefined }),
             scheduledTaskTurn: false,
             historyPageLoading: false,
             chatState: 'thinking',
@@ -3753,6 +3895,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       return
     }
 
+    if (frame.nativeMessageUuid) {
+      scheduleDeliveryCheck(sessionId, frame.nativeMessageUuid, 5000)
+      return
+    }
     if (get().sessions[sessionId]?.antigravity?.state === 'active') {
       wsManager.send(sessionId, frame)
       return
@@ -3760,7 +3906,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const selection = useSessionRuntimeStore.getState().selections[sessionId]
     if (selection) {
       const reconciled = reconcileProviderRuntimeSelection(sessionId, selection)
-      if (reconciled !== selection) get().setSessionRuntime(sessionId, selection)
+      if (current?.deferRuntimeConfig || reconciled !== selection) get().setSessionRuntime(sessionId, selection)
     } else {
       const providers = useProviderStore.getState()
       const settings = useSettingsStore.getState()
@@ -3836,7 +3982,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   setSessionRuntime: (sessionId, selection) => {
-    const engine = get().sessions[sessionId]?.antigravity?.state
+    const session = get().sessions[sessionId]
+    if (session?.nativeAgent || (session?.deferRuntimeConfig && !session.messages.length)) return
+    const engine = session?.antigravity?.state
     if (engine === 'active' || engine === 'pending' || engine === 'resume') return
     const reconciled = reconcileProviderRuntimeSelection(sessionId, selection)
     if (reconciled !== selection) {
@@ -3848,17 +3996,46 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     })
   },
 
+  openNativeAgent: (sessionId) => {
+    const current = get().sessions[sessionId]
+    const native = current?.nativeAgent
+    if (!current || !native || !isDesktopRuntime() || isSideChatSession(sessionId) ||
+        (native.state !== 'available' && native.state !== 'resume' && native.state !== 'failed') ||
+        current.connectionState !== 'connected' || !wsManager.isConnected(sessionId) || current.awaitingReconnectSync ||
+        current.chatState !== 'idle' || current.isPreparingTurn || current.queuedUserMessages?.length ||
+        (current.antigravity && current.antigravity.state !== 'available') ||
+        useSessionCliRuntimeStore.getState().statusBySessionId[sessionId] === 'pending') return
+    const resume = native.state === 'resume' || native.resume
+    const repository = resume ? undefined : repositoryLaunchOptions(current.repositoryLaunchDraft)
+    const providers = useProviderStore.getState()
+    const settings = useSettingsStore.getState()
+    const selection = resume ? undefined : nativeAgentSelection(
+      useSessionRuntimeStore.getState().selections[sessionId], providers.providers, providers.activeId,
+      settings.activeProviderName, settings.currentModel?.id,
+    )
+    if (!resume && (!selection || current.messages.length || current.streamingText ||
+        useSessionStore.getState().sessions.some(row => row.id === sessionId && row.messageCount > 0) ||
+        (!native.repositoryLaunch && repository))) return
+
+    set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({
+      nativeAgent: { ...native, ...selection, state: 'pending', reason: undefined, resume },
+    })) }))
+    try {
+      wsManager.send(sessionId, { type: 'open_native_agent', ...selection, ...(repository && { repository }) })
+    } catch {
+      get().handleServerMessage(sessionId, { type: 'native_agent_session', state: 'failed', reason: 'unavailable' })
+    }
+  },
+
   openAntigravity: (sessionId, modelId) => {
     const current = get().sessions[sessionId]
+    if (usesNativeAgent(current)) return
     const draft = current?.antigravity?.state === 'resume' ? null : current?.repositoryLaunchDraft
     if (!current?.antigravity || current.antigravity.state === 'pending' || current.antigravity.state === 'active' ||
         (!current.antigravity.repositoryLaunch && hasRepositoryLaunchChoice(draft)) ||
         useSessionCliRuntimeStore.getState().statusBySessionId[sessionId] === 'pending' ||
         current.connectionState !== 'connected' || current.chatState !== 'idle' || !wsManager.isConnected(sessionId)) return
-    const repository = draft && hasRepositoryLaunchChoice(draft) ? {
-      ...(!draft.branchAutomatic && draft.branch ? { branch: draft.branch } : {}),
-      worktree: draft.useWorktree,
-    } : undefined
+    const repository = repositoryLaunchOptions(draft)
     set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, session => ({
       ...session, antigravity: { state: 'pending', modelId },
     })) }))
@@ -3892,6 +4069,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   setSessionCliRuntime: (sessionId, runtimeId) => {
     const runtime = useSessionCliRuntimeStore.getState()
     if (
+      usesNativeAgent(get().sessions[sessionId]) ||
       get().sessions[sessionId]?.connectionState !== 'connected' ||
       !wsManager.isConnected(sessionId) ||
       runtime.statusBySessionId[sessionId] === 'pending'
@@ -3908,11 +4086,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   setSessionPermissionMode: (sessionId, mode) => {
     // Allowed mid-turn: the server applies it to the running CLI, so tool calls
     // after the switch use the new mode without interrupting the turn.
-    if (!get().sessions[sessionId]) return
+    if (!get().sessions[sessionId] || usesNativeAgent(get().sessions[sessionId])) return
     wsManager.send(sessionId, { type: 'set_permission_mode', mode })
   },
 
   stopGeneration: (sessionId) => {
+    const current = get().sessions[sessionId]
+    if (usesNativeAgent(current)) {
+      if (!isDesktopRuntime() || current?.nativeAgent?.state !== 'active' || current.nativeStopPending ||
+          current.chatState === 'idle' || !wsManager.isConnected(sessionId)) return
+      wsManager.send(sessionId, { type: 'stop_generation' })
+      set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ nativeStopPending: true })) }))
+      return
+    }
     wsManager.send(sessionId, { type: 'stop_generation' })
     const bufferedText = consumePendingDelta(sessionId)
     clearPendingToolInputDelta(sessionId)
@@ -4924,7 +5110,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   sendQueuedUserMessage: (sessionId, messageId, draft) => {
     const session = get().sessions[sessionId]
     const queued = session?.queuedUserMessages?.find(message => message.id === messageId)
-    if (!session || !queued || isEngineUnresolved(session) || hasPendingAskUserQuestion(session)) return false
+    if (!session || !queued || usesNativeAgent(session) || isEngineUnresolved(session) || hasPendingAskUserQuestion(session)) return false
     const queuedMessage = draft ? { ...draft, id: queued.id, createdAt: queued.createdAt } : queued
     const frame = userMessageFrame(queuedMessage.content, queuedMessage.attachments, queuedMessage.sessionReferences, queuedMessage.ultracode)
     if (session.antigravity?.state === 'active' && session.chatState !== 'idle') {
@@ -5008,6 +5194,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   handleServerMessage: (sessionId, msg) => {
+    if (usesNativeAgent(get().sessions[sessionId]) && (
+      msg.type === 'antigravity_session' || msg.type === 'cli_runtime_applied' ||
+      msg.type === 'runtime_config_applied' || msg.type === 'permission_mode_changed' ||
+      msg.type === 'permission_request' || msg.type === 'computer_use_permission_request' ||
+      msg.type === 'tool_use_complete' || msg.type === 'tool_result' ||
+      (msg.type === 'content_start' && msg.blockType !== 'text')
+    )) return
     if (msg.type === 'agent_run_event') {
       if (!dispatchAgentRunEvent(sessionId, msg)) {
         bufferAgentRunEvent(sessionId, msg)
@@ -5323,7 +5516,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               : msg.verb && msg.verb !== 'Thinking'
                 ? msg.verb
                 : '',
-            ...(msg.state === 'idle' ? { activeThinkingId: null } : {}),
+            ...(msg.state === 'idle' ? { activeThinkingId: null, nativeStopPending: false } : {}),
             ...(msg.state === 'idle' ? { apiRetry: null, streamingFallback: null } : {}),
             // Any new model activity makes the previous turn's prediction stale.
             ...(msg.state !== 'idle' && session.promptSuggestion ? { promptSuggestion: null } : {}),
@@ -5387,6 +5580,82 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         break
       }
 
+      case 'native_delivery': {
+        const session = get().sessions[sessionId]
+        const delivery = session?.nativeDelivery
+        if (!session || !usesNativeAgent(session) || !msg.messageUuid) break
+        const { messageUuid, state } = msg
+        if (delivery && delivery.messageUuid !== messageUuid) break
+        // On cold resume the server can repair history from a previous window.
+        if (!delivery || !awaitingDelivery(delivery)) {
+          if (msg.recovered && !delivery?.recovered && session.chatState === 'idle' &&
+              session.nativeAgent?.state === 'active' && (!delivery || delivery.state === state)) {
+            update(() => ({ nativeDelivery: { messageUuid, state, recovered: true } }))
+            reconcileCompletedTranscriptHistory(get, sessionId, true)
+          }
+          break
+        }
+        // A later unknown outcome can follow consumption, but cannot undo it.
+        if (state === 'not_sent' && delivery.draft === undefined) break
+        if (state === 'accepted' && delivery.state === 'consumed') break
+        stopDeliveryCheck(sessionId)
+        if (state === 'unknown' || state === 'accepted' || state === 'consumed') {
+          update(() => ({ nativeDelivery: { ...delivery, state, draft: state === 'unknown' ? delivery.draft : undefined } }))
+          if (!delivery.queried || (state !== delivery.state && state !== 'unknown')) {
+            scheduleDeliveryCheck(sessionId, messageUuid, state === 'unknown' ? 5000 : 30000)
+          }
+          break
+        }
+
+        const unsent = state === 'not_sent'
+        if (!['not_sent', 'completed', 'error', 'cancelled'].includes(state)) break
+        const draft = unsent && !session.composerDraft && !session.composerPrefill ? delivery.draft : undefined
+        const missingReply = session.messages.at(-1)?.type !== 'assistant_text' &&
+          !session.streamingText && !pendingDeltaBySession.has(sessionId)
+        clearElapsedTimer()
+        update(current => ({
+          nativeDelivery: { messageUuid, state, recovered: msg.recovered },
+          ...(draft && { composerDraft: { input: draft, attachments: [] } }),
+          ...(unsent && { messages: current.messages.filter(row => row.id !== messageUuid) }),
+          chatState: 'idle',
+          statusVerb: '',
+          nativeStopPending: false,
+        }))
+        useTabStore.getState().updateTabStatus(sessionId, 'idle')
+        if (!unsent && (msg.recovered || (state === 'completed' && (delivery.queried || missingReply)))) {
+          reconcileCompletedTranscriptHistory(get, sessionId, true)
+        }
+        break
+      }
+
+      case 'native_agent_session': {
+        const current = get().sessions[sessionId]
+        if (!current || isSideChatSession(sessionId)) break
+        const external = current.antigravity?.state
+        if (external && external !== 'available' && !(external === 'pending' && msg.state === 'resume')) break
+        const previous = current.nativeAgent
+        if (msg.state === 'available') {
+          if (!isDesktopRuntime() || current.messages.length || current.chatState !== 'idle' ||
+              (usesNativeAgent(current) && previous?.state !== 'syncing') ||
+              useSessionCliRuntimeStore.getState().effectiveBySessionId[sessionId] ||
+              useTeamStore.getState().getMemberBySessionId(sessionId) ||
+              useSessionStore.getState().sessions.some(row => row.id === sessionId && row.messageCount > 0)) break
+          update(() => ({ nativeAgent: { state: 'available', repositoryLaunch: msg.repositoryLaunch } }))
+          break
+        }
+        const bound = msg.state === 'active' || msg.state === 'resume'
+        update(() => ({
+          nativeAgent: {
+            state: msg.state, providerId: msg.providerId ?? previous?.providerId, modelId: msg.modelId ?? previous?.modelId,
+            reason: msg.reason, repositoryLaunch: msg.repositoryLaunch ?? previous?.repositoryLaunch,
+            resume: bound || previous?.resume,
+          },
+          ...(bound && { repositoryLaunchDraft: null, antigravity: undefined, runtimeSnapshot: undefined }),
+        }))
+        if (bound && msg.workDir) useSessionStore.getState().updateSessionWorkDir(sessionId, msg.workDir)
+        break
+      }
+
       case 'antigravity_session': {
         const previous = get().sessions[sessionId]?.runtimeSnapshot
         if (msg.state === 'active' && msg.snapshot && previous) {
@@ -5401,6 +5670,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               state: msg.state, modelId: msg.modelId, repositoryLaunch: msg.repositoryLaunch, image: msg.image,
               canConfigure: msg.canConfigure, configStatus: msg.configStatus,
             },
+            ...(msg.state !== 'available' && { nativeAgent: undefined }),
             ...(permissionMode && { permissionMode }),
             runtimeSnapshot: msg.state === 'active' ? msg.snapshot : undefined,
             ...(msg.state === 'active' || msg.state === 'resume' ? { repositoryLaunchDraft: null } : {}),
@@ -5415,6 +5685,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
       case 'cli_runtime_applied':
         if (msg.cliRuntimeId === 'bundled' || msg.cliRuntimeId === 'installed') {
+          if (get().sessions[sessionId]?.nativeAgent?.state === 'available') update(() => ({ nativeAgent: undefined }))
           const runtime = useSessionCliRuntimeStore.getState()
           runtime.apply(sessionId, msg.cliRuntimeId)
           if (runtime.statusBySessionId[sessionId] !== 'pending' || runtime.requestedBySessionId[sessionId] === msg.cliRuntimeId) {
@@ -6028,6 +6299,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'message_complete': {
         const session = get().sessions[sessionId]
         if (!session) break
+        // Legacy native servers finish with message_complete alone. A server
+        // that acknowledged the id still owes us its durable outcome.
+        const legacyDelivery = session.nativeDelivery?.state === 'pending'
+        if (legacyDelivery) stopDeliveryCheck(sessionId)
         if (consumeAllPendingTaskToolUseIds(sessionId)) {
           const cliTaskStore = useCLITaskStore.getState()
           if (cliTaskStore.sessionId === sessionId) {
@@ -6058,6 +6333,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           messages: finalMessages,
           scheduledTaskTurn: false,
           ...(msg.usageScope === 'unavailable' ? {} : { tokenUsage: msg.usage }),
+          nativeStopPending: false,
+          ...(legacyDelivery && session.nativeDelivery && {
+            nativeDelivery: { messageUuid: session.nativeDelivery.messageUuid, state: 'completed' as const },
+          }),
           fastModeStatus: msg.fastModeStatus,
           chatState: 'idle',
           activeThinkingId: null,
@@ -6097,6 +6376,21 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
 
       case 'user_message_replay': {
+        const session = get().sessions[sessionId]
+        const delivery = session?.nativeDelivery
+        if (session && msg.messageUuid && usesNativeAgent(session)) {
+          // A delayed replay must not flush the next assistant stream.
+          if (session.messages.some(row => row.type === 'user_text' && row.transcriptMessageId === msg.messageUuid)) break
+          if (delivery?.messageUuid === msg.messageUuid && delivery.state === 'not_sent') break
+          if (session.messages.some(row => row.id === msg.messageUuid && row.type === 'user_text')) {
+            update(current => ({
+              messages: current.messages.map(row => row.type === 'user_text' && row.id === msg.messageUuid
+                ? { ...row, awaitingReplay: false, transcriptMessageId: msg.messageUuid }
+                : row),
+            }))
+            break
+          }
+        }
         update((session) => {
           const pendingText = `${session.streamingText}${consumePendingDelta(sessionId)}`
           // Another client's prompt reaches this one only as the CLI's attempt
@@ -6201,6 +6495,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           return {
             messages: newMessages,
             chatState: 'idle',
+            nativeStopPending: false,
             activeThinkingId: null,
             ...EMPTY_TEXT_STREAM,
             statusVerb: '',

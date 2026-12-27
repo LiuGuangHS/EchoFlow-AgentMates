@@ -20,6 +20,7 @@ import {
   isEngineUnresolved,
   listPendingPermissions,
   useChatStore,
+  usesNativeAgent,
   type RepositoryLaunchDraftState,
 } from '../../stores/chatStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
@@ -394,14 +395,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   // they used to spell the condition out separately, which is how one branch
   // ends up locked while the other keeps accepting text.
   const engineState = sessionState?.antigravity?.state
+  const native = usesNativeAgent(sessionState)
+  const deliveryState = sessionState?.nativeDelivery?.state
+  const nativeReady = sessionState?.nativeAgent?.state === 'active' && isDesktopRuntime() &&
+    sessionState.connectionState === 'connected' && !sessionState.awaitingReconnectSync
+  const retryNativeSelection = sessionState?.nativeAgent?.state === 'failed' && !sessionState.nativeAgent.resume
   const composerDisabled = isWorkspaceMissing || launchTransitioning || isPreparingTurn || questionPending ||
-    engineState === 'pending' || engineState === 'resume'
+    engineState === 'pending' || engineState === 'resume' || (native && !nativeReady)
   // A hidden composer keeps its state but is not where the user is looking, so
   // dictation started in it must not survive the switch.
   const dictation = useComposerDictation({
     composerRef,
     draft: input,
-    blocked: composerDisabled,
+    blocked: composerDisabled || native,
     contextKey: visible ? activeTabId : null,
     // Called from an effect, after this render has declared `handleSubmit`;
     // it is the same path Enter takes, queueing behind a running turn.
@@ -413,7 +419,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const hasWorkspaceReferences = !isMemberSession && workspaceReferences.length > 0
   const isHeroComposer = variant === 'hero' && !isMemberSession && !compact
   const resolvedWorkDir = activeSession?.workDir || gitInfo?.workDir || undefined
-  const boundEngine = engineState === 'active' || engineState === 'pending' || engineState === 'resume'
+  const boundEngine = native || engineState === 'active' || engineState === 'pending' || engineState === 'resume'
   const showLaunchControls = !boundEngine && !isMemberSession && !sideChat && messageCount === 0
   const draftActions = useComposerDraftActions({
     editor: composerRef, text: input, mentions, update: setComposerInput,
@@ -421,11 +427,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     project: launchWorkDir || resolvedWorkDir,
     projectRoot: activeSession?.projectRoot ?? undefined,
     messages: sessionState?.messages,
-    isolated: isMemberSession || !!sideChat,
+    isolated: native || isMemberSession || !!sideChat,
     blocked: !visible || composerDisabled || dictationLive || !activeTabId,
     menuOpen: slashMenuOpen || fileSearchOpen || plusMenuOpen || !!localSlashPanel,
   })
-  const sideChatAvailable = !isLean && !isMemberSession && (Boolean(sideChat) || messageCount > 0)
+  const sideChatAvailable = !native && !isLean && !isMemberSession && (Boolean(sideChat) || messageCount > 0)
   // `useCompactControls` is about room, so it asks the column how wide it is —
   // never "is a side panel open". Until a measurement lands (jsdom, first
   // paint) it defers to the caller's `compact`, which keeps the
@@ -441,7 +447,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const composerReferences = useMemo(() => (referenceCurrent?.items ?? EMPTY_COMPOSER_REFERENCES).filter(reference => isComposerReferenceVisible(reference) && (!isLean || reference.kind === 'skill')), [referenceCurrent?.items, isLean])
   useEffect(() => {
     let active = true
-    if (isMemberSession) return
+    if (isMemberSession || native) return
     setReferenceState({ context: referenceContext, items: [], loading: true, error: false })
     void composerReferencesApi.list(referenceCwd || undefined, referenceProviderId, isLean ? 'lean' : undefined).then(data => {
       useCapabilityCatalogStore.getState().remember([...data.plugins, ...data.skills])
@@ -450,13 +456,18 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       if (active) setReferenceState({ context: referenceContext, items: [], loading: false, error: true })
     })
     return () => { active = false }
-  }, [referenceContext, referenceCwd, referenceProviderId, isLean, isMemberSession, slashMenuOpen, fileSearchOpen, plusMenuOpen, referencesVersion])
+  }, [native, referenceContext, referenceCwd, referenceProviderId, isLean, isMemberSession, slashMenuOpen, fileSearchOpen, plusMenuOpen, referencesVersion])
   useEffect(() => {
     setReferenceDetail(null)
     setReferenceOptionId(undefined)
     setFileSearchOpen(false)
     setSlashMenuOpen(false)
-  }, [referenceContext])
+    if (native) {
+      invalidatePendingPastes()
+      setPlusMenuOpen(false)
+      setLocalSlashPanel(null)
+    }
+  }, [referenceContext, native, invalidatePendingPastes])
 
   // The run location lives in the toolbar on the wide desktop composer, and it
   // stays there for the whole session: editable while the session is still a
@@ -477,8 +488,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     ? resolveSlashUiAction(input.trim().slice(1))
     : null
   const hasDraft = input.trim().length > 0 || (!isMemberSession && (attachments.length > 0 || hasWorkspaceReferences))
+  const nativeExtras = native && (attachments.length > 0 || hasWorkspaceReferences || mentions.length > 0 || input.trimStart().startsWith('/'))
   const guideLabel = t(hasDraft ? 'chat.pendingMessageGuideDraft' : 'chat.pendingMessageGuideNow')
   const canSubmit = !composerDisabled && engineState !== 'failed' &&
+    !nativeExtras && !(native && isActive) &&
     (!showLaunchControls || launchReady || !!pendingSlashUiAction) &&
     hasDraft
   const composerAttachments = useMemo(
@@ -543,6 +556,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const focused = document.activeElement
     if (focused instanceof HTMLElement && panelRef.current?.contains(focused)) focused.blur()
   }, [visible])
+
+  useEffect(() => {
+    if (!activeTabId || deliveryState !== 'not_sent') return
+    const draft = useChatStore.getState().sessions[activeTabId]?.composerDraft
+    if (!draft) return
+    // A mounted editor can be newer than the draft saved on tab switch.
+    if (inputRef.current || attachmentsRef.current.length || mentionsRef.current.length) {
+      saveComposerDraft(activeTabId)
+    } else {
+      setComposerInput(draft.input, draft.mentions ?? [])
+      setComposerAttachments(draft.attachments)
+    }
+  }, [activeTabId, deliveryState, saveComposerDraft, setComposerInput, setComposerAttachments])
 
   useEffect(() => {
     if (!composerPrefill || !activeTabId) return
@@ -702,7 +728,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   }, [memberCliSessionId])
 
   useEffect(() => {
-    if (isMemberSession) {
+    if (isMemberSession || native) {
       setAgentSlashCommands([])
       return
     }
@@ -720,7 +746,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     return () => {
       cancelled = true
     }
-  }, [isMemberSession, resolvedWorkDir])
+  }, [native, isMemberSession, resolvedWorkDir])
 
   useEffect(() => {
     if (!activeTabId || !showLaunchControls) return
@@ -805,11 +831,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const filteredCommands = filteredCommandGroups.ordered
   // A member page lists only what its CLI can run, and nothing without one.
   const isSlashMenuVisible = slashMenuOpen && filteredCommands.length > 0
-  const isReferenceMenuVisible = !isMemberSession && fileSearchOpen
+  const isReferenceMenuVisible = !native && !isMemberSession && fileSearchOpen
   // The predicted next prompt only shows on an idle desktop composer with
   // nothing else claiming the empty draft. The touch composer has no Tab key.
   const promptSuggestionGhost =
-    nextPromptSuggestionsEnabled && promptSuggestion && chatState === 'idle' && !dictationLive &&
+    !native && nextPromptSuggestionsEnabled && promptSuggestion && chatState === 'idle' && !dictationLive &&
     !isTouchH5Document() && !isMemberSession && !composerDisabled &&
     !isSlashMenuVisible && !isReferenceMenuVisible && !localSlashPanel && !plusMenuOpen &&
     composerAttachments.length === 0 && queuedUserMessages.length === 0
@@ -887,6 +913,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const handleComposerChange = (text: string, nextMentions: ComposerMention[]) => {
     draftActions.edited()
     setComposerInput(text, nextMentions)
+    if (native) return
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? text.length
     if (isMemberSession) {
       // A command typed here goes to the member's own CLI as is; files and
@@ -994,7 +1021,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const handleSubmit = async (guideId?: string) => {
     // Belt and braces: the composer is disabled too, but every send path (Enter,
     // slash-Enter, programmatic) funnels through here.
-    if (composerDisabled || engineState === 'failed') return
+    if (composerDisabled || engineState === 'failed' || nativeExtras || (native && (isActive || guideId))) return
     draftActions.edited()
     const text = input.trim()
     if (boundEngine && /^\/[\p{L}\p{N}_-][\p{L}\p{N}_.:-]*(?:\s|$)/u.test(text) && text !== '/clear' &&
@@ -1002,7 +1029,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.commandUnavailable') })
       return
     }
-    if (isLean && resolvedPermissionMode === 'plan') {
+    if (!native && isLean && resolvedPermissionMode === 'plan') {
       useUIStore.getState().addToast({ type: 'info', message: t('agentProfile.planUnavailable') })
       return
     }
@@ -1080,7 +1107,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const joinedContent = [workspaceReferencePrompt, serializedText].filter(Boolean).join('\n\n')
     // Agent Team armed in the + menu: the model gets the team instruction, the
     // bubble keeps what the user typed.
-    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession
+    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession && !native
     if (engineState === 'active' && !sessionState?.antigravity?.image && composerAttachments.some(item =>
       item.type === 'image' || item.mimeType?.startsWith('image/') || /\.(?:png|jpe?g|webp|gif)$/i.test(item.name ?? ''))) {
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.imageUnsupported') })
@@ -1188,7 +1215,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     }
 
     const targetSession = useChatStore.getState().sessions[targetSessionId]
-    if (isEngineUnresolved(targetSession)) return
+    if (isEngineUnresolved(targetSession) || native !== usesNativeAgent(targetSession)) return
     const targetChatState = targetSession?.chatState ?? 'idle'
     const draft = {
       sessionReferences,
@@ -1196,7 +1223,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       displayContent,
       displayAttachments: visibleAttachmentPayload,
     }
-    if (guideId) {
+    if (native) {
+      if (sendMessage(targetSessionId, text, undefined, { nativeDraft: input }) === false) return
+    } else if (guideId) {
       if (targetSessionId !== activeTabId || !sendQueuedUserMessage(targetSessionId, guideId, {
         ...draft, content: contentForModel, attachments: payload,
       })) return
@@ -1238,7 +1267,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (composingRef.current || event.isComposing || event.keyCode === 229) return false
 
     // Route reference selection and directory navigation to the unified menu
-    if (fileSearchOpen) {
+    if (isReferenceMenuVisible) {
       const key = event.key
       if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'ArrowRight' || key === 'Enter' || key === 'Tab' || key === 'Escape') {
         event.preventDefault()
@@ -1340,6 +1369,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (files.length === 0) return false
 
     event.preventDefault()
+    if (native) {
+      useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.native.textOnly') })
+      return true
+    }
     const pasteGeneration = pasteGenerationRef.current
     const pastedSessionId = activeTabId
     void filesToComposerAttachments(files)
@@ -1374,7 +1407,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   }, [setComposerAttachments])
 
   const { isDragActive, dragHandlers } = useComposerFileDrop({
-    disabled: isMemberSession || composerDisabled,
+    disabled: native || isMemberSession || composerDisabled,
     panelRef,
     onAttachments: appendAttachments,
     onError: (error) => {
@@ -1555,7 +1588,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   }
 
   const capabilityMenu = useCapabilityMenu({
-    open: plusMenuOpen && !isMemberSession,
+    open: plusMenuOpen && !isMemberSession && !native,
     cwd: referenceCwd,
     references: composerReferences,
     lean: isLean,
@@ -1591,7 +1624,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   })
 
   const composerPlaceholder =
-    capabilityMenu.agentTeamArmed && !isWorkspaceMissing && !questionPending && !isMemberSession
+    native && !isWorkspaceMissing
+      ? t('settings.runtime.native.placeholder')
+      : capabilityMenu.agentTeamArmed && !isWorkspaceMissing && !questionPending && !isMemberSession
       ? t('chat.capabilities.teamPlaceholder')
       : isHeroComposer
       ? t('empty.placeholder')
@@ -1671,7 +1706,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             />
           )}
 
-          {!isMemberSession && fileSearchOpen && (
+          {isReferenceMenuVisible && (
             <ComposerReferenceMenu
               ref={fileSearchRef}
               id={referenceMenuId}
@@ -1711,7 +1746,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             />
           )}
 
-          {!isMemberSession && localSlashPanel && (
+          {!native && !isMemberSession && localSlashPanel && (
             <div ref={slashMenuRef}>
               <LocalSlashCommandPanel
                 command={localSlashPanel}
@@ -1738,7 +1773,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             />
           )}
 
-          {!isMemberSession && activeTabId && queuedUserMessages.length > 0 && (
+          {!native && !isMemberSession && activeTabId && queuedUserMessages.length > 0 && (
             // Dashed outline cards stacked above the input, per §4 of the
             // handoff. They used to be a full-bleed filled strip pinned to the
             // panel's top edge, which read as part of the composer chrome
@@ -1847,6 +1882,16 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             </div>
           )}
 
+          {native && deliveryState && deliveryState !== 'pending' && deliveryState !== 'completed' && (
+            <div role={deliveryState === 'error' ? 'alert' : 'status'} className="px-2 pt-2 text-xs text-[var(--color-text-secondary)]">
+              {t(`settings.runtime.native.${deliveryState}`)}
+            </div>
+          )}
+          {(nativeExtras || sessionState?.nativeStopPending) && (
+            <div role="status" className="px-2 pt-2 text-xs text-[var(--color-text-secondary)]">
+              {sessionState?.nativeStopPending ? t('session.activity.status.stopping') : t('settings.runtime.native.removeExtras')}
+            </div>
+          )}
           {composerAttachments.length > 0 && (
             <div className="px-2 pt-2">
               <AttachmentGallery attachments={composerAttachments} variant="composer" onRemove={removeAttachment} />
@@ -1953,7 +1998,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             >
               {!isMemberSession && (
                 <>
-                  <div ref={plusMenuRef} className="relative shrink-0">
+                  {!native && <div ref={plusMenuRef} className="relative shrink-0">
                     {/*
                       Not `IconButton`: the mobile composer pins 44px touch
                       targets (`h-11 w-11`), and the component's largest size is
@@ -2004,7 +2049,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                     )}
                     <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
                     <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
-                  </div>
+                  </div>}
 
                   {capabilityMenu.agentTeamArmed && !isMemberSession ? (
                     <AgentTeamChip touch={isMobileComposer} onRemove={capabilityMenu.disarmAgentTeam} />
@@ -2063,7 +2108,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 : 'flex shrink-0 items-center justify-end gap-1'}
             >
               {!isMobileComposer ? permissionSelector : null}
-              {activeTabId && (!isMemberSession || memberCliSessionId) && (
+              {!native && activeTabId && (!isMemberSession || memberCliSessionId) && (
                 <ContextUsageIndicator
                   ref={contextUsageRef}
                   // A member page has no "+" sheet to open the breakdown from.
@@ -2088,7 +2133,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   value={isLean ? 'lean' : 'standard'}
                 />
               )}
-              {!isMemberSession && activeTabId && !boundEngine && (
+              {!isMemberSession && activeTabId && (!boundEngine || retryNativeSelection) && (
                 <ModelSelector
                   ref={modelSelectorRef}
                   runtimeKey={activeTabId}
@@ -2108,10 +2153,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   fluid={isMobileComposer}
                 />
               )}
-              {input.trim() && !composerDisabled && !isMemberSession && (
+              {input.trim() && !native && !composerDisabled && !isMemberSession && (
                 <DraftActionButton actions={draftActions} mobile={isMobileComposer} />
               )}
-              <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />
+              {!native && <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />}
               {stopOffer === 'background' ? (
                 // Stopping background work while the composer can still send:
                 // the same ink stop circle as a running turn, beside the send key.
@@ -2148,7 +2193,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 size="base"
                 shape="circle"
                 onClick={stopOffer === 'turn' ? () => stopGeneration(activeTabId!) : () => void handleSubmit()}
-                disabled={stopOffer === 'turn' ? false : !canSubmit}
+                disabled={stopOffer === 'turn' ? native && (!nativeReady || sessionState?.nativeStopPending) : !canSubmit}
                 aria-label={stopOffer === 'turn' ? t('common.stop') : isMemberSession ? t('common.send') : t('common.run')}
                 title={
                   stopOffer === 'turn'
@@ -2169,13 +2214,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
         </div>
 
-        <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
+        {!native && <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />}
 
         {/* On a phone, a session under way names its project in the top bar;
             only a session still choosing where to run needs the picker here. */}
         {!isMemberSession && !showLocationInToolbar && !(isMobileComposer && messageCount > 0) && (
           <div className={useCompactControls ? 'mt-2 flex min-w-0 px-1' : 'mt-3 px-1'}>
-            {messageCount > 0 ? (
+            {native || messageCount > 0 ? (
               <ProjectContextChip
                 workDir={resolvedWorkDir}
                 projectRoot={activeSession?.projectRoot}

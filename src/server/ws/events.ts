@@ -22,7 +22,8 @@ export type PermissionMode =
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; guideId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
+  | { type: 'user_message'; content: string; nativeMessageUuid?: string; guideId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
+  | { type: 'get_native_delivery'; messageUuid: string }
   | {
       type: 'permission_response'
       requestId: string
@@ -49,6 +50,7 @@ export type ClientMessage =
   | { type: 'set_cli_runtime'; cliRuntimeId: 'bundled' | 'installed' }
   | { type: 'set_antigravity_config'; key: 'model' | 'effort'; value: string; revision: string }
   | { type: 'open_antigravity'; modelId?: string; repository?: { branch?: string; worktree: boolean } }
+  | { type: 'open_native_agent'; providerId?: string; modelId?: string; repository?: { branch?: string; worktree: boolean } }
   | { type: 'stop_generation' }
   | { type: 'ask_user_question_activity'; requestId: string }
   | { type: 'stop_background_task'; taskId: string }
@@ -104,6 +106,8 @@ export type ServerMessage =
   | RuntimeTurnMessage
   | { type: 'connected'; sessionId: string }
   | { type: 'antigravity_session'; state: 'available' | 'active' | 'resume' | 'failed'; modelId?: string; repositoryLaunch?: boolean; workDir?: string; image?: boolean; snapshot?: RuntimeSnapshot; canConfigure?: boolean; configStatus?: 'applied' | 'deferred' | 'failed' }
+  | { type: 'native_agent_session'; state: 'available' | 'active' | 'resume' | 'failed'; providerId?: string; modelId?: string; workDir?: string; reason?: 'unavailable' | 'provider' | 'binding' | 'startup' | 'history'; repositoryLaunch?: boolean }
+  | { type: 'native_delivery'; messageUuid: string; state: 'not_sent' | 'unknown' | 'accepted' | 'consumed' | 'completed' | 'cancelled' | 'error'; recovered?: boolean }
   | {
       type: 'session_state'
       turnState: 'running' | 'idle'

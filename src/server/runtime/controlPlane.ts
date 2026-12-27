@@ -97,6 +97,7 @@ export type RuntimeHost = {
   resumeSession(input: ResumeSessionInput & { installationId: InstallationId }): Promise<RuntimeSession>
   getSession(sessionId: string): RuntimeSession
   hasSession(sessionId: string): boolean
+  driverOf(sessionId: string): DriverId | undefined
   capabilitiesOf(sessionId: string): RuntimeCapabilities
   /** Throws `UnsupportedRuntimeCapabilityError` unless the engine claims the capability natively. */
   requireCapability(sessionId: string, path: CapabilityPath): void
@@ -445,6 +446,10 @@ export function createRuntimeHost(options: RuntimeHostOptions = {}): RuntimeHost
 
     getSession: requireSession,
     hasSession: sessionId => sessions.has(sessionId),
+    driverOf(sessionId) {
+      const entry = sessions.get(sessionId)
+      if (entry) return connections.get(entry.installationId)?.context.installation.driverId
+    },
 
     capabilitiesOf(sessionId) {
       return requireSession(sessionId).capabilities

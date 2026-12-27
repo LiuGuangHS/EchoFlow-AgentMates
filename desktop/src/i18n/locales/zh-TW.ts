@@ -1,3 +1,5 @@
+import { PRODUCT_NAME } from '../../lib/productIdentity.generated'
+
 import type { TranslationKey } from './en'
 
 export const zh: Record<TranslationKey, string> = {
@@ -77,6 +79,24 @@ export const zh: Record<TranslationKey, string> = {
   'settings.runtime.discovery.checkedAgo': "{minutes} 分鐘前檢查",
   'settings.runtime.discovery.showInFolder': "在資料夾中顯示",
   'settings.runtime.managed': 'EchoFlow 內建',
+  'settings.runtime.native.choose': '選擇執行環境',
+  'settings.runtime.native.name': `${PRODUCT_NAME} 內建 Agent`,
+  'settings.runtime.native.textOnly': '僅限純文字 · 不支援工具和附件',
+  'settings.runtime.native.resume': '恢復內建 Agent',
+  'settings.runtime.native.selectProvider': '請在模型選擇器中選擇使用自訂 API 金鑰的服務商和模型。',
+  'settings.runtime.native.provider': '請核對服務商、API 金鑰和模型後重試。',
+  'settings.runtime.native.unavailable': '內建 Agent 暫時無法使用，請重新連線後重試。',
+  'settings.runtime.native.binding': '無法確認工作階段綁定，請重新開啟對話。',
+  'settings.runtime.native.history': '無法核對內建 Agent 的歷史記錄，請查看對話後再繼續。',
+  'settings.runtime.native.not_sent': '訊息未送出，請核對草稿後再傳送。',
+  'settings.runtime.native.unknown': '傳送狀態不明，系統不會自動重送。再次傳送前請核對對話記錄。',
+  'settings.runtime.native.accepted': '內建 Agent 已接收訊息，等待處理。',
+  'settings.runtime.native.consumed': '內建 Agent 已開始處理訊息。',
+  'settings.runtime.native.cancelled': '本輪已取消，再次傳送前請核對對話記錄。',
+  'settings.runtime.native.error': '本輪發生錯誤，訊息可能已處理。再次傳送前請核對對話記錄。',
+  'settings.runtime.native.startup': '內建 Agent 啟動失敗，請重試。',
+  'settings.runtime.native.placeholder': '輸入純文字訊息',
+  'settings.runtime.native.removeExtras': '請移除附件、引用和指令後傳送純文字。',
   'settings.runtime.external': '本機外部 Agent 執行環境',
   'settings.runtime.applying': '套用中…',
   'settings.runtime.changeFailed': '執行環境切換失敗',

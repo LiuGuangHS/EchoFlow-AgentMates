@@ -933,6 +933,25 @@ describe('EmptySession', () => {
     }
   })
 
+  it('opens the desktop runtime chooser with the latest unsent draft and model before credentials or prewarm', async () => {
+    mocks.isTauriRuntime = true
+    const selected = { providerId: 'custom', modelId: 'loopback' }
+    useSessionRuntimeStore.getState().setSelection('__draft__', selected)
+    render(<EmptySession initialWorkDir="/workspace/project" />)
+    setComposerText('/model', 6)
+    const choose = screen.getByRole('button', { name: 'Choose agent' })
+    await waitFor(() => expect(choose).toBeEnabled())
+    fireEvent.click(choose)
+    await waitFor(() => expect(mocks.wsConnect).toHaveBeenCalledWith('draft-session'))
+    expect(useTabStore.getState().activeTabId).toBe('draft-session')
+    expect(useSessionRuntimeStore.getState().selections['draft-session']).toEqual(selected)
+    const session = useChatStore.getState().sessions['draft-session']!
+    expect(session.composerDraft?.input).toBe('/model')
+    expect(session.repositoryLaunchDraft).toMatchObject({ workDir: '/workspace/project', branchAutomatic: true })
+    expect(mocks.getProviderAuthStatus).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
   it('stores and replays a draft runtime only when the user explicitly selected one', async () => {
     useSessionRuntimeStore.getState().setSelection('__draft__', {
       providerId: 'provider-explicit',

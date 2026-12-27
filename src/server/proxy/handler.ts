@@ -17,7 +17,7 @@ import { normalizeAnthropicBaseUrl } from '../../services/api/anthropicBaseUrl.j
 import { buildProviderMediaFetch } from '../../services/api/providerMedia/fetch.js'
 import { createGunzip, createInflate } from 'node:zlib'
 
-import { isProcessProxyReference, ProviderService } from '../services/providerService.js'
+import { isProcessProxyReference, ProviderService, type ProxyProvider } from '../services/providerService.js'
 import { echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
 import { EchoFlowMainFreeError, echoFlowMainFreeService } from '../services/echoFlowMainFreeService.js'
 import {
@@ -131,7 +131,13 @@ function restoreResponse(response: Response, values: Map<string, string>): Respo
 }
 
 type ProxyFetchOptions = ReturnType<typeof getProxyFetchOptions>
-type ProxyNetworkSettings = NetworkSettings & { bindingSignal?: AbortSignal }
+export type NativeModelBinding = {
+  config: ProxyProvider
+  signal: AbortSignal
+  network: NetworkSettings
+  validate: () => Promise<void>
+}
+type ProxyNetworkSettings = NetworkSettings & { bindingSignal?: AbortSignal; native?: NativeModelBinding }
 // `decompress` is a Bun fetch option absent from the DOM RequestInit type.
 type UpstreamRequestInit = RequestInit & ProxyFetchOptions & { decompress?: boolean }
 type ProxyTraceContext = {
@@ -193,6 +199,13 @@ async function fetchUpstreamWithTimeout(
   // Observe inference sends (including recovery), never multipart uploads, so
   // completion traces describe the actual upstream request.
   const mediaFetch = buildProviderMediaFetch((async (input, requestInit) => {
+    if (settings.native) {
+      // Check even compatibility retries and continuations, at the last
+      // boundary before a credential leaves the server.
+      await settings.native.validate()
+      // Bun otherwise re-reads HTTP_PROXY when policy selected a direct hop.
+      requestInit = { ...requestInit, redirect: 'error', proxy: requestInit?.proxy ?? false }
+    }
     const requestUrl = input instanceof Request ? input.url : String(input)
     if (requestUrl === url && typeof requestInit?.body === 'string') {
       onRequest?.(requestInit.body, new Headers(requestInit.headers))
@@ -284,6 +297,20 @@ export async function handleProxyRequest(
   // Internal auxiliary callers supply the local owner separately from the outbound identity.
   traceSessionId: string | null = req.headers.get('x-claude-code-session-id'),
 ): Promise<Response> {
+  return withProxyRedaction(req, (enabled, body) => handleProxyRequestInner(req, url, enabled, traceSessionId, body))
+}
+
+export function handleNativeModelRequest(req: Request, body: AnthropicRequest, native: NativeModelBinding) {
+  const config = { ...native.config, bindingSignal: AbortSignal.any([native.signal, req.signal]) }
+  return withProxyRedaction(req, (enabled, parsed) =>
+    forwardProxyRequest(req, config.id, config, enabled, null, parsed, native), body)
+}
+
+async function withProxyRedaction(
+  req: Request,
+  forward: (enabled: boolean, body?: AnthropicRequest) => Promise<Response>,
+  body?: AnthropicRequest,
+): Promise<Response> {
   let state: LocalRedactionState
   try {
     state = readLocalRedactionState()
@@ -300,13 +327,13 @@ export async function handleProxyRequest(
   }
 
   if (!state.enabled) {
-    return await handleProxyRequestInner(req, url, false, traceSessionId)
+    return forward(false, body)
   }
 
   let redactedBody: AnthropicRequest
   let redactionValues: Map<string, string>
   try {
-    const parsed: unknown = await req.clone().json()
+    const parsed: unknown = body ?? await req.clone().json()
     // A valid Anthropic Messages request is always a JSON object. Anything else
     // is unredactable: fail closed instead of forwarding it to the upstream.
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -325,7 +352,7 @@ export async function handleProxyRequest(
     )
   }
 
-  const response = await handleProxyRequestInner(req, url, true, traceSessionId, redactedBody)
+  const response = await forward(true, redactedBody)
   return restoreResponse(response, redactionValues)
 }
 
@@ -391,6 +418,7 @@ async function forwardProxyRequest(
   redactionEnabled: boolean,
   traceSessionId: string | null,
   bodyOverride?: AnthropicRequest,
+  native?: NativeModelBinding,
 ): Promise<Response> {
   // Parse request body (needed by both the anthropic-compatible path and the
   // OpenAI-transforming paths).
@@ -416,8 +444,9 @@ async function forwardProxyRequest(
   const isStream = body.stream === true
   const baseUrl = config.baseUrl.replace(/\/+$/, '')
   const networkSettings: ProxyNetworkSettings = {
-    ...resolveProviderNetworkSettings(await loadNetworkSettings(), config.proxy),
+    ...(native?.network ?? resolveProviderNetworkSettings(await loadNetworkSettings(), config.proxy)),
     bindingSignal: config.bindingSignal,
+    native,
   }
   const traceContext = buildProxyTraceContext(traceSessionId, config, body)
   const inboundSessionId = req.headers.get('x-claude-code-session-id')
@@ -506,7 +535,7 @@ async function forwardProxyRequest(
       // native Messages endpoint that accepts nested media unchanged.
       // A native anthropic endpoint normally bypasses the proxy. Local redaction
       // needs the request to stay here so its body can be redacted and restored.
-      if (!redactionEnabled && modelApiFormat === undefined && config.supportsNestedToolResultMedia) {
+      if (!native && !redactionEnabled && modelApiFormat === undefined && config.supportsNestedToolResultMedia) {
         return Response.json(
           {
             type: 'error',
@@ -561,7 +590,7 @@ async function forwardProxyRequest(
       }).catch(() => {})
     }
     if (failure) return Response.json(failure.body, { status: failure.status })
-    if (!config.bindingSignal?.aborted) console.error('[Proxy] Upstream request failed:', err)
+    if (!native && !config.bindingSignal?.aborted) console.error('[Proxy] Upstream request failed:', err)
     const policyError = getOpenAIPolicyError(err)
     return Response.json(
       {
@@ -822,10 +851,9 @@ async function handleAnthropicCompatible(
       method: 'POST',
       headers,
       body: serialized,
-      // Keep the raw bytes: Bun decompresses by default, which would leave a
-      // decompressed body behind the upstream Content-Encoding/Length headers
-      // when forwarding the response unchanged.
-      decompress: false,
+      // Native routes filter decoded text and build fresh headers. A regular
+      // proxy must keep raw bytes consistent with Content-Encoding/Length.
+      decompress: Boolean(networkSettings.native),
       redirect,
       ...proxyOptions,
     }, networkSettings, isStream, (sentBody, sentHeaders) => {
@@ -837,7 +865,7 @@ async function handleAnthropicCompatible(
     })
   } catch (err) {
     recordTraceError(err)
-    if (!networkSettings.bindingSignal?.aborted) console.error('[Proxy] Upstream anthropic request failed:', err)
+    if (!networkSettings.native && !networkSettings.bindingSignal?.aborted) console.error('[Proxy] Upstream anthropic request failed:', err)
     return Response.json(
       {
         type: 'error',

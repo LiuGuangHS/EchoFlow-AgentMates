@@ -1,3 +1,5 @@
+import { PRODUCT_NAME } from '../../lib/productIdentity.generated'
+
 import type { TranslationKey } from './en'
 
 export const jp: Record<TranslationKey, string> = {
@@ -77,6 +79,24 @@ export const jp: Record<TranslationKey, string> = {
   'settings.runtime.discovery.checkedAgo': "{minutes} 分前に確認",
   'settings.runtime.discovery.showInFolder': "フォルダに表示",
   'settings.runtime.managed': 'EchoFlow 内蔵',
+  'settings.runtime.native.choose': 'ランタイムを選択',
+  'settings.runtime.native.name': `${PRODUCT_NAME} 内蔵エージェント`,
+  'settings.runtime.native.textOnly': 'テキストのみ · ツールと添付ファイルは利用不可',
+  'settings.runtime.native.resume': '内蔵エージェントを再開',
+  'settings.runtime.native.selectProvider': 'ご自身の API キーを設定したプロバイダーのモデルを選択してください。',
+  'settings.runtime.native.provider': 'プロバイダー、API キー、モデルを確認して再試行してください。',
+  'settings.runtime.native.unavailable': '内蔵エージェントを利用できません。再接続してお試しください。',
+  'settings.runtime.native.binding': 'セッションのランタイムを確認できません。チャットを開き直してください。',
+  'settings.runtime.native.history': '内蔵エージェントの履歴を照合できません。会話を確認してから続行してください。',
+  'settings.runtime.native.not_sent': 'メッセージは送信されませんでした。下書きを確認してから送信してください。',
+  'settings.runtime.native.unknown': '送信状況が不明です。自動再送は行いません。再送前に会話を確認してください。',
+  'settings.runtime.native.accepted': '内蔵エージェントがメッセージを受け付けました。処理待ちです。',
+  'settings.runtime.native.consumed': '内蔵エージェントがメッセージの処理を開始しました。',
+  'settings.runtime.native.cancelled': '処理をキャンセルしました。再送前に会話を確認してください。',
+  'settings.runtime.native.error': 'エラーが発生しました。処理済みの可能性があるため、再送前に会話を確認してください。',
+  'settings.runtime.native.startup': '内蔵エージェントを起動できませんでした。もう一度お試しください。',
+  'settings.runtime.native.placeholder': 'テキストメッセージを入力',
+  'settings.runtime.native.removeExtras': '添付ファイル、参照、コマンドを削除してテキストのみを送信してください。',
   'settings.runtime.external': 'このPCの外部 Agent ランタイム',
   'settings.runtime.applying': '適用中…',
   'settings.runtime.changeFailed': 'ランタイムの変更に失敗しました',

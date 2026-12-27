@@ -82,7 +82,9 @@ async function runTestFile(file: string): Promise<TestFileResult> {
   const sandboxHome = mkdtempSync(join(tmpdir(), 'agentmates-server-test-'))
   try {
     const env = createSandboxedTestEnvironment(sandboxHome)
-    if (file.endsWith('/dshHostDriver.realHost.test.ts')) env.ECHOFLOW_TEST_NODE = resolveTestNodeExecutable()
+    if (['/dshHostDriver.realHost.test.ts', '/dshNativeDriver.test.ts', '/native-agent.test.ts'].some(name => file.endsWith(name))) {
+      env.ECHOFLOW_TEST_NODE = resolveTestNodeExecutable()
+    }
     const proc = Bun.spawn(
       [
         process.execPath,
