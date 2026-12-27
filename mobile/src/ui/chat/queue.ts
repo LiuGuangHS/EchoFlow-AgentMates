@@ -98,10 +98,10 @@ export function withdrawQueuedComposer(
 }
 
 /**
- * 离开会话页时，排队消息里的材料和团队开关先存在内存里（文字进草稿），
+ * 离开页面时，材料、团队开关和本机新任务的项目名先存在内存里（文字进草稿），
  * 回来时还给输入框。和草稿一样只在这次打开 App 期间有效，不落盘。
  */
-type Parked = { attachments: ComposerAttachment[]; team: boolean; references?: ComposerReference[] }
+type Parked = { attachments: ComposerAttachment[]; team: boolean; references?: ComposerReference[]; project?: string }
 const parked = new Map<string, Parked>()
 const lifetimes = new Map<string, AbortController>()
 
@@ -113,8 +113,16 @@ export function composerLifetime(hostId: string) {
 }
 
 export function parkComposer(key: string, value: Parked) {
-  if (!value.attachments.length && !value.team && !value.references?.length) parked.delete(key)
-  else parked.set(key, { attachments: [...value.attachments], team: value.team, ...(value.references?.length ? { references: [...value.references] } : {}) })
+  if (!value.attachments.length && !value.team && !value.references?.length && !value.project) {
+    parked.delete(key)
+    return
+  }
+  parked.set(key, {
+    attachments: [...value.attachments],
+    team: value.team,
+    ...(value.references?.length ? { references: [...value.references] } : {}),
+    ...(value.project ? { project: value.project } : {}),
+  })
 }
 
 /** 只读不取走：React 开发模式可能把初始化函数调用两次。挂载后再 clear。 */

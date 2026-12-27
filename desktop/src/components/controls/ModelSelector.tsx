@@ -1,5 +1,5 @@
 import { supportsClaudeFast, supportsClaudeXHigh } from '../../../../src/shared/runtimeModes'
-import { MODEL_SLOTS, type ModelSlot } from '@/lib/providerModelContext'
+import { mappedProviderModels, type ModelSlot } from '../../../../src/shared/providerModelSlots'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, Check, ChevronDown } from 'lucide-react'
@@ -33,7 +33,6 @@ import {
   normalizeRuntimeSelection,
   reconcileRuntimeSelection,
   resolveDefaultRuntimeSelection,
-  resolveProviderSlotModelId,
 } from '../../lib/runtimeSelection'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '../../stores/hahaOpenAIOAuthStore'
@@ -195,23 +194,7 @@ function buildProviderModels(
   labels: Record<ModelSlot, string>,
   freeBadge?: string,
 ): ModelInfo[] {
-  const entries = MODEL_SLOTS.map(slot => ({
-    id: resolveProviderSlotModelId(provider, slot),
-    label: labels[slot],
-  }))
-
-  const byId = new Map<string, { id: string; labels: string[] }>()
-  for (const entry of entries) {
-    if (!entry.id) continue
-    const existing = byId.get(entry.id)
-    if (existing) {
-      if (!existing.labels.includes(entry.label)) {
-        existing.labels.push(entry.label)
-      }
-      continue
-    }
-    byId.set(entry.id, { id: entry.id, labels: [entry.label] })
-  }
+  const { byId } = mappedProviderModels(provider, slot => labels[slot])
 
   if (provider.credentialSource?.kind === 'echoflowsihub-app-oauth') {
     for (const { id } of provider.credentialSource.models) {

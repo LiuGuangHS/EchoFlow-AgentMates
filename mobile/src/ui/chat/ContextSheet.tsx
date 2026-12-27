@@ -161,8 +161,8 @@ function Row({ label, value, fill, first }: { label: string; value: string; fill
 }
 
 const sourceNote: Record<NonNullable<ContextSummary['source']>, string> = {
-  live: '来自电脑上正在运行的会话',
-  estimate: '电脑上的会话未在运行，按对话记录估算',
+  live: '来自正在运行的会话',
+  estimate: '会话未在运行，按对话记录估算',
   turn: '按最近一轮的用量估算，可能偏高',
 }
 
@@ -250,13 +250,13 @@ export function ContextSheet({
           <Callout tone={summary.tone === 'full' ? 'error' : 'attention'}>{summary.notice}</Callout>
         ) : hasData ? (
           <Text style={[type.caption, { color: colors.ink3, paddingHorizontal: 4 }]}>
-            接近上限时，电脑会自动压缩较早的对话。
+            接近上限时会自动压缩较早的对话。
           </Text>
         ) : null}
 
         {failed && !snapshot ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 4 }}>
-            <Text style={[type.caption, { flex: 1, color: colors.ink3 }]}>暂时读不到电脑上的上下文用量。</Text>
+            <Text style={[type.caption, { flex: 1, color: colors.ink3 }]}>暂时读不到上下文用量。</Text>
             {onRetry ? (
               <Pressable
                 accessibilityRole="button"

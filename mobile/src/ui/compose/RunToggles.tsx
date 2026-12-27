@@ -3,6 +3,7 @@ import { View } from 'react-native'
 import { Text } from '../Text'
 import { Button, Sheet, Switch, useColors } from '../kit'
 import type { ApiClient } from '../../core/client'
+import { phoneId } from '../../core/localRuntime'
 import type { ComputerUse } from '../../core/useComputerUse'
 import { ComputerUseConsent, ComputerUseRow } from '../ComputerUseControl'
 import { runSheetReasons, teamNote } from './runLogic'
@@ -39,6 +40,7 @@ export function RunToggles({
   onAccept(): void
 }) {
   const colors = useColors()
+  const local = client?.host?.id === phoneId
   const [teamConsent, setTeamConsent] = useState(false)
   // 每次打开都重读电脑上的设置，在渲染期间调整，避免 effect 里再 setState。
   const [shown, setShown] = useState(visible)
@@ -71,8 +73,12 @@ export function RunToggles({
           </View>
           <Switch label="Agent 团队" value={team} disabled={!!reasons.team} onValueChange={toggleTeam} />
         </View>
-        <View style={{ height: 1, backgroundColor: colors.hair, marginLeft: 14 }} />
-        <ComputerUseRow computer={computer} selected={computerSelected} onSelected={onComputerSelected} />
+        {!local && (
+          <>
+            <View style={{ height: 1, backgroundColor: colors.hair, marginLeft: 14 }} />
+            <ComputerUseRow computer={computer} selected={computerSelected} onSelected={onComputerSelected} />
+          </>
+        )}
       </View>
       <Sheet visible={teamConsent} onClose={() => setTeamConsent(false)} title="使用 Agent 团队">
         <Text style={{ fontSize: 15, lineHeight: 23, color: colors.ink }}>

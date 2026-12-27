@@ -6,6 +6,7 @@ import { Directory, File as NativeFile, Paths } from 'expo-file-system'
 import * as Sharing from 'expo-sharing'
 import { randomUUID } from 'expo-crypto'
 import { useConnection } from '../state/AppContext'
+import { phoneId } from '../core/localRuntime'
 import { FocusedRequests } from '../core/focusedRequests'
 import { useFocusedResource } from '../core/useFocusedResource'
 import { shareFocusedWorkspaceFile } from '../core/workspaceShare'
@@ -45,7 +46,7 @@ type WorkspaceFile = {
   error?: string
 }
 
-/** 只读文件预览：文本带行号和轻量高亮，图片按比例显示，其他格式请到电脑上打开。 */
+/** 只读文件预览：文本带行号和轻量高亮，图片按比例显示。 */
 export default function FilePreview() {
   const { id, host, path } = useLocalSearchParams<{ id: string; host: string; path: string }>()
   return <FilePage key={`${host}:${id}:${path}`} hostId={host} id={id} path={path ?? ''} />
@@ -55,6 +56,7 @@ const SHARE_TIMEOUT_MS = 30000
 
 function FilePage({ hostId, id, path }: { hostId: string; id: string; path: string }) {
   const colors = useColors()
+  const local = hostId === phoneId
   const { host, client, credential, error: connectionError } = useConnection(hostId)
   const root = `/api/sessions/${encodeURIComponent(id)}/workspace`
   const resource = useFocusedResource(
@@ -138,7 +140,13 @@ function FilePage({ hostId, id, path }: { hostId: string; id: string; path: stri
   let body: ReactNode
   if (!file) body = error ? null : <Loading />
   else if (fallback)
-    body = <EmptyState icon="file" title={fallback.title} detail={fallback.detail} />
+    body = (
+      <EmptyState
+        icon="file"
+        title={local ? '暂时无法预览' : fallback.title}
+        detail={local && file.state === 'ok' ? '可点右上角的分享按钮，用其他应用打开文件。' : fallback.detail}
+      />
+    )
   else if (file.previewType === 'image' && file.dataUrl)
     body = (
       <View style={{ flex: 1, padding: 16 }}>

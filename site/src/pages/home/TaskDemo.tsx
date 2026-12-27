@@ -4,7 +4,7 @@ import { Button, ButtonLink } from '@/components/ui/Button'
 import { Modal } from '@/components/ui/Modal'
 import { ArrowRight, ArrowUpRight, Check, Copy, FileSearch, MousePointer2, PanelsTopLeft } from 'lucide-react'
 import { toSiteHref } from '@/content/docs'
-import { downloadPagePath } from '@/lib/releaseDownload'
+import { DEFAULT_PLATFORM, downloadPagePath } from '@/lib/releaseDownload'
 import { ChoiceTabs } from './LandingControls'
 import { landingContent } from './landingContent'
 import type { LandingLocale, TaskSuggestion } from './landingContent'
@@ -64,7 +64,7 @@ function TaskPreview({ task, locale, platform, onClose }: TaskPreviewProps) {
           {copied ? <Check size={17} /> : <Copy size={17} />}
           {copied ? (en ? 'Copied' : '已复制任务') : (en ? 'Copy task' : '复制任务')}
         </Button>
-        <ButtonLink href={toSiteHref(downloadPagePath(locale, platform))}>
+        <ButtonLink href={toSiteHref(downloadPagePath(locale, platform === 'android' ? DEFAULT_PLATFORM : platform))}>
           {landingContent[locale].downloads.desktop}<ArrowUpRight size={17} />
         </ButtonLink>
       </div>

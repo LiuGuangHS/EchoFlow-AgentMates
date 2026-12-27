@@ -15,7 +15,7 @@
   justify-content: center;
   gap: var(--sp-2);
   min-height: var(--ui-target);
-  padding: var(--sp-2) var(--sp-4);
+  padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-full);
   color: var(--ui-text);
   font: 500 var(--fs-base)/1.4 var(--ui-font);
@@ -35,6 +35,14 @@
 .platform-selector button:focus-visible {
   outline: 2px solid var(--ui-accent);
   outline-offset: 2px;
+}
+
+@media (max-width: 1180px) {
+  .platform-selector {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-radius: var(--r-xl);
+  }
 }
 
 @media (max-width: 620px) {

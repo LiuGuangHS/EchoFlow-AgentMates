@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Pressable, TextInput, View } from 'react-native'
 import { ApiError, type ApiClient } from '../../core/client'
+import { phoneId } from '../../core/localRuntime'
 import { optimizeDraft } from '../../core/chatComposer'
 import type { RuntimeConfig } from '../../core/types'
 import { loadSessionChoices, type ComposerReference } from '../../core/composerReferences'
@@ -16,15 +17,17 @@ export type DraftTool = {
   target?: Pick<RuntimeConfig, 'providerId' | 'modelId'>
 }
 
-function draftError(error: unknown, sessions: boolean) {
+function draftError(error: unknown, sessions: boolean, local: boolean) {
   if (!(error instanceof ApiError)) return errorText(error)
-  if (error.status === 404 || error.status === 405) return '当前电脑端暂不支持此功能，请更新电脑端。'
+  if (error.status === 404 || error.status === 405)
+    return local ? '本机暂时无法使用此功能，请检查版本和会话状态。' : '当前电脑端暂不支持此功能，请更新电脑端。'
   if (sessions) return errorText(error)
   switch (error.status) {
-    case 400: return '请检查草稿长度和电脑上的模型选择。'
-    case 401: return error.code === 'PROMPT_OPTIMIZE_AUTH'
-      ? '模型服务验证失败，请在电脑上检查账号。' : '连接授权已失效，请重新配对电脑。'
-    case 409: return '电脑暂时无法优化草稿，请确认当前模型可用，稍后重试。'
+    case 400: return '请检查草稿长度和所选模型。'
+    case 401:
+      if (error.code === 'PROMPT_OPTIMIZE_AUTH') return '模型服务验证失败，请检查模型配置。'
+      return local ? '请重新连接本机。' : '连接授权已失效，请重新配对电脑。'
+    case 409: return '暂时无法优化草稿，请确认当前模型可用，稍后重试。'
     case 429: return '模型服务请求过多，请稍后重试。'
     case 504: return '草稿优化超时，请稍后重试。'
     case 502: return '模型服务未能完成草稿优化，请稍后重试。'
@@ -65,7 +68,7 @@ export function DraftTools({ tool, sessionId, onSelect, onApply, onClose }: {
     // A Strict Mode effect replay or immediate close must not issue two requests.
     void Promise.resolve().then(() => { if (!signal.aborted) return load() }).catch(reason => {
       if (signal.aborted) return
-      setResponse({ tool, sessionId, error: draftError(reason, sessions) })
+      setResponse({ tool, sessionId, error: draftError(reason, sessions, tool.client.host.id === phoneId) })
     })
     return () => controller.abort()
   }, [tool, sessions, sessionId])
@@ -76,7 +79,7 @@ export function DraftTools({ tool, sessionId, onSelect, onApply, onClose }: {
       right={<TextButton title="取消" onPress={onClose} />}>
       {error ? <Callout tone="error">{error}</Callout> : sessions && rows ? (
         <View style={{ gap: 12 }}>
-          <TextInput value={query} onChangeText={setQuery} placeholder="查找这台电脑上的最近会话"
+          <TextInput value={query} onChangeText={setQuery} placeholder="查找最近会话"
             accessibilityLabel="查找会话" placeholderTextColor={colors.ink3}
             style={{ minHeight: 44, paddingHorizontal: 12, borderRadius: 12, color: colors.ink, backgroundColor: colors.fill }} />
           {!rows.length ? <Callout>没有匹配的会话。</Callout> : (

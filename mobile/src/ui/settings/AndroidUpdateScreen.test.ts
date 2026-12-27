@@ -26,7 +26,11 @@ test('Android route drives a real cache file through interruption, resume and an
         return [state ??= init, value => { state = value }]
       },
     }))
-    mock.module('react-native', () => ({ Platform, View: 'View', ScrollView: 'ScrollView' }))
+    const links = []
+    const alerts = []
+    const Alert = { alert: title => { alerts.push(title) } }
+    const Linking = { openURL: async url => { links.push(url) } }
+    mock.module('react-native', () => ({ Platform, Alert, Linking, View: 'View', ScrollView: 'ScrollView' }))
     mock.module('expo-router', () => ({ Redirect: 'Redirect', useFocusEffect(fn) { focus = fn } }))
     mock.module('expo-constants', () => ({ default: { expoConfig: { version: '0.1.4' }, nativeBuildVersion: '14' } }))
     mock.module('../../state/h5', () => ({ isH5: false }))
@@ -134,6 +138,21 @@ test('Android route drives a real cache file through interruption, resume and an
     assert.equal(installed, 1)
     assert.equal(state.phase, 'installer')
     close()
+
+    native.installed = async () => ({ ...apk, packageName: apk.packageName + '.standalone' })
+    updater = undefined
+    tree()
+    const leave = focus()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(state.phase, 'manual')
+    assert.deepEqual(tree().filter(n => n.type === 'Button').map(n => n.props.title), ['查看本机版构建'])
+    assert.equal(links.length, 0)
+    await press('查看本机版构建')
+    assert.deepEqual(links, [PRODUCT_IDENTITY.repoUrl + '/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess'])
+    Linking.openURL = async () => { throw new Error('no browser') }
+    await press('查看本机版构建')
+    assert.deepEqual(alerts, ['无法打开 GitHub'])
+    leave()
   `
   try {
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', script], {

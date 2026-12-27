@@ -11,6 +11,15 @@ import { clearPendingTask, peekPendingTask, pendingTaskDraft, putPendingTask } f
 const skill: ComposerReference = { kind: 'skill', id: 'project:review', name: 'review', displayName: '代码审查', description: '检查代码', modelText: 'Use the Skill tool with skill: "review" for this request.' }
 
 describe('native composer references', () => {
+  test('phone session choices show project names instead of truncated Android storage paths', async () => {
+    const workDir = '/data/user/10/mobile/no_backup/agentmates/project/Notes'
+    const get = async () => ({ sessions: [{ id: 's1', title: 'Note', workDir }] })
+    const choices = (id: string) => loadSessionChoices({ host: { id }, get } as unknown as ApiClient,
+      undefined, new AbortController().signal)
+    expect((await choices('@phone'))[0]?.description).toBe('Notes')
+    expect((await choices('paired'))[0]?.description).toBe(workDir)
+  })
+
   test('recent session choices respect the runtime ID contract and are only searchable after @', async () => {
     const signal = new AbortController().signal
     const client = { host: { id: 'paired' }, get: async () => ({ sessions: [

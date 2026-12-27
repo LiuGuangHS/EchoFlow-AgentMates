@@ -244,7 +244,7 @@ export function EditResendSheet({
   }
   return (
     <Sheet visible={visible} onClose={onClose} dismissable={!busy}>
-      <SheetHeading title="编辑后重新发送" detail="回退到这条消息，电脑上的文件不动。" />
+      <SheetHeading title="编辑后重新发送" detail="只回退对话，保留已修改的文件。" />
       <Callout>
         {`会删掉从这条消息开始的 ${removed} 条对话记录，再发出修改后的内容。`}
       </Callout>

@@ -61,7 +61,7 @@ export function phoneScreen(scenario: string) {
     }))
     const route = {}, navigation = []
     mock.module('expo-router', () => ({
-      router: { replace: input => navigation.push(input) }, useLocalSearchParams: () => route,
+      router: { replace: input => navigation.push(input), push: input => navigation.push(input) }, useLocalSearchParams: () => route,
       useFocusEffect: fn => effect(fn, [fn]),
     }))
     mock.module('react-native-safe-area-context', () => ({ SafeAreaView: 'SafeAreaView' }))
@@ -70,14 +70,14 @@ export function phoneScreen(scenario: string) {
     stub('./src/ui/DetentSheet', 'DetentSheet')
     mock.module('./src/ui/theme', () => ({ errorText: e => e.message }))
     mock.module('./src/ui/kit', () => ({
-      useColors: () => ({}), Sheet: 'Sheet', Button: 'Button', TextButton: 'TextButton', Spinner: 'Spinner',
+      useColors: () => ({}), FieldRow: 'FieldRow', Group: 'Group', Sheet: 'Sheet', Button: 'Button', TextButton: 'TextButton', Spinner: 'Spinner',
       InlineError: 'InlineError', Callout: 'Callout', Footnote: 'Footnote', Card: 'Card', Icon: 'Icon',
       Segmented: 'Segmented', Mono: 'Mono', goBack() {},
       CodeBlock: 'CodeBlock', InlineCode: 'InlineCode',
     }))
     function find(node, type, title) {
       if (!node || typeof node !== 'object') return
-      if (node.type === type && (!title || node.props?.title === title)) return node
+      if (node.type === type && (!title || (node.props?.title ?? node.props?.label) === title)) return node
       for (const child of [node.props?.children].flat(Infinity)) {
         const result = find(child, type, title)
         if (result) return result

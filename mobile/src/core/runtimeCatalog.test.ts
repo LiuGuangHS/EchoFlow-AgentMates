@@ -15,6 +15,7 @@ import {
   runtimeModelSelection,
   runtimeSourceName,
   savedProviderModels,
+  saveRuntimeDefaults,
   type Provider,
   type ProviderPreset,
 } from './runtimeCatalog'
@@ -72,6 +73,8 @@ function clientFixture(
         ],
         activeId: 'custom-active',
       }
+    else if (url.pathname === '/api/models/current') body = { model: { id: 'active-model' } }
+    else if (url.pathname === '/api/effort') body = { level: 'medium' }
     else if (url.pathname === '/api/models')
       body = {
         models: [
@@ -121,6 +124,31 @@ function clientFixture(
 }
 
 describe('runtime choices use desktop provider identities and capability contracts', () => {
+  test('model settings load the selected device defaults and directory in one pass', async () => {
+    const { client, requests } = clientFixture()
+    const directory = await loadRuntimeDirectory(client, signal(), true)
+    expect(directory.current).toEqual({ modelId: 'active-model', effortLevel: 'medium' })
+    expect(directory.activeId).toBe('custom-active')
+    expect(requests.filter(path => path === '/api/providers')).toHaveLength(1)
+  })
+
+  test('saving an active model only updates the requested settings on its own device', async () => {
+    const writes: string[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const url = new URL(input)
+        expect(url.hostname).toBe('fixture.invalid')
+        if (init.method === 'GET') return Response.json({ activeId: 'active' })
+        writes.push(init.method + ' ' + url.pathname)
+        return Response.json({})
+      },
+    })
+    await saveRuntimeDefaults(client, { providerId: 'active', modelId: 'model', effortLevel: 'medium' })
+    expect(writes).toEqual(['PUT /api/models/current', 'PUT /api/effort'])
+    await saveRuntimeDefaults(client, { providerId: null, modelId: 'official' })
+    expect(writes.slice(2)).toEqual(['POST /api/providers/official', 'PUT /api/models/current'])
+  })
+
   test('settings names resolve the actual official identities and saved providers', () => {
     for (const source of OFFICIAL_RUNTIME_SOURCES)
       expect(runtimeSourceName(source.id, [])).toBe(source.name)

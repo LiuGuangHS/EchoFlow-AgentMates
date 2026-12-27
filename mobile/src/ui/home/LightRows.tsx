@@ -285,11 +285,13 @@ export function ProjectHeader({
   group,
   canStart,
   onToggle,
+  onFiles,
   onNewTask,
 }: {
   group: ProjectGroup
   canStart: boolean
   onToggle(): void
+  onFiles?(): void
   onNewTask(): void
 }) {
   const colors = useColors()
@@ -299,10 +301,10 @@ export function ProjectHeader({
     <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: 16, paddingRight: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}`}
+        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}${onFiles && !group.expandable ? '，查看文件' : ''}`}
         accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
-        disabled={!group.expandable}
-        onPress={onToggle}
+        disabled={!group.expandable && !onFiles}
+        onPress={group.expandable ? onToggle : onFiles}
         style={({ pressed }) => ({
           flex: 1,
           minWidth: 0,
@@ -329,6 +331,9 @@ export function ProjectHeader({
           </Text>
         )}
       </Pressable>
+      {onFiles && group.expandable ? (
+        <IconButton icon="folder" label={`查看 ${group.name} 的文件`} color={colors.ink2} iconSize={20} onPress={onFiles} />
+      ) : null}
       <IconButton
         icon="compose"
         label={`在 ${group.name} 新任务`}
@@ -415,14 +420,17 @@ export function MoreSessions({ count, onPress }: { count: number; onPress(): voi
 
 /** 假输入框：点哪里都进入新任务页（真正的输入在那边），样子与会话页的输入框一致。 */
 export function FloatingComposer({
+  local,
   disabled,
   onPress,
 }: {
+  local: boolean
   disabled?: boolean
   onPress(): void
 }) {
   const colors = useColors()
   const insets = useSafeAreaInsets()
+  const prompt = local ? '想在本机做什么' : '想让电脑做什么'
   return (
     <View
       pointerEvents="box-none"
@@ -436,7 +444,7 @@ export function FloatingComposer({
       />
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="新任务，想让电脑做什么"
+        accessibilityLabel={`新任务，${prompt}`}
         accessibilityState={{ disabled }}
         disabled={disabled}
         onPress={onPress}
@@ -454,7 +462,7 @@ export function FloatingComposer({
         })}
       >
         <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 16, color: colors.ink3 }}>
-          想让电脑做什么…
+          {prompt}…
         </Text>
         <View
           style={{

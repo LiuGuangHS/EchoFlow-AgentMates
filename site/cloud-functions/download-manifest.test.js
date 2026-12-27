@@ -33,6 +33,39 @@ test('builds a manifest from the new release inventory only', () => {
   })
 })
 
+test('publishes only the Android APK confirmed by the matching release record and inventory', async () => {
+  const asset = 'agentmates-mobile-0.1.7-6b6aceb7-01f1-4690-bdbd-18a96142ba6a.apk'
+  const record = {
+    schemaVersion: 1, platform: 'android', destination: 'github-release', tag: 'v0.8.0',
+    version: '0.1.7', packageName: 'com.echoflow.agentmates.mobile', asset, sha256: 'a'.repeat(64), size: 500,
+  }
+  const inventory = [...assets, { name: asset, size: record.size, digest: 'sha256:' + record.sha256 },
+    { name: 'agentmates-standalone-arm64.apk' }, { name: 'mobile-release-android.json', id: 23, size: 870 }]
+  async function load(changes = {}, list = inventory) {
+    const response = await onRequest({
+      request: new Request('https://agentmates.echoflow.cn/download-manifest'),
+      env: { RELEASE_TAG: record.tag },
+      fetchImpl: async (url, options) => {
+        if (url.endsWith('/tags/v0.8.0')) return Response.json({ tag_name: record.tag, assets: list })
+        assert.equal(url, 'https://api.github.com/repos/LiuGuangHS/EchoFlow-AgentMates/releases/assets/23')
+        assert.equal(options.headers.Accept, 'application/octet-stream')
+        return changes ? Response.json({ ...record, ...changes }) : new Response(null, { status: 404 })
+      },
+    })
+    assert.equal(response.status, 200)
+    const manifest = await response.json()
+    assert.equal(manifest.assets['win-x64'], assets[0].name)
+    return manifest.android
+  }
+  assert.deepEqual(await load(), { version: record.version, asset })
+  assert.equal(await load({}, inventory.slice(0, -1)), undefined)
+  assert.equal(await load({}, inventory.filter(item => item.name !== asset)), undefined)
+  for (const change of [null, { packageName: record.packageName + '.standalone' }, { tag: 'v0.8.1' },
+    { asset: 'agentmates-standalone-arm64.apk' }, { sha256: 'b'.repeat(64) }, { size: 0 }, { version: 'latest' }]) {
+    assert.equal(await load(change), undefined)
+  }
+})
+
 test('rejects an installer from the old release identity', () => {
   assert.throws(
     () => buildReleaseManifest({

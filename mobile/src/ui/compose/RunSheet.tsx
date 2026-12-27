@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Pressable, View } from 'react-native'
+import { router } from 'expo-router'
 import { Text } from '../Text'
 import { DetentSheet } from '../DetentSheet'
 import { Button, Callout, Footnote, Icon, InlineError, Segmented, Spinner, useColors } from '../kit'
 import { Glyph } from './glyphs'
 import { EffortSlider } from './EffortSlider'
 import type { ApiClient } from '../../core/client'
+import { phoneId } from '../../core/localRuntime'
 import type { ClientMessage, PermissionMode, RuntimeConfig } from '../../core/types'
 import type { AntigravityView } from '../../core/chatRuntime'
 import { currentModelEfforts, effortUnavailableReason } from '../../core/runtimeCatalog'
@@ -225,6 +227,7 @@ export function RunSheet({
 }) {
   const colors = useColors()
   const [modelOpen, setModelOpen] = useState(false)
+  const local = client?.host?.id === phoneId
   // 每次打开都重读电脑上的来源和设置，丢掉上一次没保存的选择。
   const [shown, setShown] = useState(visible)
   const [epoch, setEpoch] = useState(0)
@@ -252,7 +255,7 @@ export function RunSheet({
     const change = modeChange(next, mode)
     if (change === 'apply') onMode(next)
     if (change !== 'confirm') return
-    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir)
+    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir, local)
     Alert.alert(copy.title, copy.message, [
       { text: '取消', style: 'cancel' },
       {
@@ -282,6 +285,11 @@ export function RunSheet({
   const effortWaiting =
     !!runtime && (choice.loading || (!choice.catalogReady && !choice.error && choice.source?.auth === 'ready'))
   const effortValue = runtime?.effortLevel ?? current?.defaultEffort
+  const needsProvider = local && choice.directory?.sources.length === 0
+  const modelLabel = needsProvider ? '添加服务商' : modelRowLabel({
+    source: choice.source?.name,
+    model: choice.model?.name ?? runtime?.modelId ?? (local ? '本机默认模型' : undefined),
+  })
 
   return (
     <DetentSheet
@@ -299,7 +307,7 @@ export function RunSheet({
               <ModeRow
                 id={item.id}
                 title={item.title}
-                description={item.description}
+                description={local && item.id === 'auto' ? '按本机的自动审批规则处理' : item.description}
                 selected={(mode ?? 'default') === item.id}
                 disabled={reasons.mode ?? (item.id === 'plan' ? reasons.plan : undefined)}
                 onPress={() => chooseMode(item.id)}
@@ -313,10 +321,15 @@ export function RunSheet({
       <Section title="模型">
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`模型：${modelRowLabel({ source: choice.source?.name, model: choice.model?.name ?? runtime?.modelId })}`}
+          accessibilityLabel={`模型：${modelLabel}`}
           accessibilityState={{ disabled: !!reasons.runtime || !client }}
           disabled={!!reasons.runtime || !client}
-          onPress={() => setModelOpen(true)}
+          onPress={() => {
+            if (needsProvider) {
+              onClose()
+              router.push({ pathname: '/models', params: { host: phoneId } })
+            } else setModelOpen(true)
+          }}
           style={({ pressed }) => ({
             height: 52,
             borderRadius: 16,
@@ -330,7 +343,7 @@ export function RunSheet({
         >
           <Icon name="cpu" size={20} color={colors.ink2} />
           <Text numberOfLines={1} style={{ flex: 1, fontSize: 16, color: colors.ink }}>
-            {modelRowLabel({ source: choice.source?.name, model: choice.model?.name ?? runtime?.modelId })}
+            {modelLabel}
           </Text>
           <Icon name="chevron-right" size={16} color={colors.chevron} strokeWidth={2.2} />
         </Pressable>

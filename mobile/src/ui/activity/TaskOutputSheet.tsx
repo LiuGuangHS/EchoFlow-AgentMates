@@ -2,6 +2,7 @@ import { useCallback } from 'react'
 import { ScrollView, View, useWindowDimensions } from 'react-native'
 import type { ApiClient } from '../../core/client'
 import { normalizeHistory } from '../../core/chat'
+import { phoneId } from '../../core/localRuntime'
 import {
   loadTaskOutput,
   shellOutputText,
@@ -82,7 +83,7 @@ function OutputBody({
   const output = useFocusedResource(
     useCallback(
       (signal: AbortSignal) => {
-        if (!client) throw new Error('正在连接电脑')
+        if (!client) throw new Error('正在连接设备')
         return loadTaskOutput(
           client,
           sessionId,
@@ -92,10 +93,12 @@ function OutputBody({
       },
       [client, sessionId, taskId, taskType, toolUseId, status, result, summary]
     ),
-    status === 'running' ? 3000 : 0
+    client && status === 'running' ? 3000 : 0
   )
   const value = output.value
-  const text = outputText(value)
+  const text = client?.host.id === phoneId && value?.kind === 'shell' && value.output.state === 'missing'
+    ? '本机任务日志暂未生成或已被清理。'
+    : outputText(value)
   const truncated = value && value.kind !== 'notice' && value.output.truncated
   return (
     <View style={{ gap: 12 }}>
@@ -116,7 +119,7 @@ function OutputBody({
         <Callout tone="info">
           {value.kind === 'shell'
             ? '日志较长，当前显示最后 64 KiB；运行中每 3 秒刷新。'
-            : '输出较长，当前显示电脑返回的片段。'}
+            : '输出较长，当前仅显示部分内容。'}
         </Callout>
       ) : null}
       <Button

@@ -8,12 +8,26 @@ import {
 
 const lan = { auth: 'lan' } as const
 const remote = { auth: 'remote' } as const
+const phone = { auth: 'lan', id: '@phone' } as const
 const now = Date.parse('2026-10-28T12:00:00Z')
 const day = 86400000
 const joined = (view: ReturnType<typeof computerCardView>) =>
   view.text.map((part) => part.text).join('')
 
 describe('在线', () => {
+  test('本机显示实际模型和设置入口，断线时由首页负责重连', () => {
+    const view = computerCardView({ link: 'online', host: phone, now, model: 'custom-chat' })
+    expect(joined(view)).toBe('运行中 · custom-chat')
+    expect(computerCardLabel('本机设置', view, phone.id)).not.toContain('电脑')
+    expect(joined(computerCardView({ link: 'online', host: phone, now, model: '未配置' }))).toContain('模型未配置')
+    for (const link of ['offline', 'unauthorized'] as const) {
+      const disconnected = computerCardView({ link, host: phone, now })
+      expect(disconnected.trailing).toBe('chevron')
+      expect(disconnected.detail).toBeUndefined()
+      expect(joined(disconnected)).toContain('已断开')
+    }
+  })
+
   test('局域网：在线 · 局域网 · 新任务用 模型', () => {
     const view = computerCardView({ link: 'online', host: lan, now, model: 'Sonnet 5.5' })
     expect(joined(view)).toBe('在线 · 局域网 · 新任务用 Sonnet 5.5')

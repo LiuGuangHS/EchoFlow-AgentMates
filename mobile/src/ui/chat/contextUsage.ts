@@ -281,9 +281,9 @@ export function contextSummary(input: {
     menuLabel: percentLabel ? `上下文${approximate ? '约 ' : ' '}${percentLabel}` : '上下文用量',
     notice:
       tone === 'full'
-        ? `上下文几乎已满（${percentLabel}），电脑会自动压缩较早的对话。`
+        ? `上下文几乎已满（${percentLabel}），会自动压缩较早的对话。`
         : tone === 'warn'
-          ? `上下文已用 ${percentLabel}，接近上限时电脑会自动压缩较早的对话。`
+          ? `上下文已用 ${percentLabel}，接近上限时会自动压缩较早的对话。`
           : undefined,
   }
 }

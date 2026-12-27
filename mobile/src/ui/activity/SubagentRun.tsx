@@ -141,7 +141,7 @@ export function SubagentRun({
   const resource = useFocusedResource<Loaded>(
     useCallback(
       async (signal: AbortSignal) => {
-        if (!client) throw new Error('正在连接电脑')
+        if (!client) throw new Error('正在连接设备')
         const source = { client, sessionId, toolUseId, taskId, agentId }
         if (agentId) return { ...source, output: await loadWorkflowAgent(client, sessionId, agentId, signal) }
         if (!toolUseId) throw new Error('子 Agent 标识无效')
@@ -157,7 +157,7 @@ export function SubagentRun({
       },
       [client, sessionId, taskId, toolUseId, agentId]
     ),
-    running ? REFRESH_MS : 0
+    client && running ? REFRESH_MS : 0
   )
   const result = resource.value?.client === client && resource.value.sessionId === sessionId &&
     resource.value.taskId === taskId && resource.value.toolUseId === toolUseId &&
@@ -209,7 +209,7 @@ export function SubagentRun({
     stopTimer.current = setTimeout(() => {
       stopTimer.current = null
       setStopping(false)
-      setStopError('电脑没有回应停止请求，稍后刷新看看状态。')
+      setStopError('停止请求尚未收到回应，请稍后刷新查看状态。')
     }, STOP_TIMEOUT_MS)
     void resource.refresh()
   }
@@ -294,7 +294,7 @@ export function SubagentRun({
           }
           ListFooterComponent={
             <View style={{ gap: 8 }}>
-              {view.truncated ? <Footnote>记录较长，这里显示电脑返回的最近一段。</Footnote> : null}
+              {view.truncated ? <Footnote>记录较长，这里只显示最近一段。</Footnote> : null}
               {live && view.current ? <StatusCaption step={view.current} /> : null}
             </View>
           }

@@ -6,10 +6,11 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     mock.module('react-native', () => ({ View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl' }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     mock.module('./src/ui/kit', () => ({
-      ScreenView: 'ScreenView', EmptyState: 'EmptyState', InlineError: 'InlineError', Loading: 'Loading', useColors: () => ({}),
+      Button: 'Button', Group: 'Group', ListRow: 'ListRow', ScreenView: 'ScreenView', EmptyState: 'EmptyState', InlineError: 'InlineError', Loading: 'Loading', useColors: () => ({}),
       Sheet: 'Sheet', TextButton: 'TextButton', Card: 'Card', Mono: 'Mono', Icon: 'Icon', Spinner: 'Spinner', Callout: 'Callout',
     }))
     stub('./src/ui/Logo', 'Logo')
+    stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
     stub('./src/ui/home/Welcome', 'Welcome')
@@ -33,7 +34,7 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     let fresh = true
     mock.module('./src/state/AppContext', () => ({ useApp: () => ({ ready: true }), useConnection: () => ({ host: client.host, client }) }))
     mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({ snapshot, fresh, refresh() {} }) }))
-    const { default: Home } = require('./src/app/index')
+    const { Dashboard: Home } = require('./src/ui/home/Dashboard')
     const { GitSheet } = require('./src/ui/chat/ChatDetails')
     const page = screen(Home)
     const head = { state: 'ok', branch: 'topic', headSha: 'b'.repeat(40), revision: 'c'.repeat(64), repository: 'org/repo' }

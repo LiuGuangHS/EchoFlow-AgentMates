@@ -559,7 +559,10 @@ export class SessionTransport {
       if (!this.#valid(generation) || controller.signal.aborted) return
       if (this.#isUnauthorized(error)) this.#requirePairing()
       else {
-        this.#report(error)
+        // This read precedes the socket and all writes. A successful retry supersedes it.
+        this.#report(error instanceof ApiError && error.status >= 500
+          ? new ApiError('暂时无法读取会话历史，正在重试。', error.status, 'HISTORY_UNAVAILABLE')
+          : error)
         this.#disconnect()
       }
     } finally {
