@@ -234,12 +234,167 @@ describe('adapterStore scan-to-bind flows', () => {
 
   beforeEach(() => {
     vi.resetModules()
-    vi.clearAllMocks()
+    for (const method of Object.values(adaptersApi)) method.mockReset()
     vi.doMock('../api/adapters', () => ({ adaptersApi }))
     vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
     Reflect.deleteProperty(window, 'desktopHost')
     Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
     Reflect.deleteProperty(window, '__TAURI__')
+  })
+
+  function installDesktop() {
+    const restartSidecar = vi.fn().mockResolvedValue(undefined)
+    window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true, adapters: { restartSidecar } }
+    return restartSidecar
+  }
+
+  it.each([
+    ['pollFeishuRegistration', 'unbindFeishuApp', 'unbindFeishu', { status: 'success', config: { feishu: { appId: 'old' } } }, { status: 'not_started' }],
+    ['pollWecomLogin', 'unbindWecomBot', 'unbindWecom', { wecom: { botId: 'old' } }, { connected: false, status: 'not_started' }],
+    ['pollWhatsAppLogin', 'unbindWhatsAppAccount', 'unbindWhatsApp', { whatsapp: { accountJid: 'old' } }, { connected: false, status: 'expired' }],
+  ] as const)('ignores a late %s success after unbind', async (poll, unbind, apiCall, success, inactive) => {
+    const restart = installDesktop()
+    const late = deferred<typeof success>()
+    adaptersApi[poll].mockReturnValueOnce(late.promise)
+    const cleared = { defaultProjectDir: '/keep' }
+    adaptersApi[apiCall].mockResolvedValueOnce(cleared)
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+
+    const pending = store[poll]('old')
+    await store[unbind]()
+    late.resolve(success)
+    expect(await pending).toEqual(inactive)
+    expect(await store[poll]('old')).toEqual(inactive)
+    expect(adaptersApi[poll]).toHaveBeenCalledTimes(1)
+    expect(useAdapterStore.getState().config).toEqual(cleared)
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a replacement Feishu scan when the old one is cancelled and resolves late', async () => {
+    const restart = installDesktop()
+    const old = deferred<unknown>()
+    adaptersApi.pollFeishuRegistration.mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ status: 'success', config: { feishu: { appId: 'new' } } })
+    adaptersApi.beginFeishuRegistration.mockResolvedValueOnce({ sessionKey: 'new' })
+    adaptersApi.cancelFeishuRegistration.mockResolvedValueOnce(undefined)
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+    const pending = store.pollFeishuRegistration('old')
+    const next = await store.beginFeishuRegistration()
+    await store.cancelFeishuRegistration('old')
+    expect(await store.pollFeishuRegistration(next.sessionKey)).toEqual({ status: 'success' })
+    old.resolve({ status: 'success', config: { feishu: { appId: 'old' } } })
+    expect(await pending).toEqual({ status: 'not_started' })
+    expect(useAdapterStore.getState().config.feishu?.appId).toBe('new')
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps parallel bindings and ignores stale unrelated fields in full snapshots', async () => {
+    const restart = installDesktop()
+    const late = deferred<unknown>()
+    adaptersApi.pollWecomLogin.mockReturnValueOnce(late.promise)
+    adaptersApi.pollFeishuRegistration.mockResolvedValueOnce({
+      status: 'success', config: { feishu: { appId: 'new' }, defaultProjectDir: '/old' },
+    })
+    adaptersApi.unbindWhatsApp.mockResolvedValueOnce({ whatsapp: { pairedUsers: [] } })
+    const { useAdapterStore } = await import('./adapterStore')
+    useAdapterStore.setState({ config: { defaultProjectDir: '/keep', whatsapp: { accountJid: 'old' } } })
+    const store = useAdapterStore.getState()
+    const pending = store.pollWecomLogin('wecom')
+    await store.unbindWhatsAppAccount()
+    expect(await store.pollFeishuRegistration('feishu')).toEqual({ status: 'success' })
+    late.resolve({ wecom: { botId: 'new' }, feishu: { appId: 'old' }, whatsapp: { accountJid: 'old' } })
+    expect(await pending).toEqual({ connected: true })
+    expect(useAdapterStore.getState().config).toEqual({
+      defaultProjectDir: '/keep', whatsapp: { pairedUsers: [] }, feishu: { appId: 'new' }, wecom: { botId: 'new' },
+    })
+    expect(restart).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps a new WhatsApp binding when unbind finishes late and discards the old QR rotation', async () => {
+    const restart = installDesktop()
+    const old = deferred<unknown>()
+    const cleared = deferred<unknown>()
+    adaptersApi.unbindWhatsApp.mockReturnValueOnce(cleared.promise)
+    adaptersApi.startWhatsAppLogin.mockResolvedValueOnce({ sessionKey: 'new' })
+    adaptersApi.pollWhatsAppLogin.mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ connected: false, status: 'waiting', qrDataUrl: 'current' })
+      .mockResolvedValueOnce({ whatsapp: { accountJid: 'new' } })
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+    const pending = store.pollWhatsAppLogin('old')
+    const unbind = store.unbindWhatsAppAccount()
+    old.resolve({ connected: false, status: 'waiting', qrDataUrl: 'old' })
+    expect(await pending).toEqual({ connected: false, status: 'expired' })
+    const next = await store.startWhatsAppLogin()
+    expect(await store.pollWhatsAppLogin(next.sessionKey)).toMatchObject({ qrDataUrl: 'current' })
+    expect(await store.pollWhatsAppLogin(next.sessionKey)).toEqual({ connected: true })
+    cleared.resolve({ whatsapp: { pairedUsers: [] } })
+    await unbind
+    expect(useAdapterStore.getState().config.whatsapp?.accountJid).toBe('new')
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it('revokes a pending WeCom start before unbind resolves and accepts a fresh scan', async () => {
+    const restart = installDesktop()
+    const old = deferred<unknown>()
+    const cleared = deferred<unknown>()
+    adaptersApi.startWecomLogin.mockReturnValueOnce(old.promise).mockResolvedValueOnce({ sessionKey: 'new' })
+    adaptersApi.unbindWecom.mockReturnValueOnce(cleared.promise)
+    adaptersApi.pollWecomLogin.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ wecom: { botId: 'new' } })
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+    const start = store.startWecomLogin()
+    const unbind = store.unbindWecomBot()
+    old.resolve({ sessionKey: 'old', qrDataUrl: 'obsolete' })
+    const obsolete = await start.catch(error => error)
+    cleared.resolve({})
+    await unbind
+    expect(obsolete).toMatchObject({ name: 'AbortError' })
+    const next = await store.startWecomLogin()
+    expect(await store.pollWecomLogin('old')).toEqual({ connected: false, status: 'not_started' })
+    await expect(store.pollWecomLogin(next.sessionKey)).rejects.toThrow('offline')
+    expect(await store.pollWecomLogin(next.sessionKey)).toEqual({ connected: true })
+    expect(useAdapterStore.getState().config.wecom?.botId).toBe('new')
+    expect(restart).toHaveBeenCalledTimes(2)
+  })
+
+  it('revokes the current Feishu poll locally even if cancellation fails', async () => {
+    const restart = installDesktop()
+    const late = deferred<unknown>()
+    adaptersApi.pollFeishuRegistration.mockReturnValueOnce(late.promise)
+    adaptersApi.cancelFeishuRegistration.mockRejectedValueOnce(new Error('offline'))
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+    const poll = store.pollFeishuRegistration('old')
+    await store.cancelFeishuRegistration('old')
+    late.resolve({ status: 'success', config: { feishu: { appId: 'old' } } })
+    expect(await poll).toEqual({ status: 'not_started' })
+    expect(useAdapterStore.getState().config).toEqual({})
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('keeps the unbind restart warning when a previous restart finishes later', async () => {
+    const slow = deferred<void>()
+    const restart = installDesktop()
+    restart.mockReturnValueOnce(slow.promise).mockRejectedValueOnce(new Error('unbind restart failed'))
+    adaptersApi.pollWhatsAppLogin.mockResolvedValueOnce({ whatsapp: { accountJid: 'old' } })
+    adaptersApi.unbindWhatsApp.mockResolvedValueOnce({})
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { useAdapterStore } = await import('./adapterStore')
+      const store = useAdapterStore.getState()
+      await store.pollWhatsAppLogin('old')
+      await store.unbindWhatsAppAccount()
+      slow.resolve()
+      await slow.promise
+      await Promise.resolve()
+      expect(useAdapterStore.getState().restartWarning).toBe('unbind restart failed')
+      expect(useAdapterStore.getState().config).toEqual({})
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('adopts the config a successful Feishu registration returns', async () => {

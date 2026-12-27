@@ -8,6 +8,7 @@ import type {
   QrLoginPoll,
   QrLoginStart,
   SlackManifestInfo,
+  WhatsAppLoginPoll,
 } from '../api/adapters'
 import { getDesktopHost } from '../lib/desktopHost'
 
@@ -62,6 +63,86 @@ type QrPollOutcome = {
   message?: string
   qrDataUrl?: string
 }
+
+function whatsAppConfig(result: WhatsAppLoginPoll): AdapterFileConfig | undefined {
+  if ('connected' in result && result.connected === false) return
+  if ('whatsapp' in result || 'wechat' in result || 'telegram' in result || 'feishu' in result || 'dingtalk' in result) {
+    return result
+  }
+}
+
+function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp') {
+  // An initial poll may resume an existing session. Once revoked, only start can reopen it.
+  let attempt: { sessionKey?: string } | undefined
+  let revision = 0
+
+  async function apply(config: AdapterFileConfig): Promise<void> {
+    const version = ++configRequestVersion
+    const { config: current, hasLoaded } = useAdapterStore.getState()
+    // A full response can predate another platform's bind or unbind.
+    if (hasLoaded || Object.keys(current).length) {
+      config = { ...current, [platform]: config[platform] }
+      if (!config[platform]) delete config[platform]
+    }
+    useAdapterStore.setState({ config, isLoading: false, hasLoaded: true, error: null })
+    const restartWarning = await notifyDesktopRestartAdapters()
+    if (version === configRequestVersion) useAdapterStore.setState({ restartWarning })
+  }
+
+  return {
+    async start<T extends { sessionKey: string }>(request: () => Promise<T>): Promise<T> {
+      const pending = {}
+      attempt = pending
+      const result = await request().catch(error => {
+        if (attempt === pending) throw error
+      })
+      if (!result || attempt !== pending) throw new DOMException('', 'AbortError')
+      attempt = { sessionKey: result.sessionKey }
+      return result
+    },
+
+    cancel(sessionKey: string) {
+      if (attempt?.sessionKey === sessionKey) attempt = {}
+    },
+
+    async poll<T>(
+      sessionKey: string,
+      request: (key: string) => Promise<T>,
+      savedConfig: (result: T) => AdapterFileConfig | undefined,
+    ): Promise<T | undefined> {
+      attempt ??= { sessionKey }
+      if (attempt.sessionKey !== sessionKey) return
+      const current = attempt
+      let result: T
+      try {
+        result = await request(sessionKey)
+      } catch (error) {
+        if (attempt !== current) return
+        throw error
+      }
+      if (attempt !== current) return
+      const config = savedConfig(result)
+      if (config) {
+        attempt = {}
+        revision += 1
+        void apply(config)
+      }
+      return result
+    },
+
+    async unbind(request: () => Promise<AdapterFileConfig>): Promise<void> {
+      attempt = {}
+      const version = ++revision
+      configRequestVersion += 1
+      const config = await request()
+      if (version === revision) await apply(config)
+    },
+  }
+}
+
+const feishuBinding = createQrBinding('feishu')
+const wecomBinding = createQrBinding('wecom')
+const whatsappBinding = createQrBinding('whatsapp')
 
 function generateCode(): string {
   const maxValid = Math.floor(256 / SAFE_ALPHABET.length) * SAFE_ALPHABET.length
@@ -191,27 +272,15 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     return { connected: false }
   },
 
-  startWhatsAppLogin: async () => {
-    return adaptersApi.startWhatsAppLogin()
-  },
+  startWhatsAppLogin: () => whatsappBinding.start(adaptersApi.startWhatsAppLogin),
 
   pollWhatsAppLogin: async (sessionKey) => {
-    const result = await adaptersApi.pollWhatsAppLogin(sessionKey)
+    const result = await whatsappBinding.poll(sessionKey, adaptersApi.pollWhatsAppLogin, whatsAppConfig)
+    if (!result) return { connected: false, status: 'expired' }
     if ('connected' in result && result.connected === false) {
-      return {
-        connected: false,
-        status: result.status,
-        message: result.message,
-        qrDataUrl: result.qrDataUrl,
-      }
+      return { connected: false, status: result.status, message: result.message, qrDataUrl: result.qrDataUrl }
     }
-    if ('whatsapp' in result || 'wechat' in result || 'telegram' in result || 'feishu' in result || 'dingtalk' in result) {
-      configRequestVersion += 1
-      set({ config: result })
-      void notifyDesktopRestartAdapters().then((restartWarning) => set({ restartWarning }))
-      return { connected: true }
-    }
-    return { connected: false }
+    return { connected: Boolean(whatsAppConfig(result)) }
   },
 
   beginDingtalkRegistration: () => adaptersApi.beginDingtalkRegistration(),
@@ -240,47 +309,33 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     set({ restartWarning: await notifyDesktopRestartAdapters() })
   },
 
-  unbindWhatsAppAccount: async () => {
-    configRequestVersion += 1
-    const config = await adaptersApi.unbindWhatsApp()
-    set({ config })
-    set({ restartWarning: await notifyDesktopRestartAdapters() })
-  },
+  unbindWhatsAppAccount: () => whatsappBinding.unbind(adaptersApi.unbindWhatsApp),
 
-  beginFeishuRegistration: () => adaptersApi.beginFeishuRegistration(),
+  beginFeishuRegistration: () => feishuBinding.start(adaptersApi.beginFeishuRegistration),
 
   pollFeishuRegistration: async (sessionKey) => {
-    const result = await adaptersApi.pollFeishuRegistration(sessionKey)
-    if (result.status === 'success') {
-      configRequestVersion += 1
-      set({ config: result.config })
-      void notifyDesktopRestartAdapters().then((restartWarning) => set({ restartWarning }))
-      return { status: 'success' }
-    }
-    return result
+    const result = await feishuBinding.poll(sessionKey, adaptersApi.pollFeishuRegistration, result =>
+      result.status === 'success' ? result.config : undefined,
+    )
+    if (!result) return { status: 'not_started' }
+    return result.status === 'success' ? { status: 'success' } : result
   },
 
   cancelFeishuRegistration: async (sessionKey) => {
+    feishuBinding.cancel(sessionKey)
     await adaptersApi.cancelFeishuRegistration(sessionKey).catch(() => {})
   },
 
-  unbindFeishuApp: async () => {
-    configRequestVersion += 1
-    const config = await adaptersApi.unbindFeishu()
-    set({ config })
-    set({ restartWarning: await notifyDesktopRestartAdapters() })
-  },
+  unbindFeishuApp: () => feishuBinding.unbind(adaptersApi.unbindFeishu),
 
-  startWecomLogin: () => adaptersApi.startWecomLogin(),
+  startWecomLogin: () => wecomBinding.start(adaptersApi.startWecomLogin),
 
   pollWecomLogin: async (sessionKey) => {
-    const result = await adaptersApi.pollWecomLogin(sessionKey)
-    if (isBoundConfig(result)) {
-      configRequestVersion += 1
-      set({ config: result })
-      void notifyDesktopRestartAdapters().then((restartWarning) => set({ restartWarning }))
-      return { connected: true }
-    }
+    const result = await wecomBinding.poll(sessionKey, adaptersApi.pollWecomLogin, result =>
+      isBoundConfig(result) ? result : undefined,
+    )
+    if (!result) return { connected: false, status: 'not_started' }
+    if (isBoundConfig(result)) return { connected: true }
     // No `qrDataUrl` here, unlike QQ: the WeCom console does not rotate a code,
     // it expires and the user clicks rescan. If that ever changes, forward it
     // the way `pollQqLogin` does — the shared `QrLoginPoll` type already allows
@@ -288,12 +343,7 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     return { connected: false, status: result.status, message: result.message }
   },
 
-  unbindWecomBot: async () => {
-    configRequestVersion += 1
-    const config = await adaptersApi.unbindWecom()
-    set({ config })
-    set({ restartWarning: await notifyDesktopRestartAdapters() })
-  },
+  unbindWecomBot: () => wecomBinding.unbind(adaptersApi.unbindWecom),
 
   startQqLogin: () => adaptersApi.startQqLogin(),
 
