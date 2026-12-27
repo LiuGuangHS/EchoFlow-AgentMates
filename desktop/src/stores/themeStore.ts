@@ -89,6 +89,7 @@ export function createThemeStore() {
     let active: Binding | undefined
     let loadNumber = 0
     let fileNumber = 0
+    let editNumber = 0
     let studioDraft: ThemeManifest | undefined
 
     function current(binding: Binding) {
@@ -104,6 +105,7 @@ export function createThemeStore() {
     }
 
     function begin(draft: ThemeManifest, targetId?: string) {
+      editNumber++
       set({ ...closedEditor, draft, targetId, editRevision: get().snapshot?.revision, preview: true, error: null })
     }
 
@@ -115,17 +117,20 @@ export function createThemeStore() {
 
     async function update(mutation: ThemeMutation) {
       const binding = active
+      const edit = editNumber
       const { draft, saving } = get()
       if (!binding || !current(binding) || saving) return false
       set({ saving: true, error: null })
       try {
         const snapshot = await themesApi.update(mutation, binding.controller.signal)
         if (!current(binding) || snapshot.revision < (get().snapshot?.revision ?? 0)) return false
-        set({ snapshot })
-        if (get().draft === draft) {
-          if (mutation.action === 'save') set(closedEditor)
-          if (mutation.action === 'apply') set({ preview: false })
-        }
+        const saved = mutation.action === 'save' && edit === editNumber
+        const sameDraft = get().draft === draft
+        if (saved && sameDraft) set({ snapshot, ...closedEditor })
+        else if (saved && mutation.targetId && mutation.targetId === get().targetId) {
+          set({ snapshot, editRevision: snapshot.revision })
+        } else if (mutation.action === 'apply' && sameDraft) set({ snapshot, preview: false })
+        else set({ snapshot })
         // Only publish a revision hint. Drafts, images and credentials stay
         // off the channel, and a refresh is never sent back to its origin.
         try {

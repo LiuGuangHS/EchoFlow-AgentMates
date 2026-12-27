@@ -222,6 +222,36 @@ describe('theme store connection lifetime', () => {
     expect(read().draft?.name).toBe('Third')
   })
 
+  it('keeps a newer cross-window revision when a local save returns late', async () => {
+    await start()
+    read().edit('ocean')
+    const write = deferred<ThemeSnapshot>()
+    vi.mocked(api.post).mockReturnValueOnce(write.promise)
+    const pending = read().save(true)
+    read().patch({ name: 'Later edit' })
+    vi.mocked(api.get).mockResolvedValueOnce(snapshot(10, 'Other window'))
+    await read().refresh()
+    write.resolve(snapshot(9))
+    expect(await pending).toBe(false)
+    expect(read().snapshot).toEqual(snapshot(10, 'Other window'))
+    expect(read().draft?.name).toBe('Later edit')
+    expect(read().editRevision).toBe(8)
+  })
+
+  it('keeps the original edit revision when the same theme is reopened during a save', async () => {
+    await start()
+    read().edit('ocean')
+    read().patch({ name: 'Saving' })
+    const pending = read().save(false)
+    read().cancel()
+    read().edit('ocean')
+    read().patch({ name: 'Reopened' })
+    await pending
+    expect(read().draft?.name).toBe('Reopened')
+    expect(read().editRevision).toBe(8)
+    expect(read().snapshot?.revision).toBe(9)
+  })
+
   it('protects input while saving and rejects bad imports or low contrast before applying', async () => {
     await start()
     read().edit('ocean')

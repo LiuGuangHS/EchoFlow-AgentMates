@@ -187,6 +187,30 @@ describe('theme settings with the desktop runtime', () => {
     expect(api.post).not.toHaveBeenCalled()
   })
 
+  it('can save edits made during a pending save of the same theme', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce(saved)
+    let finish!: (snapshot: ThemeSnapshot) => void
+    vi.mocked(api.post).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    render(page())
+    fireEvent.click(await screen.findByRole('button', { name: 'settings.memory.edit' }))
+    const name = screen.getByLabelText('settings.mcp.form.name')
+    fireEvent.change(name, { target: { value: 'First edit' } })
+    click('common.save')
+    fireEvent.change(name, { target: { value: 'Later edit' } })
+    const first = { ...saved.themes[0]!, manifest: { ...manifest, name: 'First edit' } }
+    await act(async () => finish({ ...saved, revision: 2, themes: [first] }))
+    expect(name).toHaveValue('Later edit')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(button('settings.themes.saveApply')).toBeEnabled()
+    const second = { ...first, manifest: { ...manifest, name: 'Later edit' } }
+    vi.mocked(api.post).mockResolvedValueOnce({ ...saved, revision: 3, themes: [second] })
+    click('settings.themes.saveApply')
+    await screen.findByText('Later edit')
+    expect(api.post).toHaveBeenLastCalledWith('/api/themes/save', expect.objectContaining({
+      targetId: 'ocean', expectedRevision: 2, apply: true, theme: expect.objectContaining({ name: 'Later edit' }),
+    }), expect.anything())
+  })
+
   it('keeps the last selection on low contrast, then saves through the API and confirms deletion', async () => {
     render(page())
     fireEvent.click(await screen.findByRole('button', { name: 'settings.themes.new' }))
