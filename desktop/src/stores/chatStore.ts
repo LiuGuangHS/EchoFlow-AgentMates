@@ -6832,6 +6832,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             messages: newMessages,
             ...recoverRuntimeInputs(s, newMessages),
             chatState: reconcilePermissions ? 'permission_pending' : 'idle',
+            // Older sessions can carry just the current request. Keep it locked
+            // until its owner confirms the result, including across an API error.
+            pendingPermissions: s.pendingPermissions ?? getPendingPermissionRecord(s),
+            pendingComputerUsePermissions: s.pendingComputerUsePermissions ?? getPendingComputerUsePermissionRecord(s),
             nativeStopPending: false,
             ...EMPTY_GENERATION,
             activeThinkingId: null,

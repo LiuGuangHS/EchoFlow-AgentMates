@@ -11248,6 +11248,17 @@ describe('chatStore history mapping', () => {
     expect(store.getSession(TEST_SESSION_ID).chatState).toBe('idle')
   })
 
+  it('preserves a legacy single approval and its submission lock after an API error', () => {
+    const pending = { requestId: 'legacy', toolName: 'Read', input: {}, submitting: true }
+    useChatStore.setState({ sessions: {
+      [TEST_SESSION_ID]: { ...makeSession(), pendingPermission: pending, pendingPermissions: undefined },
+    } })
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'error', code: 'API_ERROR', message: 'unrelated' })
+    expect(store.getSession(TEST_SESSION_ID).pendingPermissions).toEqual({ legacy: pending })
+    expect(store.respondToPermission(TEST_SESSION_ID, 'legacy', true)).toBe(false)
+  })
+
   it('locks another window on an uncertain answer even when it did not submit', () => {
     useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
     const store = useChatStore.getState()
