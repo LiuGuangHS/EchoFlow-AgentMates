@@ -391,7 +391,7 @@ export function RecentProjectsPanel({
         activeDescendantId={filteredProjects[selectedIndex] ? `${listboxId}-option-${selectedIndex}` : undefined}
         onNavigate={navigateProjects}
         onKeyDown={(event) => {
-          if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+          if (event.key !== 'Enter') return
           event.preventDefault()
           const candidate = filteredProjects[selectedIndex]
           if (candidate) handleSelect(candidate.realPath)

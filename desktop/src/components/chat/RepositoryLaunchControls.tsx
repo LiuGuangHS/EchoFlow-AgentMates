@@ -221,7 +221,6 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   const pillRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
-  const branchComposingRef = useRef(false)
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
   /** Read after an await to tell whether the directory moved on under us. */
   const latestWorkDirRef = useRef(workDir)
@@ -475,7 +474,6 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }, [menuOpen, view, updateMenuPos])
 
   useEffect(() => {
-    branchComposingRef.current = false
     if (!menuOpen || view !== 'branch') return
     requestAnimationFrame(() => searchRef.current?.focus())
   }, [menuOpen, view])
@@ -659,11 +657,6 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }
 
   const handleBranchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (branchComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) {
-      // Escape cancels the IME candidate before it can dismiss the menu or sheet.
-      if (event.key === 'Escape') event.stopPropagation()
-      return
-    }
     if (event.key === 'ArrowDown') {
       event.preventDefault()
       setSelectedIndex((prev) => Math.min(prev + 1, Math.max(filteredBranches.length - 1, 0)))
@@ -918,9 +911,6 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       clearLabel={t('common.clearSearch')}
       value={branchFilter}
       onChange={setBranchFilter}
-      onCompositionStart={() => { branchComposingRef.current = true }}
-      onCompositionEnd={() => { branchComposingRef.current = false }}
-      onBlur={() => { branchComposingRef.current = false }}
       onKeyDown={handleBranchKeyDown}
       aria-autocomplete="list"
       controlsId={listboxId}

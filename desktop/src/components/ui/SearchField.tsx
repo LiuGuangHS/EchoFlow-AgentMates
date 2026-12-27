@@ -71,6 +71,9 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
   containerClassName,
   onNavigate,
   onKeyDown,
+  onCompositionStart,
+  onCompositionEnd,
+  onBlur,
   controlsId,
   activeDescendantId,
   disabled,
@@ -79,6 +82,11 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
   ...props
 }: SearchFieldProps, ref) {
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.currentTarget.dataset.imeComposing || event.nativeEvent.isComposing || event.keyCode === 229) {
+      // The IME owns candidate selection, including Escape inside a menu.
+      if (['Escape', 'Enter', 'ArrowUp', 'ArrowDown'].includes(event.key)) event.stopPropagation()
+      return
+    }
     if (onNavigate && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
       onNavigate(event.key === 'ArrowDown' ? 'down' : 'up')
@@ -116,6 +124,19 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
             role={controlsId ? 'combobox' : undefined}
             aria-expanded={controlsId ? true : undefined}
             onChange={(event) => onChange(event.target.value)}
+            onCompositionStart={event => {
+              // A parent picker can handle Escape in capture, before this field sees the key.
+              event.currentTarget.dataset.imeComposing = 'true'
+              onCompositionStart?.(event)
+            }}
+            onCompositionEnd={event => {
+              delete event.currentTarget.dataset.imeComposing
+              onCompositionEnd?.(event)
+            }}
+            onBlur={event => {
+              delete event.currentTarget.dataset.imeComposing
+              onBlur?.(event)
+            }}
             onKeyDown={handleKeyDown}
             className={cx(
               FIELD_SURFACE_CLASSES,
