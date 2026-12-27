@@ -240,6 +240,7 @@ export async function getWechatUpdates(params: {
   getUpdatesBuf?: string
   timeoutMs?: number
   signal?: AbortSignal
+  onTimeout?: () => void
 }): Promise<WechatGetUpdatesResp> {
   try {
     const rawText = await apiPostFetch({
@@ -258,6 +259,7 @@ export async function getWechatUpdates(params: {
   } catch (err) {
     params.signal?.throwIfAborted()
     if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+      params.onTimeout?.()
       return { ret: 0, msgs: [], get_updates_buf: params.getUpdatesBuf }
     }
     throw err
@@ -275,6 +277,7 @@ export function createWechatClientId(): string {
 }
 
 type SendOptions = {
+  signal?: AbortSignal
   baseUrl: string
   token: string
   to: string
@@ -308,6 +311,7 @@ export async function sendWechatItem(params: SendOptions & { item: WechatMessage
     token: params.token,
     timeoutMs: params.timeoutMs ?? API_TIMEOUT_MS,
     label: 'wechatSendMessage',
+    signal: params.signal,
   })
   assertWechatApiOk(rawText, 'wechatSendMessage')
 }
@@ -324,7 +328,7 @@ export function wechatCdnUrl(value: string): string {
 
 /** Stage bytes once. A rejected message can then reuse the same handle for context fallback. */
 export async function uploadWechatItem(
-  options: Pick<SendOptions, 'baseUrl' | 'token' | 'to'>,
+  options: Pick<SendOptions, 'baseUrl' | 'token' | 'to' | 'signal'> & { onUpload?: () => void },
   kind: 'image' | 'file' | 'video',
   name: string,
   bytes: Buffer,
@@ -339,6 +343,7 @@ export async function uploadWechatItem(
     endpoint: 'ilink/bot/getuploadurl',
     token: options.token,
     label: 'wechatGetUploadUrl',
+    signal: options.signal,
     timeoutMs: API_TIMEOUT_MS,
     body: JSON.stringify({
       filekey: fileKey,
@@ -362,14 +367,16 @@ export async function uploadWechatItem(
     throw Error('Missing WeChat upload ticket')
   }
   const handle = await withDeadline('WeChat upload', async signal => {
-    const response = await fetch(wechatCdnUrl(ticket.upload_full_url || url.toString()), {
+    const destination = wechatCdnUrl(ticket.upload_full_url || url.toString())
+    options.onUpload?.()
+    const response = await fetch(destination, {
       method: 'POST', body: encrypted, signal, redirect: 'error', headers: { 'Content-Type': 'application/octet-stream' },
     })
     void response.body?.cancel().catch(() => {})
     const value = response.headers.get('x-encrypted-param')?.trim()
     if (!response.ok || !value) throw Error('Missing WeChat upload receipt')
     return value
-  })
+  }, { signal: options.signal })
   const media = { encrypt_query_param: handle, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 }
   if (kind === 'image') return { type: 2, image_item: { media, mid_size: encrypted.length } }
   if (kind === 'video') return { type: 5, video_item: { media, video_size: encrypted.length, video_md5: md5 } }

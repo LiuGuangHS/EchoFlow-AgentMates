@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { REMOTE_IM_PROTOCOL } from './remoteHostProtocol.js'
+import { parseWechatStatus, REMOTE_IM_PROTOCOL, type WechatChannelStatus } from './remoteHostProtocol.js'
 
 type Peer = Pick<NodeJS.Process, 'on' | 'off' | 'connected' | 'send'>
 
 /** Only the server child's inherited descriptor reaches the desktop adapter owner. */
-export function remoteImRequest(action: 'status' | 'restart', signal: AbortSignal, peer: Peer = process) {
-  return new Promise<{ running: string[] }>((resolve, reject) => {
+export function remoteImRequest(action: 'status' | 'restart' | 'wechat-status', signal: AbortSignal, peer: Peer = process) {
+  return new Promise<{ running: string[]; wechat?: WechatChannelStatus }>((resolve, reject) => {
     signal.throwIfAborted()
     if (!peer.connected || !peer.send) throw new Error('IM host unavailable')
     const id = randomUUID()
@@ -25,7 +25,7 @@ export function remoteImRequest(action: 'status' | 'restart', signal: AbortSigna
       if (reply?.protocol !== REMOTE_IM_PROTOCOL || reply.id !== id) return
       if (!Array.isArray(reply.running) || !reply.running.every(item => typeof item === 'string' && /^[a-z]{1,20}$/.test(item))) return fail()
       release()
-      resolve({ running: reply.running })
+      resolve({ running: reply.running, ...(action === 'wechat-status' && { wechat: parseWechatStatus(reply.wechat) }) })
     }
     peer.on('message', receive)
     peer.on('disconnect', fail)

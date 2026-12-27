@@ -3,12 +3,14 @@ import { create } from 'zustand'
 type WorkbenchPreferences = {
   sidebarPosition: 'left' | 'right'
   activityDisplay: 'compact' | 'detailed'
+  fileLinkAction: 'auto' | 'preview' | 'system'
   completionSound: boolean
 }
 
 const keys = {
   sidebarPosition: 'echoflow-sidebar-position',
   activityDisplay: 'echoflow-activity-display',
+  fileLinkAction: 'echoflow-file-link-action',
   completionSound: 'echoflow-completion-sound',
 }
 
@@ -21,7 +23,9 @@ function read(key: keyof WorkbenchPreferences) {
 }
 
 function load(): WorkbenchPreferences {
+  const fileLinkAction = read('fileLinkAction')
   return {
+    fileLinkAction: fileLinkAction === 'preview' || fileLinkAction === 'system' ? fileLinkAction : 'auto',
     sidebarPosition: read('sidebarPosition') === 'right' ? 'right' : 'left',
     activityDisplay: read('activityDisplay') === 'detailed' ? 'detailed' : 'compact',
     completionSound: read('completionSound') === 'true',

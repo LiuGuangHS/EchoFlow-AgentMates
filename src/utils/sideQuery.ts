@@ -17,7 +17,7 @@ import {
 } from '../constants/system.js'
 import { logEvent } from '../services/analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../services/analytics/metadata.js'
-import { getAPIMetadata } from '../services/api/claude.js'
+import { getAPIMetadata, getAPIRequestIdentity } from '../services/api/claude.js'
 import { getAnthropicClient } from '../services/api/client.js'
 import { normalizeUsage } from '../services/api/emptyUsage.js'
 import { getModelBetas, modelSupportsStructuredOutputs } from './betas.js'
@@ -134,6 +134,7 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     stop_sequences,
   } = opts
 
+  const identity = getAPIRequestIdentity(model)
   const client = await getAnthropicClient({
     maxRetries,
     model,
@@ -226,9 +227,9 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
       ...(stop_sequences && { stop_sequences }),
       ...(thinkingConfig && { thinking: thinkingConfig }),
       ...(betas.length > 0 && { betas }),
-      metadata: getAPIMetadata(),
+      metadata: getAPIMetadata(identity),
     },
-    { signal, headers: getOutputBudgetHeaders({}) },
+    { signal, headers: { ...getOutputBudgetHeaders({}), ...identity.headers } },
   )
 
   const requestId =

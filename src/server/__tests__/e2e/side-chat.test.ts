@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, mkdir, rm, appendFile, readFile, readdir } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, appendFile, readFile, readdir, rename, symlink, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -85,10 +85,12 @@ test('temporary side chat forks a fixed boundary, supports independent multi-tur
     ].join(''))
     const endpoint = `/api/sessions/${parent.sessionId}/side-chats`
     const bound = await api('/api/sessions', { workDir })
-    await sessionService.appendSessionMetadata(bound.sessionId, { workDir, cliRuntimeId: 'installed' })
+    await sessionService.appendSessionMetadata(bound.sessionId, { workDir, cliRuntimeId: 'installed', permissionMode: 'bypassPermissions' })
     const boundInfo = (await sessionService.getSessionLaunchInfo(bound.sessionId))!
     await appendFile(boundInfo.filePath, record(crypto.randomUUID(), null, 'user', 'bound context', 0, false, bound.sessionId))
     const boundSide = await api(`/api/sessions/${bound.sessionId}/side-chats`, {})
+    expect(boundSide.permissionMode).toBe('default')
+    expect((await sessionService.getSessionLaunchInfo(bound.sessionId))?.permissionMode).toBe('bypassPermissions')
     expect((await sessionService.getSessionLaunchInfo(boundSide.sessionId))?.executionBinding).toMatchObject({
       installationId: 'installed', nativeSessionId: boundSide.sessionId.slice(5),
     })
@@ -148,9 +150,13 @@ test('temporary side chat forks a fixed boundary, supports independent multi-tur
     expect(conversationService.hasSession(side.sessionId)).toBe(true)
     child.socket.close()
     const reconnected = await connect(side.sessionId)
+    expect(await api(`${endpoint}/${side.sessionId}`)).toEqual({ sessionId: side.sessionId })
+    reconnected.socket.send(JSON.stringify({ type: 'user_message', content: '/clear' }))
+    await eventually(() => reconnected.events.some(event => event.code === 'SIDE_CHAT_CLEAR_UNAVAILABLE'), 'clear rejected')
     reconnected.socket.send(JSON.stringify({ type: 'user_message', content: 'MOCK_SIDE_CONTEXT after reconnect' }))
     await eventually(() => JSON.stringify(reconnected.events).includes('MOCK_SIDE_CONTEXT second'), 'ephemeral reconnect retains CLI context')
     await api(`${endpoint}/${side.sessionId}`, undefined, 'DELETE')
+    await expect(api(`${endpoint}/${side.sessionId}`)).rejects.toThrow(/404/)
     expect(conversationService.hasSession(parent.sessionId)).toBe(true)
     expect(main.events.some(event => event.type === 'message_complete')).toBe(false)
     await conversationService.requestControl(parent.sessionId, { subtype: 'mock_release_reconnect_stream' }, 1000)
@@ -161,6 +167,15 @@ test('temporary side chat forks a fixed boundary, supports independent multi-tur
     await expect(conversationService.startSession('side-' + crypto.randomUUID(), workDir, 'ws://127.0.0.1:1/sdk/no')).rejects.toThrow('expired')
     const sibling = await api(endpoint, {})
     const unopened = await api(endpoint, {})
+    const redirected = await connect(unopened.sessionId)
+    await rename(workDir, workDir + '-original')
+    await mkdir(workDir + '-other')
+    await symlink(workDir + '-other', workDir, 'junction')
+    redirected.socket.send(JSON.stringify({ type: 'user_message', content: 'do not dispatch' }))
+    await eventually(() => redirected.events.some(event => event.type === 'error'), 'redirected root rejected')
+    expect(conversationService.hasSession(unopened.sessionId)).toBe(false)
+    await unlink(workDir)
+    await rename(workDir + '-original', workDir)
     const siblingClient = await connect(sibling.sessionId)
     siblingClient.socket.send(JSON.stringify({ type: 'user_message', content: 'MOCK_SIDE_CONTEXT sibling' }))
     await eventually(() => siblingClient.events.some(event => event.type === 'message_complete'), 'sibling running')

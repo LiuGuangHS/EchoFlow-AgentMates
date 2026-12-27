@@ -436,21 +436,28 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const activeLaunchWorkDir = showLaunchControls ? (launchWorkDir || resolvedWorkDir || '') : (resolvedWorkDir || '')
   const referenceCwd = activeLaunchWorkDir || resolvedWorkDir || ''
   const referenceProviderId = mentionProviderId(runtimeSelection)
-  const referenceContext = `${activeTabId ?? ''}\0${referenceCwd}\0${referenceProviderId ?? ''}\0${isLean ? 'lean' : 'standard'}`
+  const localSkills = engineState === 'active' && sessionState?.antigravity?.localSkills === true
+  const referenceEngine = boundEngine ? `acp:${sessionState?.runtimeSnapshot?.runId ?? ''}:${localSkills}` : 'default'
+  const referenceContext = `${activeTabId ?? ''}\0${referenceCwd}\0${referenceProviderId ?? ''}\0${isLean ? 'lean' : 'standard'}\0${referenceEngine}`
   const referenceCurrent = referenceState?.context === referenceContext ? referenceState : null
   const composerReferences = useMemo(() => (referenceCurrent?.items ?? EMPTY_COMPOSER_REFERENCES).filter(reference => isComposerReferenceVisible(reference) && (!isLean || reference.kind === 'skill')), [referenceCurrent?.items, isLean])
   useEffect(() => {
     let active = true
-    if (isMemberSession) return
+    if (isMemberSession || (boundEngine && !localSkills)) return
     setReferenceState({ context: referenceContext, items: [], loading: true, error: false })
-    void composerReferencesApi.list(referenceCwd || undefined, referenceProviderId, isLean ? 'lean' : undefined).then(data => {
-      useCapabilityCatalogStore.getState().remember([...data.plugins, ...data.skills])
-      if (active) setReferenceState({ context: referenceContext, items: [...data.plugins, ...data.skills], loading: false, error: false })
+    const request = localSkills
+      ? composerReferencesApi.list(referenceCwd || undefined, undefined, undefined, 'antigravity')
+      : composerReferencesApi.list(referenceCwd || undefined, referenceProviderId, isLean ? 'lean' : undefined)
+    void request.then(data => {
+      if (!active) return
+      const items = localSkills ? data.skills : [...data.plugins, ...data.skills]
+      if (!localSkills) useCapabilityCatalogStore.getState().remember(items)
+      setReferenceState({ context: referenceContext, items, loading: false, error: false })
     }).catch(() => {
       if (active) setReferenceState({ context: referenceContext, items: [], loading: false, error: true })
     })
     return () => { active = false }
-  }, [referenceContext, referenceCwd, referenceProviderId, isLean, isMemberSession, slashMenuOpen, fileSearchOpen, plusMenuOpen, referencesVersion])
+  }, [referenceContext, referenceCwd, referenceProviderId, isLean, isMemberSession, slashMenuOpen, fileSearchOpen, plusMenuOpen, referencesVersion, boundEngine, localSkills])
   useEffect(() => {
     setReferenceDetail(null)
     setReferenceOptionId(undefined)
@@ -776,7 +783,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (boundEngine) {
       const commands = (sessionState?.runtimeSnapshot?.commands ?? []).filter(command => command.name !== 'btw')
       const local = getLocalizedFallbackCommands(t).filter(command => command.name === 'btw' && sideChatAvailable)
-      return [...commands, ...local]
+      const skills = composerReferences.filter(item => item.kind === 'skill' && !['btw', 'clear'].includes(item.name) &&
+        !commands.some(command => command.name === item.name))
+      return [...commands, ...local, ...skills.map(({ name, description, kind }) => ({ name, description, kind }))]
     }
     if (isMemberSession) {
       if (!memberCliSessionId) return []
@@ -997,6 +1006,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (composerDisabled || engineState === 'failed') return
     draftActions.edited()
     const text = input.trim()
+    if (boundEngine && mentions.some(mention => (mention.kind === 'skill' || mention.kind === 'plugin') &&
+        !composerReferences.some(item => item.kind === mention.kind && item.id === mention.id))) {
+      useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.commandUnavailable') })
+      return
+    }
     if (boundEngine && /^\/[\p{L}\p{N}_-][\p{L}\p{N}_.:-]*(?:\s|$)/u.test(text) && text !== '/clear' &&
         !allSlashCommands.some(command => command.name === text.split(/\s/, 1)[0]?.slice(1))) {
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.commandUnavailable') })
@@ -1077,7 +1091,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       (!runtimeSelection || runtimeSelection.providerId === null) &&
       supportsClaudeXHigh(runtimeSelection?.modelId ?? currentModel?.id ?? '')
     const serializedText = (composerRef.current?.getModelContent() ?? input).trim()
-    const joinedContent = [workspaceReferencePrompt, serializedText].filter(Boolean).join('\n\n')
+    const slash = boundEngine && serializedText.startsWith('/') ? serializedText.split(/\s/, 1)[0]!.slice(1) : ''
+    const skill = slash && allSlashCommands.find(command => command.name === slash)?.kind === 'skill'
+      ? composerReferences.find(item => item.kind === 'skill' && item.name === slash) : undefined
+    const prompt = skill ? skill.modelText + serializedText.slice(slash.length + 1) : serializedText
+    const joinedContent = [workspaceReferencePrompt, prompt].filter(Boolean).join('\n\n')
     // Agent Team armed in the + menu: the model gets the team instruction, the
     // bubble keeps what the user typed.
     const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession
@@ -1203,7 +1221,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     } else if (!isMemberSession && targetChatState !== 'idle') {
       queueUserMessage(targetSessionId, { ...draft, content: contentForModel, attachments: payload })
     } else {
-      sendMessage(targetSessionId, contentForModel, payload, draft)
+      if (sendMessage(targetSessionId, contentForModel, payload, draft) === false) return
     }
     draftActions.remember(targetSessionId, text)
     recordRecentSkills(mentions.flatMap(mention => mention.kind === 'skill' && mention.id ? [mention.id] : []))
@@ -1749,6 +1767,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             >
               {queuedUserMessages.map((message) => {
                 const isEditing = editingQueuedMessageId === message.id
+                const actionLabel = message.delivery ? t('chat.antigravity.retry') : guideLabel
                 return (
                   <div
                     key={message.id}
@@ -1765,7 +1784,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                         glyph; the arrow icon here was a stand-in from before
                         the string existed. */}
                     <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
-                      {t('chat.pendingMessageQueuedLabel')}
+                      {message.delivery === 'uncertain' ? t('chat.antigravity.uncertain')
+                        : message.delivery === 'rejected' ? t('chat.antigravity.rejected') : t('chat.pendingMessageQueuedLabel')}
                     </span>
                     {isEditing ? (
                       <>
@@ -1807,7 +1827,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                     ) : (
                       <>
                         <span className="min-w-0 flex-1 truncate font-medium" title={message.displayContent}>
-                          {message.displayContent}
+                          {message.displayContent || message.attachments?.map(item => item.name).join(', ')}
                         </span>
                         {/* The accent action of the three, per the handoff. Blocked
                             while a question is waiting: sending now would race the
@@ -1816,13 +1836,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                           variant="ghost"
                           size="sm"
                           disabled={composerDisabled || engineState === 'failed'}
-                          onClick={() => hasDraft ? void handleSubmit(message.id) : sendQueuedUserMessage(activeTabId, message.id)}
-                          aria-label={guideLabel}
-                          title={guideLabel}
+                          onClick={() => hasDraft && !message.delivery ? void handleSubmit(message.id) : sendQueuedUserMessage(activeTabId, message.id)}
+                          aria-label={actionLabel}
+                          title={actionLabel}
                           className="shrink-0"
                           icon={<CornerDownRight size={14} strokeWidth={1.75} aria-hidden="true" />}
                         >
-                          {t('chat.pendingMessageGuide')}
+                          {message.delivery ? actionLabel : t('chat.pendingMessageGuide')}
                         </Button>
                         <IconButton
                           icon={<Pencil size={14} strokeWidth={1.75} aria-hidden="true" />}
@@ -2075,6 +2095,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   runtimeSelectionKey={isMemberSession ? memberRuntimeKey : runtimeSelectionKey}
                   fallbackModelLabel={isMemberSession ? memberModel : sessionState?.antigravity?.modelId ?? runtimeModelLabel}
                   runtimeUsage={sessionState?.runtimeSnapshot}
+                  lastGeneration={isMemberSession ? undefined : sessionState?.lastGeneration}
                   compact={useCompactControls}
                   refreshNonce={
                     (sessionState?.compactCount ?? 0) +
@@ -2091,6 +2112,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               {!isMemberSession && activeTabId && !boundEngine && (
                 <ModelSelector
                   ref={modelSelectorRef}
+                  onModelSelected={isMobileComposer ? undefined : () => composerRef.current?.focus()}
                   runtimeKey={activeTabId}
                   lockedProviderId={sideChat ? runtimeSelection?.providerId ?? null : undefined}
                   disabled={isActive}
@@ -2101,6 +2123,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               {memberRuntimeSelection && (
                 <ModelSelector
                   runtimeSelection={memberRuntimeSelection}
+                  onModelSelected={isMobileComposer ? undefined : () => composerRef.current?.focus()}
                   onRuntimeSelectionChange={handleMemberRuntimeChange}
                   effortEditable
                   disabled={isActive || memberRuntimeSaving}

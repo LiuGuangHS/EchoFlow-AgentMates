@@ -76,6 +76,60 @@ function fixture(transport: HostFetch = async url => Response.json(hello(new URL
 }
 
 describe('host profiles and accepted selection', () => {
+  it('binds both pasted formats to the original provider, rejects replays and closes each listener', async () => {
+    const completed: unknown[] = []
+    const cancelled: unknown[] = []
+    const fixtureHost = fixture(async (url, options) => {
+      const body = options.body && JSON.parse(String(options.body))
+      if (url.endsWith('/login/start')) {
+        const grok = body.provider === 'grok'
+        const state = 'fixture-state-for-' + body.provider
+        const auth = new URL(grok ? 'https://auth.x.ai/oauth2/authorize' : 'https://claude.com/cai/oauth/authorize')
+        auth.searchParams.set('state', state)
+        auth.searchParams.set('redirect_uri', 'http://' + (grok ? '127.0.0.1' : 'localhost') + ':' + body.port + '/callback')
+        return Response.json({ state, authorizeUrl: auth.href })
+      }
+      if (url.endsWith('/login/complete')) completed.push(body)
+      else if (url.endsWith('/login/cancel')) cancelled.push(body)
+      else {
+        const response = hello('a')
+        response.capabilities.login = true
+        return Response.json(response)
+      }
+      return Response.json({ ok: true })
+    })
+    await fixtureHost.select(fixtureHost.store.pair(record('a'), native('a')))
+    const { manager } = fixtureHost
+    const grok = { ...fixtureHost.target(), provider: 'grok', attempt: 'first' } as const
+    const claude = { ...fixtureHost.target(), provider: 'claude', attempt: 'second' } as const
+    const first = await manager.request({ ...grok, action: 'manualLogin' })
+    const second = await manager.request({ ...claude, action: 'manualLogin' })
+    expect(second.loginLink).toBeDefined()
+    expect(JSON.stringify(manager.status())).not.toContain('fixture-state')
+    const redirect = new URL(first.loginLink!.authorizeUrl).searchParams.get('redirect_uri')!
+    const callback = redirect + '?code=one%2Btwo&state=fixture-state-for-grok'
+    const waiting = manager.request({ ...grok, action: 'waitLogin' })
+    const other = manager.request({ ...claude, action: 'waitLogin' })
+    for (const bad of [callback.replace('/callback', '/wrong'), callback.replace('127.0.0.1', 'example.test'),
+      callback + '&code=two', callback + '&error=oops', 'one#fixture-state-for-claude', 'one']) {
+      expect((await manager.request({ ...grok, action: 'submitLogin', callback: bad })).error).toBe('failed')
+    }
+    expect(completed).toEqual([])
+    expect((await manager.request({ ...grok, action: 'submitLogin', callback })).error).toBeUndefined()
+    expect((await waiting).error).toBeUndefined()
+    expect((await manager.request({ ...grok, action: 'submitLogin', callback })).error).toBe('failed')
+    await expect(fetch(redirect)).rejects.toThrow()
+    await manager.request({ ...claude, action: 'submitLogin', callback: 'three#fixture-state-for-claude' })
+    expect((await other).error).toBeUndefined()
+    expect(completed).toEqual([{ code: 'one+two', state: 'fixture-state-for-grok' }, { code: 'three', state: 'fixture-state-for-claude' }])
+    const next = await manager.request({ ...grok, action: 'manualLogin' })
+    const waitingAgain = manager.request({ ...grok, action: 'waitLogin' })
+    await manager.request({ ...fixtureHost.target(), action: 'cancelLogin', provider: 'grok' })
+    expect((await waitingAgain).cancelled).toBe(true)
+    expect(cancelled).toEqual([{ state: 'fixture-state-for-grok' }])
+    await expect(fetch('http://127.0.0.1:' + next.loginLink!.port)).rejects.toThrow()
+  })
+
   it('reports the packaged desktop version to peers when the server is launched without a version override', () => {
     const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
     const options = { appRoot: '/fixture', desktopRoot: '/fixture/desktop', port: 3456 }
@@ -201,6 +255,50 @@ describe('host profiles and accepted selection', () => {
 })
 
 describe('paired workspace lifecycle', () => {
+  it('renames without reconnecting and rebinds only the explicitly paired origin', async () => {
+    const calls: [string, string | null][] = []
+    let key = 'b'
+    const host = fixture(async (url, options) => {
+      const origin = new URL(url).origin
+      const authorization = new Headers(options.headers).get('Authorization')
+      calls.push([origin, authorization])
+      if (url.endsWith('/pair')) return Response.json({ id: 'desktop-' + key, claimSecret: 'fixture-claim' })
+      if (url.endsWith('/claim')) return Response.json({
+        status: 'approved', tokenType: 'Bearer', token: native(key), deviceId: 'desktop-' + key, expiresAt: hello(key).expiresAt,
+      })
+      return Response.json({ ...hello(authorization === 'Bearer ' + native('a') ? 'a' : key), hostId: 'a' })
+    })
+    const original = host.store.pair(record('a'), native('a'))
+    await host.select(original)
+    await host.show()
+    const before = host.target()
+    await host.manager.request({ action: 'rename', ...before, name: 'Home' })
+    expect(host.store.get(original)?.name).toBe('Home')
+    expect(calls).toHaveLength(1)
+    const pair = async (origin: string) => {
+      const attempt = 'request-' + key
+      const link = origin + '/remote#pair=' + 's'.repeat(43)
+      await host.manager.request({ action: 'pair', link, name: 'Home', attempt })
+      expect((await host.manager.request({ action: 'claim', attempt })).pairing).toBe('approved')
+    }
+    await pair('https://a.test')
+    expect(host.views[0]!.close).toHaveBeenCalledOnce()
+    expect(host.target().generation).toBeGreaterThan(before.generation)
+    expect(host.manager.status().hello?.deviceId).toBe('desktop-b')
+    await host.show()
+    key = 'c'
+    await pair('https://c.test')
+    expect(host.manager.activeId).toBe(original)
+    expect(host.views[1]!.close).not.toHaveBeenCalled()
+    const replacement = host.store.list().find(profile => profile.baseUrl === 'https://c.test')!
+    await host.select(replacement.id)
+    host.views[1]!.expired()
+    expect(host.views[1]!.close).toHaveBeenCalledOnce()
+    expect(host.manager.status().hello?.deviceId).toBe('desktop-c')
+    expect(calls.filter(([origin]) => origin === 'https://c.test').map(([, auth]) => auth))
+      .toEqual([null, null, 'Bearer ' + native('c'), 'Bearer ' + native('c')])
+  })
+
   it('orders handshake snapshots and immediately tears down a view on a revoked API response', async () => {
     const f = fixture(async url => url.endsWith('/workspace') ? new Response(null, { status: 401 }) : Response.json(hello('a')))
     const id = f.store.pair(record('a'), native('a'))
@@ -241,6 +339,167 @@ describe('paired workspace lifecycle', () => {
     expect(store.list()).toHaveLength(1)
     expect(store.activeId).toBe('local')
     expect(JSON.stringify({ claimed, changed })).not.toMatch(/native_|private-claim|secret-response|#pair/)
+  })
+
+  it('negotiates IM selection and posts only platform IDs to the dedicated endpoint', async () => {
+    const posts: unknown[] = []
+    const host = hello('a')
+    const fixtureHost = fixture(async (address, options) => {
+      if (address.endsWith('/im/select')) {
+        posts.push(JSON.parse(String(options.body)))
+        return Response.json({ running: [], states: { slack: 'connecting' } })
+      }
+      if (address.endsWith('/im')) return Response.json({ running: [], states: {}, configured: ['wechat', 'slack'], token: 'private' })
+      return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imSelection: true } })
+    })
+    await fixtureHost.select(fixtureHost.store.pair(record('a'), native('a')))
+    const target = fixtureHost.target()
+    const status = await fixtureHost.manager.request({ ...target, action: 'im' })
+    expect(status.configured).toEqual(['wechat', 'slack'])
+    expect(status).not.toHaveProperty('token')
+    const result = await fixtureHost.manager.request({ ...target, action: 'selectIm', platforms: ['slack'] })
+    expect(result.states).toEqual({ slack: 'connecting' })
+    expect((await fixtureHost.manager.request({ ...target, action: 'reconnectIm', platform: 'slack' })).error).toBe('failed')
+    expect(posts).toEqual([{ platforms: ['slack'] }])
+  })
+
+  it('negotiates standalone reconnect, blocks overlapping writes and returns only reported states', async () => {
+    const host = hello('a')
+    let respond!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { respond = resolve })
+    const writes: unknown[] = []
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: true } })
+      }
+      if (address.endsWith('/im')) return Response.json({ configured: ['wechat', 'slack'], running: [], states: {} })
+      writes.push([address, options.method, JSON.parse(String(options.body))])
+      return pending
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const target = client.target()
+    const request = { ...target, action: 'reconnectIm', platform: 'wechat' } as const
+    expect((await client.manager.request({ ...target, action: 'im' })).configured).toEqual(['wechat', 'slack'])
+    expect((await client.manager.request({ ...request, platform: 'bad' } as never)).error).toBe('failed')
+    const reconnect = client.manager.request(request)
+    expect((await client.manager.request(request)).error).toBe('failed')
+    expect((await client.manager.request({ ...target, action: 'stopIm' })).error).toBe('failed')
+    respond(Response.json({ running: ['slack'], states: { wechat: 'connecting', slack: 'online' }, token: 'private' }))
+    const result = await reconnect
+    expect(result).toMatchObject({ running: ['slack'], states: { wechat: 'connecting', slack: 'online' } })
+    expect(result).not.toHaveProperty('token')
+    expect(writes).toEqual([['https://a.test/api/remote-host/im/reconnect', 'POST', { platform: 'wechat' }]])
+  })
+
+  it.each(['timeout', 'failed', 'truncated', 'invalid'])('reconciles an unconfirmed reconnect once without replay (%s)', async reason => {
+    const host = hello('a')
+    const calls: string[] = []
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: true } })
+      }
+      calls.push(options.method + ' ' + address)
+      if (address.endsWith('/im/reconnect')) {
+        if (reason === 'timeout') throw new DOMException('timed out', 'TimeoutError')
+        if (reason === 'failed') return new Response(null, { status: 400 })
+        if (reason === 'truncated') return new Response('{"running":')
+        return Response.json({ running: ['wechat'], states: { wechat: 'unknown' } })
+      }
+      return Response.json({ configured: ['wechat'], running: [], states: { wechat: 'offline' }, busy: true })
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const result = await client.manager.request({ ...client.target(), action: 'reconnectIm', platform: 'wechat' })
+    expect(result).toMatchObject({
+      imUnconfirmed: 'wechat', imBusy: true, configured: ['wechat'], running: [], states: { wechat: 'offline' },
+    })
+    expect(calls).toEqual(['POST https://a.test/api/remote-host/im/reconnect', 'GET https://a.test/api/remote-host/im'])
+  })
+
+  it('surfaces an unavailable readback and never repeats a timed out reconnect', async () => {
+    const host = hello('a')
+    const calls: string[] = []
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: true } })
+      }
+      calls.push(options.method + ' ' + address)
+      if (address.endsWith('/im/reconnect')) {
+        const signal = options.signal!
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      }
+      return new Response(null, { status: 503 })
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const deadline = new AbortController()
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
+    const reconnect = client.manager.request({ ...client.target(), action: 'reconnectIm', platform: 'wechat' })
+    deadline.abort(new DOMException('timeout', 'TimeoutError'))
+    const result = await reconnect
+    expect(result.error).toBe('offline')
+    expect(result.states).toBeUndefined()
+    expect(calls).toEqual(['POST https://a.test/api/remote-host/im/reconnect', 'GET https://a.test/api/remote-host/im'])
+  })
+
+  it('withdraws IM controls on denial without querying or replaying the refused write', async () => {
+    vi.useFakeTimers()
+    const host = hello('a')
+    const capabilities = { ...host.capabilities, imControl: true, imReconnect: true }
+    let finishCheck: ((response: Response) => void) | undefined
+    let connected = false
+    const calls: string[] = []
+    const client = fixture(async address => {
+      if (address.endsWith('/remote-host')) {
+        if (connected) return new Promise<Response>(resolve => { finishCheck = resolve })
+        connected = true
+        return Response.json({ ...host, capabilities: { ...capabilities, login: true } })
+      }
+      calls.push(address)
+      return new Response(null, { status: 403 })
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    await advanceTime(20_000)
+    const request = { ...client.target(), action: 'reconnectIm', platform: 'wechat' } as const
+    const result = await client.manager.request(request)
+    expect(result.connection.hello?.capabilities.im).toBe(false)
+    finishCheck!(Response.json({ ...host, capabilities }))
+    await advanceTime(1000)
+    expect(client.manager.status().hello?.capabilities).toMatchObject({ im: false, login: false })
+    expect((await client.manager.request(request)).error).toBe('failed')
+    expect(calls).toEqual(['https://a.test/api/remote-host/im/reconnect'])
+  })
+
+  it('drops a late reconnect across capability withdrawal and restoration on the same host', async () => {
+    vi.useFakeTimers()
+    const host = hello('a')
+    let supported = true
+    let respond!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { respond = resolve })
+    const calls: string[] = []
+    let signal: AbortSignal | undefined
+    const client = fixture(async (address, options) => {
+      if (address.endsWith('/remote-host')) {
+        return Response.json({ ...host, capabilities: { ...host.capabilities, imControl: true, imReconnect: supported } })
+      }
+      calls.push(address)
+      signal = options.signal!
+      return pending
+    })
+    await client.select(client.store.pair(record('a'), native('a')))
+    const request = { ...client.target(), action: 'reconnectIm', platform: 'wechat' } as const
+    const reconnect = client.manager.request(request)
+    supported = false
+    await advanceTime(20_000)
+    expect(signal?.aborted).toBe(true)
+    expect((await client.manager.request(request)).error).toBe('failed')
+    supported = true
+    await advanceTime(20_000)
+    respond(Response.json({ running: ['wechat'], states: { wechat: 'online' } }))
+    const result = await reconnect
+    expect(result.cancelled).toBe(true)
+    expect(result.states).toBeUndefined()
+    expect(calls).toEqual(['https://a.test/api/remote-host/im/reconnect'])
   })
 
   it('isolates the same session name across two hosts, ignores late receipts, and closes the old view before exposing the next one', async () => {
@@ -324,6 +583,152 @@ describe('paired workspace lifecycle', () => {
     expect(probes).toBe(2)
     expect(f.manager.status()).toMatchObject({ activeId: id, error: 'expired' })
     expect(f.views[0]?.close).toHaveBeenCalledOnce()
+  })
+
+  it('keeps MCP receipts private, retries only failed items and drops access on revocation', async () => {
+    vi.useFakeTimers()
+    let allowed = true
+    const sent: string[] = []
+    const receipt = '1f47a6a2-485a-47c2-956e-03c9088cf1b3'
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = allowed
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items: ['first', 'second'].map(name => ({
+        kind: 'mcp', name, data: { command: 'mcp-fixture', env: { LOG_LEVEL: 'warn' } },
+      })) })
+      const { name, data } = JSON.parse(String(init.body))
+      sent.push(name + '-' + data.action)
+      if (url.endsWith('/preview')) return Response.json({
+        status: 'ready', receipt, checks: { connection: 'ok', extra: 'private' }, changes: ['env', 'private'],
+      })
+      expect(data).toEqual({ action: data.action, receipt, scope: 'user' })
+      if (sent.length === 4) throw new RemoteHostFault('offline')
+      return Response.json({ status: data.action === 'rollback' ? 'restored' : 'added' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const list = await host.manager.request({ ...host.target(), action: 'preview' })
+    expect(sent).toEqual([])
+    expect(JSON.stringify(list)).not.toContain('warn')
+    const run = (index: number, operation: 'apply' | 'preflight' | 'rollback') => host.manager.request({
+      ...host.target(), action: 'syncMcp', candidate: list.mcpChoices![index]!.id, operation,
+    })
+    expect((await run(0, 'apply')).error).toBe('failed')
+    for (const index of [0, 1]) {
+      const result = await run(index, 'preflight')
+      expect(result.mcpChoice).toMatchObject({ status: 'ready', checks: { connection: 'ok' }, changes: ['env'] })
+      expect(JSON.stringify(result)).not.toContain(receipt)
+      expect(JSON.stringify(result)).not.toContain('private')
+      expect((await run(index, 'apply')).mcpChoice?.status).toBe(index ? 'failed' : 'added')
+    }
+    expect((await run(1, 'apply')).mcpChoice?.status).toBe('added')
+    expect((await run(1, 'rollback')).mcpChoice?.status).toBe('restored')
+    allowed = false
+    await advanceTime(20000)
+    expect((await run(0, 'rollback')).error).toBe('failed')
+    expect(sent).toEqual(['first-preflight', 'first-apply', 'second-preflight', 'second-apply', 'second-apply', 'second-rollback'])
+  })
+
+  it('exports only a confirmed skill on loopback, resumes, replaces and rolls back by candidate', async () => {
+    const current = 'a'.repeat(64)
+    const previous = 'b'.repeat(64)
+    const sent: number[] = []
+    let exports = 0
+    let next = 0
+    const host = fixture(async (url, init) => {
+      const body = init.body && JSON.parse(String(init.body))
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = true
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items: [
+        { kind: 'skill', name: 'example', data: { action: 'select' } },
+      ] })
+      if (url.endsWith('/skill-export')) {
+        exports++
+        expect(url).toBe('http://127.0.0.1:8321/api/remote-host/sync/skill-export')
+        expect(new Headers(init.headers).get('Authorization')).toBe('Bearer local-credential')
+        expect(body).toEqual({ name: 'example', confirmed: true })
+        return Response.json({ items: [0, 1].map(index => ({
+          kind: 'skill', name: 'example',
+          data: { action: 'upload', version: current, confirmed: true, index, count: 2, content: 'private' },
+        })) })
+      }
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer ' + native('a'))
+      if (body.data.action === 'rollback') {
+        expect(body.data).toEqual({ action: 'rollback', confirmed: true, version: previous, replace: current })
+        return Response.json(url.endsWith('/preview') ? { status: 'ready' } : { status: 'added', version: previous })
+      }
+      if (!body.data.replace) return Response.json({ status: 'conflict', version: previous })
+      expect(body.data.replace).toBe(previous)
+      if (url.endsWith('/preview')) return Response.json({ status: 'ready', next })
+      sent.push(body.data.index)
+      if (!next) {
+        next = 1
+        throw new RemoteHostFault('offline')
+      }
+      return Response.json({ status: 'added', version: current, previous })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = await host.manager.request({ ...host.target(), action: 'preview' })
+    expect(preview.choices).toEqual([])
+    const candidate = preview.skills![0]!.id
+    const command = { ...host.target(), action: 'syncSkill', candidate } as const
+    expect((await host.manager.request({ ...command, operation: 'replace' })).error).toBe('failed')
+    expect((await host.manager.request({ ...host.target(), action: 'apply', selection: [candidate] })).error).toBe('failed')
+    expect(exports).toBe(0)
+    const conflict = await host.manager.request({ ...command, operation: 'upload' })
+    expect(conflict.skill).toMatchObject({ status: 'conflict', remoteVersion: previous.slice(0, 12) })
+    expect(JSON.stringify(conflict)).not.toContain('private')
+    expect(sent).toEqual([])
+    expect((await host.manager.request({ ...command, operation: 'replace' })).skill?.status).toBe('failed')
+    expect((await host.manager.request({ ...command, operation: 'upload' })).skill).toMatchObject({ status: 'added', rollback: true })
+    expect(sent).toEqual([0, 1])
+    expect((await host.manager.request({ ...command, operation: 'rollback' })).skill?.status).toBe('restored')
+    expect((await host.manager.request({ ...command, operation: 'rollback' })).error).toBe('failed')
+  })
+
+  it('cancels a pending skill upload, drops remote chunks and refuses a changed retry source', async () => {
+    let version = 'a'.repeat(64)
+    let started!: () => void
+    const pending = new Promise<void>(resolve => { started = resolve })
+    const cleanup: unknown[] = []
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = true
+        return Response.json(response)
+      }
+      const item = { kind: 'skill', name: 'fixture' }
+      if (url.endsWith('/sync/export')) return Response.json({ items: [{ ...item, data: { action: 'select' } }] })
+      if (url.endsWith('/skill-export')) return Response.json({ items: [{
+        ...item, data: { action: 'upload', version, confirmed: true, index: 0, count: 1 },
+      }] })
+      if (url.endsWith('/preview')) return Response.json({ status: 'ready', next: 0 })
+      const body = JSON.parse(String(init.body))
+      if (body.data.action === 'cancel') {
+        cleanup.push(body)
+        return Response.json({ status: 'added' })
+      }
+      started()
+      return new Promise<Response>((_, reject) => {
+        init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+      })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = await host.manager.request({ ...host.target(), action: 'preview' })
+    const command = { ...host.target(), action: 'syncSkill', candidate: preview.skills![0]!.id } as const
+    const upload = host.manager.request({ ...command, operation: 'upload' })
+    await pending
+    expect((await host.manager.request({ ...command, operation: 'upload' })).error).toBe('failed')
+    await host.manager.request({ ...command, operation: 'cancel' })
+    expect((await upload).skill?.status).toBe('failed')
+    expect(cleanup).toEqual([{ kind: 'skill', name: 'fixture', data: { action: 'cancel', version } }])
+    version = 'b'.repeat(64)
+    expect((await host.manager.request({ ...command, operation: 'upload' })).skill?.status).toBe('changed')
   })
 
   it('exports only selected settings with a single-use preview, regardless of an unknown apply response', async () => {

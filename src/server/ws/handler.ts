@@ -2,7 +2,7 @@ import { readRuntimeModes, reportedServiceTier, sameRuntimeModes, supportsClaude
 
 import { getMobileActivityTiming, mobileActivityClock } from './mobileActivityClock.js'
 
-import { getSideChat, isSideChatId } from '../services/sideChatRegistry.js'
+import { getSideChat, isSideChatId, verifySideChatRoots } from '../services/sideChatRegistry.js'
 
 import { runtimeIncomplete, runtimeTurnOutput } from '../services/runtimeTurnOutput.js'
 
@@ -41,6 +41,7 @@ import { RuntimeConfigurationUnknownError, type RuntimeConfigKey, type RuntimeEv
 import type { BrowserSessions } from '../services/browserSessions.js'
 
 import type { AntigravityLocalTools } from '../services/antigravityLocalTools.js'
+import { prepareQuestionImages } from '../services/antigravityTurnTools.js'
 
 import type { BrowserSummary } from '../services/browserUseService.js'
 
@@ -998,8 +999,8 @@ export const handleWebSocket = {
       return
     }
 
-    if (getSideChat(sessionId)?.purpose === 'theme' && !ws.data.localRuntimeControl) {
-      ws.close(1008, 'Local theme editor required')
+    if (!allowSideChatConnection(ws)) {
+      ws.close(1008, 'Side chat unavailable')
       return
     }
     if (ws.data.clientKind === 'pet') {
@@ -1025,6 +1026,7 @@ export const handleWebSocket = {
     clearBackgroundTaskDisconnectCeiling(sessionId)
 
     addActiveClient(sessionId, ws)
+    if (isSideChatId(sessionId)) getSideChat(sessionId)?.runtime?.onClientAttached?.()
     if (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) {
       bindPrewarmMetadataCapture(sessionId)
     } else {
@@ -1068,6 +1070,10 @@ export const handleWebSocket = {
       return
     }
 
+    if (!allowSideChatConnection(ws)) {
+      ws.close(1008, 'Side chat unavailable')
+      return
+    }
     // Raising the SDK receive budget must not raise the renderer input budget.
     // The public-access gateway applies its own smaller limit before this handler.
     if (Buffer.byteLength(rawMessage) > 16 * 1024 * 1024) {
@@ -1498,6 +1504,8 @@ async function runBoundRuntimeTurn(
       if (!isAgyCompact) {
         sendToSession(sessionId, {
           type: 'user_message_replay', content: message.content, messageUuid: uuid,
+          ...(message.attachments?.length && typeof message.attachmentRequestId === 'string' &&
+            /^[\w-]{1,128}$/.test(message.attachmentRequestId) && { attachmentRequestId: message.attachmentRequestId }),
           ...(message.sessionReferences?.length && { sessionReferences: message.sessionReferences }),
         })
       }
@@ -1584,6 +1592,11 @@ async function handleUserMessage(
   }
 
   if (desktopSlashCommand?.commandName === 'clear') {
+    if (isSideChatId(sessionId)) {
+      sendError(ws, 'Close the temporary chat instead of clearing it', 'SIDE_CHAT_CLEAR_UNAVAILABLE')
+      sendMessage(ws, { type: 'status', state: 'idle' })
+      return
+    }
     await handleDesktopClearCommand(ws, message.replyAnchor)
     return
   }
@@ -1653,6 +1666,13 @@ async function handleUserMessage(
       if (delivery.scheduledTask) emitSessionTurnEvent({ type: 'user-input', sessionId })
     }
     const host = ws.data.runtimeHost
+    if (isSideChatId(sessionId)) {
+      const side = getSideChat(sessionId)
+      if (!side) throw ApiError.conflict('Side chat expired')
+      await verifySideChatRoots(side)
+      if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
+      if (side.runtime && !host?.hasSession(sessionId)) throw ApiError.conflict('Side chat engine unavailable')
+    }
     if (host?.hasSession(sessionId)) {
       const binding = (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding
       const isAgyCompact = binding?.engineId === 'antigravity' && desktopSlashCommand?.commandName === 'compact' &&
@@ -2458,6 +2478,7 @@ async function performDesktopClearCommand(
 
 async function handlePrewarmSession(ws: SessionConnection) {
   const { sessionId } = ws.data
+  if (isSideChatId(sessionId)) return
   if (conversationService.hasSession(sessionId) || sessionStartupPromises.has(sessionId)) {
     return
   }
@@ -2714,8 +2735,23 @@ async function respondRuntimePermission(ws: SessionConnection, message: Extract<
       message.permissionUpdates?.length || message.runtimeOverride || (message.updatedInput && (!form || !message.allowed))) return reject('rejected')
   const answer = message.allowed ? form?.readAnswers(message.updatedInput?.answers) : undefined
   if (form && message.allowed && !answer) return reject('rejected')
+  const publish = form && ws.data.localTools?.questionImages(sessionId)
+  let images
+  if (message.attachments !== undefined && !Array.isArray(message.attachments)) return reject('rejected')
+  if (message.attachments?.length) {
+    if (!form || !answer || !publish || !ws.data.localRuntimeControl) return reject('rejected')
+    try {
+      images = await prepareQuestionImages(form.questions, message.updatedInput?.questionImageIndices, message.attachments)
+    } catch {
+      return reject('rejected')
+    }
+    if (!runtimeHost.pendingApprovals(sessionId).some(item => item.event === event && item.turnId === turnId)) {
+      return reject('uncertain')
+    }
+  }
   try {
     await runtimeHost.respondApproval(sessionId, event.request.requestId, option.id, { runId: event.runId, turnId }, answer)
+    publish?.(images)
   } catch {
     reject('uncertain')
   }
@@ -5086,7 +5122,19 @@ function bindPrewarmMetadataCapture(sessionId: string) {
   })
 }
 
+function allowSideChatConnection(ws: SessionConnection) {
+  if (!isSideChatId(ws.data.sessionId)) return true
+  const side = getSideChat(ws.data.sessionId)
+  return side && !side.closed && (!side.runtime || ws.data.localRuntimeControl)
+}
+
 async function resolveSessionWorkDir(sessionId: string, fallback = os.homedir()): Promise<string> {
+  if (isSideChatId(sessionId)) {
+    const side = getSideChat(sessionId)
+    if (!side || side.runtime) throw ApiError.conflict('CLI side chat unavailable')
+    await verifySideChatRoots(side)
+    return side.launchInfo.workDir
+  }
   let workDir = fallback
   try {
     const resolved = await sessionService.getSessionWorkDir(sessionId)
@@ -5896,6 +5944,14 @@ function sendMessage(ws: SessionConnection, message: ServerMessage) {
     : message
   if (outgoing?.type === 'antigravity_session' && outgoing.snapshot?.configuration) {
     outgoing = { ...outgoing, canConfigure: Boolean(ws.data.localRuntimeControl) }
+  }
+  if (outgoing?.type === 'antigravity_session' && outgoing.state === 'active' && ws.data.localRuntimeControl &&
+      ws.data.localTools?.hasLocalSkills(ws.data.sessionId)) {
+    outgoing = { ...outgoing, localSkills: true }
+  }
+  if (outgoing?.type === 'permission_request' && outgoing.toolName === 'AskUserQuestion' &&
+      outgoing.requestId.startsWith('runtime:') && ws.data.localRuntimeControl && ws.data.localTools?.questionImages(ws.data.sessionId)) {
+    outgoing = { ...outgoing, input: { ...(outgoing.input as object), questionImages: true } }
   }
   if (outgoing?.type === 'tool_result' && ws.data.mediaRefs) {
     outgoing = projectLiveToolResult(outgoing, ws.data.sessionId)

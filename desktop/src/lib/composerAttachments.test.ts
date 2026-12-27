@@ -67,6 +67,17 @@ describe('composer attachment payloads', () => {
     ])
   })
 
+  it('reads an inline question image without sharing the desktop file path', async () => {
+    window.desktopHost = {
+      ...browserHost, kind: 'electron', isDesktop: true,
+      files: { ...browserHost.files, getPathForFile: () => '/workspace/photo.png' },
+    }
+    const file = new File(['pixels'], 'photo.png', { type: 'image/png' })
+    const [image] = await filesToComposerAttachments([file], true)
+    expect(image?.data).toMatch(/^data:image\/png;base64,/)
+    expect(image?.path).toBeUndefined()
+  })
+
   it('keeps pasted desktop files as native path attachments across common file types', async () => {
     const nativePaths = new Map<File, string>()
     const files = [

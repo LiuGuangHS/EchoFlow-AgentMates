@@ -12,7 +12,6 @@
 
 import { readTeamPlan } from '../../utils/swarm/teamPlanStore.js'
 import { observeSessionTurns } from './sessionTurnEvents.js'
-import { readMemberFailure } from '../../utils/swarm/turnFailure.js'
 import * as fs from 'fs'
 import * as path from 'path'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
@@ -20,6 +19,7 @@ import * as crypto from 'node:crypto'
 import { sendToSession, getActiveSessionIds } from '../ws/handler.js'
 import type { ServerMessage, TeamMemberStatus } from '../ws/events.js'
 import {
+  projectTeamMemberState,
   teamIncarnationId,
   teamService,
   type TeamService,
@@ -148,27 +148,9 @@ export class TeamWatcher {
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(teamsDir, { withFileTypes: true })
-    } catch {
-      // teams directory doesn't exist yet -- nothing to watch
-      // If we previously knew about teams, they are now all "deleted"
-      for (const [name] of this.lastSnapshots) {
-        const identity = this.lastTeamIdentities.get(name)
-        await this.archive.markWorkbenchArchiveDeleted(
-          identity?.teamName ?? name,
-          identity?.leadSessionId ?? this.lastLeadSessionIds.get(name),
-          identity?.incarnationId,
-        ).catch(() => {})
-        this.broadcast(
-          { type: 'team_deleted', teamName: name, ...identity },
-          identity?.leadSessionId ?? this.lastLeadSessionIds.get(name),
-        )
-      }
-      this.lastPlanRevisions.clear()
-      this.lastSnapshots.clear()
-      this.lastWorkbenchFingerprints.clear()
-      this.lastLeadSessionIds.clear()
-      this.lastTeamIdentities.clear()
-      return
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return
+      entries = []
     }
 
     const currentTeamNames = new Set<string>()
@@ -216,28 +198,29 @@ export class TeamWatcher {
       if (lastContent === undefined) {
         // New team detected
         this.lastSnapshots.set(teamName, content)
-        this.lastWorkbenchFingerprints.set(teamName, workbenchFingerprint)
         if (leadSessionId) this.lastLeadSessionIds.set(teamName, leadSessionId)
         if (currentIdentity) this.lastTeamIdentities.set(teamName, currentIdentity)
         this.broadcast({ type: 'team_created', teamName, ...currentIdentity }, leadSessionId)
-        await this.archive.getWorkbench(teamName).catch(() => {})
       } else if (content !== lastContent) {
         if (
           previousIdentity &&
           currentIdentity &&
           previousIdentity.incarnationId !== currentIdentity.incarnationId
         ) {
-          await this.archive.markWorkbenchArchiveDeleted(
-            previousIdentity.teamName,
-            previousIdentity.leadSessionId,
-            previousIdentity.incarnationId,
-          ).catch(() => {})
+          try {
+            await this.archive.markWorkbenchArchiveDeleted(
+              previousIdentity.teamName,
+              previousIdentity.leadSessionId,
+              previousIdentity.incarnationId,
+            )
+          } catch {
+            continue
+          }
           this.broadcast(
             { type: 'team_deleted', teamName, ...previousIdentity },
             previousIdentity.leadSessionId,
           )
           this.lastSnapshots.set(teamName, content)
-          this.lastWorkbenchFingerprints.set(teamName, workbenchFingerprint)
           this.lastTeamIdentities.set(teamName, currentIdentity)
           if (currentIdentity.leadSessionId) {
             this.lastLeadSessionIds.set(teamName, currentIdentity.leadSessionId)
@@ -248,7 +231,7 @@ export class TeamWatcher {
             { type: 'team_created', teamName, ...currentIdentity },
             currentIdentity.leadSessionId,
           )
-          await this.archive.getWorkbench(teamName).catch(() => {})
+          await this.captureWorkbench(teamName, workbenchFingerprint)
           continue
         }
         // Team config changed -- extract member statuses and broadcast
@@ -261,7 +244,8 @@ export class TeamWatcher {
           // Merge inbox-discovered members that are missing from config
           const inboxMembers = this.discoverInboxMembers(teamsDir, teamName, config)
           const subagentMembers = this.discoverSubagentMembers(teamsDir, config)
-          const allMembers = [...members, ...inboxMembers, ...subagentMembers]
+          const inboxIds = new Set(inboxMembers.map(member => member.agentId))
+          const allMembers = [...members, ...inboxMembers, ...subagentMembers.filter(member => !inboxIds.has(member.agentId))]
           this.broadcast({
             type: 'team_update',
             teamName,
@@ -283,12 +267,9 @@ export class TeamWatcher {
         }
       }
 
-      if (
-        lastContent !== undefined &&
-        this.lastWorkbenchFingerprints.get(teamName) !== workbenchFingerprint
-      ) {
-        this.lastWorkbenchFingerprints.set(teamName, workbenchFingerprint)
-        await this.archive.getWorkbench(teamName).catch(() => {})
+      if (this.lastWorkbenchFingerprints.get(teamName) === workbenchFingerprint) continue
+      const captured = await this.captureWorkbench(teamName, workbenchFingerprint)
+      if (captured && lastContent !== undefined) {
         this.broadcast({
           type: 'team_workbench_updated',
           teamName,
@@ -302,17 +283,33 @@ export class TeamWatcher {
       if (!currentTeamNames.has(name)) {
         const identity = this.lastTeamIdentities.get(name)
         const leadSessionId = identity?.leadSessionId ?? this.lastLeadSessionIds.get(name)
-        await this.archive.markWorkbenchArchiveDeleted(
-          identity?.teamName ?? name,
-          leadSessionId,
-          identity?.incarnationId,
-        ).catch(() => {})
+        try {
+          await this.archive.markWorkbenchArchiveDeleted(
+            identity?.teamName ?? name,
+            leadSessionId,
+            identity?.incarnationId,
+          )
+        } catch {
+          continue
+        }
+        this.lastPlanRevisions.delete(name)
         this.lastSnapshots.delete(name)
         this.lastWorkbenchFingerprints.delete(name)
         this.lastLeadSessionIds.delete(name)
         this.lastTeamIdentities.delete(name)
         this.broadcast({ type: 'team_deleted', teamName: name, ...identity }, leadSessionId)
       }
+    }
+  }
+
+  private async captureWorkbench(teamName: string, fingerprint: string): Promise<boolean> {
+    try {
+      await this.archive.getWorkbench(teamName)
+      this.lastWorkbenchFingerprints.set(teamName, fingerprint)
+      return true
+    } catch {
+      this.lastWorkbenchFingerprints.delete(teamName)
+      return false
     }
   }
 
@@ -356,11 +353,12 @@ export class TeamWatcher {
     hash: crypto.Hash,
     directory: string,
   ): void {
+    hash.update('\u0000' + directory + '\u0000')
     let files: string[]
     try {
       files = fs.readdirSync(directory).filter((file) => file.endsWith('.json')).sort()
-    } catch {
-      hash.update('\u0000missing')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') hash.update('\u0000unreadable')
       return
     }
 
@@ -423,29 +421,16 @@ export class TeamWatcher {
     if (!Array.isArray(members)) return []
 
     return members.map((m: Record<string, unknown>) => {
-      const failure = readMemberFailure(m)
-      const status = failure.lastError && !failure.autoRetry
-        ? 'error'
-        : this.deriveStatus(m.isActive as boolean | undefined)
+      const state = projectTeamMemberState(m, config.reviewRequired === true)
       return {
         agentId: (m.agentId as string) || '',
         role: (m.name as string) || (m.agentType as string) || 'member',
-        status,
-        // Only the runner's own turn markers are cheap enough to read on every
-        // poll. Without one, say nothing so the last full team read stands. A
-        // process member whose process is gone is stopped, not idle: messaging
-        // it restarts it from its saved conversation.
-        ...(m.terminated === true
-          ? { activity: 'stopped' as const }
-          : m.restarting === true
-            ? { activity: 'restarting' as const }
-            : typeof m.isActive === 'boolean'
-              ? { activity: m.isActive ? 'active' as const : 'idle' as const }
-              : {}),
+        status: state.status === 'failed' ? 'error' : state.status,
+        ...(state.activity ? { activity: state.activity } : {}),
         currentTask: (m.currentTask as string) || undefined,
         // Always present so a recovered member clears what the last read set.
-        lastError: failure.lastError ?? null,
-        autoRetry: failure.autoRetry ?? null,
+        lastError: state.lastError ?? null,
+        autoRetry: state.autoRetry ?? null,
       }
     })
   }
@@ -465,6 +450,7 @@ export class TeamWatcher {
     teamName: string,
     config: Record<string, unknown>,
   ): TeamMemberStatus[] {
+    if (config.reviewRequired === true) return []
     const inboxDir = path.join(teamsDir, teamName, 'inboxes')
     const configMembers = Array.isArray(config.members) ? config.members : []
     const configNames = new Set(

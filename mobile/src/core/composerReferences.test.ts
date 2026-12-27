@@ -1,6 +1,6 @@
 import { parseUserMessageSegments } from '../../../src/shared/userMessageCapabilities'
 import { describe, expect, test } from 'bun:test'
-import type { ApiClient } from './client'
+import { ApiError, type ApiClient } from './client'
 import {
   candidateTypeLabel, composerTrigger, filterComposerCandidates, insertComposerCandidate, loadComposerCandidates,
   loadSessionChoices, mergeComposerReferences, serializeComposer, sessionTargets, type ComposerReference,
@@ -95,6 +95,18 @@ describe('native composer references', () => {
     expect(result.filter((value) => value.name === 'review')).toHaveLength(1)
     expect(result[0].reference).toEqual(skill)
     expect(result.some((value) => value.name === 'compact')).toBe(true)
+  })
+  test('older computers can offer only skills or only commands without masking authorization failures', async () => {
+    function read(missing: string, status: number) {
+      const client = { async get(path: string) {
+        if (path.includes(missing)) throw new ApiError('fixture', status)
+        return path.includes('mentions') ? { skills: [skill] } : { commands: [{ name: 'compact', description: '' }] }
+      } } as unknown as ApiClient
+      return loadComposerCandidates(client, { sessionId: 's', lean: false }, new AbortController().signal)
+    }
+    expect((await read('slash-commands', 404))[0]?.reference).toEqual(skill)
+    expect((await read('mentions', 405))[0]?.name).toBe('compact')
+    for (const status of [401, 403, 500]) await expect(read('mentions', status)).rejects.toBeInstanceOf(ApiError)
   })
   test('withdrawn managed packages never reach the candidate list, same as the desktop composer', async () => {
     const withdrawnPlugin: ComposerReference = { ...skill, kind: 'plugin', id: 'office-mcp-builder@haha-connectors', name: 'office-mcp-builder', displayName: 'MCP Builder' }

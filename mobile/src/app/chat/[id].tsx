@@ -9,6 +9,7 @@ import * as Clipboard from 'expo-clipboard'
 import { getRandomValues } from 'expo-crypto'
 import { Text } from '../../ui/Text'
 import { useApp, useConnection } from '../../state/AppContext'
+import { phoneId } from '../../core/localRuntime'
 import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
 import { createChatState, type ChatState } from '../../core/chat'
@@ -184,7 +185,8 @@ function ChatSession({
   notificationRequestId?: string
 }) {
   const { client, host, credential, error: connectionError } = useConnection(hostId)
-  const { drafts } = useApp()
+  const { drafts, startPhone, phoneBusy, phoneError } = useApp()
+  const local = hostId === phoneId
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const draftKey = `${hostId}:${id}`
@@ -220,8 +222,9 @@ function ChatSession({
   const [loaded, setState] = useState<ChatState & { owner?: ApiClient; taskNotifications?: unknown[] }>(() => createChatState(id))
   const state = loaded.owner && loaded.owner !== client ? createChatState(id) : loaded
   const [connection, setConnection] = useState<ConnectionState>('connecting')
-  // 真正和电脑对齐（读过历史）的次数：续传、换路接回不变，分支和检查点只跟它重读。
+  // 续传、换路接回不重读历史和检查点。
   const [syncEpoch, setSyncEpoch] = useState(0)
+  const [workbench, setWorkbench] = useState<{ client: ApiClient; epoch: number }>()
   // 连着失败的建连次数：两次就不再等满十秒才提示。
   const [failures, setFailures] = useState(0)
   const [session, setSession] = useState<Session | null>(null)
@@ -366,6 +369,7 @@ function ChatSession({
           setFailures(channel.failures)
           // 重新连上后，之前因为断线没翻成的可以再自动翻。
           if (value === 'ready') {
+            setWorkbench(previous => ({ client, epoch: (previous?.epoch ?? 0) + 1 }))
             olderFailedRef.current = false
             setOlderFailed(false)
           }
@@ -385,15 +389,18 @@ function ChatSession({
       },
     })
     transport.current = channel
-    recovery.start()
-    channel.start()
     const transition = foregroundTransitions(AppState.currentState)
     let hiddenAt = AppState.currentState === 'background' ? Date.now() : undefined
+    if (hiddenAt === undefined) recovery.start()
+    channel.start(hiddenAt !== undefined)
     const listener = AppState.addEventListener('change', (value) => {
+      if (!alive) return
       const change = transition(value)
-      if (change === 'left') hiddenAt = Date.now()
-      if (!alive || change !== 'returned') return
-      // 离开多久都先探活；连接还活着就接着用，不拆掉重来。
+      if (change === 'left') {
+        hiddenAt = Date.now()
+        channel.pause()
+      }
+      if (change !== 'returned') return
       channel.resume(hiddenAt)
       hiddenAt = undefined
     })
@@ -407,7 +414,7 @@ function ChatSession({
     })
     // 换了网络：不等心跳漏掉，马上探一次。
     const stopNetwork = watchDeviceNetwork(() => {
-      if (alive && hiddenAt === undefined) channel.resume()
+      if (alive && hiddenAt === undefined) channel.resume(undefined, true)
     })
     return () => {
       alive = false
@@ -421,27 +428,32 @@ function ChatSession({
   }, [client, credential, hostId, id, revision])
 
   const ready = connection === 'ready'
+  const workbenchClient = ready && workbench?.client === client ? client : null
+  const workbenchEpoch = workbench?.epoch ?? 0
+  const browserAvailable = !!workbenchClient && state.browserTabs !== undefined
   const agy = state.antigravity
   const target = runtimeTarget(state)
   const [discovery, setDiscovery] = useState<{
     client: ApiClient
+    epoch: number
     owner: ChatState['runtimeCommands']
     commands: NonNullable<ChatState['runtimeCommands']>
   }>()
   const commandOwner = agy?.needsCommands ? state.runtimeCommands : undefined
   useEffect(() => {
-    if (!ready || !client || !commandOwner) return
+    if (!workbenchClient || !commandOwner) return
     const controller = new AbortController()
-    client.get<{ commands: ChatState['runtimeCommands'] }>(sessionPath(id) + '/slash-commands', { signal: controller.signal })
+    workbenchClient.get<{ commands: ChatState['runtimeCommands'] }>(sessionPath(id) + '/slash-commands', { signal: controller.signal })
       .then(({ commands }) => {
         if (!controller.signal.aborted && Array.isArray(commands) &&
             transport.current?.state.runtimeCommands === commandOwner)
-          setDiscovery({ client, owner: commandOwner, commands: runtimeCatalog(commands) })
+          setDiscovery({ client: workbenchClient, epoch: workbenchEpoch, owner: commandOwner, commands: runtimeCatalog(commands) })
       })
       .catch(() => {}) // Keep the runtime's empty catalog until the next snapshot.
     return () => controller.abort()
-  }, [ready, client, id, commandOwner])
-  const runtimeCommands = commandOwner && discovery?.client === client && discovery.owner === commandOwner
+  }, [workbenchClient, workbenchEpoch, id, commandOwner])
+  const runtimeCommands = commandOwner && discovery?.client === workbenchClient &&
+    discovery.epoch === workbenchEpoch && discovery.owner === commandOwner
     ? discovery.commands : state.runtimeCommands
   const connectionNotice = useConnectionNotice(connection, failures)
   const busy =
@@ -462,7 +474,7 @@ function ChatSession({
   const uncertain = approval && state.error?.permissionType === 'tool' &&
     state.error.requestId === approval.requestId && state.error.approvalOutcome === 'uncertain'
   const approvalWaiting = uncertain ? '审批结果待确认，请同步会话。'
-    : approval && submission?.requestId === approval.requestId ? '已提交，等待电脑确认。' : undefined
+    : approval && submission?.requestId === approval.requestId ? '已提交，等待确认。' : undefined
   const pendingUser = state.items.some((item) => item.type === 'user' && item.pending)
   const waitingForDecision =
     state.permissions.length > 0 || state.computerUsePermissions.length > 0
@@ -565,7 +577,7 @@ function ChatSession({
         if (transport.current !== channel || draftOwner.aborted || deleted.current) return
         const current = leaving.current
         restoreQueue({ ...current, queue: [item, ...current.queue.filter(entry => entry !== item)] }, [item.id])
-        showNotice('电脑未接受这次引导，消息已退回输入框。')
+        showNotice('这次引导未生效，消息已退回输入框。')
       },
     } : undefined
     if (channel.steer(item.message, guide)) {
@@ -600,7 +612,7 @@ function ChatSession({
   const permissionMode = state.permissionMode ?? (agy ? undefined : session?.permissionMode)
   const backgroundCount = state.backgroundTaskIds.length
   const title = state.title || session?.title || '会话'
-  const computer = useComputerUse(client)
+  const computer = useComputerUse(local ? null : client)
   const sendRaw = useCallback((message: ClientMessage) => transport.current?.send(message) ?? false, [])
   const registration = useRef<ReturnType<typeof registerSessionSender> | undefined>(undefined)
   useEffect(() => {
@@ -671,7 +683,9 @@ function ChatSession({
     (teamPlan.plan?.state === 'launching' || teamPlan.plan?.state === 'running') &&
     !teamMembersAllStopped(activity.team)
 
-  const { branch, git, reload: reloadGit } = useChatGit({ client, sessionId: id, syncEpoch, details: panel === 'git' })
+  const { branch, git, reload: reloadGit } = useChatGit({
+    client: local ? null : workbenchClient, sessionId: id, syncEpoch: workbenchEpoch, details: panel === 'git',
+  })
 
   // 本轮改动卡和菜单里的文件数都来自最新一轮检查点；运行中不读，一轮结束或重新对齐后再读。
   const hasItems = state.items.length > 0
@@ -730,7 +744,7 @@ function ChatSession({
       if (desired && !runtimeMatches(state.runtime, desired)) {
         if (value.phase === 'config') {
           value.phase = 'failed'
-          setError('电脑没有换成所选模型，首条任务留在输入框里了。')
+          setError('未能切换到所选模型，首条任务已保留在输入框里。')
           return
         }
         value.phase = 'config'
@@ -1284,7 +1298,7 @@ function ChatSession({
       : showsReconnectBanner(connection)
         ? {
             tone: 'attention',
-            text: recoveryError || '和电脑的连接断开了，正在自动重连。',
+            text: recoveryError || '连接已断开，正在自动重连。',
             action: 'retry',
           }
         : recoveryError
@@ -1316,15 +1330,17 @@ function ChatSession({
               color: connectionProblem.tone === 'error' ? colors.err : colors.attnInk,
             }}
           >
-            {connectionProblem.text}
+            {local ? phoneError || '本机连接已断开，请重新连接。' : connectionProblem.text}
           </Text>
           <Button
-            title={connectionProblem.action === 'hosts' ? (isH5 ? '重新连接' : '管理电脑') : '重试'}
+            title={local ? '重新连接本机' : connectionProblem.action === 'hosts' ? (isH5 ? '重新连接' : '管理电脑') : '重试'}
+            busy={local && phoneBusy}
             size="sm"
             variant="outline"
             pill
             onPress={() => {
-              if (connectionProblem.action !== 'hosts') reconnect()
+              if (local) void startPhone?.()
+              else if (connectionProblem.action !== 'hosts') reconnect()
               else if (isH5) reconnectH5(host?.auth === 'remote')
               else router.push('/hosts')
             }}
@@ -1334,7 +1350,7 @@ function ChatSession({
     ) : null,
     workspaceMissing ? (
       <Callout key="workspace" tone="error">
-        这段会话的工作目录已经不可用。请在电脑上恢复目录后继续。
+        这段会话的工作目录已经不可用。请恢复目录后继续。
       </Callout>
     ) : null,
     error ? <InlineError key="error" text={error} /> : null,
@@ -1348,7 +1364,7 @@ function ChatSession({
     ) : null,
     state.configPending ? (
       <Callout key="config" tone="info">
-        正在等电脑确认新的运行配置…
+        正在等待确认新的运行配置…
       </Callout>
     ) : null,
     teamPlan.control?.state === 'partial' || teamPlan.control?.state === 'paused' ? (
@@ -1470,10 +1486,10 @@ function ChatSession({
       onPress: () => openFiles('changed'),
     },
     { key: 'files', label: '文件', icon: 'folder', onPress: () => openFiles('all') },
-    {
-      key: 'browser', label: '浏览器实况与回放', icon: 'globe',
+    ...(browserAvailable ? [{
+      key: 'browser', label: '浏览器实况与回放', icon: 'globe' as const,
       count: liveTabs?.length || undefined, onPress: () => openPanel('browser'),
-    },
+    }] : []),
     {
       key: 'workflows',
       label: state.runtimePlan?.length ? '计划与工作流' : '工作流',
@@ -1509,10 +1525,10 @@ function ChatSession({
         detail: busy
           ? '这一轮结束后才能用'
           : !persisted
-            ? '等电脑保存这条消息后可用'
+            ? '等这条消息保存后可用'
             : item.editableText === undefined
               ? '带材料的消息请复制文字后重新添加材料'
-              : '回退到这条消息，电脑上的文件不动',
+              : '回退到这条消息，保留当前文件',
         disabled: busy || working || !persisted || item.editableText === undefined || menuBusy === 'fork',
         busy: menuBusy === 'edit',
       })
@@ -1524,7 +1540,7 @@ function ChatSession({
       detail: lean
         ? '轻量档位不支持分叉'
         : !persisted
-          ? '等电脑保存这条消息后可用'
+          ? '等这条消息保存后可用'
           : '保留到这条，另开一段新会话',
       disabled: lean || !persisted || working || menuBusy === 'edit',
       busy: menuBusy === 'fork',
@@ -1548,9 +1564,9 @@ function ChatSession({
   const modeUnavailable = busy
     ? '这一轮结束后才能切换。'
     : state.configPending
-      ? '正在等电脑确认上一次修改。'
+      ? '正在等待确认上一次修改。'
       : !ready
-        ? '连上电脑后才能切换。'
+        ? '恢复连接后才能切换。'
         : undefined
 
   return (
@@ -1560,7 +1576,7 @@ function ChatSession({
         floating
         back
         title={title}
-        subtitle={connectionNotice.label ? connectionLabels[connection] : sessionSubtitle(session, branch) || host?.name}
+        subtitle={connectionNotice.label ? (local && connection === 'pairing_required' ? '需要重新连接本机' : connectionLabels[connection]) : sessionSubtitle(session, branch) || host?.name}
         right={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <ActivityCapsule
@@ -1764,8 +1780,9 @@ function ChatSession({
           <ChatComposer
             runtimeCommands={runtimeCommands}
             runtimeImage={agy?.image}
-            onBrowser={() => openPanel('browser')}
+            onBrowser={browserAvailable ? () => openPanel('browser') : undefined}
             client={client}
+            catalogEpoch={workbenchEpoch}
             sessionId={id}
             workDir={session?.workDir ?? undefined}
             runtime={runtime}
@@ -1791,10 +1808,10 @@ function ChatSession({
             busy={busy}
             background={teamWorking}
             queueing={busy}
-            disabled={!ready || state.configPending || workspaceMissing || working || agy?.state === 'resume'}
+            disabled={!workbenchClient || state.configPending || workspaceMissing || working || agy?.state === 'resume'}
             run={runCapsule({
               mode: permissionMode,
-              model: runtime ? modelLabel : undefined,
+              model: runtime ? modelLabel : local ? '默认' : undefined,
               effort: runtime?.effortLevel,
               disabled: !ready || state.configPending || workspaceMissing,
               locked: busy && !agy,
@@ -1827,18 +1844,24 @@ function ChatSession({
         items={menuItems}
         header={
           <>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={['查看 Git、PR 和 CI', branch, displayPath(session?.workDir)].filter(Boolean).join('，')}
-              onPress={() => openPanel('git')}
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 44 }}
-            >
-              <Icon name="git-branch" size={16} color={colors.ink3} />
-              <Mono numberOfLines={1} ellipsizeMode="middle" style={{ flex: 1, fontSize: 12.5, color: colors.ink3 }}>
-                {[displayPath(session?.workDir) || '默认目录', branch].filter(Boolean).join(' · ')}
+            {local ? (
+              <Mono numberOfLines={1} ellipsizeMode="middle" style={{ fontSize: 12.5, color: colors.ink3 }}>
+                {displayPath(session?.workDir) || '默认目录'}
               </Mono>
-              <Icon name="chevron-right" size={14} color={colors.chevron} />
-            </Pressable>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={['查看 Git、PR 和 CI', branch, displayPath(session?.workDir)].filter(Boolean).join('，')}
+                onPress={() => openPanel('git')}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 44 }}
+              >
+                <Icon name="git-branch" size={16} color={colors.ink3} />
+                <Mono numberOfLines={1} ellipsizeMode="middle" style={{ flex: 1, fontSize: 12.5, color: colors.ink3 }}>
+                  {[displayPath(session?.workDir) || '默认目录', branch].filter(Boolean).join(' · ')}
+                </Mono>
+                <Icon name="chevron-right" size={14} color={colors.chevron} />
+              </Pressable>
+            )}
             {linkPath ? (
               <Text style={{ fontSize: 12, color: colors.ink3 }}>
                 {`连接：${linkPathLabels[linkPath]}`}
@@ -1852,22 +1875,23 @@ function ChatSession({
           </>
         }
       />
-      {panel === 'git' ? (
-        <GitSheet client={client} sessionId={id} git={client ? git : { state: 'error' }} reload={reloadGit} onClose={closePanel} />
+      {!local && panel === 'git' ? (
+        <GitSheet client={workbenchClient} sessionId={id} git={git} reload={reloadGit} onClose={closePanel} />
       ) : null}
       {panel === 'team' ? (
         <TeamControlSheet key={JSON.stringify([teamPlan.plan?.incarnationId, teamPlan.plan?.planId, teamPlan.plan?.revision, teamPlan.control?.revision])}
           team={teamPlan} ready={ready} onClose={closePanel} />
       ) : null}
       {panel === 'browser' ? (
-        <BrowserSheet client={client} tabs={state.browserTabs} ready={ready} initialKey={browserSelection} onClose={closePanel}
+        <BrowserSheet client={client} tabs={state.browserTabs} ready={!!workbenchClient} syncEpoch={workbenchEpoch}
+          initialKey={browserSelection} onClose={closePanel}
           onSync={reconnect} onStop={() => openPanel('stop')} />
       ) : null}
       {panel === 'workflows' ? (
         <WorkflowSheet
-          client={client}
+          client={workbenchClient}
           sessionId={id}
-          syncEpoch={syncEpoch}
+          syncEpoch={workbenchEpoch}
           backgroundKey={backgroundKey}
           runs={state.workflowRuns}
           notifications={loaded.owner === client ? loaded.taskNotifications : undefined}
@@ -1938,7 +1962,7 @@ function ChatSession({
         visible={panel === 'delete'}
         onClose={closePanel}
         title="删除这段会话？"
-        message="这会删除电脑上保存的这段会话，并停止它的任务。"
+        message={local ? '这会删除本机保存的这段会话，并停止它的任务。' : '这会删除电脑上保存的这段会话，并停止它的任务。'}
         confirmLabel="删除"
         destructive
         busy={working}
@@ -1958,7 +1982,7 @@ function ChatSession({
         confirmLabel="停止"
         destructive
         disabled={!ready}
-        error={sheetError || (!ready ? '连上电脑后才能停止。' : '')}
+        error={sheetError || (!ready ? '恢复连接后才能停止。' : '')}
         onConfirm={() => {
           if (dispatch({ type: 'stop_generation' }, setSheetError)) {
             setPanel(null)
@@ -1974,7 +1998,7 @@ function ChatSession({
         mode={state.permissionMode}
         model={state.runtimeModelId}
         workDir={session?.workDir ?? undefined}
-        blocked={!ready || workspaceMissing ? '请等待会话恢复' : state.configPending ? '等待电脑确认' : undefined}
+        blocked={!ready || workspaceMissing ? '请等待会话恢复' : state.configPending ? '等待确认' : undefined}
         error={sheetError}
         onChange={message => {
           if (transport.current?.state.antigravity === agy && runtimeAllows(agy, message)) dispatch(message, setSheetError)

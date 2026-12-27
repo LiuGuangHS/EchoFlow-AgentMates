@@ -13,6 +13,14 @@ describe('Cloudflare public access configuration', () => {
     expect(normalizePublicAccessOrigin('https://PHONE.example.com:443/')).toBe('https://phone.example.com')
   })
 
+  it('only permits an explicit route requirement with a valid fixed origin', () => {
+    const config = { mode: 'named', customUrl: 'https://phone.example.com', localPort: 17463, requireCustomUrl: true }
+    expect(isPublicAccessConfiguration(config)).toBe(true)
+    expect(isPublicAccessConfiguration({ ...config, requireCustomUrl: 'true' })).toBe(false)
+    expect(isPublicAccessConfiguration({ ...config, customUrl: '' })).toBe(false)
+    expect(isPublicAccessConfiguration({ ...config, mode: 'quick', customUrl: '' })).toBe(false)
+  })
+
   it('rejects retired modes, malformed origins, shell options and URL credentials', () => {
     const config = { mode: 'named', customUrl: 'https://phone.example.com', localPort: 17463 }
     for (const patch of [

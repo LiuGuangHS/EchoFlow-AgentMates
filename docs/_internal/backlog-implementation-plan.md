@@ -1,13 +1,15 @@
 ---
 title: 未实现功能分析与任务清单
 nav_title: 实施规划
-description: 基于 origin/main 独立复核的未实现功能优先级、证据、任务拆分与验证矩阵（规划稿，不含实现）。
+description: 基于 origin/main 独立复核的未实现功能优先级、证据、任务拆分与验证矩阵。
 order: 13
 ---
 
 # 未实现功能分析与任务清单
 
-核对基线：`origin/main` `e5a3f212`（2026-12-25 同步）。本文只做分析与任务规划，不含实现代码；所有结论都在该基线的真实代码上复核过，**不复用**旧派单指南的结论。
+本文保留最初核对时的缺口，不代表这些功能现在仍然缺失。请先看[本地开发与验收清单](backlog-delivery.md)。
+
+核对基线：`origin/main` `4768f6b9fcc984f218c8094d4ea8bc700f9d5414`（2026-12-25 同步）。本文记录差距分析、实施计划和已开始的本地验证；不复制上游源码、测试、文案或配置。
 
 ## 一、复核方法与结论可信度
 
@@ -15,7 +17,83 @@ order: 13
 - 清单中有条目已经实现或部分实现，下文标注为「清单偏旧」，避免重复投入。
 - 优先级判断依据：安全/数据正确性 > 已有用户可见缺陷 > 可独立交付且验证成本可控 > 需要产品决策或跨端大改。
 
-## 二、清单复核结果（基线 `e5a3f212`）
+## 上游 v0.7.8–v0.9.6 增量审查
+
+截至本次核对，`NanmiCoder/cc-haha` 最新**正式版**为 `v0.9.6`（`34e79af4036fe6c433a342b66017fdcacaafdd37`，2026-12-14）；最新**主线**为 `849dd3885844a1dfce00202fad15dc408d8dbb63`（2026-12-23）。用 GitHub 最新发布跳转、标签及 `ls-remote` 分开确认。原始 50 项是 EchoFlow 的工作拆分，不是上游功能总数。下表及原表按 EchoFlow `4768f6b9` 判断；未发布的主线改动另列。
+
+| 上游增量 | EchoFlow 现状 | 处理 |
+| --- | --- | --- |
+| Fable 5.2 的配置、两套计费表和环境提示 | 默认 runtime、上下文窗口和显示名已有；`ALL_MODEL_CONFIGS`、`MODEL_COSTS`、活动统计费率和最新模型提示仍缺 5.2 | 纳入 T2，本轮直接实现 |
+| 请求级 TTFT、流式 token 速率与失败重试统计 | `QueryEngine`、WebSocket、桌面 Context 面板和移动端已有累计指标；没有上游同等的进行中样本、失败流回退清理和专门的重试回归 | 新增 T29，先补失败/取消/重试边界，不重复实现已有指标 |
+| 浏览器实况和回放 | `browserSessions.ts` 与 `BrowserActivityCard.tsx` 已有关键帧、操作、光标和播放，旧帧禁止操作 | T13 补独立小窗、首帧超时、断流重订阅和手机取消；重启不保留截图 |
+| Git / PR / CI 工作台 | `gitPrStatusService.ts` 已查询汇总、合并并发查询并复核分支；桌面与手机有入口 | T20/T22 补检查明细、侧栏和取消释放 |
+| 插件中心、市场和自定义连接器 | 插件、连接器、OAuth/API key 基础入口已有；远程 OAuth 失败回收、连接身份隔离、敏感配置同步和资源释放需合并验收 | 新增 T30，先做协议/错误矩阵审查 |
+| Antigravity 提示词优化、下一条建议、附件/提问/权限切换 | 提示词建议和部分权限/提问路径已有；移动端完整提示词优化和执行中附件/引导未形成同一恢复契约 | T16/T22 补跨端取消、迟到响应和重启恢复 |
+| 手机 Workflow、Browser、Git/PR/CI、切后台恢复 | 移动端已有各入口和增量同步基础；主机地址迁移、切后台恢复和多主机迟到响应仍未闭环 | T14/T22 保留为跨端任务 |
+| 团队暂停/恢复、锁丢失、成员身份与历史重建 | 已有锁续期测试、团队恢复和 Workflow API；仍需真实生产路径核对“停写—重获锁—核对已接受操作”的顺序 | T19 保留，不能只以单测标完成 |
+| 正式版之后的会话收尾、子进程回收、删除成员同步和路径大小写 | 这些属于可靠性修复，不是新界面 | T31 分类见下节；`print.transcriptWrites.test.ts` 已覆盖最后一轮写入 |
+
+新增 T29–T49，含开发、修复和回归检查，不与原表直接相加。已实现表示有代码和相应回归入口，不代表全部在真机上验收。
+
+### 按正式版本补查
+
+对照 v0.9.6 发布树中 v0.7.8–v0.9.6 的十版说明及 EchoFlow 入口。按[整版升级计划](v0.9.0-plan.md)回看旧版，本文编号只对应本清单，不直接套用整版计划的模块号。发布说明只提供线索，未列出的行为不据此判定已经追平。
+
+| 正式版及提交 | 本仓已有入口 | 还要做什么 |
+| --- | --- | --- |
+| 0.7.8 `98c9c08c` | 连接管理、微信发件记录、模型目录和 Memory 重读已有 | T2、T14、T23、T37、T40。CLI 未覆盖时的 `fable` 仍按原设置指向 Fable 5，桌面官方默认是 5.2；不擅自替用户切模型。 |
+| 0.7.9 `abdcff54` | `sessionMarkdown` 支持复制和导出，历史不完整时拒绝导出；输出截断后已有条件重试 | T19、T38、T39、T42、T43、T49；服务商的固定输出上限不等于自动升级选项。 |
+| 0.8.0 `686f02f7` | `useComposerDraftActions` 接入提示词历史，手机有 `screenAwake`；`execPromptHook` 已由执行器管理超时 | T16、T22、T33、T40；保持 EchoFlow 六个主题，不替换成其他品牌的界面。 |
+| 0.9.0 `a091cc8e` | 内置浏览器、移动端工作流、Android 下载和模型用量面板 | T13、T22、T29、T40、T42；多协议代理用请求样本检查流式终止、工具参数和上下文上限，不按协议名字计数。 |
+| 0.9.1 `329ac585` | `TabBar` 支持中键关闭和拖动，工作流和团队已有入口 | T36、T38、T44、T45；新建隔离目录不等于复用已有工作树。 |
+| 0.9.2 `b374c9ef` | `AntigravityControls` 能检查、更新、登录和退出 | T16 补 Windows 取消探测时子进程回收、切换账户后丢弃旧目录；不能把所有登录都算成 T8。 |
+| 0.9.3 `35ab7b5d` | 主题包、`WorkbenchSettings` 开机自启和隐藏窗口、`TabBar` 滚动已有 | T1、T14、T16–T18、T27；唤醒后立即检测不同于定时检查。不引入上游品牌和皮肤。 |
+| 0.9.4 `b99ac357` | 侧栏左右切换、步骤详略、完成音、会话置顶和工作区媒体预览已有 | T3、T5、T7、T13、T14、T25、T34、T46–T48。 |
+| 0.9.5 `2dab9848` | Git 检查汇总、连接器、设置搜索和首字统计已有 | T1、T13、T20、T22、T29、T30、T42、T44；重点是持续可用与跨端一致，而非照搬界面。 |
+| 0.9.6 `34e79af4` | `memoryFiles` 及路由用例已覆盖目录链接、越界拒绝和缺失返回 404；用量已有分叉记录去重 | T19、T38、T39、T43；补团队等待时接收通知、超长结果预览、冷启动偏好恢复和索引失效的回归。 |
+
+## 当前实施设计：Fable 5.2 计量闭环
+
+- **目标**：让官方 runtime 已经实际使用的 `claude-fable-5-2` 在模型注册、标准/快速模式计费、活动统计和环境提示中保持同一身份；未知第三方模型仍然不被静默按 Claude 费率计算。
+- **接口**：在 `ALL_MODEL_CONFIGS` 注册五种 provider ID；在 `MODEL_COSTS`、`usageAccounting` 和 `getModelCosts` 注册同一标准费率及快速模式费率；环境提示显示 Fable 5.2，并使用官方当前公开的 `June 2026` 可靠知识截止日期。
+- **失败恢复**：缺少模型价格时保留现有 fallback 与 `hasUnknownModelCost` 标记；活动索引器继续返回 `null` 成本；快速模式未匹配时回退标准费率；不改写已有会话记录和旧模型别名。
+- **兼容策略**：保留 CLI 的 `fable` 别名、旧型号和请求原名。按[官方型号表](https://platform.claude.com/docs/en/models/overview)及[官方定价](https://platform.claude.com/docs/en/about-claude/pricing)估算，不替代服务商账单。当前 transcript 只有合计缓存写入量时按 5 分钟估算，1 小时缓存精度另列任务。仅更新可重建的统计缓存版本和索引解析版本，沿用现有重算、未来版本保护及请求去重，不写回会话，不新增请求或后台任务。
+- **验收点**：五种 provider ID 可解析；标准和快速模式两套计费结果与活动统计一致；会话统计不再把 Fable 5.2 标成未知价格；提示词显示 Fable 5.2 和正确 cutoff；未知模型和旧别名回归测试继续通过。
+
+## T32 长消息分段设计
+
+- 目标：微信等按字符分段的消息与企业微信按字节分段的消息都不切断表情或生僻字。
+- 接口：保留 `adapters/common/format.ts` 两个分段函数及原有分隔优先级；不改平台协议、日志或投递记录。
+- 失败恢复：预算不足一个字符时只让该完整字符单独成段，避免无限循环。分段不读写外部状态，取消、超时和重连仍由原发送流程处理；相同输入重试产生相同结果，不重发既有消息。
+- 兼容和验收：维持普通中文、英文、换行及旧消息行为；在微信真实文本生成入口和公共函数验证长度边界、连续表情、往返编码、重试和极小预算。
+
+## 两项恢复设计
+
+- **Telegram（T33）**：在 `handleServerMessage` 和现有 `stream-delivery` 内按聊天及本轮状态区分编辑任务。正常结束保留最终回复，错误、停止、切换、销毁时清掉旧定时器、占位和累计文本。旧请求即使晚于新一轮返回也不能再改当前状态。不新增持久化，重启不重发未确认消息。用假平台延迟返回、拒绝和交错两轮验证。
+- **公网隧道（T34）**：只在现有管理器拥有的隧道上线后，串行调用本机受保护的 `/verify`，不公开新接口。限制验证时长；连续失败复用原有关闭、恢复和退避，用户停用优先，关闭失败禁止重复启动。停止、替换和销毁取消检查并丢弃迟到结果；重启沿用原启用设置重新验证。用模拟隧道验证短暂断网、持续不可达、重启、取消与旧响应，不改变设备配对或远程权限。
+
+## T35 空会话历史设计
+
+- 目标与接口：`GET /api/sessions/:id/messages` 遇到零字节会话返回完整空页。在 `readHistoryContexts` 内沿用文件身份和版本校验，空文件没有所有权记录，跳过 SQLite 临时索引。
+- 失败恢复与兼容：已取消请求立即结束，过期文件或空文件上的非空偏移仍返回 409。无持久化变更或后台任务；后续追加、替换、重启按实际版本正常建索引，沿用原并发共享与取消机制。
+- 验收：并发首读限时完成，重读不扫描，清空后无残留，追加首条可见；保留原有其他读者取消、改写和临时目录回收测试。
+
+## T36 工作流历史隔离设计
+
+- 目标：一份损坏、超限或只写了一半的会话记录，不应让整个工作流列表无法打开。
+- 接口与兼容：仅 `GET /api/workflows/runs` 复用摘要现有的 `unknown` 状态，保留脚本、排序、结果计数与限制；同会话的多条记录共享证据，不能凭不完整的历史猜测哪条已成功。详情和执行恢复仍严格校验。
+- 失败恢复：只对明确的历史不完整错误降级，不吞掉权限、取消或服务繁忙错误。列表读取限时 30 秒；并发读取共享扫描，单个请求取消只让该读者退出，最后一人离开才中止扫描。文件补全或重启后以磁盘为准，绝不重跑任务。
+- 验收：两个会话并列、半行追加后重试、损坏记录、单会话筛选、取消和严格详情接口均从工作流路由验证。
+
+## T43 长会话续页设计
+
+- 目标：桌面聊天和导出读取超出首次完整响应上限的会话时，减少网络往返。不改变普通翻页、移动端、媒体引用、权限和历史文件。
+- 接口与兼容：保留首次 `mode=full`；只在续页时给 `GET /api/sessions/:id/messages` 的原游标附加 `batch=1`。服务端复用现有分页上限（1000 条、2 MiB、2000 行，单条大记录沿用原规则），不接收任意预算。旧服务端忽略新参数，新服务端默认仍返回小页。
+- 失败恢复：沿用现有 HTTP 超时、用户取消与连接生命周期；换主机、换授权、文件改写、重复游标或中途失败时不交付半份历史。重新打开或重启从最新页读起；并发读取不共享临时结果，不写盘或后台重试。
+- 旧数据：分页、完整读取和索引定位复用 `LEGACY_TASK_NOTIFICATION_ENTRY_TYPES`，保留原有通知归属和去重规则；不改变写入格式，不重写历史。
+- 验收：用真实路由比较同一游标普通/批量响应及连续顺序、预算和版本校验；桌面模拟迟到响应、取消、失败后重试及不支持批量的旧服务端。列表摘要复用独立处理。
+
+## 二、原清单复核结果（远端基线，独立树实施结果另列）
 
 | 清单条目 | 复核结论 | 证据 |
 | --- | --- | --- |
@@ -27,33 +105,26 @@ order: 13
 | Memory 外部修改刷新 | **清单偏旧（已实现）** | `MemorySettings.tsx:145` 的 `handleFileOpen` 无条件调 `openFile`，`memoryStore.ts:159` 的 `openFile` 无同路径短路 → 重选同一文件会重读；`handleRefresh`（:124）同样重读 |
 | 微信 `/send`、`/transcode`、语音、通道状态面板 | **成立** | `adapters/wechat/` 无任何 `/send`、`/transcode`、`/voice`、`ffmpeg` 命中；`getChannelStatus`/`reconnectChannel` 全仓无命中 |
 | 无显示器 Linux 服务入口 / 配对命令 / 部署产物 | **成立** | `src/server/` 无 standalone 入口；`src/main.tsx:4066` 的 `server` 命令在 `feature('DIRECT_CONNECT')` 内且启动的是另一套会话服务；无 `deploy/` 目录 |
-| Android 应用内更新 | **清单偏旧（已实现）** | `mobile/src/core/androidUpdateDownload.ts` 已含清单校验（`sha256`）、direct/relay 双源、`identity`/`signature`/`storage`/`installer`/`expired`/`unavailable` 状态与 `no-cache`；`mobile/src/app/android-update.tsx` 有页面 |
-| 自定义主题工坊 | **部分实现（后端有、桌面 UI 未接）** | `src/server/services/antigravityThemeDiyBridge.ts` 提供 `ThemeDiy` 工具（inspect/preview/save），`themeSchema.ts` 有 `themeContrast`、导入校验、`themeService.ts` 有 `ThemeService`；但 `desktop/src` 对 `themeDiy` 零命中，`ThemeRuntime.tsx` 只认 `data-custom-theme` |
-| IM 项目范围提示 | **部分实现** | `adapters/common/project-selection-router.ts:17` 的 `scopeNotice` 已区分全部被过滤（:27）、非法编号（:28）、部分过滤（:29）、同名歧义（:85）；未覆盖"无项目"与"非法路径" |
-| 无头服务器模型登录（手动粘贴回调） | **成立** | `src/server/services/remoteHostLogin.ts` 只有 `createRemoteLogin`（:99），无 `submitCallback`；`code#state`、回调 URL 手动提交全仓无命中 |
+| Android 应用内更新 | **部分实现** | `AndroidUpdateScreen.tsx` 进入页面时检查，`androidUpdateDownload.ts` 已处理校验、续传和安装；还缺启动时自动检查及与手动检查去重 |
+| 自定义主题工坊 | **部分实现** | `GeneralSettings.tsx` 已嵌入 `ThemeSettings`，支持预览、对话、导入导出；T27 只补编辑恢复和独立窗口 |
+| IM 项目范围提示 | **部分实现** | `project-selection-router.ts` 能区分无项目、全部或部分过滤、编号和同名歧义，缺细分错误路径；`session-selection.ts` 已在翻页时附加范围提示 |
+| 无头服务器模型登录（手动粘贴回调） | **部分实现** | `src/server/services/remoteHostLogin.ts` 已支持开始、完成和取消登录；还缺无头部署下由用户手动粘贴回调的入口。 |
 | 外部 Chrome CDP 连接 | **成立** | `src/server/services/systemBrowser.ts:113` 的 `createSystemBrowserDriver` 只接受 `executable`/`headless`，走 `--remote-debugging-pipe`（:122），不接受外部 CDP 地址 |
-| 独立浏览器实况窗口 / 浏览器操作轨迹与回放 | **成立** | `liveView`/`popout`/`cursorTrack`/`keyframe` 在 `browserSessions.ts` 与 workbench 组件中零命中；`browserSessions.ts:161` 的 `replay` 是地址历史重放，非操作轨迹 |
+| 独立浏览器实况窗口 / 浏览器操作轨迹与回放 | **部分实现** | `BrowserActivityCard.tsx` 支持逐帧回放；`sessionWorkspaceBrowser.ts` 提供接管、交还、输入，不提供手机 `canCancel` 所需的操作 |
 | 完整技能同步 / 受限 MCP 配置同步 / 远程 MCP 预检 | **成立** | `remoteHostSync.ts:94` 把含脚本的技能包降级为"手动设置"；`:28` 明确 headers/代理凭据不传、`:53` 拒绝自由命令行；`preflight` 在 `src/server/api/mcp.ts` 与 `router.ts` 零命中 |
-| 手机自动找回主机新地址 | **成立** | `mobile/src/core/hostLink.ts` 的 `Tunnel` 是 P2P 通道（:79、:163），无按已配对设备凭据查询新公网地址的端点；`cloudflareTunnel.ts` 有 `startCloudflareTunnel`（:194）但无地址迁移通知 |
-| 远程主机入口整合 | **成立** | `shareThisMachine`/`pairingLink`/`qrCode`/`publicUrl` 在桌面远程主机页零命中 |
+| 手机自动找回主机新地址 | **部分实现** | `NotificationBridge.tsx` 与 `hostAddress.ts` 已接收、校验并拒绝过期通知；`serverRuntime.ts` 尚未把验证后的地址变化发给设备 |
+| 远程主机入口整合 | **部分实现** | `PublicAccessSettings.tsx` 已生成配对链接和二维码，缺远程主机页直接入口 |
 | 模型能力与不可用原因展示 | **成立** | `unavailableReason`/`disabledReason`/`capability` 在 `ModelSelector.tsx` 与 `types/settings.ts` 零命中；模型行只渲染 `name`/`description`/`badge` |
-| OpenRouter 等服务商预设 | **成立，但需产品决策** | `src/server/config/providerPresets.json` 现有 10 个预设，无 OpenRouter |
-| 系统浏览器驱动 / 逐标签接管 | **部分实现** | `systemBrowser.ts:11` 有 `findSystemBrowser()`、`:113` 有 `createSystemBrowserDriver`，但无用户选择与逐标签接管 |
-| 文件写前写后快照 | **成立** | `snapshot` 在 `src/server/services/` 只命中 mobilePush、desktopUiPreferences、teamWatcher、boundedSessionHistory、antigravityStats，无会话文件变更快照 |
-| 团队锁与异常恢复 | **部分实现** | `src/utils/swarm/teamLockLifecycle.test.ts` 已覆盖 `ECOMPROMISED` 续期失败；需核实生产路径是否"续期失败即停写、重获锁先核对已接受操作" |
-| Antigravity 附件 / 延迟技能 / 执行中提问 | **成立** | `attachment`/`elicitation`/`deferredSkill` 在 `src/server/services/antigravity*.ts` 与 `src/server/backends/` 零命中 |
+| OpenRouter 等服务商预设 | 已接入 | 与 DeepSeek 共用预设目录，用户按需选择 |
+| 系统浏览器驱动 / 逐标签接管 | **部分实现** | `browserUseService.ts` 已支持逐标签接管，`systemBrowser.ts` 未接用户指定实例 |
+| 文件写前写后快照 | **部分实现** | `runtimeFileHistory.ts` 和 `runtimeFileHistory.review.test.ts` 已覆盖非 Git、忽略文件及重读；外部原生会话明确拒绝回退，不能从可查看推断可恢复 |
+| 团队锁与异常恢复 | **部分实现** | `teamHelpers.ts` 和 `permissionSync.ts` 使用 `withLease`；`teamLockLifecycle.test.ts` 已覆盖续期失败、提交前失锁与重新取得锁后的回执检查，仍需联测进程重启和跨端终态 |
+| Antigravity 附件 / 延迟技能 / 执行中提问 | **部分实现** | `dshDriver.ts` 按握手能力接收图片，支持表单和执行中引导；继续检查非图片、逐题附件、技能及中断恢复 |
 | 远程授权持久化、局域网直连、切换远程主机后的本地后台策略 | **需产品决策** | `src/server/publicAccess.ts` 强制 HTTPS、grants 仅内存 |
 
 ## 二之二、清单 50 条全量映射
 
-清单共 50 条（`docs/_internal/unimplemented-features-backlog.md`），按 7 个分类。逐条统计（已用 `awk` 对状态列核对）：
-
-- **已实现 4 条**（清单偏旧，无需投入）：未知模型计量降级、`mcp.json` 导入预览、Memory 外部修改刷新、Android 应用内更新。
-- **部分实现 4 条**：自定义主题工坊（后端有、桌面 UI 未接）、IM 项目范围提示（缺"无项目"与"非法路径"）、系统浏览器驱动（缺用户选择与逐标签接管）、团队锁与异常恢复（测试已覆盖 `ECOMPROMISED`，生产路径待核实）。
-- **安全缺陷 1 条**：会话引用读写权限分离（T1）。
-- **数据错误 1 条**：Fable 5.2 服务端支持（T2）。
-- **需产品决策 5 条**：远程授权持久化、切换远程主机后的本地后台策略、局域网/Tailscale 直连、第三方内置服务商范围、OpenRouter 预设（后者归入 D4）。
-- **待实施 35 条**：含"完整协作权限矩阵"（随 T1 一并交付）。
+保留原 50 项的编号以便交接，后续增加的任务在第四节单列，不把已有基础、验收工作和需决策项计为同一种缺失。`dc96aba7`（引用只读）和 `327c47ef`（项目路径提示）在另一份本地代码中，均不属于远端 `4768f6b9`；T1、T24 由原负责人保留，整合后复验，不在此树重写。
 
 | # | 分类 | 条目 | 状态 | 任务号 |
 | --- | --- | --- | --- | --- |
@@ -61,52 +132,52 @@ order: 13
 | 2 | | 服务器配对命令 | 待实施 | T5 |
 | 3 | | 服务器部署方案 | 待实施 | T7 |
 | 4 | | HTTPS 反向代理模板 | 待实施 | T7 |
-| 5 | | 无头服务器模型登录 | 待实施 | T8 |
+| 5 | | 无头服务器模型登录 | 部分实现 | T8 |
 | 6 | | 服务商设置页远程登录入口 | 待实施 | T8 |
 | 7 | | 完整技能同步 | 待实施 | T9 |
 | 8 | | 受限 MCP 配置同步 | 待实施 | T10 |
 | 9 | | 远程 MCP 连接预检 | 待实施 | T10 |
-| 10 | | 远程 IM 管理 | 待实施 | T11 |
+| 10 | | 远程 IM 管理 | 部分实现 | T11 |
 | 11 | | 外部 Chrome CDP 连接 | 待实施 | T12 |
 | 12 | | 远程浏览器设置 | 待实施 | T12 |
 | 13 | | 独立浏览器实况窗口 | 待实施 | T13 |
-| 14 | | 手机自动找回主机新地址 | 待实施 | T14 |
-| 15 | | 远程主机入口整合 | 待实施 | T15 |
-| 16 | 会话协作与执行 | 会话引用读写权限分离 | **安全缺陷** | **T1** |
+| 14 | | 手机自动找回主机新地址 | 部分实现 | T14 |
+| 15 | | 远程主机入口整合 | 部分实现 | T15 |
+| 16 | 会话协作与执行 | 会话引用读写权限分离 | 本地另有修复，远端未含 | **T1** |
 | 17 | | 完整协作权限矩阵 | 待实施（随 T1） | **T1** |
-| 18 | | Antigravity 附件能力 | 待实施 | T16 |
+| 18 | | Antigravity 附件能力 | 部分实现 | T16 |
 | 19 | | Antigravity 延迟技能 | 待实施 | T16 |
-| 20 | | Antigravity 执行中提问与引导 | 待实施 | T16 |
-| 21 | | 完整侧聊与 Fork | 待实施 | T17 |
-| 22 | | 文件写前写后快照 | 待实施 | T18 |
+| 20 | | Antigravity 执行中提问与引导 | 部分实现 | T16 |
+| 21 | | 完整侧聊与 Fork | 部分实现 | T17 |
+| 22 | | 文件写前写后快照 | 部分实现 | T18 |
 | 23 | | 团队锁与异常恢复 | 部分实现 | T19 |
-| 24 | | Native Swarm 与 Workflow 历史 | 待实施 | T19 |
-| 25 | 项目、Git 与浏览器 | Git/PR/CI 工作台收尾 | 待实施 | T20 |
+| 24 | | Native Swarm 与 Workflow 历史 | 部分实现 | T19 |
+| 25 | 项目、Git 与浏览器 | Git/PR/CI 工作台收尾 | 部分实现 | T20 |
 | 26 | | 系统浏览器驱动 | 部分实现 | T21 |
-| 27 | | 浏览器操作轨迹与回放 | 待实施 | T13 |
-| 28 | | 跨端项目与 Git 展示 | 待实施 | T22 |
+| 27 | | 浏览器操作轨迹与回放 | 部分实现 | T13 |
+| 28 | | 跨端项目与 Git 展示 | 部分实现 | T22 |
 | 29 | 微信与其他 IM | 微信 `/send` 文件发送 | 待实施 | T4 |
 | 30 | | 微信 `/transcode` 媒体转码 | 待实施 | T4 |
 | 31 | | 微信视频分析 | 待实施 | T6 |
 | 32 | | 微信语音回复 | 待实施 | T6 |
-| 33 | | 微信通道状态面板 | 待实施 | T23 |
-| 34 | | IM 项目范围提示 | 部分实现 | T24 |
-| 35 | 模型与服务商 | 模型选择器完整键盘导航 | 待实施 | **T3** |
+| 33 | | 微信通道状态面板 | 部分实现 | T23 |
+| 34 | | IM 项目范围提示 | 本地另有修复，远端未含 | T24 |
+| 35 | 模型与服务商 | 模型选择器完整键盘导航 | 部分实现 | **T3** |
 | 36 | | 模型能力与不可用原因展示 | 待实施 | T25 |
-| 37 | | Fable 5.2 服务端支持 | **数据错误** | **T2** |
+| 37 | | Fable 5.2 服务端支持 | 本树已补，未发布 | **T2** |
 | 38 | | 未知模型计量降级 | **已实现** | — |
-| 39 | | OpenRouter 等服务商预设 | 需产品决策 | T26 |
+| 39 | | OpenRouter 等服务商预设 | 已接入 | T26 |
 | 40 | 桌面、手机与扩展 | Memory 外部修改刷新 | **已实现** | — |
-| 41 | | 自定义主题工坊 | 部分实现（缺 UI） | T27 |
-| 42 | | 手机端完整工作台 | 待实施 | T22 |
-| 43 | | Android 应用内更新 | **已实现** | — |
+| 41 | | 自定义主题工坊 | 部分实现 | T27 |
+| 42 | | 手机端完整工作台 | 部分实现 | T22 |
+| 43 | | Android 应用内更新 | 部分实现 | T40 |
 | 44 | | `mcp.json` 导入预览 | **已实现** | — |
-| 45 | | Windows ARM64 安装与升级 | 待实施 | T28 |
-| 46 | | 六平台正式升级验收 | 待实施 | T28 |
+| 45 | | Windows ARM64 安装与升级 | 部分实现 | T28 |
+| 46 | | 六平台正式升级验收 | 部分实现 | T28 |
 | 47 | 需要产品决策 | 远程授权是否持久化 | 需决策 | D1 |
 | 48 | | 切换远程主机后的本地后台策略 | 需决策 | D2 |
 | 49 | | 局域网或 Tailscale 直连 | 需决策 | D3 |
-| 50 | | 第三方内置服务商范围 | 需决策 | D4 |
+| 50 | | 第三方内置服务商范围 | 非赞助可接入 | D4 |
 
 ## 三、优先实施的 3 项及理由
 
@@ -119,9 +190,9 @@ order: 13
 ### 第 2 项：Fable 5.2 服务端计量与提示词补齐（P1，数据正确性）
 
 - **为什么优先**：桌面官方 runtime 的默认 fable 已是 5.2（`claudeOfficialRuntime.ts:4`），但 `MODEL_COSTS` 无该键。`sessionService.ts:3718` 会把它判为未知模型并置 `hasUnknownModelCost`；`calculateUSDCost` 经 `getModelCosts`（`modelCost.ts:254`）回退到 `getDefaultMainLoopModelSetting()`（主循环默认模型）的费率，并触发 `trackUnknownModelCost` 打点。**用户看到的是按别的模型费率算出的估算金额，同时 UI 显示"未知费用"警告**。
-- **标准档费率来源**（Anthropic 官网与 Claude 平台定价页）：输入 **$8** / 输出 **$40** / 缓存读 **$0.20** 每百万 token；5m 缓存写 **$10**（1h 缓存写按官方 2× 输入价为 **$16**，但现有 `ModelCosts` 结构不区分 TTL，按 5m 计）。相比 5.1（$10/$50/缓存读 $0.25）是降价。fast 档输入/输出（$16/$80）及缓存 2 倍关系按既有 `COST_OPUS_55_FAST` 的倍数惯例推导，注释中注明推导依据。来源：`https://www.anthropic.com/claude/fable`、`https://platform.claude.com/docs/en/about-claude/pricing`、`https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2`。
+- **本地估算依据**：按上文官方定价页，标准档每百万 token 输入/输出/5 分钟缓存写/缓存读分别为 $8/$40/$10/$0.20，快速档为 $16/$80/$20/$0.40。已有记录不能区分缓存时长时，按 5 分钟估算，不是服务商账单。
 - **顺带修正**：
-  - 知识截止日期：`getKnowledgeCutoff`（`prompts.ts:734`）目前把 5.2 落进 `includes('claude-fable-5')` 分支，返回 **Fable 5 的 `January 2026`**（比标错更糟）。官方页未公布 5.2 cutoff，对 5.2 显式返回 `null`。
+  - 5.2 的可靠知识截止日期为 2026 年 6 月，避免继承 5.0 的 2026 年 1 月。
   - 环境提示词里的"最新模型"文案（`prompts.ts:716` 与 `:123`）仍写 `Fable 5.1`，与官方默认 5.2 不一致，改为 5.2（仅影响提示词文案，不改 CLI `fable` 别名默认值）。
 
 ### 第 3 项：模型选择器完整键盘导航（P2，可达性）
@@ -131,7 +202,7 @@ order: 13
 
 ## 四、任务清单
 
-### T1 会话引用读写权限分离
+### T1 会话引用读写权限分离（早期方案，整合时复验已有本地修复）
 
 **已确认的产品语义（选法 A）**：用户 `@` 引用会话 B = 只允许 AI 看 B 的内容，**不允许** AI 向 B 发消息或借发消息把 B 跑起来。
 
@@ -229,139 +300,13 @@ order: 13
 
 ### T2 Fable 5.2 计量与提示词补齐
 
-#### 代码勘察结论（基线 `e5a3f212`）
+本树已实现，见前文设计。依据模型提供商的公开资料和 EchoFlow 既有模型目录，不接管账单；快速模式以该请求记录的 `speed` 判定，不读当前全局开关。未改变 CLI 默认别名和请求模型名。已存在 1M 上下文与 128K 输出上限。
 
-1. **两套 fable 默认入口，互不相同**（之前规划把它们混为一谈了，这里更正）：
-   - CLI / SDK 入口：`src/utils/model/model.ts:126` 的 `getDefaultFableModel()` 返回 `getModelStrings().fable5`（即 **`claude-fable-5`**，`modelStrings.ts:27` 由 `ALL_MODEL_CONFIGS` 生成）。`fable.test.ts:96-97` 显式断言了这个值，**属于既有契约，本次不改**。
-   - 桌面/服务端官方 runtime 入口：`src/server/services/claudeOfficialRuntime.ts:4` 的 `CLAUDE_OFFICIAL_FABLE_MODEL_ID = 'claude-fable-5-2'`，模型选择器 `CLAUDE_MODEL_CATALOG`（`src/server/services/claudeModelCatalog.ts:22`）和桌面 `OFFICIAL_MODELS`（`desktop/src/constants/modelCatalog.ts:7`）里 5.2 排第一。**会话跑 5.2 走的就是这条线，计量却漏了它。**
-2. **`prompts.ts` 的 `LATEST_CLAUDE_MODEL_IDS.fable`（:123）只影响环境提示词文案，不影响模型路由**：它只被 :716 的字符串 `"Fable 5.1: '${LATEST_CLAUDE_MODEL_IDS.fable}'"` 引用（`prompts.ts` 内部，非导出常量）。`model.ts` 的 `fable` 别名走的是 `getDefaultFableModel()`，**不读** `LATEST_CLAUDE_MODEL_IDS`。所以把 :123 改成 `'claude-fable-5-2'`、:716 文案改成 `Fable 5.2`，**只会更新提示词里的"最新模型"说明，不会改动 CLI 默认别名**。`fable.test.ts:212` 断言 `"Fable 5.1: 'claude-fable-5-1'"`，需同步更新。
-3. **知识截止日期现状有 bug**：`getKnowledgeCutoff`（`prompts.ts:734`）用 `getCanonicalName(modelId)`。5.2 的 canonical 是 `'claude-fable-5-2'`（`model.ts:289`），匹配不上 :738 的 `claude-fable-5-1`，但会命中 :747 的 `includes('claude-fable-5')` → **返回 `'January 2026'`（Fable 5 的日期）**。这不是"未标注所以返回 null"，而是**张冠李戴**。官方页未给 5.2 标注具体 cutoff 月份，因此应在函数开头对 `canonical.includes('claude-fable-5-2')` 显式返回 `null`（避免落入 Fable 5 分支），并在注释说明官方未公布 cutoff。
-4. **输出上限已覆盖，无需改 `context.ts`**：`src/utils/context.ts:393` 用 `m.includes('fable-5')` 匹配，`claude-fable-5-2` 命中 `defaultTokens = 64_000, upperLimit = 128_000`（与 5.1 一致；catalog 里的 `maxOutputTokens: 128_000` 是上限，不冲突）。
-5. **1M 上下文已覆盖**：`modelContextWindows.ts:17`、`:64` 已含 `claude-fable-5-2`；`context.ts:67` 用 `canonical.includes('claude-fable-5')` 匹配 `modelSupports1M`，5.2 已覆盖。唯一需检查的是 `firstPartyNameToCanonical` 对 `claude-fable-5-2-20261211`（日期后缀）的匹配——`model.ts:288` 正则 `/claude-fable-5[.-]2\b/` 在 `-` 处是词边界，能命中 ✓。
-6. **`sessionService` 计费与 `usageAccounting` 是两套函数，都要覆盖**：
-   - 会话统计（`sessionService.ts:3718`）查 `MODEL_COSTS[canonical]` 并调 `calculateUSDCost`（`modelCost.ts:280` → `getModelCosts` → `getPromptLengthCosts`）。**这条路径支持 `usage.speed === 'fast'` 吗？** 看 `modelCost.ts:241` 的 `getModelCosts`：它只特殊判断了 `claude-opus-4-6`（:244），**对其它模型的 `speed === 'fast'` 直接走 `MODEL_COSTS[shortName]`（标准档）**！而 `sessionService.ts:3729` 传了 `speed: usage.speed`。所以只在 `usageAccounting.ts` 的 `FAST_MODE_TIERS` 加 5.2，**只能修好活动索引/统计页的费率，修不好会话详情的 `costUSD`**。必须同时让 `getModelCosts` 识别 5.2 的 fast 费率。
-   - `getModelCosts` 的 fast 分支现有写法硬编码 `shortName === firstPartyNameToCanonical(CLAUDE_OPUS_4_6_CONFIG.firstParty)`（注意：注释写的是 "Opus 4.7" 但代码比对的是 `CLAUDE_OPUS_4_6_CONFIG`，且 `getOpus46CostTier` 内部还检查了全局 `isFastModeEnabled()`）。对 5.2 不要复用这个有坑的全局开关，直接按 `usage.speed === 'fast' && shortName === 'claude-fable-5-2'` 返回 `COST_FABLE_52_FAST`（与 `usageAccounting.ts:187` 的 `resolveModelCosts` 行为对齐，保证两条路径算出的钱一致）。
+- 入口：`src/utils/model/configs.ts`、`src/utils/modelCost.ts`、`src/utils/usageAccounting.ts`、`src/constants/prompts.ts`。
+- 历史：统计缓存 v9 → v10，活动索引解析版本 15 → 16。用旧会话重算并重开，保留扩展字段和原始记录，拒绝覆盖未来缓存。
+- 回归：`fable.test.ts`、`modelCost.test.ts`、`modelCostParity.test.ts`、`usageAccounting.test.ts`、`statsCache.test.ts`、`sessions.test.ts`；最后一项用回环 HTTP 读取标准及快速模式会话详情。
 
-#### 具体改法（精确到文件与符号）
-
-**文件 1：`src/utils/model/configs.ts`**
-
-- 在 `CLAUDE_FABLE_5_1_CONFIG`（:56）后新增：
-  ```ts
-  export const CLAUDE_FABLE_5_2_CONFIG = {
-    firstParty: 'claude-fable-5-2',
-    bedrock: 'anthropic.claude-fable-5-2',
-    vertex: 'claude-fable-5-2',
-    foundry: 'claude-fable-5-2',
-    azureOpenAI: 'claude-fable-5-2',
-  } as const satisfies ModelConfig
-  ```
-- 在 `ALL_MODEL_CONFIGS`（:186）加 `fable52: CLAUDE_FABLE_5_2_CONFIG,`（放在 `fable51` 后）。`ModelStrings` 与 `ModelKey` 自动派生，无需改 `modelStrings.ts`。
-- **自动触发的守门测试**：`src/utils/modelCostParity.test.ts:13` 用 `it.each(ALL_MODEL_CONFIGS)` 断言每个 `claude-` 模型都在 `MODEL_COSTS` 和 `resolveModelCosts` 中有相同费率。因此 `fable52` 一加进 `ALL_MODEL_CONFIGS`，**文件 2 和文件 3 必须同批完成**，否则 parity 测试立刻失败。这个机制正好保证两张表不会漏一张。
-
-**文件 2：`src/utils/modelCost.ts`**
-
-- import 中加入 `CLAUDE_FABLE_5_2_CONFIG`。
-- 在 `COST_FABLE_51`（:91）后新增并导出（注释写明来源 URL 与已知 TTL 限制）：
-  ```ts
-  // Fable 5.2: $8 input / $40 output, $10 5m cache write, $0.20 cache read per MTok
-  // (https://platform.claude.com/docs/en/about-claude/pricing). Cache write tier reflects
-  // the 5m TTL; 1h writes ($16) are merged with 5m by callers and currently billed at 5m.
-  export const COST_FABLE_52 = {
-    inputTokens: 8,
-    outputTokens: 40,
-    promptCacheWriteTokens: 10,
-    promptCacheReadTokens: 0.2,
-    webSearchRequests: 0.01,
-  } as const satisfies ModelCosts
-
-  export const COST_FABLE_52_FAST = {
-    ...COST_FABLE_52,
-    inputTokens: 16,
-    outputTokens: 80,
-    promptCacheWriteTokens: 20,
-    promptCacheReadTokens: 0.4,
-  } as const satisfies ModelCosts
-  ```
-  （fast 档缓存写/读按标准档的 2 倍线性关系推算——与 `COST_OPUS_55` → `COST_OPUS_55_FAST`（input 4→8、cacheWrite 5→10、cacheRead 0.2→0.4）的既有惯例一致；注释说明这一点，不假装独立核实了 fast 缓存价。）
-- `MODEL_COSTS`（:187）加 `[firstPartyNameToCanonical(CLAUDE_FABLE_5_2_CONFIG.firstParty)]: COST_FABLE_52,`。
-- `getModelCosts`（:241）在 `const costs = MODEL_COSTS[shortName]` 之前加：
-  ```ts
-  if (shortName === 'claude-fable-5-2' && usage.speed === 'fast') return COST_FABLE_52_FAST
-  ```
-
-**文件 3：`src/utils/usageAccounting.ts`**
-
-- import 加 `COST_FABLE_52`, `COST_FABLE_52_FAST`。
-- `MODEL_TIERS`（:127）在 `claude-fable-5` **之前**加 `['claude-fable-5-2', COST_FABLE_52]`（虽然 `matchTier` 按最长匹配，放前面可读性更好）。
-- `FAST_MODE_TIERS`（:144）加 `['claude-fable-5-2', COST_FABLE_52_FAST]`。
-- `cacheCreationTokens`（:89）合并 5m/1h 的行为保持不变（由注释记录已知偏差）。
-
-**文件 4：`src/constants/prompts.ts`**
-
-- `LATEST_CLAUDE_MODEL_IDS.fable`（:123）改为 `'claude-fable-5-2'`。
-- :716 文案 `Fable 5.1: '${LATEST_CLAUDE_MODEL_IDS.fable}'` 改为 `Fable 5.2: '${LATEST_CLAUDE_MODEL_IDS.fable}'`。
-- `getKnowledgeCutoff`（:734）在 `const canonical = getCanonicalName(modelId)` 后加：
-  ```ts
-  // Official model page does not publish a knowledge cutoff for Fable 5.2; do not fall through to Fable 5.
-  if (canonical.includes('claude-fable-5-2')) return null
-  ```
-
-**不修改**：`model.ts` 的 `getDefaultFableModel()`（保持 `fable5` 的 CLI 契约与现有测试不变）、`claudeOfficialRuntime.ts`（已是 5.2）、`modelContextWindows.ts` / `context.ts`（已覆盖 5.2）。
-
-#### 回归测试计划
-
-**1. `src/utils/model/fable.test.ts`（扩展或新增同目录测试块）**
-
-- `CLAUDE_FABLE_5_2_CONFIG` 五个 provider ID 断言；`getModelStrings().fable52` 为 `'claude-fable-5-2'`。
-- `firstPartyNameToCanonical` / `getCanonicalName`：对 `claude-fable-5-2`、`anthropic/claude-fable-5.2`、`us.anthropic.claude-fable-5-2-v1:0`、`claude-fable-5-2-20261211` 均归一到 `claude-fable-5-2`；`claude-fable-5-1` 仍为 `claude-fable-5-1`。
-- `modelSupports1M('claude-fable-5-2') === true`；`getContextWindowForModel('claude-fable-5-2') === 1_000_000`；`getModelMaxOutputTokens('claude-fable-5-2')` 上限 128_000。
-- `getDefaultFableModel()` 仍返回 `getModelStrings().fable5`（锁死 CLI 默认未被误改）。
-- `computeSimpleEnvInfo('claude-fable-5-2')`：包含 `"Fable 5.2: 'claude-fable-5-2'"`；**不包含** `"Assistant knowledge cutoff is January 2026."` 与 `"Assistant knowledge cutoff is June 2026."`。
-- 现有断言 `"Fable 5.1: 'claude-fable-5-1'"`（:212）更新为 5.2。
-
-**2. `src/utils/usageAccounting.test.ts`**
-
-- `resolveModelCosts('claude-fable-5-2')` 返回标准费率（input 8 / output 40 / cacheWrite 10 / cacheRead 0.2）。
-- `resolveModelCosts('claude-fable-5-2', 'fast')` 返回 fast 费率（16 / 80 / 20 / 0.4）；传 `'normal'` 或 `undefined` 回标准档。
-- `estimateCostUSD`：固定 `PricedTokens` 下 5.2 算出的金额精确等于手算值（如 input 1M + output 1M + cacheRead 1M = $8 + $40 + $0.2 = **$48.20**）。
-- 5.1（`COST_FABLE_51`，cacheRead 0.25）与 Fable 5（`COST_TIER_10_50`）费率断言逐位不变。
-- 未知第三方模型仍返回 `null`（不被误归到 5.2）。
-
-**3. `src/utils/modelCost.test.ts` 与 `src/utils/modelCostParity.test.ts`（两文件均已存在）**
-
-- `MODEL_COSTS['claude-fable-5-2']` 存在。
-- `calculateUSDCost('claude-fable-5-2', usage)` 与 `usageAccounting.estimateCostUSD` 在非 fast、fast 两种模式下结果一致（验证两条路径不再分叉）。
-- 不触发 `setHasUnknownModelCost()`（可 spy 或检查 bootstrap state）。
-- `src/utils/modelCostParity.test.ts` 的 `it.each` 价格表里补一行 `['claude-fable-5-2', 8, 40, 0.2]`（保留 5.1 的 `[10, 50, 0.25]` 与 5 的 `[10, 50, 1]` 不变）。
-
-**4. `src/server/__tests__/session-inspection-usage-only.test.ts`（已确认是现有覆盖 `hasUnknownModelCost` 的测试文件）**
-
-- 构造含 `model: 'claude-fable-5-2'` 的 transcript usage 行 → 统计结果 `hasUnknownModelCost === false` 且 `totalCostUSD` 非零、等于按 $8/$40 计算的值。
-- 同一会话混入未知模型 → `hasUnknownModelCost === true`（既有逻辑不回退）。
-
-#### T2 执行顺序与验证命令
-
-1. 先写测试并运行确认 5.2 用例失败（当前 `MODEL_COSTS` 无 5.2、cutoff 误为 January 2026）。
-2. 按文件 1→2→3→4 顺序修改。
-3. 定向测试：
-   ```bash
-   bun test src/utils/model/fable.test.ts \
-     src/utils/usageAccounting.test.ts \
-     src/utils/modelCost.test.ts \
-     src/utils/modelCostParity.test.ts \
-     src/utils/__tests__/context.test.ts \
-     src/utils/model/modelContextWindows.test.ts \
-     src/constants/prompts.agentProfile.test.ts \
-     src/server/services/sessionModelCatalog.test.ts \
-     src/server/services/claudeModelCatalog.test.ts \
-     src/server/services/claudeOfficialRuntime.test.ts \
-     src/server/__tests__/local-index-activity-parity.test.ts \
-     src/server/__tests__/session-inspection-usage-only.test.ts
-   ```
-4. `bun run check:impact`（注意：`src/utils/`、`src/utils/model/`、`src/constants/` 中 `src/utils/` 命中 `cliCorePrefixes`，`src/utils/model/` 命中 `providerContractPrefixes` → 会路由 `check:provider-contract`）。
-
-### T3 模型选择器完整键盘导航
+### T3 模型选择器完整键盘导航（早期方案，与 T25 一并实施）
 
 #### 代码勘察结论（基线 `e5a3f212`）
 
@@ -495,7 +440,7 @@ order: 13
 
 ### T8 无头服务器模型登录（手动粘贴回调）+ 服务商设置页入口
 
-**现状**：`src/server/services/remoteHostLogin.ts:99` 的 `createRemoteLogin` 只起本机临时回环监听并轮询等待，无 `submitCallback`；`code#state`、回调 URL 手动提交全仓零命中。
+**现状**：`src/server/api/remoteHost.ts` 和 `src/server/services/remoteHostLogin.ts` 已提供 `/login/start`、`/login/complete` 和 `/login/cancel`，可按授权状态校验并交换授权码。缺少无头部署场景下在客户端手动粘贴回调的入口，不另建登录服务。
 
 **文件范围**：`src/server/services/remoteHostLogin.ts` + 测试、`src/server/api/remoteHost.ts` + 测试、`src/server/remoteBrowserPolicy.ts`、桌面远程主机管理弹窗、`ProviderSettings` 对应分区、五语言 i18n。
 
@@ -533,9 +478,9 @@ order: 13
 
 ### T11 远程 IM 管理
 
-**现状**：`/api/adapters` 不在 `publicAccess.ts` 公共网关白名单，远程改不了 IM 配置；`remoteHostIm.ts` 依赖桌面 sidecar IPC。
+**现状**：`src/server/api/remoteHost.ts` 已按授权提供状态和重启，`desktop/electron/services/remoteHostIm.ts` 依赖桌面进程。只补独立服务器支持、真实平台连接状态和错误恢复，不公开整套管理接口。
 
-**文件范围**：`src/server/services/remoteHostIm.ts`、`src/server/publicAccess.ts` 白名单、`src/server/api/adapters*.ts` + 测试。
+**文件范围**：`src/server/api/remoteHost.ts`、`desktop/electron/services/remoteHostIm.ts` 及对应测试。
 
 **验收点**
 
@@ -557,20 +502,20 @@ order: 13
 
 ### T13 独立浏览器实况窗口 + 操作轨迹与回放
 
-**现状**：`liveView`/`popout`/`cursorTrack`/`keyframe` 零命中；`browserSessions.ts:161` 的 `replay` 是地址历史重放，不是操作轨迹。
+**现状**：`browserSessions.ts` 的活动记录与地址历史是两条路径；`BrowserActivityCard.tsx` 已有回放和光标。手机能手动重连，但没有首帧超时后自动重新订阅和有效的取消指令。
 
 **文件范围**：`src/server/services/browserSessions.ts`、桌面 workbench 浏览器组件、跨端状态。
 
 **验收点**
 
 - 弹出实时画面、断线遮罩、自动重连；**画面失效后禁止继续发送操作**。
-- 光标轨迹、实时小窗、关键帧回放；跨端一致状态。
+- 复用已有光标与回放，补聊天区常驻小窗、独立窗口、手机取消。断线只恢复订阅，不重放点击；最后一个窗口关闭时释放资源。
 
 ### T14 手机自动找回主机新地址
 
-**现状**：`mobile/src/core/hostLink.ts` 的 `Tunnel` 是 P2P 通道（:79、:163），无按已配对设备凭据查询新公网地址的端点；`desktop/electron/services/cloudflareTunnel.ts:194` 有 `startCloudflareTunnel` 但无地址迁移通知。
+**现状**：手机已有 `addressNotice`、时效和配对身份检查。缺电脑验证新地址后通知已配对设备，不需要新增公开查询接口。
 
-**文件范围**：`desktop/electron/services/cloudflareTunnel.ts`、`src/server/publicAccess.ts`、`mobile/src/core/hostLink.ts`、`docs/desktop/remote.md`（改"隧道重建需重新扫码"描述）+ 英文镜像。
+**文件范围**：`src/server/publicAccess.ts`、`src/server/services/mobilePushService.ts`、`mobile/src/state/hostAddress.ts` 及跨端测试。
 
 **验收点**
 
@@ -588,7 +533,7 @@ order: 13
 
 ### T16 Antigravity 附件 / 延迟技能 / 执行中提问
 
-**现状**：`attachment`/`elicitation`/`deferredSkill` 在 `src/server/services/antigravity*.ts` 与 `src/server/backends/` 零命中。
+**现状**：`src/server/runtime/dshDriver.ts` 已按握手结果处理图片、表单及执行中引导，补传输中断、重开、逐题附件和延迟技能，不把不支持的类型静默丢弃。
 
 **文件范围**：`src/server/services/antigravityLocalTools.ts`、`antigravitySessionReferences.ts`、`src/server/backends/`、相关测试。
 
@@ -608,15 +553,15 @@ order: 13
 
 ### T18 文件写前写后快照
 
-**现状**：`snapshot` 在 `src/server/services/` 只命中 mobilePush、desktopUiPreferences、teamWatcher、boundedSessionHistory、antigravityStats，无会话文件变更快照。
+**现状**：`runtimeFileHistory.ts` 已有写前写后记录，含非 Git 路径、文本换行、软链接、存储目录排除、超限与取消保护。确认每个执行引擎允许的恢复范围，外部原生回退维持现有禁令。
 
-**文件范围**：新增快照服务 + `src/server/api/` 路由 + 测试。
+**文件范围**：复用 `runtimeFileHistory.ts`、`sessionRewindService.ts`、`workspaceService.ts` 和 `runtimeFileHistory.review.test.ts`，不增加第二个写入者。
 
 **验收点**：会话文件变更快照、查看、恢复；**非 Git 目录场景**；存储上限与清理策略。
 
 ### T19 团队锁与异常恢复 + Native Swarm 与 Workflow 历史
 
-**现状**：`src/utils/swarm/teamLockLifecycle.test.ts` 已覆盖 `ECOMPROMISED` 续期失败；生产路径是否"续期失败即停写、重获锁先核对已接受操作"需核实。
+**现状**：`teamHelpers.ts`、`permissionSync.ts` 已有锁丢失保护，`teamService.ts` 已能在索引不可用时分页读取。保留重获锁回执和超长成员历史回归。恢复与结束失败分别见 T38、T39。
 
 **文件范围**：`src/utils/swarm/`、`src/server/services/teamService.ts`、`src/server/services/teamWatcher.ts` + 测试。
 
@@ -624,15 +569,15 @@ order: 13
 
 ### T20 Git/PR/CI 工作台收尾
 
-**现状**：`pullRequest`/`checkRun`/`ciStatus` 在 `src/server/api/` 零命中。
+**现状**：`sessionWorkspaceGit.ts`、`gitPrStatusService.ts` 及 `GitReviewStatus.tsx` 已提供分支、PR 和检查计数，已有超时和分支复核，缺逐项检查、日志链接、侧栏状态和最后一个查看者退出时取消查询。
 
 **文件范围**：`src/server/api/` Git 相关路由、桌面 Git 工作台组件 + 测试。
 
-**验收点**：统一分支、提交、PR、检查运行与部分 Diff 状态；**及时处理切分支与仓库初始化**。
+**验收点**：刷新时核对提交和分支，展示每项失败和日志地址；处理入口只生成供用户确认的任务，不能自动提交、推送或合并。
 
 ### T21 系统浏览器驱动与逐标签接管
 
-**现状**：`systemBrowser.ts:11` 有 `findSystemBrowser()`、`:113` 有 `createSystemBrowserDriver`，但无用户选择与逐标签接管。
+**现状**：驱动切换和逐标签接管已有。与 T12 合并选择浏览器和连接已有实例的工作，保留关闭时不误关用户浏览器的回归。
 
 **文件范围**：`src/server/services/systemBrowser.ts`、桌面浏览器设置 + 测试。
 
@@ -640,11 +585,11 @@ order: 13
 
 ### T22 手机端完整工作台 + 跨端项目与 Git 展示
 
-**现状**：`mobile/src/app/` 已有 `changes.tsx`、`diff.tsx`、`files.tsx`、`hosts.tsx`、`models.tsx`、`providers.tsx`、`schedule/`，无技能、输入优化、Workflow、Git、浏览器、远程主机的完整展示。
+**现状**：`chat/[id].tsx` 已使用 `GitSheet`、`BrowserSheet`、`WorkflowSheet`，`ChatComposer.tsx` 已接 `DraftTools`。无需重做查看分支、工作流历史、草稿优化和浏览器回放。
 
 **文件范围**：`mobile/src/app/`（只放路由）、`mobile/src/core/`、组件。
 
-**验收点**：手机端可查看项目、工作树、分支、Diff、PR、CI 结果；补齐技能、输入优化、Workflow、Git、浏览器与远程主机。**安装移动依赖须明确授权**；Expo 依赖用 `bunx expo install`。
+**验收点**：在实际聊天入口覆盖主机切换、断线恢复、旧主机降级、逐项检查与浏览器取消；技能选择和远程操作按主机能力显示。安装手机依赖、原生构建和发布另需授权。
 
 ### T23 微信通道状态面板
 
@@ -656,11 +601,11 @@ order: 13
 
 ### T24 IM 项目范围提示补齐
 
-**现状**：`adapters/common/project-selection-router.ts:17` 的 `scopeNotice` 已区分全部被过滤（:27）、非法编号（:28）、部分过滤（:29）、同名歧义（:85）；**未覆盖"无项目"与"非法路径"**。
+**现状**：`formatProjectPicker` 与 `SessionSelectionController` 已有空项目和范围提示，`projectMatchNotice` 在远端基线仍把多种路径错误合并为未找到。
 
 **文件范围**：`adapters/common/project-selection-router.ts`、`adapters/common/session-selection.ts` + 测试。
 
-**验收点**：补齐无项目、非法路径两类，并提供可操作的修复指引。
+**验收点**：复验 `327c47ef` 对不存在、非目录、格式错误和未授权的区分；保留翻页、取消及不可访问项目不泄漏路径的回归。
 
 ### T25 模型能力与不可用原因展示
 
@@ -672,39 +617,76 @@ order: 13
 
 ### T26 服务商预设扩展（OpenRouter 等）
 
-**前置**：**需产品确认第三方默认预设范围**（决策 D4）。
+**D4 已决**：按根规范接入非赞助服务商，不逐家审批。
 
 **文件范围**：`src/server/config/providerPresets.json`、`desktop/src/config/providerPresets.test.ts`。
 
 **验收点**：内置预设、模型发现、鉴权、推理参数映射；不夹带个人品牌或赞助配置。
 
-### T27 自定义主题工坊（桌面 UI 接线）
+### T27 主题编辑恢复及独立窗口
 
-**现状**：后端已具备 `ThemeDiy` 工具（`antigravityThemeDiyBridge.ts`，inspect/preview/save）、`themeSchema.ts` 的 `themeContrast`（:96）与导入校验、`themeService.ts` 的 `ThemeService`（:142）；**桌面 UI 零命中**，`ThemeRuntime.tsx` 只认 `data-custom-theme`。
-
-**文件范围**：`desktop/src/features/theme/`、新增主题工坊组件、`desktop/src/dev/ComponentGallery.tsx`、五语言 i18n。
-
-**验收点**：主题预览、自然语言编辑、导入导出、撤销、对比度检查、跨主机隔离；六主题可解析、对比度 ≥4.5:1（`theme/contrast.test.ts`）；键盘可达、窄屏可用。
+设置 → 通用 → 外观已接 `ThemeSettings`、`themeStore` 和 `themePack`，预览、对话和导入导出可复用。补无历史时撤销不丢草稿、关闭后回收迟到的工坊会话、独立窗口同步。保持主机隔离、版本冲突保护、六主题对比度、键盘和窄屏回归。
 
 ### T28 Windows ARM64 安装与升级 + 六平台正式升级验收
 
-**现状**：需核实停写清单与原生安装现状。
+**现状**：`release-desktop.yml` 对 0.8.0 候选传入已校验的 0.7.7 原包，分别执行 Windows 双架构和 Unix 四种目标的升级测试。离线工具核对同一批产物、原包摘要、升级与重启记录；完整验收另需普通用户、中断恢复、数据保留和正式更新源证据。
 
 **文件范围**：`desktop/scripts/`、`desktop/build/`、`scripts/pr/windows-installer-*.test.ts`、发布文档。
 
 **验收点**：停写清单、原生安装、旧版升级、恢复验证；六平台（Windows/macOS/Linux 各架构）全新安装、旧版升级、数据保留与正式更新源。**发布相关操作须明确授权**。
+
+### T29–T49 增量任务与验收
+
+| 编号 | 优先级及入口 | 已有能力与下一步 |
+| --- | --- | --- |
+| T29 | P1 首字等待、输出速度 | `QueryEngine`、`usageAccounting` 已采集；补实时最近值、次数与 Antigravity 速率，失败、工具等待、重试及子代理不能算成多次成功。 |
+| T30 | P1 连接器配置保护 | `pluginOptionsStorage` 和 `secureStorage` 有平台差异；补跨平台敏感字段保护、旧配置迁移、并发保存、失败保留原件。授权失败释放回调端口。 |
+| T31 | 回归审查 | 下表覆盖正式版以后的 49 次主线变更。按实际入口保留验收，不按关键词判断功能是否存在。 |
+| T32 | 本树已补：长消息 | 公共字符、字节分段和微信文本边界。按 Unicode 码点不切断代理对，不承诺整组组合表情永不分段。 |
+| T33 | 本树已补：Telegram | 错误、停止、断线、切换时清理临时回复；不让旧编辑污染新消息。平台模拟，不等于真实网络投递。 |
+| T34 | 本树已补：隧道可达性 | 进程在但公网不通时，30 秒间隔串行验证，连续两次失败才走原重连流程。没有实现唤醒立即验证和手机新地址通知（T14）。 |
+| T35 | 本树已补：空会话 | `sessionHistoryContext` 不为零字节记录反复建库；分页、首写和取消回归见前文。 |
+| T36 | 本树已补：工作流列表 | `workflowService.listRuns` 在单会话历史不完整时保留其他结果，受影响的状态为未知。执行和详情不放松校验，不掩盖权限或磁盘故障。 |
+| T37 | P0 微信收件后重启 | `adapters/wechat/runtime.ts` 在处理批次前推进内存游标，`delivery.ts` 是出站记录。需要绑定账号、会话和消息身份，持久化确认进度；接收、排队、交付、确认四个时点分别中断。只重试明确未交付的消息，结果不明交由用户选择。 |
+| T38 | P1 团队中断恢复 | `teamPlanRuntime.ts` 只恢复 running；中断的团队需先核对成员与回执，恢复为暂停，用户选择继续哪些成员。测试并发恢复、成员缺失和恢复中再重启。 |
+| T39 | P1 团队结束失败重试 | `teamPlanService.action` 在实际结束前已改 cancelled。记录未完成的清理，重试沿用同一团队实例和请求，不误停同名新团队。 |
+| T40 | P1 手机网络与更新 | `sessionTransport`、`hostLink` 处理前后台、切网及旧连接响应；Android 仅对本产品已配对地址处理不可达节点，保留证书验证。自动查新和手动更新合并，取消下载、重启后续传；需要原生真机证据。 |
+| T41 | P1 钉钉分段确认 | `dingtalk/runtime.ts` 与 `stream-state.ts` 已分段、能从卡片退回文本；补逐段确认，第二段失败不能重发第一段，超时未确认不盲重试。 |
+| T42 | P2 桌面便捷入口 | 模型选择恢复输入焦点、预设分组、设置定位、额度悬浮条和菜单栏。沿用现有查询，不轮询隐藏窗口；额度来自提供商，不从本地价格反推。 |
+| T43 | 部分已补：大历史加载 | 本树已补完整读取续页、连接切换取消及旧任务通知兼容。`sessionService.getCachedSessionListSummary` 已有内存缓存和并发合并，仍需复用已验证的索引摘要，并在标题歧义、过期或损坏时只读回对应源文件。 |
+| T44 | P2 扩展管理与自动化 | 连接器目前是 MCP 的 HTTP/SSE 传输；普通业务接口工具、配置导入后统一管理独立验收。电脑操作状态查验改异步、合并并发并可超时，复用 T13 的实况小窗，不改变系统权限。 |
+| T45 | P1 委派任务复用已有工作树 | `sessionCollaborationHost` 在 Git 项目中固定新建，`SessionDelegationDialog` 无复用选择。以当前行为为默认，允许用户在委派审核时选择同仓已有目录。先核对仓库、占用与未提交内容，再保存选择；取消、失败和重启不得清理用户已有目录或重复创建。 |
+| T46 | P1 自动压缩百分比 | `getAutoCompactThreshold` 有环境变量比例，`ProviderSettings` 的窗口大小不是百分比控制。增加可清除的比例设置，保留安全余量与原优先级；验证极小窗口、无效值、旧配置、切换模型和重启后的提示与实际触发点。 |
+| T47 | P1 同一会话的不同模型请求 | `sideQuery`、`tokenEstimation` 和正常消息共用 `getAPIMetadata`，代理另取请求头。用回环网关检查主对话、辅助请求、并行子代理和失败重试是否被混为同一段上下文。只隔离对外请求身份，保持本地用量、追踪和原会话不变，不把所有服务商都判为受影响。 |
+| T48 | P2 文件链接默认操作 | `openPreviewLink` 依文件类型和可达性决定预览或系统打开；右键另选应用不等于可配置的左键行为。保留默认规则，设置接入 `WorkbenchSettings`；覆盖路径无效、换主机、预览失败、键盘操作和五语言，远端不得在本机静默打开。 |
+| T49 | P1 输出截断后的重试设置 | `query.ts` 与 `services/api/claude.ts` 已有内部开关，缺少用户可选的自动、开启、关闭设置。共用一次能力判断，显式限制优先；只对明确的输出截断且未提交副作用的请求升档一次，取消、超时、重启或已接受工具调用后不重放。回环检查请求上限、次数、用量与失败收尾。 |
+
+### T31 正式版之后的主线核对
+
+按 `git log --first-parent v0.9.6..849dd388` 的短提交号追溯问题。下面按需求分类覆盖所有记录，不代表逐行审查了上游所有补丁。标为“验证”的是具体测试任务，不计作已证实缺失。
+
+| 上游变更 | EchoFlow 的判断和处理 |
+| --- | --- |
+| 849dd388、0c30d8b6、d39844f0 | 尾回合写入等待和 Read 下一页提示已有；验证合并消息后合成通知仍能区分来源。 |
+| a410e17a、8666b854、83eee173、45ca90af、b20f9b70、fcd4c802 | 选择项目及翻页已显示过滤提示；`config-new-platforms.test.ts` 检查指定配置根和凭据，钉钉、Telegram 下载已有 `withDeadline`。路径分类见 T24，分段见 T32。 |
+| 212fe8fc、469b6a45、abca625d、b3db4204、97679684、f58aa1df | 锁失效、成员历史分页、手机过滤已删除评审会话已有入口；补 T38、T39 与等待、停止、重启状态区分。并发取消须保留回归。 |
+| c246d319、878f3baa、a9f67b2d、3e9ef719、3a9410fc、651e6e46 | T35、T43；验证历史改写、并发刷新、任务输出嵌套路径、Git 和电源状态查询只执行一次。 |
+| 49bdc494、ecf2eae1、1439344e、d274d1ef | 已有当前草稿引导、失败收尾、换行及忽略文件快照、其他客户端切换模型同步；沿用 T16、T18 回归。 |
+| b6766f96、c88dc28e、a58e021b、c8becd38、6461560a、69986084 | 验证遗留进程只清理本实例、编辑主机后重新连接、代理与 TLS 错误区分、回调端口释放和 Git 根刷新、MCP 同一连接身份、GLM 请求参数。 |
+| fc2c9022、737b32f6、02a6ad3c、a5013bca | 验证 Windows 路径大小写与窗口拖动、工作区差异计数及 Android 更新提醒。 |
+| 6edb1e5c、12fcdb0e、2221903d、09faba42、395795b7、493a239c、bae8357e、ab10164a、6d8e2ffb | 验证活动尾段等待提示、毫秒显示、主题冲突和多窗口、流式代码高亮、托盘语言、自定义回答语音和快捷键、错误正文只读一次、复制整轮回复。 |
+| ee743fee、aecf4dc1、f24abcd1、3e9e600e、e143eacf | 站点搜索和静态链接按本仓站点验收；上游 CI、品牌、许可和赞助不作为产品差距。 |
 
 ### 需产品决策的项（决策前不派单）
 
 - **D1 远程授权是否持久化**：`publicAccess.ts` 的 grants 仅存内存、重启清零，UI 与文档均明示如此。持久化属产品契约变更。
 - **D2 切换远程主机后的本地后台策略**：是否在本机无任务时停止本地服务（避免打断本机后台定时任务）。
 - **D3 局域网或 Tailscale 直连**：远程配对网关强制 HTTPS 且只绑 `127.0.0.1`，这是安全边界；支持明文 HTTP 需先设计证书或受信 overlay 方案。
-- **D4 第三方内置服务商范围**：见 T26。
 
 ## 五、验证与交付约定
 
 - 定向测试先行，再跑 `bun run check:impact` 路由出的相关检查；WSL 不跑全量 `bun run verify`。
-- **测试环境前提（已核实）**：独立工作树 `/home/zjx/WorkSpace/echoflow-backlog-plan` **没有 `node_modules`**（根、`desktop/`、`adapters/` 都没有），直接跑 `bun test` 会缺依赖；而主工作树 `/home/zjx/WorkSpace/EchoFlow-ClaudeCode` 已有完整依赖（`node_modules` 442 个包，`desktop/`、`adapters/` 也有），且两边 `bun.lock` 逐字节一致（`package.json` 只差包名、bin 和 scripts，**依赖声明相同**）。离线跑测试的零安装做法：在独立工作树执行 `ln -s /home/zjx/WorkSpace/EchoFlow-ClaudeCode/node_modules node_modules`（`desktop/`、`adapters/` 同理软链），不跑 `bun install`、不联网下载依赖。若后续改了 `package.json` 依赖，必须重新评估，不能沿用主工作树依赖。
+- **测试环境**：先核对 Bun 版本、依赖声明与锁文件。独立工作树只读复用相同版本的现有依赖；执行会重新安装依赖的检查前，确保对应目录不指向其他工作树。
 - 测试一律使用临时 `HOME`/`CLAUDE_CONFIG_DIR`、假凭据与 mock/回环，不触碰真实用户状态，不消耗真实模型额度。
 - 交付前检查 `git diff --check`、`git diff`、`git status --short`。
 - 不 commit、不 push、不建分支、不合并，除非用户明确授权。
@@ -729,24 +711,24 @@ order: 13
 
 ### 批次划分
 
-- **第 1 批（无共享文件冲突，可并行）**：T1（安全，最高优先）、T2（计量）、T24（IM 范围提示补齐）、T19（团队锁）、T18（文件快照）。
-- **第 2 批（依赖第 1 批或需串行）**：T3+T25（模型选择器合并）、T4（微信 `/send`）、T8（远程登录）、T20（Git/PR/CI）、T27（主题工坊 UI）。
-- **第 3 批（跨端或需前置）**：T5（无头服务入口）→ T7（部署产物）；T9 → T10（远程同步串行）；T12 → T13（浏览器串行）；T14（隧道地址找回）、T15（远程主机入口）、T16、T17、T21、T22、T23、T26、T28。
-- **决策阻塞**：D1–D4 未定前，T26 不实施；D1 影响 T11、T14 的授权模型；D3 影响 T5 的 `--public-url` 约束。
+- **第 1 批**：本树 T2、T32–T36 和 T43 的批量续页及兼容读取；T1、T24 复验其他会话的本地成果。下一批优先 T37（微信入站）、T38 → T39（同一位团队负责人）、T14（复用 T34 的可达性验证）。
+- **第 2 批**：T3+T25、T4、T8、T20、T27、T29、T30、T40、T41、T45–T47、T49。T37 先于 T4；T1 先于 T45；同一轮仅一位负责人改微信入口和各语言文件。
+- **第 3 批**：T5 → T7；T9 → T10；T12 → T13 → T21；T6、T11、T15–T19、T22、T23、T26、T28、T42、T43 摘要复用、T44、T48。T31 的检查随对应模块验证，不能独立宣称全量通过。
+- **决策阻塞**：D1 决定是否保留远程管理权限，不阻塞 T14 使用已有设备配对。D3 不改变已有手机局域网连接。
 
 ### 每批的验证入口
 
 - 服务端改动：`bun test <定向文件>` → `bun run check:impact`。
-- 桌面改动：`cd desktop && bun run check:desktop`（含 lint、test、build）。
+- 桌面改动：在根目录执行 `bun run check:desktop`；涉及 Electron 按影响运行 `bun run check:native`。
 - 适配器改动：`cd adapters && bun test`。
 - 跨端或持久化形状变化：`bun run check:persistence-upgrade`。
 - 部署产物：`docker compose config`、`bash -n`、回环联调。
 - WSL 不跑全量 `bun run verify`，交给 GitHub Actions。
 
-## 六、风险与待确认
+## 六、风险与边界
 
 1. **T1 语义已定为选法 A（只读）**：用户 `@` 引用一个会话 = 只允许 AI 看它的内容，不允许 AI 往里发消息或把它跑起来。`send` 到仅引用会话返回 403 且无任何副作用；`SessionCollaborationTool.ts:24` 的 `SendSessionMessage` 描述须同步删掉"用户明确引用过的会话"，与 `sessionReferenceContext.ts:41` 的提示词一致。已确认，后续若要放开再单独决策。
-2. **T2 别名一致性**：`prompts.ts:123` 的 `fable` 别名与 `claudeOfficialRuntime.ts:4` 的官方默认 fable 不一致（5.1 vs 5.2）。本项只保证两处不再矛盾，具体指向由实现时按"官方默认 fable 为 5.2"统一。
-3. **T2 缓存写 1h TTL 低估**：现有 `ModelCosts` 结构无法区分 5m/1h 写入价，按 5m 计价会低估 1h 写入成本。已在 T2 步骤 2 记为已知偏差，不在本次扩大改动面。
-4. **T3 与在途改动冲突**：主工作树正在改 `ModelSelector.tsx`（相对 `origin/main` +42/−6），实施前需确认以哪一侧为基线。
-5. **本规划基于 `origin/main` `e5a3f212`**，主工作树的未提交改动未纳入分析；实施前需确认这些改动是否已包含相关修复。
+2. **T2 提示与别名**：环境提示采用 Fable 5.2；未改用户固定的模型、第三方预设或 CLI 的默认别名。
+3. **T2 缓存写入时长**：只有合计写入量时按 5 分钟估算，可能低估 1 小时缓存；不能作为供应商扣费凭据。
+4. **T3 并行修改**：模型选择器与服务商列表需由同一负责人核对正在开发的额度展示。
+5. **比较边界**：使用远端提交，不把其他工作树的未提交改动或本地合并算作已发布。上游只研究版本、行为和问题，未引入其实现或发布规则。

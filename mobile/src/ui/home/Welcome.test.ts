@@ -1,0 +1,97 @@
+import { test } from 'bun:test'
+import { phoneScreen } from '../test/phoneScreen'
+
+test('a bundled phone offers real local use alongside computer pairing', () => {
+  phoneScreen(`
+    stub('./src/ui/Logo', 'Logo')
+    stub('./src/ui/newtask/NewTask', 'NewTask')
+    stub('./src/ui/home/HomeSearch', 'HomeSearch')
+    stub('./src/ui/home/ComputerCard', 'ComputerCard')
+    stub('expo-linear-gradient', 'LinearGradient')
+    stub('./src/ui/home/parts', 'Elapsed', 'TimeLabel', 'useNow')
+    stub('./src/ui/chat/ChatDetails', 'GitSheet')
+    stub('react-native-svg', 'default', 'Path', 'Rect')
+    const registry = { hosts: [] }
+    const app = { ready: true, registry }
+    const connection = {}
+    mock.module('./src/state/AppContext', () => ({ useApp: () => app, useConnection: () => connection }))
+    const dashboard = { fresh: true }
+    mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => dashboard }))
+    mock.module('expo-router', () => ({ router: { push: path => navigation.push(path) } }))
+    mock.module('./src/state/h5', () => ({ isH5: false, reconnectH5() {} }))
+    mock.module('./src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
+    mock.module('./src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
+    mock.module('./src/ui/home/useHomeGit', () => ({ useHomeGit: () => ({ groups: new Map() }) }))
+    mock.module('./src/ui/kit', () => ({
+      useColors: () => ({}), ScreenView: 'ScreenView', EmptyState: 'EmptyState', Loading: 'Loading',
+      Button: 'Button', Group: 'Group', ListRow: 'ListRow', InlineError: 'InlineError', Icon: 'Icon',
+      IconButton: 'IconButton', Mono: 'Mono', StatusGlyph: 'StatusGlyph',
+    }))
+    const Platform = { OS: 'android' }
+    mock.module('react-native', () => ({ Platform, View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', RefreshControl: 'RefreshControl' }))
+    mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
+    const home = screen(require('./src/app/index').default)
+    const { Welcome } = require('./src/ui/home/Welcome')
+    const page = screen(Welcome)
+    const render = () => page.render(find(home.render(), Welcome).props)
+    const button = tree => find(tree, 'Button', '在本机使用')
+    assert.equal(button(render()), undefined)
+    let starts = 0
+    app.startPhone = () => starts++
+    const view = render()
+    assert.ok(find(view, 'Button', '扫码连接'))
+    assert.ok(find(view, 'Button', '手动输入地址'))
+    assert.equal(find(view, 'Button', '运行本机测试'), undefined)
+    button(view).props.onPress()
+    assert.equal(starts, 1)
+    app.phoneBusy = true
+    assert.equal(button(render()).props.busy, true)
+    app.error = 'unknown future storage'
+    assert.equal(button(render()), undefined)
+    app.error = ''
+    app.phoneBusy = false
+    connection.host = { id: '@phone', name: '此手机', auth: 'lan' }
+    dashboard.snapshot = { hostId: '@phone', sessions: [], activity: [] }
+    const local = home.render()
+    const firstTask = find(local, 'NewTask')
+    assert.equal(firstTask.props.hostId, '@phone')
+    assert.equal(firstTask.props.initialDir, '')
+    assert.doesNotMatch(JSON.stringify(local), /配置模型|本机模型服务|扫码连接/)
+    assert.equal(find(local, Welcome), undefined)
+    const switcher = tree => find(tree, 'Pressable')
+    assert.match(switcher(local).props.accessibilityLabel, /此手机.*切换设备/)
+    switcher(local).props.onPress()
+    const { FloatingComposer } = require('./src/ui/home/LightRows')
+    const composer = screen(FloatingComposer)
+    const task = () => composer.render(find(home.render(), FloatingComposer).props)
+    assert.equal(find(local, FloatingComposer), undefined)
+    firstTask.props.onPosting(true)
+    dashboard.snapshot = { ...dashboard.snapshot, sessions: [
+      { id: 'previous', workDir: '/Notes', title: '旧任务', modifiedAt: '2026-01-01' },
+    ] }
+    assert.ok(find(home.render(), 'NewTask'))
+    firstTask.props.onPosting(false)
+    assert.match(find(task(), 'Pressable').props.accessibilityLabel, /本机/)
+    assert.doesNotMatch(JSON.stringify(task()), /电脑/)
+    find(task(), 'Pressable').props.onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/new', params: { host: '@phone' } })
+    const { RecentRow } = require('./src/ui/home/LightRows')
+    const recent = find(home.render(), RecentRow)
+    assert.equal(recent.props.row.session.title, '旧任务')
+    recent.props.onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { host: '@phone', id: 'previous' } })
+    connection.host = { id: 'desk', name: '书房电脑', auth: 'remote' }
+    const remote = home.render()
+    assert.match(find(task(), 'Pressable').props.accessibilityLabel, /电脑/)
+    assert.match(switcher(remote).props.accessibilityLabel, /书房电脑.*切换设备/)
+    switcher(remote).props.onPress()
+    assert.deepEqual(navigation, ['/hosts', '/hosts'])
+    find(remote, 'Button', '返回本机').props.onPress()
+    assert.equal(starts, 2)
+    delete app.startPhone
+    assert.equal(find(home.render(), 'Button', '返回本机'), undefined)
+    composer.dispose()
+    page.dispose()
+    home.dispose()
+  `)
+})

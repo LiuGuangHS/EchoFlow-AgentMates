@@ -11,7 +11,7 @@ import type { ChatState } from '../../types/chat'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { useDismissable } from '../../hooks/useDismissable'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
-import { deriveRequestLatency, deriveSessionUsageMetrics, type SessionTtftSnapshot } from '../../lib/sessionUsageMetrics'
+import { deriveRequestLatency, deriveSessionUsageMetrics, type SessionTtftSnapshot, type TurnGeneration } from '../../lib/sessionUsageMetrics'
 import { useContextUsageStore, type ContextUsageRevision } from '@/stores/contextUsageStore'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import {
@@ -21,6 +21,7 @@ import {
 } from './ContextUsageDetails'
 
 type Props = {
+  lastGeneration?: TurnGeneration
   runtimeUsage?: SessionInspectionResponse['runtimeUsage'] & SessionTtftSnapshot
   sessionId?: string
   chatState: ChatState
@@ -171,6 +172,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   contentRevision = 0,
   runtimeSelectionKey = '',
   runtimeUsage,
+  lastGeneration,
   fallbackModelLabel,
   draft = false,
   compact = false,
@@ -395,6 +397,9 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     input: t('slash.inspector.usage.input'),
     output: t('slash.inspector.usage.output'),
     sessionSpeedUnit: t('contextIndicator.sessionSpeedUnit'),
+    turnSpeed: t('contextIndicator.turnSpeed'),
+    turnWait: t('contextIndicator.turnWait'),
+    measuredTurns: t('contextIndicator.measuredTurns'),
     recent: t('dirPicker.recent'),
     request: t('trace.request'),
   }), [t])
@@ -436,6 +441,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
       maxTokens={maxTokens}
       categories={details}
       sessionStats={sessionStats}
+      lastGeneration={lastGeneration}
       updatedAtLabel={displayContext ? formatUpdatedAt(updatedAt, t) : undefined}
       autoCompactLabel={displayContext?.autoCompactThreshold
         ? t('contextIndicator.autoCompactAt', { tokens: new Intl.NumberFormat().format(displayContext.autoCompactThreshold) })
@@ -484,7 +490,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
       return
     }
     updatePopoverPosition()
-  }, [detailsOpen, preferSheet, updatePopoverPosition, detailsStatus, details.length, displayPercent, modelLabel])
+  }, [detailsOpen, preferSheet, updatePopoverPosition, detailsStatus, details.length, displayPercent, modelLabel, lastGeneration])
 
   useEffect(() => {
     if (!detailsOpen || preferSheet) return

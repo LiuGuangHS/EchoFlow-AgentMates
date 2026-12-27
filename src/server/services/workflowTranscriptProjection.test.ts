@@ -11,6 +11,41 @@ beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'workflow-projection
 afterEach(async () => { await rm(dir, { recursive: true, force: true }) })
 const launch = JSON.stringify({ toolUseResult: { runId: 'wf_run', taskId: 'task', taskType: 'local_workflow', status: 'async_launched' } }) + '\n'
 
+test('a cancelled reader does not interrupt a shared projection or poison the next read', async () => {
+  const file = join(dir, 'cancel.jsonl')
+  await writeFile(file, launch)
+  const first = new AbortController()
+  const cancelled = readWorkflowTranscriptProjection(file, first.signal)
+  const other = readWorkflowTranscriptProjection(file)
+  first.abort()
+  await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+  expect((await other).messages).toHaveLength(1)
+
+  await appendFile(file, launch)
+  const last = new AbortController()
+  const alone = readWorkflowTranscriptProjection(file, last.signal)
+  last.abort()
+  await expect(alone).rejects.toMatchObject({ name: 'AbortError' })
+  expect((await readWorkflowTranscriptProjection(file)).messages).toHaveLength(2)
+})
+
+test('a transcript replaced during a scan cannot publish a stale projection', async () => {
+  const file = join(dir, 'race.jsonl')
+  await writeFile(file, launch)
+  await writeFile(file + '.replacement', '{}\n')
+  const realStat = fs.stat
+  const replace = spyOn(fs, 'stat').mockImplementationOnce((async (...args: Parameters<typeof realStat>) => {
+    await fs.rename(file + '.replacement', file)
+    return realStat(...args)
+  }) as typeof realStat)
+  try {
+    await expect(readWorkflowTranscriptProjection(file)).rejects.toMatchObject({ code: 'WORKFLOW_HISTORY_INCOMPLETE' })
+  } finally {
+    replace.mockRestore()
+  }
+  expect((await readWorkflowTranscriptProjection(file)).messages).toEqual([])
+})
+
 test('large histories without workflows retain no bodies and subsequent polls read zero bytes', async () => {
   const file = join(dir, 'session.jsonl')
   await writeFile(file, (JSON.stringify({ message: { content: 'x'.repeat(8192) } }) + '\n').repeat(640))

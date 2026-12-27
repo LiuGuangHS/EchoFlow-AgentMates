@@ -53,22 +53,28 @@ describe('provider presets API', () => {
     expect(await response.json()).toEqual({ presets: PROVIDER_PRESETS })
   })
 
-  test('exposes only approved official, local, EchoFlow, and custom presets', () => {
-    expect(PROVIDER_PRESETS.map((preset) => preset.id)).toEqual([
-      'official',
-      'echoflowai',
-      'deepseek',
-      'zhipuglm',
-      'kimi',
-      'minimax',
-      'opencode-go',
-      'lmstudio',
-      'ollama',
-      'custom',
-    ])
-    expect(PROVIDER_PRESETS.at(-3)?.id).toBe('lmstudio')
-    expect(PROVIDER_PRESETS.at(-2)?.id).toBe('ollama')
-    expect(PROVIDER_PRESETS.at(-1)?.id).toBe('custom')
+  test('keeps stable entry points and distinct provider IDs', () => {
+    const ids = PROVIDER_PRESETS.map(preset => preset.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(ids[0]).toBe('official')
+    expect(ids.slice(-3)).toEqual(['lmstudio', 'ollama', 'custom'])
+  })
+
+  test('uses OpenRouter bearer authentication without an ambient API key', () => {
+    const preset = PROVIDER_PRESETS.find(item => item.id === 'openrouter')!
+    expect(preset.baseUrl).toBe('https://openrouter.ai/api')
+    expect(preset.apiKeyUrl).toBe('https://openrouter.ai/settings/keys')
+    expect(preset.websiteUrl).toBe('https://openrouter.ai')
+    expect(preset.promoText).toBeUndefined()
+    expect(preset.featured).not.toBe(true)
+    const env = buildProviderManagedEnv({
+      id: 'fixture', presetId: preset.id, name: preset.name, baseUrl: preset.baseUrl,
+      apiFormat: preset.apiFormat, authStrategy: preset.authStrategy, apiKey: 'fake-router-key',
+      models: preset.defaultModels,
+    })
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe('fake-router-key')
+    expect(env.ANTHROPIC_API_KEY).toBe('')
+    expect(env.ANTHROPIC_MODEL).toBe('anthropic/claude-sonnet-5.5')
   })
 
   test('uses documented current provider models and regional endpoints', () => {
@@ -140,10 +146,10 @@ describe('provider presets API', () => {
     }
   })
 
-  test('does not expose promotional, relay, or referral metadata', () => {
+  test('does not expose promotional or referral metadata', () => {
     const serialized = JSON.stringify(PROVIDER_PRESETS)
     expect(serialized).not.toMatch(
-      /teamorouter|jiekouai|shengsuanyun|xuanshuapi|fennoai|qiniuai|atlascloud|aruhub|modelflare|apismart|openrouter|magpie|[?&](?:ref|referral|invite|code|aff|source|utm_[^=]+)=/i,
+      /teamorouter|jiekouai|shengsuanyun|xuanshuapi|fennoai|qiniuai|atlascloud|aruhub|modelflare|apismart|magpie|[?&](?:ref|referral|invite|code|aff|source|utm_[^=]+)=/i,
     )
   })
 

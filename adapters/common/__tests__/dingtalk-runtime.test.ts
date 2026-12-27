@@ -23,13 +23,17 @@ const spies: Array<{ mockRestore(): void }> = []
 let root: string
 let lifecycle: AdapterMigrationLifecycle
 let savedEnv: Map<string, string | undefined>
-let savedSignals: Map<(typeof signalNames)[number], Set<NodeJS.SignalsListener>>
+function captureSignals() {
+  return new Map(signalNames.map(signal => [signal, new Set(process.listeners(signal))]))
+}
+let savedSignals: ReturnType<typeof captureSignals>
 let originalFetch: typeof fetch
 let runtime: typeof import('../../dingtalk/runtime.js')
 let calls: Call[]
 // Per-test hook that can answer a request before the default fixture does.
 let override: ((call: Call) => Response | undefined) | null
-let warn: ReturnType<typeof spyOn>
+const spyOnWarnings = () => spyOn(console, 'warn').mockImplementation(() => {})
+let warn: ReturnType<typeof spyOnWarnings>
 let listeners: Record<string, Listener>
 let connect: ReturnType<typeof spyOn>
 let disconnect: ReturnType<typeof spyOn>
@@ -51,7 +55,7 @@ beforeEach(async () => {
   await writeAdapterConfig()
 
   lifecycle = new AdapterMigrationLifecycle()
-  warn = spyOn(console, 'warn').mockImplementation(() => {})
+  warn = spyOnWarnings()
   spies.push(
     spyOn(adapterMigrationLifecycle, 'registerShutdown').mockImplementation(lifecycle.registerShutdown.bind(lifecycle)),
     spyOn(adapterMigrationLifecycle, 'track').mockImplementation(lifecycle.track.bind(lifecycle)),
@@ -60,7 +64,7 @@ beforeEach(async () => {
     warn,
   )
   Object.defineProperty(adapterMigrationLifecycle, 'isQuiescing', { get: () => lifecycle.isQuiescing, configurable: true })
-  savedSignals = new Map(signalNames.map(signal => [signal, new Set(process.listeners(signal))]))
+  savedSignals = captureSignals()
 
   calls = []
   override = null
@@ -234,6 +238,69 @@ test('a long reply streams a growing cursor frame, reuses the same card, then fi
   expect(webhookTexts()).toEqual([])
 })
 
+for (const outcome of ['recover', 'rejected', 'timeout', 'gateway-timeout', 'empty', 'malformed'] as const) {
+  test(`markdown fallback tracks acknowledgements for segment two (${outcome})`, async () => {
+    await openChat()
+    const first = 'a'.repeat(3500)
+    const second = 'b'.repeat(3500)
+    let attempts = 0
+    override = call => {
+      if (call.path === '/v1.0/card/instances') return new Response(null, { status: 503 })
+      if (call.body?.markdown?.text !== second) return
+      attempts++
+      if (outcome === 'timeout') throw new DOMException('timed out', 'TimeoutError')
+      if (outcome === 'gateway-timeout') return new Response(null, { status: 504 })
+      if (outcome === 'empty') return new Response(null)
+      if (outcome === 'malformed') return new Response('invalid')
+      if (outcome === 'recover' && attempts > 1) return Response.json({ errcode: 0 })
+      return Response.json({ errcode: 130101 })
+    }
+
+    await runtime.handleServerMessage(chatId, { type: 'content_delta', text: first + second })
+    await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'tail' })
+    const complete = () => runtime.handleServerMessage(chatId, { type: 'message_complete' })
+    if (outcome === 'recover') await complete()
+    else await expect(complete()).rejects.toThrow('2/3')
+    await complete()
+
+    const expected = [first, second]
+    if (outcome === 'recover' || outcome === 'rejected') expected.push(second)
+    if (outcome === 'recover') expected.push('tail')
+    expect(webhookTexts()).toEqual(expected)
+
+    await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'next' })
+    await complete()
+    expect(webhookTexts().slice(expected.length)).toEqual(['next'])
+  })
+}
+
+test('a stalled webhook for a buffered reply is cancelled and never replayed', async () => {
+  await openChat()
+  const previous = readLegacyProductEnv('IM_CARD_REQUEST_TIMEOUT_MS')
+  process.env.ECHOFLOW_IM_CARD_REQUEST_TIMEOUT_MS = '30'
+  let cancelled = false
+  let watchdog: ReturnType<typeof setTimeout> | undefined
+  try {
+    override = call => {
+      if (call.path === '/v1.0/card/instances') return new Response(null, { status: 503 })
+      if (call.origin !== new URL(webhook).origin) return
+      return new Response(new ReadableStream({
+        start(controller) { watchdog = setTimeout(() => controller.close(), 300) },
+        cancel() { cancelled = true; clearTimeout(watchdog) },
+      }))
+    }
+    await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'short reply' })
+    await expect(runtime.handleServerMessage(chatId, { type: 'message_complete' })).rejects.toThrow('1/1 unconfirmed')
+    await runtime.handleServerMessage(chatId, { type: 'message_complete' })
+    expect(cancelled).toBe(true)
+    expect(webhookTexts()).toEqual(['short reply'])
+  } finally {
+    clearTimeout(watchdog)
+    if (previous === undefined) deleteEnvWithLegacy(process.env, 'IM_CARD_REQUEST_TIMEOUT_MS')
+    else process.env.ECHOFLOW_IM_CARD_REQUEST_TIMEOUT_MS = previous
+  }
+})
+
 test('a server error is reported to the user and discards the unsent partial reply', async () => {
   await openChat()
   await runtime.handleServerMessage(chatId, { type: 'content_start', blockType: 'text' })
@@ -392,6 +459,7 @@ test('an unpaired sender with the valid pairing code is paired and persisted, an
 
   await runtime.handleRobotMessage(dmMessage(' abc234 ', { senderStaffId: 'dt-newcomer' }) as any)
   expect(webhookTexts().at(-1)).toContain('配对成功')
+  expect(webhookTexts().at(-1)).toContain('AgentMates')
   const saved = await Bun.file(join(root, 'adapters.json')).json()
   expect(saved.dingtalk.pairedUsers).toEqual([expect.objectContaining({ userId: 'dt-newcomer', displayName: 'Fixture Nick' })])
   expect(saved.pairing.code).toBeNull()

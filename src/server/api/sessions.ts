@@ -36,11 +36,14 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  */
 
 import * as path from 'node:path'
+import { lstat, mkdir } from 'node:fs/promises'
+import { mobileInstanceId } from '../../utils/desktopBundledCli.js'
 import * as os from 'node:os'
 import { handleSideQuestionRoute } from './sideQuestions.js'
 import { handlePromptHistory } from './promptHistory.js'
 import { handleOptimizeDraft } from './sessionPrompts.js'
 import { sessionService } from '../services/sessionService.js'
+import { HISTORY_PAGE_BUDGET_MAX } from '../services/boundedSessionHistory.js'
 import {
   loadRenderedSessionMediaImage,
   loadRenderedToolImage,
@@ -75,6 +78,7 @@ import { listSkillSlashCommands, type SkillSlashCommand } from './skills.js'
 import { WorkspaceService, type WorkspaceRawFile } from '../services/workspaceService.js'
 import type { ReviewSource } from '../services/reviewService.js'
 import { WorkspaceGitReviewService } from '../services/workspaceGitReviewService.js'
+import { gitPathKey } from '../services/workspaceGit.js'
 import { handleSessionWorkspaceGitRoute } from './sessionWorkspaceGit.js'
 import {
   createRepositoryBranch,
@@ -354,7 +358,7 @@ export async function handleSessionsApi(
           { status: 405 }
         )
       }
-      return await getGitInfo(sessionId)
+      return await getGitInfo(sessionId, req, context)
     }
 
     if (subResource === 'rewind') {
@@ -374,7 +378,7 @@ export async function handleSessionsApi(
           { status: 405 }
         )
       }
-      return await branchSession(req, sessionId)
+      return await branchSession(req, sessionId, Boolean(context.localRuntime))
     }
 
     if (subResource === 'side-chats') {
@@ -680,10 +684,13 @@ async function getSessionMessages(req: Request, sessionId: string, url: URL): Pr
   const media = url.searchParams.get('media')
   if (media !== null && media !== 'ref') throw ApiError.badRequest('Invalid history media mode')
   if (media === 'ref' && mode === 'full') throw ApiError.badRequest('media=ref is only available for paged history')
+  const batch = url.searchParams.get('batch')
+  if (batch !== null && (batch !== '1' || !cursor || media !== null)) {
+    throw ApiError.badRequest('History batching requires a continuation cursor without media references')
+  }
   return Response.json(await sessionService.getSessionHistoryPage(sessionId, {
     cursor,
-    // `mode=full` returns the whole transcript up to the reader's byte budget in
-    // one response so the desktop timeline never stitches pages together.
+    ...(batch === '1' ? { budget: HISTORY_PAGE_BUDGET_MAX } : {}),
     full: mode === 'full',
     // Remote clients fetch tool images by reference instead of inline base64.
     mediaRefs: media === 'ref',
@@ -1256,6 +1263,21 @@ async function createSession(req: Request): Promise<Response> {
 
   if (body.agentProfile !== undefined && body.agentProfile !== 'standard' && body.agentProfile !== 'lean') throw ApiError.badRequest('agentProfile must be standard or lean')
   if (body.agentProfile === 'lean' && body.permissionMode === 'plan') throw ApiError.badRequest('Plan mode is unavailable in lean sessions. Choose another permission mode.')
+  if (mobileInstanceId()) {
+    const root = process.env.CLAUDE_APP_ROOT
+    if (!root || !path.isAbsolute(root)) throw ApiError.badRequest('Missing mobile project root')
+    const projects = path.join(root, 'project')
+    const dir = body.workDir ?? projects
+    const name = path.basename(dir)
+    if (body.repository || (dir !== projects && (
+      path.join(projects, name) !== dir || name.startsWith('.') || name.includes('\\') || name.length > 64
+    )) || await canonicalizeExistingFilesystemPath(projects) !== projects)
+      throw ApiError.badRequest('Invalid mobile project')
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    if (!(await lstat(dir)).isDirectory() || await canonicalizeExistingFilesystemPath(dir) !== dir)
+      throw ApiError.badRequest('Invalid mobile project directory')
+    body.workDir = dir
+  }
   const result = await sessionService.createSession(body.workDir, body.repository, body.permissionMode, body.agentProfile)
   recentProjectsCache = null
   return Response.json(result, { status: 201 })
@@ -1842,9 +1864,11 @@ function getGitInfoCommandTimeoutMs(): number {
     : DEFAULT_GIT_INFO_COMMAND_TIMEOUT_MS
 }
 
-async function runGitInfoCommand(workDir: string, args: string[]): Promise<string | null> {
+async function runGitInfoCommand(workDir: string, args: string[], signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null
   let proc: Bun.Subprocess<'ignore', 'pipe', 'ignore'> | null = null
   let timeout: ReturnType<typeof setTimeout> | null = null
+  let stop: (() => void) | undefined
 
   try {
     proc = Bun.spawn(['git', ...args], {
@@ -1859,21 +1883,24 @@ async function runGitInfoCommand(workDir: string, args: string[]): Promise<strin
       .then(async (text) => (await proc!.exited) === 0 ? text.trim() : null)
       .catch(() => null)
 
-    const timedOut = new Promise<null>((resolve) => {
-      timeout = setTimeout(() => {
+    const stopped = new Promise<null>((resolve) => {
+      stop = () => {
         try {
           proc?.kill()
         } catch {
           // Process may already have exited.
         }
         resolve(null)
-      }, getGitInfoCommandTimeoutMs())
+      }
+      timeout = setTimeout(stop, getGitInfoCommandTimeoutMs())
+      signal?.addEventListener('abort', stop, { once: true })
     })
 
-    return await Promise.race([output, timedOut])
+    return await Promise.race([output, stopped])
   } catch {
     return null
   } finally {
+    if (stop) signal?.removeEventListener('abort', stop)
     if (timeout) clearTimeout(timeout)
   }
 }
@@ -1894,13 +1921,59 @@ function repoNameFromWorkDir(workDir: string): string {
   return path.basename(workDir) || workDir.split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
-async function getGitInfo(sessionId: string): Promise<Response> {
+async function readGitInfo(workDir: string, signal: AbortSignal) {
+  const gitBranch = await runGitInfoCommand(workDir, ['rev-parse', '--abbrev-ref', 'HEAD'], signal)
+  const remote = await runGitInfoCommand(workDir, ['remote', 'get-url', 'origin'], signal)
+  const status = await runGitInfoCommand(workDir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain'], signal)
+  return { gitBranch, repoName: repoNameFromRemote(remote), changedFiles: status?.split('\n').filter(Boolean).length ?? 0 }
+}
+
+const pendingGitInfo = new Map<string, {
+  controller: AbortController
+  result: ReturnType<typeof readGitInfo>
+  readers: number
+}>()
+
+async function shareGitInfo(key: string, workDir: string, signal: AbortSignal) {
+  let pending = pendingGitInfo.get(key)
+  if (!pending) {
+    const controller = new AbortController()
+    const result = readGitInfo(workDir, controller.signal).finally(() => {
+      if (pendingGitInfo.get(key) === pending) pendingGitInfo.delete(key)
+    })
+    pending = { controller, result, readers: 0 }
+    pendingGitInfo.set(key, pending)
+  }
+  pending.readers++
+  let cancel!: () => void
+  const cancelled = new Promise<null>(resolve => {
+    cancel = () => {
+      if (--pending.readers === 0 && pendingGitInfo.get(key) === pending) {
+        pendingGitInfo.delete(key)
+        pending.controller.abort()
+      }
+      resolve(null)
+    }
+  })
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    return await Promise.race([pending.result, cancelled])
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
+async function getGitInfo(sessionId: string, req: Request, context: ApiRequestContext): Promise<Response> {
+  const signal = context.deviceSignal ? AbortSignal.any([req.signal, context.deviceSignal]) : req.signal
+  if (signal.aborted) return new Response(null, { status: 499 })
   const workDir = conversationService.getSessionWorkDir(sessionId) || await sessionService.getSessionWorkDir(sessionId)
+  if (signal.aborted) return new Response(null, { status: 499 })
   if (!workDir) {
     throw ApiError.notFound(`Session not found: ${sessionId}`)
   }
   registerFilesystemAccessRoot(workDir)
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  if (signal.aborted) return new Response(null, { status: 499 })
   const repository = launchInfo?.repository
   const worktreeSession = launchInfo?.worktreeSession
   // The visible business branch comes from Desktop's launch choice when present.
@@ -1939,8 +2012,13 @@ async function getGitInfo(sessionId: string): Promise<Response> {
   }
 
   try {
-    // Get branch name
-    const gitBranch = await runGitInfoCommand(workDir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    const key = JSON.stringify([
+      gitPathKey(workDir), gitPathKey(gitRoot), sessionBranch, worktree,
+      context.remoteDeviceId, context.remoteBrowser, context.localTrustedRequest,
+    ])
+    const info = await shareGitInfo(key, workDir, signal)
+    if (!info || signal.aborted) return new Response(null, { status: 499 })
+    const { gitBranch, changedFiles } = info
     const materializedWorktree = !!worktree && (
       sameResolvedPath(workDir, worktree.path) ||
       sameResolvedPath(workDir, worktree.plannedPath)
@@ -1951,17 +2029,9 @@ async function getGitInfo(sessionId: string): Promise<Response> {
         : gitBranch
     )
 
-    // Get repo name from remote or directory
-    const remote = await runGitInfoCommand(workDir, ['remote', 'get-url', 'origin'])
-    const repoName = repoNameFromRemote(remote) || repoNameFromWorkDir(workDir)
-
-    // Get short status
-    const statusText = await runGitInfoCommand(workDir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain'])
-    const changedFiles = statusText?.split('\n').filter(Boolean).length ?? 0
-
     return Response.json({
       branch,
-      repoName,
+      repoName: info.repoName || repoNameFromWorkDir(workDir),
       workDir,
       changedFiles,
       worktree,
@@ -2001,7 +2071,7 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
   return Response.json(result)
 }
 
-async function branchSession(req: Request, sessionId: string): Promise<Response> {
+async function branchSession(req: Request, sessionId: string, desktopControl: boolean): Promise<Response> {
   if (isSideChatId(sessionId)) throw ApiError.conflict('Temporary side chats cannot be branched')
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
   if (launchInfo?.agentProfile === 'lean') throw ApiError.conflict('Forking is unavailable in lean sessions')
@@ -2027,6 +2097,7 @@ async function branchSession(req: Request, sessionId: string): Promise<Response>
   const antigravity = original?.driverId === 'antigravity-acp'
     ? { original, child: inheritAntigravityBinding(sessionId, launchInfo) }
     : undefined
+  if (antigravity && !desktopControl) throw new ApiError(403, 'Antigravity forks require desktop control')
   try {
     const result = await createSessionBranch({
       antigravity,

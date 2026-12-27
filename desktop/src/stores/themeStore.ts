@@ -89,12 +89,14 @@ export function createThemeStore() {
     let active: Binding | undefined
     let loadNumber = 0
     let fileNumber = 0
+    let studioDraft: ThemeManifest | undefined
 
     function current(binding: Binding) {
       return active === binding && binding.url === getBaseUrl() && !binding.controller.signal.aborted
     }
 
     function disconnect() {
+      studioDraft = undefined
       active?.controller.abort()
       active?.channel?.close()
       active = undefined
@@ -191,9 +193,12 @@ export function createThemeStore() {
         if (entry) begin(entry.manifest, id)
       },
       applyStudioPreview(next) {
+        if (active && !current(active)) return
         if (next) {
+          if (get().draft && get().draft !== studioDraft) return
           try {
             const parsed = parseTheme({ ...next, schemaVersion: 1 })
+            studioDraft = parsed
             begin(parsed)
           } catch {
             set({ error: 'invalid' })
@@ -203,7 +208,8 @@ export function createThemeStore() {
         // A null draft clears the tool's live preview (after save or turn
         // cleanup). Reload the library and close the studio draft preview.
         void get().refresh()
-        if (get().draft && !get().targetId) set({ ...closedEditor, error: null })
+        if (get().draft === studioDraft) set({ ...closedEditor, error: null })
+        studioDraft = undefined
       },
       patch(patch) {
         const { draft } = get()
@@ -242,6 +248,7 @@ export function createThemeStore() {
       },
       cancel() {
         ++fileNumber
+        studioDraft = undefined
         set({ ...closedEditor, error: null })
       },
       leaveSettings() {

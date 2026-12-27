@@ -10,6 +10,7 @@ import type {
   LocalIndexStatus,
   PersistedRepositorySession,
   PersistedWorktreeSession,
+  SessionListSummary,
   TranscriptEntryLocator,
   TranscriptProjection,
 } from './types.js'
@@ -63,6 +64,10 @@ export type SessionEntryLocatorPage = {
 }
 
 export interface SessionIndexReader {
+  getSessionSummaryCandidate?(transcriptPath: string, projectDir: string, sessionId: string): {
+    summary: SessionListSummary
+    page: SessionEntryLocatorPage
+  } | null
   getSessionReadRevision?(): string | null
   getSessionSuggestionMetadata?(sessionIds: string[]): IndexedSessionRow[] | null
   searchSessionMetadata?(query: string, options?: { limit?: number; offset?: number }): SessionIndexPage | null
@@ -340,6 +345,38 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
   const activityIndex = createActivityIndex(database)
   return {
     ...activityIndex,
+    getSessionSummaryCandidate(transcriptPath, projectDir, sessionId) {
+      const source = this.getSource(transcriptPath)
+      if (!source || source.state !== 'ready' || source.lastErrorCode ||
+          source.indexedBytes !== source.size) return null
+      const projection = this.getProjectionSeed(transcriptPath)
+      if (!projection || projection.indexedBytes !== source.size || projection.pendingTailBytes) return null
+      const { summary } = projection
+      if (!summary.title.trim() || summary.title === 'Untitled Session' ||
+          !Number.isFinite(Date.parse(summary.createdAt)) || summary.legacyArchived == null ||
+          !summary.workDir || (summary.agentProfile !== 'standard' && summary.agentProfile !== 'lean')) return null
+
+      return database.read(operation => {
+        const row = operation.get<{ is_team_worker: number }>(`
+          SELECT is_team_worker FROM sessions
+          WHERE transcript_path = ? AND project_path = ? AND session_id = ?
+        `, transcriptPath, projectDir, sessionId)
+        if (!row) return null
+        if (row.is_team_worker) summary.isTeamWorker = true
+        for (const kind of ['custom-title', 'ai-title', 'user']) {
+          const locator = operation.get<SessionEntryRow>(`
+            SELECT ordinal, jsonl_line, byte_start, byte_length, entry_type,
+              message_id, role, timestamp, parent_tool_use_id
+            FROM session_entries WHERE transcript_path = ? AND entry_type = ?
+            ORDER BY ordinal ${kind === 'user' ? 'ASC' : 'DESC'} LIMIT 1
+          `, transcriptPath, kind)
+          if (!locator) continue
+          if (locator.byte_length > 128 * 1024) return null
+          return { summary, page: { source, entries: [locatorFromRow(locator)] } }
+        }
+        return null
+      })
+    },
     getSessionReadRevision() {
       return database.read(operation => operation.get<{ value: string }>(
         'SELECT value FROM schema_meta WHERE key = ?', SESSION_READ_REVISION_KEY,

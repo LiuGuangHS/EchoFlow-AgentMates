@@ -37,7 +37,10 @@ afterEach(async () => {
   child = closed = server = undefined
 })
 
-function start(fetch: (req: Request, server: Bun.Server<undefined>) => Response | undefined | Promise<Response | undefined>): void {
+function start(
+  fetch: (req: Request, server: Bun.Server<undefined>) => Response | undefined | Promise<Response | undefined>,
+  environment: Record<string, string> = {},
+): void {
   server = Bun.serve<undefined>({ hostname: '127.0.0.1', port: 0, fetch, websocket: { message() {} } })
   const running = spawn(process.execPath, ['--no-env-file', join(repo, 'desktop/sidecars/agentmates-sidecar.ts'), 'adapters', '--app-root', repo, '--wechat'], {
     cwd: home,
@@ -50,6 +53,7 @@ function start(fetch: (req: Request, server: Bun.Server<undefined>) => Response 
       WECHAT_ACCOUNT_ID: 'fixture-account',
       WECHAT_BOT_TOKEN: 'fixture-bot-token',
       WECHAT_BASE_URL: server.url.href,
+      ...environment,
     }),
     stdio: ['pipe', 'pipe', 'pipe'],
   })
@@ -87,6 +91,127 @@ function message(id: number, user: string, text: string) {
   return { message_id: id, from_user_id: user, item_list: [{ type: 1, text_item: { text } }] }
 }
 
+it.skipIf(process.platform === 'win32')('polls for cancellation while speech is running and never repeats the accepted command', async () => {
+  const held = Promise.withResolvers<Response>()
+  const replies: string[] = []
+  const cursors: string[] = []
+  await writeFile(join(home, 'espeak-ng'), '#!/bin/sh\necho started >> "$PATH/started"\nexec /bin/sleep 30\n', { mode: 0o700 })
+  const speak = message(80, 'authorized', '/speak hello')
+  start(async request => {
+    switch (new URL(request.url).pathname) {
+      case '/ilink/bot/getupdates': {
+        const { get_updates_buf: cursor } = await request.json() as { get_updates_buf: string }
+        cursors.push(cursor)
+        if (!cursor) return Response.json({ msgs: [speak], get_updates_buf: 'speaking' })
+        if (cursor === 'speaking') {
+          for (let index = 0; index < 100 && !(await readdir(home)).includes('started'); index++) await Bun.sleep(10)
+          return Response.json({ msgs: [speak, message(81, 'authorized', '/cancel')], get_updates_buf: 'cancelled' })
+        }
+        return held.promise
+      }
+      case '/api/sessions/power-activity-lease':
+        return Response.json({ ok: true })
+      case '/ilink/bot/sendmessage':
+        replies.push(await request.text())
+        return Response.json({ ret: 0 })
+      default: return new Response(null, { status: 404 })
+    }
+  }, { PATH: home })
+  try {
+    await eventually(() => expect(cursors, stderr).toEqual(['', 'speaking', 'cancelled']), sidecarStartupTimeout)
+    expect(replies).toHaveLength(1)
+    expect(replies[0]).toContain('已取消媒体')
+    expect(await readFile(join(home, 'started'), 'utf8')).toBe('started\n')
+    quiesce()
+    await expectStopped(2000)
+  } finally {
+    held.resolve(Response.json({ msgs: [] }))
+  }
+}, 25_000)
+
+it('resumes the last completed poll after a process restart without repeating a command', async () => {
+  const cursors: string[] = []
+  let replies = 0
+  for (const round of [1, 2]) {
+    const held = Promise.withResolvers<Response>()
+    let polls = 0
+    start(async request => {
+      switch (new URL(request.url).pathname) {
+        case '/ilink/bot/getupdates':
+          cursors.push((await request.json() as { get_updates_buf: string }).get_updates_buf)
+          if (++polls > 1) return held.promise
+          return Response.json({ msgs: [message(42, 'authorized', '/help')], get_updates_buf: 'page-' + round })
+        case '/api/sessions/power-activity-lease':
+          return Response.json({ ok: true })
+        case '/ilink/bot/sendmessage':
+          replies++
+          return Response.json({ ret: 0 })
+        default: return new Response(null, { status: 404 })
+      }
+    })
+    try {
+      await eventually(() => {
+        expect(polls, stderr).toBe(2)
+        expect(replies).toBeGreaterThan(0)
+      }, sidecarStartupTimeout)
+      quiesce()
+      await expectStopped()
+    } finally {
+      held.resolve(Response.json({ msgs: [] }))
+      await server?.stop(true)
+    }
+  }
+  expect(cursors).toEqual(['', 'page-1', 'page-1', 'page-2'])
+  expect(stdout).toContain('"state":"online"')
+  expect(stdout).toContain('"receivedAt":')
+  expect(stdout).toContain('"sentAt":')
+  expect(replies).toBe(1)
+}, 40_000)
+
+it('does not repeat session creation after a crash with no server acknowledgement', async () => {
+  let creations = 0
+  const held = Promise.withResolvers<Response>()
+  const replies: string[] = []
+  try {
+    for (const restart of [false, true]) {
+      let polls = 0
+      start(async request => {
+        switch (new URL(request.url).pathname) {
+          case '/ilink/bot/getupdates':
+            if (++polls > 1) return held.promise
+            return Response.json({ msgs: [message(10, 'authorized', '/new')], get_updates_buf: 'after' })
+          case '/api/sessions/power-activity-lease':
+            return Response.json({ ok: true })
+          case '/api/sessions':
+            creations++
+            return held.promise
+          case '/ilink/bot/sendmessage': {
+            const body = await request.json() as { msg: { item_list: [{ text_item: { text: string } }] } }
+            replies.push(body.msg.item_list[0].text_item.text)
+            return Response.json({ ret: 0 })
+          }
+          default: return new Response(null, { status: 404 })
+        }
+      })
+      if (!restart) {
+        await eventually(() => expect(creations, stderr).toBe(1), sidecarStartupTimeout)
+        child!.kill('SIGKILL')
+        await closed
+      } else {
+        await eventually(() => expect(polls, stderr).toBe(2), sidecarStartupTimeout)
+        quiesce()
+        expect(await closed, stderr).toBe(0)
+      }
+      await server?.stop(true)
+    }
+    expect(creations).toBe(1)
+    expect(replies).toHaveLength(1)
+    expect(replies[0]).toContain('请先核对')
+  } finally {
+    held.resolve(Response.json({ msgs: [] }))
+  }
+}, 40_000)
+
 it('stops the configured sidecar and releases its writer lease while a long poll is held', async () => {
   let polls = 0
   const held = Promise.withResolvers<Response>()
@@ -107,13 +232,23 @@ it('stops the configured sidecar and releases its writer lease while a long poll
   expect(JSON.parse(await readFile(join(data, 'adapters.json'), 'utf8')).pairing).toEqual(pairing)
 }, 25_000)
 
+it.each([[-14, 'expired'], [1, 'reconnecting']] as const)('reports poll rejection %s without including credentials in status', async (ret, state) => {
+  start(() => Response.json({ ret, errmsg: 'fixture detail', get_updates_buf: 'do-not-accept' }))
+  await eventually(() => expect(stdout).toContain('"state":"' + state + '"'), sidecarStartupTimeout)
+  quiesce()
+  await expectStopped()
+  const rows = stdout.split('\n').filter(line => line.startsWith('{"type":"wechat_channel"'))
+  expect(rows.map(line => JSON.parse(line))).toEqual([{ type: 'wechat_channel', state, issue: 'rejected' }])
+}, 25_000)
+
 it('cancels the retry delay without making another poll', async () => {
   let polls = 0
   start(() => {
     polls++
     return Response.json({ ret: 1, errmsg: 'fixture upstream failure' })
   })
-  await eventually(() => expect(stderr).toContain('fixture upstream failure'), sidecarStartupTimeout)
+  await eventually(() => expect(stderr).toContain('getupdates error: 1'), sidecarStartupTimeout)
+  expect(stderr).not.toContain('fixture upstream failure')
   quiesce()
   await expectStopped(2000)
   expect(polls).toBe(1)

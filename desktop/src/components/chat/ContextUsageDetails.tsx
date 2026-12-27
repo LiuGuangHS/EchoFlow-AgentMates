@@ -7,6 +7,7 @@ import {
   formatTtft,
   formatTokensPerSecond,
   type RequestLatency,
+  type TurnGeneration,
 } from '../../lib/sessionUsageMetrics'
 
 type ContextCategory = {
@@ -41,6 +42,7 @@ export type ContextUsageDetailsProps = {
   maxTokens: number
   categories: ContextCategory[]
   sessionStats?: ContextUsageSessionStats | null
+  lastGeneration?: TurnGeneration
   updatedAtLabel?: string
   /** "Compacts automatically at about …", when the session reports its threshold. */
   autoCompactLabel?: string
@@ -60,6 +62,9 @@ export type ContextUsageDetailsProps = {
     sessionSpeed: string
     sessionCost: string
     sessionSpeedUnit: string
+    turnSpeed: string
+    turnWait: string
+    measuredTurns: string
     recent: string
     request: string
     input?: string
@@ -327,6 +332,7 @@ export function ContextUsageDetails({
   maxTokens,
   categories,
   sessionStats,
+  lastGeneration,
   updatedAtLabel,
   autoCompactLabel,
   estimate = false,
@@ -361,6 +367,26 @@ export function ContextUsageDetails({
     </div>
   )
 
+  const generation = lastGeneration && (
+    <dl className="mt-3 flex flex-wrap gap-x-4 gap-y-2 border-t border-[var(--color-border)] pt-3 text-xs text-[var(--color-text-secondary)]">
+      <div>
+        <dt>{labels.turnWait}</dt>
+        <dd className="font-mono tabular-nums" data-testid="turn-wait">{formatTtft(lastGeneration.waitMs)}</dd>
+      </div>
+      <div>
+        <dt>{labels.turnSpeed}</dt>
+        <dd className="font-mono tabular-nums" data-testid="turn-speed">
+          {lastGeneration.estimated && '≈'}
+          {lastGeneration.tokensPerSecond === null ? '--' : `${formatTokensPerSecond(lastGeneration.tokensPerSecond)} ${labels.sessionSpeedUnit}`}
+        </dd>
+      </div>
+      <div>
+        <dt>{labels.measuredTurns}</dt>
+        <dd className="font-mono tabular-nums" data-testid="measured-turns">{formatNumber(lastGeneration.count)}</dd>
+      </div>
+    </dl>
+  )
+
   if (variant === 'sheet') {
     // The sheet shell already shows title + model in its header, so the body skips them.
     return (
@@ -369,6 +395,7 @@ export function ContextUsageDetails({
           <Badge variant="outline">{labels.estimate}</Badge>
         )}
         {body}
+        {generation}
       </div>
     )
   }
@@ -390,6 +417,7 @@ export function ContextUsageDetails({
         )}
       </div>
       {body}
+      {generation}
     </div>
   )
 }

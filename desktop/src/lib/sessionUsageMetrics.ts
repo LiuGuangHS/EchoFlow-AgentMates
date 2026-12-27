@@ -31,6 +31,45 @@ export type RequestLatency = {
   ttftCount: number
 }
 
+export type LiveGeneration = {
+  startedAt: number
+  firstAt?: number
+  initialChars: number
+}
+
+export type TurnGeneration = {
+  count: number
+  waitMs: number
+  tokensPerSecond: number | null
+  estimated?: boolean
+}
+
+export function liveGenerationSpeed(sample: LiveGeneration, chars: number, now: number) {
+  if (sample.firstAt === undefined || now - sample.firstAt < 250) return null
+  const generated = chars - sample.initialChars
+  return generated > 0 ? (generated / 4) / ((now - sample.firstAt) / 1000) : null
+}
+
+export function completedGeneration(
+  previous: TurnGeneration | undefined,
+  timing: { decode_ms: number; ttft_ms: number } | undefined,
+  output: number | undefined,
+  estimatedChars = 0,
+): TurnGeneration | undefined {
+  if (!timing || duration(timing.ttft_ms) === null || duration(timing.decode_ms) === null ||
+      (!timing.decode_ms && !timing.ttft_ms)) return previous
+  const estimated = output === undefined && estimatedChars > 0 && timing.decode_ms > 0
+  const tokens = estimated ? estimatedChars / 4 : output
+  const speed = tokens !== undefined && Number.isFinite(tokens) && tokens > 0 && timing.decode_ms > 0
+    ? tokens * 1000 / timing.decode_ms : null
+  return {
+    count: (previous?.count ?? 0) + 1,
+    waitMs: timing.ttft_ms,
+    tokensPerSecond: speed,
+    ...(estimated && { estimated: true }),
+  }
+}
+
 export type SessionUsageMetrics = RequestLatency & {
   /**
    * Uncached input + output. Cache hits are not spend — they are the same prompt seen again —

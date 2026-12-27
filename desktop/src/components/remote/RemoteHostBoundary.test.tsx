@@ -71,6 +71,21 @@ it('removes the live view slot on expiry, dropping a previous generation that ar
   await waitFor(() => expect(f.unsubscribe).toHaveBeenCalledOnce())
 })
 
+it('opens a trusted provider panel without starting authorization and restores the workspace on return', async () => {
+  const host = fixture()
+  render(<RemoteHostBoundary>local shell</RemoteHostBoundary>)
+  await screen.findByRole('alert')
+  const active = { ...host.previous, generation: 2, hello: { capabilities: { login: true } } } as RemoteConnection
+  act(() => host.change(active))
+  act(() => host.change({ ...active, revision: 2, loginPanel: 2 }))
+  expect(screen.getAllByRole('button', { name: 'remoteHost.manualLogin' })).toHaveLength(4)
+  expect(host.request).toHaveBeenLastCalledWith({ action: 'bounds', id: 'a', generation: 2, bounds: null })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.workspace' }))
+  expect(host.request).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'bounds', bounds: expect.any(Object) }))
+  act(() => host.change({ ...active, revision: 3, loginPanel: 2 }))
+  expect(screen.queryByText('remoteHost.manualLogin')).toBeNull()
+})
+
 it('passes browser and H5 children through without reading a desktop profile', () => {
   render(<RemoteHostBoundary><span>browser shell</span></RemoteHostBoundary>)
   expect(screen.getByText('browser shell')).toBeVisible()

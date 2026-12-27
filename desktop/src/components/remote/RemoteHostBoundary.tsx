@@ -6,6 +6,7 @@ import { useTranslation } from '@/i18n'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
 import type { RemoteHostsBridge } from '@/lib/desktopHost/remoteHosts'
 import { RemoteHostSettings } from '@/pages/settings/RemoteHostSettings'
+import { RemoteProviderLogins } from './RemoteProviderLogins'
 
 function RemoteWorkspace({ bridge, id, generation }: { bridge: RemoteHostsBridge; id: string; generation: number }) {
   const slot = useRef<HTMLDivElement>(null)
@@ -39,6 +40,7 @@ function RemoteWorkspace({ bridge, id, generation }: { bridge: RemoteHostsBridge
 export function RemoteHostBoundary({ children }: { children: ReactNode }) {
   const { bridge, connection, send, error } = useRemoteHosts()
   const [managedGeneration, setManagedGeneration] = useState<number>()
+  const [dismissedLogin, setDismissedLogin] = useState<number>()
   const t = useTranslation()
   if (!bridge || connection?.activeId === 'local') return children
   if (!connection) return error
@@ -46,6 +48,7 @@ export function RemoteHostBoundary({ children }: { children: ReactNode }) {
     : <LoadingState label={t('app.launching')} />
   const { activeId: id, generation, hello } = connection
   const manage = managedGeneration === generation
+  const login = connection.loginPanel !== undefined && connection.loginPanel !== dismissedLogin
   const profile = connection.profiles.find(item => item.id === id)
   return (
     <main className="flex h-screen min-w-0 flex-col bg-[var(--color-surface)] text-[var(--color-text-primary)]">
@@ -55,15 +58,24 @@ export function RemoteHostBoundary({ children }: { children: ReactNode }) {
           {profile?.name ?? t('remoteHost.title')}
           <span className="ml-2 text-xs font-normal text-[var(--color-text-tertiary)]">{profile?.baseUrl}</span>
         </div>
-        <Button size="sm" variant="ghost" onClick={() => setManagedGeneration(manage ? undefined : generation)}>
-          {t(manage ? 'remoteHost.workspace' : 'remoteHost.manage')}
+        <Button size="sm" variant="ghost" onClick={() => {
+          setDismissedLogin(connection.loginPanel)
+          setManagedGeneration(manage || login ? undefined : generation)
+        }}>
+          {t(manage || login ? 'remoteHost.workspace' : 'remoteHost.manage')}
         </Button>
         <Button size="sm" variant="secondary" onClick={() => void send({ action: 'switch', generation, id: 'local' })}>
           {t('remoteHost.switchLocal')}
         </Button>
         <WindowControls />
       </header>
-      {manage ? (
+      {login ? (
+        <div className="min-h-0 grow overflow-y-auto">
+          <div className="mx-auto max-w-[1120px] px-6 py-9 sm:px-10">
+            <RemoteProviderLogins key={generation} bridge={bridge} connection={connection} />
+          </div>
+        </div>
+      ) : manage ? (
         <div className="min-h-0 grow overflow-y-auto">
           <div className="mx-auto max-w-[1120px] px-6 py-9 sm:px-10"><RemoteHostSettings /></div>
         </div>

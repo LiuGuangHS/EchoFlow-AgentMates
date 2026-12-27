@@ -28,6 +28,18 @@ beforeEach(() => {
 })
 
 describe('durable team plan review', () => {
+  it('does not reuse an end request for omitted versus explicitly empty feedback', async () => {
+    const interrupted = { ...plan(), state: 'interrupted' as const }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: interrupted })
+    const store = useTeamPlanStore.getState()
+    await store.refresh('session')
+    const send = vi.mocked(teamPlansApi.act)
+    send.mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce({ plan: { ...interrupted, state: 'cancelled' } })
+    expect(await store.act('session', 'end')).toBe(false)
+    expect(await store.act('session', 'end', '')).toBe(true)
+    expect(send.mock.calls[1]![2]).not.toBe(send.mock.calls[0]![2])
+  })
+
   it('reuses the request after a lost response only for identical feedback', async () => {
     await load()
     const act = useTeamPlanStore.getState().act

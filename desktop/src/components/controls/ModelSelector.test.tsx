@@ -17,7 +17,8 @@ vi.mock('../../lib/desktopRuntime', async (importOriginal) => {
   return { ...actual, isDesktopRuntime: () => runtimeMocks.isDesktopRuntime }
 })
 
-import { ModelSelector } from './ModelSelector'
+import { createRef } from 'react'
+import { ModelSelector, type ModelSelectorHandle } from './ModelSelector'
 
 import { useChatStore } from '../../stores/chatStore'
 
@@ -58,9 +59,9 @@ const MODELS: ModelInfo[] = [
   { id: 'beta', name: 'Beta', description: 'Careful model', context: '200k' },
 ]
 
-async function clickByRole(name: RegExp | string) {
+async function clickByRole(name: RegExp | string, role = 'button') {
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name }))
+    fireEvent.click(screen.getByRole(role, { name }))
     await Promise.resolve()
   })
 }
@@ -91,6 +92,98 @@ beforeEach(() => {
 })
 
 describe('ModelSelector', () => {
+  it('returns focus to the supplied composer only after choosing a model', () => {
+    const focus = vi.fn(() => screen.getByRole('textbox').focus())
+    render(<><input /><ModelSelector models={MODELS} value={MODELS[0]!.id} onChange={vi.fn()} onModelSelected={focus} /></>)
+    fireEvent.click(screen.getAllByRole('button')[0]!)
+    expect(focus).not.toHaveBeenCalled()
+    const search = screen.getByRole('combobox')
+    fireEvent.keyDown(search, { key: 'End' })
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(screen.getByRole('textbox')).toHaveFocus()
+    expect(focus).toHaveBeenCalledOnce()
+  })
+
+  it('tracks the active option separately from selection and restores focus', () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const onChange = vi.fn()
+    const models = Array.from({ length: 50 }, (_, index) => ({
+      ...MODELS[0]!, id: String(index), name: `Model ${index}`,
+    }))
+    render(<ModelSelector models={models} value="0" onChange={onChange} />)
+    const trigger = screen.getByRole('button', { name: 'Model 0' })
+    fireEvent.click(trigger)
+    const input = screen.getByRole('combobox')
+    expect(input).toHaveFocus()
+    expect(input).toHaveAttribute('aria-controls', screen.getByRole('listbox').id)
+    const options = screen.getAllByRole('option')
+    const last = options[49]!
+    last.scrollIntoView = vi.fn()
+    for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End', 'Enter', 'Escape']) {
+      expect(fireEvent.keyDown(input, { key, isComposing: true })).toBe(true)
+    }
+    expect(input).not.toHaveAttribute('aria-activedescendant')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).not.toHaveBeenCalled()
+    for (const [key, index] of [['ArrowUp', 49], ['ArrowDown', 0], ['End', 49], ['Home', 0], ['ArrowUp', 49]] as const) {
+      fireEvent.keyDown(input, { key })
+      expect(input).toHaveAttribute('aria-activedescendant', options[index]!.id)
+    }
+    expect(last.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+    expect(options[0]).toHaveAttribute('aria-selected', 'true')
+    expect(input).toHaveFocus()
+    fireEvent.change(input, { target: { value: 'missing' } })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(input).not.toHaveAttribute('aria-activedescendant')
+    expect(onChange).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear model search' }))
+    expect(input).toHaveFocus()
+    fireEvent.keyDown(input, { key: 'End' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('49')
+    expect(trigger).toHaveFocus()
+    fireEvent.click(trigger)
+    const reopened = screen.getByRole('combobox')
+    expect(reopened).not.toHaveAttribute('aria-activedescendant')
+    expect(fireEvent.keyDown(reopened, { key: 'Escape' })).toBe(false)
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(trigger).toHaveFocus()
+  })
+
+  it('skips unavailable models across groups and keeps keyboard and pointer payloads identical', () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const onChange = vi.fn()
+    const model = { ...MODELS[0]!, maxOutputTokens: 8192, supportedReasoningEfforts: ['low' as const] }
+    const choices = [
+      { providerId: 'one', providerName: 'First', isDefault: true, models: [model, { ...MODELS[1]!, unavailableReason: 'Quota exhausted' }] },
+      { providerId: 'two', providerName: 'Second', isDefault: false, models: [model] },
+    ]
+    const picker = (providerId: string) => <ModelSelector runtimeChoices={choices}
+      runtimeSelection={{ providerId, modelId: 'alpha', effortLevel: 'high' }} onRuntimeSelectionChange={onChange} />
+    const { rerender } = render(picker('one'))
+    const trigger = screen.getByRole('button', { name: 'Alpha, First' })
+    fireEvent.click(trigger)
+    const input = screen.getByRole('combobox')
+    const blocked = screen.getByRole('option', { name: /Beta/ })
+    expect(blocked).toHaveAttribute('aria-disabled', 'true')
+    expect(blocked).toHaveTextContent('Quota exhausted')
+    fireEvent.click(blocked)
+    expect(onChange).not.toHaveBeenCalled()
+    const target = screen.getAllByRole('option', { name: /Alpha/ })[1]!
+    expect(target).toHaveTextContent('Context 128k · Max output 8192 · Effort: Low')
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(input).toHaveAttribute('aria-activedescendant', target.id)
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ providerId: 'two', modelId: 'alpha', effortLevel: 'low' })
+    rerender(picker('two'))
+    expect(trigger).toHaveAccessibleDescription(/Second.*Context 128k.*Max output 8192.*Low/)
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getAllByRole('option', { name: /Alpha/ })[1]!)
+    expect(onChange.mock.calls[1]).toEqual(onChange.mock.calls[0])
+  })
+
   it('selects an echoflowsihub catalog model outside the default aliases', async () => {
     useSettingsStore.setState({ locale: 'en' })
     useProviderStore.setState({
@@ -108,7 +201,7 @@ describe('ModelSelector', () => {
     const onChange = vi.fn()
     render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={onChange} />)
     await clickByRole(/, EchoFlow SiHub$/)
-    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: /more-models/ }))
+    fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: /more-models/ }))
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'dedicated-1', modelId: 'more-models' }))
   })
 
@@ -139,9 +232,9 @@ describe('ModelSelector', () => {
 
     expect(refresh).toHaveBeenCalled()
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    expect(dropdown.getByRole('button', { name: /deepseek\/deepseek-v4-pro/ })).toHaveTextContent('DeepSeek V4 Pro · Context 1M')
-    expect(dropdown.getByRole('button', { name: /ollama\/qwen3.6:27b/ })).toHaveTextContent('Qwen3.6 27B · Context unknown')
-    fireEvent.click(dropdown.getByRole('button', { name: /deepseek\/deepseek-v4-pro/ }))
+    expect(dropdown.getByRole('option', { name: /deepseek\/deepseek-v4-pro/ })).toHaveTextContent('DeepSeek V4 Pro · Context 1M')
+    expect(dropdown.getByRole('option', { name: /ollama\/qwen3.6:27b/ })).toHaveTextContent('Qwen3.6 27B · Context unknown')
+    fireEvent.click(dropdown.getByRole('option', { name: /deepseek\/deepseek-v4-pro/ }))
     expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: 'magpie-1', modelId: 'deepseek/deepseek-v4-pro',
     }))
@@ -167,16 +260,50 @@ describe('ModelSelector', () => {
     await clickByRole(/, EchoFlow SiHub 福利模型$/)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
 
-    expect(dropdown.getByRole('button', { name: /free-b/ })).toBeInTheDocument()
-    expect(dropdown.getByRole('button', { name: /free-embedding-only/ })).toBeInTheDocument()
-    expect(dropdown.getByRole('button', { name: /free-b/ })).toHaveTextContent(l('settings.echoflowAPIOfficialLogin.freeTier'))
+    expect(dropdown.getByRole('option', { name: /free-b/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /free-embedding-only/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /free-b/ })).toHaveTextContent(l('settings.echoflowAPIOfficialLogin.freeTier'))
 
-    const search = dropdown.getByRole('searchbox', { name: 'Search models' })
+    const search = dropdown.getByRole('combobox', { name: 'Search models' })
     fireEvent.change(search, { target: { value: l('settings.echoflowAPIOfficialLogin.freeTier') } })
-    expect(dropdown.getByRole('button', { name: /free-b/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /free-b/ })).toBeInTheDocument()
 
-    fireEvent.click(dropdown.getByRole('button', { name: /free-b/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /free-b/ }))
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'free-1', modelId: 'free-b' }))
+  })
+
+  it('explains a stale mapped model outside the delivered catalog and keeps the available chat model selectable', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    useProviderStore.setState({
+      activeId: 'fixture', hasLoadedProviders: true,
+      providers: [{
+        id: 'fixture', presetId: 'custom', name: 'Fixture', apiKey: 'fixture',
+        baseUrl: 'http://127.0.0.1:1', apiFormat: 'openai_chat',
+        models: { main: 'chat', haiku: 'embedding', sonnet: 'chat', opus: 'chat' },
+        modelContextWindows: { chat: 128000 },
+        modelMaxOutputTokens: { chat: 4096 },
+        credentialSource: {
+          kind: 'echoflow-main-free', tokenId: 'fixture', tokenName: 'fixture',
+          freeModels: ['chat'], chatFreeModels: ['chat'],
+        },
+      }],
+    })
+    const onChange = vi.fn()
+    render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={onChange} />)
+    await clickByRole(/, Fixture$/)
+    const blocked = screen.getByRole('option', { name: /^embedding/ })
+    expect(blocked).toBeDisabled()
+    expect(blocked).toHaveAccessibleDescription(/not available for chat/)
+    const input = screen.getByRole('combobox')
+    fireEvent.change(input, { target: { value: 'embedding' } })
+    fireEvent.keyDown(input, { key: 'End' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).not.toHaveBeenCalled()
+    fireEvent.change(input, { target: { value: '' } })
+    expect(screen.getByRole('option', { name: /^chat/ })).toHaveAccessibleDescription(/Context 128k · Max output 4096/)
+    fireEvent.keyDown(input, { key: 'End' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'fixture', modelId: 'chat' }))
   })
 
   it('keeps all free models visible on a provider saved before the chat list existed', async () => {
@@ -198,8 +325,8 @@ describe('ModelSelector', () => {
     await clickByRole(/, EchoFlow · legacy$/)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
 
-    expect(dropdown.getByRole('button', { name: /free-a/ })).toBeInTheDocument()
-    expect(dropdown.getByRole('button', { name: /free-embedding-only/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /free-a/ })).toBeInTheDocument()
+    expect(dropdown.getByRole('option', { name: /free-embedding-only/ })).toBeInTheDocument()
   })
 
   it('leaves a custom provider catalog unmarked by the free badge', async () => {
@@ -216,7 +343,7 @@ describe('ModelSelector', () => {
     await clickByRole(/, Custom Relay$/)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
 
-    expect(dropdown.getByRole('button', { name: /paid-model/ })).not.toHaveTextContent('Limited-time free models')
+    expect(dropdown.getByRole('option', { name: /paid-model/ })).not.toHaveTextContent('Limited-time free models')
   })
 
   it('keeps separate Magpie catalogs when two gateways reply out of order and use the same model ID', async () => {
@@ -246,7 +373,7 @@ describe('ModelSelector', () => {
     expect(await menu.findByText(/home only/)).toBeVisible()
     await act(async () => finishOffice(catalog('office')))
     expect(menu.getAllByText(/home only/)).toHaveLength(1)
-    fireEvent.click(menu.getByRole('button', { name: /office only/ }))
+    fireEvent.click(menu.getByRole('option', { name: /office only/ }))
     expect(select).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'office', modelId: 'same' }))
     expect(useMagpieStore.getState().state).toEqual(catalog('unrelated'))
   })
@@ -310,7 +437,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={runtimeChange} />)
     for (const slot of ['main', 'fable', 'haiku', 'sonnet', 'opus']) {
       await clickByRole(/, Provider 1M$/)
-      fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('button', { name: new RegExp(`^${slot}-model`) }))
+      fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: new RegExp(`^${slot}-model`) }))
       expect(runtimeChange).toHaveBeenLastCalledWith({
         providerId: 'provider-1m', modelId: `${slot}-model${enabled ? '[1m]' : ''}`, effortLevel: 'high',
       })
@@ -335,12 +462,13 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={runtimeChange} />)
     await clickByRole(/, AruHub$/)
     const dropdown = within(screen.getByTestId('model-selector-dropdown'))
-    const search = dropdown.getByRole('searchbox', { name: 'Search models' })
+    expect(dropdown.getAllByRole('option', { name: /^claude-opus-5-5/ })).toHaveLength(1)
+    const search = dropdown.getByRole('combobox', { name: 'Search models' })
     for (const query of ['Aru', 'Fable Model', 'claude-fable-5-1']) {
       fireEvent.change(search, { target: { value: query } })
-      expect(dropdown.getByRole('button', { name: /claude-fable-5-1/ })).toBeInTheDocument()
+      expect(dropdown.getByRole('option', { name: /claude-fable-5-1/ })).toBeInTheDocument()
     }
-    fireEvent.click(dropdown.getByRole('button', { name: /claude-fable-5-1/ }))
+    fireEvent.click(dropdown.getByRole('option', { name: /claude-fable-5-1/ }))
     expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({
       providerId: 'relay', modelId: 'claude-fable-5-1',
     }))
@@ -372,12 +500,12 @@ describe('ModelSelector', () => {
       render(<ModelSelector runtimeKey={sessionId} onRuntimeSelectionChange={runtimeChange} />)
 
       await clickByRole('model-1, Provider 1')
-      expect(screen.getByRole('button', { name: /model-2/ })).toBeEnabled()
-      expect(screen.getByRole('button', { name: /model-3/ })).toBeEnabled()
-      await clickByRole(/model-2/)
+      expect(screen.getByRole('option', { name: /model-2/ })).toBeEnabled()
+      expect(screen.getByRole('option', { name: /model-3/ })).toBeEnabled()
+      await clickByRole(/model-2/, 'option')
       expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'provider-b', modelId: 'model-2' }))
       await clickByRole('model-2, Provider 2')
-      await clickByRole(/model-3/)
+      await clickByRole(/model-3/, 'option')
       expect(runtimeChange).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'provider-c', modelId: 'model-3' }))
     },
   )
@@ -420,14 +548,14 @@ describe('ModelSelector', () => {
 
     await clickByRole(/Opus 4\.7/i)
 
-    expect(screen.getByRole('button', { name: /Fable 5\.1/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Opus 5\.5/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Opus 5 / })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Opus 4\.8/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Sonnet 5\.5/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Sonnet 5 / })).toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: /Opus 4\.7/ }).length).toBeGreaterThan(0)
-    await clickByRole(/Opus 5\.5/)
+    expect(screen.getByRole('option', { name: /Fable 5\.1/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Opus 5\.5/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /^Opus 5 / })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Opus 4\.8/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Sonnet 5\.5/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /^Sonnet 5 / })).toBeInTheDocument()
+    expect(screen.getAllByRole('option', { name: /Opus 4\.7/ }).length).toBeGreaterThan(0)
+    await clickByRole(/Opus 5\.5/, 'option')
     expect(onRuntimeChange).toHaveBeenCalledWith(expect.objectContaining({
       providerId: null, modelId: 'claude-opus-5-5',
     }))
@@ -437,7 +565,7 @@ describe('ModelSelector', () => {
     const onRuntimeChange = renderClaudeOfficialWithLegacyModels()
 
     await clickByRole(/Opus 4\.7/i)
-    await clickByRole(/Sonnet 5\.5/)
+    await clickByRole(/Sonnet 5\.5/, 'option')
 
     expect(onRuntimeChange).toHaveBeenCalledWith(expect.objectContaining({
       providerId: null, modelId: 'claude-sonnet-5-5',
@@ -645,19 +773,15 @@ describe('ModelSelector', () => {
     })
 
     render(<ModelSelector runtimeKey="claude-login-session" />)
-    await act(async () => {
-      // 预检发现 Claude 已登录后，入口不再显示「配置」而是 Claude 模型名。
-      fireEvent.click(await screen.findByRole('button', { name: /Claude Official/ }))
-      await Promise.resolve()
-    })
+    fireEvent.click(await screen.findByRole('button', { name: /Claude Official/ }))
 
     const dropdown = await screen.findByTestId('model-selector-dropdown')
-    expect(within(dropdown).getByRole('button', { name: /Alpha/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Alpha/ })).toBeInTheDocument()
     expect(fetchClaudeStatus).toHaveBeenCalledTimes(1)
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
   })
 
-  it('waits for saved providers before deciding that the runtime is unconfigured', async () => {
+  it.each(['external', 'automatic', 'superseded'])('shares the %s provider request across click and imperative open', async source => {
     const provider = {
       id: 'provider-late',
       presetId: 'custom',
@@ -672,14 +796,9 @@ describe('ModelSelector', () => {
         opus: '',
       },
     }
-    const fetchProviders = vi.fn(async () => {
-      useProviderStore.setState({
-        providers: [provider],
-        activeId: provider.id,
-        hasLoadedProviders: true,
-        isLoading: false,
-      })
-    })
+    const result = { providers: [provider], activeId: provider.id }
+    let finish!: (value: Awaited<ReturnType<typeof providersApi.list>>) => void
+    const list = vi.spyOn(providersApi, 'list').mockImplementation(() => new Promise(resolve => { finish = resolve }))
     useHahaOAuthStore.setState({ status: { loggedIn: false } })
     useHahaOpenAIOAuthStore.setState({ status: { loggedIn: false } })
     useHahaGrokOAuthStore.setState({ status: { loggedIn: false } })
@@ -688,21 +807,62 @@ describe('ModelSelector', () => {
       providers: [],
       activeId: null,
       hasLoadedProviders: false,
-      isLoading: true,
-      fetchProviders,
+      isLoading: false,
     })
 
-    render(<ModelSelector runtimeKey="provider-loading-session" />)
-    await act(async () => {
-      // 加载中按钮显示 Loading…，但点击仍要能触发拉取。
-      fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
-      await Promise.resolve()
-    })
+    if (source === 'external') void useProviderStore.getState().fetchProviders()
+    const handle = createRef<ModelSelectorHandle>()
+    render(<ModelSelector ref={handle} runtimeKey="provider-loading-session" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+    act(() => handle.current!.open())
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('listbox')).toBeNull()
+    if (source === 'superseded') {
+      list.mockResolvedValueOnce(result)
+      await act(async () => useProviderStore.getState().fetchProviders())
+      expect(screen.getByRole('option', { name: /late-main/ })).toBeVisible()
+      await act(async () => finish({ providers: [], activeId: null }))
+    } else {
+      await act(async () => finish(result))
+    }
 
     const dropdown = await screen.findByTestId('model-selector-dropdown')
-    expect(within(dropdown).getByRole('button', { name: /late-main/ })).toBeInTheDocument()
-    expect(fetchProviders).toHaveBeenCalledTimes(1)
+    expect(within(dropdown).getByRole('option', { name: /late-main/ })).toBeInTheDocument()
+    expect(list).toHaveBeenCalledTimes(source === 'superseded' ? 2 : 1)
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+  })
+
+  it.each(['Escape', 'outside', 'switch', 'disable', 'unmount'])('discards a pending open on %s', async reason => {
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null })
+    useProviderStore.setState({ providers: [], hasLoadedProviders: false, isLoading: true, fetchProviders: vi.fn() })
+    const view = render(<ModelSelector runtimeKey="first" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Loading...' }))
+    if (reason === 'Escape') fireEvent.keyDown(document, { key: 'Escape' })
+    if (reason === 'outside') fireEvent.pointerDown(document.body)
+    if (reason === 'switch') view.rerender(<ModelSelector runtimeKey="second" />)
+    if (reason === 'disable') view.rerender(<ModelSelector runtimeKey="first" disabled />)
+    if (reason === 'unmount') view.unmount()
+    await act(async () => useProviderStore.setState({ hasLoadedProviders: true, isLoading: false }))
+    expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+    expect(screen.queryByRole('listbox')).toBeNull()
+  })
+
+  it('cancels the pending open without duplicating an in-flight login check', async () => {
+    let settle!: () => void
+    const fetchStatus = vi.fn(() => new Promise<void>(resolve => { settle = resolve }))
+    useSettingsStore.setState({ locale: 'en', activeProviderName: null })
+    useProviderStore.setState({ providers: [], hasLoadedProviders: true, isLoading: false })
+    useHahaOAuthStore.setState({ status: null, fetchStatus })
+    render(<ModelSelector runtimeKey="checking-login" />)
+    const trigger = screen.getByRole('button', { name: 'Loading...' })
+    fireEvent.click(trigger)
+    fireEvent.click(trigger)
+    expect(fetchStatus).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await act(async () => settle())
+    expect(trigger).toHaveFocus()
+    expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+    expect(screen.queryByRole('listbox')).toBeNull()
   })
 
   it('does not show the configure-provider state while saved providers are still loading', async () => {
@@ -794,6 +954,8 @@ describe('ModelSelector', () => {
       expect(screen.queryByText('Configure model provider')).not.toBeInTheDocument()
       expect(fetchProviders).toHaveBeenCalledTimes(1)
 
+      fireEvent.click(screen.getByRole('button'))
+      expect(fetchProviders).toHaveBeenCalledTimes(1)
       await act(async () => { vi.advanceTimersByTime(1_000) })
       expect(fetchProviders).toHaveBeenCalledTimes(2)
       await failRequest()
@@ -806,6 +968,13 @@ describe('ModelSelector', () => {
       await failRequest()
       await act(async () => { vi.advanceTimersByTime(10_000) })
       expect(fetchProviders).toHaveBeenCalledTimes(4)
+      fireEvent.click(screen.getByRole('button'))
+      fireEvent.click(screen.getByRole('button'))
+      expect(fetchProviders).toHaveBeenCalledTimes(5)
+      await failRequest()
+      expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+      await act(async () => { vi.advanceTimersByTime(10_000) })
+      expect(fetchProviders).toHaveBeenCalledTimes(5)
     } finally {
       vi.useRealTimers()
     }
@@ -822,7 +991,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector value="alpha" onChange={onChange} />)
 
     await clickByRole(/alpha/i)
-    await clickByRole(/Beta/)
+    await clickByRole(/Beta/, 'option')
 
     expect(onChange).toHaveBeenCalledWith('beta')
   })
@@ -853,8 +1022,8 @@ describe('ModelSelector', () => {
     expect(trigger.parentElement).toHaveClass('h-10', 'border-[var(--color-border)]')
     fireEvent.click(trigger)
     const dropdown = screen.getByTestId('model-selector-dropdown')
-    expect(within(dropdown).queryByRole('button', { name: /Alpha/ })).not.toBeInTheDocument()
-    fireEvent.click(within(dropdown).getByRole('button', { name: /Provider Model/ }))
+    expect(within(dropdown).queryByRole('option', { name: /Alpha/ })).not.toBeInTheDocument()
+    fireEvent.click(within(dropdown).getByRole('option', { name: /Provider Model/ }))
 
     expect(onChange).toHaveBeenCalledWith('provider-model')
   })
@@ -872,7 +1041,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector />)
 
     await clickByRole(/alpha/i)
-    await clickByRole(/Beta/)
+    await clickByRole(/Beta/, 'option')
     expect(setModel).toHaveBeenCalledWith('beta')
   })
 
@@ -888,7 +1057,7 @@ describe('ModelSelector', () => {
 
     await clickByRole(/alpha/i)
     const dropdown = screen.getByTestId('model-selector-dropdown')
-    const search = within(dropdown).getByRole('searchbox', { name: 'Search models' })
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
 
     expect(search).toHaveFocus()
     // The header lives outside the scroll region: a sticky header inside
@@ -898,15 +1067,15 @@ describe('ModelSelector', () => {
     expect(dropdown).toHaveClass('overflow-hidden')
 
     fireEvent.change(search, { target: { value: 'careful' } })
-    expect(within(dropdown).queryByRole('button', { name: /Alpha/ })).not.toBeInTheDocument()
-    expect(within(dropdown).getByRole('button', { name: /Beta/ })).toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /Alpha/ })).not.toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Beta/ })).toBeInTheDocument()
 
     fireEvent.change(search, { target: { value: 'missing' } })
     expect(within(dropdown).getByRole('status')).toHaveTextContent('No matching models')
 
     fireEvent.click(within(dropdown).getByRole('button', { name: 'Clear model search' }))
-    expect(within(dropdown).getByRole('button', { name: /Alpha/ })).toBeInTheDocument()
-    expect(within(dropdown).getByRole('button', { name: /Beta/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Alpha/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Beta/ })).toBeInTheDocument()
   })
 
   it('keeps the H5 search field in the fixed sheet header with a 44px touch target', async () => {
@@ -921,12 +1090,17 @@ describe('ModelSelector', () => {
 
     await clickByRole(/alpha/i)
     const sheet = screen.getByTestId('model-selector-dropdown')
-    const search = within(sheet).getByRole('searchbox', { name: 'Search models' })
+    const search = within(sheet).getByRole('combobox', { name: 'Search models' })
     const scrollRegion = sheet.children[1]
 
     expect(search).toHaveClass('h-11')
     expect(sheet.children[0]?.contains(search)).toBe(true)
     expect(scrollRegion?.contains(search)).toBe(false)
+    search.focus()
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    expect(search).toHaveAttribute('aria-activedescendant', screen.getAllByRole('option')[0]!.id)
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(screen.queryByRole('listbox')).toBeNull()
   })
 
   it('selects provider-scoped runtime models and mirrors session selections', async () => {
@@ -965,17 +1139,17 @@ describe('ModelSelector', () => {
 
     await clickByRole(/provider-main/i)
     const dropdown = screen.getByTestId('model-selector-dropdown')
-    const search = within(dropdown).getByRole('searchbox', { name: 'Search models' })
+    const search = within(dropdown).getByRole('combobox', { name: 'Search models' })
     fireEvent.change(search, { target: { value: 'provider a' } })
-    expect(within(dropdown).getByRole('button', { name: /provider-main/ })).toBeInTheDocument()
-    expect(within(dropdown).getByRole('button', { name: /provider-fast/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /provider-main/ })).toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /provider-fast/ })).toBeInTheDocument()
 
     fireEvent.change(search, {
       target: { value: 'fast' },
     })
-    expect(within(dropdown).queryByRole('button', { name: /provider-main/ })).not.toBeInTheDocument()
+    expect(within(dropdown).queryByRole('option', { name: /provider-main/ })).not.toBeInTheDocument()
     await act(async () => {
-      fireEvent.click(within(dropdown).getByRole('button', { name: /provider-fast/ }))
+      fireEvent.click(within(dropdown).getByRole('option', { name: /provider-fast/ }))
       await Promise.resolve()
     })
 
@@ -1030,7 +1204,7 @@ describe('ModelSelector', () => {
     })
 
     const configuredOption = screen
-      .getAllByRole('button', { name: /deepseek-v4-pro/i })
+      .getAllByRole('option', { name: /deepseek-v4-pro/i })
       .find((button) => button.textContent?.includes('Sonnet Model'))
     expect(configuredOption).toBeDefined()
     // 「素」 menu selection: the hover fill at rest plus the terracotta check.
@@ -1218,7 +1392,7 @@ describe('ModelSelector', () => {
     expect(setSessionRuntime).toHaveBeenCalledWith('session-claude-future', expectedSelection)
 
     await clickByRole('claude-opus-5, XuanShu API')
-    await clickByRole(/claude-sonnet-5/i)
+    await clickByRole(/claude-sonnet-5/i, 'option')
 
     expect(screen.getByRole('button', { name: 'Effort: X-High' })).toBeInTheDocument()
     expect(useSessionRuntimeStore.getState().selections['session-claude-future']).toEqual({
@@ -1395,7 +1569,7 @@ describe('ModelSelector', () => {
 
     await clickByRole(/GPT-5\.3 Codex/i)
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /GPT-5\.5/ }))
+      fireEvent.click(screen.getByRole('option', { name: /GPT-5\.5/ }))
       await Promise.resolve()
     })
 
@@ -1457,7 +1631,7 @@ describe('ModelSelector', () => {
 
     expect(screen.getByRole('button', { name: 'GPT-5.6-Sol, ChatGPT Official' })).toHaveAttribute(
       'title',
-      'ChatGPT Official · GPT-5.6-Sol',
+      expect.stringContaining('ChatGPT Official · GPT-5.6-Sol'),
     )
     expect(screen.queryByTestId('model-provider-badge')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Effort: Max' })).toBeInTheDocument()
@@ -1467,7 +1641,7 @@ describe('ModelSelector', () => {
     fireEvent.keyDown(screen.getByRole('slider', { name: 'Effort' }), { key: 'Escape' })
 
     await clickByRole(/GPT-5\.6-Sol/i)
-    await clickByRole(/GPT-5\.5/)
+    await clickByRole(/GPT-5\.5/, 'option')
 
     expect(useSessionRuntimeStore.getState().selections['session-openai-effort']).toEqual({
       providerId: OPENAI_OFFICIAL_PROVIDER_ID,
@@ -1514,7 +1688,7 @@ describe('ModelSelector', () => {
     fireEvent.keyDown(screen.getByRole('slider', { name: '推理强度' }), { key: 'ArrowLeft' })
     expect(useSessionRuntimeStore.getState().selections['fast-session']).toMatchObject({ effortLevel: 'medium', openAIFastMode: true })
     await clickByRole(/GPT-6-Sol/i)
-    await clickByRole(/GPT-6-Luna/i)
+    await clickByRole(/GPT-6-Luna/i, 'option')
     expect(useSessionRuntimeStore.getState().selections['fast-session']).toMatchObject({ modelId: 'gpt-6-luna', openAIFastMode: true })
     await clickByRole('推理强度: 中 · Fast 模式')
     fireEvent.click(screen.getByRole('switch', { name: 'Fast 模式' }))
@@ -1604,7 +1778,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="session-kimi-switch" />)
 
     await clickByRole(/GPT-5\.6-Sol/i)
-    await clickByRole(/^k3/i)
+    await clickByRole(/^k3/i, 'option')
 
     const expectedSelection = {
       providerId: 'kimi-provider',
@@ -1684,7 +1858,7 @@ describe('ModelSelector', () => {
     render(<ModelSelector runtimeKey="session-grok" />)
     await clickByRole(/Grok 4\.5/i)
     await act(async () => {
-      fireEvent.click(screen.getAllByRole('button', { name: /Grok 4\.5/i })[1]!)
+      fireEvent.click(screen.getAllByRole('option', { name: /Grok 4\.5/i })[0]!)
       await Promise.resolve()
     })
 
@@ -1752,10 +1926,10 @@ describe('ModelSelector', () => {
       // The `[1m]` alias row stands for the listed Flash model instead of
       // repeating it; Pro remains available as an explicit alternative.
       expect(dropdown.textContent).not.toContain('deepseek-v4-flash')
-      expect(within(dropdown).getAllByRole('button', { name: /DeepSeek-V4\.1-Flash/ })).toHaveLength(1)
-      expect(within(dropdown).getAllByRole('button', { name: /DeepSeek-V4-Pro/ })).toHaveLength(1)
+      expect(within(dropdown).getAllByRole('option', { name: /DeepSeek-V4\.1-Flash/ })).toHaveLength(1)
+      expect(within(dropdown).getAllByRole('option', { name: /DeepSeek-V4-Pro/ })).toHaveLength(1)
       await act(async () => {
-        fireEvent.click(within(dropdown).getByRole('button', { name: /DeepSeek-V4\.1-Flash/ }))
+        fireEvent.click(within(dropdown).getByRole('option', { name: /DeepSeek-V4\.1-Flash/ }))
         await Promise.resolve()
       })
 
@@ -1784,9 +1958,9 @@ describe('ModelSelector', () => {
       await clickByRole(/provider-main/i)
 
       const dropdown = screen.getByTestId('model-selector-dropdown')
-      const flash = within(dropdown).getByRole('button', { name: /DeepSeek-V4\.1-Flash/ })
+      const flash = within(dropdown).getByRole('option', { name: /DeepSeek-V4\.1-Flash/ })
       expect(flash.textContent).toContain('Main Model · Haiku Model')
-      const pro = within(dropdown).getByRole('button', { name: /DeepSeek-V4-Pro/ })
+      const pro = within(dropdown).getByRole('option', { name: /DeepSeek-V4-Pro/ })
       expect(pro.textContent).toContain('Sonnet Model · Opus Model')
       // The default mapping's `[1m]` alias is not what the user saved.
       expect(dropdown.textContent).not.toContain('deepseek-v4-pro[1m]')
@@ -1828,7 +2002,7 @@ describe('ModelSelector', () => {
 
       const dropdown = screen.getByTestId('model-selector-dropdown')
       await act(async () => {
-        fireEvent.click(within(dropdown).getByRole('button', { name: /DeepSeek-V5-Preview/ }))
+        fireEvent.click(within(dropdown).getByRole('option', { name: /DeepSeek-V5-Preview/ }))
         await Promise.resolve()
       })
       expect(useSessionRuntimeStore.getState().selections['session-ds-live']).toMatchObject({
@@ -1972,7 +2146,7 @@ describe('ModelSelector', () => {
     expect(dropdown.textContent).toContain('alternate-a')
     expect(dropdown.textContent).not.toContain('Provider b')
     expect(dropdown.textContent).not.toContain('Claude Official')
-    await clickByRole(/alternate-a/i)
+    await clickByRole(/alternate-a/i, 'option')
     expect(useSessionRuntimeStore.getState().selections['side-model']?.effortLevel).toBe('high')
     const effort = screen.queryByRole('button', { name: /effort:/i })
     if (effort) expect(effort).toBeDisabled()
@@ -2074,7 +2248,7 @@ describe('delegation catalog', () => {
     ]} />)
     expect(screen.getByRole('button', { name: 'Delegated model' })).toHaveTextContent('Channel one')
     await clickByRole('Delegated model')
-    const matches = screen.getAllByRole('button', { name: 'Same' })
+    const matches = screen.getAllByRole('option', { name: 'Same' })
     fireEvent.click(matches[1]!)
     expect(onRuntimeSelectionChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'server-two', modelId: 'same' }))
     expect(fetchProviders).not.toHaveBeenCalled()
@@ -2159,7 +2333,7 @@ describe('controlled runtime pickers outside the composer', () => {
     expect(within(picker).getByText('Session provider')).toBeInTheDocument()
     expect(within(picker).getByText('Zhipu')).toBeInTheDocument()
     expect(within(picker).queryByText('Claude Official')).not.toBeInTheDocument()
-    fireEvent.click(within(picker).getByRole('button', { name: /^opus/ }))
+    fireEvent.click(within(picker).getByRole('option', { name: /^opus/ }))
     expect(onRuntimeSelectionChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: '__session__', modelId: 'opus' }))
   })
 })

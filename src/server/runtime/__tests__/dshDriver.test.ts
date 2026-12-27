@@ -132,13 +132,31 @@ describe('dshDriver over a real ACP child process', () => {
     await connection.close()
   })
 
+  test('concurrent interrupt, iterator return and session close send one cancellation', async () => {
+    const { connection, readCalls } = await openWithCallLog()
+    try {
+      const session = await connection.openSession({ sessionId: 'session-1', cwd: process.cwd() })
+      const iterator = session.send({ text: 'slow-chatty' })[Symbol.asyncIterator]()
+      await iterator.next()
+      const [result] = await Promise.all([session.interrupt(), iterator.return?.(), session.close()])
+      expect(result).toMatchObject({ status: 'cancelled', forcedTerminate: false })
+      const calls = readCalls()
+      expect(calls.filter(call => call.method === 'session/cancel')).toHaveLength(1)
+      expect(calls.filter(call => call.method === 'session/close')).toHaveLength(1)
+    } finally {
+      await connection.close()
+    }
+  })
+
   test('an engine that ignores cancel is reported as cancelling, not cancelled', async () => {
     const driver = createDshDriver({ resolveCommand: command, interruptTimeoutMs: 100 })
     const connection = await driver.start({ installation, runId: 'run-1', cwd: process.cwd() })
     const session = await connection.openSession({ sessionId: 'session-1', cwd: process.cwd() })
     const iterator = session.send({ text: 'unresponsive' })[Symbol.asyncIterator]()
     await iterator.next()
-    expect(await session.interrupt()).toMatchObject({
+    const [first, second] = await Promise.all([session.interrupt(), session.interrupt()])
+    expect(second).toEqual(first)
+    expect(first).toMatchObject({
       status: 'cancelling',
       residualWork: ['prompt'],
       forcedTerminate: false,

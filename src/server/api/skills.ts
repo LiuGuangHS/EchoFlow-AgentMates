@@ -586,6 +586,12 @@ export async function handleSkillsApi(
         }) })
       }
       case 'mentions': {
+        if (url.searchParams.get('engine') === 'antigravity') {
+          const cwd = getRequestedCwd(url)
+          if (!path.isAbsolute(cwd) || cwd.includes('\0')) throw ApiError.badRequest('Invalid skill directory')
+          const { listAntigravitySkills } = await import('../services/antigravityTurnTools.js')
+          return Response.json(await listAntigravitySkills(cwd))
+        }
         const { listCapabilityMentions } = await import('../services/capabilityMentionService.js')
         return Response.json(await listCapabilityMentions(url.searchParams.get('cwd') || getCwd(), {
           providerId: url.searchParams.get('providerId') || undefined,

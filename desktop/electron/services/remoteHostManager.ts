@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import { watchRemoteExpiry, type RemoteHostHello, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
+import { isImPlatform, isImPlatformList, watchRemoteExpiry, type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
 import {
   readRemotePairLink, validRemoteId, type RemoteConnection, type RemoteError, type RemoteHostRequest,
-  type RemoteHostResult, type RemoteSyncChoice,
+  type RemoteHostResult, type RemoteImRequest, type RemoteImStatus, type RemoteSyncChoice,
 } from '../../src/lib/desktopHost/remoteHosts'
 import { RemoteHostProfiles, isNativeToken } from './remoteHostProfiles'
 import { RemoteHostFault, hostRequest, negotiateHost, type HostCredential, type HostFetch } from './remoteHostConnection'
-import { relayRemoteLogin } from './remoteHostLogin'
+import { relayRemoteLogin, type ManualLogin } from './remoteHostLogin'
+import { RemoteSkillTransfer } from './remoteSkillTransfer'
+import { RemoteMcpTransfer } from './remoteMcpTransfer'
 import type { RemoteView } from './remoteWorkspaceView'
 
 type Dependencies = {
@@ -27,6 +29,12 @@ type Pairing = {
   approved?: HostCredential
   busy: boolean
 }
+type Login = {
+  controller: AbortController
+  attempt?: string
+  manual?: ManualLogin
+  done?: Promise<Partial<RemoteHostResult>>
+}
 type Connection = {
   lifetime: AbortController
   credential: HostCredential
@@ -34,14 +42,44 @@ type Connection = {
   timer?: ReturnType<typeof setTimeout>
   stopExpiry?: () => void
   view?: RemoteView
-  login?: AbortController
+  logins: Map<RemoteLoginProvider, Login>
+  loginPanel?: number
   im?: AbortController
   sync?: AbortController
   selection?: Map<string, RemoteSyncEntry>
+  skills?: RemoteSkillTransfer
+  mcp?: RemoteMcpTransfer
 }
 
 function failure(error: unknown): RemoteError {
   return error instanceof RemoteHostFault ? error.code : 'failed'
+}
+
+const revokedIm = { im: false, imControl: false, imSelection: false, imReconnect: false }
+
+function imSnapshot(result: Record<string, unknown>, capabilities: RemoteHostHello['capabilities'], status: boolean): RemoteImStatus {
+  const { running, configured, busy } = result
+  if (!Array.isArray(running) || !running.every(label => typeof label === 'string' && /^[a-z]{1,20}$/.test(label))) {
+    throw new RemoteHostFault('failed')
+  }
+  if (!capabilities.imControl) return { running }
+  if (!result.states || typeof result.states !== 'object' || Array.isArray(result.states)) throw new RemoteHostFault('failed')
+  const states: NonNullable<RemoteHostResult['states']> = {}
+  for (const [platform, state] of Object.entries(result.states)) {
+    if (!isImPlatform(platform) ||
+      !(state === 'connecting' || state === 'online' || state === 'offline' || state === 'expired' || state === 'reconnecting')) {
+      throw new RemoteHostFault('failed')
+    }
+    states[platform] = state
+  }
+  if (capabilities.imReconnect && (!isImPlatformList(running) || running.some(platform => states[platform] !== 'online') ||
+      Object.values(states).filter(state => state === 'online').length !== running.length)) throw new RemoteHostFault('failed')
+  const snapshot = { running, states, imBusy: busy === true }
+  if (status && (capabilities.imSelection || capabilities.imReconnect)) {
+    if (!isImPlatformList(configured)) throw new RemoteHostFault('failed')
+    return { ...snapshot, configured }
+  }
+  return snapshot
 }
 
 export class RemoteHostManager {
@@ -64,6 +102,7 @@ export class RemoteHostManager {
     return {
       generation: this.generation, revision: this.revision, activeId: this.activeId, profiles: this.profiles?.list() ?? [],
       hello: this.current?.hello, error: this.error,
+      loginPanel: this.current?.loginPanel,
     }
   }
 
@@ -111,13 +150,19 @@ export class RemoteHostManager {
       if (this.current !== connection) return
       if (connection.hello.expiresAt <= Date.now()) return this.disconnect(connection, 'expired')
       try {
+        const hadIm = connection.hello.capabilities.im
         const hello = await negotiateHost(this.deps.transport, connection.credential, connection.lifetime.signal)
         if (this.current !== connection) return
+        if (hadIm && !connection.hello.capabilities.im) Object.assign(hello.capabilities, revokedIm)
         if (JSON.stringify(connection.hello) !== JSON.stringify(hello)) {
           const previous = connection.hello.capabilities
           const next = hello.capabilities
-          if (!next.login) connection.login?.abort()
-          if (!next.im) {
+          if (!next.login) {
+            for (const login of connection.logins.values()) login.controller.abort()
+            connection.loginPanel = undefined
+          }
+          if (!next.im || previous.imSelection !== next.imSelection || previous.imControl !== next.imControl ||
+              previous.imReconnect !== next.imReconnect) {
             connection.im?.abort()
             connection.im = undefined
           }
@@ -125,6 +170,8 @@ export class RemoteHostManager {
             connection.sync?.abort()
             connection.sync = undefined
             connection.selection = undefined
+            connection.skills = undefined
+            connection.mcp = undefined
           }
           connection.hello = hello
           this.notify()
@@ -159,7 +206,7 @@ export class RemoteHostManager {
       if (!saved.hostId || !saved.deviceId || saved.expiresAt !== expiresAt || saved.token || saved.encryptedToken?.startsWith('v1:b64:')) {
         this.storage(store => store.update(id, { hostId, deviceId, expiresAt }))
       }
-      const connection: Connection = { lifetime: controller, credential: { ...auth, hostId, deviceId }, hello }
+      const connection: Connection = { lifetime: controller, credential: { ...auth, hostId, deviceId }, hello, logins: new Map() }
       this.current = connection
       this.monitor(connection)
     } catch (error) {
@@ -230,19 +277,40 @@ export class RemoteHostManager {
     connection.sync ??= new AbortController()
     const signal = AbortSignal.any([connection.lifetime.signal, connection.sync.signal])
     if (!selection) {
+      if (connection.skills?.busy) throw new RemoteHostFault('failed')
       const { baseUrl, token } = await this.deps.local()
       const { items } = await hostRequest(this.deps.transport, baseUrl, '/api/remote-host/sync/export',
         signal, undefined, undefined, token)
       if (!Array.isArray(items)) throw new RemoteHostFault('failed')
       const entries = new Map<string, RemoteSyncEntry>()
+      const names: string[] = []
+      const servers: RemoteSyncEntry[] = []
       for (const item of items as RemoteSyncEntry[]) {
         const id = randomUUID()
         const blocked = !item.data || ((item.kind === 'mcp' || item.kind === 'skill') && !connection.hello.capabilities.extensions)
+        if (!blocked && item.kind === 'mcp') {
+          servers.push(item)
+          continue
+        }
+        if (!blocked && item.kind === 'skill' && typeof item.data === 'object' && item.data &&
+            'action' in item.data && item.data.action === 'select') {
+          names.push(item.name)
+          continue
+        }
         if (!blocked) entries.set(id, item)
         choices.push({ id, kind: item.kind, name: item.name, status: blocked ? 'unsupported' : 'ready' })
       }
+      connection.skills ??= new RemoteSkillTransfer(async (name, lifetime) => {
+        const local = await this.deps.local()
+        if (!local.token) throw new RemoteHostFault('failed')
+        return hostRequest(this.deps.transport, local.baseUrl, '/api/remote-host/sync/skill-export',
+          lifetime, { name, confirmed: true }, undefined, local.token)
+      }, (path, input, lifetime) => this.operation(connection, path, input, lifetime), signal)
+      const skills = connection.skills.list(names)
+      connection.mcp ??= new RemoteMcpTransfer((path, item) => this.operation(connection, path, item, signal))
+      const mcpChoices = connection.mcp.list(servers)
       connection.selection = entries
-      return choices
+      return { choices, skills, mcpChoices }
     }
     const entries = connection.selection
     if (!entries || selection.some(id => !entries.has(id))) throw new RemoteHostFault('failed')
@@ -258,7 +326,52 @@ export class RemoteHostManager {
         if (applied.status === 'added' || applied.status === 'conflict') choice.status = applied.status
       } else if (preview.status === 'conflict' || preview.status === 'unsupported') choice.status = preview.status
     }
-    return choices
+    return { choices }
+  }
+
+  private async manageIm(request: RemoteImRequest, connection: Connection): Promise<Partial<RemoteHostResult>> {
+    const capabilities = connection.hello.capabilities
+    if (!capabilities.im || connection.im) throw new RemoteHostFault('failed')
+    if (request.action === 'selectIm' && (!capabilities.imSelection || !isImPlatformList(request.platforms) || !request.platforms.length)) {
+      throw new RemoteHostFault('failed')
+    }
+    if (request.action === 'reconnectIm' && (!capabilities.imReconnect || !isImPlatform(request.platform))) {
+      throw new RemoteHostFault('failed')
+    }
+    if ((request.action === 'startIm' || request.action === 'stopIm') && !capabilities.imControl) throw new RemoteHostFault('failed')
+
+    const controller = new AbortController()
+    connection.im = controller
+    const signal = AbortSignal.any([connection.lifetime.signal, controller.signal])
+    const execute = async (path: string, input?: unknown) => {
+      const result = await this.operation(connection, path, input, signal)
+      signal.throwIfAborted()
+      return imSnapshot(result, capabilities, path === '/im')
+    }
+    try {
+      if (request.action === 'reconnectIm') {
+        try {
+          const result = await execute('/im/reconnect', { platform: request.platform })
+          if (!result.states?.[request.platform]) throw new RemoteHostFault('failed')
+          return result
+        } catch (error) {
+          if (signal.aborted || (error instanceof RemoteHostFault && error.status === 403)) throw error
+          return { ...await execute('/im'), imUnconfirmed: request.platform }
+        }
+      }
+      if (request.action === 'im') return await execute('/im')
+      if (request.action === 'selectIm') return await execute('/im/select', { platforms: request.platforms })
+      const path = { startIm: '/im/start', stopIm: '/im/stop', restartIm: '/im/restart' }[request.action]
+      return await execute(path, {})
+    } catch (error) {
+      if (!signal.aborted && error instanceof RemoteHostFault && error.status === 403) {
+        connection.hello = { ...connection.hello, capabilities: { ...connection.hello.capabilities, ...revokedIm } }
+        this.notify()
+      }
+      throw error
+    } finally {
+      if (connection.im === controller) connection.im = undefined
+    }
   }
 
   private async connected(request: RemoteHostRequest, connection: Connection): Promise<Partial<RemoteHostResult>> {
@@ -268,6 +381,11 @@ export class RemoteHostManager {
           const { baseUrl, token } = connection.credential
           connection.view = this.deps.view(baseUrl, token, () => this.disconnect(connection, 'expired'),
             () => this.disconnect(connection, 'offline'))
+          connection.view.setLoginHandler?.(() => {
+            if (this.current !== connection) return
+            connection.loginPanel = this.revision + 1
+            this.notify()
+          })
         }
         connection.view?.resize(request.bounds)
         return {}
@@ -275,7 +393,17 @@ export class RemoteHostManager {
       case 'preview':
       case 'apply':
         if (!connection.hello.capabilities.settings) throw new RemoteHostFault('failed')
-        return { choices: await this.sync(connection, request.action === 'apply' ? request.selection : undefined) }
+        return this.sync(connection, request.action === 'apply' ? request.selection : undefined)
+      case 'syncMcp':
+        if (!connection.hello.capabilities.settings || !connection.hello.capabilities.extensions || !connection.mcp) {
+          throw new RemoteHostFault('failed')
+        }
+        return { mcpChoice: await connection.mcp.run(request.candidate, request.operation) }
+      case 'syncSkill':
+        if (!connection.hello.capabilities.settings || !connection.hello.capabilities.extensions || !connection.skills) {
+          throw new RemoteHostFault('failed')
+        }
+        return { skill: await connection.skills.run(request.candidate, request.operation) }
       case 'workspace': {
         if (!connection.hello.capabilities.projects) throw new RemoteHostFault('failed')
         const { items } = await this.operation(connection, '/workspace')
@@ -290,32 +418,45 @@ export class RemoteHostManager {
         return { workspace }
       }
       case 'cancelLogin':
-        connection.login?.abort()
+        for (const [provider, login] of connection.logins) {
+          if (!request.provider || provider === request.provider) login.controller.abort()
+        }
         return {}
+      case 'waitLogin':
+      case 'submitLogin': {
+        const login = connection.logins.get(request.provider)
+        if (!connection.hello.capabilities.login || login?.attempt !== request.attempt || !login.done) throw new RemoteHostFault('failed')
+        if (request.action === 'waitLogin') return login.done
+        if (!login.manual?.submit(request.callback)) throw new RemoteHostFault('failed')
+        return {}
+      }
+      case 'manualLogin':
       case 'login': {
-        if (!connection.hello.capabilities.login || connection.login) throw new RemoteHostFault('failed')
-        const login = new AbortController()
-        connection.login = login
-        try {
-          await relayRemoteLogin(request.provider, AbortSignal.any([login.signal, connection.lifetime.signal]),
-            (path, input, signal) => this.operation(connection, path, input, signal), this.deps.open)
-        } catch (error) {
-          if (login.signal.aborted && failure(error) !== 'loginUnknown') return { cancelled: true }
-          throw error
-        } finally { connection.login = undefined }
-        return {}
+        const { provider } = request
+        if (!connection.hello.capabilities.login || connection.logins.has(provider)) throw new RemoteHostFault('failed')
+        const controller = new AbortController()
+        const login: Login = { controller, attempt: request.action === 'manualLogin' ? request.attempt : undefined }
+        connection.logins.set(provider, login)
+        let ready!: (result: Partial<RemoteHostResult>) => void
+        const link = new Promise<Partial<RemoteHostResult>>(resolve => { ready = resolve })
+        login.done = relayRemoteLogin(provider, AbortSignal.any([controller.signal, connection.lifetime.signal]),
+          (path, input, signal) => this.operation(connection, path, input, signal), this.deps.open,
+          login.attempt ? manual => {
+            login.manual = manual
+            ready({ loginLink: { authorizeUrl: manual.authorizeUrl, port: manual.port } })
+          } : undefined,
+        ).then(() => ({}), error => {
+          if (controller.signal.aborted && failure(error) !== 'loginUnknown') return { cancelled: true }
+          return { error: failure(error) }
+        }).finally(() => connection.logins.delete(provider))
+        return login.attempt ? Promise.race([link, login.done]) : login.done
       }
       case 'im':
-      case 'restartIm': {
-        if (!connection.hello.capabilities.im) throw new RemoteHostFault('failed')
-        connection.im ??= new AbortController()
-        const signal = AbortSignal.any([connection.lifetime.signal, connection.im.signal])
-        const result = request.action === 'im'
-          ? await this.operation(connection, '/im', undefined, signal)
-          : await this.operation(connection, '/im/restart', {}, signal)
-        if (!Array.isArray(result.running) || !result.running.every(label => typeof label === 'string' && /^[a-z]{1,20}$/.test(label))) throw new RemoteHostFault('failed')
-        return { running: result.running }
-      }
+      case 'reconnectIm':
+      case 'selectIm':
+      case 'startIm':
+      case 'stopIm':
+      case 'restartIm': return this.manageIm(request, connection)
       default: throw new RemoteHostFault('failed')
     }
   }

@@ -61,6 +61,10 @@ Notes:
 
 ## Stop, recover, and diagnose
 
+If the plan card says **Team interrupted**, check member history, completed tasks and file changes. Click **Restore paused team**, then select the members to resume. Work that already started is never replayed automatically.
+
+To finish instead, click **End team**. If cleanup is incomplete, the card offers **Retry ending team**. Use it to continue the original cleanup, then check the archive.
+
 - Stopping the lead session stops work that is still running in that session. Check Activity first for background members.
 - If a member stalls, open its run history and inspect the last tool call, permission request, or error.
 - Finished teams can be reopened from their session Activity history. Archives let you inspect state and context; they do not automatically run members again.

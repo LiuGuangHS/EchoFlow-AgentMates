@@ -1,6 +1,7 @@
 import { open, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { withHistoryReadBudget } from './boundedSessionHistory.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import { LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
 
 const MAX_RECORD_BYTES = 1024 * 1024
@@ -24,18 +25,43 @@ type CachedProjection = Projection & {
   bytes: number
 }
 const cache = new Map<string, CachedProjection>()
-const pending = new Map<string, Promise<Projection>>()
+type Scan = { result: Promise<Projection>; controller: AbortController; readers: number }
+const pending = new Map<string, Scan>()
 
-/** A bounded, incremental source for workflow lifecycle reconstruction. */
-export async function readWorkflowTranscriptProjection(filePath: string): Promise<Projection> {
-  const existing = pending.get(filePath)
-  if (existing) return existing
-  const operation = withHistoryReadBudget(undefined, () => readProjection(filePath), 'metadata')
-  pending.set(filePath, operation)
-  try { return await operation } finally { if (pending.get(filePath) === operation) pending.delete(filePath) }
+function historyChanged() {
+  return new ApiError(503, 'Workflow history changed during the read', 'WORKFLOW_HISTORY_INCOMPLETE')
 }
 
-async function readProjection(filePath: string): Promise<Projection> {
+/** A bounded, incremental source for workflow lifecycle reconstruction. */
+export async function readWorkflowTranscriptProjection(filePath: string, signal?: AbortSignal): Promise<Projection> {
+  signal?.throwIfAborted()
+  let scan = pending.get(filePath)
+  if (!scan || scan.controller.signal.aborted) {
+    const controller = new AbortController()
+    const result = withHistoryReadBudget(controller.signal, () => readProjection(filePath, controller.signal), 'metadata')
+      .finally(() => {
+        if (pending.get(filePath)?.controller === controller) pending.delete(filePath)
+      })
+    scan = { controller, result, readers: 0 }
+    pending.set(filePath, scan)
+  }
+  scan.readers++
+  const { result, controller } = scan
+  let cancel: (() => void) | undefined
+  try {
+    if (!signal) return await result
+    return await new Promise<Projection>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      result.then(resolve, reject)
+    })
+  } finally {
+    if (cancel) signal?.removeEventListener('abort', cancel)
+    if (--scan.readers === 0 && signal?.aborted) controller.abort()
+  }
+}
+
+async function readProjection(filePath: string, signal: AbortSignal): Promise<Projection> {
   const handle = await open(filePath, 'r')
   try {
     const before = await handle.stat({ bigint: true })
@@ -52,7 +78,7 @@ async function readProjection(filePath: string): Promise<Projection> {
       const length = Math.min(WINDOW_BYTES, end)
       const bytes = Buffer.alloc(length)
       const result = await handle.read(bytes, 0, length, end - length)
-      if (result.bytesRead !== length) throw new Error('Workflow transcript changed during projection')
+      if (result.bytesRead !== length) throw historyChanged()
       return createHash('sha256').update(bytes).digest('hex')
     }
     const canAppend = previous?.identity === identity && size > previous.size &&
@@ -73,8 +99,9 @@ async function readProjection(filePath: string): Promise<Projection> {
     let skipping = false
     const chunk = Buffer.allocUnsafe(128 * 1024)
     while (position < size) {
+      signal.throwIfAborted()
       const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position)
-      if (!bytesRead) throw new Error('Workflow transcript changed during projection')
+      if (!bytesRead) throw historyChanged()
       state.readBytes += bytesRead
       let start = 0
       while (start < bytesRead) {
@@ -107,10 +134,11 @@ async function readProjection(filePath: string): Promise<Projection> {
       after.size < before.size || current.size < before.size ||
       (after.size === before.size && after.mtimeNs !== before.mtimeNs) ||
       (current.size === before.size && current.mtimeNs !== before.mtimeNs)) {
-      throw new Error('Workflow transcript changed during projection')
+      throw historyChanged()
     }
     state.firstHash = await windowHash(Math.min(WINDOW_BYTES, size))
     state.boundaryHash = await windowHash(state.indexedBytes)
+    signal.throwIfAborted()
     cache.delete(filePath)
     cache.set(filePath, state)
     while (cache.size > 4) cache.delete(cache.keys().next().value!)

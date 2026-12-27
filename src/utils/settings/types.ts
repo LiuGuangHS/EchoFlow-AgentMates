@@ -412,6 +412,20 @@ export const SettingsSchema = lazySchema(() =>
           'Explicitly enable dynamic workflows. Only consulted when they are not ' +
             'disabled; `disableWorkflows` and CLAUDE_CODE_DISABLE_WORKFLOWS win.',
         ),
+      outputLimitRetry: z
+        .enum(['auto', 'on', 'off'])
+        .optional()
+        .catch(undefined)
+        .describe('User preference for retrying responses truncated by the output limit. Missing means auto.'),
+      autoCompactPercent: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .nullable()
+        .optional()
+        .catch(undefined)
+        .describe('Auto-compact at this percentage of the effective context window, subject to safety reserves.'),
       maxConcurrentSubagents: z
         .number()
         .int()

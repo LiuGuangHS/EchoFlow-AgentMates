@@ -52,6 +52,15 @@ test('switching from Wi-Fi to cellular asks the session to check its connection 
   expect(f.changes()).toBe(1)
 })
 
+test('a second loss cancels the pending recovery probe', () => {
+  const device = fixture()
+  device.emit({ type: 'WIFI', isConnected: true })
+  device.emit({ type: 'CELLULAR', isConnected: true })
+  device.emit({ type: 'NONE', isConnected: false })
+  device.settle()
+  expect(device.changes()).toBe(0)
+})
+
 test('losing the network waits; getting it back checks at once', () => {
   const f = fixture()
   f.emit({ type: 'WIFI', isConnected: true })

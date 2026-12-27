@@ -35,6 +35,97 @@ async function enable() {
   await browsers.configure({ enabled: true, driver: 'builtin', confirmed: true, revision: 0 })
 }
 
+test('pins a host product across restarts and revokes the previous turn and device grants on switch', async () => {
+  const chrome = { id: 'chrome', executable: join(directory, 'private-chrome') } as const
+  const edge = { id: 'edge', executable: join(directory, 'private-edge') } as const
+  const installed = [chrome, edge]
+  const restart = async () => {
+    await browsers.close()
+    browsers = new BrowserSessions(() => {}, {}, () => installed)
+  }
+  await settings.updateSettings(current => ({
+    settings: { ...current, browserUse: { driver: 'system', extra: 'keep' } }, result: null,
+  }))
+  await restart()
+  const initial = await browsers.status()
+  expect(initial).toMatchObject({ systemBrowser: 'auto', systemBrowsers: ['chrome', 'edge'] })
+  expect(JSON.stringify(initial)).not.toContain(directory)
+  const enableChrome = { driver: 'system', systemBrowser: 'chrome', enabled: true, confirmed: true, revision: 0 }
+  await expect(browsers.configure({ ...enableChrome, systemBrowser: chrome.executable })).rejects.toThrow()
+  await expect(browsers.configure({ ...enableChrome, driver: 'builtin' })).rejects.toThrow()
+  await browsers.configure(enableChrome)
+  const device = new AbortController().signal
+  expect(browsers.allowSettings(device, true, 1)).toBe(true)
+  const owner = new AbortController().signal
+  await browsers.prepareClaude('one', owner, async () => {})
+  browsers.submitted('one', owner, 'first')
+  browsers.onClaudeInput('one', owner, ['first'])
+  const turn = browsers.active('one')!
+  const switchToEdge = { ...enableChrome, systemBrowser: 'edge', revision: 1 }
+  await expect(browsers.configure({ ...switchToEdge, confirmed: false })).rejects.toMatchObject({ statusCode: 403 })
+  await expect(browsers.configure({ enabled: false, revision: 1, systemBrowser: 'edge' }, device, () => true))
+    .rejects.toMatchObject({ statusCode: 403 })
+  expect(turn.signal.aborted).toBe(false)
+  await browsers.configure(switchToEdge)
+  expect(turn.signal.aborted).toBe(true)
+  expect(browsers.settingsGrant(device)).toBeUndefined()
+  expect((await settings.readSettings()).browserUse).toMatchObject({ extra: 'keep', systemBrowser: 'edge' })
+  installed.pop()
+  browsers.submitted('one', owner, 'second')
+  browsers.onClaudeInput('one', owner, ['second'])
+  await expect(browsers.active('one')!.execute({ action: 'open', url: 'http://127.0.0.1/' }))
+    .rejects.toThrow('Selected browser unavailable')
+  await restart()
+  expect(await browsers.status()).toMatchObject({ systemBrowser: 'edge', available: { system: false } })
+  await expect(browsers.configure({ ...switchToEdge, revision: 2 })).rejects.toThrow('unavailable')
+  await browsers.configure({ driver: 'system', enabled: false, revision: 2 })
+  expect((await browsers.configure({ ...enableChrome, revision: 3 })).systemBrowser).toBe('chrome')
+})
+
+test('a dedicated connection requires fresh local consent, remains ephemeral and cannot replace a live grant', async () => {
+  let protocolVersion = '1.2'
+  let connections = 0
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      connections++
+      if (!server.upgrade(request)) return new Response(null, { status: 400 })
+    },
+    websocket: {
+      message(socket, message) {
+        const { id } = JSON.parse(String(message))
+        socket.send(JSON.stringify({ id, result: { protocolVersion, product: 'HeadlessChrome/142.0.0.0' } }))
+      },
+    },
+  })
+  const endpoint = 'ws://127.0.0.1:' + server.port + '/devtools/browser/' + crypto.randomUUID()
+  const connect = { action: 'connect', endpoint, revision: 0, confirmed: true }
+  try {
+    await expect(browsers.configure({ ...connect, confirmed: false })).rejects.toThrow()
+    await expect(browsers.configure({ ...connect, revision: 1 })).rejects.toThrow()
+    await expect(browsers.configure(connect, browsers.signal, () => true)).rejects.toThrow()
+    expect(connections).toBe(0)
+    await expect(browsers.configure(connect)).rejects.toMatchObject({ statusCode: 422 })
+    protocolVersion = '1.3'
+    const status = await browsers.configure(connect)
+    expect(status).toMatchObject({ enabled: true, driver: 'system', external: { state: 'connected' } })
+    expect(JSON.stringify(status)).not.toContain(endpoint)
+    expect((await settings.readSettings()).browserUse).toBeUndefined()
+    expect(browsers.allowSettings(new AbortController().signal, true, 0)).toBe(false)
+    await expect(browsers.configure({ action: 'disconnect', connectionId: crypto.randomUUID() })).rejects.toThrow()
+    await expect(enable()).rejects.toThrow()
+    expect(connections).toBe(2)
+    await server.stop(true)
+    for (let attempt = 0; attempt < 50 && (await browsers.status()).enabled; attempt++) await Bun.sleep(10)
+    expect(await browsers.status()).toMatchObject({ enabled: false, external: { state: 'disconnected' } })
+    await enable()
+    await expect(browsers.configure({ ...connect, revision: 1 })).rejects.toThrow()
+    expect((await browsers.status()).driver).toBe('builtin')
+  } finally {
+    await server.stop(true)
+  }
+})
+
 test('joins overlapping mounts for a single process and releases keyframes only for the cleared session', async () => {
   await enable()
   const controller = new AbortController()

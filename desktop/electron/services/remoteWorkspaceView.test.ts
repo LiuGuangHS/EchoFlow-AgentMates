@@ -32,6 +32,23 @@ function workspace(origin: string, key: string) {
   return { controller, contents, view, request, session, expired, offline, headers, owner, partition: create.mock.calls[0]![0] }
 }
 
+it('only forwards the fixed provider settings intent while the view is visible and always denies the popup', () => {
+  const guest = workspace('https://a.test', 'fixture')
+  const show = vi.fn()
+  guest.controller.setLoginHandler!(show)
+  const open = guest.contents.setWindowOpenHandler.mock.calls[0]![0]
+  const url = 'https://a.test/remote#provider-login'
+  open({ url })
+  guest.controller.resize({ x: 0, y: 48, width: 800, height: 600 })
+  open({ url: url + '?code=secret' })
+  open({ url: url.replace('a.test', 'other.test') })
+  expect(show).not.toHaveBeenCalled()
+  expect(open({ url })).toEqual({ action: 'deny' })
+  guest.controller.close()
+  open({ url })
+  expect(show).toHaveBeenCalledOnce()
+})
+
 it('filters before connecting, scales the trusted toolbar and unregisters the guest on owner close', () => {
   const origin = 'https://a.test'
   const f = workspace(origin, 'guest-key')

@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { ApiClient, ApiError } from './client'
-import { gitStatusRows, loadChatGit } from './chatGit'
+import { gitRepairText, gitStatusRows, loadChatGit } from './chatGit'
 
 const head = {
   state: 'ok' as const, branch: 'feature/a', repository: 'fixture/repo',
@@ -38,6 +38,47 @@ test('chat reads only the session head on sync and asks for PR/CI only on openin
     ['仓库', 'fixture/repo'], ['分支', 'feature/a'], ['提交', head.headSha],
     ['PR #123', '需要修改'], ['合并', '有冲突'], ['CI', '1 失败 · 4 进行中 · 2 通过 · 1 未知'],
   ])
+})
+
+test('CI details keep duplicate jobs and only expose credential-free HTTPS log addresses', async () => {
+  const checkDetails = [
+    { name: 'build', status: 'failed', url: 'https://example.org/log/1' },
+    { name: 'build', status: 'pending', url: 'https://user:pass@example.org/' },
+    { name: 'lint', status: 'passed', url: 'file:///tmp/log' },
+    { name: 'docs', status: 'skipped', url: 'bad url' },
+    { name: 'audit', status: '__proto__' }, null, { name: '  ' },
+  ]
+  const status = await desktop(head, { ...head, pr: { ...pr, checkDetails } }).read()
+  expect(gitStatusRows(status).slice(6)).toEqual([
+    ['CI 1 · 失败', 'build\nhttps://example.org/log/1'], ['CI 2 · 进行中', 'build'],
+    ['CI 3 · 通过', 'lint'], ['CI 4 · 已跳过', 'docs'], ['CI 5 · 未知', 'audit'],
+  ])
+  const changed = await desktop(head, { ...head, branch: 'next', pr: { ...pr, checkDetails } }).read()
+  expect(JSON.stringify(gitStatusRows(changed))).not.toContain('build')
+})
+
+test('the repair note identifies the exact checkout and only lists failed checks, including duplicate names without logs', async () => {
+  const checkDetails = [
+    { name: 'Android', status: 'failed', url: 'https://ci.example.org/job/12' },
+    { name: 'Android', status: 'failed', url: 'https://user:pass@ci.example.org/job/13' },
+    { name: 'unit', status: 'failed' },
+    { name: 'lint', status: 'passed', url: 'https://ci.example.org/job/14' },
+    { name: 'iOS', status: 'pending' },
+  ]
+  const report = { ...pr, checks: { ...pr.checks, failed: 3 }, checkDetails }
+  const status = await desktop(head, { ...head, pr: report }).read()
+  const text = gitRepairText(status)
+  for (const field of [head.repository, head.branch, head.headSha, 'PR #123', 'unit', 'https://ci.example.org/job/12']) {
+    expect(text).toContain(field)
+  }
+  expect(text?.match(/Android/g)).toHaveLength(2)
+  expect(text).not.toMatch(/pass@|job\/13|job\/14|lint|iOS/)
+  for (const patch of [{ review: 'merged' }, { review: 'closed' }, { checkDetails: [] },
+    { checkDetails: [{ name: 'pending', status: 'pending' }] }, { checks: { ...pr.checks, failed: 0 } }]) {
+    expect(gitRepairText(await desktop(head, { ...head, pr: { ...report, ...patch } }).read())).toBeUndefined()
+  }
+  expect(gitRepairText(await desktop(404, { branch: 'old' }).read())).toBeUndefined()
+  expect(gitRepairText(await desktop(head, { ...head, branch: 'new', pr: report }).read())).toBeUndefined()
 })
 
 test('checkout or different HEAD drops the stale pull request even if the server returns one', async () => {

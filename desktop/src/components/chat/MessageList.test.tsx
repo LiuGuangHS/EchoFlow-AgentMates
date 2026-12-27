@@ -2449,6 +2449,19 @@ describe('MessageList nested tool calls', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('keeps live generation metrics visible while the assistant streams text', () => {
+    const now = Date.now()
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({
+      chatState: 'streaming', streamingText: 'Active reply', streamingResponseChars: 80,
+      liveGeneration: { startedAt: now - 2400, firstAt: now - 2000, initialChars: 0 },
+    }) } })
+    render(<MessageList />)
+    expect(screen.getByTestId('live-ttft').textContent).toContain('400ms')
+    expect(screen.getByTestId('live-speed').textContent).toContain('tok/s')
+    act(() => useChatStore.getState().handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'idle' }))
+    expect(screen.queryByTestId('live-speed')).toBeNull()
+  })
+
   it('shows API retry metadata in the active turn indicator', () => {
     useChatStore.setState({
       sessions: {
@@ -2860,6 +2873,41 @@ describe('MessageList nested tool calls', () => {
     ])
     // The tools-only projection stays intact for the agent/image/memory paths.
     expect(group.toolCalls.map((toolCall) => toolCall.toolUseId)).toEqual(['read-1', 'bash-1'])
+  })
+
+  it('keeps post-tool feedback through text start until the next visible delta', () => {
+    vi.useFakeTimers()
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const store = useChatStore.getState()
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'content_start', blockType: 'tool_use', toolName: 'Bash', toolUseId: 'gap',
+      })
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'tool_use_complete', toolName: 'Bash', toolUseId: 'gap', input: { command: 'pwd' },
+      })
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'tool_result', toolUseId: 'gap', content: '/tmp', isError: false,
+      })
+    })
+    expect(screen.getByTestId('turn-status-indicator').getAttribute('role')).toBe('status')
+
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, { type: 'content_start', blockType: 'text' })
+    })
+    expect(screen.queryAllByTestId('turn-status-indicator')).toHaveLength(1)
+    expect(screen.getByTestId('activity-group').querySelector('[data-tool-status="done"]')).toBeTruthy()
+
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, { type: 'content_delta', text: 'Directory confirmed' })
+      vi.advanceTimersByTime(60)
+    })
+    expect(screen.getByText('Directory confirmed')).toBeTruthy()
+    expect(screen.getByTestId('live-ttft')).toBeTruthy()
+    act(() => {
+      store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'idle' })
+    })
+    expect(screen.queryByTestId('turn-status-indicator')).toBeNull()
   })
 
   it('keeps a completed tool group visibly live while post-tool thinking streams', () => {

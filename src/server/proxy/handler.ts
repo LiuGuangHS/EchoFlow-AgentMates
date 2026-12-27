@@ -421,7 +421,17 @@ async function forwardProxyRequest(
   }
   const traceContext = buildProxyTraceContext(traceSessionId, config, body)
   const inboundSessionId = req.headers.get('x-claude-code-session-id')
-  const promptCacheKey = resolvePromptCacheKey(body, inboundSessionId)
+  const scoped = body.metadata?.session_id
+  let gatewaySession = inboundSessionId
+  if (typeof scoped === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(scoped) &&
+      typeof body.metadata?.user_id === 'string') {
+    try {
+      if (JSON.parse(body.metadata.user_id)?.session_id === scoped) gatewaySession = scoped
+    } catch {
+      gatewaySession = inboundSessionId
+    }
+  }
+  const promptCacheKey = gatewaySession !== inboundSessionId ? gatewaySession ?? undefined : resolvePromptCacheKey(body, inboundSessionId)
   const requestOptions: RequestCompatibilityOptions = {
     requestCompatibility: config.requestCompatibility,
     budgetSource: (req.headers.get(OUTPUT_BUDGET_SOURCE_HEADER) ?? req.headers.get(LEGACY_INTERNAL_HEADERS.outputBudgetSource)) === 'default' ? 'default' : 'explicit',
@@ -434,7 +444,7 @@ async function forwardProxyRequest(
   const modelApiFormat = modelApiRule?.apiFormat
   const apiFormat: string = modelApiFormat ?? config.apiFormat
   const upstreamBaseUrl = resolveModelApiBaseUrl(baseUrl, modelApiRule)
-  const upstreamHeaders = resolveUpstreamHeaders(config.upstreamHeaders, { sessionId: inboundSessionId })
+  const upstreamHeaders = resolveUpstreamHeaders(config.upstreamHeaders, { sessionId: gatewaySession })
   const nativeCloud = apiFormat === 'gemini' || apiFormat === 'google_vertex' || apiFormat === 'bedrock_converse'
   const azure = apiFormat === 'azure_openai' ||
     ((apiFormat === 'openai_chat' || apiFormat === 'openai_responses') && URL.canParse(upstreamBaseUrl) && isAzureOpenAIEndpoint(upstreamBaseUrl))

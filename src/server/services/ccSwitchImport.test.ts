@@ -1328,7 +1328,7 @@ describe('cc-switch candidate mapping', () => {
     expect(candidateById(candidates, 'claude:unknown').presetId).toBe('custom')
   })
 
-  test('imports an unbundled gateway as custom from any spelling of its root URL', async () => {
+  test('recognizes OpenRouter without overriding explicitly imported authentication', async () => {
     await writeFixtureDb([
       { id: 'or', sortIndex: 1, env: claudeEnv({ ANTHROPIC_BASE_URL: 'https://openrouter.ai/api' }) },
       { id: 'or-trailing', sortIndex: 2, env: claudeEnv({ ANTHROPIC_BASE_URL: 'HTTPS://OPENROUTER.AI/API/' }) },
@@ -1345,11 +1345,9 @@ describe('cc-switch candidate mapping', () => {
 
     for (const sourceId of ['claude:or', 'claude:or-trailing', 'claude:or-guide-shape']) {
       const candidate = candidateById(candidates, sourceId)
-      expect(candidate.presetId, sourceId).toBe('custom')
+      expect(candidate.presetId, sourceId).toBe('openrouter')
       expect(candidate.importable, sourceId).toBe(true)
     }
-    // The saved protocol and credential shape survive the custom import instead of
-    // being rewritten into a translated format or an x-api-key header.
     expect(candidateById(candidates, 'claude:or-guide-shape')).toMatchObject({
       apiFormat: 'anthropic',
       authStrategy: 'auth_token',

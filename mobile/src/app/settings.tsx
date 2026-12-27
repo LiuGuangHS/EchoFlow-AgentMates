@@ -1,3 +1,4 @@
+import { phoneId } from '../core/localRuntime'
 import { useCallback, useState } from 'react'
 import { Linking, Platform, ScrollView, View } from 'react-native'
 import { router, useFocusEffect } from 'expo-router'
@@ -71,7 +72,7 @@ export default function Settings() {
   const colors = useColors()
   const { appearance, setAppearance } = useTheme()
   const { preferences, update, error: preferenceError, awakeIssue } = usePreferences()
-  const { registry } = useApp()
+  const { registry, startPhone } = useApp()
   const { host, client } = useConnection()
   const push = usePushRegistration(host?.id)
   const retryPush = useRetryPushRegistration(host?.id)
@@ -201,19 +202,29 @@ export default function Settings() {
         <LargeTitle title="设置" style={{ paddingTop: 12, paddingBottom: 18 }} />
         <InlineError text={preferenceError} style={{ marginBottom: 8 }} />
 
-        <ProfileEntry />
+        {host ? (
+          <Group style={{ marginBottom: 16 }}>
+            <ListRow
+              title="模型配置"
+              subtitle={host.name}
+              trailing={<Chev />}
+              onPress={() => router.push({ pathname: '/models', params: { host: host.id } })}
+            />
+          </Group>
+        ) : null}
+        {host?.id !== phoneId ? <ProfileEntry /> : null}
 
         {/* 网页版收不到推送，也没有锁屏、系统权限：这些只在手机 App 里设置。 */}
         {isH5 ? null : (
           <>
-            <DeliveryCard
+            {host?.id !== phoneId ? <DeliveryCard
               delivery={delivery}
               busy={busy ?? (push?.status === 'loading' ? 'retry' : null)}
               note={testNote || note}
               error={deliveryError}
               onAction={(kind) => void runAction(kind)}
               onGuide={() => void open(aboutLinks.pushSetup)}
-            />
+            /> : null}
             <SectionHeader title="提醒我" />
             <Group>
               {notificationRows.map((item, index) => (
@@ -351,9 +362,9 @@ export default function Settings() {
           </>
         )}
 
-        <SectionHeader title="电脑" />
+        <SectionHeader title={startPhone ? '设备' : '电脑'} />
         <Group>
-          {host && (
+          {host && host.id !== phoneId && (
             <>
               <ListRow
                 title={
@@ -394,8 +405,8 @@ export default function Settings() {
           )}
           {isH5 ? null : (
             <ListRow
-              title="你的电脑"
-              value={<Value text={computersValue(registry.hosts.length)} />}
+              title={startPhone ? '切换设备' : '你的电脑'}
+              value={<Value text={startPhone && host ? host.name : computersValue(registry.hosts.length)} />}
               trailing={<Chev />}
               onPress={() => router.push('/hosts')}
             />

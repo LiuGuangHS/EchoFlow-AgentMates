@@ -79,6 +79,128 @@ test('real authenticated client and server handler stream a tab, take over, resu
   }
 })
 
+test('phone cancellation aborts only the running operation through the authenticated route and releases polling', async () => {
+  const grant = new AbortController()
+  const viewing: boolean[] = []
+  let aborted = false
+  const service = new BrowserUseService(
+    { hostId: 'local', sessionId: 'session', messageId: 'message', turnId: 'turn' },
+    { signal: grant.signal, allowed: () => true },
+    { drivers: { builtin: async () => ({
+      tabId: 'tab', closed: new AbortController().signal, setViewing: active => viewing.push(active),
+      run: async (action, signal) => {
+        if (action.action === 'observe') await new Promise<void>(resolve => {
+          signal.addEventListener('abort', () => { aborted = true; resolve() })
+        })
+        return { documentId: 1, url: 'https://fixture.example', width: 100, height: 200,
+          ...(action.action === 'screenshot' && { image: 'YWJj' }) }
+      },
+      dispose() {},
+    }) } },
+  )
+  const requests: string[] = []
+  const client = new ApiClient(host, 'fixture', { fetch: async (url, init) => {
+    requests.push(init.method)
+    return handleSessionWorkspaceBrowserRoute(new Request(url, init), 'session', service,
+      { signal: grant.signal, hostId: 'local', canControl: true })
+  } })
+  await service.execute({ action: 'open', url: 'https://fixture.example' })
+  const target = browserTabs([...service.replay('tab')], 'session')[0]!
+  let state = initialBrowserView()
+  const viewer = new BrowserViewer(client, target, next => { state = next })
+  const done = viewer.open()
+  try {
+    await tick()
+    const operation = service.execute({ action: 'observe', tabId: 'tab' }).then(() => false, () => true)
+    await tick()
+    expect(state.canCancel).toBe(true)
+    const revision = state.frames.at(-1)!.revision
+    await viewer.control('cancel', revision)
+    expect(await operation).toBe(true)
+    expect(aborted).toBe(true)
+    expect(service.signal.aborted).toBe(false)
+    await viewer.control('cancel', revision)
+    expect(requests).toEqual(['GET', 'POST'])
+  } finally {
+    viewer.dispose()
+    await done
+    service.dispose()
+  }
+  expect(viewing).toEqual([true, false])
+})
+
+test('a phone heartbeat without a first frame renews the subscription and disposal cancels retries', async () => {
+  let attempts = 0
+  let cancelled = 0
+  const client = new ApiClient(host, 'fixture', {
+    streamFetch: async () => {
+      attempts++
+      return new Response(new ReadableStream({
+        start(controller) {
+          const data = { type: 'history', events: [tab], canControl: false }
+          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\ndata: {"type":"heartbeat"}\n\n'))
+        },
+        cancel() { cancelled++ },
+      }), { headers: { 'content-type': 'text/event-stream' } })
+    },
+  })
+  const viewer = new BrowserViewer(client, tab, () => {})
+  const done = viewer.open()
+  try {
+    await Bun.sleep(6700)
+    expect(attempts).toBe(2)
+    expect(cancelled).toBe(1)
+  } finally {
+    viewer.dispose()
+    await done
+  }
+  expect(cancelled).toBe(2)
+}, 9000)
+
+test('phone reconnect discards a held picture and never resends an unconfirmed click', async () => {
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = []
+  const posts: unknown[] = []
+  const client = new ApiClient(host, 'fixture', {
+    streamFetch: async () => new Response(new ReadableStream({ start(controller) { streams.push(controller) } }),
+      { headers: { 'content-type': 'text/event-stream' } }),
+    fetch: async (_, init) => {
+      posts.push(init.body)
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('lost'))))
+    },
+  })
+  let state = initialBrowserView()
+  const viewer = new BrowserViewer(client, tab, next => { state = next })
+  const done = viewer.open()
+  const send = (value: unknown) => streams.at(-1)!.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(value) + '\n\n'))
+  const history = { type: 'history', viewerId: crypto.randomUUID(), events: [tab], canControl: true }
+  const packet = { type: 'event', canControl: true, canInput: true,
+    event: { ...tab, sequence: 2, action: 'frame', image: 'YQ==', state: 'paused', documentId: 1 } }
+  try {
+    await tick()
+    send(history)
+    send(packet)
+    await tick()
+    const old = state.frames.at(-1)!
+    const click = viewer.input(old, { kind: 'click', x: 0.4, y: 0.4 })
+    streams[0]!.close()
+    expect(await click).toBe(false)
+    expect(state.frames).toEqual([])
+    await Bun.sleep(550)
+    expect(streams).toHaveLength(2)
+    send({ ...history, viewerId: crypto.randomUUID() })
+    await tick()
+    expect(state.canControl).toBe(false)
+    send(packet)
+    await tick()
+    expect(state.canInput).toBe(true)
+    expect(await viewer.input(old, { kind: 'text', text: 'old' })).toBe(false)
+    expect(posts).toHaveLength(1)
+  } finally {
+    viewer.dispose()
+    await done
+  }
+})
+
 function mockStream() {
   let stream!: ReadableStreamDefaultController<Uint8Array>
   let cancelled = false

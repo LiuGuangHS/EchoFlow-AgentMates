@@ -415,14 +415,17 @@ export function MoreSessions({ count, onPress }: { count: number; onPress(): voi
 
 /** 假输入框：点哪里都进入新任务页（真正的输入在那边），样子与会话页的输入框一致。 */
 export function FloatingComposer({
+  local,
   disabled,
   onPress,
 }: {
+  local: boolean
   disabled?: boolean
   onPress(): void
 }) {
   const colors = useColors()
   const insets = useSafeAreaInsets()
+  const prompt = local ? '想在本机做什么' : '想让电脑做什么'
   return (
     <View
       pointerEvents="box-none"
@@ -436,7 +439,7 @@ export function FloatingComposer({
       />
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="新任务，想让电脑做什么"
+        accessibilityLabel={`新任务，${prompt}`}
         accessibilityState={{ disabled }}
         disabled={disabled}
         onPress={onPress}
@@ -454,7 +457,7 @@ export function FloatingComposer({
         })}
       >
         <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 16, color: colors.ink3 }}>
-          想让电脑做什么…
+          {prompt}…
         </Text>
         <View
           style={{
