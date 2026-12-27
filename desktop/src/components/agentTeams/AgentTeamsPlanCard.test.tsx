@@ -266,6 +266,24 @@ describe('AgentTeamsPlanCard', () => {
     expect(screen.queryByRole('button', { name: 'Review again' })).not.toBeInTheDocument()
   })
 
+  it.each(['planId', 'incarnationId'] as const)('keeps feedback through a refresh but clears it on a new %s', async field => {
+    await open()
+    const feedback = () => screen.getByRole('textbox', { name: 'Revision feedback (required to return)' })
+    fireEvent.click(screen.getByText('Request revision', { selector: 'summary' }))
+    fireEvent.change(feedback(), { target: { value: 'Review the original plan' } })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(feedback()).toHaveValue('Review the original plan')
+
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), [field]: 'replacement' } })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('team-plan-open'))
+    fireEvent.click(screen.getByText('Request revision', { selector: 'summary' }))
+    expect(feedback()).toHaveValue('')
+    expect(screen.getByRole('button', { name: 'Request revision' })).toBeDisabled()
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+  })
+
   it('requires feedback to request revision and does not launch on close', async () => {
     await open()
     fireEvent.click(screen.getByText('Request revision', { selector: 'summary' }))

@@ -898,6 +898,52 @@ describe('teamStore incremental transcript polling', () => {
       expect(store.getMemberWriteAccess(tabId)).toBe('current')
     })
 
+    it.each(['success', 'failure', 'legacy'])('finishes archived paging on %s when another lead creates a same-name team', async outcome => {
+      const archive = { ...execution('cli-A'), deletedAt: '2026-08-08T00:00:03.000Z' }
+      const member = archive.team.members[1]!
+      member.status = 'completed'
+      if (outcome === 'legacy') delete archive.team.incarnationId
+      const archivedTab = memberSessionId(agentId, archive.team.incarnationId)
+      const live = execution('cli-B')
+      live.team.leadSessionId = 'second-lead'
+      live.team.incarnationId = 'run-2'
+      const row = (id: string) => ({ id, type: 'user', content: id, timestamp: archive.deletedAt })
+      const tail = {
+        memberSessionId: 'cli-A', messages: [row('tail')], signature: 'sig-A', cursor: 'tail-A', afterOrdinal: 1,
+        page: { nextCursor: 'older-A', hasMore: true, historyComplete: false, omittedOversizedEntries: 0 },
+      }
+      const head = { ...tail, messages: [row('head')], page: { ...tail.page, nextCursor: null, hasMore: false } }
+      const older = deferred<typeof head>()
+      getMemberTranscriptMock.mockResolvedValueOnce(tail).mockReturnValueOnce(older.promise)
+      const store = useTeamStore.getState()
+      store.openMemberSession(member, archive.team, archive)
+      await store.ensureMemberSession(archivedTab)
+      const session = () => useChatStore.getState().sessions[archivedTab]!
+      const request = useChatStore.getState().loadOlderHistory(archivedTab)
+      await Promise.resolve()
+      expect(session().historyPageLoading).toBe(true)
+
+      getTeamMock.mockResolvedValueOnce(live.team)
+      getWorkbenchMock.mockResolvedValueOnce(live)
+      store.handleTeamCreated(live.team.name, live.team.leadSessionId, { incarnationId: live.team.incarnationId })
+      if (outcome === 'failure') older.reject(new Error('Archive read failed'))
+      else older.resolve(head)
+      await request
+      expect(session().historyPageLoading).toBe(false)
+      if (outcome !== 'success') {
+        expect(session().messages.map(message => message.id)).toEqual(['tail'])
+        if (outcome === 'failure') expect(session().historyError).toBe('Archive read failed')
+        getMemberTranscriptMock.mockResolvedValueOnce(head)
+        await useChatStore.getState().loadOlderHistory(archivedTab)
+      }
+      expect(getMemberTranscriptMock.mock.calls.at(-1)?.[2]).toMatchObject({
+        leadSessionId: 'lead-session', memberSessionId: 'cli-A', olderCursor: 'older-A',
+        ...(outcome !== 'legacy' ? { incarnationId: 'run' } : {}),
+      })
+      expect(session().messages.map(message => message.id)).toEqual(['head', 'tail'])
+      expect(useTeamStore.getState().workbenchesBySession['second-lead']?.snapshots).toEqual([live])
+    })
+
     it('keeps confirmed legacy history when the roster gains a CLI during a read', async () => {
       const a = execution('cli-A')
       delete a.team.members[1]!.sessionId
@@ -1193,6 +1239,90 @@ describe('teamStore incremental transcript polling', () => {
       expect(getMemberTranscriptMock).toHaveBeenCalledWith(
         team.name, backend.agentId, expect.objectContaining({ incarnationId: 'run-2' }),
       )
+    })
+
+    it.each(['delivery', 'poll', 'stream'])('settles only the accepted repeat when its echo arrives via %s before the first refusal', async via => {
+      const first = deferred<{ ok: true }>()
+      sendMemberMessageMock.mockReturnValueOnce(first.promise)
+      const acceptSecond = holdDelivery()
+      const tabId = await viewMember(backend)
+      const session = () => useChatStore.getState().sessions[tabId]!
+      const chat = useChatStore.getState()
+      chat.sendMessage(tabId, 'Check the API')
+      const original = session().messages.at(-1)!
+      chat.sendMessage(tabId, 'Check the API')
+
+      if (via === 'stream') {
+        useChatStore.setState({ sessions: {
+          [tabId]: { ...session(), agentStreamRevision: 1, chatState: 'thinking', streamingText: 'Still working' },
+        } })
+      }
+      const transcript = replyToBackend()
+      if (via !== 'delivery') {
+        transcript.messages[0]!.content = '<teammate-message teammate_id="user">Check the API</teammate-message>'
+      }
+      getMemberTranscriptMock.mockResolvedValue(transcript)
+      if (via === 'poll') await useTeamStore.getState().refreshMemberSession(tabId)
+      acceptSecond()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(session().messages.some(message => message.id === 'echo')).toBe(true)
+      if (via === 'stream') expect(session().streamingText).toBe('Still working')
+      expect(session().messages.filter(message => message.type === 'user_text' && message.pending)).toEqual([original])
+
+      first.reject(new ApiError(503, { error: 'MAILBOX_UNAVAILABLE' }))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(session().messages.at(-1)).toMatchObject({ type: 'error', code: 'TEAM_MEMBER_MESSAGE_FAILED' })
+      expect(session().messages.filter(message => message.type === 'user_text')).toMatchObject([{ id: 'echo' }])
+      await vi.advanceTimersByTimeAsync(1_500)
+      expect(session().composerDraft?.input).toBe('Check the API')
+      expect(session().messages).toMatchObject([
+        { id: 'echo', type: 'user_text', content: 'Check the API' },
+        { type: 'assistant_text', content: 'API ready' },
+      ])
+      expect(session().messages.some(message => message.type === 'user_text' && message.pending)).toBe(false)
+      expect(session().chatState).toBe('idle')
+      expect(sendMemberMessageMock).toHaveBeenCalledTimes(2)
+    })
+
+    it.each(['separate', 'batched'])('settles both identical sends when %s echoes precede both receipts', async mode => {
+      const tabId = await viewMember(backend)
+      const acceptFirst = holdDelivery()
+      const acceptSecond = holdDelivery()
+      const chat = useChatStore.getState()
+      chat.sendMessage(tabId, 'Check the API')
+      chat.sendMessage(tabId, 'Check the API')
+      const { messages } = replyToBackend()
+      if (mode === 'batched') {
+        const envelope = '<teammate-message teammate_id="user">Check the API</teammate-message>'
+        messages[0]!.content = [envelope, envelope].join('\n\n')
+      } else {
+        messages.push(...messages.map(row => ({ ...row, id: row.id + '-2' })))
+      }
+      getMemberTranscriptMock.mockResolvedValue({ messages })
+      await useTeamStore.getState().refreshMemberSession(tabId)
+      acceptSecond()
+      await vi.advanceTimersByTimeAsync(0)
+      acceptFirst()
+      await vi.advanceTimersByTimeAsync(1_500)
+      const session = useChatStore.getState().sessions[tabId]!
+      expect(session.messages.filter(message => message.type === 'user_text').map(message => message.id))
+        .toEqual(mode === 'batched' ? ['echo'] : ['echo', 'echo-2'])
+      expect(session.chatState).toBe('idle')
+      expect(sendMemberMessageMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('spends one echo only once when a previous identical delivery timed out', async () => {
+      const tabId = await viewMember(backend)
+      sendMemberMessageMock.mockRejectedValueOnce(new ApiError(503, { error: 'UPSTREAM_TIMEOUT' }))
+      useChatStore.getState().sendMessage(tabId, 'Check the API')
+      await vi.advanceTimersByTimeAsync(0)
+      getMemberTranscriptMock.mockResolvedValue(replyToBackend())
+      useChatStore.getState().sendMessage(tabId, 'Check the API')
+      await vi.advanceTimersByTimeAsync(1_500)
+
+      const messages = useChatStore.getState().sessions[tabId]!.messages
+      expect(messages.filter(message => message.type === 'user_text' && message.pending)).toHaveLength(1)
+      expect(sendMemberMessageMock).toHaveBeenCalledTimes(2)
     })
 
     it('does not replay an uncertain delivery when switching members', async () => {
@@ -2158,6 +2288,26 @@ describe('teamStore workbench timeline', () => {
     expect(selected()?.version).toBe('s51')
     store.handleTeamDeleted('team-workbench', 'lead-session')
     expect(selected()?.version).toBe('s51')
+  })
+
+  it('keeps the middle frame when the archive captured all three versions at different times', async () => {
+    const store = useTeamStore.getState()
+    await reload([frame(11, 'A'), frame(21, 'B'), frame(31, 'C')])
+    store.setWorkbenchHistoryIndex('lead-session', 1)
+    await reload([frame(10, 'A'), frame(20, 'B'), frame(30, 'C')])
+    const state = useTeamStore.getState()
+    expect(state.workbenchHistoryIndexBySession['lead-session']).toBe(1)
+    expect(state.workbenchesBySession['lead-session']?.historyEvicted).toBeFalsy()
+  })
+
+  it('does not guess between repeated version sequences with different capture times', async () => {
+    const store = useTeamStore.getState()
+    await reload([frame(11, 'A'), frame(21, 'B'), frame(31, 'C')])
+    store.setWorkbenchHistoryIndex('lead-session', 1)
+    await reload([frame(10, 'A'), frame(20, 'B'), frame(30, 'C'), frame(40, 'A'), frame(50, 'B'), frame(60, 'C')])
+    const state = useTeamStore.getState()
+    expect(state.workbenchHistoryIndexBySession['lead-session']).toBe(0)
+    expect(state.workbenchesBySession['lead-session']?.historyEvicted).toBe(true)
   })
 
   it('distinguishes X-Y-X on reload, marks an evicted frame and clears the notice on seek', async () => {

@@ -74,6 +74,10 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
     return () => window.clearInterval(interval)
   }, [refresh, sessionId])
 
+  useEffect(() => {
+    setFeedback('')
+  }, [sessionId, plan?.planId, plan?.incarnationId])
+
   const approved = plan?.state === 'launching' || plan?.state === 'running'
   useEffect(() => {
     setOpen(false)

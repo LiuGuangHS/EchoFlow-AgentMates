@@ -68,6 +68,9 @@ let workbenchReadOrder = 0
 const publishedWorkbenchReads = new Map<string, number>()
 const pendingWorkbenchLoads = new Map<string, number>()
 type AwaitingMemberReply = {
+  optimisticId?: string
+  sending?: boolean
+  deferredPromptKeys?: Set<string>
   content: string
   sentAt: number
   baselineMessageKeys: Set<string>
@@ -445,14 +448,19 @@ function alignHistory(
   if (!selected) return null
   const matches = next.snapshots.flatMap((frame, position) => frame.version === selected.version ? [position] : [])
   const exact = matches.filter(position => next.snapshots[position]!.generatedAt === selected.generatedAt)
-  // Re-reading an unchanged live tail can give it a different capture time.
-  const position = exact.length === 1 ? exact[0] : matches.find(candidate =>
+  // A named read and the archive can capture the same sequence at different
+  // times. Without a time anchor, require a unique version in both windows
+  // and a matching neighbor so a later occurrence cannot stand in for an eviction.
+  const unique = matches.length === 1 &&
+    previous.snapshots.filter(frame => frame.version === selected.version).length === 1
+  const anchored = matches.filter(candidate =>
     [-1, 1].some(offset => {
       const neighbor = previous.snapshots[index + offset]
       const other = next.snapshots[candidate + offset]
-      return neighbor && neighbor.version === other?.version && neighbor.generatedAt === other.generatedAt
+      return neighbor && neighbor.version === other?.version && (unique || neighbor.generatedAt === other.generatedAt)
     }),
   )
+  const position = exact.length === 1 ? exact[0] : anchored.length === 1 ? anchored[0] : undefined
   if (position === undefined || previous.historyEvicted) next.historyEvicted = true
   return position ?? 0
 }
@@ -684,23 +692,47 @@ function echoMatchesSend(echo: MemberUserEcho, content: string, sentAt: number):
 function pendingMessagesWithoutTranscriptEcho(
   pendingMessages: Array<Extract<UIMessage, { type: 'user_text' }> & { pending: true }>,
   transcriptMessages: UIMessage[],
+  replies: AwaitingMemberReply[],
 ): UIMessage[] {
   const availableEchoes = transcriptMessages
     .filter(message => !isPendingMemberMessage(message))
     .flatMap(memberUserEchoes)
-  return pendingMessages.filter((pendingMessage) => {
+  const deferred: AwaitingMemberReply[] = []
+  const remaining = pendingMessages.filter(pending => {
+    const reply = replies.find(candidate => candidate.optimisticId === pending.id)
+    if (reply && unconfirmedRepeat(reply, replies)) {
+      deferred.push(reply)
+      return true
+    }
+    const earlier = reply?.deferredPromptKeys?.values().next().value
+    if (earlier) {
+      for (const candidate of replies) candidate.deferredPromptKeys?.delete(earlier)
+      return false
+    }
     const matchIndex = availableEchoes.findIndex(echo => (
-      echoMatchesSend(echo, pendingMessage.content, pendingMessage.timestamp)
+      echoMatchesSend(echo, pending.content, pending.timestamp)
     ))
     if (matchIndex < 0) return true
     availableEchoes.splice(matchIndex, 1)
     return false
   })
+
+  // A poll can see several echoes before either POST finishes. Keep only
+  // unspent occurrences eligible for these sends, never for a later repeat.
+  for (const reply of deferred) {
+    for (const echo of availableEchoes) {
+      if (!echoMatchesSend(echo, reply.content, reply.sentAt)) continue
+      reply.deferredPromptKeys ??= new Set()
+      reply.deferredPromptKeys.add(echo.key)
+    }
+  }
+  return remaining
 }
 
 export function mergeMemberTranscriptMessages(
   existingMessages: UIMessage[],
   transcriptMessages: UIMessage[],
+  replies: AwaitingMemberReply[] = [],
 ): UIMessage[] {
   const existingDurableIds = new Set(
     existingMessages.filter(message => !isPendingMemberMessage(message)).map(message => message.id),
@@ -716,6 +748,7 @@ export function mergeMemberTranscriptMessages(
     // Replaying a full transcript must not spend an already seen echo again
     // on a later identical send (or on the second of two queued sends).
     durableMessages.filter(message => !existingDurableIds.has(message.id)),
+    replies,
   )
 
   return pendingMessages.length > 0
@@ -726,6 +759,7 @@ export function mergeMemberTranscriptMessages(
 export function mergeMemberTranscriptDelta(
   existingMessages: UIMessage[],
   deltaMessages: UIMessage[],
+  replies: AwaitingMemberReply[] = [],
 ): UIMessage[] {
   const durableMessages = existingMessages.filter(message => !isPendingMemberMessage(message))
   const existingIds = new Set(durableMessages.map(message => message.id))
@@ -737,6 +771,7 @@ export function mergeMemberTranscriptDelta(
   const pendingMessages = pendingMessagesWithoutTranscriptEcho(
     existingMessages.filter(isPendingMemberMessage),
     appended,
+    replies,
   )
   return [...durableMessages, ...appended, ...pendingMessages]
 }
@@ -856,6 +891,12 @@ export function memberReplySettlement(
     settled: lastMessage?.type === 'assistant_text' || lastMessage?.type === 'error',
     promptKey,
   }
+}
+
+// A mailbox echo has no client id. When sends overlap, let an accepted send
+// claim it before a request that could still be refused.
+function unconfirmedRepeat(reply: AwaitingMemberReply, replies: AwaitingMemberReply[]) {
+  return reply.sending && replies.some(other => other !== reply && other.content === reply.content)
 }
 
 function removeAwaitingMemberReply(sessionId: string, reply: AwaitingMemberReply) {
@@ -1052,8 +1093,10 @@ function mergeDurableMemberTranscriptWithLive(
       ? durable
       : mergeDurableMemberMessage(durable, liveMessages[liveIndex]!)
   })
+  // Pending rows already survived or were consumed in the transcript merge.
+  // A batched mailbox prompt need not resemble its individual live sends.
   for (const [liveIndex, live] of liveMessages.entries()) {
-    if (!claimedLive.has(liveIndex)) merged.push(live)
+    if (!claimedLive.has(liveIndex) && !isPendingMemberMessage(live)) merged.push(live)
   }
   return merged
 }
@@ -1093,11 +1136,13 @@ function syncMemberSessionMessages(
   const awaitingReplies = awaitingMemberReplies.get(sessionId) ?? []
   const unsettledReplies: AwaitingMemberReply[] = []
   if (!isTerminal) {
-    awaitingReplies.forEach((reply, index) => {
-      const settlement = memberReplySettlement(messages, reply)
+    awaitingReplies.forEach(reply => {
+      const settlement = unconfirmedRepeat(reply, awaitingReplies)
+        ? { settled: false }
+        : memberReplySettlement(messages, reply)
       if (settlement.promptKey) {
-        for (let laterIndex = index + 1; laterIndex < awaitingReplies.length; laterIndex += 1) {
-          awaitingReplies[laterIndex]!.baselineMessageKeys.add(settlement.promptKey)
+        for (const other of awaitingReplies) {
+          if (other !== reply) other.baselineMessageKeys.add(settlement.promptKey)
         }
       }
       // A failure recorded after the message went out ends the wait: the turn
@@ -1740,7 +1785,12 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     if (!member.sessionId && memberExecutionChanged(get(), sessionId)) return Promise.resolve()
 
     const storeGeneration = teamStoreGeneration
-    const lifecycleGeneration = teamLifecycleGenerations.get(team.name) ?? 0
+    // An identified archive can stay open while a different lead reuses the
+    // name. Retiring its actual execution already advances memberRefreshGenerations.
+    const readGeneration = () => team.incarnationId && team.leadSessionId
+      ? 0
+      : teamLifecycleGenerations.get(team.name) ?? 0
+    const lifecycleGeneration = readGeneration()
     const incarnationKey = memberIncarnationKey(team, member)
     const requestedSession = useChatStore.getState().sessions[sessionId]
     const requestedMutationEpoch = requestedSession?.historyMutationEpoch ?? 0
@@ -1781,7 +1831,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         if (
           memberRefreshGenerations.get(sessionId) !== generation ||
           teamStoreGeneration !== storeGeneration ||
-          (teamLifecycleGenerations.get(team.name) ?? 0) !== lifecycleGeneration ||
+          readGeneration() !== lifecycleGeneration ||
           currentTeam?.name !== team.name ||
           currentMember?.agentId !== member.agentId ||
           memberIncarnationKey(currentTeam, currentMember) !== incarnationKey
@@ -1804,7 +1854,6 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           // it here flattened every member tool call back to plain text.
           toolUseResult: msg.toolUseResult,
         }))
-        const existingMessages = useChatStore.getState().sessions[sessionId]?.messages ?? []
         const hasIncrementalMetadata = typeof response.signature === 'string' &&
           typeof response.cursor === 'string' &&
           response.afterOrdinal !== undefined
@@ -1848,11 +1897,13 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           mergedEntries,
           { includeTeammateMessages: true },
         )
-        const currentMutationEpoch = useChatStore.getState().sessions[sessionId]
-          ?.historyMutationEpoch ?? 0
+        const currentSession = useChatStore.getState().sessions[sessionId]
+        const existingMessages = currentSession?.messages ?? []
+        const currentMutationEpoch = currentSession?.historyMutationEpoch ?? 0
+        const replies = awaitingMemberReplies.get(sessionId)
         const mergedMessages = currentMutationEpoch !== requestedMutationEpoch
-          ? mergeMemberTranscriptDelta(existingMessages, transcriptMessages)
-          : mergeMemberTranscriptMessages(existingMessages, transcriptMessages)
+          ? mergeMemberTranscriptDelta(existingMessages, transcriptMessages, replies)
+          : mergeMemberTranscriptMessages(existingMessages, transcriptMessages, replies)
         const activity = reconstructRunActivityFromTranscript(mergedEntries, mergedNotifications)
         if (hasIncrementalMetadata && !prepend) {
           memberTranscriptCursors.set(sessionId, {
@@ -1901,7 +1952,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         if (
           memberRefreshGenerations.get(sessionId) !== generation ||
           teamStoreGeneration !== storeGeneration ||
-          (teamLifecycleGenerations.get(team.name) ?? 0) !== lifecycleGeneration ||
+          readGeneration() !== lifecycleGeneration ||
           !currentTeam ||
           !currentMember ||
           memberIncarnationKey(currentTeam, currentMember) !== incarnationKey
@@ -1936,14 +1987,22 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     })()
     const token = {}
     const request: Promise<void> = operation.finally(() => {
-      if (memberRefreshRequests.get(sessionId)?.token === token) {
-        memberRefreshRequests.delete(sessionId)
+      if (memberRefreshRequests.get(sessionId)?.token !== token) return
+      memberRefreshRequests.delete(sessionId)
+      // A name-only lifecycle change can invalidate a legacy page without
+      // closing the tab. Release just this request's cursor for a retry.
+      if (olderCursor && useChatStore.getState().sessions[sessionId]?.historyPageLoading) {
+        useChatStore.getState().applyBoundedUpdate(state => {
+          const current = state.sessions[sessionId]
+          if (current?.historyPage?.nextCursor !== olderCursor) return {}
+          return { sessions: { ...state.sessions, [sessionId]: { ...current, historyPageLoading: false } } }
+        })
       }
     }).then(() => {
       // A stopped member has no next polling tick. Drain complete lines while
       // this tab still owns the same generation and the cursor keeps advancing.
       if (followTail && memberRefreshGenerations.get(sessionId) === generation &&
-          teamStoreGeneration === storeGeneration && (teamLifecycleGenerations.get(team.name) ?? 0) === lifecycleGeneration) {
+          teamStoreGeneration === storeGeneration && readGeneration() === lifecycleGeneration) {
         return get().refreshMemberSession(sessionId)
       }
     })
@@ -2064,6 +2123,8 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       isPendingMemberMessage(message) && message.content === content
     ))
     const awaitingReply: AwaitingMemberReply = {
+      optimisticId: optimisticMessage?.id,
+      sending: true,
       content,
       sentAt: optimisticMessage?.timestamp ?? Date.now(),
       baselineMessageKeys: new Set(
@@ -2086,6 +2147,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       } else {
         await teamsApi.sendMemberMessage(team.name, member.agentId, content)
       }
+      awaitingReply.sending = false
       // A message is what brings a failed member back, so its conversation
       // keeps following the transcript like any other member's.
       const current = currentMemberExecution(get(), sessionId)
