@@ -119,6 +119,10 @@ function inputText(message) {
   return block.text
 }
 
+function isToolChunk(chunk) {
+  return chunk.type === 'tool-call-delta' || chunk.blockType === 'tool-call' || chunk.block?.type === 'tool-call'
+}
+
 function recoveryFor(checkpoint, inputs, last) {
   if (checkpoint === undefined) return
   checkHistory(checkpoint.inputsHash === inputs.digest('hex'))
@@ -177,11 +181,16 @@ async function verifyHistory(id, model, checkpoint) {
       const config = type === 'request/header' ? data.header.config : data
       checkHistory(config.model === model && config.provider === provider && !data.header?.tools?.length)
       if (type === 'request/header') hasHeader = true
-    } else if (type === 'assistant/message') {
-      const { source, content } = data.message
+    } else if (type === 'assistant/attempt' || type === 'assistant/message') {
       checkHistory(turn?.id && !turn.answered && !turn.ended && hasHeader &&
-        data.turn === turn.number && data.step === turn.step &&
-        source.kind === 'model' && source.provider === provider && source.model === model)
+        data.turn === turn.number && data.step === turn.step)
+      // DSH records both Stop and a rejected tool as aborted. The attempt stream
+      // retains the tool even when the interrupted message has only a text prefix.
+      turn.tool ||= data.stream?.some(record =>
+        record.type === 'tool-call-chunks' || (record.type === 'chunk' && isToolChunk(record.chunk)))
+      if (type === 'assistant/attempt') continue
+      const { source, content } = data.message
+      checkHistory(source.kind === 'model' && source.provider === provider && source.model === model)
       turn.answered = true
       turn.interrupted = data.interrupted
       for (const block of content) {
@@ -203,8 +212,8 @@ async function verifyHistory(id, model, checkpoint) {
       checkHistory(['completed', 'aborted', 'error', 'max-tokens'].includes(kind))
       if (kind === 'completed') checkHistory(turn.answered && !turn.interrupted)
       let outcome = 'error'
-      if (kind === 'aborted') outcome = 'cancelled'
-      if (kind === 'completed' && turn.text) outcome = 'completed'
+      if (kind === 'aborted' && !turn.tool) outcome = 'cancelled'
+      if (kind === 'completed' && !turn.tool && turn.text) outcome = 'completed'
       last = { id: turn.id, text: turn.text, outcome }
       turn = undefined
     }
@@ -294,7 +303,7 @@ function stream(turn, frame) {
   if (frame.type === 'start' && frame.turn === turn.number && frame.step === turn.step) turn.attempt = frame.attemptId
   if (frame.type !== 'chunk' || frame.attemptId !== turn.attempt) return
   const { chunk } = frame
-  if (chunk.type === 'tool-call-delta' || chunk.blockType === 'tool-call' || chunk.block?.type === 'tool-call') {
+  if (isToolChunk(chunk)) {
     turn.tool = true
     handle.agent.cancel({ kind: 'user' })
     return

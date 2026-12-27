@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'vitest'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -77,6 +77,65 @@ const open = {
   binding: 'b'.repeat(64),
 }
 
+function sessionLogPath(home: string) {
+  const dir = join(home, 'sessions')
+  const logs = readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter(name => name.endsWith('.jsonl.zstd'))
+  expect(logs).toHaveLength(1)
+  return join(dir, logs[0]!)
+}
+
+test.each([
+  { behavior: 'tool_call_success', outcome: 'error' },
+  { behavior: 'stall', outcome: 'cancelled' },
+] as const)('cold recovery preserves the live outcome after $behavior and accepts the next input', async ({ behavior, outcome }) => {
+  const server = await startMockLlmServer({
+    apiKey, sequence: [behavior, 'success'], successText: 'continued',
+    toolName: 'bash', toolArguments: JSON.stringify({ command: 'echo unexpected > marker' }),
+  })
+  cleanup.push(() => server.close())
+  const { child, exit, wait, root, home } = launch()
+  await wait('ready', 0)
+  child.send({ ...open, baseURL: server.baseURL })
+  const { nativeSessionId } = await wait('opened', 1)
+  const messageUuid = 'first'
+  const text = 'first input'
+  child.send({ v: 1, kind: 'send', id: 2, messageUuid, text })
+  expect(await wait('consumed', 2)).toMatchObject({ messageUuid })
+  if (behavior === 'stall') {
+    await expect.poll(() => server.requests.length, { timeout: 5_000 }).toBe(1)
+    child.send({ v: 1, kind: 'cancel', id: 3, target: 2 })
+  }
+  expect(await wait('completed', 2)).toMatchObject({
+    reason: outcome, flushed: true, tool: behavior === 'tool_call_success',
+  })
+  child.send({ v: 1, kind: 'close', id: behavior === 'stall' ? 4 : 3 })
+  expect(await exit).toBe(0)
+  const events = zstdDecompressSync(readFileSync(sessionLogPath(home))).toString().trimEnd().split('\n')
+    .slice(1).map(line => JSON.parse(line))
+  expect(events.some(event => event.type === 'tool/call' || event.type === 'tool/result')).toBe(false)
+  expect(existsSync(join(root, 'workspace', 'marker'))).toBe(false)
+
+  const nativeCheckpoint = {
+    inputsHash: createHash('sha256').update(JSON.stringify([messageUuid, text])).digest('hex'),
+    last: { messageUuid, replyLength: 0, replyHash: createHash('sha256').digest('hex') },
+  }
+  const restored = launch(root)
+  await restored.wait('ready', 0)
+  restored.child.send({ ...open, baseURL: server.baseURL, nativeSessionId, nativeCheckpoint })
+  const opened = await restored.wait('opened', 1)
+  expect(opened.nativeSessionId).toBe(nativeSessionId)
+  expect(opened.nativeRecovery).toEqual({ messageUuid, outcome, missingText: '' })
+  expect(server.requests).toHaveLength(1)
+  restored.child.send({ v: 1, kind: 'send', id: 2, messageUuid: 'next', text: 'continue now' })
+  expect(await restored.wait('completed', 2)).toMatchObject({ reason: 'end_turn', flushed: true, tool: false })
+  restored.child.send({ v: 1, kind: 'close', id: 3 })
+  expect(await restored.exit).toBe(0)
+  expect(restored.messages.filter(frame => frame.kind === 'delta').map(frame => frame.text).join('')).toBe('continued')
+  expect(server.requests).toHaveLength(2)
+  expect(JSON.stringify(server.requests[1]!.body)).toContain('continue now')
+  expect(existsSync(join(root, 'workspace', 'marker'))).toBe(false)
+}, 30_000)
+
 test('controlled worker verifies consumed history and refuses pending or interrupted logs without repair', async () => {
   const server = await startMockLlmServer({
     apiKey, sequence: ['reasoning_success', 'success'], successText: '你🌍好', reasoningText: '公开思考', chunkSize: 1,
@@ -106,9 +165,9 @@ test('controlled worker verifies consumed history and refuses pending or interru
     expect(body.model).toBe(open.model)
     expect(body.tools ?? []).toEqual([])
   }
-  const dir = join(home, 'sessions')
-  const log = readdirSync(dir, { recursive: true, encoding: 'utf8' }).find(name => name.endsWith('.jsonl.zstd'))!
-  const stored = zstdDecompressSync(readFileSync(join(dir, log))).toString()
+  const path = sessionLogPath(home)
+  const original = readFileSync(path)
+  const stored = zstdDecompressSync(original).toString()
   expect(stored).toContain(nativeSessionId)
   expect(stored).toContain('message-2')
   expect(stored + logs() + JSON.stringify(messages)).not.toContain(apiKey)
@@ -116,8 +175,6 @@ test('controlled worker verifies consumed history and refuses pending or interru
     .update(JSON.stringify(['message-2', 'same text']))
     .update(JSON.stringify(['message-3', 'same text'])).digest('hex')
   const last = { messageUuid: 'message-3', replyLength: 3, replyHash: createHash('sha256').update('你🌍').digest('hex') }
-  const path = join(dir, log)
-  const original = readFileSync(path)
   const lines = stored.trimEnd().split('\n')
   const events = lines.slice(1).map(line => JSON.parse(line))
   const inbox = events.findIndex(event => event.type === 'agent/inbox/spliced' && event.data.inserted[0]?.id === 'message-3')
