@@ -349,6 +349,13 @@ describe('echoflowsihub app OAuth', () => {
     expect(inference[0]?.authorization).toBe('Bearer aat.fake-2')
     expect(resources.map(item => item.path)).toEqual(['/api/v1/app-oauth/me'])
     expect(JSON.parse(await readFile(credentials, 'utf8'))).toMatchObject({ future: { keep: true } })
+    if (saved.credentialSource?.kind !== 'echoflowsihub-app-oauth') throw new Error('Missing OAuth reference')
+    resources.length = 0
+    const restarted = new EchoFlowSiHubOAuthService()
+    expect(await restarted.accessToken(saved.credentialSource)).toBe('aat.fake-2')
+    expect(resources).toEqual([])
+    expect(await restarted.status()).toMatchObject({ loggedIn: true })
+    expect(resources.map(item => item.path)).toEqual(['/api/v1/app-oauth/me'])
     issuedScope = scope
     expect((await login()).id).toBe(saved.id)
     expect((await send('fixture-default', saved.id)).ok).toBe(true)

@@ -15,6 +15,7 @@ const testFiles = [
   'src/server/__tests__/provider-runtime-env.test.ts',
   'src/server/__tests__/provider-echoflow-browser-auth.test.ts',
   'src/server/__tests__/echoflowsihub-app-oauth.test.ts',
+  'src/server/services/conversationService.providerCredentials.test.ts',
   'src/server/services/ccSwitchImport.test.ts',
   'src/server/services/providerModelCatalog.test.ts',
   'src/shared/modelReasoning.test.ts',

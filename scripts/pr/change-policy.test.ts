@@ -360,6 +360,8 @@ describe('evaluateChangePolicy', () => {
   test.each([
     'src/server/services/echoFlowSiHubOAuthConfig.ts',
     'src/server/services/echoFlowSiHubOAuthService.ts',
+    'src/server/services/conversationService.providerCredentials.test.ts',
+    'scripts/pr/run-provider-contract-tests.ts',
     'src/server/api/echoflowsihub-app-oauth.ts',
     'src/server/__tests__/echoflowsihub-app-oauth.test.ts',
     'src/server/__tests__/fixtures/echoflowsihub-oauth-app.json',

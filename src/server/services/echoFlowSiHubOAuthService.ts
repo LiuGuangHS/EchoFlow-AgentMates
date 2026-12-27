@@ -406,10 +406,13 @@ export class EchoFlowSiHubOAuthService {
         await writeAccount(account)
       }
       const { accessToken, subject, bindingId } = account
-      const cached = this.cachedGateway
-      if (!checkProfile && !account.pendingValidation && cached?.accessToken === accessToken &&
-          cached.subject === subject && cached.bindingId === bindingId) {
-        return { account, gateway: cached.gateway }
+      if (!checkProfile && !account.pendingValidation) {
+        // Existing direct grants already contain the gateway credential.
+        if ((account.scope ?? legacyScope) === legacyScope) return { account, gateway: { token: accessToken } }
+        const cached = this.cachedGateway
+        if (cached?.accessToken === accessToken && cached.subject === subject && cached.bindingId === bindingId) {
+          return { account, gateway: cached.gateway }
+        }
       }
       const me = await profile(accessToken)
       if (subject !== me.sub || bindingId !== me.binding.id) throw new EchoFlowSiHubError('invalid_grant')
