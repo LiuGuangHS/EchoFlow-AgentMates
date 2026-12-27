@@ -340,6 +340,7 @@ function ChatSession({
     }
   }, [])
 
+  const registration = useRef<ReturnType<typeof registerSessionSender> | undefined>(undefined)
   useEffect(() => {
     // An H5 page authenticated by its cookie or loopback address has credential ''.
     if (!client || credential === undefined) return
@@ -421,6 +422,8 @@ function ChatSession({
           setFailures(channel.failures)
           // 重新连上后，之前因为断线没翻成的可以再自动翻。
           if (value === 'ready') {
+            // 续传会复用同一个 channel。同步更换登记，旧确认不能跨过重连。
+            registered.reconnect()
             setWorkbench(previous => ({ client, epoch: (previous?.epoch ?? 0) + 1 }))
             olderFailedRef.current = false
             setOlderFailed(false)
@@ -444,6 +447,9 @@ function ChatSession({
       },
     })
     transport.current = channel
+    const registered = registerSessionSender(hostId, id, message => channel.send(message),
+      request => channel.state.permissions.includes(request), client)
+    registration.current = registered
     const transition = foregroundTransitions(AppState.currentState)
     let hiddenAt = AppState.currentState === 'background' ? Date.now() : undefined
     if (hiddenAt === undefined) recovery.start()
@@ -477,6 +483,8 @@ function ChatSession({
     })
     return () => {
       alive = false
+      registered()
+      registration.current = undefined
       if (mounted.current) cancelFirstTask(handoff.current)
       firstDelivery.current = undefined
       recovery.dispose()
@@ -665,16 +673,6 @@ function ChatSession({
   const title = state.title || session?.title || '会话'
   const computer = useComputerUse(local ? null : client)
   const sendRaw = useCallback((message: ClientMessage) => transport.current?.send(message) ?? false, [])
-  const registration = useRef<ReturnType<typeof registerSessionSender> | undefined>(undefined)
-  useEffect(() => {
-    const registered = registerSessionSender(hostId, id, sendRaw, request =>
-      transport.current?.state.permissions.includes(request) === true, client?.host)
-    registration.current = registered
-    return () => {
-      registered()
-      registration.current = undefined
-    }
-  }, [hostId, id, sendRaw, client])
   // 队长提交团队后只有人确认才会开工：手机上也要能处理。和桌面端一样放在输入框上方，
   // 不占输入框——追加成员时原有成员还在跑，用户仍要能停止、能和队长说话。
   const teamPlan = useTeamPlan({
@@ -689,9 +687,9 @@ function ChatSession({
     const incarnationId = teamPlan.plan?.incarnationId
     const members = teamPlan.control?.members
     registration.current?.publish(client && incarnationId && members && state.permissions.length ? {
-      host: client.host, incarnationId, members, requests: state.permissions, ready, error: state.error,
+      incarnationId, members, requests: state.permissions, ready, error: state.error,
     } : undefined)
-  }, [client, hostId, id, sendRaw, teamPlan.plan, teamPlan.control, state.permissions, state.error, ready])
+  }, [client, hostId, id, workbenchEpoch, teamPlan.plan, teamPlan.control, state.permissions, state.error, ready])
   const teamSurface = teamPlanSurface(teamPlan.plan)
   // 每份新提交的方案从底部自动弹出一次；关掉后从卡片再打开。开关放在页面上，
   // 卡片随输入框或审批切换重挂载时不会把它关掉或重复弹出。

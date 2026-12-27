@@ -1,7 +1,7 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
-const setup = `
+const fixture = `
   const { ApiError } = require('./src/core/client')
   const { peekPendingTask } = require('./src/core/pendingTask')
   const reads = [], creates = [], drafts = new Map(), authChecks = [], requests = []
@@ -34,10 +34,10 @@ const setup = `
   })
   let client = connection()
   mock.module('./src/state/AppContext', () => ({
-    useConnection: () => ({ host, client }), useApp: () => ({ registry: {}, drafts, phoneProject: host.id === '@phone' ? '/private/project' : undefined }),
+    useConnection: () => ({ host, client }), useApp: () => ({ ready: true, registry: {}, drafts, phoneProject: host.id === '@phone' ? '/private/project' : undefined }),
   }))
   mock.module('react-native', () => ({
-    Platform: { OS: 'android' }, FlatList: 'FlatList', useWindowDimensions: () => ({ height: 800 }),
+    Platform: { OS: 'android' }, FlatList: 'FlatList', RefreshControl: 'RefreshControl', useWindowDimensions: () => ({ height: 800 }),
     Pressable: 'Pressable', View: 'View', ScrollView: 'ScrollView', Alert: { alert: (...args) => alerts.push(args) },
     Image: 'Image', TextInput: 'TextInput', Keyboard: { addListener: () => ({ remove() {} }) },
   }))
@@ -46,11 +46,12 @@ const setup = `
     useColors: () => ({}), FieldRow: 'FieldRow', Group: 'Group', InlineError: 'InlineError', goBack() {},
     Footnote: 'Footnote', TextButton: 'TextButton', Button: 'Button', Callout: 'Callout', Mono: 'Mono', Icon: 'Icon',
     Segmented: 'Segmented', Spinner: 'Spinner', Sheet: 'Sheet', SearchField: 'SearchField', Loading: 'Loading',
-    Separator: 'Separator', SectionHeader: 'SectionHeader',
+    Separator: 'Separator', SectionHeader: 'SectionHeader', ScreenView: 'ScreenView', FloatingButton: 'FloatingButton',
+    Dot: 'Dot', StatusGlyph: 'StatusGlyph', EmptyState: 'EmptyState', IconButton: 'IconButton',
   }))
   const file = { id: 'id', type: 'file', name: '行程.txt', data: 'YQ==', mimeType: 'text/plain', bytes: 1 }
   mock.module('./src/ui/chatMaterials', () => ({ pickChatMaterial: async kind => kind === 'file' ? [file] : [] }))
-  mock.module('./src/core/useVoiceDictation', () => ({ useVoiceDictation: () => ({ live: false }) }))
+  mock.module('./src/core/useVoiceDictation', () => ({ useVoiceDictation: () => ({ live: false, edited() {} }) }))
   stub('expo-linear-gradient', 'LinearGradient')
   stub('./src/ui/chat/ImagePreview', 'ImagePreview')
   stub('./src/ui/compose/BringSheet', 'BringSheet')
@@ -64,6 +65,9 @@ const setup = `
   const { ChatComposer } = require('./src/ui/ChatComposer')
   const { RunSheet } = require('./src/ui/compose/RunSheet')
   const { ChoiceRow } = require('./src/ui/newtask/ChoiceRow')
+`
+
+const setup = fixture + `
   const { default: NewSession } = require('./src/app/new')
   const posting = []
   const page = screen(() => {
@@ -173,6 +177,81 @@ test('the empty phone composer offers direct attachment picking and uses the sam
     assert.ok(find(render(), 'BringSheet'))
     composer.dispose()
     page.dispose()
+  `)
+})
+
+test.each(['created', 'rejected', 'reconnected'])('home search cannot interrupt the first local task before its receipt (%s)', outcome => {
+  phoneScreen("route.host = '@phone'\n" + fixture + `
+    const dashboard = { fresh: true, snapshot: { hostId: host.id, sessions: [], activity: [] } }
+    mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => dashboard }))
+    mock.module('./src/state/h5', () => ({ isH5: false }))
+    mock.module('./src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
+    mock.module('./src/ui/home/useHomeGit', () => ({ useHomeGit: () => ({ groups: new Map() }) }))
+    mock.module('./src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
+    stub('./src/ui/Logo', 'Logo')
+    stub('./src/ui/home/Welcome', 'Welcome')
+    stub('./src/ui/chat/ChatDetails', 'GitSheet')
+    const { HomeSearch } = require('./src/ui/home/HomeSearch')
+    const { NewTask } = require('./src/ui/newtask/NewTask')
+    const home = screen(require('./src/ui/home/Dashboard').Dashboard)
+    const task = screen(NewTask)
+    const composer = screen(ChatComposer)
+    const search = () => find(home.render(), 'FloatingButton', '搜索任务或项目').props
+    const box = () => find(task.render(find(home.render(), NewTask).props), ChatComposer).props
+    const buttons = node => !node?.props ? [] : [
+      ...(node.type === 'Pressable' ? [node.props] : []), ...[node.props.children].flat(Infinity).flatMap(buttons),
+    ]
+    find(composer.render(box()), 'TextInput').props.onChangeText('one task')
+    await tick()
+    const open = search().onPress
+    const send = buttons(composer.render(box())).find(item => item.accessibilityLabel === '开始任务')
+    assert.ok(!send.disabled)
+    send.onPress()
+    open()
+    assert.ok(find(home.render(), NewTask), 'a queued tap must not unmount the sending composer')
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.ok(search().disabled)
+    assert.ok(box().busy)
+    open()
+    send.onPress()
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.equal(find(home.render(), HomeSearch), undefined)
+    const outcome = ${JSON.stringify(outcome)}
+    if (outcome === 'reconnected') {
+      client = connection()
+      box()
+      await tick()
+      box().onDraft('new task')
+      box().onSend()
+      await tick()
+      assert.equal(creates.length, 2)
+      creates[0].resolve({ sessionId: 'stale' })
+      await tick()
+      assert.equal(peekPendingTask(host.id, 'stale'), undefined)
+      assert.ok(search().disabled, 'an old receipt must not unlock search during the new submission')
+    }
+    if (outcome !== 'rejected') {
+      creates.at(-1).resolve({ sessionId: 'first' })
+      await tick()
+      assert.equal(peekPendingTask(host.id, 'first').content, outcome === 'reconnected' ? 'new task' : 'one task')
+      assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { id: 'first', host: host.id } }])
+    } else {
+      creates[0].reject(new ApiError('rejected', 400))
+      await tick()
+      assert.equal(box().draft, 'one task')
+      assert.equal(box().busy, false)
+      assert.deepEqual(navigation, [])
+    }
+    assert.equal(find(home.render(), HomeSearch), undefined)
+    assert.ok(!search().disabled)
+    search().onPress()
+    find(home.render(), HomeSearch).props.onCancel()
+    assert.ok(find(home.render(), NewTask))
+    composer.dispose()
+    task.dispose()
+    home.dispose()
   `)
 })
 

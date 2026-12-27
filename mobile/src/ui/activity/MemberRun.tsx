@@ -89,10 +89,10 @@ export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
     resource.value.agentId === agentId ? resource.value : null
   const member = loaded?.member ?? null
   const images = useRunImages(member ? client : null, sessionId, member)
-  const eligible = client && decisions?.host === client.host && !loaded?.ended && member && member.state !== '已退出'
+  const eligible = client && decisions?.owns(client) && !loaded?.ended && member && member.state !== '已退出'
     ? member.sessionId : undefined
   const question = useMemo(() => memberQuestion(decisions, loaded?.incarnationId, eligible),
-    [decisions, loaded?.incarnationId, eligible])
+    [client, decisions, loaded?.incarnationId, eligible])
   const focused = useRef<typeof question>(undefined)
   useFocusEffect(useCallback(() => {
     focused.current = question

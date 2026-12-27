@@ -83,6 +83,7 @@ const SESSION_MEDIA_IMAGE_PATH = /^\/api\/sessions\/[^/?#]+\/media-image\?path=[
 /** Native callers must inject expo/fetch, whose iOS/Android transports honor redirect:'error'. */
 export class ApiClient {
   readonly host: Host
+  #registryHost: Host
   #credential: string
   #fetch: FetchAdapter
   #streamFetch: FetchAdapter
@@ -91,6 +92,7 @@ export class ApiClient {
   #credentials: FetchCredentials
   #localInstanceId?: string
   constructor(host: Host, credential: string, options: ApiClientOptions = {}) {
+    this.#registryHost = host
     this.host = Object.freeze({
       ...host,
       url: hostOrigin(host),
@@ -110,6 +112,15 @@ export class ApiClient {
     }
     connectionHeaders(this.host, credential)
     Object.freeze(this)
+  }
+
+  /** Screens share a registry entry, but each client freezes its own destination and authorization. */
+  sameConnection(other: ApiClient): boolean {
+    return this.#registryHost === other.#registryHost &&
+      this.host.id === other.host.id && this.host.url === other.host.url &&
+      this.host.auth === other.host.auth && this.host.page === other.host.page &&
+      this.#credential === other.#credential && this.#credentials === other.#credentials &&
+      this.#localInstanceId === other.#localInstanceId
   }
 
   async request<T>(path: string, options: RequestOptions = {}): Promise<T> {

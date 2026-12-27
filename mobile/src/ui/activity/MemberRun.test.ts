@@ -79,9 +79,11 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
   `)
 })
 
-test('member questions use the leader socket and expire on archive, host replacement, or unmount', () => {
+test.each(['desk', '@phone'])('member questions use the leader socket across separate %s clients and expire on loss of ownership', hostId => {
   phoneScreen(`
-    mock.module('expo-router', () => ({ router: {}, useIsFocused: () => true, useFocusEffect: fn => effect(fn, [fn]) }))
+    let focused = true
+    mock.module('expo-router', () => ({ router: {}, useIsFocused: () => focused,
+      useFocusEffect: fn => effect(() => focused ? fn() : undefined, [fn, focused]) }))
     const react = require('react')
     mock.module('react', () => ({ ...react, useSyncExternalStore(subscribe, get) {
       effect(() => subscribe(() => {}), [subscribe])
@@ -102,7 +104,14 @@ test('member questions use the leader socket and expire on archive, host replace
     stub('./src/ui/decision/PlanDocument', 'PlanDocument')
     stub('./src/ui/decision/ToolDecision', 'ToolDecision')
     mock.module('./src/ui/activity/TeamMembers', () => ({ memberTone() {}, TaskLines: 'TaskLines' }))
-    let client = { host: { id: 'desk' }, async get() { return { id: 'lead', workDir: '/repo' } } }
+    const { ApiClient } = require('./src/core/client')
+    const id = ${JSON.stringify(hostId)}, local = id === '@phone'
+    const host = { id, name: 'Fixture', auth: local ? 'lan' : 'remote', url: local ? 'http://127.0.0.1:3457' : 'https://desk.invalid' }
+    const connect = (entry = host, credential = 'fixture', localInstanceId = local ? 'one' : undefined) =>
+      new ApiClient(entry, credential, { localInstanceId, fetch: async () => Response.json({ workDir: '/repo' }) })
+    const leader = connect()
+    let client = connect()
+    assert.notEqual(client.host, leader.host)
     mock.module('./src/state/AppContext', () => ({ useConnection: () => ({ client }) }))
     const member = { id: 'worker', sessionId: 'child', name: 'editor', tasks: [], state: '工作中' }
     const value = { client, sessionId: 'lead', agentId: 'worker', member, messages: [], incarnationId: 'first', ended: false }
@@ -111,16 +120,18 @@ test('member questions use the leader socket and expire on archive, host replace
     const { Approval } = require('./src/ui/Approval')
     const { registerSessionSender } = require('./src/core/sessionSender')
     const calls = []
-    const lead = registerSessionSender('desk', 'lead', item => { calls.push(item); return true })
+    const register = owner => registerSessionSender(id, 'lead', item => { calls.push(item); return true }, undefined, owner)
+    const lead = register(leader)
     const request = { type: 'permission_request', toolName: 'AskUserQuestion', requestId: 'ask', input: { questions: [] } }
-    const decisions = { host: client.host, incarnationId: 'first', members: [
+    const decisions = { incarnationId: 'first', members: [
       { sessionId: 'child', state: 'waiting_approval', requestIds: ['ask'] },
     ], requests: [request], ready: true }
     const page = screen(MemberRun)
-    const props = { hostId: 'desk', sessionId: 'lead', agentId: 'worker' }
+    const props = { hostId: id, sessionId: 'lead', agentId: 'worker' }
     const decision = () => find(page.render(props), Approval)
     assert.equal(decision(), undefined)
     lead.publish(decisions)
+    assert.ok(decision(), 'the member page and the leader restore separate clients for one pairing')
     const approval = screen(Approval)
     const firstCard = decision().props
     const card = approval.render(firstCard)
@@ -139,15 +150,33 @@ test('member questions use the leader socket and expire on archive, host replace
     const previous = decision().props
     assert.equal(find(page.render({ ...props, agentId: 'another' }), Approval), undefined)
     assert.equal(previous.send(calls[1]), false)
-    client = { host: { id: 'desk' }, get: client.get }
+    const beforeBlur = decision().props
+    focused = false
+    page.render(props)
+    assert.equal(beforeBlur.send(calls[1]), false)
+    focused = true
+    lead.publish({ ...decisions, requests: [{ ...request, submitting: true }] })
+    assert.equal(decision().props.ready, false)
+    assert.equal(decision().props.send(calls[1]), false)
+    lead.publish(decisions)
+    const beforeRevocation = decision().props
+    client = null
     assert.equal(decision(), undefined)
-    value.client = client
-    assert.equal(decision(), undefined)
-    lead.publish({ ...decisions, host: client.host })
+    assert.equal(beforeRevocation.send(calls[1]), false)
+    for (const changed of [
+      connect({ ...host, id: 'other' }), connect(host, 'replaced'), connect({ ...host }),
+      ...(local ? [connect(host, 'fixture', 'two')] : []),
+    ]) {
+      value.client = client = changed
+      assert.equal(decision(), undefined)
+    }
+    const replacement = register(client)
+    replacement.publish(decisions)
     const current = decision().props
     page.dispose()
     assert.equal(current.send(calls[1]), false)
     assert.equal(calls.length, 2)
+    replacement()
     lead()
     approval.dispose()
   `)

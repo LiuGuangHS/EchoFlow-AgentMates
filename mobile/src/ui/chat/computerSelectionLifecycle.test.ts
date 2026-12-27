@@ -96,7 +96,8 @@ function runChat(scenario: string, platform = 'ios') {
     ]
     for (const [path, names] of views) mock.module(path, () => Object.fromEntries(names.map(name => [name, name])))
     mock.module(${JSON.stringify(import.meta.resolve('../activity/useNow'))}, () => ({ useNow: () => 1 }))
-    mock.module(${JSON.stringify(import.meta.resolve('../team/useTeamPlan'))}, () => ({ useTeamPlan: () => ({ plan: null, pending: null, error: '' }) }))
+    const team = { plan: null, pending: null, error: '' }
+    mock.module(${JSON.stringify(import.meta.resolve('../team/useTeamPlan'))}, () => ({ useTeamPlan: () => team }))
     mock.module(${JSON.stringify(import.meta.resolve('./ContextSheet'))}, () => ({ ContextMenuHeader: 'ContextMenuHeader', ContextSheet: 'ContextSheet', useContextInspection: () => ({}) }))
     const { default: Chat } = require(${JSON.stringify(import.meta.resolve('../../app/chat/[id]'))})
     const chat = require(${JSON.stringify(import.meta.resolve('../../core/chat'))})
@@ -715,6 +716,54 @@ test('chat connects native snapshot, command removal, title, actual context and 
     row('m').browserActions[0].props.onPress()
     assert.deepEqual(JSON.parse(view(BrowserSheet).initialKey), ['local', route.id, 'b', 'turn', 'm', 't', 'builtin'])
     assert.equal(sends.length, 0)
+  `, 'android')
+})
+
+test('chat invalidates member replies and stop confirmations on stream resume, even before the next render', () => {
+  runChat(`
+    const { ApiClient } = require(${JSON.stringify(import.meta.resolve('../../core/client'))})
+    const { captureSessionSender, memberQuestion, registerSessionSender, sessionDecisions } = require(${JSON.stringify(import.meta.resolve('../../core/sessionSender'))})
+    host.url = 'http://127.0.0.1:3457'
+    const connect = () => new ApiClient(host, 'fixture', { fetch: async () => Response.json({ id: route.id }) })
+    client = connect()
+    accepted = true
+    team.plan = { state: 'running', incarnationId: 'live' }
+    team.control = { members: [{ sessionId: 'worker', state: 'waiting_approval', requestIds: ['ask'] }] }
+    await enterChat()
+    channel.receive({ type: 'permission_request', requestId: 'ask', toolName: 'AskUserQuestion', input: {} })
+    await flushEffects()
+    const ask = () => memberQuestion(sessionDecisions(host.id, route.id), 'live', 'worker')
+    const child = connect()
+    const capture = () => captureSessionSender(child, route.id)
+    const stop = { type: 'stop_background_task', taskId: 'task' }
+    const activity = { type: 'ask_user_question_activity', requestId: 'ask' }
+    const previous = ask()
+    const confirm = capture()
+    assert.ok(previous.ready)
+    channel.options.onConnection('resuming')
+    channel.options.onConnection('ready')
+    assert.equal(previous.send(activity), false)
+    assert.equal(confirm(stop), false)
+    await flushEffects()
+    assert.ok(sessionDecisions(host.id, route.id).owns(child))
+    assert.equal(confirm(stop), false)
+    assert.equal(previous.send(activity), false)
+    assert.deepEqual(sends, [])
+    assert.ok(ask().send(activity))
+    assert.ok(capture()(stop))
+    const revoked = capture()
+    const successor = registerSessionSender(host.id, route.id, () => true, undefined, child)
+    const latest = capture()
+    channel.options.onConnection('resuming')
+    channel.options.onConnection('ready')
+    await flushEffects()
+    assert.ok(latest(stop), 'a reconnecting older chat must not take over a newer registration')
+    successor()
+    client = null
+    await flushEffects()
+    assert.equal(revoked(stop), false)
+    assert.equal(ask(), undefined)
+    assert.deepEqual(sends, [activity, stop])
   `, 'android')
 })
 

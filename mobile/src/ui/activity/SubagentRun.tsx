@@ -181,7 +181,7 @@ export function SubagentRun({
   const canStop = client?.host.id === hostId && !resource.error && !agentId && task?.status === 'running' && !task.stopping &&
     task.toolUseId === toolUseId && (!taskId || task.taskId === taskId)
   const attempt = useMemo(() => canStop && task?.taskId ? { id: task.taskId } : null,
-    [canStop, task])
+    [canStop, task, client, sessionId])
   const [confirm, setConfirm] = useState<{ attempt: NonNullable<typeof attempt>; send: ReturnType<typeof captureSessionSender> } | null>(null)
   const [stopping, setStopping] = useState(false)
   const [stopError, setStopError] = useState('')
@@ -248,7 +248,7 @@ export function SubagentRun({
               accessibilityLabel={`停止 ${header.title}`}
               accessibilityState={{ disabled: stoppingNow, busy: stoppingNow }}
               disabled={stoppingNow}
-              onPress={() => setConfirm({ attempt, send: captureSessionSender(client.host, sessionId) })}
+              onPress={() => setConfirm({ attempt, send: captureSessionSender(client, sessionId) })}
               style={({ pressed }) => ({ height: 44, justifyContent: 'center', opacity: stoppingNow ? 0.5 : pressed ? 0.6 : 1 })}
             >
               <View
