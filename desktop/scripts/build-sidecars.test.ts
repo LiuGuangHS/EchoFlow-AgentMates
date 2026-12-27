@@ -3,10 +3,12 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { copyFile, cp, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path, { join as joinPath } from 'node:path'
 import { promisify } from 'node:util'
 
+import { unzipSync } from 'fflate'
 import { describe, expect, it, vi } from 'vitest'
 import { buildEchoFlowOwnershipMarker, getDefaultEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
@@ -613,6 +615,59 @@ it.skipIf(!compiledSidecarSmokeEnabled || process.platform !== 'win32')('emits a
 }, 25_000)
 
 describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar CLI mode', () => {
+  it('installs a local plugin into a ZIP cache without external modules', async () => {
+    const executable = resolveSidecarExecutable(path.resolve(import.meta.dirname, '..'), resolveHostTriple())
+    const fixture = await mkdtemp(joinPath(await realpath(tmpdir()), 'echoflow-cli-zip-'))
+    try {
+      const installed = joinPath(fixture, process.platform === 'win32' ? 'agentmates.exe' : 'agentmates')
+      // A repository parent or shared node_modules would mask a missing bundled dependency.
+      expect(() => createRequire(installed).resolve('fflate')).toThrow(/Cannot find module 'fflate'/)
+      await copyFile(executable, installed)
+
+      const home = joinPath(fixture, 'home')
+      const config = joinPath(home, 'storage')
+      const plugins = joinPath(config, 'plugins')
+      const market = joinPath(fixture, 'market')
+      const manifest = JSON.stringify({ name: 'demo', version: '1.0.0', description: 'Offline ZIP fixture' })
+      await mkdir(plugins, { recursive: true })
+      await writeFile(joinPath(config, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+      await mkdir(joinPath(market, '.claude-plugin'), { recursive: true })
+      await mkdir(joinPath(market, 'demo', '.claude-plugin'), { recursive: true })
+      await writeFile(joinPath(market, 'demo', '.claude-plugin', 'plugin.json'), manifest)
+      await writeFile(joinPath(market, '.claude-plugin', 'marketplace.json'), JSON.stringify({
+        name: 'test-market', owner: { name: 'Fixture' },
+        plugins: [{ name: 'demo', source: './demo', version: '1.0.0' }],
+      }))
+      await writeFile(joinPath(plugins, 'known_marketplaces.json'), JSON.stringify({
+        'test-market': {
+          source: { source: 'directory', path: market },
+          installLocation: market,
+          lastUpdated: new Date(0).toISOString(),
+        },
+      }))
+
+      const env = createSandboxedTestEnvironment(home, {
+        CLAUDE_CONFIG_DIR: config,
+        CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE: '1',
+        CLAUDE_CODE_PLUGIN_CACHE_DIR: plugins,
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_AUTOUPDATER: '1',
+        BUN_OPTIONS: '--no-env-file --no-install',
+        BUN_INSTALL_CACHE_DIR: joinPath(home, 'bun-cache'),
+        HTTP_PROXY: 'http://127.0.0.1:1',
+        HTTPS_PROXY: 'http://127.0.0.1:1',
+      })
+      await promisify(execFile)(installed, ['plugin', 'install', 'demo@test-market'], {
+        cwd: fixture, env, timeout: 30_000,
+      })
+      const archive = readFileSync(joinPath(plugins, 'cache', 'test-market', 'demo', '1.0.0.zip'))
+      const files = unzipSync(archive)
+      expect(new TextDecoder().decode(files['.claude-plugin/plugin.json'])).toBe(manifest)
+    } finally {
+      await rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    }
+  }, 45_000)
+
   it('reports its version but refuses business commands on unowned storage through both launcher routes', async () => {
     const repoRoot = path.resolve(import.meta.dirname, '../..')
     const builtExecutable = resolveSidecarExecutable(path.join(repoRoot, 'desktop'), resolveHostTriple())
