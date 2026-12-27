@@ -81,7 +81,7 @@ type DeliveryReceipt = 'queued' | 'consumed' | void
 export type SessionCollaborationDependencies = {
   statePath: string
   sessions: {
-    list(options: { query?: string; limit: number; offset: number; signal?: AbortSignal }): Promise<unknown>
+    list(options: { query?: string; limit: number; offset: number; signal?: AbortSignal; allowedIds?: ReadonlySet<string> }): Promise<unknown>
     read(sessionId: string, options: { cursor?: string; limit: number; signal?: AbortSignal }): Promise<unknown>
     exists(sessionId: string): Promise<boolean>
     /** False must prove absence; unreadable caller storage must reject. */
@@ -690,23 +690,44 @@ export class SessionCollaborationService {
   }
 
   async list(options: { query?: string; limit?: number; offset?: number; signal?: AbortSignal } = {}, scope?: CollaborationCallerScope): Promise<unknown> {
-    options.signal?.throwIfAborted()
-    const result = await this.deps.sessions.list({ ...options, limit: Math.min(100, Math.max(1, options.limit ?? 30)), offset: Math.max(0, options.offset ?? 0) })
-    options.signal?.throwIfAborted()
-    if (!scope) return result
-    const allowed = await this.readableSessionIds(scope)
-    const page = result as { sessions?: Array<Record<string, unknown>>; total?: number; hasMore?: boolean }
-    const sessions = (page.sessions ?? []).filter(session => allowed.has(String(session.sessionId ?? session.id)))
-    const listed = new Set(sessions.map(session => String(session.sessionId ?? session.id)))
+    const { query, signal } = options
+    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const offset = Math.max(0, options.offset ?? 0)
+    signal?.throwIfAborted()
+    if (!scope) {
+      const result = await this.deps.sessions.list({ query, limit, offset, signal })
+      signal?.throwIfAborted()
+      return result
+    }
+    await this.ready
+    await this.tail
+    const allowedIds = await this.readableSessionIds(scope, signal)
+    signal?.throwIfAborted()
+    if (!allowedIds.size) return { sessions: [], total: 0, hasMore: false }
+    const page = await this.deps.sessions.list({ query, allowedIds, limit: allowedIds.size, offset: 0, signal }) as {
+      sessions?: Array<Record<string, unknown>>; truncated?: boolean; missingIds?: ReadonlySet<string>
+    }
+    signal?.throwIfAborted()
+    const rows = new Map<string, Record<string, unknown>>()
+    for (const row of page.sessions ?? []) {
+      const id = String(row.sessionId ?? row.id)
+      if (allowedIds.has(id) && !rows.has(id)) rows.set(id, row)
+    }
     // Delegated children are collaboration members before the session index
     // lists them; they must stay visible to their group.
-    const titles = this.deps.sessions.titles ? await Promise.resolve(this.deps.sessions.titles([...allowed])).catch(() => undefined) : undefined
-    for (const id of allowed) {
+    const root = this.store.members[scope.callerSessionId]?.rootSessionId ?? scope.callerSessionId
+    for (const id of page.missingIds ?? allowedIds) {
       const member = this.store.members[id]
-      if (!member || listed.has(id) || member.rootSessionId !== (this.store.members[scope.callerSessionId]?.rootSessionId ?? scope.callerSessionId)) continue
-      sessions.push({ id, sessionId: id, title: member.title ?? titles?.[id] ?? '', modifiedAt: '' })
+      if (!allowedIds.has(id) || !member || rows.has(id) || member.rootSessionId !== root) continue
+      rows.set(id, { id, sessionId: id, title: member.title ?? '', modifiedAt: '' })
     }
-    return { ...page, sessions, total: sessions.length, hasMore: false }
+    const needle = query?.trim().toLowerCase() ?? ''
+    const matches = [...rows.values()].filter(row => !needle ||
+      [row.sessionId ?? row.id, row.title, row.workDir, row.projectPath, row.cwd]
+        .some(value => typeof value === 'string' && value.toLowerCase().includes(needle)))
+    const sessions = matches.slice(offset, offset + limit)
+    return { sessions, total: matches.length, hasMore: offset + sessions.length < matches.length,
+      ...(page.truncated && { truncated: true, totalIsLowerBound: true }) }
   }
 
   // Check group membership and established peers again inside the serialized write.
@@ -722,18 +743,19 @@ export class SessionCollaborationService {
     return ids
   }
 
-  private async readableSessionIds(scope: CollaborationCallerScope): Promise<Set<string>> {
+  private async readableSessionIds(scope: CollaborationCallerScope, signal?: AbortSignal): Promise<Set<string>> {
+    signal?.throwIfAborted()
     const ids = this.writableSessionIds(scope)
     const references = this.deps.sessions.referencedSessionIds
       ? await Promise.resolve(this.deps.sessions.referencedSessionIds(scope.callerSessionId)).catch(() => [])
-      : await this.transcriptReferenceIds(scope.callerSessionId)
+      : await this.transcriptReferenceIds(scope.callerSessionId, signal)
     for (const id of references) ids.add(id)
     return ids
   }
 
   /** Live turns have no reference registry here; genuine user messages are the durable grant. */
-  private async transcriptReferenceIds(sessionId: string): Promise<string[]> {
-    const page = await this.deps.sessions.read(sessionId, { limit: 100 }) as { messages?: Array<Record<string, unknown>> }
+  private async transcriptReferenceIds(sessionId: string, signal?: AbortSignal): Promise<string[]> {
+    const page = await this.deps.sessions.read(sessionId, { limit: 100, signal }) as { messages?: Array<Record<string, unknown>> }
     const ids = new Set<string>()
     for (const message of page.messages ?? []) {
       if (message.type !== 'user') continue

@@ -108,12 +108,13 @@ function getSessionCollaborationOwner(): CollaborationOwner {
           const page = await sessionService.getSessionHistoryPage(sessionId, { limit: 100, projectContext: false })
           return matchesDelegationUserInstruction(page.messages, evidence)
         },
-        async list({ query, limit, offset, signal }) {
+        async list({ query, limit, offset, signal, allowedIds }) {
           const needle = query?.trim() ?? ''
           // Metadata ranking and the body lookup are both synchronous SQLite.
           // Whichever is still pending once this elapses is skipped so the
           // picker cannot hold the process while other requests wait.
           const deadlineMs = Date.now() + 300
+          if (allowedIds) return sessionService.searchSessionMetadata(needle, { allowedIds, limit, signal, deadlineMs })
           const metadata = await sessionService.searchSessionMetadata(needle, { limit, offset, signal, deadlineMs })
           signal?.throwIfAborted()
           // A full metadata page already answers the picker. Do not wait for

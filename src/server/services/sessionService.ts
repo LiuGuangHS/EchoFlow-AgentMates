@@ -3996,13 +3996,19 @@ export class SessionService {
   }
 
   /** Metadata-only reference lookup: no per-result transcript or workspace hydration. */
-  async searchSessionMetadata(query: string, options: { limit?: number; offset?: number; signal?: AbortSignal; deadlineMs?: number } = {}): Promise<{ sessions: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>; total: number; truncated?: boolean }> {
+  async searchSessionMetadata(query: string, options: {
+    limit?: number; offset?: number; signal?: AbortSignal; deadlineMs?: number; allowedIds?: ReadonlySet<string>
+  } = {}): Promise<{
+    sessions: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>
+    total: number; truncated?: boolean; missingIds?: ReadonlySet<string>
+  }> {
     options.signal?.throwIfAborted()
     this.syncSharedMutationEpoch()
-    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const remaining = options.allowedIds && new Set(options.allowedIds)
+    const limit = Math.min(remaining?.size ?? 100, Math.max(1, options.limit ?? 30))
     const offset = Math.max(0, options.offset ?? 0)
     const epoch = getSharedSessionMutationState(this.localIndexGateway).epoch
-    if (this.getUsableIndexMode() === 'on') {
+    if (!remaining && this.getUsableIndexMode() === 'on') {
       try {
         const result = this.localIndexGateway.searchSessionMetadata?.(query, { limit, offset })
         if (result && epoch === getSharedSessionMutationState(this.localIndexGateway).epoch && this.indexStatusRemainsUsable()) {
@@ -4016,8 +4022,21 @@ export class SessionService {
     this.prepareSessionListCaches(scope)
     const rows: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }> = []
     let truncated = false
-    for (const file of await this.discoverSessionFiles(undefined, scope)) {
+    if (remaining && this.getUsableIndexMode() === 'on') {
+      const ids = [...remaining]
+      for (let start = 0; start < ids.length; start += 100) {
+        options.signal?.throwIfAborted()
+        if (options.deadlineMs !== undefined && Date.now() > options.deadlineMs) { truncated = true; break }
+        for (const row of this.getSessionSuggestionMetadata(ids.slice(start, start + 100))) {
+          if (remaining.delete(row.id)) rows.push(row)
+        }
+      }
+    }
+    options.signal?.throwIfAborted()
+    const files = truncated || remaining?.size === 0 ? [] : await this.discoverSessionFiles(undefined, scope)
+    for (const file of files) {
       options.signal?.throwIfAborted()
+      if (remaining && !remaining.has(file.sessionId)) continue
       // The picker shares this process with every other request. Stop walking
       // transcripts once its budget is spent and return the rows already read.
       if (options.deadlineMs !== undefined && Date.now() > options.deadlineMs) { truncated = true; break }
@@ -4026,15 +4045,19 @@ export class SessionService {
         rows.push({ id: file.sessionId, title: summary.title, workDir: summary.workDir, projectPath: file.projectDir, modifiedAt: summary.modifiedAt })
       } catch { /* Match sidebar behavior for unreadable transcripts. */ }
     }
+    options.signal?.throwIfAborted()
     const needle = query.trim().toLowerCase()
     const rank = (row: typeof rows[number]) => {
       if (!needle) return 0
       const names = [row.title.toLowerCase(), row.id.toLowerCase()]
       return names.includes(needle) ? 3 : names.some(value => value.startsWith(needle)) ? 2 : names.some(value => value.includes(needle)) ? 1 : 0
     }
-    const matches = rows.filter(row => [row.title, row.id, row.workDir ?? '', row.projectPath].some(value => value.toLowerCase().includes(needle)))
+    const missingIds = options.allowedIds && new Set(options.allowedIds)
+    if (missingIds) rows.sort((left, right) => Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt) || left.projectPath.localeCompare(right.projectPath))
+    const matches = rows.filter(row => (!missingIds || missingIds.delete(row.id)) &&
+      [row.title, row.id, row.workDir ?? '', row.projectPath].some(value => value.toLowerCase().includes(needle)))
     matches.sort((a, b) => rank(b) - rank(a) || Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt) || a.id.localeCompare(b.id) || a.projectPath.localeCompare(b.projectPath))
-    return { sessions: matches.slice(offset, offset + limit), total: matches.length, ...(truncated ? { truncated } : {}) }
+    return { sessions: matches.slice(offset, offset + limit), total: matches.length, ...(truncated && { truncated }), ...(missingIds && { missingIds }) }
   }
 
   /** List all sessions, optionally filtered by physical project path. */
