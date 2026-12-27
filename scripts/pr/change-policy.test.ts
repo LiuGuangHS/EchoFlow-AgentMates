@@ -56,6 +56,27 @@ test('platform-specific builds retain native packaging while shared changes also
 })
 
 describe('evaluateChangePolicy', () => {
+  test('Windows setup changes select the storage bridge and split-profile regressions', () => {
+    for (const file of [
+      'desktop/build/installer.nsh',
+      'desktop/build/check-install-processes.nsh',
+      'desktop/build/check-install-processes.ps1',
+      'desktop/build/recover-legacy-install-data.ps1',
+      'desktop/build/windows-installer-binary.ps1',
+    ]) {
+      const plan = evaluateChangePolicy([file])
+      expect(plan.checks.persistence, file).toBe(true)
+      expect(requiresSwift(plan, []), file).toBe(false)
+    }
+    const mixed = evaluateChangePolicy(['desktop/build/installer.nsh', 'native/cu-helper/Package.swift'])
+    expect(mixed.checks.persistence).toBe(true)
+    expect(requiresSwift(mixed, [])).toBe(true)
+    expect(evaluateChangePolicy(['desktop/build/installerHeader.bmp']).checks.persistence).toBe(false)
+    const persistence = readFileSync('scripts/quality-gate/persistence-upgrade.ts', 'utf8')
+    expect(persistence).toContain('./scripts/pr/windows-installer-recovery.test.ts')
+    expect(persistence).toContain('./src/services/storageMigration.windowsSplit.test.ts')
+  })
+
   test.each([
     'src/utils/echoFlowConfigRoot.ts',
     'src/utils/envUtils.ts',
@@ -480,14 +501,18 @@ describe('evaluateChangePolicy', () => {
     expect(result.blocked).toBe(false)
   })
 
-  test('plan-only mode publishes a blocked scope without preventing product jobs', async () => {
+  test.each([
+    { event: 'pull_request', labels: '', warn: true },
+    { event: 'pull_request', labels: 'allow-missing-tests', warn: false },
+    { event: 'push', labels: '', warn: false },
+  ])('plan-only flags missing approval early without preventing product jobs: %j', async ({ event, labels, warn }) => {
     const dir = mkdtempSync(join(tmpdir(), 'change-policy-plan-'))
     try {
       const filesPath = join(dir, 'files.txt')
       const labelsPath = join(dir, 'labels.txt')
       const outputPath = join(dir, 'github-output.txt')
       writeFileSync(filesPath, 'desktop/src/pages/Settings.tsx\n')
-      writeFileSync(labelsPath, '')
+      writeFileSync(labelsPath, labels)
 
       const proc = Bun.spawn([
         'bun',
@@ -500,14 +525,21 @@ describe('evaluateChangePolicy', () => {
         '--plan-only',
       ], {
         cwd: process.cwd(),
-        env: { ...process.env, GITHUB_OUTPUT: outputPath },
+        env: createSandboxedTestEnvironment(join(dir, 'home'), {
+          GITHUB_OUTPUT: outputPath, GITHUB_EVENT_NAME: event, GITHUB_ACTIONS: 'true',
+        }),
         stdout: 'pipe',
         stderr: 'pipe',
       })
 
+      const stdout = await new Response(proc.stdout).text()
       expect(await proc.exited).toBe(0)
+      const annotations = stdout.split('\n').filter(line => line.startsWith('::warning'))
+      expect(annotations).toHaveLength(warn ? 1 : 0)
+      if (warn) expect(annotations[0]).toContain('allow-missing-tests')
       const outputs = readFileSync(outputPath, 'utf8')
-      expect(outputs).toContain('blocked=true')
+      expect(outputs).toContain(`blocked=${!labels}`)
+      expect(outputs).toContain('required_approval_labels=["allow-missing-tests"]')
       expect(outputs).toContain('desktop_checks=true')
       expect(outputs).toContain('desktop_native_checks=false')
     } finally {

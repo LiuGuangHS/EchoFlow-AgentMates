@@ -484,7 +484,12 @@ export function evaluateChangePolicy(
     (file.startsWith('src/') && isExecutableSourcePath(file) && !isAgentInstructionPath(file)) ||
     startsWithAny(file, agentE2eHarnessPaths)
   ))
-  const touchesPersistence = selectionFiles.some((file) => startsWithAny(file, persistencePrefixes))
+  // Installer hooks run before the app can open a legacy profile. The TS graph
+  // cannot follow NSIS includes or PowerShell invocations.
+  const touchesPersistence = selectionFiles.some((file) => (
+    startsWithAny(file, persistencePrefixes) ||
+    (file.startsWith('desktop/build/') && /\.(?:nsh|nsi|ps1)$/i.test(file))
+  ))
   const touchesPolicy = files.some((file) => (
     startsWithAny(file, policyPrefixes) ||
     policyExactPaths.has(file) ||
@@ -763,6 +768,12 @@ if (import.meta.main) {
   console.log('  Workflow checks: skill-tests=' + skillTests + ', swift=' + swift)
   console.log(`  Dependent files: ${resolution.dependents.length}${resolution.degraded ? ' (degraded fallback)' : ''}`)
   writeGithubOutputs(result, skillTests, swift)
+
+  if (args.has('--plan-only') && process.env.GITHUB_EVENT_NAME === 'pull_request') {
+    for (const reason of result.blockingReasons) {
+      console.log(`::warning title=PR approval pending::${reason}`)
+    }
+  }
 
   if (result.blocked && !args.has('--plan-only')) {
     process.exit(1)
