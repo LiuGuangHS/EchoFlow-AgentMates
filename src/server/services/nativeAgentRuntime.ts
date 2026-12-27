@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -16,6 +16,37 @@ import { createDshNativeDriver } from '../runtime/dshNativeDriver.js'
 import type { ProviderService } from './providerService.js'
 
 const prefix = 'native:'
+
+// The worker verifies versions and boots the profile itself. Before advertising
+// it, check only its fixed startup inputs, without loading plugins or the lock.
+const workerEntry = 'src/nativeWorker.js'
+const nativeWorkerInputs = [
+  workerEntry, 'package-lock.json', 'package.json', 'egress-blocklist.json',
+  'src/nodeFloor.js', 'src/boot.js', 'src/profileConfig.js',
+  'profile/native/package.json', 'profile/native/cordis.patch.yml',
+  // boot.js imports the verifier directly. Cordis resolves the installed bundle.
+  'bundles/egress-guard/src/verify.js',
+  'node_modules/@echoflow/egress-guard/package.json',
+  'node_modules/@echoflow/egress-guard/cordis.patch.yml',
+  'node_modules/@echoflow/egress-guard/src/index.js',
+  'node_modules/@echoflow/egress-guard/src/verify.js',
+  'node_modules/@deepseek-ai/dsh-base/package.json',
+  'node_modules/@deepseek-ai/dsh-base/cordis.patch.yml',
+  ...[
+    'app-boot', 'agent-loop', 'session-persistence-jsonl', 'llm', 'llm-pi-ai',
+    'home-paths', 'launch-environment',
+  ].flatMap(name => {
+    const dir = `node_modules/@deepseek-ai/dsh-${name}`
+    return [`${dir}/package.json`, `${dir}/lib/index.js`]
+  }),
+]
+
+export function resolveNativeWorkerPath(harness: string) {
+  for (const file of nativeWorkerInputs) {
+    if (!statSync(join(harness, file), { throwIfNoEntry: false })?.isFile()) return
+  }
+  return join(harness, workerEntry)
+}
 
 async function probeNode(harness: string): Promise<string | undefined> {
   const path = process.env.PATH?.split(delimiter).filter(isAbsolute).join(delimiter)
@@ -47,8 +78,8 @@ export async function registerNativeAgent(host: RuntimeHost, providers: Provider
   const harness = isBundledWorkerHost()
     ? join(dirname(await realpath(process.execPath)), 'harness')
     : join(import.meta.dir, '../../../harness')
-  const workerPath = join(harness, 'src/nativeWorker.js')
-  if (!existsSync(workerPath) || !existsSync(join(harness, 'node_modules/@deepseek-ai/dsh-base/package.json'))) return
+  const workerPath = resolveNativeWorkerPath(harness)
+  if (!workerPath) return
   const executable = await probeNode(harness)
   if (!executable) return
   host.registerDriver(createDshNativeDriver({
