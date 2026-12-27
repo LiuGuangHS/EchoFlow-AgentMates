@@ -1,3 +1,5 @@
+import { PRODUCT_NAME } from '../../lib/productIdentity.generated'
+
 import type { TranslationKey } from './en'
 
 export const kr: Record<TranslationKey, string> = {
@@ -77,6 +79,24 @@ export const kr: Record<TranslationKey, string> = {
   'settings.runtime.discovery.checkedAgo': "{minutes}분 전 확인",
   'settings.runtime.discovery.showInFolder': "폴더에 표시",
   'settings.runtime.managed': 'EchoFlow 내장',
+  'settings.runtime.native.choose': '런타임 선택',
+  'settings.runtime.native.name': `${PRODUCT_NAME} 내장 에이전트`,
+  'settings.runtime.native.textOnly': '텍스트 전용 · 도구 및 첨부 파일 미지원',
+  'settings.runtime.native.resume': '내장 에이전트 재개',
+  'settings.runtime.native.selectProvider': '직접 설정한 API 키를 사용하는 제공업체의 모델을 선택하세요.',
+  'settings.runtime.native.provider': '제공업체, API 키, 모델을 확인하고 다시 시도하세요.',
+  'settings.runtime.native.unavailable': '내장 에이전트를 사용할 수 없습니다. 다시 연결한 후 시도하세요.',
+  'settings.runtime.native.binding': '세션 런타임을 확인할 수 없습니다. 채팅을 다시 여세요.',
+  'settings.runtime.native.history': '내장 에이전트 기록을 대조할 수 없습니다. 대화를 확인한 후 계속하세요.',
+  'settings.runtime.native.not_sent': '메시지를 보내지 못했습니다. 초안을 확인한 후 보내세요.',
+  'settings.runtime.native.unknown': '전송 여부를 알 수 없습니다. 자동으로 다시 보내지 않습니다. 재전송 전에 대화를 확인하세요.',
+  'settings.runtime.native.accepted': '내장 에이전트가 메시지를 받았습니다. 처리 대기 중입니다.',
+  'settings.runtime.native.consumed': '내장 에이전트가 메시지 처리를 시작했습니다.',
+  'settings.runtime.native.cancelled': '이번 요청이 취소되었습니다. 다시 보내기 전에 대화를 확인하세요.',
+  'settings.runtime.native.error': '오류가 발생했습니다. 이미 처리되었을 수 있으니 다시 보내기 전에 대화를 확인하세요.',
+  'settings.runtime.native.startup': '내장 에이전트를 시작하지 못했습니다. 다시 시도하세요.',
+  'settings.runtime.native.placeholder': '텍스트 메시지 입력',
+  'settings.runtime.native.removeExtras': '첨부 파일, 참조, 명령을 제거하고 텍스트만 보내세요.',
   'settings.runtime.external': '이 PC의 외부 Agent 런타임',
   'settings.runtime.applying': '적용 중…',
   'settings.runtime.changeFailed': '런타임 변경 실패',

@@ -4,6 +4,8 @@ import * as os from 'os'
 import * as path from 'path'
 import { handleProxyRequest, withStreamIdleTimeout } from '../proxy/handler.js'
 import { ProviderService } from '../services/providerService.js'
+import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
+import type { CreateProviderInput } from '../types/provider.js'
 import {
   clearTraceCaptureStateForTests,
   drainTraceCaptureForTests,
@@ -42,6 +44,265 @@ async function waitForTraceCall(sessionId: string) {
   }
   return traceCaptureService.getSessionTrace(sessionId)
 }
+
+describe('native model routes', () => {
+  type Route = Awaited<ReturnType<ProviderService['openNativeModelRoute']>>
+  const service = new ProviderService()
+  const routes: Route[] = []
+  const servers: ReturnType<typeof Bun.serve>[] = []
+  const calls: Array<{ url: string; headers: Headers; body: { model: string; messages: unknown[] } }> = []
+  const model = 'fixture-model'
+  const message = { model, max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] }
+
+  beforeEach(setup)
+  afterEach(async () => {
+    for (const route of routes.splice(0)) route.close()
+    for (const server of servers.splice(0)) await server.stop(true)
+    calls.length = 0
+    await teardown()
+  })
+
+  function upstream(reply: (req: Request) => Response = () => Response.json({ type: 'message', content: [] })) {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        calls.push({ url: req.url, headers: req.headers, body: await req.json() as typeof calls[number]['body'] })
+        return reply(req)
+      },
+    })
+    servers.push(server)
+    return server.url.origin
+  }
+
+  function save(baseUrl: string, overrides: Partial<CreateProviderInput> = {}) {
+    return service.addProvider({
+      presetId: 'custom', name: 'Native fixture', apiKey: 'fake-upstream-A', authStrategy: 'api_key',
+      baseUrl, apiFormat: 'anthropic', models: { main: model, haiku: 'other-model', sonnet: '', opus: '' },
+      ...overrides,
+    })
+  }
+
+  async function open(id: string, modelId = model) {
+    const route = await service.openNativeModelRoute(id, modelId)
+    routes.push(route)
+    return route
+  }
+
+  function send(route: Route, body: unknown = message, suffix = '/v1/messages', key = route.apiKey) {
+    return fetch(route.baseURL + suffix, {
+      method: 'POST',
+      proxy: false,
+      headers: { 'content-type': 'application/json', 'x-api-key': key, 'x-dsh-auth-token': 'foreign-token' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(2000),
+    })
+  }
+
+  test('scopes direct DeepSeek and transformed OpenAI requests to independent loopback grants', async () => {
+    const first = upstream()
+    const second = upstream(() => Response.json({
+      id: 'chat-1', model, choices: [{ message: { role: 'assistant', content: 'reply B' }, finish_reason: 'stop' }],
+    }))
+    const flash = 'deepseek-flash[1m]'
+    const a = await save(first + '/anthropic', {
+      presetId: 'deepseek', authStrategy: undefined, models: { main: flash, haiku: '', sonnet: '', opus: '' },
+    })
+    const b = await save(second, { apiKey: 'fake-upstream-B', apiFormat: 'openai_chat' })
+    expect((await service.getProviderRuntimeEnv(a.id)).ANTHROPIC_BASE_URL).toBe(a.baseUrl)
+    const [routeA, routeB] = await Promise.all([open(a.id, flash), open(b.id)])
+    expect(routeA.baseURL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    expect(routeA.apiKey).not.toBe(a.apiKey)
+    expect(routeA.apiKey).not.toBe(routeB.apiKey)
+    expect(routeA.fingerprint).toMatch(/^[a-f0-9]{64}$/)
+    expect(routeA.fingerprint).toBe(await new ProviderService().nativeModelFingerprint(a.id, flash))
+    expect((await send(routeA, { ...message, model: flash }, '/v1/messages?beta=true')).status).toBe(200)
+    expect(await (await send(routeB)).text()).toContain('reply B')
+    expect(calls.map(call => [call.url, call.body.model, call.headers.get('authorization')])).toEqual([
+      [first + '/anthropic/v1/messages', 'deepseek-flash', 'Bearer fake-upstream-A'],
+      [second + '/v1/chat/completions', model, 'Bearer fake-upstream-B'],
+    ])
+    for (const call of calls) {
+      expect(call.headers.has('x-dsh-auth-token')).toBe(false)
+      expect(call.headers.has('x-api-key')).toBe(false)
+    }
+  })
+
+  test('rejects cross-session keys, path overrides, tools, media and a different configured model before egress', async () => {
+    const provider = await save(upstream())
+    const a = await open(provider.id)
+    const b = await open(provider.id)
+    expect(a.fingerprint).toBe(b.fingerprint)
+    expect(a.apiKey).not.toBe(b.apiKey)
+    for (const key of [b.apiKey, provider.apiKey, '']) {
+      expect((await send(a, message, '/v1/messages', key)).status).toBe(401)
+    }
+    for (const suffix of ['/v1/messages/count_tokens', '/proxy/v1/messages', '/v1/messages?model=other-model']) {
+      expect((await send(a, message, suffix)).status).toBe(404)
+    }
+    expect((await fetch(a.baseURL + '/v1/messages', { headers: { 'x-api-key': a.apiKey } })).status).toBe(404)
+    for (const changes of [
+      { model: 'other-model' }, { tools: [{ name: 'write' }] }, { mcp_servers: [{}] },
+      { messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://invalid.test' } }] }] },
+      { messages: [{ role: 'assistant', content: [{ type: 'tool_use', name: 'write' }] }] },
+    ]) {
+      expect((await send(a, { ...message, ...changes })).status).toBe(400)
+    }
+    expect(calls).toHaveLength(0)
+    a.close()
+    a.close()
+    expect(a.signal.aborted).toBe(true)
+    expect(await send(a).then(res => res.ok, () => false)).toBe(false)
+    expect((await send(b)).ok).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].headers.get('x-api-key')).toBe(provider.apiKey)
+  })
+
+  test('renaming a provider or editing unrelated settings preserves the live and resumed model grant', async () => {
+    const provider = await save(upstream())
+    const route = await open(provider.id)
+    const other = await open(provider.id, 'other-model')
+    await service.updateProvider(provider.id, { name: 'Renamed', notes: 'New notes' })
+    expect(await service.nativeModelFingerprint(provider.id, model)).toBe(route.fingerprint)
+    expect(route.signal.aborted).toBe(false)
+    await service.updateProvider(provider.id, {
+      models: { ...provider.models, haiku: 'new-small-model' },
+      imageGeneration: { model: 'unrelated-image-model', apiKey: 'fake-image' },
+    })
+    expect(other.signal.aborted).toBe(true)
+    expect(route.signal.aborted).toBe(false)
+    // Shape emitted by the zero-tool Node worker on its second turn.
+    const body = {
+      ...message, stream: true,
+      system: [{ type: 'text', text: 'instructions', cache_control: { type: 'ephemeral' } }],
+      messages: [
+        { role: 'user', content: 'first' },
+        { role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+        { role: 'user', content: [{ type: 'text', text: 'second', cache_control: { type: 'ephemeral' } }] },
+      ],
+    }
+    expect(await (await send(route, body, '/v1/messages?beta=true')).json()).toMatchObject({ type: 'message' })
+    expect(calls[0].body).toEqual(body)
+    route.close()
+    const resumed = await open(provider.id)
+    expect(resumed.fingerprint).toBe(route.fingerprint)
+    expect(resumed.apiKey).not.toBe(route.apiKey)
+    expect((await send(resumed)).ok).toBe(true)
+    await service.updateProvider(provider.id, { authStrategy: 'auth_token' })
+    expect(resumed.signal.aborted).toBe(true)
+    expect(await service.nativeModelFingerprint(provider.id, model)).not.toBe(route.fingerprint)
+  })
+
+  test('rejects ambient accounts, managed credentials and unconfigured models, accepts a keyless local provider', async () => {
+    const local = upstream()
+    for (const id of ['claude-official', 'openai-official', 'grok-official', 'deepseek-account']) {
+      await expect(open(id)).rejects.toThrow()
+    }
+    for (const input of [
+      { presetId: 'official' }, { presetId: 'magpie' }, { presetId: 'echoflowsihub' },
+      { runtimeKind: 'deepseek_oauth' }, { apiFormat: 'google_vertex' }, { apiFormat: 'bedrock_converse' },
+      { credentialSource: { kind: 'echoflow-token', endpoint: 'main', tokenId: 'fake', tokenName: 'fixture' } },
+      { apiKey: '', baseUrl: 'https://remote.invalid' }, { apiKey: '', presetId: 'ollama', baseUrl: 'https://remote.invalid' },
+    ] satisfies Partial<CreateProviderInput>[]) {
+      const provider = await save(local, input)
+      await expect(service.nativeModelFingerprint(provider.id, model)).rejects.toThrow()
+      await expect(open(provider.id)).rejects.toThrow()
+    }
+    const provider = await save(local, { apiKey: '' })
+    await expect(open(provider.id, 'unknown-model')).rejects.toThrow()
+    const route = await open(provider.id)
+    expect(route.fingerprint).not.toBe(await service.nativeModelFingerprint(provider.id, 'other-model'))
+    expect((await send(route)).ok).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].headers.has('authorization')).toBe(false)
+    expect(calls[0].headers.has('x-api-key')).toBe(false)
+  })
+
+  test('key rotation interrupts a live stream and never retries the submitted text under the new grant', async () => {
+    const disconnected = Promise.withResolvers<void>()
+    const url = upstream(req => {
+      req.signal.addEventListener('abort', () => disconnected.resolve(), { once: true })
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode('event: ping\ndata: {}\n\n')) },
+      }), { headers: { 'content-type': 'text/event-stream' } })
+    })
+    const provider = await save(url)
+    const route = await open(provider.id)
+    const stream = await send(route, { ...message, stream: true })
+    const reader = stream.body!.getReader()
+    expect((await reader.read()).done).toBe(false)
+    await new ProviderService().updateProvider(provider.id, { apiKey: 'fake-upstream-B' })
+    expect(route.signal.aborted).toBe(true)
+    await disconnected.promise
+    expect(await reader.read().then(chunk => chunk.done, () => true)).toBe(true)
+    expect(await send(route).then(res => res.ok, () => false)).toBe(false)
+    expect(await service.nativeModelFingerprint(provider.id, model)).not.toBe(route.fingerprint)
+    expect(calls.map(call => call.headers.get('x-api-key'))).toEqual(['fake-upstream-A'])
+  })
+
+  test('invalidates the grant on proxy, endpoint, out-of-process key changes and deletion', async () => {
+    const provider = await save(upstream())
+    const a = await open(provider.id)
+    await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ network: { proxy: { mode: 'direct' } } }))
+    expect(await send(a).then(res => res.ok, () => false)).toBe(false)
+    expect(a.signal.aborted).toBe(true)
+    const b = await open(provider.id)
+    await service.updateProvider(provider.id, { baseUrl: upstream() })
+    expect(b.signal.aborted).toBe(true)
+    const c = await open(provider.id)
+    const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+    const index = JSON.parse(await fs.readFile(file, 'utf8'))
+    index.providers[0].apiKey = 'replacement'
+    await fs.writeFile(file, JSON.stringify(index))
+    expect(await send(c).then(res => res.ok, () => false)).toBe(false)
+    expect(c.signal.aborted).toBe(true)
+    const d = await open(provider.id)
+    await service.deleteProvider(provider.id)
+    expect(d.signal.aborted).toBe(true)
+    expect(calls).toHaveLength(0)
+  })
+
+  test('keeps loopback credentials off an inherited HTTP proxy even when Bun reads the environment', async () => {
+    const previous = process.env.HTTP_PROXY
+    const local = upstream()
+    const proxy = upstream(() => Response.json({ error: 'unexpected proxy access' }, { status: 403 }))
+    process.env.HTTP_PROXY = proxy
+    try {
+      const provider = await save(local)
+      const route = await open(provider.id)
+      expect((await send(route)).ok).toBe(true)
+      expect(calls.map(call => call.url)).toEqual([local + '/v1/messages'])
+      await service.updateProvider(provider.id, { proxy: { mode: 'direct' } })
+      expect(route.signal.aborted).toBe(true)
+      expect((await send(await open(provider.id))).ok).toBe(true)
+      expect(calls.map(call => call.url)).toEqual(Array(2).fill(local + '/v1/messages'))
+    } finally {
+      if (previous === undefined) delete process.env.HTTP_PROXY
+      else process.env.HTTP_PROXY = previous
+    }
+  })
+
+  test('redacts outbound text, restores replies and blocks redirects and echoed credentials', async () => {
+    const other = upstream()
+    const target = upstream(() => {
+      if (calls.length === 1) return Response.json(calls[0].body.messages)
+      if (calls.length === 2) return Response.redirect(other + '/leak', 307)
+      return new Response('fake-upstream-A', { status: 401, headers: { 'x-secret': 'fake-upstream-A' } })
+    })
+    await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({
+      localRedaction: { enabled: true, customWords: ['hello'] },
+    }))
+    const route = await open((await save(target)).id)
+    expect(await (await send(route)).json()).toEqual(message.messages)
+    expect(JSON.stringify(calls[0].body)).not.toContain('hello')
+    expect((await send(route)).ok).toBe(false)
+    const error = await send(route)
+    expect(error.status).toBe(401)
+    expect(error.headers.has('x-secret')).toBe(false)
+    expect(await error.text()).not.toContain('fake-upstream-A')
+    expect(calls.map(call => call.url)).toEqual(Array(3).fill(target + '/v1/messages'))
+  })
+})
 
 describe('proxy network settings', () => {
   beforeEach(setup)

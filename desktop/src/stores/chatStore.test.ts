@@ -1,3 +1,4 @@
+import { endConnection } from '../api/connectionLifetime'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentTaskNotification, ServerMessage, UIMessage } from '../types/chat'
 import type { MessageEntry, SessionListItem } from '../types/session'
@@ -236,6 +237,276 @@ function makeSession(overrides: Partial<PerSessionState> = {}): PerSessionState 
     ...overrides,
   }
 }
+
+describe('native main chat', () => {
+  const id = TEST_SESSION_ID
+  const selection = { providerId: 'saved', modelId: 'local-model' }
+  const provider: SavedProvider = {
+    id: 'saved', name: 'Loopback', presetId: 'custom', apiFormat: 'openai_chat',
+    apiKey: 'fake-key', baseUrl: 'http://127.0.0.1:1',
+    models: { main: 'local-model', sonnet: '', haiku: '', opus: '' },
+  }
+  const chat = () => useChatStore.getState()
+  const session = () => chat().sessions[id]!
+  let receive: (message: ServerMessage) => void
+
+  beforeEach(() => {
+    vi.stubGlobal('desktopHost', { isDesktop: true })
+    sessionStoreSnapshot.sessions = [{
+      id, title: 'New Session', createdAt: '', modifiedAt: '', messageCount: 0,
+      workDir: '/repo', projectPath: '/repo', workDirExists: true,
+    }]
+    providerStoreSnapshot.providers = [provider]
+    useSessionRuntimeStore.getState().setSelection(id, selection)
+    useChatStore.setState({ sessions: {} })
+    sendMock.mockClear()
+    chat().connectToSession(id)
+    connectionStateHandlers.get(id)!('connected')
+    receive = vi.mocked(wsManager.onMessage).mock.lastCall![1]
+  })
+
+  afterEach(() => {
+    chat().disconnectSession(id)
+    providerStoreSnapshot.providers = []
+    sessionStoreSnapshot.sessions = []
+    useSessionRuntimeStore.getState().clearSelection(id)
+    useSessionCliRuntimeStore.setState(useSessionCliRuntimeStore.getInitialState(), true)
+    connectionStateHandlers.delete(id)
+    sendMock.mockClear()
+    vi.unstubAllGlobals()
+  })
+
+  it('defers desktop bootstrap until a legacy send when the server advertises no engine', () => {
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    chat().sendMessage(id, 'legacy')
+    expect(sendMock.mock.calls).toEqual([
+      [id, { type: 'set_runtime_config', ...selection }],
+      [id, { type: 'user_message', content: 'legacy' }],
+    ])
+  })
+
+  it('opens only an advertised empty session with a saved API key, then waits for active', () => {
+    receive({ type: 'native_agent_session', state: 'available' })
+    receive({ type: 'antigravity_session', state: 'available' })
+    const draft = { workDir: '/repo', branch: 'topic', useWorktree: true }
+    chat().setRepositoryLaunchDraft(id, draft)
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    receive({ type: 'native_agent_session', state: 'available', repositoryLaunch: true })
+    for (const invalid of [
+      { ...provider, apiKey: '' },
+      { ...provider, runtimeKind: 'openai_oauth' as const },
+      { ...provider, credentialSource: { kind: 'echoflow-token' as const, tokenId: 'id', endpoint: 'main' as const } },
+    ]) {
+      providerStoreSnapshot.providers = [invalid]
+      chat().openNativeAgent(id)
+    }
+    expect(sendMock).not.toHaveBeenCalled()
+    providerStoreSnapshot.providers = [provider]
+    chat().setSessionRuntime(id, selection)
+    chat().openNativeAgent(id)
+    chat().openNativeAgent(id)
+    chat().openAntigravity(id)
+    chat().setSessionCliRuntime(id, 'installed')
+    chat().sendMessage(id, 'too early')
+    receive({ type: 'native_agent_session', state: 'available' })
+    expect(session().nativeAgent?.state).toBe('pending')
+    expect(session().messages).toEqual([])
+    expect(sendMock.mock.calls).toEqual([[id, {
+      type: 'open_native_agent', ...selection, repository: { branch: 'topic', worktree: true },
+    }]])
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    expect(session().repositoryLaunchDraft).toBeNull()
+    receive({ type: 'antigravity_session', state: 'active' })
+    receive({ type: 'runtime_config_applied', providerId: null, modelId: 'late' })
+    chat().setSessionRuntime(id, selection)
+    chat().setSessionPermissionMode(id, 'plan')
+    chat().sendMessage(id, 'image', [{ type: 'image', data: 'x' }])
+    chat().sendMessage(id, 'reference', [], { sessionReferences: [{ sessionId: 'other' }] })
+    chat().sendMessage(id, '/clear')
+    expect(session().antigravity).toBeUndefined()
+    expect(useSessionRuntimeStore.getState().selections[id]).toEqual(selection)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    chat().sendMessage(id, 'first')
+    chat().sendMessage(id, 'second')
+    expect(sendMock).toHaveBeenCalledTimes(2)
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    expect(messageUuid).toMatch(/^[0-9a-f-]{36}$/)
+    expect(sendMock).toHaveBeenLastCalledWith(id, { type: 'user_message', content: 'first', nativeMessageUuid: messageUuid })
+    receive({ type: 'user_message_replay', content: 'first', messageUuid })
+    receive({ type: 'content_start', blockType: 'text', messageUuid: 'reply-1' })
+    receive({ type: 'content_delta', text: 'reply' })
+    expect(session().chatState).toBe('streaming')
+    receive({ type: 'message_complete', usage: { input_tokens: 2, output_tokens: 1 } })
+    expect(session().chatState).toBe('idle')
+    expect(session().tokenUsage).toEqual({ input_tokens: 2, output_tokens: 1 })
+    expect(session().messages.map(row => row.type)).toEqual(['user_text', 'assistant_text'])
+    expect(session().messages[1]).toMatchObject({ content: 'reply' })
+  })
+
+  it('requires confirmation when an Antigravity request loses to another window’s native binding', () => {
+    receive({ type: 'antigravity_session', state: 'available' })
+    chat().openAntigravity(id)
+    expect(session().antigravity?.state).toBe('pending')
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    receive({ type: 'native_agent_session', state: 'resume', ...selection })
+    expect(session().antigravity).toBeUndefined()
+    expect(session().nativeAgent?.state).toBe('resume')
+    expect(chat().sendMessage(id, 'draft for ACP')).toBe(false)
+    chat().openNativeAgent(id)
+    expect(sendMock).toHaveBeenLastCalledWith(id, { type: 'open_native_agent' })
+  })
+
+  it('queries the original id after a lost receipt and reconnect, and only restores a definite non-write', () => {
+    vi.useFakeTimers()
+    try {
+      receive({ type: 'native_agent_session', state: 'active', ...selection })
+      chat().sendMessage(id, 'first')
+      const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+      const query = { type: 'get_native_delivery', messageUuid }
+      vi.advanceTimersByTime(5000)
+      expect(sendMock).toHaveBeenLastCalledWith(id, query)
+      receive({ type: 'native_delivery', state: 'unknown', messageUuid })
+      expect(session().composerDraft).toBeNull()
+      connectionStateHandlers.get(id)!('reconnecting')
+      connectionStateHandlers.get(id)!('connected')
+      expect(sendMock.mock.calls.map(call => call[1].type)).toEqual(['user_message', query.type, query.type])
+      receive({ type: 'native_delivery', state: 'not_sent', messageUuid: 'foreign' })
+      expect(session().messages).toHaveLength(1)
+      receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+      expect(session().composerDraft?.input).toBe('first')
+      expect(session().messages).toEqual([])
+      expect(session().chatState).toBe('idle')
+      vi.advanceTimersByTime(60000)
+      expect(sendMock).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps newer drafts, assigns a fresh id and rejects stale receipts and duplicate replays', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'same')
+    const first = sendMock.mock.lastCall![1].nativeMessageUuid
+    chat().setComposerDraft(id, { input: 'new', attachments: [] })
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid: first })
+    expect(session().composerDraft?.input).toBe('new')
+    chat().sendMessage(id, 'same')
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    expect(messageUuid).not.toBe(first)
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid: first })
+    receive({ type: 'native_delivery', state: 'accepted', messageUuid })
+    receive({ type: 'native_delivery', state: 'consumed', messageUuid })
+    receive({ type: 'native_delivery', state: 'unknown', messageUuid })
+    expect(session().nativeDelivery?.state).toBe('unknown')
+    receive({ type: 'user_message_replay', messageUuid, content: 'same' })
+    receive({ type: 'content_start', blockType: 'text', messageUuid: 'answer' })
+    receive({ type: 'content_delta', text: 'reply' })
+    receive({ type: 'user_message_replay', messageUuid, content: 'same' })
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+    receive({ type: 'message_complete', usage: { input_tokens: 2, output_tokens: 1 } })
+    receive({ type: 'native_delivery', state: 'completed', messageUuid })
+    expect(session().messages.map(row => row.type)).toEqual(['user_text', 'assistant_text'])
+    expect(session().messages[0]).toMatchObject({ transcriptMessageId: messageUuid })
+    expect(session().composerDraft?.input).toBe('new')
+  })
+
+  it.each([true, false])('reconciles durable output once with a local send = %s', async local => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    if (local) chat().sendMessage(id, 'question')
+    const messageUuid = local ? sendMock.mock.lastCall![1].nativeMessageUuid : 'cold'
+    const history = vi.mocked(sessionsApi.getFullHistory)
+    history.mockClear().mockResolvedValueOnce({ messages: [
+      { id: messageUuid, type: 'user', timestamp: '2026-04-06T00:00:00Z', content: 'question' },
+      { id: 'answer', type: 'assistant', timestamp: '2026-04-06T00:00:01Z', content: 'answer' },
+    ] })
+    const receipt = { type: 'native_delivery', messageUuid, state: 'completed', recovered: !local } as const
+    receive(receipt)
+    receive(receipt)
+    await vi.waitFor(() => expect(session().messages.map(row => row.type)).toEqual(['user_text', 'assistant_text']))
+    receive({ type: 'user_message_replay', content: 'question', messageUuid })
+    expect(session().messages).toHaveLength(2)
+    expect(history).toHaveBeenCalledTimes(1)
+    history.mockClear()
+  })
+
+  it('drops a pending query and late draft restoration across a connection identity change', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'private')
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    endConnection()
+    connectionStateHandlers.get(id)!('reconnecting')
+    connectionStateHandlers.get(id)!('connected')
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+    expect(session().composerDraft).toBeNull()
+    expect(sendMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['error', 'cancelled'] as const)('keeps %s terminal without restoring or resending', state => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'question')
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    receive({ type: 'native_delivery', state, messageUuid })
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+    expect(session().chatState).toBe('idle')
+    expect(session().composerDraft).toBeNull()
+    expect(session().nativeDelivery?.state).toBe(state)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('accepts a legacy server-generated replay id without adding an extra question', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'legacy')
+    receive({ type: 'user_message_replay', messageUuid: 'old-server', content: 'legacy' })
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(session().messages).toHaveLength(1)
+    expect(session().messages[0]).toMatchObject({ transcriptMessageId: 'old-server' })
+  })
+
+  it('rejects an oversized native turn before writing to the socket or optimistic history', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    expect(chat().sendMessage(id, 'x'.repeat(4 * 1024 * 1024 - 50))).toBe(false)
+    expect(chat().sendMessage(id, '🌏'.repeat(1024 * 1024))).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().messages).toEqual([])
+    expect(session().chatState).toBe('idle')
+  })
+
+  it('keeps failed launches and reconnects fenced until a new receipt, without replaying', () => {
+    const draft = { input: 'keep me', attachments: [{ id: 'a', type: 'file' as const, name: 'a', path: '/repo/a' }] }
+    chat().setComposerDraft(id, draft)
+    receive({ type: 'native_agent_session', state: 'available' })
+    chat().openNativeAgent(id)
+    receive({ type: 'native_agent_session', state: 'failed', reason: 'provider' })
+    chat().sendMessage(id, 'no fallback')
+    expect(session().composerDraft).toEqual(draft)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    chat().openNativeAgent(id)
+    connectionStateHandlers.get(id)!('reconnecting')
+    connectionStateHandlers.get(id)!('connected')
+    chat().sendMessage(id, 'no replay')
+    receive({ type: 'session_state', turnState: 'idle' })
+    receive({ type: 'native_agent_session', state: 'resume', ...selection })
+    chat().sendMessage(id, 'wait')
+    expect(sendMock).toHaveBeenCalledTimes(2)
+    chat().openNativeAgent(id)
+    expect(sendMock).toHaveBeenLastCalledWith(id, { type: 'open_native_agent' })
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'continue')
+    chat().stopGeneration(id)
+    chat().stopGeneration(id)
+    expect(sendMock.mock.calls.slice(3)).toEqual([
+      [id, { type: 'user_message', content: 'continue', nativeMessageUuid: expect.any(String) }], [id, { type: 'stop_generation' }],
+    ])
+    expect(session().chatState).not.toBe('idle')
+    receive({ type: 'status', state: 'idle' })
+    chat().sendMessage(id, 'another')
+    receive({ type: 'error', code: 'NATIVE_FAILED', message: 'model failed' })
+    expect(session().chatState).toBe('idle')
+    expect(session().messages.at(-1)).toMatchObject({ type: 'error', message: 'model failed' })
+  })
+})
 
 describe('chatStore session CLI runtime', () => {
   let receive: (message: ServerMessage) => void

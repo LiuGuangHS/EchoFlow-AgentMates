@@ -11,7 +11,7 @@ import type { TeamMemberActivity, TeamMemberAutoRetry } from './team'
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; guideId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
+  | { type: 'user_message'; content: string; nativeMessageUuid?: string; guideId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
   | {
       type: 'permission_response'
       requestId: string
@@ -31,6 +31,7 @@ export type ClientMessage =
   | { type: 'set_permission_mode'; mode: PermissionMode }
   | ({ type: 'set_runtime_config' } & RuntimeSelection)
   | Extract<WireClientMessage, { type: 'set_cli_runtime' }>
+  | Extract<WireClientMessage, { type: 'open_native_agent' | 'get_native_delivery' }>
   | Extract<WireClientMessage, { type: 'open_antigravity' | 'set_antigravity_config' }>
   | { type: 'stop_generation' }
   | { type: 'ask_user_question_activity'; requestId: string }
@@ -143,6 +144,7 @@ export type ServerMessage =
     }
   | Extract<WireServerMessage, { type: 'runtime_config_applied' }>
   | Extract<WireServerMessage, { type: 'cli_runtime_applied' }>
+  | Extract<WireServerMessage, { type: 'native_agent_session' | 'native_delivery' }>
   | Extract<WireServerMessage, { type: 'antigravity_session' }>
   | Extract<WireServerMessage, { type: 'runtime_turn' }>
   | Extract<WireServerMessage, { type: 'browser_activity' }>

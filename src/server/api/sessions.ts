@@ -1,5 +1,5 @@
 import { handleSideChatsRoute } from './sideChats.js'
-import { inheritAntigravityBinding } from '../services/sessionExecutionBinding.js'
+import { inheritAntigravityBinding, usesRuntimeTranscript } from '../services/sessionExecutionBinding.js'
 import { isSideChatId } from '../services/sideChatRegistry.js'
 import { projectSessionWorkflowRuns, type ApiRequestContext } from '../remoteBrowserPolicy.js'
 import { workflowService } from '../services/workflowService.js'
@@ -1547,7 +1547,7 @@ async function getSessionSlashCommands(sessionId: string): Promise<Response> {
   }
 
   const launch = await sessionService.getSessionLaunchInfo(sessionId)
-  if (launch?.executionBinding?.driverId === 'antigravity-acp') {
+  if (usesRuntimeTranscript(launch?.executionBinding?.driverId)) {
     return Response.json({ commands: getRuntimeSnapshot(sessionId)?.commands ?? [] })
   }
   const lean = launch?.agentProfile === 'lean'
@@ -1606,7 +1606,7 @@ async function getSessionInspection(req: Request, sessionId: string, url: URL): 
     ? conversationService.getSessionPermissionMode(sessionId)
     : launchInfo?.permissionMode ?? 'default'
   const binding = launchInfo?.executionBinding
-  if (binding?.driverId === 'antigravity-acp') {
+  if (binding && usesRuntimeTranscript(binding.driverId)) {
     const live = getRuntimeSnapshot(sessionId)
     const saved = statusOnly ? undefined : (await getTranscriptSnapshot())?.runtimeUsage
     const contextUsed = live?.contextUsed ?? saved?.contextUsed
@@ -2024,6 +2024,7 @@ async function branchSession(req: Request, sessionId: string): Promise<Response>
     throw ApiError.notFound(`Session not found: ${sessionId}`)
   }
   const original = launchInfo.executionBinding
+  if (original?.driverId === 'dsh-native') throw ApiError.conflict('Forking is unavailable for this runtime')
   const antigravity = original?.driverId === 'antigravity-acp'
     ? { original, child: inheritAntigravityBinding(sessionId, launchInfo) }
     : undefined

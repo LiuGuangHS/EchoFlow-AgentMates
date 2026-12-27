@@ -132,6 +132,8 @@ import { getDesktopHost } from '../lib/desktopHost'
 import { installFakeBrowserGuests, isBrowserPageShown } from '../test/fakeBrowserGuests'
 import { createDefaultSessionState, useChatStore } from '../stores/chatStore'
 import { useSessionCliRuntimeStore } from '../stores/sessionCliRuntimeStore'
+import { useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
+import { useProviderStore } from '../stores/providerStore'
 import { useCLITaskStore } from '../stores/cliTaskStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
@@ -3055,6 +3057,53 @@ describe('ActiveSession header', () => {
       },
     })
   }
+
+  it('offers the native agent after a local capability, then shows the confirmed account and model on resume', () => {
+    const id = 'native-main'
+    mountSessionWithLongTitle(id)
+    vi.stubGlobal('desktopHost', { ...getDesktopHost(), isDesktop: true })
+    vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const chat = useChatStore.getState()
+    useSessionStore.setState(state => ({ sessions: state.sessions.map(row => ({ ...row, messageCount: 0 })) }))
+    useChatStore.setState({ sessions: { [id]: { ...chat.sessions[id]!, messages: [] } } })
+    const savedProviders = useProviderStore.getState()
+    const selection = { providerId: 'my-model-service', modelId: 'chat-v1' }
+    useProviderStore.setState({ activeId: null, providers: [{
+      id: selection.providerId, name: 'Local API', presetId: 'custom', apiKey: 'fake-key',
+      apiFormat: 'openai_chat', baseUrl: 'http://127.0.0.1:1',
+      models: { main: selection.modelId, haiku: '', opus: '', sonnet: '' },
+    }] })
+    try {
+      render(<ActiveSession />)
+      expect(screen.queryByTestId('open-native-agent')).toBeNull()
+      act(() => chat.handleServerMessage(id, { type: 'native_agent_session', state: 'available' }))
+      const open = screen.getByRole('button', { name: 'EchoFlow AgentMates built-in Agent' })
+      expect(open).toBeDisabled()
+      expect(open).toHaveAccessibleDescription(/Text only.*your own API key/)
+      act(() => useSessionRuntimeStore.getState().setSelection(id, selection))
+      fireEvent.click(open)
+      expect(send).toHaveBeenCalledWith(id, { type: 'open_native_agent', ...selection })
+      expect(screen.getByTestId('native-agent-session')).toHaveAttribute('data-state', 'pending')
+      expect(screen.queryByRole('button', { name: 'CLI runtime' })).toBeNull()
+      act(() => chat.handleServerMessage(id, { type: 'native_agent_session', state: 'failed', reason: 'provider' }))
+      expect(screen.getByRole('alert')).toHaveTextContent(/API key/)
+      act(() => chat.handleServerMessage(id, { type: 'native_agent_session', state: 'resume', ...selection }))
+      fireEvent.click(screen.getByRole('button', { name: 'Resume built-in Agent' }))
+      expect(send).toHaveBeenLastCalledWith(id, { type: 'open_native_agent' })
+      act(() => chat.handleServerMessage(id, {
+        type: 'native_agent_session', state: 'active', workDir: '/workspace/checkout', ...selection,
+      }))
+      expect(screen.getByTestId('native-agent-session')).toHaveTextContent('Local API · chat-v1')
+      expect(useSessionStore.getState().sessions[0]?.workDir).toBe('/workspace/checkout')
+      expect(screen.queryByTestId('open-native-agent')).toBeNull()
+    } finally {
+      act(() => {
+        useSessionRuntimeStore.getState().clearSelection(id)
+        useProviderStore.setState(savedProviders, true)
+      })
+    }
+  })
 
   it('switches the active session CLI only after a server receipt', async () => {
     const sessionId = 'cli-runtime-session'

@@ -8,6 +8,9 @@
 | --- | --- |
 | [文档与站点维护规范](site-maintenance.md) | 内容格式、公开路由、站点视觉与验证契约；修改 docs/site 前按需读取 |
 | [v0.9.0 模块重构计划](v0.9.0-plan.md) | 当前版本的上游功能对照、首批分工、模块依赖和整版验收 |
+| [DSH 内核与官方运行时架构](runtime-architecture.md) | 用 DSH 原生模块重构内置 Agent，明确产品层职责、厂商 SDK 与 ACP 接入、账号授权、迁移和退役条件 |
+| [内核重构与多运行时开发任务](runtime-development-plan.md) | 从内置 Agent 接通主聊天到独立交付的任务、前置关系、并行分工与增强目标 |
+| [运行时功能保留与验收矩阵](runtime-parity.md) | 将用户入口、驱动能力、回合事件和在途版本工作关联到任务，按实际结果评审切换与退役 |
 | `decoupling-plan.md` | 脱钩与重写的现行重构计划（原根目录 `DECOUPLING_PLAN.md`） |
 | [工作区集成账本](workspace-integration.md) | 原根目录账本；保留阶段状态和未关闭项，历史验证不代表当前候选通过 |
 | [产品数据单根归并](storage-convergence.md) | 历史目录分布、完整归并的完成条件和验证边界；当前实施状态不作为迁移完成证明 |

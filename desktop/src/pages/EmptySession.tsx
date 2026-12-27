@@ -227,6 +227,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [workDir, setWorkDir] = useState(initialWorkDir)
   const [selectedBranch, setSelectedBranch] = useState<string | null>(null)
+  const [branchAutomatic, setBranchAutomatic] = useState(false)
   const [useWorktree, setUseWorktree] = useState(false)
   // Same rule as picking a folder: hold Send until its repository is read.
   const [repositoryLaunchReady, setRepositoryLaunchReady] = useState(!initialWorkDir)
@@ -577,7 +578,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
    * only when this call still owns it, so a late response cannot discard a
    * newer draft.
    */
-  const createDraftSession = useCallback(async (): Promise<{ sessionId: string, ownedDraft: boolean } | null> => {
+  const createDraftSession = useCallback(async (chooseRuntime: boolean): Promise<{ sessionId: string, ownedDraft: boolean } | null> => {
     const runtimeStore = useSessionRuntimeStore.getState()
     const explicitDraftSelection = runtimeStore.selections[DRAFT_RUNTIME_SELECTION_KEY]
     const submittedDraft = useUIStore.getState().newSessionDraft
@@ -587,10 +588,10 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       // A model picked in this draft runs on its own provider, whatever the
       // global default is, so that provider's credentials are the ones to check.
       // Without a pick the server keeps judging the global default.
-      const authStatus = explicitDraftSelection
+      const authStatus = chooseRuntime ? null : explicitDraftSelection
         ? await providersApi.authStatus(explicitDraftSelection.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID)
         : await providersApi.authStatus()
-      if (!authStatus.hasAuth) {
+      if (authStatus && !authStatus.hasAuth) {
         const providerName = resolveProviderName(
           explicitDraftSelection ? explicitDraftSelection.providerId : activeProviderId,
           providers,
@@ -640,7 +641,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           ? normalizeRuntimeSelection({ ...defaultActiveProviderSelection, effortLevel })
           : defaultActiveProviderSelection
       const claudeOAuthRuntimeSelection = !explicitDraftSelection &&
-        authStatus.source === 'claude-oauth' &&
+        authStatus?.source === 'claude-oauth' &&
         activeProviderId === null &&
         currentModel?.id
         ? {
@@ -661,7 +662,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       const sessionId = await createSession(
         workDir || undefined,
         {
-          ...(launchBranch
+          ...(!chooseRuntime && launchBranch
             ? { repository: { branch: launchBranch, worktree: useWorktree } }
             : {}),
           permissionMode: draftPermissionMode,
@@ -670,6 +671,13 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       )
       if (runtimeSelection) {
         runtimeStore.setSelection(sessionId, runtimeSelection)
+      }
+      if (chooseRuntime) {
+        const chat = useChatStore.getState()
+        chat.setComposerDraft(sessionId, draftComposerRef.current)
+        if (workDir) chat.setRepositoryLaunchDraft(sessionId, {
+          workDir, branch: launchBranch, branchAutomatic, useWorktree,
+        })
       }
       const ownedDraft = ownsDraft()
       if (ownedDraft) {
@@ -693,6 +701,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     activeProviderName,
     addToast,
     agentProfile,
+    branchAutomatic,
     createSession,
     currentModel?.id,
     currentModel?.name,
@@ -706,12 +715,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     workDir,
   ])
 
-  const materializeDraftSession = useCallback(() => {
+  const materializeDraftSession = useCallback((chooseRuntime = false) => {
     const revision = draftRevision ?? useUIStore.getState().newSessionDraft?.revision
     const cached = materializingRef.current
     if (cached && cached.revision === revision) return cached.promise
 
-    const promise = createDraftSession()
+    const promise = createDraftSession(chooseRuntime)
     const materialization = { revision, promise }
     materializingRef.current = materialization
     void promise.then((result) => {
@@ -726,9 +735,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     return promise
   }, [createDraftSession, draftRevision])
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (chooseRuntime = false) => {
     const text = input.trim()
-    if (!canSubmit || !visible) return
+    if (!visible || isSubmitting || runSubmittingRef.current || !repositoryLaunchReady || (!chooseRuntime && !canSubmit)) return
     draftActions.edited()
     if (isLean && isUnsupportedLeanSlashInput(text, [...allSlashCommands, ...slashCommands, ...getLocalizedFallbackCommands(t)], listedLeanNames)) {
       addToast({ type: 'info', message: t('agentProfile.draftCommandUnavailable') })
@@ -740,7 +749,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       return
     }
 
-    const slashUiAction = text.startsWith('/') ? resolveSlashUiAction(text.slice(1)) : null
+    const slashUiAction = !chooseRuntime && text.startsWith('/') ? resolveSlashUiAction(text.slice(1)) : null
     if (slashUiAction?.type === 'panel') {
       setLocalSlashPanel(slashUiAction.command as LocalSlashCommandName)
       setInput('')
@@ -778,7 +787,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     runSubmittingRef.current = true
     setMaterializationAttempt((attempt) => attempt + 1)
     try {
-      const materialized = await materializeDraftSession()
+      const materialized = await materializeDraftSession(chooseRuntime)
       if (!materialized) return
       const { sessionId, ownedDraft } = materialized
       if (ownedDraft) {
@@ -791,6 +800,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         useSessionStore.getState().setActiveSession(activeTab?.type === 'session' ? activeTab.sessionId : null)
       }
       connectToSession(sessionId)
+      if (chooseRuntime) return
       const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
         type: attachment.type,
         name: attachment.name,
@@ -1317,6 +1327,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       }`}
       >
         <div className={`flex w-full flex-col ${isMobileComposer ? 'max-w-none' : 'max-w-3xl'}`}>
+          {isDesktopRuntime() && !isLean && !hasExpertLaunch && !capabilityMenu.agentTeamArmed && (
+            <div className="mb-2 flex justify-center">
+              <Button type="button" variant="secondary" size="sm" data-testid="choose-session-runtime"
+                disabled={isSubmitting || !repositoryLaunchReady || dictationLive}
+                onClick={() => void handleSubmit(true)}>
+                {t('settings.runtime.native.choose')}
+              </Button>
+            </div>
+          )}
           <div
             ref={panelRef}
             data-testid="empty-session-composer-panel"
@@ -1522,6 +1541,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                       onWorkDirChange={handleWorkDirChange}
                       branch={selectedBranch}
                       onBranchChange={setSelectedBranch}
+                      onBranchAutomaticChange={setBranchAutomatic}
                       useWorktree={useWorktree}
                       onUseWorktreeChange={setUseWorktree}
                       onLaunchReadyChange={setRepositoryLaunchReady}
@@ -1558,7 +1578,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                     variant="accent"
                     size="base"
                     shape="circle"
-                    onClick={handleSubmit}
+                    onClick={() => void handleSubmit()}
                     disabled={!canSubmit}
                     aria-label={t('common.run')}
                     title={t('common.run')}

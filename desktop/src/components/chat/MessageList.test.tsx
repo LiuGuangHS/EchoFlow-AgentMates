@@ -382,6 +382,20 @@ describe('MessageList nested tool calls', () => {
     expect(screen.queryByRole('img')).toBeNull()
   })
 
+  it('reads a resumed native transcript without exposing CLI checkpoint or edit actions', () => {
+    const messages: UIMessage[] = [
+      { id: 'user', type: 'user_text', content: 'Saved prompt', transcriptMessageId: 'user', timestamp: 1 },
+      { id: 'answer', type: 'assistant_text', content: 'Saved reply', timestamp: 2 },
+    ]
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({
+      messages, historyStatus: 'ready', historyHydrated: true, nativeAgent: { state: 'resume' },
+    }) } })
+    render(<MessageList />)
+    expect(screen.getByText('Saved reply')).toBeTruthy()
+    expect(sessionsApi.getTurnCheckpoints).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: /Edit and resend|Branch|Undo this turn/ })).toBeNull()
+  })
+
   it('does not load checkpoints from stale cached rows before history hydration completes', async () => {
     const messages: UIMessage[] = [
       { id: 'cached-user', type: 'user_text', content: 'Cached prompt', timestamp: 1 },

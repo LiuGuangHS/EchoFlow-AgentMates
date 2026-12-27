@@ -23,9 +23,10 @@ import { closeSideChat, getSideChat, isSideChatId, runtimeSideChatsForParent } f
 import type { BrowserOptions } from './services/browserUseService.js'
 import { startBrowserHostChannel } from './services/browserHostChannel.js'
 import { browserWorkspacePath } from './api/sessionWorkspaceBrowser.js'
-import { consumeEngineTurn, handleWebSocket, observeRuntimeConfiguration, revokeSessionAdmissionsForMigration, drainSessionWritesForMigration, runtimePermissionMessage, runtimeRequestId, scheduleDisconnectedRuntimeApprovalCleanup, sendBrowserActivities, sendThemePreview, sendToSession, type SessionConnection, type WebSocketData } from './ws/handler.js'
+import { consumeEngineTurn, handleWebSocket, notifyNativeAgentExit, observeRuntimeConfiguration, revokeSessionAdmissionsForMigration, drainSessionWritesForMigration, runtimePermissionMessage, runtimeRequestId, scheduleDisconnectedRuntimeApprovalCleanup, sendBrowserActivities, sendThemePreview, sendToSession, type SessionConnection, type WebSocketData } from './ws/handler.js'
 import { createRuntimeHost, type RuntimeHost } from './runtime/controlPlane.js'
 import { createAntigravityDriver } from './runtime/dshDriver.js'
+import { registerNativeAgent } from './services/nativeAgentRuntime.js'
 import { emitRuntimeTurnEvent } from './services/sessionTurnEvents.js'
 import { createResumableSocketHandler, parseResumeRequest } from './ws/resumableStreams.js'
 import { P2PBroker, p2pStateDiagnostic } from './p2p/broker.js'
@@ -67,6 +68,7 @@ import {
   classifyH5Request,
   resolveTrustedRendererOrigin,
   isH5AccessControlPath,
+  isLoopbackHost,
   isLocalCredentialOnlyPath,
   requiresLocalAccessCredential,
   shouldBlockDisabledH5Access,
@@ -329,6 +331,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     },
   })
   let runtimeHost: RuntimeHost
+  let nativeAgentNode: WebSocketData['nativeAgentNode']
   const closeRuntimeChildren = async (id: string) => {
     await Promise.all(runtimeSideChatsForParent(id).map(closeSideChat))
   }
@@ -636,6 +639,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
               ...(h5Authorization ? { h5Authorization } : {}),
               powerActivityLeaseAuthorized,
               localRuntimeControl: powerActivityLeaseAuthorized && !h5Authorization,
+              ...(powerActivityLeaseAuthorized && !h5Authorization && clientAddress && isLoopbackHost(clientAddress) &&
+                { nativeAgentNode }),
               ...(replyOwner && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(replyOwner) ? { replyOwner } : {}),
               sdkToken: null,
               serverPort,
@@ -878,6 +883,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     const disposeCollaboration = configureSessionCollaborationHost(localConnectHost, server.port)
     const disposeScheduledTaskHost = configureScheduledTaskHost(localConnectHost, server.port)
     browserSessions.protectPort(server.port)
+    const providers = new ProviderService()
     const browserChannel = startBrowserHostChannel()
     browserSessions.signal.addEventListener('abort', browserChannel.dispose, { once: true })
     runtimeHost = createRuntimeHost({
@@ -899,8 +905,12 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
           await releaseWorkspace?.()
         }
       },
-      prepareSession: (installation, request) => prepareRuntimeBinding(sessionService, installation, request,
-        antigravityInstallation(runtimeHost).accountFingerprint),
+      async prepareSession(installation, request) {
+        const expected = installation.driverId === 'dsh-native'
+          ? request.model && await providers.nativeModelFingerprint(request.model.provider, request.model.model)
+          : antigravityInstallation(runtimeHost).accountFingerprint
+        return prepareRuntimeBinding(sessionService, installation, request, expected)
+      },
       onApprovalRetired(sessionId, turnId, requestId) {
         sendToSession(sessionId, { type: 'permission_resolved', requestId: runtimeRequestId(turnId, requestId), permissionType: 'tool' })
       },
@@ -916,6 +926,11 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
         if (event.kind === 'approval.requested') scheduleDisconnectedRuntimeApprovalCleanup(event.sessionId, runtimeHost)
       },
     })
+    let probe: Promise<string | undefined> | undefined
+    nativeAgentNode = () => {
+      probe ??= registerNativeAgent(runtimeHost, providers, notifyNativeAgentExit).catch(() => undefined)
+      return probe
+    }
     runtimeHost.registerDriver(createAntigravityDriver({ acpFlag: () => antigravityInstallation(runtimeHost).acpFlag }))
     runtimeControls.set(runtimeHost, listenAntigravityRuntime(runtimeHost, id => {
       if (!runtimeHost.hasSession(id) && !isSideChatId(id)) {

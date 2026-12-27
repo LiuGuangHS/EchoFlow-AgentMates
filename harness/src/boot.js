@@ -32,6 +32,14 @@ const NATIVE_DISABLED_PLUGIN_IDS = [
   'tool-todo', 'tool-goal', 'tool-web', 'tool-result-pruner',
 ]
 
+// The worker provisions its single adapter in memory after the IPC handshake.
+const WORKER_DISABLED_PLUGIN_IDS = [
+  ...NATIVE_DISABLED_PLUGIN_IDS,
+  'llm-pi-ai', 'credentials', 'authorization', 'config-editor', 'settings',
+  'session-title-llm', 'llm-retry', 'compaction-basic', 'image-offload',
+  'agent-instructions', 'skill-filesystem', 'shell-env',
+]
+
 function assertPluginsDisabled(entries, pluginIds) {
   const required = new Set(pluginIds)
   const enabled = entries.filter(entry => required.has(entry.id) && entry.disabled !== true)
@@ -42,7 +50,7 @@ function assertPluginsDisabled(entries, pluginIds) {
 
 function assertPluginsAbsent(entries, pluginIds) {
   const forbidden = new Set(pluginIds)
-  const present = entries.filter(entry => forbidden.has(entry.id))
+  const present = entries.filter(entry => forbidden.has(entry.id) || forbidden.has(entry.name))
   if (present.length > 0) {
     throw new Error(`echoflow-agent: forbidden plugins are configured: ${present.map(entry => entry.id).join(', ')}`)
   }
@@ -156,6 +164,7 @@ export async function bootEchoFlowAgent(options = {}) {
  * Home patches and overlays may configure providers, but cannot re-enable the
  * disabled product surfaces.
  * @param {object} [options]
+ * @param {boolean} [options.restricted] - worker mode excludes all user layers and model adapters.
  * @param {string} [options.harnessRoot]
  * @param {string} [options.home]
  * @param {string | null} [options.homePatchPath]
@@ -165,14 +174,19 @@ export async function bootEchoFlowAgent(options = {}) {
 export async function bootEchoFlowNativeAgent(options = {}) {
   const harnessRoot = options.harnessRoot ?? HARNESS_ROOT
   const home = options.home ?? resolveDshHome()
+  const restricted = options.restricted === true
   const booted = await bootEchoFlowAgent({
     ...options,
     home,
     profileDir: join(harnessRoot, 'profile', 'native'),
     installAnchor: join(harnessRoot, 'node_modules', '@deepseek-ai', 'dsh-base', 'package.json'),
-    homePatchPath: options.homePatchPath,
-    hardDisablePlugins: NATIVE_DISABLED_PLUGIN_IDS,
-    forbiddenPlugins: ['acp'],
+    homePatchPath: restricted ? null : options.homePatchPath,
+    overlayPaths: restricted ? [] : options.overlayPaths,
+    hardDisablePlugins: restricted ? WORKER_DISABLED_PLUGIN_IDS : NATIVE_DISABLED_PLUGIN_IDS,
+    forbiddenPlugins: restricted ? [
+      'acp', 'web-server', 'session-controller', 'echoflow-host-webserver', 'echoflow-session-controller',
+      '@deepseek-ai/dsh-acp', '@deepseek-ai/dsh-host-webserver', '@deepseek-ai/dsh-api-session-controller',
+    ] : ['acp'],
     prepare: undefined,
   })
 

@@ -13,7 +13,9 @@ const service = new SideQuestionService({
 export const hasSideQuestionPowerActivity = () => service.hasPendingWork()
 
 export async function handleSideQuestionRoute(req: Request, url: URL, sessionId: string, questionId?: string): Promise<Response> {
-  if ((await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') throw ApiError.conflict('Side questions are unavailable in lean sessions')
+  const launch = await sessionService.getSessionLaunchInfo(sessionId)
+  if (launch?.agentProfile === 'lean') throw ApiError.conflict('Side questions are unavailable in lean sessions')
+  if (launch?.executionBinding?.driverId === 'dsh-native') throw ApiError.conflict('Side questions are unavailable for this runtime')
   // Same persisted-session lookup as the surrounding session API. New empty
   // sessions cannot be prewarmed by /btw to accidentally begin a main turn.
   if (!conversationService.hasSession(sessionId)) {

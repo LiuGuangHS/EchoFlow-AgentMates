@@ -10,8 +10,8 @@ export function userMessageFrame(content: string, attachments?: AttachmentRef[],
 }
 
 // Count the actual UTF-8 frame, including JSON escapes, references and base64.
-export function checkUserMessageBudget(frame: UserFrame): boolean {
-  const limit = isPublicAccessRuntime() ? 1 : 16
+export function checkUserMessageBudget(frame: UserFrame, maxMiB = 16): boolean {
+  const limit = isPublicAccessRuntime() ? 1 : maxMiB
   const bytes = limit * 1024 * 1024
   if (frame.content.length <= bytes && new TextEncoder().encode(JSON.stringify(frame)).byteLength <= bytes) return true
   useUIStore.getState().addToast({ type: 'error', message: t('chat.messageTooLarge', { limit }) })

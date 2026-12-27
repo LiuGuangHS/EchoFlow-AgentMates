@@ -9,6 +9,9 @@ import { runtimeIncomplete, runtimeTurnOutput } from '../services/runtimeTurnOut
 import { cancelRuntimeSuggestion, suggestRuntimePrompt } from '../services/runtimePromptAssist.js'
 
 import { antigravityInstallation } from '../services/antigravityLifecycle.js'
+import { startNativeAgent } from '../services/nativeAgentRuntime.js'
+import { nativeHistory, terminalDelivery, type NativeDelivery } from '../services/nativeDelivery.js'
+import { nativeMessageBytes } from '../runtime/dshNativeDriver.js'
 
 import { startRuntimeFileHistory } from '../services/runtimeFileHistory.js'
 
@@ -18,7 +21,7 @@ import { migrationMaintenance } from '../migrationMaintenance.js'
 
 import type { ServerWebSocket } from 'bun'
 
-import { persistRuntimeConfiguration, startAntigravitySession } from '../services/sessionExecutionBinding.js'
+import { isRuntimeIdentifier, persistRuntimeConfiguration, startAntigravitySession } from '../services/sessionExecutionBinding.js'
 
 import { isAbsolute } from 'node:path'
 
@@ -36,7 +39,7 @@ import { admitSessionUserTurn, emitSessionTurnEvent, runtimeTurnMessage } from '
 
 import type { RuntimeHost } from '../runtime/controlPlane.js'
 
-import { RuntimeConfigurationUnknownError, type RuntimeConfigKey, type RuntimeEvent, type RuntimeSession } from '../runtime/contract.js'
+import { NativeHistoryMismatchError, RuntimeConfigurationUnknownError, type RuntimeConfigKey, type RuntimeEvent, type RuntimeSession } from '../runtime/contract.js'
 
 import type { BrowserSessions } from '../services/browserSessions.js'
 
@@ -88,6 +91,7 @@ import { computerUseApprovalService } from '../services/computerUseApprovalServi
 
 import {
   sessionService,
+  type SessionLaunchInfo,
 } from '../services/sessionService.js'
 
 import { SettingsService } from '../services/settingsService.js'
@@ -345,6 +349,7 @@ const deferredCliRuntimeRestarts = new Map<string, { runtimeId: ClaudeCodeRuntim
 const rejectedCliRuntimeConfigs = new Map<string, string>()
 
 const ANTIGRAVITY_OPEN_FAILED = 'Antigravity could not open the selected session.'
+const NATIVE_OPEN_FAILED = 'EchoFlow Agent could not open the selected session.'
 
 const deferredPermissionModes = new Map<string, PermissionMode>()
 
@@ -935,6 +940,9 @@ export type WebSocketData = {
   localTools?: AntigravityLocalTools
   runtimeHost?: RuntimeHost
   localRuntimeControl?: boolean
+  /** Only authenticated loopback desktop connections may start or control the native worker. */
+  nativeAgentNode?: () => Promise<string | undefined>
+  nativeSelectionFailed?: boolean
   /** Set by the paired-device listener after authentication. */
   remoteDeviceId?: string
   sessionId: string
@@ -976,6 +984,31 @@ const clientOutputCallbacks = new Map<
 const taskNotificationPersistence = new Map<string, Map<string, Promise<void>>>()
 
 const sessionTranscriptEpochs = new Map<string, number>()
+
+function validNativeUuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value)
+}
+
+async function reportNativeDelivery(ws: SessionConnection, messageUuid: string, beforeDispatch = false) {
+  const { sessionId } = ws.data
+  if (!ws.data.nativeAgentNode || !validNativeUuid(messageUuid) || isSideChatId(sessionId)) {
+    sendError(ws, 'Invalid native delivery request.', 'SESSION_ENGINE_UNAVAILABLE')
+    return
+  }
+  let state: NativeDelivery['state'] = 'unknown'
+  try {
+    const receipt = await sessionService.getNativeDelivery(sessionId, messageUuid)
+    // The reservation precedes the write. Only report it as unsent once its owner has exited.
+    if (receipt && receipt.state !== 'not_sent') {
+      sendMessage(ws, { type: 'native_delivery', ...receipt })
+      return
+    }
+    if ((receipt || beforeDispatch) && activeUserTurns.get(sessionId)?.expectedReplayUuid !== messageUuid) state = 'not_sent'
+  } catch {
+    // A torn, removed or replaced transcript cannot attest to the absence of a dispatch.
+  }
+  sendMessage(ws, { type: 'native_delivery', messageUuid, state })
+}
 
 export const handleWebSocket = {
   // SDK user-message replay retains original images even when the provider
@@ -1121,9 +1154,34 @@ export const handleWebSocket = {
       }
 
       switch (message.type) {
+        case 'get_native_delivery':
+          void migrationMaintenance.track(reportNativeDelivery(ws, message.messageUuid))
+          break
+
         case 'user_message': {
           const { sessionId, runtimeHost } = ws.data
+          const id = message.nativeMessageUuid
+          if (id !== undefined && (!validNativeUuid(id) || !ws.data.nativeAgentNode ||
+              typeof message.content !== 'string' || message.content.trimStart().startsWith('/') || message.guideId !== undefined ||
+              message.sessionReferences?.length || message.attachments?.length || message.ultracode)) {
+            releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+            sendError(ws, 'Invalid native text message.', 'USER_TURN_FAILED')
+            if (validNativeUuid(id) && ws.data.nativeAgentNode) void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+            sendMessage(ws, { type: 'status', state: 'idle' })
+            break
+          }
+          if (!ws.data.nativeAgentNode && runtimeHost?.driverOf(sessionId) === 'dsh-native') {
+            releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+            sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+            sendMessage(ws, { type: 'status', state: 'idle' })
+            break
+          }
           const running = activeUserTurns.get(sessionId)
+          if (id && running) {
+            releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+            void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+            break
+          }
           const engine = engineOutputs.get(sessionId)
           if (message.guideId !== undefined || (runtimeHost?.hasSession(sessionId) &&
               (running || engine?.blocked || runtimeHost.pendingApprovals(sessionId).length) && message.content.trim() !== '/clear')) {
@@ -1131,7 +1189,7 @@ export const handleWebSocket = {
             void migrationMaintenance.track(handleRuntimeGuide(ws, message, running))
             break
           }
-          const activeTurn: ActiveUserTurnState = { messageSent: false }
+          const activeTurn: ActiveUserTurnState = { messageSent: false, expectedReplayUuid: id }
           const powerLeaseId = message.powerActivityLeaseId
           migrationMaintenance.track(handleUserMessage(ws, message, activeTurn)).catch((err) => {
             const sessionId = ws.data.sessionId
@@ -1164,7 +1222,10 @@ export const handleWebSocket = {
               })
               sendMessage(ws, { type: 'status', state: 'idle' })
             }
-          }).finally(() => releaseAcceptedPowerLease(ws, powerLeaseId))
+          }).finally(() => {
+            releaseAcceptedPowerLease(ws, powerLeaseId)
+            if (id && !activeTurn.messageSent) void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+          })
           break
         }
 
@@ -1181,11 +1242,15 @@ export const handleWebSocket = {
           break
 
         case 'set_permission_mode':
-          void migrationMaintenance.track(handleSetPermissionMode(ws, message))
+          void migrationMaintenance.track(handleSetPermissionMode(ws, message)).catch(() => {
+            sendError(ws, 'Unable to apply the session permission mode.', 'PERMISSION_MODE_INVALID')
+          })
           break
 
         case 'set_runtime_config':
-          void migrationMaintenance.track(handleSetRuntimeConfig(ws, message))
+          void migrationMaintenance.track(handleSetRuntimeConfig(ws, message)).catch(() => {
+            sendError(ws, 'Unable to apply the session runtime settings.', 'RUNTIME_CONFIG_INVALID')
+          })
           break
 
         case 'set_cli_runtime':
@@ -1198,6 +1263,10 @@ export const handleWebSocket = {
 
         case 'open_antigravity':
           void migrationMaintenance.track(openAntigravitySession(ws, message))
+          break
+
+        case 'open_native_agent':
+          void migrationMaintenance.track(openNativeAgent(ws, message))
           break
 
         case 'prewarm_session':
@@ -1219,6 +1288,10 @@ export const handleWebSocket = {
           break
 
         case 'stop_generation':
+          if (!ws.data.nativeAgentNode && ws.data.runtimeHost?.driverOf(ws.data.sessionId) === 'dsh-native') {
+            sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+            break
+          }
           handleStopGeneration(ws, { reapBackgroundTasks: true })
           break
 
@@ -1430,8 +1503,9 @@ async function runBoundRuntimeTurn(
   message: Extract<ClientMessage, { type: 'user_message' }>,
   historyText: string,
   workDir: string,
-  { browserSessions: browsers, localTools }: WebSocketData,
+  ws: SessionConnection,
 ) {
+  const { browserSessions: browsers, localTools } = ws.data
   const owner = host.getSession(sessionId)
   turn.runtimeHost = host
   cancelRuntimeSuggestion(host, sessionId)
@@ -1445,12 +1519,15 @@ async function runBoundRuntimeTurn(
     await background.finished
     if (!canSubmit()) return
   }
-  const controller = localTools ? new AbortController() : undefined
+  const native = host.driverOf(sessionId) === 'dsh-native'
+  const controller = !native && localTools ? new AbortController() : undefined
   turn.localController = controller
-  const { prompt, content } = await prepareRuntimeInput(sessionId, owner, message, historyText, localTools, controller?.signal)
+  const { prompt, content } = native
+    ? { prompt: { text: message.content }, content: undefined }
+    : await prepareRuntimeInput(sessionId, owner, message, historyText, localTools, controller?.signal)
   if (!current()) return
   if (!isCurrentRuntime(host, sessionId, owner)) throw ApiError.conflict('Runtime changed during input preparation')
-  const history = !isSideChatId(sessionId) && sessionService.shouldPersistSession()
+  const history = !native && !isSideChatId(sessionId) && sessionService.shouldPersistSession()
     ? await startRuntimeFileHistory(sessionId, workDir, uuid) : undefined
   const binding = (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding
   const isAgyCompact = binding?.engineId === 'antigravity' && /^\/compact(?:\s+|$)/i.test(message.content.trim())
@@ -1468,24 +1545,35 @@ async function runBoundRuntimeTurn(
     frame => sendToSession(sessionId, frame), canWrite, uuid)
   let completed = false
   let reply = ''
+  let outcome: 'completed' | 'cancelled' | 'error' | undefined
+  let inputRecorded = false
+  let settled = false
   try {
     if (!canSubmit()) return
+    if (native) {
+      await sessionService.appendRuntimeMessage(sessionId, owner, {
+        delivery: { messageUuid: uuid, state: 'prepared' },
+      }, canSubmit)
+      if (!canSubmit()) return
+    }
     const inherited = isAgyCompact ? undefined : await sessionService.appendRuntimeMessage(sessionId, owner, {
       text: historyText, uuid, content,
     }, canSubmit)
+    inputRecorded = native
     if (!canSubmit()) return
-    const browserTurn = browsers?.begin(sessionId, owner, uuid)
+    const browserTurn = native ? undefined : browsers?.begin(sessionId, owner, uuid)
     const localTurn = controller && localTools?.begin(sessionId, owner, uuid, controller.signal, message.sessionReferences)
     try {
       const events = host.send(sessionId, {
         ...prompt,
+        ...(native && { messageUuid: uuid }),
         text: inherited ? withRuntimeHistory(prompt.text, inherited, isSideChatId(sessionId)) : prompt.text,
         ...(history && { beforeTool: history.beforeTool }),
         ...(localTurn && { resolveLocalTool: localTurn.resolveTool }),
       })
       localTurn?.activate()
       const guides = new Map<string, { message: RuntimeInputMessage; content: string | Record<string, unknown>[] }>()
-      turn.steer = async (guide, text) => {
+      if (!native) turn.steer = async (guide, text) => {
         if (!canSubmit() || !turn.steer || host.pendingApprovals(sessionId).length) throw ApiError.conflict('Runtime is busy')
         const input = await prepareRuntimeInput(sessionId, owner, guide, text, localTools, controller?.signal)
         if (!canSubmit() || !turn.steer) throw ApiError.conflict('Runtime changed')
@@ -1503,6 +1591,18 @@ async function runBoundRuntimeTurn(
       }
       for await (const event of events) {
         if (!ownsTurn()) break
+        if (native && (event.kind === 'diagnostic' || event.kind === 'turn.completed')) {
+          const proof = event.native as { messageUuid?: string; consumed?: boolean; flushed?: boolean } | undefined
+          if (proof?.messageUuid === uuid) {
+            if (event.kind === 'diagnostic' && (event.code === 'dsh.input.accepted' || event.code === 'dsh.input.consumed')) {
+              const state = event.code === 'dsh.input.accepted' ? 'accepted' : 'consumed'
+              await sessionService.appendRuntimeMessage(sessionId, owner, { delivery: { messageUuid: uuid, state } }, canWrite)
+              sendMessage(ws, { type: 'native_delivery', messageUuid: uuid, state })
+            } else if (event.kind === 'turn.completed' && proof.consumed && proof.flushed) {
+              outcome = event.reason === 'end_turn' ? 'completed' : event.reason === 'cancelled' ? 'cancelled' : 'error'
+            }
+          }
+        }
         if (event.kind === 'input.steered') {
           const guide = guides.get(event.messageUuid)
           if (!guide) continue
@@ -1532,6 +1632,11 @@ async function runBoundRuntimeTurn(
     }
     const snapshot = output.hasFileOperations ? await history?.finish() : undefined
     const saved = await output.finish(Boolean(turn.cancelled), isAgyCompact ? undefined : snapshot)
+    if (native) {
+      if (!saved.saved || !outcome || (outcome === 'completed' && !saved.completed)) return
+      await sessionService.appendRuntimeMessage(sessionId, owner, { delivery: { messageUuid: uuid, state: outcome } }, canWrite)
+      settled = true
+    }
     keepFiles = Boolean(saved.saved && snapshot)
     if (current()) await publishRuntimeTitle(host, sessionId, owner, saved.title)
     completed = saved.completed
@@ -1554,9 +1659,16 @@ async function runBoundRuntimeTurn(
       else sendToSession(sessionId, output.error)
     }
     const notifyIdle = ownsTurn() && (!turn.cancelled || sessionStopRequested.has(sessionId))
+    if (native && turn.messageSent && ownsTurn()) {
+      sendMessage(ws, { type: 'native_delivery', messageUuid: uuid, state: settled && outcome ? outcome : 'unknown' })
+    }
+    if (inputRecorded && !settled && !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
+      await host.closeSession(sessionId, true).catch(() => {})
+      void notifyNativeAgentExit(sessionId)
+    }
     releaseUserTurnWithoutResult(sessionId, turn)
     if (notifyIdle) sendToSession(sessionId, { type: 'status', state: 'idle' })
-    if (notifyIdle && completed && !turn.cancelled && !isSideChatId(sessionId)) {
+    if (!native && notifyIdle && completed && !turn.cancelled && !isSideChatId(sessionId)) {
       void suggestAfterRuntimeTurn(host, sessionId, owner).catch(() => {})
     }
   }
@@ -1653,8 +1765,34 @@ async function handleUserMessage(
       if (delivery.scheduledTask) emitSessionTurnEvent({ type: 'user-input', sessionId })
     }
     const host = ws.data.runtimeHost
+    const binding = !conversationService.hasSession(sessionId)
+      ? (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding : undefined
+    if (message.nativeMessageUuid || binding?.driverId === 'dsh-native' || host?.driverOf(sessionId) === 'dsh-native') {
+      if (binding?.driverId !== 'dsh-native' || host?.driverOf(sessionId) !== 'dsh-native' || !ws.data.nativeAgentNode) {
+        throw ApiError.conflict('Resume EchoFlow Agent on the desktop before sending a message')
+      }
+      if (delivery || desktopSlashCommand || message.ultracode || message.attachments?.length ||
+          message.sessionReferences?.length || !message.content.trim()) {
+        throw ApiError.conflict('EchoFlow Agent currently accepts plain text only')
+      }
+      if (Buffer.byteLength(JSON.stringify({ type: 'user_message', content: message.content, nativeMessageUuid: message.nativeMessageUuid })) > nativeMessageBytes) {
+        throw ApiError.badRequest('EchoFlow Agent messages must fit in 4 MiB')
+      }
+      const owner = host.getSession(sessionId)
+      if (message.nativeMessageUuid && await sessionService.getNativeDelivery(sessionId, message.nativeMessageUuid)) {
+        if (activeUserTurns.get(sessionId) !== activeTurn) return
+        mobileActivityClock.finish(sessionId)
+        releaseUserTurnWithoutResult(sessionId, activeTurn)
+        sendMessage(ws, { type: 'status', state: 'idle' })
+        return
+      }
+      if (!binding.providerId || !binding.modelId ||
+          binding.accountFingerprint !== await providerService.nativeModelFingerprint(binding.providerId, binding.modelId)) {
+        throw ApiError.conflict('Restore the selected model provider before sending a message')
+      }
+      if (!isCurrentRuntime(host, sessionId, owner)) throw ApiError.conflict('EchoFlow Agent disconnected')
+    }
     if (host?.hasSession(sessionId)) {
-      const binding = (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding
       const isAgyCompact = binding?.engineId === 'antigravity' && desktopSlashCommand?.commandName === 'compact' &&
         /^\/compact(?:\s+|$)/i.test(message.content.trim())
       const commandAllowed = isAgyCompact || !desktopSlashCommand ||
@@ -1669,7 +1807,7 @@ async function handleUserMessage(
       if (!workDir) throw ApiError.conflict('Runtime workspace is unavailable')
       await withRuntimeCheckout(workDir, async () => {
         if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
-        await runBoundRuntimeTurn(host, sessionId, activeTurn, message, content, workDir, ws.data)
+        await runBoundRuntimeTurn(host, sessionId, activeTurn, message, content, workDir, ws)
       })
       return
     }
@@ -2368,6 +2506,14 @@ async function performDesktopClearCommand(
   replyAnchor?: string | null,
 ) {
   const { sessionId } = ws.data
+  const native = ws.data.runtimeHost?.driverOf(sessionId) === 'dsh-native'
+  if (!ws.data.nativeAgentNode && (native ||
+      (!conversationService.hasSession(sessionId) &&
+        (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'dsh-native'))) {
+    sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+    sendMessage(ws, { type: 'status', state: 'idle' })
+    return
+  }
 
   const workDir = conversationService.getSessionWorkDir(sessionId)
   const permissionMode = conversationService.hasSession(sessionId)
@@ -2407,7 +2553,7 @@ async function performDesktopClearCommand(
     if (runtime) await host?.closeSession(sessionId, true)
     await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
     ws.data.browserSessions?.forget(sessionId)
-    if (runtime) sendToSession(sessionId, { type: 'antigravity_session', state: 'resume', modelId: runtime.modelId })
+    if (runtime) sendToSession(sessionId, { type: native ? 'native_agent_session' : 'antigravity_session', state: 'resume', modelId: runtime.modelId })
   } catch (err) {
     sessionClearInProgress.delete(sessionId)
     resumeAgentFinalizationAfterFailedClear(sessionId, agentTasks)
@@ -2472,7 +2618,8 @@ async function handlePrewarmSession(ws: SessionConnection) {
     return
   }
 
-  if (launchInfo?.executionBinding?.driverId === 'antigravity-acp' || runtimeTransitionPromises.has(sessionId)) return
+  if ((launchInfo?.executionBinding && launchInfo.executionBinding.driverId !== 'legacy-echoflow-runtime') ||
+      runtimeTransitionPromises.has(sessionId) || rejectedCliRuntimeConfigs.has(sessionId)) return
   if (launchInfo?.repository) {
     console.log(`[WS] Skipping prewarm for pending repository launch session ${sessionId}`)
     return
@@ -2566,12 +2713,37 @@ function syncPermissionRequests(ws: SessionConnection): void {
   })
 }
 
-async function syncCliRuntime(ws: SessionConnection): Promise<void> {
+export async function notifyNativeAgentExit(sessionId: string) {
+  if (sessionClearInProgress.has(sessionId)) return
+  // An authorization change can close the worker while configuration is queued.
+  while (runtimeTransitionPromises.has(sessionId)) {
+    await runtimeTransitionPromises.get(sessionId)?.catch(() => {})
+  }
+  for (const client of activeSessions.get(sessionId) ?? []) {
+    if (client.data.nativeAgentNode) void syncCliRuntime(client, true)
+  }
+}
+
+async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promise<void> {
   const { sessionId } = ws.data
   try {
     const launchInfo = conversationService.hasSession(sessionId)
       ? null : await sessionService.getSessionLaunchInfo(sessionId)
     if (!activeSessions.get(sessionId)?.has(ws)) return
+    const binding = launchInfo?.executionBinding
+    if (nativeExit && (binding?.driverId !== 'dsh-native' || ws.data.runtimeHost?.hasSession(sessionId) ||
+        sessionClearInProgress.has(sessionId) || ws.data.nativeSelectionFailed)) return
+    if (binding?.driverId === 'dsh-native') {
+      sendMessage(ws, {
+        type: 'native_agent_session', state: ws.data.runtimeHost?.hasSession(sessionId) ? 'active' : 'resume',
+        providerId: binding.providerId, modelId: binding.modelId, workDir: binding.cwd,
+      })
+      return
+    }
+    if (rejectedCliRuntimeConfigs.get(sessionId) === NATIVE_OPEN_FAILED) {
+      sendMessage(ws, { type: 'native_agent_session', state: 'failed', repositoryLaunch: true })
+      return
+    }
     // The send gate belongs to the session, so every window must see the same failure.
     if (rejectedCliRuntimeConfigs.get(sessionId) === ANTIGRAVITY_OPEN_FAILED) {
       sendMessage(ws, { type: 'antigravity_session', state: 'failed', repositoryLaunch: true })
@@ -2595,7 +2767,6 @@ async function syncCliRuntime(ws: SessionConnection): Promise<void> {
       }
     }
     if (!launchInfo || ws.data.clientKind === 'pet') return
-    const binding = launchInfo.executionBinding
     if (binding?.driverId === 'antigravity-acp') {
       const active = ws.data.runtimeHost?.hasSession(sessionId) ? ws.data.runtimeHost.getSession(sessionId) : undefined
       sendMessage(ws, {
@@ -2604,9 +2775,16 @@ async function syncCliRuntime(ws: SessionConnection): Promise<void> {
         ...(ws.data.localRuntimeControl && { workDir: binding.cwd }),
         image: active?.capabilities.prompt.image.state === 'native', snapshot: active?.snapshot,
       })
-    } else if (ws.data.localRuntimeControl && antigravityInstallation(ws.data.runtimeHost).executablePath && !cliRuntimeId && !binding && !launchInfo.transcriptMessageCount &&
+    } else if (ws.data.localRuntimeControl && !cliRuntimeId && !binding && !launchInfo.transcriptMessageCount &&
         !isSideChatId(sessionId) && !activeUserTurns.has(sessionId)) {
-      sendMessage(ws, { type: 'antigravity_session', state: 'available', repositoryLaunch: true })
+      if (antigravityInstallation(ws.data.runtimeHost).executablePath) {
+        sendMessage(ws, { type: 'antigravity_session', state: 'available', repositoryLaunch: true })
+      }
+      if (await ws.data.nativeAgentNode?.() && activeSessions.get(sessionId)?.has(ws) &&
+          !runtimeTransitionPromises.has(sessionId) && !ws.data.runtimeHost?.hasSession(sessionId) &&
+          !activeUserTurns.has(sessionId) && !conversationService.hasSession(sessionId)) {
+        sendMessage(ws, { type: 'native_agent_session', state: 'available', repositoryLaunch: true })
+      }
     }
   } catch {
     // An unreadable transcript must not prevent reconnecting.
@@ -3029,7 +3207,13 @@ async function handleSetPermissionMode(
   // Cold sessions must participate in the same transition queue: a following
   // turn or prewarm must not start with stale metadata while this write waits.
   await enqueueRuntimeTransition(sessionId, async () => {
-    if (message.mode === 'plan' && (await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') {
+    const launch = !conversationService.hasSession(sessionId) || message.mode === 'plan'
+      ? await sessionService.getSessionLaunchInfo(sessionId) : null
+    if (launch?.executionBinding?.driverId === 'dsh-native') {
+      sendError(ws, 'This runtime does not support permission changes.', 'PERMISSION_MODE_INVALID')
+      return
+    }
+    if (message.mode === 'plan' && launch?.agentProfile === 'lean') {
       sendMessage(ws, { type: 'error', message: 'Plan mode is unavailable in lean sessions. Choose another permission mode.', code: 'LEAN_CAPABILITY_UNAVAILABLE' })
       return
     }
@@ -3050,7 +3234,7 @@ async function handleSetPermissionMode(
       return
     }
     if (!conversationService.hasSession(sessionId)) {
-      if ((await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'antigravity-acp') {
+      if (launch?.executionBinding?.driverId === 'antigravity-acp') {
         sendMessage(ws, { type: 'antigravity_session', state: 'resume', configStatus: 'failed' })
         return
       }
@@ -3264,7 +3448,7 @@ export function observeRuntimeConfiguration(host: RuntimeHost, sessionId: string
 function handleAntigravityConfig(ws: SessionConnection, change: AntigravityChange) {
   const { sessionId, runtimeHost: host, localRuntimeControl } = ws.data
   return enqueueRuntimeTransition(sessionId, async () => {
-    if (!host?.hasSession(sessionId)) {
+    if (!host?.hasSession(sessionId) || host.driverOf(sessionId) === 'dsh-native') {
       await syncCliRuntime(ws)
       return
     }
@@ -3318,6 +3502,91 @@ function flushAntigravityConfig(host: RuntimeHost, sessionId: string) {
   }))
 }
 
+async function prepareBoundWorkspace(
+  sessionId: string, info: SessionLaunchInfo, repository?: { branch?: string; worktree: boolean },
+) {
+  const startup = sessionStartupPromises.get(sessionId)
+  if (startup) await startup.catch(() => {})
+  if (conversationService.hasSession(sessionId)) {
+    if (!prewarmedSessions.has(sessionId) && !prewarmPendingSessions.has(sessionId)) throw ApiError.conflict('CLI already started')
+    await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+    clearPrewarmState(sessionId)
+  }
+  if (info.executionBinding) {
+    await verifyRuntimeWorkspace(sessionId, info)
+  } else if (info.repository || repository !== undefined) {
+    const workspace = await prepareRuntimeWorkspace(sessionId, info, repository)
+    await sessionService.appendSessionMetadata(sessionId, workspace, info)
+    return workspace.workDir
+  }
+  return info.workDir
+}
+
+async function openNativeAgent(ws: SessionConnection, request: Extract<ClientMessage, { type: 'open_native_agent' }>) {
+  const { sessionId, runtimeHost: host, localRuntimeControl, nativeAgentNode } = ws.data
+  if (!localRuntimeControl || !nativeAgentNode || !host || isSideChatId(sessionId)) {
+    sendError(ws, 'Select EchoFlow Agent on the desktop host.', 'SESSION_ENGINE_UNAVAILABLE')
+    return
+  }
+  const busy = activeUserTurns.has(sessionId)
+  await enqueueRuntimeTransition(sessionId, async () => {
+    let reason: Extract<ServerMessage, { type: 'native_agent_session' }>['reason'] = 'unavailable'
+    let unbound = false
+    try {
+      const executable = await nativeAgentNode()
+      if (!executable) throw ApiError.conflict('Native worker unavailable')
+      reason = 'binding'
+      const info = await sessionService.getSessionLaunchInfo(sessionId)
+      const binding = info?.executionBinding
+      unbound = Boolean(info && !binding && !info.cliRuntimeId && !info.transcriptMessageCount)
+      if (!info || busy || (!unbound && binding?.driverId !== 'dsh-native') ||
+          (binding && (request.repository !== undefined ||
+            (request.providerId !== undefined && request.providerId !== binding.providerId) ||
+            (request.modelId !== undefined && request.modelId !== binding.modelId)))) {
+        throw ApiError.conflict('Session already belongs to another runtime or model')
+      }
+      reason = 'provider'
+      const providerId = binding?.providerId ?? request.providerId
+      const modelId = binding?.modelId ?? request.modelId
+      if (!isRuntimeIdentifier(providerId) || !isRuntimeIdentifier(modelId)) {
+        throw ApiError.badRequest('Select a provider and model')
+      }
+      const fingerprint = await providerService.nativeModelFingerprint(providerId, modelId)
+      if (binding && binding.accountFingerprint !== fingerprint) throw ApiError.conflict('Model authorization changed')
+      reason = 'binding'
+      let workDir = info.workDir
+      let recovered: RuntimeSession['nativeRecovery']
+      if (host.hasSession(sessionId)) {
+        if (!binding || host.driverOf(sessionId) !== 'dsh-native' ||
+            host.getSession(sessionId).nativeSessionId !== binding.nativeSessionId) throw ApiError.conflict('Binding changed')
+      } else {
+        workDir = await prepareBoundWorkspace(sessionId, info, request.repository)
+        reason = 'startup'
+        const session = await startNativeAgent(host, executable, sessionId, workDir, { provider: providerId, model: modelId }, info)
+        if (session.nativeRecovery && !terminalDelivery(info[nativeHistory]?.last?.state ?? 'unknown')) {
+          recovered = session.nativeRecovery
+        }
+      }
+      rejectedCliRuntimeConfigs.delete(sessionId)
+      rejectedRuntimeConfigs.delete(sessionId)
+      ws.data.nativeSelectionFailed = false
+      sendToSession(sessionId, { type: 'native_agent_session', state: 'active', providerId, modelId, workDir })
+      if (recovered) sendToSession(sessionId, {
+        type: 'native_delivery', messageUuid: recovered.messageUuid, state: recovered.outcome, recovered: true,
+      })
+    } catch (error) {
+      if (error instanceof NativeHistoryMismatchError) reason = 'history'
+      // An obsolete window must never redirect its draft to the winning window's model.
+      ws.data.nativeSelectionFailed = true
+      const failed = { type: 'native_agent_session', state: 'failed', reason, repositoryLaunch: true } as const
+      if (unbound && !host.hasSession(sessionId)) {
+        rejectedCliRuntimeConfigs.set(sessionId, NATIVE_OPEN_FAILED)
+        sendToSession(sessionId, failed)
+      } else sendMessage(ws, failed)
+    }
+  })
+}
+
 async function openAntigravitySession(ws: SessionConnection, { modelId, repository }: Extract<ClientMessage, { type: 'open_antigravity' }>) {
   const { sessionId, runtimeHost: host, localRuntimeControl } = ws.data
   const executablePath = antigravityInstallation(host).executablePath
@@ -3328,6 +3597,10 @@ async function openAntigravitySession(ws: SessionConnection, { modelId, reposito
     try {
       const info = await sessionService.getSessionLaunchInfo(sessionId)
       const binding = info?.executionBinding
+      if (binding?.driverId === 'dsh-native') {
+        ws.data.nativeSelectionFailed = true
+        return syncCliRuntime(ws)
+      }
       // Another window may have committed the binding while this selection was queued.
       if (binding?.driverId === 'antigravity-acp' && host.hasSession(sessionId)) {
         const active = host.getSession(sessionId)
@@ -3348,25 +3621,13 @@ async function openAntigravitySession(ws: SessionConnection, { modelId, reposito
       let cwd = info.workDir
       const selected = binding?.modelId ?? modelId
       if (!host.hasSession(sessionId)) {
-        const startup = sessionStartupPromises.get(sessionId)
-        if (startup) await startup.catch(() => {})
-        if (conversationService.hasSession(sessionId)) {
-          if (!prewarmedSessions.has(sessionId) && !prewarmPendingSessions.has(sessionId)) throw ApiError.conflict('CLI already started')
-          await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
-          clearPrewarmState(sessionId)
-        }
-        if (binding) {
-          await verifyRuntimeWorkspace(sessionId, info)
-        } else if (info.repository || repository !== undefined) {
-          const workspace = await prepareRuntimeWorkspace(sessionId, info, repository)
-          await sessionService.appendSessionMetadata(sessionId, workspace, info)
-          cwd = workspace.workDir
-        }
+        cwd = await prepareBoundWorkspace(sessionId, info, repository)
         await startAntigravitySession({ host, browsers: ws.data.browserSessions, tools: ws.data.localTools },
           sessionId, cwd, binding, selected, info.permissionMode, info.additionalDirectories)
       }
       rejectedCliRuntimeConfigs.delete(sessionId)
       rejectedRuntimeConfigs.delete(sessionId)
+      ws.data.nativeSelectionFailed = false
       const active = host.getSession(sessionId)
       for (const client of activeSessions.get(sessionId) ?? []) {
         sendMessage(client, { ...activeAntigravity(active), ...(client.data.localRuntimeControl && { workDir: cwd }) })
@@ -3411,6 +3672,10 @@ async function handleSetCliRuntime(
     const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
     const binding = launchInfo?.executionBinding
     if (binding && binding.driverId !== 'legacy-echoflow-runtime') {
+      if (binding.driverId === 'dsh-native') {
+        ws.data.nativeSelectionFailed = true
+        await syncCliRuntime(ws)
+      }
       sendMessage(ws, {
         type: 'error', code: 'SESSION_ENGINE_UNAVAILABLE',
         message: `This session requires the ${binding.engineId} engine. CLI selection is unavailable.`,
@@ -3418,6 +3683,7 @@ async function handleSetCliRuntime(
       return
     }
 
+    ws.data.nativeSelectionFailed = false
     const pendingSelection = deferredCliRuntimeRestarts.get(sessionId)
     if (pendingSelection?.runtimeId === cliRuntimeId) {
       pendingSelection.requester = ws
@@ -3471,7 +3737,8 @@ async function handleSetRuntimeConfig(
   // A user message arriving in that async admission window must wait for the
   // selected runtime instead of entering the previous provider's CLI process.
   await enqueueRuntimeTransition(sessionId, async () => {
-    if (ws.data.runtimeHost?.hasSession(sessionId)) {
+    if (ws.data.runtimeHost?.hasSession(sessionId) || (!conversationService.hasSession(sessionId) &&
+        (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'dsh-native')) {
       sendMessage(ws, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'This session uses its bound runtime model.' })
       return
     }
@@ -5891,6 +6158,12 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
 }
 
 function sendMessage(ws: SessionConnection, message: ServerMessage) {
+  if (message.type === 'native_delivery' && !ws.data.nativeAgentNode) return
+  if (message.type === 'native_agent_session') {
+    if (!ws.data.nativeAgentNode) return
+    // A peer's successful selection cannot authorize this window's pending draft.
+    if (ws.data.nativeSelectionFailed && message.state === 'active') message = { ...message, state: 'resume' }
+  }
   let outgoing = ws.data.clientKind === 'pet'
     ? toPetServerMessage(message)
     : message
@@ -7036,10 +7309,10 @@ async function waitForRuntimeTransitionBeforeUserTurn(
         : undefined
   }
 
-  const rejectedCliRuntime = rejectedCliRuntimeConfigs.get(sessionId)
+  const rejectedCliRuntime = ws.data.nativeSelectionFailed ? NATIVE_OPEN_FAILED : rejectedCliRuntimeConfigs.get(sessionId)
   const rejectedConfig = rejectedRuntimeConfigs.get(sessionId)
   if (rejectedCliRuntime || rejectedConfig) {
-    const message = rejectedCliRuntime
+    const message = rejectedCliRuntime === NATIVE_OPEN_FAILED ? NATIVE_OPEN_FAILED : rejectedCliRuntime
       ? `The message was not sent. ${rejectedCliRuntime} Select a valid CLI runtime, then retry.`
       : `The message was not sent. ${rejectedConfig} Select a valid model and reasoning effort, then retry.`
     sendMessage(ws, { type: 'error', replyAnchor, message, code: 'USER_TURN_FAILED', retryable: true })

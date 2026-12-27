@@ -91,6 +91,7 @@ class WebSocketManager {
     this.emitConnectionState(conn, conn.state)
 
     ws.onopen = () => {
+      if (conn.intentionalClose || this.connections.get(sessionId) !== conn) return
       const isReconnect = conn.reconnectAttempt > 0
       conn.reconnectAttempt = 0
       this.emitConnectionState(conn, 'connected')
@@ -108,6 +109,8 @@ class WebSocketManager {
     }
 
     ws.onmessage = (event) => {
+      // Reconnects share subscribers, but frames belong to one transport.
+      if (conn.intentionalClose || this.connections.get(sessionId) !== conn || ws.readyState >= WebSocket.CLOSING) return
       try {
         const msg = JSON.parse(event.data as string) as ServerMessage
         if (!msg || typeof msg !== 'object' || !isValidApprovalMessage(msg)) return
@@ -159,6 +162,11 @@ class WebSocketManager {
   }
 
   send(sessionId: string, message: ClientMessage) {
+    const native = message.type === 'open_native_agent' || message.type === 'get_native_delivery' ||
+      (message.type === 'user_message' && message.nativeMessageUuid !== undefined)
+    if (native && !this.isConnected(sessionId)) {
+      throw new Error('Native delivery requires a connected session')
+    }
     if ((message.type === 'permission_response' || message.type === 'computer_use_permission_response') && !this.isConnected(sessionId)) {
       // Decisions are never replayed before the owner snapshot on a new connection.
       throw new Error('Approval requires a connected session')

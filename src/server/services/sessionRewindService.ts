@@ -2300,6 +2300,9 @@ function mergeRewindCodePreview(
 
 async function assertRewindSupported(sessionId: string) {
   const launch = await sessionService.getSessionLaunchInfo(sessionId)
+  if (launch?.executionBinding?.driverId === 'dsh-native') {
+    throw ApiError.conflict('Rewind is unavailable for this runtime.')
+  }
   if (launch?.executionBinding?.driverId === 'antigravity-acp') {
     throw ApiError.conflict('Antigravity supports file review only. Rewind is unavailable for this session.')
   }
