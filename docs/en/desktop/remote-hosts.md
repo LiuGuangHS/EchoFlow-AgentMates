@@ -55,6 +55,8 @@ Device credentials last **30 days** by default. Pair again after expiry or revoc
 
 Switching hosts keeps running local tasks and services active. If you quit while connected to a remote host and local phone-tunnel auto-start is off, the app connects directly to the remote host on the next cold start. Renaming changes only the display name. If the address changes, pair with a new link and switch manually.
 
+When the host address changes, paste the new link and check the address next to the input before requesting pairing. If the old connection drops while approval is pending, you do not need to submit the request again. Cancel explicitly to stop pairing. Credentials for the old address are not forwarded to the new one.
+
 ## Permissions for paired devices
 
 Connect the desktop client once. On a desktop host, open **Settings → Remote hosts → Paired device permissions** and check the device name and ID. On a standalone server, use `standalone grants` locally to identify active devices and follow the [permission table](./standalone.md).
@@ -76,9 +78,13 @@ On the client, open **Manage hosts → Sync selected items → Select**. Verify 
 | MCP servers | Preflight restricted user-level STDIO commands or HTTP/SSE servers on public HTTPS endpoints | Tokens, authentication headers, `headersHelper`, private endpoints or unsupported arguments and environment variables |
 | General settings | Interface language, output style, message send behavior, thinking toggle, workflow keyword trigger, and auto-question | Default permission mode, effort level, and default working directory are not synced |
 
+After an interruption, check the result for each item. Click **Select** to check the same host again and retry only items that failed or did not run. If a request was submitted but the result is unknown, check the destination first. A matching name does not prove the contents match. Do not resend the whole batch.
+
 ### Sync a skill directory
 
 Check the skill name, review the scripts and attachments, then click **Sync skill**. The directory needs a nonempty `SKILL.md` at its root. Limits are 256 files and subdirectories combined and 4 MiB of file contents. If names conflict, compare versions before choosing **Replace remote version**. After an interruption, **Retry** checks progress first. Select the skill again after a version change or a canceled replacement. While access and versions still match, **Roll back** restores the version you replaced.
+
+To update a skill with the same name later, select it again and compare the versions. Permission to replace one version does not carry over to future updates.
 
 ### Preflight an MCP configuration
 

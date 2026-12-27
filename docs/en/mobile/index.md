@@ -83,6 +83,14 @@ The table covers computer connections and H5 at tag v0.7.7. The section above de
 
 When connected to a computer, that computer runs its tasks and manages its credentials, project files, MCP, plugins, and system permissions. The standalone Android build uses the phone's own projects and model settings for local work. Approvals are checked against the execution device, session, and request ID.
 
+### Choose a computer's model and recover a draft
+
+Open **模型配置** (Model configuration) to see the computer's providers. Compatible computers list authorized SiHub and free models even when the provider is not the default. Viewing the list does not change the computer's defaults. If access expires, sign in again on the computer, then tap **重新读取** (Reload). Older computers may only show configured models.
+
+If the first message fails, open the session on the original device and check the composer. Reopening the chat or reconnecting does not automatically send the old draft. If you are unsure whether the computer received it, check the session history before editing and sending it manually. Attachments and references are kept only while the app is running. Keep the original files.
+
+If pairing was saved but switching failed, tap the device name on the home screen and select the computer again under **切换设备** (Switch device). No new scan is needed.
+
 ## Inspect Git and failed checks on your phone
 
 First switch to the computer running the project. The 此手机 (This phone) workspace shows the local project directory but does not support Git, PR, or CI queries. On development builds with check details and log actions, tap a project's branch or worktree on the home screen. From a chat, open the session menu and tap the directory and branch row at the top. The phone interface uses Chinese labels.

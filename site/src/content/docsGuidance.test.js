@@ -80,7 +80,7 @@ for (const locale of ['zh', 'en']) {
     const reconnect = locale === 'en' ? 'Reconnect WeChat only' : '仅重连 微信'
     assert.ok(wechat.includes(reconnect), 'show the single-platform action for WeChat')
     for (const term of ['/send ', '/transcode ', '/voice on', '/voice off', '/speak ', '/cancel',
-      '/delivery', '/retry', 'FFmpeg', 'FFprobe', 'eSpeak NG', 'unknown']) {
+      '/delivery pending', '/delivery mark', 'received', 'missing', '/retry', 'FFmpeg', 'FFprobe', 'eSpeak NG', 'unknown']) {
       assert.ok(wechat.includes(term), `missing WeChat help for ${term}`)
     }
   })

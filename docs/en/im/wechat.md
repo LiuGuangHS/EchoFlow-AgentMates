@@ -53,6 +53,8 @@ Send each of the following commands as a text message on its own, without attach
 
 - `/channel` — report whether the WeChat channel is online, whether this chat's session is connected, the pending approval count, and the latest delivery batch.
 - `/delivery [batch]` — follow transcoding, upload authorization, upload and the wait for a delivery receipt. Afterward, check counts by status, failure reasons and retryable item numbers. Without a batch ID, the active transfer takes priority over the most recent batch.
+- `/delivery pending` — list batches in the current session that need review or contain retryable items. Use a batch ID to check an earlier delivery even after a newer reply arrives.
+- `/delivery mark <batch> <item> received` — after checking WeChat history, record that the item arrived. Use `missing` instead if it did not. Number items from 1. You can record a decision once. It does not change the platform receipt, resend the message, or approve an action.
 - `/retry [batch] [item number]` — **resend** items that definitely did not go out (`rejected` or `prepared`) **without calling the model again**. Omit the item number to retry all retryable items in the batch; add a 1-based item number (for example `/retry <batch> 2`) to retry just one.
 
 ## Send or transcode a project file
@@ -110,7 +112,9 @@ Rules and limits:
 
 ## Connection state, restarts, and resending
 
-Every reply and permission notice is written to a local delivery journal (under `wechat-delivery/` in EchoFlow AgentMates's internal config directory) before sending to WeChat. The journal is written atomically and keeps the **19 most recent** regular batches, plus any unfinished approval batches across restarts.
+Every reply and permission notice is written to a local delivery journal (under `wechat-delivery/` in EchoFlow AgentMates's internal config directory) before sending to WeChat. The journal keeps recent batches. New messages do not displace unreviewed items with unknown outcomes or pending approval batches.
+
+When sending a file, note the batch ID in the preparation message. After cancellation, timeout or restart, use `/delivery <batch>` to find out where the transfer stopped. Uploading the file does not send it to the recipient. If the message was never submitted, follow the instructions to retry manually. If it was submitted but no receipt arrived, check your WeChat history first. Marking an item as `missing` does not unlock retries.
 
 - **Marked `unknown` before sending:** Right before calling WeChat's send API, an item is persisted as `unknown` (handed to the channel, no success receipt yet). If the process crashes or restarts, a message that may already have arrived is **never treated as unsent and replayed automatically**.
 - **Unknown items are locked:** `/delivery` reports "Missing a valid receipt; check WeChat history. Unknown items are locked." Locked items cannot be blindly resent with `/retry`. Check your WeChat history first, then ask the assistant to restate anything missing.

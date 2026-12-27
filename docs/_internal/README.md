@@ -7,7 +7,7 @@
 | 文档 | 用途 |
 | --- | --- |
 | [文档与站点维护规范](site-maintenance.md) | 内容格式、公开路由、站点视觉与验证契约；修改 docs/site 前按需读取 |
-| [本地开发与验收清单](backlog-delivery.md) | T1～T49、F01～F03 的入口、实现边界、后续建议与真机验收项 |
+| [本地开发与验收清单](backlog-delivery.md) | T1～T49、F01～F06 的入口、实现边界、恢复流程与真机验收项 |
 | [v0.9.0 模块重构计划](v0.9.0-plan.md) | 当前版本的上游功能对照、首批分工、模块依赖和整版验收 |
 | `decoupling-plan.md` | 脱钩与重写的现行重构计划（原根目录 `DECOUPLING_PLAN.md`） |
 | [工作区集成账本](workspace-integration.md) | 原根目录账本；保留阶段状态和未关闭项，历史验证不代表当前候选通过 |

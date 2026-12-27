@@ -11,7 +11,7 @@ const groups = [
         pages: [
           ['/start', '快速开始', 'Quick start'],
           ['/start/install', '下载与安装', 'Download and install'],
-          ['/start/models', '选择并连接模型', 'Connect a model'],
+          ['/start/models', '连接与选择模型', 'Connect and choose models'],
           ['/start/first-session', '完成第一条会话', 'First session']
         ],
         next: '/cases'
@@ -128,9 +128,9 @@ const groups = [
         zh: '手机与远程主机',
         en: 'Phones and remote hosts',
         pages: [
-          ['/mobile', '在手机上运行或连接电脑', 'Run on your phone or connect to a computer'],
+          ['/mobile', '手机本机与电脑切换', 'Work on your phone or switch to a computer'],
           ['/desktop/remote', '浏览器扫码与外出连接', 'Browser pairing and remote access'],
-          ['/desktop/remote-hosts', '远程主机', 'Remote hosts'],
+          ['/desktop/remote-hosts', '远程主机与同步', 'Remote hosts and sync'],
           ['/desktop/standalone', '部署独立服务', 'Deploy a standalone server']
         ],
         next: '/im'
@@ -141,7 +141,7 @@ const groups = [
         en: 'Messaging apps',
         pages: [
           ['/im', '选择聊天平台', 'Choose a messaging app'],
-          ['/im/wechat', '微信', 'WeChat'],
+          ['/im/wechat', '微信与投递核对', 'WeChat and delivery checks'],
           ['/im/wecom', '企业微信', 'WeCom'],
           ['/im/feishu', '飞书', 'Feishu'],
           ['/im/dingtalk', '钉钉', 'DingTalk'],
