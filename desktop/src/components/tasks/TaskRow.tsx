@@ -1,4 +1,6 @@
 import { describeTaskSchedule } from '@/lib/scheduledTask'
+import { ApiError } from '@/api/client'
+import { useUIStore } from '@/stores/uiStore'
 import { Fragment, useCallback, useState, useRef } from 'react'
 import { CirclePause, CirclePlay, Clock, Ellipsis, LoaderCircle, Pencil, Play, ScrollText, Trash2 } from 'lucide-react'
 import type { CronTask } from '../../types/task'
@@ -47,8 +49,13 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
     try {
       await runTask(task.id)
       setLogsRefreshKey((k) => k + 1)
-    } catch (err) {
-      console.error('Failed to run task:', err)
+    } catch (error) {
+      const body = error instanceof ApiError ? error.body : null
+      const code = body && typeof body === 'object' && 'error' in body ? body.error : undefined
+      let message = t('scheduledChat.unavailable')
+      if (code === 'SCHEDULED_SESSION_BUSY') message += ` · ${t('sidebar.sessionRunning')}`
+      if (code === 'SCHEDULED_TASK_RUNNING') message += ` · ${t('session.activity.task.inProgress')}`
+      useUIStore.getState().addToast({ type: 'error', message })
     } finally {
       setIsRunning(false)
     }

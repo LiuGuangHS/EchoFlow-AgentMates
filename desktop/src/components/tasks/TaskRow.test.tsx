@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { TaskRow } from './TaskRow'
+import { ApiError } from '@/api/client'
+import { ToastContainer } from '@/components/layout/Toast'
+import { useUIStore } from '@/stores/uiStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTaskStore } from '../../stores/taskStore'
 import type { CronTask } from '../../types/task'
@@ -27,6 +30,7 @@ function renderRow(props: Partial<Parameters<typeof TaskRow>[0]> = {}) {
 
 afterEach(() => {
   cleanup()
+  useUIStore.setState({ toasts: [] })
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useTaskStore.setState(useTaskStore.getInitialState(), true)
 })
@@ -54,6 +58,28 @@ describe('TaskRow', () => {
   it('keeps the run button unavailable while the task is disabled', () => {
     renderRow({ task: { ...task, enabled: false } })
     expect(screen.getByRole('button', { name: 'Run now' })).toBeDisabled()
+  })
+
+  it.each([
+    [new ApiError(409, { error: 'SCHEDULED_SESSION_BUSY' }), 'Session running'],
+    [new ApiError(409, { error: 'SCHEDULED_TASK_RUNNING' }), 'Task in progress'],
+    [new Error('private error detail'), 'Task is unavailable'],
+  ] as const)('announces a refused manual run and releases the button for an explicit retry: %s %s', async (error, reason) => {
+    const runTask = vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce(undefined)
+    useTaskStore.setState({ runTask })
+    renderRow()
+    render(<ToastContainer />)
+    const run = screen.getByRole('button', { name: 'Run now' })
+    fireEvent.click(run)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Run now' })[1]!)
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason)
+    expect(run).toBeEnabled()
+    expect(runTask).toHaveBeenCalledTimes(1)
+    expect(runTask).toHaveBeenCalledWith(task.id)
+    fireEvent.click(run)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Run now' })[1]!)
+    await waitFor(() => expect(run).toBeEnabled())
+    expect(runTask).toHaveBeenCalledTimes(2)
   })
 
   it('names the menu items by their label alone, not by the icon ligature', () => {
