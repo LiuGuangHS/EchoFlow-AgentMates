@@ -67,6 +67,19 @@ test('本机打开活动底单时重读工作台，归档消息和成员记录�
     client = { ...client }
     sheet.render(props)
     assert.equal(find(sheet.render(props), 'TaskOutputSheet').props.task, null)
+    const stopActions = []
+    const running = { ...props, stopKey: 'first', onStopTurn: () => stopActions.push('turn'),
+      activity: { ...activity, commands: [{ id: 'shell', status: 'running' }], stopAll: () => stopActions.push('tasks') } }
+    sheet.render(running).props.right.props.onPress()
+    const replaced = { ...running, stopKey: 'second' }
+    const stale = find(sheet.render(replaced), 'ConfirmSheet')
+    assert.equal(stale.props.disabled, true)
+    stale.props.onConfirm()
+    assert.deepEqual(stopActions, [])
+    stale.props.onClose()
+    sheet.render(replaced).props.right.props.onPress()
+    find(sheet.render(replaced), 'ConfirmSheet').props.onConfirm()
+    assert.deepEqual(stopActions, ['tasks', 'turn'])
     timeline.dispose()
     content.dispose()
     sheet.dispose()

@@ -24,7 +24,7 @@ import { agentStatusText, clock } from './activityView'
 import { useNow } from './useNow'
 
 type Group = 'tasks' | 'subagents' | 'team' | 'messages' | 'commands'
-type Confirm = { ids: string[]; all?: boolean; subject?: string }
+type Confirm = { ids: string[]; all?: boolean; subject?: string; stopKey?: string }
 
 /**
  * 运行中底单：标题行「运行中 · 32:35」+ 右上「全部停止」，下面按 任务 → 团队 →
@@ -39,6 +39,7 @@ export function ActivitySheet({
   onOpenAgent,
   host,
   sessionId,
+  stopKey,
   onStopTurn,
   launching,
   onOpenMember,
@@ -55,6 +56,7 @@ export function ActivitySheet({
   sessionId?: string
   /** 「全部停止」确认后额外调用，用来同时停掉主 Agent 这一轮。 */
   onStopTurn?(): void
+  stopKey?: string
   /** 团队方案已确认、成员还没出现时，正在启动的成员数。 */
   launching?: number
   /** 点成员卡：底单先关闭，再由整合者打开它的执行记录。 */
@@ -83,7 +85,9 @@ export function ActivitySheet({
   const active = activity.active || !!launching
   const running = [...activity.subagents, ...activity.commands].filter((row) => row.status === 'running')
   const allStopping = running.length > 0 && running.every((row) => row.stopping)
+  const changed = confirm?.all && confirm.stopKey !== stopKey
   const stop = () => {
+    if (changed) return
     const request = confirm
     setConfirm(null)
     if (!request) return
@@ -121,7 +125,7 @@ export function ActivitySheet({
             fontSize={type.callout.fontSize}
             hitSlop={0}
             disabled={allStopping}
-            onPress={() => setConfirm({ ids: running.map((row) => row.id), all: true })}
+            onPress={() => setConfirm({ ids: running.map((row) => row.id), all: true, stopKey })}
             style={{ paddingHorizontal: 14, marginRight: -10 }}
           />
         ) : undefined
@@ -156,6 +160,8 @@ export function ActivitySheet({
           detail="已修改的文件会保留，尚未完成的输出可能不完整。"
           confirmTitle="确认停止"
           destructive
+          disabled={changed}
+          error={changed ? '停止目标已变化，请关闭后重新确认。' : undefined}
           onConfirm={stop}
           onClose={() => setConfirm(null)}
         />

@@ -21,6 +21,8 @@ import { browserTabs, type BrowserTab } from './browserUse'
 
 export type ChatState = BaseChatState & RuntimeView & {
   timing?: Extract<ServerEvent, { type: 'message_complete' }>['timing']
+  /** undefined: legacy connection; null: targeted stops supported, no known turn. */
+  stopTurnId?: string | null
   workflowRuns?: ChatWorkflow[]
   browserTabs?: BrowserTab[]
 }
@@ -103,6 +105,10 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
   if (!v || !string(v.type)) return null
   let valid = false
   switch (v.type) {
+    case 'stop_accepted':
+      // Acceptance precedes the actual idle boundary. Keep waiting for status or completion.
+      valid = true
+      break
     case 'connected':
       valid = string(v.sessionId)
       break
@@ -752,6 +758,8 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       return event.sessionId === state.sessionId
         ? {
             ...state, connected: true,
+            stopTurnId: event.stopTurnId === undefined ? undefined
+              : requestId(event.stopTurnId) ? event.stopTurnId : null,
             workflowRuns: state.workflowRuns?.map(run => ({ ...run, beforeSync: true })),
           }
         : state
@@ -791,6 +799,8 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       const next = {
         ...state,
         turnActive: event.turnState === 'running',
+        stopTurnId: state.stopTurnId === undefined ? undefined
+          : event.turnState === 'running' && requestId(event.stopTurnId) ? event.stopTurnId : null,
         backgroundTaskIds:
           event.activeBackgroundTaskIds ?? state.backgroundTaskIds,
       }
@@ -822,6 +832,8 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             ? 'permission_pending'
             : event.state,
         turnActive: event.state !== 'idle',
+        stopTurnId: state.stopTurnId === undefined ? undefined : event.state === 'idle' ? null
+          : requestId(event.stopTurnId) ? event.stopTurnId : state.stopTurnId,
         ...(event.attemptStart ? { error: undefined } : {}),
       }
     }
@@ -1102,6 +1114,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         // Worker approvals have their own resolution/snapshot lifecycle.
         status: state.permissions.length || state.computerUsePermissions.length ? 'permission_pending' : 'idle',
         turnActive: false,
+        stopTurnId: state.stopTurnId === undefined ? undefined : null,
         usage: event.usageScope === 'unavailable' ? undefined : event.usage,
         timing: event.timing,
         usageRevision: (state.usageRevision ?? 0) + 1,
@@ -1150,6 +1163,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             ...clearActive(state),
             status: 'idle' as const,
             turnActive: false,
+            stopTurnId: state.stopTurnId === undefined ? undefined : null,
             permissions: [],
             computerUsePermissions: [],
             items: state.items.map((item) =>

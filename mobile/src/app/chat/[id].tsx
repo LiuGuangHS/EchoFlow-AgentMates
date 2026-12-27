@@ -732,6 +732,26 @@ function ChatSession({
     (teamPlan.plan?.state === 'launching' || teamPlan.plan?.state === 'running') &&
     !teamMembersAllStopped(activity.team)
 
+  const plan = teamPlan.plan
+  const stopTeam = plan && (plan.parentPlanId || plan.state === 'launching' || plan.state === 'running')
+    ? { planId: plan.planId, incarnationId: plan.incarnationId, ...(plan.parentPlanId && { parentPlanId: plan.parentPlanId }) }
+    : undefined
+  // Bind both confirmation sheets to the work the user saw, including a team with an idle lead.
+  const stopKey = JSON.stringify({
+    workbenchEpoch, target, turnActive: state.turnActive, turnId: state.stopTurnId, stopTeam, signal: state.teamPlanSignal,
+  })
+  const [confirmedStopKey, setConfirmedStopKey] = useState('')
+  function stopGeneration(report = setError) {
+    if (!ready || draftOwner.aborted || deleted.current) return false
+    if (state.stopTurnId === undefined) return dispatch({ type: 'stop_generation' }, report)
+    if ((!state.stopTurnId && (state.turnActive || !stopTeam)) ||
+        (stopTeam && (plan?.sessionId !== id || !stopTeam.incarnationId || !stopTeam.planId))) {
+      report('停止目标尚未同步，请核对当前任务后重试。')
+      return false
+    }
+    return dispatch({ type: 'stop_generation', target: { sessionId: id, turnId: state.stopTurnId, ...(stopTeam && { team: stopTeam }) } }, report)
+  }
+
   const { branch, git, reload: reloadGit } = useChatGit({
     client: local ? null : workbenchClient, sessionId: id, syncEpoch: workbenchEpoch, details: panel === 'git',
   })
@@ -993,6 +1013,7 @@ function ChatSession({
   /** iOS 不能在一个弹层收起的同时弹出另一个，先收起再打开。 */
   function openPanel(next: Exclude<Panel, null>) {
     setSheetError('')
+    if (next === 'stop') setConfirmedStopKey(stopKey)
     if (next === 'browser') setBrowserSelection(undefined)
     const covered = panel !== null || selected !== null
     setSelected(null)
@@ -1963,9 +1984,10 @@ function ChatSession({
             params: { host: hostId, id, taskId: task.taskId, toolUseId: task.toolUseId ?? '' },
           })
         }}
+        stopKey={stopKey}
         onStopTurn={() => {
           // 和「停止这段会话」一样：停下来就不再自动追加，排队的内容回到输入框由用户决定要不要发。
-          if (state.turnActive && dispatch({ type: 'stop_generation' })) withdrawQueued()
+          if (state.turnActive && stopGeneration()) withdrawQueued()
         }}
         launching={teamLaunching}
         onOpenMember={(team, member) => {
@@ -2017,7 +2039,11 @@ function ChatSession({
         disabled={!ready}
         error={sheetError || (!ready ? '恢复连接后才能停止。' : '')}
         onConfirm={() => {
-          if (dispatch({ type: 'stop_generation' }, setSheetError)) {
+          if (confirmedStopKey !== stopKey) {
+            setSheetError('停止目标已变化，请关闭后重新确认。')
+            return
+          }
+          if (stopGeneration(setSheetError)) {
             setPanel(null)
             // 停下来就不再自动追加：排队的内容回到输入框，由用户决定要不要发。
             withdrawQueued()

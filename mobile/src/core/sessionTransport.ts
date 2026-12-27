@@ -309,6 +309,13 @@ export class SessionTransport {
       this.#replaying()
     )
       return false
+    if (message.type === 'stop_generation') {
+      const { stopTurnId, sessionId, turnActive } = this.state
+      if (message.target) {
+        if (message.target.sessionId !== sessionId || message.target.turnId !== stopTurnId ||
+            (stopTurnId === null && (turnActive || !message.target.team))) return false
+      } else if (stopTurnId !== undefined) return false
+    }
     const pending =
       this.state.permissions.length > 0 ||
       this.state.computerUsePermissions.length > 0 ||
@@ -336,6 +343,8 @@ export class SessionTransport {
     const submission = this.#approvals.submitted(message, encoded.cseq)
     try {
       this.#socket.send(encoded.text)
+      // A later replay could stop a replacement turn or a resumed team with the same plan.
+      if (message.type === 'stop_generation' && encoded.cseq !== undefined) this.#outbox.drop(encoded.cseq)
       if (
         message.type === 'set_runtime_config' ||
         message.type === 'set_antigravity_config' ||
@@ -371,6 +380,7 @@ export class SessionTransport {
             message.sessionReferences
           ),
           status: 'thinking',
+          stopTurnId: this.state.stopTurnId === undefined ? undefined : null,
           turnActive: true,
         })
       }
@@ -803,6 +813,10 @@ export class SessionTransport {
   }
 
   #applyEvent(event: ServerEvent) {
+    if (event.type === 'error' && event.code === 'STOP_TARGET_CHANGED') {
+      this.#options.onError(new ApiError('停止目标已变化，请核对当前任务后重试。', 0, event.code))
+      return
+    }
     if (!this.#approvals.observe(event)) return
     const guide = this.#guide
     if (event.type === 'error' && event.guideId) {

@@ -84,14 +84,15 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
     import assert from 'node:assert/strict'
     const React = require(${JSON.stringify(import.meta.resolve('react'))})
     let cursor = 0, slots = [], running = false, plan = null, membersStopped = false
-    const native = { send() { return true }, scrollToOffset() {} }
+    const sent = []
+    const native = { state: {}, send(message) { sent.push(message); return true }, scrollToOffset() {} }
     mock.module(${JSON.stringify(import.meta.resolve('react'))}, () => ({
       ...React, default: React,
       useState(initial) {
         const id = cursor++
         if (!(id in slots)) { const value = typeof initial === 'function' ? initial() : initial; slots[id] = value === 'connecting' ? 'ready' : value }
         const value = slots[id]
-        return [value && Array.isArray(value.items) ? { ...value, turnActive: running } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
+        return [value && Array.isArray(value.items) ? { ...value, turnActive: running, stopTurnId: native.state.stopTurnId } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial === null ? native : initial }; return slots[id] },
       useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useEffectEvent: fn => fn,
@@ -210,6 +211,41 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
     membersStopped = false
     running = true
     assert.equal(find(page(), 'ChatComposer').props.background, false, 'a running turn already offers Stop')
+
+    const stopSheet = () => findAll(page(), 'ConfirmSheet').find(sheet => sheet.props.visible && sheet.props.confirmLabel === '停止')
+    running = false
+    native.state.stopTurnId = null
+    plan = review({ sessionId: 'team-review', state: 'running', incarnationId: 'old' })
+    find(page(), 'ChatComposer').props.onStop()
+    plan = { ...plan, incarnationId: 'new' }
+    stopSheet().props.onConfirm()
+    assert.equal(sent.length, 0)
+    stopSheet().props.onClose()
+    find(page(), 'ChatComposer').props.onStop()
+    stopSheet().props.onConfirm()
+    const team = { planId: 'p1', incarnationId: 'new' }
+    assert.deepEqual(sent.pop(), { type: 'stop_generation', target: { sessionId: 'team-review', turnId: null, team } })
+
+    running = true
+    native.state.stopTurnId = 'turn'
+    plan = { ...plan, parentPlanId: 'parent', state: 'review_pending' }
+    find(page(), 'ActivitySheet').props.onStopTurn()
+    assert.deepEqual(sent.pop(), { type: 'stop_generation', target: {
+      sessionId: 'team-review', turnId: 'turn', team: { ...team, parentPlanId: 'parent' },
+    } })
+    plan = null
+    find(page(), 'ChatComposer').props.onStop()
+    native.state.stopTurnId = 'replacement'
+    stopSheet().props.onConfirm()
+    assert.equal(sent.length, 0)
+    stopSheet().props.onClose()
+    find(page(), 'ChatComposer').props.onStop()
+    stopSheet().props.onConfirm()
+    assert.deepEqual(sent.pop().target, { sessionId: 'team-review', turnId: 'replacement' })
+    native.state.stopTurnId = undefined
+    find(page(), 'ChatComposer').props.onStop()
+    stopSheet().props.onConfirm()
+    assert.deepEqual(sent.pop(), { type: 'stop_generation' })
 
     // A failed launch is a card above the composer without the sheet.
     running = false

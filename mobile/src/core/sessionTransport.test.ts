@@ -2089,6 +2089,57 @@ describe('resumable streams', () => {
     return { socket, next }
   }
 
+  test('a targeted stop stays on its original turn and is never replayed over a replacement', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    await flush()
+    const socket = h.sockets[0]!
+    socket.open()
+    socket.attach({ resumed: false, next: 1, last: 0 })
+    socket.frame(1, { type: 'connected', sessionId: 'session', stopTurnId: null })
+    socket.frame(2, emptyApprovals)
+    socket.frame(3, { type: 'session_state', turnState: 'running', stopTurnId: 'first' })
+    await flush()
+    const target = { sessionId: 'session', turnId: 'first' }
+    expect(h.transport.state.stopTurnId).toBe('first')
+    expect(h.transport.send({ type: 'stop_generation', target })).toBe(true)
+    expect(socket.sent.at(-1)).toEqual({ cseq: 1, type: 'stop_generation', target })
+
+    h.transport.pause()
+    h.transport.resume()
+    const resumed = h.sockets.at(-1)!
+    resumed.open()
+    resumed.attach({ resumed: true, next: 4, last: 5, cack: 0 })
+    resumed.frame(4, { type: 'status', state: 'thinking', stopTurnId: 'second' })
+    resumed.frame(5, toolRequest)
+    await flush()
+    expect(h.transport.connection).toBe('ready')
+    expect(resumed.sent.some(frame => frame.type === 'stop_generation')).toBe(false)
+    expect(h.transport.send({ type: 'stop_generation', target })).toBe(false)
+    resumed.frame(6, { type: 'error', code: 'STOP_TARGET_CHANGED', message: 'changed' })
+    expect(h.errors.at(-1)).toMatchObject({ code: 'STOP_TARGET_CHANGED' })
+    expect(h.transport.state).toMatchObject({ turnActive: true, stopTurnId: 'second', permissions: [toolRequest] })
+    resumed.frame(7, { type: 'stop_accepted' })
+    expect(h.transport.state.turnActive).toBe(true)
+    resumed.frame(8, { type: 'status', state: 'idle' })
+    expect(h.transport.state.stopTurnId).toBeNull()
+    expect(h.transport.send({ type: 'stop_generation' })).toBe(false)
+    const team = { planId: 'plan', incarnationId: 'team', parentPlanId: 'original' }
+    const idle = { sessionId: 'session', turnId: null, team }
+    expect(h.transport.send({ type: 'stop_generation', target: idle })).toBe(true)
+    expect(resumed.sent.at(-1)).toEqual({ cseq: 2, type: 'stop_generation', target: idle })
+    h.transport.dispose()
+  })
+
+  test('legacy sockets accept ordinary stops but never a target they would ignore', async () => {
+    const h = harness()
+    const socket = await h.ready()
+    const target = { sessionId: 'session', turnId: 'old' }
+    expect(h.transport.send({ type: 'stop_generation', target })).toBe(false)
+    expect(h.transport.send({ type: 'stop_generation' })).toBe(true)
+    expect(socket.sent.at(-1)).toEqual({ type: 'stop_generation' })
+    h.transport.dispose()
+  })
+
   test('background detaches without ending a synced stream and resumes from its last frame', async () => {
     const host = harness(undefined, undefined, undefined, { streams: true })
     const { socket, next } = await readyStream(host)
