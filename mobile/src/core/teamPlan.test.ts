@@ -135,6 +135,16 @@ describe('team plan requests', () => {
     expect(actionKey(plan(), 'approve')).not.toBe(actionKey(plan(), 'cancel'))
   })
 
+  test('a pending end keeps empty feedback and its normalized original request across clients', async () => {
+    const { client, calls } = fakeClient(() => ({ body: { plan: plan({ state: 'cancelled' }) } }))
+    const original = { sessionId: 'session-1', planId: 'plan-1', incarnationId: 'inc-1', expectedRevision: 2, feedback: '' }
+    const interrupted = plan({
+      state: 'interrupted', revision: 3, pendingEnd: { ...original, version: 1, requestId: ' first ' },
+    })
+    await actOnTeamPlan(client, interrupted, 'end', 'different', 'changed')
+    expect(calls[0]?.body).toEqual({ ...original, requestId: 'first' })
+  })
+
   test('known server errors read in Chinese, others stay verbatim', async () => {
     const { client } = fakeClient(() => ({ status: 409, body: { error: 'TEAM_PLAN_CONFLICT', message: 'Plan changed; refresh before continuing' } }))
     const conflict = await actOnTeamPlan(client, plan(), 'approve', 'r').catch((error: unknown) => error)

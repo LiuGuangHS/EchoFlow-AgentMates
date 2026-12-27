@@ -20,7 +20,8 @@ export function TeamControlSheet({ team, ready, onClose }: {
   const { plan, control, pending } = team
   const [selected, select] = useState<string[]>([])
   const [confirm, setConfirm] = useState(false)
-  const resumable = control?.members.filter(resumableMember) ?? []
+  const readOnly = control?.state === 'read_only'
+  const resumable = control && !readOnly ? control.members.filter(resumableMember) : []
   const picked = resumable.filter(member => selected.includes(member.sessionId)).map(member => member.sessionId)
   const disabled = !ready || !!pending || control?.state === 'pausing' || control?.state === 'resuming'
   return (
@@ -31,16 +32,18 @@ export function TeamControlSheet({ team, ready, onClose }: {
       {!plan || plan.state !== 'running' ? <Callout>团队状态已改变，请返回会话核对。</Callout> : (
         <View style={{ gap: 12 }}>
           <Text style={{ color: colors.ink, fontSize: 16, fontWeight: '600' }}>
-            {[plan.teamName, control && labels[control.state]].filter(Boolean).join(' · ')}
+            {[plan.teamName, control && labels[readOnly ? control.runtimeState : control.state]].filter(Boolean).join(' · ')}
           </Text>
+          {readOnly ? <Callout>请在电脑上暂停团队或恢复成员。</Callout> : null}
           {control ? (
             <Card>
               {control.members.map(member => {
-                const enabled = resumableMember(member) && !disabled
-                const checked = picked.includes(member.sessionId)
+                const selectable = resumable.includes(member)
+                const enabled = selectable && !disabled
+                const checked = selectable && picked.includes(member.sessionId)
                 return (
                   <Pressable key={member.sessionId} disabled={!enabled}
-                    accessibilityRole={resumableMember(member) ? 'checkbox' : 'text'}
+                    accessibilityRole={selectable ? 'checkbox' : 'text'}
                     accessibilityState={{ checked, disabled: !enabled }}
                     style={{ minHeight: 54, justifyContent: 'center', gap: 3 }}
                     onPress={() => select(previous => checked ? previous.filter(id => id !== member.sessionId) : [...previous, member.sessionId])}>
@@ -66,7 +69,7 @@ export function TeamControlSheet({ team, ready, onClose }: {
               disabled={disabled || !picked.length} busy={pending === 'resume'}
               onPress={() => void team.controlTeam('resume', picked)} />
           ) : null}
-          {control && canPauseTeam(control) ? (
+          {control && !readOnly && canPauseTeam(control) ? (
             <>
               <Button variant="secondary" disabled={disabled} busy={pending === 'pause'}
                 title={confirm ? '确认暂停团队' : '暂停团队…'}

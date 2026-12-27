@@ -42,13 +42,17 @@ export class TeamPlanSync {
   #requestIds = new Map<string, string>()
 
   constructor(
-    private readonly client: Pick<ApiClient, 'get' | 'patch' | 'post'>,
+    private readonly client: Pick<ApiClient, 'host' | 'get' | 'patch' | 'post'>,
     private readonly sessionId: string,
     private readonly newRequestId: () => string
   ) {}
 
   get snapshot() {
     return this.#snapshot
+  }
+
+  get canControl() {
+    return this.client.host.auth === 'lan'
   }
 
   subscribe = (listener: () => void) => {
@@ -106,7 +110,8 @@ export class TeamPlanSync {
       const control = kind === 'pause' || kind === 'resume'
       this.#set({ error: control && error instanceof ApiError && [403, 404, 405].includes(error.status)
         ? '这台电脑尚未允许通过当前连接控制团队。' : teamPlanErrorText(error) })
-      if (isStale(error)) void this.load()
+      const uncertainEnd = kind === 'end' && error instanceof ApiError && (error.status === 0 || error.status >= 500)
+      if (isStale(error) || uncertainEnd) void this.load()
       return false
     } finally {
       this.#set({ pending: null })
@@ -120,9 +125,11 @@ export class TeamPlanSync {
   act(action: TeamPlanAction, feedback?: string) {
     return this.#run(action, async (plan) => {
       const key = JSON.stringify([actionKey(plan, action), feedback])
-      const requestId = this.#requestIds.get(key) ?? this.newRequestId()
-      this.#requestIds.set(key, requestId)
-      const next = await actOnTeamPlan(this.client, plan, action, requestId, feedback)
+      const next = await actOnTeamPlan(this.client, plan, action, () => {
+        const requestId = this.#requestIds.get(key) ?? this.newRequestId()
+        this.#requestIds.set(key, requestId)
+        return requestId
+      }, feedback)
       this.#requestIds.delete(key)
       return { plan: next }
     })
@@ -130,7 +137,7 @@ export class TeamPlanSync {
 
   async control(action: 'pause' | 'resume', snapshot: TeamPlanSnapshot, sessions: string[] = []) {
     const { plan, control } = snapshot
-    if (snapshot !== this.#snapshot || plan?.state !== 'running' || !control ||
+    if (!this.canControl || snapshot !== this.#snapshot || plan?.state !== 'running' || !control ||
         control.state === 'pausing' || control.state === 'resuming') return false
     const members = control.members.filter(member => resumableMember(member) && sessions.includes(member.sessionId))
       .map(({ id, sessionId }) => ({ id, sessionId }))

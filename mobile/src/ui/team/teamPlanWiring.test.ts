@@ -1,5 +1,80 @@
 import { execFileSync } from 'node:child_process'
 import { test } from 'bun:test'
+import { phoneScreen } from '../test/phoneScreen'
+
+test('remote team status stays readable without pause or resume and a LAN connection keeps both controls', () => {
+  phoneScreen(`
+    const react = require('react')
+    mock.module('react', () => ({ ...react, useSyncExternalStore: (_subscribe, read) => read() }))
+    mock.module('expo-crypto', () => ({ randomUUID: () => 'fixture', getRandomValues: bytes => bytes }))
+    const { TeamControlSheet } = require('./src/ui/team/TeamControlSheet')
+    const { useTeamPlan } = require('./src/ui/team/useTeamPlan')
+    const posts = []
+    const plan = { teamName: 'fixture', sessionId: 'lead', planId: 'plan', incarnationId: 'team', revision: 1,
+      state: 'running', tasks: [{ ownerId: 'reader', subject: 'Read changes' }] }
+    const members = [
+      { id: 'reader', sessionId: 'one', name: 'Reader', selectable: true, state: 'paused', requestIds: [] },
+      { id: 'writer', sessionId: 'two', name: 'Writer', selectable: false, state: 'running', requestIds: [] },
+      { id: 'approver', sessionId: 'three', name: 'Approver', selectable: false, state: 'waiting_approval', requestIds: ['request'] },
+    ]
+    const client = (auth, state) => ({
+      host: { auth },
+      get: async () => ({ plan, control: { state, revision: 1, members } }),
+      post: async path => { posts.push(path) },
+    })
+    const hook = screen(useTeamPlan)
+    const sheet = screen(TeamControlSheet)
+    async function load(auth, state = 'partial') {
+      const props = { client: client(auth, state), sessionId: 'lead', ready: true, turnActive: false }
+      hook.render(props)
+      await tick()
+      const team = hook.render(props)
+      assert.equal(team.control, hook.render(props).control)
+      return team
+    }
+    const remote = await load('remote')
+    const view = sheet.render({ team: remote, ready: true })
+    assert.match(JSON.stringify(view), /Read changes/)
+    assert.match(JSON.stringify(view), /部分成员需要核对/)
+    assert.match(JSON.stringify(view), /请先在会话中处理审批/)
+    assert.equal(remote.control.members, members)
+    assert.equal(find(view, 'Button'), undefined)
+    assert.doesNotMatch(JSON.stringify(view), /checkbox|可选/)
+    assert.equal(await remote.controlTeam('pause'), false)
+    assert.equal(await remote.controlTeam('resume', ['one']), false)
+    const paused = await load('remote', 'paused')
+    assert.notEqual(paused.control.state, 'paused')
+    const pausedView = sheet.render({ team: paused, ready: true })
+    assert.match(JSON.stringify(pausedView), /fixture · 已暂停/)
+    assert.equal(find(pausedView, 'Button'), undefined)
+    assert.deepEqual(posts, [])
+    const local = await load('lan')
+    const localView = sheet.render({ team: local, ready: true })
+    assert.ok(find(localView, 'Button', '暂停团队…'))
+    find(localView, 'Pressable').props.onPress()
+    const selected = sheet.render({ team: local, ready: true })
+    assert.equal(find(selected, 'Button', '恢复选中的 1 名成员').props.disabled, false)
+    sheet.dispose()
+    hook.dispose()
+  `)
+})
+
+test('the pending cleanup card asks for confirmation before retrying', () => {
+  phoneScreen(`
+    const { TeamPlanCard } = require('./src/ui/team/TeamPlanCard')
+    const calls = []
+    const card = screen(TeamPlanCard)
+    const tree = card.render({
+      plan: { teamName: 'fixture', pendingEnd: { version: 1 } }, surface: 'interrupted', ready: true,
+      team: { pending: null, act: action => calls.push(action) },
+    })
+    find(tree, 'Button', '重试结束团队').props.onPress()
+    assert.deepEqual(calls, [])
+    alerts[0][2].find(option => option.style === 'destructive').onPress()
+    assert.deepEqual(calls, ['end'])
+    card.dispose()
+  `)
+})
 
 test('the real chat page keeps the composer and Stop while a team plan waits, pops the sheet once per plan, and confirms an approval', () => {
   // Same harness as the other real-chat-page tests: native views become strings,
@@ -144,7 +219,7 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
     assert.equal(find(tree, 'TeamPlanSheet'), undefined)
   `
   try {
-    execFileSync(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
+    execFileSync(process.execPath, ['--no-env-file', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
   } catch (error) {
     throw new Error(String((error as { stderr?: Buffer }).stderr || error))
   }

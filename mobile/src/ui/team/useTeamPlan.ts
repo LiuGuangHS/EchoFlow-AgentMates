@@ -33,6 +33,9 @@ export function useTeamPlan({
 }) {
   const sync = useMemo(() => (client ? new TeamPlanSync(client, sessionId, newRequestId) : null), [client, sessionId])
   const snapshot = useSyncExternalStore(sync?.subscribe ?? idle, () => sync?.snapshot ?? EMPTY)
+  const control = useMemo(() => snapshot.control && !sync?.canControl
+    ? { ...snapshot.control, state: 'read_only' as const, runtimeState: snapshot.control.state }
+    : snapshot.control, [snapshot.control, sync])
   useEffect(() => {
     if (!sync || !ready) return
     const controller = new AbortController()
@@ -41,6 +44,7 @@ export function useTeamPlan({
   }, [sync, ready, signal, turnActive, inspecting])
   return {
     ...snapshot,
+    control,
     edit: (edit: TeamPlanEdit) => ready && sync?.snapshot === snapshot ? sync.edit(edit) : Promise.resolve(false),
     act: (action: TeamPlanAction, feedback?: string) =>
       ready && sync?.snapshot === snapshot ? sync.act(action, feedback) : Promise.resolve(false),

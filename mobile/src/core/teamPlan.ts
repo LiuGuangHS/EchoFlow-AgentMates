@@ -192,18 +192,35 @@ export async function editTeamPlan(client: PlanClient, plan: TeamPlanRecord, edi
   return next
 }
 
+const pendingEndFields = new Set(['version', 'sessionId', 'planId', 'incarnationId', 'expectedRevision', 'requestId', 'feedback'])
+
+function pendingEndRequest(plan: TeamPlanRecord) {
+  const pending = plan.pendingEnd as Record<string, unknown> | null
+  if (plan.state !== 'interrupted' || pending?.version !== 1 || Object.keys(pending).some(key => !pendingEndFields.has(key)) ||
+      ![plan.planId, plan.sessionId, plan.incarnationId].every(id => typeof id === 'string' && id) || pending.sessionId !== plan.sessionId ||
+      pending.planId !== plan.planId || pending.incarnationId !== plan.incarnationId ||
+      !Number.isSafeInteger(plan.revision) || plan.revision < 2 || pending.expectedRevision !== plan.revision - 1 ||
+      typeof pending.requestId !== 'string' || !pending.requestId.trim() || pending.requestId.trim().length > 256 ||
+      (pending.feedback !== undefined && typeof pending.feedback !== 'string')) {
+    throw new Error('无法核对原来的结束请求，请在电脑上核对团队状态。')
+  }
+  return {
+    ...identity(plan), expectedRevision: pending.expectedRevision, requestId: pending.requestId.trim(),
+    ...(pending.feedback !== undefined && { feedback: pending.feedback }),
+  }
+}
+
 export async function actOnTeamPlan(
   client: PlanClient,
   plan: TeamPlanRecord,
   action: TeamPlanAction,
-  requestId: string,
+  requestId: string | (() => string),
   feedback?: string
 ) {
-  const { plan: next } = await client.post<{ plan: TeamPlanRecord }>(`${planPath(plan)}/${action}`, {
-    ...identity(plan),
-    requestId,
-    ...(feedback ? { feedback } : {}),
-  })
+  const body = action === 'end' && plan.pendingEnd !== undefined
+    ? pendingEndRequest(plan)
+    : { ...identity(plan), requestId: typeof requestId === 'string' ? requestId : requestId(), ...(feedback ? { feedback } : {}) }
+  const { plan: next } = await client.post<{ plan: TeamPlanRecord }>(`${planPath(plan)}/${action}`, body)
   return next
 }
 
@@ -223,6 +240,8 @@ export function newerTeamPlan(current: TeamPlanRecord | null, next: TeamPlanReco
 }
 
 const KNOWN_ERRORS: [RegExp, string][] = [
+  [/Team cleanup was not confirmed/i, '电脑尚未确认团队已结束，请核对后重试。'],
+  [/Team cleanup is already in progress/i, '电脑正在结束团队，请稍后核对。'],
   [/Plan changed|refresh before continuing/i, '方案刚在别处更新过，已重新读取，请再确认一次。'],
   [/Plan not found/i, '这个团队方案已经不在了（可能在电脑上取消了），已重新读取。'],
   [/Every member needs an assigned task/i, '每个成员都要分到至少一项任务。'],
