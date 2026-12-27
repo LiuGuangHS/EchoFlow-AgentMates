@@ -9,7 +9,7 @@ import {
 const external = [
   '@opentelemetry/exporter-*', '@aws-sdk/client-bedrock', '@aws-sdk/client-sts',
   '@anthropic-ai/bedrock-sdk', '@anthropic-ai/foundry-sdk', '@anthropic-ai/vertex-sdk',
-  '@azure/identity', '@anthropic-ai/mcpb', 'fflate', 'sharp', 'react-devtools-core',
+  '@azure/identity', '@anthropic-ai/mcpb', 'sharp', 'react-devtools-core',
 ]
 
 export async function buildMobileRuntime(input: string, output: string) {

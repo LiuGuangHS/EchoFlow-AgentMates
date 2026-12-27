@@ -13,6 +13,7 @@ import { startMockLlmServer } from './server'
 import { writeOnce } from './mobileRuntime'
 import { SessionTransport, type SocketLike } from '../../../mobile/src/core/sessionTransport'
 import { buildMobileRuntime } from '../../build-mobile-runtime'
+import { assertCompiledCliZipInstall } from '../compiled-cli-zip'
 import { createQualityGateSandbox, realUserConfigDir } from '../sandbox'
 
 const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): SocketLike }
@@ -297,6 +298,8 @@ try {
   for (const action of ['allow', 'deny', 'cancel'] as const)
     await scenario(binary, join(sandbox.home, action), action)
   await scenario(binary, join(sandbox.home, 'allow'), 'restart')
+  await assertCompiledCliZipInstall(binary, 'mobile')
+  console.log('PASS mobile runtime Linux x64: offline plugin ZIP install and reload')
 } finally {
   const changes = sandbox.detectUserStateMutations()
   sandbox.cleanup()
