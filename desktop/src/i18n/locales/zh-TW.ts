@@ -2642,7 +2642,7 @@ export const zh: Record<TranslationKey, string> = {
   "settings.browserUse.disconnected": "測試 Chrome 已中斷連線，瀏覽器操作已停止。",
   "settings.browserUse.incompatible": "此執行個體與 Chrome DevTools 通訊協定 1.3 不相容。",
   "settings.browserUse.devices": "允許裝置切換瀏覽器開關",
-  "settings.browserUse.deviceScope": "所選裝置僅能開啟或關閉已確認的瀏覽器。變更本機設定或中斷配對連線會撤銷授權。",
+  "settings.browserUse.deviceScope": "所選裝置只能切換已確認瀏覽器的控制開關。短暫斷線後授權仍有效，配對過期或遭撤銷時失效。在本機變更瀏覽器開關或目標、連線至專用測試 Chrome、停用或重建遠端閘道，都會清除所有裝置的開關授權。",
   "remoteHost.mcpDependency": "執行依賴",
   "remoteHost.mcpNetwork": "網路解析",
   "remoteHost.mcpConnection": "MCP 連線",

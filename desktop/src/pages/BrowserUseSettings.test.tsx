@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { BrowserUseSettings, RemoteBrowserSettings } from './BrowserUseSettings'
 
@@ -121,6 +121,69 @@ it('grants a named device the current browser switch and limits remote changes t
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Enable' }))
   expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: true, confirmed: true, revision: 5 })
   await waitFor(() => expect(toggle).toBeChecked())
+})
+
+it.each([401, 403, 404])('keeps unavailable remote settings hidden on read (%i)', async code => {
+  vi.mocked(api.get).mockRejectedValueOnce(new ApiError(code, {}))
+  await act(async () => { render(<RemoteBrowserSettings />) })
+  expect(api.get).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('switch')).toBeNull()
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('retries a failed remote read only when requested', async () => {
+  vi.mocked(api.get).mockRejectedValueOnce(new TypeError('Offline'))
+  render(<RemoteBrowserSettings />)
+  const alert = await screen.findByRole('alert')
+  expect(api.get).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('switch')).toBeNull()
+  fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByRole('switch', { name: 'Allow browser control' })).toBeEnabled()
+  expect(api.get).toHaveBeenCalledTimes(2)
+  expect(api.put).not.toHaveBeenCalled()
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('reads the latest revision after a remote conflict and requires fresh confirmation', async () => {
+  vi.mocked(api.put).mockRejectedValueOnce(new ApiError(409, { error: 'Browser settings changed' }))
+  render(<RemoteBrowserSettings />)
+  const enable = () => fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Enable' }))
+  fireEvent.click(await screen.findByRole('switch'))
+  enable()
+  const alert = await screen.findByRole('alert')
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(api.get).toHaveBeenCalledTimes(1)
+  vi.mocked(api.get).mockResolvedValueOnce({ ...status, revision: 6 })
+  fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+  fireEvent.click(await screen.findByRole('switch'))
+  expect(api.put).toHaveBeenCalledTimes(1)
+  enable()
+  await waitFor(() => expect(screen.getByRole('switch')).toBeChecked())
+  expect(api.put).toHaveBeenCalledTimes(2)
+  expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: true, confirmed: true, revision: 6 })
+})
+
+it.each(['lost', 'empty'])('checks the host after a %s response without repeating a remote write', async response => {
+  vi.mocked(api.get).mockResolvedValueOnce({ ...status, enabled: true })
+  if (response === 'lost') vi.mocked(api.put).mockRejectedValueOnce(new TypeError('Connection lost'))
+  else vi.mocked(api.put).mockResolvedValueOnce(undefined)
+  render(<RemoteBrowserSettings />)
+  fireEvent.click(await screen.findByRole('switch'))
+  const alert = await screen.findByRole('alert')
+  vi.mocked(api.get).mockResolvedValueOnce({ ...status, revision: 5 })
+  fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByRole('switch')).not.toBeChecked()
+  expect(api.put).toHaveBeenCalledTimes(1)
+})
+
+it.each([401, 403])('removes remote controls when access is lost during a write (%i)', async code => {
+  vi.mocked(api.get).mockResolvedValueOnce({ ...status, enabled: true })
+  vi.mocked(api.put).mockRejectedValueOnce(new ApiError(code, {}))
+  render(<RemoteBrowserSettings />)
+  fireEvent.click(await screen.findByRole('switch'))
+  await waitFor(() => expect(screen.queryByRole('switch')).toBeNull())
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(api.put).toHaveBeenCalledTimes(1)
 })
 
 it('preserves the confirmed target on a stale revision and reloads the current host', async () => {

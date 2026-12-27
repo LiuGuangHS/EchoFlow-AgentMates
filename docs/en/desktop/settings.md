@@ -115,7 +115,11 @@ Allow built-in Claude and Antigravity to open pages, read content, click, and ty
 - Turning on **Allow browser use** shows a consent dialog explaining that page text and screenshots are sent to the active model. Turning it off stops current browser actions immediately.
 - **Browser target** lets you choose the built-in or system browser. For the system browser, use automatic selection or pick an installed app. It runs in a separate temporary profile and can run headless on Linux. Switching ends current browser tasks.
 - **Dedicated test Chrome** appears when browser use is off. Enter the WebSocket address of a dedicated local test instance, click **Connect test browser** and confirm. The connection lasts for this session. Disconnecting closes test tabs created during it.
-- **Devices allowed to toggle browser control** lets you grant access per paired device after enabling and confirming the regular browser locally. Devices can toggle only that browser. Changing local settings or disconnecting the pairing revokes access. See [Workspace](./workspace.md) for viewing, takeover and replay.
+- **Devices allowed to toggle browser control** lets you grant access per paired device after enabling and confirming the regular browser locally. Devices can only toggle control of that browser. If syncing fails, select **Retry** to read the current host settings. Turning control back on requires confirmation. See [Workspace](./workspace.md) for viewing, takeover and replay.
+
+Brief network interruptions preserve access. To revoke this permission for one device, turn off the switch next to its name on the host. The device also loses this permission if its pairing expires or is revoked.
+
+Changing the browser switch or target on the host, connecting to a dedicated test Chrome instance, or stopping or rebuilding the remote gateway (including a host service restart) clears this permission for all devices. Even devices with a valid pairing need a new grant.
 
 ## Phone connection
 

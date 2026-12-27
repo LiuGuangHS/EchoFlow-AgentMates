@@ -23,26 +23,40 @@ type RemoteStatus = Pick<BrowserStatus, 'enabled' | 'revision' | 'driver'>
 
 export function RemoteBrowserSettings() {
   const t = useTranslation()
-  const [status, setStatus] = useState<RemoteStatus>()
+  const [status, setStatus] = useState<RemoteStatus | 'loading' | 'hidden' | 'failed'>('loading')
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [failed, setFailed] = useState(false)
-  useEffect(() => {
-    let active = true
-    void api.get<RemoteStatus>(path).then(value => {
-      if (active && typeof value?.enabled === 'boolean') setStatus(value)
-    }).catch(() => {})
-    return () => { active = false }
+  const fail = useCallback((error: unknown) => {
+    const unavailable = error instanceof ApiError && [401, 403, 404].includes(error.status)
+    setStatus(unavailable ? 'hidden' : 'failed')
   }, [])
-  if (!status) return null
+  useEffect(() => {
+    if (status !== 'loading') return
+    const controller = new AbortController()
+    const { signal } = controller
+    void api.get<RemoteStatus>(path, { signal }).then(value => {
+      if (!signal.aborted) setStatus(typeof value?.enabled === 'boolean' ? value : 'hidden')
+    }).catch(error => {
+      if (!signal.aborted) fail(error)
+    })
+    return () => controller.abort()
+  }, [status, fail])
+  if (status === 'loading' || status === 'hidden') return null
+  if (status === 'failed') return (
+    <SettingsSection title={t('settings.browserUse.title')}>
+      <ErrorState size="sm" title={t('settings.browserUse.error')} className="[&_button]:min-h-11 [&_button]:min-w-11"
+        onRetry={() => setStatus('loading')} retryLabel={t('common.retry')} />
+    </SettingsSection>
+  )
   const save = async (enabled: boolean) => {
     if (busy) return
     if (enabled && !confirm) return setConfirm(true)
     setBusy(true)
     try {
-      setStatus(await api.put<RemoteStatus>(path, { enabled, revision: status.revision, confirmed: enabled }))
-    } catch {
-      setFailed(true)
+      const saved = await api.put<RemoteStatus>(path, { enabled, revision: status.revision, confirmed: enabled })
+      setStatus(typeof saved?.enabled === 'boolean' ? saved : 'failed')
+    } catch (error) {
+      fail(error)
     } finally {
       setBusy(false)
       setConfirm(false)
@@ -53,9 +67,8 @@ export function RemoteBrowserSettings() {
     <SettingsSection title={t('settings.browserUse.title')}>
       <SettingsGroup>
         <SettingsSwitchRow title={t('settings.browserUse.enable')} description={browser}
-          checked={status.enabled} disabled={busy || failed} onChange={enabled => void save(enabled)} />
+          checked={status.enabled} disabled={busy} onChange={enabled => void save(enabled)} />
       </SettingsGroup>
-      {failed && <ErrorState size="sm" title={t('settings.browserUse.error')} />}
       <ConfirmDialog open={confirm} loading={busy} onClose={() => setConfirm(false)}
         title={t('settings.browserUse.consent', { browser })} body={t('settings.browserUse.access')}
         confirmLabel={t('common.enable')} cancelLabel={t('common.cancel')} confirmVariant="primary" onConfirm={() => save(true)} />

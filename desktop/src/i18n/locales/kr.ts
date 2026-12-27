@@ -2645,7 +2645,7 @@ export const kr: Record<TranslationKey, string> = {
   "settings.browserUse.disconnected": "테스트 Chrome 연결이 끊겨 브라우저 제어가 중지되었습니다.",
   "settings.browserUse.incompatible": "이 브라우저는 Chrome DevTools Protocol 1.3과 호환되지 않습니다.",
   "settings.browserUse.devices": "브라우저 제어 전환을 허용할 기기",
-  "settings.browserUse.deviceScope": "선택한 기기는 승인된 브라우저 제어를 켜거나 끌 수 있습니다. 로컬 설정을 변경하거나 페어링 연결을 종료하면 권한이 취소됩니다.",
+  "settings.browserUse.deviceScope": "선택한 기기는 승인된 브라우저의 제어만 켜거나 끌 수 있습니다. 연결이 잠시 끊겨도 권한은 유지되지만 페어링이 만료되거나 해제되면 사라집니다. 호스트에서 제어 스위치나 대상 브라우저를 변경하거나, 테스트 전용 Chrome에 연결하거나, 원격 게이트웨이를 중지하거나 재구성하면 모든 기기의 전환 권한이 해제됩니다.",
   "remoteHost.mcpDependency": "실행 종속성",
   "remoteHost.mcpNetwork": "DNS 확인",
   "remoteHost.mcpConnection": "MCP 연결",

@@ -2642,7 +2642,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   "settings.browserUse.disconnected": "Test Chrome disconnected. Browser control has stopped.",
   "settings.browserUse.incompatible": "This instance is incompatible with Chrome DevTools Protocol 1.3.",
   "settings.browserUse.devices": "Devices allowed to toggle browser control",
-  "settings.browserUse.deviceScope": "Selected devices can turn the approved browser on or off. Changing local settings or ending the paired connection revokes access.",
+  "settings.browserUse.deviceScope": "Selected devices can only toggle control of the approved browser. Access survives brief outages but ends if pairing expires or is revoked. Changing the switch or target on the host, connecting to test Chrome, or stopping or rebuilding the remote gateway clears this permission for all devices.",
   "remoteHost.mcpDependency": "Runtime dependencies",
   "remoteHost.mcpNetwork": "DNS resolution",
   "remoteHost.mcpConnection": "MCP connection",

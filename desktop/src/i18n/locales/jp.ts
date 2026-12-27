@@ -2643,7 +2643,7 @@ export const jp: Record<TranslationKey, string> = {
   "settings.browserUse.disconnected": "テスト用 Chrome との接続が切れ、ブラウザ操作が停止しました。",
   "settings.browserUse.incompatible": "このブラウザは Chrome DevTools Protocol 1.3 に対応していません。",
   "settings.browserUse.devices": "ブラウザ操作の切り替えを許可する端末",
-  "settings.browserUse.deviceScope": "選択した端末は承認済みブラウザの操作をオンまたはオフにできます。ローカル設定の変更やペアリング接続の終了で権限が失効します。",
+  "settings.browserUse.deviceScope": "選択した端末からは、承認済みのブラウザに限り操作のオン・オフを切り替えられます。権限は一時的な切断後も有効ですが、ペアリングの期限切れや解除で失効します。ホストでのスイッチや対象ブラウザの変更、テスト専用 Chrome への接続、リモートゲートウェイの停止や再構築で、全端末の切り替え権限が失効します。",
   "remoteHost.mcpDependency": "実行時の依存関係",
   "remoteHost.mcpNetwork": "名前解決",
   "remoteHost.mcpConnection": "MCP 接続",
