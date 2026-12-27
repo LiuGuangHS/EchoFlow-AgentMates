@@ -1556,7 +1556,7 @@ async function runBoundRuntimeTurn(
   const canWrite = () => ownsTurn() && (isCurrentRuntime(host, sessionId, owner) ||
     Boolean(!turn.cancelled && exitedInstallation && !host.hasSession(sessionId)))
   const output = runtimeTurnOutput(sessionService, sessionId, owner,
-    frame => sendToSession(sessionId, frame), canWrite, uuid)
+    frame => sendToSession(sessionId, frame), canWrite, uuid, native)
   let completed = false
   let reply = ''
   let outcome: 'completed' | 'cancelled' | 'error' | 'not_sent' | undefined

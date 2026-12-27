@@ -485,6 +485,48 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     await resumed.waitFor('native_agent_session', 'failed')
     expect(mock.requests).toHaveLength(8)
     expect(conversationService.hasSession(sessionId)).toBe(false)
+
+    // A failed middle checkpoint must not leave a hole before later text.
+    const { RUNTIME_TEXT_CHECKPOINT_CHARS: size } = await import('../services/runtimeTurnOutput.js')
+    const longReply = 'a'.repeat(size) + 'b'.repeat(size) + 'c'.repeat(size) + 'done'
+    const longMock = await startMockLlmServer({
+      apiKey: key, sequence: ['success'], successText: longReply, chunkSize: 4000,
+    })
+    cleanups.push(() => longMock.close())
+    const longProvider = await providers.addProvider({
+      presetId: 'custom', name: 'Checkpoints', apiKey: key, baseUrl: longMock.baseURL, apiFormat: 'anthropic',
+      authStrategy: 'api_key', models: { main: modelId, haiku: modelId, sonnet: modelId, opus: modelId },
+    })
+    const longSession = await sessionService.createSession(sandbox.home)
+    const running = client(server.port, longSession.sessionId)
+    clients.push(running)
+    await running.waitFor('native_agent_session', 'available')
+    running.send({ type: 'open_native_agent', providerId: longProvider.id, modelId })
+    await running.waitFor('native_agent_session', 'active')
+    const longId = crypto.randomUUID()
+    let checkpoints = 0
+    const interrupted = spyOn(sessionService, 'appendRuntimeMessage').mockImplementation(async (...args) => {
+      if (args[0] === longSession.sessionId && 'blocks' in args[2] && args[2].blocks.length && ++checkpoints === 2) {
+        throw new Error('fixture: middle checkpoint failed')
+      }
+      return append(...args)
+    })
+    try {
+      running.send({ type: 'user_message', content: 'long reply', nativeMessageUuid: longId })
+      await running.waitFor('native_delivery', 'unknown')
+      await running.waitFor('native_agent_session', 'resume')
+      await running.waitFor('status', 'idle')
+    } finally {
+      interrupted.mockRestore()
+    }
+    expect(checkpoints).toBe(2)
+    running.send({ type: 'open_native_agent' })
+    await running.waitFor('native_agent_session', 'active')
+    expect(await running.waitFor('native_delivery')).toMatchObject({ messageUuid: longId, state: 'completed', recovered: true })
+    const launch = await sessionService.getSessionLaunchInfo(longSession.sessionId)
+    const longRows = readFileSync(launch!.filePath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    expect(longRows.filter(row => row.type === 'assistant').map(row => row.message.content[0].text).join('')).toBe(longReply)
+    expect(longMock.requests).toHaveLength(1)
   } finally {
     for (const connection of clients) connection.close()
   }

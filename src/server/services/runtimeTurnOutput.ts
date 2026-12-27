@@ -17,7 +17,7 @@ export const RUNTIME_TEXT_CHECKPOINT_CHARS = 16_000
 /** The visible blocks and the existing session writer share one set of UUIDs. */
 export function runtimeTurnOutput(
   sessions: SessionService, sessionId: string, owner: RuntimeSession, emit: (frame: ServerMessage) => void,
-  current: () => boolean, parentUuid?: string,
+  current: () => boolean, parentUuid?: string, preserveTextPrefix = false,
 ) {
   const blocks: RuntimeTranscriptBlock[] = []
   const tools = new Map<string, Tool>()
@@ -49,11 +49,10 @@ export function runtimeTurnOutput(
     if (!current()) return
     if (!blocks.length && !usage && !fileHistory && !boundary) return
     const batch = boundary ? [] : blocks.splice(0)
-    // Keep reading the driver during disk I/O. A batch that failed to append is
-    // never replayed (it may have partially landed), but later new blocks still
-    // get a chance to persist after a transient write failure.
+    // Never replay a failed write. DSH can recover a contiguous prefix only,
+    // so check inside the queue for failures of earlier, still pending writes.
     writes = writes.then(async () => {
-      if (!current()) return
+      if (!current() || (preserveTextPrefix && lostBatch)) return
       try {
         await sessions.appendRuntimeMessage(sessionId, owner, { blocks: batch, parentUuid, ...(usage ? { usage } : {}), ...(fileHistory ? { fileHistory } : {}), ...(boundary ? { compactBoundary: boundary } : {}) }, current)
         parentUuid = batch.at(-1)?.uuid ?? parentUuid
