@@ -95,6 +95,7 @@ const desktopWebExactPaths = new Set([
 const providerContractPrefixes = [
   // The desktop browser, HTTPS callback and token broker communicate by URL.
   'desktop/electron/services/echoFlowSiHubLogin',
+  'scripts/pr/contract-tests.ts',
   'scripts/pr/run-provider-contract-tests.ts',
   'site/cloud-functions/oauth/',
   'site/middleware.js',
@@ -123,6 +124,8 @@ const providerContractPrefixes = [
 ]
 
 const chatContractPrefixes = [
+  'scripts/pr/contract-tests.ts',
+  'scripts/pr/run-chat-contract-tests.ts',
   'src/server/__tests__/conversations',
   'src/server/__tests__/websocket-handler',
   'src/server/ws/',
@@ -401,7 +404,20 @@ function missingTestSignals(files: string[]) {
   if (desktopProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('desktop/src/'))) {
     signals.push('Desktop product files changed without a desktop test file in the PR.')
   }
-  if (serverProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('src/server/'))) {
+  const siHubSources = serverProd.filter(file =>
+    file === 'src/server/services/echoFlowSiHubOAuthService.ts' ||
+    file === 'src/server/services/echoFlowSiHubOAuthConfig.ts' ||
+    file === 'src/server/api/echoflowsihub-app-oauth.ts'
+  )
+  const hasSiHubTests = siHubSources.every(source => {
+    if (files.includes('src/server/__tests__/echoflowsihub-app-oauth.test.ts')) return true
+    if (files.includes(source.replace(/\.ts$/, '.test.ts'))) return true
+    return source.endsWith('/echoFlowSiHubOAuthService.ts') &&
+      files.includes('src/server/services/conversationService.providerCredentials.test.ts')
+  })
+  if (!hasSiHubTests) {
+    signals.push('SiHub OAuth changes need a related regression, e.g. src/server/__tests__/echoflowsihub-app-oauth.test.ts.')
+  } else if (serverProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('src/server/'))) {
     signals.push('Server product files changed without a server test file in the PR.')
   }
   if (adapterProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('adapters/'))) {

@@ -372,6 +372,37 @@ describe('evaluateChangePolicy', () => {
     expect(evaluateChangePolicy([file]).checks.providerContract).toBe(true)
   })
 
+  test('routes changes to the contract runners even without an import graph', () => {
+    expect(evaluateChangePolicy(['scripts/pr/run-chat-contract-tests.ts']).checks.chatContract).toBe(true)
+    const shared = evaluateChangePolicy(['scripts/pr/contract-tests.ts'])
+    expect(shared.checks).toMatchObject({ providerContract: true, chatContract: true, policy: true })
+  })
+
+  test.each([
+    'src/server/services/echoFlowSiHubOAuthService.ts',
+    'src/server/services/echoFlowSiHubOAuthConfig.ts',
+    'src/server/api/echoflowsihub-app-oauth.ts',
+  ])('requires a relevant regression for %s', source => {
+    for (const extra of ['src/server/__tests__/teams.test.ts', 'src/server/__tests__/fixtures/echoflowsihub-oauth-app.json']) {
+      const result = evaluateChangePolicy([source, extra])
+      expect(result.blocked).toBe(true)
+      expect(result.requiredApprovalLabels).toContain('allow-missing-tests')
+      expect(result.missingTestSignals.join(' ')).toContain('echoflowsihub-app-oauth.test.ts')
+      expect(result.checks.providerContract).toBe(true)
+    }
+    const regression = 'src/server/__tests__/echoflowsihub-app-oauth.test.ts'
+    expect(evaluateChangePolicy([source, regression]).blocked).toBe(false)
+    expect(evaluateChangePolicy([source, source.replace(/\.ts$/, '.test.ts')]).blocked).toBe(false)
+    expect(evaluateChangePolicy([source], ['allow-missing-tests']).blocked).toBe(false)
+    expect(evaluateChangePolicy(['src/server/__tests__/teams.test.ts'], [], [source]).missingTestSignals).toEqual([])
+  })
+
+  test('a bound conversation regression can cover grant handling but not registration changes', () => {
+    const testFile = 'src/server/services/conversationService.providerCredentials.test.ts'
+    expect(evaluateChangePolicy(['src/server/services/echoFlowSiHubOAuthService.ts', testFile]).blocked).toBe(false)
+    expect(evaluateChangePolicy(['src/server/services/echoFlowSiHubOAuthConfig.ts', testFile]).blocked).toBe(true)
+  })
+
   test('routes persistence and policy changes to their dedicated checks', () => {
     const result = evaluateChangePolicy([
       'desktop/src/lib/persistenceMigrations.ts',
