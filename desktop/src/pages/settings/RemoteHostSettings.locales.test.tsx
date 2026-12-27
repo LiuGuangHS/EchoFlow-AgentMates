@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom'
+import { Profiler } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { en } from '@/i18n/locales/en'
@@ -20,7 +21,7 @@ afterEach(() => {
   delete window.desktopHost
 })
 
-function setup(locale: keyof typeof dictionaries) {
+function setup(locale: keyof typeof dictionaries, onCommit?: () => void) {
   useSettingsStore.setState({ locale })
   const labels = dictionaries[locale]
   const connection: RemoteConnection = {
@@ -42,7 +43,8 @@ function setup(locale: keyof typeof dictionaries) {
     ...browserHost, isDesktop: true, kind: 'electron',
     remoteHosts: { request, onChange: async handler => { change = handler; return () => {} } },
   }
-  render(<RemoteHostSettings />)
+  const settings = <RemoteHostSettings />
+  render(onCommit ? <Profiler id="remote-host" onRender={onCommit}>{settings}</Profiler> : settings)
   return { request, connection, labels, change: (next: RemoteConnection) => change(next) }
 }
 
@@ -101,4 +103,22 @@ it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders pairing guidance, p
   expect(upload).toBeDisabled()
   fireEvent.click(screen.getByRole('checkbox', { name: 'Update' }))
   expect(upload).toBeEnabled()
+})
+
+it('keeps the IM status requested as soon as the host form appears', async () => {
+  let clicked = false
+  // Click in the first form commit, before passive effects, regardless of scheduler timing.
+  const { request, connection, labels } = setup('en', () => {
+    if (clicked) return
+    const status = screen.queryByRole('button', { name: en['trace.status'] })
+    if (!status) return
+    clicked = true
+    status.click()
+  })
+  request.mockImplementation(async ({ action }) => action === 'im'
+    ? { connection, running: [], configured: [] }
+    : { connection })
+
+  expect(await screen.findByText(labels['remoteHost.noIm'])).toBeVisible()
+  expect(request.mock.calls.map(([input]) => input.action)).toEqual(['status', 'im'])
 })

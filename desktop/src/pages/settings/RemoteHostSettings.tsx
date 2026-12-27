@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '@/api/client'
 import { publicAccessApi } from '@/api/publicAccess'
 import { SettingsGroup, SettingsPageHeader, SettingsRow, SettingsSection, SettingsSwitchRow } from '@/components/settings/SettingsSection'
@@ -250,7 +250,8 @@ function HostForm({ bridge, connection, send, error }: {
       }
     }
   }, [bridge, capabilities?.extensions, capabilities?.settings, hello?.version, generation])
-  useEffect(() => {
+  // Reset the previous IM scope before the new controls can accept a status request.
+  useLayoutEffect(() => {
     if (imRequest.current) setBusy(false)
     imRequest.current = undefined
     setIm({})
