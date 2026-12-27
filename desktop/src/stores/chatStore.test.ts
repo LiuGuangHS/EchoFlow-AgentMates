@@ -286,6 +286,31 @@ describe('native main chat', () => {
     ])
   })
 
+  it('only opens the native agent for the confirmed project, even when the branch is automatic', () => {
+    receive({ type: 'native_agent_session', state: 'available', repositoryLaunch: true })
+    const draft = { workDir: '/repo', branch: 'main', branchAutomatic: true, useWorktree: false }
+    chat().setRepositoryLaunchDraft(id, { ...draft, workDir: '/other' })
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().nativeAgent?.state).toBe('available')
+
+    chat().setRepositoryLaunchDraft(id, draft)
+    const rows = sessionStoreSnapshot.sessions
+    sessionStoreSnapshot.sessions = []
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    sessionStoreSnapshot.sessions = rows
+
+    chat().setSwitchingProject(id, true)
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().nativeAgent?.state).toBe('available')
+
+    chat().setSwitchingProject(id, false)
+    chat().openNativeAgent(id)
+    expect(sendMock.mock.calls).toEqual([[id, { type: 'open_native_agent', ...selection }]])
+  })
+
   it('opens only an advertised empty session with a saved API key, then waits for active', () => {
     receive({ type: 'native_agent_session', state: 'available' })
     receive({ type: 'antigravity_session', state: 'available' })

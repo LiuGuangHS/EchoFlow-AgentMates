@@ -209,7 +209,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const [memberSlashCommands, setMemberSlashCommands] = useState<{ sessionId: string, commands: SlashCommandOption[] } | null>(null)
   const [memberRuntimeSaving, setMemberRuntimeSaving] = useState(false)
   const [launchReady, setLaunchReady] = useState(true)
-  const [launchTransitioning, setLaunchTransitioning] = useState(false)
+  const [branchTransitioning, setBranchTransitioning] = useState(false)
   const [editingQueuedMessageId, setEditingQueuedMessageId] = useState<string | null>(null)
   const [editingQueuedMessageText, setEditingQueuedMessageText] = useState('')
   const composingRef = useRef(false)
@@ -281,6 +281,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     s.tabs.find((tab) => tab.sessionId === (sessionId ?? s.activeTabId))?.type,
   )
   const sessionState = useChatStore((s) => activeTabId ? s.sessions[activeTabId] : undefined)
+  const launchTransitioning = branchTransitioning || !!sessionState?.isSwitchingProject
   const repositoryLaunchDraft = sessionState?.repositoryLaunchDraft
   const launchWorkDir = repositoryLaunchDraft?.workDir ?? ''
   const launchBranch = repositoryLaunchDraft?.branch ?? null
@@ -966,7 +967,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       setComposerDraft,
       setRepositoryLaunchDraft,
     } = chatStore
-    const repositoryLaunchDraft = chatStore.sessions[oldId]?.repositoryLaunchDraft
+    // A folder pick starts a fresh launch target. Keep the old session's
+    // directory and branch intact until its replacement actually exists.
+    const repositoryLaunchDraft = repository
+      ? chatStore.sessions[oldId]?.repositoryLaunchDraft
+      : { workDir, branch: null, useWorktree: false }
     const permissionMode = sessionStore.sessions.find((session) => session.id === oldId)
       ?.permissionMode as PermissionMode | undefined
     const createOptions = repository || permissionMode
@@ -979,11 +984,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       workDir || undefined,
       isLean ? { ...createOptions, agentProfile: 'lean' } : createOptions,
     )
-    if (inputRef.current.length > 0 || attachmentsRef.current.length > 0) {
-      setComposerDraft(newId, {
-        input: inputRef.current,
-        attachments: attachmentsRef.current,
-      })
+    // The editor may now belong to a different tab.
+    const draft = currentChatRef.current === oldId
+      ? { input: inputRef.current, attachments: attachmentsRef.current, mentions: mentionsRef.current }
+      : useChatStore.getState().sessions[oldId]?.composerDraft
+    if (draft && (draft.input.length > 0 || draft.attachments.length > 0)) {
+      setComposerDraft(newId, draft)
     }
     if (repositoryLaunchDraft) {
       setRepositoryLaunchDraft(newId, repositoryLaunchDraft)
@@ -997,26 +1003,22 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   }, [activeTabId, isLean])
 
   const handleLaunchWorkDirChange = useCallback(async (newWorkDir: string) => {
-    updateRepositoryLaunchDraft(() => ({
-      workDir: newWorkDir,
-      branch: null,
-      useWorktree: false,
-    }))
-    setLaunchReady(!newWorkDir)
     if (!activeTabId) return
+    const chat = useChatStore.getState()
+    const current = chat.sessions[activeTabId]
+    if (!current || current.isSwitchingProject || usesNativeAgent(current)) return
 
-    setLaunchTransitioning(true)
+    chat.setSwitchingProject(activeTabId, true)
     try {
       await replaceEmptySession(newWorkDir)
     } catch (error) {
+      chat.setSwitchingProject(activeTabId, false)
       useUIStore.getState().addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('empty.failedToCreate'),
       })
-    } finally {
-      setLaunchTransitioning(false)
     }
-  }, [activeTabId, replaceEmptySession, t, updateRepositoryLaunchDraft])
+  }, [activeTabId, replaceEmptySession, t])
 
   const handleSubmit = async (guideId?: string) => {
     // Belt and braces: the composer is disabled too, but every send path (Enter,
@@ -1173,11 +1175,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     // is, so a stale choice cannot put the repository back where it was.
     let resolvedLaunchBranch = launchBranch
     if (showLaunchControls && activeLaunchWorkDir && launchBranch && launchControlsRef.current) {
-      setLaunchTransitioning(true)
+      setBranchTransitioning(true)
       try {
         resolvedLaunchBranch = await launchControlsRef.current.resolveLaunchBranch()
       } finally {
-        setLaunchTransitioning(false)
+        setBranchTransitioning(false)
       }
     }
     if (showLaunchControls && activeLaunchWorkDir && resolvedLaunchBranch) {
@@ -1185,7 +1187,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         launchUseWorktree ||
         (gitInfo?.branch ? resolvedLaunchBranch !== gitInfo.branch : true)
       if (shouldReplaceForRepositoryLaunch) {
-        setLaunchTransitioning(true)
+        setBranchTransitioning(true)
         const placeholderSessionId = targetSessionId
         setPreparingTurn(placeholderSessionId, true)
         try {
@@ -1209,7 +1211,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
           })
           return
         } finally {
-          setLaunchTransitioning(false)
+          setBranchTransitioning(false)
         }
       }
     }

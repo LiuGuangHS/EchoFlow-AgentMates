@@ -19,7 +19,7 @@ import {
   type TabType,
 } from '../stores/tabStore'
 import { useSessionStore } from '../stores/sessionStore'
-import { hasRepositoryLaunchChoice, nativeAgentSelection, useChatStore, usesNativeAgent } from '../stores/chatStore'
+import { hasRepositoryLaunchChoice, isNativeLaunchProjectReady, nativeAgentSelection, useChatStore, usesNativeAgent } from '../stores/chatStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -774,12 +774,13 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   if (!activeTabId) return null
 
   const engine = sessionState?.antigravity
-  const nativeAvailable = native?.state === 'available' && isEmpty && isDesktopRuntime() &&
+  const nativeProjectReady = isEmpty && isNativeLaunchProjectReady(sessionState, session)
+  const nativeAvailable = native?.state === 'available' && isDesktopRuntime() && nativeProjectReady &&
     (!engine || engine.state === 'available') &&
     (native.repositoryLaunch || !hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))
   const canOpenNative = native && isDesktopRuntime() && !sessionState?.awaitingReconnectSync &&
     chatState === 'idle' && (native.resume || native.state === 'resume' ||
-      (isEmpty && nativeAgentSelection(selectedModel, providers, activeProviderId, activeProviderName, currentModelId)))
+      (nativeProjectReady && nativeAgentSelection(selectedModel, providers, activeProviderId, activeProviderName, currentModelId)))
   const hideEngineLaunch = (engine?.state === 'available' && !isEmpty) ||
     ((engine?.state === 'available' || engine?.state === 'failed') && !engine.repositoryLaunch &&
       hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))

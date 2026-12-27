@@ -3082,7 +3082,19 @@ describe('ActiveSession header', () => {
       expect(open).toBeDisabled()
       expect(open).toHaveAccessibleDescription(/Text only.*your own API key/)
       act(() => useSessionRuntimeStore.getState().setSelection(id, selection))
-      fireEvent.click(open)
+      act(() => chat.setRepositoryLaunchDraft(id, {
+        workDir: '/workspace/other', branch: 'main', branchAutomatic: true, useWorktree: false,
+      }))
+      expect(screen.queryByTestId('open-native-agent')).toBeNull()
+      expect(screen.getByRole('button', { name: 'CLI runtime' })).toBeEnabled()
+      act(() => {
+        chat.clearRepositoryLaunchDraft(id)
+        chat.setSwitchingProject(id, true)
+      })
+      expect(screen.queryByTestId('open-native-agent')).toBeNull()
+      expect(screen.getByTestId('empty-session-hero')).toBeInTheDocument()
+      act(() => chat.setSwitchingProject(id, false))
+      fireEvent.click(screen.getByRole('button', { name: 'EchoFlow AgentMates built-in Agent' }))
       expect(send).toHaveBeenCalledWith(id, { type: 'open_native_agent', ...selection })
       expect(screen.getByTestId('native-agent-session')).toHaveAttribute('data-state', 'pending')
       expect(screen.queryByRole('button', { name: 'CLI runtime' })).toBeNull()

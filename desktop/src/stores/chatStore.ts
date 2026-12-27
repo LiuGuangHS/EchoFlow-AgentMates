@@ -3,6 +3,7 @@ import { parseScheduledTaskResult, validScheduledTaskTrigger } from '@/lib/sched
 import type { ScheduledTaskTrigger } from '@/types/task'
 import { isInlineImagePath } from '@/lib/attachmentImages'
 import { isSideChatSession } from '@/lib/sideChatSessions'
+import { getSessionSeedWorkDir } from '@/lib/sessionWorkspace'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { BUILT_IN_PROVIDER_IDS } from '@/constants/openaiOfficialProvider'
 import type { SavedProvider } from '@/types/provider'
@@ -46,7 +47,7 @@ import { hasRunningBackgroundTasks, hasRunningSubagentTasks } from '../lib/backg
 import { AGENT_LIFECYCLE_TYPES } from '../types/team'
 import type { ComposerAttachment } from '../lib/composerAttachments'
 import type { ComposerMention } from '../lib/composerMentions'
-import type { MessageEntry } from '../types/session'
+import type { MessageEntry, SessionListItem } from '../types/session'
 import { stripAgentTeamRequest } from '../lib/agentTeamRequest'
 import type { PermissionMode } from '../types/settings'
 import type { RuntimeSelection } from '../types/runtime'
@@ -159,6 +160,14 @@ type NativeAgentState = Omit<NativeAgentReceipt, 'type' | 'state'> & {
 
 export function usesNativeAgent(session?: PerSessionState) {
   return !!session?.nativeAgent && session.nativeAgent.state !== 'available'
+}
+
+// A fresh native launch takes its directory from the server session id. The
+// repository options can only select a branch or worktree within that project.
+export function isNativeLaunchProjectReady(chat: PerSessionState | undefined, session: SessionListItem | undefined) {
+  if (chat?.isSwitchingProject) return false
+  const requested = chat?.repositoryLaunchDraft?.workDir
+  return !requested || requested === getSessionSeedWorkDir(session)
 }
 
 export function nativeAgentSelection(
@@ -357,6 +366,8 @@ export type PerSessionState = {
   composerInsertion?: ComposerReferenceInsertion | null
   composerDraft?: ComposerDraftState | null
   repositoryLaunchDraft?: RepositoryLaunchDraftState | null
+  /** The empty session is being replaced after a folder pick, before any turn. */
+  isSwitchingProject?: boolean
   queuedUserMessages?: QueuedUserMessage[]
   pendingRuntimeGuides?: QueuedUserMessage[]
   /**
@@ -637,6 +648,7 @@ type ChatStore = {
   clearComposerDraft: (sessionId: string) => void
   setRepositoryLaunchDraft: (sessionId: string, draft: RepositoryLaunchDraftState) => void
   clearRepositoryLaunchDraft: (sessionId: string) => void
+  setSwitchingProject: (sessionId: string, switching: boolean) => void
   setPreparingTurn: (sessionId: string, preparing: boolean) => void
   queueUserMessage: (
     sessionId: string,
@@ -3456,6 +3468,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           composerDraft: existing?.composerDraft ?? null,
           composerPrefill: existing?.composerPrefill ?? null,
           repositoryLaunchDraft: existing?.repositoryLaunchDraft ?? null,
+          isSwitchingProject: existing?.isSwitchingProject,
           queuedUserMessages: existing?.queuedUserMessages ?? [],
           backgroundAgentTasks: existing?.backgroundAgentTasks ?? {},
           agentTaskNotifications: existing?.agentTaskNotifications ?? {},
@@ -4013,9 +4026,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       useSessionRuntimeStore.getState().selections[sessionId], providers.providers, providers.activeId,
       settings.activeProviderName, settings.currentModel?.id,
     )
-    if (!resume && (!selection || current.messages.length || current.streamingText ||
-        useSessionStore.getState().sessions.some(row => row.id === sessionId && row.messageCount > 0) ||
-        (!native.repositoryLaunch && repository))) return
+    if (!resume) {
+      const session = useSessionStore.getState().sessions.find(row => row.id === sessionId)
+      if (!selection || current.messages.length || current.streamingText || (session?.messageCount ?? 0) > 0 ||
+          !isNativeLaunchProjectReady(current, session) || (!native.repositoryLaunch && repository)) return
+    }
 
     set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({
       nativeAgent: { ...native, ...selection, state: 'pending', reason: undefined, resume },
@@ -5041,6 +5056,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       sessions: updateSessionIn(state.sessions, sessionId, () => ({
         repositoryLaunchDraft: null,
       })),
+    }))
+  },
+
+  setSwitchingProject: (sessionId, switching) => {
+    set(state => ({
+      sessions: updateSessionIn(state.sessions, sessionId, () => ({ isSwitchingProject: switching })),
     }))
   },
 

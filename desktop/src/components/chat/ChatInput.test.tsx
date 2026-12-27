@@ -700,6 +700,54 @@ describe('ChatInput file mentions', () => {
     expect(getComposerText()).toBe('draft before switching project')
   })
 
+  it('keeps the original launch target and draft after a failed project switch, then retries the same folder', async () => {
+    installElectronFileHost()
+    let rejectCreate!: (error: Error) => void
+    mocks.create.mockReturnValueOnce(new Promise((_, reject) => { rejectCreate = reject }))
+    mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+      ...okRepositoryContext(), workDir, repoRoot: workDir, repoName: workDir.slice(1),
+    }))
+    const original = { workDir: '/repo', branch: 'feature/a', branchAutomatic: false, useWorktree: true }
+    useSessionStore.setState(state => ({ sessions: state.sessions.map(row => ({ ...row, messageCount: 0 })) }))
+    useChatStore.setState(state => ({ sessions: {
+      [sessionId]: { ...state.sessions[sessionId]!, messages: [], repositoryLaunchDraft: original },
+    } }))
+    render(<ChatInput variant="hero" />)
+    setComposerText('keep this draft')
+    const location = await screen.findByRole('button', { name: 'Location: repo / feature/a' })
+    async function pickOtherProject() {
+      mocks.dialogOpen.mockResolvedValueOnce('/other')
+      fireEvent.click(location)
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+    }
+
+    await pickOtherProject()
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other' }))
+    expect(location).toBeDisabled()
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    await act(async () => { rejectCreate(new Error('project creation failed')) })
+    expect(useUIStore.getState().toasts.at(-1)?.message).toBe('project creation failed')
+    expect(useTabStore.getState().activeTabId).toBe(sessionId)
+    expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft).toEqual(original)
+    expect(location).toHaveAccessibleName('Location: repo / feature/a')
+    expect(location).toBeEnabled()
+    expect(getComposerText()).toBe('keep this draft')
+    expect(mocks.delete).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    mocks.create.mockResolvedValueOnce({ sessionId: 'retried-switch', workDir: '/other' })
+    await pickOtherProject()
+    await waitFor(() => expect(useTabStore.getState().activeTabId).toBe('retried-switch'))
+    expect(await screen.findByRole('button', { name: 'Location: other / main' })).toBeEnabled()
+    expect(useChatStore.getState().sessions['retried-switch']?.repositoryLaunchDraft).toMatchObject({
+      workDir: '/other', branch: 'main', branchAutomatic: true, useWorktree: false,
+    })
+    expect(getComposerText()).toBe('keep this draft')
+    expect(mocks.create).toHaveBeenCalledTimes(2)
+  })
+
   it('restores path-only files and images from an edit fallback without losing their paths', async () => {
     render(<ChatInput compact />)
     act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
@@ -2453,6 +2501,33 @@ describe('ChatInput file mentions', () => {
         },
       }))
     }
+
+    it('keeps a pending project switch and its draft scoped to the originating chat', async () => {
+      installElectronFileHost()
+      mocks.dialogOpen.mockResolvedValueOnce('/other')
+      let finishCreate!: (value: { sessionId: string; workDir: string }) => void
+      mocks.create.mockReturnValueOnce(new Promise(resolve => { finishCreate = resolve }))
+      const draft = { workDir: '/repo', branch: 'main', useWorktree: false, branchAutomatic: true }
+      seedEmptySession(draft)
+      addEmptySession('session-second', draft, { input: 'second draft', attachments: [], mentions: [] })
+      useTabStore.setState(state => ({
+        tabs: [...state.tabs, { sessionId: 'session-second', title: 'Second', type: 'session', status: 'idle' }],
+      }))
+      render(<ChatInput variant="hero" />)
+      setComposerText('first draft')
+      fireEvent.click(await screen.findByRole('button', { name: 'Location: repo / main' }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other' }))
+
+      act(() => useTabStore.setState({ activeTabId: 'session-second' }))
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeEnabled()
+      expect(getComposerText()).toBe('second draft')
+      await act(async () => { finishCreate({ sessionId: 'switched-first', workDir: '/other' }) })
+      expect(useTabStore.getState().activeTabId).toBe('session-second')
+      expect(getComposerText()).toBe('second draft')
+      expect(useChatStore.getState().sessions['switched-first']?.composerDraft?.input).toBe('first draft')
+    })
 
     // ChatInput is reused as the user moves between empty chats, so what the
     // controls hold about *which* branch they chose themselves must follow the
