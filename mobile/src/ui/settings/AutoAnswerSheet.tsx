@@ -80,7 +80,7 @@ export function AutoAnswerSheet({
         <InlineError text={error} />
       ) : (
         <Footnote style={{ paddingTop: 0 }}>
-          {`提问超过这段时间没人回，AI 按推荐选项作答；工具审批永远不代答。只对 ${hostName} 生效，保存在这台电脑上。`}
+          {`提问超过这段时间没人回，AI 按推荐选项作答。工具审批始终由你决定。设置保存在「${hostName}」，只对这台设备生效。`}
         </Footnote>
       )}
     </Sheet>

@@ -72,6 +72,8 @@ export function recentRows(rows: readonly DashboardRow[], limit = recentLimit) {
 /* ───────────── 项目分组 ───────────── */
 
 export type ProjectGroup = Project & {
+  /** 文件 API 使用项目最近一次会话的工作目录。 */
+  sessionId: string
   /** 项目下要列出的会话：已经在「最近」里出现的不再重复。 */
   rows: DashboardRow[]
   /** 下面有会话可以展开；会话全都在「最近」里的项目没有，不能点开一个空列表。 */
@@ -100,7 +102,7 @@ export function projectGroups(
     if (!project) continue
     let group = groups.get(project.key)
     if (!group) {
-      group = { ...project, rows: [], expandable: false, total: 0, waiting: 0, running: 0, expanded: false }
+      group = { ...project, sessionId: row.session.id, rows: [], expandable: false, total: 0, waiting: 0, running: 0, expanded: false }
       groups.set(project.key, group)
     }
     group.total++

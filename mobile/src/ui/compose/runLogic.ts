@@ -30,7 +30,7 @@ export function modeChange(next: string, current?: string): 'none' | 'confirm' |
  * 切换前的确认框文案，对齐桌面端「启用跳过权限？」「启用自动模式？」。
  * 显式切到自动本身就算同意，CLI 不依赖桌面端额外记下的 skipAutoPermissionPrompt。
  */
-export function modeConfirmation(mode: 'bypassPermissions' | 'auto', workDir?: string) {
+export function modeConfirmation(mode: 'bypassPermissions' | 'auto', workDir?: string, local = false) {
   if (mode === 'auto')
     return {
       title: '启用自动模式？',
@@ -42,11 +42,12 @@ export function modeConfirmation(mode: 'bypassPermissions' | 'auto', workDir?: s
     }
   return {
     title: '启用全权限？',
-    message:
-      '这将授予对电脑的完全访问权限，之后不再逐项确认：\n' +
+    message: (local
+      ? '工具可以在此应用的权限范围内读写、删除文件和执行命令，操作前不再逐项确认。'
+      : '这将授予对电脑的完全访问权限，之后不再逐项确认：\n' +
       '· 读取、写入和删除任何文件\n' +
       '· 执行任意 Shell 命令\n' +
-      '· 安装或移除软件包' +
+      '· 安装或移除软件包') +
       (workDir ? `\n\n目录：${workDir}` : ''),
     confirm: '启用全权限',
     destructive: true,

@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient'
 import { Text } from './Text'
 import type { ApiClient } from '../core/client'
+import { phoneId } from '../core/localRuntime'
 import { formatBytes, type ComposerAttachment, type SkillCommand } from '../core/chatComposer'
 import { pickChatMaterial } from './chatMaterials'
 import { Icon, Mono, Spinner, TextButton, useColors } from './kit'
@@ -21,7 +22,8 @@ import {
   type ComposerCandidate,
   type ComposerReference,
 } from '../core/composerReferences'
-import { BringSheet, type MaterialKind } from './compose/BringSheet'
+import { BringSheet } from './compose/BringSheet'
+import { MaterialActions, type MaterialKind } from './compose/MaterialActions'
 import { DraftTools, type DraftTool } from './compose/DraftTools'
 import { Glyph } from './compose/glyphs'
 import type { ComputerUse } from '../core/useComputerUse'
@@ -333,6 +335,7 @@ export function ChatComposer({
   disabled,
   run,
   onOpenRun,
+  onConfigureModel,
   onBrowser,
   onSend,
   onStop,
@@ -367,6 +370,7 @@ export function ChatComposer({
   disabled: boolean
   run: ChatComposerRun
   onOpenRun(): void
+  onConfigureModel?(): void
   onBrowser?(): void
   /** Returns true when the page took the draft and is clearing it. */
   onSend(): boolean | void
@@ -616,6 +620,7 @@ export function ChatComposer({
   }
   function openTool(kind: DraftTool['kind']) {
     if (!client || disabled) return
+    if (kind === 'optimize' && onConfigureModel) return leaveBring(onConfigureModel)
     leaveBring(() => {
       const current = referenceState.current
       if (currentCatalog() && !current.disabled && current.draft === draft) {
@@ -638,6 +643,7 @@ export function ChatComposer({
   }
 
   const chips = attachments.length > 0 || references.length > 0 || team
+  const local = client?.host.id === phoneId
   return (
     <View
       onLayout={(event) => onHeight?.(event.nativeEvent.layout.height)}
@@ -653,6 +659,9 @@ export function ChatComposer({
         style={{ position: 'absolute', top: 22, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg }}
       />
       {above}
+      {local && !sessionId && !keyboard && !chips && !draft && !disabled && (
+        <MaterialActions images={runtimeImage} picking={picking} onPick={pick} />
+      )}
       {caption ? (
         typeof caption === 'string' ? (
           <Text style={{ paddingHorizontal: 8, fontSize: 12, lineHeight: 16, color: colors.ink3 }}>{caption}</Text>
@@ -791,14 +800,16 @@ export function ChatComposer({
           <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
             <RunPill run={run} onPress={onOpenRun} />
           </View>
-          <VoiceMicrophone
-            blocked={!client || disabled || !!picking}
-            onPress={() => {
-              input.current?.blur()
-              Keyboard.dismiss()
-              void voice.start()
-            }}
-          />
+          {!local && (
+            <VoiceMicrophone
+              blocked={!client || disabled || !!picking}
+              onPress={() => {
+                input.current?.blur()
+                Keyboard.dismiss()
+                void voice.start()
+              }}
+            />
+          )}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={slot.label}

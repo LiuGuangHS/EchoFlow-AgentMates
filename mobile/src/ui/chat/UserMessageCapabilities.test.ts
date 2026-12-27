@@ -48,6 +48,10 @@ test('sent capabilities precede the user text with the same colored badges after
       return badges.map(node => node.props.accessibilityLabel)
     }
     for (const item of [pending.items[0], replayed.items[0], history[0], withImage[0]]) inspect(Message({ item }))
+    const delivery = item => flatten(Message({ item })).filter(node => node.type === 'Text' && String(node.props.children).includes('已发出'))
+    assert.equal(delivery(pending.items[0]).length, 1)
+    assert.doesNotMatch(delivery(pending.items[0])[0].props.children, /电脑/)
+    assert.equal(delivery(replayed.items[0]).length, 0)
     // The long-press copy uses UserBubble too, so it cannot regress to raw instructions.
     inspect(UserBubble({ item: history[0], text: content, team: true }))
     const plain = flatten(Message({ item: { id: 'literal', type: 'user', text: '手写 @review 和 /folder/file 都是原文' } }))

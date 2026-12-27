@@ -14,7 +14,7 @@ import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
 import { createChatState, type ChatState } from '../../core/chat'
 import { ChatRecovery } from '../../core/chatRecovery'
-import type { ApiClient } from '../../core/client'
+import { ApiError, type ApiClient } from '../../core/client'
 import {
   buildComposerMessage,
   persistedMessageId,
@@ -195,7 +195,7 @@ function ChatSession({
   notificationRequestId?: string
 }) {
   const { client, host, credential, error: connectionError } = useConnection(hostId)
-  const { drafts, startPhone, phoneBusy, phoneError } = useApp()
+  const { drafts, startPhone, phoneBusy, phoneError, phoneProject } = useApp()
   const local = hostId === phoneId
   const colors = useColors()
   const insets = useSafeAreaInsets()
@@ -434,7 +434,9 @@ function ChatSession({
           if (handoff.current.edit && handoff.current.phase === 'initial') {
             setSheetError('回退后同步失败，修改内容未发送。请复制保存后核对会话。')
           }
-          handoff.current.phase = 'failed'
+          const waitingForHistory = handoff.current.phase === 'initial' && !handoff.current.edit &&
+            value instanceof ApiError && value.code === 'HISTORY_UNAVAILABLE'
+          if (!waitingForHistory) handoff.current.phase = 'failed'
           recovery.onTransportError(value)
         }
       },
@@ -487,7 +489,7 @@ function ChatSession({
   const ready = connection === 'ready'
   const workbenchClient = ready && workbench?.client === client ? client : null
   const workbenchEpoch = workbench?.epoch ?? 0
-  const browserAvailable = !!workbenchClient && state.browserTabs !== undefined
+  const browserAvailable = !!workbenchClient && state.browserTabs !== undefined && (!local || state.browserTabs.length > 0)
   const agy = state.antigravity
   const target = runtimeTarget(state)
   const [discovery, setDiscovery] = useState<{
@@ -733,6 +735,7 @@ function ChatSession({
   const { branch, git, reload: reloadGit } = useChatGit({
     client: local ? null : workbenchClient, sessionId: id, syncEpoch: workbenchEpoch, details: panel === 'git',
   })
+  const projectLabel = local && phoneProject && session?.workDir === phoneProject ? '默认项目' : sessionSubtitle(session, branch)
 
   // 本轮改动卡和菜单里的文件数都来自最新一轮检查点；运行中不读，一轮结束或重新对齐后再读。
   const hasItems = state.items.length > 0
@@ -1045,6 +1048,7 @@ function ChatSession({
         clearDraft()
         showLatest()
         setNotice('')
+        setError('')
         return true
       }
     } catch (e) {
@@ -1613,7 +1617,7 @@ function ChatSession({
         floating
         back
         title={title}
-        subtitle={connectionNotice.label ? (local && connection === 'pairing_required' ? '需要重新连接本机' : connectionLabels[connection]) : sessionSubtitle(session, branch) || host?.name}
+        subtitle={connectionNotice.label ? (local && connection === 'pairing_required' ? '需要重新连接本机' : connectionLabels[connection]) : projectLabel || host?.name}
         right={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <ActivityCapsule
@@ -1767,7 +1771,7 @@ function ChatSession({
                     <SessionChangesCard
                       checkpoint={latest}
                       onOpen={() => openFiles('changed')}
-                      onUndo={() => openRoute('/changes')}
+                      onUndo={local ? undefined : () => openRoute('/changes')}
                     />
                   ) : null}
                   {meta ? <Mono style={{ fontSize: 12, color: colors.ink3 }}>{meta}</Mono> : null}
@@ -1877,25 +1881,19 @@ function ChatSession({
         items={menuItems}
         header={
           <>
-            {local ? (
-              <Mono numberOfLines={1} ellipsizeMode="middle" style={{ fontSize: 12.5, color: colors.ink3 }}>
-                {displayPath(session?.workDir) || '默认目录'}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={local ? '查看本机项目文件' : ['查看 Git、PR 和 CI', branch, displayPath(session?.workDir)].filter(Boolean).join('，')}
+              onPress={() => local ? openFiles('all') : openPanel('git')}
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 44 }}
+            >
+              <Icon name={local ? 'folder' : 'git-branch'} size={16} color={colors.ink3} />
+              <Mono numberOfLines={1} ellipsizeMode="middle" style={{ flex: 1, fontSize: 12.5, color: colors.ink3 }}>
+                {local ? projectLabel || '本机项目' : [displayPath(session?.workDir) || '默认目录', branch].filter(Boolean).join(' · ')}
               </Mono>
-            ) : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={['查看 Git、PR 和 CI', branch, displayPath(session?.workDir)].filter(Boolean).join('，')}
-                onPress={() => openPanel('git')}
-                style={{ flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 44 }}
-              >
-                <Icon name="git-branch" size={16} color={colors.ink3} />
-                <Mono numberOfLines={1} ellipsizeMode="middle" style={{ flex: 1, fontSize: 12.5, color: colors.ink3 }}>
-                  {[displayPath(session?.workDir) || '默认目录', branch].filter(Boolean).join(' · ')}
-                </Mono>
-                <Icon name="chevron-right" size={14} color={colors.chevron} />
-              </Pressable>
-            )}
-            {linkPath ? (
+              <Icon name="chevron-right" size={14} color={colors.chevron} />
+            </Pressable>
+            {!local && linkPath ? (
               <Text style={{ fontSize: 12, color: colors.ink3 }}>
                 {`连接：${linkPathLabels[linkPath]}`}
               </Text>

@@ -19,6 +19,8 @@ Object.assign(process.env, {
   CALLER_DIR: process.cwd(),
   ECHOFLOW_SKIP_DOTENV: '1',
   ECHOFLOW_LOCAL_SKIP_REMOTE_PREFETCH: '1',
+  // Read the original session files on Android. ARM translation can truncate SQLite paths.
+  ECHOFLOW_LOCAL_INDEX: 'off',
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   ECHOFLOW_DISABLE_TERMINAL_SHELL_ENV: '1',
   SERVER_AUTH_REQUIRED: '1',

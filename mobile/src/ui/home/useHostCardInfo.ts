@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react'
 import { useFocusEffect } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
-import { modelDisplayName } from '../computer/computerModel'
+import { currentModelName } from '../computer/useComputerValues'
 
 type Info = { hostId: string; model?: string; expiresAt?: number }
 
@@ -27,12 +27,8 @@ export function useHostCardInfo(enabled: boolean) {
             hostId,
           }))
       }
-      client
-        .get<{ model?: { id: string; name?: string } }>('/api/models/current', {
-          signal,
-          timeoutMs: 6000,
-        })
-        .then((result) => put({ model: modelDisplayName(result.model) || undefined }))
+      currentModelName(client, signal)
+        .then((model) => put({ model: model || undefined }))
         .catch(() => {})
       if (client.host.auth === 'remote')
         client

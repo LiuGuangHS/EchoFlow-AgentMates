@@ -4,13 +4,16 @@ import { phoneScreen } from '../test/phoneScreen'
 const setup = `
   const { ApiError } = require('./src/core/client')
   const { peekPendingTask } = require('./src/core/pendingTask')
-  const reads = [], creates = [], drafts = new Map(), authChecks = []
-  const host = { name: 'Fixture', auth: 'remote', id: route.host ?? 'h' }
+  const reads = [], creates = [], drafts = new Map(), authChecks = [], requests = []
+  const host = { name: 'Fixture', auth: route.host === '@phone' ? 'lan' : 'remote', id: route.host ?? 'h' }
   let configured = host.id === '@phone' && !route.missing
   route.host = host.id
-  route.dir = '/project'
+  route.dir ??= host.id === '@phone' ? '' : '/project'
   const connection = () => ({
     host, get(path, options) {
+      requests.push(path)
+      if (path.startsWith('/api/sessions/recent-projects')) return Promise.resolve({ projects: route.projects ?? [] })
+      if (path.startsWith('/api/skills/')) return Promise.resolve({ skills: [], plugins: [], commands: [] })
       if (path.startsWith('/api/providers/auth-status')) {
         authChecks.push(path)
         return Promise.resolve({ hasAuth: configured })
@@ -18,8 +21,12 @@ const setup = `
       if (path.includes('repository-context')) return new Promise((resolve, reject) => {
         reads.push({ path, signal: options?.signal, resolve, reject })
       })
-      return Promise.resolve({ projects: [], models: [], model: { id: 'model' }, activeId: configured ? 'mine' : null,
-        providers: configured ? [{ id: 'mine', hasApiKey: true }] : [], mode: 'default' })
+      return Promise.resolve({
+        model: { id: 'model' }, level: 'high', presets: [], mode: route.mode ?? 'default',
+        models: [{ id: 'model', name: '测试模型', supportedReasoningEfforts: ['low', 'high'] }],
+        activeId: configured ? 'mine' : null, provider: configured ? { id: 'mine' } : null,
+        providers: configured ? [{ id: 'mine', name: '本机服务', hasApiKey: true }] : [],
+      })
     },
     createSession(input) {
       return new Promise((resolve, reject) => creates.push({ input, resolve, reject }))
@@ -29,12 +36,34 @@ const setup = `
   mock.module('./src/state/AppContext', () => ({
     useConnection: () => ({ host, client }), useApp: () => ({ registry: {}, drafts, phoneProject: host.id === '@phone' ? '/private/project' : undefined }),
   }))
-  mock.module('./src/core/useComputerUse', () => ({ useComputerUse: () => ({}) }))
-  stub('./src/ui/ChatComposer', 'ChatComposer')
-  stub('./src/ui/compose/RunSheet', 'RunSheet')
+  mock.module('react-native', () => ({
+    Platform: { OS: 'android' }, FlatList: 'FlatList', useWindowDimensions: () => ({ height: 800 }),
+    Pressable: 'Pressable', View: 'View', ScrollView: 'ScrollView', Alert: { alert: (...args) => alerts.push(args) },
+    Image: 'Image', TextInput: 'TextInput', Keyboard: { addListener: () => ({ remove() {} }) },
+  }))
+  mock.module('react-native-safe-area-context', () => ({ SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ bottom: 0 }) }))
+  mock.module('./src/ui/kit', () => ({
+    useColors: () => ({}), FieldRow: 'FieldRow', Group: 'Group', InlineError: 'InlineError', goBack() {},
+    Footnote: 'Footnote', TextButton: 'TextButton', Button: 'Button', Callout: 'Callout', Mono: 'Mono', Icon: 'Icon',
+    Segmented: 'Segmented', Spinner: 'Spinner', Sheet: 'Sheet', SearchField: 'SearchField', Loading: 'Loading',
+    Separator: 'Separator', SectionHeader: 'SectionHeader',
+  }))
+  const file = { id: 'id', type: 'file', name: '行程.txt', data: 'YQ==', mimeType: 'text/plain', bytes: 1 }
+  mock.module('./src/ui/chatMaterials', () => ({ pickChatMaterial: async kind => kind === 'file' ? [file] : [] }))
+  mock.module('./src/core/useVoiceDictation', () => ({ useVoiceDictation: () => ({ live: false }) }))
+  stub('expo-linear-gradient', 'LinearGradient')
+  stub('./src/ui/chat/ImagePreview', 'ImagePreview')
+  stub('./src/ui/compose/BringSheet', 'BringSheet')
+  stub('./src/ui/compose/DraftTools', 'DraftTools')
+  stub('./src/ui/compose/VoiceInput', 'VoiceFeedback', 'VoiceRecordingBar', 'VoiceMicrophone')
+  stub('./src/ui/compose/glyphs', 'Glyph')
+  stub('./src/ui/compose/EffortSlider', 'EffortSlider')
   stub('./src/ui/newtask/WherePage', 'WherePage')
   stub('./src/ui/newtask/TargetCard', 'TargetCard')
   stub('./src/ui/KeyboardViewport', 'KeyboardViewport')
+  const { ChatComposer } = require('./src/ui/ChatComposer')
+  const { RunSheet } = require('./src/ui/compose/RunSheet')
+  const { ChoiceRow } = require('./src/ui/newtask/ChoiceRow')
   const { default: NewSession } = require('./src/app/new')
   const posting = []
   const page = screen(() => {
@@ -42,8 +71,9 @@ const setup = `
     return tree.type({ ...tree.props, onPosting: route.embedded ? value => posting.push(value) : undefined })
   })
   const view = type => find(page.render(), type).props
-  const box = () => view('ChatComposer')
+  const box = () => view(ChatComposer)
   const where = () => view('WherePage')
+  const choice = title => find(page.render(), ChoiceRow, title)?.props
   const repo = { state: 'ok', branches: [{ name: 'release' }], currentBranch: 'main' }
   box().onDraft('start')
   await tick()
@@ -126,6 +156,26 @@ test('new task invalidates preflight and late create receipts when the paired tr
   `)
 })
 
+test('the empty phone composer offers direct attachment picking and uses the same draft as the plus menu', () => {
+  phoneScreen("route.host = '@phone'; route.embedded = true\n" + setup + `
+    const composer = screen(ChatComposer)
+    const render = () => composer.render(box())
+    box().onDraft('')
+    const empty = render()
+    assert.equal(find(empty, 'VoiceMicrophone'), undefined)
+    const { MaterialActions } = require('./src/ui/compose/MaterialActions')
+    const shortcuts = MaterialActions(find(empty, MaterialActions).props).props.children
+    assert.deepEqual(shortcuts.map(item => item.props.accessibilityLabel), ['从相册添加', '拍照添加', '从文件添加'])
+    shortcuts[2].props.onPress()
+    await tick()
+    assert.deepEqual(box().attachments, [file])
+    assert.equal(find(render(), MaterialActions), undefined)
+    assert.ok(find(render(), 'BringSheet'))
+    composer.dispose()
+    page.dispose()
+  `)
+})
+
 test('a first local task accepts input before setup and keeps it through a visit to model settings', () => {
   phoneScreen("route.host = '@phone'; route.missing = true; route.embedded = true\n" + setup + `
     const project = () => view('FieldRow')
@@ -134,6 +184,17 @@ test('a first local task accepts input before setup and keeps it through a visit
     assert.equal(alerts.length, 0)
     assert.equal(navigation.length, 0)
     assert.equal(view('InlineError').text, '')
+    const composer = screen(ChatComposer)
+    const actions = find(composer.render(box()), 'BringSheet').props.actions
+    find(actions, 'TextButton', '优化草稿').props.onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/models', params: { host: '@phone' } })
+    assert.equal(box().draft, 'start')
+    composer.dispose()
+    box().onOpenRun()
+    const sheet = screen(RunSheet)
+    assert.equal(find(sheet.render(view(RunSheet)), 'Pressable').props.accessibilityLabel, '模型：本机默认模型')
+    view(RunSheet).onClose()
+    sheet.dispose()
     assert.equal(authChecks.length, 0)
     box().onSend()
     await tick()
@@ -177,7 +238,7 @@ test('returning to the phone restores the draft project until the task is create
     }
     const resumed = screen(home)
     const project = () => find(resumed.render(), 'FieldRow').props
-    const compose = () => find(resumed.render(), 'ChatComposer').props
+    const compose = () => find(resumed.render(), ChatComposer).props
     assert.equal(compose().draft, '整理纪要')
     assert.equal(project().value, '周末计划')
     await tick()
@@ -190,16 +251,18 @@ test('returning to the phone restores the draft project until the task is create
     resumed.dispose()
     const next = screen(home)
     assert.equal(find(next.render(), 'FieldRow').props.value, '')
-    assert.equal(find(next.render(), 'ChatComposer').props.draft, '')
+    assert.equal(find(next.render(), ChatComposer).props.draft, '')
     next.dispose()
   `)
 })
 
 test('a local user draft opens normal chat with the configured model and a persistent named project', () => {
   phoneScreen("route.host = '@phone'\n" + setup + `
-    view('FieldRow').onChangeText('旅行计划')
+    view('FieldRow').onChangeText(' 旅行计划 ')
     box().onDraft('帮我规划三天的行程')
     assert.equal(box().disabled, false)
+    assert.equal(box().workDir, '/private/project/旅行计划')
+    assert.equal(view(RunSheet).workDir, box().workDir)
     box().onSend()
     await tick()
     assert.deepEqual(authChecks, ['/api/providers/auth-status?providerId=mine'])
@@ -213,6 +276,124 @@ test('a local user draft opens normal chat with the configured model and a persi
     assert.equal(task.content, '帮我规划三天的行程')
     assert.equal(task.runtime.providerId, 'mine')
     assert.equal(task.runtime.modelId, 'model')
+    page.dispose()
+  `)
+})
+
+test('phone project choices keep the home selection and load materials in the selected directory', () => {
+  phoneScreen(`
+    route.host = '@phone'
+    route.dir = '/private/project/首页项目'
+    route.projects = [
+      { realPath: '/private/project/出行 计划', projectName: '行程' },
+      { realPath: '/private/project', projectName: 'project' },
+      { realPath: '/other/外部', projectName: '外部' },
+      { realPath: '/private/project/出行 计划/子目录', projectName: '子目录' },
+    ]
+  ` + setup + `
+    assert.equal(box().workDir, route.dir)
+    assert.equal(view('FieldRow').value, '首页项目')
+    assert.equal(choice('首页项目').selected, true)
+    assert.equal(choice('外部'), undefined)
+    assert.equal(choice('子目录'), undefined)
+    assert.equal(choice('project'), undefined)
+    choice('行程').onPress()
+    const dir = '/private/project/出行 计划'
+    assert.equal(choice('行程').selected, true)
+    assert.equal(view('FieldRow').value, '出行 计划')
+    assert.equal(box().workDir, dir)
+    assert.equal(box().computer.supported, false)
+    assert.ok(!requests.some(path => path.startsWith('/api/computer-use/')))
+    const composer = screen(ChatComposer)
+    find(composer.render(box()), 'Pressable').props.onPress()
+    const bring = find(composer.render(box()), 'BringSheet').props
+    assert.equal(bring.visible, true)
+    assert.equal(bring.workDir, dir)
+    const queries = requests.filter(path => path.startsWith('/api/skills/'))
+    assert.equal(queries.length, 2)
+    for (const path of queries) assert.equal(new URLSearchParams(path.split('?')[1]).get('cwd'), dir)
+    bring.onPick('file')
+    await tick()
+    box().onSend()
+    await tick()
+    assert.equal(choice('默认项目').disabled, true)
+    assert.equal(creates[0].input.workDir, dir)
+    creates[0].resolve({ sessionId: 'selected' })
+    await tick()
+    assert.deepEqual(peekPendingTask('@phone', 'selected').attachments, [file])
+    composer.dispose()
+    page.dispose()
+  `)
+})
+
+test('RunSheet uses the phone defaults, confirms the project and hands off the selected permission and effort', () => {
+  phoneScreen(`
+    route.host = '@phone'
+    route.mode = 'acceptEdits'
+    route.projects = [{ realPath: '/private/project/出行 计划', projectName: '出行 计划' }]
+  ` + setup + `
+    choice('出行 计划').onPress()
+    const dir = '/private/project/出行 计划'
+    box().onOpenRun()
+    const sheet = screen(RunSheet)
+    const render = () => sheet.render(view(RunSheet))
+    assert.equal(view(RunSheet).visible, true)
+    assert.equal(view(RunSheet).mode, 'acceptEdits')
+    assert.equal(view(RunSheet).workDir, dir)
+    assert.equal(box().run.label, '测试模型 · 高')
+    render()
+    await tick()
+    render()
+    await tick()
+    assert.equal(find(render(), 'Pressable').props.accessibilityLabel, '模型：本机服务 · 测试模型')
+    const permissions = find(render(), 'View').props.children
+    const full = permissions.flatMap(row => row.props.children).find(item => item?.props.id === 'bypassPermissions')
+    full.props.onPress()
+    const [, message, buttons] = alerts.pop()
+    assert.ok(message.includes(dir))
+    assert.equal(view(RunSheet).mode, 'acceptEdits')
+    buttons[1].onPress()
+    find(render(), 'EffortSlider').props.onChange('low')
+    render().props.onClose()
+    assert.equal(box().run.risk, 'danger')
+    box().onSend()
+    await tick()
+    assert.deepEqual(creates[0].input, { workDir: dir, permissionMode: 'bypassPermissions' })
+    creates[0].resolve({ sessionId: 'selected' })
+    await tick()
+    const pending = peekPendingTask('@phone', 'selected')
+    assert.deepEqual(pending.runtime, { providerId: 'mine', modelId: 'model', effortLevel: 'low' })
+    sheet.dispose()
+    page.dispose()
+  `)
+})
+
+test('the default phone project is selectable after an invalid or custom name, without losing the draft', () => {
+  phoneScreen(`
+    route.host = '@phone'
+    route.projects = [{ realPath: '/private/project/笔记', projectName: '笔记' }]
+  ` + setup + `
+    assert.equal(box().workDir, '/private/project')
+    view('FieldRow').onChangeText('私人/笔记')
+    assert.match(view('InlineError').text, /项目名/)
+    assert.equal(box().disabled, true)
+    assert.equal(box().run.disabled, true)
+    assert.equal(box().workDir, undefined)
+    assert.equal(view(RunSheet).workDir, undefined)
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 0)
+    view('FieldRow').onChangeText('新项目')
+    assert.equal(view('InlineError').text, '')
+    choice('默认项目').onPress()
+    assert.equal(view('FieldRow').value, '')
+    assert.equal(view(RunSheet).workDir, '/private/project')
+    assert.equal(box().draft, 'start')
+    box().onSend()
+    await tick()
+    assert.deepEqual(creates[0].input, { workDir: '/private/project', permissionMode: 'default' })
+    creates[0].resolve({ sessionId: 'default' })
+    await tick()
     page.dispose()
   `)
 })

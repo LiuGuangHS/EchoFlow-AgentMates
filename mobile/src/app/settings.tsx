@@ -74,6 +74,7 @@ export default function Settings() {
   const { preferences, update, error: preferenceError, awakeIssue } = usePreferences()
   const { registry, startPhone } = useApp()
   const { host, client } = useConnection()
+  const local = host?.id === phoneId
   const push = usePushRegistration(host?.id)
   const retryPush = useRetryPushRegistration(host?.id)
   const permissions = useSystemPermissions()
@@ -212,12 +213,12 @@ export default function Settings() {
             />
           </Group>
         ) : null}
-        {host?.id !== phoneId ? <ProfileEntry /> : null}
+        {!local ? <ProfileEntry /> : null}
 
         {/* 网页版收不到推送，也没有锁屏、系统权限：这些只在手机 App 里设置。 */}
         {isH5 ? null : (
           <>
-            {host?.id !== phoneId ? <DeliveryCard
+            {!local ? <DeliveryCard
               delivery={delivery}
               busy={busy ?? (push?.status === 'loading' ? 'retry' : null)}
               note={testNote || note}
@@ -351,7 +352,7 @@ export default function Settings() {
               <PermissionRow
                 icon="image"
                 title="照片"
-                detail="给电脑发截图和图片"
+                detail={local ? '在任务中添加截图和图片' : '给电脑发截图和图片'}
                 value={permissionLabel(permissions.photos)}
                 onPress={() => void openPermission(openAppSettings)}
               />
@@ -364,7 +365,7 @@ export default function Settings() {
 
         <SectionHeader title={startPhone ? '设备' : '电脑'} />
         <Group>
-          {host && host.id !== phoneId && (
+          {host && (
             <>
               <ListRow
                 title={
@@ -372,12 +373,12 @@ export default function Settings() {
                     numberOfLines={1}
                     style={{ fontSize: 16, lineHeight: 21, fontWeight: '600', color: colors.ink }}
                   >
-                    {computerSettingsTitle(host.name)}
+                    {local ? '本机设置' : computerSettingsTitle(host.name)}
                   </Text>
                 }
                 subtitle={
                   <Text numberOfLines={1} style={[type.meta, { color: colors.ink3 }]}>
-                    新任务默认模型、AI 代答、定时任务
+                    {local ? '默认模型、权限、AI 代答、后台活动' : '新任务默认模型、AI 代答、定时任务'}
                   </Text>
                 }
                 minHeight={64}
@@ -392,7 +393,7 @@ export default function Settings() {
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon name="laptop" size={20} color={colors.ink} strokeWidth={1.7} />
+                    <Icon name={local ? 'smartphone' : 'laptop'} size={20} color={colors.ink} strokeWidth={1.7} />
                   </View>
                 }
                 trailing={<Chev />}

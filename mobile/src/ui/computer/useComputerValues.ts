@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useFocusEffect } from 'expo-router'
 import type { ApiClient } from '../../core/client'
-import { loadHostBackgroundTasks, runningTaskCount } from '../../core/hostActivity'
+import { runningTaskCount } from '../../core/hostActivity'
+import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask } from '../../core/operations'
-import { useDashboard } from '../../state/DashboardContext'
-import { activeSessions } from '../activity/hostSessions'
+import type { ProviderList } from '../../core/runtimeCatalog'
+import { useHostActivityLoader } from '../activity/useHostActivityLoader'
 import { scheduleSummary } from '../home/homeModel'
 import { errorText } from '../theme'
 import { readAutoQuestion, type AutoQuestion } from '../settings/settingsModel'
@@ -30,20 +31,22 @@ export type ComputerValues = {
 
 const empty: ComputerValues = { errors: {} }
 
+export async function currentModelName(client: ApiClient, signal: AbortSignal, timeoutMs = 6000) {
+  const options = { signal, timeoutMs }
+  if (client.host.id === phoneId) {
+    // 尚未配置服务商时，models/current 的兜底模型不能用于本机新任务。
+    const { activeId, providers } = await client.get<ProviderList>('/api/providers', options)
+    if (!providers.some(provider => provider.id === activeId && provider.hasApiKey)) return '未配置'
+  }
+  const { model } = await client.get<{ model: { id: string; name?: string } }>('/api/models/current', options)
+  return modelDisplayName(model)
+}
+
 /**
- * 一台电脑的设置概况，每次页面聚焦时重新读取（模型页、定时任务页改完回来能看到新值）。
- * 按电脑 id 存放：切到另一台电脑后不会把上一台的值显示出来；每项独立读，一项失败不影响其他。
- *
- * 读取：GET /api/models/current、/api/effort、/api/permissions/mode、/api/settings/user、
- * /api/scheduled-tasks，以及各进行中会话的 background-tasks。
+ * 设备设置概况，每次页面聚焦时重新读取。按设备 id 存放，每项独立读，一项失败不影响其他。
  */
 export function useComputerValues(client: ApiClient | null) {
-  const { snapshot } = useDashboard()
-  // 快照放进 ref：首页每次刷新不重新触发读取。
-  const snapshotRef = useRef(snapshot)
-  useEffect(() => {
-    snapshotRef.current = snapshot
-  }, [snapshot])
+  const loadActivity = useHostActivityLoader()
   const [state, setState] = useState<{ hostId: string; values: ComputerValues } | null>(null)
   const hostId = client?.host.id
 
@@ -71,13 +74,9 @@ export function useComputerValues(client: ApiClient | null) {
       ) =>
         load
           .then((value) => merge(apply(value)))
-          .catch((e) => merge({}, key, errorText(e)))
+          .catch((e) => merge({ [key]: undefined }, key, errorText(e)))
 
-      void read(
-        'model',
-        client.get<{ model: { id: string; name?: string } }>('/api/models/current', { signal }),
-        (value) => ({ model: modelDisplayName(value.model) })
-      )
+      void read('model', currentModelName(client, signal), (model) => ({ model }))
       void read('effort', client.get<{ level: string }>('/api/effort', { signal }), (value) => ({
         effort: value.level,
       }))
@@ -91,35 +90,26 @@ export function useComputerValues(client: ApiClient | null) {
         client.get<{ autoQuestion?: unknown }>('/api/settings/user', { signal }),
         (value) => ({ autoQuestion: readAutoQuestion(value) })
       )
-      void read(
-        'schedules',
-        client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', { signal }),
-        (value) => ({ schedules: scheduleSummary(value.tasks ?? [], new Date()) })
-      )
+      if (id !== phoneId) {
+        void read(
+          'schedules',
+          client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', { signal }),
+          (value) => ({ schedules: scheduleSummary(value.tasks ?? [], new Date()) })
+        )
+      }
       void read(
         'activity',
-        (async () => {
-          const current = snapshotRef.current
-          const sessions = await activeSessions(
-            client,
-            current?.hostId === id ? current : null,
-            signal
-          )
-          const groups = await loadHostBackgroundTasks(
-            client,
-            sessions.map((session) => session.id),
-            signal
-          )
-          return activitySummary({
+        loadActivity(client, signal),
+        ({ sessions, groups }) => ({
+          activity: activitySummary({
             running: runningTaskCount(groups),
             read: groups.length,
             total: sessions.length,
-          })
-        })(),
-        (summary) => ({ activity: summary ?? '暂时读不到' })
+          }) ?? '暂时读不到',
+        })
       )
       return () => controller.abort()
-    }, [client])
+    }, [client, loadActivity])
   )
 
   /** 本页写成功后直接更新本地值，不等下次聚焦重读。 */

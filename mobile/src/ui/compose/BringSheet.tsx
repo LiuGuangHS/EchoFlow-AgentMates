@@ -3,7 +3,8 @@ import { Pressable, TextInput, View } from 'react-native'
 import { Text } from '../Text'
 import { DetentSheet } from '../DetentSheet'
 import type { Detent } from '../detents'
-import { Button, Callout, Dot, Icon, Mono, Spinner, useColors, type IconName } from '../kit'
+import { Button, Callout, Dot, Icon, Mono, Spinner, useColors } from '../kit'
+import { MaterialActions, type MaterialProps } from './MaterialActions'
 import { Glyph } from './glyphs'
 import { ConnectorIcon } from '../ConnectorIcon'
 import type { ApiClient } from '../../core/client'
@@ -37,13 +38,6 @@ import {
 } from './bringModel'
 import type { ComputerUse } from '../../core/useComputerUse'
 import { RunToggles } from './RunToggles'
-
-export type MaterialKind = 'photos' | 'camera' | 'file'
-const materials: { kind: MaterialKind; title: string; icon: IconName }[] = [
-  { kind: 'photos', title: '相册', icon: 'image' },
-  { kind: 'camera', title: '拍照', icon: 'camera' },
-  { kind: 'file', title: '文件', icon: 'file' },
-]
 
 function EntryIcon({ group, color }: { group: BringGroup; color: string }) {
   if (group === 'skill') return <Icon name="sparkle" size={16} color={color} />
@@ -409,9 +403,8 @@ export function BringSheet({
   computer,
   onComputerSelected,
   actions,
-  images = true,
-}: {
-  images?: boolean
+  images,
+}: MaterialProps & {
   actions?: React.ReactNode
   visible: boolean
   onClose(): void
@@ -424,8 +417,6 @@ export function BringSheet({
   error: string
   references: ComposerReference[]
   draft: string
-  picking: MaterialKind | null
-  onPick(kind: MaterialKind): void
   /** 选好了：新的草稿文字和技能引用。 */
   onApply(next: { draft: string; references: ComposerReference[] }): void
   /** 「运行方式」一组：Agent 团队（只对下一条消息生效）和操作电脑。 */
@@ -600,38 +591,12 @@ export function BringSheet({
           <ResultList hits={listHits} selected={selected} onToggle={toggle} onNotice={setNotice} />
         ) : (
           <Text style={{ paddingVertical: 24, textAlign: 'center', fontSize: 14, color: colors.ink3 }}>
-            {page === 'agent' ? '这台电脑上还没有可用的 Agent' : page === 'workflow' ? '这台电脑上还没有工作流' : '这一类现在没有可用的内容'}
+            {page === 'agent' ? '还没有可用的 Agent' : page === 'workflow' ? '还没有工作流' : '这一类现在没有可用的内容'}
           </Text>
         )
       ) : (
         <View>
-          <View style={{ flexDirection: 'row', gap: 8, paddingTop: 2 }}>
-            {materials.filter(material => images || material.kind === 'file').map((material) => (
-              <Pressable
-                key={material.kind}
-                accessibilityRole="button"
-                accessibilityLabel={`从${material.title}添加`}
-                accessibilityState={{ disabled: !!picking, busy: picking === material.kind }}
-                disabled={!!picking}
-                onPress={() => onPick(material.kind)}
-                style={({ pressed }) => ({
-                  flex: 1,
-                  height: 44,
-                  borderRadius: 12,
-                  backgroundColor: colors.card,
-                  boxShadow: `inset 0 0 0 1px ${colors.hair}`,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 7,
-                  opacity: pressed ? 0.7 : 1,
-                })}
-              >
-                {picking === material.kind ? <Spinner size={18} /> : <Icon name={material.icon} size={18} color={colors.ink2} />}
-                <Text style={{ fontSize: 14, color: colors.ink }}>{material.title}</Text>
-              </Pressable>
-            ))}
-          </View>
+          <MaterialActions images={images} picking={picking} onPick={onPick} />
           {actions}
           {quick.length ? (
             <View>
@@ -710,7 +675,7 @@ export function BringSheet({
             <Text style={{ padding: 8, fontSize: 14, color: colors.err }}>{error}</Text>
           ) : (
             <Text style={{ padding: 16, textAlign: 'center', fontSize: 14, color: colors.ink3 }}>
-              这台电脑上暂时没有可带的技能或命令
+              暂时没有可用的技能或命令
             </Text>
           )}
           {/* 轻量档位不支持团队和操作电脑：和桌面一样整组不显示。 */}

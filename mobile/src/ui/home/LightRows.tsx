@@ -285,11 +285,13 @@ export function ProjectHeader({
   group,
   canStart,
   onToggle,
+  onFiles,
   onNewTask,
 }: {
   group: ProjectGroup
   canStart: boolean
   onToggle(): void
+  onFiles?(): void
   onNewTask(): void
 }) {
   const colors = useColors()
@@ -299,10 +301,10 @@ export function ProjectHeader({
     <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: 16, paddingRight: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}`}
+        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}${onFiles && !group.expandable ? '，查看文件' : ''}`}
         accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
-        disabled={!group.expandable}
-        onPress={onToggle}
+        disabled={!group.expandable && !onFiles}
+        onPress={group.expandable ? onToggle : onFiles}
         style={({ pressed }) => ({
           flex: 1,
           minWidth: 0,
@@ -329,6 +331,9 @@ export function ProjectHeader({
           </Text>
         )}
       </Pressable>
+      {onFiles && group.expandable ? (
+        <IconButton icon="folder" label={`查看 ${group.name} 的文件`} color={colors.ink2} iconSize={20} onPress={onFiles} />
+      ) : null}
       <IconButton
         icon="compose"
         label={`在 ${group.name} 新任务`}

@@ -1,5 +1,6 @@
 import type { Host } from '../../core/types'
 import type { AddressRecovery } from '../../state/hostAddress'
+import { phoneId } from '../../core/localRuntime'
 import { hostStatusLine, networkName, type HostLink, type StatusTone } from './homeModel'
 import { PRODUCT_NAME } from '../../config/productIdentity.generated'
 
@@ -55,7 +56,7 @@ export function pairingNote(
 export function computerCardView(input: {
   link: HostLink
   recovery?: AddressRecovery
-  host: Pick<Host, 'auth'>
+  host: Pick<Host, 'auth'> & { id?: string }
   lastSyncedAt?: number
   now: number
   model?: string
@@ -87,6 +88,15 @@ export function computerCardView(input: {
     }
   }
   const line = hostStatusLine(link, host, lastSyncedAt, now)
+  if (host.id === phoneId) {
+    if (link === 'online') {
+      const model = input.model === '未配置' ? '模型未配置' : input.model
+      const text = model ? `运行中 · ${model}` : '运行中'
+      return { ...base, leadTone: 'ok', text: [{ text }], textTone: 'ink3' }
+    }
+    if (link === 'offline' || link === 'unauthorized')
+      return { ...base, leadTone: 'err', text: [{ text: '本机已断开' }], textTone: 'err' }
+  }
   switch (link) {
     case 'online': {
       const note = pairingNote(host, input.expiresAt, now)
@@ -140,7 +150,7 @@ export function computerCardView(input: {
 }
 
 /** 读屏文案：电脑名 + 状态行 + 去向。 */
-export function computerCardLabel(name: string, view: ComputerCardView) {
+export function computerCardLabel(name: string, view: ComputerCardView, hostId?: string) {
   const status = view.text.map((part) => part.text).join('')
-  return `${name}，${status}，打开电脑设置`
+  return hostId === phoneId ? `${name}，${status}` : `${name}，${status}，打开电脑设置`
 }

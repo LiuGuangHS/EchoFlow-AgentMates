@@ -48,7 +48,7 @@ const offlineRecent = 5
 export function Dashboard() {
   const colors = useColors()
   const insets = useSafeAreaInsets()
-  const { ready, registry, error: storageError, addressRecovery, startPhone, phoneBusy, phoneError } = useApp()
+  const { ready, registry, error: storageError, addressRecovery, startPhone, phoneBusy, phoneError, phoneProject } = useApp()
   const { host, client, error: credentialError, credentialIssue } = useConnection()
   const { snapshot: latest, loading, fresh, error, failure, refresh } = useDashboard()
   const local = host?.id === phoneId
@@ -66,8 +66,7 @@ export function Dashboard() {
   const expanded = useMemo(() => mine?.expanded ?? {}, [mine])
   const shown = useMemo(() => mine?.shown ?? {}, [mine])
   const link = hostLink({ host, fresh, failure, credentialError, credentialIssue })
-  // 电脑卡状态行的模型名 / 配对到期：只在电脑连得上时读。
-  const cardInfo = useHostCardInfo(!local && (link === 'online' || link === 'slow'))
+  const cardInfo = useHostCardInfo(link === 'online' || link === 'slow')
 
   const grouped = useMemo(
     () => groupDashboard(snapshot?.sessions ?? [], snapshot?.activity ?? []),
@@ -161,6 +160,22 @@ export function Dashboard() {
       </ScreenView>
     )
 
+  const deviceCard = host ? (
+    <ComputerCard
+      name={local ? '本机设置' : host.name}
+      recovery={local ? undefined : addressRecovery?.get(host.id)?.status}
+      host={host}
+      link={link}
+      lastSyncedAt={snapshot?.checkedAt}
+      model={cardInfo?.model}
+      expiresAt={cardInfo?.expiresAt}
+      onOpen={() => router.push({ pathname: '/computer', params: { host: host.id } })}
+      onSwitch={isH5 || startPhone ? undefined : () => router.push('/hosts')}
+      onReconnect={() => void refresh()}
+      onRepair={() => (isH5 ? reconnectH5(host.auth === 'remote') : router.push('/connect'))}
+    />
+  ) : null
+
   return (
     <View style={{ flex: 1 }}>
       <ScreenView>
@@ -215,7 +230,9 @@ export function Dashboard() {
           </FloatButton>
         </View>
         {firstTask ? (
-          <NewTask hostId={phoneId} initialDir="" onPosting={setPosting} />
+          <NewTask hostId={phoneId} initialDir="" onPosting={setPosting}>
+            {deviceCard}
+          </NewTask>
         ) : <ScrollView
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
@@ -230,25 +247,7 @@ export function Dashboard() {
             ) : undefined
           }
         >
-          {host && !local ? (
-            <View style={{ marginBottom: 14 }}>
-              <ComputerCard
-                name={host.name}
-                recovery={addressRecovery?.get(host.id)?.status}
-                host={host}
-                link={link}
-                lastSyncedAt={snapshot?.checkedAt}
-                model={cardInfo?.model}
-                expiresAt={cardInfo?.expiresAt}
-                onOpen={() =>
-                  router.push({ pathname: '/computer', params: { host: host.id } })
-                }
-                onSwitch={isH5 || startPhone ? undefined : () => router.push('/hosts')}
-                onReconnect={() => void refresh()}
-                onRepair={() => (isH5 ? reconnectH5(host.auth === 'remote') : router.push('/connect'))}
-              />
-            </View>
-          ) : null}
+          {deviceCard && <View style={{ marginBottom: 14 }}>{deviceCard}</View>}
           {!ready || !host ? (
             <Loading />
           ) : (
@@ -306,7 +305,11 @@ export function Dashboard() {
                     return (
                       <View key={group.key}>
                         <ProjectHeader
-                          group={group}
+                          group={local && group.dir === phoneProject ? { ...group, name: '默认项目' } : group}
+                          onFiles={local ? () => router.push({
+                            pathname: '/files',
+                            params: { id: group.sessionId, host: host.id, tab: 'all' },
+                          }) : undefined}
                           canStart={canStart}
                           onToggle={() =>
                             patch({ expanded: { ...expanded, [group.key]: !group.expanded } })

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Pressable, View } from 'react-native'
+import { router } from 'expo-router'
 import { Text } from '../Text'
 import { DetentSheet } from '../DetentSheet'
 import { Button, Callout, Footnote, Icon, InlineError, Segmented, Spinner, useColors } from '../kit'
@@ -226,6 +227,7 @@ export function RunSheet({
 }) {
   const colors = useColors()
   const [modelOpen, setModelOpen] = useState(false)
+  const local = client?.host?.id === phoneId
   // 每次打开都重读电脑上的来源和设置，丢掉上一次没保存的选择。
   const [shown, setShown] = useState(visible)
   const [epoch, setEpoch] = useState(0)
@@ -253,7 +255,7 @@ export function RunSheet({
     const change = modeChange(next, mode)
     if (change === 'apply') onMode(next)
     if (change !== 'confirm') return
-    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir)
+    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir, local)
     Alert.alert(copy.title, copy.message, [
       { text: '取消', style: 'cancel' },
       {
@@ -283,9 +285,10 @@ export function RunSheet({
   const effortWaiting =
     !!runtime && (choice.loading || (!choice.catalogReady && !choice.error && choice.source?.auth === 'ready'))
   const effortValue = runtime?.effortLevel ?? current?.defaultEffort
-  const modelLabel = modelRowLabel({
+  const needsProvider = local && choice.directory?.sources.length === 0
+  const modelLabel = needsProvider ? '添加服务商' : modelRowLabel({
     source: choice.source?.name,
-    model: choice.model?.name ?? runtime?.modelId ?? (client?.host?.id === phoneId ? '本机默认模型' : undefined),
+    model: choice.model?.name ?? runtime?.modelId ?? (local ? '本机默认模型' : undefined),
   })
 
   return (
@@ -304,7 +307,7 @@ export function RunSheet({
               <ModeRow
                 id={item.id}
                 title={item.title}
-                description={item.description}
+                description={local && item.id === 'auto' ? '按本机的自动审批规则处理' : item.description}
                 selected={(mode ?? 'default') === item.id}
                 disabled={reasons.mode ?? (item.id === 'plan' ? reasons.plan : undefined)}
                 onPress={() => chooseMode(item.id)}
@@ -321,7 +324,12 @@ export function RunSheet({
           accessibilityLabel={`模型：${modelLabel}`}
           accessibilityState={{ disabled: !!reasons.runtime || !client }}
           disabled={!!reasons.runtime || !client}
-          onPress={() => setModelOpen(true)}
+          onPress={() => {
+            if (needsProvider) {
+              onClose()
+              router.push({ pathname: '/models', params: { host: phoneId } })
+            } else setModelOpen(true)
+          }}
           style={({ pressed }) => ({
             height: 52,
             borderRadius: 16,

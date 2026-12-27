@@ -34,10 +34,12 @@ The standalone development build uses a test signature. Verification on a physic
 :::steps
 1. A fresh install defaults to **此手机** (This phone). The app remembers your last device. Check that the top left of the home screen shows **此手机**.
 2. At the top right, open **设置 → 模型配置** (Settings → Model configuration). If the phone has no saved providers, the **添加服务商** (Add provider) form opens directly. Select OpenAI Chat, Responses, or Anthropic. Enter the service URL, model ID, and API key, then tap **保存并使用** (Save and use).
-3. Return home. If you have no local tasks yet, the home screen shows the new task composer. If you already have tasks, tap **想在本机做什么** at the bottom to open the composer.
-4. Enter a name in **本机项目** (Local project). Leave it blank for the default project or reuse a name to work in an existing project. Use up to 64 characters and avoid a leading dot or path separators.
+3. Return home. The **本机设置** (Phone settings) card shows the runtime status and default model. Tap it to adjust reasoning effort, permissions and automatic answers, or check background activity. Type your first task directly in the composer. For subsequent tasks, tap **想在本机做什么** at the bottom.
+4. Enter a name in **本机项目** (Local project), select a recent project under **最近项目**, or leave the name blank for the default project. Use up to 64 characters and avoid a leading dot or path separators.
 5. Enter your task and tap Send. If model credentials are missing, the app opens **模型配置**. Save your settings, return to the draft, review it, and tap Send again. If an edit requires approval, review the target and proposed changes before deciding.
 :::
+
+In an empty new task, tap **相册** (Photos), **拍照** (Camera), or **文件** (Files) to add material. Tap **+** to reference a session or choose skills, agents, workflows, and commands available in the project. After typing, tap **+ → 优化草稿** (Optimize draft) to preview a suggestion before replacing your draft. In-app voice transcription requires a connected computer with a configured speech model.
 
 Use **添加服务商** (Add provider) or **编辑服务商** (Edit provider) to manage local providers. Leave the key blank to keep the saved key when the service URL and protocol match the saved configuration. Enter the key again if you change either one. To switch to an existing provider or model, select it and tap **保存** (Save) to set the default for new tasks.
 
@@ -49,6 +51,7 @@ Local projects, model settings, and sessions live in private app storage. Export
 | --- | --- |
 | Resume a session | Once you have tasks, the home screen shows **最近** (Recent) and **项目** (Projects). Tap a task to resume it or use the magnifying glass in the top bar to search for a task or project. |
 | Start a task | Tap **想在本机做什么** (This phone) or **想让电脑做什么** (Computer) at the bottom of the home screen. To use a specific project, tap the new task button on its row. |
+| Browse phone files | Tap the folder under **项目** (Projects) on the home screen or open **… → 文件** (Files) in a chat. Select **更改** (Changes) in the chat menu to review files and diffs. |
 | View project files | Tap **…** at the top right of a session. In **会话操作** (Session actions), choose **文件** (Files) for **所有文件** (All files) or **更改** (Changes) for **已修改** (Modified) files from the latest checkpoint. Open a read-only preview and use **存储或分享文件** (Save or share file) where available. |
 | Switch devices | Tap the device name on the home screen to open **切换设备** (Switch device). Choose **此手机**, a paired computer, or **添加电脑** (Add computer). Tap **返回本机** (Return to this phone) in the top bar to switch back. Tasks stay on the device where they started. |
 | Manage alerts and permissions | Open **设置** (Settings) at the top right of the home screen for **提醒我** (Reminders), **系统权限** (System permissions), and **设备** (Devices). |

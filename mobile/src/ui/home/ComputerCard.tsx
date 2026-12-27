@@ -5,6 +5,7 @@ import { useNow, useToneColor } from './parts'
 import type { HostLink } from './homeModel'
 import type { AddressRecovery } from '../../state/hostAddress'
 import { computerCardLabel, computerCardView } from './computerCardModel'
+import { phoneId } from '../../core/localRuntime'
 
 /**
  * 首页顶部的电脑卡（设计稿 B1 / B2）：64pt 一行，点一下进电脑设置。
@@ -24,7 +25,7 @@ export function ComputerCard({
   onRepair,
 }: {
   name: string
-  host: { auth: 'lan' | 'remote' }
+  host: { id: string; auth: 'lan' | 'remote' }
   link: HostLink
   recovery?: AddressRecovery
   lastSyncedAt?: number
@@ -61,7 +62,7 @@ export function ComputerCard({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={computerCardLabel(name, view)}
+          accessibilityLabel={computerCardLabel(name, view, host.id)}
           onPress={onOpen}
           style={({ pressed }) => ({
             flex: 1,
@@ -86,7 +87,7 @@ export function ComputerCard({
             {view.tile === 'err' ? (
               <Icon name="shield" size={21} color={tileColor} strokeWidth={1.8} />
             ) : (
-              <Icon name="laptop" size={22} color={tileColor} strokeWidth={1.7} />
+              <Icon name={host.id === phoneId ? 'smartphone' : 'laptop'} size={22} color={tileColor} strokeWidth={1.7} />
             )}
           </View>
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>

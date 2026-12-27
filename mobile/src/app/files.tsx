@@ -4,8 +4,11 @@ import { LinearGradient } from 'expo-linear-gradient'
 import { Stack, router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../ui/Text'
-import { useConnection } from '../state/AppContext'
-import { listCheckpoints } from '../core/operations'
+import { useApp, useConnection } from '../state/AppContext'
+import { phoneId } from '../core/localRuntime'
+import { projectNameFromPath } from '../core/newTask'
+import { listCheckpoints, sessionPath } from '../core/operations'
+import type { Session } from '../core/types'
 import { useFocusedResource } from '../core/useFocusedResource'
 import { latestCheckpoint, translateReason } from '../core/changesView'
 import { EmptyState, Icon, InlineError, Loading, useColors } from '../ui/kit'
@@ -31,6 +34,7 @@ import {
   type FilesTab,
 } from '../ui/files/filesModel'
 import { useFileSearch, useWorkspaceTree } from '../ui/files/useWorkspaceFiles'
+import { checkpointRow } from '../ui/workspace/checkpointFiles'
 
 /**
  * 文件底单：会话「…」菜单的「文件」「更改」都进这里。
@@ -40,7 +44,9 @@ import { useFileSearch, useWorkspaceTree } from '../ui/files/useWorkspaceFiles'
  */
 export default function Files() {
   const { id, host, tab } = useLocalSearchParams<{ id: string; host: string; tab?: string }>()
-  return <FilesSheet key={`${host}:${id}`} hostId={host} id={id} initialTab={parseFilesTab(tab)} />
+  const { phoneInstance } = useApp()
+  const key = host === phoneId ? `${host}:${id}:${phoneInstance}` : `${host}:${id}`
+  return <FilesSheet key={key} hostId={host} id={id} initialTab={parseFilesTab(tab)} />
 }
 
 const sheetOptions = {
@@ -53,6 +59,8 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const { height: windowHeight } = useWindowDimensions()
+  const local = hostId === phoneId
+  const { phoneProject } = useApp()
   const { client, error: connectionError } = useConnection(hostId)
   const [tab, setTab] = useState<FilesTab>(initialTab)
   const [query, setQuery] = useState('')
@@ -94,20 +102,30 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
     }, [close])
   )
 
-  /* 已修改：最近一轮检查点 */
+  const project = useFocusedResource(
+    useCallback(async (signal: AbortSignal) => {
+      if (!local || !client) return null
+      const { workDir } = await client.get<Session>(`${sessionPath(id)}/summary`, { signal })
+      if (!workDir) return null
+      return workDir === phoneProject ? '默认项目' : projectNameFromPath(workDir)
+    }, [client, id, local, phoneProject])
+  )
+
+  /* 本机打开目录时，等切到「已修改」再读取检查点和逐文件差异。 */
   const key = sessionKey(hostId, id)
+  const readChanges = !local || tab === 'changed'
   const checkpoints = useFocusedResource(
     useCallback(
       async (signal: AbortSignal) => {
-        if (!client) return null
+        if (!client || !readChanges) return null
         const result = await listCheckpoints(client, id, signal)
         checkpointLists.set(key, result.checkpoints)
         return result
       },
-      [client, id, key]
+      [client, id, key, readChanges]
     )
   )
-  const latest = latestCheckpoint(checkpoints.value?.checkpoints ?? [])
+  const latest = readChanges ? latestCheckpoint(checkpoints.value?.checkpoints ?? []) : undefined
   const summary = useCheckpointFileSummaries(client, hostId, id, latest)
   const changed = useMemo(
     () => changedRows(latest?.code.filesChanged ?? [], summary),
@@ -146,12 +164,11 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
     } else if (!latest) {
       body = (
         <>
-          {/* 没有检查点也能看项目目录里没提交的改动，否则这一页进不了「项目文件」。 */}
-          <LinkRow title="查看项目当前未提交的改动" onPress={openWorkspace} />
+          {!local && <LinkRow title="查看项目当前未提交的改动" onPress={openWorkspace} />}
           <EmptyState
             icon="file"
             title="还没有改动记录"
-            detail="电脑会在会话运行后记录可用的文件检查点。"
+            detail="会话运行后，可用的文件检查点会显示在这里。"
           />
         </>
       )
@@ -159,11 +176,15 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
       body = (
         <>
           <InlineError text={pageError} style={{ margin: 16, marginBottom: 0 }} />
-          <LinkRow title="查看全部改动与回退" onPress={openChanges} />
+          <LinkRow title={local ? '查看各轮改动' : '查看全部改动与回退'} onPress={openChanges} />
           {changed.length ? (
             shownChanged.length ? (
               shownChanged.map((row) => (
-                <ChangedFileRow key={row.path} row={row} onPress={() => openDiff(row.path)} />
+                <ChangedFileRow
+                  key={row.path}
+                  row={local ? checkpointRow(row, latest) : row}
+                  onPress={() => openDiff(row.path)}
+                />
               ))
             ) : (
               <EmptyState icon="search" title="没有匹配的文件" detail="只在这一轮更改的文件里找。" />
@@ -269,8 +290,12 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
             }}
           />
           <View style={{ height: 64, alignItems: 'center', justifyContent: 'center', paddingTop: 6 }}>
-            <Text accessibilityRole="header" style={{ fontSize: 17, fontWeight: '600', color: colors.ink }}>
-              文件
+            <Text
+              accessibilityRole="header"
+              numberOfLines={1}
+              style={{ paddingHorizontal: 64, fontSize: 17, fontWeight: '600', color: colors.ink }}
+            >
+              {project.value ? `文件 · ${project.value}` : '文件'}
             </Text>
           </View>
           <Pressable
@@ -303,6 +328,7 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
             style={{ flex: 1 }}
             contentContainerStyle={{ paddingBottom: listPadding }}
           >
+            {local && <LinkRow title="查看项目文件" onPress={openWorkspace} />}
             {body}
             {tab === 'changed' && changed.length ? <Hairline inset={0} /> : null}
           </ScrollView>
