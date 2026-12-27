@@ -273,6 +273,53 @@ describe('approval handoff', () => {
     requestId: 'same', permissionType: 'tool', approvalOutcome: 'rejected',
   } as const
 
+  test.each([undefined, false, true])('cold start honours the owner submitting flag (%s) for notifications and in-app decisions', async submitting => {
+    const h = harness(undefined, undefined, undefined, { hostId: 'cold-' + submitting })
+    try {
+      const socket = await h.ready()
+      socket.receive({ ...toolRequest, submitting })
+      const notify = () => notificationPermissionResponse(h.transport.state, 'allow', toolRequest.requestId)
+      if (submitting) {
+        expect(notify()).toBeNull()
+        expect(h.transport.send(allow)).toBe(false)
+        socket.receive(toolRequest)
+        expect(notify()).toBeNull()
+        expect(h.transport.send({ ...allow, allowed: false })).toBe(false)
+        expect(socket.sent.filter(item => item.type === 'permission_response')).toEqual([])
+        socket.receive(rejected)
+      }
+      expect(notify()).toEqual(allow)
+      expect(h.transport.send(allow)).toBe(true)
+      expect(h.transport.send(allow)).toBe(false)
+      socket.receive({ type: 'permission_resolved', requestId: 'same', permissionType: 'tool' })
+      socket.receive(toolRequest)
+      expect(notify()).toBeNull()
+      expect(h.transport.send(allow)).toBe(false)
+      expect(socket.sent.filter(item => item.type === 'permission_response')).toEqual([allow])
+    } finally { h.transport.dispose() }
+  })
+
+  test('a pending question restored on another page blocks activity and answers until the owner rejects it', async () => {
+    const first = harness()
+    const second = harness()
+    try {
+      const a = await first.ready()
+      const b = await second.ready()
+      const question = { ...toolRequest, toolName: 'AskUserQuestion' }
+      a.receive({ ...question, submitting: true })
+      b.receive(question)
+      expect(second.transport.send({ type: 'ask_user_question_activity', requestId: 'same' })).toBe(false)
+      expect(second.transport.send(allow)).toBe(false)
+      a.receive(rejected)
+      b.receive(rejected)
+      expect(second.transport.send(allow)).toBe(true)
+      b.receive(emptyApprovals)
+    } finally {
+      first.transport.dispose()
+      second.transport.dispose()
+    }
+  })
+
   test('a delayed opening snapshot cannot settle a later submission from another page', async () => {
     const pendingHistory = deferred<HistoryPage>()
     const sender = harness()

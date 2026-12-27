@@ -82,23 +82,26 @@ function OutputBody({
   const { taskId, taskType, toolUseId, status, result, summary } = task
   const output = useFocusedResource(
     useCallback(
-      (signal: AbortSignal) => {
+      async (signal: AbortSignal) => {
         if (!client) throw new Error('正在连接设备')
-        return loadTaskOutput(
+        const data = await loadTaskOutput(
           client,
           sessionId,
           { taskId, taskType, toolUseId, status, result, summary },
           signal
         )
+        return { client, data }
       },
       [client, sessionId, taskId, taskType, toolUseId, status, result, summary]
     ),
     client && status === 'running' ? 3000 : 0
   )
-  const value = output.value
-  const text = client?.host.id === phoneId && value?.kind === 'shell' && value.output.state === 'missing'
-    ? '本机任务日志暂未生成或已被清理。'
-    : outputText(value)
+  const value = output.value?.client === client && !output.error ? output.value.data : null
+  let text = outputText(value)
+  if (client?.host.id === phoneId) {
+    if (value?.kind === 'shell' && value.output.state === 'missing') text = '本机任务日志暂未生成或已被清理。'
+    if (value?.kind === 'notice' && !result && !summary) text = '本机暂不提供此类任务的日志读取。'
+  }
   const truncated = value && value.kind !== 'notice' && value.output.truncated
   return (
     <View style={{ gap: 12 }}>

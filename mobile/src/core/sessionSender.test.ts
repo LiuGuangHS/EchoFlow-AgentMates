@@ -28,6 +28,10 @@ test('member answers stay with the exact leader, incarnation, worker session and
     expect(question.send({ ...answer, updatedInput: undefined })).toBe(false)
     expect(question.send({ ...answer, allowed: false })).toBe(false)
     expect(question.send(answer)).toBe(true)
+    registration.publish({ ...payload, requests: [{ ...request, submitting: true }] })
+    const waiting = memberQuestion(sessionDecisions('A', 'lead'), 'current', 'worker')!
+    expect(waiting.ready).toBe(false)
+    expect(waiting.send(answer)).toBe(false)
     registration.publish({ ...payload, requests: [] })
     expect(question.send(answer)).toBe(false)
     registration.publish({ ...payload, members: [worker, { ...worker, sessionId: 'other' }] })

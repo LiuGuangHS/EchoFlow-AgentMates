@@ -1,6 +1,6 @@
 import type { PropsWithChildren } from 'react'
 import { TextInput, View } from 'react-native'
-import { isClockValid, taskScheduleParts, type Tone } from '../../core/schedulesView'
+import { isClockValid, projectLabel, taskScheduleParts, type Tone } from '../../core/schedulesView'
 import type { ScheduledTask } from '../../core/operations'
 import { monoFont, type } from '../palette'
 import { Dot, Mono, useColors } from '../kit'
@@ -18,6 +18,12 @@ export function useToneColor() {
           : tone === 'run'
             ? colors.run
             : colors.faint
+}
+
+export function scheduleTarget(task: ScheduledTask, phoneProject?: string) {
+  if (task.execution?.kind === 'session') return '已有会话'
+  if (phoneProject && (!task.folderPath || task.folderPath === phoneProject)) return '默认项目'
+  return projectLabel(task.folderPath)
 }
 
 /** “工作日 09:00 · 项目 · …”，时间用等宽；读不懂的 cron 原样等宽显示。 */

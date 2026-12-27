@@ -150,6 +150,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
       valid =
         requestId(v.requestId) &&
         string(v.toolName) &&
+        (v.submitting === undefined || typeof v.submitting === 'boolean') &&
         (v.autoAnswerDeadline === undefined ||
           v.autoAnswerDeadline === null ||
           (typeof v.autoAnswerDeadline === 'number' &&
@@ -958,13 +959,16 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             ...patch,
           })
     }
-    case 'permission_request':
+    case 'permission_request': {
+      // A later card refresh is not a rejection of the outstanding decision.
+      const waiting = state.permissions.some(item => item.requestId === event.requestId && item.submitting)
       return {
         ...state,
-        permissions: upsertRequest(state.permissions, event),
+        permissions: upsertRequest(state.permissions, waiting ? { ...event, submitting: true } : event),
         status: 'permission_pending',
         turnActive: true,
       }
+    }
     case 'computer_use_permission_request':
       return {
         ...state,
@@ -1155,6 +1159,10 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       return append(
         {
           ...next,
+          permissions: event.permissionType === 'tool' && event.approvalOutcome === 'rejected'
+            ? next.permissions.map(item => item.requestId === event.requestId && item.submitting
+              ? { ...item, submitting: false } : item)
+            : next.permissions,
           error: {
             message: event.message,
             code: event.code,

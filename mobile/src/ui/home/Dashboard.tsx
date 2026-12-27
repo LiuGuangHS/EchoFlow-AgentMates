@@ -51,6 +51,7 @@ export function Dashboard() {
   const { host, client, error: credentialError, credentialIssue } = useConnection()
   const { snapshot: latest, loading, fresh, error, failure, refresh } = useDashboard()
   const local = host?.id === phoneId
+  const phoneRoot = local ? phoneProject : undefined
   const snapshot = latest?.hostId === host?.id ? latest : null
   const [searching, setSearching] = useState(false)
   const [posting, setPosting] = useState(false)
@@ -65,7 +66,7 @@ export function Dashboard() {
   const expanded = useMemo(() => mine?.expanded ?? {}, [mine])
   const shown = useMemo(() => mine?.shown ?? {}, [mine])
   const link = hostLink({ host, fresh, failure, credentialError, credentialIssue })
-  const cardInfo = useHostCardInfo(link === 'online' || link === 'slow')
+  const cardInfo = useHostCardInfo(link === 'online' || link === 'slow' ? client : null)
 
   const grouped = useMemo(
     () => groupDashboard(snapshot?.sessions ?? [], snapshot?.activity ?? []),
@@ -78,12 +79,15 @@ export function Dashboard() {
       ),
     [grouped]
   )
-  const projects = useMemo(() => projectsOf(all), [all])
+  const projects = useMemo(() => projectsOf(all, phoneRoot), [all, phoneRoot])
   const counts = useMemo(() => homeCounts(all), [all])
   const filter = resolveFilter(mine?.filter ?? 'all', counts)
   const rows = useMemo(() => applyFilter(all, filter), [all, filter])
   const recent = useMemo(() => recentRows(rows), [rows])
-  const groups = useMemo(() => projectGroups(rows, expanded, new Set(recent)), [rows, expanded, recent])
+  const groups = useMemo(
+    () => projectGroups(rows, expanded, new Set(recent), phoneRoot),
+    [rows, expanded, recent, phoneRoot]
+  )
   const loose = useMemo(() => looseRows(rows, new Set(recent)), [rows, recent])
   const git = useHomeGit(
     !local && link === 'online' && !searching && snapshot && snapshot.hostId === client?.host.id ? client : null,
@@ -127,6 +131,7 @@ export function Dashboard() {
         <HomeSearch
           rows={all}
           projects={projects}
+          phoneProject={phoneRoot}
           initialProject={null}
           onCancel={() => setSearching(false)}
           onOpen={(row) => open(row)}
@@ -165,8 +170,8 @@ export function Dashboard() {
       host={host}
       link={link}
       lastSyncedAt={snapshot?.checkedAt}
-      model={cardInfo?.model}
-      expiresAt={cardInfo?.expiresAt}
+      model={cardInfo.model}
+      expiresAt={cardInfo.expiresAt}
       onOpen={() => router.push({ pathname: '/computer', params: { host: host.id } })}
       onSwitch={isH5 || startPhone ? undefined : () => router.push('/hosts')}
       onReconnect={() => void refresh()}
@@ -242,7 +247,15 @@ export function Dashboard() {
           }}
           refreshControl={
             host ? (
-              <RefreshControl refreshing={loading} onRefresh={() => { refresh(); git.refresh() }} tintColor={colors.ink3} />
+              <RefreshControl
+                refreshing={loading || cardInfo.refreshing}
+                onRefresh={() => {
+                  refresh()
+                  cardInfo.refresh()
+                  git.refresh()
+                }}
+                tintColor={colors.ink3}
+              />
             ) : undefined
           }
         >
@@ -294,6 +307,7 @@ export function Dashboard() {
                     <RecentRow
                       key={row.session.id}
                       row={row}
+                      phoneProject={phoneRoot}
                       background={background[row.session.id]}
                       onPress={() => open(row)}
                     />
@@ -304,7 +318,7 @@ export function Dashboard() {
                     return (
                       <View key={group.key}>
                         <ProjectHeader
-                          group={local && group.dir === phoneProject ? { ...group, name: '默认项目' } : group}
+                          group={group}
                           onFiles={local ? () => router.push({
                             pathname: '/files',
                             params: { id: group.sessionId, host: host.id, tab: 'all' },

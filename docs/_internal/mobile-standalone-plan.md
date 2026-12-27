@@ -228,11 +228,15 @@ bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.
 
 ## C　原生工作区与本机能力边界
 
-- [x] 本机与电脑共用[模型配置](../../mobile/src/app/models.tsx)、[模型选择器](../../mobile/src/ui/RuntimePicker.tsx)、[Provider API](../../src/server/api/providers.ts) 和[模型映射](../../src/shared/providerModelSlots.ts)。本机可添加、编辑使用 API 密钥的服务商，配对电脑可选择该电脑已配置的服务商和模型。[旧服务商入口](../../mobile/src/app/providers.tsx)转到模型配置页。
+- [x] 本机与电脑共用[模型配置](../../mobile/src/app/models.tsx)、[模型选择器](../../mobile/src/ui/RuntimePicker.tsx)、[Provider API](../../src/server/api/providers.ts) 和[模型映射](../../src/shared/providerModelSlots.ts)。本机支持添加、改名、编辑和确认删除非默认服务商，配对电脑可选择该电脑已配置的服务商和模型。[旧服务商入口](../../mobile/src/app/providers.tsx)转到模型配置页。
+- [x] [首页](../../mobile/src/ui/home/Dashboard.tsx)下拉刷新模型，项目名展开会话，文件夹打开项目文件。首次发送附件时，生成标题前先从附件引用中还原正文或文件名。
+- [x] [定时任务](../../mobile/src/ui/schedules/ScheduleList.tsx)复用现有调度器、会话和执行回执。新会话使用创建计划时选定的本机模型与执行时的默认权限。已有会话沿用原绑定。应用重启后检查到期任务。
+- [x] [活动面板](../../mobile/src/ui/activity/ActivitySheet.tsx)接入团队时间线、归档记录与成员输出。服务端复用已有的计划审阅、分配和控制接口。
+- [x] [文件预览](../../mobile/src/app/file.tsx)支持 Android 系统文件夹另存，自动处理同名文件，保留系统分享。
 - [x] 本机项目限定为默认目录或一级子目录。服务端拒绝路径越界、符号链接和仓库工作树参数。系统文件作为聊天附件发送与导入项目目录是两个操作，导入流程待补齐。
 - [ ] 对照[首页导航](../../mobile/src/ui/home/Welcome.test.ts)、[本机连接与配置](../../mobile/src/core/localRuntime.test.ts)和[首条消息交接](../../mobile/src/core/pendingTask.test.ts)回归，在真机分别验证「此手机」与配对电脑的窄屏键盘、返回手势、搜索、新任务、草稿、审批、停止、文件预览和设置。另测配对电脑的定时任务、团队、通知及后台活动。本机终端、Git 工作树、定时任务、团队和电脑操控需按执行端能力另验。
 - [ ] 在[供应商服务](../../src/server/services/providerService.ts)核对密钥的保存、脱敏、轮换、删除和子进程传递。系统安全存储及锁屏时的取用策略待评估。在线模型测试另需额度授权。
-- [ ] 补齐系统文件选择器导入到项目的流程，明确副本位置，同名冲突、空间不足和取消时保留原件。验证[文件预览与分享](../../mobile/src/app/file.tsx)在手机上的实际导出结果。
+- [ ] 补齐系统文件选择器导入到项目的流程，明确副本位置，同名冲突、空间不足和取消时保留原件。用 Android 实体设备验证不同文档提供方下的导入和另存。
 - [ ] 在等待审批、生成中和写入已确认时分别切后台，恢复后核对状态及实际文件。通知投递、持续后台执行、端侧推理和 iOS 独立运行仍待专项验证或开发。
 
 ## D　验证升级、构建与交付

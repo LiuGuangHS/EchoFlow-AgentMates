@@ -134,10 +134,12 @@ export function SectionTitle({ children, bottom = 6 }: { children: string; botto
 /** 「最近」行：状态标记 · 标题 + 副行（项目 · 状态/当前一步）· 右侧时间或走秒。 */
 export function RecentRow({
   row,
+  phoneProject,
   background,
   onPress,
 }: {
   row: DashboardRow
+  phoneProject?: string
   /** 这个会话正在跑的后台任务数；未知时不显示。 */
   background?: number
   onPress?(): void
@@ -146,7 +148,7 @@ export function RecentRow({
   const toneColor = useTone()
   const now = useNow(30000, rowState(row) === 'stalled')
   const state = rowState(row)
-  const line = recentLine(row, now)
+  const line = recentLine(row, now, phoneProject)
   const Sub = line.mono ? Mono : Text
   const body = (
     <>
@@ -239,7 +241,7 @@ export function OfflineRow({ row }: { row: DashboardRow }) {
 
 /* ───────────── 项目 ───────────── */
 
-/** 项目头：文件夹 + 项目名（点开/收起），折叠时右侧提示有人在等/在跑，最右是在此项目新任务。 */
+/** 本机有更多会话时，文件夹独立打开文件，项目名和箭头展开或收起会话。 */
 export function ProjectHeader({
   group,
   canStart,
@@ -256,11 +258,18 @@ export function ProjectHeader({
   const colors = useColors()
   const toneColor = useTone()
   const badge = group.expanded ? null : projectBadge(group)
+  const separateFiles = onFiles && group.expandable
+  const action = group.expandable
+    ? (group.expanded ? '收起会话' : '展开会话')
+    : onFiles ? '查看文件' : ''
   return (
-    <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: 16, paddingRight: 4 }}>
+    <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: separateFiles ? 6 : 16, paddingRight: 4 }}>
+      {separateFiles ? (
+        <IconButton icon="folder" label={`查看 ${group.name} 的文件`} color={colors.ink2} onPress={onFiles} />
+      ) : null}
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}${onFiles && !group.expandable ? '，查看文件' : ''}`}
+        accessibilityLabel={[group.name, `${group.total} 个任务`, badge?.text, action].filter(Boolean).join('，')}
         accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
         disabled={!group.expandable && !onFiles}
         onPress={group.expandable ? onToggle : onFiles}
@@ -270,16 +279,17 @@ export function ProjectHeader({
           height: 48,
           flexDirection: 'row',
           alignItems: 'center',
-          gap: 12,
+          gap: separateFiles ? 6 : 12,
           opacity: pressed ? 0.6 : 1,
         })}
       >
-        <View style={{ width: 22, alignItems: 'center' }}>
-          <Icon name="folder" size={22} color={colors.ink2} />
-        </View>
+        {!separateFiles ? <Icon name="folder" size={22} color={colors.ink2} /> : null}
         <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 16, fontWeight: '600', color: colors.ink }}>
           {group.name}
         </Text>
+        {separateFiles ? (
+          <Icon name={group.expanded ? 'chevron-down' : 'chevron-right'} size={16} color={colors.ink2} />
+        ) : null}
         {badge ? (
           <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: toneColor(badge.tone) }}>
             {badge.text}
@@ -290,9 +300,6 @@ export function ProjectHeader({
           </Text>
         )}
       </Pressable>
-      {onFiles && group.expandable ? (
-        <IconButton icon="folder" label={`查看 ${group.name} 的文件`} color={colors.ink2} iconSize={20} onPress={onFiles} />
-      ) : null}
       <IconButton
         icon="compose"
         label={`在 ${group.name} 新任务`}

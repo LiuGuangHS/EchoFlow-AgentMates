@@ -61,6 +61,7 @@ export function notificationPermissionResponse(
   )
   if (
     !request ||
+    request.submitting ||
     request.toolName === 'AskUserQuestion' ||
     request.toolName === 'ExitPlanMode'
   )

@@ -97,16 +97,18 @@ export function SettledRow({ row, onPress }: { row: DashboardRow; onPress?(): vo
 /** 搜索结果：所有状态共用一行，标题和项目名里的关键词高亮；不是实时视图，所以不转圈不呼吸。 */
 export function SearchRow({
   row,
+  phoneProject,
   query,
   onPress,
 }: {
   row: DashboardRow
+  phoneProject?: string
   query: string
   onPress(): void
 }) {
   const colors = useColors()
   const state = row.activity?.activityState
-  const project = projectOf(row.session)?.name
+  const project = projectOf(row.session, phoneProject)?.name
   const projectNode = project ? <Highlight text={project} query={query} /> : null
   let glyph: ReactNode
   let subtitle: ReactNode

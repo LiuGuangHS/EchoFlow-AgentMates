@@ -1,4 +1,6 @@
 import { stat } from 'node:fs/promises'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
+import { resolveMobileProject } from './mobileProject.js'
 import { sessionService } from './sessionService.js'
 import { SettingsService } from './settingsService.js'
 import { ProviderService } from './providerService.js'
@@ -25,6 +27,9 @@ async function resolveTarget(input: ScheduledSessionTaskInput): Promise<string> 
     if (!await sessionService.getSessionSummary(id)) throw new Error('Scheduled task target session no longer exists')
     const workDir = await sessionService.getSessionWorkDir(id)
     if (!workDir || !(await stat(workDir)).isDirectory()) throw new Error('Scheduled task workspace is unavailable')
+    if (isMobileSidecar() && !await sessionService.matchesMobileSessionProject(
+      await sessionService.getSessionLaunchInfo(id), workDir,
+    )) throw new Error('Scheduled task workspace is unavailable')
     await validateSessionRuntime(await getCollaborationRuntime(id))
     return id
   }
@@ -34,11 +39,13 @@ async function resolveTarget(input: ScheduledSessionTaskInput): Promise<string> 
   if (source && !sourceInfo) throw new Error('Scheduled task source session no longer exists')
   const workDir = task.folderPath || sourceInfo?.workDir
   if (!workDir || !(await stat(workDir)).isDirectory()) throw new Error('Scheduled task workspace is unavailable')
+  if (isMobileSidecar()) await resolveMobileProject(workDir)
   // An omitted provider follows the desktop default; explicit null means Claude
   // official. Keep those distinct, including when multiple providers share a model.
   const providerId = source || task.providerId !== undefined
     ? task.providerId
     : (await new ProviderService().listProviders()).activeId
+  if (isMobileSidecar() && !providerId) throw new Error('请在本机设置中配置模型后再运行任务')
   // A task with no explicit selection follows the same desktop defaults as a
   // normal new chat. In native settings/env mode there is no catalogued OAuth
   // identity to validate or persist. Explicit null still means Claude OAuth.

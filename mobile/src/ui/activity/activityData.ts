@@ -51,9 +51,18 @@ export async function loadTaskList(client: ApiClient, sessionId: string, signal:
   const response = await client.get<{ tasks: TaskInfo[] }>(`/api/tasks/lists/${encodeURIComponent(sessionId)}`, { signal })
   return response.tasks
 }
-export async function loadTeam(client: ApiClient, sessionId: string, signal: AbortSignal) {
+export async function loadTeam(client: ApiClient, sessionId: string, signal: AbortSignal, incarnationId?: string) {
   try {
-    return await client.get<TeamWorkbenchSessionTimeline>(`/api/teams/session/${encodeURIComponent(sessionId)}/workbench`, { signal })
+    const query = incarnationId ? `?incarnationId=${encodeURIComponent(incarnationId)}` : ''
+    const timeline = await client.get<TeamWorkbenchSessionTimeline>(
+      `/api/teams/session/${encodeURIComponent(sessionId)}/workbench${query}`, { signal }
+    )
+    const team = latestTeam(timeline)?.team
+    if (!team || timeline.sessionId !== sessionId || timeline.teamName !== team.name ||
+        (team.leadSessionId && team.leadSessionId !== sessionId) ||
+        (team.incarnationId && team.incarnationId !== timeline.incarnationId) ||
+        (incarnationId && timeline.incarnationId !== incarnationId)) return null
+    return timeline
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) return null
     throw error
@@ -61,6 +70,10 @@ export async function loadTeam(client: ApiClient, sessionId: string, signal: Abo
 }
 export function latestTeam(timeline: TeamWorkbenchSessionTimeline | null | undefined) {
   return timeline?.snapshots.at(-1) ?? null
+}
+export function liveTeam(timeline: TeamWorkbenchSessionTimeline | null) {
+  const latest = latestTeam(timeline)
+  return timeline?.source === 'live' && !latest?.deletedAt ? latest : null
 }
 export function taskProgress(tasks: TaskInfo[]) {
   return { completed: tasks.filter((task) => task.status === 'completed').length, total: tasks.length }
@@ -86,17 +99,31 @@ export function memberTasks(member: TeamMember, tasks: TaskInfo[]) {
 export function teamIdentity(snapshot: TeamWorkbenchSnapshot) {
   return snapshot.team.incarnationId || `${snapshot.team.name}:${snapshot.team.leadSessionId}:${snapshot.team.createdAt}`
 }
-/** Keep departed members inspectable in archived frames without mixing incarnations. */
-export function teamMembers(timeline: TeamWorkbenchSessionTimeline) {
+function currentFrames(timeline: TeamWorkbenchSessionTimeline) {
   const latest = latestTeam(timeline)
   if (!latest) return []
+  const identity = teamIdentity(latest)
+  return timeline.snapshots.filter(frame => teamIdentity(frame) === identity &&
+    frame.team.name === latest.team.name && frame.team.leadSessionId === latest.team.leadSessionId)
+}
+
+/** 工作台快照可能重复包含同一封消息，收件箱清理后仍能从早先的快照读到。 */
+export function teamMessages(timeline: TeamWorkbenchSessionTimeline) {
+  const messages = new Map<string, TeamWorkbenchSnapshot['messages'][number]>()
+  for (const frame of currentFrames(timeline)) {
+    for (const message of frame.messages) messages.set(message.id, message)
+  }
+  return [...messages.values()].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+}
+
+/** Keep departed members inspectable in archived frames without mixing incarnations. */
+export function teamMembers(timeline: TeamWorkbenchSessionTimeline) {
   const members = new Map<string, TeamMember>()
-  for (const frame of timeline.snapshots) {
-    if (teamIdentity(frame) !== teamIdentity(latest)) continue
+  for (const frame of currentFrames(timeline)) {
     for (const member of frame.team.members) members.set(member.agentId, member)
   }
-  const current = new Set(latest.team.members.map((member) => member.agentId))
-  return [...members.values()].map((member) => current.has(member.agentId) && !latest.deletedAt ? member : { ...member, activity: 'exited' as const })
+  const current = new Set(liveTeam(timeline)?.team.members.map((member) => member.agentId))
+  return [...members.values()].map((member) => current.has(member.agentId) ? member : { ...member, activity: 'exited' as const })
 }
 const LOCAL_COMMAND = /^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/\1>\s*)+$/
 

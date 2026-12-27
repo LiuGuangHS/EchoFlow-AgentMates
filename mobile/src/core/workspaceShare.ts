@@ -6,7 +6,7 @@ export async function shareFocusedWorkspaceFile<T>(
   actions: {
     download(signal: AbortSignal): Promise<T>
     available(): Promise<boolean>
-    write(value: T): string
+    write(value: T): string | Promise<string>
     share(uri: string, value: T): Promise<void>
   }
 ) {
@@ -15,6 +15,7 @@ export async function shareFocusedWorkspaceFile<T>(
   const available = await actions.available()
   if (!request.isCurrent()) return
   if (!available) throw new Error('此设备暂不支持系统分享')
-  const uri = actions.write(value)
+  const uri = await actions.write(value)
+  if (!request.isCurrent()) return
   await actions.share(uri, value)
 }

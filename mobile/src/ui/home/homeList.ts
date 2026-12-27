@@ -94,11 +94,12 @@ export type ProjectGroup = Project & {
 export function projectGroups(
   rows: readonly DashboardRow[],
   overrides: Readonly<Record<string, boolean>> = {},
-  exclude: ReadonlySet<DashboardRow> = new Set()
+  exclude: ReadonlySet<DashboardRow> = new Set(),
+  phoneProject?: string
 ): ProjectGroup[] {
   const groups = new Map<string, ProjectGroup>()
   for (const row of rows) {
-    const project = projectOf(row.session)
+    const project = projectOf(row.session, phoneProject)
     if (!project) continue
     let group = groups.get(project.key)
     if (!group) {
@@ -149,9 +150,10 @@ export type LineTone = 'attn' | 'err' | 'ink3'
 /** 「最近」行的副行：项目名 · 状态 / 当前一步。运行中只写当前一步（等宽），没有就退回项目名。 */
 export function recentLine(
   row: DashboardRow,
-  now: number
+  now: number,
+  phoneProject?: string
 ): { text: string; tone: LineTone; mono: boolean } {
-  const project = projectOf(row.session)?.name
+  const project = projectOf(row.session, phoneProject)?.name
   const state = rowState(row)
   switch (state) {
     case 'waiting':

@@ -49,12 +49,13 @@ const setup = `
     useColors: () => ({}), Button: 'Button', Icon: 'Icon', InlineError: 'InlineError', Callout: 'Callout',
     Group: 'Group', SearchField: 'SearchField', Footnote: 'Footnote', Mono: 'Mono', Segmented: 'Segmented', Spinner: 'Spinner',
     EmptyState: 'EmptyState', NavBar: 'NavBar', ScreenView: 'ScreenView', IconButton: 'IconButton', FloatingButton: 'FloatingButton',
+    TextButton: 'TextButton', Toast: 'Toast',
     DiffView: 'DiffView', Loading: 'Loading', Separator: 'Separator', type: {}, BottomBar: 'BottomBar', DiffStat: 'DiffStat',
   }))
   stub('./src/ui/results/parts', 'ReaderScreen', 'TreeRow', 'SubtitleLine', 'FileChangeRow')
   stub('./src/ui/results/sheets', 'RewindSheet', 'TurnSheet')
   stub('./src/ui/results/CodeView', 'CodeView')
-  stub('./src/state/api', 'fetchCredentials')
+  mock.module('./src/state/api', () => ({ fetchCredentials: 'omit' }))
   stub('expo/fetch', 'fetch')
   stub('expo-file-system', 'Directory', 'File', 'Paths')
   stub('expo-sharing', 'shareAsync')
@@ -240,9 +241,226 @@ test('phone preview of unsupported formats retains the share action without refe
     const view = file.render()
     const { title, detail } = find(view, 'EmptyState').props
     assert.doesNotMatch(title + detail, /电脑/)
-    assert.equal(view.props.right.props.label, '存储或分享文件')
-    assert.equal(view.props.right.props.disabled, false)
+    assert.match(detail, /另存为/)
+    assert.equal(find(view.props.right, 'IconButton', '存储或分享文件').props.disabled, false)
+    assert.equal(find(view.props.right, 'TextButton', '另存为').props.disabled, false)
     file.dispose()
+  `)
+})
+
+const saveSetup = setup + `
+  route.path = '文档/报告 #1.pdf'
+  replies['workspace/file'] = { state: 'binary' }
+  const original = new Uint8Array([0, 255, 254, 195, 40, 13, 10])
+  const downloads = [], created = [], written = [], deleted = []
+  const target = {
+    uri: 'content://docs/new',
+    size: 0,
+    async write(bytes) { written.push(bytes) },
+    delete() { deleted.push(this.uri) },
+  }
+  const folder = {
+    list: () => [
+      { name: '报告 #1.PDF', uri: 'content://docs/old' },
+      { name: '报告 #1 (1).pdf', uri: 'content://docs/another' },
+    ],
+    createFile(name, mime) {
+      created.push([name, mime])
+      return Object.assign(target, { name })
+    },
+  }
+  const Directory = { pickDirectoryAsync: async () => folder }
+  mock.module('expo-file-system', () => ({ Directory, File: 'File', Paths: {} }))
+  let response = () => new Response(original, { headers: { 'content-type': 'application/pdf' } })
+  mock.module('expo/fetch', () => ({ fetch: async (url, init) => {
+    downloads.push({ url: new URL(url), init })
+    return response()
+  } }))
+  const file = await open('file')
+  const saveButton = () => find(file.render().props.right, 'TextButton', '另存为').props
+`
+
+test('Android saves the full phone file without a share target and waits for the new copy', () => {
+  phoneScreen(saveSetup + `
+    let finish, pickCount = 0
+    Directory.pickDirectoryAsync = async () => { pickCount++; return folder }
+    target.write = bytes => new Promise(resolve => { written.push(bytes); finish = resolve })
+    const button = saveButton()
+    button.onPress()
+    button.onPress()
+    await tick()
+    assert.equal(pickCount, 1)
+    assert.equal(downloads.length, 1)
+    const { url, init } = downloads[0]
+    assert.equal(url.origin, host.url)
+    assert.equal(url.pathname, root + 'workspace/download')
+    assert.equal(url.searchParams.get('path'), route.path)
+    assert.equal(init.headers.Authorization, 'Bearer fake-token')
+    assert.equal(init.credentials, 'omit')
+    assert.deepEqual(created, [['报告 #1 (2).pdf', 'application/pdf']])
+    assert.deepEqual(written, [original])
+    assert.ok(!find(file.render(), 'Toast')?.props.text)
+    finish()
+    await tick()
+    const feedback = find(file.render(), 'Toast').props.text
+    assert.match(feedback, /已保存/)
+    assert.ok(feedback.includes('报告 #1 (2).pdf'))
+    assert.deepEqual(deleted, [])
+    file.dispose()
+  `)
+})
+
+test('a new copy uses the original filename and keeps opaque provider IDs out of feedback', () => {
+  phoneScreen(saveSetup + `
+    folder.list = () => []
+    folder.createFile = (name, mime) => {
+      created.push([name, mime])
+      return Object.assign(target, { name: 'document:123' })
+    }
+    saveButton().onPress()
+    await tick()
+    assert.deepEqual(created, [['报告 #1.pdf', 'application/pdf']])
+    assert.deepEqual(written, [original])
+    assert.equal(find(file.render(), 'Toast').props.text, '已保存到所选文件夹')
+    file.dispose()
+  `)
+})
+
+test('cancel, picker failure and leaving while picking never download or create a file', () => {
+  phoneScreen(saveSetup + `
+    Directory.pickDirectoryAsync = async () => { throw { code: 'ERR_PICKER_CANCELLED' } }
+    saveButton().onPress()
+    await tick()
+    assert.ok(!find(file.render(), 'InlineError'))
+    assert.ok(!find(file.render(), 'Toast')?.props.text)
+    Directory.pickDirectoryAsync = async () => { throw new Error('no activity') }
+    saveButton().onPress()
+    await tick()
+    assert.match(find(file.render(), 'InlineError').props.text, /文件夹/)
+    Directory.pickDirectoryAsync = async () => folder
+    saveButton().onPress()
+    file.dispose()
+    await tick()
+    assert.equal(downloads.length, 0)
+    assert.equal(created.length, 0)
+  `)
+})
+
+test('a failed or abandoned original download leaves the selected folder untouched', () => {
+  phoneScreen(saveSetup + `
+    response = () => new Response(null, { status: 403 })
+    saveButton().onPress()
+    await tick()
+    assert.match(find(file.render(), 'InlineError').props.text, /403/)
+    let finish
+    response = () => new Promise(resolve => { finish = resolve })
+    saveButton().onPress()
+    await tick()
+    file.dispose()
+    assert.equal(downloads.at(-1).init.signal.aborted, true)
+    finish(new Response(original))
+    await tick()
+    assert.deepEqual(created, [])
+    assert.deepEqual(written, [])
+  `)
+})
+
+test('saving refuses existing URIs and nonempty documents even if the folder listing is stale', () => {
+  phoneScreen(saveSetup + `
+    target.uri = 'content://docs/old'
+    saveButton().onPress()
+    await tick()
+    assert.ok(find(file.render(), 'InlineError'))
+    target.uri = 'content://docs/another-id'
+    target.size = 123
+    saveButton().onPress()
+    await tick()
+    assert.ok(find(file.render(), 'InlineError'))
+    assert.deepEqual(written, [])
+    assert.deepEqual(deleted, [])
+    file.dispose()
+  `)
+})
+
+test('a failed write cleans up only the new document and reports failed cleanup', () => {
+  phoneScreen(saveSetup + `
+    target.write = async () => { throw new Error('no space') }
+    saveButton().onPress()
+    await tick()
+    assert.deepEqual(deleted, ['content://docs/new'])
+    assert.match(find(file.render(), 'InlineError').props.text, /写入/)
+    target.delete = () => { throw new Error('permission denied') }
+    saveButton().onPress()
+    await tick()
+    assert.match(find(file.render(), 'InlineError').props.text, /不完整/)
+    assert.ok(!find(file.render(), 'Toast')?.props.text)
+    file.dispose()
+  `)
+})
+
+test('paired Android and iOS previews still share a completed cache file', () => {
+  phoneScreen("route.host = 'paired'\n" + setup + `
+    route.path = '目录/图.png'
+    const { Platform } = require('react-native')
+    const shared = []
+    const original = new Uint8Array([0, 255, 1])
+    let finish
+    mock.module('expo/fetch', () => ({ fetch: async () =>
+      new Response(original, { headers: { 'content-type': 'image/png' } }) }))
+    mock.module('expo-file-system', () => ({
+      Paths: { cache: 'cache' }, Directory: class { create() {} },
+      File: class {
+        constructor(folder, name) { this.uri = 'file:///cache/' + name }
+        write(bytes) {
+          assert.deepEqual(bytes, original)
+          return new Promise(resolve => { finish = resolve })
+        }
+      },
+    }))
+    mock.module('expo-crypto', () => ({ randomUUID: () => 'test' }))
+    mock.module('expo-sharing', () => ({
+      isAvailableAsync: async () => true,
+      shareAsync: async (uri, options) => shared.push([uri, options.mimeType]),
+    }))
+    for (const os of ['android', 'ios']) {
+      Platform.OS = os
+      const file = await open('file')
+      const action = file.render().props.right
+      assert.equal(action.props.label, '存储或分享文件')
+      action.props.onPress()
+      await tick()
+      assert.deepEqual(shared, [])
+      finish()
+      await tick()
+      assert.deepEqual(shared.pop(), ['file:///cache/图.png', 'image/png'])
+      file.dispose()
+    }
+  `)
+})
+
+test('H5 preview still downloads through the browser with same-origin credentials', () => {
+  phoneScreen("route.host = 'paired'\n" + setup + `
+    require('react-native').Platform.OS = 'web'
+    route.path = path
+    const saved = []
+    mock.module('./src/state/api', () => ({ fetchCredentials: 'same-origin' }))
+    mock.module('./src/ui/files/browserDownload', () => ({ saveInBrowser: (...args) => saved.push(args) }))
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      assert.equal(init.credentials, 'same-origin')
+      return new Response('完整文件', { headers: { 'content-type': 'text/markdown' } })
+    }
+    const file = await open('file')
+    try {
+      const action = file.render().props.right
+      assert.equal(action.props.label, '下载文件')
+      action.props.onPress()
+      await tick()
+      assert.deepEqual(saved, [[new TextEncoder().encode('完整文件'), '第 1 份#.md', 'text/markdown']])
+    } finally {
+      file.dispose()
+      globalThis.fetch = originalFetch
+    }
   `)
 })
 

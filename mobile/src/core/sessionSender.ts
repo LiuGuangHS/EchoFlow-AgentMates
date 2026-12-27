@@ -47,7 +47,7 @@ export function memberQuestion(active?: ActiveDecisions, incarnationId?: string,
   if (!request) return
   return {
     request,
-    ready: active.ready,
+    ready: active.ready && !request.submitting,
     serverError: active.error,
     send: (message: ClientMessage) => active.respond(request, message),
   }
@@ -78,7 +78,7 @@ export function registerSessionSender(hostId: string, sessionId: string, send: S
     const decisions: ActiveDecisions | undefined = data && {
       ...data,
       respond(request, message) {
-        if (!data.ready || sessionDecisions(hostId, sessionId) !== decisions || !data.requests.includes(request) ||
+        if (!data.ready || request.submitting || sessionDecisions(hostId, sessionId) !== decisions || !data.requests.includes(request) ||
             (current && !current(request)) || request.toolName !== 'AskUserQuestion' ||
             !('requestId' in message) || !isQuestionResponse(message) ||
             message.requestId !== request.requestId) return false

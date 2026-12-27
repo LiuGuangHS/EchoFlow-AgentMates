@@ -90,13 +90,11 @@ export function useComputerValues(client: ApiClient | null) {
         client.get<{ autoQuestion?: unknown }>('/api/settings/user', { signal }),
         (value) => ({ autoQuestion: readAutoQuestion(value) })
       )
-      if (id !== phoneId) {
-        void read(
-          'schedules',
-          client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', { signal }),
-          (value) => ({ schedules: scheduleSummary(value.tasks ?? [], new Date()) })
-        )
-      }
+      void read(
+        'schedules',
+        client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', { signal }),
+        (value) => ({ schedules: scheduleSummary(value.tasks ?? [], new Date()) })
+      )
       void read(
         'activity',
         loadActivity(client, signal),

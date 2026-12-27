@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { View } from 'react-native'
 import { Text } from '../Text'
 import { type } from '../palette'
@@ -14,7 +14,7 @@ import { useTeamsSetting } from './useTeamsSetting'
  * 「＋」里「运行方式」那一组：Agent 团队和操作电脑都选择进下一条消息。
  * 操作电脑的全局授权只在首次启用时确认，与本条选择独立。
  * 和桌面端一致，这两个开关属于「这次带什么」，不放在模型和权限的底单里。
- * `visible` 为真时重新读取电脑上的团队设置和电脑授权状态。
+ * `visible` 为真时重新读取团队设置，连接电脑时还要核对电脑授权状态。
  */
 export function RunToggles({
   visible,
@@ -42,26 +42,35 @@ export function RunToggles({
 }) {
   const colors = useColors()
   const local = client?.host?.id === phoneId
-  const [teamConsent, setTeamConsent] = useState(false)
-  // 每次打开都重读电脑上的设置，在渲染期间调整，避免 effect 里再 setState。
+  const [teamConsent, setTeamConsent] = useState<{ client: ApiClient } | null>(null)
+  // 每次打开都重读当前设备的设置，在渲染期间调整，避免 effect 里再 setState。
   const [shown, setShown] = useState(visible)
   const [epoch, setEpoch] = useState(0)
   if (shown !== visible) {
     setShown(visible)
+    setTeamConsent(null)
     if (visible) setEpoch(epoch + 1)
   }
   const { refresh } = computer
   useEffect(() => {
-    if (visible) refresh()
-  }, [visible, refresh])
+    if (visible && !local) refresh()
+  }, [visible, local, refresh])
   const disarm = useCallback(() => onTeam(false), [onTeam])
   const teams = useTeamsSetting(client, epoch, team, disarm)
-  const reasons = runSheetReasons({ lean, teams })
+  const reasons = runSheetReasons({ lean, teams, local })
+  const confirming = visible && !!teamConsent && teamConsent.client === client && !reasons.team
+  if (teamConsent && !confirming) setTeamConsent(null)
+  const pending = useRef<typeof teamConsent>(null)
+  useEffect(() => {
+    pending.current = teamConsent
+    return () => { pending.current = null }
+  }, [teamConsent])
 
   function toggleTeam(value: boolean) {
+    if (!visible || !client || reasons.team) return
     if (!value) onTeam(false)
     else if (accepted) onTeam(true)
-    else setTeamConsent(true)
+    else if (client) setTeamConsent({ client })
   }
 
   return (
@@ -72,7 +81,7 @@ export function RunToggles({
             <Text style={{ fontSize: 16, color: colors.ink }}>Agent 团队</Text>
             <Text style={{ ...type.meta, color: colors.ink3 }}>{teamNote(reasons.team)}</Text>
           </View>
-          <Switch label="Agent 团队" value={team} disabled={!!reasons.team} onValueChange={toggleTeam} />
+          <Switch label="Agent 团队" value={team} disabled={!client || !!reasons.team} onValueChange={toggleTeam} />
         </View>
         {!local && (
           <>
@@ -81,21 +90,24 @@ export function RunToggles({
           </>
         )}
       </Group>
-      <Sheet visible={teamConsent} onClose={() => setTeamConsent(false)} title="使用 Agent 团队">
+      <Sheet visible={confirming} onClose={() => setTeamConsent(null)} title="使用 Agent 团队">
         <Text style={{ ...type.callout, color: colors.ink }}>
-          队长会拆分任务并协调多个成员。每个成员会独立调用模型，可能增加用量和费用。
+          {local ? '下一条消息会请求组建团队。成员启动后会独立调用模型，可能增加用量和费用。'
+            : '队长会拆分任务并协调多个成员。每个成员会独立调用模型，可能增加用量和费用。'}
         </Text>
         <Button
           title="使用团队"
           onPress={() => {
+            if (!confirming || pending.current !== teamConsent) return
+            pending.current = null
             onAccept()
-            setTeamConsent(false)
+            setTeamConsent(null)
             onTeam(true)
           }}
         />
-        <Button title="取消" variant="secondary" onPress={() => setTeamConsent(false)} />
+        <Button title="取消" variant="secondary" onPress={() => setTeamConsent(null)} />
       </Sheet>
-      <ComputerUseConsent computer={computer} />
+      {!local && <ComputerUseConsent computer={computer} />}
     </>
   )
 }

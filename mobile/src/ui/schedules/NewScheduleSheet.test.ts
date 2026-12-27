@@ -35,6 +35,7 @@ test('new schedule defaults distinguish native settings from an explicit model s
     const { NewScheduleSheet } = require(${JSON.stringify(import.meta.resolve('./NewScheduleSheet'))})
     const requests = []
     const client = {
+      host: { id: 'desk' },
       async get(path) {
         if (path.includes('recent-projects')) return { projects: [{ realPath: '/fixture/project', projectName: 'Fixture project' }] }
         if (path === '/api/models/current') return { model: { id: 'native-fixture' } }

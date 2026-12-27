@@ -12,6 +12,8 @@ export type DownloadFetch = (
   }
 >
 const maxBytes = 20 * 1024 * 1024
+const sizeLimitMessage = '文件超过 20 MB，暂时无法下载'
+
 export async function downloadWorkspaceFile(
   host: Host,
   credential: string,
@@ -38,11 +40,11 @@ export async function downloadWorkspaceFile(
     (response.status >= 300 && response.status < 400)
   )
     throw new Error('文件下载重定向已拒绝')
-  if (!response.ok) throw new Error(`文件无法下载 (${response.status})`)
-  if (Number(response.headers.get('content-length')) > maxBytes) {
+  if (response.status === 413 || (response.ok && Number(response.headers.get('content-length')) > maxBytes)) {
     await response.body?.cancel()
-    throw new Error('文件超过 20 MB，请在电脑上处理')
+    throw new Error(sizeLimitMessage)
   }
+  if (!response.ok) throw new Error(`文件无法下载 (${response.status})`)
   const reader = response.body?.getReader()
   if (!reader) throw new Error('文件下载内容不可用')
   const chunks: Uint8Array[] = []
@@ -53,7 +55,7 @@ export async function downloadWorkspaceFile(
     size += value.byteLength
     if (size > maxBytes) {
       await reader.cancel()
-      throw new Error('文件超过 20 MB，请在电脑上处理')
+      throw new Error(sizeLimitMessage)
     }
     chunks.push(value)
   }

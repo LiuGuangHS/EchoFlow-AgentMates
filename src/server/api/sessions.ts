@@ -36,6 +36,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  */
 
 import * as path from 'node:path'
+import { resolveMobileProject } from '../services/mobileProject.js'
 import { isMobileSidecar, mobileInstanceId } from '../../utils/desktopBundledCli.js'
 import * as os from 'node:os'
 import { handleSideQuestionRoute } from './sideQuestions.js'
@@ -1259,7 +1260,7 @@ async function createSession(req: Request): Promise<Response> {
   if (body.agentProfile === 'lean' && body.permissionMode === 'plan') throw ApiError.badRequest('Plan mode is unavailable in lean sessions. Choose another permission mode.')
   if (mobileInstanceId()) {
     if (body.repository) throw ApiError.badRequest('Invalid mobile project')
-    body.workDir = await sessionService.resolveMobileProjectDirectory(body.workDir, 'create')
+    body.workDir = await resolveMobileProject(body.workDir, { create: true })
   }
   const result = await sessionService.createSession(body.workDir, body.repository, body.permissionMode, body.agentProfile)
   recentProjectsCache = null

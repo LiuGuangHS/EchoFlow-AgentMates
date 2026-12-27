@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { FlatList, View } from 'react-native'
 import type { ApiClient } from '../../core/client'
+import { phoneId } from '../../core/localRuntime'
+import { projectNameFromPath } from '../../core/newTask'
 import type { ScheduleCreateOptions } from '../../core/scheduleDraft'
 import type { Session } from '../../core/types'
 import { Group, InlineError, SearchField, Segmented, Sheet, Switch, TextButton, useColors } from '../kit'
@@ -20,6 +22,8 @@ export function ScheduleExecutionFields({ client, value, onChange, disabled }: {
   disabled: boolean
 }) {
   const colors = useColors()
+  const local = client?.host.id === phoneId
+  const loadSessions = !local || value.execution.kind === 'session'
   const [modelOpen, setModelOpen] = useState(false)
   const [sessionOpen, setSessionOpen] = useState(false)
   const [sessions, setSessions] = useState<Session[]>([])
@@ -33,15 +37,15 @@ export function ScheduleExecutionFields({ client, value, onChange, disabled }: {
     error?: string
   } | null>(null)
   useEffect(() => {
-    if (!client) return
+    if (!client || !loadSessions) return
     const controller = new AbortController()
     client.get<{ sessions: Session[] }>('/api/sessions?limit=100', { signal: controller.signal }).then(data => {
       if (!controller.signal.aborted) { setSessions(data.sessions ?? []); setError('') }
     }).catch(e => { if (!controller.signal.aborted) setError(e instanceof Error ? e.message : '读取会话失败') })
     return () => controller.abort()
-  }, [client])
+  }, [client, loadSessions])
   useEffect(() => {
-    if (!client) return
+    if (!client || local) return
     const controller = new AbortController()
     client.get<{ channels: NotificationChannels }>('/api/scheduled-tasks/notification-capabilities', { signal: controller.signal })
       .then(data => {
@@ -50,7 +54,7 @@ export function ScheduleExecutionFields({ client, value, onChange, disabled }: {
         if (!controller.signal.aborted) setChannelState({ client, revision: channelRevision, error: e instanceof Error ? e.message : '读取通知渠道失败' })
       })
     return () => controller.abort()
-  }, [client, channelRevision])
+  }, [client, channelRevision, local])
   const channelResult = channelState && channelState.client === client && channelState.revision === channelRevision ? channelState : null
   const channels = channelResult?.channels
   const channelsLoading = !!client && !channelResult
@@ -64,13 +68,17 @@ export function ScheduleExecutionFields({ client, value, onChange, disabled }: {
         <TextButton title={sessions.find(session => session.id === selectedSession)?.title || '选择要执行的会话'} disabled={disabled} onPress={() => setSessionOpen(true)} />
         <Text style={{ ...type.meta, color: colors.ink3 }}>沿用该会话的项目、模型与权限。</Text>
         <InlineError text={error} />
-      </> : <>
+      </> : local ? (
+        <Text style={{ fontSize: 13, lineHeight: 19, color: colors.ink3 }}>
+          {value.runtime ? `使用本机模型 ${value.runtime.modelId}，` : ''}沿用新任务的默认权限。
+        </Text>
+      ) : <>
         <TextButton title={`模型 · ${value.runtime?.modelId ?? '选择模型'}`} disabled={disabled} onPress={() => setModelOpen(true)} />
         <FormRow label="在新工作树中运行" labelFlex><Switch label="在新工作树中运行" value={value.useWorktree} disabled={disabled} onValueChange={useWorktree => onChange({ useWorktree })} /></FormRow>
         <Text style={{ ...type.meta, color: colors.ink3 }}>工作树需要 Git 项目，基于默认分支创建独立目录。</Text>
       </>}
     </Group>
-    <Group style={{ padding: 14, gap: 10 }}>
+    {!local && <Group style={{ padding: 14, gap: 10 }}>
       <Text style={{ color: colors.ink, fontSize: 15 }}>运行通知</Text>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{([{ value: 'none', label: '不通知' }, { value: 'important', label: '重要结果' }, { value: 'all', label: '每次结果' }, { value: 'failed', label: '仅失败' }] as const).map(policy => <ScheduleChoice key={policy.value} label={policy.label} selected={value.notificationPolicy === policy.value} disabled={disabled} onPress={() => onChange({ notificationPolicy: policy.value })} />)}</View>
       {value.notificationPolicy !== 'none' ? <>
@@ -80,11 +88,28 @@ export function ScheduleExecutionFields({ client, value, onChange, disabled }: {
         {channelResult?.error ? <TextButton title="重新读取通知渠道" disabled={disabled} onPress={() => setChannelRevision(revision => revision + 1)} /> : null}
         <Text style={{ fontSize: 13, color: colors.ink3 }}>飞书和 Telegram 需先在电脑上完成配置。</Text>
       </> : null}
-    </Group>
-    <RuntimeSheet visible={modelOpen} onClose={() => setModelOpen(false)} client={client} initial={value.runtime} busy={disabled} onApply={runtime => { onChange({ runtime }); setModelOpen(false) }} />
+    </Group>}
+    {!local && <RuntimeSheet visible={modelOpen} onClose={() => setModelOpen(false)} client={client} initial={value.runtime} busy={disabled} onApply={runtime => { onChange({ runtime }); setModelOpen(false) }} />}
     <Sheet visible={sessionOpen} onClose={() => setSessionOpen(false)} title="选择会话" scroll={false}>
       <SearchField value={query} onChangeText={setQuery} placeholder="搜索最近 100 个会话" />
-      <FlatList style={{ maxHeight: 420 }} data={sessions.filter(session => session.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()))} keyExtractor={session => session.id} renderItem={({ item }) => <ChoiceRow title={item.title || '未命名会话'} detail={item.workDir ?? undefined} selected={selectedSession === item.id} disabled={disabled} onPress={() => { onChange({ execution: { kind: 'session', targetSessionId: item.id } }); setSessionOpen(false) }} />} ListEmptyComponent={<Text style={{ padding: 16, color: colors.ink3 }}>没有匹配的会话</Text>} />
+      <FlatList
+        style={{ maxHeight: 420 }}
+        data={sessions.filter(session => session.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()))}
+        keyExtractor={session => session.id}
+        renderItem={({ item }) => (
+          <ChoiceRow
+            title={item.title || '未命名会话'}
+            detail={local && item.workDir ? projectNameFromPath(item.workDir) : item.workDir ?? undefined}
+            selected={selectedSession === item.id}
+            disabled={disabled}
+            onPress={() => {
+              onChange({ execution: { kind: 'session', targetSessionId: item.id } })
+              setSessionOpen(false)
+            }}
+          />
+        )}
+        ListEmptyComponent={<Text style={{ padding: 16, color: colors.ink3 }}>没有匹配的会话</Text>}
+      />
     </Sheet>
   </View>
 }

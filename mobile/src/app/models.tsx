@@ -6,13 +6,16 @@ import { ApiError, type ApiClient } from '../core/client'
 import { phoneId } from '../core/localRuntime'
 import {
   effortUnavailableReason,
+  isPhoneProviderRename,
   savePhoneModel,
   saveRuntimeDefaults,
   type LocalModel,
   type Provider,
+  type RuntimeSource,
 } from '../core/runtimeCatalog'
 import { KeyboardViewport } from '../ui/KeyboardViewport'
 import { useRuntimeChoice } from '../ui/RuntimePicker'
+import { ConfirmSheet } from '../ui/activity/ConfirmSheet'
 import { effortSegments } from '../ui/compose/runLogic'
 import { ChoiceRow } from '../ui/newtask/ChoiceRow'
 import { EffortTrack } from '../ui/computer/EffortTrack'
@@ -40,18 +43,31 @@ import { errorText } from '../ui/theme'
 
 export default function Models() {
   const { host: id } = useLocalSearchParams<{ host?: string }>()
-  const { host, client, error } = useConnection(id)
+  const { host, client, error, credentialIssue } = useConnection(id)
   const { phoneInstance, ready } = useApp()
+  const local = (host?.id ?? id) === phoneId
   return (
     <ScreenView>
       <NavBar floating title="模型配置" subtitle={host?.name} />
       {client ? (
-        <DefaultPicker key={host?.id === phoneId ? phoneInstance : host?.id} client={client} />
+        <DefaultPicker key={local ? phoneInstance : host?.id} client={client} />
       ) : error || (ready && !host) ? (
-        <ErrorCallout text={error || '设备已断开，请返回工作区重新选择。'} />
+        <ErrorCallout text={local && credentialIssue !== 'unavailable'
+          ? '本机连接已失效，请返回工作区重新连接此手机。'
+          : error || '设备已断开，请返回工作区重新选择。'} />
       ) : <Loading />}
     </ScreenView>
   )
+}
+
+function providerDetail(source: Provider | RuntimeSource) {
+  if ('auth' in source) {
+    if (source.auth === 'missing') return '尚未登录'
+    if (source.auth === 'error') return '授权状态待确认'
+    return
+  }
+  if (!source.hasApiKey) return '未配置 API 密钥'
+  return source.name === source.models.main ? undefined : source.models.main
 }
 
 function DefaultPicker({ client }: { client: ApiClient }) {
@@ -59,6 +75,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
   const choice = useRuntimeChoice({ client, defaultScope: true })
   const local = client.host.id === phoneId
   const [editing, setEditing] = useState<'new' | Provider>()
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
@@ -73,7 +90,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
     setEditing(provider ?? 'new')
   }
 
-  async function save(write: () => Promise<void>) {
+  async function save(write: () => Promise<void>, action: 'model' | 'rename' | 'delete' = 'model') {
     if (saving.current) return
     saving.current = true
     setBusy(true)
@@ -81,23 +98,30 @@ function DefaultPicker({ client }: { client: ApiClient }) {
     setStatus('')
     try {
       await write()
-      setStatus('已保存' + client.host.name + '的默认模型。')
-      setEditing(undefined)
-      choice.reload()
+      if (action === 'delete') setStatus('已删除服务商。')
+      else if (action === 'rename') setStatus('已更新服务商名称。')
+      else setStatus('已保存' + client.host.name + '的默认模型。')
     } catch (e) {
-      if (e instanceof ApiError) {
-        // A lost response can follow a successful create. Reload before another write.
-        setEditing(undefined)
-        choice.reload()
-        setError(errorText(e) + '。请核对已保存的设置。')
-      } else setError(errorText(e))
+      if (!(e instanceof ApiError)) {
+        setError(errorText(e))
+        return
+      }
+      if (action !== 'delete') setError(errorText(e) + '。请核对已保存的设置。')
+      else if (e.status === 409) setError('这是当前默认服务商，请先选择其他服务商和模型并保存。')
+      else if (e.status === 404) setError('服务商已不存在，请核对列表。')
+      else setError('未能确认删除结果，请核对服务商列表。')
     } finally {
       saving.current = false
       setBusy(false)
+      setConfirmDelete(false)
     }
+    // A lost response can follow a successful write. Reload before another attempt.
+    setEditing(undefined)
+    choice.reload()
   }
 
-  const sources = choice.directory?.sources ?? []
+  // Settings also lists incomplete phone configurations so they can be repaired or removed.
+  const sources = (local ? choice.directory?.providers : choice.directory?.sources) ?? []
   const provider = providerSummary(sources, choice.providerId)
   const authReady = choice.source?.auth === 'ready'
   const supported = choice.model?.supportedReasoningEfforts ?? []
@@ -120,6 +144,8 @@ function DefaultPicker({ client }: { client: ApiClient }) {
   if (!choice.directory) return choice.loading ? <Loading /> : banner
   if (local && (first || editing)) {
     const existing = editing === 'new' ? undefined : editing
+    const isDefault = existing?.id === choice.directory.activeId
+    const last = sources.length === 1
     return (
       <KeyboardViewport style={{ flex: 1 }}>
         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 12 }}>
@@ -127,13 +153,32 @@ function DefaultPicker({ client }: { client: ApiClient }) {
           <ProviderFields
             selected={existing}
             busy={busy}
-            onSave={form => void save(() => savePhoneModel(client, form, existing))}
+            onSave={(form, rename) => void save(() => savePhoneModel(client, form, existing), rename ? 'rename' : 'model')}
           />
           {!first && <Button title="取消" variant="plain" disabled={busy} onPress={() => {
             setEditing(undefined)
             setError('')
           }} />}
+          {existing && <>
+            <Button title="删除服务商" variant="danger" disabled={busy || isDefault} onPress={() => setConfirmDelete(true)} />
+            {isDefault && <Footnote>{last
+              ? '这是本机唯一的服务商。请先添加并使用其他服务商，再删除此项。'
+              : '删除默认服务商前，请先选择其他服务商和模型并保存。'}</Footnote>}
+          </>}
         </ScrollView>
+        {existing && !isDefault && confirmDelete && (
+          <ConfirmSheet
+            visible
+            title="删除服务商？"
+            subject={existing.name}
+            detail={'将从此手机删除该服务商的配置和密钥。' + (last ? '这是最后一个服务商，之后需要重新添加。' : '')}
+            confirmTitle="删除"
+            destructive
+            busy={busy}
+            onClose={() => setConfirmDelete(false)}
+            onConfirm={() => void save(() => client.delete('/api/providers/' + encodeURIComponent(existing.id)), 'delete')}
+          />
+        )}
       </KeyboardViewport>
     )
   }
@@ -165,7 +210,11 @@ function DefaultPicker({ client }: { client: ApiClient }) {
         </Group>
 
         <SectionHeader title="模型" style={{ paddingTop: 20 }} />
-        {!authReady ? (
+        {local && !authReady ? (
+          <Callout>{selected
+            ? '请点「编辑服务商」填写 API 密钥，或选择其他服务商。'
+            : '本机尚无可用的默认服务商，请选择服务商和模型并保存，或添加服务商。'}</Callout>
+        ) : !authReady ? (
           <Callout>
             {choice.source?.auth === 'missing'
               ? '请先在电脑上登录或配置此供应商，再重新读取。'
@@ -201,7 +250,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
             </View>
           </Group>
         ) : choice.catalogReady ? (
-          <Callout>这个供应商没有可用模型。</Callout>
+          <Callout>{local ? '请点「编辑服务商」检查模型 ID，或选择其他服务商。' : '这个供应商没有可用模型。'}</Callout>
         ) : null}
 
         <SectionHeader title="思考强度" style={{ paddingTop: 20 }} />
@@ -243,13 +292,8 @@ function DefaultPicker({ client }: { client: ApiClient }) {
               <ChoiceRow
                 title={source.name}
                 selected={source.id === choice.providerId}
-                detail={
-                  source.auth === 'missing'
-                    ? '尚未登录'
-                    : source.auth === 'error'
-                      ? '授权状态待确认'
-                      : undefined
-                }
+                detail={providerDetail(source)}
+                trailingText={local && source.id === choice.directory?.activeId ? '默认' : undefined}
                 disabled={busy}
                 onPress={() => {
                   choice.selectProvider(source.id)
@@ -267,14 +311,16 @@ function DefaultPicker({ client }: { client: ApiClient }) {
 function ProviderFields({ selected, busy, onSave }: {
   selected?: Provider
   busy: boolean
-  onSave(value: LocalModel): void
+  onSave(value: LocalModel, rename: boolean): void
 }) {
   const [form, setForm] = useState<LocalModel>(() => ({
+    name: selected?.name ?? '',
     baseUrl: selected?.baseUrl ?? '',
     apiFormat: (selected?.apiFormat ?? 'openai_chat') as LocalModel['apiFormat'],
     model: selected?.models.main ?? '',
     apiKey: '',
   }))
+  const rename = isPhoneProviderRename(form, selected)
   return (
     <>
       <SectionHeader title={selected ? '编辑服务商' : '添加服务商'} />
@@ -290,6 +336,9 @@ function ProviderFields({ selected, busy, onSave }: {
         onChange={apiFormat => setForm({ ...form, apiFormat, apiKey: '' })}
       />
       <Group>
+        <FieldRow label="服务商名" value={form.name} editable={!busy} placeholder="留空使用模型 ID"
+          onChangeText={name => setForm({ ...form, name })} />
+        <Separator />
         <FieldRow label="服务地址" keyboardType="url" value={form.baseUrl} editable={!busy}
           placeholder={form.apiFormat === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'}
           onChangeText={baseUrl => setForm({ ...form, baseUrl, apiKey: '' })} />
@@ -302,7 +351,7 @@ function ProviderFields({ selected, busy, onSave }: {
           value={form.apiKey} onChangeText={apiKey => setForm({ ...form, apiKey })} />
       </Group>
       <Footnote>项目和会话保存在手机上。发送消息时，对话和相关文件内容会发给你配置的模型服务。</Footnote>
-      <Button title="保存并使用" size="lg" busy={busy} onPress={() => onSave(form)} />
+      <Button title={rename ? '保存名称' : '保存并使用'} size="lg" busy={busy} onPress={() => onSave(form, rename)} />
     </>
   )
 }

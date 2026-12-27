@@ -1,14 +1,15 @@
 import { Pressable, View } from 'react-native'
 import type { ScheduledTask } from '../../core/operations'
-import { latestRunLine, projectLabel, type RunSummary } from '../../core/schedulesView'
+import { latestRunLine, type RunSummary } from '../../core/schedulesView'
 import { Switch, useColors } from '../kit'
 import { type } from '../palette'
 import { Text } from '../Text'
-import { DotLine, ScheduleLine } from './parts'
+import { DotLine, ScheduleLine, scheduleTarget } from './parts'
 
 /** 定时任务列表一行：名称 · 计划与项目 · 最近运行；右侧开关。点行进入详情。 */
 export function ScheduleRow({
   task,
+  phoneProject,
   run,
   enabled,
   now,
@@ -17,6 +18,7 @@ export function ScheduleRow({
   onToggle,
 }: {
   task: ScheduledTask
+  phoneProject?: string
   run?: RunSummary
   enabled: boolean
   now: Date
@@ -43,7 +45,7 @@ export function ScheduleRow({
         </Text>
         <ScheduleLine
           task={task}
-          extras={[task.execution?.kind === 'session' ? '已有会话' : projectLabel(task.folderPath), task.scheduleState === 'completed' ? '已完成' : enabled ? '' : '已暂停']}
+          extras={[scheduleTarget(task, phoneProject), task.scheduleState === 'completed' ? '已完成' : enabled ? '' : '已暂停']}
           color={enabled ? colors.ink2 : colors.ink3}
         />
         {enabled && <DotLine tone={line.tone} text={line.text} />}

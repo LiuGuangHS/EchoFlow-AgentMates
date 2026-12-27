@@ -1,47 +1,49 @@
 import { useCallback, useState } from 'react'
 import { useFocusEffect } from 'expo-router'
-import { useConnection } from '../../state/AppContext'
+import type { ApiClient } from '../../core/client'
 import { currentModelName } from '../computer/useComputerValues'
 
-type Info = { hostId: string; model?: string; expiresAt?: number }
+type Info = { client: ApiClient; model?: string; expiresAt?: number }
 
-/**
- * 电脑卡状态行里的两个附加信息：新任务默认用的模型名、公网配对的到期时间。
- * 每次首页聚焦时各读一次（从模型页改完回来能看到新值）；读不到就留空，卡片直接省掉那一段，不报错。
- * 读取：GET /api/models/current、公网时 GET /api/public-access/session。
- */
-export function useHostCardInfo(enabled: boolean) {
-  const { client } = useConnection()
+/** 聚焦和手动下拉时读取默认模型与公网配对期限，独立于任务列表的定时轮询。 */
+export function useHostCardInfo(client: ApiClient | null) {
   const [info, setInfo] = useState<Info | null>(null)
+  const [revision, setRevision] = useState(0)
+  const [finished, setFinished] = useState(0)
   useFocusEffect(
     useCallback(() => {
-      if (!client || !enabled) return
+      if (!client) return
       const controller = new AbortController()
       const { signal } = controller
-      const hostId = client.host.id
       const put = (patch: Partial<Info>) => {
         if (!signal.aborted)
           setInfo((current) => ({
-            ...(current?.hostId === hostId ? current : {}),
+            ...(current?.client === client ? current : {}),
             ...patch,
-            hostId,
+            client,
           }))
       }
-      currentModelName(client, signal)
+      const modelRequest = currentModelName(client, signal)
         .then((model) => put({ model: model || undefined }))
-        .catch(() => {})
-      if (client.host.auth === 'remote')
-        client
-          .get<{ authenticated?: boolean; expiresAt?: number }>('/api/public-access/session', {
-            signal,
-            timeoutMs: 6000,
-          })
-          .then((result) =>
-            put({ expiresAt: result.authenticated ? result.expiresAt : undefined })
-          )
-          .catch(() => {})
+        .catch(() => put({ model: undefined }))
+      const pairingRequest = client.host.auth === 'remote' && client
+        .get<{ authenticated?: boolean; expiresAt?: number }>('/api/public-access/session', {
+          signal,
+          timeoutMs: 6000,
+        })
+        .then((result) => put({ expiresAt: result.authenticated ? result.expiresAt : undefined }))
+        .catch(() => put({ expiresAt: undefined }))
+      void Promise.all([modelRequest, pairingRequest]).then(() => {
+        if (!signal.aborted) setFinished(revision)
+      })
       return () => controller.abort()
-    }, [client, enabled])
+    }, [client, revision])
   )
-  return info && info.hostId === client?.host.id ? info : null
+  const current = info?.client === client ? info : null
+  return {
+    model: current?.model,
+    expiresAt: current?.expiresAt,
+    refreshing: !!client && revision !== finished,
+    refresh: () => setRevision(value => value + 1),
+  }
 }

@@ -35,7 +35,7 @@ export function ActivityCapsule({
   const colors = useColors()
   const attention = tone === 'attention'
   const starting = launching && !attention
-  if (!starting && (!visible || (runningCount === 0 && progress.total === 0))) return null
+  if (!starting && !visible) return null
   const badge = starting ? null : capsuleBadge({ progress, runningCount })
   return (
     <Pressable

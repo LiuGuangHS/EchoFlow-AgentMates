@@ -62,19 +62,22 @@ const setup = `
   const row = title => find(page.render(), 'SettingRow', title)?.props
 `
 
-test('此手机复用设备设置，跳转和写入都指向本机，跳过电脑连通检查和定时任务', () => {
+test('此手机复用设备设置，定时任务摘要、跳转和写入都指向本机，跳过电脑连通检查', () => {
   phoneScreen("route.host = '@phone'\n" + setup + `
+    responses['/api/scheduled-tasks'].tasks = [{ enabled: false }]
     page.render()
     await tick()
     assert.deepEqual(checked, [])
-    assert.ok(!reads.includes('/api/scheduled-tasks'))
-    assert.doesNotMatch(JSON.stringify(page.render()), /电脑|移除|定时任务|公网|局域网|127.0.0.1/)
+    assert.ok(reads.includes('/api/scheduled-tasks'))
+    assert.doesNotMatch(JSON.stringify(page.render()), /电脑|移除|公网|局域网|127.0.0.1/)
     assert.equal(find(page.render(), 'Icon').props.name, 'smartphone')
     assert.equal(row('模型').value, '测试模型')
     assert.equal(row('思考强度').value, '高')
     assert.equal(row('后台活动').value, '1 项在跑')
-    for (const name of ['模型', '思考强度', '后台活动']) row(name).onPress()
-    assert.deepEqual(navigation, ['/models', '/models', '/activity'].map(pathname => ({
+    assert.equal(row('定时任务').value, '全部暂停')
+    assert.equal(row('定时任务').subtitle, undefined)
+    for (const name of ['模型', '思考强度', '定时任务', '后台活动']) row(name).onPress()
+    assert.deepEqual(navigation, ['/models', '/models', '/schedules', '/activity'].map(pathname => ({
       pathname, params: { host: '@phone' },
     })))
     row('权限').onPress()
@@ -333,6 +336,8 @@ test('公网电脑保留连接信息、定时任务和只读权限', () => {
     assert.equal(row('方式').value, '公网访问')
     assert.equal(row('地址').value, 'desk.example.com')
     assert.equal(row('权限').onPress, undefined)
+    assert.equal(row('定时任务').value, '未设置')
+    assert.equal(row('定时任务').subtitle, undefined)
     row('定时任务').onPress()
     assert.deepEqual(navigation, [{ pathname: '/schedules', params: { host: 'desk' } }])
     page.dispose()

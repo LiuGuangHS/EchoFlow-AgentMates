@@ -594,6 +594,33 @@ describe('resuming against the real server layer', () => {
     } finally { w.transport.dispose() }
   })
 
+  test.each(['lost', 'accepted', 'acknowledged', 'moved'])('the first user message executes once across a reconnect (%s)', async delivery => {
+    const w = world()
+    try {
+      await w.ready()
+      const first = w.wires[0]!
+      const message = { type: 'user_message', content: 'Write the first note' } as const
+      first.lost = delivery === 'lost'
+      expect(w.transport.send(message)).toBe(true)
+      const original = first.sent.at(-1)!
+      expect(JSON.parse(original)).toEqual({ ...message, cseq: 1 })
+      expect(w.executed).toHaveLength(first.lost ? 0 : 1)
+      if (delivery === 'acknowledged') first.pump()
+      if (delivery === 'moved') w.transport.migrate()
+      else {
+        first.die()
+        w.timers.advance(500)
+      }
+      await flush()
+      await w.drain()
+      first.pump()
+      expect(w.transport.connection).toBe('ready')
+      const replay = w.wires[1]!.sent.filter(text => JSON.parse(text).type === 'user_message')
+      expect(replay).toEqual(first.lost ? [original] : [])
+      expect(w.executed).toEqual([message])
+    } finally { w.transport.dispose() }
+  })
+
   test('a send that failed on the spot is reported as not retried, and is not resent after resuming', async () => {
     const w = world()
     await w.ready()

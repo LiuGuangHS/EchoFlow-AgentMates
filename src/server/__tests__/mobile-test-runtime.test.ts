@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
 import { startMockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
 import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
+import { withTimeout } from '../../utils/sleep.js'
 import { createMobileRuntimeAccess } from '../localAccessAuth.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { conversationService } from '../services/conversationService.js'
@@ -13,6 +14,8 @@ import * as desktop from '../services/desktopCliLauncherService.js'
 import { H5AccessService } from '../services/h5AccessService.js'
 import { ProviderService } from '../services/providerService.js'
 import { sessionService } from '../services/sessionService.js'
+import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
+import * as handler from '../ws/handler.js'
 import { startServer, stopServerRuntimeForShutdown } from '../serverRuntime.js'
 import { ensureCliSessionStartedForControl } from '../ws/handler.js'
 
@@ -392,6 +395,176 @@ test('the phone reads projected settings and can change only phone preferences',
   expect((await fetch(base + '/api/settings/project', { headers })).status).toBe(404)
 })
 
+test('phone lists use the first attachment caption or filename before truncating long titles', async () => {
+  const upload = join(sandbox.configDir, 'uploads', crypto.randomUUID(), crypto.randomUUID() + '-notes 1.txt')
+  const file = '@"' + upload + '"'
+  for (const [content, title] of [
+    [file + ' Review these notes', 'Review these notes'],
+    [file + ' Please analyze the attached files.', 'notes 1.txt'],
+    ['@"docs/notes.txt" review', '@"docs/notes.txt" review'],
+  ]) {
+    const { sessionId, session } = await createPhoneSession([{ type: 'user', message: { role: 'user', content } }])
+    expect(await (await fetch(session + '/summary', { headers })).json()).toMatchObject({ title })
+    const list = await (await fetch(base + '/api/sessions', { headers })).json()
+    expect(list.sessions.find((item: { id: string }) => item.id === sessionId)).toMatchObject({ title })
+  }
+})
+
+test('phone activity reads the current team and its member output through the native client routes', async () => {
+  const { sessionId } = await createPhoneSession([])
+  const worker = await createPhoneSession([{ type: 'user', message: { role: 'user', content: 'Inspect notes' } }])
+  const name = 'phone-team'
+  const agentId = 'reader@' + name
+  const directory = join(sandbox.configDir, 'teams', name)
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, 'config.json'), JSON.stringify({
+    name, createdAt: Date.now() - 60_000, leadAgentId: 'lead', leadSessionId: sessionId,
+    members: [
+      { name: 'lead', agentId: 'lead', sessionId, cwd: project },
+      { name: 'reader', agentId, sessionId: worker.sessionId, cwd: project },
+    ],
+  }))
+  const url = base + '/api/teams/session/' + sessionId
+  expect(await (await fetch(url + '/plan', { headers })).json()).toMatchObject({ plan: null })
+  const timeline = await fetch(url + '/workbench', { headers })
+  expect(timeline.status).toBe(200)
+  const data = await timeline.json()
+  expect(data).toMatchObject({ sessionId, teamName: name, source: 'live' })
+  const member = base + '/api/teams/' + name + '/members/' + encodeURIComponent(agentId)
+  const query = new URLSearchParams({ leadSessionId: sessionId, incarnationId: data.incarnationId })
+  const output = await fetch(member + '/transcript?' + query, { headers })
+  expect(output.status).toBe(200)
+  expect(await output.json()).toMatchObject({ messages: [{ type: 'user' }] })
+  expect((await fetch(member + '/messages', { method: 'POST', headers })).status).toBe(404)
+  expect((await fetch(member.replace(name, '..%2Fother') + '/transcript', { headers })).status).toBe(404)
+  const { ensureTeamDraft, submitTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
+  const runtime = { providerId: 'fixture', modelId: 'test' }
+  const draft = await ensureTeamDraft(name, sessionId, runtime, {
+    agentCatalog: { general: { systemPrompt: 'Review the project' } },
+    members: [{ id: 'reviewer', name: 'reviewer', agentType: 'general', prompt: 'Read', runtime }],
+    tasks: [{ id: 't1', subject: 'Check notes', ownerId: 'reviewer', dependencies: [] }],
+  })
+  const identity = { sessionId, planId: draft.planId, incarnationId: draft.incarnationId }
+  const pending = await submitTeamPlan(name, { ...identity, expectedRevision: draft.revision })
+  const plan = base + '/api/teams/' + name + '/plan'
+  const patch = { ...identity, expectedRevision: pending.revision, tasks: [{ id: 't1', ownerId: 'reviewer' }] }
+  const edit = () => fetch(plan, { method: 'PATCH', headers, body: JSON.stringify(patch) })
+  const edited = await edit()
+  expect(edited.status).toBe(200)
+  expect((await edit()).status).toBe(409)
+  const editedPlan = (await edited.json()).plan
+  const feedback = { ...identity, expectedRevision: editedPlan.revision, requestId: 'phone-return', feedback: 'Include tests' }
+  const returned = await fetch(plan + '/return', { method: 'POST', headers, body: JSON.stringify(feedback) })
+  expect(await returned.json()).toMatchObject({ plan: { state: 'draft' } })
+  for (const action of ['approve', 'cancel', 'retry', 'end', 'pause', 'resume'])
+    expect((await fetch(plan + '/' + action, { method: 'POST', headers, body: '{}' })).status).toBe(400)
+  expect((await fetch(plan + '/approve/extra', { headers, method: 'POST' })).status).toBe(404)
+})
+
+test('phone schedules only use app projects and the existing session executor', async () => {
+  const url = base + '/api/scheduled-tasks'
+  const post = (body: object) => fetch(url, { method: 'POST', headers, body: JSON.stringify(body) })
+  const schedule = { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Shanghai' }
+  const input = { prompt: 'Summarize the notes', schedule, execution: { kind: 'new-session' } }
+  expect((await fetch(url)).status).toBe(401)
+  expect((await fetch(url + '/notification-capabilities', { headers })).status).toBe(404)
+  expect((await fetch(url + '/runs', { headers, method: 'POST' })).status).toBe(404)
+  for (const invalid of [
+    { providerId: crypto.randomUUID() }, { providerId: null },
+    { execution: undefined }, { folderPath: sandbox.home }, { useWorktree: true },
+    { permissionMode: 'bypassPermissions' }, { notification: { enabled: true, channels: ['desktop'] } },
+    { execution: { kind: 'session', targetSessionId: 'invalid' } },
+  ]) expect((await post({ ...input, ...invalid })).status).toBe(400)
+
+  const { sessionId } = await createPhoneSession([])
+  const other = join(project, 'rescheduled')
+  await mkdir(other)
+  const changed = await createPhoneSession([{ type: 'session-meta', workDir: other }])
+  const mismatched = await post({ ...input, execution: { kind: 'session', targetSessionId: changed.sessionId } })
+  expect(mismatched.status).toBe(400)
+  const target = await post({ ...input, execution: { kind: 'session', targetSessionId: sessionId } })
+  expect(target.status).toBe(201)
+  const { task } = await target.json()
+  expect(task.execution.targetSessionId).toBe(sessionId)
+  expect((await fetch(base + '/api/sessions/' + sessionId, { headers, method: 'DELETE' })).status).toBe(200)
+  expect((await fetch(url + '/' + task.id + '/run', { headers, method: 'POST' })).status).toBe(400)
+  expect(await (await fetch(url + '/' + task.id + '/runs', { headers })).json()).toEqual({ runs: [] })
+  expect((await fetch(url + '/' + task.id, { headers, method: 'DELETE' })).status).toBe(200)
+})
+
+test('phone schedules persist, resume after restart and deliver each occurrence once', async () => {
+  const url = base + '/api/scheduled-tasks'
+  const provider = await new ProviderService().addProvider({
+    presetId: 'custom', name: 'Schedule fixture', baseUrl: 'http://127.0.0.1:1', apiKey: 'fixture',
+    apiFormat: 'anthropic', authStrategy: 'api_key',
+    models: { main: 'phone-model', sonnet: 's', haiku: 'h', opus: 'o' },
+  })
+  const send = spyOn(handler, 'submitScheduledTaskTurn').mockImplementation(async (sessionId, _content, options) => {
+    emitSessionTurnEvent({ type: 'output', sessionId, message: {
+      type: 'system', subtype: 'session_message_receipt', message_id: options.messageId, status: 'consumed',
+    } })
+    emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'result', is_error: false, result: 'Phone notes' } })
+    return { status: 'queued' }
+  })
+  const waitForRuns = async () => {
+    for (let attempt = 0; attempt < 200 && cronScheduler.hasActiveWork(); attempt++) await Bun.sleep(10)
+    expect(cronScheduler.hasActiveWork()).toBe(false)
+  }
+  const start = spyOn(cronScheduler, 'start')
+  try {
+    const input = {
+      prompt: 'Summarize', execution: { kind: 'new-session' }, providerId: provider.id, model: 'phone-model',
+      schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' }, notificationPolicy: 'none',
+    }
+    const created = await fetch(url, { headers, method: 'POST', body: JSON.stringify(input) })
+    expect(created.status).toBe(201)
+    const { task } = await created.json()
+    expect(task).toMatchObject({ ...input, folderPath: project })
+    expect(task.permissionMode).toBeUndefined()
+    expect(start).toHaveBeenCalledTimes(1)
+    const path = url + '/' + task.id
+    const edit = (body: object) => fetch(path, { headers, method: 'PUT', body: JSON.stringify(body) })
+    expect((await edit({ folderPath: sandbox.home })).status).toBe(400)
+    expect((await edit({ enabled: false, expectedRevision: 1 })).status).toBe(200)
+    expect((await edit({ enabled: true, expectedRevision: 1 })).status).toBe(409)
+    expect((await edit({ enabled: true, expectedRevision: 2 })).status).toBe(200)
+    expect((await fetch(path + '/run', { headers, method: 'POST' })).status).toBe(200)
+    await waitForRuns()
+    const runs = async () => (await (await fetch(path + '/runs', { headers })).json()).runs
+    const [run] = await runs()
+    expect(run).toMatchObject({ status: 'completed', output: 'Phone notes' })
+    expect(await (await fetch(url + '/runs/' + run.id, { headers })).json()).toEqual({ run })
+    expect(await (await fetch(url + '/runs?summaryOnly=true', { headers })).json()).toMatchObject({ runs: [{ id: run.id }] })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0]![0]).toBe(run.sessionId)
+    const launch = await sessionService.getSessionLaunchInfo(run.sessionId)
+    expect(launch?.workDir).toBe(project)
+    expect(launch?.permissionMode).not.toBe('bypassPermissions')
+    const updated = await edit({ schedule: { kind: 'once', timeZone: 'UTC', runAt: new Date(Date.now() + 60_000).toISOString() } })
+    expect(updated.status).toBe(200)
+    const { task: once } = await updated.json()
+    await cronScheduler.stopAndWait()
+    start.mockClear()
+    await cronScheduler.resumeMobileTasks()
+    expect(start).toHaveBeenCalledTimes(1)
+    const due = new Date(once.nextRunAt)
+    await Promise.all([cronScheduler.tick(due), cronScheduler.tick(due)])
+    await waitForRuns()
+    await cronScheduler.tick(due)
+    await waitForRuns()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls[0]![2].messageId).not.toEqual(send.mock.calls[1]![2].messageId)
+    expect(await runs()).toHaveLength(2)
+    expect(await (await fetch(url, { headers })).json()).toMatchObject({ tasks: [{ scheduleState: 'completed' }] })
+    expect((await fetch(path, { headers, method: 'DELETE' })).status).toBe(200)
+    expect(await (await fetch(url, { headers })).json()).toEqual({ tasks: [] })
+  } finally {
+    send.mockRestore()
+    start.mockRestore()
+    await cronScheduler.stopAndWait()
+  }
+})
+
 test('the phone composer lists agents and workflows for the selected project', async () => {
   const query = '?cwd=' + encodeURIComponent(project)
   const agents = await fetch(base + '/api/agents' + query, { headers })
@@ -626,12 +799,23 @@ test.skipIf(process.platform === 'win32')('the sidecar starts a default project 
     const { RemoteIO } = await import(${JSON.stringify(new URL('../../cli/remoteIO.ts', import.meta.url).href)})
     new RemoteIO(process.argv[process.argv.indexOf('--sdk-url') + 1])
   `)
-  const attached = spyOn(conversationService, 'attachSdkConnection')
+  // Each startup can finish its grace period before the SDK connection arrives.
+  const connected = Promise.withResolvers<boolean>()
+  const reconnected = Promise.withResolvers<boolean>()
+  const attach = conversationService.attachSdkConnection.bind(conversationService)
+  const attached = spyOn(conversationService, 'attachSdkConnection').mockImplementation((id, socket) => {
+    const accepted = attach(id, socket)
+    if (id === sessionId) connected.resolve(accepted)
+    if (id === resumed.sessionId) reconnected.resolve(accepted)
+    return accepted
+  })
   try {
     const sdk = base.replace('http:', 'ws:') + '/sdk/' + sessionId + '?token=' + crypto.randomUUID()
     await conversationService.startSession(sessionId, project, sdk, { cliRuntimeId: 'bundled' })
+    expect(await withTimeout(connected.promise, 7_000, 'Mobile CLI did not attach to its SDK session')).toBe(true)
     expect(attached.mock.calls.map(([id]) => id)).toEqual([sessionId])
     await ensureCliSessionStartedForControl(resumed.sessionId, new URL(base))
+    expect(await withTimeout(reconnected.promise, 7_000, 'Resumed CLI did not attach to its SDK session')).toBe(true)
     expect(attached.mock.calls.map(([id]) => id)).toEqual([sessionId, resumed.sessionId])
     expect(conversationService.getSessionWorkDir(resumed.sessionId)).toBe(named)
   } finally {

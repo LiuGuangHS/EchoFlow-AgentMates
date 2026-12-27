@@ -1,14 +1,15 @@
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FlatList, View } from 'react-native'
 import { useFocusEffect } from 'expo-router'
-import type { ApiClient } from '../../core/client'
+import { ApiError, type ApiClient } from '../../core/client'
+import { phoneId } from '../../core/localRuntime'
 import { useConnection } from '../../state/AppContext'
 import { memberQuestion, sessionDecisions, watchSessionDecisions } from '../../core/sessionSender'
 import { Approval } from '../Approval'
-import { teamModel, type TeamRow } from '../../core/sessionActivityModel'
+import { teamModel, useAppActive, type TeamRow } from '../../core/sessionActivity'
 import type { HistoryEntry } from '../../core/types'
 import { useFocusedResource } from '../../core/useFocusedResource'
-import { EmptyState, Footnote, Group, InlineError, Loading, NavBar, ScreenView, Spinner, useColors } from '../kit'
+import { EmptyState, Footnote, Group, InlineError, Loading, NavBar, ScreenView, Spinner, TextButton, useColors } from '../kit'
 import { type } from '../palette'
 import { Text } from '../Text'
 import { Message } from '../Message'
@@ -17,7 +18,7 @@ import { useRunImages } from '../chat/useSessionImages'
 import { StepGroup, TurnFold, type StepContext, type StepUi } from '../chat/StepGroup'
 import { StatusCaption } from '../chat/StatusCaption'
 import { toggleGroupOpen, visibleChatRows, type ChatRow } from '../chat/steps'
-import { loadMemberHistory, loadTeam } from './activityData'
+import { liveTeam, loadMemberHistory, loadTeam } from './activityData'
 import { ReadOnlyBar, TaskPrompt } from './SubagentRun'
 import { subagentRunView } from './subagentView'
 import { TaskLines, memberTone } from './TeamMembers'
@@ -45,36 +46,49 @@ const toggle = (set: ReadonlySet<string>, key: string) => {
  * 团队成员全屏页：顶栏是名字 + 状态 + 模型，下面先列它认领的任务，再是和主对话同一种
  * 只读时间线（队长交给它的任务、聚合的工具行、当前一步、回复）。团队在跑时定时刷新。
  */
-export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sessionId: string; agentId: string }) {
+export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
+  hostId: string
+  sessionId: string
+  agentId: string
+  incarnationId?: string
+}) {
   const colors = useColors()
   const { client, error: connectionError } = useConnection(hostId)
+  const appActive = useAppActive()
+  const pinned = useRef(incarnationId)
   const decisions = useSyncExternalStore(
     useCallback(listener => watchSessionDecisions(hostId, sessionId, listener), [hostId, sessionId]),
     () => sessionDecisions(hostId, sessionId),
     () => undefined
   )
-  const [live, setLive] = useState(true)
-  const resource = useFocusedResource<Loaded>(
+  const resource = useFocusedResource<Loaded | null>(
     useCallback(
       async (signal: AbortSignal) => {
-        if (!client) throw new Error('正在连接电脑')
-        const timeline = await loadTeam(client, sessionId, signal)
-        // 团队收尾后会归档：成员和记录照样能看，只是不再刷新。
-        const ended = !teamModel(timeline)
+        if (!client || !appActive) return null
+        const timeline = await loadTeam(client, sessionId, signal, pinned.current)
+        if (signal.aborted) return null
         const team = teamModel(timeline, [], { ended: true })
         const member = team?.members.find((row) => row.id === agentId) ?? null
         const source = { client, sessionId, agentId }
         if (!team || !member) return { ...source, member: null, messages: [], ended: true }
-        return { ...source, member, incarnationId: team.incarnationId, messages: await loadMemberHistory(client, team, agentId, signal), ended }
+        // 旧入口只有成员名。首次取得名单后也要固定这次建队的身份。
+        pinned.current = team.incarnationId
+        try {
+          const messages = await loadMemberHistory(client, team, agentId, signal)
+          return { ...source, member, incarnationId: team.incarnationId, messages, ended: !liveTeam(timeline) }
+        } catch (error) {
+          if (error instanceof ApiError && (error.status === 404 || error.status === 409))
+            throw new Error('成员执行记录已失效，请刷新后重试。')
+          throw error
+        }
       },
-      [client, sessionId, agentId]
-    ),
-    live ? REFRESH_MS : 0
+      [client, sessionId, agentId, appActive]
+    )
   )
-  const loaded = resource.value?.client === client && resource.value.sessionId === sessionId &&
+  const loaded = appActive && !resource.error && resource.value?.client === client && resource.value.sessionId === sessionId &&
     resource.value.agentId === agentId ? resource.value : null
   const member = loaded?.member ?? null
-  const images = useRunImages(client, sessionId, member)
+  const images = useRunImages(member ? client : null, sessionId, member)
   const eligible = client && decisions?.host === client.host && !loaded?.ended && member && member.state !== '已退出'
     ? member.sessionId : undefined
   const question = useMemo(() => memberQuestion(decisions, loaded?.incarnationId, eligible),
@@ -84,9 +98,15 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
     focused.current = question
     return () => { focused.current = undefined }
   }, [question]))
-  // 团队结束或成员退出后不再刷新。
-  const stillLive = !loaded || (!loaded.ended && !!member && member.state !== '已退出')
-  if (stillLive !== live) setLive(stillLive)
+  // 等两次读取都完成后再计时，避免较慢的记录被下一次轮询反复取消。
+  const { refresh } = resource
+  useFocusEffect(useCallback(() => {
+    if (!appActive || !loaded || loaded.ended || !member || member.state === '已退出') return
+    const timer = setTimeout(() => void refresh(), REFRESH_MS)
+    return () => clearTimeout(timer)
+  }, [appActive, loaded, member, refresh]))
+  const retry = client ? <TextButton title="刷新" onPress={() => void refresh()} /> : undefined
+  const error = connectionError && hostId === phoneId ? '本机连接已失效，请重新连接本机。' : connectionError || resource.error
   const working = member?.tone === 'run'
   const view = subagentRunView(loaded ? { messages: loaded.messages } : null, working, { teammates: 'show' })
   const [ui, setUi] = useState<StepUi>({ expanded: new Set(), open: new Set(), closed: new Set(), revealed: new Set() })
@@ -97,8 +117,8 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
   if (loaded && !member)
     return (
       <ScreenView>
-        <NavBar title="团队成员" />
-        <EmptyState title="找不到这个成员" detail="这段会话里已经没有这个团队的记录。" />
+        <NavBar title="团队成员" right={retry} />
+        <EmptyState title="找不到这个成员" detail="这次运行的成员记录已失效，请回到会话重新打开。" />
       </ScreenView>
     )
   return (
@@ -106,6 +126,7 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
     <ScreenView>
       <NavBar
         title={member?.name ?? '团队成员'}
+        right={retry}
         subtitle={
           member ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
@@ -119,10 +140,10 @@ export function MemberRun({ hostId, sessionId, agentId }: { hostId: string; sess
         }
       />
       <View style={{ paddingHorizontal: 16 }}>
-        <InlineError text={connectionError || (loaded ? '' : resource.error)} />
+        <InlineError text={error} />
       </View>
-      {resource.loading && !loaded ? (
-        <Loading />
+      {!loaded ? (
+        error ? null : <Loading />
       ) : (
         <FlatList
           ref={list}

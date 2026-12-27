@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { AppState } from 'react-native'
 import { useIsFocused } from 'expo-router'
+import { teamMessages } from '../ui/activity/activityData'
 import type { ApiClient } from './client'
 import { sendToSession } from './sessionSender'
 import type { ClientMessage, Host, SubagentLive } from './types'
@@ -18,7 +19,7 @@ const noopSubscribe = () => () => {}
 const emptySnapshot = () => emptyActivityData
 
 /** App 在前台时为 true；切到后台就停止轮询。 */
-function useAppActive() {
+export function useAppActive() {
   const [active, setActive] = useState(() => AppState.currentState !== 'background')
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => setActive(state === 'active'))
@@ -46,16 +47,17 @@ export type UseSessionActivityOptions = {
   live?: Record<string, SubagentLive>
   /** 工作目录，用于把步骤里的路径显示成相对路径。 */
   workDir?: string | null
-  /** 团队方案的 planId 与状态；确认、启动、结束时立刻重读团队。 */
-  teamPlan?: { planId: string; state: string } | null
+  /** 团队方案更新或换代时立刻重读工作台。 */
+  teamPlan?: { planId: string; state: string; incarnationId?: string; revision?: number } | null
 }
 
 export type SessionActivity = SessionActivityModel & {
+  teamMessages: ReturnType<typeof teamMessages>
   loading: boolean
   /** 读取失败的说明（部分失败时旧数据保留）。 */
   error: string
   stopError: string
-  /** 已发出停止请求、等电脑确认的任务 id。 */
+  /** 已发出停止请求、等确认的任务 id。 */
   stopping: readonly string[]
   refresh(): Promise<void>
   /** 停止一个子 Agent 或后台命令；没发出去返回 false。 */
@@ -92,7 +94,7 @@ export function useSessionActivity({
             send: (message) => sendToSession(host.id, sessionId, message),
           })
         : null,
-    // 换电脑或换会话就换一个新的仓库，旧请求随之取消。
+    // 换设备或换会话就换一个新的仓库，旧请求随之取消。
     [client, sessionId, host.id]
   )
   useEffect(() => {
@@ -101,7 +103,7 @@ export function useSessionActivity({
   useEffect(() => () => store?.dispose(), [store])
   const backgroundKey = backgroundTaskIds.join('\n')
   const visible = focused && appActive
-  const teamPlanKey = teamPlan ? `${teamPlan.planId}:${teamPlan.state}` : ''
+  const teamPlanKey = teamPlan ? JSON.stringify([teamPlan.incarnationId, teamPlan.planId, teamPlan.revision, teamPlan.state]) : ''
   const teamLaunching = teamPlan?.state === 'launching'
   useEffect(() => {
     store?.configure({ enabled: enabled && !!client, visible, turnActive, backgroundKey, teamPlanKey, teamLaunching })
@@ -114,6 +116,8 @@ export function useSessionActivity({
     () => deriveActivity(data, { live, pendingApprovals, turnActive, workDir }),
     [data, live, pendingApprovals, turnActive, workDir]
   )
+  // 子 Agent 每一步都可能更新 live，只有工作台变化时才需要重新合并归档消息。
+  const messages = useMemo(() => data.team ? teamMessages(data.team) : [], [data.team])
   const stopping = useMemo(() => Object.keys(data.stopping), [data.stopping])
   const refresh = useCallback(async () => {
     await store?.refresh({ forceTeam: true })
@@ -122,6 +126,7 @@ export function useSessionActivity({
   const stopAll = useCallback(() => store?.stopAll() ?? false, [store])
   return {
     ...model,
+    teamMessages: messages,
     loading: enabled && !!client && !data.loaded,
     error: data.error,
     stopError: model.runningCount > 0 ? data.stopError : '',

@@ -151,6 +151,7 @@ export type RunSheetReasons = {
 export function runSheetReasons(input: {
   lean: boolean
   teams: TeamsSetting
+  local?: boolean
   disabled?: { mode?: string; runtime?: string; team?: string }
 }): RunSheetReasons {
   const given = input.disabled ?? {}
@@ -162,12 +163,15 @@ export function runSheetReasons(input: {
       ? { team: given.team }
       : input.lean
         ? { team: '轻量档位不支持团队' }
-        : input.teams === 'off'
-          ? { team: '请先在电脑设置中启用团队' }
-          : input.teams === 'error'
-            ? { team: '暂时读不到电脑上的团队设置' }
-            : {}),
+        : teamSettingReason(input.teams, input.local)),
   }
+}
+
+function teamSettingReason(setting: TeamsSetting, local = false) {
+  if (setting === 'off') return { team: local ? '本机已关闭 Agent 团队' : '请先在电脑设置中启用团队' }
+  if (setting === 'error') return { team: local ? '暂时读不到本机的团队设置' : '暂时读不到电脑上的团队设置' }
+  if (local && setting === 'unknown') return { team: '正在读取本机的团队设置' }
+  return {}
 }
 
 /** 开关当前的说明文字：不可用时换成原因，否则是固定说明。 */

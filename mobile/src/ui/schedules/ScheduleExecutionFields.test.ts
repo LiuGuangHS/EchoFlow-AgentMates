@@ -35,7 +35,7 @@ test('notification capability failures can be retried and configured remote chan
     const { ScheduleExecutionFields } = require(${JSON.stringify(import.meta.resolve('./ScheduleExecutionFields'))})
     const { createScheduleInput, newScheduleDraft } = require(${JSON.stringify(import.meta.resolve('../../core/scheduleDraft'))})
     let calls = [], attempts = 0
-    const client = { async get(path) {
+    const client = { host: { id: 'desk' }, async get(path) {
       calls.push(path)
       if (path === '/api/sessions?limit=100') return { sessions: [] }
       if (path === '/api/scheduled-tasks/notification-capabilities') {

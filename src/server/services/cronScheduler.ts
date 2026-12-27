@@ -33,6 +33,7 @@ import { stripBOM } from '../../utils/jsonRead.js'
 import { isProviderManagedEnvVar } from '../../utils/managedEnvConstants.js'
 import {
   buildClaudeCliArgs,
+  isMobileSidecar,
   resolveClaudeCliLauncher,
 } from '../../utils/desktopBundledCli.js'
 import { getProcessEnvWithTerminalShellEnvironment } from '../../utils/terminalShellEnvironment.js'
@@ -606,6 +607,13 @@ export class CronScheduler {
     return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}-${date.getHours()}-${date.getMinutes()}`
   }
 
+  /** A fresh phone has no work to poll until its first schedule is saved. */
+  async resumeMobileTasks(): Promise<void> {
+    const generation = this.stopGeneration
+    const tasks = await this.cronService.listTasks()
+    if (generation === this.stopGeneration && tasks.some(task => task.execution)) this.start()
+  }
+
   /** Start the scheduler (called on server boot). */
   start(): void {
     if (migrationMaintenance.isActive) return
@@ -654,7 +662,7 @@ export class CronScheduler {
       for (const task of tasks) {
         if (migrationMaintenance.isActive || generation !== this.stopGeneration) return
         // Skip disabled tasks
-        if (task.enabled === false) continue
+        if (task.enabled === false || (!task.execution && isMobileSidecar())) continue
 
         if (task.execution) {
           if (task.schedule?.kind === 'once' && task.lastFiredAt && Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)) continue

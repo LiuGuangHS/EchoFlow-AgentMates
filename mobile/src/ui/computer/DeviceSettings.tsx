@@ -185,17 +185,13 @@ export function DeviceSettings({
 
         <SectionHeader title="运行情况" />
         <Group>
-          {!local && (
-            <>
-              <SettingRow
-                icon="clock"
-                title="定时任务"
-                value={shown('schedules', values.schedules)}
-                onPress={() => go('/schedules')}
-              />
-              <Separator inset={48} />
-            </>
-          )}
+          <SettingRow
+            icon="clock"
+            title="定时任务"
+            value={shown('schedules', values.schedules)}
+            onPress={() => go('/schedules')}
+          />
+          <Separator inset={48} />
           <SettingRow
             icon="activity"
             title="后台活动"

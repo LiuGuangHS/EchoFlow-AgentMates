@@ -7,7 +7,7 @@ import {
   type ModelReasoningApiFormat,
   type ModelReasoningProviderKind,
 } from '../../../src/shared/modelReasoning'
-import type { ApiClient } from './client'
+import { ApiError, type ApiClient } from './client'
 import type { RuntimeConfig } from './types'
 
 export type Provider = {
@@ -21,6 +21,7 @@ export type Provider = {
   model1mSupport?: Record<string, boolean>
 }
 export type LocalModel = {
+  name?: string
   apiFormat: 'anthropic' | 'openai_chat' | 'openai_responses'
   baseUrl: string
   model: string
@@ -76,6 +77,20 @@ export function runtimeSourceName(
 export const runtimeProviderIdentity = (id: string | null) =>
   id === 'claude-official' ? null : id
 
+function phoneProviderName(value: LocalModel, existing?: Provider) {
+  const name = value.name?.trim() ?? existing?.name
+  // Legacy rows used the main model ID as their automatic name.
+  if (!name || (name === existing?.name && name === existing.models.main)) return value.model.trim()
+  return name
+}
+
+export function isPhoneProviderRename(value: LocalModel, existing?: Provider) {
+  if (!existing || value.apiKey.trim()) return false
+  const name = phoneProviderName(value, existing)
+  return !!name && name !== existing.name && value.model.trim() === existing.models.main &&
+    value.baseUrl.trim() === existing.baseUrl && value.apiFormat === existing.apiFormat
+}
+
 export function modelInput(value: LocalModel, existing?: Provider) {
   const baseUrl = value.baseUrl.trim().replace(/\/+$/, '')
   let url: URL
@@ -103,7 +118,7 @@ export function modelInput(value: LocalModel, existing?: Provider) {
   }
   return {
     presetId: existing?.presetId ?? 'custom',
-    name: existing && existing.name !== existing.models.main ? existing.name : model,
+    name: phoneProviderName(value, existing),
     baseUrl, apiKey, apiFormat, models,
     ...(existing?.apiFormat === apiFormat ? {} : {
       authStrategy: apiFormat === 'anthropic' ? 'api_key' : 'auth_token',
@@ -113,22 +128,34 @@ export function modelInput(value: LocalModel, existing?: Provider) {
 
 export async function savePhoneModel(client: ApiClient, value: LocalModel, existing?: Provider) {
   if (client.host.id !== phoneId) throw new Error('请先切换到此手机。')
+  if (existing && isPhoneProviderRename(value, existing)) {
+    await client.put('/api/providers/' + encodeURIComponent(existing.id), { name: phoneProviderName(value, existing) })
+    return
+  }
   const input = modelInput(value, existing)
   const result = existing
     ? await client.put<{ provider: Provider }>('/api/providers/' + encodeURIComponent(existing.id), input)
     : await client.post<{ provider: Provider }>('/api/providers', input)
 
-  const providerId = result.provider.id
-  const modelId = resolveProviderSlotModelId(result.provider, 'main')
-  if (!providerId || !modelId) throw new Error('请检查本机模型配置。')
+  const providerId = result?.provider?.id
+  const modelId = result?.provider?.models && resolveProviderSlotModelId(result.provider, 'main')
+  if (!providerId || !modelId || (existing && providerId !== existing.id))
+    throw new ApiError('本机返回的服务商或模型无效', 0, 'INVALID_RESPONSE')
   await saveRuntimeDefaults(client, { providerId, modelId })
+}
+
+function hasPhoneProvider(list: ProviderList, id = list.activeId) {
+  return list.providers.some(provider => provider.id === id && provider.hasApiKey)
 }
 
 export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConfig) {
   const { providerId, modelId, effortLevel } = config
-  if (client.host.id === phoneId && !providerId) throw new Error('请选择本机模型服务。')
-  const { activeId } = await client.get<ProviderList>('/api/providers')
-  if (runtimeProviderIdentity(activeId) !== providerId) {
+  const local = client.host.id === phoneId
+  if (local && !providerId) throw new Error('请选择本机模型服务。')
+  const saved = await client.get<ProviderList>('/api/providers')
+  if (local && !hasPhoneProvider(saved, providerId))
+    throw new ApiError('本机服务商已失效，请重新选择或编辑服务商并填写密钥', 0, 'PROVIDER_UNAVAILABLE')
+  if (runtimeProviderIdentity(saved.activeId) !== providerId) {
     const path = providerId === null
       ? '/api/providers/official'
       : '/api/providers/' + encodeURIComponent(providerId) + '/activate'
@@ -151,16 +178,20 @@ export async function loadRuntimeDirectory(
   signal: AbortSignal,
   includeCurrent = false
 ): Promise<RuntimeDirectory> {
+  // An unconfigured phone would otherwise read the server's fallback model.
+  const providers = client.get<ProviderList>('/api/providers', { signal })
+  const phone = client.host?.id === phoneId ? await providers : undefined
+  const configured = !phone || hasPhoneProvider(phone)
   const [saved, defaults, presets, current, official] = await Promise.all([
-    client.get<ProviderList>(
-      '/api/providers',
-      { signal }
-    ),
-    client.get<RuntimeDirectory['defaults']>('/api/models', { signal }),
-    client.get<{ presets: ProviderPreset[] }>('/api/providers/presets', {
-      signal,
-    }),
-    includeCurrent ? readDefaultModel(client, signal) : undefined,
+    // The runtime can only offer keyed sources. Settings still needs every saved row.
+    phone ? { ...phone, providers: phone.providers.filter(provider => provider.hasApiKey) } : providers,
+    configured
+      ? client.get<RuntimeDirectory['defaults']>('/api/models', { signal })
+      : { models: [], provider: null },
+    phone?.providers.length === 0
+      ? { presets: [] }
+      : client.get<{ presets: ProviderPreset[] }>('/api/providers/presets', { signal }),
+    includeCurrent && configured ? readDefaultModel(client, signal) : undefined,
     Promise.all(
       (client.host?.id === phoneId ? [] : OFFICIAL_RUNTIME_SOURCES).map(async (source) => {
         let auth: RuntimeSource['auth']
@@ -178,7 +209,7 @@ export async function loadRuntimeDirectory(
     ),
   ])
   return {
-    providers: saved.providers,
+    providers: phone?.providers ?? saved.providers,
     presets: presets.presets,
     activeId: runtimeProviderIdentity(saved.activeId),
     defaults,
