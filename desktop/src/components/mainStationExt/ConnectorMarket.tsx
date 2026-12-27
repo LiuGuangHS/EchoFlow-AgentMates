@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Cable } from 'lucide-react'
+import { create } from 'zustand'
 import { mainStationExtApi, type ConnectorCatalogItem } from '@/api/mainStationExt'
 import { ApiError } from '@/api/client'
 import { useTranslation, type TranslationKey } from '@/i18n'
@@ -15,6 +16,11 @@ import { Modal } from '@/components/ui/Modal'
 import { SearchField } from '@/components/ui/SearchField'
 import { cx } from '@/lib/cx'
 import { EXTENSION_PAGE_COLUMN } from '@/components/market/pageLayout'
+
+type InstallTarget = ConnectorCatalogItem & { requestId: number }
+
+// User-scope installs outlive the market tab. Share only pending slugs, never tokens.
+const useInstallingSlugs = create<ReadonlySet<string>>(() => new Set())
 
 const ERROR_KEY_MAP: Record<string, TranslationKey> = {
   MAIN_STATION_AUTH_REQUIRED: 'mainStationExt.authRequired',
@@ -40,10 +46,21 @@ export function ConnectorMarket() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
-  const [installingSlug, setInstallingSlug] = useState<string | null>(null)
-  const [tokenTarget, setTokenTarget] = useState<ConnectorCatalogItem | null>(null)
+  const installingSlugs = useInstallingSlugs()
+  const [tokenTarget, setTokenTarget] = useState<InstallTarget | null>(null)
+  const submittingToken = tokenTarget !== null && installingSlugs.has(tokenTarget.slug)
   const [tokenInput, setTokenInput] = useState('')
   const [modalError, setModalError] = useState<string | null>(null)
+  const selection = useRef(0)
+
+  useLayoutEffect(() => () => { selection.current++ }, [])
+
+  const clearSelection = () => {
+    selection.current++
+    setTokenTarget(null)
+    setTokenInput('')
+    setModalError(null)
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -69,13 +86,14 @@ export function ConnectorMarket() {
         .some(value => value?.toLowerCase().includes(needle)))
   }, [items, query])
 
-  const performInstall = async (item: ConnectorCatalogItem, tokenValue?: string) => {
-    setInstallingSlug(item.slug)
+  const performInstall = async (item: InstallTarget, tokenValue?: string) => {
+    const pending = useInstallingSlugs.getState()
+    if (item.requestId !== selection.current || pending.has(item.slug)) return
+    useInstallingSlugs.setState(new Set(pending).add(item.slug), true)
     setModalError(null)
     try {
       const result = await mainStationExtApi.installConnector(item.slug, tokenValue ? { tokenValue } : {})
-      setTokenTarget(null)
-      setTokenInput('')
+      if (item.requestId === selection.current) clearSelection()
       addToast({
         type: 'success',
         message: t('mainStationExt.installSuccess', { name: result.mcpName }),
@@ -87,29 +105,37 @@ export function ConnectorMarket() {
         : code in ERROR_KEY_MAP
           ? t(ERROR_KEY_MAP[code]!)
           : t('mainStationExt.installFailed', { message: error instanceof Error ? error.message : String(error) })
-      if (tokenTarget) setModalError(message)
-      else addToast({ type: 'error', message })
+      if (tokenValue && item.requestId === selection.current) setModalError(message)
+      else addToast({ type: 'error', message: `${localizedName(item)} · ${message}` })
     } finally {
-      setInstallingSlug(null)
+      const remaining = new Set(useInstallingSlugs.getState())
+      remaining.delete(item.slug)
+      useInstallingSlugs.setState(remaining, true)
     }
   }
 
   const handleInstallClick = (item: ConnectorCatalogItem) => {
+    clearSelection()
+    const requestId = selection.current
     void (async () => {
-      setModalError(null)
-      setTokenInput('')
       try {
         const detail = await mainStationExtApi.getConnector(item.slug)
+        if (requestId !== selection.current) return
+        if (detail.slug !== item.slug) {
+          addToast({ type: 'error', message: t('mainStationExt.detailFailed') })
+          return
+        }
         if (detail.authMode === 'oauth' || detail.requiresOAuth) {
           addToast({ type: 'info', message: t('mainStationExt.oauthHint') })
           return
         }
         if (detail.authMode === 'token' || detail.requiresToken) {
-          setTokenTarget({ ...item, name: detail.name || item.name })
+          setTokenTarget({ ...item, requestId, name: detail.name || item.name })
           return
         }
-        await performInstall(item)
+        await performInstall({ ...item, requestId })
       } catch (error) {
+        if (requestId !== selection.current) return
         const code = apiErrorCode(error)
         addToast({
           type: 'error',
@@ -169,7 +195,7 @@ export function ConnectorMarket() {
               <Button
                 size="sm"
                 variant="primary"
-                loading={installingSlug === item.slug}
+                loading={installingSlugs.has(item.slug)}
                 onClick={() => handleInstallClick(item)}
               >
                 {t('mainStationExt.install')}
@@ -181,16 +207,16 @@ export function ConnectorMarket() {
 
       <Modal
         open={tokenTarget !== null}
-        onClose={() => { if (!installingSlug) setTokenTarget(null) }}
+        onClose={() => { if (!submittingToken) clearSelection() }}
         title={tokenTarget ? t('mainStationExt.tokenDialogTitle', { name: localizedName(tokenTarget) }) : t('mainStationExt.install')}
         footer={(
           <>
-            <Button variant="secondary" disabled={!!installingSlug} onClick={() => setTokenTarget(null)}>
+            <Button variant="secondary" disabled={submittingToken} onClick={clearSelection}>
               {t('mainStationExt.cancel')}
             </Button>
             <Button
               variant="primary"
-              loading={!!installingSlug}
+              loading={submittingToken}
               disabled={!tokenInput.trim()}
               onClick={() => { if (tokenTarget) void performInstall(tokenTarget, tokenInput.trim()) }}
             >

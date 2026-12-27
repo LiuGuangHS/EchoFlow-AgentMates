@@ -98,8 +98,8 @@ afterEach(() => {
 })
 
 function Overlay({ allowBelow = false }: { allowBelow?: boolean }) {
-  const [roomRef, room, side] = useRoomAbove<HTMLDivElement>({ allowBelow })
-  return <div ref={roomRef} data-testid="overlay" data-room={room ?? 'unmeasured'} data-side={side} />
+  const [roomRef, room, side, width] = useRoomAbove<HTMLDivElement>({ allowBelow })
+  return <div ref={roomRef} data-testid="overlay" data-room={room ?? 'unmeasured'} data-side={side} data-width={width} />
 }
 
 /** A page that clips its overflow, holding a positioned composer the overlay opens above. */
@@ -116,6 +116,17 @@ function Page({ clips = true, children }: { clips?: boolean; children: ReactNode
 const room = () => screen.getByTestId('overlay').dataset.room
 
 describe('useRoomAbove', () => {
+  it('limits a left-aligned menu to the chat column as the workspace resizes', () => {
+    setRect('page', { right: 680 })
+    setRect('overlay', { left: 305 })
+    render(<Page><Overlay /></Page>)
+    expect(screen.getByTestId('overlay')).toHaveAttribute('data-width', '367')
+
+    setRect('page', { right: 930 })
+    notifyResizeObservers()
+    expect(screen.getByTestId('overlay')).toHaveAttribute('data-width', '617')
+  })
+
   it.each([
     { top: 120, bottom: 240, side: 'bottom', available: 444 },
     { top: 500, bottom: 620, side: 'top', available: 384 },

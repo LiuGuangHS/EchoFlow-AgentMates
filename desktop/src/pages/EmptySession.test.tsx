@@ -461,6 +461,9 @@ describe('EmptySession', () => {
     expect(screen.getByRole('button', { name: 'Run' })).toHaveClass('h-11', 'w-11')
     expect(screen.getByTestId('empty-session-composer-shell')).toHaveClass('px-3')
     expect(screen.getByTestId('empty-session-composer-panel')).toHaveClass('rounded-[var(--radius-xl)]')
+    setComposerText('draft', 5)
+    expect(screen.getByTestId('model-selector')).toHaveAttribute('data-fluid', 'true')
+    expect(screen.getByRole('button', { name: 'Open composer tools' })).toBeEnabled()
   })
 
   it.each(['@', '/', '/empty', '+'] as const)('hides withdrawn bundled capabilities in %s while keeping personal skills and other plugins', async (entry) => {
@@ -525,6 +528,51 @@ describe('EmptySession', () => {
     expect(screen.queryByRole('option', { name: 'Old skill' })).not.toBeInTheDocument()
     if (result === 'replacement') expect(await screen.findByRole('option', { name: 'New skill' })).toBeInTheDocument()
     else expect(screen.queryByRole('option', { name: 'New skill' })).not.toBeInTheDocument()
+  })
+
+  it('links the draft tools to the search panel and returns focus on Escape without sending', async () => {
+    render(<EmptySession />)
+    setComposerText('Review', 6)
+    const trigger = screen.getByRole('button', { name: 'Open composer tools' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    const search = screen.getByRole('combobox', { name: 'Search skills, connectors, files…' })
+    expect(search).toHaveFocus()
+    expect(trigger).not.toHaveAttribute('aria-haspopup')
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    expect(document.getElementById(trigger.getAttribute('aria-controls')!)).toContainElement(search)
+
+    fireEvent.keyDown(search, { key: 'Escape', isComposing: true })
+    expect(search).toHaveFocus()
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(trigger).not.toHaveAttribute('aria-controls')
+    expect(getComposerText()).toBe('Review')
+    expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
+  it('returns to the draft immediately after choosing slash commands from the tools', async () => {
+    render(<EmptySession />)
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click(await screen.findByRole('option', { name: /^Slash commands/ }))
+    expect(getComposerText()).toBe('/')
+    expect(getComposerElement()).toHaveFocus()
+    expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
+  it('focuses the inserted agent command without submitting the draft', async () => {
+    mocks.listAgents.mockResolvedValue({
+      activeAgents: [{ agentType: 'debugger', description: 'Debug failures', isActive: true }],
+      allAgents: [],
+    })
+    render(<EmptySession />)
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click(await screen.findByRole('option', { name: /^Agents/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /debugger/ }))
+    expect(getComposerText()).toBe('/agent debugger ')
+    expect(getComposerElement()).toHaveFocus()
+    expect(mocks.createSession).not.toHaveBeenCalled()
   })
 
   it('inserts a structured project file mention selected through the plus menu search', async () => {

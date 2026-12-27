@@ -422,7 +422,7 @@ describe('overlay opacity contract', () => {
   })
 
   it('shares the glass fill and blur with composers without overriding fallback surfaces', () => {
-    const glass = getCssBetween('.glass-panel {', '/* The fill above')
+    const glass = getCssBetween('.glass-panel {', '}')
     expect(glass).toContain('background: var(--color-surface-glass);')
     expect(glass).toContain('backdrop-filter: blur(18px);')
     expect(glass).toContain('-webkit-backdrop-filter: blur(18px);')
@@ -441,8 +441,9 @@ describe('overlay opacity contract', () => {
     )
     expect(fallback, 'expected accessibility fallbacks for .glass-panel').not.toBeNull()
     expect(fallback!.index).toBeGreaterThan(normalizedCss.indexOf('.glass-panel {'))
+    expect(fallback!.index).toBeGreaterThan(normalizedCss.lastIndexOf('.composer-drop-overlay {'))
     expect(fallback![1]).toContain('background: var(--color-surface-dialog);')
-    expect(fallback![1]).toContain('backdrop-filter: none;')
+    expect(fallback![1]).toMatch(/^\s*backdrop-filter: none;/m)
     expect(fallback![1]).toContain('-webkit-backdrop-filter: none;')
   })
 
@@ -452,7 +453,26 @@ describe('overlay opacity contract', () => {
     )
     expect(fallback, 'expected an @supports fallback for .glass-panel').not.toBeNull()
     expect(fallback!.index).toBeGreaterThan(normalizedCss.indexOf('.glass-panel {'))
+    expect(fallback!.index).toBeGreaterThan(normalizedCss.lastIndexOf('.composer-drop-overlay {'))
     expect(fallback![1]).toMatch(/background:\s*rgb\(var\(--cc-bg-rgb\)\)/)
+  })
+
+  it('keeps the file drop edge and light blur without overriding the glass fill or animating its opacity', () => {
+    const overlay = getThemeBlock('.composer-drop-overlay')
+    expect(overlay).not.toMatch(/(?:background|opacity|animation)[\w-]*\s*:/)
+    expect(overlay).toContain('border: 1px dashed var(--color-outline);')
+    expect(overlay).toContain('-webkit-backdrop-filter: blur(2px);')
+    expect(overlay).toMatch(/^\s*backdrop-filter: blur\(2px\);/m)
+  })
+
+  it('limits file drop motion to a single hint entrance and disables it for reduced motion', () => {
+    const hint = getThemeBlock('.composer-drop-hint')
+    expect(hint).toContain('animation: composer-drop-in')
+    expect(hint).not.toContain('infinite')
+    expect(getThemeBlock('@keyframes composer-drop-in')).not.toContain('opacity')
+    expect(getThemeBlock('@media (prefers-reduced-motion: reduce)')).toMatch(
+      /\.composer-drop-hint\s*\{[^}]*animation:\s*none;/,
+    )
   })
 
   it('keeps the dialog panel off backdrop-filter entirely', () => {
@@ -536,6 +556,14 @@ describe('animation classes', () => {
   const keyframeNames = new Set(
     [...normalizedCss.matchAll(/@keyframes\s+([\w-]+)/g)].map((match) => match[1]),
   )
+
+  it('leaves task opacity to the focused chain and blocked state after entrance', () => {
+    expect(getThemeBlock('.agent-teams-task')).not.toMatch(/\b(both|forwards)\b/)
+    expect(getThemeBlock('@keyframes agent-teams-enter')).not.toMatch(/(?:to|100%)\s*\{[^}]*opacity:/)
+    expect(getThemeBlock('@media (prefers-reduced-motion: reduce)')).toMatch(
+      /\.agent-teams-task\s*,[^{]*\{[^}]*animation:\s*none/,
+    )
+  })
 
   it('pairs every animation reference with a defined keyframe', () => {
     // Regression: `.pet-status-pulse` referenced a `pet-status-pulse` keyframe

@@ -48,6 +48,7 @@ export function FindInPageModal({ open, onClose }: Props) {
   const rangesRef = useRef<Range[]>([])
   const conversationControllerRef = useRef<ConversationFindController | null>(null)
   const lastSearchQueryRef = useRef('')
+  const searchSessionRef = useRef(Symbol())
   const activeIndexRef = useRef(0)
   activeIndexRef.current = activeIndex
   const conversationRevision = useSyncExternalStore(
@@ -130,6 +131,8 @@ export function FindInPageModal({ open, onClose }: Props) {
       lastSearchQueryRef.current = ''
       return
     }
+    // The same query can outlive a controller while its panel is hidden.
+    if (lastSearchQueryRef.current !== q) searchSessionRef.current = Symbol()
     // A visible workspace/activity/settings surface takes precedence over the
     // chat behind it. When no non-chat content matches, use the conversation
     // index so virtualized messages remain searchable.
@@ -158,8 +161,9 @@ export function FindInPageModal({ open, onClose }: Props) {
       clearFindHighlights()
       rangesRef.current = []
       conversationControllerRef.current = conversationController
-      const matchCount = conversationController.search(q, preferredIndex)
-      const nextActiveIndex = matchCount > 0 ? Math.min(preferredIndex, matchCount - 1) : 0
+      const result = conversationController.searchWithPosition?.(q, preferredIndex, searchSessionRef.current)
+      const matchCount = result?.count ?? conversationController.search(q, preferredIndex)
+      const nextActiveIndex = result?.index ?? (matchCount > 0 ? Math.min(preferredIndex, matchCount - 1) : 0)
       setCount(matchCount)
       setActiveIndex(nextActiveIndex)
       lastSearchQueryRef.current = q

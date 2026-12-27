@@ -2072,17 +2072,19 @@ export async function endTeamsForParent(parentSessionId: string): Promise<void> 
  * is left as it is.
  */
 export async function endTeamOfPlan(plan: TeamPlanRecord, options: { unlessStarted?: boolean } = {}): Promise<boolean> {
-  const canEnd = () => {
+  const canEnd = async () => {
+    // A replacement can have the same name, lead and creation millisecond.
+    if ((await readTeamPlan(plan.teamName))?.planId !== plan.planId) return false
     const team = readTeamFile(plan.teamName)
     return team?.leadSessionId === plan.sessionId && incarnationOf(team) === plan.incarnationId &&
       !(options.unlessStarted && team.members.some(member => member.agentId !== team.leadAgentId))
   }
-  if (!canEnd()) return false
+  if (!await canEnd()) return false
   for (const [planId, launch] of [...launches]) {
     if (launch.plan.incarnationId === plan.incarnationId) await stopTeamPlanRuntime(planId)
   }
   const ended = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(plan.teamName), async () => {
-    if (!canEnd()) return false
+    if (!await canEnd()) return false
     await cleanupTeamDirectories(plan.teamName)
     return true
   })

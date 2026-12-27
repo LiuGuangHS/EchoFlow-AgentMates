@@ -1,5 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../api/client'
+import { teamsApi } from '../../api/teams'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useTeamStore } from '../../stores/teamStore'
@@ -76,6 +78,7 @@ function installTimeline(snapshot = workbenchSnapshot()) {
 
 describe('AgentTeamsWorkbenchTab', () => {
   beforeEach(() => {
+    vi.mocked(teamsApi.getWorkbenchForSession).mockClear()
     useTeamStore.getState().clearTeam()
     useTabStore.setState({ tabs: [], activeTabId: null })
     useSettingsStore.setState({ locale: 'en' })
@@ -84,6 +87,25 @@ describe('AgentTeamsWorkbenchTab', () => {
   afterEach(() => {
     cleanup()
     vi.unstubAllGlobals()
+  })
+
+  it('offers a retry after a failed first read, distinguishes absence, then opens the recovered run', async () => {
+    const read = vi.mocked(teamsApi.getWorkbenchForSession)
+    read.mockRejectedValueOnce(new Error('Unavailable'))
+      .mockRejectedValueOnce(new ApiError(404, {
+        error: 'NOT_FOUND', message: 'No Agent Teams workbench for session: lead-session',
+      }))
+      .mockResolvedValueOnce({
+        sessionId: 'lead-session', teamName: 't', source: 'live', snapshots: [workbenchSnapshot()],
+      })
+    render(<AgentTeamsWorkbenchTab tabId="__team__lead-session" leadSessionId="lead-session" />)
+    expect((await screen.findByRole('alert')).textContent).toContain('Could not load the team')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await screen.findByText('No team records for this session')
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
+    await screen.findByTestId('agent-teams-canvas')
+    expect(read).toHaveBeenCalledTimes(3)
   })
 
   it('opens the 400px communication feed from a collapsed 56px rail', () => {

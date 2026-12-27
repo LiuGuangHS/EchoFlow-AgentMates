@@ -31,6 +31,8 @@ import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 
+import { findTeamPlanForSession } from '../../utils/swarm/teamPlanStore.js'
+
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
 
 import { isTeamLeadNotice } from '../../utils/swarm/teamLeadNotice.js'
@@ -65,6 +67,7 @@ import type {
   ClientMessage,
   PermissionMode,
   ServerMessage,
+  StopTarget,
   TokenUsage,
   TurnTiming,
 } from './events.js'
@@ -1085,7 +1088,10 @@ export const handleWebSocket = {
       bindClientSessionOutput(sessionId, ws)
     }
 
-    const msg: ServerMessage = { type: 'connected', sessionId }
+    const msg: ServerMessage = {
+      type: 'connected', sessionId,
+      ...(ws.data.clientKind !== 'pet' && { stopTurnId: currentStopTurnId(sessionId) }),
+    }
     sendMessage(ws, msg)
     // The persisted transcript is authoritative for a custom title, while the
     // SQLite session-list projection can still be catching up after startup.
@@ -1257,7 +1263,7 @@ export const handleWebSocket = {
         }
 
         case 'permission_response':
-          handlePermissionResponse(ws, message)
+          void migrationMaintenance.track(handlePermissionResponse(ws, message))
           break
 
         case 'ask_user_question_activity':
@@ -1305,6 +1311,7 @@ export const handleWebSocket = {
           void syncCliRuntime(ws)
           sendMessage(ws, {
             type: 'session_state',
+            ...(ws.data.clientKind !== 'pet' && { stopTurnId: currentStopTurnId(ws.data.sessionId) ?? undefined }),
             turnState: hasLiveUserTurnForClient(ws.data.sessionId)
               ? 'running'
               : 'idle',
@@ -1319,7 +1326,8 @@ export const handleWebSocket = {
             sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
             break
           }
-          handleStopGeneration(ws, { reapBackgroundTasks: true })
+          if (message.target === undefined) handleStopGeneration(ws, { reapBackgroundTasks: true })
+          else void migrationMaintenance.track(handleTargetedStop(ws, message.target))
           break
 
         case 'stop_background_task':
@@ -1458,7 +1466,14 @@ async function prepareRuntimeInput(
   }
 }
 
-const engineOutputs = new Map<string, { host: RuntimeHost; owner: RuntimeSession; finished: Promise<void>; blocked: boolean }>()
+type EngineOutput = {
+  host: RuntimeHost
+  owner: RuntimeSession
+  finished: Promise<void>
+  blocked: boolean
+  stopTurnId?: string
+}
+const engineOutputs = new Map<string, EngineOutput>()
 
 async function publishRuntimeTitle(host: RuntimeHost, sessionId: string, owner: RuntimeSession, title?: string) {
   if (!title || isSideChatId(sessionId) || !isCurrentRuntime(host, sessionId, owner)) return
@@ -1476,7 +1491,7 @@ export async function consumeEngineTurn(
   }
   let visible = false
   const completion = Promise.withResolvers<void>()
-  const entry = { host, owner, finished: completion.promise, blocked: false }
+  const entry: EngineOutput = { host, owner, finished: completion.promise, blocked: false }
   const openTools = new Set<string>()
   const current = () => engineOutputs.get(sessionId) === entry && isCurrentRuntime(host, sessionId, owner)
   const output = runtimeTurnOutput(sessionService, sessionId, owner, message => {
@@ -1492,6 +1507,7 @@ export async function consumeEngineTurn(
   try {
     for await (const event of events) {
       if (!current()) break
+      entry.stopTurnId ??= event.eventId
       if (event.kind === 'tool.started') openTools.add(event.toolCallId)
       if (event.kind === 'tool.completed') openTools.delete(event.toolCallId)
       entry.blocked = openTools.size > 0 || host.pendingApprovals(sessionId).length > 0
@@ -1774,15 +1790,13 @@ async function handleUserMessage(
   beginSessionChatActivity(sessionId)
   clearPrewarmState(sessionId)
 
-  // Send thinking status
-  sendMessage(ws, { type: 'status', state: 'thinking', verb: 'Thinking' })
-
   activeTurn.expectedReplayUuid ??= crypto.randomUUID()
   activeTurn.expectedLocalCommand = desktopSlashCommand ?? undefined
   activeTurn.replacementAfterStop =
     sessionStopRequested.has(sessionId) || agentStopRequestedSessions.has(sessionId)
   activeTurn.admissionPending = !collaboration
   activeUserTurns.set(sessionId, activeTurn)
+  sendMessage(ws, { type: 'status', state: 'thinking', verb: 'Thinking' })
   releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
   nonAgentStopRequestedSessions.delete(sessionId)
   clearBackgroundTaskDisconnectCeiling(sessionId)
@@ -2741,6 +2755,10 @@ const EXIT_PLAN_MODE_TOOL_NAME = 'ExitPlanMode'
 
 const approvalTransitions = new Map<string, Set<string>>()
 
+// Pending projections reuse the original input object. A replacement request
+// gets a new input even if its session and request IDs are reused.
+const rejectedAttachments = new WeakMap<object, { sessionId: string; requestId: string; attemptId: string }>()
+
 function imReplyOwner(ws: SessionConnection): string | undefined {
   return ws.data.powerActivityLeaseAuthorized ? ws.data.replyOwner : undefined
 }
@@ -2999,7 +3017,7 @@ async function respondRuntimePermission(ws: SessionConnection, message: Extract<
   }
 }
 
-function handlePermissionResponse(
+async function handlePermissionResponse(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'permission_response' }>
 ) {
@@ -3037,23 +3055,39 @@ function handlePermissionResponse(
     })
     return
   }
-  if (Array.isArray(message.attachments) && message.attachments.length) {
-    void migrationMaintenance.track(handlePermissionResponseWithAttachments(ws, message))
-    return
+  let contentBlocks
+  if (Array.isArray(message.attachments) && message.attachments.length > 0) {
+    const questionInput = () => conversationService.getPendingPermissionRequests(sessionId)
+      .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
+    const input = toolName === 'AskUserQuestion' ? questionInput() : undefined
+    const superseded = () => approvalTransitions.get(sessionId)?.has(message.requestId) ||
+      (input && questionInput() !== input)
+    try {
+      conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId)
+      contentBlocks = await conversationService.materializePermissionAttachments(sessionId, message.attachments)
+    } catch (err) {
+      // Another window may have answered while the images were being prepared.
+      if (superseded() || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return
+      const attemptId = typeof message.attachmentAttemptId === 'string' && message.attachmentAttemptId.length <= 128
+        ? message.attachmentAttemptId : undefined
+      if (input && attemptId) {
+        rejectedAttachments.set(input, { sessionId, requestId: message.requestId, attemptId })
+      }
+      console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
+      sendApprovalError(ws, {
+        type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED',
+        ...(attemptId && { attachmentAttemptId: attemptId }),
+        message: 'Failed to process attached images. The question is still waiting for your answer.',
+        requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected',
+      })
+      return
+    }
+    if (superseded()) return
   }
-  submitPermissionResponse(ws, message)
-}
-
-function submitPermissionResponse(
-  ws: SessionConnection,
-  message: Extract<ClientMessage, { type: 'permission_response' }>,
-  contentBlocks?: Record<string, unknown>[],
-): void {
-  const { sessionId } = ws.data
   try {
     finalizePermissionResponse(ws, message, contentBlocks)
   } catch (err) {
-    // The SDK may have consumed the answer even if the write threw.
+    // The SDK may have consumed the answer. Keep the same lock on replay.
     const locked = approvalTransitions.get(sessionId) ?? new Set<string>()
     locked.add(message.requestId)
     approvalTransitions.set(sessionId, locked)
@@ -3064,30 +3098,6 @@ function submitPermissionResponse(
       requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'uncertain',
     })
   }
-}
-
-async function handlePermissionResponseWithAttachments(
-  ws: SessionConnection,
-  message: Extract<ClientMessage, { type: 'permission_response' }>,
-): Promise<void> {
-  const { sessionId } = ws.data
-  const superseded = () => approvalTransitions.get(sessionId)?.has(message.requestId) ||
-    !conversationService.getPendingPermissionToolName(sessionId, message.requestId)
-  let blocks
-  try {
-    conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId)
-    blocks = await conversationService.materializePermissionAttachments(sessionId, message.attachments)
-  } catch (err) {
-    if (superseded()) return
-    console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
-    sendApprovalError(ws, {
-      type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED',
-      message: 'Failed to process attached images. The question is still waiting for your answer.',
-      requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected',
-    })
-    return
-  }
-  if (!superseded()) submitPermissionResponse(ws, message, blocks)
 }
 
 function extractSessionModeUpdate(
@@ -3288,6 +3298,7 @@ function handleComputerUsePermissionResponse(
   message: Extract<ClientMessage, { type: 'computer_use_permission_response' }>
 ) {
   const { sessionId } = ws.data
+  if (!computerUseApprovalService.getPendingRequests(sessionId).some(request => request.requestId === message.requestId)) return
   const ok = computerUseApprovalService.resolveApproval(
     message.requestId,
     message.response,
@@ -4185,9 +4196,32 @@ async function restartSessionWithRuntimeConfig(
   }
 }
 
+function currentStopTurnId(sessionId: string): string | null {
+  return activeUserTurns.get(sessionId)?.expectedReplayUuid ??
+    executingInputUuids.get(sessionId)?.replyUuids.at(-1) ??
+    engineOutputs.get(sessionId)?.stopTurnId ?? null
+}
+
+async function handleTargetedStop(ws: SessionConnection, target: StopTarget): Promise<void> {
+  const { sessionId } = ws.data
+  const reject = () => sendError(ws, 'The stop target changed. Check the current task and try again.', 'STOP_TARGET_CHANGED')
+  if (target?.sessionId !== sessionId || (!target.team && !target.turnId)) return reject()
+  if (target.team !== undefined) {
+    const plan = await findTeamPlanForSession(sessionId).catch(() => null)
+    if (!plan || !target.team || plan.sessionId !== sessionId ||
+        plan.incarnationId !== target.team.incarnationId || plan.planId !== target.team.planId ||
+        plan.parentPlanId !== target.team.parentPlanId) return reject()
+  }
+  // The lead may have started a replacement while the plan was being read.
+  if (migrationMaintenance.isActive || target.turnId !== currentStopTurnId(sessionId)) return reject()
+  if (target.turnId === null && (hasLiveUserTurnForClient(sessionId) || engineOutputs.has(sessionId))) return reject()
+  sendMessage(ws, { type: 'stop_accepted' })
+  handleStopGeneration(ws, { reapBackgroundTasks: true, stopTeam: Boolean(target.team) })
+}
+
 function handleStopGeneration(
   ws: SessionConnection,
-  options: { reapBackgroundTasks?: boolean } = {},
+  options: { reapBackgroundTasks?: boolean; stopTeam?: boolean } = {},
 ) {
   const { sessionId } = ws.data
   emitSessionTurnEvent({ type: 'stopped', sessionId })
@@ -4278,7 +4312,7 @@ function handleStopGeneration(
         removePendingInterruptedTurnResult(sessionId)
       }
     }
-  } else if (!stoppedTurn && conversationService.hasSession(sessionId)) {
+  } else if (!stoppedTurn && (options.stopTeam || conversationService.hasSession(sessionId))) {
     // The leader can already be idle while approved process teammates still
     // run or await readiness. Both UI and programmatic Stop revoke those workers.
     conversationService.sendInterrupt(sessionId)
@@ -5939,6 +5973,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
           type: 'permission_request',
           requestId: cliMsg.request_id,
           toolName: cliMsg.request.tool_name || 'Unknown',
+          ...(cliMsg.request.tool_name === 'AskUserQuestion' && { rejectedAttachmentAttemptId: null }),
           toolUseId:
             typeof cliMsg.request.tool_use_id === 'string'
               ? cliMsg.request.tool_use_id
@@ -6290,6 +6325,10 @@ function sendMessage(ws: SessionConnection, message: ServerMessage) {
   let outgoing = ws.data.clientKind === 'pet'
     ? toPetServerMessage(message)
     : message
+  if (outgoing?.type === 'status' && outgoing.state !== 'idle' && ws.data.clientKind !== 'pet') {
+    const stopTurnId = currentStopTurnId(ws.data.sessionId)
+    if (stopTurnId) outgoing = { ...outgoing, stopTurnId }
+  }
   if (outgoing?.type === 'antigravity_session' && outgoing.snapshot?.configuration) {
     outgoing = { ...outgoing, canConfigure: Boolean(ws.data.localRuntimeControl) }
   }
@@ -6573,10 +6612,16 @@ function replayPendingPermissionRequests(
 ): string[] {
   const requests = conversationService.getPendingPermissionRequests(sessionId)
   for (const request of requests) {
+    const submitting = approvalTransitions.get(sessionId)?.has(request.requestId)
+    const rejection = rejectedAttachments.get(request.input)
     sendMessage(ws, {
       type: 'permission_request',
       requestId: request.requestId,
-      ...(approvalTransitions.get(sessionId)?.has(request.requestId) && { submitting: true }),
+      ...(submitting && { submitting: true }),
+      ...(request.toolName === 'AskUserQuestion' && {
+        rejectedAttachmentAttemptId: !submitting && rejection?.sessionId === sessionId && rejection.requestId === request.requestId
+          ? rejection.attemptId : null,
+      }),
       toolName: request.toolName,
       ...(request.toolUseId ? { toolUseId: request.toolUseId } : {}),
       input: request.input,

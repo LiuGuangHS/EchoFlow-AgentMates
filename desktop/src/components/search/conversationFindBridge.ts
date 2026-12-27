@@ -1,5 +1,7 @@
 export type ConversationFindController = {
   search: (query: string, preferredIndex?: number) => number
+  /** A resumable list can resolve its saved match to a new index within the same search. */
+  searchWithPosition?: (query: string, preferredIndex: number, session: symbol) => { count: number; index: number }
   navigate: (index: number) => void
   clear: () => void
 }

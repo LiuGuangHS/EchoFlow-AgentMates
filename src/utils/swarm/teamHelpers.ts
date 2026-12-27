@@ -1,5 +1,5 @@
 import { readFileSync } from 'fs'
-import { access, mkdir, readdir, readFile, rm } from 'fs/promises'
+import { access, lstat, mkdir, readdir, readFile, rm, rmdir, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { z } from 'zod/v4'
 import { getSessionCreatedTeams } from '../../bootstrap/state.js'
@@ -759,19 +759,7 @@ export async function cleanupSessionTeams(): Promise<void> {
  * Dynamic imports avoid adding registry/detection to this module's static
  * dep graph — this only runs at shutdown, so the import cost is irrelevant.
  */
-async function killOrphanedTeammatePanes(teamName: string): Promise<void> {
-  const teamFile = readTeamFile(teamName)
-  if (!teamFile) return
-
-  const paneMembers = teamFile.members.filter(
-    m =>
-      m.name !== TEAM_LEAD_NAME &&
-      m.tmuxPaneId &&
-      m.backendType &&
-      isPaneBackend(m.backendType),
-  )
-  if (paneMembers.length === 0) return
-
+async function killOrphanedTeammatePanes(paneMembers: TeamFile['members']): Promise<void> {
   const [{ ensureBackendsRegistered, getBackendByType }, { isInsideTmux }] =
     await Promise.all([
       import('./backends/registry.js'),
@@ -782,7 +770,6 @@ async function killOrphanedTeammatePanes(teamName: string): Promise<void> {
 
   await Promise.allSettled(
     paneMembers.map(async m => {
-      // filter above guarantees these; narrow for the type system
       if (!m.tmuxPaneId || !m.backendType || !isPaneBackend(m.backendType)) {
         return
       }
@@ -796,6 +783,46 @@ async function killOrphanedTeammatePanes(teamName: string): Promise<void> {
       )
     }),
   )
+}
+
+async function removeTeamDirectory(teamDir: string): Promise<void> {
+  const directory = await lstat(teamDir).catch(error => {
+    if (getErrnoCode(error) !== 'ENOENT') throw error
+  })
+  if (!directory) return
+  lockfile.assertHeld()
+  if (!directory.isDirectory()) return rm(teamDir, { force: true })
+
+  // The original end/cancel request needs both files to resume. Never let a
+  // recursive removal choose their order relative to a blocked subtree.
+  const records = ['plan.json', 'config.json']
+  const entries = await readdir(teamDir)
+  for (const entry of entries) {
+    if (records.includes(entry)) continue
+    lockfile.assertHeld()
+    await rm(join(teamDir, entry), { recursive: true, force: true })
+  }
+
+  const removed = new Map<string, Buffer>()
+  try {
+    for (const name of records) {
+      if (!entries.includes(name)) continue
+      const path = join(teamDir, name)
+      const content = await readFile(path)
+      lockfile.assertHeld()
+      await rm(path)
+      removed.set(path, content)
+    }
+    lockfile.assertHeld()
+    await rmdir(teamDir)
+  } catch (error) {
+    // A busy file or a late child can still prevent the final unlink/rmdir.
+    for (const [path, content] of removed) {
+      lockfile.assertHeld()
+      await writeFile(path, content, { flag: 'wx', mode: 0o600 })
+    }
+    throw error
+  }
 }
 
 async function removeTeamLifecycleDirectories(
@@ -823,7 +850,7 @@ async function removeTeamLifecycleDirectories(
   const teamDir = getTeamDir(teamName)
   lockfile.assertHeld()
   try {
-    await rm(teamDir, { recursive: true, force: true })
+    await removeTeamDirectory(teamDir)
     logForDebugging(`[TeammateTool] Cleaned up team directory: ${teamDir}`)
   } catch (error) {
     logForDebugging(
@@ -837,17 +864,41 @@ async function removeTeamLifecycleDirectories(
 
 async function cleanupTeamRuntimeResources(
   teamName: string,
-  members: TeamFile['members'],
+  teamFile: TeamFile,
   options: { killOrphanedPanes?: boolean },
 ): Promise<void> {
-  lockfile.assertHeld()
-  if (options.killOrphanedPanes) {
-    await killOrphanedTeammatePanes(teamName)
-  }
-  for (const member of members) {
-    lockfile.assertHeld()
-    if (member.worktreePath) await destroyWorktree(member.worktreePath)
-  }
+  if (!options.killOrphanedPanes && !teamFile.members.some(member => member.worktreePath)) return
+  await withTeamFileLock(teamName, async () => {
+    const current = await readTeamFileAsync(teamName)
+    if (!current || current.name !== teamFile.name || current.createdAt !== teamFile.createdAt ||
+        current.leadSessionId !== teamFile.leadSessionId) {
+      throw new Error(`Refusing stale cleanup for a newer Team ${teamName}`)
+    }
+    // Once released, a path or pane ID can immediately belong to someone else.
+    // Consume its reference under both locks before the best-effort teardown.
+    const save = () => lockfile.replaceLockedFile(getTeamFilePath(teamName), jsonStringify(current, null, 2))
+    if (options.killOrphanedPanes) {
+      const panes: TeamFile['members'] = []
+      for (const member of current.members) {
+        if (member.name === TEAM_LEAD_NAME || !member.tmuxPaneId || !member.backendType || !isPaneBackend(member.backendType)) continue
+        panes.push({ ...member })
+        member.tmuxPaneId = ''
+      }
+      if (panes.length) {
+        await save()
+        await killOrphanedTeammatePanes(panes)
+      }
+    }
+    for (const member of current.members) {
+      const path = member.worktreePath
+      if (!path) continue
+      for (const owner of current.members) {
+        if (owner.worktreePath === path) delete owner.worktreePath
+      }
+      await save()
+      await destroyWorktree(path)
+    }
+  })
 }
 
 /**
@@ -914,6 +965,7 @@ export async function cleanupTeamDirectories(
     ) {
       throw new Error(`Refusing stale cleanup for a newer Team ${teamName}`)
     }
+    let terminalReceipt: TaskListTerminalReceipt
     if (currentLifecycle.deleted) {
       const terminal = currentLifecycle.terminals.find(receipt => (
         receipt.generation === lifecycle.generation &&
@@ -921,38 +973,15 @@ export async function cleanupTeamDirectories(
         receipt.identity.createdAt === lifecycle.identity.createdAt &&
         receipt.identity.leadSessionId === lifecycle.identity.leadSessionId
       ))
-      if (terminal) {
-        await cleanupTeamRuntimeResources(
-          teamName,
-          currentTeamFile?.members ?? teamFile?.members ?? [],
-          options,
-        )
-        await removeTeamLifecycleDirectories(teamName, sanitizedName)
-        return terminal
-      }
-      throw new Error(`Team ${teamName} was deleted without a terminal task frame`)
+      if (!terminal) throw new Error(`Team ${teamName} was deleted without a terminal task frame`)
+      terminalReceipt = terminal
+    } else {
+      // Capture the final DAG before slow teardown, while the lifecycle lock
+      // still excludes new task writers and watcher reads.
+      const finalTaskSnapshot = await readTaskListSnapshot(sanitizedName)
+      terminalReceipt = await completeTaskListLifecycle(sanitizedName, finalTaskSnapshot, lifecycle)
     }
-
-    // Capture the terminal DAG under the same durable lock that excludes
-    // watcher reads and whole-directory removal. TeamDelete persists this
-    // frame in its result so archive repair never has to infer mutations that
-    // happened after the watcher's last poll.
-    const finalTaskSnapshot = await readTaskListSnapshot(sanitizedName)
-    const terminalReceipt = await completeTaskListLifecycle(
-      sanitizedName,
-      finalTaskSnapshot,
-      lifecycle,
-    )
-
-    // Persist the terminal frame before potentially slow pane/worktree
-    // teardown. Graceful shutdown has a hard time budget; once the deleted
-    // receipt exists, retries can finish external and physical cleanup without
-    // losing the final DAG or allowing new task writers.
-    await cleanupTeamRuntimeResources(
-      teamName,
-      currentTeamFile?.members ?? teamFile?.members ?? [],
-      options,
-    )
+    if (currentTeamFile) await cleanupTeamRuntimeResources(teamName, currentTeamFile, options)
 
     // The terminal receipt is durable before physical deletion. A failed rm
     // therefore rejects and remains retryable; a later call reuses the receipt

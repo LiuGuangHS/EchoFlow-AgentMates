@@ -15,6 +15,11 @@ describe('team member wire contract', () => {
     expect(api.get).toHaveBeenCalledWith('/api/teams/name/members/a%40name/transcript?incremental=true&olderCursor=page%3A1&incarnationId=current')
   })
 
+  it('sends the selected execution on member transcript reads', () => {
+    teamsApi.getMemberTranscript('name', 'a@name', { memberSessionId: 'cli A', cursor: 'tail' })
+    expect(api.get).toHaveBeenCalledWith('/api/teams/name/members/a%40name/transcript?incremental=true&memberSessionId=cli+A&cursor=tail')
+  })
+
   it("switches a member's model through its team, never a session route", () => {
     teamsApi.updateMemberRuntime('team / one', 'reader@team / one', { providerId: null, modelId: 'claude-sonnet-4-6', effortLevel: 'high' })
     expect(api.patch).toHaveBeenCalledWith(

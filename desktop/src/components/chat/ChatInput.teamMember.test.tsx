@@ -77,6 +77,8 @@ vi.mock('../../api/websocket', () => ({
 vi.mock('../../hooks/useMobileViewport', () => ({ useMobileViewport: () => false }))
 
 import { ApiError } from '../../api/client'
+import { workflowsApi } from '@/api/workflows'
+import { TeamMemberRunPage } from '@/pages/SubagentRunPage'
 import { ChatInput } from './ChatInput'
 import { getComposerElement, getComposerText, setComposerText, stubRangeGeometry } from './composerTestUtils'
 import { useChatStore } from '../../stores/chatStore'
@@ -166,7 +168,7 @@ async function renderMemberComposer(member: TeamMember = baseMember) {
   const tabId = memberSessionId(AGENT_ID, INCARNATION)
   expect(useTabStore.getState().activeTabId).toBe(tabId)
   await waitFor(() => expect(useChatStore.getState().sessions[tabId]?.messages.length).toBe(1))
-  render(<ChatInput />)
+  await act(async () => { render(<ChatInput />) })
   return tabId
 }
 
@@ -228,6 +230,7 @@ describe('ChatInput in a team member conversation', () => {
 
   it("offers the member CLI's own commands and skills, without the ones a member cannot run", async () => {
     const tabId = await renderMemberComposer()
+    expect(screen.queryByRole('button', { name: 'Open composer tools' })).not.toBeInTheDocument()
     await waitFor(() => expect(mocks.getSlashCommands).toHaveBeenCalledWith(MEMBER_CLI_SESSION))
     expect(mocks.getSlashCommands).not.toHaveBeenCalledWith(tabId)
 
@@ -262,6 +265,106 @@ describe('ChatInput in a team member conversation', () => {
     }))
     expect(mocks.wsSend).not.toHaveBeenCalled()
     expect(setSessionRuntime).not.toHaveBeenCalled()
+  })
+
+  it('only sends feedback and changes models after explicitly opening the current execution', async () => {
+    const historical = snapshotWith(baseMember)
+    const currentMember = { ...baseMember, sessionId: 'member-cli-session-B' }
+    const current = { ...snapshotWith(currentMember), version: 'v-B' }
+    const tabId = memberSessionId(AGENT_ID, INCARNATION)
+    const runs = vi.spyOn(workflowsApi, 'sessionRuns').mockResolvedValue({ runs: [] })
+    mocks.getWorkbench.mockResolvedValue(snapshotWith({ ...currentMember, model: 'glm-5.1' }))
+    vi.useFakeTimers()
+    try {
+      useTeamStore.setState({
+        activeTeam: current.team,
+        workbenchesBySession: {
+          'lead-session': { teamName: TEAM, snapshots: [historical, current], loading: false, error: null },
+        },
+      })
+      useTabStore.getState().openTab('lead-session', 'Lead')
+      const overview = useTabStore.getState().openTeamWorkbenchTab('lead-session', TEAM)
+      useTeamStore.getState().setWorkbenchHistoryIndex('lead-session', 0)
+      await act(async () => {
+        useTeamStore.getState().openMemberSession(baseMember, historical.team, historical)
+        render(<TeamMemberRunPage tabId={tabId} leadSessionId="lead-session" agentId={AGENT_ID} title="reviewer" />)
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+      expect(screen.getByTestId('team-member-conversation')).toBeInTheDocument()
+      expect(useTeamStore.getState().memberSnapshotBySession[tabId]).toBe(historical)
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'glm-5.3, Zhipu' })).not.toBeInTheDocument()
+      const note = screen.getByTestId('team-member-readonly-note')
+      expect(note).toHaveTextContent('This member has started a new run. This earlier run is read-only.')
+      await act(async () => {
+        fireEvent.click(within(note).getByRole('button', { name: 'Open current run' }))
+      })
+      expect(useTeamStore.getState().memberSnapshotBySession[tabId]).toBe(current)
+      expect(mocks.sendMemberMessage).not.toHaveBeenCalled()
+      expect(mocks.updateMemberRuntime).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: 'glm-5.3, Zhipu' }))
+      await act(async () => { fireEvent.click(screen.getAllByRole('option', { name: /glm-5\.1/ })[0]!) })
+      expect(screen.getByRole('button', { name: 'glm-5.1, Zhipu' })).toBeInTheDocument()
+      setComposerText('Feedback for B')
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      const identity = { incarnationId: INCARNATION, sessionId: currentMember.sessionId }
+      expect(mocks.sendMemberMessage.mock.calls).toEqual([[TEAM, AGENT_ID, 'Feedback for B', identity]])
+      expect(mocks.updateMemberRuntime.mock.calls).toEqual([[TEAM, AGENT_ID, {
+        ...identity, providerId: 'zhipu', modelId: 'glm-5.1',
+      }]])
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: 'Back to team overview' }))
+      expect(useTabStore.getState().activeTabId).toBe(overview)
+      expect(useTeamStore.getState().workbenchHistoryIndexBySession['lead-session']).toBe(0)
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+      runs.mockRestore()
+    }
+  })
+
+  it('keeps Enter from queuing an optimistic message while the composer is being retired', async () => {
+    const tabId = await renderMemberComposer()
+    const current = snapshotWith({ ...baseMember, sessionId: 'member-cli-session-B' })
+    setComposerText('Only for A')
+    await act(async () => {
+      useTeamStore.setState({
+        activeTeam: current.team,
+        workbenchesBySession: {
+          'lead-session': { teamName: TEAM, snapshots: [current], loading: false, error: null },
+        },
+      })
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    })
+    expect(mocks.sendMemberMessage).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+    expect(getComposerText()).toBe('Only for A')
+    expect(useChatStore.getState().sessions[tabId]?.messages).toHaveLength(1)
+  })
+
+  it('keeps the unsent draft when the roster changes while the member page is open', async () => {
+    const snapshot = snapshotWith(baseMember)
+    const tabId = memberSessionId(AGENT_ID, INCARNATION)
+    const runs = vi.spyOn(workflowsApi, 'sessionRuns').mockResolvedValue({ runs: [] })
+    try {
+      useTeamStore.setState({ activeTeam: snapshot.team })
+      useTeamStore.getState().openMemberSession(baseMember)
+      render(<TeamMemberRunPage tabId={tabId} leadSessionId="lead-session" agentId={AGENT_ID} title="reviewer" />)
+      await screen.findByRole('textbox')
+      setComposerText('Unsent review')
+      mocks.getWorkbench.mockResolvedValue(snapshotWith({ ...baseMember, sessionId: 'member-cli-session-B' }))
+      await act(async () => { await useTeamStore.getState().fetchWorkbench(TEAM) })
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+      expect(useChatStore.getState().sessions[tabId]?.composerDraft?.input).toBe('Unsent review')
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Open current run' }))
+      })
+      expect(getComposerText()).toBe('Unsent review')
+      expect(mocks.sendMemberMessage).not.toHaveBeenCalled()
+      expect(mocks.updateMemberRuntime).not.toHaveBeenCalled()
+    } finally {
+      runs.mockRestore()
+    }
   })
 
   it('says why a command the server refuses for members is not sent, and keeps the draft', async () => {
@@ -301,6 +404,59 @@ describe('ChatInput in a team member conversation', () => {
         message: "A teammate's conversation can't run /clear or /model. To make room in its context, use /compact; to switch its model, use the model picker in the composer.",
       })
     })
+  })
+
+  it('restores a refused message after refresh and sends it again only on Enter', async () => {
+    mocks.sendMemberMessage.mockRejectedValueOnce(new ApiError(503, { error: 'MAILBOX_UNAVAILABLE' }))
+    const tabId = await renderMemberComposer()
+    await act(async () => { setComposerText('review this') })
+    await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+    await act(async () => { await useTeamStore.getState().refreshMemberSession(tabId) })
+    expect(getComposerText()).toBe('review this')
+    expect(useChatStore.getState().sessions[tabId]?.messages.some(message => message.type === 'user_text')).toBe(false)
+    expect(mocks.sendMemberMessage).toHaveBeenCalledTimes(1)
+    await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+    expect(mocks.sendMemberMessage).toHaveBeenCalledTimes(2)
+    expect(getComposerText()).toBe('')
+  })
+
+  it('removes only the refused send and keeps a newer draft when the same text was sent twice', async () => {
+    let refuse!: (error: ApiError) => void
+    mocks.sendMemberMessage.mockReturnValueOnce(new Promise((_, reject) => { refuse = reject }))
+    const tabId = await renderMemberComposer()
+    for (let i = 0; i < 2; i++) {
+      await act(async () => { setComposerText('review this') })
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+    }
+    const pending = () => useChatStore.getState().sessions[tabId]?.messages.filter(message => message.type === 'user_text')
+    const sent = pending()!
+    expect(sent).toHaveLength(2)
+    await act(async () => { setComposerText('new draft') })
+    await act(async () => { refuse(new ApiError(409, { error: 'CONFLICT' })) })
+    expect(pending()).toEqual([sent[1]])
+    expect(getComposerText()).toBe('new draft')
+    fireEvent.keyDown(getComposerElement(), { key: 'ArrowUp' })
+    expect(getComposerText()).toBe('review this')
+    fireEvent.keyDown(getComposerElement(), { key: 'ArrowDown' })
+    expect(getComposerText()).toBe('new draft')
+    expect(mocks.sendMemberMessage).toHaveBeenCalledTimes(2)
+  })
+
+  it('waits for transcript evidence when delivery is unknown', async () => {
+    mocks.sendMemberMessage.mockRejectedValueOnce(new ApiError(503, { error: 'UPSTREAM_TIMEOUT' }))
+    const tabId = await renderMemberComposer()
+    await act(async () => { setComposerText('review this') })
+    await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+    expect(useUIStore.getState().toasts.at(-1)?.message).toBe('Delivery is unconfirmed. Check the conversation before sending again.')
+    await act(async () => { await useTeamStore.getState().refreshMemberSession(tabId) })
+    expect(getComposerText()).toBe('')
+    expect(useChatStore.getState().sessions[tabId]?.messages.at(-1)).toMatchObject({ pending: true, content: 'review this' })
+    mocks.getMemberTranscript.mockResolvedValueOnce({
+      messages: [{ id: 'echo', type: 'user', content: 'review this', timestamp: new Date().toISOString() }],
+    })
+    await act(async () => { await useTeamStore.getState().refreshMemberSession(tabId) })
+    expect(useChatStore.getState().sessions[tabId]?.messages).toMatchObject([{ id: 'echo' }])
+    expect(mocks.sendMemberMessage).toHaveBeenCalledTimes(1)
   })
 
   it("reads the context usage from the member's own CLI session", async () => {

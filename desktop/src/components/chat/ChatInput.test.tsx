@@ -2013,7 +2013,15 @@ describe('ChatInput file mentions', () => {
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: entry } }) })
     expect(screen.getByRole('button', { name: 'Run' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
-    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'stop_generation' })
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+      type: 'stop_generation',
+      target: {
+        sessionId, turnId: null,
+        team: { incarnationId: plan.incarnationId, planId: plan.planId },
+      },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'stop_generation')).toHaveLength(1)
 
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: { ...entry, plan: { ...plan, state: 'interrupted' } } } }) })
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
@@ -3272,6 +3280,38 @@ describe('ChatInput file mentions', () => {
     else expect(screen.queryByRole('option', { name: 'New skill' })).not.toBeInTheDocument()
   })
 
+  it('keeps the tools search open through composition and inserts a single file with Enter', async () => {
+    mocks.search.mockResolvedValue({
+      currentPath: '/repo', parentPath: null, query: 'README',
+      entries: [{ name: 'README.md', path: '/repo/README.md', relativePath: 'README.md', isDirectory: false }],
+    })
+    render(<ChatInput />)
+    setComposerText('Review  today', 7)
+    const trigger = screen.getByRole('button', { name: 'Open composer tools' })
+    fireEvent.click(trigger)
+    const search = screen.getByRole('combobox', { name: 'Search skills, connectors, files…' })
+    fireEvent.change(search, { target: { value: 'README' } })
+    await screen.findByRole('option', { name: 'README.md' })
+    fireEvent.keyDown(search, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(search, { key: 'Escape', keyCode: 229 })
+    expect(search).toHaveFocus()
+    expect(getComposerText()).toBe('Review  today')
+    fireEvent.keyDown(search, { key: 'Enter' })
+    await waitFor(() => expect(getComposerElement()).toHaveFocus())
+    expect(getComposerText()).toMatch(/^Review @README\.md +today$/)
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it('returns to the editor immediately after choosing slash commands from the tools', async () => {
+    render(<ChatInput />)
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click(await screen.findByRole('option', { name: /^Slash commands/ }))
+    expect(getComposerText()).toBe('/')
+    expect(getComposerElement()).toHaveFocus()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
   it('inserts a structured project file mention selected through the plus menu search', async () => {
     mocks.search.mockResolvedValue({
       currentPath: '/repo', parentPath: null, query: 'README',
@@ -3332,6 +3372,7 @@ describe('ChatInput file mentions', () => {
     fireEvent.click(await screen.findByRole('option', { name: /debugger/ }))
 
     await waitFor(() => expect(getComposerText()).toBe('/agent debugger '))
+    expect(getComposerElement()).toHaveFocus()
     expect(mocks.wsSend).not.toHaveBeenCalled()
   })
 
@@ -3460,13 +3501,15 @@ describe('ChatInput file mentions', () => {
     expect(screen.queryByText('Recently used')).not.toBeInTheDocument()
     fireEvent.click(await screen.findByRole('option', { name: /^All skills/ }))
     fireEvent.click(await screen.findByRole('option', { name: /Design/ }))
-    await waitFor(() => expect(document.querySelector('[data-mention-kind="skill"]')).toBeInTheDocument())
+    expect(document.querySelector('[data-mention-kind="skill"]')).toBeInTheDocument()
+    expect(getComposerElement()).toHaveFocus()
     fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     expect(readRecentSkills()).toEqual(['design'])
 
     fireEvent.click(screen.getByLabelText('Open composer tools'))
     fireEvent.click(await screen.findByRole('option', { name: /^Skills/ }))
     expect(await screen.findByText('Recently used')).toBeInTheDocument()
+    expect(screen.getByRole('combobox')).toHaveFocus()
     expect(screen.getByRole('option', { name: /Design/ })).toBeInTheDocument()
   })
 
@@ -3995,6 +4038,25 @@ describe('ChatInput file mentions', () => {
     expect(await screen.findByTestId('turn-speed')).toHaveTextContent('≈20 tok/s')
     expect(screen.getByTestId('turn-wait')).toHaveTextContent('300ms')
     expect(screen.getByTestId('measured-turns')).toHaveTextContent('1')
+  })
+
+  it('links mobile tools to the dialog and preserves the draft on close and outside taps', async () => {
+    viewportMocks.isMobile = true
+    render(<ChatInput />)
+    setComposerText('Keep my draft', 13)
+    const trigger = screen.getByRole('button', { name: 'Open composer tools' })
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog')
+    for (const target of ['close', 'scrim']) {
+      trigger.focus()
+      fireEvent.click(trigger)
+      const sheet = screen.getByRole('dialog', { name: 'Tools and settings' })
+      expect(sheet).toHaveFocus()
+      expect(document.getElementById(trigger.getAttribute('aria-controls')!)).toBe(sheet)
+      fireEvent.click(target === 'close' ? within(sheet).getByRole('button', { name: 'Close' }) : sheet.parentElement!)
+      expect(trigger).toHaveFocus()
+      expect(trigger).toHaveAttribute('aria-expanded', 'false')
+      expect(getComposerText()).toBe('Keep my draft')
+    }
   })
 
   it('moves the low-frequency controls off the phone toolbar into the + sheet', async () => {

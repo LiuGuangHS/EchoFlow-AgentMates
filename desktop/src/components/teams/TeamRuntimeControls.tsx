@@ -34,7 +34,7 @@ export function TeamRuntimeControls({ sessionId }: { sessionId: string }) {
   const entry = useTeamPlanStore(state => state.bySession[sessionId])
   if (!entry?.control || entry.plan?.state !== 'running') return null
   return <MemberSelection key={JSON.stringify([sessionId, entry.plan.incarnationId, entry.plan.planId, entry.control.revision])}
-    sessionId={sessionId} control={entry.control} busy={entry.busy || entry.conflict} error={entry.error} />
+    sessionId={sessionId} control={entry.control} busy={entry.busy} error={entry.error} />
 }
 
 function MemberSelection({ sessionId, control, busy, error }: {

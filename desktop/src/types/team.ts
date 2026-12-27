@@ -102,6 +102,8 @@ export type TeamWorkbenchSnapshot = {
 
 export type TeamWorkbenchTimeline = {
   teamName: string
+  source?: TeamWorkbenchSessionTimeline['source']
+  historyEvicted?: boolean
   snapshots: TeamWorkbenchSnapshot[]
   loading: boolean
   error: string | null

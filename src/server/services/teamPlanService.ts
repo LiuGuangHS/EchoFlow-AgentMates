@@ -1,7 +1,7 @@
 import { sessionService } from './sessionService.js'
 import { z } from 'zod/v4'
 import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
-import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, TeamPlanError, verifyPendingEndReceipt } from '../../utils/swarm/teamPlanStore.js'
+import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, TeamPlanError, updateTeamPlanCleanup, verifyPendingEndReceipt, withTeamPlanCleanupLock } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
 
 const identitySchema = z.object({
@@ -169,46 +169,51 @@ export class TeamPlanService {
     if (this.endings.has(action.incarnationId)) throw new TeamPlanError('Team cleanup is already in progress')
     this.endings.add(action.incarnationId)
     try {
-      let plan = await readTeamPlan(teamName)
-      if (!plan || plan.teamName !== teamName || plan.sessionId !== action.sessionId ||
-          plan.planId !== action.planId || plan.incarnationId !== action.incarnationId) {
-        throw new TeamPlanError('Team identity changed')
-      }
-      const replay = plan.state === 'cancelled' && plan.pendingEnd === undefined &&
-        plan.requestHistory?.some(item => item.requestId === action.requestId && item.operation === 'end' && item.state === 'cancelled')
-      if (plan.state !== 'interrupted' && !replay) throw new TeamPlanError('Only an interrupted team can be ended')
-      if (plan.approvedSnapshot?.requestId.trim() === action.requestId) {
-        throw new TeamPlanError('Team cleanup conflicts with an earlier approval')
-      }
-      if (plan.pendingEnd !== undefined) {
-        const pending = pendingEndSchema.safeParse(plan.pendingEnd).data
-        if (!pending || pending.sessionId !== action.sessionId || pending.planId !== action.planId ||
-            pending.incarnationId !== action.incarnationId || pending.requestId !== action.requestId ||
-            pending.expectedRevision !== action.expectedRevision || plan.revision !== action.expectedRevision + 1 ||
-            pending.feedback !== action.feedback) throw new TeamPlanError('Retry the original team cleanup request')
-        verifyPendingEndReceipt(plan, action)
-      } else {
-        const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
-          if (replay || current.state !== 'interrupted' || current.pendingEnd !== undefined ||
-              current.requestHistory?.some(item => item.operation === 'end')) {
-            throw new TeamPlanError('Team cleanup state changed')
-          }
-          return { ...current, pendingEnd: { ...action, version: 1 } }
-        }, { operation: 'end', requestId: action.requestId, feedback: action.feedback })
-        if (!result.committed) {
-          if (replay && result.plan.state === 'cancelled') return result.plan
-          throw new TeamPlanError('Team cleanup request already recorded')
-        }
-        plan = result.plan
-      }
-      if (!await this.runtime.end?.(plan)) throw new TeamPlanError('Team cleanup was not confirmed')
-      const cancelled: TeamPlanRecord = { ...plan, state: 'cancelled', pendingEnd: undefined, feedback: action.feedback }
-      await this.runtime.notifyLeader?.(cancelled, 'ended').catch(() => {})
-      return cancelled
+      const result = await withTeamPlanCleanupLock(teamName, () => this.finishEnd(teamName, action))
+      return result.notify ? this.notifyLeader(result.plan, 'ended') : result.plan
     } finally {
       this.endings.delete(action.incarnationId)
     }
   }
+
+  private async finishEnd(teamName: string, action: TeamPlanAction) {
+    let plan = await readTeamPlan(teamName)
+    if (!plan || plan.teamName !== teamName || plan.sessionId !== action.sessionId ||
+        plan.planId !== action.planId || plan.incarnationId !== action.incarnationId) {
+      throw new TeamPlanError('Team identity changed')
+    }
+    const replay = plan.state === 'cancelled' && plan.pendingEnd === undefined &&
+      plan.requestHistory?.some(item => item.requestId === action.requestId && item.operation === 'end')
+    if (plan.state !== 'interrupted' && !replay) throw new TeamPlanError('Only an interrupted team can be ended')
+    if (plan.approvedSnapshot?.requestId.trim() === action.requestId) {
+      throw new TeamPlanError('Team cleanup conflicts with an earlier approval')
+    }
+    if (plan.pendingEnd !== undefined) {
+      const pending = pendingEndSchema.safeParse(plan.pendingEnd).data
+      if (!pending || pending.sessionId !== action.sessionId || pending.planId !== action.planId ||
+          pending.incarnationId !== action.incarnationId || pending.requestId !== action.requestId ||
+          pending.expectedRevision !== action.expectedRevision || plan.revision !== action.expectedRevision + 1 ||
+          pending.feedback !== action.feedback) throw new TeamPlanError('Team cleanup conflicts with the pending request')
+      verifyPendingEndReceipt(plan, action)
+    } else {
+      const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
+        if (replay || current.state !== 'interrupted' || current.pendingEnd !== undefined ||
+            current.requestHistory?.some(item => item.operation === 'end')) {
+          throw new TeamPlanError('Team cleanup state changed')
+        }
+        return { ...current, pendingEnd: { ...action, version: 1 } }
+      }, { operation: 'end', requestId: action.requestId, feedback: action.feedback })
+      if (!result.committed) {
+        if (replay && result.plan.state === 'cancelled') return { plan: result.plan, notify: false }
+        throw new TeamPlanError('Team cleanup request already recorded')
+      }
+      plan = result.plan
+    }
+    if (!await this.runtime.end?.(plan)) throw new TeamPlanError('Team cleanup was not confirmed')
+    const cancelled = await updateTeamPlanCleanup(plan, action.requestId, 'removed')
+    return { plan: cancelled, notify: true }
+  }
+
   /**
    * `cancel` ends a team no member joined (a plan under review, or a launch that
    * failed before any member started) together with its plan; `end` ends an
@@ -225,27 +230,54 @@ export class TeamPlanService {
       }, request)
       return result.plan
     }
-    const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
-      if (kind === 'return' && current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
-      if (kind === 'cancel' && current.state === 'running') throw new TeamPlanError('Use the running team stop control')
-      if (current.pendingEnd !== undefined) throw new TeamPlanError('Team cleanup is pending')
-      return { ...current, state: kind === 'return' ? 'draft' : 'cancelled', feedback: action.feedback }
-    }, request)
-    if (!result.committed) return result.plan
-    const plan = result.plan
-    let notice: TeamPlanLeaderNotice = kind === 'return' ? 'returned' : 'cancelled'
-    if (kind === 'cancel') {
-      await this.runtime.stop(plan.planId)
-      if (await this.runtime.end?.(plan, { unlessStarted: true })) notice = 'removed'
+    if (kind === 'return') {
+      const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
+        if (current.state !== 'draft' && current.state !== 'review_pending') throw new TeamPlanError('Only a pending plan can return to planning')
+        return { ...current, state: 'draft', feedback: action.feedback }
+      }, request)
+      return result.committed ? this.notifyLeader(result.plan, 'returned') : result.plan
     }
+    const { plan, notice } = await withTeamPlanCleanupLock(teamName, () => this.cancel(teamName, action))
+    return notice ? this.notifyLeader(plan, notice) : plan
+  }
+
+  private async cancel(teamName: string, action: TeamPlanAction): Promise<{
+    plan: TeamPlanRecord
+    notice?: TeamPlanLeaderNotice
+  }> {
+    const result = await mutateTeamPlanWithReceipt(teamName, action, current => {
+      if (current.state === 'cancelled') throw new TeamPlanError('Team plan already cancelled')
+      if (current.state === 'running') throw new TeamPlanError('Use the running team stop control')
+      if (current.pendingEnd !== undefined) throw new TeamPlanError('Team cleanup is pending')
+      return { ...current, state: 'cancelled', feedback: action.feedback }
+    }, { requestId: action.requestId, operation: 'cancel', feedback: action.feedback, cleanupStage: 'stopping' })
+    let plan = result.plan
+    const receipt = plan.requestHistory?.find(item => item.requestId === action.requestId.trim())
+    // Old receipts and completed actions carry no permission to replay effects.
+    if (receipt?.cleanupStage === undefined) return { plan }
+    if (plan.state !== 'cancelled' || receipt.revision !== plan.revision) throw new TeamPlanError('Team changed during cleanup')
+    if (result.committed) {
+      await this.runtime.stop(plan.planId)
+      plan = await updateTeamPlanCleanup(plan, action.requestId, 'pending')
+    } else if (receipt.cleanupStage !== 'pending' || !this.runtime.end) {
+      throw new TeamPlanError('Team stop or cleanup could not be confirmed')
+    }
+    const removed = await this.runtime.end?.(plan, { unlessStarted: true })
+    // Complete the receipt before sending a notification whose delivery may be ambiguous.
+    plan = await updateTeamPlanCleanup(plan, action.requestId, removed ? 'removed' : 'done')
+    return { plan, notice: removed ? 'removed' : 'cancelled' }
+  }
+
+  private async notifyLeader(plan: TeamPlanRecord, notice: TeamPlanLeaderNotice): Promise<TeamPlanRecord> {
     try {
       await this.runtime.notifyLeader?.(plan, notice)
     } catch (error) {
       // The control transition already committed. Preserve the delivery failure
       // on the durable draft instead of inviting a duplicate control action; a
       // removed team has no record left to keep it on.
-      if (notice === 'removed') return plan
-      return mutateTeamPlan(teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError: error instanceof Error ? error.message : String(error) }))
+      const controlDeliveryError = error instanceof Error ? error.message : String(error)
+      if (notice === 'removed' || notice === 'ended') return { ...plan, controlDeliveryError }
+      return mutateTeamPlan(plan.teamName, { ...plan, expectedRevision: plan.revision }, current => ({ ...current, controlDeliveryError }))
     }
     return plan
   }

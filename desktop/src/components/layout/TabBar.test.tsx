@@ -3139,7 +3139,7 @@ describe('TabBar', () => {
     const { useChatStore } = await import('../../stores/chatStore')
 
     const disconnectSession = vi.fn()
-    const stopGeneration = vi.fn()
+    const stopGeneration = vi.fn(() => true)
 
     useTabStore.setState({
       tabs: [

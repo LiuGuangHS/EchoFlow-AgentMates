@@ -12,6 +12,7 @@ import { Component, useRef, useEffect, useMemo, memo, useState, useCallback, use
 import { createPortal, flushSync } from 'react-dom'
 import { ArrowDown, BookMarked, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleStop, FileStack, Settings, Target, Undo2, XCircle } from 'lucide-react'
 import { ApiError } from '../../api/client'
+import { teamsApi } from '../../api/teams'
 import { sessionsApi, type SessionRewindMode, type SessionTurnCheckpoint, type WorkspaceChangedFile } from '../../api/sessions'
 import { listPendingPermissions, useChatStore, usesNativeAgent } from '../../stores/chatStore'
 import { BrowserActivityCard } from '../workspace/BrowserActivityCard'
@@ -20,7 +21,7 @@ import { useSideChatStore } from '../../stores/sideChatStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
 import { useWorkspaceStore, type WorkspaceOrigin } from '../../stores/workspaceStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
-import { teamTaskWindowsForSnapshot, useTeamStore } from '../../stores/teamStore'
+import { teamIdentityKey, teamTaskWindowsForSnapshot, useTeamStore } from '../../stores/teamStore'
 import { interruptedTeamNameOf, useTeamPlanStore } from '../../stores/teamPlanStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useChatAppearanceStore } from '../../stores/chatAppearanceStore'
@@ -1245,19 +1246,61 @@ function teamTimestamp(value: string | number | undefined): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
-function snapshotForTeamCard(
+function teamCardForSnapshot(
   snapshot: TeamWorkbenchSnapshot | undefined,
-  item: Extract<RenderItem, { kind: 'team_card' }>,
-): TeamWorkbenchSnapshot | undefined {
-  if (!snapshot || snapshot.team.name !== item.teamName) return undefined
+  items: RenderItem[],
+) {
+  if (!snapshot) return undefined
   const startedAt = teamTimestamp(snapshot.team.createdAt)
-  if (startedAt === undefined) return snapshot
-  if (item.endedAt !== undefined && item.endedAt < startedAt) return undefined
+  const deletedAt = teamTimestamp(snapshot.deletedAt)
+  let match: Extract<RenderItem, { kind: 'team_card' }> | undefined
+  let closestGap = Infinity
+  for (const item of items) {
+    if (item.kind !== 'team_card' || item.teamName !== snapshot.team.name) continue
+    if (deletedAt !== undefined && deletedAt < item.startedAt) continue
+    if (startedAt !== undefined && item.endedAt !== undefined && item.endedAt < startedAt) continue
 
-  // The TeamCreate tool and server lifecycle event are emitted by separate
-  // transports, so allow a small clock/order gap while still refusing to bind
-  // an older card to a newer incarnation that reused the same team name.
-  return Math.abs(item.startedAt - startedAt) <= 5_000 ? snapshot : undefined
+    // TeamCreate and the server event can arrive out of order. When their
+    // tolerance windows overlap, only a unique closest start owns the report.
+    // Without a timestamp, multiple compatible cards are equally ambiguous.
+    const gap = startedAt === undefined ? 0 : Math.abs(item.startedAt - startedAt)
+    if (gap > 5_000 || gap > closestGap) continue
+    match = gap === closestGap ? undefined : item
+    closestGap = gap
+  }
+  if (!match) return undefined
+  // A delayed TeamCreate result can span the next run before its card arrives.
+  const verify = startedAt !== undefined && startedAt !== match.startedAt
+  return { card: match, verifyAt: verify ? match.startedAt : undefined }
+}
+
+function useTeamCardCheck(sessionId: string | null, team: TeamDetail | undefined, at: number | undefined) {
+  const teamName = team?.name
+  const lookup = useMemo(() => (
+    sessionId && teamName && at !== undefined ? { sessionId, teamName, at } : null
+  ), [sessionId, teamName, at])
+  const [result, setResult] = useState<{ lookup: typeof lookup; run?: string }>()
+
+  useEffect(() => {
+    if (!lookup) return
+    let cancelled = false
+    // Verify ownership only. Loading the old timeline into the session would replace the live run.
+    void teamsApi.getWorkbenchForSession(lookup.sessionId, { teamName: lookup.teamName, at: lookup.at })
+      .then(timeline => {
+        const record = timeline.snapshots.at(-1)?.team
+        const run = timeline.sessionId === lookup.sessionId && record?.name === lookup.teamName
+          ? timeline.incarnationId ?? teamIdentityKey(record)
+          : undefined
+        if (!cancelled) setResult({ lookup, run })
+      }, () => {
+        if (!cancelled) setResult({ lookup })
+      })
+    return () => { cancelled = true }
+  }, [lookup])
+
+  if (!lookup || !team) return undefined
+  if (result?.lookup !== lookup) return 'verifying'
+  return result.run && result.run === teamIdentityKey(team) ? undefined : 'unconfirmed'
 }
 
 function isTurnResponseMessage(message: UIMessage) {
@@ -2545,8 +2588,10 @@ export function MessageList({
     () => teamTaskWindowsForSnapshot(teamSnapshot, activeTeamStartedAt),
     [activeTeamStartedAt, teamSnapshot],
   )
-  const openTeamWorkbench = useCallback((leadSessionId: string, teamName: string) => {
-    useTabStore.getState().openTeamWorkbenchTab(leadSessionId, teamName)
+  const openTeamWorkbench = useCallback((leadSessionId: string, team: TeamDetail) => {
+    const latest = useTeamStore.getState().workbenchesBySession[leadSessionId]?.snapshots.at(-1)?.team
+    if (!latest || latest.name !== team.name || teamIdentityKey(latest) !== teamIdentityKey(team)) return
+    useTabStore.getState().openTeamWorkbenchTab(leadSessionId, team.name)
   }, [])
   const teamMemberNames = useMemo(() => {
     if (!teamSnapshot) return undefined
@@ -3139,6 +3184,11 @@ export function MessageList({
       teamTaskWindows,
     ],
   )
+  const teamMatch = useMemo(
+    () => teamCardForSnapshot(teamSnapshot, renderItems),
+    [teamSnapshot, renderItems],
+  )
+  const teamCardCheck = useTeamCardCheck(resolvedSessionId, teamSnapshot?.team, teamMatch?.verifyAt)
   // Defer the per-message branchable / completed-turn computations so the first
   // commit on tab switch can render the virtualization window without doing two
   // additional O(N) walks synchronously. They re-run in a low-priority render
@@ -4089,7 +4139,8 @@ export function MessageList({
             />
           ) : item.kind === 'team_card' ? (
             resolvedSessionId ? (() => {
-              const cardSnapshot = snapshotForTeamCard(teamSnapshot, item)
+              const check = item === teamMatch?.card ? teamCardCheck : undefined
+              const cardSnapshot = item === teamMatch?.card && !check ? teamSnapshot : undefined
               const fallbackPhase = item.endedAt !== undefined || teamTaskWindows.some((window) => (
                 item.startedAt >= window.startedAt &&
                 window.endedAt !== undefined &&
@@ -4103,12 +4154,13 @@ export function MessageList({
               <AgentTeamsInlineCard
                 snapshot={cardSnapshot}
                 teamName={item.teamName}
-                fallbackPhase={fallbackPhase}
+                reportCheck={check}
+                fallbackPhase={check === 'unconfirmed' ? 'ended' : fallbackPhase}
                 phaseOverride={item.endedAt !== undefined
                   ? ended
                   : cardSnapshot && !cardSnapshot.deletedAt && cardSnapshot.team.name === interruptedTeamName ? 'interrupted' : undefined}
                 onOpen={cardSnapshot
-                  ? () => openTeamWorkbench(resolvedSessionId, cardSnapshot.team.name)
+                  ? () => openTeamWorkbench(resolvedSessionId, cardSnapshot.team)
                   : undefined}
               >
                 <TeamCoordinationAudit toolCalls={item.coordinationToolCalls} />

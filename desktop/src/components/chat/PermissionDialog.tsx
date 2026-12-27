@@ -8,7 +8,7 @@ import {
   Search,
   Shield,
 } from 'lucide-react'
-import { getPendingPermission, useChatStore } from '../../stores/chatStore'
+import { getPendingPermission, useChatStore, type PendingPermission } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -102,8 +102,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
         requestId={requestId}
         input={input}
         description={description}
-        isPending={isPending}
-        submitting={pendingPermission?.submitting === true}
+        pendingPermission={pendingPermission}
         markerWhenPending={markerWhenPending}
       />
     )
@@ -214,6 +213,9 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
       </div>
 
       {/* Actions: confirm on the left, the quiet way out on the right. */}
+      {pendingPermission?.approvalError && (
+        <p role="alert" className="px-4 pt-2 text-sm text-[var(--color-error)]">{t(pendingPermission.approvalError)}</p>
+      )}
       <div className="flex flex-wrap items-center gap-2 px-4 pb-3.5 pt-3">
         <Button
           variant="primary"
@@ -255,20 +257,20 @@ function ExitPlanModePermissionDialog({
   requestId,
   input,
   description,
-  isPending,
-  submitting,
+  pendingPermission,
   markerWhenPending,
 }: {
   sessionId?: string | null
   requestId: string
   input: unknown
   description?: string
-  isPending: boolean
-  submitting: boolean
+  pendingPermission?: PendingPermission
   markerWhenPending: boolean
 }) {
   const respondToPermission = useChatStore((s) => s.respondToPermission)
   const t = useTranslation()
+  const isPending = Boolean(pendingPermission)
+  const submitting = pendingPermission?.submitting
   const [feedback, setFeedback] = useState('')
   // null = execute on the planning model (unchanged); non-null = the staged
   // execution-model switch sent with the approval as runtimeOverride.
@@ -303,7 +305,7 @@ function ExitPlanModePermissionDialog({
 
   const approve = (options?: { permissionUpdates?: PermissionUpdate[] }) => {
     if (!sessionId) return
-    const sent = respondToPermission(sessionId, requestId, true, {
+    respondToPermission(sessionId, requestId, true, {
       ...options,
       ...(executionRuntime
         ? {
@@ -314,13 +316,6 @@ function ExitPlanModePermissionDialog({
           }
         : {}),
     })
-    if (sent && executionRuntime) {
-      // Echo only after transport send, not server acceptance; do not also send set_runtime_config.
-      useSessionRuntimeStore.getState().setSelection(sessionId, {
-        providerId: executionRuntime.providerId,
-        modelId: executionRuntime.modelId,
-      })
-    }
   }
 
   // Without an explicit mode the CLI resumes with whatever the session had
@@ -409,6 +404,9 @@ function ExitPlanModePermissionDialog({
         </div>
       </div>
 
+      {pendingPermission?.approvalError && (
+        <p role="alert" className="px-4 pt-2 text-sm text-[var(--color-error)]">{t(pendingPermission.approvalError)}</p>
+      )}
       <div className="flex flex-wrap items-center gap-2 px-4 pb-3.5 pt-3">
         <Button
           variant="primary"

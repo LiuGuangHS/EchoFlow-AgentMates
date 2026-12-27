@@ -33,15 +33,16 @@ function firstQuestionText(input: unknown): string {
  *
  * A tool request is answered here in one tap. Typing a reason denies it with
  * that reason, which is what a reply to a request means. A plan or a question
- * needs room to read, so the bar opens the full card in a sheet. Requests are
- * answered in the order they arrived; the count says how many are queued.
+ * needs room to read, so the bar opens the full card in a sheet. Keep arrival
+ * order among actionable requests, then show the oldest awaiting confirmation.
  */
 export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
   const t = useTranslation()
   const session = useChatStore((state) => state.sessions[sessionId])
   const respondToPermission = useChatStore((state) => state.respondToPermission)
   const pending = useMemo(() => listPendingPermissions(session), [session])
-  const current = pending[0]
+  const currentIndex = Math.max(0, pending.findIndex(request => !request.submitting))
+  const current = pending[currentIndex]
   const requestId = current?.requestId ?? null
   const [detailOpen, setDetailOpen] = useState(false)
   const [reasonOpen, setReasonOpen] = useState(false)
@@ -58,7 +59,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
   if (!current) return null
 
   const kind = kindOf(current)
-  const position = pending.length > 1 ? t('mobile.approval.position', { index: 1, total: pending.length }) : null
+  const position = pending.length > 1 ? t('mobile.approval.position', { index: currentIndex + 1, total: pending.length }) : null
 
   let Icon = PERMISSION_TOOL_ICONS[current.toolName] ?? Shield
   let title: string
@@ -79,7 +80,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
   const submitReason = (event: FormEvent) => {
     event.preventDefault()
     const message = reason.trim()
-    if (!message) return
+    if (current.submitting || !message) return
     respondToPermission(sessionId, current.requestId, false, { denyMessage: message })
   }
 
@@ -114,6 +115,9 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
         </div>
       </div>
 
+      {current.approvalError && (
+        <p role="alert" className="text-sm text-[var(--color-error)]">{t(current.approvalError)}</p>
+      )}
       {kind === 'tool' ? (
         <>
           <div className="grid grid-cols-[1fr_1.4fr] gap-2">
@@ -158,6 +162,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
                 size="xl"
                 containerClassName="flex-1"
                 id={reasonId}
+                disabled={current.submitting}
                 value={reason}
                 autoFocus
                 onChange={(event) => setReason(event.target.value)}
@@ -177,6 +182,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
           ) : (
             <button
               type="button"
+              disabled={current.submitting}
               onClick={() => setReasonOpen(true)}
               className="min-h-9 text-center text-[12px] text-[var(--color-text-tertiary)] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
             >
@@ -186,7 +192,9 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
         </>
       ) : (
         <Button variant="primary" size="lg" block onClick={() => setDetailOpen(true)}>
-          {kind === 'question' ? t('mobile.approval.answer') : t('mobile.approval.reviewPlan')}
+          {current.submitting
+            ? t('mobile.approval.viewDetails')
+            : kind === 'question' ? t('mobile.approval.answer') : t('mobile.approval.reviewPlan')}
         </Button>
       )}
 

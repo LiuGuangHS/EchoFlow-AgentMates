@@ -810,6 +810,7 @@ describe('WebSocket handler session isolation', () => {
       type: 'permission_request',
       requestId: 'request-ask-1',
       toolName: 'AskUserQuestion',
+      rejectedAttachmentAttemptId: null,
       autoAnswerDeadline: 1_800_000_030_000,
       toolUseId: 'tool-ask-1',
       input: {
@@ -1072,7 +1073,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(second)
 
     expect(second.sent.map((payload) => JSON.parse(payload))).toEqual([
-      { type: 'connected', sessionId },
+      { type: 'connected', sessionId, stopTurnId: null },
       { type: 'input_turn_snapshot', messageUuids: [] },
       {
         type: 'computer_use_permission_request',
@@ -4996,6 +4997,125 @@ describe('WebSocket handler session isolation', () => {
     })
   })
 
+  it('replays a missed attachment rejection only for the original pending question', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const next = makeClientSocket(sessionId)
+    const sessions = (conversationService as any).sessions
+    const question = { toolName: 'AskUserQuestion', input: {}, autoAnswerCancelled: true }
+    const requests = new Map([['q', question]])
+    const send = mock(() => { throw new Error('receipt lost') })
+    sessions.set(sessionId, { pendingPermissionRequests: requests, sdkSocket: { send } })
+    const image = Promise.withResolvers<never>()
+    spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([]).mockReturnValueOnce(image.promise)
+    const answer = {
+      type: 'permission_response', requestId: 'q', allowed: true, attachmentAttemptId: 'upload-1',
+      attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }],
+    }
+    const sync = () => {
+      next.sent.length = 0
+      handleWebSocket.message(next, JSON.stringify({ type: 'sync_state' }))
+      return next.sent.map(raw => JSON.parse(raw)).find(frame => frame.type === 'permission_request')
+    }
+    try {
+      handleWebSocket.message(first, JSON.stringify(answer))
+      expect(sync().rejectedAttachmentAttemptId).toBeNull()
+      image.reject(new Error('image failed while disconnected'))
+      await flushMicrotasks()
+      expect(sync()).toMatchObject({ requestId: 'q', rejectedAttachmentAttemptId: 'upload-1' })
+      expect(JSON.parse(first.sent.at(-1)!)).toMatchObject({ approvalOutcome: 'rejected', attachmentAttemptId: 'upload-1' })
+      expect(sync().rejectedAttachmentAttemptId).toBe('upload-1')
+      expect(send).not.toHaveBeenCalled()
+      requests.set('q', { ...question, input: {} })
+      expect(sync().rejectedAttachmentAttemptId).toBeNull()
+      requests.set('q', question)
+      handleWebSocket.message(next, JSON.stringify({ ...answer, attachmentAttemptId: 'upload-2' }))
+      await flushMicrotasks()
+      expect(sync()).toMatchObject({ submitting: true, rejectedAttachmentAttemptId: null })
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      sessions.delete(sessionId)
+    }
+  })
+
+  it.each(['prepare', 'before receipt', 'after receipt'] as const)(
+    'classifies an attached question failure at %s and permits only a safe retry', async failure => {
+      const sessionId = crypto.randomUUID()
+      const ws = makeClientSocket(sessionId)
+      const sessions = (conversationService as any).sessions
+      const requestId = 'question'
+      let attempts = 0
+      const received: unknown[] = []
+      sessions.set(sessionId, {
+        pendingPermissionRequests: new Map([[requestId, { toolName: 'AskUserQuestion', input: {}, autoAnswerCancelled: true }]]),
+        sdkSocket: { send(line: string) {
+          attempts++
+          if (failure !== 'before receipt') received.push(JSON.parse(line))
+          if (failure !== 'prepare') throw new Error('send failed')
+        } },
+      })
+      const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([])
+      if (failure === 'prepare') prepare.mockRejectedValueOnce(new Error('image failed'))
+      const answer = JSON.stringify({
+        type: 'permission_response', requestId, allowed: true, updatedInput: { answers: { Which: 'blue' } },
+        attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }],
+      })
+      try {
+        handleWebSocket.message(ws, answer)
+        await flushMicrotasks()
+        expect(attempts).toBe(failure === 'prepare' ? 0 : 1)
+        expect(received).toHaveLength(failure === 'after receipt' ? 1 : 0)
+        expect(JSON.parse(ws.sent.at(-1)!)).toMatchObject({
+          type: 'error', requestId, permissionType: 'tool',
+          code: failure === 'prepare' ? 'ATTACHMENT_PROCESSING_FAILED' : 'PERMISSION_RESPONSE_UNCERTAIN',
+          approvalOutcome: failure === 'prepare' ? 'rejected' : 'uncertain',
+        })
+        const other = makeClientSocket(sessionId)
+        handleWebSocket.message(other, JSON.stringify({ type: 'sync_state' }))
+        const replay = other.sent.map(line => JSON.parse(line)).find(frame => frame.type === 'permission_request')
+        expect(replay.requestId).toBe(requestId)
+        expect(Boolean(replay.submitting)).toBe(failure !== 'prepare')
+        handleWebSocket.message(other, answer)
+        await flushMicrotasks()
+        expect(attempts).toBe(1)
+        expect(received).toHaveLength(failure === 'before receipt' ? 0 : 1)
+        expect(conversationService.getPendingPermissionRequests(sessionId)).toHaveLength(failure === 'prepare' ? 0 : 1)
+      } finally {
+        sessions.delete(sessionId)
+      }
+    },
+  )
+
+  it.each(['accepted', 'uncertain'])('ignores a late image preparation failure after another answer is %s', async outcome => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    const image = Promise.withResolvers<never>()
+    let pending = true
+    spyOn(conversationService, 'getPendingPermissionToolName').mockImplementation(() => pending ? 'AskUserQuestion' : undefined)
+    spyOn(conversationService, 'materializePermissionAttachments').mockReturnValue(image.promise)
+    const send = spyOn(conversationService, 'respondToPermission').mockImplementation(() => {
+      if (outcome === 'uncertain') throw new Error('send failed')
+      pending = false
+      return true
+    })
+    const answer = { type: 'permission_response', requestId: 'same', allowed: true }
+    handleWebSocket.message(first, JSON.stringify({ ...answer, attachments: [{ type: 'image' }] }))
+    handleWebSocket.message(second, JSON.stringify(answer))
+    image.reject(new Error('late failure'))
+    await flushMicrotasks()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(first.sent.map(raw => JSON.parse(raw)).some(frame => frame.approvalOutcome === 'rejected')).toBe(false)
+  })
+
+  it('ignores a computer-use decision sent on another session with the same request ID', () => {
+    const ws = makeClientSocket('another-session')
+    spyOn(computerUseApprovalService, 'getPendingRequests').mockReturnValue([])
+    const resolve = spyOn(computerUseApprovalService, 'resolveApproval').mockReturnValue(true)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'computer_use_permission_response', requestId: 'same', response: {} }))
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
   it('notifies the background scheduler when a tool permission is resolved', () => {
     const events: SessionTurnEvent[] = []
     const unsubscribe = observeSessionTurns(event => { events.push(event) })
@@ -5046,6 +5166,7 @@ describe('WebSocket handler session isolation', () => {
     spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('Read')
     spyOn(conversationService, 'respondToPermission').mockReturnValue(true)
     spyOn(computerUseApprovalService, 'resolveApproval').mockReturnValue(true)
+    spyOn(computerUseApprovalService, 'getPendingRequests').mockReturnValue([{ requestId: 'cu-1' }] as any)
 
     handleWebSocket.open(first)
     handleWebSocket.open(second)
@@ -6474,6 +6595,9 @@ describe('WebSocket handler session isolation', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(customTitleCalls).toBe(2)
 
+    const turnIds = ws.sent.map(payload => JSON.parse(payload)).filter(frame => frame.stopTurnId).map(frame => frame.stopTurnId)
+    expect(turnIds).toHaveLength(2)
+    expect(turnIds[1]).not.toBe(turnIds[0])
     rejectFirst(new Error('older metadata request failed'))
     await new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -6482,6 +6606,7 @@ describe('WebSocket handler session isolation', () => {
     expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual({
       type: 'session_state',
       turnState: 'running',
+      stopTurnId: turnIds[1],
       activeBackgroundTaskIds: [],
     })
   })

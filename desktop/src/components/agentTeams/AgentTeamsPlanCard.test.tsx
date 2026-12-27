@@ -2,7 +2,11 @@ import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { teamPlansApi, type TeamRuntimeControl } from '@/api/teamPlans'
-import { useChatStore } from '@/stores/chatStore'
+import { wsManager } from '@/api/websocket'
+import { ToastContainer } from '@/components/layout/Toast'
+import { t } from '@/i18n'
+import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
+import { useUIStore } from '@/stores/uiStore'
 import { useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
@@ -274,15 +278,100 @@ describe('AgentTeamsPlanCard', () => {
   })
   it.each(['draft', 'review_pending', 'cancelled'] as const)('keeps Stop available for existing workers while the incremental plan is %s', async state => {
     vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state, parentPlanId: 'previous-running-plan' } })
-    const stop = vi.spyOn(useChatStore.getState(), 'stopGeneration').mockImplementation(() => {})
+    const { sessions, stopGeneration } = useChatStore.getState()
+    useChatStore.setState({ sessions: { session: {
+      ...createDefaultSessionState(), connectionState: 'connected', stopTurnId: null,
+    } } })
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const stop = vi.spyOn(useChatStore.getState(), 'stopGeneration')
     try {
       await open()
       fireEvent.click(screen.getByRole('button', { name: 'Stop team and main task' }))
-      expect(stop).toHaveBeenCalledExactlyOnceWith('session')
+      expect(stop).toHaveBeenCalledExactlyOnceWith('session', {
+        team: { incarnationId: 'incarnation', planId: 'plan', parentPlanId: 'previous-running-plan' },
+      })
+      expect(send).toHaveBeenCalledExactlyOnceWith('session', {
+        type: 'stop_generation',
+        target: {
+          sessionId: 'session', turnId: null,
+          team: { incarnationId: 'incarnation', planId: 'plan', parentPlanId: 'previous-running-plan' },
+        },
+      })
       expect(screen.getByRole('button', { name: 'Stopping team and main task…' })).toBeDisabled()
+      await act(async () => useChatStore.getState().handleServerMessage('session', {
+        type: 'error', code: 'STOP_TARGET_CHANGED', message: 'Changed',
+      }))
+      expect(screen.getByRole('button', { name: 'Stop team and main task' })).toBeEnabled()
+      expect(send).toHaveBeenCalledTimes(1)
       expect(teamPlansApi.act).not.toHaveBeenCalled()
     } finally {
+      send.mockRestore()
       stop.mockRestore()
+      act(() => {
+        useChatStore.setState({ sessions, stopGeneration })
+        useUIStore.setState({ toasts: [] })
+      })
+    }
+  })
+
+  it('keeps Stop retryable offline and never replays it against a replacement run on the same lead', async () => {
+    const sockets: Socket[] = []
+    class Socket {
+      static CONNECTING = 0
+      static OPEN = 1
+      static CLOSED = 3
+      readyState = Socket.CONNECTING
+      onopen?: () => void
+      onclose?: () => void
+      sent: unknown[] = []
+      constructor() { sockets.push(this) }
+      open() {
+        this.readyState = Socket.OPEN
+        this.onopen?.()
+      }
+      close() {
+        this.readyState = Socket.CLOSED
+        this.onclose?.()
+      }
+      send(data: string) { this.sent.push(JSON.parse(data)) }
+    }
+
+    const plan = { ...fixture(), incarnationId: 'run-A', parentPlanId: 'parent-A' }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    vi.stubGlobal('WebSocket', Socket)
+    try {
+      useChatStore.getState().connectToSession('session', { minimalBootstrap: true, prewarm: false })
+      const first = sockets[0]!
+      first.open()
+      await open()
+      render(<ToastContainer />)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      first.close()
+      wsManager.send('session', { type: 'user_message', content: 'first' })
+      const stop = screen.getByRole('button', { name: 'Stop team and main task' })
+      fireEvent.click(stop)
+      wsManager.send('session', { type: 'user_message', content: 'second' })
+      expect.soft(stop).toBeEnabled()
+      expect.soft(screen.queryByRole('alert')?.textContent).toContain(t('chat.stopUnavailable'))
+
+      vi.mocked(teamPlansApi.get).mockResolvedValue({
+        plan: { ...fixture(), planId: 'plan-B', incarnationId: 'run-B', state: 'running' },
+      })
+      await act(async () => { await useTeamPlanStore.getState().refresh('session') })
+      expect(useTeamPlanStore.getState().bySession.session?.plan?.incarnationId).toBe('run-B')
+      await vi.advanceTimersByTimeAsync(1000)
+      const replacement = sockets[1]!
+      replacement.open()
+      expect(replacement.sent).toEqual([
+        { type: 'user_message', content: 'first' },
+        { type: 'user_message', content: 'second' },
+        { type: 'sync_state' },
+      ])
+    } finally {
+      useChatStore.getState().disconnectSession('session')
+      act(() => useUIStore.setState({ toasts: [] }))
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
     }
   })
 
@@ -328,6 +417,105 @@ describe('AgentTeamsPlanCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'End team' }))
     await waitFor(() => expect(container).toBeEmptyDOMElement())
     expect(vi.mocked(teamPlansApi.act).mock.calls[0]!.slice(1)).toEqual(['end', expect.any(String), undefined])
+  })
+
+  it('offers retryEnd after a failed end and keeps the interrupted plan through refresh', async () => {
+    const plan: TeamPlanRecord = { ...fixture(), state: 'interrupted', parentPlanId: 'parent' }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await open()
+    const pendingEnd = {
+      version: 1, sessionId: plan.sessionId, planId: plan.planId, incarnationId: plan.incarnationId,
+      expectedRevision: plan.revision, requestId: 'original',
+    }
+    const pending: TeamPlanRecord = {
+      ...plan, revision: 2, pendingEnd,
+      requestHistory: [{
+        requestId: pendingEnd.requestId, operation: 'end', state: 'interrupted', revision: 2,
+        committedAt: 2, fingerprint: 'a'.repeat(64),
+      }],
+    }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: pending })
+    vi.mocked(teamPlansApi.act).mockRejectedValueOnce(new Error('end failed'))
+      .mockResolvedValueOnce({ plan: { ...pending, state: 'cancelled', pendingEnd: undefined } })
+    expect(screen.getByRole('dialog', { name: t('agentTeams.name') })).toHaveTextContent(plan.teamName)
+    expect(screen.queryByText(t('teamPlan.reviewHint'))).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('team-plan-end'))
+    await screen.findByText('end failed')
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(screen.queryByTestId('team-plan-stop')).not.toBeInTheDocument()
+    expect(teamPlansApi.act).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: t('teamPlan.retryEnd') }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(screen.queryByTestId('team-plan-open')).not.toBeInTheDocument()
+    expect(teamPlansApi.act).toHaveBeenLastCalledWith(pending, 'end', expect.any(String), undefined)
+  })
+
+  it('closes a failed end dialog when a same-name plan replaces the interrupted run', async () => {
+    const plan: TeamPlanRecord = { ...fixture(), state: 'interrupted' }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await open()
+    vi.mocked(teamPlansApi.act).mockRejectedValueOnce(new Error('old cleanup failed'))
+    fireEvent.click(screen.getByTestId('team-plan-end'))
+    await screen.findByText('old cleanup failed')
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...plan, incarnationId: 'new', planId: 'next' } })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('team-plan-open'))
+    expect(screen.queryByText('old cleanup failed')).not.toBeInTheDocument()
+    expect(teamPlansApi.act).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['pending', 'stopping'] as const)('keeps cancellation cleanup visible after polling (%s)', async cleanupStage => {
+    const plan = { ...fixture(), parentPlanId: 'parent' }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await open()
+    const pending: TeamPlanRecord = {
+      ...plan, revision: 2, state: 'cancelled',
+      requestHistory: [{
+        requestId: 'original', operation: 'cancel', revision: 2, state: 'cancelled',
+        cleanupStage, committedAt: 2, fingerprint: 'a'.repeat(64),
+      }],
+    }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: pending })
+    vi.mocked(teamPlansApi.act).mockRejectedValueOnce(new Error('cancel failed'))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel team' }))
+    await screen.findByText('cancel failed')
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('team-plan-stop')).not.toBeInTheDocument()
+    expect(screen.getByRole('region', { name: t('agentTeams.name') })).toHaveTextContent(t('agentTeams.name'))
+    expect(screen.queryByText(t('teamPlan.title'))).not.toBeInTheDocument()
+    expect(teamPlansApi.act).toHaveBeenCalledTimes(1)
+    if (cleanupStage === 'stopping') {
+      expect(screen.getByRole('status')).toHaveTextContent(t('teamPlan.cleanupStopping'))
+      expect(screen.queryByRole('button')).not.toBeInTheDocument()
+      return
+    }
+    expect(screen.getByRole('status')).toHaveTextContent(t('teamPlan.cleanupCancelPending'))
+    vi.mocked(teamPlansApi.act).mockResolvedValueOnce({ plan: { ...pending, requestHistory: [] } })
+    fireEvent.click(screen.getByRole('button', { name: t('teamPlan.retryCleanup') }))
+    fireEvent.click(await screen.findByTestId('team-plan-open'))
+    expect(screen.getByTestId('team-plan-stop')).toBeEnabled()
+    expect(screen.queryByText('cancel failed')).not.toBeInTheDocument()
+    expect(teamPlansApi.act).toHaveBeenLastCalledWith({ ...pending, revision: 1 }, 'cancel', 'original', undefined)
+  })
+
+  it('restores a pending cancellation without a parent and retires it after another window finishes', async () => {
+    const pending: TeamPlanRecord = {
+      ...fixture(), revision: 2, state: 'cancelled',
+      requestHistory: [{
+        requestId: 'original', operation: 'cancel', revision: 2, state: 'cancelled',
+        cleanupStage: 'pending', committedAt: 2, fingerprint: 'a'.repeat(64),
+      }],
+    }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: pending })
+    const { container } = render(<AgentTeamsPlanCard sessionId="session" />)
+    await waitFor(() => expect(useTeamPlanStore.getState().bySession.session?.plan).toEqual(pending))
+    expect(screen.getByRole('button', { name: t('teamPlan.retryCleanup') })).toBeEnabled()
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: null })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(container).toBeEmptyDOMElement()
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
   })
 
   it('shows nothing for a cancelled team plan', async () => {

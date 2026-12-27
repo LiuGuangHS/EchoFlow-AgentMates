@@ -24,6 +24,7 @@ type Props = {
   filter?: string
   compact?: boolean
   embedded?: boolean
+  touch?: boolean
   browseReferences?: boolean
   allowBelow?: boolean
   actions?: Array<{ key: string, label: string, description?: string, icon?: ReactNode, onSelect: () => void }>
@@ -38,7 +39,7 @@ type Props = {
 export function getComposerReferenceOptionId(id: string, index: number): string { return `${id}-option-${index}` }
 
 export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Props>(function ComposerReferenceMenu({
-  id, cwd, filter = '', compact = false, embedded = false, browseReferences = false, allowBelow = false, actions = [], references, referencesLoading = false, referencesError,
+  id, cwd, filter = '', compact = false, embedded = false, touch = false, browseReferences = false, allowBelow = false, actions = [], references, referencesLoading = false, referencesError,
   onSelect, onNavigate, onActiveChange,
 }, ref) {
   const t = useTranslation()
@@ -153,7 +154,7 @@ export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Pro
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       if (rows.length) highlight(rows[(Math.max(activeIndex, 0) + (event.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length]!)
-    } else if (event.key === 'Enter' || event.key === 'Tab') {
+    } else if (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey && activeIndex >= 0)) {
       event.preventDefault()
       if (rows[activeIndex]) select(rows[activeIndex]!)
     } else if (event.key === 'ArrowRight' && rows[activeIndex]?.file?.isDirectory) {
@@ -177,6 +178,7 @@ export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Pro
               const Icon = referenceFallbackIcon(row.file ? (row.file.isDirectory ? 'directory' : 'file') : row.mention?.kind ?? 'skill')
               const sourceLabel = row.file ? null : skillSourceLabelKey(row.source)
               return <ComposerSuggestionRow key={row.key} id={getComposerReferenceOptionId(id, index)}
+                touch={touch}
                 label={row.label} description={row.description}
                 details={row.session ? <SessionReferenceDetails session={row.session} shortId={row.shortId!} /> : undefined} selected={activeIndex === index}
                 onMouseEnter={() => highlight(row)} onClick={event => {

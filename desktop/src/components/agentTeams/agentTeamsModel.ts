@@ -23,9 +23,14 @@ export type MemberAvatarKey =
   | 'release-engineer'
   | 'docs-coordinator'
 
-export type PositionedWorkbenchTask = {
+export type WorkbenchTaskInfo = {
   task: TeamWorkbenchTask
   state: WorkbenchTaskState
+  /** Only outstanding prerequisites while blocked, otherwise all surviving links. */
+  dependencyIds: string[]
+}
+
+export type PositionedWorkbenchTask = WorkbenchTaskInfo & {
   /**
    * How many dependencies deep the task sits, counted along its longest path.
    * This is the number that describes where a task falls in the plan; the task
@@ -183,6 +188,15 @@ function identityAliases(value: string): string[] {
   const normalized = value.trim().toLowerCase()
   const short = normalized.split('@')[0] ?? normalized
   return normalized === short ? [normalized] : [normalized, short]
+}
+
+/** Older rosters may identify the lead only by name or formation order. */
+export function getWorkbenchRoster(team: TeamWorkbenchSnapshot['team']) {
+  const uniqueMembers = Array.from(new Map(team.members.map(member => [member.agentId, member])).values())
+  const leadMember = uniqueMembers.find(member => member.agentId === team.leadAgentId)
+    ?? uniqueMembers.find(member => member.name && identityAliases(member.name).includes('team-lead'))
+    ?? uniqueMembers[0]
+  return { uniqueMembers, leadMember, workers: uniqueMembers.filter(member => member !== leadMember) }
 }
 
 function sameTeamMember(left: TeamMember, right: TeamMember): boolean {
@@ -391,22 +405,33 @@ export function inferTaskOwner(
   return undefined
 }
 
+export function getWorkbenchTaskInfo(
+  task: TeamWorkbenchTask,
+  tasksById: Map<string, TeamWorkbenchTask>,
+): WorkbenchTaskInfo {
+  // Deleted dependencies no longer prevent the runtime from claiming a task.
+  const dependencyIds = task.blockedBy.filter(id => tasksById.has(id))
+  if (task.status === 'completed') return { task, state: 'completed', dependencyIds }
+  if (task.status === 'in_progress') return { task, state: 'running', dependencyIds }
+  const blockers = dependencyIds.filter(id => tasksById.get(id)!.status !== 'completed')
+  return blockers.length > 0
+    ? { task, state: 'blocked', dependencyIds: blockers }
+    : { task, state: 'open', dependencyIds }
+}
+
 export function getWorkbenchTaskState(
   task: TeamWorkbenchTask,
   tasksById: Map<string, TeamWorkbenchTask>,
 ): WorkbenchTaskState {
-  if (task.status === 'completed') return 'completed'
-  if (task.status === 'in_progress') return 'running'
-  // A dependency the task list no longer contains was deleted, and the runtime
-  // treats a blocker it cannot find as resolved -- it only refuses to claim a
-  // task while a blocker is still open. Reading a missing blocker as unfinished
-  // stranded such a task in `blocked` forever, and disagreed with `taskDepths`,
-  // which has always ignored dependencies outside the list.
-  const hasOpenDependency = task.blockedBy.some((dependencyId) => {
-    const dependency = tasksById.get(dependencyId)
-    return dependency !== undefined && dependency.status !== 'completed'
-  })
-  return hasOpenDependency ? 'blocked' : 'open'
+  return getWorkbenchTaskInfo(task, tasksById).state
+}
+
+export function memberWaitingDependency(entries: WorkbenchTaskInfo[]): string | undefined {
+  // Match the numeric order of the member's upcoming tasks, even in unsorted frames.
+  const first = entries
+    .filter(entry => entry.state === 'blocked')
+    .sort((left, right) => compareTaskIds(left.task.id, right.task.id))[0]
+  return first?.dependencyIds[0]
 }
 
 /** Longest dependency path with deterministic fallbacks for missing nodes/cycles. */
@@ -489,8 +514,7 @@ export function layoutWorkbenchTasks(
     const layer = byLayer.get(lane.depth) ?? []
     layer.forEach((task, row) => {
       positioned.push({
-        task,
-        state: getWorkbenchTaskState(task, tasksById),
+        ...getWorkbenchTaskInfo(task, tasksById),
         depth: lane.depth,
         row,
         x: lane.x + (LANE_WIDTH - TASK_WIDTH) / 2,
@@ -633,7 +657,7 @@ const NARRATED_PROTOCOL_TYPES = new Set([
   'shutdown_response',
 ])
 
-const LIFECYCLE_DETAIL_FIELDS = ['idleReason', 'reason', 'detail', 'message'] as const
+const LIFECYCLE_DETAIL_FIELDS = ['reason', 'detail', 'message'] as const
 const READABLE_BODY_FIELDS = ['message', 'content', 'text', 'summary', 'reason'] as const
 
 function parseJsonObject(raw: string): Record<string, unknown> | null {
@@ -659,10 +683,12 @@ function firstNonEmptyString(
   return undefined
 }
 
-export function parseWorkbenchMessageBody(
-  message: Pick<TeamWorkbenchMessage, 'text' | 'protocolType'> &
-    Partial<Pick<TeamWorkbenchMessage, 'from' | 'recipients'>>,
-): WorkbenchMessageBody {
+type WorkbenchMessageInput = Pick<TeamWorkbenchMessage, 'text' | 'protocolType'> &
+  Partial<Pick<TeamWorkbenchMessage, 'from' | 'recipients'>>
+
+function decodeWorkbenchMessage(message: WorkbenchMessageInput):
+  | Exclude<WorkbenchMessageBody, { kind: 'lifecycle' }>
+  | { kind: 'lifecycle'; type: string; payload: Record<string, unknown> | null; raw: string } {
   const raw = message.text?.trim() ?? ''
   const senderAliases = identityAliases(message.from ?? '')
   const selfClaim = Boolean(message.recipients?.some((recipient) => (
@@ -694,11 +720,7 @@ export function parseWorkbenchMessageBody(
   }
 
   if (type && NARRATED_PROTOCOL_TYPES.has(type)) {
-    return {
-      kind: 'lifecycle',
-      type,
-      ...(payload ? { detail: firstNonEmptyString(payload, LIFECYCLE_DETAIL_FIELDS) } : {}),
-    }
+    return { kind: 'lifecycle', type, payload, raw }
   }
 
   // An unrecognised JSON payload still beats raw braces: surface whichever
@@ -708,6 +730,58 @@ export function parseWorkbenchMessageBody(
     return { kind: 'text', text: firstNonEmptyString(payload, READABLE_BODY_FIELDS) ?? raw }
   }
   return { kind: 'text', text: raw }
+}
+
+/** The inspector and canvas only need the original short protocol description. */
+export function parseWorkbenchMessageBody(message: WorkbenchMessageInput): WorkbenchMessageBody {
+  const body = decodeWorkbenchMessage(message)
+  if (body.kind !== 'lifecycle') return body
+  const { type, payload } = body
+  return {
+    kind: 'lifecycle',
+    type,
+    ...(payload ? { detail: firstNonEmptyString(payload, ['idleReason', ...LIFECYCLE_DETAIL_FIELDS]) } : {}),
+  }
+}
+
+export function parseCommunicationMessage(message: TeamWorkbenchMessage) {
+  const body = decodeWorkbenchMessage(message)
+  if (body.kind !== 'lifecycle') return { message, body }
+
+  // TeamService projects a shutdown reason to plain text. Archives can still
+  // contain the envelope, including several independent details in one turn.
+  const { type, payload, raw } = body
+  const fields = payload ?? { reason: message.bodyTruncated && raw.startsWith('{') ? undefined : raw }
+  const idleReason = firstNonEmptyString(fields, ['idleReason'])
+  const completedTaskId = firstNonEmptyString(fields, ['completedTaskId'])
+  const taskId = message.taskId ?? firstNonEmptyString(fields, ['taskId']) ?? completedTaskId
+  const summaries = [message.summary?.trim(), firstNonEmptyString(fields, ['summary'])]
+  const details = LIFECYCLE_DETAIL_FIELDS.map(field => firstNonEmptyString(fields, [field]))
+  if (completedTaskId && completedTaskId !== taskId) details.push(`#${completedTaskId}`)
+
+  // Compare the whole signal, including request IDs and future protocol fields.
+  // Delivery timestamps change on each heartbeat. A clipped preview cannot
+  // establish that the missing portions were identical.
+  const repeatKey = message.bodyTruncated ? undefined : JSON.stringify([
+    type, message.kind, message.from, message.to, [...new Set(message.recipients)].sort(),
+    message.taskId, message.summary,
+    Object.keys(fields).filter(key => key !== 'timestamp').sort().map(key => [key, fields[key]]),
+  ])
+
+  return {
+    message: taskId === message.taskId ? message : { ...message, taskId },
+    repeatKey,
+    body: {
+      kind: body.kind,
+      type,
+      idleReason,
+      completedStatus: firstNonEmptyString(fields, ['completedStatus']),
+      detail: [...new Set(details.filter(Boolean))].join(' · '),
+      summary: [...new Set(summaries.filter(Boolean))].join('\n'),
+      failureReason: firstNonEmptyString(fields, ['failureReason']),
+      result: firstNonEmptyString(fields, ['result']),
+    },
+  }
 }
 
 /**

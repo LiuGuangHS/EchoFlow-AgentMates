@@ -1,3 +1,4 @@
+import '@testing-library/jest-dom/vitest'
 import { setDisclosure, getDisclosure, clearDisclosureMemory } from '@/lib/disclosureMemory'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -9811,6 +9812,11 @@ describe('turn rail positions', () => {
 })
 
 describe('Agent Teams chat projection', () => {
+  afterEach(() => {
+    act(() => useTeamStore.getState().clearTeam())
+    vi.restoreAllMocks()
+  })
+
   function renderedToolUseIds(messages: UIMessage[], options?: Parameters<typeof buildRenderModel>[2]) {
     return buildRenderModel(messages, null, options).renderItems.flatMap((item) => (
       item.kind === 'tool_group' ? item.toolCalls.map((toolCall) => toolCall.toolUseId) : []
@@ -10429,6 +10435,7 @@ describe('Agent Teams chat projection', () => {
   })
 
   it('uses synchronous Team lifecycle ownership before the first workbench snapshot resolves', async () => {
+    const read = vi.spyOn(teamsApi, 'getWorkbenchForSession').mockRejectedValue(new Error('unexpected lookup'))
     let resolveWorkbench!: (snapshot: Awaited<ReturnType<typeof teamsApi.getWorkbench>>) => void
     vi.spyOn(teamsApi, 'get').mockImplementation(() => new Promise(() => {}))
     vi.spyOn(teamsApi, 'getWorkbench').mockImplementation(() => new Promise((resolve) => {
@@ -10495,25 +10502,37 @@ describe('Agent Teams chat projection', () => {
     await waitFor(() => expect(
       (screen.getByTestId('agent-teams-inline-card') as HTMLButtonElement).disabled,
     ).toBe(false))
+    expect(read).not.toHaveBeenCalled()
     expect(screen.getAllByText('Never flash this Team task')).toHaveLength(1)
     expect(screen.getAllByText(/Never flash this teammate/)).toHaveLength(1)
     expect(screen.getAllByText(/Never flash this Team message/)).toHaveLength(1)
   })
 
-  it('never binds an older TeamCreate card to a newer incarnation with the same name', async () => {
-    let resolveWorkbench!: (snapshot: Awaited<ReturnType<typeof teamsApi.getWorkbench>>) => void
-    vi.spyOn(teamsApi, 'get').mockImplementation(() => new Promise(() => {}))
-    vi.spyOn(teamsApi, 'getWorkbench').mockImplementation(() => new Promise((resolve) => {
-      resolveWorkbench = resolve
-    }))
-    const createRun = (id: string, timestamp: number): UIMessage[] => [
+  function setReusedTeamTranscript(deletedByLead: boolean, includeThird = false, bResultAt = 102_001) {
+    useTeamStore.getState().clearTeam()
+    useSettingsStore.setState({ locale: 'en' })
+    useTabStore.setState({
+      activeTabId: ACTIVE_TAB,
+      tabs: [{ sessionId: ACTIVE_TAB, title: 'Test', type: 'session', status: 'idle' }],
+    })
+    const createRun = (id: string, timestamp: number, resultAt = timestamp + 1): UIMessage[] => [
       {
         id: `${id}-tool`, type: 'tool_use', toolName: 'TeamCreate', toolUseId: id,
         input: { team_name: 'reused-team' }, timestamp,
       },
       {
         id: `${id}-result`, type: 'tool_result', toolUseId: id,
-        content: { success: true, team_name: 'reused-team' }, isError: false, timestamp: timestamp + 1,
+        content: { success: true, team_name: 'reused-team' }, isError: false, timestamp: resultAt,
+      },
+    ]
+    const deleteRun: UIMessage[] = [
+      {
+        id: 'old-delete-tool', type: 'tool_use', toolName: 'TeamDelete', toolUseId: 'old-delete',
+        input: {}, timestamp: 101_000,
+      },
+      {
+        id: 'old-delete-result', type: 'tool_result', toolUseId: 'old-delete',
+        content: { success: true, team_name: 'reused-team' }, isError: false, timestamp: 101_001,
       },
     ]
     useChatStore.setState({
@@ -10521,53 +10540,244 @@ describe('Agent Teams chat projection', () => {
         [ACTIVE_TAB]: makeSessionState({
           messages: [
             ...createRun('old-create', 100_000),
-            {
-              id: 'old-delete-tool', type: 'tool_use', toolName: 'TeamDelete', toolUseId: 'old-delete',
-              input: {}, timestamp: 101_000,
-            },
-            {
-              id: 'old-delete-result', type: 'tool_result', toolUseId: 'old-delete',
-              content: { success: true, team_name: 'reused-team' }, isError: false, timestamp: 101_001,
-            },
-            // The next incarnation starts within the transport-tolerance
-            // window of the first. Its snapshot must still never revive the
-            // already-ended historical card.
-            ...createRun('new-create', 102_000),
+            ...(deletedByLead ? deleteRun : []),
+            ...createRun('new-create', 102_000, bResultAt),
+            ...(includeThird ? createRun('third-create', 104_000) : []),
           ],
         }),
       },
     })
+  }
 
-    act(() => {
-      useTeamStore.getState().handleTeamCreated('reused-team', ACTIVE_TAB, { createdAt: 102_000 })
-    })
-    render(<MessageList sessionId={ACTIVE_TAB} />)
-
-    await act(async () => {
-      resolveWorkbench({
-        version: 'new-incarnation',
-        generatedAt: new Date(102_010).toISOString(),
+  function reusedTeamTimeline(createdAt: number, incarnationId: string): Awaited<ReturnType<typeof teamsApi.getWorkbenchForSession>> {
+    return {
+      sessionId: ACTIVE_TAB,
+      teamName: 'reused-team',
+      source: 'live',
+      incarnationId,
+      snapshots: [{
+        version: incarnationId,
+        generatedAt: new Date(createdAt + 100).toISOString(),
         team: {
           name: 'reused-team',
           leadSessionId: ACTIVE_TAB,
           leadAgentId: 'team-lead@reused-team',
-          incarnationId: 'new-incarnation',
-          createdAt: '102000',
+          incarnationId,
+          createdAt: String(createdAt),
           members: [{
             agentId: 'team-lead@reused-team', name: 'team-lead', role: 'lead', status: 'running',
           }],
         },
         tasks: [],
         messages: [],
+      }],
+    }
+  }
+
+  function withholdLatestCreate(includeThird = false, bResultAt?: number) {
+    setReusedTeamTranscript(false, includeThird, bResultAt)
+    const session = useChatStore.getState().sessions[ACTIVE_TAB]!
+    useChatStore.setState({
+      sessions: { [ACTIVE_TAB]: { ...session, messages: session.messages.slice(0, -2) } },
+    })
+    return () => act(() => useChatStore.setState({ sessions: { [ACTIVE_TAB]: session } }))
+  }
+
+  it.each([false, true])('reconnects with only A in chat and B in the workbench (late lookup=%s)', async late => {
+    const restoreB = withholdLatestCreate()
+    const current = reusedTeamTimeline(102_000, 'run-b')
+    const original = reusedTeamTimeline(100_000, 'run-a')
+    original.source = 'archive'
+    original.snapshots[0]!.deletedAt = new Date(101_000).toISOString()
+    let resolveLookup!: (timeline: typeof original) => void
+    const read = vi.spyOn(teamsApi, 'getWorkbenchForSession')
+      .mockResolvedValueOnce(current)
+      .mockImplementation(() => new Promise(resolve => { resolveLookup = resolve }))
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    await act(() => useTeamStore.getState().fetchTeamForSession(ACTIVE_TAB, { force: true }))
+    const old = screen.getByTestId('agent-teams-inline-card')
+    expect(old).toBeDisabled()
+    expect(old).not.toHaveTextContent('Open run report')
+    expect(within(old).getByRole('status')).toBeInTheDocument()
+    expect(read).toHaveBeenLastCalledWith(ACTIVE_TAB, { teamName: 'reused-team', at: 100_000 })
+
+    const nextFrame = { ...current.snapshots[0]!, version: 'run-b-frame-2' }
+    act(() => useTeamStore.setState({
+      workbenchesBySession: {
+        [ACTIVE_TAB]: { teamName: current.teamName, snapshots: [...current.snapshots, nextFrame], loading: false, error: null },
+      },
+    }))
+    if (late) restoreB()
+    await act(async () => resolveLookup(original))
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(old).toBeDisabled()
+    expect(old).toHaveTextContent('Ended')
+    expect(useTeamStore.getState().workbenchesBySession[ACTIVE_TAB]?.snapshots.at(-1)?.version).toBe('run-b-frame-2')
+    expect(useTabStore.getState().activeTabId).toBe(ACTIVE_TAB)
+    if (!late) restoreB()
+    const cards = screen.getAllByTestId('agent-teams-inline-card')
+    expect(cards[0]).toBeDisabled()
+    expect(cards[1]).toBeEnabled()
+    fireEvent.click(cards[1]!)
+    expect(useTabStore.getState().tabs.filter(tab => tab.type === 'team')).toHaveLength(1)
+  })
+
+  it.each([
+    { outcome: 'before C', bResultAt: 102_001 },
+    { outcome: 'after C', bResultAt: 102_001 },
+    { outcome: 'failed', bResultAt: 102_001 },
+    { outcome: 'before C', bResultAt: 104_000 },
+    { outcome: 'after C', bResultAt: 104_500 },
+  ])('keeps A and B closed when the third same-name run arrives first (lookup $outcome, B result $bResultAt)', async ({ outcome, bResultAt }) => {
+    const restoreC = withholdLatestCreate(true, bResultAt)
+    const current = reusedTeamTimeline(104_000, 'run-c')
+    const previous = reusedTeamTimeline(102_000, 'run-b')
+    previous.source = 'archive'
+    let finish!: () => void
+    const read = vi.spyOn(teamsApi, 'getWorkbenchForSession')
+      .mockResolvedValueOnce(current)
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finish = () => outcome === 'failed' ? reject(new Error('offline')) : resolve(previous)
+      }))
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    await act(() => useTeamStore.getState().fetchTeamForSession(ACTIVE_TAB, { force: true }))
+    const [a, b] = screen.getAllByTestId('agent-teams-inline-card')
+    expect(a).toBeDisabled()
+    expect(b).toBeDisabled()
+    expect(b).toHaveTextContent('Checking run record…')
+    expect(read).toHaveBeenLastCalledWith(ACTIVE_TAB, { teamName: 'reused-team', at: 102_000 })
+    if (outcome === 'after C') restoreC()
+    await act(async () => finish())
+    expect(b).toBeDisabled()
+    expect(b).toHaveTextContent('Ended')
+    if (outcome !== 'after C') {
+      expect(b).toHaveTextContent('Could not verify this run’s record')
+      restoreC()
+    }
+    const cards = screen.getAllByTestId('agent-teams-inline-card')
+    expect(cards).toHaveLength(3)
+    expect(cards[0]).toBeDisabled()
+    expect(cards[1]).toBeDisabled()
+    expect(cards[2]).toBeEnabled()
+    expect(read).toHaveBeenCalledTimes(2)
+    fireEvent.click(cards[2]!)
+    expect(useTabStore.getState().tabs.filter(tab => tab.type === 'team')).toHaveLength(1)
+    expect(useTeamStore.getState().workbenchesBySession[ACTIVE_TAB]?.snapshots.at(-1)?.team.incarnationId).toBe('run-c')
+  })
+
+  it('keeps an unverified team card disabled when the targeted lookup fails', async () => {
+    withholdLatestCreate()
+    const read = vi.spyOn(teamsApi, 'getWorkbenchForSession')
+      .mockResolvedValueOnce(reusedTeamTimeline(102_000, 'run-b'))
+      .mockRejectedValueOnce(new Error('offline'))
+    await useTeamStore.getState().fetchTeamForSession(ACTIVE_TAB)
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const card = screen.getByTestId('agent-teams-inline-card')
+    await waitFor(() => expect(card).toHaveTextContent('Ended'))
+    expect(within(card).getByRole('status')).toBeInTheDocument()
+    expect(card).toBeDisabled()
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it('permits a skewed team card when the targeted record confirms the same run', async () => {
+    withholdLatestCreate()
+    const timeline = reusedTeamTimeline(99_980, 'run-a')
+    const read = vi.spyOn(teamsApi, 'getWorkbenchForSession').mockResolvedValue(timeline)
+    await useTeamStore.getState().fetchTeamForSession(ACTIVE_TAB)
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    await waitFor(() => expect(screen.getByTestId('agent-teams-inline-card')).toBeEnabled())
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it('reuses one lookup for the same card across frames and checks each displayed run against it', async () => {
+    withholdLatestCreate()
+    const original = reusedTeamTimeline(100_001, 'run-a')
+    const next = reusedTeamTimeline(102_000, 'run-b')
+    const read = vi.spyOn(teamsApi, 'getWorkbenchForSession').mockResolvedValue(original)
+    await useTeamStore.getState().fetchTeamForSession(ACTIVE_TAB)
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const card = screen.getByTestId('agent-teams-inline-card')
+    await waitFor(() => expect(card).toBeEnabled())
+    expect(read).toHaveBeenLastCalledWith(ACTIVE_TAB, { teamName: 'reused-team', at: 100_000 })
+
+    for (const timeline of [original, next, original, next, original]) {
+      const frame = { ...timeline.snapshots[0]!, team: { ...timeline.snapshots[0]!.team } }
+      act(() => useTeamStore.setState({
+        workbenchesBySession: {
+          [ACTIVE_TAB]: { teamName: timeline.teamName, snapshots: [frame], loading: false, error: null },
+        },
+      }))
+      if (timeline === original) expect(card).toBeEnabled()
+      else expect(card).toBeDisabled()
+    }
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it('checks the visible team card again if the run changes before React commits the next frame', async () => {
+    withholdLatestCreate()
+    vi.spyOn(teamsApi, 'getWorkbenchForSession')
+      .mockResolvedValueOnce(reusedTeamTimeline(100_000, 'run-a'))
+      .mockRejectedValueOnce(new Error('offline'))
+    await useTeamStore.getState().fetchTeamForSession(ACTIVE_TAB)
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const card = screen.getByTestId('agent-teams-inline-card')
+    expect(card).toBeEnabled()
+    const next = reusedTeamTimeline(102_000, 'run-b')
+    await act(async () => {
+      useTeamStore.setState({
+        workbenchesBySession: {
+          [ACTIVE_TAB]: { teamName: next.teamName, snapshots: next.snapshots, loading: false, error: null },
+        },
       })
+      card.click()
+    })
+    expect(useTabStore.getState().activeTabId).toBe(ACTIVE_TAB)
+  })
+
+  async function renderReusedTeamCards(deletedByLead: boolean, createdAt: number) {
+    setReusedTeamTranscript(deletedByLead)
+    const current = reusedTeamTimeline(createdAt, 'new-incarnation')
+    // A skewed card is actionable only with an independently confirmed run ID.
+    vi.spyOn(teamsApi, 'getWorkbenchForSession').mockResolvedValueOnce(current)
+    let resolveWorkbench!: (snapshot: Awaited<ReturnType<typeof teamsApi.getWorkbench>>) => void
+    vi.spyOn(teamsApi, 'get').mockImplementation(() => new Promise(() => {}))
+    vi.spyOn(teamsApi, 'getWorkbench').mockImplementation(() => new Promise((resolve) => {
+      resolveWorkbench = resolve
+    }))
+    act(() => {
+      useTeamStore.getState().handleTeamCreated('reused-team', ACTIVE_TAB, { createdAt })
+    })
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+
+    await act(async () => {
+      resolveWorkbench(current.snapshots[0]!)
       await Promise.resolve()
     })
 
-    const cards = await screen.findAllByTestId('agent-teams-inline-card')
+    return screen.findAllByTestId('agent-teams-inline-card')
+  }
+
+  it.each([
+    { deletedByLead: true, createdAt: 102_000 },
+    { deletedByLead: true, createdAt: 101_980 },
+    { deletedByLead: true, createdAt: 102_020 },
+    { deletedByLead: true, createdAt: 105_001 },
+    { deletedByLead: false, createdAt: 102_000 },
+    { deletedByLead: false, createdAt: 102_001 },
+    { deletedByLead: false, createdAt: 101_980 },
+    { deletedByLead: false, createdAt: 102_020 },
+    { deletedByLead: false, createdAt: 105_001 },
+  ])('never binds an older TeamCreate card to a newer incarnation with the same name (TeamDelete=$deletedByLead, createdAt=$createdAt)', async ({ deletedByLead, createdAt }) => {
+    const cards = await renderReusedTeamCards(deletedByLead, createdAt)
+    expect(teamsApi.getWorkbenchForSession).toHaveBeenCalledTimes(createdAt === 102_000 ? 0 : 1)
+    if (createdAt !== 102_000) {
+      expect(teamsApi.getWorkbenchForSession).toHaveBeenCalledWith(ACTIVE_TAB, { teamName: 'reused-team', at: 102_000 })
+    }
     expect(cards).toHaveLength(2)
-    expect((cards[0] as HTMLButtonElement).disabled).toBe(true)
-    expect((cards[1] as HTMLButtonElement).disabled).toBe(false)
-    expect(within(cards[0]!).getByText('Completed')).toBeTruthy()
+    expect(cards[0]).toBeDisabled()
+    expect(cards[1]).toBeEnabled()
+    expect(within(cards[0]!).getByText(deletedByLead ? 'Completed' : 'Ended')).toBeTruthy()
+    expect(within(cards[0]!).queryByText('Open run report')).toBeNull()
     expect(within(cards[1]!).getByText('Forming team')).toBeTruthy()
 
     fireEvent.click(cards[1]!)
@@ -10575,6 +10785,54 @@ describe('Agent Teams chat projection', () => {
       type: 'team',
       title: 'reused-team',
       teamLeadSessionId: ACTIVE_TAB,
+    }))
+  })
+
+  it('leaves both same-name cards closed when their creation times are equally close', async () => {
+    const cards = await renderReusedTeamCards(false, 101_000)
+    expect(cards).toHaveLength(2)
+    expect(cards[0]).toBeDisabled()
+    expect(cards[1]).toBeDisabled()
+  })
+
+  it('opens a matching archived report only from the original same-name TeamCreate card', async () => {
+    setReusedTeamTranscript(false)
+    const deletedAt = new Date(101_000).toISOString()
+    vi.spyOn(teamsApi, 'getWorkbenchForSession').mockResolvedValueOnce({
+      sessionId: ACTIVE_TAB,
+      teamName: 'reused-team',
+      source: 'archive',
+      snapshots: [{
+        version: 'old-incarnation',
+        generatedAt: deletedAt,
+        deletedAt,
+        team: {
+          name: 'reused-team',
+          leadSessionId: ACTIVE_TAB,
+          leadAgentId: 'team-lead@reused-team',
+          incarnationId: 'old-incarnation',
+          createdAt: '100000',
+          members: [
+            { agentId: 'team-lead@reused-team', name: 'team-lead', role: 'lead', status: 'idle' },
+            { agentId: 'worker@reused-team', name: 'worker', role: 'worker', status: 'completed' },
+          ],
+        },
+        tasks: [],
+        messages: [],
+      }],
+    })
+    await useTeamStore.getState().fetchTeamForSession(ACTIVE_TAB)
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+
+    const cards = await screen.findAllByTestId('agent-teams-inline-card')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]).toBeEnabled()
+    expect(within(cards[0]!).getByText('Completed')).toBeTruthy()
+    expect(cards[1]).toBeDisabled()
+    expect(within(cards[1]!).getByText('Forming team')).toBeTruthy()
+    fireEvent.click(cards[0]!)
+    expect(useTabStore.getState().tabs).toContainEqual(expect.objectContaining({
+      type: 'team', title: 'reused-team', teamLeadSessionId: ACTIVE_TAB,
     }))
   })
 
@@ -10644,7 +10902,7 @@ describe('Agent Teams chat projection', () => {
       expect(within(screen.getByTestId('agent-teams-inline-card')).getByText('Interrupted')).toBeTruthy()
       expect(within(screen.getByTestId('agent-teams-inline-card')).queryByText('Parallel execution')).toBeNull()
     } finally {
-      useTeamPlanStore.setState({ bySession: {} })
+      act(() => useTeamPlanStore.setState({ bySession: {} }))
     }
   })
 })

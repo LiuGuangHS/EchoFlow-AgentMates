@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { ChevronDown, UsersRound } from 'lucide-react'
 import { ModelSelector } from '@/components/controls/ModelSelector'
 import { TeamRuntimeControls } from '@/components/teams/TeamRuntimeControls'
@@ -11,7 +11,7 @@ import './AgentTeamsPlanCard.css'
 import { TextArea } from '@/components/ui/TextArea'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { useChatStore } from '@/stores/chatStore'
-import { useTeamPlanStore } from '@/stores/teamPlanStore'
+import { pendingCancellation, useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useProviderStore } from '@/stores/providerStore'
 import type { RuntimeSelection } from '@/types/runtime'
@@ -62,9 +62,11 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const [selected, setSelected] = useState<string[]>([])
   const [activeMemberId, setActiveMemberId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState('')
-  const [stoppingPlanId, setStoppingPlanId] = useState<string | null>(null)
+  const stoppingPlanId = useChatStore(state => state.sessions[sessionId]?.pendingStop?.team?.planId)
   const currentLeaderSelection = useSessionRuntimeStore(state => state.selections[sessionId])
   const plan = entry?.plan
+  const cleanup = pendingCancellation(plan)
+  const cleanupErrorId = useId()
 
   useEffect(() => {
     void refresh(sessionId)
@@ -74,12 +76,14 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
 
   const approved = plan?.state === 'launching' || plan?.state === 'running'
   useEffect(() => {
-    if (approved) setOpen(false)
-  }, [approved])
+    setOpen(false)
+  }, [approved, cleanup?.cleanupStage, plan?.planId, plan?.incarnationId])
 
   if (plan?.state === 'running') return <TeamRuntimeControls sessionId={sessionId} />
+  if (!plan || approved) return null
   // A cancelled addition to a running team keeps the card for that team's Stop.
-  if (!plan || approved || (plan.state === 'cancelled' && !plan.parentPlanId)) return null
+  if (plan.state === 'cancelled' && !cleanup &&
+      (!plan.parentPlanId || plan.requestHistory?.at(-1)?.operation === 'end')) return null
   const leaderRuntime = currentLeaderSelection ? runtimeFor(currentLeaderSelection) : plan.leaderRuntime
   const agents = Object.entries(plan.agentCatalog ?? {}).map(([agentType, definition]) => ({ agentType, ...definition }))
   const draft = entry.draft
@@ -90,7 +94,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const hasUnassignedTasks = tasks.some(task => !members.some(member => member.id === task.ownerId))
   const invalidNames = members.filter(member => !isValidTeamMemberName(member.name)).map(member => member.name)
   const presetChanged = members.some(member => plan.members.find(previous => previous.id === member.id)?.agentType !== member.agentType)
-  const canStop = Boolean(plan.parentPlanId)
+  const canStop = Boolean(plan.parentPlanId) && !cleanup && plan.pendingEnd === undefined
   const editable = plan.state === 'review_pending' && !entry.busy && !entry.conflict
   const runtimeName = (runtime: TeamPlanRuntime) => {
     const provider = runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID
@@ -134,27 +138,37 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
     launching: t('teamPlan.state.launching'),
     running: t('teamPlan.state.running'),
     launch_failed: t('teamPlan.state.launch_failed'),
-    cancelled: t('teamPlan.state.cancelled'),
+    cancelled: cleanup?.cleanupStage === 'stopping' ? t('teamPlan.cleanupStopping')
+      : cleanup ? t('teamPlan.cleanupCancelPending') : t('teamPlan.state.cancelled'),
     interrupted: t('teamPlan.state.interrupted'),
   }[plan.state]
 
-  const stateTone = STATE_TONE[plan.state]
+  const stateTone = cleanup ? 'warning' : STATE_TONE[plan.state]
+  const title = cleanup || plan.state === 'interrupted' ? t('agentTeams.name') : t('teamPlan.title')
 
   return (
-    <section aria-label={t('teamPlan.title')} className="@container min-w-0 max-w-full rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
+    <section aria-label={title} className="@container min-w-0 max-w-full rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
         <UsersRound size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
         <div className="min-w-0 flex-1 basis-40">
-          <p className="text-[11px] text-[var(--color-text-tertiary)]">{t('teamPlan.title')}</p>
+          <p className="text-[11px] text-[var(--color-text-tertiary)]">{title}</p>
           <h3 className="mt-0.5 truncate text-[13px] font-medium text-[var(--color-text-primary)]" title={plan.teamName}>{plan.teamName}</h3>
           <p className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-text-secondary)]" role="status">
             <StatusDot tone={stateTone} pulse={stateTone === 'warning'} />
-            <span className="min-w-0 [overflow-wrap:anywhere]">{stateLabel} · {t('teamPlan.memberCount', { count: members.length })}</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {stateLabel}{!cleanup && <> · {t('teamPlan.memberCount', { count: members.length })}</>}
+            </span>
           </p>
+          {cleanup && entry.error && <p id={cleanupErrorId} role="alert" className="mt-1 text-xs text-[var(--color-error)] [overflow-wrap:anywhere]">{entry.error}</p>}
         </div>
-        <Button data-testid="team-plan-open" size="base" variant={plan.state === 'review_pending' ? 'primary' : 'secondary'} onClick={openEditor}>{t('teamPlan.open')}</Button>
+        {cleanup?.cleanupStage === 'pending' && (
+          <Button size="base" variant="secondary" loading={entry.busy} aria-describedby={entry.error ? cleanupErrorId : undefined} onClick={() => void act(sessionId, 'cancel')}>
+            {t('teamPlan.retryCleanup')}
+          </Button>
+        )}
+        {!cleanup && <Button data-testid="team-plan-open" size="base" variant={plan.state === 'review_pending' ? 'primary' : 'secondary'} onClick={openEditor}>{t('teamPlan.open')}</Button>}
       </div>
-      <Modal open={open} onClose={() => { if (!entry.busy) setOpen(false) }} title={t('teamPlan.title')} width={1080} className="team-plan-dialog" typography="interface" footer={(
+      <Modal open={open} onClose={() => { if (!entry.busy) setOpen(false) }} title={title} width={1080} className="team-plan-dialog" typography="interface" footer={(
         <div className="team-plan-footer flex w-full flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <span className="text-xs text-[var(--color-text-secondary)]" role="status">{draft?.dirty ? t('teamPlan.unsaved') : t('teamPlan.saved')}</span>
@@ -168,8 +182,8 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
             </>}
             {canStop && <Button data-testid="team-plan-stop" variant="danger-outline" disabled={stoppingPlanId === plan.planId} onClick={() => {
               if (stoppingPlanId === plan.planId) return
-              setStoppingPlanId(plan.planId)
-              useChatStore.getState().stopGeneration(sessionId)
+              const { incarnationId, planId, parentPlanId } = plan
+              useChatStore.getState().stopGeneration(sessionId, { team: { incarnationId, planId, parentPlanId } })
             }}>{stoppingPlanId === plan.planId ? t('teamPlan.stopping') : t('teamPlan.stop')}</Button>}
             {plan.state === 'launch_failed' && <>
               <Button data-testid="team-plan-cancel-failed" variant="ghost" disabled={entry.busy} onClick={() => void act(sessionId, 'cancel')}>{t('teamPlan.cancel')}</Button>
@@ -187,8 +201,14 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
         <div className="team-plan-editor @container min-w-0 [overflow-wrap:anywhere]">
           <div className="flex flex-wrap items-start justify-between gap-4 pb-6">
             <div className="min-w-0">
-              <p className="text-sm text-[var(--color-text-secondary)]">{t('teamPlan.reviewHint')}</p>
-              <p className="mt-2 max-w-[65ch] text-xs leading-relaxed text-[var(--color-text-tertiary)]">{t('teamPlan.description')}</p>
+              {plan.state === 'interrupted' ? (
+                <p className="text-sm text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">{plan.teamName}</p>
+              ) : (
+                <>
+                  <p className="text-sm text-[var(--color-text-secondary)]">{t('teamPlan.reviewHint')}</p>
+                  <p className="mt-2 max-w-[65ch] text-xs leading-relaxed text-[var(--color-text-tertiary)]">{t('teamPlan.description')}</p>
+                </>
+              )}
             </div>
             <Badge tone={stateTone} size="sm">{stateLabel}</Badge>
           </div>

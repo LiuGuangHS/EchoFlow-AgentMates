@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { TeamPlanService } from './teamPlanService.js'
 import { approveTeamPlan, ensureTeamDraft, readTeamPlan, replaceTeamPlan, stageMember, submitTeamPlan } from '../../utils/swarm/teamPlanStore.js'
 import * as teamPlanStore from '../../utils/swarm/teamPlanStore.js'
-import { writeTeamFileAsync } from '../../utils/swarm/teamHelpers.js'
+import { readTeamFile, writeTeamFileAsync } from '../../utils/swarm/teamHelpers.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 const saved = { home: process.env.HOME, config: process.env.CLAUDE_CONFIG_DIR }
 let root: string
@@ -343,6 +343,135 @@ test('only an interrupted team can be ended, and ending removes it', async () =>
   // Its members did start, so it is ended whole rather than only if unstarted.
   expect(ended).toEqual([{ options: undefined }])
   expect(notices).toEqual(['ended'])
+})
+
+test.each(['cancel', 'end'] as const)('%s resumes only unfinished cleanup across restart and concurrent retries', async kind => {
+  let plan = await ready()
+  if (kind === 'end') plan = await teamPlanStore.mutateTeamPlan('review', identity(plan), current => ({ ...current, state: 'interrupted' }))
+  const action = identity(plan, 'cleanup')
+  const calls: string[] = []
+  let fail = true
+  const runtime = {
+    validate: async (item: TeamPlanRecord) => item, launch: async () => ({ memberIds: {} }),
+    stop: async () => { calls.push('stop') },
+    end: async (item: TeamPlanRecord, options?: { unlessStarted?: boolean }) => {
+      expect(item.incarnationId).toBe(plan.incarnationId)
+      expect(options?.unlessStarted).toBe(kind === 'cancel' ? true : undefined)
+      calls.push('cleanup')
+      if (fail) throw new Error('fixture cleanup interrupted')
+      return true
+    },
+    notifyLeader: async (_item: TeamPlanRecord, notice: string) => { calls.push(notice) },
+  }
+  const run = () => new TeamPlanService(runtime).action('review', kind, action)
+  await expect(run()).rejects.toThrow('fixture cleanup interrupted')
+  const pending = (await readTeamPlan('review'))!
+  expect(pending.state).toBe(kind === 'end' ? 'interrupted' : 'cancelled')
+  if (kind === 'end') expect(pending.pendingEnd).toEqual({ ...action, version: 1 })
+  await expect(new TeamPlanService(runtime).action('review', kind, { ...action, feedback: 'changed' })).rejects.toThrow('conflicts')
+  const unavailable = new TeamPlanService({ ...runtime, end: undefined })
+  await expect(unavailable.action('review', kind, action)).rejects.toThrow(/cleanup/i)
+  fail = false
+  const results = await Promise.all([run(), run()])
+  expect(results.map(item => item.revision)).toEqual([pending.revision, pending.revision])
+  await run()
+  expect(calls).toEqual(kind === 'cancel' ? ['stop', 'cleanup', 'cleanup', 'removed'] : ['cleanup', 'cleanup', 'ended'])
+})
+
+test('legacy cancellation receipts never authorize cleanup or a second notification', async () => {
+  const plan = await ready()
+  const action = identity(plan)
+  const legacy = await teamPlanStore.mutateTeamPlanWithReceipt('review', action,
+    current => ({ ...current, state: 'cancelled' }), { operation: 'cancel', requestId: action.requestId })
+  const calls: string[] = []
+  const service = new TeamPlanService({
+    validate: async item => item, launch: async () => ({ memberIds: {} }),
+    stop: async () => { calls.push('stop') },
+    end: async () => { calls.push('cleanup'); return true },
+    notifyLeader: async () => { calls.push('notice') },
+  })
+  expect(await service.action('review', 'cancel', action)).toEqual(legacy.plan)
+  expect(calls).toEqual([])
+})
+
+test('an unconfirmed stop stays visible and is never replayed or followed by removal', async () => {
+  const action = identity(await ready())
+  const calls: string[] = []
+  const run = () => new TeamPlanService({
+    validate: async item => item, launch: async () => ({ memberIds: {} }),
+    stop: async () => { calls.push('stop'); throw new Error('stop outcome unknown') },
+    end: async () => { calls.push('cleanup'); return true },
+    notifyLeader: async () => { calls.push('notice') },
+  }).action('review', 'cancel', action)
+  await expect(run()).rejects.toThrow('stop outcome unknown')
+  await expect(run()).rejects.toThrow(/stop/i)
+  expect(calls).toEqual(['stop'])
+})
+
+test.each(['config', 'lifecycle'])('cleanup stops when the same name has a new %s after a failed cancellation', async changed => {
+  const action = identity(await ready())
+  let attempts = 0
+  const controls: string[] = []
+  const service = new TeamPlanService({
+    validate: async item => item, launch: async () => ({ memberIds: {} }), stop: async () => {},
+    end: async (_plan, options) => {
+      expect(options?.unlessStarted).toBe(true)
+      if (++attempts === 1) throw new Error('cleanup failed')
+      return false
+    },
+    notifyLeader: async (_plan, notice) => { controls.push(notice) },
+  })
+  await expect(service.action('review', 'cancel', action)).rejects.toThrow('cleanup failed')
+  if (changed === 'config') {
+    await writeTeamFileAsync('review', { name: 'review', createdAt: 2, leadAgentId: 'lead', leadSessionId: 'session', members: [] })
+  } else {
+    const { beginTaskListLifecycle } = await import('../../utils/tasks.js')
+    await beginTaskListLifecycle('review', { teamName: 'review', createdAt: 2, leadSessionId: 'session' })
+  }
+  await expect(service.action('review', 'cancel', action)).rejects.toThrow('identity changed')
+  expect(attempts).toBe(1)
+  expect(controls).toEqual([])
+})
+
+test('cancel retries physical cleanup after the terminal receipt without reopening task writes', async () => {
+  const tasks = await import('../../utils/tasks.js')
+  const token = await tasks.beginTaskListLifecycle('review', { teamName: 'review', createdAt: 1, leadSessionId: 'session' })
+  const action = identity(await ready())
+  const service = new TeamPlanService({
+    validate: async item => item, launch: async () => ({ memberIds: {} }), stop: async () => {},
+    end: async () => {
+      await tasks.completeTaskListLifecycle('review', await tasks.readTaskListSnapshot('review'), token)
+      throw new Error('directory removal interrupted')
+    },
+  })
+  await expect(service.action('review', 'cancel', action)).rejects.toThrow('directory removal interrupted')
+  const before = await tasks.readTaskListLifecycleState('review')
+  expect(before.deleted).toBe(true)
+  expect((await readTeamPlan('review'))?.requestHistory?.at(-1)?.cleanupStage).toBe('pending')
+  await expect(tasks.assertTaskListLifecycleActive('review')).rejects.toThrow('deleted')
+  const finished = await new TeamPlanService().action('review', 'cancel', action)
+  expect(finished.requestHistory?.at(-1)?.cleanupStage).toBeUndefined()
+  expect(readTeamFile('review')).toBeNull()
+  expect(await readTeamPlan('review')).toBeNull()
+  expect(await tasks.readTaskListLifecycleState('review')).toEqual(before)
+})
+
+test('a cancelled addition keeps its team and never retries an uncertain notification', async () => {
+  const action = identity(await ready())
+  const calls: string[] = []
+  const run = () => new TeamPlanService({
+    validate: async item => item, launch: async () => ({ memberIds: {} }),
+    stop: async () => { calls.push('stop') },
+    end: async (_plan, options) => {
+      expect(options?.unlessStarted).toBe(true)
+      calls.push('keep')
+      return false
+    },
+    notifyLeader: async (_plan, notice) => { calls.push(notice); throw new Error('lost acknowledgement') },
+  }).action('review', 'cancel', action)
+  await run()
+  expect((await run()).controlDeliveryError).toBe('lost acknowledgement')
+  expect(calls).toEqual(['stop', 'keep', 'cancelled'])
 })
 
 test('partial execution failure and lost running process cannot replay approved work', async () => {

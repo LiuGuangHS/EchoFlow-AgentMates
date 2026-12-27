@@ -1,7 +1,8 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { ArrowRight, Megaphone, MessageSquare, Settings2 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import type { TeamMember, TeamWorkbenchMessage, TeamWorkbenchSnapshot } from '../../types/team'
@@ -12,26 +13,28 @@ import { useTranscriptFind } from './useTranscriptFind'
 import {
   formatWorkbenchMessageTime,
   getMemberAvatarKey,
-  parseWorkbenchMessageBody,
+  parseCommunicationMessage,
   resolveTeamMemberIdentity,
   type MemberAvatarKey,
-  type WorkbenchMessageBody,
 } from './agentTeamsModel'
 
 type TranslationFn = ReturnType<typeof useTranslation>
 type FeedCategory = 'assignment' | 'peer' | 'report' | 'system'
 type FeedFilter = 'all' | FeedCategory
+export type FeedPosition = { filter: FeedFilter; limit: number; scrollTop: number }
 
 /** Beyond this the body collapses behind a "show more" toggle. */
 const COLLAPSED_BODY_CHARS = 260
 
-type ParsedMessageRow = {
+type WorkbenchMessageBody = ReturnType<typeof parseCommunicationMessage>['body']
+type LifecycleBody = Extract<WorkbenchMessageBody, { kind: 'lifecycle' }>
+
+type VisibleFeedRow = {
   message: TeamWorkbenchMessage
   body: WorkbenchMessageBody
   category: FeedCategory
+  repeats: number
 }
-
-type VisibleFeedRow = ParsedMessageRow & { repeats: number }
 
 type MessageParticipant = {
   member: TeamMember
@@ -118,12 +121,34 @@ function categoryAccent(category: FeedCategory): string {
   return 'var(--color-text-secondary)'
 }
 
+function lifecycleStatus(body: LifecycleBody, t: TranslationFn): string {
+  if (body.type !== 'idle_notification') return t(`agentTeams.communication.lifecycle.${body.type}` as TranslationKey)
+  if (body.failureReason) return ''
+  if (body.idleReason === 'failed' || body.completedStatus === 'failed') return t('agentTeams.communication.failed')
+  if (body.idleReason === 'interrupted') return t('agentTeams.phase.interrupted')
+  if (body.completedStatus === 'blocked') return t('agentTeams.task.blocked')
+  if (body.completedStatus === 'resolved') return t('agentTeams.task.completed')
+  // A result can arrive while the next turn is already running.
+  if (body.result || body.detail) return ''
+  return body.idleReason === 'available' ? t('agentTeams.communication.available') : t('agentTeams.member.idle')
+}
+
 function lifecycleNarration(
-  body: Extract<WorkbenchMessageBody, { kind: 'lifecycle' }>,
+  message: TeamWorkbenchMessage,
+  body: LifecycleBody,
   t: TranslationFn,
 ): string {
-  const narration = t(`agentTeams.communication.lifecycle.${body.type}` as TranslationKey)
-  return body.detail ? `${narration} · ${body.detail}` : narration
+  const targets = new Set([message.to, ...message.recipients])
+  targets.delete('*')
+  const recipients = targets.size ? [...targets].join(', ') : t('agentTeams.communication.everyone')
+  const route = `${message.from} → ${recipients}`
+  const status = lifecycleStatus(body, t)
+  const lines = [status ? `${route} · ${status}` : route]
+  if (body.detail) lines.push(body.detail)
+  if (body.failureReason) lines.push(`${t('agentTeams.communication.failureReason')} · ${body.failureReason}`)
+  if (body.result) lines.push(`${t('agentTeams.communication.result')} · ${body.result}`)
+  if (body.summary) lines.push(`${t('agentTeams.communication.summary')} · ${body.summary}`)
+  return lines.join('\n')
 }
 
 /** Picking work up and being handed it are different events, so they read differently. */
@@ -160,22 +185,24 @@ function rowDisplayText(
   category: FeedCategory,
   t: TranslationFn,
 ): string {
-  if (body.kind === 'lifecycle') return lifecycleNarration(body, t)
+  if (body.kind === 'lifecycle') return lifecycleNarration(message, body, t)
   if (body.kind === 'assignment') return assignmentNarration(body, message, t)
   return category === 'system' ? readableSystemText(body, t) : body.text
 }
 
-/** Protocol notices and system text get a single line; authored messages get a card. */
+/** Protocol notices and system text share a compact layout. */
 function isCompactRow(body: WorkbenchMessageBody, category: FeedCategory): boolean {
   return body.kind !== 'text' || category === 'system'
 }
 
 /** What a row shows, in on-screen order, for find-in-page over unmounted rows. */
-function feedRowFindText({ message, body, category }: VisibleFeedRow, t: TranslationFn): string {
+function feedRowFindText({ message, body, category, repeats }: VisibleFeedRow, t: TranslationFn): string {
   const text = rowDisplayText(message, body, category, t)
   const task = message.taskId ? `#${message.taskId}` : ''
   const time = formatWorkbenchMessageTime(message.timestamp)
-  if (isCompactRow(body, category)) return [categoryLabel(category, t), text, task, time].join('\n')
+  if (isCompactRow(body, category)) {
+    return [categoryLabel(category, t), text, task, repeats > 1 ? `×${repeats}` : '', time].join('\n')
+  }
   const recipient = message.kind === 'broadcast' ? t('agentTeams.communication.everyone') : message.to
   return [categoryLabel(category, t), task, time, message.from, recipient, text].join('\n')
 }
@@ -183,69 +210,71 @@ function feedRowFindText({ message, body, category }: VisibleFeedRow, t: Transla
 export function AgentTeamsCommunicationFeed({
   snapshot,
   fill = false,
+  active = true,
+  position,
   onFocusTask,
 }: {
   snapshot: TeamWorkbenchSnapshot
   /** Full-height layouts let the feed own its column instead of a fixed strip. */
   fill?: boolean
+  /** Keep the feed mounted behind the inspector without owning find or paging. */
+  active?: boolean
+  /** A narrow pane must close before the reader can reach the member on the canvas. */
+  position?: MutableRefObject<FeedPosition | null>
   /** Lights up the task a row is about on the map, reusing its focus channel. */
   onFocusTask?: (taskId: string | null) => void
 }) {
   const t = useTranslation()
-  const [filter, setFilter] = useState<FeedFilter>('all')
+  const [initial] = useState(() => position?.current)
+  const [filter, setFilter] = useState<FeedFilter>(initial?.filter ?? 'all')
 
-  const rows = useMemo(() => snapshot.messages
-    .map((message): ParsedMessageRow => {
-      const body = parseWorkbenchMessageBody(message)
-      return {
-        message,
-        body,
-        category: classifyMessage(message, body, snapshot),
+  const { rows, categoryCounts } = useMemo(() => {
+    const rows: VisibleFeedRow[] = []
+    const categoryCounts = { assignment: 0, peer: 0, report: 0, system: 0 }
+    let previousKey: string | undefined
+    // Walk the complete history newest first. Even a report hidden by a
+    // filter separates two runs of otherwise identical notifications.
+    for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
+      const { message, body, repeatKey } = parseCommunicationMessage(snapshot.messages[index]!)
+      const category = classifyMessage(message, body, snapshot)
+      categoryCounts[category] += 1
+      if (repeatKey && repeatKey === previousKey) {
+        rows[rows.length - 1]!.repeats += 1
+      } else {
+        rows.push({ message, body, category, repeats: 1 })
       }
-    })
-    .reverse(), [snapshot])
-  const categoryCounts = useMemo(() => rows.reduce<Record<FeedCategory, number>>(
-    (counts, row) => {
-      counts[row.category] += 1
-      return counts
-    },
-    { assignment: 0, peer: 0, report: 0, system: 0 },
-  ), [rows])
+      previousKey = repeatKey
+    }
+    return { rows, categoryCounts }
+  }, [snapshot])
   const filters: Array<{ key: FeedFilter; label: string; count: number }> = [
-    { key: 'all', label: t('agentTeams.communication.all'), count: rows.length },
+    { key: 'all', label: t('agentTeams.communication.all'), count: snapshot.messages.length },
     { key: 'assignment', label: categoryLabel('assignment', t), count: categoryCounts.assignment },
     { key: 'peer', label: categoryLabel('peer', t), count: categoryCounts.peer },
     { key: 'report', label: categoryLabel('report', t), count: categoryCounts.report },
     { key: 'system', label: categoryLabel('system', t), count: categoryCounts.system },
   ]
-  const filteredRows = useMemo(
+  const visibleRows = useMemo(
     () => (filter === 'all' ? rows : rows.filter(({ category }) => category === filter)),
     [filter, rows],
   )
 
-  // A teammate waiting for work repeats the same idle notice every few seconds.
-  // Keep the newest signal and fold adjacent duplicates into its repeat count.
-  const visibleRows = useMemo(() => {
-    const collapsed: VisibleFeedRow[] = []
-    for (const row of filteredRows) {
-      const previous = collapsed[collapsed.length - 1]
-      if (
-        previous &&
-        previous.body.kind === 'lifecycle' &&
-        row.body.kind === 'lifecycle' &&
-        previous.body.type === row.body.type &&
-        previous.message.from === row.message.from
-      ) {
-        previous.repeats += 1
-        continue
-      }
-      collapsed.push({ ...row, repeats: 1 })
+  const reveal = useProgressiveReveal(visibleRows.length, filter, active, initial?.limit)
+  const restoreTop = useRef(initial?.scrollTop)
+  useLayoutEffect(() => {
+    const list = reveal.scrollRootRef.current
+    if (!position || !active || !list) return
+    if (restoreTop.current !== undefined) {
+      list.scrollTop = restoreTop.current
+      restoreTop.current = undefined
     }
-    return collapsed
-  }, [filteredRows])
-  const reveal = useProgressiveReveal(visibleRows.length, filter)
+    return () => {
+      position.current = { filter, limit: reveal.limit, scrollTop: list.scrollTop }
+    }
+  }, [active, filter, position, reveal.limit, reveal.scrollRootRef])
   const mountedRows = visibleRows.slice(0, reveal.limit)
   useTranscriptFind({
+    enabled: active,
     rows: visibleRows,
     rowKey: (row) => row.message.id,
     rowText: (row) => feedRowFindText(row, t),
@@ -272,53 +301,38 @@ export function AgentTeamsCommunicationFeed({
             data-testid="agent-teams-message-count"
             className="font-mono text-[12px] tabular-nums text-[var(--color-text-tertiary)]"
           >
-            {t('agentTeams.communication.count', { count: rows.length })}
+            {t('agentTeams.communication.count', { count: snapshot.messages.length })}
           </span>
         </div>
 
-        <div
-          role="group"
-          aria-label={t('agentTeams.communication.title')}
-          className="mt-2.5 flex min-w-0 flex-wrap items-center gap-1.5"
-        >
-          {filters.map((option) => {
-            const selected = filter === option.key
-            return (
-              <button
-                key={option.key}
-                type="button"
-                data-testid={`agent-teams-filter-${option.key}`}
-                data-count={option.count}
-                aria-pressed={selected}
-                onClick={() => setFilter(option.key)}
-                className={[
-                  'inline-flex shrink-0 items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold outline-none transition-[transform,background-color,border-color,color] duration-200 focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] active:scale-[0.98]',
-                  selected
-                    ? 'border-[var(--color-text-primary)] bg-[var(--color-text-primary)] text-[var(--color-surface)]'
-                    : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]',
-                ].join(' ')}
-              >
-                {option.label}
-              </button>
-            )
-          })}
-        </div>
+        <SegmentedControl<FeedFilter>
+          label={t('agentTeams.communication.title')}
+          size="sm"
+          className="mt-2.5 min-w-0 [[data-touch-h5]_&>button]:min-h-11 [[data-touch-h5]_&>button]:min-w-11"
+          items={filters.map(({ key, label, count }) => ({
+            value: key,
+            label: <span data-testid={`agent-teams-filter-${key}`} data-count={count}>{label}</span>,
+          }))}
+          value={filter}
+          onChange={next => {
+            if (next === filter) return
+            if (reveal.scrollRootRef.current) reveal.scrollRootRef.current.scrollTop = 0
+            setFilter(next)
+          }}
+        />
       </div>
 
       <div ref={reveal.scrollRootRef} className="min-h-0 flex-1 overflow-y-auto">
         {visibleRows.length === 0 ? (
           <div className="flex min-h-28 items-center justify-center px-6 text-center text-[11px] leading-5 text-[var(--color-text-tertiary)]">
-            {t('agentTeams.communication.empty')}
+            {rows.length === 0 ? t('agentTeams.communication.empty') : t('search.global.noResults')}
           </div>
         ) : (
           <div data-find-transcript="" className="divide-y divide-[var(--color-border)]">
-            {mountedRows.map(({ message, body, category, repeats }, index) => (
+            {mountedRows.map((row, index) => (
               <FeedRow
-                key={message.id}
-                message={message}
-                body={body}
-                category={category}
-                repeats={repeats}
+                key={row.message.id}
+                {...row}
                 isLatest={index === 0}
                 snapshot={snapshot}
                 onFocusTask={onFocusTask}
@@ -346,12 +360,7 @@ const FeedRow = memo(function FeedRow({
   snapshot,
   onFocusTask,
   t,
-}: {
-  message: TeamWorkbenchMessage
-  body: WorkbenchMessageBody
-  category: FeedCategory
-  /** How many identical signals in a row this one stands for. */
-  repeats: number
+}: VisibleFeedRow & {
   isLatest: boolean
   snapshot: TeamWorkbenchSnapshot
   onFocusTask?: (taskId: string | null) => void
@@ -373,12 +382,13 @@ const FeedRow = memo(function FeedRow({
   }
 
   if (compact) {
+    const wrap = body.kind === 'lifecycle' && text.includes('\n')
     return (
       <article
         {...rowProps}
         className="bg-[var(--color-surface-container-low)] px-3.5 py-2"
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className={`flex min-w-0 gap-2 ${wrap ? 'items-baseline' : 'items-center'}`}>
           <span
             className="h-1.5 w-1.5 shrink-0 rounded-full"
             style={{ backgroundColor: categoryAccent(category) }}
@@ -392,14 +402,17 @@ const FeedRow = memo(function FeedRow({
           </span>
           <p
             data-testid={`agent-teams-message-${message.id}-body`}
-            className="min-w-0 flex-1 truncate text-xs leading-[1.4] text-[var(--color-text-secondary)]"
-            title={text}
+            className={[
+              'min-w-0 flex-1 text-xs leading-[1.4] text-[var(--color-text-secondary)]',
+              wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'truncate',
+            ].join(' ')}
+            title={wrap ? undefined : text}
           >
             {text}
           </p>
           {message.taskId ? (
             <span className="shrink-0 rounded-full bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-text-tertiary)]">
-              #{message.taskId}
+              {`#${message.taskId}`}
             </span>
           ) : null}
           {repeats > 1 ? (
@@ -407,7 +420,7 @@ const FeedRow = memo(function FeedRow({
               data-testid={`agent-teams-message-${message.id}-repeats`}
               className="shrink-0 rounded-full bg-[var(--color-surface-container-high)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
             >
-              ×{repeats}
+              {`×${repeats}`}
             </span>
           ) : null}
           <time
@@ -521,7 +534,7 @@ const FeedRow = memo(function FeedRow({
           size="xs"
           aria-expanded={expanded}
           onClick={() => setExpanded((current) => !current)}
-          className="relative mt-2"
+          className="relative mt-2 [[data-touch-h5]_&]:min-h-11 [[data-touch-h5]_&]:min-w-11"
         >
           {t(expanded ? 'agentTeams.communication.collapse' : 'agentTeams.communication.expand')}
         </Button>

@@ -32,6 +32,7 @@ vi.mock('../../api/sessions', () => ({
   },
 }))
 
+import { t } from '../../i18n'
 import { AskUserQuestion } from './AskUserQuestion'
 import { useChatStore, type PerSessionState } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -246,6 +247,56 @@ describe('AskUserQuestion', () => {
     expect(screen.getByText('Handed off')).toBeVisible()
     expect(screen.getByAltText('chart.png')).toBeVisible()
     expect(screen.queryByRole('textbox')).toBeNull()
+  })
+
+  it.each(['rejected', 'uncertain'] as const)('keeps the image and text but retries only a rejected upload (%s)', async approvalOutcome => {
+    render(<AskUserQuestion toolUseId="tool-1" input={{ question: 'Which?' }} />)
+    const text = screen.getByRole('textbox')
+    fireEvent.change(text, { target: { value: 'blue' } })
+    const image = new File(['pixels'], 'blue.png', { type: 'image/png' })
+    fireEvent.paste(text, { clipboardData: { files: [image] } })
+    expect(await screen.findByAltText('blue.png')).toBeVisible()
+    const submit = screen.getByRole('button', { name: 'Submit' })
+    fireEvent.click(submit)
+    const rejected = approvalOutcome === 'rejected'
+    act(() => {
+      const store = useChatStore.getState()
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'error', requestId: 'perm-1', permissionType: 'tool', approvalOutcome,
+        code: rejected ? 'ATTACHMENT_PROCESSING_FAILED' : 'PERMISSION_RESPONSE_UNCERTAIN',
+        message: 'fixture',
+      })
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'permission_requests_snapshot', toolRequestIds: ['perm-1'], computerUseRequestIds: [], turnActive: true,
+      })
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent(t(rejected ? 'permission.attachmentFailed' : 'permission.outcomeUnknown'))
+    expect(screen.getByRole('textbox')).toHaveValue('blue')
+    expect(screen.getByAltText('blue.png')).toBeVisible()
+    expect(submit).toHaveProperty('disabled', !rejected)
+    fireEvent.click(submit)
+    const frames = sendMock.mock.calls.filter(([, message]) => message.type === 'permission_response')
+    expect(frames).toHaveLength(rejected ? 2 : 1)
+    if (rejected) {
+      expect(frames[1]).toEqual(frames[0])
+      expect(screen.queryByRole('alert')).toBeNull()
+    }
+  })
+
+  it('keeps an offline answer editable and sends it only on manual retry after sync', () => {
+    patchSession({ connectionState: 'reconnecting', connectionSnapshotReady: false })
+    render(<AskUserQuestion toolUseId="tool-1" input={{ question: 'Which?' }} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'blue' } })
+    const submit = screen.getByRole('button', { name: 'Submit' })
+    fireEvent.click(submit)
+    expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
+    act(() => patchSession({ connectionState: 'connected' }))
+    fireEvent.click(submit)
+    act(() => patchSession({ connectionSnapshotReady: true }))
+    expect(sendMock).not.toHaveBeenCalled()
+    fireEvent.click(submit)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    expect(sendMock).toHaveBeenCalledWith(ACTIVE_TAB, expect.objectContaining({ type: 'permission_response' }))
   })
 
   it('keeps a submitted question pending and re-enables it after a correlated rejection', () => {
@@ -1320,6 +1371,11 @@ describe('AskUserQuestion', () => {
 
       expect(screen.queryByText(/no longer waiting/)).toBeNull()
       expect(chatButton()).toHaveProperty('disabled', true)
+      act(() => patchSession({ connectionState: 'connected', connectionSnapshotReady: false }))
+      expect(screen.queryByText(/no longer waiting/)).toBeNull()
+      expect(chatButton()).toBeDisabled()
+      act(() => patchSession({ connectionSnapshotReady: true }))
+      expect(chatButton()).toBeEnabled()
     })
   })
 

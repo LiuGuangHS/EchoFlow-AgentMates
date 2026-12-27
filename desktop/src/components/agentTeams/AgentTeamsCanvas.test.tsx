@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSettingsStore } from '../../stores/settingsStore'
 import type { TeamWorkbenchSnapshot, TeamWorkbenchTask } from '../../types/team'
 import { AgentTeamsCanvas, type AgentTeamsCanvasProps } from './AgentTeamsCanvas'
@@ -111,6 +111,260 @@ describe('AgentTeamsCanvas', () => {
     useSettingsStore.setState({ locale: 'en' })
   })
 
+  describe('initial canvas position', () => {
+    const getViewport = () => screen.getByTestId('agent-teams-canvas-viewport')
+
+    function canvasProps(tasks = [task('1', 'in_progress', [], 'builder')]) {
+      const current = snapshot('current')
+      current.team.members = current.team.members.slice(0, 2)
+      current.tasks = tasks
+      current.messages = []
+      return props({
+        snapshots: [current],
+        selectedIndex: 0,
+        snapshot: current,
+        previousSnapshot: undefined,
+        activeMessageId: null,
+      })
+    }
+
+    function expectVisible(id: string, width: number) {
+      const viewport = getViewport()
+      const node = screen.getByTestId(`agent-teams-canvas-${id}`)
+      const left = Number.parseFloat(node.style.left) - viewport.scrollLeft
+      expect(left, id).toBeGreaterThanOrEqual(0)
+      expect(left + width, id).toBeLessThanOrEqual(viewport.clientWidth)
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    })
+
+    it.each([334, 544, 712])('shows the lead, worker and task in a %ipx pane without moving focus', width => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(width)
+      const focused = document.activeElement
+      render(<AgentTeamsCanvas {...canvasProps()} />)
+
+      expectVisible('member-team-lead@canvas-team', 176)
+      expectVisible('member-builder@canvas-team', 176)
+      expectVisible('task-1', 200)
+      expect(getViewport().scrollTop).toBe(0)
+      expect(document.activeElement).toBe(focused)
+    })
+
+    it.each([false, true])('shows both independent tasks and their owners at 544px (staged: %s)', staged => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(544)
+      const initial = canvasProps([])
+      const current = canvasProps([
+        task('1', 'in_progress', [], 'builder'),
+        task('2', 'in_progress', [], 'reviewer'),
+      ])
+      const members = snapshot('current').team.members.slice(0, 3)
+      initial.snapshot.team.members = members
+      current.snapshot.team.members = members
+      const { rerender } = render(<AgentTeamsCanvas {...(staged ? initial : current)} />)
+      if (staged) rerender(<AgentTeamsCanvas {...current} />)
+      expectVisible('member-team-lead@canvas-team', 176)
+      expectVisible('member-builder@canvas-team', 176)
+      expectVisible('member-reviewer@canvas-team', 176)
+      expectVisible('task-1', 200)
+      expectVisible('task-2', 200)
+    })
+
+    it('shows the lead and worker while waiting for the first task', () => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(334)
+      render(<AgentTeamsCanvas {...canvasProps([])} />)
+
+      expectVisible('member-team-lead@canvas-team', 176)
+      expectVisible('member-builder@canvas-team', 176)
+    })
+
+    it.each([334, 730, 1044])('shows the first task arriving after the roster in a %ipx pane', width => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(width)
+      const { rerender } = render(<AgentTeamsCanvas {...canvasProps([])} />)
+      rerender(<AgentTeamsCanvas {...canvasProps()} />)
+
+      expectVisible('task-1', 200)
+      expectVisible('member-team-lead@canvas-team', 176)
+      expectVisible('member-builder@canvas-team', 176)
+      if (width === 1044) expect(getViewport().scrollLeft).toBe(0)
+    })
+
+    it.each([0, 198])('keeps a manual pan to %ipx across the first task and replay', offset => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(334)
+      const before = canvasProps([])
+      const current = canvasProps()
+      const snapshots = [before.snapshot, current.snapshot]
+      const { rerender } = render(<AgentTeamsCanvas {...before} />)
+      getViewport().scrollLeft = offset
+
+      rerender(<AgentTeamsCanvas {...current} snapshots={snapshots} selectedIndex={1} previousSnapshot={before.snapshot} />)
+      expect(getViewport().scrollLeft).toBe(offset)
+      rerender(<AgentTeamsCanvas {...before} snapshots={snapshots} />)
+      expect(getViewport().scrollLeft).toBe(offset)
+    })
+
+    it('leaves a fully visible task in place and skips repositioning when the pane later narrows', () => {
+      const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1044)
+      const { rerender } = render(<AgentTeamsCanvas {...canvasProps()} />)
+      expect(getViewport().scrollLeft).toBe(0)
+
+      width.mockReturnValue(334)
+      rerender(<AgentTeamsCanvas {...canvasProps()} />)
+      expect(getViewport().scrollLeft).toBe(0)
+    })
+
+    it.each([392, 624, 966])('keeps a team visible when communication leaves a %ipx pane', splitWidth => {
+      const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(splitWidth + 344)
+      const current = canvasProps([
+        task('1', 'completed', [], 'builder'),
+        task('2', 'in_progress', ['1'], 'reviewer'),
+      ])
+      current.snapshot.team.members = snapshot('current').team.members.slice(0, 3)
+      const { rerender } = render(<AgentTeamsCanvas {...current} />)
+      const initial = getViewport().scrollLeft
+      width.mockReturnValue(splitWidth)
+      rerender(<AgentTeamsCanvas {...current} splitView />)
+      const taskLabel = screen.getByTestId('agent-teams-task-layer').getAttribute('aria-label')!
+      expect(screen.getByText(taskLabel).closest('[hidden]')).not.toBeNull()
+      expectVisible('member-team-lead@canvas-team', 176)
+      expectVisible('member-builder@canvas-team', 176)
+      expectVisible('task-1', 200)
+      if (splitWidth >= 452) {
+        expectVisible('task-2', 200)
+        expectVisible('member-reviewer@canvas-team', 176)
+      }
+      width.mockReturnValue(splitWidth + 344)
+      rerender(<AgentTeamsCanvas {...current} />)
+      expect(getViewport().scrollLeft).toBe(initial)
+    })
+
+    it('preserves manual panning when opening and closing communication', () => {
+      const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(736)
+      const current = canvasProps()
+      const { rerender } = render(<AgentTeamsCanvas {...current} />)
+      getViewport().scrollLeft = 424
+      width.mockReturnValue(392)
+      rerender(<AgentTeamsCanvas {...current} splitView />)
+      expect(getViewport().scrollLeft).toBe(424)
+      getViewport().scrollLeft = 317
+      width.mockReturnValue(736)
+      rerender(<AgentTeamsCanvas {...current} />)
+      expect(getViewport().scrollLeft).toBe(317)
+    })
+
+    it('restores a manual pan that the browser clamped when communication closed', () => {
+      const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(624)
+      const current = canvasProps()
+      const { rerender } = render(<AgentTeamsCanvas {...current} splitView />)
+      const viewport = getViewport()
+      const canvasWidth = parseFloat(screen.getByTestId('agent-teams-canvas').style.width)
+      viewport.scrollLeft = 457
+      fireEvent.scroll(viewport)
+
+      width.mockReturnValue(968)
+      viewport.scrollLeft = canvasWidth - 968
+      rerender(<AgentTeamsCanvas {...current} />)
+      fireEvent.scroll(viewport)
+      expect(viewport.scrollLeft).toBe(canvasWidth - 968)
+
+      width.mockReturnValue(624)
+      rerender(<AgentTeamsCanvas {...current} splitView />)
+      expect(viewport.scrollLeft).toBe(457)
+    })
+
+    it('keeps a split view framed on resize until the reader pans', () => {
+      const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(960)
+      let resize: () => void = () => {}
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(listener: () => void) { resize = listener }
+        observe() {}
+        disconnect() {}
+      })
+      render(<AgentTeamsCanvas {...canvasProps()} splitView />)
+      width.mockReturnValue(392)
+      resize()
+      expectVisible('task-1', 200)
+      getViewport().scrollLeft = 321
+      width.mockReturnValue(544)
+      resize()
+      expect(getViewport().scrollLeft).toBe(321)
+    })
+
+    function mockHiddenPane() {
+      const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(0)
+      const observers = new Set<() => void>()
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private notify: () => void) {}
+        observe() { observers.add(this.notify) }
+        disconnect() { observers.delete(this.notify) }
+      })
+      return () => {
+        expect(observers.size).toBe(1)
+        width.mockReturnValue(334)
+        observers.forEach(notify => notify())
+        expect(observers.size).toBe(0)
+      }
+    }
+
+    it.each([0, 123])('waits for a measurable pane and respects its existing offset of %ipx', offset => {
+      const reveal = mockHiddenPane()
+      render(<AgentTeamsCanvas {...canvasProps()} />)
+      expect(getViewport().scrollLeft).toBe(0)
+
+      getViewport().scrollLeft = offset
+      reveal()
+      if (offset) expect(getViewport().scrollLeft).toBe(offset)
+      else expectVisible('task-1', 200)
+    })
+
+    it('uses the latest frame when the first task arrives while hidden', () => {
+      const reveal = mockHiddenPane()
+      const { rerender } = render(<AgentTeamsCanvas {...canvasProps([])} />)
+      rerender(<AgentTeamsCanvas {...canvasProps()} />)
+      expect(getViewport().scrollLeft).toBe(0)
+
+      reveal()
+      expectVisible('member-builder@canvas-team', 176)
+      expectVisible('task-1', 200)
+    })
+
+    it('preserves panning, including a return to the left edge, across refreshes and pane changes', () => {
+      const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(334)
+      const base = canvasProps()
+      const { rerender } = render(<AgentTeamsCanvas {...base} />)
+      getViewport().scrollLeft = 198
+      const next = { ...base.snapshot, version: 'next', tasks: [task('1', 'completed', [], 'builder')] }
+      rerender(<AgentTeamsCanvas {...base} snapshots={[base.snapshot, next]} selectedIndex={1} snapshot={next} />)
+      expect(getViewport().scrollLeft).toBe(198)
+
+      getViewport().scrollLeft = 0
+      width.mockReturnValue(544)
+      rerender(<AgentTeamsCanvas {...base} focusedTaskId="1" />)
+      expect(getViewport().scrollLeft).toBe(0)
+    })
+
+    it.each([
+      { count: 16, rows: 3, width: 334, staged: false },
+      { count: 16, rows: 3, width: 334, staged: true },
+      { count: 100, rows: 1, width: 334, staged: false },
+      { count: 100, rows: 1, width: 1310, staged: false },
+    ])('keeps the first dependency lane visible for $count tasks at $width px (staged: $staged)', ({ count, rows, width, staged }) => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(width)
+      const tasks = Array.from({ length: count }, (_, index) => task(
+        String(index + 1),
+        index === 0 ? 'in_progress' : 'pending',
+        index < rows ? [] : [String(index + 1 - rows)],
+        'builder',
+      ))
+      const { rerender } = render(<AgentTeamsCanvas {...canvasProps(staged ? [] : tasks)} />)
+      if (staged) rerender(<AgentTeamsCanvas {...canvasProps(tasks)} />)
+      expect(getViewport().scrollLeft).toBe(0)
+      expectVisible('task-1', 200)
+    })
+  })
+
   it.each([undefined, ' Builder@canvas-team '])('connects an active task with recovered or normalized owner %s', (owner) => {
     const current = snapshot('current')
     current.tasks[1]!.owner = owner
@@ -209,8 +463,10 @@ describe('AgentTeamsCanvas', () => {
 
     const unlockedTask = screen.getByTestId('agent-teams-canvas-task-2')
     expect(unlockedTask.textContent).toContain('Just unlocked')
+    expect(unlockedTask.classList.contains('agent-teams-unlocked')).toBe(false)
     const unlockedPill = Array.from(unlockedTask.querySelectorAll('span'))
       .find(element => element.textContent === 'Just unlocked') as HTMLElement
+    expect(unlockedPill.classList.contains('agent-teams-unlocked')).toBe(true)
     expect(unlockedPill.style.color).toBe('var(--color-on-success-container)')
 
     const completedTask = screen.getByTestId('agent-teams-canvas-task-1')
@@ -321,6 +577,57 @@ describe('AgentTeamsCanvas', () => {
     expect(screen.getAllByTestId('agent-teams-active-flight').every(element => (
       element.textContent?.includes('Reports')
     ))).toBe(true)
+  })
+
+  it('moves the member label and tether together as a second assigned task starts and is replayed', () => {
+    const previous = snapshot('previous')
+    const current = snapshot('current')
+    current.tasks = [task('2', 'in_progress'), task('1', 'in_progress', [], 'builder')]
+    const snapshots = [previous, current]
+    const { rerender } = render(<AgentTeamsCanvas {...props({ snapshots, snapshot: current })} />)
+    const member = screen.getByTestId('agent-teams-canvas-member-builder@canvas-team')
+    const tether = screen.getByTestId('agent-teams-canvas-tether-builder@canvas-team')
+    expect(member.textContent).toContain('Executing #2')
+    expect(tether.getAttribute('data-task-id')).toBe('2')
+
+    rerender(<AgentTeamsCanvas {...props({ snapshots, snapshot: previous, selectedIndex: 0, previousSnapshot: undefined })} />)
+    expect(member.textContent).toContain('Executing #1')
+    expect(tether.getAttribute('data-task-id')).toBe('1')
+  })
+
+  it('follows only upstream and downstream paths through cycles, leaving sibling tasks dimmed', () => {
+    const current = snapshot('current')
+    current.tasks = [
+      task('2', 'in_progress', [], 'builder'),
+      task('3', 'pending', ['99', '2', '5'], 'reviewer'),
+      task('4', 'pending', ['2']),
+      task('5', 'pending', ['3']),
+    ]
+    render(<AgentTeamsCanvas {...props({ snapshots: [current], snapshot: current, selectedIndex: 0 })} />)
+    const card = (id: string) => screen.getByTestId(`agent-teams-canvas-task-${id}`)
+    fireEvent.focus(card('3'))
+    expect(card('2').getAttribute('data-chain-active')).toBe('true')
+    expect(card('5').getAttribute('data-chain-active')).toBe('true')
+    expect(card('4').style.opacity).toBe('0.34')
+    expect(screen.getByTestId('agent-teams-canvas-edge-2-4').getAttribute('data-edge-active')).toBe('false')
+    fireEvent.blur(card('3'))
+    expect(card('4').style.opacity).toBe('0.72')
+  })
+
+  it('shows the first real blocker of the earliest blocked task in the member and task cards', () => {
+    const current = snapshot('current')
+    current.tasks = [
+      task('10', 'pending', ['5'], 'reviewer'),
+      task('1', 'completed'),
+      task('2', 'in_progress', [], 'builder'),
+      task('3', 'pending', ['99', '1', '2'], 'reviewer'),
+      task('5', 'pending'),
+    ]
+    render(<AgentTeamsCanvas {...props({ snapshots: [current], snapshot: current, selectedIndex: 0 })} />)
+    expect(screen.getByTestId('agent-teams-canvas-member-reviewer@canvas-team').textContent).toContain('Idle · waiting for #2')
+    const card = screen.getByTestId('agent-teams-canvas-task-3')
+    expect(card.textContent).toContain('Depends on #2')
+    expect(card.textContent).not.toContain('#99')
   })
 
   it('keeps external task focus until an internal card hover temporarily takes over', () => {

@@ -22,6 +22,7 @@ vi.mock('../../api/websocket', () => ({
   },
 }))
 
+import { t } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -455,6 +456,39 @@ describe('plan mode permission UI', () => {
     expect(useSessionRuntimeStore.getState().selections['session-1']?.modelId).toBe('deepseek-v4-flash')
   })
 
+  it.each(['snapshot', 'runtime', 'sessions', 'newer choice'] as const)('reconciles a rejected execution model with %s', async recovery => {
+    const planning = { providerId: 'deepseek', modelId: 'deepseek-v4-pro' }
+    const newer = { providerId: null, modelId: 'claude-haiku-4-5' }
+    const runtime = useSessionRuntimeStore.getState()
+    runtime.setSelection('session-1', planning)
+    runtime.settleSelection('session-1')
+    render(<PermissionDialog sessionId="session-1" requestId="perm-plan" toolName="ExitPlanMode" input={{ plan: PLAN }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Execution model' }))
+    await screen.findByTestId('model-selector-dropdown')
+    fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }))
+    expect(useSessionRuntimeStore.getState().selections['session-1']?.modelId).toBe('claude-sonnet-5')
+    act(() => {
+      if (recovery === 'newer choice') runtime.setSelection('session-1', newer)
+      const store = useChatStore.getState()
+      store.handleServerMessage('session-1', {
+        type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'invalid model',
+        requestId: 'perm-plan', permissionType: 'tool', approvalOutcome: 'rejected',
+      })
+      store.handleServerMessage('session-1', {
+        type: 'permission_requests_snapshot', toolRequestIds: ['perm-plan'], computerUseRequestIds: [], turnActive: true,
+      })
+      if (recovery === 'runtime' || recovery === 'newer choice') {
+        store.handleServerMessage('session-1', { type: 'runtime_config_applied', ...planning })
+      }
+      if (recovery === 'sessions' || recovery === 'newer choice') {
+        runtime.syncFromSessions([{ id: 'session-1', runtimeProviderId: planning.providerId, runtimeModelId: planning.modelId } as never])
+      }
+    })
+    expect(useSessionRuntimeStore.getState().selections['session-1']).toEqual(recovery === 'newer choice' ? newer : planning)
+    expect(sendMock.mock.calls.filter(([, frame]) => frame.type === 'permission_response')).toHaveLength(1)
+  })
+
   it.each(['offline', 'missing', 'submitting'] as const)('does not echo or persist the staged runtime when approval is %s', async (outcome) => {
     const originalRespond = useChatStore.getState().respondToPermission
     const planningRuntime = { providerId: 'deepseek', modelId: 'deepseek-v4-pro' }
@@ -492,12 +526,13 @@ describe('plan mode permission UI', () => {
       await waitFor(() => expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on approve'))
       fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }))
 
-      expect([...new Set(errors)]).toEqual(outcome === 'offline' ? ['Approval requires a connected session'] : [])
+      expect(errors).toEqual([])
       expect(sendMock).toHaveBeenCalledTimes(outcome === 'offline' ? 1 : 0)
       expect(useSessionRuntimeStore.getState().selections['session-1']).toEqual(planningRuntime)
       expect(localStorage.getItem('agentmates-session-runtime')).toBe(persisted)
       const pending = useChatStore.getState().sessions['session-1']?.pendingPermission
       if (outcome === 'offline') {
+        expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
         expect(pending?.requestId).toBe('perm-plan')
         expect(pending?.submitting).toBeFalsy()
         expect(screen.getByRole('button', { name: 'Approve plan' })).not.toBeDisabled()

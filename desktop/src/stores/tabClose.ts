@@ -127,15 +127,18 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
       if (isRunning && stopRunning) {
         const chat = useChatStore.getState()
         const runningTasks = listRunningBackgroundTasks(chat.sessions[tab.sessionId]?.backgroundAgentTasks)
-        chat.stopGeneration(tab.sessionId)
-        // The dialog counts background tasks as the session running, but
-        // stopGeneration only reaches the foreground turn and Agent tasks (and
-        // marks the latter as stopping, which stopBackgroundTask skips). A shell
-        // command would outlive "Stop & Close" and keep the reopened session
-        // running. Both must go out before disconnectSession closes the socket.
-        for (const task of runningTasks) {
-          chat.stopBackgroundTask(tab.sessionId, task.taskId)
+        if (!chat.stopGeneration(tab.sessionId)) continue
+        const pending = useChatStore.getState().sessions[tab.sessionId]?.pendingStop
+        if (pending) {
+          // The targeted server stop already includes this turn's background tasks.
+          void pending.result.then(failure => {
+            if (!failure) closeTabsWithPolicy([tab], [], false)
+          })
+          continue
         }
+        // Keep this tab open if any remaining task stop failed before disconnect.
+        // stopBackgroundTask skips agents already marked by stopGeneration.
+        if (!runningTasks.every(task => chat.stopBackgroundTask(tab.sessionId, task.taskId))) continue
       }
       if (!isRunning || stopRunning) {
         const chat = useChatStore.getState()

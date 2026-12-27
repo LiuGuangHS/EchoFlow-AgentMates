@@ -1570,6 +1570,40 @@ describe('SubagentRunPage', () => {
     expect(within(panel).queryByText('Never leak the early shared task')).not.toBeInTheDocument()
   })
 
+  it('isolates member streams while viewing A and after entering B in the same tab', async () => {
+    const agentId = 'worker@stream-team'
+    const leadSessionId = 'stream-lead'
+    const tabId = memberSessionId(agentId, 'stream-run')
+    const member = { agentId, name: 'worker', role: 'worker', status: 'running' as const, sessionId: 'cli-A' }
+    const team = { name: 'stream-team', leadSessionId, incarnationId: 'stream-run', members: [member] }
+    const current = { ...team, members: [{ ...member, sessionId: 'cli-B' }] }
+    getMemberTranscriptMock.mockImplementation(async (_, __, { memberSessionId }) => ({
+      memberSessionId,
+      messages: [{ id: memberSessionId, type: 'user', content: memberSessionId, timestamp: TRANSCRIPT_TIMESTAMP }],
+    }))
+    useTeamStore.setState({ activeTeam: current })
+    useTeamStore.getState().openMemberSession(member, team)
+    render(<TeamMemberRunPage tabId={tabId} leadSessionId={leadSessionId} agentId={agentId} title="worker" />)
+    expect(await screen.findByTestId('team-member-conversation')).toHaveTextContent('cli-A')
+    const send = (targetAgentId: string, runAgentId: string) => {
+      act(() => useChatStore.getState().handleServerMessage(leadSessionId, {
+        type: 'agent_run_event', targetAgentId, runAgentId, streamId: runAgentId,
+        event: { type: 'thinking', text: 'Live ' + runAgentId },
+      }))
+    }
+    send(agentId, 'cli-B')
+    send('cli-B', 'cli-B')
+    expect(useChatStore.getState().sessions[tabId]?.agentStreamRevision).toBe(0)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Open current run' })) })
+    const conversation = screen.getByTestId('team-member-conversation')
+    expect(conversation).toHaveTextContent('cli-B')
+    expect(conversation).not.toHaveTextContent('cli-A')
+    expect(useChatStore.getState().sessions[tabId]?.agentStreamRevision).toBe(1)
+    send(agentId, 'cli-A')
+    send('cli-A', 'cli-A')
+    expect(useChatStore.getState().sessions[tabId]?.agentStreamRevision).toBe(1)
+  })
+
   it('renders and streams an Agent Teams member in the shared run desktop', async () => {
     const member = {
       agentId: 'reviewer@review-team',

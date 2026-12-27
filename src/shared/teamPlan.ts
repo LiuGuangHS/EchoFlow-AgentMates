@@ -58,6 +58,7 @@ export const teamPlanRequestSchema = z.object({
   requestId: z.string().trim().min(1).max(256),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   operation: z.enum(['approve', 'return', 'cancel', 'retry', 'end']),
+  cleanupStage: z.enum(['stopping', 'pending']).optional(),
   revision: z.number().int().positive(),
   state: z.enum(['draft', 'review_pending', 'launching', 'running', 'launch_failed', 'cancelled', 'interrupted']),
   committedAt: z.number().finite(),

@@ -5,7 +5,7 @@ import {
   type SessionTurnCheckpoint,
 } from '../../api/sessions'
 import { ApiError } from '../../api/client'
-import type { TranslationKey } from '../../i18n/locales/en'
+import { t, type TranslationKey } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useWorkspaceReviewStore } from '../../stores/workspaceReviewStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
@@ -28,8 +28,12 @@ export async function rewindToTurnCheckpoint(
   mode: SessionRewindMode,
 ): Promise<SessionRewindResponse> {
   const chatStore = useChatStore.getState()
-  if ((chatStore.sessions[sessionId]?.chatState ?? 'idle') !== 'idle') {
-    chatStore.stopGeneration(sessionId)
+  const running = (chatStore.sessions[sessionId]?.chatState ?? 'idle') !== 'idle'
+  // Both rewind callers already surface the failure to the user.
+  if (running) {
+    if (!chatStore.stopGeneration(sessionId, { notifyOnFailure: false })) throw new Error(t('chat.stopUnavailable'))
+    const failure = await useChatStore.getState().sessions[sessionId]?.pendingStop?.result
+    if (failure) throw new Error(failure)
   }
 
   const { checkpointTarget } = request

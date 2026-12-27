@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import type {
   TeamMember,
@@ -11,14 +11,18 @@ import {
   currentTaskForMember,
   getMemberAvatarKey,
   getMemberWorkState,
+  getWorkbenchRoster,
   getWorkbenchTaskState,
   inferTaskOwner,
   layoutWorkbenchTasks,
+  memberWaitingDependency,
   parseWorkbenchMessageBody,
   resolveMemberModel,
   resolveTeamMemberIdentity,
   stalledTaskOwnerState,
   taskOwnedByMember,
+  WORKBENCH_TASK_HEIGHT as TASK_HEIGHT,
+  WORKBENCH_TASK_WIDTH as TASK_WIDTH,
   type MemberWorkState,
   type PositionedWorkbenchTask,
   type StalledTaskOwnerState,
@@ -31,6 +35,7 @@ export type AgentTeamsCanvasProps = {
   snapshot: TeamWorkbenchSnapshot
   previousSnapshot?: TeamWorkbenchSnapshot
   leadIsStreaming: boolean
+  splitView?: boolean
   activeMessageId: string | null
   focusedTaskId?: string | null
   selectedMemberId?: string | null
@@ -47,6 +52,7 @@ type MemberPosition = {
   accent: string
   workState: MemberWorkState
   currentTask?: TeamWorkbenchTask
+  waitingDependency?: string
   completed: number
   total: number
   percent: number
@@ -85,8 +91,6 @@ const MEMBER_FOOT = 352
 const PEER_BUS_Y = 372
 const MEMBER_PITCH = 200
 const MEMBER_SLOT_WIDTH = 176
-const TASK_WIDTH = 200
-const TASK_HEIGHT = 92
 const LANE_TOP = 410
 
 function aliases(value: string | undefined): string[] {
@@ -308,25 +312,29 @@ function workState(
 
 function dependencyChain(taskId: string | null, tasks: TeamWorkbenchTask[]): Set<string> | null {
   if (!taskId) return null
-  const byId = new Map(tasks.map(task => [task.id, task]))
-  const reverse = new Map<string, string[]>()
+  const upstream = new Map(tasks.map(task => [task.id, task.blockedBy]))
+  if (!upstream.has(taskId)) return null
+  const downstream = new Map<string, string[]>()
   for (const task of tasks) {
     for (const dependencyId of task.blockedBy) {
-      const downstream = reverse.get(dependencyId)
-      if (downstream) downstream.push(task.id)
-      else reverse.set(dependencyId, [task.id])
+      const children = downstream.get(dependencyId)
+      if (children) children.push(task.id)
+      else downstream.set(dependencyId, [task.id])
     }
   }
 
+  // Changing direction at a shared prerequisite would highlight its other branches.
   const chain = new Set<string>()
-  const queue = [taskId]
-  while (queue.length > 0) {
-    const current = queue.shift()!
-    if (chain.has(current)) continue
-    chain.add(current)
-    const task = byId.get(current)
-    if (task) queue.push(...task.blockedBy)
-    queue.push(...(reverse.get(current) ?? []))
+  for (const links of [upstream, downstream]) {
+    const visited = new Set<string>()
+    const queue = [taskId]
+    while (queue.length > 0) {
+      const current = queue.pop()!
+      if (visited.has(current) || !upstream.has(current)) continue
+      visited.add(current)
+      chain.add(current)
+      queue.push(...(links.get(current) ?? []))
+    }
   }
   return chain
 }
@@ -491,7 +499,6 @@ function MemberNode({
   position,
   selected,
   hasActiveMessage,
-  waitingDependency,
   leadStatus,
   leadModel,
   onSelect,
@@ -500,13 +507,12 @@ function MemberNode({
   position: MemberPosition
   selected: boolean
   hasActiveMessage: boolean
-  waitingDependency?: string
   leadStatus?: string
   leadModel?: string
   onSelect: () => void
   t: TranslationFn
 }) {
-  const { member, isLead, centerX, accent, workState: state } = position
+  const { member, isLead, centerX, accent, workState: state, waitingDependency } = position
   const model = resolveMemberModel(member, isLead ? undefined : leadModel)
   const top = isLead ? LEAD_TOP : MEMBER_TOP
   const avatarSize = isLead ? 96 : 84
@@ -685,7 +691,7 @@ function TaskCard({
   const stalled = owner ? stalledTaskOwnerState(task, snapshot) : undefined
   const stall = stalled ? stalledColors(stalled) : undefined
   const progress = taskProgress(task)
-  const dependencies = task.blockedBy.map(id => `#${id}`).join(' ')
+  const dependencies = positioned.dependencyIds.map(id => `#${id}`).join(' ')
   const ownerLabel = owner
     ? owner.inferred
       ? t('agentTeams.task.inferredOwner', { name: owner.name })
@@ -710,7 +716,7 @@ function TaskCard({
       onMouseLeave={onHoverEnd}
       onFocus={onFocus}
       onBlur={onBlur}
-      className={`agent-teams-task absolute z-[var(--z-sticky)] flex h-[92px] w-[200px] cursor-pointer flex-col gap-[5px] rounded-[var(--radius-md)] border p-[9px_10px] text-left shadow-none outline-none transition-[opacity,border-color,box-shadow,transform] hover:-translate-y-px hover:border-[var(--color-border-strong)] hover:shadow-[var(--shadow-card)] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-background)] active:translate-y-0 ${justUnlocked ? 'agent-teams-unlocked' : ''}`}
+      className="agent-teams-task absolute z-[var(--z-sticky)] flex h-[92px] w-[200px] cursor-pointer flex-col gap-[5px] rounded-[var(--radius-md)] border p-[9px_10px] text-left shadow-none outline-none transition-[opacity,border-color,box-shadow,transform] hover:-translate-y-px hover:border-[var(--color-border-strong)] hover:shadow-[var(--shadow-card)] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-background)] active:translate-y-0"
       style={{
         left: x,
         top: y,
@@ -724,7 +730,7 @@ function TaskCard({
           #{task.id}
         </span>
         <span
-          className="shrink-0 rounded-full border px-1.5 py-px text-[11px] font-semibold"
+          className={`shrink-0 rounded-full border px-1.5 py-px text-[11px] font-semibold ${justUnlocked ? 'agent-teams-unlocked' : ''}`}
           style={{
             backgroundColor: justUnlocked ? 'var(--color-success-container)' : stall?.background ?? colors.pillBackground,
             borderColor: justUnlocked ? 'var(--color-success)' : stall?.border ?? colors.border,
@@ -793,6 +799,7 @@ export function AgentTeamsCanvas({
   snapshot,
   previousSnapshot,
   leadIsStreaming,
+  splitView = false,
   activeMessageId,
   focusedTaskId: externallyFocusedTaskId,
   selectedMemberId,
@@ -802,20 +809,63 @@ export function AgentTeamsCanvas({
   const t = useTranslation()
   const [hoveredTaskId, setHoveredTaskId] = useState<string | null>(null)
   const [keyboardFocusedTaskId, setKeyboardFocusedTaskId] = useState<string | null>(null)
-  const uniqueMembers = useMemo(
-    () => Array.from(new Map(snapshot.team.members.map(member => [member.agentId, member])).values()),
-    [snapshot.team.members],
-  )
-  const leadMember = uniqueMembers.find(member => member.agentId === snapshot.team.leadAgentId)
-    ?? uniqueMembers.find(member => aliases(member.name).includes('team-lead'))
-    ?? uniqueMembers[0]
+  const { uniqueMembers, leadMember, workers } = useMemo(() => getWorkbenchRoster(snapshot.team), [snapshot.team])
   const leadModel = leadMember?.model
-  const workers = uniqueMembers.filter(member => member !== leadMember)
   const naturalWidth = Math.max(CANVAS_MIN_WIDTH, 460 + Math.max(0, workers.length - 1) * MEMBER_PITCH)
   const layout = useMemo(
     () => layoutWorkbenchTasks(snapshot.tasks, naturalWidth),
     [naturalWidth, snapshot.tasks],
   )
+  const viewportRef = useRef<HTMLDivElement>(null)
+  // Only reframe a split pane if the reader has not panned away from our last position.
+  const view = useRef({ left: 0, splitView, positioned: false, manual: false })
+  // Layout orders tasks by lane. Parallel tasks may share a single off-screen lane.
+  const firstTask = layout.tasks[0]
+  const rosterCenter = leadMember ? layout.width / 2 : undefined
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport || (!splitView && !view.current.splitView && view.current.positioned)) return
+
+    const positionInitialView = (width: number) => {
+      // Widening the viewport can clamp the browser's scroll position.
+      const previous = view.current.left
+      const clamped = Math.min(previous, Math.max(0, layout.width - width))
+      if (view.current.manual) {
+        if (viewport.scrollLeft !== clamped) viewport.scrollLeft = clamped
+        return
+      }
+      if (viewport.scrollTop !== 0 || (viewport.scrollLeft !== previous && viewport.scrollLeft !== clamped)) return
+
+      const centerX = firstTask ? firstTask.x + TASK_WIDTH / 2 : rosterCenter
+      const nodeWidth = firstTask ? TASK_WIDTH : MEMBER_SLOT_WIDTH
+      let left = 0
+      if (splitView) {
+        // Center small teams in the remaining space, keeping the first lane in reach.
+        left = Math.max(0, Math.min((layout.width - width) / 2, layout.lanes[0]?.x ?? layout.width))
+      } else if (centerX !== undefined && centerX + nodeWidth / 2 > width) {
+        left = centerX - width / 2
+      }
+      if (viewport.scrollLeft !== left) viewport.scrollLeft = left
+      view.current = { left: viewport.scrollLeft, splitView, positioned: !!firstTask, manual: false }
+    }
+
+    const width = viewport.clientWidth
+    if (width > 0) {
+      positionInitialView(width)
+      if (!splitView) return
+    }
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      const measuredWidth = viewport.clientWidth
+      if (measuredWidth === 0) return
+      if (!splitView) observer.disconnect()
+      positionInitialView(measuredWidth)
+    })
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [firstTask, layout, rosterCenter, splitView])
+
   const timeline = snapshots.length > 0 ? snapshots : [snapshot]
   const timelineIndex = snapshots.length > 0
     ? Math.max(0, Math.min(selectedIndex, snapshots.length - 1))
@@ -838,6 +888,7 @@ export function AgentTeamsCanvas({
         accent: memberAccentColor(member.color, index),
         workState: workState(member, snapshot, isLead, leadIsStreaming),
         currentTask,
+        waitingDependency: memberWaitingDependency(ownedTasks.map(task => layout.byId.get(task.id)!)),
         completed,
         total: ownedTasks.length,
         percent: ownedTasks.length === 0 ? 0 : Math.round((completed / ownedTasks.length) * 100),
@@ -850,7 +901,7 @@ export function AgentTeamsCanvas({
     workers.forEach((member, index) => addMember(member, false, workerStart + index * MEMBER_PITCH, uniqueMembers.indexOf(member)))
     return result
   }, [
-    layout.width,
+    layout,
     leadIsStreaming,
     leadMember,
     snapshot,
@@ -911,12 +962,21 @@ export function AgentTeamsCanvas({
 
   return (
     <div
+      ref={viewportRef}
       data-testid="agent-teams-canvas-viewport"
-      className="h-full min-h-0 min-w-0 overflow-auto bg-[var(--color-background)] text-[var(--color-text-primary)]"
+      onScroll={({ currentTarget }) => {
+        // Preserve the requested offset across a temporary clamp when the rail closes.
+        const limit = Math.max(0, layout.width - currentTarget.clientWidth)
+        if (currentTarget.scrollLeft !== Math.min(view.current.left, limit)) {
+          view.current.left = currentTarget.scrollLeft
+          view.current.manual = true
+        }
+      }}
+      className="@container h-full min-h-0 min-w-0 overflow-auto bg-[var(--color-background)] text-[var(--color-text-primary)]"
     >
       <div
         data-testid="agent-teams-canvas"
-        className="relative"
+        className="relative mx-auto"
         style={{ width: layout.width, minWidth: naturalWidth, height: layout.height }}
       >
         <div
@@ -1030,7 +1090,7 @@ export function AgentTeamsCanvas({
                   strokeWidth={fresh ? 3 : focusedChain && related ? 2.5 : 2}
                   strokeDasharray="7 7"
                   opacity={related ? (satisfied ? 0.95 : 0.8) : 0.2}
-                  className={`${satisfied ? 'agent-teams-flow' : ''} ${fresh ? 'agent-teams-unlocked' : ''}`}
+                  className={`${satisfied ? 'agent-teams-flow' : ''} ${fresh && related ? 'agent-teams-unlocked' : ''}`}
                 />
                 <circle
                   cx={to.x - 4}
@@ -1076,17 +1136,19 @@ export function AgentTeamsCanvas({
           ))}
         </svg>
 
-        <div
-          className="absolute z-[var(--z-raised)] whitespace-nowrap text-[11px] font-semibold text-[var(--color-text-tertiary)]"
-          style={{ left: FORMATION_TITLE_X, top: FORMATION_TITLE_Y }}
-        >
-          {t('agentTeams.canvas.formation')}
-        </div>
-        <div
-          className="absolute z-[var(--z-raised)] whitespace-nowrap text-[11px] font-semibold text-[var(--color-text-tertiary)]"
-          style={{ left: FORMATION_TITLE_X, top: TASKS_TITLE_Y }}
-        >
-          {t('agentTeams.canvas.tasks')}
+        <div hidden={splitView} className={layout.columns === 1 ? '@max-[740px]:hidden' : undefined} aria-hidden="true">
+          <div
+            className="absolute z-[var(--z-raised)] whitespace-nowrap text-[11px] font-semibold text-[var(--color-text-tertiary)]"
+            style={{ left: FORMATION_TITLE_X, top: FORMATION_TITLE_Y }}
+          >
+            {t('agentTeams.canvas.formation')}
+          </div>
+          <div
+            className="absolute z-[var(--z-raised)] whitespace-nowrap text-[11px] font-semibold text-[var(--color-text-tertiary)]"
+            style={{ left: FORMATION_TITLE_X, top: TASKS_TITLE_Y }}
+          >
+            {t('agentTeams.canvas.tasks')}
+          </div>
         </div>
 
         {layout.lanes.map(lane => {
@@ -1113,28 +1175,18 @@ export function AgentTeamsCanvas({
           )
         })}
 
-        {membersByPosition.map(position => {
-          const blockedTask = position.isLead
-            ? undefined
-            : snapshot.tasks.find(task => (
-              taskBelongsToMember(task, position.member, snapshot) &&
-              getWorkbenchTaskState(task, new Map(snapshot.tasks.map(entry => [entry.id, entry]))) === 'blocked'
-            ))
-          const waitingDependency = blockedTask?.blockedBy.find(id => snapshot.tasks.find(task => task.id === id)?.status !== 'completed')
-          return (
-            <MemberNode
-              key={position.member.agentId}
-              position={position}
-              selected={isSelectedMember(position.member, selectedMemberId)}
-              hasActiveMessage={activeParticipants.has(position.member.agentId)}
-              waitingDependency={waitingDependency}
-              leadStatus={position.isLead ? leadStatusLabel(snapshot, t) : undefined}
-              leadModel={leadModel}
-              onSelect={() => onSelectMember(position.member, position.isLead)}
-              t={t}
-            />
-          )
-        })}
+        {membersByPosition.map(position => (
+          <MemberNode
+            key={position.member.agentId}
+            position={position}
+            selected={isSelectedMember(position.member, selectedMemberId)}
+            hasActiveMessage={activeParticipants.has(position.member.agentId)}
+            leadStatus={position.isLead ? leadStatusLabel(snapshot, t) : undefined}
+            leadModel={leadModel}
+            onSelect={() => onSelectMember(position.member, position.isLead)}
+            t={t}
+          />
+        ))}
 
         {layout.tasks.map(positioned => (
           <TaskCard
@@ -1176,29 +1228,31 @@ export function AgentTeamsCanvas({
 
         <div
           data-testid="agent-teams-legend"
-          className="absolute z-[var(--z-raised)] flex items-center gap-[22px] whitespace-nowrap text-[11px] font-semibold text-[var(--color-text-secondary)]"
-          style={{ left: 32, top: layout.legendY }}
+          className="absolute inset-x-0 z-[var(--z-raised)]"
+          style={{ top: layout.legendY }}
         >
-          <span className="flex items-center gap-1.5">
-            <svg aria-hidden="true" width="26" height="6"><path d="M 0,3 L 26,3" stroke="var(--color-border)" strokeWidth="2" strokeDasharray="7 7" /></svg>
-            {t('agentTeams.legend.unmet')}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <svg aria-hidden="true" width="26" height="6"><path d="M 0,3 L 26,3" stroke="var(--color-text-secondary)" strokeWidth="2" strokeDasharray="7 7" className="agent-teams-flow" /></svg>
-            {t('agentTeams.legend.satisfied')}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <svg aria-hidden="true" width="26" height="6"><path d="M 0,3 L 26,3" stroke="var(--color-info)" strokeWidth="2.5" strokeDasharray="8 6" className="agent-teams-flow" /></svg>
-            {t('agentTeams.legend.tether')}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-[var(--color-success)]" />
-            {t('agentTeams.legend.unlocked')}
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span aria-hidden="true" className="h-4 w-4 rounded-full border-[1.5px] border-[var(--color-info)]" />
-            {t('agentTeams.legend.flight')}
-          </span>
+          <div className="sticky left-0 flex w-[min(100cqw,100%)] flex-wrap items-center gap-x-4 gap-y-1.5 px-3.5 pb-3 text-[11px] font-semibold text-[var(--color-text-secondary)] @min-[960px]:gap-x-[22px] @min-[960px]:px-8">
+            <span className="flex items-center gap-1.5">
+              <svg aria-hidden="true" width="26" height="6"><path d="M 0,3 L 26,3" stroke="var(--color-border)" strokeWidth="2" strokeDasharray="7 7" /></svg>
+              {t('agentTeams.legend.unmet')}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <svg aria-hidden="true" width="26" height="6"><path d="M 0,3 L 26,3" stroke="var(--color-text-secondary)" strokeWidth="2" strokeDasharray="7 7" className="agent-teams-flow" /></svg>
+              {t('agentTeams.legend.satisfied')}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <svg aria-hidden="true" width="26" height="6"><path d="M 0,3 L 26,3" stroke="var(--color-info)" strokeWidth="2.5" strokeDasharray="8 6" className="agent-teams-flow" /></svg>
+              {t('agentTeams.legend.tether')}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-[var(--color-success)]" />
+              {t('agentTeams.legend.unlocked')}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="h-4 w-4 rounded-full border-[1.5px] border-[var(--color-info)]" />
+              {t('agentTeams.legend.flight')}
+            </span>
+          </div>
         </div>
       </div>
     </div>

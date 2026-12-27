@@ -4,7 +4,7 @@ import { isLeanSlashCommand, isUnsupportedLeanSlashInput } from '@/lib/agentProf
 import { isComposerReferenceVisible, isComposerSlashCommandVisible } from '@/lib/composerCapabilityVisibility'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useDismissable } from '@/hooks/useDismissable'
-import { ArrowUp, Cpu, Feather, Plus, ShieldCheck } from 'lucide-react'
+import { ArrowUp, Cpu, Feather, ShieldCheck } from 'lucide-react'
 import { BrandSeal } from '@/components/composite/BrandSeal'
 import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { projectTitle } from '@/components/layout/sidebarTaskGroups'
@@ -84,9 +84,9 @@ import {
   replaceSlashToken,
   resolveSlashUiAction,
 } from '../components/chat/composerUtils'
-import { ComposerCapabilityMenu } from '@/components/chat/ComposerCapabilityMenu'
-import { MobileComposerSheet, type MobileComposerSetting } from '@/components/chat/MobileComposerSheet'
-import { useCapabilityMenu } from '@/components/chat/useCapabilityMenu'
+import { ComposerTools } from '@/components/chat/ComposerTools'
+import type { MobileComposerSetting } from '@/components/chat/MobileComposerSheet'
+import { useCapabilityMenu, useComposerToolFocus } from '@/components/chat/useCapabilityMenu'
 import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
 import { AgentTeamChip } from '@/components/chat/AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
@@ -260,6 +260,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [slashCommandsCwd, setSlashCommandsCwd] = useState<string | null>(null)
   const [agentSlashCommands, setAgentSlashCommands] = useState<SlashCommandOption[]>([])
   const composerRef = useRef<MentionComposerHandle>(null)
+  const focusAfterTool = useComposerToolFocus(plusMenuOpen, composerRef)
   useEffect(() => {
     if (!pendingSceneDraft || consumedSceneNonceRef.current === pendingSceneDraft.nonce) return
     consumedSceneNonceRef.current = pendingSceneDraft.nonce
@@ -284,13 +285,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const permissionSelectorRef = useRef<PermissionModeSelectorHandle>(null)
   const agentProfileRef = useRef<AgentProfileControlHandle>(null)
   const repositoryLaunchRef = useRef<RepositoryLaunchControlsHandle>(null)
-  const plusMenuRef = useRef<HTMLDivElement>(null)
   const slashMenuRef = useRef<HTMLDivElement>(null)
   const fileSearchRef = useRef<ComposerReferenceMenuHandle>(null)
   const slashItemRefs = useRef<(HTMLElement | null)[]>([])
   const slashMenuId = useId()
   const referenceMenuId = useId()
-  const capabilityMenuId = useId()
   const createSession = useSessionStore((state) => state.createSession)
   const sendMessage = useChatStore((state) => state.sendMessage)
   const connectToSession = useChatStore((state) => state.connectToSession)
@@ -401,13 +400,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       setLocalSlashPanel(null)
     }
   }, [visible])
-
-  useDismissable({
-    // On a phone the + opens a sheet that closes itself; see ChatInput.
-    open: plusMenuOpen && !isMobileComposer,
-    refs: [plusMenuRef],
-    onDismiss: () => setPlusMenuOpen(false),
-  })
 
   useDismissable({
     open: slashMenuOpen,
@@ -1152,21 +1144,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     setPlusMenuOpen(false)
     setSlashFilter('')
     setSlashMenuOpen(true)
-    requestAnimationFrame(() => {
-      composerRef.current?.focus()
-      composerRef.current?.setSelectionOffsets(replacement.cursorPos)
-    })
+    focusAfterTool(replacement.cursorPos)
   }
 
-  const insertSelectedFileMention = (mention: NewComposerMention) => {
+  const insertToolMention = (mention: NewComposerMention) => {
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
     const inserted = insertMentionIntoText(input, mentions, cursorPos, cursorPos, mention)
     setInput(inserted.text)
     setMentions(inserted.mentions)
-    requestAnimationFrame(() => {
-      composerRef.current?.focus()
-      composerRef.current?.setSelectionOffsets(inserted.cursorPos)
-    })
+    focusAfterTool(inserted.cursorPos)
   }
 
   // See ChatInput: the phone's + sheet holds the controls that left the
@@ -1234,25 +1220,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       ? { value: agentProfile, onChange: isSubmitting ? undefined : changeAgentProfile }
       : undefined,
     handlers: {
-      onInsertMention: (reference) => {
-        const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
-        const mention = composerReferenceToMention(reference)
-        const inserted = insertMentionIntoText(input, mentions, cursorPos, cursorPos, mention)
-        setInput(inserted.text)
-        setMentions(inserted.mentions)
-        requestAnimationFrame(() => {
-          composerRef.current?.focus()
-          composerRef.current?.setSelectionOffsets(inserted.cursorPos)
-        })
-      },
+      onInsertMention: reference => insertToolMention(composerReferenceToMention(reference)),
       onInsertSlashText: (command) => {
         const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
         const replacement = replaceSlashToken(input, cursorPos, command)
         setInput(replacement.value)
-        requestAnimationFrame(() => {
-          composerRef.current?.focus()
-          composerRef.current?.setSelectionOffsets(replacement.cursorPos)
-        })
+        focusAfterTool(replacement.cursorPos)
       },
       onAttachment: openAttachmentPicker,
       onSlashTrigger: insertSlashCommand,
@@ -1263,6 +1236,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   })
 
   const heroProject = workDir ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir)) : null
+  const showDraftAction = !!input.trim() && !isSubmitting
   // A draft already typed is kept: the suggestion goes on a new line.
   const insertSuggestion = (text: string) => {
     const next = input.trim() ? `${input}\n${text}` : text
@@ -1478,51 +1452,20 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               >
                 {dictationLive && <VoiceRecordingBar dictation={dictation} mobile={isMobileComposer} />}
                 <div data-testid="empty-session-toolbar-leading" hidden={dictationLive} className="flex min-w-0 shrink items-center gap-1">
-                  <div ref={plusMenuRef} className="relative shrink-0">
-                    {/* Hand-rolled like ChatInput's: a quiet 28px square on
-                        desktop, the 44px touch minimum on a phone. */}
-                    <button
-                      type="button"
-                      onClick={() => setPlusMenuOpen((prev) => !prev)}
-                      aria-label={t('chat.composerTools')}
-                      aria-haspopup="menu"
-                      aria-expanded={plusMenuOpen}
-                      className={`inline-flex items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
-                        plusMenuOpen ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]' : ''
-                      } ${isMobileComposer ? 'h-11 w-11' : 'h-7 w-7'}`}
-                    >
-                      <Plus size={isMobileComposer ? 18 : 16} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-
-                    {plusMenuOpen && !isMobileComposer && (
-                      <ComposerCapabilityMenu
-                        cwd={workDir}
-                        referencesLoading={referenceCurrent?.loading ?? true}
-                        referencesError={referenceCurrent?.error}
-                        onSelectFile={insertSelectedFileMention}
-                        id={capabilityMenuId}
-                        sections={capabilityMenu.sections}
-                        onAction={capabilityMenu.onAction}
-                        onClose={() => setPlusMenuOpen(false)}
-                      />
-                    )}
-                    {isMobileComposer && (
-                      <MobileComposerSheet
-                        open={plusMenuOpen}
-                        onClose={() => setPlusMenuOpen(false)}
-                        menuId={capabilityMenuId}
-                        settings={mobileComposerSettings}
-                        sections={capabilityMenu.sections}
-                        cwd={workDir}
-                        referencesLoading={referenceCurrent?.loading ?? true}
-                        referencesError={referenceCurrent?.error}
-                        onSelectFile={insertSelectedFileMention}
-                        onAction={capabilityMenu.onAction}
-                      />
-                    )}
-                    <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
-                    <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
-                  </div>
+                  <ComposerTools
+                    mobile={isMobileComposer}
+                    open={plusMenuOpen}
+                    onOpenChange={setPlusMenuOpen}
+                    settings={mobileComposerSettings}
+                    sections={capabilityMenu.sections}
+                    cwd={workDir}
+                    referencesLoading={referenceCurrent?.loading ?? true}
+                    referencesError={referenceCurrent?.error}
+                    onSelectFile={insertToolMention}
+                    onAction={capabilityMenu.onAction}
+                  />
+                  <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
+                  <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
 
                   {capabilityMenu.agentTeamArmed ? (
                     <AgentTeamChip touch={isMobileComposer} onRemove={capabilityMenu.disarmAgentTeam} />
@@ -1566,8 +1509,14 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                     disabled={isSubmitting}
                   />}
                   {!isMobileComposer ? permissionSelector : null}
-                  <ModelSelector ref={modelSelectorRef} runtimeKey={DRAFT_RUNTIME_SELECTION_KEY} disabled={isSubmitting} compact={isMobileComposer} />
-                  {input.trim() && !isSubmitting && (
+                  <ModelSelector
+                    ref={modelSelectorRef}
+                    runtimeKey={DRAFT_RUNTIME_SELECTION_KEY}
+                    disabled={isSubmitting}
+                    compact={isMobileComposer}
+                    fluid={isMobileComposer && showDraftAction}
+                  />
+                  {showDraftAction && (
                     <DraftActionButton actions={draftActions} mobile={isMobileComposer} />
                   )}
                   <VoiceInputButton dictation={dictation} blocked={isSubmitting} mobile={isMobileComposer} />

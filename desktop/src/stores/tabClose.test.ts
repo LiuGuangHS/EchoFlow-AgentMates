@@ -11,6 +11,7 @@ vi.mock('../api/sessions', () => ({ sessionsApi: sessionsApiMock }))
 
 import { ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
+import { wsManager } from '../api/websocket'
 import { createDefaultSessionState, useChatStore, type PerSessionState } from './chatStore'
 import { useSessionStore } from './sessionStore'
 import { closeTabsWithPolicy, reopenClosedSessionTab } from './tabClose'
@@ -62,6 +63,68 @@ beforeEach(() => {
   useTabStore.setState({ tabs: [], activeTabId: null, closedSessionTabs: [] })
   useSessionStore.setState({ ...initialSessionState, sessions: [], historicalSessionIds: new Set() })
   useChatStore.setState({ sessions: {}, connectToSession, disconnectSession })
+})
+
+describe('Stop & Close', () => {
+  it.each(['accepted', 'refused'] as const)('waits for a targeted Stop to be %s before closing the tab', async outcome => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    try {
+      useTabStore.getState().openTab('lead', 'Lead')
+      useChatStore.setState({ sessions: { lead: {
+        ...createDefaultSessionState(), connectionState: 'connected', chatState: 'thinking', stopTurnId: 'A',
+        backgroundAgentTasks: {
+          shell: { taskId: 'shell', taskType: 'local_bash', status: 'running', startedAt: 1, updatedAt: 1 },
+        },
+      } } })
+      closeTabsWithPolicy(useTabStore.getState().tabs, ['lead'], true)
+      expect(useChatStore.getState().disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().tabs).toHaveLength(1)
+      useChatStore.getState().handleServerMessage('lead', outcome === 'accepted'
+        ? { type: 'stop_accepted' }
+        : { type: 'error', code: 'STOP_TARGET_CHANGED', message: 'Changed' })
+      await Promise.resolve()
+      expect(useChatStore.getState().disconnectSession).toHaveBeenCalledTimes(outcome === 'accepted' ? 1 : 0)
+      expect(useTabStore.getState().tabs).toHaveLength(outcome === 'accepted' ? 0 : 1)
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      toast.mockRestore()
+      send.mockRestore()
+    }
+  })
+
+  it.each(['reconnecting', 'syncing', 'shell send failed'])('keeps the affected tab open when %s', (failure) => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation((_id, message) => {
+      if (message.type === 'stop_background_task') throw new Error('Socket closed')
+    })
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    try {
+      useTabStore.getState().openTab('lead', 'Lead')
+      useTabStore.getState().openTab('idle', 'Idle')
+      useChatStore.setState({ sessions: { lead: {
+        ...createDefaultSessionState(),
+        connectionState: failure === 'reconnecting' ? 'reconnecting' : 'connected',
+        awaitingReconnectSync: failure === 'syncing',
+        chatState: 'thinking',
+        backgroundAgentTasks: {
+          shell: { taskId: 'shell', taskType: 'local_bash', status: 'running', startedAt: 1, updatedAt: 1 },
+        },
+      } } })
+
+      closeTabsWithPolicy(useTabStore.getState().tabs, ['lead'], true)
+
+      expect(send.mock.calls.map(([, msg]) => msg.type)).toEqual(
+        failure === 'shell send failed' ? ['stop_generation', 'stop_background_task'] : [],
+      )
+      expect(toast).toHaveBeenCalledTimes(1)
+      expect(useChatStore.getState().disconnectSession).toHaveBeenCalledExactlyOnceWith('idle')
+      expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['lead'])
+      expect(useTabStore.getState().closedSessionTabs.map(tab => tab.sessionId)).toEqual(['idle'])
+    } finally {
+      toast.mockRestore()
+      send.mockRestore()
+    }
+  })
 })
 
 describe('reopening a closed chat tab', () => {

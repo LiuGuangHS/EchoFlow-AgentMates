@@ -138,6 +138,7 @@ export function AgentTeamsInlineCard({
   teamName,
   fallbackPhase = 'forming',
   phaseOverride,
+  reportCheck,
   onOpen,
   children,
 }: {
@@ -145,6 +146,7 @@ export function AgentTeamsInlineCard({
   teamName: string
   fallbackPhase?: WorkbenchPhase
   phaseOverride?: WorkbenchPhase
+  reportCheck?: 'verifying' | 'unconfirmed'
   onOpen?: () => void
   children?: ReactNode
 }) {
@@ -178,10 +180,17 @@ export function AgentTeamsInlineCard({
             <span className="min-w-0 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
               {teamName}
             </span>
-            <Badge tone={notStarted ? 'neutral' : phaseTone(phase)} size="xs">
-              {notStarted ? t('agentTeams.inline.notStarted') : t(`agentTeams.phase.${phase}` as TranslationKey)}
-            </Badge>
+            {reportCheck !== 'verifying' && (
+              <Badge tone={notStarted ? 'neutral' : phaseTone(phase)} size="xs">
+                {notStarted ? t('agentTeams.inline.notStarted') : t(`agentTeams.phase.${phase}` as TranslationKey)}
+              </Badge>
+            )}
           </span>
+          {reportCheck && (
+            <span role="status" className="mt-0.5 block text-xs text-[var(--color-text-secondary)]">
+              {t(`agentTeams.inline.${reportCheck}`)}
+            </span>
+          )}
           {snapshot ? (
             <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-[var(--color-text-tertiary)]">
               <span>{t('agentTeams.inline.created', { count: members.length })}</span>

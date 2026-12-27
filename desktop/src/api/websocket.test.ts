@@ -162,6 +162,24 @@ describe('wsManager reconnect buffering', () => {
     expect(wsManager.getDisconnectSignal(id)).toBe(true)
   })
 
+  it('requires targeted stop support on this socket and never downgrades or replays the frame', async () => {
+    const message = { type: 'stop_generation', target: { sessionId: 'lead', turnId: 'A' } } as const
+    wsManager.connect('lead')
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    first.receive({ type: 'connected', sessionId: 'lead', stopTurnId: 'A' })
+    wsManager.send('lead', message)
+    expect(first.sent.map(frame => JSON.parse(frame))).toEqual([message])
+    first.fail()
+    await vi.advanceTimersByTimeAsync(1000)
+    const replacement = FakeWebSocket.instances[1]!
+    replacement.open()
+    replacement.receive({ type: 'connected', sessionId: 'lead' })
+    replacement.receive({ type: 'session_state', turnState: 'running' })
+    expect(() => wsManager.send('lead', message)).toThrow()
+    expect(replacement.sent.map(frame => JSON.parse(frame))).toEqual([{ type: 'sync_state' }])
+  })
+
   it('replays queued messages after an unexpected reconnect', async () => {
     wsManager.connect('session-reconnect')
     const states: string[] = []
@@ -213,6 +231,38 @@ describe('wsManager reconnect buffering', () => {
     expect(second.sent.map(payload => JSON.parse(payload))).toEqual([{ type: 'sync_state' }])
   })
 
+  it.each([
+    { type: 'stop_generation' },
+    { type: 'stop_background_task', taskId: 'shell' },
+  ] as const)('never connects or buffers $type, and requires the replacement socket’s own session state', async (message) => {
+    const stop = () => wsManager.send('lead', message)
+    expect(stop).toThrow()
+    expect(FakeWebSocket.instances).toHaveLength(0)
+    wsManager.connect('lead')
+    const first = FakeWebSocket.instances[0]!
+    expect(stop).toThrow()
+    first.open()
+    stop()
+    expect(first.sent).toEqual([JSON.stringify(message)])
+    first.fail()
+    expect(stop).toThrow()
+
+    await vi.advanceTimersByTimeAsync(1000)
+    const replacement = FakeWebSocket.instances[1]!
+    expect(stop).toThrow()
+    replacement.open()
+    replacement.receive({ type: 'connected', sessionId: 'lead' })
+    replacement.receive({ type: 'permission_requests_snapshot', turnActive: true })
+    first.receive({ type: 'session_state', turnState: 'idle' })
+    replacement.receive({ type: 'session_state', turnState: 'unknown' })
+    expect(stop).toThrow()
+    expect(replacement.sent).toEqual([JSON.stringify({ type: 'sync_state' })])
+
+    replacement.receive({ type: 'session_state', turnState: 'running' })
+    stop()
+    expect(replacement.sent.map(data => JSON.parse(data))).toEqual([{ type: 'sync_state' }, message])
+  })
+
   it('never queues offline approvals ahead of owner reconciliation', async () => {
     wsManager.connect('offline-approval')
     const first = FakeWebSocket.instances[0]!
@@ -222,6 +272,13 @@ describe('wsManager reconnect buffering', () => {
     await vi.advanceTimersByTimeAsync(1000)
     const replacement = FakeWebSocket.instances[1]!
     replacement.open()
+    const approve = () => wsManager.send('offline-approval', { type: 'permission_response', requestId: 'stale', allowed: true })
+    const handler = vi.fn()
+    wsManager.onMessage('offline-approval', handler)
+    first.receive({ type: 'error', requestId: 'stale', permissionType: 'tool', approvalOutcome: 'rejected', code: 'REJECTED', message: 'retry' })
+    expect(handler).not.toHaveBeenCalled()
+    expect(approve).toThrow()
+    replacement.receive({ type: 'session_state', turnState: 'running' })
     expect(replacement.sent.map(payload => JSON.parse(payload))).toEqual([{ type: 'sync_state' }])
   })
 
@@ -230,7 +287,7 @@ describe('wsManager reconnect buffering', () => {
     const handler = vi.fn()
     wsManager.onMessage('invalid-approval', handler)
     const socket = FakeWebSocket.instances[0]!
-    for (const message of [null, { type: 'permission_requests_snapshot', toolRequestIds: [1], turnActive: false }, { type: 'permission_resolved', requestId: 'r', permissionType: 'future' }]) socket.receive(message)
+    for (const message of [null, { type: 'permission_request', requestId: 'r', toolName: 'Read', submitting: 'true' }, { type: 'permission_requests_snapshot', toolRequestIds: [1], turnActive: false }, { type: 'permission_resolved', requestId: 'r', permissionType: 'future' }]) socket.receive(message)
     expect(handler).not.toHaveBeenCalled()
     socket.receive({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: true })
     expect(handler).toHaveBeenCalledTimes(1)

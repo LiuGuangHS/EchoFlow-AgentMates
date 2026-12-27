@@ -10,7 +10,7 @@ import { normalizeSessionReferences } from '@/lib/sessionReferences'
 import { isComposerReferenceVisible, isComposerSlashCommandVisible } from '@/lib/composerCapabilityVisibility'
 import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { ArrowUp, CornerDownRight, Cpu, Feather, Gauge, Pencil, Plus, ShieldCheck, Square, Trash2 } from 'lucide-react'
+import { ArrowUp, CornerDownRight, Cpu, Feather, Gauge, Pencil, ShieldCheck, Square, Trash2 } from 'lucide-react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
@@ -53,10 +53,10 @@ import { ProjectContextChip } from '@/components/chat/ProjectContextChip'
 import { RepositoryLaunchControls, type RepositoryLaunchControlsHandle } from '@/components/chat/RepositoryLaunchControls'
 import { ComposerReferenceMenu, type ComposerReferenceMenuHandle } from './ComposerReferenceMenu'
 import { ComposerReferenceDetail } from './ComposerReferenceDetail'
-import { ComposerCapabilityMenu } from './ComposerCapabilityMenu'
-import { MobileComposerSheet, type MobileComposerSetting } from './MobileComposerSheet'
+import { ComposerTools } from './ComposerTools'
+import type { MobileComposerSetting } from './MobileComposerSheet'
 import { MobileApprovalDock } from './MobileApprovalDock'
-import { useCapabilityMenu } from './useCapabilityMenu'
+import { useCapabilityMenu, useComposerToolFocus } from './useCapabilityMenu'
 import { AgentProfileChip } from './AgentProfileChip'
 import { AgentTeamChip } from './AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
@@ -224,6 +224,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const [editingQueuedMessageText, setEditingQueuedMessageText] = useState('')
   const composingRef = useRef(false)
   const composerRef = useRef<MentionComposerHandle>(null)
+  const focusAfterTool = useComposerToolFocus(plusMenuOpen, composerRef)
   const composerContainerRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -232,13 +233,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const permissionSelectorRef = useRef<PermissionModeSelectorHandle>(null)
   const contextUsageRef = useRef<ContextUsageIndicatorHandle>(null)
   const agentProfileRef = useRef<AgentProfileControlHandle>(null)
-  const plusMenuRef = useRef<HTMLDivElement>(null)
   const slashMenuRef = useRef<HTMLDivElement>(null)
   const fileSearchRef = useRef<ComposerReferenceMenuHandle>(null)
   const slashItemRefs = useRef<(HTMLElement | null)[]>([])
   const slashMenuId = useId()
   const referenceMenuId = useId()
-  const capabilityMenuId = useId()
   const previousActiveTabIdRef = useRef<string | null>(null)
   // The chat on screen right now, for work that outlasts the click that began it.
   const currentChatRef = useRef<string | null>(null)
@@ -556,6 +555,15 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     previousActiveTabIdRef.current = activeTabId
   }, [activeTabId, invalidatePendingPastes, saveComposerDraft, setComposerAttachments, setComposerInput])
 
+  // A refusal can arrive after the user has already started another draft.
+  // The previous send is also available through the composer's Up history.
+  const memberDraft = memberInfo ? sessionState?.composerDraft : null
+  useEffect(() => {
+    if (memberDraft && !inputRef.current) {
+      setComposerInput(memberDraft.input, memberDraft.mentions ?? [])
+    }
+  }, [memberDraft, setComposerInput])
+
   useEffect(() => {
     return () => {
       const currentActiveTabId = previousActiveTabIdRef.current
@@ -781,14 +789,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     })
     setLaunchReady(!nextWorkDir)
   }, [activeSession?.workDir, activeSession?.projectRoot, activeSession?.workspaceState, activeTabId, gitInfo?.workDir, showLaunchControls])
-
-  useDismissable({
-    // The phone's + opens a sheet in a portal, which closes itself; an outside
-    // press listener here would read every tap inside it as "outside".
-    open: plusMenuOpen && !isMobileComposer,
-    refs: [plusMenuRef],
-    onDismiss: () => setPlusMenuOpen(false),
-  })
 
   useDismissable({
     open: slashMenuOpen,
@@ -1060,10 +1060,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     }
   }, [activeTabId, replaceEmptySession, t])
 
+  // A roster update can retire this editor in the same turn as a key press.
+  // Check before the chat store adds a pending row and the editor clears its draft.
+  const memberExecutionChanged = () => {
+    if (!activeTabId || !memberInfo) return activeTabType === 'team-member'
+    const teams = useTeamStore.getState()
+    return teams.getMemberWriteAccess(activeTabId) !== 'current' ||
+      teams.getMemberBySessionId(activeTabId)?.sessionId !== memberInfo.sessionId
+  }
+
   const handleSubmit = async (guideId?: string) => {
     // Belt and braces: the composer is disabled too, but every send path (Enter,
     // slash-Enter, programmatic) funnels through here.
-    if (composerDisabled || engineState === 'failed' || nativeExtras || (native && (isActive || guideId))) return
+    if (composerDisabled || engineState === 'failed' || memberExecutionChanged() || nativeExtras || (native && (isActive || guideId))) return
     draftActions.edited()
     const text = input.trim()
     if (boundEngine && mentions.some(mention => (mention.kind === 'skill' || mention.kind === 'plugin') &&
@@ -1518,23 +1527,17 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     setPlusMenuOpen(false)
     setSlashFilter('')
     setSlashMenuOpen(true)
-    requestAnimationFrame(() => {
-      composerRef.current?.focus()
-      composerRef.current?.setSelectionOffsets(replacement.cursorPos)
-    })
+    focusAfterTool(replacement.cursorPos)
   }
 
   // The "+" capability menu. The hook owns data loading and navigation
   // actions; these handlers are only the composer-local edits (mention badge,
   // slash text, prompt seed) plus the surfaces this composer already opens.
-  const insertSelectedFileMention = (mention: NewComposerMention) => {
+  const insertToolMention = (mention: NewComposerMention) => {
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? inputRef.current.length
     const inserted = insertMentionIntoText(inputRef.current, mentionsRef.current, cursorPos, cursorPos, mention)
     setComposerInput(inserted.text, inserted.mentions)
-    requestAnimationFrame(() => {
-      composerRef.current?.focus()
-      composerRef.current?.setSelectionOffsets(inserted.cursorPos)
-    })
+    focusAfterTool(inserted.cursorPos)
   }
 
   // The phone's + sheet carries the controls that left its toolbar. A row
@@ -1605,7 +1608,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   // same member. The session runtime path (`setSessionRuntime`) would restart
   // it as an ordinary chat and lose who it is, so the picker never takes it.
   const handleMemberRuntimeChange = (picked: RuntimeSelection) => {
-    if (!activeTabId || !memberRuntimeSelection) return
+    if (!activeTabId || !memberRuntimeSelection || memberExecutionChanged()) return
     const sameModel = picked.providerId === memberRuntimeSelection.providerId &&
       picked.modelId === memberRuntimeSelection.modelId
     if (sameModel && picked.effortLevel === memberRuntimeSelection.effortLevel) return
@@ -1637,24 +1640,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     // sheet opens its own sheet from a settings row instead.
     agentProfile: isLean && !isMobileComposer ? { value: 'lean' } : undefined,
     handlers: {
-      onInsertMention: (reference) => {
-        const cursorPos = composerRef.current?.getSelectionOffsets().start ?? inputRef.current.length
-        const mention = composerReferenceToMention(reference)
-        const inserted = insertMentionIntoText(inputRef.current, mentionsRef.current, cursorPos, cursorPos, mention)
-        setComposerInput(inserted.text, inserted.mentions)
-        requestAnimationFrame(() => {
-          composerRef.current?.focus()
-          composerRef.current?.setSelectionOffsets(inserted.cursorPos)
-        })
-      },
+      onInsertMention: reference => insertToolMention(composerReferenceToMention(reference)),
       onInsertSlashText: (command) => {
         const cursorPos = composerRef.current?.getSelectionOffsets().start ?? inputRef.current.length
         const replacement = replaceSlashToken(inputRef.current, cursorPos, command)
         setComposerInput(replacement.value)
-        requestAnimationFrame(() => {
-          composerRef.current?.focus()
-          composerRef.current?.setSelectionOffsets(replacement.cursorPos)
-        })
+        focusAfterTool(replacement.cursorPos)
       },
       onAttachment: openAttachmentPicker,
       onSlashTrigger: insertSlashCommand,
@@ -2041,58 +2032,24 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             >
               {!isMemberSession && (
                 <>
-                  {!native && <div ref={plusMenuRef} className="relative shrink-0">
-                    {/*
-                      Not `IconButton`: the mobile composer pins 44px touch
-                      targets (`h-11 w-11`), and the component's largest size is
-                      40px. Shrinking it would regress the very thing the
-                      "larger icon-only mobile action buttons" test guards.
-                    */}
-                    <button
-                      type="button"
-                      onClick={() => setPlusMenuOpen((value) => !value)}
-                      aria-label={t('chat.composerTools')}
-                      aria-haspopup="menu"
-                      aria-expanded={plusMenuOpen}
-                      // A quiet 28px square like every other toolbar control;
-                      // the open state keeps the hover fill so the menu reads as
-                      // anchored to it.
-                      className={`inline-flex items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
-                        plusMenuOpen ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]' : ''
-                      } ${isMobileComposer ? 'h-11 w-11' : 'h-7 w-7'}`}
-                    >
-                      <Plus size={isMobileComposer ? 18 : 16} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-
-                    {plusMenuOpen && !isMobileComposer && (
-                      <ComposerCapabilityMenu
-                        cwd={referenceCwd}
-                        referencesLoading={referenceCurrent?.loading ?? true}
-                        referencesError={referenceCurrent?.error}
-                        onSelectFile={insertSelectedFileMention}
-                        id={capabilityMenuId}
-                        sections={capabilityMenu.sections}
-                        onAction={capabilityMenu.onAction}
-                        onClose={() => setPlusMenuOpen(false)}
-                      />
-                    )}
-                    {isMobileComposer && (
-                      <MobileComposerSheet
+                  {!native && (
+                    <>
+                      <ComposerTools
+                        mobile={isMobileComposer}
                         open={plusMenuOpen}
-                        onClose={() => setPlusMenuOpen(false)}
-                        menuId={capabilityMenuId}
+                        onOpenChange={setPlusMenuOpen}
                         settings={mobileComposerSettings}
                         sections={capabilityMenu.sections}
                         cwd={referenceCwd}
                         referencesLoading={referenceCurrent?.loading ?? true}
                         referencesError={referenceCurrent?.error}
-                        onSelectFile={insertSelectedFileMention}
+                        onSelectFile={insertToolMention}
                         onAction={capabilityMenu.onAction}
                       />
-                    )}
-                    <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
-                    <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
-                  </div>}
+                      <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
+                      <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
+                    </>
+                  )}
 
                   {capabilityMenu.agentTeamArmed && !isMemberSession ? (
                     <AgentTeamChip touch={isMobileComposer} onRemove={capabilityMenu.disarmAgentTeam} />

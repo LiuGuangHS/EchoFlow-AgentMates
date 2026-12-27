@@ -1613,7 +1613,7 @@ describe('TeamService', () => {
     })
   })
 
-  it('enriches an existing tombstone when the terminal TeamDelete frame arrives late', async () => {
+  it.each([0, 1, 5])('enriches a %i MiB tombstone when the terminal TeamDelete frame arrives late', async sizeMiB => {
     const transcripts = new Map<string, MessageEntry[]>()
     service = new TeamService({
       sessionReader: {
@@ -1638,6 +1638,11 @@ describe('TeamService', () => {
         blocks: [],
         blockedBy: [],
       })
+      if (sizeMiB) {
+        await writeTeamInbox(teamName, 'agent-lead', [{
+          from: 'worker', text: 'x'.repeat(sizeMiB * 1024 * 1024), timestamp: new Date(createdAt).toISOString(), read: false,
+        }])
+      }
       const stale = await service.getWorkbench(teamName)
       const boundary = Date.parse(stale.generatedAt)
       const timestamp = (value: number) => new Date(value).toISOString()
@@ -1664,6 +1669,8 @@ describe('TeamService', () => {
       })
       const beforeLatest = before!.snapshots.at(-1)!
       expect(beforeLatest.tasks[0]?.status).toBe('pending')
+      expect(before!.snapshots).toHaveLength(sizeMiB === 5 ? 1 : 2)
+      if (sizeMiB) expect(beforeLatest.messages[0]?.text.length).toBe(sizeMiB * 1024 * 1024)
 
       transcripts.set(leadSessionId, [
         ...createMessages,
@@ -1708,7 +1715,289 @@ describe('TeamService', () => {
       })
       expect(repeated?.snapshots).toHaveLength(enriched?.snapshots.length ?? 0)
       expect(repeated?.snapshots.at(-1)).toEqual(enrichedLatest)
+      const cold = await new TeamService().getWorkbenchForSession(leadSessionId)
+      expect(cold?.snapshots.at(-1)).toEqual(enrichedLatest)
+      expect(Buffer.byteLength(JSON.stringify(cold?.snapshots))).toBeLessThanOrEqual(8 * 1024 * 1024)
     }
+  })
+
+  it('bounds the persisted history again when a late terminal task list grows the 200th frame', async () => {
+    const leadSessionId = 'full-history'
+    const config = makeTeamConfig({ leadSessionId })
+    await writeTeamConfig(config.name, config)
+    const base = await service.getWorkbench(config.name)
+    await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true })
+    const archivePath = path.join(tmpDir, 'echoflow-code', 'agent-teams',
+      crypto.createHash('sha256').update(leadSessionId).digest('hex') + '.json')
+    const read = async () => JSON.parse(await fs.readFile(archivePath, 'utf8')) as {
+      teams: { snapshots: TeamWorkbenchSnapshot[] }[]
+    }
+    const archive = await read()
+    const message = { id: 'msg', from: 'worker', to: 'lead', recipients: ['lead'], kind: 'direct' as const,
+      timestamp: base.generatedAt, text: 'x'.repeat(40_000) }
+    archive.teams[0]!.snapshots = Array.from({ length: 200 }, (_, index) => ({
+      ...base, version: String(index), messages: [message],
+    }))
+    await fs.writeFile(archivePath, JSON.stringify(archive))
+    const history: MessageEntry[] = []
+    service = new TeamService({ sessionReader: { getSessionMessages: async () => history } })
+    await service.markWorkbenchArchiveDeleted(config.name, leadSessionId, base.team.incarnationId)
+    const before = (await read()).teams[0]!.snapshots
+    expect(before).toHaveLength(200)
+    expect(before[0]?.version).toBe('1')
+    const created = new Date(config.createdAt).toISOString()
+    history.push(
+      transcriptToolUse('create', 'TeamCreate', { team_name: config.name }, created),
+      transcriptToolResult('create', { team_name: config.name }, created),
+      transcriptToolUse('delete', 'TeamDelete', {}, base.generatedAt),
+      transcriptToolResult('delete', { team_name: config.name, taskListSnapshotRevision: 3,
+        finalTasks: [{ id: '1', subject: 'Complete', description: 'x'.repeat(512 * 1024), status: 'completed' }],
+      }, base.generatedAt),
+    )
+    await service.getWorkbenchForSession(leadSessionId)
+    const after = (await read()).teams[0]!.snapshots
+    expect(after.at(-1)).toMatchObject({ terminalTaskFrameId: 'delete', deletedAt: before.at(-1)?.deletedAt })
+    expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThanOrEqual(8 * 1024 * 1024)
+    expect(after.length).toBeLessThan(200)
+  })
+
+  it.each(['open', 'deleted'])('recovers a missing same-name run inside an older %s archive', async state => {
+    const leadSessionId = 'missing-run'
+    const config = makeTeamConfig({ leadSessionId })
+    await writeTeamConfig(config.name, config)
+    const old = await service.getWorkbench(config.name)
+    await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true })
+    const timestamp = (offset: number) => new Date(config.createdAt + offset).toISOString()
+    const history = [
+      transcriptToolUse('create-b', 'TeamCreate', { team_name: config.name }, timestamp(2000)),
+      transcriptToolResult('create-b', { team_name: config.name }, timestamp(2001)),
+      transcriptToolUse('delete-b', 'TeamDelete', {}, timestamp(3000)),
+      transcriptToolResult('delete-b', { team_name: config.name, taskListSnapshotRevision: 9,
+        finalTasks: [{ id: '1', subject: 'Only B', owner: 'worker-b', status: 'completed' }],
+      }, timestamp(3001)),
+    ]
+    let reads = 0
+    service = new TeamService({ sessionReader: { getSessionMessages: async () => {
+      reads++
+      return history
+    } } })
+    expect((await service.getWorkbenchForSession(leadSessionId))?.incarnationId).toBe(old.team.incarnationId)
+    expect(reads).toBe(0)
+    if (state === 'deleted') await service.markWorkbenchArchiveDeleted(config.name, leadSessionId, old.team.incarnationId)
+    const lookup = { teamName: config.name, at: config.createdAt + 2500 }
+    const recovered = await service.getWorkbenchForSession(leadSessionId, lookup)
+    expect(recovered?.source).toBe('transcript')
+    expect(recovered?.snapshots.at(-1)?.tasks).toMatchObject([{ subject: 'Only B', owner: 'worker-b' }])
+    expect(recovered?.incarnationId).not.toBe(old.team.incarnationId)
+    expect((await new TeamService().getWorkbenchForSession(leadSessionId, lookup))?.incarnationId).toBe(recovered?.incarnationId)
+    if (state === 'open') await service.markWorkbenchArchiveDeleted(config.name, leadSessionId, old.team.incarnationId)
+    const original = await service.getWorkbenchForSession(leadSessionId, { incarnationId: old.team.incarnationId })
+    expect(original?.snapshots.at(-1)?.tasks).toEqual(old.tasks)
+    expect(original?.snapshots.at(-1)?.terminalTaskFrameId).toBeUndefined()
+  })
+
+  it.each(['time', 'incarnation', 'legacy duplicate'])('preserves the original run and its late terminal tasks when migrating a neighbour by %s', async by => {
+    const leadSessionId = 'migrate-neighbour'
+    const config = makeTeamConfig({ leadSessionId })
+    const timestamp = (offset: number) => new Date(config.createdAt + offset).toISOString()
+    await writeTeamConfig(config.name, config)
+    const team = await service.getTeam(config.name)
+    await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true })
+    const base = { team, tasks: [], messages: [], version: 'original', generatedAt: timestamp(10), taskListRevision: 4 }
+    await service.archiveWorkbenchSnapshot(base)
+    await service.archiveWorkbenchSnapshot({ ...base, version: 'deleted', generatedAt: timestamp(110), deletedAt: timestamp(110) })
+    const history = [
+      transcriptToolUse('create-a', 'TeamCreate', { team_name: config.name }, timestamp(-1)),
+      transcriptToolResult('create-a', { team_name: config.name }, timestamp(1)),
+      transcriptToolUse('delete-a', 'TeamDelete', {}, timestamp(100)),
+      transcriptToolUse('create-b', 'TeamCreate', { team_name: config.name }, timestamp(2000)),
+      transcriptToolResult('create-b', { team_name: config.name }, timestamp(2001)),
+      transcriptToolUse('delete-b', 'TeamDelete', {}, timestamp(3000)),
+      transcriptToolResult('delete-b', { team_name: config.name, taskListSnapshotRevision: 9,
+        finalTasks: [{ id: '1', subject: 'Only B', status: 'completed' }],
+      }, timestamp(3001)),
+    ]
+    const reader = { getSessionMessages: async () => history }
+    const duplicate = projectTeamWorkbenchesFromTranscript(leadSessionId, history)[0]!
+    if (by === 'legacy duplicate') await service.archiveWorkbenchSnapshot(duplicate)
+    const incarnationId = teamIncarnationId({ name: config.name, leadSessionId, createdAt: config.createdAt + 2000 })
+    const lookup = by === 'time' ? { teamName: config.name, at: config.createdAt + 2500 } : { incarnationId }
+    const recovered = await new TeamService({ sessionReader: reader }).getWorkbenchForSession(leadSessionId, lookup)
+    expect(recovered?.incarnationId).toBe(incarnationId)
+    expect(recovered?.snapshots.at(-1)?.tasks[0]?.subject).toBe('Only B')
+
+    history.push(transcriptToolResult('delete-a', { team_name: config.name, taskListSnapshotRevision: 5,
+      finalTasks: [{ id: '1', subject: 'Only A', status: 'completed' }],
+    }, timestamp(101)))
+    const restarted = new TeamService({ sessionReader: reader })
+    const original = await restarted.getWorkbenchForSession(leadSessionId, { incarnationId: team.incarnationId })
+    expect(original?.snapshots.at(-1)).toMatchObject({
+      deletedAt: timestamp(110), terminalTaskFrameId: 'delete-a', taskListRevision: 5,
+      tasks: [{ subject: 'Only A', status: 'completed' }],
+    })
+    const archivePath = path.join(tmpDir, 'echoflow-code', 'agent-teams',
+      crypto.createHash('sha256').update(leadSessionId).digest('hex') + '.json')
+    const entries = JSON.parse(await fs.readFile(archivePath, 'utf8')).teams
+    expect(entries).toHaveLength(by === 'legacy duplicate' ? 3 : 2)
+    if (by === 'legacy duplicate') {
+      const legacy = await new TeamService().getWorkbenchForSession(leadSessionId, { incarnationId: duplicate.team.incarnationId })
+      expect(legacy?.snapshots).toEqual([duplicate])
+    }
+  })
+
+  it.each([[0, 0], [1, 0], [1, 4]])('checks terminal ownership for calls %i ms apart with a %i ms first result delay', async (separation, delay) => {
+    const leadSessionId = 'close-creations'
+    const config = makeTeamConfig({ leadSessionId })
+    const timestamp = (offset: number) => new Date(config.createdAt + offset).toISOString()
+    const history = [
+      transcriptToolUse('first', 'TeamCreate', { team_name: config.name }, timestamp(0)),
+      transcriptToolResult('first', { team_name: config.name }, timestamp(delay)),
+      transcriptToolUse('first-delete', 'TeamDelete', {}, timestamp(0)),
+      transcriptToolResult('first-delete', { team_name: config.name, taskListSnapshotRevision: 6,
+        finalTasks: [{ id: '1', subject: 'First', status: 'completed' }],
+      }, timestamp(0)),
+      transcriptToolUse('second', 'TeamCreate', { team_name: config.name }, timestamp(separation)),
+      transcriptToolResult('second', { team_name: config.name }, timestamp(separation)),
+      transcriptToolUse('last', 'TeamDelete', {}, timestamp(50)),
+      transcriptToolResult('last', { team_name: config.name, taskListSnapshotRevision: 7,
+        finalTasks: [{ id: '1', subject: 'Second', status: 'completed' }],
+      }, timestamp(51)),
+    ]
+    service = new TeamService({ sessionReader: { getSessionMessages: async () => history } })
+    const save = async (offset: number) => {
+      await writeTeamConfig(config.name, { ...config, createdAt: config.createdAt + offset })
+      const team = await service.getTeam(config.name)
+      await service.archiveWorkbenchSnapshot({
+        team, version: 'saved', tasks: [], messages: [], taskListRevision: 3,
+        generatedAt: timestamp(60), deletedAt: timestamp(60),
+      })
+      return team.incarnationId
+    }
+    const first = await save(0)
+    const second = await save(3)
+    await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true })
+    const read = async (incarnationId: string) =>
+      (await service.getWorkbenchForSession(leadSessionId, { incarnationId }))?.snapshots.at(-1)
+    if (separation) {
+      expect((await read(first))?.tasks[0]?.subject).toBe('First')
+      expect((await read(second))?.tasks[0]?.subject).toBe('Second')
+    } else {
+      expect((await read(first))?.version).toBe('saved')
+      expect((await read(second))?.version).toBe('saved')
+      expect(await service.getWorkbenchForSession('unarchived-lead')).toBeNull()
+    }
+  })
+
+  it.each([1, 20])('resolves a creation-time lookup across the previous open archive with %i ms skew', async offset => {
+    const leadSessionId = 'creation-boundary'
+    const config = makeTeamConfig({ leadSessionId })
+    await writeTeamConfig(config.name, config)
+    const old = await service.getWorkbench(config.name)
+    await writeTeamConfig(config.name, { ...config, createdAt: config.createdAt + 100 + offset })
+    const current = await service.getWorkbench(config.name)
+    await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true })
+    const at = config.createdAt + 100
+    const history = [
+      transcriptToolUse('create', 'TeamCreate', { team_name: config.name }, new Date(at).toISOString()),
+      transcriptToolResult('create', { team_name: config.name }, new Date(at + 2).toISOString()),
+      transcriptToolUse('task', 'TaskCreate', { subject: 'New run' }, new Date(at + 50).toISOString()),
+    ]
+    service = new TeamService({ sessionReader: { getSessionMessages: async () => history } })
+    const read = (time: number) => service.getWorkbenchForSession(leadSessionId, { teamName: config.name, at: time })
+    expect((await read(at - 1))?.incarnationId).toBe(old.team.incarnationId)
+    expect((await read(at))?.incarnationId).toBe(current.team.incarnationId)
+    if (offset > 1) expect((await read(at + 1))?.incarnationId).toBe(old.team.incarnationId)
+    expect((await read(at + offset))?.incarnationId).toBe(current.team.incarnationId)
+
+    const legacy = projectTeamWorkbenchesFromTranscript(leadSessionId, history)[0]!
+    const byProjectedId = () => service.getWorkbenchForSession(leadSessionId, { incarnationId: legacy.team.incarnationId })
+    expect(await byProjectedId()).toBeNull()
+    await service.archiveWorkbenchSnapshot(legacy)
+    expect((await read(at))?.incarnationId).toBe(current.team.incarnationId)
+    expect((await byProjectedId())?.snapshots).toEqual([legacy])
+  })
+
+  it.each([
+    'later creation', 'pending replacement', 'tied starts', 'missing result', 'member lookup', 'already deleted',
+    'same millisecond', 'missing result before call',
+  ])('keeps a nearby run unconfirmed for %s', async scenario => {
+    const leadSessionId = 'nearby-run'
+    const config = makeTeamConfig({ leadSessionId })
+    const at = config.createdAt
+    const stamp = (delta: number) => new Date(at + delta).toISOString()
+    const create = (id: string, start: number, end: number) => [
+      transcriptToolUse(id, 'TeamCreate', { team_name: config.name }, stamp(start)),
+      transcriptToolResult(id, { team_name: config.name }, stamp(end)),
+    ]
+    const history = create('b', 0, scenario === 'later creation' ? 2500 : 1)
+    if (scenario === 'later creation') history.push(...create('c', 2000, 2001))
+    if (scenario === 'tied starts') history.push(...create('c', 4000, 4001))
+    if (scenario === 'pending replacement') history.push(...create('c', 2000, 2001).slice(0, 1))
+    if (scenario === 'same millisecond') history.push(...create('c', 0, 2))
+    if (scenario.startsWith('missing result')) history.pop()
+    if (scenario === 'already deleted') history.push(
+      transcriptToolUse('delete', 'TeamDelete', {}, stamp(100)),
+      transcriptToolResult('delete', { team_name: config.name }, stamp(101)),
+    )
+    const offset = scenario === 'same millisecond' || scenario === 'missing result before call' ? -20 : 2000
+    await writeTeamConfig(config.name, { ...config, createdAt: at + offset })
+    service = new TeamService({ sessionReader: { getSessionMessages: async () => history } })
+    const disk = await service.getWorkbench(config.name)
+    const when = scenario === 'member lookup' ? at + 100 : at
+    const result = await service.getWorkbenchForSession(leadSessionId, { teamName: config.name, at: when })
+    expect(result?.incarnationId).not.toBe(disk.team.incarnationId)
+    if (scenario !== 'already deleted') expect(result).toBeNull()
+    expect((await service.getWorkbenchForSession(leadSessionId, { incarnationId: disk.team.incarnationId }))?.snapshots).toEqual([disk])
+  })
+
+  it('does not return the older open archive for an ambiguous same-millisecond replacement', async () => {
+    const leadSessionId = 'ambiguous-replacement'
+    const config = makeTeamConfig({ leadSessionId })
+    await writeTeamConfig(config.name, config)
+    const original = await service.getWorkbench(config.name)
+    await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true })
+    const started = new Date(config.createdAt + 100).toISOString()
+    const history = ['one', 'two'].flatMap(id => [
+      transcriptToolUse(id, 'TeamCreate', { team_name: config.name }, started),
+      transcriptToolResult(id, { team_name: config.name }, started),
+    ])
+    service = new TeamService({ sessionReader: { getSessionMessages: async () => history } })
+    expect(await service.getWorkbenchForSession(leadSessionId, { teamName: config.name, at: config.createdAt + 101 })).toBeNull()
+    const saved = await service.getWorkbenchForSession(leadSessionId, { incarnationId: original.team.incarnationId })
+    expect(saved?.snapshots).toEqual([original])
+  })
+
+  it('keeps a newer task revision when a trimmed tombstone receives an older terminal frame', async () => {
+    const leadSessionId = 'newer-revision'
+    const config = makeTeamConfig({ leadSessionId })
+    await writeTeamConfig(config.name, config)
+    await writeTeamInbox(config.name, 'agent-lead', [{
+      from: 'worker', text: 'x'.repeat(5 * 1024 * 1024), timestamp: new Date(config.createdAt).toISOString(), read: false,
+    }])
+    const base = await service.getWorkbench(config.name)
+    await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true })
+    const deletedAt = new Date(Date.parse(base.generatedAt) + 1).toISOString()
+    await service.archiveWorkbenchSnapshot({
+      ...base, version: 'newer', taskListRevision: 8, generatedAt: deletedAt, deletedAt,
+    })
+    const created = new Date(config.createdAt).toISOString()
+    const late = new Date(Date.parse(deletedAt) + 1).toISOString()
+    service = new TeamService({ sessionReader: { getSessionMessages: async () => [
+      transcriptToolUse('create', 'TeamCreate', { team_name: config.name }, created),
+      transcriptToolResult('create', { team_name: config.name }, created),
+      transcriptToolUse('stale', 'TeamDelete', {}, late),
+      transcriptToolResult('stale', { taskListSnapshotRevision: 7, finalTasks: [{ id: '1', subject: 'stale' }] }, late),
+    ] } })
+    const frames = (await service.getWorkbenchForSession(leadSessionId))!.snapshots
+    expect(frames).toHaveLength(1)
+    const latest = frames[0]!
+    expect(latest.version).toBe('newer')
+    expect(latest.taskListRevision).toBe(8)
+    expect(latest.terminalTaskFrameId).toBeUndefined()
+    expect(await service.getWorkbenchForSession(leadSessionId, { at: Date.parse(late) + 1 })).toBeNull()
+    const cold = await new TeamService().getWorkbenchForSession(leadSessionId)
+    expect(cold?.snapshots.at(-1)?.taskListRevision).toBe(8)
+    expect(cold?.snapshots.at(-1)?.deletedAt).toBe(deletedAt)
   })
 
   it('captures the archive replay watermark after the locked task read', async () => {
@@ -3650,6 +3939,30 @@ describe('TeamService', () => {
   // getMemberTranscript
   // --------------------------------------------------------------------------
 
+  it('checks execution ownership before looking up any session file', async () => {
+    const lookups: string[] = []
+    const reader = new TeamService({
+      sessionLocator: {
+        async findSessionFile(id) {
+          lookups.push(id)
+          return null
+        },
+      },
+    })
+    const config = makeTeamConfig({ leadSessionId: 'session-lead-001' })
+    await writeTeamConfig(config.name, config)
+    const identity = { leadSessionId: 'session-lead-001', memberSessionId: 'session-worker-001' }
+    for (const request of [
+      { ...identity, memberSessionId: 'session-lead-001' },
+      { ...identity, leadSessionId: 'other-lead' },
+      { ...identity, incarnationId: 'other-run' },
+    ]) {
+      await expect(reader.getMemberTranscriptPage(config.name, 'agent-worker', request)).rejects.toThrow()
+    }
+    await expect(reader.getMemberTranscriptPage(config.name, 'Worker Agent', identity)).rejects.toThrow()
+    expect(lookups).toEqual([])
+  })
+
   it('uses the session index locator and bounded entry ranges for a configured session', async () => {
     await writeTeamConfig('indexed-team', makeTeamConfig({ name: 'indexed-team' }))
     const transcriptEntries = [{
@@ -4822,6 +5135,59 @@ describe('Teams API', () => {
     expect(body.snapshots.at(-1)?.team.name).toBe('api-archive')
   })
 
+  it.each([
+    ['live', 2, 1, 200], ['live', 20, 1, 200], ['live', 1000, 1, 200],
+    ['live', 3001, 1, 200], ['live', 5000, 1, 200],
+    ['archived', -20, 1, 200], ['archived', 20, 1, 200],
+    ['only A', 20, 1, 200], ['no prior archive', 20, 1, 200],
+    // The disk run arrived before its TeamCreate. The visible card still
+    // belongs to A (or B), even when its delayed receipt spans the new run.
+    ['only A', 2000, 1, 404], ['no prior archive', 2000, 1, 404],
+    ['only A', 2000, 2000, 404], ['no prior archive', 2000, 2500, 404],
+  ] as const)('GET skewed TeamCreate (%s, disk %i ms, receipt %i ms)', async (state, offset, delay, expected) => {
+    const sessionId = crypto.randomUUID()
+    const teamName = 'reused-team'
+    const at = state === 'only A' ? 100_000 : 102_000
+    const timestamp = (time: number) => new Date(time).toISOString()
+    const history = [
+      transcriptToolUse('current', 'TeamCreate', { team_name: teamName }, timestamp(at)),
+      transcriptToolResult('current', { team_name: teamName }, timestamp(at + delay)),
+    ]
+    if (state !== 'only A') history.unshift(
+      transcriptToolUse('a', 'TeamCreate', { team_name: teamName }, timestamp(100_000)),
+      transcriptToolResult('a', { team_name: teamName }, timestamp(100_001)),
+    )
+    if (state === 'archived') history.push(
+      transcriptToolUse('task', 'TaskCreate', { subject: 'B' }, timestamp(at + 50)),
+      transcriptToolResult('task', { task: { id: '1', subject: 'B' } }, timestamp(at + 51)),
+    )
+    await writeTranscriptFile('-tmp-project', sessionId, history.map(entry => ({
+      uuid: entry.id, timestamp: entry.timestamp, toolUseResult: entry.toolUseResult,
+      message: { role: entry.type === 'tool_use' ? 'assistant' : 'user', content: entry.content },
+    })))
+    const save = async (createdAt: number) => {
+      await writeTeamConfig(teamName, makeTeamConfig({ name: teamName, leadSessionId: sessionId, createdAt }))
+      return service.getWorkbench(teamName)
+    }
+    const prior = state === 'live' || state === 'archived'
+    if (prior) await save(100_000)
+    const current = await save(at + offset)
+    if (state === 'archived') {
+      await fs.rm(path.join(tmpDir, 'teams', teamName), { recursive: true })
+      await service.markWorkbenchArchiveDeleted(teamName, sessionId, current.team.incarnationId)
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await fetch(`${baseUrl}/api/teams/session/${sessionId}/workbench?teamName=${teamName}&at=${at}`)
+      expect(response.status).toBe(expected)
+      if (expected === 200) expect(await response.json()).toMatchObject({
+        incarnationId: current.team.incarnationId, source: state === 'archived' ? 'archive' : 'live',
+      })
+    }
+    const archivePath = path.join(tmpDir, 'echoflow-code', 'agent-teams',
+      crypto.createHash('sha256').update(sessionId).digest('hex') + '.json')
+    expect(JSON.parse(await fs.readFile(archivePath, 'utf8')).teams).toHaveLength(prior ? 2 : 1)
+  })
+
   it('GET session workbench resolves the Team incarnation active at an Agent launch', async () => {
     const teamName = 'api-recreated-team'
     const sessionId = 'api-recreated-session'
@@ -4854,6 +5220,41 @@ describe('Teams API', () => {
       source: 'archive',
     })
     expect(oldSnapshot.team.incarnationId).not.toBe(newSnapshot.team.incarnationId)
+  })
+
+  it('GET pins a member execution to its roster or archive before resolving files', async () => {
+    const leadSessionId = 'session-lead-001'
+    const config = makeTeamConfig({ leadSessionId })
+    await writeTeamConfig(config.name, config)
+    const snapshot = await service.getWorkbench(config.name)
+    for (const id of ['session-worker-001', 'session-worker-002', leadSessionId]) {
+      await writeTranscriptFile('-tmp-project', id, [{
+        type: 'assistant', uuid: id, timestamp: '2026-08-08T00:00:00.000Z',
+        teamName: config.name, agentName: 'Worker Agent', message: { role: 'assistant', content: id },
+      }])
+    }
+    config.members[1]!.sessionId = 'session-worker-002'
+    await writeTeamConfig(config.name, config)
+    const url = new URL('/api/teams/test-team/members/agent-worker/transcript', baseUrl)
+    url.searchParams.set('leadSessionId', leadSessionId)
+    url.searchParams.set('incarnationId', snapshot.team.incarnationId!)
+    for (const incremental of ['true', 'false']) {
+      url.searchParams.set('incremental', incremental)
+      for (const id of ['session-worker-001', 'session-worker-002']) {
+        url.searchParams.set('memberSessionId', id)
+        const response = await fetch(url)
+        expect(response.status).toBe(200)
+        const body = await response.json() as { memberSessionId: string; messages: { id: string }[] }
+        expect(body.memberSessionId).toBe(id)
+        expect(body.messages.map(row => row.id)).toEqual([id])
+      }
+      url.searchParams.set('memberSessionId', leadSessionId)
+      expect((await fetch(url)).status).toBe(404)
+    }
+    // A missing historical file must never fall back to B by display name.
+    await fs.unlink(path.join(tmpDir, 'projects', '-tmp-project', 'session-worker-001.jsonl'))
+    url.searchParams.set('memberSessionId', 'session-worker-001')
+    expect((await fetch(url)).status).toBe(404)
   })
 
   it('GET archived member transcript should use the lead session archive identity', async () => {

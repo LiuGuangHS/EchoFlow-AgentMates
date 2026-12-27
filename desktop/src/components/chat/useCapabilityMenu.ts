@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { agentsApi, type AgentDefinition } from '@/api/agents'
 import { computerUseApi, type ComputerUseStatus } from '@/api/computerUse'
 import { connectorsApi } from '@/api/connectors'
@@ -19,12 +19,30 @@ import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import type { NormalizedSkill } from '@/types/market'
 import type { WorkflowDefinition } from '@/types/workflow'
 import type { AgentProfile } from '@/types/session'
+import type { MentionComposerHandle } from './MentionComposer'
 import {
   buildCapabilitySections,
   type CapabilityAction,
   type CapabilityMenuItem,
   type CapabilityMenuSection,
 } from './capabilityMenuModel'
+
+// The editor syncs its document when the menu closes. Restore the selection
+// in that commit so a later frame cannot steal focus from a reopened menu.
+export function useComposerToolFocus(open: boolean, editor: RefObject<MentionComposerHandle | null>) {
+  const pendingCursor = useRef<number | null>(null)
+  useEffect(() => {
+    if (open || pendingCursor.current === null) return
+    const offset = pendingCursor.current
+    pendingCursor.current = null
+    editor.current?.focus()
+    editor.current?.setSelectionOffsets(offset)
+  }, [open, editor])
+
+  return (offset: number) => {
+    pendingCursor.current = offset
+  }
+}
 
 /**
  * Data and action interpretation for the composer's capability menu, shared by

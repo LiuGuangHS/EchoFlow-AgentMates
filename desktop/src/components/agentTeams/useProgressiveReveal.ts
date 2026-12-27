@@ -19,13 +19,13 @@ const REVEAL_PREFETCH_MARGIN = '0px 0px 480px 0px'
  * `resetKey` starts over from the first page when the list changes meaning
  * (another filter, another member), not when it merely grows.
  */
-export function useProgressiveReveal(total: number, resetKey: string) {
-  const [revealed, setRevealed] = useState({ key: resetKey, limit: REVEAL_PAGE_SIZE })
+export function useProgressiveReveal(total: number, resetKey: string, enabled = true, initialLimit = REVEAL_PAGE_SIZE) {
+  const [revealed, setRevealed] = useState({ key: resetKey, limit: initialLimit })
   // Reset during render rather than only reading a default, so returning to a
   // list seen earlier also starts from its first page.
   if (revealed.key !== resetKey) setRevealed({ key: resetKey, limit: REVEAL_PAGE_SIZE })
   const limit = revealed.key === resetKey ? revealed.limit : REVEAL_PAGE_SIZE
-  const hasMore = total > limit
+  const hasMore = enabled && total > limit
   const scrollRootRef = useRef<HTMLDivElement | null>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
   /**
@@ -61,7 +61,10 @@ export function useProgressiveReveal(total: number, resetKey: string) {
       { root: scrollRootRef.current, rootMargin: REVEAL_PREFETCH_MARGIN },
     )
     observer.observe(sentinel)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      observer.takeRecords()
+    }
     // Re-observing after each page is what keeps a tall pane filling: an
     // observer only reports changes, so a sentinel still in range after one
     // page would otherwise never ask for the next.

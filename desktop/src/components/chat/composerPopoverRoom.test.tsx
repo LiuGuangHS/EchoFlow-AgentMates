@@ -1,5 +1,5 @@
 import type { ReactElement } from 'react'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 
@@ -36,7 +36,7 @@ beforeEach(() => {
   vi.mocked(sessionCollaborationApi.list).mockResolvedValue({ sessions: [] })
   HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect(this: HTMLElement) {
     const box = this.dataset.testid === 'page'
-      ? { top: PAGE_TOP, bottom: 751 }
+      ? { top: PAGE_TOP, bottom: 751, right: Number(this.dataset.width) }
       : this.parentElement?.dataset.testid === 'composer'
         ? { top: 0, bottom: POPOVER_BOTTOM }
         : {}
@@ -85,9 +85,9 @@ const sections: CapabilityMenuSection[] = [{
 }]
 
 /** Renders a popover the way both composers do: inside the card, inside a page that clips. */
-function renderInComposer(popover: ReactElement) {
+function renderInComposer(popover: ReactElement, width = 1188) {
   render(
-    <div data-testid="page" style={{ overflowY: 'hidden' }}>
+    <div data-testid="page" data-width={width} style={{ overflowY: 'hidden' }}>
       <div data-testid="composer">{popover}</div>
     </div>,
   )
@@ -95,6 +95,16 @@ function renderInComposer(popover: ReactElement) {
 }
 
 describe('composer popovers above a centred composer', () => {
+  it('keeps the search panel inside a split chat even in a wide window', () => {
+    const panel = renderInComposer(
+      <ComposerCapabilityMenu id="capabilities" sections={sections} onAction={vi.fn()} onClose={vi.fn()} />,
+      400,
+    )
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'notes' } })
+    expect(panel.style.maxWidth).toBe('392px')
+    expect(panel.style.maxHeight).toBe(`${ROOM}px`)
+  })
+
   const surfaces: Array<{ name: string; render: () => HTMLElement }> = [
     {
       name: 'slash command menu',

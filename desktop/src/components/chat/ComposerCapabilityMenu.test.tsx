@@ -327,6 +327,17 @@ it('keeps the root a list of names and leaves descriptions to the categories', (
   expect(screen.getByText('Build slides')).toBeInTheDocument()
 })
 
+it('steps back from a focused child control before closing the tools panel', () => {
+  const { onClose } = renderMenu()
+  fireEvent.keyDown(searchInput(), { key: 'ArrowRight' })
+  const button = within(screen.getByTestId('capability-flyout')).getAllByRole('button')[0]!
+  button.focus()
+  fireEvent.keyDown(button, { key: 'Escape' })
+  expect(screen.queryByTestId('capability-flyout')).not.toBeInTheDocument()
+  expect(searchInput()).toHaveFocus()
+  expect(onClose).not.toHaveBeenCalled()
+})
+
 it('finds project files through the same search and preserves their structured path', async () => {
   vi.mocked(filesystemApi.search).mockResolvedValue({ currentPath: '/work', parentPath: '/', entries: [{ name: 'README.md', path: '/work/README.md', isDirectory: false }] })
   const onSelectFile = vi.fn()

@@ -22,7 +22,7 @@ type Props = {
   referencesError?: string | boolean | null
   onSelectFile?: (mention: NewComposerMention) => void
   onAction(action: CapabilityAction): void
-  onClose(): void
+  onClose(reason?: 'escape'): void
   /**
    * `popover` floats above the composer's + button; a category opens its
    * sub-list in a second panel beside it, like a desktop menu. `sheet` lays the
@@ -100,11 +100,9 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   const [highlight, setHighlight] = useState(-1)
   const [rootHighlight, setRootHighlight] = useState(0)
   const [referenceOptionId, setReferenceOptionId] = useState<string>()
-  // Too little room to the right of the popover for a second panel: open
-  // categories in place, as the sheet does.
-  const [narrow, setNarrow] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const [roomRef, roomAbove] = useRoomAbove<HTMLDivElement>()
+  const searchRef = useRef<HTMLInputElement>(null)
+  const [roomRef, roomAbove, , roomRight] = useRoomAbove<HTMLDivElement>()
   const setContainerRef = useCallback((node: HTMLDivElement | null) => {
     containerRef.current = node
     roomRef(node)
@@ -112,13 +110,8 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   const flyoutRef = useRef<HTMLDivElement>(null)
   const [flyoutTop, setFlyoutTop] = useState(0)
   const referenceRef = useRef<ComposerReferenceMenuHandle>(null)
-  useLayoutEffect(() => {
-    if (sheet) return
-    const left = containerRef.current?.getBoundingClientRect().left ?? 0
-    const view = containerRef.current?.ownerDocument.defaultView
-    if (view) setNarrow(left + ROOT_WIDTH + PANEL_GAP + FLYOUT_WIDTH > view.innerWidth)
-  }, [sheet])
-  const inPlace = sheet || narrow
+  // A narrow chat column uses the same single-panel navigation as the sheet.
+  const inPlace = sheet || (roomRight !== undefined && roomRight < ROOT_WIDTH + PANEL_GAP + FLYOUT_WIDTH)
 
   const rootItems = useMemo(() => sections.flatMap(section => section.items), [sections])
   const searchOnly = useMemo(() => sections.flatMap(section => section.searchOnly ?? []), [sections])
@@ -200,14 +193,22 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   const scrollToOption = (optionId: string) => {
     containerRef.current?.ownerDocument.getElementById(optionId)?.scrollIntoView?.({ block: 'nearest' })
   }
+  const handleEscape = (event: React.KeyboardEvent) => {
+    if (event.key !== 'Escape') return
+    // Keep composition cancellation local to the IME, including on the sheet.
+    event.stopPropagation()
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    event.preventDefault()
+    if (path.length) {
+      goBack()
+      if (!sheet) searchRef.current?.focus({ preventScroll: true })
+    } else {
+      onClose('escape')
+    }
+  }
   const handleKeyDown = (event: React.KeyboardEvent) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      event.stopPropagation()
-      if (path.length) goBack()
-      else onClose()
-    } else if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && !query && path.length) {
+    if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && !query && path.length) {
       event.preventDefault()
       goBack()
     } else if (showReferences) {
@@ -321,7 +322,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     })}
   </div>
 
-  const referenceMenu = <ComposerReferenceMenu key={path.join('/')} ref={referenceRef} id={referencesId} cwd={cwd} filter={query} embedded browseReferences={browseReferences && !searching} references={references} actions={actions}
+  const referenceMenu = <ComposerReferenceMenu key={path.join('/')} ref={referenceRef} id={referencesId} cwd={cwd} filter={query} embedded touch={sheet} browseReferences={browseReferences && !searching} references={references} actions={actions}
     referencesLoading={referencesLoading} referencesError={referencesError} onSelect={selectMention} onActiveChange={setReferenceOptionId} />
 
   let offset = 0
@@ -342,9 +343,9 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   </div>
 
   const searchRow = <div className={`flex shrink-0 items-center gap-2 border-b border-[var(--color-border)] px-3 ${sheet ? 'h-12' : 'h-10'}`}>
-    {inPlace && drillParent ? <IconButton icon={<ChevronLeft size={14} strokeWidth={1.75} />} label={t('chat.capabilities.back')} size="xs" tone="muted" onClick={goBack} /> : null}
+    {inPlace && drillParent ? <IconButton icon={<ChevronLeft size={14} strokeWidth={1.75} />} label={t('chat.capabilities.back')} size={sheet ? '2xl' : 'xs'} tone="muted" onClick={goBack} /> : null}
     <Search aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
-    <input autoFocus={!sheet} value={query}
+    <input ref={searchRef} autoFocus={!sheet} value={query}
       onChange={event => {
         setQuery(event.target.value)
         setRootHighlight(0)
@@ -359,7 +360,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   </div>
 
   if (inPlace) {
-    return <div ref={sheet ? containerRef : setContainerRef} style={sheet ? undefined : { maxHeight: roomAbove }} className={sheet
+    return <div id={sheet ? undefined : id} onKeyDown={handleEscape} ref={sheet ? containerRef : setContainerRef} style={sheet ? undefined : { maxHeight: roomAbove, maxWidth: roomRight }} className={sheet
       ? 'flex min-w-0 flex-col'
       : `absolute bottom-full left-0 z-[var(--z-dropdown)] mb-2 flex flex-col ${PANEL} ${showReferences ? 'w-[min(480px,calc(100vw-32px))]' : 'w-[min(288px,calc(100vw-32px))]'}`} onMouseDown={sheet ? undefined : event => event.preventDefault()}>
       {searchRow}
@@ -367,7 +368,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     </div>
   }
 
-  return <div ref={setContainerRef} className="absolute bottom-full left-0 z-[var(--z-dropdown)] mb-2" onMouseDown={event => event.preventDefault()}>
+  return <div id={id} onKeyDown={handleEscape} ref={setContainerRef} className="absolute bottom-full left-0 z-[var(--z-dropdown)] mb-2" onMouseDown={event => event.preventDefault()}>
     <div className={`flex flex-col ${PANEL} ${searching ? 'w-[min(480px,calc(100vw-32px))]' : ''}`} style={{ maxHeight: roomAbove, width: searching ? undefined : ROOT_WIDTH }}>
       {searchRow}
       {searching ? referenceMenu : rootList}

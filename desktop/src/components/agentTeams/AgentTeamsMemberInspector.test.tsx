@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { AgentTeamsMemberInspector } from '@/components/agentTeams/AgentTeamsMemberInspector'
 import { FindInPageModal } from '@/components/search/FindInPageModal'
@@ -282,6 +282,42 @@ describe('AgentTeamsMemberInspector', () => {
     expect(screen.getByTestId('agent-teams-member-message-assignment')).toBeTruthy()
   })
 
+  it('shows only unfinished dependencies present in the selected frame', () => {
+    const frame = snapshot('2026-08-08T07:00:00.000Z', 'pending')
+    frame.tasks = [
+      { ...task('pending'), id: '10', blockedBy: ['5'] },
+      { ...task('pending'), id: '3', blockedBy: ['99', '1', '2'] },
+      { ...task('completed'), id: '1', owner: 'reviewer' },
+      { ...task('in_progress'), id: '2', owner: 'reviewer' },
+      { ...task('pending'), id: '5', owner: 'reviewer' },
+    ]
+    renderInspector({ snapshots: [frame] })
+    expect(screen.getByText('Idle · waiting for #2')).toBeTruthy()
+    const row = screen.getByTestId('agent-teams-member-task-3')
+    expect(row.textContent).toContain('Depends on #2')
+    expect(row.textContent).not.toContain('#99')
+  })
+
+  it('follows the latest running task and restores the earlier one during replay', () => {
+    const before = snapshot('2026-08-08T07:00:00.000Z', 'in_progress')
+    before.tasks = [{ ...task('in_progress'), id: '1', owner: 'reviewer' }]
+    const after = snapshot('2026-08-08T07:05:00.000Z', 'in_progress')
+    after.tasks = [{ ...task('in_progress'), id: '2', owner: 'reviewer' }, ...before.tasks]
+    const snapshots = [before, after]
+    const inspector = (selectedIndex: number) => (
+      <AgentTeamsMemberInspector
+        snapshots={snapshots} selectedIndex={selectedIndex} snapshot={snapshots[selectedIndex]!}
+        member={reviewer} isLead={false} leadIsStreaming={false}
+        onBack={vi.fn()} onClose={vi.fn()} onOpenExecution={vi.fn()}
+      />
+    )
+    const { rerender } = render(inspector(1))
+    expect(screen.getByText('Executing #2')).toBeTruthy()
+    rerender(inspector(0))
+    expect(screen.getByText('Executing #1')).toBeTruthy()
+    expect(screen.queryByTestId('agent-teams-member-task-2')).toBeNull()
+  })
+
   it('groups what a member is doing, will do next and has done, and says where a stopped member stopped', () => {
     const memberTask = (id: string, status: TeamWorkbenchTask['status'], blockedBy: string[] = []): TeamWorkbenchTask => ({
       id, subject: `Task ${id}`, description: '', owner: 'builder', status, blocks: [], blockedBy, taskListId: 'team-a',
@@ -370,14 +406,30 @@ describe('AgentTeamsMemberInspector', () => {
     expect(protocol.textContent).not.toContain('idle_notification')
   })
 
+  it('gives both inspector navigation buttons 44px touch targets on H5', () => {
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    onTestFinished(() => document.documentElement.removeAttribute('data-touch-h5'))
+    renderInspector()
+
+    const back = screen.getByRole('button', { name: 'Back to communication' })
+    const close = screen.getByRole('button', { name: 'Close communication panel' })
+    expect(back.className).toContain('min-h-11 min-w-11')
+    expect(close.className).toContain('h-11 w-11')
+  })
+
   it('calls back for the feed, close control, and explicit execution handoff', () => {
     const onBack = vi.fn()
     const onClose = vi.fn()
     const onOpenExecution = vi.fn()
     renderInspector({ onBack, onClose, onOpenExecution })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Back to communication' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Close communication panel' }))
+    const back = screen.getByRole('button', { name: 'Back to communication' })
+    const close = screen.getByRole('button', { name: 'Close communication panel' })
+    expect(back.className).not.toContain('min-h-11')
+    expect(back.classList.contains('h-6')).toBe(true)
+    expect(close.className).toContain('h-7 w-7')
+    fireEvent.click(back)
+    fireEvent.click(close)
     fireEvent.click(screen.getByRole('button', { name: 'View builder execution' }))
 
     expect(onBack).toHaveBeenCalledTimes(1)

@@ -29,6 +29,7 @@ AgentMates doesn't just reply with a paragraph. Several kinds of card appear alo
 
 - **Tool cards** — reading files, searching, running commands. Consecutive operations of the same kind collapse into one line, like "Read 6 files" or "edited 3 files"; expand it to see the details. Skim them normally, open them when something goes wrong.
 - **Thinking blocks** — the reasoning before it acts, labelled **Thinking** while it runs and **Thought** once done. Collapsed by default.
+- **Parallel agents** — when the agents in a group have different statuses, the collapsed header shows counts such as “1 failed · 1 running”. Expand the group to see each task and result.
 - **File edits** — shown as an inline diff right in the conversation, so you don't have to look anywhere else.
 - **AgentMates needs your input** — when it's genuinely unsure it asks, with buttons for the likely answers plus a free-text box.
 - **Images** — a local image a reply references with Markdown image syntax is shown right in the conversation, and it doesn't have to be inside the project: an absolute path, one starting with `~/`, a Windows `C:\...` path or a `file:///...` URL all work (for images under your home directory or the temporary directories). Pictures AgentMates looked at with a tool such as Read also appear as thumbnails under that tool call, without expanding it. Click any of them to zoom and drag; in the desktop app the viewer has **Open in system app** at the bottom right, which opens the original file. When you use the app from a browser (H5), pictures referenced by path don't load yet; the thumbnails of pictures AgentMates read with a tool are not affected.
@@ -44,6 +45,8 @@ In the default permission mode, AgentMates stops and asks before editing a file 
 - **Deny** — don't run it. AgentMates gets the refusal and tries another approach.
 
 When in doubt, pick **Allow** — being asked a few extra times costs nothing. If you can't tell what it's about to do, click **Show full input** to see the raw arguments.
+
+If image processing fails, the question card keeps your answer and attachments so you can check them and submit again. If the approval outcome is unknown, wait for the session to sync. On touch screens, the approval bar prioritizes other requests you can act on.
 
 ### The five permission modes
 

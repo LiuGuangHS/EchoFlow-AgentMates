@@ -103,6 +103,11 @@ export async function handleTeamsApi(
     ) {
       const agentId = decodeURIComponent(segments[4])
       const url = new URL(req.url)
+      const identity = {
+        leadSessionId: url.searchParams.get('leadSessionId') || undefined,
+        incarnationId: url.searchParams.get('incarnationId') || undefined,
+        memberSessionId: url.searchParams.get('memberSessionId') || undefined,
+      }
       if (url.searchParams.get('incremental') === 'true') {
         const rawAfterOrdinal = url.searchParams.get('afterOrdinal')
         const parsedAfterOrdinal = rawAfterOrdinal === null
@@ -112,23 +117,22 @@ export async function handleTeamsApi(
           incremental: true,
           olderCursor: url.searchParams.get('olderCursor') || undefined,
           signal: req.signal,
-          leadSessionId: url.searchParams.get('leadSessionId') || undefined,
-          incarnationId: url.searchParams.get('incarnationId') || undefined,
+          ...identity,
           signature: url.searchParams.get('signature') || undefined,
           cursor: url.searchParams.get('cursor') || undefined,
           afterOrdinal: parsedAfterOrdinal !== undefined && Number.isSafeInteger(parsedAfterOrdinal)
             ? parsedAfterOrdinal
             : undefined,
         })
-        return Response.json(page)
+        return Response.json({ ...page, memberSessionId: identity.memberSessionId })
       }
       const page = await teamService.getMemberTranscriptPage(teamName, agentId, {
         signal: req.signal,
-        leadSessionId: url.searchParams.get('leadSessionId') || undefined,
-        incarnationId: url.searchParams.get('incarnationId') || undefined,
+        ...identity,
       })
-      if (page.page) return Response.json(page)
+      if (page.page) return Response.json({ ...page, memberSessionId: identity.memberSessionId })
       return Response.json({
+        memberSessionId: identity.memberSessionId,
         messages: page.messages,
         ownerAgentIds: page.ownerAgentIds,
         taskNotifications: page.taskNotifications,

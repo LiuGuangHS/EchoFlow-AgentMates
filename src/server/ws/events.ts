@@ -19,6 +19,13 @@ export type PermissionMode =
   | 'dontAsk'
   | 'auto'
 
+export type StopTarget = {
+  sessionId: string
+  /** null explicitly targets a lead with no foreground turn. */
+  turnId: string | null
+  team?: { planId: string; incarnationId: string; parentPlanId?: string }
+}
+
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
@@ -33,6 +40,7 @@ export type ClientMessage =
       denyMessage?: string
       permissionUpdates?: unknown[]
       attachments?: AttachmentRef[]
+      attachmentAttemptId?: string
       // Optional execution-model switch applied together with an approval
       // (currently honored for ExitPlanMode only): same-provider switches are
       // applied in-process via the SDK set_model control request before the
@@ -51,7 +59,7 @@ export type ClientMessage =
   | { type: 'set_antigravity_config'; key: 'model' | 'effort'; value: string; revision: string }
   | { type: 'open_antigravity'; modelId?: string; repository?: { branch?: string; worktree: boolean } }
   | { type: 'open_native_agent'; providerId?: string; modelId?: string; repository?: { branch?: string; worktree: boolean } }
-  | { type: 'stop_generation' }
+  | { type: 'stop_generation'; target?: StopTarget }
   | { type: 'ask_user_question_activity'; requestId: string }
   | { type: 'stop_background_task'; taskId: string }
   | { type: 'ping' }
@@ -104,13 +112,15 @@ export type RuntimeTurnMessage = {
 
 export type ServerMessage =
   | RuntimeTurnMessage
-  | { type: 'connected'; sessionId: string }
+  | { type: 'connected'; sessionId: string; stopTurnId?: string | null }
+  | { type: 'stop_accepted' }
   | { type: 'antigravity_session'; state: 'available' | 'active' | 'resume' | 'failed'; modelId?: string; repositoryLaunch?: boolean; workDir?: string; image?: boolean; localSkills?: boolean; snapshot?: RuntimeSnapshot; canConfigure?: boolean; configStatus?: 'applied' | 'deferred' | 'failed' }
   | { type: 'native_agent_session'; state: 'available' | 'active' | 'resume' | 'failed'; providerId?: string; modelId?: string; workDir?: string; reason?: 'unavailable' | 'provider' | 'binding' | 'startup' | 'history'; repositoryLaunch?: boolean }
   | { type: 'native_delivery'; messageUuid: string; state: 'not_sent' | 'unknown' | 'accepted' | 'consumed' | 'completed' | 'cancelled' | 'error'; recovered?: boolean }
   | {
       type: 'session_state'
       turnState: 'running' | 'idle'
+      stopTurnId?: string | null
       activeBackgroundTaskIds?: string[]
     }
   | {
@@ -137,6 +147,8 @@ export type ServerMessage =
       input: unknown
       description?: string
       displayName?: string
+      /** Present on questions supporting attachment receipts. Null means no confirmed rejection. */
+      rejectedAttachmentAttemptId?: string | null
       /** Server epoch milliseconds; null cancels a previously announced automatic-answer timer. */
       autoAnswerDeadline?: number | null
     }
@@ -170,7 +182,7 @@ export type ServerMessage =
    * the renderer to guess from content.
    */
   | { type: 'thinking'; text: string; complete?: boolean }
-  | { type: 'status'; state: ChatState; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number } }
+  | { type: 'status'; state: ChatState; stopTurnId?: string | null; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number } }
   | (RuntimeConfig & {
       type: typeof RUNTIME_CONFIG_APPLIED_EVENT
       requestedConfig?: RuntimeConfig
@@ -195,7 +207,7 @@ export type ServerMessage =
   // 期间没有任何增量输出，前端据此显示"慢速模式"轻提示而不是裸转圈。
   | { type: 'streaming_fallback'; cause: StreamingFallbackCause }
   // Only a definite rejection makes a submitted decision safe to retry.
-  | { type: 'error'; message: string; code: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain' }
+  | { type: 'error'; message: string; code: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain'; attachmentAttemptId?: string }
   | { type: 'background_task_stop_failed'; taskId: string; message: string }
   | { type: 'system_notification'; subtype: string; message?: string; data?: unknown }
   | { type: 'pong' }

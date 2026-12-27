@@ -37,6 +37,20 @@ it('previews capabilities without tabs or filesystem reads and inserts structure
   expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: 'skill', path: '/skills/design/SKILL.md', modelText: 'Use design' }))
 })
 
+it('leaves reverse Tab and empty results available for keyboard navigation', () => {
+  const ref = createRef<ComposerReferenceMenuHandle>()
+  const onSelect = vi.fn()
+  const view = render(<ComposerReferenceMenu ref={ref} id="files" embedded cwd="/work" references={references} onSelect={onSelect} />)
+  const reverse = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, cancelable: true })
+  act(() => ref.current!.handleKeyDown(reverse))
+  expect(reverse.defaultPrevented).toBe(false)
+  expect(onSelect).not.toHaveBeenCalled()
+  view.rerender(<ComposerReferenceMenu ref={ref} id="files" embedded cwd="/work" references={[]} onSelect={onSelect} />)
+  const tab = new KeyboardEvent('keydown', { key: 'Tab', cancelable: true })
+  act(() => ref.current!.handleKeyDown(tab))
+  expect(tab.defaultPrevented).toBe(false)
+})
+
 it('limits empty previews to three per capability and gives embedded category browsers full access', () => {
   const many = Array.from({ length: 12 }, (_, index) => ({ ...references[1]!, id: String(index), displayName: `Design ${index}` }))
   const action = { key: 'manage', label: 'Manage', onSelect: vi.fn() }

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
+  approvalConnectionReady,
   listPendingPermissions,
   useChatStore,
   type AskUserQuestionDraft,
@@ -148,8 +149,8 @@ function QuestionCard({
   // transcript, and they are what tells a live question from an expired one.
   const sessionChatState = useChatStore((s) =>
     targetSessionId ? s.sessions[targetSessionId]?.chatState : undefined)
-  const sessionConnectionState = useChatStore((s) =>
-    targetSessionId ? s.sessions[targetSessionId]?.connectionState : undefined)
+  const canSendAsMessage = useChatStore((s) => Boolean(targetSessionId && requestSessionId &&
+    approvalConnectionReady(s.sessions[targetSessionId]) && approvalConnectionReady(s.sessions[requestSessionId])))
   const t = useTranslation()
   const questions = useMemo(() => parseInput(input), [input])
   const inputObject = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
@@ -296,10 +297,6 @@ function QuestionCard({
     sessionChatState === 'tool_executing' ||
     sessionChatState === 'compacting' ||
     sessionChatState === 'permission_pending'
-  // Delivering an expired answer means sending a message, which needs a connected
-  // session. While reconnecting, the permission snapshot may not have arrived yet,
-  // so stay neutral rather than declaring the question dead.
-  const canSendAsMessage = Boolean(targetSessionId) && sessionConnectionState === 'connected'
   /**
    * The question outlived its live permission request: whoever was waiting for it
    * is gone (renderer was away, CLI reclaimed, turn interrupted) or the user has
@@ -318,8 +315,9 @@ function QuestionCard({
     if (!targetSessionId || lifetime.aborted) return false
     const store = useChatStore.getState()
     const session = store.sessions[targetSessionId]
-    if (session?.connectionState !== 'connected' ||
-      listPendingPermissions(store.sessions[requestSessionId ?? targetSessionId]).some(item => item.toolUseId === toolUseId)) return false
+    const owner = store.sessions[requestSessionId ?? targetSessionId]
+    if (!session || !approvalConnectionReady(session) || !approvalConnectionReady(owner) ||
+      listPendingPermissions(owner).some(item => item.toolUseId === toolUseId)) return false
     if (!checkUserMessageBudget(userMessageFrame(content, upload.attachments))) return false
     if (session.chatState !== 'idle') {
       store.queueUserMessage(targetSessionId, { content, displayContent, ...upload })
@@ -676,6 +674,9 @@ function QuestionCard({
         </div>
       )}
 
+      {!submitted && pendingRequest?.approvalError && (
+        <p role="alert" className="px-3.5 pt-2 text-sm text-[var(--color-error)]">{t(pendingRequest.approvalError)}</p>
+      )}
       {/* Action bar. Wraps rather than overflows: the buttons plus a translated
           label (kr/jp run long) can outgrow a narrow side-by-side pane. Next is
           pushed to the end of the row and wraps alone onto a second line when
