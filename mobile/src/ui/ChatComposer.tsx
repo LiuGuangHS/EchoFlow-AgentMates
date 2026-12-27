@@ -438,6 +438,7 @@ export function ChatComposer({
   const scope = JSON.stringify([sessionId, workDir, providerId, runtime?.modelId, hasRuntime, lean, runtimeCommands !== undefined])
   const catalogScope = JSON.stringify([scope, catalogEpoch])
   const currentTool = tool?.client === client && tool?.scope === scope && tool.draft === draft && !disabled ? tool : undefined
+  if (tool?.kind === 'optimize' && !currentTool) setTool(undefined)
   const canUndo = !!undo && undo.tool.client === client && undo.tool.scope === scope && undo.result === draft
   const showCandidates = !voice.live && !bringOpen && !currentTool && !disabled && !!trigger
   const needsCatalog = !disabled && (bringOpen || showCandidates)

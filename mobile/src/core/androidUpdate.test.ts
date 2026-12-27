@@ -298,6 +298,40 @@ describe('Android APK delivery', () => {
     }
   })
 
+  test('a relay APK conflict waits for manual recheck before downloading the replacement', async () => {
+    const calls: string[] = []
+    let latest = apk
+    const phone = fixture(async url => {
+      calls.push(url)
+      if (url === androidManifestUrl) throw new Error('offline')
+      if (url === relayUrl) return Response.json(latest)
+      if (url === relayUrl + '/apk?tag=' + apk.tag + '&sha256=' + apk.sha256) {
+        latest = newer
+        return Response.json({ error: 'ANDROID_UPDATE_CHANGED' }, { status: 409 })
+      }
+      return new Response(bytes.slice(0, newer.size))
+    })
+    phone.seed(name(apk), bytes.slice(0, 3))
+    await phone.updater.focus(relay)
+    await phone.updater.download()
+    expect(phone.state()).toMatchObject({ phase: 'failed', issue: 'mismatch' })
+    expect(phone.files.get(name(apk))?.data).toEqual(bytes.slice(0, 3))
+    const before = calls.length
+    await phone.updater.networkChanged()
+    phone.updater.pause()
+    await phone.updater.resume()
+    await phone.updater.download()
+    expect(calls).toHaveLength(before)
+    expect(phone.writes).toEqual([])
+    await phone.updater.checkOnce()
+    expect(phone.state()).toMatchObject({ phase: 'available', apk: newer, bytes: 0 })
+    expect(phone.writes).toEqual([])
+    await phone.updater.download()
+    expect(phone.state()).toMatchObject({ phase: 'ready', apk: newer })
+    expect(phone.writes).toEqual([0])
+    expect(phone.launches).toEqual([])
+  })
+
   test('a restart restores the partial file and a full cache is always reverified', async () => {
     let requests = 0
     const f = fixture(async (url, init) => {

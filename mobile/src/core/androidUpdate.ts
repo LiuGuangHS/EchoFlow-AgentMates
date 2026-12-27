@@ -107,6 +107,7 @@ export class AndroidUpdater {
     if (!this.paused) return
     this.paused = false
     this.requests.focus()
+    if (this.state.issue === 'mismatch') return
     const interrupted = this.interrupted
     await this.checkOnce()
     if (interrupted && this.interrupted === interrupted && this.state.phase === 'available' &&

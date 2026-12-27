@@ -62,6 +62,7 @@ async function stream(
     if (controller.signal.aborted) throw new UpdateError('network')
     if (relay) {
       if (response.redirected || (response.url && response.url !== url)) throw new UpdateError('mismatch')
+      if (response.status === 409 && path !== relayPath) throw new UpdateError('mismatch')
       if (response.status === 404 || response.status === 501) throw new UpdateError('desktop')
     } else if (response.url) {
       const final = new URL(response.url)
