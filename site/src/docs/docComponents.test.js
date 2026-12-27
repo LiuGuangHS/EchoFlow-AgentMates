@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { parse } from 'postcss'
 import { createServer } from 'vite'
+
+test('long English shortcuts can use the full desktop sidebar without squeezing the drawer', async () => {
+  const styles = parse(await readFile(new URL('./doc-wandor.css', import.meta.url), 'utf8'))
+  const columns = new Map()
+  styles.walkRules(rule => {
+    rule.walkDecls('grid-template-columns', declaration => columns.set(rule.selector, declaration.value))
+  })
+  assert.equal(columns.get('.docs-site .doc-nav__shortcuts'), 'repeat(2, minmax(0, 1fr))')
+  assert.equal(columns.get('.doc-layout > .doc-nav:lang(en) .doc-nav__shortcuts'), 'minmax(0, 1fr)')
+})
 
 test('document cards use SPA navigation only for internal routes', async t => {
   const vite = await createServer({

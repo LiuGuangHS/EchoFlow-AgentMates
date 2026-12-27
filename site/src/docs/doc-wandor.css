@@ -93,6 +93,10 @@
   border-bottom: 1px solid var(--ui-line);
 }
 
+.doc-layout > .doc-nav:lang(en) .doc-nav__shortcuts {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .docs-site .doc-nav__groups {
   display: flex;
   flex-direction: column;
