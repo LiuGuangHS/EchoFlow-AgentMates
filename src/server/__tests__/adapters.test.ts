@@ -324,6 +324,152 @@ describe('Adapters API', () => {
     } finally { start.mockRestore() }
   })
 
+  describe('WhatsApp staging lifetime', () => {
+    const root = () => path.join(tmpDir, 'whatsapp-auth')
+    const target = () => path.join(root(), 'default')
+    const stages = new Map<string, string>()
+
+    function post(action: string, sessionKey?: string) {
+      const { req, url, segments } = makeRequest('POST', '/api/adapters/whatsapp/' + action, { sessionKey })
+      return handleAdaptersApi(req, url, segments)
+    }
+
+    function success(sessionKey: string) {
+      return { connected: true as const, accountJid: sessionKey, authDir: stages.get(sessionKey)!, message: 'ok' }
+    }
+
+    async function startFixture({ authDir }: { authDir: string }) {
+      const sessionKey = 'fixture-' + stages.size
+      stages.set(sessionKey, authDir)
+      await fs.mkdir(authDir, { recursive: true })
+      await fs.writeFile(path.join(authDir, 'creds.json'), sessionKey)
+      return { sessionKey, message: 'waiting' }
+    }
+
+    beforeEach(async () => {
+      stages.clear()
+      await writeRawConfig({ whatsapp: { authDir: target(), defaultWorkDir: 'keep' }, other: { keep: true } })
+      spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementation(startFixture)
+      spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockImplementation(async ({ sessionKey }) => success(sessionKey))
+    })
+
+    afterEach(() => {
+      spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockRestore()
+      spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockRestore()
+    })
+
+    it('expires a delayed success after unbind and preserves the next login', async () => {
+      const polling = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockImplementationOnce(async ({ sessionKey }) => {
+        polling.resolve()
+        await release.promise
+        return success(sessionKey)
+      })
+      expect((await post('login/start')).status).toBe(200)
+      const old = post('login/poll', 'fixture-0')
+      await polling.promise
+      try {
+        expect((await post('unbind')).status).toBe(200)
+        expect((await post('login/start')).status).toBe(200)
+        expect((await post('login/poll', 'fixture-1')).status).toBe(200)
+      } finally {
+        release.resolve()
+        await old
+      }
+      expect(await (await old).json()).toMatchObject({ connected: false, status: 'expired' })
+      expect(await adapterService.getRawConfig()).toMatchObject({
+        whatsapp: { accountJid: 'fixture-1', defaultWorkDir: 'keep' }, other: { keep: true },
+      })
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-1')
+      expect(await fs.readdir(root())).toEqual(['default'])
+    })
+
+    it('keeps the staging directory while the first poll finishes', async () => {
+      const polling = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const poll = spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr')
+        .mockImplementationOnce(async ({ sessionKey }) => {
+          polling.resolve()
+          await release.promise
+          return success(sessionKey)
+        })
+        .mockResolvedValueOnce({ connected: false, status: 'expired', message: 'consumed' })
+      await post('login/start')
+      const first = post('login/poll', 'fixture-0')
+      await polling.promise
+      try {
+        const other = await post('login/poll', 'fixture-0')
+        expect(await other.json()).toMatchObject({ connected: false, status: 'waiting' })
+        expect(poll).toHaveBeenCalledTimes(1)
+      } finally {
+        release.resolve()
+        await first
+      }
+      expect((await first).status).toBe(200)
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-0')
+    })
+
+    it('revokes a start before its QR is ready even when unbind fails', async () => {
+      const starting = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementationOnce(async options => {
+        const result = await startFixture(options)
+        starting.resolve()
+        await release.promise
+        return result
+      })
+      const save = spyOn(adapterService, 'updateConfig').mockRejectedValueOnce(new Error('fixture failure'))
+      const old = post('login/start')
+      await starting.promise
+      try {
+        expect((await post('unbind')).status).toBe(500)
+      } finally {
+        save.mockRestore()
+        release.resolve()
+        await old
+      }
+      expect((await old).status).toBe(400)
+      expect(await (await post('login/poll', 'fixture-0')).json()).toMatchObject({ status: 'expired' })
+      expect(await fs.readdir(root())).toEqual([])
+      expect((await post('login/start')).status).toBe(200)
+      expect((await post('login/poll', 'fixture-1')).status).toBe(200)
+      expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe('fixture-1')
+    })
+
+    it('finishes activation before unbinding and admits a new login after cleanup', async () => {
+      // Unbind switches the target from a custom managed directory to the default.
+      await writeRawConfig({ whatsapp: { authDir: path.join(root(), 'previous') } })
+      const saving = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const update = adapterService.updateConfig.bind(adapterService)
+      const save = spyOn(adapterService, 'updateConfig').mockImplementationOnce(async patch => {
+        saving.resolve()
+        await release.promise
+        await update(patch)
+      })
+      try {
+        await post('login/start')
+        const activation = post('login/poll', 'fixture-0')
+        await saving.promise
+        const unbind = post('unbind')
+        const next = post('login/start')
+        release.resolve()
+        expect((await activation).status).toBe(200)
+        expect((await unbind).status).toBe(200)
+        expect((await next).status).toBe(200)
+        expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBeUndefined()
+        expect(await fs.readdir(root())).toEqual([path.basename(stages.get('fixture-1')!)])
+        const bound = await post('login/poll', 'fixture-1')
+        expect(bound.status).toBe(200)
+        expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-1')
+      } finally {
+        release.resolve()
+        save.mockRestore()
+      }
+    })
+  })
+
   it('rolls back activation at the explicit WhatsApp target if config persistence fails', async () => {
     const target = path.join(tmpDir, 'whatsapp-auth', 'fixture')
     await fs.mkdir(target, { recursive: true })

@@ -2,7 +2,7 @@ import { describe, it, expect } from 'bun:test'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
-import { pollWhatsAppLoginWithQr, startWhatsAppLoginWithQr } from '../protocol.js'
+import { logoutWhatsAppAuth, pollWhatsAppLoginWithQr, startWhatsAppLoginWithQr } from '../protocol.js'
 import type { WhatsAppSocket } from '../session.js'
 
 type ConnectionUpdate = {
@@ -60,6 +60,41 @@ function makeTempAuthDir(): string {
 const restartError = (statusCode: number) => ({ output: { statusCode } })
 
 describe('whatsapp login protocol', () => {
+  it('closes a delayed replacement socket after its temporary login is retired', async () => {
+    const authDir = makeTempAuthDir()
+    const first = makeFakeSocket()
+    const replacement = makeFakeSocket()
+    let closed = 0
+    replacement.sock.end = () => { closed += 1 }
+    const connecting = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<WhatsAppSocket>()
+    let initial = true
+    try {
+      const start = await startWhatsAppLoginWithQr({
+        authDir,
+        createSocket: async ({ onQr }) => {
+          if (initial) {
+            initial = false
+            onQr?.('fixture')
+            return first.sock
+          }
+          connecting.resolve()
+          return release.promise
+        },
+      })
+      const restart = first.emit({ connection: 'close', lastDisconnect: { error: restartError(515) } })
+      await connecting.promise
+      await logoutWhatsAppAuth(authDir)
+      release.resolve(replacement.sock)
+      await restart
+      expect(closed).toBe(1)
+      expect(await pollWhatsAppLoginWithQr(start)).toMatchObject({ connected: false, status: 'expired' })
+    } finally {
+      release.resolve(replacement.sock)
+      fs.rmSync(authDir, { force: true, recursive: true })
+    }
+  })
+
   it('recreates the socket after post-pairing restart (515) and completes login', async () => {
     const { sockets, createSocket } = makeFakeSocketFactory()
     const authDir = makeTempAuthDir()
