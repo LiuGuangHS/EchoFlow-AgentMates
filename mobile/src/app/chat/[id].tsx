@@ -466,7 +466,7 @@ function ChatSession({
   const uncertain = approval && state.error?.permissionType === 'tool' &&
     state.error.requestId === approval.requestId && state.error.approvalOutcome === 'uncertain'
   const approvalWaiting = uncertain ? '审批结果待确认，请同步会话。'
-    : approval && submission?.requestId === approval.requestId ? '已提交，等待确认。' : undefined
+    : approval && (approval.submitting || submission?.requestId === approval.requestId) ? '已提交，等待确认。' : undefined
   const pendingUser = state.items.some((item) => item.type === 'user' && item.pending)
   const waitingForDecision =
     state.permissions.length > 0 || state.computerUsePermissions.length > 0
@@ -1919,9 +1919,9 @@ function ChatSession({
           if (state.turnActive && dispatch({ type: 'stop_generation' })) withdrawQueued()
         }}
         launching={teamLaunching}
-        onOpenMember={(_team, member) => {
+        onOpenMember={(team, member) => {
           setPanel(null)
-          router.push({ pathname: '/member', params: { host: hostId, id, agent: member.id } })
+          router.push({ pathname: '/member', params: { host: hostId, id, agent: member.id, incarnationId: team.incarnationId } })
         }}
       />
       <MessageMenu

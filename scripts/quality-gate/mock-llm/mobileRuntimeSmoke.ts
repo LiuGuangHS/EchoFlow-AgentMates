@@ -7,6 +7,8 @@ import { startLocalRuntimeTest, type LocalRuntimeConnection } from './mobileScen
 import { loadDashboardSnapshot } from '../../../mobile/src/core/dashboardSync'
 import { openPhone } from '../../../mobile/src/core/localRuntime'
 import { savePhoneModel, type ProviderList } from '../../../mobile/src/core/runtimeCatalog'
+import { createScheduleInput, newScheduleDraft } from '../../../mobile/src/core/scheduleDraft'
+import type { ScheduledTask, TaskRun } from '../../../mobile/src/core/operations'
 import { startMockLlmServer } from './server'
 import { writeOnce } from './mobileRuntime'
 import { SessionTransport, type SocketLike } from '../../../mobile/src/core/sessionTransport'
@@ -14,6 +16,35 @@ import { buildMobileRuntime } from '../../build-mobile-runtime'
 import { createQualityGateSandbox, realUserConfigDir } from '../sandbox'
 
 const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): SocketLike }
+
+async function runPhoneSchedule(client: ApiClient, providerId: string, sessionId?: string) {
+  const payload = createScheduleInput({
+    local: true, name: 'Phone schedule', prompt: 'Summarize the trip',
+    execution: sessionId ? { kind: 'session', targetSessionId: sessionId } : { kind: 'new-session' },
+    runtime: { providerId, modelId: 'custom-chat' }, folderPath: '',
+    notificationPolicy: 'none', channels: [], useWorktree: false,
+  }, { ...newScheduleDraft('UTC'), frequency: 'once' })
+  const { task } = await client.post<{ task: ScheduledTask }>('/api/scheduled-tasks', payload)
+  assert.equal(task.permissionMode, undefined)
+  const path = '/api/scheduled-tasks/' + task.id
+  await client.post(path + '/run')
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const { runs } = await client.get<{ runs: TaskRun[] }>(path + '/runs')
+    if (runs.length && runs[0]!.status !== 'running') {
+      assert.equal(runs.length, 1)
+      const run = runs[0]!
+      assert.equal(run.status, 'completed', run.error)
+      assert.ok(run.sessionId)
+      if (sessionId) assert.equal(run.sessionId, sessionId)
+      assert.ok(run.output?.includes('已记下新的出发日期。'))
+      await client.delete(path)
+      return run.sessionId
+    }
+    await Bun.sleep(100)
+  }
+  throw new Error('Phone schedule did not complete')
+}
 
 async function continueConversation(client: ApiClient, credential: string, sessionId: string) {
   const prompt = '请把计划改为周六出发 ' + crypto.randomUUID()
@@ -71,10 +102,31 @@ async function continueConversation(client: ApiClient, credential: string, sessi
     const saved = await client.get<ProviderList>('/api/providers')
     assert.ok(saved.activeId)
     providerId = saved.activeId
+    const previous = saved.providers.find(provider => provider.id !== providerId)!
+    assert.equal(previous.apiFormat, 'anthropic')
+    await savePhoneModel(client, {
+      name: 'Original phone provider', model: previous.models.main!, baseUrl: previous.baseUrl,
+      apiFormat: 'anthropic', apiKey: '',
+    }, previous)
+    const renamed = await client.get<ProviderList>('/api/providers')
+    assert.equal(renamed.activeId, providerId)
+    const original = renamed.providers.find(provider => provider.id === previous.id)
+    assert.ok(original)
+    assert.equal(original.name, 'Original phone provider')
+    assert.equal(original.hasApiKey, true)
+    await assert.rejects(client.delete('/api/providers/' + providerId), { status: 409 })
     channel.start()
     await outcome.promise
     assert.ok(received)
     console.log('PASS resumed chat: user text, provider switch and streamed response')
+    const created = await runPhoneSchedule(client, providerId)
+    assert.notEqual(created, sessionId)
+    await runPhoneSchedule(client, providerId, created)
+    console.log('PASS phone schedule: new session and follow-up in the existing session')
+    await client.delete('/api/providers/' + previous.id)
+    const remaining = await client.get<ProviderList>('/api/providers')
+    assert.deepEqual(remaining.providers.map(provider => provider.id), [providerId])
+    console.log('PASS phone provider rename, active provider conflict and inactive provider deletion')
   } finally {
     clearTimeout(timer)
     channel.dispose()

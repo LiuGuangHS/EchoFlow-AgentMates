@@ -1,9 +1,24 @@
 import { describe, expect, test } from 'bun:test'
 import { agentStatusText, capsuleBadge, capsuleLabel, capsuleText, clock } from './activityView'
+import { phoneScreen } from '../test/phoneScreen'
 
 const progress = (done: number, total: number) => ({ done, total })
 
 describe('胶囊文案', () => {
+  test('只有团队成员工作时，零条后台命令也能从顶栏打开活动', () => {
+    phoneScreen(`
+      const capsule = screen(require('./src/ui/activity/ActivityCapsule').ActivityCapsule)
+      let opened = 0
+      const props = { progress: { done: 0, total: 0 }, runningCount: 0, tone: 'run', active: true, onPress() { opened++ } }
+      assert.equal(capsule.render({ ...props, visible: false }), null)
+      const view = capsule.render({ ...props, visible: true })
+      assert.equal(find(view, 'Mono').props.children, '团队')
+      assert.match(find(view, 'Pressable').props.accessibilityLabel, /团队/)
+      find(view, 'Pressable').props.onPress()
+      assert.equal(opened, 1)
+      capsule.dispose()
+    `)
+  })
   test('有清单：完成/总数；没有清单只有后台在跑：显示在跑的个数', () => {
     expect(capsuleText({ progress: progress(1, 5), runningCount: 2 })).toBe('1/5')
     expect(capsuleText({ progress: progress(0, 0), runningCount: 2 })).toBe('2')

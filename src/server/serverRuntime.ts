@@ -895,7 +895,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
       websocket: mainSockets,
     })
     const disposeCollaboration = mobile ? undefined : configureSessionCollaborationHost(localConnectHost, server.port)
-    const disposeScheduledTaskHost = mobile ? undefined : configureScheduledTaskHost(localConnectHost, server.port)
+    const disposeScheduledTaskHost = configureScheduledTaskHost(localConnectHost, server.port)
     browserSessions.protectPort(server.port)
     if (!mobile) {
       const browserChannel = startBrowserHostChannel()
@@ -951,7 +951,11 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
       disposeH5Connections()
       apiPerformanceMonitor.stop()
       disposeCollaboration?.()
-      disposeScheduledTaskHost?.()
+      if (mobile) {
+        teamWatcher.stop()
+        cronScheduler.stop()
+      }
+      disposeScheduledTaskHost()
       publicAccess.disable()
       broker.closeAll()
       publicAccessServers.delete(publicAccess)
@@ -979,10 +983,13 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   if (!mobile && !migrationMaintenance.isActive) beginBackgroundIndexStartup()
 
   // Start watching ~/.claude/teams/ for real-time WebSocket push
-  if (!mobile && !migrationMaintenance.isActive) teamWatcher.start()
+  if (!migrationMaintenance.isActive) teamWatcher.start()
 
   // Start the cron scheduler to execute scheduled tasks
-  if (!mobile && !migrationMaintenance.isActive) cronScheduler.start()
+  if (!migrationMaintenance.isActive) {
+    if (mobile) void cronScheduler.resumeMobileTasks().catch(error => console.error('[CronScheduler] Mobile schedules unavailable:', error))
+    else cronScheduler.start()
+  }
 
   if (!mobile && !migrationMaintenance.isActive) void ensureDesktopCliLauncherInstalled().catch((error) => {
     console.error(

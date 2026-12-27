@@ -338,6 +338,25 @@ test('chat connects native snapshot, command removal, title, actual context and 
   `, 'android')
 })
 
+test('a restored pending tool decision waits for the owner before the Android card can answer', () => {
+  runChat(runtimeScenario + `
+    const requestId = 'restored'
+    const card = () => find(render(), 'Approval')?.props
+    const response = { type: 'permission_response', requestId, allowed: true }
+    channel.receive({ type: 'permission_request', requestId, toolName: 'Read', input: {}, submitting: true })
+    assert.equal(card().ready, false)
+    assert.equal(card().send(response), false)
+    assert.deepEqual(sends, [])
+    channel.receive({ type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'retry', requestId,
+      permissionType: 'tool', approvalOutcome: 'rejected' })
+    assert.equal(card().ready, true)
+    assert.equal(card().send(response), true)
+    channel.receive({ type: 'permission_resolved', requestId, permissionType: 'tool' })
+    assert.equal(card(), undefined)
+    assert.deepEqual(sends, [response])
+  `, 'android')
+})
+
 test('runtime questions use the answer form, require matching options and retire when another client responds', () => {
   runChat(runtimeScenario + `
     const { decisionResponse } = require(${JSON.stringify(import.meta.resolve('../approvalData'))})

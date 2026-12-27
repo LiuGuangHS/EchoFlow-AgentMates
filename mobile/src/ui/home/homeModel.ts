@@ -9,18 +9,19 @@ import { projectDirectory, projectKey, projectNameFromPath } from '../../core/ne
 
 export type Project = { key: string; name: string; dir: string }
 
-/** 项目 = 仓库根（worktree 会话归到原仓库），没有时退回工作目录。 */
-export function projectOf(session: Session): Project | null {
-  const dir = projectDirectory(session.projectRoot || session.workDir || '')
-  const name = projectNameFromPath(dir)
+/** 本机按任务工作目录区分项目，电脑上的 worktree 仍归到原仓库。 */
+export function projectOf(session: Session, phoneProject?: string): Project | null {
+  const path = phoneProject ? session.workDir || session.projectRoot : session.projectRoot || session.workDir
+  const dir = projectDirectory(path || '')
+  const name = phoneProject && dir === projectDirectory(phoneProject) ? '默认项目' : projectNameFromPath(dir)
   return name ? { key: projectKey(dir), name, dir } : null
 }
 
 /** 按最近活动排序的项目列表（行已按 modifiedAt 倒序）。 */
-export function projectsOf(rows: DashboardRow[]): (Project & { count: number })[] {
+export function projectsOf(rows: DashboardRow[], phoneProject?: string): (Project & { count: number })[] {
   const projects = new Map<string, Project & { count: number }>()
   for (const row of rows) {
-    const project = projectOf(row.session)
+    const project = projectOf(row.session, phoneProject)
     if (!project) continue
     const known = projects.get(project.key)
     if (known) known.count++
@@ -29,8 +30,8 @@ export function projectsOf(rows: DashboardRow[]): (Project & { count: number })[
   return [...projects.values()]
 }
 
-export function inProject(row: DashboardRow, key: string | null) {
-  return key === null || projectOf(row.session)?.key === key
+export function inProject(row: DashboardRow, key: string | null, phoneProject?: string) {
+  return key === null || projectOf(row.session, phoneProject)?.key === key
 }
 
 /* ───────────── 等你决定 ───────────── */
@@ -162,11 +163,12 @@ export function outcomeLine(outcome: Outcome, project?: string | null) {
 
 /* ───────────── 搜索 ───────────── */
 
-export function matchesQuery(row: DashboardRow, query: string) {
+export function matchesQuery(row: DashboardRow, query: string, phoneProject?: string) {
   const needle = query.trim().toLowerCase()
   if (!needle) return true
-  // 和旧版一样也匹配完整工作目录，路径里的子目录名也能搜到。
-  return `${row.session.title}\n${projectOf(row.session)?.name ?? ''}\n${row.session.workDir ?? ''}`
+  // 电脑允许按完整工作目录搜索，本机只匹配用户看得到的标题和项目名。
+  const path = phoneProject ? '' : row.session.workDir ?? ''
+  return `${row.session.title}\n${projectOf(row.session, phoneProject)?.name ?? ''}\n${path}`
     .toLowerCase()
     .includes(needle)
 }

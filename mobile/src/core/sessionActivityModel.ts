@@ -1,4 +1,4 @@
-import type { ApiClient } from './client'
+import { ApiError, type ApiClient } from './client'
 import { isAgent, sessionPath, type BackgroundSnapshot, type BackgroundTask } from './operations'
 import { liveFor } from './subagentLive'
 import type { ClientMessage, SubagentLive, SubagentStep } from './types'
@@ -12,6 +12,7 @@ import {
   taskState,
   teamMembers,
   latestTeam,
+  liveTeam,
   type TaskInfo,
   type TeamWorkbenchSessionTimeline,
 } from '../ui/activity/activityData'
@@ -129,6 +130,7 @@ export type SessionActivityModel = {
   tasks: PlanTask[]
   subagents: SubagentRow[]
   team: TeamModel | null
+  archivedTeam: TeamModel | null
   commands: CommandRow[]
   /** 仅 running 的子 Agent + 后台命令。胶囊角标和底单标题共用这个数。 */
   runningCount: number
@@ -302,7 +304,7 @@ export function teamModel(
 ): TeamModel | null {
   const snapshot = latestTeam(timeline)
   if (!timeline || !snapshot) return null
-  if (!options.ended && (snapshot.deletedAt || timeline.source !== 'live')) return null
+  if (!options.ended && !liveTeam(timeline)) return null
   const board = snapshot.tasks
   const members = teamMembers(timeline)
   const claimed = new Set<string>()
@@ -346,8 +348,8 @@ export function teamModel(
   const progress = { done: completed, total }
   return {
     name: snapshot.team.name,
-    ...(snapshot.team.incarnationId ? { incarnationId: snapshot.team.incarnationId } : {}),
-    ...(snapshot.team.leadSessionId ? { leadSessionId: snapshot.team.leadSessionId } : {}),
+    incarnationId: snapshot.team.incarnationId || timeline.incarnationId,
+    leadSessionId: snapshot.team.leadSessionId || timeline.sessionId,
     members: rows,
     unassigned: teamTasks(board.filter((task) => !claimed.has(task.id)), board, true),
     progress,
@@ -386,11 +388,12 @@ export function deriveActivity(
   } = {}
 ): SessionActivityModel {
   const team = teamModel(data.team, data.tasks)
+  const archivedTeam = team ? null : teamModel(data.team, [], { ended: true })
   const board = latestTeam(data.team)?.tasks ?? []
   // 团队在跑时看团队看板的进度，任务都挂在成员名下；否则会话自己的清单优先。
   const source = team && board.length ? board : data.tasks.length ? data.tasks : board
   const listed = planTasks(source)
-  const tasks = team ? [] : listed
+  const tasks = team || (archivedTeam && !data.tasks.length) ? [] : listed
   const progress = taskProgressOf(listed, source)
   const teamWorking = team?.members.some((row) => !row.lead && row.tone === 'run') === true
   const subagents = subagentRows(data.background, options.live, data.stopping, options.workDir)
@@ -404,6 +407,7 @@ export function deriveActivity(
     tasks,
     subagents,
     team,
+    archivedTeam,
     commands,
     runningCount,
     tone: (options.pendingApprovals ?? 0) > 0 ? 'attention' : 'run',
@@ -427,7 +431,7 @@ export function sectionSummaries(model: SessionActivityModel) {
       .filter(Boolean)
       .join(' · '),
     subagents: count(model.subagents, '已完成'),
-    team: model.team?.summary ?? '',
+    team: model.team?.summary ?? model.archivedTeam?.summary ?? '',
     commands: count(model.commands, '已结束'),
   }
 }
@@ -462,7 +466,10 @@ export function createActivityFetcher(client: ApiClient, sessionId: string): Act
     else errors.push(`任务：${reason(tasks.reason)}`)
     if (team.status === 'fulfilled') {
       if (team.value !== undefined) result.team = team.value
-    } else errors.push(`团队：${reason(team.reason)}`)
+    } else {
+      if (team.reason instanceof ApiError && [401, 403, 409].includes(team.reason.status)) result.team = null
+      errors.push(`团队：${reason(team.reason)}`)
+    }
     if (background.status === 'fulfilled') result.background = background.value.tasks ?? []
     else errors.push(`后台：${reason(background.reason)}`)
     return result
@@ -499,7 +506,7 @@ export type ActivityConfig = {
   turnActive: boolean
   /** 当前活动后台任务 id 的指纹；变化就立刻重读。 */
   backgroundKey: string
-  /** 团队方案的 `planId:state`；变化（比如刚确认）就立刻连团队一起重读。 */
+  /** 团队方案的身份、版本和状态；变化就立刻连团队一起重读。 */
   teamPlanKey?: string
   /** 团队正在启动：每次都读团队，成员就位能马上显示。 */
   teamLaunching?: boolean
@@ -567,20 +574,23 @@ export class ActivityStore {
   configure(next: ActivityConfig) {
     const previous = this.#config
     this.#config = next
-    // 方案状态变了（比如刚确认）：下一次读取连团队一起读，哪怕这会儿页面不可见。
-    if ((previous.teamPlanKey ?? '') !== (next.teamPlanKey ?? '')) this.#forceTeam = true
+    // 短回合可能在两次探测之间建队并收尾，回到前台时也要核对一次。
+    if (
+      (previous.teamPlanKey ?? '') !== (next.teamPlanKey ?? '') ||
+      (previous.turnActive && !next.turnActive) ||
+      !previous.visible ||
+      !previous.enabled
+    ) this.#forceTeam = true
     if (!next.enabled) {
       this.#halt()
       return
     }
     if (!next.visible) {
-      this.#clearPoll()
+      this.#cancelReads()
       return
     }
     if (
       this.#forceTeam ||
-      !previous.enabled ||
-      !previous.visible ||
       previous.turnActive !== next.turnActive ||
       previous.backgroundKey !== next.backgroundKey ||
       previous.teamLaunching !== next.teamLaunching
@@ -593,6 +603,7 @@ export class ActivityStore {
   async refresh(options: { forceTeam?: boolean } = {}) {
     if (!this.#config.enabled) return
     if (options.forceTeam) this.#forceTeam = true
+    if (!this.#config.visible) return
     if (this.#inFlight) {
       this.#pending = true
       return
@@ -662,7 +673,7 @@ export class ActivityStore {
       turnActive: config.turnActive,
       backgroundIds: config.backgroundKey ? config.backgroundKey.split('\n').length : 0,
       running: data.background.filter((task) => task.status === 'running').length,
-      teamActive: !!data.team && teamModel(data.team)?.members.some((row) => row.tone === 'run') === true,
+      teamActive: liveTeam(data.team)?.team.members.some(member => memberState(member) === '工作中') === true,
       teamLaunching: config.teamLaunching,
     })
     if (delay === null) return
@@ -683,12 +694,16 @@ export class ActivityStore {
     this.#stopTimers.delete(id)
   }
 
-  #halt() {
+  #cancelReads() {
     this.#clearPoll()
     this.#controller?.abort()
     this.#controller = undefined
     this.#inFlight = false
     this.#pending = false
+  }
+
+  #halt() {
+    this.#cancelReads()
     for (const id of [...this.#stopTimers.keys()]) this.#clearStopTimer(id)
   }
 
@@ -712,6 +727,7 @@ export class ActivityStore {
   }
 
   #stop(ids: string[]) {
+    if (!this.#config.enabled || !this.#config.visible) return false
     const targets = ids.filter(
       (id) =>
         !this.#data.stopping[id] &&
@@ -737,7 +753,7 @@ export class ActivityStore {
           if (!this.#data.stopping[id]) return
           const stopping = { ...this.#data.stopping }
           delete stopping[id]
-          this.#set({ stopping, stopError: '电脑没有回应停止请求，刷新后看看任务状态。' })
+          this.#set({ stopping, stopError: '停止请求没有回应，刷新后看看任务状态。' })
         }, STOP_TIMEOUT_MS)
       )
     }

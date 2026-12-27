@@ -2,12 +2,12 @@ import { useCallback, useMemo, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { router } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
+import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask, TaskRun } from '../../core/operations'
 import type { scheduleUpdate } from '../../core/scheduleDraft'
 import {
   newestFirst,
   nextRunAt,
-  projectLabel,
   taskNextRunLabel,
   type RunSummary,
 } from '../../core/schedulesView'
@@ -32,7 +32,7 @@ import { Text } from '../Text'
 import { ConfirmSheet } from '../activity/ConfirmSheet'
 import { useNow } from '../activity/useNow'
 import { EditTimeSheet } from './EditTimeSheet'
-import { ActionButton, DangerRowButton, ScheduleLine } from './parts'
+import { ActionButton, DangerRowButton, ScheduleLine, scheduleTarget } from './parts'
 import { RunResultSheet } from './RunResultSheet'
 import { RunRow } from './RunRow'
 import { schedulePath } from './ScheduleList'
@@ -52,13 +52,14 @@ const confirmCopy = {
 } as const
 
 /** 定时任务详情（ScheduleDetail 稿）：执行内容、现在跑一次、改执行时间、最近运行、删除。 */
-export function ScheduleDetail({ hostId, id }: { hostId: string; id: string }) {
+export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; id: string; phoneProject?: string }) {
   const colors = useColors()
+  const local = hostId === phoneId
   const { client, error: connectionError } = useConnection(hostId)
   const resource = useFocusedResource(
     useCallback(
       async (signal: AbortSignal) => {
-        if (!client) throw new Error('正在连接电脑')
+        if (!client) throw new Error(local ? '正在连接本机' : '正在连接电脑')
         const { tasks } = await client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', {
           signal,
         })
@@ -70,7 +71,7 @@ export function ScheduleDetail({ hostId, id }: { hostId: string; id: string }) {
         )
         return { task, runs: newestFirst(runs ?? []) }
       },
-      [client, id]
+      [client, id, local]
     ),
     5000
   )
@@ -110,8 +111,8 @@ export function ScheduleDetail({ hostId, id }: { hostId: string; id: string }) {
         {resource.value ? (
           <EmptyState
             icon="clock"
-            title="这个定时任务已不在电脑上"
-            detail="可能已经在电脑上删除了。"
+            title={local ? '本机找不到这个定时任务' : '这个定时任务已不在电脑上'}
+            detail={local ? '任务可能已被删除。' : '可能已经在电脑上删除了。'}
             action={
               <View style={{ alignItems: 'center' }}>
                 <Button title="返回定时任务" variant="secondary" onPress={goBack} />
@@ -198,7 +199,7 @@ export function ScheduleDetail({ hostId, id }: { hostId: string; id: string }) {
               task={task}
               size={14}
               extras={[
-                task.execution?.kind === 'session' ? '已有会话' : projectLabel(task.folderPath),
+                scheduleTarget(task, phoneProject),
                 task.scheduleState === 'completed' ? '已完成' : enabled ? (next ? `下次${taskNextRunLabel(task, next, new Date(now))}` : '') : '已暂停',
               ]}
             />
@@ -257,13 +258,13 @@ export function ScheduleDetail({ hostId, id }: { hostId: string; id: string }) {
           onPress={() => ask('delete')}
           style={{ marginTop: 22 }}
         />
-        <Footnote>执行内容和高级配置在电脑上改。删除后不再触发，已有的运行记录会留着。</Footnote>
+        {!local && <Footnote>执行内容和高级配置在电脑上改。删除后不再触发，已有的运行记录会留着。</Footnote>}
       </ScrollView>
       <ConfirmSheet
         visible={!!confirm}
         title={confirmCopy[copy].title}
         subject={name}
-        detail={confirmCopy[copy].detail}
+        detail={local && copy === 'run' ? '将在此手机上立即运行。可在「最近运行」中查看结果。' : confirmCopy[copy].detail}
         confirmTitle={confirmCopy[copy].action}
         destructive={copy === 'delete'}
         busy={resource.busy}

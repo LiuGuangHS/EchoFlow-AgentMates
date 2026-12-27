@@ -61,7 +61,7 @@ test('a streamed response exceeding the cap is cancelled even if Content-Length 
   })
   await expect(downloadWorkspaceFile(host, 'fake-token', 's', 'growing.bin', async () =>
     new Response(stream, { headers: { 'content-length': '1' } })
-  )).rejects.toThrow('20 MB')
+  )).rejects.toThrow('文件超过 20 MB，暂时无法下载')
   expect(cancelled).toBe(true)
 })
 test('redirects and oversized responses are never saved', async () => {
@@ -89,7 +89,13 @@ test('redirects and oversized responses are never saved', async () => {
           headers: { 'content-length': String(21 * 1024 * 1024) },
         })
     )
-  ).rejects.toThrow('20 MB')
+  ).rejects.toThrow('文件超过 20 MB，暂时无法下载')
+})
+test('a phone runtime size rejection explains the limit without requiring a computer', async () => {
+  await expect(downloadWorkspaceFile(
+    { ...host, id: '@phone' }, 'fake-token', 's', 'large.bin',
+    async () => new Response(null, { status: 413 })
+  )).rejects.toThrow('文件超过 20 MB，暂时无法下载')
 })
 test('export names cannot escape the cache directory', () => {
   expect(exportFileName('../../bad:name.txt')).toBe('bad_name.txt')

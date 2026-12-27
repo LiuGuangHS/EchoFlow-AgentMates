@@ -30,7 +30,7 @@ export function RunResultSheet({ run, onClose }: { run: TaskRun | null; onClose(
             </ScrollView>
           ) : !run.error ? (
             <Text style={{ fontSize: 14, lineHeight: 21, color: colors.ink3, textAlign: 'center', paddingVertical: 12 }}>
-              电脑尚未记录输出。
+              暂无输出记录。
             </Text>
           ) : null}
         </View>

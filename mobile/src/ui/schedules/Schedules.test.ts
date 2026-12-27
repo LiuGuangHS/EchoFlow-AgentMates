@@ -1,0 +1,314 @@
+import { test } from 'bun:test'
+import { phoneScreen } from '../test/phoneScreen'
+
+const setup = `
+  const local = route.host === '@phone'
+  const host = local
+    ? { id: route.host, name: '此手机', auth: 'lan', url: 'http://127.0.0.1:1234' }
+    : { id: route.host, name: '书房电脑', auth: 'remote', url: 'https://desk.example.com' }
+  const app = {
+    registry: { hosts: [host], selectedId: 'other' }, ready: true,
+    phoneProject: '/private/project', phoneInstance: 'first',
+  }
+  const base = '/api/scheduled-tasks'
+  const taskId = '18ac92fd'
+  const runId = '2fc38a09b46b480f8f51a856'
+  const sessionId = 'af489fd0-735a-4022-a9ff-4f949bdba665'
+  const taskPath = base + '/' + taskId
+  const reads = [], writes = []
+  const tasks = [], runs = []
+  const responses = {
+    [base]: { tasks },
+    [base + '/runs?limit=100&summaryOnly=true']: { runs },
+    [taskPath + '/runs?limit=20&summaryOnly=true']: { runs },
+    [base + '/notification-capabilities']: { channels: { desktop: true, feishu: true } },
+    '/api/providers': { activeId: 'mine', providers: [{ id: 'mine', hasApiKey: true }] },
+    '/api/models/current': { model: { id: 'chosen-model' } },
+    '/api/models': { provider: { id: 'desk-provider' } },
+    '/api/sessions/recent-projects?limit=10': { projects: [
+      { realPath: '/private/project/笔记', projectName: '笔记' },
+      { realPath: '/private/project', projectName: 'project' },
+      { realPath: '/private/project/.hidden', projectName: '隐藏项目' },
+      { realPath: '/other/dir', projectName: '其他目录' },
+    ] },
+    '/api/sessions?limit=100': { sessions: [{ id: sessionId, title: '整理记录', workDir: '/private/project/笔记' }] },
+  }
+  const { ApiClient } = require('./src/core/client')
+  const client = new ApiClient(host, 'fixture', {
+    localInstanceId: local ? app.phoneInstance : undefined,
+    async fetch(input, { method, body }) {
+      const url = new URL(input)
+      assert.equal(url.origin, host.url)
+      const path = url.pathname + url.search
+      if (method === 'GET') {
+        reads.push(path)
+        assert.ok(responses[path], path)
+        return Response.json(responses[path])
+      }
+      writes.push([method, path, body && JSON.parse(body)])
+      return Response.json({ ok: true })
+    },
+  })
+  mock.module('./src/state/AppContext', () => ({
+    useApp: () => app,
+    useConnection: id => { assert.equal(id, host.id); return { host, client, error: '' } },
+  }))
+  mock.module('react-native', () => ({
+    Platform: { OS: 'android', select: options => options.android }, View: 'View', Pressable: 'Pressable', TextInput: 'TextInput',
+    FlatList: 'FlatList', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl',
+    useWindowDimensions: () => ({ height: 800 }),
+  }))
+  mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
+  mock.module('./src/ui/kit', () => ({
+    ...Object.fromEntries([
+      'Group', 'Separator', 'Switch', 'Sheet', 'PageSheet', 'Segmented', 'FieldRow', 'ListRow', 'Mono',
+      'Button', 'TextButton', 'IconButton', 'Loading', 'EmptyState', 'ScreenView', 'NavBar', 'LargeTitle',
+      'Card', 'SectionHeader', 'Footnote', 'InlineError', 'Chevron', 'SearchField', 'Dot', 'Icon', 'Callout',
+    ].map(name => [name, name])),
+    useColors: () => ({}), type: {}, goBack: () => navigation.push('back'),
+  }))
+  stub('./src/ui/KeyboardViewport', 'KeyboardViewport')
+  stub('./src/ui/RuntimePicker', 'RuntimeSheet')
+  const Schedules = require('./src/app/schedules').default
+  const Detail = require('./src/app/schedule/[id]').default
+  const { NewScheduleSheet } = require('./src/ui/schedules/NewScheduleSheet')
+  const { ScheduleExecutionFields } = require('./src/ui/schedules/ScheduleExecutionFields')
+  const { ProjectPickerSheet } = require('./src/ui/schedules/ProjectPickerSheet')
+  const { ScheduleFields, ScheduleChoice } = require('./src/ui/schedules/ScheduleFields')
+  const entry = Schedules()
+  const page = screen(entry.type)
+  const list = () => page.render(entry.props)
+`
+
+const openForm = `
+  list()
+  await tick()
+  find(list(), 'NavBar').props.right.props.onPress()
+  const sheet = screen(NewScheduleSheet)
+  const form = () => sheet.render(find(list(), NewScheduleSheet).props)
+  assert.equal(form().props.visible, true)
+  await tick()
+  find(form(), 'TextInput').props.onChangeText('写日报')
+  const submit = () => find(form(), 'Button', '创建定时任务').props
+  const fields = screen(ScheduleExecutionFields)
+  const execution = () => fields.render(find(form(), ScheduleExecutionFields).props)
+  const picker = screen(ProjectPickerSheet)
+  const project = () => picker.render(find(form(), ProjectPickerSheet).props)
+  const dispose = () => { picker.dispose(); fields.dispose(); sheet.dispose(); page.dispose() }
+`
+
+test.each(['默认项目', '笔记'])('本机新建定时任务选择%s，连点只提交一次', project => {
+  phoneScreen("route.host = '@phone'\n" + setup + openForm + `
+    assert.match(find(list(), 'LargeTitle').props.subtitle, /前台.*后台.*可能延迟或暂停.*重新打开.*检查已到期任务/)
+    assert.match(find(form(), 'Pressable').props.accessibilityLabel, /默认项目/)
+    find(form(), 'Pressable').props.onPress()
+    assert.equal(project().props.visible, true)
+    assert.equal(find(project(), 'FieldRow'), undefined)
+    assert.equal(find(project(), 'ListRow', '其他目录'), undefined)
+    assert.equal(find(project(), 'ListRow', '隐藏项目'), undefined)
+    assert.equal(find(project(), 'ListRow', '笔记').props.subtitle, undefined)
+    find(project(), 'ListRow', ${JSON.stringify(project)}).props.onPress()
+    assert.match(JSON.stringify(execution()), /chosen-model.*默认权限/)
+    assert.doesNotMatch(JSON.stringify([form(), execution()]), /电脑|工作树|通知|RuntimeSheet|前台|已到期/)
+    const create = submit()
+    assert.equal(create.disabled, false)
+    create.onPress()
+    create.onPress()
+    await tick()
+    assert.equal(writes.length, 1)
+    const [method, path, body] = writes[0]
+    assert.deepEqual([method, path], ['POST', base])
+    assert.deepEqual(body.execution, { kind: 'new-session' })
+    assert.equal(body.schedule.kind, 'cron')
+    assert.equal(body.providerId, 'mine')
+    assert.equal(body.model, 'chosen-model')
+    assert.equal(body.folderPath, ${project === '默认项目' ? 'undefined' : "'/private/project/笔记'"})
+    assert.equal(body.notificationPolicy, 'none')
+    for (const key of ['permissionMode', 'notification', 'channels', 'useWorktree']) assert.ok(!(key in body))
+    assert.ok(!reads.includes(base + '/notification-capabilities'))
+    assert.equal(form().props.visible, false)
+    dispose()
+  `)
+})
+
+test('本机缺少可用模型时提示配置，已有会话仍能按原绑定创建', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    responses['/api/providers'].providers[0].hasApiKey = false
+  ` + openForm + `
+    assert.equal(submit().disabled, true)
+    assert.match(JSON.stringify(form()), /配置模型/)
+    assert.ok(!reads.includes('/api/models/current'))
+    find(execution(), 'Segmented').props.onChange('session')
+    execution()
+    await tick()
+    find(execution(), 'TextButton', '选择要执行的会话').props.onPress()
+    const sessions = find(execution(), 'FlatList').props
+    const row = sessions.renderItem({ item: sessions.data[0] })
+    assert.equal(row.props.title, '整理记录')
+    assert.equal(row.props.detail, '笔记')
+    row.props.onPress()
+    assert.equal(submit().disabled, false)
+    assert.doesNotMatch(JSON.stringify(form()), /配置模型/)
+    submit().onPress()
+    await tick()
+    const body = writes[0][2]
+    assert.deepEqual(body.execution, { kind: 'session', targetSessionId: sessionId })
+    assert.equal(body.notificationPolicy, 'none')
+    for (const key of ['model', 'providerId', 'permissionMode', 'folderPath', 'notification']) assert.ok(!(key in body))
+    assert.ok(!reads.includes(base + '/notification-capabilities'))
+    dispose()
+  `)
+})
+
+test('重新打开表单后清掉失效模型，重新读取保留任务内容并采用新配置', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + openForm + `
+    assert.equal(submit().disabled, false)
+    form().props.onClose()
+    form()
+    responses['/api/models/current'] = { model: null }
+    find(list(), 'NavBar').props.right.props.onPress()
+    assert.equal(submit().disabled, true)
+    await tick()
+    assert.match(JSON.stringify(form()), /配置模型/)
+    responses['/api/providers'] = { activeId: 'other', providers: [{ id: 'other', hasApiKey: true }] }
+    responses['/api/models/current'] = { model: { id: 'new-model' } }
+    find(form(), 'TextButton', '重新读取默认模型').props.onPress()
+    form()
+    await tick()
+    assert.equal(submit().disabled, false)
+    submit().onPress()
+    await tick()
+    assert.equal(writes.length, 1)
+    const body = writes[0][2]
+    assert.equal(body.prompt, '写日报')
+    assert.equal(body.providerId, 'other')
+    assert.equal(body.model, 'new-model')
+    dispose()
+  `)
+})
+
+test('远程电脑从列表新建，保留手动路径、模型、工作树和通知', () => {
+  phoneScreen("route.host = 'desk'\n" + setup + openForm + `
+    assert.match(find(list(), 'LargeTitle').props.subtitle, /书房电脑/)
+    find(form(), 'Pressable').props.onPress()
+    find(project(), 'FieldRow', '路径').props.onChangeText('/home/other')
+    find(project(), 'Button', '使用这个路径').props.onPress()
+    find(form(), 'TextButton', '执行设置 · 模型、会话、工作树、通知').props.onPress()
+    execution()
+    await tick()
+    find(execution(), 'Switch', '在新工作树中运行').props.onValueChange(true)
+    find(execution(), ScheduleChoice, '仅失败').props.onPress()
+    find(execution(), ScheduleChoice, '飞书').props.onPress()
+    submit().onPress()
+    await tick()
+    const body = writes[0][2]
+    assert.equal(body.folderPath, '/home/other')
+    assert.equal(body.permissionMode, 'bypassPermissions')
+    assert.equal(body.providerId, 'desk-provider')
+    assert.equal(body.useWorktree, true)
+    assert.equal(body.notificationPolicy, 'failed')
+    assert.deepEqual(body.notification, { enabled: true, channels: ['desktop', 'feishu'] })
+    assert.ok(!reads.includes('/api/providers'))
+    dispose()
+  `)
+})
+
+test.each(['@phone', 'desk'])('%s 从列表进入详情，启停、改时间、运行、查看结果和删除都使用原设备', id => {
+  phoneScreen('route.host = ' + JSON.stringify(id) + '\n' + setup + `
+    const { ScheduleRow } = require('./src/ui/schedules/ScheduleRow')
+    const { ActionButton, DangerRowButton, ScheduleLine } = require('./src/ui/schedules/parts')
+    const { ConfirmSheet } = require('./src/ui/activity/ConfirmSheet')
+    const { EditTimeSheet } = require('./src/ui/schedules/EditTimeSheet')
+    const { RunResultSheet } = require('./src/ui/schedules/RunResultSheet')
+    const { RunRow } = require('./src/ui/schedules/RunRow')
+    tasks.push({
+      id: taskId, prompt: '检查', enabled: true, revision: 4, cron: '0 9 * * *',
+      folderPath: local ? app.phoneProject : '/home/repo',
+      schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+      execution: { kind: 'new-session' },
+    })
+    list()
+    await tick()
+    const row = ScheduleRow(find(list(), ScheduleRow).props)
+    assert.equal(find(row, ScheduleLine).props.extras[0], local ? '默认项目' : 'repo')
+    find(row, 'Switch').props.onValueChange(false)
+    tasks[0] = { ...tasks[0], enabled: false, revision: 5 }
+    await tick()
+    assert.deepEqual(writes.shift(), ['PUT', taskPath, { enabled: false, expectedRevision: 4 }])
+    assert.equal(find(list(), ScheduleRow).props.enabled, false)
+    find(row, 'Pressable').props.onPress()
+    const target = navigation.pop()
+    assert.deepEqual(target, { pathname: '/schedule/[id]', params: { id: taskId, host: host.id } })
+    Object.assign(route, target.params)
+    page.dispose()
+    const routeDetail = Detail()
+    const detail = screen(routeDetail.type)
+    const view = () => detail.render(routeDetail.props)
+    view()
+    await tick()
+    if (local) assert.doesNotMatch(JSON.stringify(view()), /电脑|前台|已到期/)
+    assert.equal(find(view(), 'Switch').props.value, false)
+    find(view(), 'Switch').props.onValueChange(true)
+    tasks[0] = { ...tasks[0], enabled: true, revision: 6 }
+    await tick()
+    assert.deepEqual(writes.shift(), ['PUT', taskPath, { enabled: true, expectedRevision: 5 }])
+    find(view(), ActionButton, '改执行时间').props.onPress()
+    const editor = screen(EditTimeSheet)
+    const edit = () => editor.render(find(view(), EditTimeSheet).props)
+    const times = screen(ScheduleFields)
+    find(times.render(find(edit(), ScheduleFields).props), ScheduleChoice, '12:00').props.onPress()
+    find(edit(), 'Button', '保存').props.onPress()
+    await tick()
+    const [method, path, update] = writes.shift()
+    assert.deepEqual([method, path, update.expectedRevision], ['PUT', taskPath, 6])
+    assert.deepEqual(update.schedule, { kind: 'cron', expression: '0 12 * * *', timeZone: 'UTC' })
+    for (const key of ['enabled', 'execution', 'notification', 'permissionMode']) assert.ok(!(key in update))
+    times.dispose()
+    editor.dispose()
+    find(view(), ActionButton, '现在跑一次').props.onPress()
+    const confirm = () => ConfirmSheet(find(view(), ConfirmSheet).props)
+    assert.match(JSON.stringify(confirm()), local ? /此手机/ : /电脑/)
+    const run = find(confirm(), 'Button', '立即运行').props.onPress
+    run()
+    run()
+    runs.push({ id: runId, taskId, status: 'completed', startedAt: new Date().toISOString() })
+    await tick()
+    assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', {}]])
+    responses[base + '/runs/' + runId] = { run: { ...runs[0], output: '完成报告' } }
+    find(view(), RunRow).props.onPress()
+    runs[0] = { ...runs[0], sessionId }
+    await tick()
+    const result = RunResultSheet(find(view(), RunResultSheet).props)
+    assert.equal(find(result, 'Mono').props.children, '完成报告')
+    result.props.onClose()
+    find(view(), RunRow).props.onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { id: sessionId, host: host.id } })
+    find(view(), DangerRowButton).props.onPress()
+    find(confirm(), 'Button', '确认删除').props.onPress()
+    await tick()
+    assert.deepEqual(writes, [['DELETE', taskPath, undefined]])
+    assert.equal(navigation.pop(), 'back')
+    detail.dispose()
+  `)
+})
+
+test('本机服务重启时隔离旧列表和详情，断开后提供重连入口', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    route.id = taskId
+    const first = Detail()
+    app.phoneInstance = 'second'
+    assert.notEqual(Schedules().key, entry.key)
+    assert.notEqual(Detail().key, first.key)
+    app.phoneError = '服务已停止'
+    let retried = 0
+    app.startPhone = () => { retried++ }
+    for (const node of [Schedules(), Detail()]) {
+      const state = find(node.type(node.props), 'EmptyState')
+      assert.equal(state.props.detail, app.phoneError)
+      state.props.action.props.onPress()
+    }
+    assert.equal(retried, 2)
+    assert.deepEqual(writes, [])
+    page.dispose()
+  `)
+})

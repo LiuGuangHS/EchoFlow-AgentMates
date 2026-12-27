@@ -107,6 +107,7 @@ export function scheduleUpdate(draft: ScheduleDraft, task: ScheduledTask, now = 
 }
 
 export type ScheduleCreateOptions = {
+  local?: boolean
   name: string
   prompt: string
   execution: TaskExecution
@@ -119,23 +120,41 @@ export type ScheduleCreateOptions = {
   channels: TaskNotificationConfig['channels']
 }
 
+export const configurePhoneModel = '请先在本机设置的「模型」中配置模型服务并选择模型。'
+
 export function createScheduleInput(options: ScheduleCreateOptions, draft: ScheduleDraft, now = Date.now()) {
   const prompt = options.prompt.trim()
   if (!prompt) throw new Error('请填写要执行的内容')
   const schedule = scheduleFromDraft(draft, now)
   if (options.execution.kind === 'session' && !options.execution.targetSessionId) throw new Error('请选择要执行的会话')
-  if (options.execution.kind === 'new-session' && !options.folderPath.trim()) throw new Error('请选择电脑上的项目目录')
-  if (options.notificationPolicy !== 'none' && !options.channels.length) throw new Error('请至少选择一个通知渠道')
-  return {
+  const task = {
     name: options.name.trim() || prompt.split('\n').find(line => line.trim())!.slice(0, 40),
     prompt,
     enabled: true,
-    recurring: schedule.kind === 'cron',
     schedule,
-    ...(schedule.kind === 'cron' ? { cron: schedule.expression } : {}),
     execution: options.execution,
+  }
+  const folderPath = options.folderPath?.trim()
+  if (options.local) {
+    const input = { ...task, notificationPolicy: 'none' as const }
+    if (options.execution.kind === 'session') return input
+    const runtime = options.runtime
+    if (!runtime?.providerId?.trim() || !runtime.modelId?.trim()) throw new Error(configurePhoneModel)
+    return {
+      ...input,
+      ...(folderPath ? { folderPath } : {}),
+      providerId: runtime.providerId,
+      model: runtime.modelId,
+    }
+  }
+  if (options.execution.kind === 'new-session' && !folderPath) throw new Error('请选择电脑上的项目目录')
+  if (options.notificationPolicy !== 'none' && !options.channels.length) throw new Error('请至少选择一个通知渠道')
+  return {
+    ...task,
+    recurring: schedule.kind === 'cron',
+    ...(schedule.kind === 'cron' ? { cron: schedule.expression } : {}),
     ...(options.execution.kind === 'new-session' ? {
-      folderPath: options.folderPath.trim(),
+      folderPath,
       permissionMode: 'bypassPermissions',
       ...(options.runtime && !options.followDefaultRuntime ? { model: options.runtime.modelId, providerId: options.runtime.providerId } : {}),
       ...(options.useWorktree ? { useWorktree: true } : {}),

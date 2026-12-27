@@ -1,7 +1,10 @@
+import { useState } from 'react'
 import { Pressable, View } from 'react-native'
 import type { TeamRow, TeamTask } from '../../core/sessionActivityModel'
-import { Icon, Mono, Spinner, useColors } from '../kit'
+import { teammateLabel } from '../../core/teammateEnvelope'
+import { Icon, Mono, Spinner, TextButton, useColors } from '../kit'
 import { Text } from '../Text'
+import { teamMessageText, type TeamWorkbenchSnapshot } from './activityData'
 
 const card = (colors: ReturnType<typeof useColors>) => ({
   backgroundColor: colors.card,
@@ -171,6 +174,29 @@ export function UnassignedCard({ tasks }: { tasks: TeamTask[] }) {
         <Text style={{ fontSize: 13, fontWeight: '600', color: colors.ink2 }}>{`待认领 · ${tasks.length}`}</Text>
       </View>
       <TaskLines tasks={tasks} />
+    </View>
+  )
+}
+
+/** 底单只先渲染最近的消息，避免一次展开整个归档。 */
+export function TeamMessages({ messages }: { messages: TeamWorkbenchSnapshot['messages'] }) {
+  const colors = useColors()
+  const [count, setCount] = useState(10)
+  return (
+    <View style={[card(colors), { paddingHorizontal: 14 }]}>
+      {messages.length > count && <TextButton title="查看更早的消息" onPress={() => setCount(count + 10)} />}
+      {messages.slice(-count).map((message, index) => {
+        const to = message.to === '*' ? '全体成员' : teammateLabel(message.to)
+        const time = Date.parse(message.timestamp)
+        return (
+          <View key={message.id} style={{ paddingVertical: 10, gap: 4, borderTopWidth: index ? 1 : 0, borderTopColor: colors.hair }}>
+            <Text style={{ fontSize: 12, lineHeight: 17, color: colors.ink3 }}>
+              {`${teammateLabel(message.from)} → ${to}`}{Number.isFinite(time) ? ` · ${new Date(time).toLocaleString()}` : ''}
+            </Text>
+            <Text selectable style={{ fontSize: 15, lineHeight: 21, color: colors.ink }}>{teamMessageText(message)}</Text>
+          </View>
+        )
+      })}
     </View>
   )
 }

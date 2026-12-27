@@ -1,4 +1,6 @@
 import { readRuntimeModes, type RuntimeModes } from '../../../shared/runtimeModes.js'
+import { restoreFileReferences } from '../../../shared/attachmentReferences.js'
+import { isMobileSidecar } from '../../../utils/desktopBundledCli.js'
 import { cleanSessionTitleSource } from '../../../utils/sessionTitleText.js'
 import { SYNTHETIC_MODEL } from '../../../utils/messages.js'
 import { extractShotCountFromAssistantContent } from '../../../utils/shotStats.js'
@@ -226,6 +228,13 @@ export function extractTranscriptUserTitle(content: unknown): string | null {
   }
   if (!text) return null
 
+  // Strip phone upload paths before the title is truncated, including on older transcripts.
+  if (text.startsWith('@"') && isMobileSidecar()) {
+    const restored = restoreFileReferences(text)
+    if (restored.attachments[0]?.path.includes('/uploads/')) {
+      text = restored.text.trim() || restored.attachments.map(file => file.name).join('、')
+    }
+  }
   const title = cleanSessionTitleSource(text)
   if (!title) return null
   return title.length > 80 ? `${title.slice(0, 80)}...` : title

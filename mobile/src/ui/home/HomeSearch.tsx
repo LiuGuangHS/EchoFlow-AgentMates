@@ -14,12 +14,14 @@ const page = 30
 export function HomeSearch({
   rows,
   projects,
+  phoneProject,
   initialProject,
   onCancel,
   onOpen,
 }: {
   rows: DashboardRow[]
   projects: Project[]
+  phoneProject?: string
   initialProject: string | null
   onCancel(): void
   onOpen(row: DashboardRow): void
@@ -29,8 +31,8 @@ export function HomeSearch({
   const [project, setProject] = useState<string | null>(initialProject)
   const [shown, setShown] = useState(page)
   const results = useMemo(
-    () => rows.filter((row) => inProject(row, project) && matchesQuery(row, query)),
-    [rows, project, query]
+    () => rows.filter((row) => inProject(row, project, phoneProject) && matchesQuery(row, query, phoneProject)),
+    [rows, project, query, phoneProject]
   )
   const scope = projects.find((item) => item.key === project)?.name
   const visible = results.slice(0, shown)
@@ -103,7 +105,13 @@ export function HomeSearch({
               </Text>
               <RowGroup>
                 {visible.map((row) => (
-                  <SearchRow key={row.session.id} row={row} query={query} onPress={() => onOpen(row)} />
+                  <SearchRow
+                    key={row.session.id}
+                    row={row}
+                    phoneProject={phoneProject}
+                    query={query}
+                    onPress={() => onOpen(row)}
+                  />
                 ))}
                 {results.length > visible.length ? (
                   <MoreRow

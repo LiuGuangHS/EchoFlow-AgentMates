@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { useConnection } from '../../state/AppContext'
 import type { SessionActivity } from '../../core/sessionActivity'
@@ -18,11 +18,11 @@ import { EmptyState, Icon, InlineError, Mono, Spinner, useColors, type IconName 
 import { Text } from '../Text'
 import { ConfirmSheet } from './ConfirmSheet'
 import { TaskOutputSheet } from './TaskOutputSheet'
-import { MemberCard, UnassignedCard } from './TeamMembers'
+import { MemberCard, TeamMessages, UnassignedCard } from './TeamMembers'
 import { agentStatusText, clock } from './activityView'
 import { useNow } from './useNow'
 
-type Group = 'tasks' | 'subagents' | 'team' | 'commands'
+type Group = 'tasks' | 'subagents' | 'team' | 'messages' | 'commands'
 type Confirm = { ids: string[]; all?: boolean; subject?: string }
 
 /**
@@ -61,8 +61,18 @@ export function ActivitySheet({
 }) {
   const colors = useColors()
   const { client } = useConnection(host.id)
+  const { refresh } = activity
+  useEffect(() => {
+    if (visible) void refresh()
+  }, [visible, refresh])
   const [confirm, setConfirm] = useState<Confirm | null>(null)
   const [detail, setDetail] = useState<BackgroundTask | null>(null)
+  const [owner, setOwner] = useState(client)
+  if (owner !== client) {
+    setOwner(client)
+    setDetail(null)
+    setConfirm(null)
+  }
   const close = () => {
     setConfirm(null)
     setDetail(null)
@@ -188,7 +198,7 @@ function Content({
   const now = useNow(activity.runningCount > 0)
   const summaries = sectionSummaries(activity)
   const hasTasks = activity.tasks.length > 0
-  const team = activity.team
+  const team = activity.team ?? (launching ? null : activity.archivedTeam)
   // 半高放不下全部：有任务或团队时子 Agent 默认折起来。
   const [open, setOpen] = useState<Partial<Record<Group, boolean>>>({})
   const isOpen = (group: Group) =>
@@ -223,7 +233,7 @@ function Content({
   if (team || launching)
     section(
       'team',
-      '团队',
+      activity.team || launching ? '团队' : '已归档团队',
       team ? summaries.team : '启动中',
       <>
         {team?.progress.total ? <ProgressBar done={team.progress.done} total={team.progress.total} /> : null}
@@ -240,6 +250,13 @@ function Content({
           {launching ? <LaunchingCard count={launching} /> : null}
         </View>
       </>
+    )
+  if (team && activity.teamMessages.length)
+    section(
+      'messages',
+      '团队消息',
+      `${activity.teamMessages.length} 条`,
+      <TeamMessages key={team.incarnationId} messages={activity.teamMessages} />
     )
   if (activity.subagents.length)
     section(

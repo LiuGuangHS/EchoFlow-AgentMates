@@ -1,8 +1,87 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
+test('本机成员页读取指定实例的输出，记录失效时清空并能刷新，实例切换后不读同名成员', () => {
+  phoneScreen(`
+    const react = require('react')
+    mock.module('react', () => ({ ...react, useSyncExternalStore: (_, get) => get() }))
+    mock.module('expo-router', () => ({ router: {}, useLocalSearchParams: () => route,
+      useIsFocused: () => true, useFocusEffect: fn => effect(fn, [fn]) }))
+    mock.module('react-native', () => ({ FlatList: 'FlatList', View: 'View', AppState }))
+    mock.module('./src/ui/kit', () => ({
+      useColors: () => ({}), Spinner: 'Spinner', Footnote: 'Footnote', InlineError: 'InlineError', Loading: 'Loading',
+      NavBar: 'NavBar', TextButton: 'TextButton', ScreenView: 'ScreenView', EmptyState: 'EmptyState',
+    }))
+    stub('./src/ui/Message', 'Message')
+    stub('./src/ui/Approval', 'Approval')
+    stub('./src/ui/chat/StepGroup', 'StepGroup', 'TurnFold')
+    stub('./src/ui/chat/StatusCaption', 'StatusCaption')
+    stub('./src/ui/activity/SubagentRun', 'ReadOnlyBar', 'TaskPrompt')
+    stub('./src/ui/computer/PhoneUnavailable', 'PhoneUnavailable')
+    mock.module('./src/ui/activity/TeamMembers', () => ({ memberTone() {}, TaskLines: 'TaskLines' }))
+    const { ApiClient } = require('./src/core/client')
+    const paths = []
+    let missing = false, incarnationId = 'original'
+    const client = new ApiClient({ id: '@phone', name: '此手机', auth: 'lan', url: 'http://127.0.0.1:3457' }, 'fixture', {
+      localInstanceId: 'fixture',
+      fetch: async (url, init) => {
+        const { pathname, search } = new URL(url)
+        assert.equal(init.method, 'GET')
+        paths.push(pathname + search)
+        const team = { name: 'board', leadSessionId: 'lead', incarnationId, members: [
+          { name: 'qa', agentId: 'qa@board', activity: 'active', status: 'running' },
+        ] }
+        const status = missing && pathname.endsWith('/transcript') ? 404 : 200
+        const body = pathname.endsWith('/summary') ? { workDir: '/fixture' }
+          : pathname.endsWith('/workbench') ? { sessionId: 'lead', teamName: 'board', incarnationId, source: 'archive',
+            snapshots: [{ team, tasks: [], messages: [] }] }
+          : missing ? { error: 'NOT_FOUND' } : { messages: [
+            { id: 'output', type: 'assistant', content: '验证通过', timestamp: '2026-01-01' },
+          ] }
+        return { url, ok: status === 200, status, redirected: false, text: async () => JSON.stringify(body) }
+      }
+    })
+    const app = { registry: { selectedId: '@phone', hosts: [client.host] }, phoneInstance: 'a' }
+    mock.module('./src/state/AppContext', () => ({ useApp: () => app, useConnection: () => ({ client }) }))
+    Object.assign(route, { id: 'lead', agent: 'qa@board', incarnationId })
+    const entry = screen(require('./src/app/member').default)
+    const first = entry.render()
+    const page = screen(first.type)
+    const render = () => page.render(first.props)
+    render()
+    await tick()
+    const firstView = render()
+    assert.equal(find(firstView, 'FlatList').props.data[0].item.text, '验证通过')
+    assert.deepEqual(paths.filter(path => path.startsWith('/api/teams/')), [
+      '/api/teams/session/lead/workbench?incarnationId=original',
+      '/api/teams/board/members/qa%40board/transcript?leadSessionId=lead&incarnationId=original',
+    ])
+    const refresh = async () => {
+      find(render(), 'NavBar').props.right.props.onPress()
+      await tick()
+      return render()
+    }
+    missing = true
+    const stale = await refresh()
+    assert.equal(find(stale, 'FlatList')?.props.data.length ?? 0, 0)
+    assert.match(find(stale, 'InlineError').props.text, /记录/)
+    missing = false
+    assert.equal(find(await refresh(), 'FlatList').props.data[0].item.text, '验证通过')
+    incarnationId = 'replacement'
+    assert.ok(find(await refresh(), 'EmptyState'))
+    assert.equal(paths.filter(path => path.includes('/transcript')).length, 3)
+    app.phoneInstance = 'b'
+    assert.notEqual(entry.render().key, first.key)
+    app.phoneBusy = true
+    assert.equal(entry.render().type, 'PhoneUnavailable')
+    page.dispose()
+    entry.dispose()
+  `)
+})
+
 test('member questions use the leader socket and expire on archive, host replacement, or unmount', () => {
   phoneScreen(`
+    mock.module('expo-router', () => ({ router: {}, useIsFocused: () => true, useFocusEffect: fn => effect(fn, [fn]) }))
     const react = require('react')
     mock.module('react', () => ({ ...react, useSyncExternalStore(subscribe, get) {
       effect(() => subscribe(() => {}), [subscribe])
@@ -11,7 +90,7 @@ test('member questions use the leader socket and expire on archive, host replace
     mock.module('react-native', () => ({ FlatList: 'FlatList', View: 'View', AppState }))
     mock.module('./src/ui/kit', () => ({
       useColors: () => ({}), Spinner: 'Spinner', Footnote: 'Footnote', InlineError: 'InlineError', Loading: 'Loading',
-      NavBar: 'NavBar', ScreenView: 'ScreenView', Mono: 'Mono', Card: 'Card', EmptyState: 'EmptyState',
+      NavBar: 'NavBar', ScreenView: 'ScreenView', Mono: 'Mono', Card: 'Card', EmptyState: 'EmptyState', TextButton: 'TextButton',
     }))
     stub('./src/ui/Message', 'Message')
     stub('./src/ui/chat/StepGroup', 'StepGroup', 'TurnFold')

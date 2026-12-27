@@ -11,7 +11,7 @@ export type {
 } from '../../../src/server/ws/events'
 
 // Legacy hosts may snapshot only one approval category.
-export type ServerEvent = Exclude<ServerMessage, { type: 'permission_requests_snapshot' }> | {
+export type ServerEvent = Exclude<ServerMessage, { type: 'permission_requests_snapshot' | 'permission_request' }> | PermissionRequest | {
   type: 'permission_requests_snapshot'
   toolRequestIds?: string[]
   computerUseRequestIds?: string[]
@@ -104,7 +104,7 @@ export type PairClaim =
 export type PermissionRequest = Extract<
   ServerMessage,
   { type: 'permission_request' }
->
+> & { submitting?: boolean }
 export type ComputerUsePermissionRequest = Extract<
   ServerMessage,
   { type: 'computer_use_permission_request' }

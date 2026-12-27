@@ -12,7 +12,8 @@ export type CapsuleInput = {
 
 /** 胶囊里的主文字：有任务清单显示“完成/总数”，只有后台在跑时显示在跑的个数。 */
 export function capsuleText({ progress, runningCount }: Pick<CapsuleInput, 'progress' | 'runningCount'>) {
-  return progress.total > 0 ? `${progress.done}/${progress.total}` : String(runningCount)
+  if (progress.total > 0) return `${progress.done}/${progress.total}`
+  return runningCount > 0 ? String(runningCount) : '团队'
 }
 
 /** 角标：有清单又有子 Agent/后台在跑时，叠一个在跑的个数；其余情况不重复显示。 */
@@ -24,6 +25,7 @@ export function capsuleLabel(input: CapsuleInput) {
   if (input.launching && input.tone !== 'attention') return '团队启动中，点开看详情'
   const parts = [
     input.tone === 'attention' ? '等你批准' : input.active ? '运行中' : '任务',
+    input.active && input.progress.total === 0 && input.runningCount === 0 ? '团队' : '',
     input.progress.total > 0 ? `任务 ${input.progress.done}/${input.progress.total}` : '',
     input.runningCount > 0 && input.tone !== 'attention' ? `${input.runningCount} 项后台在跑` : '',
     '点开看详情',

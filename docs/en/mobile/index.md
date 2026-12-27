@@ -41,7 +41,7 @@ The standalone development build uses a test signature. Verification on a physic
 
 In an empty new task, tap **相册** (Photos), **拍照** (Camera), or **文件** (Files) to add material. Tap **+** to reference a session or choose skills, agents, workflows, and commands available in the project. After typing, tap **+ → 优化草稿** (Optimize draft) to preview a suggestion before replacing your draft. In-app voice transcription requires a connected computer with a configured speech model.
 
-Use **添加服务商** (Add provider) or **编辑服务商** (Edit provider) to manage local providers. Leave the key blank to keep the saved key when the service URL and protocol match the saved configuration. Enter the key again if you change either one. To switch to an existing provider or model, select it and tap **保存** (Save) to set the default for new tasks.
+Use **添加服务商** (Add provider) or **编辑服务商** (Edit provider) to manage local providers. Give providers distinct names under **服务商名** or leave it blank to use the model ID. Tap **保存名称** to rename a provider. Leave the key blank to keep the saved key when the service URL and protocol match the saved configuration. Enter the key again if you change either one. To switch to an existing provider or model, select it and tap **保存** (Save) to set the default for new tasks. To delete the current default provider, save a different default first, then edit the original provider and confirm deletion.
 
 Local projects, model settings, and sessions live in private app storage. Export files you need before uninstalling. Online models require a network connection and receive the conversation and relevant file contents.
 
@@ -51,12 +51,15 @@ Local projects, model settings, and sessions live in private app storage. Export
 | --- | --- |
 | Resume a session | Once you have tasks, the home screen shows **最近** (Recent) and **项目** (Projects). Tap a task to resume it or use the magnifying glass in the top bar to search for a task or project. |
 | Start a task | Tap **想在本机做什么** (This phone) or **想让电脑做什么** (Computer) at the bottom of the home screen. To use a specific project, tap the new task button on its row. |
-| Browse phone files | Tap the folder under **项目** (Projects) on the home screen or open **… → 文件** (Files) in a chat. Select **更改** (Changes) in the chat menu to review files and diffs. |
+| Browse phone files | Under **项目** (Projects), tap a folder to open files or a project name with an arrow to expand its sessions. You can also open **… → 文件** (Files) in a chat. Select **更改** (Changes) in the chat menu to review files and diffs. |
+| Save a copy | In a local file preview, tap **另存为** (Save as), select an Android folder and grant write access. Duplicate names get a numeric suffix. You can also share the file with another app. Each export supports up to 20 MiB. |
+| Review team activity | Open the activity panel in a chat for team tasks and messages. Tap a member to read their output. Archived records remain available after a team finishes. |
+| Schedule a task | Open **本机设置 → 定时任务** (Phone settings → Scheduled tasks) and choose a time. A new session uses the default or a recent project, the model selected when scheduling and the default permission mode at execution. An existing session retains its project, model and permissions. Open the task to change the time, pause it, run it now, review results or delete it. |
 | View project files | Tap **…** at the top right of a session. In **会话操作** (Session actions), choose **文件** (Files) for **所有文件** (All files) or **更改** (Changes) for **已修改** (Modified) files from the latest checkpoint. Open a read-only preview and use **存储或分享文件** (Save or share file) where available. |
 | Switch devices | Tap the device name on the home screen to open **切换设备** (Switch device). Choose **此手机**, a paired computer, or **添加电脑** (Add computer). Tap **返回本机** (Return to this phone) in the top bar to switch back. Tasks stay on the device where they started. |
 | Manage alerts and permissions | Open **设置** (Settings) at the top right of the home screen for **提醒我** (Reminders), **系统权限** (System permissions), and **设备** (Devices). |
 
-If startup fails, tap **在本机使用** (Use this phone) on the welcome screen to retry, or scan a code to connect to a computer. Keep the app in the foreground for local tasks. If Android stops it or the connection drops, check the original device’s session and files before retrying.
+If startup fails, tap **在本机使用** (Use this phone) on the welcome screen to retry, or scan a code to connect to a computer. Keep the app in the foreground for local tasks. Android can suspend background processes. The local runtime checks for overdue tasks when it restarts. If Android stops the app or the connection drops, check the original device’s session, run history and files before retrying.
 
 Local tasks use app-managed projects and API keys. When connected to a computer, you can select a provider and model configured on that computer for new tasks. Importing system files into a local project, sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
 
