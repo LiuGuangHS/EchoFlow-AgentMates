@@ -103,6 +103,10 @@ If the first message fails, open the session on the original device and check th
 
 If pairing was saved but switching failed, tap the device name on the home screen and select the computer again under **切换设备** (Switch device). No new scan is needed.
 
+### Regain control of a browser tab
+
+If the connection drops while you control the computer's browser from your phone, keep that tab selected. After reconnecting, check the latest picture to see whether your last action took effect. If you still have permission, tap **重新接管此标签页** (Regain control) and wait for the next picture before continuing. The phone never replays clicks or typing from before the interruption. Tap **交还给助手** (Return control) when finished.
+
 ### Check team progress and finish cleanup
 
 With remote pairing, check team progress on the phone and pause or resume members on the computer. If cleanup stops while ending a team, reopen the original session and tap **重试结束团队** (Retry ending team). Do not create a replacement team with the same name.

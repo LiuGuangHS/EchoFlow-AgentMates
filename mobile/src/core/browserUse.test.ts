@@ -3,7 +3,7 @@ import { handleSessionWorkspaceBrowserRoute } from '../../../src/server/api/sess
 import { BrowserUseService } from '../../../src/server/services/browserUseService'
 import { ApiClient, type FetchAdapter } from './client'
 import {
-  appendFrames, browserPicture, browserTabs, BrowserViewer, initialBrowserView, type BrowserTab,
+  appendFrames, browserPicture, browserTabs, BrowserViewer, initialBrowserView, type BrowserHold, type BrowserTab,
 } from './browserUse'
 
 const tab: BrowserTab = {
@@ -201,11 +201,10 @@ test('phone reconnect discards a held picture and never resends an unconfirmed c
   }
 })
 
-function mockStream() {
+function mockStream(hold: BrowserHold = {}) {
   let stream!: ReadableStreamDefaultController<Uint8Array>
   let cancelled = false
   const posts: unknown[] = []
-  const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller }, cancel() { cancelled = true } })
   const send = (data: unknown) => {
     const wire = new TextEncoder().encode('data: ' + JSON.stringify(data) + '\r\n\r\n')
     for (const byte of wire) stream.enqueue(new Uint8Array([byte]))
@@ -216,15 +215,99 @@ function mockStream() {
       posts.push(init.body)
       return Response.json({ ok: true })
     },
-    streamFetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+    streamFetch: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { stream = controller },
+      cancel() { cancelled = true },
+    }), { headers: { 'content-type': 'text/event-stream' } }),
   })
-  const viewer = new BrowserViewer(client, tab, value => { state = value })
-  return { viewer, send, posts, state: () => state, cancelled: () => cancelled }
+  const create = (owner = hold) => new BrowserViewer(client, tab, value => { state = value }, owner)
+  return { viewer: create(), create, send, posts, state: () => state, cancelled: () => cancelled }
 }
 
-test('manual control is bound to this connected viewer and consumes only the exact current frame once', async () => {
-  const grant = new AbortController()
-  const other = new AbortController()
+test('only the original phone view can explicitly rejoin on a fresh authorized frame and must wait for the next one', async () => {
+  const hold = {}
+  const { viewer, create, send, posts, state } = mockStream(hold)
+  const originalViewerId = crypto.randomUUID()
+  const viewerId = crypto.randomUUID()
+  const shot = { ...tab, state: 'paused', revision: 2, action: 'frame', documentId: 0, image: 'YQ==', sequence: 3 }
+  const history = { type: 'history', events: [shot], canControl: true, canRejoin: true, viewerId }
+  const packet = { type: 'event', canControl: true, canInput: false, canRejoin: true, event: { ...shot, sequence: 4 } }
+  let current = viewer
+  let done = viewer.open()
+  try {
+    send({ type: 'history', events: [tab], canControl: true, viewerId: originalViewerId })
+    await tick()
+    await viewer.control('takeover', 1)
+    send({ type: 'event', event: shot, canControl: true, canInput: true })
+    await tick()
+    viewer.dispose()
+    await done
+
+    current = create({})
+    done = current.open()
+    send(history)
+    send(packet)
+    await tick()
+    expect(state().canRejoin).toBeFalsy()
+    await current.control('rejoin', 2)
+    current.dispose()
+    await done
+
+    current = create()
+    done = current.open()
+    for (const blocked of [
+      history,
+      { ...packet, canControl: false },
+      { ...packet, event: { ...shot, sequence: 5, image: undefined } },
+      { ...packet, event: { ...shot, sequence: 6 }, canRejoin: undefined },
+    ]) {
+      send(blocked)
+      await tick()
+      expect(state().canRejoin).toBeFalsy()
+      await current.control('rejoin', 2)
+      expect(posts).toHaveLength(1)
+    }
+    expect(state().canControl).toBe(true)
+    send({ ...packet, event: { ...shot, sequence: 7 } })
+    await tick()
+    expect(state().canRejoin).toBe(true)
+    expect(state().canInput).toBe(false)
+    expect(JSON.stringify(state())).not.toContain(originalViewerId)
+    await current.control('rejoin', 1)
+    expect(posts).toHaveLength(1)
+    await Promise.all([current.control('rejoin', 2), current.control('rejoin', 2)])
+    expect(posts.map(body => JSON.parse(String(body)))).toEqual([
+      { action: 'takeover', revision: 1, viewerId: originalViewerId },
+      { action: 'rejoin', revision: 2, viewerId, originalViewerId },
+    ])
+    expect(state().pending).toBe('rejoin')
+    send({ type: 'event', canControl: true, event: { ...shot, action: 'takeover', image: undefined, revision: 3, sequence: 8 } })
+    await tick()
+    expect(state().pending).toBeUndefined()
+    expect(state().canInput).toBe(false)
+    send({ type: 'event', canControl: true, canInput: true, event: { ...shot, revision: 3, sequence: 9 } })
+    await tick()
+    expect(state().canInput).toBe(true)
+    expect(posts).toHaveLength(2)
+
+    current.dispose()
+    await done
+    const changed = mockStream(hold)
+    current = changed.viewer
+    done = current.open()
+    changed.send({ ...history, viewerId: crypto.randomUUID() })
+    changed.send(packet)
+    await tick()
+    expect(changed.state().canRejoin).toBeFalsy()
+    await current.control('rejoin', 2)
+    expect(changed.posts).toHaveLength(0)
+  } finally {
+    current.dispose()
+    await done
+  }
+})
+
+async function manualBrowser() {
   const inputs: unknown[] = []
   const service = new BrowserUseService(
     { hostId: 'local', sessionId: 'session', messageId: 'message', turnId: 'turn' },
@@ -241,6 +324,69 @@ test('manual control is bound to this connected viewer and consumes only the exa
   )
   await service.execute({ action: 'open', url: 'https://fixture.example' })
   const [target] = browserTabs([...service.replay('tab')], 'session')
+  return { service, inputs, target }
+}
+
+test('phone reconnect renews only the stream and rejoins the original hold twice without replaying a lost click', async () => {
+  const { service, inputs, target } = await manualBrowser()
+  const grant = new AbortController()
+  let stream = new AbortController()
+  const posts: { action: string; viewerId: string; revision: number; originalViewerId?: string }[] = []
+  const client = new ApiClient(host, 'fixture', { fetch: async (url, init) => {
+    let signal = init.signal
+    if (init.method === 'GET') {
+      stream = new AbortController()
+      signal = AbortSignal.any([signal, stream.signal])
+    } else posts.push(JSON.parse(String(init.body)))
+    const response = await handleSessionWorkspaceBrowserRoute(new Request(url, { ...init, signal }), 'session', service,
+      { hostId: 'local', signal: grant.signal, canControl: true })
+    if (init.method === 'POST' && posts.at(-1)?.action === 'input') {
+      stream.abort()
+      throw new Error('lost acknowledgment')
+    }
+    return response
+  } })
+  let state = initialBrowserView()
+  const viewer = new BrowserViewer(client, target!, next => { state = next })
+  const done = viewer.open()
+  const waitFor = async (capability: 'canInput' | 'canRejoin') => {
+    for (let i = 0; !state[capability] && i < 100; i++) await Bun.sleep(10)
+    expect(state[capability]).toBe(true)
+  }
+  const click = { kind: 'click', x: 0.2, y: 0.5 } as const
+  try {
+    await tick()
+    await viewer.control('takeover', 1)
+    await waitFor('canInput')
+    const old = state.frames.at(-1)!
+    expect(await viewer.input(old, click)).toBe(false)
+    expect(inputs).toEqual([click])
+    for (const revision of [2, 3]) {
+      const previous = posts.at(-1)!
+      await waitFor('canRejoin')
+      expect(state.canInput).toBe(false)
+      expect(posts.at(-1)).toBe(previous)
+      await viewer.control('rejoin', revision)
+      expect(posts.at(-1)).toMatchObject({ action: 'rejoin', originalViewerId: posts[0]!.viewerId, revision })
+      expect(posts.at(-1)!.viewerId).not.toBe(previous.viewerId)
+      await waitFor('canInput')
+      expect(await viewer.input(old, click)).toBe(false)
+      if (revision === 2) stream.abort()
+    }
+    expect(posts.map(post => post.action)).toEqual(['takeover', 'input', 'rejoin', 'rejoin'])
+    expect(inputs).toEqual([click])
+    expect(service.replay('tab').at(-1)?.state).toBe('paused')
+  } finally {
+    viewer.dispose()
+    await done
+    service.dispose()
+  }
+})
+
+test('manual control is bound to this connected viewer and consumes only the exact current frame once', async () => {
+  const grant = new AbortController()
+  const other = new AbortController()
+  const { service, inputs, target } = await manualBrowser()
   function watch(controller: AbortController) {
     const client = new ApiClient(host, 'fixture', {
       fetch: async (url, init) => handleSessionWorkspaceBrowserRoute(new Request(url, init), 'session', service,

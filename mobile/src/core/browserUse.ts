@@ -5,12 +5,17 @@ import type { BrowserManualInput } from '../../../src/server/services/browserPag
 
 export type BrowserTab = Extract<ServerEvent, { type: 'browser_activity' }>['activities'][number]
 export type BrowserFrame = BrowserTab & { image?: string }
-type Action = 'takeover' | 'resume' | 'cancel'
+type Action = 'takeover' | 'rejoin' | 'resume' | 'cancel'
 type Client = Pick<ApiClient, 'events' | 'get' | 'post'>
+/** Keep one hold per open tab selection, outside published frames and replay. */
+export type BrowserHold = {
+  operator?: { client: Client; key: string; viewerId: string; revision: number }
+}
 export type BrowserView = {
   phase: 'loading' | 'live' | 'replay' | 'closed' | 'interrupted' | 'revoked' | 'unavailable' | 'stale'
   frames: BrowserFrame[]
   canControl: boolean
+  canRejoin?: boolean
   canCancel?: boolean
   canInput?: boolean
   inputIssue?: string
@@ -176,7 +181,12 @@ export class BrowserViewer {
     private readonly client: Client,
     private readonly target: BrowserTab,
     private readonly publish: (view: BrowserView) => void,
-  ) {}
+    private readonly hold: BrowserHold = {},
+  ) {
+    const operator = hold.operator
+    if (operator && (operator.client !== client || operator.key !== browserKey(target))) hold.operator = undefined
+    this.waitingForFrame = !!hold.operator
+  }
 
   private show(view: BrowserView) {
     if (this.controller.signal.aborted) return
@@ -185,6 +195,9 @@ export class BrowserViewer {
   }
 
   private finish(phase: BrowserView['phase']) {
+    if (phase === 'revoked' || phase === 'closed' || (phase === 'stale' && this.view.pending === 'takeover')) {
+      this.hold.operator = undefined
+    }
     this.show({ phase, canControl: false, frames: phase === 'closed' ? this.view.frames : [] })
     this.dispose()
   }
@@ -221,25 +234,33 @@ export class BrowserViewer {
           !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.viewerId)) throw invalid()
       this.viewerId = data.viewerId
     }
-    // Legacy streams announce control only in history. New streams scope input to one live viewer.
-    if (!history && current.action === 'frame' && current.image) {
+    const operator = this.hold.operator
+    if (current.action === 'resume' || (history && operator &&
+        frames.some(row => row.state === 'active' && row.revision > operator.revision))) {
+      this.hold.operator = undefined
+    }
+    const fresh = !history && current.action === 'frame' && !!current.image
+    if (fresh) {
       this.armDeadline()
       this.retries = 0
       this.waitingForFrame = false
     }
     if (current.action === 'gap' || current.action === 'changed') this.waitingForFrame = true
+    // Legacy streams announce control only in history. New streams scope input to one live viewer.
     if (this.viewerId || data.canControl !== undefined) this.allowed = data.canControl === true
     const canControl = this.allowed && !this.waitingForFrame
-    const canInput = !!this.viewerId && !history && canControl && data.canInput === true &&
-      current.state === 'paused' && current.action === 'frame' && !!current.image && current.documentId !== undefined
-    if (canInput) this.frameReceivedAt = Date.now()
+    const manualFrame = !!this.viewerId && fresh && canControl && current.state === 'paused' && current.documentId !== undefined
+    const canInput = manualFrame && data.canInput === true && data.canRejoin !== true
+    const canRejoin = manualFrame && data.canRejoin === true && data.canInput !== true && !!operator &&
+      this.viewerId !== operator.viewerId && current.revision > operator.revision
+    if (canInput || canRejoin) this.frameReceivedAt = Date.now()
     const confirmed = this.awaitingRevision !== undefined && current.revision > this.awaitingRevision
     if (confirmed) {
       clearTimeout(this.controlTimeout)
       this.awaitingRevision = undefined
     }
     this.show({
-      phase: 'live', frames, canControl, canInput,
+      phase: 'live', frames, canControl, canInput, canRejoin,
       inputIssue: canControl && current.state === 'paused' ? this.view.inputIssue : undefined,
       canCancel: canControl && (data.canCancel === undefined ? this.view.canCancel : data.canCancel === true),
       pending: confirmed ? undefined : this.view.pending,
@@ -299,13 +320,21 @@ export class BrowserViewer {
   async control(action: Action, revision: number) {
     const { signal } = this.stream
     const current = this.view.frames.at(-1)
+    const paused = action === 'resume' || action === 'rejoin'
     if (signal.aborted || this.view.phase !== 'live' || this.view.pending || !this.view.canControl ||
-        !current || current.revision !== revision || current.state !== (action === 'resume' ? 'paused' : 'active') ||
+        !current || current.revision !== revision || current.state !== (paused ? 'paused' : 'active') ||
         (action === 'cancel' && !this.view.canCancel)) return
-    this.show({ ...this.view, pending: action, canCancel: action === 'cancel' ? false : this.view.canCancel })
+    const originalViewerId = this.hold.operator?.viewerId
+    if (action === 'rejoin' && (!this.view.canRejoin || !originalViewerId || Date.now() - this.frameReceivedAt >= 6000)) return
+    // A disconnect can lose the takeover acknowledgment. Only the server can confirm the original operator.
+    if (action === 'takeover' && this.viewerId) {
+      this.hold.operator = { client: this.client, key: browserKey(this.target), viewerId: this.viewerId, revision }
+    }
+    this.show({ ...this.view, pending: action, canRejoin: false, canCancel: action === 'cancel' ? false : this.view.canCancel })
     try {
       const ack = await this.client.post<{ ok: boolean }>(browserPath(this.target), {
         action, revision, ...(this.viewerId && { viewerId: this.viewerId }),
+        ...(action === 'rejoin' && { originalViewerId }),
       }, { signal })
       if (signal.aborted) return
       if (ack?.ok !== true) throw invalid()

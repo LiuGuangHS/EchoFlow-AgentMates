@@ -163,6 +163,86 @@ test('manual input targets only the loaded picture inside its bounds and clears 
   `)
 })
 
+test.each(['message', 'list'])('%s keeps manual control scoped to the selected tab and requires a fresh picture and explicit rejoin', entry => {
+  phoneScreen(setup + `
+    if (${JSON.stringify(entry)} === 'message') input.initialKey = browserKey(tab)
+    show()
+    select()
+    const originalViewerId = crypto.randomUUID()
+    const viewerId = crypto.randomUUID()
+    const frame = { ...tab, state: 'paused', action: 'frame', image: 'Yg==', documentId: 0, sequence: 3, revision: 2 }
+    const load = () => find(show(), 'Image').props.onLoad({ nativeEvent: { source: { width: 400, height: 200 } } })
+    const rejoin = () => button('重新接管此标签页')
+    const packet = { type: 'event', canControl: true, canRejoin: true, canInput: false,
+      event: { ...frame, image: 'Yw==', sequence: 5 } }
+    try {
+      streams[0].send({ ...history, viewerId: originalViewerId })
+      await tick()
+      button('接管此标签页').onPress()
+      streams[0].send({ type: 'event', canControl: true, canInput: true, event: frame })
+      await tick()
+      load()
+      assert.ok(find(show(), 'Pressable'))
+      input.ready = false
+      show()
+      assert.ok(streams[0].signal.aborted)
+      input.ready = true
+      input.syncEpoch = 2
+      show()
+      streams[1].send({ ...history, viewerId, events: [frame] })
+      await tick()
+      load()
+      assert.equal(rejoin(), undefined)
+      streams[1].send({ type: 'event', canControl: true, event: { ...frame, sequence: 4 } })
+      await tick()
+      assert.equal(rejoin(), undefined)
+      assert.ok(button('交还给助手'))
+      streams[1].send(packet)
+      await tick()
+      assert.ok(rejoin()?.disabled)
+      rejoin().onPress?.()
+      assert.equal(find(show(), 'Pressable'), undefined)
+      load()
+      input.tabs = [{ ...frame, revision: 3 }]
+      assert.ok(rejoin().disabled)
+      rejoin().onPress?.()
+      streams[1].send({ ...packet, event: { ...packet.event, revision: 3, sequence: 6 } })
+      await tick()
+      const confirm = rejoin()
+      assert.equal(confirm.disabled, false)
+      assert.equal(posts.length, 1)
+      confirm.onPress()
+      confirm.onPress()
+      await tick()
+      assert.deepEqual(posts[1].body, { action: 'rejoin', revision: 3, viewerId, originalViewerId })
+      assert.ok(rejoin().busy)
+      assert.ok(button('交还给助手').disabled)
+      streams[1].send({ type: 'event', canControl: true,
+        event: { ...tab, action: 'takeover', state: 'paused', revision: 4, sequence: 7 } })
+      await tick()
+      assert.equal(rejoin(), undefined)
+      assert.equal(find(show(), 'Pressable'), undefined)
+      streams[1].send({ type: 'event', canControl: true, canInput: true, event: { ...frame, revision: 4, sequence: 8 } })
+      await tick()
+      load()
+      assert.ok(find(show(), 'Pressable'))
+      assert.ok(find(show(), 'TextInput'))
+      sheet.render(input).props.left.props.onPress()
+      select()
+      streams[2].send({ ...history, viewerId: crypto.randomUUID(), events: [{ ...frame, revision: 4, sequence: 8 }] })
+      streams[2].send({ ...packet, event: { ...frame, revision: 4, sequence: 9 } })
+      await tick()
+      load()
+      assert.equal(rejoin(), undefined)
+      confirm.onPress()
+      assert.deepEqual(posts.map(post => post.body.action), ['takeover', 'rejoin'])
+    } finally {
+      child?.dispose()
+      sheet.dispose()
+    }
+  `)
+})
+
 test('a message opens its own browser, live controls respect SSE, replay is read-only and a backgrounded screen drops visuals', () => {
   phoneScreen(setup + `
     input.tabs = [{ ...tab, tabId: 'other' }, tab]
