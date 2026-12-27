@@ -390,7 +390,7 @@ export const kr: Record<TranslationKey, string> = {
   'echoflowsihub.createHint': '자동 라우팅, 기한 및 한도 없음. 사용료는 메인 계정에서 청구됩니다.',
   'echoflowsihub.waiting': '브라우저에서 인증을 완료하세요.',
   'echoflowsihub.check': '인증 확인',
-  'echoflowsihub.permissions': '프로필, 모델 목록, 추론 및 오프라인 갱신을 허용합니다.',
+  'echoflowsihub.permissions': '프로필, 이메일, 앱 사용 금액, 잔액 또는 구독 정보 조회와 오프라인 권한 갱신, 장기 API 키 발급을 허용합니다. 그룹 내 모델을 사용하면 요금이 발생할 수 있습니다.',
   'echoflowsihub.legacyRefresh': '기존 연결 새로 고침',
   'echoflowsihub.legacyDisconnect': '기존 연결 해제',
   'echoflowsihub.disconnectHint': '이전 전용 회선 계정 {id}의 연결을 해제할까요? 저장된 채널은 계속 사용할 수 있습니다. 다시 인증하려면 브라우저에서 로그인하세요.',

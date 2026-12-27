@@ -93,13 +93,23 @@ const desktopWebExactPaths = new Set([
 ])
 
 const providerContractPrefixes = [
+  // The desktop browser, HTTPS callback and token broker communicate by URL.
+  'desktop/electron/services/echoFlowSiHubLogin',
+  'scripts/pr/run-provider-contract-tests.ts',
+  'site/cloud-functions/oauth/',
+  'site/middleware.js',
+  'src/server/__tests__/echoflowsihub-app-oauth',
+  'src/server/__tests__/fixtures/echoflowsihub-oauth-app.json',
   'src/server/__tests__/network-settings',
   'src/server/__tests__/provider',
   'src/server/__tests__/providers',
   'src/server/__tests__/proxy-',
+  'src/server/api/echoflowsihub-app-oauth',
   'src/server/api/providers',
   'src/server/config/provider',
   'src/server/proxy/',
+  'src/server/services/conversationService.providerCredentials.test.ts',
+  'src/server/services/echoFlowSiHubOAuth',
   'src/server/services/provider',
   'src/server/types/provider',
   'src/services/api/client',
@@ -484,7 +494,12 @@ export function evaluateChangePolicy(
     (file.startsWith('src/') && isExecutableSourcePath(file) && !isAgentInstructionPath(file)) ||
     startsWithAny(file, agentE2eHarnessPaths)
   ))
-  const touchesPersistence = selectionFiles.some((file) => startsWithAny(file, persistencePrefixes))
+  // Installer hooks run before the app can open a legacy profile. The TS graph
+  // cannot follow NSIS includes or PowerShell invocations.
+  const touchesPersistence = selectionFiles.some((file) => (
+    startsWithAny(file, persistencePrefixes) ||
+    (file.startsWith('desktop/build/') && /\.(?:nsh|nsi|ps1)$/i.test(file))
+  ))
   const touchesPolicy = files.some((file) => (
     startsWithAny(file, policyPrefixes) ||
     policyExactPaths.has(file) ||
@@ -763,6 +778,12 @@ if (import.meta.main) {
   console.log('  Workflow checks: skill-tests=' + skillTests + ', swift=' + swift)
   console.log(`  Dependent files: ${resolution.dependents.length}${resolution.degraded ? ' (degraded fallback)' : ''}`)
   writeGithubOutputs(result, skillTests, swift)
+
+  if (args.has('--plan-only') && process.env.GITHUB_EVENT_NAME === 'pull_request') {
+    for (const reason of result.blockingReasons) {
+      console.log(`::warning title=PR approval pending::${reason}`)
+    }
+  }
 
   if (result.blocked && !args.has('--plan-only')) {
     process.exit(1)

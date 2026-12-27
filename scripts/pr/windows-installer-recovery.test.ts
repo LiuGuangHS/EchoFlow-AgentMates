@@ -81,6 +81,56 @@ describe('Windows installer recovery prerequisites', () => {
     expect(settle).not.toContain('Stop-Process')
   })
 
+  test.skipIf(!Bun.which('powershell.exe'))('only retries a clean v0.7.7 fixture crash once with identical packages', () => {
+    const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
+    const setup = smoke.match(/function Install-PreviousFixture \{[\s\S]*?^\}/m)?.[0]
+    expect(setup).toBeDefined()
+    const script = `${setup}
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$PreviousInstaller = 'old.exe'
+$installer = 'current.exe'
+$previousInstallDir = 'fixture'
+$PreviousInstallerSha256 = 'old-digest'
+$ExpectedInstallerSha256 = 'current-digest'
+$previousRoot = 'profile'
+function Write-SmokeDiagnostic($Message) { $script:logged = $true }
+function Get-CimInstance { if ($scenario -eq 'child') { return 'busy' } }
+function Test-Path { return $scenario -eq 'partial' }
+function Get-ChildItem { if ($scenario -eq 'data') { return 'changed' } }
+function Get-FileHash($LiteralPath) {
+  if ($scenario -eq 'changed') { return @{ Hash = 'changed' } }
+  if ($LiteralPath -eq $PreviousInstaller) { return @{ Hash = $PreviousInstallerSha256 } }
+  return @{ Hash = $ExpectedInstallerSha256 }
+}
+function Invoke-CheckedProcess($FilePath, $Stage, $Arguments) {
+  if ($FilePath -ne $PreviousInstaller -or $Arguments[-1] -ne '/D=fixture') { throw 'Unexpected invocation' }
+  $script:calls++
+  if ($scenario -eq 'ok' -or ($calls -eq 2 -and $scenario -eq 'recover')) { return }
+  if ($scenario -eq 'timeout') { throw 'timeout' }
+  $errorCase = [Exception]::new('setup')
+  $errorCase.Data['ExitCode'] = if ($scenario -eq 'refusal') { 20 } else { -1073741819 }
+  $errorCase.Data['ProcessId'] = 123
+  throw $errorCase
+}
+foreach ($scenario in 'ok', 'recover', 'again', 'refusal', 'timeout', 'partial', 'data', 'child', 'changed') {
+  $calls = 0
+  $logged = $false
+  $passed = $false
+  try { Install-PreviousFixture; $passed = $true } catch {}
+  $retry = $scenario -in @('recover', 'again')
+  if ($calls -ne (1 + [int]$retry) -or $passed -ne ($scenario -in @('ok', 'recover')) -or ($retry -and !$logged)) {
+    throw "Unexpected result for $scenario ($calls attempts, passed=$passed)"
+  }
+}
+'fixture checks passed'`
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('fixture checks passed')
+  }, 20_000)
+
   test('checks the actual v0.7.7 uninstaller, original profile and both candidate starts', () => {
     const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
     const upgrade = smoke.match(/function Invoke-PreviousVersionUpgrade \{[\s\S]*?^\}/m)?.[0] ?? ''

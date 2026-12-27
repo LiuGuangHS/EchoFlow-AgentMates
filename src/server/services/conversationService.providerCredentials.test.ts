@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import axios from 'axios'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -82,7 +83,7 @@ test('CLI environment update replaces the rejected credential in the next real S
     const key = request.headers.get('x-api-key')
     received.push(key)
     return key === 'replacement-fixture-key'
-      ? Response.json({ id: 'fixture', type: 'message', role: 'assistant', model: 'fixture', content: [{ type: 'text', text: 'restored' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } })
+      ? Response.json({ id: 'fixture', type: 'message', role: 'assistant', model: 'fixture', content: [{ type: 'text', text: 'restored', citations: null }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } })
       : Response.json({ type: 'error', error: { type: 'authentication_error', message: 'expired fixture key' } }, { status: 401 })
   } })
   try {
@@ -104,7 +105,7 @@ test('CLI environment update replaces the rejected credential in the next real S
     for await (const _message of io.structuredInput) { /* Consume the real CLI control parser. */ }
 
     const refreshedClient = await getAnthropicClient({ maxRetries: 0, model: 'fixture' })
-    expect((await refreshedClient.messages.create(body)).content).toEqual([{ type: 'text', text: 'restored' }])
+    expect((await refreshedClient.messages.create(body)).content).toEqual([{ type: 'text', text: 'restored', citations: null }])
     expect(received).toEqual(['expired-fixture-key', 'replacement-fixture-key'])
   } finally {
     server.stop(true)
@@ -119,13 +120,13 @@ test('OpenCode Go proxy already re-reads a replacement key for the same session 
     models: { main: 'glm-5.3', haiku: 'glm-5.3', sonnet: 'glm-5.3', opus: 'glm-5.3' },
   })
   const received: Array<string | null> = []
-  const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+  const fetchMock = spyOn(globalThis, 'fetch').mockImplementation((async (_input, init) => {
     const authorization = new Headers(init?.headers).get('Authorization')
     received.push(authorization)
     return authorization === 'Bearer replacement-fixture-key'
       ? Response.json({ id: 'fixture', choices: [{ message: { content: 'restored' }, finish_reason: 'stop' }] })
       : Response.json({ error: { message: 'expired fixture key' } }, { status: 401 })
-  })
+  }) as typeof fetch)
   try {
     const request = new Request(`http://localhost/proxy/providers/${provider.id}/v1/messages`, {
       method: 'POST', body: JSON.stringify({ model: 'glm-5.3', max_tokens: 16, messages: [{ role: 'user', content: 'retry' }] }),
@@ -461,6 +462,7 @@ test('a bound SiHub route checks the current grant and cannot follow a new autho
     method: 'POST', body: JSON.stringify({ model: 'fixture', max_tokens: 32, messages: [{ role: 'user', content: 'ping' }] }),
   }), url)
   const calls: string[] = []
+  const resource = spyOn(axios, 'get').mockRejectedValue(new Error('Unexpected legacy grant lookup'))
   const mock = spyOn(globalThis, 'fetch').mockImplementation((async (input, init) => {
     if (String(input).endsWith('/revoke')) return Response.json({ revoked: true })
     calls.push(new Headers(init?.headers).get('authorization') ?? '')
@@ -477,7 +479,9 @@ test('a bound SiHub route checks the current grant and cannot follow a new autho
     await authorize()
     expect((await send()).status).toBe(410)
     expect(calls).toEqual(['Bearer fake-one', 'Bearer fake-rotated'])
+    expect(resource).not.toHaveBeenCalled()
   } finally {
+    resource.mockRestore()
     mock.mockRestore()
     capture.binding?.controller.abort()
   }

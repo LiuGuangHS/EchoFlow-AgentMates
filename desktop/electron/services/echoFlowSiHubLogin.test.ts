@@ -11,7 +11,8 @@ const redirectUri = 'https://code.echoflow.cn/oauth/callback'
 const authorize = new URL('https://expapi.echoflowai.cc/app-oauth/authorize')
 authorize.search = new URLSearchParams({
   state, redirect_uri: redirectUri, client_id: 'app_81d7e757b3248c5a7a2c', response_type: 'code',
-  scope: 'profile models:read inference:invoke offline_access', code_challenge_method: 'S256', code_challenge: 'x'.repeat(43),
+  scope: 'profile email channel:read usage:read balance:read offline_access',
+  code_challenge_method: 'S256', code_challenge: 'x'.repeat(43),
 }).toString()
 const serverUrl = 'http://127.0.0.1:3456'
 const route = serverUrl + '/api/echoflowsihub-app-oauth/'
@@ -125,6 +126,18 @@ describe('echoflowsihub external browser', () => {
     const url = new URL(authorize)
     if (name === 'state') url.searchParams.append(name, state)
     else url.searchParams.set(name, 'wrong')
+    const login = open(url.href)
+    await expect(login.result).resolves.toBe('failed')
+    expect(login.external).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    'profile models:read inference:invoke offline_access',
+    'profile channel:read usage:read balance:read offline_access',
+    'profile email channel:read usage:read balance:read offline_access models:read',
+  ])('blocks unregistered permissions before opening the browser: %s', async scope => {
+    const url = new URL(authorize)
+    url.searchParams.set('scope', scope)
     const login = open(url.href)
     await expect(login.result).resolves.toBe('failed')
     expect(login.external).not.toHaveBeenCalled()

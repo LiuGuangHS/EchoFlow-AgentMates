@@ -203,12 +203,25 @@ jobs:
           node --input-type=module <<'NODE'
           import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
           const steps = JSON.parse(process.env.LANE_RESULTS)
-          const results = Object.entries(steps).map(([id, step]) => ({ id, outcome: step.outcome }))
+          const results = Object.entries(steps).flatMap(([id, step]) => {
+            if (id !== 'desktop-ui-smoke') return [{ id, outcome: step.outcome }]
+            if (!step.outputs?.ui_results) {
+              const outcome = step.outcome === 'skipped' ? 'skipped' : 'unverified'
+              return [
+                { id: 'desktop-ui-command', outcome: step.outcome },
+                ...['desktop-ui-smoke', 'desktop-ui-replay'].map(id => ({ id, outcome, reason: 'No UI results reported' })),
+              ]
+            }
+            const outcomes = { passed: 'success', failed: 'failure', skipped: 'skipped' }
+            return JSON.parse(step.outputs.ui_results).map(({ id, status, skipReason }) => ({
+              id, outcome: outcomes[status], reason: skipReason,
+            }))
+          })
           mkdirSync('artifacts', { recursive: true })
           writeFileSync('artifacts/nightly-summary.json', JSON.stringify(results, null, 2) + '\n')
           appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-            '## Nightly check outcomes\n\n| Check | Outcome |\n| --- | --- |\n' +
-            results.map(({ id, outcome }) => `| ${id} | ${outcome} |`).join('\n') + '\n')
+            '## Nightly check outcomes\n\n| Check | Outcome | Reason |\n| --- | --- | --- |\n' +
+            results.map(({ id, outcome, reason }) => `| ${id} | ${outcome} | ${reason ?? ''} |`).join('\n') + '\n')
           NODE
 
       - name: Upload nightly artifacts

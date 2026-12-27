@@ -265,7 +265,10 @@ function Invoke-CheckedProcess {
     }
     Write-SmokeDiagnostic "$Stage installer exit code $($process.ExitCode)"
     if ($process.ExitCode -ne 0) {
-      throw "$Stage failed with process exit code $($process.ExitCode)."
+      $failureInfo = [Exception]::new("$Stage failed with process exit code $($process.ExitCode).")
+      $failureInfo.Data['ExitCode'] = $process.ExitCode
+      $failureInfo.Data['ProcessId'] = $process.Id
+      throw $failureInfo
     }
     if ($ObserveOldUninstaller) {
       if ($null -eq $old -or -not $old.WaitForExit(5000)) { throw "$Stage missing old uninstaller exit evidence" }
@@ -706,6 +709,33 @@ function Assert-PreviousVersionProfile {
   Write-SmokeDiagnostic "Verified v0.7.7 profile on $Stage (owner $($saved.owner), unknown fields and sentinel SHA-256 $before)"
 }
 
+# A hosted runner can crash inside the pinned old NSIS stub before it
+# creates an installation. Never replay an upgrade or a partial install.
+function Install-PreviousFixture {
+  $setup = @{
+    FilePath = $PreviousInstaller
+    Stage = 'Original v0.7.7 install'
+    Arguments = @('/S', '/currentuser', "/D=$previousInstallDir")
+  }
+  try {
+    Invoke-CheckedProcess @setup
+  } catch {
+    $details = $_.Exception.Data
+    if ($details['ExitCode'] -ne -1073741819 -or !$details['ProcessId']) { throw }
+    $legacyId = '07d0e591-9bc6-566f-a3d9-c3e3d8d98e53'
+    if ((Test-Path -LiteralPath $previousInstallDir) -or
+        (Test-Path -LiteralPath "HKCU:\Software\$legacyId") -or
+        (Test-Path -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$legacyId") -or
+        (Get-ChildItem -LiteralPath $previousRoot -Recurse -File -Force -ErrorAction Stop) -or
+        (Get-CimInstance Win32_Process -Filter "ParentProcessId = $($details['ProcessId'])" -ErrorAction Stop)) { throw }
+    if ((Get-FileHash -LiteralPath $PreviousInstaller -Algorithm SHA256).Hash -ne $PreviousInstallerSha256 -or
+        (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $ExpectedInstallerSha256) { throw }
+    Write-SmokeDiagnostic 'Original v0.7.7 installer crashed before setup (0xc0000005). Retrying the empty fixture once with the same packages.'
+    $setup.Stage = 'Original v0.7.7 install retry'
+    Invoke-CheckedProcess @setup
+  }
+}
+
 function Invoke-PreviousVersionUpgrade {
   $previousRoot = Join-Path $testRoot 'previous-version'
   $localAppData = Join-Path $previousRoot 'Local'
@@ -727,7 +757,7 @@ function Invoke-PreviousVersionUpgrade {
   $env:HOME = $userProfile
   try {
     Write-SmokeDiagnostic "Selected v0.7.7 $Arch SHA-256 $PreviousInstallerSha256"
-    Invoke-CheckedProcess -FilePath $PreviousInstaller -Stage 'Original v0.7.7 install' -Arguments @('/S', '/currentuser', "/D=$previousInstallDir")
+    Install-PreviousFixture
     Assert-WindowsInstallerBinary -Path $previousExe -Arch $Arch
     $updater = Join-Path $previousInstallDir 'resources\app-update.yml'
     if ((Get-Item -LiteralPath $previousExe).VersionInfo.ProductVersion -notin @('0.7.7', '0.7.7.0') -or
