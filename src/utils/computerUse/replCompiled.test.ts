@@ -59,7 +59,7 @@ suite('Computer Use compiled worker entrypoint', () => {
         await runComputerUseReplWorker()
       } else {
         const {ComputerUseRepl} = await import(${JSON.stringify(runtimePath)})
-        const {isInBundledMode} = await import(${JSON.stringify(bundledPath)})
+        const {isBundledWorkerHost} = await import(${JSON.stringify(bundledPath)})
         const runtime = new ComputerUseRepl()
         const calls = []
         const invoke = async (name, args) => {
@@ -69,7 +69,7 @@ suite('Computer Use compiled worker entrypoint', () => {
         try {
           const first = await runtime.run({code:'let app = await cua.getApp("Fixture"); let count = 0',timeoutMs:5000},invoke)
           const second = await runtime.run({code:'for(let i=0;i<3;i++){await app.click([10,10]);count++};nodeRepl.write("done="+count)',timeoutMs:5000},invoke)
-          console.log(JSON.stringify({embedded:Bun.embeddedFiles.length,bundled:isInBundledMode(),main:Bun.main,url:import.meta.url,argv1:process.argv[1],first,second,calls}))
+          console.log(JSON.stringify({embedded:Bun.embeddedFiles.length,bundled:isBundledWorkerHost(),main:Bun.main,url:import.meta.url,argv1:process.argv[1],first,second,calls}))
         } finally {
           await runtime.reset()
         }
@@ -109,6 +109,7 @@ suite('Computer Use compiled worker entrypoint', () => {
       expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
       const result = JSON.parse(stdout)
       expect(result.embedded).toBe(0)
+      expect(result.bundled).toBe(true)
       const errors = [result.first, result.second].filter(item => item.isError)
       expect(errors).toEqual([])
       expect(result.second.content).toContainEqual({ type: 'text', text: 'done=3' })

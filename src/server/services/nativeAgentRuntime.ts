@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { checkNodeFloor } from '../../../harness/src/nodeFloor.js'
+import { isBundledWorkerHost } from '../../utils/bundledMode.js'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
 import { NativeHistoryMismatchError, type SessionModelRef } from '../runtime/contract.js'
@@ -14,11 +15,9 @@ import type { RuntimeHost } from '../runtime/controlPlane.js'
 import { createDshNativeDriver } from '../runtime/dshNativeDriver.js'
 import type { ProviderService } from './providerService.js'
 
-const harness = join(import.meta.dir, '../../../harness')
-const workerPath = join(harness, 'src/nativeWorker.js')
 const prefix = 'native:'
 
-async function probeNode(): Promise<string | undefined> {
+async function probeNode(harness: string): Promise<string | undefined> {
   const path = process.env.PATH?.split(delimiter).filter(isAbsolute).join(delimiter)
   if (!path) return
   const binary = Bun.which('node', { PATH: path, cwd: harness })
@@ -43,8 +42,14 @@ async function probeNode(): Promise<string | undefined> {
 
 /** Only a host with the isolated, installed native profile can advertise it. */
 export async function registerNativeAgent(host: RuntimeHost, providers: ProviderService, retired: (id: string) => void) {
+  // A compiled sidecar runs inside Bun's virtual filesystem. Node needs the
+  // installed profile on disk, independent of the selected project or cwd.
+  const harness = isBundledWorkerHost()
+    ? join(dirname(await realpath(process.execPath)), 'harness')
+    : join(import.meta.dir, '../../../harness')
+  const workerPath = join(harness, 'src/nativeWorker.js')
   if (!existsSync(workerPath) || !existsSync(join(harness, 'node_modules/@deepseek-ai/dsh-base/package.json'))) return
-  const executable = await probeNode()
+  const executable = await probeNode(harness)
   if (!executable) return
   host.registerDriver(createDshNativeDriver({
     workerPath,
