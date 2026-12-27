@@ -169,6 +169,20 @@ const harnessExactPaths = new Set([
   '.github/workflows/nightly-quality.yml',
 ])
 
+// The server starts the worker by path. Its manifests, profile and Cordis
+// plugin are loaded at runtime, outside the relative import graph.
+const nativeWorkerExactPaths = new Set([
+  'harness/src/nativeWorker.js',
+  'harness/package.json',
+  'harness/package-lock.json',
+  'harness/egress-blocklist.json',
+  'harness/profile/native/package.json',
+  'harness/profile/native/cordis.patch.yml',
+  'harness/bundles/egress-guard/package.json',
+  'harness/bundles/egress-guard/cordis.patch.yml',
+  'harness/bundles/egress-guard/src/index.js',
+])
+
 const agentFlowPrefixes = [
   'src/server/api/sessions',
   'src/server/services/conversationService',
@@ -570,8 +584,7 @@ export function evaluateChangePolicy(
       )),
       server: selectionFiles.some((file) => (
         (file.startsWith('src/') && !isAgentInstructionPath(file)) ||
-        // nativeAgentRuntime starts the worker by path, outside the import graph.
-        file === 'harness/src/nativeWorker.js'
+        nativeWorkerExactPaths.has(file)
       )),
       adapters: selectionFiles.some((file) => file.startsWith('adapters/') && !isAgentInstructionPath(file)),
       desktopNative: touchesDesktopNative,

@@ -696,6 +696,29 @@ describe('independent harness check selection', () => {
   })
 
   test.each([
+    'harness/package.json',
+    'harness/package-lock.json',
+    'harness/egress-blocklist.json',
+    'harness/profile/native/package.json',
+    'harness/profile/native/cordis.patch.yml',
+    'harness/bundles/egress-guard/package.json',
+    'harness/bundles/egress-guard/cordis.patch.yml',
+    'harness/bundles/egress-guard/src/index.js',
+  ])('selects server and harness checks for native worker runtime input %s', file => {
+    const result = evaluateChangePolicy([file])
+    expect(result.checks).toMatchObject({ harness: true, server: true })
+    expect(result.requiredApprovalLabels).toEqual([])
+  })
+
+  test.each([
+    'harness/profile/package.json',
+    'harness/profile/cordis.patch.yml',
+    'harness/bundles/egress-guard/README.md',
+  ])('keeps %s outside the native worker server checks', file => {
+    expect(evaluateChangePolicy([file]).checks).toMatchObject({ harness: true, server: false })
+  })
+
+  test.each([
     'harness/src/boot.js',
     'harness/test/boot.test.ts',
     'harness/profile/package.json',
