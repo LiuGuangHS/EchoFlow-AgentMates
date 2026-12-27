@@ -18,7 +18,9 @@ import {
 import { useTranslation } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useProviderStore } from '../../stores/providerStore'
+import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
 import { providersApi } from '@/api/providers'
+import { needsSiHubLogin } from '@/lib/providerModels'
 import { formatTokenLimit, isMagpieProvider, magpieProviderDisplayName } from '../../stores/magpieStore'
 import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -646,6 +648,21 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     model.reasoningEfforts.length > 0 ? t('settings.providers.magpie.reasoningTag') : null,
   ].filter(Boolean).join(' · '), [t])
 
+  const siHubProviders = useMemo(() => {
+    if (!open || !isRuntimeScoped || runtimeChoices !== undefined) return []
+    return providers.filter(provider => provider.credentialSource?.kind === 'echoflowsihub-app-oauth' &&
+      (lockedProviderId === undefined || provider.id === lockedProviderId))
+  }, [open, isRuntimeScoped, runtimeChoices, providers, lockedProviderId])
+  const [siHubCheck, setSiHubCheck] = useState<{ providers: SavedProvider[]; account: EchoFlowSiHubStatus | null }>()
+  useEffect(() => {
+    if (!siHubProviders.length) return
+    let active = true
+    void echoflowApi.echoflowsihubStatus().catch(() => null).then(account => {
+      if (active) setSiHubCheck({ providers: siHubProviders, account })
+    })
+    return () => { active = false }
+  }, [siHubProviders])
+
   const providerChoices = useMemo(
     () => [...(leadingChoices ?? []), ...(runtimeChoices ?? buildProviderChoices(
       savedProvidersOnly
@@ -967,16 +984,26 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const groups = useMemo(() => {
     if (!open) return []
     const choices = isRuntimeScoped ? filteredProviderChoices : [null]
-    return choices.map((choice, groupIndex) => ({
-      choice,
-      rows: (choice?.models ?? filteredAvailableModels).map((model, index) => ({
-        model,
+    const account = siHubCheck?.providers === siHubProviders ? siHubCheck.account : undefined
+    return choices.map((choice, groupIndex) => {
+      const provider = siHubProviders.find(entry => entry.id === choice?.providerId)
+      let unavailableReason: string | undefined
+      if (needsSiHubLogin(provider?.credentialSource, account)) {
+        if (account === undefined) unavailableReason = t('common.loading')
+        else if (account === null) unavailableReason = t('echoflowApiOfficialLogin.loadFailed')
+        else unavailableReason = t('echoflowsihub.loginRequired')
+      }
+      return {
         choice,
-        key: JSON.stringify([choice?.providerId, model.id]),
-        id: `${listboxId}-${groupIndex}-${index}`,
-      })),
-    }))
-  }, [open, filteredProviderChoices, filteredAvailableModels, isRuntimeScoped, listboxId])
+        rows: (choice?.models ?? filteredAvailableModels).map((model, index) => ({
+          model: unavailableReason ? { ...model, unavailableReason } : model,
+          choice,
+          key: JSON.stringify([choice?.providerId, model.id]),
+          id: `${listboxId}-${groupIndex}-${index}`,
+        })),
+      }
+    })
+  }, [open, filteredProviderChoices, filteredAvailableModels, isRuntimeScoped, listboxId, siHubCheck, siHubProviders, t])
   const enabledRows = groups.flatMap(group => group.rows.filter(row => !row.model.unavailableReason))
   const activeIndex = enabledRows.findIndex(row => row.key === activeKey)
   const activeOptionId = enabledRows[activeIndex]?.id

@@ -47,6 +47,8 @@ import { useUIStore } from '../../stores/uiStore'
 import { useMagpieStore } from '../../stores/magpieStore'
 
 import { providersApi } from '../../api/providers'
+import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
+import type { SavedProvider } from '@/types/provider'
 
 import { useSessionStore } from '@/stores/sessionStore'
 
@@ -58,6 +60,18 @@ const MODELS: ModelInfo[] = [
   { id: 'alpha', name: 'Alpha', description: 'Fast model', context: '128k' },
   { id: 'beta', name: 'Beta', description: 'Careful model', context: '200k' },
 ]
+
+function siHubProvider(id: string, subject: string, bindingId: string): SavedProvider {
+  return {
+    id, name: 'EchoFlow SiHub', presetId: 'echoflowsihub', baseUrl: 'https://fixture.invalid',
+    apiKey: '', apiFormat: 'anthropic',
+    models: { main: 'shared', haiku: 'shared', sonnet: 'shared', opus: 'shared' },
+    credentialSource: {
+      kind: 'echoflowsihub-app-oauth', subject, bindingId,
+      models: [{ id: 'shared', protocol: 'anthropic_messages' }],
+    },
+  }
+}
 
 async function clickByRole(name: RegExp | string, role = 'button') {
   await act(async () => {
@@ -185,6 +199,9 @@ describe('ModelSelector', () => {
   })
 
   it('selects an echoflowsihub catalog model outside the default aliases', async () => {
+    vi.spyOn(echoflowApi, 'echoflowsihubStatus').mockResolvedValue({
+      loggedIn: true, subject: 'u_1', bindingId: 'b_2', expiresAt: Date.now() + 60_000,
+    })
     useSettingsStore.setState({ locale: 'en' })
     useProviderStore.setState({
       activeId: 'dedicated-1', hasLoadedProviders: true,
@@ -203,6 +220,75 @@ describe('ModelSelector', () => {
     await clickByRole(/, EchoFlow SiHub$/)
     fireEvent.click(within(screen.getByTestId('model-selector-dropdown')).getByRole('option', { name: /more-models/ }))
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'dedicated-1', modelId: 'more-models' }))
+  })
+
+  it('only selects the current SiHub binding among identically named models and rechecks on reopen', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const providers = [
+      siHubProvider('previous', 'other', 'binding'),
+      siHubProvider('retired', 'user', 'old'),
+      siHubProvider('current', 'user', 'binding'),
+    ]
+    useProviderStore.setState({ activeId: 'previous', hasLoadedProviders: true, providers })
+    const status = vi.spyOn(echoflowApi, 'echoflowsihubStatus')
+      .mockResolvedValueOnce({ loggedIn: true, subject: 'user', bindingId: 'binding', expiresAt: Date.now() + 60_000 })
+      .mockResolvedValueOnce({ loggedIn: false })
+      .mockResolvedValueOnce({ loggedIn: true, subject: 'other', bindingId: 'binding', expiresAt: Date.now() + 60_000 })
+    const onChange = vi.fn()
+    render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={onChange} />)
+    expect(status).not.toHaveBeenCalled()
+    await clickByRole(/, EchoFlow SiHub$/)
+    const rows = screen.getAllByRole('option', { name: /shared/ })
+    expect(rows).toHaveLength(3)
+    for (const row of rows.slice(0, 2)) {
+      expect(row).toBeDisabled()
+      expect(row).toHaveAccessibleDescription(new RegExp(l('echoflowsihub.loginRequired')))
+      fireEvent.click(row)
+    }
+    expect(onChange).not.toHaveBeenCalled()
+    const input = screen.getByRole('combobox')
+    fireEvent.keyDown(input, { key: 'Home' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: 'current' }))
+    await clickByRole(/, EchoFlow SiHub$/)
+    for (const row of screen.getAllByRole('option')) expect(row).toBeDisabled()
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+    await clickByRole(/, EchoFlow SiHub$/)
+    const restored = screen.getAllByRole('option')[0]!
+    expect(restored).toBeEnabled()
+    fireEvent.click(restored)
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: 'previous' }))
+    expect(useProviderStore.getState().activeId).toBe('previous')
+  })
+
+  it('keeps unconfirmed SiHub rows disabled and ignores late account reads after a provider change', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const account = siHubProvider('account', 'user', 'binding')
+    const ordinary = {
+      ...account, id: 'custom', name: 'Custom', presetId: 'custom', credentialSource: undefined,
+      models: { main: 'ordinary', haiku: 'ordinary', sonnet: 'ordinary', opus: 'ordinary' },
+    }
+    useProviderStore.setState({ activeId: account.id, hasLoadedProviders: true, providers: [account, ordinary] })
+    const pending = Promise.withResolvers<EchoFlowSiHubStatus>()
+    vi.spyOn(echoflowApi, 'echoflowsihubStatus')
+      .mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ loggedIn: true, subject: 'user', expiresAt: Date.now() + 60_000 })
+    render(<ModelSelector runtimeKey="__draft__" />)
+    await clickByRole(/, EchoFlow SiHub$/)
+    const shared = () => screen.getByRole('option', { name: /shared/ })
+    expect(shared()).toBeDisabled()
+    expect(screen.getByRole('option', { name: /ordinary/ })).toBeEnabled()
+    await act(async () => {
+      useProviderStore.setState({ providers: [{ ...account }, ordinary] })
+    })
+    await act(async () => pending.resolve({ loggedIn: true, subject: 'user', bindingId: 'binding', expiresAt: Date.now() + 60_000 }))
+    expect(shared()).toBeDisabled()
+    expect(shared()).toHaveTextContent(l('echoflowApiOfficialLogin.loadFailed'))
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+    await clickByRole(/, EchoFlow SiHub$/)
+    expect(shared()).toBeDisabled()
+    expect(screen.getByRole('option', { name: /ordinary/ })).toBeEnabled()
   })
 
   it('lists every model Magpie serves on the Magpie provider, not only its mapped slots', async () => {

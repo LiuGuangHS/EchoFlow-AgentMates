@@ -1032,7 +1032,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     }
   })
 
-  it('shows and completes dedicated browser authorization on the local browser host', async () => {
+  it.each([false, true])('shows and completes dedicated browser authorization on the local browser host (retry: %s)', async retry => {
     hostMocks.isDesktop = false
     hostMocks.echoFlowAccount = false
     mockAccounts(null, null)
@@ -1051,6 +1051,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
       expiresAt: Date.now() + 300_000,
     })
     vi.mocked(echoflowApi.echoflowsihubBrowserCallback).mockResolvedValue({ ok: true })
+    if (retry) vi.mocked(echoflowApi.echoflowsihubBrowserCallback).mockResolvedValueOnce({ pending: true, syncFailed: true })
     const reload = vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue(undefined)
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
 
@@ -1083,6 +1084,16 @@ describe('EchoFlowAPIOfficialLogin', () => {
     await waitFor(() => expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenCalledWith(
       'https://code.echoflow.cn/oauth/callback?code=fixture-code&state=' + state,
     ))
+    if (retry) {
+      expect(reload).not.toHaveBeenCalled()
+      expect(popup.close).not.toHaveBeenCalled()
+      fireEvent.click(line('dedicated').getByRole('button', { name: L('common.retry') }))
+      await waitFor(() => expect(popup.close).toHaveBeenCalledOnce())
+      expect(echoflowApi.echoflowsihubBrowserStart).toHaveBeenCalledOnce()
+      expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenNthCalledWith(2,
+        'https://code.echoflow.cn/oauth/callback?code=fixture-code&state=' + state,
+      )
+    }
     expect(reload).toHaveBeenCalledOnce()
     expect(echoflowApi.echoflowsihubBrowserCancel).not.toHaveBeenCalled()
   })
@@ -1119,12 +1130,92 @@ describe('EchoFlowAPIOfficialLogin', () => {
         callback: 'https://code.echoflow.cn/oauth/callback?code=' + code + '&state=' + state,
       },
     })
-    window.dispatchEvent(callback('first'))
-    window.dispatchEvent(callback('second'))
+    fireEvent(window, callback('first'))
+    fireEvent(window, callback('second'))
     expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenCalledOnce()
 
     await act(async () => { exchange.resolve({ ok: true }) })
     await waitFor(() => expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenCalledOnce())
+  })
+
+  it('closes the local SiHub popup and cancels a late start after leaving settings', async () => {
+    hostMocks.isDesktop = false
+    hostMocks.echoFlowAccount = false
+    mockAccounts(null, null)
+    const popup = { location: { href: '' }, close: vi.fn() } as unknown as Window
+    vi.spyOn(window, 'open').mockReturnValue(popup)
+    const start = Promise.withResolvers<Awaited<ReturnType<typeof echoflowApi.echoflowsihubBrowserStart>>>()
+    vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockReturnValueOnce(start.promise)
+    const { unmount } = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
+    fireEvent.click(line('dedicated').getByRole('button', { name: L('echoflowsihub.signIn') }))
+    unmount()
+    expect(popup.close).toHaveBeenCalledOnce()
+    const state = 'a'.repeat(43)
+    await act(async () => start.resolve({
+      state, authorizeUrl: 'https://fixture.invalid/authorize', redirectUri: 'https://code.echoflow.cn/oauth/callback',
+      expiresAt: Date.now() + 300_000,
+    }))
+    expect(popup.location.href).toBe('')
+    expect(echoflowApi.echoflowsihubBrowserCancel).toHaveBeenCalledExactlyOnceWith(state)
+  })
+
+  it.each(['callback failure', 'callback success', 'provider reload'] as const)('keeps the new SiHub login when a cancelled attempt finishes during %s', async phase => {
+    hostMocks.isDesktop = false
+    hostMocks.echoFlowAccount = false
+    mockAccounts(null, null)
+    const redirectUri = 'https://code.echoflow.cn/oauth/callback'
+    const attempt = (state: string) => ({
+      state, redirectUri, authorizeUrl: 'https://fixture.invalid/authorize', expiresAt: Date.now() + 300_000,
+    })
+    const first = attempt('a'.repeat(43))
+    const second = attempt('b'.repeat(43))
+    const popup = () => ({ location: { href: '' }, close: vi.fn() }) as unknown as Window
+    const previous = popup()
+    const current = popup()
+    vi.spyOn(window, 'open').mockReturnValueOnce(previous).mockReturnValueOnce(current)
+    vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const firstCallback = Promise.withResolvers<{ ok: true }>()
+    const secondCallback = Promise.withResolvers<{ ok: true }>()
+    vi.mocked(echoflowApi.echoflowsihubBrowserCallback)
+      .mockReturnValueOnce(firstCallback.promise)
+      .mockReturnValueOnce(secondCallback.promise)
+    const firstReload = Promise.withResolvers<void>()
+    const reload = vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue(undefined)
+    if (phase === 'provider reload') reload.mockReturnValueOnce(firstReload.promise)
+    const saved = vi.fn()
+    render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} onChannelSaved={saved} />)
+    const callback = (source: Window, state: string, code: string) => new MessageEvent('message', {
+      source, origin: new URL(redirectUri).origin,
+      data: { source: 'echoflow-sihub-oauth', callback: redirectUri + '?code=' + code + '&state=' + state },
+    })
+    const start = async (source: Window, state: string) => {
+      fireEvent.click(line('dedicated').getByRole('button', { name: L('echoflowsihub.signIn') }))
+      await line('dedicated').findByText(L('echoflowsihub.waiting'))
+      fireEvent(window, callback(source, state, 'fixture'))
+    }
+    await start(previous, first.state)
+    if (phase === 'provider reload') {
+      await act(async () => firstCallback.resolve({ ok: true }))
+      expect(reload).toHaveBeenCalledOnce()
+    }
+    fireEvent.click(line('dedicated').getByRole('button', { name: L('common.cancel') }))
+    await start(current, second.state)
+    await act(async () => {
+      if (phase === 'provider reload') firstReload.resolve()
+      else if (phase === 'callback success') firstCallback.resolve({ ok: true })
+      else firstCallback.reject(new Error('cancelled'))
+    })
+    expect(previous.close).toHaveBeenCalledOnce()
+    expect(current.close).not.toHaveBeenCalled()
+    expect(echoflowApi.echoflowsihubBrowserCancel).toHaveBeenCalledExactlyOnceWith(first.state)
+    expect(line('dedicated').queryByRole('alert')).toBeNull()
+    expect(saved).not.toHaveBeenCalled()
+    fireEvent(window, callback(current, second.state, 'duplicate'))
+    expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenCalledTimes(2)
+    await act(async () => secondCallback.resolve({ ok: true }))
+    expect(saved).toHaveBeenCalledExactlyOnceWith('oauth')
+    expect(current.close).toHaveBeenCalledOnce()
+    expect(echoflowApi.echoflowsihubBrowserCancel).toHaveBeenCalledOnce()
   })
 
   it('hides dedicated browser authorization for a remote H5 host', async () => {

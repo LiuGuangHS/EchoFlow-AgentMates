@@ -112,7 +112,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
   const banner = (
     <>
       <ErrorCallout text={error} style={{ marginTop: 8 }} />
-      <ErrorCallout text={choice.error} onRetry={choice.reload} style={{ marginTop: 8 }} />
+      <ErrorCallout text={choice.error} onRetry={choice.directory ? choice.recheck : choice.reload} style={{ marginTop: 8 }} />
       {status ? <Callout tone="info" icon="circle-check" style={{ marginTop: 8 }}>{status}</Callout> : null}
     </>
   )
