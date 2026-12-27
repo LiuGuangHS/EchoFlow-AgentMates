@@ -328,11 +328,16 @@ test('a new copy uses the original filename and keeps opaque provider IDs out of
 
 test('cancel, picker failure and leaving while picking never download or create a file', () => {
   phoneScreen(saveSetup + `
-    Directory.pickDirectoryAsync = async () => { throw { code: 'ERR_PICKER_CANCELLED' } }
-    saveButton().onPress()
-    await tick()
-    assert.ok(!find(file.render(), 'InlineError'))
-    assert.ok(!find(file.render(), 'Toast')?.props.text)
+    for (const cancelled of [
+      { code: 'ERR_PICKER_CANCELLED' },
+      new Error("Call to function 'FileSystem.pickDirectoryAsync' has been rejected.\\n→ Caused by: The file picker was cancelled by the user"),
+    ]) {
+      Directory.pickDirectoryAsync = async () => { throw cancelled }
+      saveButton().onPress()
+      await tick()
+      assert.ok(!find(file.render(), 'InlineError'))
+      assert.ok(!find(file.render(), 'Toast')?.props.text)
+    }
     Directory.pickDirectoryAsync = async () => { throw new Error('no activity') }
     saveButton().onPress()
     await tick()
