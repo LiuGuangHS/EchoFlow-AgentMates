@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { Gavel, TriangleAlert } from 'lucide-react'
 import { ModelSelector } from '../controls/ModelSelector'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
@@ -7,6 +8,7 @@ import { Badge } from '@/components/ui/Badge'
 type Props = {
   value: string
   onChange: (value: string) => void
+  label: string
   placeholder?: string
 
   modelId: string
@@ -24,6 +26,7 @@ type Props = {
 export function PromptEditor({
   value,
   onChange,
+  label,
   placeholder,
   modelId,
   onModelChange,
@@ -35,10 +38,13 @@ export function PromptEditor({
   onUseWorktreeChange: _onUseWorktreeChange,
 }: Props) {
   const t = useTranslation()
+  const promptId = useId()
   return (
     <div className="overflow-visible rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface)] transition-colors focus-within:border-[var(--color-border-focus)]">
       {/* Prompt textarea */}
+      <label htmlFor={promptId} className="sr-only">{label}</label>
       <textarea
+        id={promptId}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}

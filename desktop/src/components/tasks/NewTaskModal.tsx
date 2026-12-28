@@ -285,6 +285,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           <p className="text-[12px] text-[var(--color-text-secondary)]">{t('scheduledChat.inherited')}</p>
           <TextArea label={t('scheduledChat.prompt')} placeholder={t('newTask.promptPlaceholder')} value={prompt} onChange={event => setPrompt(event.target.value)} />
         </> : <PromptEditor
+          label={t('scheduledChat.prompt')}
           value={prompt}
           onChange={setPrompt}
           placeholder={t('newTask.promptPlaceholder')}

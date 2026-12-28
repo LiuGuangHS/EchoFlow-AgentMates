@@ -5,6 +5,7 @@ import '@testing-library/jest-dom'
 import { NewTaskModal } from './NewTaskModal'
 import { TaskEditorHost } from './TaskEditorHost'
 import { tasksApi } from '@/api/tasks'
+import { translate, type Locale } from '@/i18n'
 import { useAdapterStore } from '../../stores/adapterStore'
 import { useHahaOAuthStore } from '@/stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '@/stores/hahaOpenAIOAuthStore'
@@ -187,14 +188,29 @@ describe('NewTaskModal', () => {
   })
 
   describe('schedule controls', () => {
-    function renderModal() {
-      useSettingsStore.setState({ locale: 'en' })
+    function renderModal(locale: Locale = 'en') {
+      useSettingsStore.setState({ locale })
       useAdapterStore.setState({
         fetchConfig: vi.fn(async () => {}),
         config: {},
       } as Partial<ReturnType<typeof useAdapterStore.getState>>)
       return render(<NewTaskModal open onClose={vi.fn()} />)
     }
+
+    it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('keeps a single prompt label across execution modes in %s', locale => {
+      renderModal(locale)
+      const execution = screen.getByLabelText(translate(locale, 'scheduledChat.execution'))
+      const name = translate(locale, 'scheduledChat.prompt')
+      fireEvent.change(execution, { target: { value: 'session' } })
+      const sessionPrompt = screen.getByRole<HTMLTextAreaElement>('textbox', { name })
+      expect(sessionPrompt.labels).toHaveLength(1)
+      fireEvent.change(sessionPrompt, { target: { value: 'Review changes' } })
+
+      fireEvent.change(execution, { target: { value: 'new-session' } })
+      const newChatPrompt = screen.getByRole<HTMLTextAreaElement>('textbox', { name })
+      expect(newChatPrompt.labels).toHaveLength(1)
+      expect(newChatPrompt).toHaveValue('Review changes')
+    })
 
     it('gives the frequency select a name', () => {
       // All seven native selects in the app shipped without a label or an
