@@ -88,6 +88,10 @@ describe('claudeAgentSdkDriver', () => {
   test('inputs the SDK path cannot honor are rejected, not dropped', async () => {
     const { sdk, connection, config } = await open()
     const inputs = [
+      { textOnly: true },
+      { systemPromptAppend: 'Only summarize' },
+      { additionalDirectories: ['/workspace'] },
+      { permissionMode: 'plan' },
       { model: { provider: 'p', model: 'm' } },
       { reasoningEffort: 'high' },
       { mcpServers: [{ kind: 'stdio' as const, name: 'x', command: 'x' }] },

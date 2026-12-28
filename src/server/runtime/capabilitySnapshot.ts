@@ -5,7 +5,29 @@
  * drives it. "Try it and see" turns an unsupported request into a silent
  * downgrade, which the contract forbids.
  */
-import type { Capability, CapabilityState, RuntimeCapabilities } from './contract.js'
+import {
+  UnsupportedRuntimeCapabilityError,
+  type Capability,
+  type CapabilityState,
+  type NewSessionInput,
+  type RuntimeCapabilities,
+} from './contract.js'
+
+// An empty MCP list does not disable an engine's built-in tools. Reject
+// constraints these transports cannot enforce before starting a session.
+export function requireDefaultSessionPolicy(input: NewSessionInput): void {
+  if (input.textOnly) throw new UnsupportedRuntimeCapabilityError('prompt.textOnly')
+  if (input.systemPromptAppend || input.additionalDirectories?.length) throw new UnsupportedRuntimeCapabilityError('prompt.context')
+  if (input.permissionMode !== undefined) throw new UnsupportedRuntimeCapabilityError('config.permissionMode')
+}
+
+export function requireFixedSessionOptions(input: NewSessionInput): void {
+  requireDefaultSessionPolicy(input)
+  if (input.model !== undefined) throw new UnsupportedRuntimeCapabilityError('config.model')
+  if (input.reasoningEffort !== undefined) throw new UnsupportedRuntimeCapabilityError('config.reasoningEffort')
+  const server = input.mcpServers?.[0]
+  if (server) throw new UnsupportedRuntimeCapabilityError(server.kind === 'http' ? 'extensions.mcpHttp' : 'extensions.mcpStdio')
+}
 
 function cap(state: CapabilityState, note?: string): Capability {
   return { state, source: 'protocol-baseline', ...(note === undefined ? {} : { note }) }

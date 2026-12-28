@@ -1,9 +1,10 @@
-import { dshHostCapabilities } from './capabilitySnapshot.js'
+import { dshHostCapabilities, requireFixedSessionOptions } from './capabilitySnapshot.js'
 import { projectHostRecord, type HostRecord } from './hostProjection.js'
 import {
   RuntimeBusyError,
   UnsupportedRuntimeCapabilityError,
   type InterruptResult,
+  type NewSessionInput,
   type RuntimeConnection,
   type RuntimeDriver,
   type RuntimeEvent,
@@ -125,8 +126,9 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
         }
       }
 
-      async function open(input: { sessionId: string; nativeSessionId?: string; cwd: string; runId: string }): Promise<RuntimeSession> {
+      async function open(input: NewSessionInput & { nativeSessionId?: string; runId: string }): Promise<RuntimeSession> {
         if (closed) throw new Error('dsh Host connection is closed')
+        requireFixedSessionOptions(input)
         const reference = await retain(input.sessionId, input.cwd, input.nativeSessionId)
         if (closed) throw new Error('dsh Host connection is closed')
         views.set(reference, (views.get(reference) ?? 0) + 1)
@@ -324,10 +326,6 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
       return {
         capabilities: dshHostCapabilities(),
         async openSession(sessionInput) {
-          if (sessionInput.model !== undefined) throw new UnsupportedRuntimeCapabilityError('config.model')
-          if (sessionInput.reasoningEffort !== undefined) throw new UnsupportedRuntimeCapabilityError('config.reasoningEffort')
-          const server = sessionInput.mcpServers?.[0]
-          if (server) throw new UnsupportedRuntimeCapabilityError(server.kind === 'http' ? 'extensions.mcpHttp' : 'extensions.mcpStdio')
           return open({ ...sessionInput, nativeSessionId: undefined, runId: input.runId })
         },
         async resumeSession(sessionInput) {

@@ -141,6 +141,8 @@ test('DSH ACP rejects disabled account and API-key routes and runs the selected 
   host.registerDriver(createDshDriver({ resolveCommand: () => [node, join(harnessDir, 'src', 'dshProcess.js')] }))
   const { connection } = await host.connect({ installation, cwd, env })
   const request = { installationId: installation.installationId, cwd, sessionId: 'product-acp' }
+  await expect(host.openTextSession({ ...request, systemPrompt: 'Summarize without tools' })).rejects.toThrow('prompt.textOnly')
+  expect(host.hasSession(request.sessionId)).toBe(false)
   for (const provider of ['deepseek-account', 'deepseek-official']) {
     const model = { provider, model: 'deepseek-flash' }
     await expect(host.openSession({ ...request, model })).rejects.toThrow('unknown model option')

@@ -26,6 +26,7 @@ import {
   type UserTurn,
 } from './contract.js'
 import { driverEnvironment } from '../../shared/driverEnvironment.js'
+import { requireFixedSessionOptions } from './capabilitySnapshot.js'
 import { createEventStamper } from './eventStamp.js'
 
 export type SdkMessage = { type: string; [key: string]: any }
@@ -478,14 +479,10 @@ export function createClaudeAgentSdkDriver(options: ClaudeAgentSdkDriverOptions 
       return {
         capabilities: claudeAgentSdkCapabilities(),
 
-        async openSession({ sessionId, cwd, model, reasoningEffort, mcpServers }) {
+        async openSession(input) {
           if (closing !== null) throw new Error('the connection is closed')
-          // Rejected, not dropped: a silent downgrade is what the contract forbids.
-          if (model !== undefined) throw new UnsupportedRuntimeCapabilityError('config.model')
-          if (reasoningEffort !== undefined) throw new UnsupportedRuntimeCapabilityError('config.reasoningEffort')
-          const server = mcpServers?.[0]
-          if (server !== undefined) throw new UnsupportedRuntimeCapabilityError(server.kind === 'http' ? 'extensions.mcpHttp' : 'extensions.mcpStdio')
-          const session = createSession(sessionId, cwd, () => sessions.delete(session))
+          requireFixedSessionOptions(input)
+          const session = createSession(input.sessionId, input.cwd, () => sessions.delete(session))
           sessions.add(session)
           return session
         },

@@ -247,18 +247,25 @@ describe('dsh Host runtime driver', () => {
     await expect(connection.resumeSession({ sessionId: 'missing', nativeSessionId: 'missing', cwd: '/tmp' })).rejects.toMatchObject({ openError: 'session/not-found' })
   })
 
-  test('rejects ACP-only options before creating a Host session and reports unavailable approvals', async () => {
+  test('rejects unsupported options before creating or resuming a Host session and reports unavailable approvals', async () => {
     const host = createHost()
     const driver = createDshHostDriver({ connectHost: async () => host.client })
     const connection = await driver.start({ installation: {} as never, runId: 'options', cwd: '/tmp' })
     const input = { sessionId: 'product', cwd: '/tmp' }
     try {
+      await expect(connection.openSession({ ...input, textOnly: true })).rejects.toThrow('prompt.textOnly')
+      await expect(connection.openSession({ ...input, systemPromptAppend: 'Only summarize' })).rejects.toThrow('prompt.context')
+      await expect(connection.openSession({ ...input, permissionMode: 'plan' })).rejects.toThrow('config.permissionMode')
       await expect(connection.openSession({ ...input, model: { provider: 'fixture', model: 'test' } })).rejects.toThrow('config.model')
       await expect(connection.openSession({ ...input, reasoningEffort: 'high' })).rejects.toThrow('config.reasoningEffort')
       await expect(connection.openSession({ ...input, mcpServers: [{ kind: 'stdio', name: 'test', command: 'fixture' }] })).rejects.toThrow('extensions.mcpStdio')
       await expect(connection.openSession({ ...input, mcpServers: [{ kind: 'http', name: 'test', url: 'http://localhost' }] })).rejects.toThrow('extensions.mcpHttp')
       expect(host.client.sessions.list.getSnapshot().items).toEqual([])
       const session = await connection.openSession({ ...input, mcpServers: [] })
+      const resume = { ...input, sessionId: 'helper', nativeSessionId: session.nativeSessionId }
+      await expect(connection.resumeSession({ ...resume, textOnly: true })).rejects.toThrow('prompt.textOnly')
+      await expect(connection.resumeSession({ ...resume, model: { provider: 'p', model: 'm' } })).rejects.toThrow('config.model')
+      await expect(connection.resumeSession({ ...resume, permissionMode: 'plan' })).rejects.toThrow('config.permissionMode')
       expect(session.capabilities.approval.tool.state).toBe('unsupported')
       await expect(session.respondApproval('req', 'allow')).rejects.toThrow('approval.tool')
     } finally {

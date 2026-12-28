@@ -628,6 +628,22 @@ describe('dshDriver over a real ACP child process', () => {
     await connection.close()
   })
 
+  test('refuses session constraints the DSH builder cannot apply before session/new', async () => {
+    const { connection, readCalls } = await openWithCallLog()
+    const input = { sessionId: 'helper', cwd: process.cwd() }
+    try {
+      await expect(connection.openSession({ ...input, textOnly: true, mcpServers: [] })).rejects.toThrow('prompt.textOnly')
+      await expect(connection.openSession({ ...input, systemPromptAppend: 'Only summarize' })).rejects.toThrow('prompt.context')
+      await expect(connection.openSession({ ...input, additionalDirectories: ['/workspace'] })).rejects.toThrow('prompt.context')
+      await expect(connection.openSession({ ...input, permissionMode: 'plan' })).rejects.toThrow('config.permissionMode')
+      expect(readCalls().some(call => call.method === 'session/new')).toBe(false)
+      await connection.openSession({ ...input, textOnly: false })
+      expect(readCalls().filter(call => call.method === 'session/new')).toHaveLength(1)
+    } finally {
+      await connection.close()
+    }
+  })
+
   test('passes declared MCP servers into session/new', async () => {
     const { connection, readCalls } = await openWithCallLog({ agentCapabilities: { mcpCapabilities: { http: true } } })
     await connection.openSession({

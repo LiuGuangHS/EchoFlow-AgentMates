@@ -19,7 +19,7 @@ import {
   type ResumeSessionResponse,
   type SetSessionConfigOptionResponse,
 } from '@agentclientprotocol/sdk'
-import { dshBaselineCapabilities } from './capabilitySnapshot.js'
+import { dshBaselineCapabilities, requireDefaultSessionPolicy } from './capabilitySnapshot.js'
 import { createAcpConfiguration } from './acpConfiguration.js'
 import { acpLabel, configOptions, projectSessionUpdate, toolDisplayText } from './acpProjection.js'
 import { acpExecutorWarning, acpRequestFailure, sessionTokens } from './acpRequest.js'
@@ -1569,6 +1569,7 @@ function createAcpDriver(engineId: 'dsh' | 'antigravity', options: DshDriverOpti
         const { sessionId, cwd, mcpServers, model, reasoningEffort } = request
         checkMcpServers(mcpServers)
         if (antigravity) return openAntigravity(request)
+        requireDefaultSessionPolicy(request)
         let builder = connection.agent.buildSession(cwd)
         for (const server of mcpServers ?? []) builder = builder.withMcpServer(toAcpMcpServer(server))
         // One budget covers the whole open: session/new and the config options
