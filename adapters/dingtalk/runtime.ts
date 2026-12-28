@@ -653,7 +653,7 @@ async function collectAttachments(
     }
     const local = result.value
     const check = checkAttachmentLimit(local.kind, local.size, local.mimeType)
-    if (!check.ok) {
+    if (check.ok === false) {
       await sendText(chatId, check.hint)
       continue
     }

@@ -164,7 +164,7 @@ const port: ChatPort = {
   },
   async sendImage(chatId, image: OutboundImage) {
     const check = checkAttachmentLimit('image', image.buffer.length, image.mime)
-    if (!check.ok) {
+    if (check.ok === false) {
       console.warn('[Slack] Outbound image rejected:', check.hint)
       return
     }
@@ -224,7 +224,7 @@ async function collectAttachments(chatId: string, files: SlackFile[]): Promise<A
         || 'application/octet-stream'
       const kind = attachmentKindForMime(mimeType)
       const check = checkAttachmentLimit(kind, buffer.length, mimeType)
-      if (!check.ok) {
+      if (check.ok === false) {
         await port.sendNotice(chatId, check.hint)
         continue
       }

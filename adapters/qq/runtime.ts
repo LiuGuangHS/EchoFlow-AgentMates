@@ -160,7 +160,7 @@ const port: ChatPort = {
   },
   async sendImage(chatId, image: OutboundImage) {
     const check = checkAttachmentLimit('image', image.buffer.length, image.mime)
-    if (!check.ok) {
+    if (check.ok === false) {
       console.warn('[QQ] Outbound image rejected:', check.hint)
       return
     }
@@ -216,7 +216,7 @@ async function collectAttachments(
     }
     const local = result.value
     const check = checkAttachmentLimit(local.kind, local.size, local.mimeType)
-    if (!check.ok) {
+    if (check.ok === false) {
       await port.sendNotice(chatId, check.hint)
       continue
     }

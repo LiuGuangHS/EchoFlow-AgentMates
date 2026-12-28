@@ -262,7 +262,7 @@ async function showProjectPicker(chatId: string): Promise<void> {
 async function dispatchOutboundMedia(chatId: string, pending: PendingUpload): Promise<void> {
   try {
     const loaded = await loadSafeOutboundImage(pending, sessionStore.get(chatId)?.workDir)
-    if (!loaded.ok) {
+    if (loaded.ok === false) {
       console.warn('[WhatsApp] Outbound image rejected:', loaded.reason)
       return
     }
@@ -520,7 +520,7 @@ async function collectAttachments(
     const local = await media.downloadMessageMedia(message, sessionId)
     if (!local) return { attachments, rejections }
     const check = checkAttachmentLimit(local.kind, local.size, local.mimeType)
-    if (!check.ok) {
+    if (check.ok === false) {
       rejections.push(check.hint)
       return { attachments, rejections }
     }

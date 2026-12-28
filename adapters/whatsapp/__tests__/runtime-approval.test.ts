@@ -181,6 +181,22 @@ test('WhatsApp never replays text from a failed delivery with the next reply', a
   })
 })
 
+test('WhatsApp logs the image rejection reason and delivers only the original text', async () => {
+  await withRuntime(async ({ handleServerMessage: frame, sessionStore }, socket, root) => {
+    sessionStore.set(chat, 'fixture', root)
+    const text = 'Preview ![drawing](data:image/svg+xml;base64,PHN2Zy8+)'
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await frame(chat, { type: 'content_delta', text })
+      await frame(chat, { type: 'message_complete' })
+      expect(warn).toHaveBeenCalledWith('[WhatsApp] Outbound image rejected:', '📎 暂不支持此图片格式(image/svg+xml)')
+      expect(socket.sendMessage.mock.calls).toEqual([[chat, { text }]])
+    } finally {
+      warn.mockRestore()
+    }
+  })
+})
+
 test('WhatsApp assembles and deduplicates images within a reply, including across active reconnects', async () => {
   await withRuntime(async ({ handleServerMessage: frame, sessionStore }, socket, root) => {
     sessionStore.set(chat, 'fixture', root)

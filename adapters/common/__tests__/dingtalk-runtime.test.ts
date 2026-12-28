@@ -618,6 +618,22 @@ test('a picture message is downloaded through the download code and forwarded as
   ])
 })
 
+test('DingTalk reports an unsupported image once without forwarding it to the session', async () => {
+  await openChat()
+  bindOpenSession()
+  override = call => call.origin === mediaOrigin
+    ? new Response('<svg/>', { headers: { 'content-type': 'image/svg+xml' } })
+    : undefined
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  spies.push(send)
+  await runtime.handleRobotMessage(dmMessage('', {
+    msgtype: 'picture', content: { pictureUrl: `${mediaOrigin}/drawing.svg` },
+  }))
+
+  expect(webhookTexts()).toEqual(['📎 暂不支持此图片格式(image/svg+xml)'])
+  expect(send).not.toHaveBeenCalled()
+})
+
 test('a picture that cannot be downloaded is reported and nothing is sent to the session', async () => {
   await openChat()
   bindOpenSession()

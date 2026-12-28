@@ -27,9 +27,8 @@ export async function loadSafeOutboundImage(
 
     const buffer = Buffer.from(pending.source.data, 'base64')
     const exact = checkAttachmentLimit('image', buffer.length, mime)
-    return exact.ok
-      ? { ok: true, buffer, mime }
-      : { ok: false, reason: exact.hint }
+    if (exact.ok === false) return { ok: false, reason: exact.hint }
+    return { ok: true, buffer, mime }
   }
 
   return loadSafeOutboundFile(pending.source.path, sessionWorkDir, pending.source.mime ?? 'image/png', 'image')
