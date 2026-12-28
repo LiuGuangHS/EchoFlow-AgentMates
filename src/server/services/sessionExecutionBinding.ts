@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { NativeHistoryMismatchError } from '../runtime/contract.js'
-import { nativeHistory } from './nativeDelivery.js'
+import { nativeHistory, runtimeTranscriptVersion } from './nativeDelivery.js'
 import { isAbsolute, win32 } from 'node:path'
 import { z } from 'zod/v4'
 import { ApiError } from '../middleware/errorHandler.js'
@@ -30,8 +30,7 @@ export function usesRuntimeTranscript(driverId: unknown): driverId is 'antigravi
   return driverId === 'antigravity-acp' || driverId === 'dsh-native'
 }
 
-// Keep the exact version read before opening off the wire and out of session metadata.
-export const runtimeTranscriptVersion = Symbol('runtimeTranscriptVersion')
+export { runtimeTranscriptVersion }
 
 const identifier = z.string().min(1).max(512).regex(/^[^\u0000-\u001f\u007f]+$/).refine(value => value.trim() === value)
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/)

@@ -12,6 +12,9 @@ test('loading the server and its native host leaves the legacy query loop unload
       process.execPath, '--no-env-file', '--no-install', '-e', `
         import assert from 'node:assert/strict'
         const path = require.resolve('./src/query.ts')
+        const binding = require.resolve('./src/server/services/sessionExecutionBinding.ts')
+        await import('./src/server/services/nativeAgentRuntime.ts')
+        assert.equal(Boolean(require.cache[binding]), false, 'native worker discovery loaded session orchestration')
         await import('./src/server/serverRuntime.ts')
         assert.equal(Boolean(require.cache[path]), false, 'server loaded the legacy query loop')
         const { query } = await import('./src/query.ts')

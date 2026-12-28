@@ -7,6 +7,9 @@ export type NativeDelivery = Omit<Extract<ServerMessage, { type: 'native_deliver
 export type NativeCheckpoint = NonNullable<ResumeSessionInput['nativeCheckpoint']>
 export const nativeHistory = Symbol('nativeHistory')
 
+// Keep the exact version read before opening off the wire and out of session metadata.
+export const runtimeTranscriptVersion = Symbol('runtimeTranscriptVersion')
+
 const receipt = z.object({
   schemaVersion: z.literal(1),
   nativeSessionId: z.string(),
