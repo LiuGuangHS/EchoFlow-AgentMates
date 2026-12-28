@@ -90,7 +90,7 @@ describe('IM approval reconciliation for restored sessions (#1286)', () => {
   it('settles each pending or submitting ID once, only from a valid explicit tool snapshot', () => {
     const { runtime, pending } = harness()
     const submittingPermissions = new Map([['chat', new Set(['first', 'submitting-only'])]])
-    const onSettled = mock(() => {})
+    const onSettled = mock((_requestId: string) => {})
     const options = { submittingPermissions, requestSyncState: () => true, onSettled }
     for (const message of [
       { type: 'permission_resolved', permissionType: 'computer_use', requestId: 'first' },

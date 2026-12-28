@@ -321,6 +321,8 @@ describe('Telegram entrypoint session routing', () => {
     store.set(saved, 'old', project)
     const original = [...historyIds]
     const extras = Array.from({ length: 6 }, (_, index) => `extra-${index}`)
+    const lastExtra = extras.at(-1)
+    if (lastExtra === undefined) throw new Error('Missing extra session fixture')
     try {
       await text(chatId, '/resume')
       const oldMessage = menuIds.get(chatId)!
@@ -349,10 +351,10 @@ describe('Telegram entrypoint session routing', () => {
       expect(apiCalls.at(-1)?.payload.text).toContain('选择已过期')
       expect(store.get(saved)?.sessionId).toBe('old')
       await callback(chatId, menuButton(chatId, 'tgsel:resume_session:pick:8'))
-      expect(store.get(saved)?.sessionId).toBe(extras.at(-1))
+      expect(store.get(saved)?.sessionId).toBe(lastExtra)
       await text(chatId, 'Continue selected history')
       await eventually(() => expect(messages.filter(item => item.message.content === 'Continue selected history')
-        .map(item => item.sessionId)).toEqual([extras.at(-1)]))
+        .map(item => item.sessionId)).toEqual([lastExtra]))
     } finally {
       historyIds.splice(0, historyIds.length, ...original)
       for (const id of extras) sessionPaths.delete(id)

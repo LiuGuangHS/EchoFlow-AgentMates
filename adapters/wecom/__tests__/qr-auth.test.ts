@@ -40,7 +40,9 @@ describe('startWecomQrLogin', () => {
 
     expect(calls[0]!.url.pathname).toBe('/ai/qc/generate')
     expect(calls[0]!.url.searchParams.get('source')).toBe(LEGACY_IM_OAUTH_SOURCES.default)
-    expect(['1', '2', '3']).toContain(calls[0]!.url.searchParams.get('plat'))
+    const platform = calls[0].url.searchParams.get('plat')
+    if (platform === null) throw new Error('Missing WeCom plat parameter')
+    expect(['1', '2', '3']).toContain(platform)
     expect(started.verificationUrl).toBe(GENERATED.data.auth_url)
     expect(started.expiresAt).toBeGreaterThan(Date.now())
   })
