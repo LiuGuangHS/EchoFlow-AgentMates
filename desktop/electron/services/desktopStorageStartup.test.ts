@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
+import { LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
 import { acquireStorageWriter, completeStorageMigration, executeStorageMigration, readStorageLocation, readStorageMigrationStatus, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from '../../../src/services/storageMigration'
 import { desktopStorageIdentity, desktopStorageRelaunchArgs, discoverDesktopStorage, initializeDesktopStorage, type DesktopStorageLaunch } from './desktopStorageStartup'
 import { desktopMoveRelaunchArgs } from './desktopStorageMove'
@@ -334,6 +335,18 @@ describe('desktop cold storage discovery', () => {
     }])
     expect(readFileSync(path.join(root, 'echoflow-code/db/index-v1.sqlite'), 'utf8')).toBe('active')
     expect(existsSync(path.join(root, 'echoflow-code/migrations'))).toBe(false)
+  })
+
+  it.each([`${LEGACY_INTERNAL_DIRNAMES[0]}/providers.json`, 'app-mode.json', 'window-state.json'])('rejects migration through a linked shared parent for %s', name => {
+    const f = fixture()
+    const external = path.join(f.home, 'external')
+    f.put(external, 'settings.json', '{"foreign":true}')
+    symlinkSync(external, path.join(f.home, '.claude'), 'junction')
+    expect(f.discover().sources).toEqual([])
+    const bytes = '{"providers":[],"activeId":null,"mode":"default","width":1200,"height":800}'
+    f.put(external, name, bytes)
+    expect(f.discover).toThrow(/linked legacy storage/i)
+    expect(readFileSync(path.join(external, name), 'utf8')).toBe(bytes)
   })
 
   it('only inventories the product subtree of shared .claude', () => {
