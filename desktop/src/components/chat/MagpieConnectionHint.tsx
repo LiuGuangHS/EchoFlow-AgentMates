@@ -19,7 +19,7 @@ export function isConnectionFailureText(text: string): boolean {
  * turn's history reloads it is this plain assistant text.
  */
 export function isCliApiErrorText(text: string): boolean {
-  return text.startsWith('API Error')
+  return /^(?:Failed to authenticate\. |Please run \/login · )?API Error(?:$|:| \([^)]+\):)/.test(text)
 }
 
 /**

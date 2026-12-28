@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
+import { CircleAlert } from 'lucide-react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { buildOpenWithMenuItemsForHref } from '../../lib/openWithMenuItems'
@@ -29,6 +30,7 @@ import type { PreviewLinkTarget } from '@/lib/previewLinkRouter'
 
 type Props = {
   content: string
+  apiError?: boolean
   isStreaming?: boolean
   branchAction?: MessageBranchAction
   sessionId?: string
@@ -50,6 +52,7 @@ const MAX_CARDS = 3
 
 export const AssistantMessage = memo(function AssistantMessage({
   content,
+  apiError = false,
   isStreaming,
   branchAction,
   sessionId,
@@ -208,6 +211,7 @@ export const AssistantMessage = memo(function AssistantMessage({
     <div className="flex justify-start">
       <div
         data-message-shell="assistant"
+        data-api-error={apiError || undefined}
         data-layout={documentLayout ? 'document' : 'bubble'}
         {...actionMenu.pressProps}
         // Always the full column. A reply that hugs its text turns every short
@@ -219,13 +223,12 @@ export const AssistantMessage = memo(function AssistantMessage({
       >
         <div
           onContextMenu={sessionId && !actionMenu.enabled ? handleContextMenu : undefined}
-          // No card. Left-aligned, full-column prose against the page is already
-          // unmistakably the reply — the hugged, tinted bubble on the right is
-          // what says who is speaking (see the note above), so a border here
-          // repeats that at the cost of ~50px per reply and makes prose look
-          // like the tool rows it sits between. The turn rail groups it now.
-          className="w-full text-[var(--color-text-primary)]"
+          role={apiError ? 'alert' : undefined}
+          className={apiError
+            ? 'relative w-full rounded-[var(--radius-lg)] bg-[var(--color-error-container)] py-2.5 pl-10 pr-4 text-[var(--color-on-error-container)] [--color-text-primary:var(--color-on-error-container)]'
+            : 'w-full text-[var(--color-text-primary)]'}
         >
+          {apiError && <CircleAlert size={18} strokeWidth={1.75} aria-hidden="true" className="absolute left-3 top-[calc(9px+var(--chat-font-size)*0.85)]" />}
           <MarkdownRenderer
             key={`${sessionId ?? ''}|${workDir ?? ''}`}
             className="chat-reading-markdown"

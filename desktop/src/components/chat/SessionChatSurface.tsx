@@ -28,7 +28,7 @@ export function SessionChatHeader({
     <div
       data-testid="session-header"
       className={[
-        'w-full border-b border-[var(--color-border)]',
+        'session-heading w-full shrink-0',
         mobileLayout ? 'px-3 py-2.5' : compact ? 'px-4 py-2.5' : 'px-6 py-3.5',
       ].join(' ')}
     >
@@ -38,7 +38,7 @@ export function SessionChatHeader({
         <div className="flex min-w-0 items-start gap-4">
           {leading}
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
               <h1
                 className="min-w-0 truncate text-[15px] font-semibold leading-[1.35] tracking-[-0.01em] text-[var(--color-text-primary)]"
                 style={{ fontFamily: 'var(--font-headline)' }}
@@ -49,7 +49,7 @@ export function SessionChatHeader({
               {titleAddon}
             </div>
             {metadata.length > 0 ? (
-              <div className="mt-[3px] flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-xs text-[var(--color-text-tertiary)] [&_svg]:shrink-0">
+              <div className="mt-1.5 flex min-w-0 items-center gap-2.5 overflow-x-auto whitespace-nowrap text-xs text-[var(--color-text-tertiary)] [scrollbar-width:none] [&_svg]:shrink-0 [&::-webkit-scrollbar]:hidden">
                 {metadata.map((item, index) => (
                   <Fragment key={item.key}>
                     {index > 0 ? (
@@ -62,7 +62,7 @@ export function SessionChatHeader({
             ) : null}
             {children}
           </div>
-          {actions ? <div className="flex shrink-0 items-center gap-2 pt-1">{actions}</div> : null}
+          {actions ? <div className="session-heading-actions flex shrink-0 items-center gap-2 pt-1">{actions}</div> : null}
         </div>
       </div>
     </div>

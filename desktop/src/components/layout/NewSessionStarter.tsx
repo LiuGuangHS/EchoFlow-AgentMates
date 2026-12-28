@@ -1,11 +1,12 @@
 import { useId, useMemo } from 'react'
-import { CircleX, Eye, Hammer, MessageSquare, SearchCode, type LucideIcon } from 'lucide-react'
+import { CircleX, Eye, Folder, Hammer, MessageSquare, SearchCode, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
+import { resolveProjectDisplayName, useProjectDisplayNameRevision } from '../../stores/projectDisplayNameStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import type { SessionListItem } from '../../types/session'
-import { getSessionProjectKey, isSameOrChildPath } from './sidebarTaskGroups'
+import { getSessionProjectKey, getSessionWorkspaceLabel, isSameOrChildPath } from './sidebarTaskGroups'
 
 const RECENT_LIMIT = 3
 
@@ -18,6 +19,38 @@ const SUGGESTIONS: ReadonlyArray<{ id: string; icon: LucideIcon; key: Translatio
 ]
 
 type Translate = ReturnType<typeof useTranslation>
+
+export function NewSessionHeading({ project, compact }: { project?: string | null; compact: boolean }) {
+  const t = useTranslation()
+  return (
+    <div className={`flex w-full items-center ${compact ? 'max-w-[360px] flex-col-reverse gap-3 text-center' : 'max-w-3xl justify-between gap-6 text-left'}`}>
+      <div className="min-w-0">
+        <h1 title={project || undefined} className={`line-clamp-2 text-balance font-semibold leading-[1.35] tracking-tight text-[var(--color-text-primary)] [overflow-wrap:anywhere] ${compact ? 'text-[22px]' : 'text-[26px]'}`}>
+          {project ? t('empty.heroTitle', { project }) : t('empty.heroTitleNoProject')}
+        </h1>
+        <p className="mt-2 text-balance text-[14px] leading-6 text-[var(--color-text-tertiary)]">{t('empty.heroSubtitle')}</p>
+      </div>
+      <svg aria-hidden="true" viewBox="0 0 164 96" fill="none" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
+        className={`session-sheets shrink-0 ${compact ? 'h-16' : 'session-sheets--wide w-[148px]'}`}>
+        <g className="session-sheets-terminal" transform="rotate(-15 53 66)">
+          <rect x="17" y="20" width="63" height="59" rx="7" fill="var(--color-surface-container)" stroke="var(--color-outline)" />
+          <path d="M27 34l5 4-5 4m9 0h6M27 53h27m-27 7h15" stroke="var(--color-text-tertiary)" />
+        </g>
+        <g className="session-sheets-document" transform="rotate(14 119 66)">
+          <path d="M91 13h32l15 15v42q0 6-6 6H91q-6 0-6-6V19q0-6 6-6Z" fill="var(--color-surface)" stroke="var(--color-outline)" />
+          <path d="M123 13v11q0 4 4 4h11" stroke="var(--color-outline)" />
+          <path d="M96 39h30m-30 7h25m-25 7h29m-29 7h20" stroke="var(--color-border-strong)" />
+        </g>
+        <g className="session-sheets-editor" transform="rotate(-4 80 50)">
+          <rect x="49" y="11" width="61" height="73" rx="7" fill="var(--color-brand-soft)" stroke="var(--color-brand)" />
+          <path d="M49 26h61" stroke="var(--color-brand)" />
+          <path d="M56 19h1m4 0h1m4 0h1" stroke="var(--color-brand)" strokeWidth="2.5" />
+          <path d="m71 45-10 9 10 9m17-18 10 9-10 9m-5-23-7 28" stroke="var(--color-on-brand-soft)" strokeWidth="2.5" />
+        </g>
+      </svg>
+    </div>
+  )
+}
 
 export type NewSessionStarterProps = {
   /**
@@ -46,6 +79,7 @@ export function NewSessionStarter({
 }: NewSessionStarterProps) {
   const t = useTranslation()
   const sessions = useSessionStore((s) => s.sessions)
+  useProjectDisplayNameRevision()
   const recentTitleId = useId()
 
   const recent = useMemo(
@@ -59,18 +93,18 @@ export function NewSessionStarter({
   }
 
   return (
-    <div data-testid="new-session-starter" className="flex w-full flex-col items-center">
+    <div data-testid="new-session-starter" className="w-full max-w-3xl">
       <div
         role="group"
         aria-label={t('empty.suggestions')}
-        className="flex flex-wrap justify-center gap-2"
+        className="-mx-2 flex flex-wrap gap-x-1 gap-y-1"
       >
         {SUGGESTIONS.map(({ id, icon: Icon, key }) => (
           <Button
             key={id}
-            variant="secondary"
+            variant="ghost"
             size="base"
-            icon={<Icon size={14} strokeWidth={1.75} className="text-[var(--color-text-tertiary)]" aria-hidden="true" />}
+            icon={<Icon size={16} strokeWidth={1.75} className="text-[var(--color-text-tertiary)]" aria-hidden="true" />}
             onClick={() => onSuggestion(t(key))}
           >
             {t(key)}
@@ -81,26 +115,32 @@ export function NewSessionStarter({
       {recent.length > 0 && (
         <section
           aria-labelledby={recentTitleId}
-          className="mt-12 w-full max-w-[720px]"
+          className="mt-10 w-full"
         >
-          <h2 className="flex items-baseline gap-2 px-2.5 pb-1.5 text-[12px] font-semibold text-[var(--color-text-secondary)]">
-            <span id={recentTitleId}>{t('empty.recentTitle')}</span>
+          <h2 className="flex items-baseline gap-2 border-b border-[var(--color-border)] pb-3 text-[14px] font-semibold text-[var(--color-text-primary)]">
+            <span id={recentTitleId} className="shrink-0">{t('empty.recentTitle')}</span>
             {projectLabel ? (
               <span className="min-w-0 truncate font-normal text-[var(--color-text-tertiary)]">{projectLabel}</span>
             ) : null}
           </h2>
-          <ul>
+          <ul className="-mx-2.5 pt-1.5">
             {recent.map((session) => (
               <li key={session.id}>
                 <button
                   type="button"
                   onClick={() => openSession(session)}
                   title={session.title || t('session.untitled')}
-                  className="flex h-9 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                  className="flex h-11 w-full items-center gap-3 rounded-[var(--radius-md)] px-2.5 text-left text-[14px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
                 >
-                  <MessageSquare size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+                  <MessageSquare size={16} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
                   <span className="min-w-0 flex-1 truncate">{session.title || t('session.untitled')}</span>
-                  <span className="shrink-0 text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
+                  {!projectPath && getSessionProjectKey(session) !== 'unknown' && (
+                    <span className="flex w-1/4 items-center gap-1.5 text-[13px] text-[var(--color-text-tertiary)]">
+                      <Folder size={14} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+                      <span className="truncate">{getSessionWorkspaceLabel(session, resolveProjectDisplayName)}</span>
+                    </span>
+                  )}
+                  <span className="min-w-20 shrink-0 text-right text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
                     {formatRelativeTime(session.modifiedAt, t)}
                   </span>
                 </button>

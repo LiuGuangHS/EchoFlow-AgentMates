@@ -4549,7 +4549,8 @@ export const MessageBlock = memo(function MessageBlock({
           />
         </SelectableChatMessage>
       )
-    case 'assistant_text':
+    case 'assistant_text': {
+      const apiError = isCliApiErrorText(message.content)
       return (
         <SelectableChatMessage
           sessionId={sessionId}
@@ -4559,6 +4560,7 @@ export const MessageBlock = memo(function MessageBlock({
         >
           <AssistantMessage
             content={message.content}
+            apiError={apiError}
             branchAction={branchAction}
             sessionId={sessionId ?? undefined}
             turnChangedFiles={turnChangedFiles}
@@ -4566,11 +4568,12 @@ export const MessageBlock = memo(function MessageBlock({
             isTurnOutputOwner={isTurnOutputOwner}
             turnCompletion={turnCompletion}
           />
-          {isCliApiErrorText(message.content) && (
+          {apiError && (
             <MagpieConnectionHint sessionId={sessionId} errorText={message.content} />
           )}
         </SelectableChatMessage>
       )
+    }
     case 'thinking':
       // No wrapper padding: the row's own `-mx-2 … px-2` already lands its text
       // on the column's left edge, the same as one inside a run.

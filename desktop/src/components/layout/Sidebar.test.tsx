@@ -2725,6 +2725,8 @@ describe('Sidebar', () => {
     }
     expect(screen.getByRole('button', { name: /Third Session/ })).not.toHaveClass('bg-[var(--color-sidebar-item-active)]')
     expect(screen.getByRole('button', { name: /Second Session/ })).toHaveClass('sidebar-session-row--active')
+    expect(screen.getByRole('button', { name: /Second Session/ })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('button', { name: /First Session/ })).not.toHaveAttribute('aria-current')
     expect(screen.getByRole('button', { name: /Third Session/ })).toHaveClass('sidebar-session-row--idle')
   })
 

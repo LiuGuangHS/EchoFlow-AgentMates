@@ -450,8 +450,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   // `useCompactControls` is about room, so it asks the column how wide it is —
   // never "is a side panel open". Until a measurement lands (jsdom, first
   // paint) it defers to the caller's `compact`, which keeps the
-  // pre-measurement frame from flashing the wrong layout. (The card itself has
-  // one geometry everywhere; only the shell's outer padding follows `compact`.)
+  // pre-measurement frame from flashing the wrong layout.
   const fitsAtLeast = (minWidth: number) => shellWidth === null ? !compact : shellWidth >= minWidth
   const useCompactControls = isMobileComposer || !fitsAtLeast(TOOLBAR_LOCATION_MIN_WIDTH)
   const activeLaunchWorkDir = showLaunchControls ? (launchWorkDir || resolvedWorkDir || '') : (resolvedWorkDir || '')
@@ -1727,12 +1726,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         <div
           ref={panelRef}
           data-testid="chat-input-panel"
-          // The floating card (「素」): `glass-panel--composer` supplies the
-          // opaque lifted fill, the hairline and the composer step of the shadow
-          // scale; `--radius-xl` is the composer corner. One geometry for every
-          // variant — the editor and the toolbar carry their own insets, so a
-          // draft turning into a live session moves nothing.
-          className={`glass-panel glass-panel--composer relative flex flex-col overflow-visible rounded-[var(--radius-xl)] p-2 ${isDragActive ? 'composer-drop-target-active' : ''}`}
+          className={`glass-panel glass-panel--composer relative flex flex-col overflow-visible ${
+            useCompactControls ? 'rounded-[var(--radius-xl)] p-2' : 'rounded-[var(--radius-3xl)] p-3'
+          } ${isDragActive ? 'composer-drop-target-active' : ''}`}
           {...dragHandlers}
         >
           {isDragActive && (
@@ -1994,9 +1990,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               placeholder={composerPlaceholder}
               ghostText={promptSuggestionGhost}
               disabled={composerDisabled}
-              // Type follows the reader's chat size (`chat-reading-text`); the
-              // insets put the first line 14px/16px in from the card edge.
-              editorClassName="chat-reading-text min-h-[36px] max-h-[200px] overflow-y-auto px-2 pb-1 pt-1.5 text-[var(--color-text-primary)]"
+              editorClassName={`chat-reading-text ${useCompactControls ? 'min-h-[36px]' : 'min-h-12'} max-h-[200px] overflow-y-auto px-2 pb-1 pt-1.5 text-[var(--color-text-primary)]`}
               aria={{
                 'aria-label': t('chat.messageLabel'),
                 role: isSlashMenuVisible || isReferenceMenuVisible ? 'combobox' : 'textbox',

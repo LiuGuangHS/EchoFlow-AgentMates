@@ -38,8 +38,7 @@ import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
 import { useTranslation } from '../i18n'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { Tooltip } from '@/components/ui/Tooltip'
-import { BrandSeal } from '@/components/composite/BrandSeal'
-import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
+import { NewSessionHeading, NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { getSessionProjectKey, getSessionWorkspaceLabel } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
 import { MessageList } from '../components/chat/MessageList'
@@ -921,6 +920,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const headerMetadata = headerMetadataCandidates.filter(
     (item): item is SessionHeaderMetaItem => item !== null,
   )
+  const showRuntime = isSessionTabState(activeTabId, activeTabType)
+  const inlineRuntime = showRuntime && !engine && !native && !showRightPanel
 
   return (
     <SessionChatSurface
@@ -1000,23 +1001,11 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             <div
               data-testid="empty-session-hero"
               className={[
-                'flex min-h-0 flex-1 flex-col items-center justify-end overflow-hidden px-8',
+                'session-intro flex min-h-0 flex-1 flex-col items-center justify-end overflow-hidden px-8',
                 compactEmptyHero ? 'pb-6 pt-6' : 'pb-7 pt-8',
               ].join(' ')}
             >
-              <div className="flex max-w-[600px] flex-col items-center gap-2.5 text-center">
-                <BrandSeal size={compactEmptyHero ? 'md' : 'lg'} />
-                <h1
-                  className={`mt-2 font-semibold leading-[1.3] tracking-tight text-[var(--color-text-primary)] ${compactEmptyHero ? 'text-[22px]' : 'text-[26px]'}`}
-                >
-                  {emptyHeroProject
-                    ? t('empty.heroTitle', { project: emptyHeroProject })
-                    : t('empty.heroTitleNoProject')}
-                </h1>
-                <p className="text-[14px] text-[var(--color-text-tertiary)]">
-                  {t('empty.heroSubtitle')}
-                </p>
-              </div>
+              <NewSessionHeading project={emptyHeroProject} compact={compactEmptyHero || isMobileLayout || showRightPanel} />
             </div>
           ) : (
             <>
@@ -1024,6 +1013,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                 <SessionChatHeader
                   mobileLayout={isMobileLayout}
                   title={headerTitle}
+                  titleAddon={inlineRuntime ? runtimeSelector : null}
                   compact={showRightPanel}
                   metadata={headerMetadata}
                   actions={<>
@@ -1048,7 +1038,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                       </span>
                     </div>
                   )}
-                  {isSessionTabState(activeTabId, activeTabType) && (
+                  {showRuntime && !inlineRuntime && (
                     <div className="mt-2">
                       {runtimeSelector}
                     </div>
@@ -1139,8 +1129,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             unmounted, so the draft survives; Stop moves to the 轨迹 toolbar and
             a waiting card marks 对话.
           */}
-          <div className={showTrajectory ? 'hidden' : 'contents'} data-testid="session-composer-slot">
-            {isEmpty && (engine || native || isDesktopRuntime()) && isSessionTabState(activeTabId, activeTabType) && (
+          <div className={showTrajectory ? 'hidden' : 'session-entry contents'} data-testid="session-composer-slot">
+            {isEmpty && (engine || native || isDesktopRuntime()) && showRuntime && (
               <div className="mb-2 flex justify-center px-4">{runtimeSelector}</div>
             )}
             <ChatInput

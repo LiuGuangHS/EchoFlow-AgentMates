@@ -1820,9 +1820,7 @@ describe('ChatInput file mentions', () => {
     render(<ChatInput variant="hero" />)
 
     const panel = screen.getByTestId('chat-input-panel')
-    // The floating card (「素」): `--radius-xl` + the composer step of the
-    // shadow scale, the same shell EmptySession renders.
-    expect(panel).toHaveClass('rounded-[var(--radius-xl)]', 'glass-panel--composer')
+    expect(panel).toHaveClass('rounded-[var(--radius-3xl)]', 'p-3', 'glass-panel--composer')
     expect(panel).not.toHaveClass('rounded-b-none')
 
     // One pill in the toolbar instead of a three-button bar welded to the
@@ -2166,18 +2164,21 @@ describe('ChatInput file mentions', () => {
     expect(screen.queryByTestId('run-location-outside')).not.toBeInTheDocument()
   })
 
-  // The card has one geometry at every width: the old narrow-layout band
-  // (`-mx-3` cancelling a `p-3` panel) is gone with the divider it drew, so a
-  // wide column beside a panel and a full-width column render the same card.
-  it('keeps one card geometry when a wide column sits beside a panel', async () => {
-    stubComposerColumnWidth(580)
+  it('keeps the full card beside a panel until the column actually narrows', async () => {
+    const column = stubComposerColumnWidth(580)
 
     render(<ChatInput compact />)
 
     await screen.findByTestId('run-location-readonly')
-    expect(screen.getByTestId('chat-input-panel')).toHaveClass('p-2')
+    const panel = screen.getByTestId('chat-input-panel')
+    expect(panel).toHaveClass('rounded-[var(--radius-3xl)]', 'p-3')
     expect(screen.getByTestId('chat-input-toolbar')).toHaveClass('pt-1.5')
     expect(screen.getByTestId('chat-input-toolbar').className).not.toMatch(/-m[xy]-\d/)
+
+    column.resizeTo(360)
+    expect(panel).toHaveClass('rounded-[var(--radius-xl)]', 'p-2')
+    column.resizeTo(580)
+    expect(panel).toHaveClass('rounded-[var(--radius-3xl)]', 'p-3')
   })
 
   it('uses the persisted message count to keep reopened sessions in context mode while history loads', async () => {

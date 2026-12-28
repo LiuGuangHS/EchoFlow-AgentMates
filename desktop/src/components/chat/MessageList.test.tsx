@@ -6787,6 +6787,31 @@ describe('MessageList nested tool calls', () => {
     expect(scrollTop).toBe(600)
   })
 
+  it('distinguishes replayed CLI failures from a reply discussing API errors without losing copy', () => {
+    const failure = 'Failed to authenticate. API Error: 403 This group does not allow /v1/messages dispatch'
+    const explanation = 'API Error handling is documented here.'
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [
+            { id: 'question', type: 'user_text', content: 'Review the code', timestamp: 1 },
+            { id: 'answer', type: 'assistant_text', content: explanation, timestamp: 2 },
+            { id: 'retry', type: 'user_text', content: 'Try it', timestamp: 3 },
+            { id: 'failure', type: 'assistant_text', content: failure, timestamp: 4 },
+          ],
+        }),
+      },
+    })
+
+    render(<MessageList />)
+
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent(failure)
+    expect(alert).not.toHaveTextContent(explanation)
+    const reply = alert.closest('[data-message-shell="assistant"]') as HTMLElement
+    expect(within(reply).getByRole('button', { name: 'Copy reply' })).toBeEnabled()
+  })
+
   it('keeps user actions anchored to the right bubble and assistant actions to the left bubble', () => {
     const now = Date.now()
     const userTimestamp = now - 5 * 60_000

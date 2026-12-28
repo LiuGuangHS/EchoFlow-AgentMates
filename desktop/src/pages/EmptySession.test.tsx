@@ -460,7 +460,7 @@ describe('EmptySession', () => {
     expect(screen.getByTestId('model-selector')).toHaveAttribute('data-compact', 'true')
     expect(screen.getByRole('button', { name: 'Run' })).toHaveClass('h-11', 'w-11')
     expect(screen.getByTestId('empty-session-composer-shell')).toHaveClass('px-3')
-    expect(screen.getByTestId('empty-session-composer-panel')).toHaveClass('rounded-[var(--radius-xl)]')
+    expect(screen.getByTestId('empty-session-composer-panel')).toHaveClass('rounded-[var(--radius-xl)]', 'p-2')
     setComposerText('draft', 5)
     expect(screen.getByTestId('model-selector')).toHaveAttribute('data-fluid', 'true')
     expect(screen.getByRole('button', { name: 'Open composer tools' })).toBeEnabled()
@@ -895,10 +895,7 @@ describe('EmptySession', () => {
     render(<EmptySession />)
 
     const panel = screen.getByTestId('empty-session-composer-panel')
-    // 16px corner and the composer shadow step — the same floating card as
-    // ChatInput's. The repository controls live inside this panel, so it
-    // must stay a single rounded block rather than a split top/bottom pair.
-    expect(panel).toHaveClass('rounded-[var(--radius-xl)]', 'p-2', 'glass-panel--composer')
+    expect(panel).toHaveClass('rounded-[var(--radius-3xl)]', 'p-3', 'glass-panel--composer')
     expect(panel).not.toHaveClass('rounded-b-none')
 
     await pickProject()

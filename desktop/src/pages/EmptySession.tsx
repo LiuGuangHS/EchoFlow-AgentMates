@@ -5,8 +5,7 @@ import { isComposerReferenceVisible, isComposerSlashCommandVisible } from '@/lib
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { ArrowUp, Cpu, Feather, ShieldCheck } from 'lucide-react'
-import { BrandSeal } from '@/components/composite/BrandSeal'
-import { NewSessionStarter } from '@/components/layout/NewSessionStarter'
+import { NewSessionHeading, NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { projectTitle } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
 import { Button } from '@/components/ui/Button'
@@ -1282,31 +1281,17 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
             />
         </div>
       )}
-      <div className={`flex flex-col items-center text-center ${
+      <div className={`session-intro flex flex-col items-center ${
         isMobileComposer
           ? 'min-h-0 flex-1 justify-center overflow-hidden px-6 pb-[230px] pt-6'
           : 'min-h-0 flex-1 justify-end overflow-hidden px-8 pb-7 pt-8'
       }`}>
-        <div className={`flex flex-col items-center gap-2.5 ${isMobileComposer ? 'max-w-[300px]' : 'max-w-[600px]'}`}>
-          <BrandSeal size={isMobileComposer ? 'md' : 'lg'} />
-          <h1
-            className={`mt-2 font-semibold leading-[1.3] tracking-tight text-[var(--color-text-primary)] ${
-              isMobileComposer ? 'text-[22px]' : 'text-[26px]'
-            }`}
-          >
-            {heroProject
-              ? t('empty.heroTitle', { project: heroProject })
-              : t('empty.heroTitleNoProject')}
-          </h1>
-          <p className="text-[14px] leading-6 text-[var(--color-text-tertiary)]">
-            {t('empty.heroSubtitle')}
-          </p>
-        </div>
+        <NewSessionHeading project={heroProject} compact={isMobileComposer} />
       </div>
 
       <div
         data-testid="empty-session-composer-shell"
-        className={`flex justify-center ${
+        className={`session-entry flex justify-center ${
         isMobileComposer
           ? 'absolute bottom-0 left-0 right-0 z-[var(--z-nav)] px-3 pb-[calc(env(safe-area-inset-bottom)+10px)]'
           : 'relative z-[var(--z-raised)] shrink-0 px-8'
@@ -1325,10 +1310,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           <div
             ref={panelRef}
             data-testid="empty-session-composer-panel"
-            // Kept identical to ChatInput's floating card: `--radius-xl`, the
-            // composer shadow step from `glass-panel--composer`, and an 8px
-            // inset that the editor and toolbar pad themselves within.
-            className={`glass-panel glass-panel--composer relative flex flex-col overflow-visible rounded-[var(--radius-xl)] p-2 ${isDragActive ? 'composer-drop-target-active' : ''}`}
+            className={`glass-panel glass-panel--composer relative flex flex-col overflow-visible ${
+              isMobileComposer ? 'rounded-[var(--radius-xl)] p-2' : 'rounded-[var(--radius-3xl)] p-3'
+            } ${isDragActive ? 'composer-drop-target-active' : ''}`}
             {...dragHandlers}
           >
             {isDragActive && (

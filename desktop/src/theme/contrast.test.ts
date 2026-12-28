@@ -165,10 +165,10 @@ describe('default theme reading contrast', () => {
       })
     }
 
-    it(`keeps ${theme} derived RGB text colors in sync with their opaque sources`, () => {
+    it(`keeps ${theme} derived RGB colors in sync with their opaque sources`, () => {
       // Hovered primary buttons and the sidebar toggle use the RGB triplets.
       // A hex-only palette edit would leave those states on the old colors.
-      for (const tier of ['t1', 't2'] as const) {
+      for (const tier of ['t1', 't2', 'bg', 's1', 'bd2', 'ac', 'er'] as const) {
         const source = parseColor(resolve(`--cc-${tier}`, selectors))
         const derived = parseColor(`rgb(${resolve(`--cc-${tier}-rgb`, selectors)})`)
         expect(derived).toEqual(source)

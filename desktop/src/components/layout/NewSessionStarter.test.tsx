@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { NewSessionStarter, pickRecentSessions } from './NewSessionStarter'
+import { NewSessionHeading, NewSessionStarter, pickRecentSessions } from './NewSessionStarter'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -67,6 +67,21 @@ describe('pickRecentSessions', () => {
   })
 })
 
+describe('NewSessionHeading', () => {
+  afterEach(cleanup)
+
+  it.each([
+    { compact: false, project: null, title: 'What should we work on today?' },
+    { compact: true, project: 'Aster Studio', title: 'What should we work on in Aster Studio today?' },
+  ])('labels the page without announcing the illustration (compact: $compact)', ({ compact, project, title }) => {
+    useSettingsStore.setState({ locale: 'en' })
+    const { container } = render(<NewSessionHeading project={project} compact={compact} />)
+
+    expect(screen.getByRole('heading', { level: 1, name: title })).toBeInTheDocument()
+    expect(container.querySelector('svg')).toHaveAttribute('aria-hidden', 'true')
+  })
+})
+
 describe('NewSessionStarter', () => {
   const openHistoricalSession = vi.fn()
   const connectToSession = vi.fn()
@@ -111,6 +126,20 @@ describe('NewSessionStarter', () => {
     fireEvent.click(within(recent).getByRole('button', { name: /Fix login/ }))
     expect(openHistoricalSession).toHaveBeenCalledWith(expect.objectContaining({ id: 'Fix login' }))
     expect(connectToSession).toHaveBeenCalledWith('Fix login')
+  })
+
+  it('disambiguates same-named threads across projects without showing absolute paths', () => {
+    useSessionStore.setState({ sessions: [
+      session('one', { title: 'Fix login' }),
+      session('two', { title: 'Fix login', projectRoot: 'D:\\workspace\\beta' }),
+    ] })
+    render(<NewSessionStarter projectPath={null} onSuggestion={vi.fn()} />)
+
+    const recent = screen.getByRole('region', { name: 'Recent sessions' })
+    expect(within(recent).getByRole('button', { name: /Fix login.*alpha/ })).toBeInTheDocument()
+    fireEvent.click(within(recent).getByRole('button', { name: /Fix login.*beta/ }))
+    expect(recent).not.toHaveTextContent('workspace')
+    expect(connectToSession).toHaveBeenCalledWith('two')
   })
 
   it('shows no recent section when the project has nothing to return to', () => {

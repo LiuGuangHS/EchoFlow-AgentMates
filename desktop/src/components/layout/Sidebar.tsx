@@ -4,7 +4,7 @@ import { runSessionMarkdown } from '@/lib/sessionMarkdown'
 import { useSessionPins } from './useSessionPins'
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { forwardRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
-import { Archive, Bell, CalendarClock, Check, Clock, Ellipsis, Folder, FolderOpen, FolderPlus, GitBranch, ListChecks, Pencil, Pin, PinOff, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
+import { Archive, Bell, CalendarClock, Check, Clock, Ellipsis, Folder, FolderOpen, FolderPlus, GitBranch, ListChecks, MessageSquare, Pencil, Pin, PinOff, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
@@ -1208,13 +1208,14 @@ export function Sidebar({
         </div>
       </div>
 
-      <div className={`px-2 pb-1 flex flex-col ${expanded ? 'gap-px' : 'items-center gap-2'}`}>
+      <div className={`px-2.5 pb-1 flex flex-col ${expanded ? 'gap-0.5' : 'items-center gap-2'}`}>
         <NavItem
+          primary
           active={false}
           collapsed={!expanded}
           label={t('sidebar.newSession')}
           onClick={createSessionInCurrentProject}
-          icon={<Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+          icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
           shortcut={`${MOD_KEY}N`}
         >
           {t('sidebar.newSession')}
@@ -1261,13 +1262,13 @@ export function Sidebar({
         <>
           <div
             data-testid="sidebar-search-controls-section"
-            className="sidebar-section sidebar-section--visible relative z-20 flex-none px-2 pb-1 pt-3"
+            className="sidebar-section sidebar-section--visible relative z-20 flex-none px-2.5 pb-1 pt-2"
             style={{ overflow: 'visible' }}
           >
             <button
               type="button"
               onClick={() => openModal('globalSearch')}
-              className={`flex w-full min-w-0 items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)] pl-2 pr-1.5 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)] h-[30px]`}
+              className="flex h-8 w-full min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)] pl-2.5 pr-2 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
               aria-label={t('search.global.trigger')}
               title={t('search.global.trigger')}
             >
@@ -1336,7 +1337,7 @@ export function Sidebar({
               ref={sessionScrollAreaRef}
               onScroll={(event) => notifyProjectHistoryAtSidebarBottom(event.currentTarget)}
               data-testid="sidebar-session-scroll-area"
-              className="sidebar-scroll-area group/sidebar-list min-h-0 flex-1 overflow-y-auto px-2 pb-20 pt-2"
+              className="sidebar-scroll-area group/sidebar-list min-h-0 flex-1 overflow-y-auto px-2.5 pb-20 pt-3"
             >
               {/* Refresh and batch-manage used to sit beside the search box as
                   two full-size bordered buttons, which made them read as peers
@@ -1454,7 +1455,7 @@ export function Sidebar({
                             <FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
                           )}
                         </span>
-                        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--color-text-secondary)]">
+                        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--color-text-primary)]">
                           {project.title}
                         </span>
                         {isProjectPinned && (
@@ -1561,7 +1562,7 @@ export function Sidebar({
                                   // line (8px inset + 16px folder + 8px gap), while
                                   // the row's own fill still spans the full width.
                                   className={`
-                                    group/session flex w-full items-center rounded-[var(--radius-sm)] pl-8 pr-2 h-[30px] text-left text-[13px] transition-[background,color,box-shadow] duration-150
+                                    group/session relative flex w-full items-center rounded-[var(--radius-md)] pl-8 pr-2 h-8 text-left text-[13px] transition-[background,color,box-shadow] duration-150
                                     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]
                                     ${selectedSessionIds.has(session.id)
                                       ? `sidebar-session-row--selected ${SIDEBAR_ROW_RAISED} font-medium`
@@ -1572,9 +1573,13 @@ export function Sidebar({
                                       : 'sidebar-session-row--idle text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
                                     }
                                   `}
+                                  aria-current={session.id === activeTabId ? 'page' : undefined}
                                   aria-pressed={isBatchMode ? selectedSessionIds.has(session.id) : undefined}
                                   title={session.title || t('tabs.untitled')}
                                 >
+                                  {!isBatchMode && session.id === activeTabId && (
+                                    <MessageSquare size={14} strokeWidth={ICON_STROKE} aria-hidden="true" className="absolute left-2.5 text-[var(--color-brand)]" />
+                                  )}
                                   <span className="flex min-w-0 flex-1 items-center gap-1.5">
                                     {isBatchMode ? (
                                       <span
@@ -2381,6 +2386,7 @@ function SessionRowMeta({
 
 function NavItem({
   active,
+  primary = false,
   collapsed,
   label,
   onClick,
@@ -2389,11 +2395,11 @@ function NavItem({
   children,
 }: {
   active: boolean
+  primary?: boolean
   collapsed: boolean
   label: string
   onClick: () => void
   icon: React.ReactNode
-  /** Shown as a kbd on hover; desktop only. */
   shortcut?: string
   children: React.ReactNode
 }) {
@@ -2404,25 +2410,25 @@ function NavItem({
       aria-current={active ? 'page' : undefined}
       title={collapsed ? label : undefined}
       className={`
-        group/nav flex items-center text-[13px] transition-colors duration-150
+        flex items-center text-[13px] transition-colors duration-150
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]
-        ${collapsed ? 'h-9 w-9 justify-center rounded-[var(--radius-md)] px-0 py-0' : `w-full min-w-0 gap-2.5 rounded-[var(--radius-sm)] px-2 h-[30px]`}
-        ${active
-          ? `${SIDEBAR_ROW_RAISED} font-medium`
-          : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
+        ${collapsed ? 'h-9 w-9 justify-center' : `w-full min-w-0 gap-2.5 px-2.5 ${primary ? 'h-9' : 'h-8'}`}
+        ${primary
+          ? 'mb-1.5 rounded-[var(--radius-md)] bg-[var(--color-brand-soft)] font-medium text-[var(--color-on-brand-soft)] hover:bg-[var(--color-brand-soft-hover)]'
+          : active
+            ? `rounded-[var(--radius-md)] ${SIDEBAR_ROW_RAISED} font-medium`
+            : 'rounded-[var(--radius-md)] text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
         }
       `}
     >
-      {/* Selected nav gets the brand on its glyph — the one place the
-          sidebar uses terracotta as a selection mark. */}
-      <span className={`flex h-4 w-4 flex-shrink-0 items-center justify-center ${active ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}>
+      <span className={`flex h-4 w-4 flex-shrink-0 items-center justify-center ${active ? 'text-[var(--color-brand)]' : primary ? '' : 'text-[var(--color-text-tertiary)]'}`}>
         {icon}
       </span>
       <span className={`sidebar-copy min-w-0 flex-1 text-left ${collapsed ? 'sidebar-copy--hidden' : 'sidebar-copy--visible'}`}>
         {children}
       </span>
       {shortcut && !collapsed ? (
-        <kbd className={`${KBD_CLASS} opacity-0 transition-opacity group-hover/nav:opacity-100 group-focus-visible/nav:opacity-100`}>{shortcut}</kbd>
+        <kbd className="shrink-0 font-mono text-[11px]">{shortcut}</kbd>
       ) : null}
     </button>
   )
