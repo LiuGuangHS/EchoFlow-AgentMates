@@ -20,6 +20,7 @@ export * from './coreTypes.generated.js'
 
 // Re-export utility types that can't be expressed as Zod schemas
 export type { NonNullableUsage } from './sdkUtilityTypes.js'
+export type { SessionInfo as SDKSessionInfo } from '../../utils/listSessionsImpl.js'
 
 // Const arrays for runtime usage
 export const HOOK_EVENTS = [
@@ -60,3 +61,6 @@ export const EXIT_REASONS = [
   'other',
   'bypass_permissions_disabled',
 ] as const
+
+export type HookEvent = (typeof HOOK_EVENTS)[number]
+export type ExitReason = (typeof EXIT_REASONS)[number]
