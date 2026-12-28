@@ -993,7 +993,10 @@ export const handleWebSocket = {
         return
       }
 
-      conversationService.attachSdkConnection(sessionId, ws)
+      if (!conversationService.attachSdkConnection(sessionId, ws)) {
+        ws.close(1011, 'SDK channel unavailable')
+        return
+      }
       console.log(`[WS] SDK connected for session: ${sessionId}`)
       return
     }
@@ -1169,7 +1172,7 @@ export const handleWebSocket = {
         }
 
         case 'permission_response':
-          handlePermissionResponse(ws, message)
+          void migrationMaintenance.track(handlePermissionResponse(ws, message))
           break
 
         case 'ask_user_question_activity':
@@ -2507,7 +2510,7 @@ async function handlePrewarmSession(ws: SessionConnection) {
 
 const EXIT_PLAN_MODE_TOOL_NAME = 'ExitPlanMode'
 
-const planApprovalTransitions = new Map<string, Set<string>>()
+const approvalTransitions = new Map<string, Set<string>>()
 
 function imReplyOwner(ws: SessionConnection): string | undefined {
   return ws.data.powerActivityLeaseAuthorized ? ws.data.replyOwner : undefined
@@ -2657,6 +2660,12 @@ function finalizePermissionResponse(
       permissionType: 'tool',
       allowed: message.allowed,
     })
+  } else if (conversationService.getPendingPermissionToolName(sessionId, message.requestId)) {
+    sendApprovalError(ws, {
+      type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', permissionType: 'tool',
+      message: 'The approval was not delivered. Reconnect and submit your decision again.',
+      requestId: message.requestId, approvalOutcome: 'rejected',
+    })
   }
   console.log(`[WS] Permission response for ${message.requestId}: ${message.allowed}`)
   return resolved
@@ -2721,23 +2730,22 @@ async function respondRuntimePermission(ws: SessionConnection, message: Extract<
   }
 }
 
-function handlePermissionResponse(
+async function handlePermissionResponse(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'permission_response' }>
 ) {
   const { sessionId } = ws.data
   if (typeof message.requestId === 'string' && /^runtime:[a-f0-9-]{36}:/.test(message.requestId)) {
-    void migrationMaintenance.track(respondRuntimePermission(ws, message))
-    return
+    return respondRuntimePermission(ws, message)
   }
   const toolName = conversationService.getPendingPermissionToolName(sessionId, message.requestId)
   if (!toolName) return
-  const transitions = planApprovalTransitions.get(sessionId) ?? new Set<string>()
+  const transitions = approvalTransitions.get(sessionId) ?? new Set<string>()
   if (transitions.has(message.requestId)) return
   if (message.allowed && message.runtimeOverride && toolName === EXIT_PLAN_MODE_TOOL_NAME) {
     const submission = { started: false }
     transitions.add(message.requestId)
-    planApprovalTransitions.set(sessionId, transitions)
+    approvalTransitions.set(sessionId, transitions)
     void handlePlanApprovalWithRuntimeOverride(ws, message, submission).catch((err) => {
       console.error(`[WS] Plan approval with runtime override failed for ${sessionId}:`, err)
       const pending = !submission.started && conversationService.getPendingPermissionToolName(sessionId, message.requestId)
@@ -2754,26 +2762,41 @@ function handlePermissionResponse(
     }).finally(() => {
       if (!submission.started || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) {
         transitions.delete(message.requestId)
-        if (transitions.size === 0) planApprovalTransitions.delete(sessionId)
+        if (transitions.size === 0) approvalTransitions.delete(sessionId)
       }
     })
     return
   }
-  try {
-    if (Array.isArray(message.attachments) && message.attachments.length > 0) {
-      void handlePermissionResponseWithAttachments(ws, message).catch((err) => {
-        console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
-        sendApprovalError(ws, {
-          type: 'error',
-          code: 'ATTACHMENT_PROCESSING_FAILED',
-          message: 'Failed to process attached images. The question is still waiting for your answer.',
-          requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected',
-        })
+  let contentBlocks
+  if (Array.isArray(message.attachments) && message.attachments.length > 0) {
+    const questionInput = () => conversationService.getPendingPermissionRequests(sessionId)
+      .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
+    const input = toolName === 'AskUserQuestion' ? questionInput() : undefined
+    const superseded = () => approvalTransitions.get(sessionId)?.has(message.requestId) ||
+      (input && questionInput() !== input)
+    try {
+      conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId)
+      contentBlocks = await conversationService.materializePermissionAttachments(sessionId, message.attachments)
+    } catch (err) {
+      // Another window may have answered while the images were being prepared.
+      if (superseded() || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return
+      console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
+      sendApprovalError(ws, {
+        type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED',
+        message: 'Failed to process attached images. The question is still waiting for your answer.',
+        requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected',
       })
       return
     }
-    finalizePermissionResponse(ws, message)
+    if (superseded()) return
+  }
+  try {
+    finalizePermissionResponse(ws, message, contentBlocks)
   } catch (err) {
+    // The SDK may have consumed the answer. Keep the same lock on replay.
+    const locked = approvalTransitions.get(sessionId) ?? new Set<string>()
+    locked.add(message.requestId)
+    approvalTransitions.set(sessionId, locked)
     console.error(`[WS] Permission response outcome uncertain for ${sessionId}:`, err)
     sendApprovalError(ws, {
       type: 'error', code: 'PERMISSION_RESPONSE_UNCERTAIN',
@@ -2781,19 +2804,6 @@ function handlePermissionResponse(
       requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'uncertain',
     })
   }
-}
-
-async function handlePermissionResponseWithAttachments(
-  ws: SessionConnection,
-  message: Extract<ClientMessage, { type: 'permission_response' }>,
-): Promise<void> {
-  const { sessionId } = ws.data
-  conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId)
-  const contentBlocks = await conversationService.materializePermissionAttachments(
-    sessionId,
-    message.attachments,
-  )
-  finalizePermissionResponse(ws, message, contentBlocks)
 }
 
 function extractSessionModeUpdate(
@@ -2855,6 +2865,12 @@ async function handlePlanApprovalWithRuntimeOverride(
   submission: { started: boolean },
 ): Promise<void> {
   const { sessionId } = ws.data
+  const submitApproval = () => {
+    // Keep the transition locked if a write throws, unlock on a known refusal.
+    submission.started = true
+    submission.started = finalizePermissionResponse(ws, message)
+    return submission.started
+  }
   if (rejectStartedSideChatProviderChange(ws, message.runtimeOverride!.providerId, message.requestId)) return
   const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!)
   if (normalized.ok === false) {
@@ -2897,8 +2913,7 @@ async function handlePlanApprovalWithRuntimeOverride(
     sameRuntimeModes(prevOverride ?? launchInfo, nextOverride)
   ) {
     rejectedRuntimeConfigs.delete(sessionId)
-    submission.started = true
-    finalizePermissionResponse(ws, message)
+    submitApproval()
     return
   }
 
@@ -2937,8 +2952,7 @@ async function handlePlanApprovalWithRuntimeOverride(
       await persistSessionRuntimeConfig(sessionId, appliedOverride)
       broadcastAppliedRuntimeConfig(sessionId)
     })
-    submission.started = true
-    finalizePermissionResponse(ws, message)
+    submitApproval()
     return
   }
 
@@ -2962,8 +2976,7 @@ async function handlePlanApprovalWithRuntimeOverride(
     }
   })
 
-  submission.started = true
-  if (!finalizePermissionResponse(ws, message)) return
+  if (!submitApproval()) return
   handleStopGeneration(ws)
   // Let the CLI write the interrupted result before the restart kills the
   // process. The timeout only bounds a wedged interrupt — the restart's own
@@ -4999,7 +5012,7 @@ function cleanupSessionRuntimeState(
   deferredRuntimeRestarts.delete(sessionId)
   deferredPermissionModes.delete(sessionId)
   runtimeTransitionPromises.delete(sessionId)
-  planApprovalTransitions.delete(sessionId)
+  approvalTransitions.delete(sessionId)
   sessionStartupPromises.delete(sessionId)
   lastResolvedStartupWorkDirs.delete(sessionId)
   taskNotificationPersistence.delete(sessionId)
@@ -6168,9 +6181,11 @@ function replayPendingPermissionRequests(
 ): string[] {
   const requests = conversationService.getPendingPermissionRequests(sessionId)
   for (const request of requests) {
+    const submitting = approvalTransitions.get(sessionId)?.has(request.requestId)
     sendMessage(ws, {
       type: 'permission_request',
       requestId: request.requestId,
+      ...(submitting && { submitting: true }),
       toolName: request.toolName,
       ...(request.toolUseId ? { toolUseId: request.toolUseId } : {}),
       input: request.input,
@@ -7200,7 +7215,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   legacyQueuedSessionChats.clear()
   interruptedSessionChats.clear()
   runtimeTransitionPromises.clear()
-  planApprovalTransitions.clear()
+  approvalTransitions.clear()
   sessionStartupPromises.clear()
   for (const [sessionId, callback] of sessionTurnObservers) {
     conversationService.removeOutputCallback(sessionId, callback)

@@ -309,6 +309,9 @@ function networkRoutingFingerprint(
 
 type ResolvedCliRuntime = { cliRuntimeId?: ClaudeCodeRuntimeId; command: string[] }
 
+// Bun reports a dropped frame as 0 and buffered backpressure as -1.
+type SdkSocket = { send(data: string): number | void }
+
 type SessionProcess = {
   browser?: { sessions: BrowserSessions; lifetime: AbortController }
   lean?: boolean
@@ -330,7 +333,7 @@ type SessionProcess = {
   networkDerivedStreamMaxDuration: boolean
   networkDerivedToolInputDuration: boolean
   sdkToken: string
-  sdkSocket: { send(data: string): void } | null
+  sdkSocket: SdkSocket | null
   sdkAttached: Promise<void>
   resolveSdkAttached: (() => void) | null
   pendingOutbound: string[]
@@ -1424,9 +1427,14 @@ export class ConversationService {
     session.permissionResponseRequestIds ??= new Set()
     session.permissionResponseRequestIds.add(requestId)
     this.clearAutoAnswerWait(pendingRequest)
-    const sent = this.sendSdkMessage(sessionId, payload)
-    if (sent && session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
-    return sent
+    // A thrown send has unknown consumption and keeps the claim. Only a
+    // definitive refusal can leave this approval available for another answer.
+    if (!this.sendSdkMessage(sessionId, payload)) {
+      session.permissionResponseRequestIds.delete(requestId)
+      return false
+    }
+    if (session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
+    return true
   }
 
   async materializePermissionAttachments(
@@ -1910,27 +1918,31 @@ export class ConversationService {
 
   attachSdkConnection(
     sessionId: string,
-    socket: { send(data: string): void },
+    socket: SdkSocket,
   ): boolean {
     const session = this.sessions.get(sessionId)
     if (!session) return false
 
     if (session.sdkSocket !== socket) session.promptControl?.interrupt(new Error('CLI control channel changed'))
     session.sdkSocket = socket
-    session.resolveSdkAttached?.()
-    session.resolveSdkAttached = null
     while (session.pendingOutbound.length > 0) {
       const line = session.pendingOutbound.shift()
-      if (line) {
-        socket.send(line)
+      if (line && socket.send(line) === 0) {
+        // The SDK did not accept this frame. Preserve ordering for the same
+        // process on reattach. Never requeue an ambiguous thrown write.
+        session.pendingOutbound.unshift(line)
+        this.detachSdkConnection(sessionId, socket)
+        return false
       }
     }
+    session.resolveSdkAttached?.()
+    session.resolveSdkAttached = null
     return true
   }
 
   detachSdkConnection(
     sessionId: string,
-    socket: { send(data: string): void },
+    socket: SdkSocket,
   ): void {
     const session = this.sessions.get(sessionId)
     if (session?.sdkSocket === socket) {
@@ -2573,11 +2585,8 @@ export class ConversationService {
     if (!session) return false
 
     const line = JSON.stringify(payload) + '\n'
-    if (session.sdkSocket) {
-      session.sdkSocket.send(line)
-    } else {
-      session.pendingOutbound.push(line)
-    }
+    if (session.sdkSocket) return session.sdkSocket.send(line) !== 0
+    session.pendingOutbound.push(line)
     return true
   }
 

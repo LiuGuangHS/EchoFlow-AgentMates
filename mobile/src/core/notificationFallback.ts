@@ -1,4 +1,5 @@
 import type { MobileActivity } from './dashboard'
+import { phoneId } from './localRuntime'
 import { notificationEvents, type NotificationEvent } from './notifications'
 import type { Preferences } from '../state/preferences'
 
@@ -30,9 +31,10 @@ export class NotificationFallback {
       this.previous.set(snapshot.hostId, snapshot.activity)
       return
     }
-    // Errors and permission/token setup failures are not proof that the server
-    // cannot push. Preserve the baseline until configuration is authoritative.
-    if (pushStatus !== 'notConfigured') return
+    // Only the phone skips remote registration. A paired computer's missing
+    // or failed registration still leaves delivery ownership unknown.
+    const localOnly = snapshot.hostId === phoneId && pushStatus === undefined
+    if (!localOnly && pushStatus !== 'notConfigured') return
     const prior = this.previous.get(snapshot.hostId) ?? null
     const events = notificationEvents(prior, snapshot.activity, preferences, now)
     if (events.length && (!await delivery.permitted() || epoch !== this.epoch)) return

@@ -29,7 +29,7 @@ import {
   runtimeMatches,
 } from '../../core/chatActions'
 import { clearPendingTask, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
-import { SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
+import { equivalentChatItem, SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
 import { sessionHistory } from '../../core/historyCache'
 import { foregroundTransitions } from '../../core/appVisibility'
 import { foregroundGate } from '../../core/foregroundGate'
@@ -148,6 +148,8 @@ type TaskHandoff = {
   edit?: EditPreview
 }
 
+const firstDeliveryNotice = '连接已更换，首条消息暂未确认。请先核对会话记录，再决定是否发送。'
+
 function cancelFirstTask(value: TaskHandoff) {
   if (!value.edit && value.phase !== 'done') value.phase = 'failed'
 }
@@ -220,9 +222,9 @@ function ChatSession({
   const queueSeq = useRef(0)
   const leaving = useRef(composer)
   const firstDelivery = useRef<{
-    id: string
+    item: ChatItem
     submitted: ComposerQueueState
-    restored: boolean
+    phase: 'pending' | 'restored' | 'replaced'
   } | undefined>(undefined)
   const focused = useRef(false)
   // 在模型弹层里选过的模型：用它的显示名和上下文大小，其余时候只有模型 id。
@@ -297,6 +299,8 @@ function ChatSession({
     parkComposer(draftKey, current)
   }, [draftKey, drafts])
   const replaceComposer = useCallback((next: ComposerQueueState) => {
+    if (firstDelivery.current?.phase === 'replaced')
+      setNotice(previous => previous === firstDeliveryNotice ? '' : previous)
     firstDelivery.current = undefined
     leaving.current = next
     if (mounted.current) setComposer(next)
@@ -311,21 +315,33 @@ function ChatSession({
   function clearDraft(nextQueue = leaving.current.queue) {
     changeDraft({ draft: '', attachments: [], references: [], team: false, queue: nextQueue })
   }
-  const checkFirstDelivery = useEffectEvent((value: ChatState) => {
+  const checkFirstDelivery = useEffectEvent((value?: ChatState) => {
     const receipt = firstDelivery.current
-    if (!receipt) return
-    const item = value.items.findLast(item => item.id === receipt.id)
+    if (!receipt || !mounted.current || draftOwner.aborted || deleted.current) return
+    if (!value) {
+      if (receipt.phase === 'pending') changeDraft(receipt.submitted)
+      firstDelivery.current = { ...receipt, phase: 'replaced' }
+      setNotice(firstDeliveryNotice)
+      return
+    }
+    // 换址后新的连接会从头分配临时 ID，只按已确认的消息内容、附件和引用对账。
+    if (receipt.phase === 'replaced') {
+      if (value.items.some(item => !item.pending && !item.awaitingReplay &&
+          item.delivery !== 'uncertain' && equivalentChatItem(item, receipt.item))) clearDraft()
+      return
+    }
+    const item = value.items.findLast(item => item.id === receipt.item.id)
     if (item?.pending) return
     // 服务端拒绝会解除 pending，但这条本地消息仍在等回放确认。
     if (item?.delivery === 'uncertain' || (item?.awaitingReplay && value.error)) {
-      if (!receipt.restored) {
+      if (receipt.phase === 'pending') {
         changeDraft(receipt.submitted)
-        firstDelivery.current = { ...receipt, restored: true }
+        firstDelivery.current = { ...receipt, phase: 'restored' }
       }
       return
     }
     firstDelivery.current = undefined
-    if (receipt.restored && item?.delivery === 'confirmed') clearDraft()
+    if (receipt.phase === 'restored' && item?.delivery === 'confirmed') clearDraft()
   })
   useEffect(() => {
     if (!initialTask || draftOwner.aborted || deleted.current) return
@@ -484,7 +500,7 @@ function ChatSession({
     return () => {
       alive = false
       if (mounted.current) cancelFirstTask(handoff.current)
-      firstDelivery.current = undefined
+      checkFirstDelivery()
       recovery.dispose()
       listener.remove()
       stopNetwork()
@@ -823,7 +839,7 @@ function ChatSession({
       const submitted = leaving.current
       clearDraft()
       if (pending?.type === 'user' && pending.pending)
-        firstDelivery.current = { id: pending.id, submitted, restored: false }
+        firstDelivery.current = { item: pending, submitted, phase: 'pending' }
     } catch (e) {
       value.phase = 'failed'
       if (edit) setSheetError(errorText(e))

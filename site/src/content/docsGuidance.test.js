@@ -41,7 +41,7 @@ for (const locale of ['zh', 'en']) {
       const markdown = await readFile(new URL(`../../../${sourcePath}`, import.meta.url), 'utf8')
       const doc = { locale, sourcePath, path: `${prefix}/${page.replace(/\/index$/, '')}` }
       const { html } = renderMarkdown(doc, markdown.replace(/^---\n[\s\S]*?\n---\n/, ''))
-      const text = html.replace(/<[^>]+>/g, '')
+      const text = html.match(/(?<=>)[^<]+/g).join('')
       assert.ok(text.includes('EchoFlow AgentMates'), sourcePath)
       assert.doesNotMatch(text.replaceAll('EchoFlow AgentMates', ''), /\b(?:EchoFlow|AgentMates)\b/, sourcePath)
       assert.ok(text.includes('GitHub Releases') && text.includes('GitHub Actions'), sourcePath)

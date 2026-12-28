@@ -7,6 +7,7 @@ import { phoneId } from '../core/localRuntime'
 import {
   effortUnavailableReason,
   isPhoneProviderRename,
+  modelDetail,
   savePhoneModel,
   saveRuntimeDefaults,
   type LocalModel,
@@ -227,7 +228,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
           <Group>
             <View accessibilityRole="radiogroup" accessibilityLabel="模型">
               {choice.models.map((model, index) => {
-                const row = modelRow(model, model.description)
+                const row = modelRow(model, modelDetail(model))
                 const selected = model.id === choice.modelId
                 return (
                   <Fragment key={model.id}>

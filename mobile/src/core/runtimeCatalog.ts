@@ -340,7 +340,10 @@ export function contextLabel(context?: string): string | undefined {
 
 /** Second line of a model row: description · context, omitting whatever the computer did not report. */
 export function modelDetail(model: Pick<Model, 'description' | 'context'>) {
-  return [model.description?.trim(), contextLabel(model.context)]
+  const description = model.description?.trim()
+    .replace(/^Main model$/, '主模型')
+    .replace(/^(Haiku|Sonnet|Opus|Fable) model$/, '$1 模型')
+  return [description, contextLabel(model.context)]
     .filter(Boolean)
     .join(' · ')
 }

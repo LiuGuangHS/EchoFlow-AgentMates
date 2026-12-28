@@ -445,7 +445,7 @@ export function appendInsertText(draft: string, text: string) {
 
 /**
  * 点「完成」：引用类以最终勾选为准（取消勾选的会从输入框移除）；
- * 命令、Agent、工作流只对新选的追加文字。返回新增的几项，用来记「最近用过」。
+ * 命令、Agent、工作流只插入新选的项。返回新增的几项，用来记「最近用过」。
  */
 export function applyBringSelection(input: {
   draft: string
@@ -456,10 +456,15 @@ export function applyBringSelection(input: {
   const references = mergeComposerReferences(
     input.selected.flatMap((item) => (item.reference ? [item.reference] : []))
   )
-  const draft = added.reduce(
-    (text, item) => (item.insertText ? appendInsertText(text, item.insertText) : text),
-    input.draft
-  )
+  const draft = added.reduce((text, item) => {
+    if (!item.insertText) return text
+    // 单选 Agent 或工作流时，命令放在开头，普通草稿原样作为参数。
+    const takesPrompt = item.group === 'workflow' || item.group === 'agent'
+    if (takesPrompt && added.length === 1 && !text.trimStart().startsWith('/')) {
+      return item.insertText + text
+    }
+    return appendInsertText(text, item.insertText)
+  }, input.draft)
   return { draft, references, added }
 }
 

@@ -351,6 +351,9 @@ test('model rows show description and a readable context size without inventing 
   expect(modelDetail({ description: '日常编码', context: '200k' })).toBe(
     '日常编码 · 200K 上下文'
   )
+  expect(modelDetail({ description: 'Main model' })).toBe('主模型')
+  expect(modelDetail({ description: 'Sonnet model', context: '1m' })).toBe('Sonnet 模型 · 1M 上下文')
+  expect(modelDetail({ description: 'Main model for QA' })).toBe('Main model for QA')
   expect(modelDetail({ description: 'main · sonnet' })).toBe('main · sonnet')
   expect(modelDetail({ context: '' })).toBe('')
 })
