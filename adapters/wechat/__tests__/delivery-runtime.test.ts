@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, spyOn } from 'bun:test'
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { enqueue } from '../../common/chat-queue.js'
@@ -164,6 +164,12 @@ it('sends only files in the bound project and never reveals the requested path i
   await symlink(join(home, 'test doc.pdf'), join(home, 'link.pdf'))
   for (const [source, reason] of [['link.pdf', '链接'], ['missing.pdf', '不存在'], ['../other.pdf', '项目'], ['.env', '隐藏']]) {
     expect(await command('/send ' + source)).toContain(reason)
+  }
+  for (const [filename, limit] of [['large.pdf', 30], ['large.png', 10]] as const) {
+    const file = join(home, filename)
+    await writeFile(file, '')
+    await truncate(file, limit * 1024 * 1024 + 1)
+    expect(await command('/send ' + filename)).toContain(`${limit} MB 以内`)
   }
   expect(uploads).toHaveLength(0)
   await command('/send test doc.pdf')

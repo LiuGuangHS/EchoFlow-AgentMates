@@ -30,7 +30,7 @@ export async function readProjectFile(payload: FilePayload, root: string) {
     const mime = inferMimeFromFileName(file)
     if (!mime) return '不支持此文件格式。'
     const check = checkAttachmentLimit(mime.startsWith('image/') ? 'image' : 'file', stat.size, mime)
-    if (!check.ok) return check.hint
+    if (check.ok === false) return check.hint
     if (payload.mode === 'transcode' && !/^(audio|video)\//.test(mime)) return '请选择音频或视频文件。'
     const bytes = await loadWechatUpload(payload, root)
     return bytes ?? '文件已改变或不可读取，请重新选择。'
