@@ -602,7 +602,11 @@ export function evaluateChangePolicy(
         file.startsWith('src/') || rootTestInputs.has(file) || startsWithAny(file, rootSupportPrefixes) ||
         nativeWorkerExactPaths.has(file)
       )),
-      adapters: selectionFiles.some((file) => file.startsWith('adapters/') && !isAgentInstructionPath(file)),
+      adapters: selectionFiles.some((file) => (
+        (file.startsWith('adapters/') && !isAgentInstructionPath(file)) ||
+        file === 'package.json' || file === 'bun.lock' ||
+        file === '.github/workflows/pr-quality.yml'
+      )),
       desktopNative: touchesDesktopNative,
       providerContract: touchesProviderContract,
       chatContract: touchesChatContract,

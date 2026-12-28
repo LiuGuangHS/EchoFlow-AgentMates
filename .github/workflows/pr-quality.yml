@@ -498,6 +498,8 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
+      - name: Install root dependencies
+        run: bun install --frozen-lockfile
       - name: Install adapter dependencies
         working-directory: adapters
         run: bun install --frozen-lockfile

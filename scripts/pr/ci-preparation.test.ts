@@ -104,6 +104,11 @@ describe('quality CI dependency preparation', () => {
     expect(steps.some(step => step.uses?.startsWith('actions/cache@'))).toBe(false)
   })
 
+  test('installs both dependency sets before standalone adapter checks', () => {
+    const steps = workflow('pr-quality').jobs['adapter-checks'].steps
+    requirePreparation(steps, 'bun run check:adapters', ['.', 'adapters'])
+  })
+
   test('nightly npm downloads cover both installed npm lockfiles', () => {
     const steps = workflow('nightly-quality').jobs['full-deterministic'].steps
     const node = steps.findIndex(step => step.uses === 'actions/setup-node@v5')

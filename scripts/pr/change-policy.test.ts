@@ -554,6 +554,14 @@ describe('evaluateChangePolicy', () => {
     expect(result.checks.policy).toBe(true)
   })
 
+  test.each([
+    '.github/workflows/pr-quality.yml',
+    'package.json',
+    'bun.lock',
+  ])('selects adapter checks for their shared inputs in %s', file => {
+    expect(evaluateChangePolicy([file]).checks.adapters).toBe(true)
+  })
+
   test('routes desktop UI preference schema changes to the persistence check', () => {
     const result = evaluateChangePolicy([
       'src/server/services/desktopUiPreferencesService.ts',
