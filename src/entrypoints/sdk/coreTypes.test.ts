@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, expectTypeOf, test } from 'bun:test'
 import { parseSessionInfoFromLite } from '../../utils/listSessionsImpl.js'
 import {
   EXIT_REASONS,
@@ -6,9 +6,16 @@ import {
   type ExitReason,
   type HookEvent,
   type ListSessionsOptions,
+  type ModelUsage,
   type SDKSessionInfo,
 } from '../agentSdkTypes.js'
-import { ExitReasonSchema, HookEventSchema, SDKSessionInfoSchema } from './coreSchemas.js'
+import {
+  ExitReasonSchema,
+  HookEventSchema,
+  SDKResultErrorSchema,
+  SDKResultSuccessSchema,
+  SDKSessionInfoSchema,
+} from './coreSchemas.js'
 
 test('public hook events and exit reasons are accepted by the SDK validators', () => {
   const events: readonly HookEvent[] = HOOK_EVENTS
@@ -49,4 +56,24 @@ test('SDK session metadata preserves fields extracted from a local transcript', 
   })
   expect(SDKSessionInfoSchema().parse(session)).toEqual(session)
   expect(SDKSessionInfoSchema().safeParse({ ...session, sessionId: undefined }).success).toBe(false)
+})
+
+test('SDK results preserve per-model usage and cost on success and failure', () => {
+  const usage: ModelUsage = {
+    inputTokens: 12,
+    outputTokens: 5,
+    cacheReadInputTokens: 3,
+    cacheCreationInputTokens: 2,
+    webSearchRequests: 1,
+    costUSD: 0.012,
+    contextWindow: 200000,
+    maxOutputTokens: 8192,
+  }
+  for (const result of [SDKResultSuccessSchema(), SDKResultErrorSchema()]) {
+    const schema = result.shape.modelUsage
+    const parsed = schema.parse({ fixture: usage })
+    expectTypeOf(parsed).toEqualTypeOf<Record<string, ModelUsage>>()
+    expect(parsed).toEqual({ fixture: usage })
+    expect(schema.safeParse({ fixture: { ...usage, costUSD: '0.012' } }).success).toBe(false)
+  }
 })

@@ -8,6 +8,9 @@
 // Schemas are available in coreSchemas.ts for runtime validation but are not
 // part of the public API.
 
+import type { z } from 'zod/v4'
+import type { ModelUsageSchema } from './coreSchemas.js'
+
 // Re-export sandbox types for SDK consumers
 export type {
   SandboxFilesystemConfig,
@@ -64,3 +67,4 @@ export const EXIT_REASONS = [
 
 export type HookEvent = (typeof HOOK_EVENTS)[number]
 export type ExitReason = (typeof EXIT_REASONS)[number]
+export type ModelUsage = z.infer<ReturnType<typeof ModelUsageSchema>>
