@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
@@ -105,8 +106,8 @@ async function adoptStorageFile(
       (args.category === 'whatsapp-auth' && args.config ? `\n${args.config} → ${path.join(binding.root, 'adapters.json')}` : '')
     : files.map(({ file, target, identity }) => `${file} (${identity.size} bytes) → ${target}`).join('\n')
   const message = args.category === 'openai-oauth'
-    ? `Adopt ${args.file} (${files[0]!.identity.size} bytes) into ${files[0]!.target}?\nClose apps using this file first. EchoFlow will remove the original only after verifying the copy.`
-    : `Move ${whatsapp ? 'this WhatsApp account' : 'these IM files'}?\n${description}\nClose apps using these files first. EchoFlow will remove the originals only after verifying the copies.`
+    ? `Adopt ${args.file} (${files[0]!.identity.size} bytes) into ${files[0]!.target}?\nClose apps using this file first. ${PRODUCT_NAME} will remove the original only after verifying the copy.`
+    : `Move ${whatsapp ? 'this WhatsApp account' : 'these IM files'}?\n${description}\nClose apps using these files first. ${PRODUCT_NAME} will remove the originals only after verifying the copies.`
   if (!await confirm(input, output, message)) return { state: 'ready', issues: [] }
   const afterConfirm = await readStorageMigrationStatus(binding)
   if (afterConfirm && afterConfirm.state !== 'ready') throw new Error(`Storage migration is ${afterConfirm.state}; recover it before starting adoption`)

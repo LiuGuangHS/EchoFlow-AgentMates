@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import * as fs from 'node:fs/promises'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import * as path from 'node:path'
@@ -60,7 +61,7 @@ export class ManagedSettingsService {
     await ensurePersistentStorageUpgraded()
     return readRecoverableJsonFile({
       filePath,
-      label: 'EchoFlow managed settings',
+      label: `${PRODUCT_NAME} managed settings`,
       defaultValue: {},
       normalize: normalizeJsonObject,
     })

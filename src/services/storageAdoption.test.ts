@@ -64,7 +64,7 @@ describe('storage adoption command', () => {
         input: ttyInput('no\n'),
         output: { write: value => { output.push(String(value)); return true } },
       })
-      expect(output[0]).toContain('EchoFlow will remove the original only after verifying the copy.\nType y or yes to continue: ')
+      expect(output[0]).toContain('EchoFlow AgentMates will remove the original only after verifying the copy.\nType y or yes to continue: ')
       expect(output.join('')).toContain('Storage adoption cancelled')
       expect(await fs.readFile(source, 'utf8')).toBe(contents)
       await expect(fs.lstat(binding.root)).rejects.toMatchObject({ code: 'ENOENT' })

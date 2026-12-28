@@ -652,7 +652,9 @@ test('ACP new and resume carry fresh authorized specs and use the negotiated tra
 })
 
 test('the ThemeDiy estimate covers the advertised tool schema and instructions', async () => {
-  const { estimateAntigravityThemeDiyTokens } = await import('./antigravityThemeDiyBridge.js')
+  const { estimateAntigravityThemeDiyTokens, createAntigravityThemeDiy } = await import('./antigravityThemeDiyBridge.js')
+  const service = createAntigravityThemeDiy('fixture', { enabled: () => true })
+  expect(service.tools[0]?.description).toContain('EchoFlow AgentMates theme palette')
   expect(estimateAntigravityThemeDiyTokens()).toBeGreaterThan(100)
 })
 

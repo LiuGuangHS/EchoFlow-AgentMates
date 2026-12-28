@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { isImPlatform, isImPlatformList, watchRemoteExpiry, type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
+import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
 import {
   readRemotePairLink, validRemoteId, type RemoteConnection, type RemoteError, type RemoteHostRequest,
   type RemoteHostResult, type RemoteImRequest, type RemoteImStatus, type RemoteSyncChoice,
@@ -263,7 +264,7 @@ export class RemoteHostManager {
     this.pending = pending
     try {
       const { id, claimSecret } = await hostRequest(this.deps.transport, link.baseUrl, '/api/public-access/pair',
-        pending.controller.signal, { name: 'EchoFlow Desktop · ' + pending.name, secret: link.secret, clientType: 'native' })
+        pending.controller.signal, { name: `${PRODUCT_NAME} · ${pending.name}`, secret: link.secret, clientType: 'native' })
       if (pending !== this.pending || !validRemoteId(id) || !validRemoteId(claimSecret)) throw new RemoteHostFault('failed')
       pending.claim = { id, claimSecret }
     } catch (error) {

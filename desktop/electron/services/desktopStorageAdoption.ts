@@ -1,32 +1,33 @@
 import path from 'node:path'
+import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
 import { armWhatsAppStorageApproval, completeStorageMigration, executeStorageMigration, imStorageApprovalProof, inspectOpenAiOauthFile, isWithin, prepareStorageMigration, readApprovedFileSource, readApprovedStorageTransaction, readApprovedWhatsAppSources, recordColdStorageApproval, recoverStorageMigration, regularIdentity, previewImAdoption, type FileIdentity, type StorageMigrationHooks, type StorageMigrationResult, type WhatsAppAdoptionPreview } from '../../../src/services/storageMigration'
 import type { StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import type { Locale } from '../../src/i18n/locale'
 
 export const openAiOauthDialogText = {
-  en: { choose: 'Choose openai-oauth.json', message: 'Move OpenAI sign-in and restart?', detail: 'Close apps using this file first. EchoFlow will remove the original only after verifying the copy.', cancel: 'Cancel', confirm: 'Move and Restart' },
-  zh: { choose: '选择 openai-oauth.json', message: '迁移 OpenAI 登录并重启？', detail: '请先关闭使用此文件的应用。EchoFlow 验证副本后才会删除原文件。', cancel: '取消', confirm: '迁移并重启' },
-  'zh-TW': { choose: '選擇 openai-oauth.json', message: '遷移 OpenAI 登入並重新啟動？', detail: '請先關閉使用此檔案的應用程式。EchoFlow 驗證副本後才會刪除原檔。', cancel: '取消', confirm: '遷移並重新啟動' },
-  jp: { choose: 'openai-oauth.json を選択', message: 'OpenAI のログイン情報を移行して再起動しますか？', detail: 'このファイルを使用するアプリを先に終了してください。EchoFlow はコピーを検証した後、元のファイルを削除します。', cancel: 'キャンセル', confirm: '移行して再起動' },
-  kr: { choose: 'openai-oauth.json 선택', message: 'OpenAI 로그인 정보를 이전하고 다시 시작할까요?', detail: '이 파일을 사용하는 앱을 먼저 종료하세요. EchoFlow는 사본을 확인한 후에만 원본을 삭제합니다.', cancel: '취소', confirm: '이전 후 다시 시작' },
+  en: { choose: 'Choose openai-oauth.json', message: 'Move OpenAI sign-in and restart?', detail: `Close apps using this file first. ${PRODUCT_NAME} will remove the original only after verifying the copy.`, cancel: 'Cancel', confirm: 'Move and Restart' },
+  zh: { choose: '选择 openai-oauth.json', message: '迁移 OpenAI 登录并重启？', detail: `请先关闭使用此文件的应用。${PRODUCT_NAME} 验证副本后才会删除原文件。`, cancel: '取消', confirm: '迁移并重启' },
+  'zh-TW': { choose: '選擇 openai-oauth.json', message: '遷移 OpenAI 登入並重新啟動？', detail: `請先關閉使用此檔案的應用程式。${PRODUCT_NAME} 驗證副本後才會刪除原檔。`, cancel: '取消', confirm: '遷移並重新啟動' },
+  jp: { choose: 'openai-oauth.json を選択', message: 'OpenAI のログイン情報を移行して再起動しますか？', detail: `このファイルを使用するアプリを先に終了してください。${PRODUCT_NAME} はコピーを検証した後、元のファイルを削除します。`, cancel: 'キャンセル', confirm: '移行して再起動' },
+  kr: { choose: 'openai-oauth.json 선택', message: 'OpenAI 로그인 정보를 이전하고 다시 시작할까요?', detail: `이 파일을 사용하는 앱을 먼저 종료하세요. ${PRODUCT_NAME}는 사본을 확인한 후에만 원본을 삭제합니다.`, cancel: '취소', confirm: '이전 후 다시 시작' },
 } satisfies Record<Locale, { choose: string; message: string; detail: string; cancel: string; confirm: string }>
 
 export { previewImAdoption }
 
 export const imAdoptionDialogText = {
-  en: { choose: 'Choose adapters.json or adapter-sessions.json', message: 'Move IM data and restart?', detail: 'Close apps using these files first. EchoFlow will remove the originals only after verifying the copies.' },
-  zh: { choose: '选择 adapters.json 或 adapter-sessions.json', message: '迁移 IM 数据并重启？', detail: '请先关闭使用这些文件的应用。EchoFlow 验证副本后才会删除原文件。' },
-  'zh-TW': { choose: '選擇 adapters.json 或 adapter-sessions.json', message: '遷移 IM 資料並重新啟動？', detail: '請先關閉使用這些檔案的應用程式。EchoFlow 驗證副本後才會刪除原檔。' },
-  jp: { choose: 'adapters.json または adapter-sessions.json を選択', message: 'IM データを移行して再起動しますか？', detail: '対象ファイルを使うアプリを先に終了してください。EchoFlow はコピーを確認した後で元のファイルを削除します。' },
-  kr: { choose: 'adapters.json 또는 adapter-sessions.json 선택', message: 'IM 데이터를 이전하고 다시 시작할까요?', detail: '해당 파일을 사용하는 앱을 먼저 종료하세요. EchoFlow는 사본을 확인한 후에만 원본을 삭제합니다.' },
+  en: { choose: 'Choose adapters.json or adapter-sessions.json', message: 'Move IM data and restart?', detail: `Close apps using these files first. ${PRODUCT_NAME} will remove the originals only after verifying the copies.` },
+  zh: { choose: '选择 adapters.json 或 adapter-sessions.json', message: '迁移 IM 数据并重启？', detail: `请先关闭使用这些文件的应用。${PRODUCT_NAME} 验证副本后才会删除原文件。` },
+  'zh-TW': { choose: '選擇 adapters.json 或 adapter-sessions.json', message: '遷移 IM 資料並重新啟動？', detail: `請先關閉使用這些檔案的應用程式。${PRODUCT_NAME} 驗證副本後才會刪除原檔。` },
+  jp: { choose: 'adapters.json または adapter-sessions.json を選択', message: 'IM データを移行して再起動しますか？', detail: `対象ファイルを使うアプリを先に終了してください。${PRODUCT_NAME} はコピーを確認した後で元のファイルを削除します。` },
+  kr: { choose: 'adapters.json 또는 adapter-sessions.json 선택', message: 'IM 데이터를 이전하고 다시 시작할까요?', detail: `해당 파일을 사용하는 앱을 먼저 종료하세요. ${PRODUCT_NAME}는 사본을 확인한 후에만 원본을 삭제합니다.` },
 } satisfies Record<Locale, { choose: string; message: string; detail: string }>
 
 export const whatsAppAdoptionDialogText = {
-  en: { choose: 'Choose the old WhatsApp account folder', config: 'Choose the saved adapters.json for this account', message: 'Move WhatsApp sign-in and restart?', detail: 'Close other apps using these files first. EchoFlow will remove the originals only after verifying the copies.', summary: (count, size) => `${count} ${count === 1 ? 'file' : 'files'} · ${size}` },
-  zh: { choose: '选择旧 WhatsApp 账号文件夹', config: '选择此账号已保存的 adapters.json', message: '迁移 WhatsApp 登录并重启？', detail: '请先关闭其他正在使用这些文件的应用。EchoFlow 验证副本后才会删除原文件。', summary: (count, size) => `${count} 个文件 · ${size}` },
-  'zh-TW': { choose: '選擇舊 WhatsApp 帳號資料夾', config: '選擇此帳號已儲存的 adapters.json', message: '遷移 WhatsApp 登入並重新啟動？', detail: '請先關閉其他正在使用這些檔案的應用程式。EchoFlow 驗證副本後才會刪除原檔。', summary: (count, size) => `${count} 個檔案 · ${size}` },
-  jp: { choose: '以前の WhatsApp アカウントのフォルダーを選択', config: 'このアカウントの保存済み adapters.json を選択', message: 'WhatsApp のログイン情報を移行して再起動しますか？', detail: '対象ファイルを使う他のアプリを先に終了してください。EchoFlow はコピーを確認した後で元のファイルを削除します。', summary: (count, size) => `${count} 個のファイル · ${size}` },
-  kr: { choose: '이전 WhatsApp 계정 폴더 선택', config: '이 계정에 저장된 adapters.json 선택', message: 'WhatsApp 로그인 정보를 이전하고 다시 시작할까요?', detail: '해당 파일을 사용하는 다른 앱을 먼저 종료하세요. EchoFlow는 사본을 확인한 후에만 원본을 삭제합니다.', summary: (count, size) => `파일 ${count}개 · ${size}` },
+  en: { choose: 'Choose the old WhatsApp account folder', config: 'Choose the saved adapters.json for this account', message: 'Move WhatsApp sign-in and restart?', detail: `Close other apps using these files first. ${PRODUCT_NAME} will remove the originals only after verifying the copies.`, summary: (count, size) => `${count} ${count === 1 ? 'file' : 'files'} · ${size}` },
+  zh: { choose: '选择旧 WhatsApp 账号文件夹', config: '选择此账号已保存的 adapters.json', message: '迁移 WhatsApp 登录并重启？', detail: `请先关闭其他正在使用这些文件的应用。${PRODUCT_NAME} 验证副本后才会删除原文件。`, summary: (count, size) => `${count} 个文件 · ${size}` },
+  'zh-TW': { choose: '選擇舊 WhatsApp 帳號資料夾', config: '選擇此帳號已儲存的 adapters.json', message: '遷移 WhatsApp 登入並重新啟動？', detail: `請先關閉其他正在使用這些檔案的應用程式。${PRODUCT_NAME} 驗證副本後才會刪除原檔。`, summary: (count, size) => `${count} 個檔案 · ${size}` },
+  jp: { choose: '以前の WhatsApp アカウントのフォルダーを選択', config: 'このアカウントの保存済み adapters.json を選択', message: 'WhatsApp のログイン情報を移行して再起動しますか？', detail: `対象ファイルを使う他のアプリを先に終了してください。${PRODUCT_NAME} はコピーを確認した後で元のファイルを削除します。`, summary: (count, size) => `${count} 個のファイル · ${size}` },
+  kr: { choose: '이전 WhatsApp 계정 폴더 선택', config: '이 계정에 저장된 adapters.json 선택', message: 'WhatsApp 로그인 정보를 이전하고 다시 시작할까요?', detail: `해당 파일을 사용하는 다른 앱을 먼저 종료하세요. ${PRODUCT_NAME}는 사본을 확인한 후에만 원본을 삭제합니다.`, summary: (count, size) => `파일 ${count}개 · ${size}` },
 } satisfies Record<Locale, { choose: string; config: string; message: string; detail: string; summary(count: number, size: string): string }>
 
 export const whatsAppAdoptionError = 'Could not move WhatsApp sign-in files'

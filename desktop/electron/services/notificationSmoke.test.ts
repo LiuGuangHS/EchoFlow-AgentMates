@@ -113,7 +113,6 @@ describe('Electron notification smoke hook', () => {
     expect(scheduleNotificationSmoke({
       env: {
         ECHOFLOW_ELECTRON_NOTIFICATION_SMOKE_SESSION_ID: 'session-smoke',
-        ECHOFLOW_ELECTRON_NOTIFICATION_SMOKE_TITLE: 'Target smoke',
         ECHOFLOW_ELECTRON_NOTIFICATION_SMOKE_TRIGGER_ACTION: '1',
       },
       NotificationClass,
@@ -130,7 +129,7 @@ describe('Electron notification smoke hook', () => {
         target: {
           type: 'session',
           sessionId: 'session-smoke',
-          title: 'Target smoke',
+          title: 'EchoFlow AgentMates notification smoke',
         },
       },
     }))
@@ -139,7 +138,7 @@ describe('Electron notification smoke hook', () => {
       target: {
         type: 'session',
         sessionId: 'session-smoke',
-        title: 'Target smoke',
+        title: 'EchoFlow AgentMates notification smoke',
       },
     })
   })

@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import {
   discoverAuthorizationServerMetadata,
   discoverOAuthServerInfo,
@@ -1161,7 +1162,7 @@ export async function performMCPOAuthFlow(
           if (typeof code === 'string' && code) {
             res.writeHead(200, { 'Content-Type': 'text/html' })
             res.end(
-              `<h1>Authentication Successful</h1><p>You can close this window. Return to Claude Code.</p>`,
+              `<h1>Authentication Successful</h1><p>You can close this window. Return to ${PRODUCT_NAME}.</p>`,
             )
             resolveOnce(code)
           } else {
@@ -1430,7 +1431,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
 
   get clientMetadata(): OAuthClientMetadata {
     const metadata: OAuthClientMetadata = {
-      client_name: `Claude Code (${this.serverName})`,
+      client_name: `${PRODUCT_NAME} (${this.serverName})`,
       redirect_uris: [this.redirectUri],
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],

@@ -4,6 +4,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { EchoFlowLoginViewHost, loginViewBounds } from './echoFlowLoginView'
 
 describe('embedded EchoFlow login', () => {
+  it('identifies the account service if the settings view is missing', () => {
+    const host = new EchoFlowLoginViewHost(vi.fn())
+    expect(() => host.createWindow('persist:echoflow-site-login')).toThrow('EchoFlow SiHub login has no settings view')
+  })
+
   it('fits the zoomed settings area inside the window', () => {
     expect(loginViewBounds({ x: 100, y: 20, width: 800, height: 650 }, 1.25, [900, 600]))
       .toEqual({ x: 125, y: 25, width: 775, height: 575 })

@@ -392,7 +392,7 @@ describe('paired workspace lifecycle', () => {
       expect(url).not.toContain('#')
       if (url.endsWith('/pair')) {
         expect(headers.has('Authorization')).toBe(false)
-        expect(JSON.parse(String(options.body))).toMatchObject({ clientType: 'native', secret: 's'.repeat(43) })
+        expect(JSON.parse(String(options.body))).toMatchObject({ name: 'EchoFlow AgentMates · A', clientType: 'native', secret: 's'.repeat(43) })
         return Response.json({ id: 'desktop-a', claimSecret: 'private-claim' })
       }
       if (url.endsWith('/claim')) {

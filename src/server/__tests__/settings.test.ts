@@ -797,7 +797,11 @@ describe('Settings API', () => {
     expect(body.workDir).toBe(projectRoot)
     expect(body.styles).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ value: 'default', source: 'built-in' }),
+        expect.objectContaining({
+          value: 'default',
+          source: 'built-in',
+          description: 'Completes coding tasks efficiently and provides concise responses',
+        }),
         expect.objectContaining({ value: 'Explanatory', source: 'built-in' }),
         expect.objectContaining({ value: 'Learning', source: 'built-in' }),
         expect.objectContaining({ value: 'User Style', source: 'userSettings' }),

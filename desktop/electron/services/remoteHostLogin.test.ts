@@ -14,6 +14,7 @@ it('opens the consent URL only after binding the callback and relays one matchin
   const controller = new AbortController()
   const statuses: number[] = []
   let callback = ''
+  let message = ''
   const request = vi.fn(async (path: string, input: Record<string, unknown>): Promise<Record<string, unknown>> => {
     if (path === '/login/start') return flow(Number(input.port))
     return { ok: true }
@@ -24,11 +25,14 @@ it('opens the consent URL only after binding the callback and relays one matchin
     callback = new URL(url).searchParams.get('redirect_uri')!
     statuses.push((await fetch(callback + '?code=sample&state=other')).status)
     statuses.push((await fetch(callback + '?code=sample&state=' + state + '&state=other')).status)
-    statuses.push((await fetch(callback + '?code=sample&state=' + state)).status)
+    const response = await fetch(callback + '?code=sample&state=' + state)
+    statuses.push(response.status)
+    message = await response.text()
     callbackDone()
   })
   await completed
   expect(statuses).toEqual([400, 400, 200])
+  expect(message).toBe('EchoFlow AgentMates')
   expect(request).toHaveBeenCalledTimes(2)
   expect(request).toHaveBeenLastCalledWith('/login/complete', { state, code: 'sample' }, expect.any(AbortSignal))
   await expect(fetch(callback)).rejects.toThrow()

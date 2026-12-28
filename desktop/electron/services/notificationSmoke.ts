@@ -1,4 +1,5 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
+import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
 import { dirname } from 'node:path'
 import {
   sendDesktopNotification,
@@ -99,7 +100,7 @@ export function scheduleNotificationSmoke({
   const sessionId = readEnvWithLegacy(env, 'ELECTRON_NOTIFICATION_SMOKE_SESSION_ID')?.trim()
   if (!sessionId) return false
 
-  const title = readEnvWithLegacy(env, 'ELECTRON_NOTIFICATION_SMOKE_TITLE')?.trim() || 'EchoFlow AgentMates notification smoke'
+  const title = readEnvWithLegacy(env, 'ELECTRON_NOTIFICATION_SMOKE_TITLE')?.trim() || `${PRODUCT_NAME} notification smoke`
   const body = readEnvWithLegacy(env, 'ELECTRON_NOTIFICATION_SMOKE_BODY')?.trim() || 'Click to return to the target session.'
   const delayMs = parseNotificationSmokeDelay(readEnvWithLegacy(env, 'ELECTRON_NOTIFICATION_SMOKE_DELAY_MS'))
   const triggerSyntheticAction = shouldTriggerSyntheticAction(readEnvWithLegacy(env, 'ELECTRON_NOTIFICATION_SMOKE_TRIGGER_ACTION'))

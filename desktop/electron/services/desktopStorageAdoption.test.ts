@@ -5,9 +5,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { armApprovedFileSource, executeStorageMigration, readApprovedFileSource, readStorageMigrationStatus } from '../../../src/services/storageMigration'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
-import { approveImAdoption, desktopStorageAdoptionLaunch, desktopStorageAdoptionRelaunchArgs, executeDesktopStorageAdoption, previewImAdoption, previewOpenAiOauth } from './desktopStorageAdoption'
+import { imAdoptionDialogText, openAiOauthDialogText, whatsAppAdoptionDialogText, approveImAdoption, desktopStorageAdoptionLaunch, desktopStorageAdoptionRelaunchArgs, executeDesktopStorageAdoption, previewImAdoption, previewOpenAiOauth } from './desktopStorageAdoption'
 
 import { desktopStorageRelaunchArgs, initializeDesktopStorage } from './desktopStorageStartup'
+
+it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('identifies the app moving the original files in %s', locale => {
+  for (const text of [openAiOauthDialogText, imAdoptionDialogText, whatsAppAdoptionDialogText]) {
+    expect(text[locale].detail).toContain('EchoFlow AgentMates')
+  }
+})
 
 const directories: string[] = []
 afterEach(async () => { for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true }) })

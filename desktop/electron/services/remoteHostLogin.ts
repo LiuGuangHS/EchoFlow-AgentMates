@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
 import { once } from 'node:events'
 import type { RemoteLoginProvider } from '../../../src/server/services/remoteHostProtocol'
 import { RemoteHostFault } from './remoteHostConnection'
@@ -82,7 +83,7 @@ export async function relayRemoteLogin(
           res.writeHead(400).end()
           return
         }
-        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('EchoFlow')
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end(PRODUCT_NAME)
       })
       if (manual) manual({ authorizeUrl: auth.href, port, submit })
       else void open(auth.href).catch(reject)
