@@ -3,7 +3,7 @@ import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot'
-import { runDesktopUiTeamPlanSmoke, TEAM_SMOKE_MODEL, TEAM_SMOKE_PROVIDER } from './team-plan'
+import { type BrowserStep, runDesktopUiTeamPlanSmoke, TEAM_SMOKE_MODEL, TEAM_SMOKE_PROVIDER } from './team-plan'
 import { buildMockToolPrompt } from '../agent-flow/scenarios'
 import { applyUserStateGuard, createQualityGateSandbox } from '../sandbox'
 import type { LaneResult } from '../types'
@@ -73,6 +73,16 @@ export function buildDesktopUiSmokeBootstrap(sessionId: string) {
     }))})`,
     `localStorage.removeItem('agentmates-session-runtime')`,
   ].join(';')
+}
+
+export async function typeSmokePrompt(browserStep: BrowserStep, sessionId: string, prompt: string) {
+  // A temporary new-session editor can already accept keystrokes while tabs restore.
+  const editor = `[data-session-id=${JSON.stringify(sessionId)}] ${DESKTOP_SMOKE_COMPOSER_SELECTOR}[contenteditable="true"]`
+  await browserStep(['wait', editor])
+  // Drive ProseMirror's input path and verify the complete draft before Run.
+  await browserStep(['type', editor, prompt], { timeoutMs: 20_000 })
+  const { stdout } = await browserStep(['get', 'text', editor])
+  if (stdout.trimEnd() !== prompt) throw new Error('Desktop smoke prompt is incomplete in the restored session')
 }
 
 export function buildDesktopUiSmokePrompt(projectDir: string) {
@@ -254,15 +264,7 @@ export async function executeDeterministicDesktopSmoke(
     await browserStep(['open', appUrl])
     await browserStep(['eval', buildDesktopUiSmokeBootstrap(session.sessionId)], { timeoutMs: 15_000 })
     await browserStep(['reload'])
-    // The composer is a ProseMirror contenteditable (MentionComposer), not a
-    // <textarea> — `[data-composer-editor]` is the attribute the editor sets on
-    // its editable node and the same hook composerTestUtils drives.
-    await browserStep(['wait', DESKTOP_SMOKE_COMPOSER_SELECTOR])
-
-    // `type` drives the editor's input path so React and ProseMirror observe the
-    // same update as a person typing. `fill` can replace only the DOM text while
-    // leaving the editor state empty.
-    await browserStep(['type', DESKTOP_SMOKE_COMPOSER_SELECTOR, prompt], { timeoutMs: 20_000 })
+    await typeSmokePrompt(browserStep, session.sessionId, prompt)
     // Click the visible Run control. A standalone `press Enter` command starts a
     // separate agent-browser invocation and does not reliably preserve the
     // contenteditable focus on Windows.

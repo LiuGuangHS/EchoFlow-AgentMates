@@ -17,9 +17,28 @@ import {
   buildDesktopUiSmokePrompt,
   describeDesktopUiSmokePrerequisites,
   seedDesktopUiSmokeProvider,
+  typeSmokePrompt,
 } from './deterministic'
 
 describe('deterministic desktop UI smoke setup', () => {
+  test('targets the restored session and catches truncated input before submitting', async () => {
+    const actions: string[][] = []
+    let typed = 'CK_TOOL {}'
+    const browserStep = async (args: string[]) => {
+      actions.push(args)
+      return { stdout: args[0] === 'get' ? typed + '\n' : '', stderr: '' }
+    }
+    await expect(typeSmokePrompt(browserStep, 'session-1', 'MOCK_TOOL {}')).rejects.toThrow('incomplete')
+    const editor = '[data-session-id="session-1"] [data-composer-editor][contenteditable="true"]'
+    expect(actions).toEqual([
+      ['wait', editor],
+      ['type', editor, 'MOCK_TOOL {}'],
+      ['get', 'text', editor],
+    ])
+    typed = 'MOCK_TOOL {}'
+    await typeSmokePrompt(browserStep, 'session-1', typed)
+  })
+
   test('pins the locale so the approval button label is stable for every contributor', () => {
     const bootstrap = buildDesktopUiSmokeBootstrap('session-1')
 
@@ -171,7 +190,8 @@ describe('deterministic desktop UI smoke setup', () => {
     // permission mode is what made the old smoke both unsafe and blind to the
     // approval screen.
     expect(source).toContain(DESKTOP_UI_SMOKE_ALLOW_SELECTOR)
-    expect(source).toContain("['type', DESKTOP_SMOKE_COMPOSER_SELECTOR, prompt]")
+    expect(source).toContain('await typeSmokePrompt(browserStep, session.sessionId, prompt)')
+    expect(source).toContain("['type', editor, prompt]")
     expect(source).toContain("['click', DESKTOP_SMOKE_RUN_SELECTOR]")
     // No global permission-mode switch: the old smoke PUT bypassPermissions on the
     // settings API, which both skipped the approval screen and mutated user state.

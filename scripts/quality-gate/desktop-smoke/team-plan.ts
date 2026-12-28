@@ -7,7 +7,7 @@ export const TEAM_SMOKE_PROVIDER = 'desktop-ui-economy-provider'
 export const TEAM_SMOKE_MODEL = 'desktop-ui-economy-model'
 export const TEAM_SMOKE_TEAM = 'desktop-ui-review-team'
 
-type BrowserStep = (args: string[], options?: { timeoutMs?: number; allowFailure?: boolean }) => Promise<{ stdout: string; stderr: string }>
+export type BrowserStep = (args: string[], options?: { timeoutMs?: number; allowFailure?: boolean }) => Promise<{ stdout: string; stderr: string }>
 
 export function seedDesktopUiTeamPlan(configDir: string, sessionId: string, workDir: string): TeamPlanRecord {
   const createdAt = 1720000000000

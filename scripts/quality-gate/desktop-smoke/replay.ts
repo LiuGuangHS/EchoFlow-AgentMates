@@ -10,13 +10,12 @@ import { loadCassette } from '../replay/cassette'
 import { placeholderTable } from '../replay/lane'
 import { startReplayServer } from '../replay/replayServer'
 import { DESKTOP_REPLAY_CONTENT, DESKTOP_REPLAY_FILE, DESKTOP_REPLAY_PROMPT, DESKTOP_REPLAY_SCENARIO_ID } from '../replay/scenarios'
-import { buildDesktopUiSmokeBootstrap, describeDesktopUiSmokePrerequisites, DESKTOP_UI_SMOKE_ALLOW_SELECTOR } from './deterministic'
+import { buildDesktopUiSmokeBootstrap, describeDesktopUiSmokePrerequisites, DESKTOP_UI_SMOKE_ALLOW_SELECTOR, typeSmokePrompt } from './deterministic'
 import {
   agentBrowserCommand,
   buildDesktopSmokeBrowserEnv,
   cleanupAgentBrowserSession,
   cleanupBrowserProfileProcesses,
-  DESKTOP_SMOKE_COMPOSER_SELECTOR,
   DESKTOP_SMOKE_RUN_SELECTOR,
   desktopSmokeAppUrl,
   getPort,
@@ -142,8 +141,7 @@ export async function executeReplayDesktopSmoke(rootDir: string, artifactDir: st
     await browserStep(['open', appUrl])
     await browserStep(['eval', buildDesktopUiSmokeBootstrap(sessionId)], { timeoutMs: 15_000 })
     await browserStep(['reload'])
-    await browserStep(['wait', DESKTOP_SMOKE_COMPOSER_SELECTOR])
-    await browserStep(['type', DESKTOP_SMOKE_COMPOSER_SELECTOR, DESKTOP_REPLAY_PROMPT], { timeoutMs: 20_000 })
+    await typeSmokePrompt(browserStep, sessionId, DESKTOP_REPLAY_PROMPT)
     await browserStep(['click', DESKTOP_SMOKE_RUN_SELECTOR], { timeoutMs: 15_000 })
 
     // The recorded Write call has to stop at the real permission dialog.
