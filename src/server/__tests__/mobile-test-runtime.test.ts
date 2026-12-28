@@ -105,6 +105,31 @@ test('a phone process cannot own standalone messaging workers', async () => {
   }
 })
 
+test('mobile status reports a completed chat and excludes stopped or failed results', async () => {
+  const completed = crypto.randomUUID()
+  const stopped = crypto.randomUUID()
+  const failed = crypto.randomUUID()
+  emitSessionTurnEvent({ type: 'stopped', sessionId: stopped })
+  for (const sessionId of [stopped, failed, completed]) {
+    emitSessionTurnEvent({ type: 'output', sessionId, message: {
+      type: 'result', uuid: crypto.randomUUID(), is_error: sessionId === failed, result: 'fixture',
+    } })
+  }
+  const deadline = Date.now() + 1500
+  let results: { id: string; terminalOutcome?: string; completedAt?: number }[]
+  do {
+    const response = await fetch(base + '/api/sessions/mobile-status', { headers })
+    expect(response.status).toBe(200)
+    results = (await response.json()).sessions
+    if (results.some(row => row.id === completed)) break
+    await Bun.sleep(20)
+  } while (Date.now() < deadline)
+  expect(results.find(row => row.id === completed)).toMatchObject({
+    terminalOutcome: 'completed', completedAt: expect.any(Number),
+  })
+  expect(results.some(row => (row.id === stopped || row.id === failed) && row.completedAt)).toBe(false)
+})
+
 test('mobile startup requires a launch UUID, the IPv4 loopback host and explicit process auth', async () => {
   let unexpected: typeof server | undefined
   try {

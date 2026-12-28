@@ -121,6 +121,8 @@ async function continueConversation(client: ApiClient, credential: string, sessi
     channel.start()
     await outcome.promise
     assert.equal(received, 1, 'Expected one resumed user prompt upstream')
+    const afterReply = await loadDashboardSnapshot(client, new AbortController().signal)
+    assert.equal(afterReply.activity.find(item => item.id === sessionId)?.terminalOutcome, 'completed')
     console.log('PASS resumed chat: user text, provider switch and streamed response')
     const created = await runPhoneSchedule(client, providerId)
     assert.notEqual(created, sessionId)
@@ -187,6 +189,9 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
       assert.equal(snapshot.sessions.length, 1)
       const session = snapshot.sessions[0]!
       assert.equal(session.workDir, workDir)
+      const completion = snapshot.activity.find(item => item.id === session.id)
+      assert.equal(completion?.terminalOutcome, 'completed', 'successful phone chat missing after restart')
+      assert.ok(completion.completedAt && completion.completedAt > 0)
       const { messages } = await client.history(session.id)
       const items = normalizeHistory(messages)
       assert.equal(items.filter(item => item.type === 'user' && item.text === writePrompt).length, 1)
