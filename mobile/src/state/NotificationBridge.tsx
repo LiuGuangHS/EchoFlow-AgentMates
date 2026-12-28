@@ -158,6 +158,8 @@ export function NotificationBridge() {
     void currentFallback
       .observe(snapshot, push?.status, preferences, {
         permitted: async () => (await Notifications.getPermissionsAsync()).granted,
+        presented: async () => (await Notifications.getPresentedNotificationsAsync()).map(item => item.request),
+        dismiss: identifier => Notifications.dismissNotificationAsync(identifier),
         schedule: (event) =>
           Notifications.scheduleNotificationAsync({
             identifier: `${snapshot.hostId}:${event.key}`,
