@@ -92,8 +92,12 @@ describe('settings form controls', () => {
   it('exposes the selected WebSearch button and keeps draft changes local to Network', () => {
     useSettingsStore.setState({ webSearch: {} })
     render(<NetworkSettings />)
-    const auto = screen.getByRole('button', { name: 'Auto' })
-    const brave = screen.getByRole('button', { name: 'Brave' })
+    const group = within(screen.getByRole('group', { name: 'WebSearch' }))
+    expect(group.getAllByRole('button').map(button => button.textContent)).toEqual([
+      'Auto', 'Tavily', 'Brave', 'DeepSeek', 'Model native', 'Off',
+    ])
+    const auto = group.getByRole('button', { name: 'Auto' })
+    const brave = group.getByRole('button', { name: 'Brave' })
     expect(auto).toHaveAttribute('aria-pressed', 'true')
     expect(brave).toHaveAttribute('aria-pressed', 'false')
     fireEvent.click(brave)
