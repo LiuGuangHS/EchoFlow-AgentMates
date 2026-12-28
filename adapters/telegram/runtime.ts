@@ -8,6 +8,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
  * 启动：TELEGRAM_BOT_TOKEN=xxx bun run telegram/index.ts
  */
 
+import { AbortController as GrammyController, type AbortSignal as GrammySignal } from 'abort-controller'
 import { Bot, InlineKeyboard, type Context } from 'grammy'
 import * as path from 'node:path'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage } from '../common/ws-bridge.js'
@@ -49,17 +50,35 @@ if (!config.telegram.botToken) {
   process.exit(1)
 }
 
+// grammY's Node client uses abort-controller, while transport deadlines use native signals.
+async function withGrammySignal<T>(
+  signal: AbortSignal | undefined,
+  request: (signal: GrammySignal) => Promise<T>,
+): Promise<T> {
+  signal?.throwIfAborted()
+  const controller = new GrammyController()
+  const abort = () => controller.abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  try {
+    return await request(controller.signal)
+  } finally {
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
 export const bot = new Bot(config.telegram.botToken)
 bot.use((_ctx, next) => adapterMigrationLifecycle.isQuiescing ? Promise.resolve() : adapterMigrationLifecycle.track(next()))
 const bridge = new WsBridge(config.serverUrl, 'tg', undefined, { onDisconnect: discardReply })
 const streamDelivery = new TelegramStreamDelivery({
-  sendMessage: (chatId, text, options, signal) => bot.api.sendMessage(chatId, text, options, signal),
-  editMessageText: (chatId, messageId, text, options, signal) => bot.api.editMessageText(chatId, messageId, text, options, signal),
+  sendMessage: (chatId, text, options, signal) =>
+    withGrammySignal(signal, sdkSignal => bot.api.sendMessage(chatId, text, options, sdkSignal)),
+  editMessageText: (chatId, messageId, text, options, signal) =>
+    withGrammySignal(signal, sdkSignal => bot.api.editMessageText(chatId, messageId, text, options, sdkSignal)),
 }, {
   discardPlaceholder: (chatId, messageId) => {
     void adapterMigrationLifecycle.track(withDeadline(
       'Telegram placeholder cleanup',
-      signal => bot.api.deleteMessage(chatId, messageId, signal),
+      signal => withGrammySignal(signal, sdkSignal => bot.api.deleteMessage(chatId, messageId, sdkSignal)),
       { timeoutMs: 5_000 },
     ).catch(() => {}))
   },

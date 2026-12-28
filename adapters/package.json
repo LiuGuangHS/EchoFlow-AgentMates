@@ -29,6 +29,7 @@
     "@tencent-connect/qqbot-nodejs": "1.0.4",
     "@wecom/aibot-node-sdk": "1.0.7",
     "@whiskeysockets/baileys": "7.0.0-rc.9",
+    "abort-controller": "3.0.0",
     "dingtalk-stream": "2.1.4",
     "grammy": "^1.42.0",
     "proxy-agent": "6.5.0",

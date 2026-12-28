@@ -20,7 +20,7 @@ describe('Telegram entrypoint session routing', () => {
   let server: ReturnType<typeof Bun.serve<{ sessionId: string }>>
   let store: SessionStore
   let nextId = 100
-  const apiCalls: Array<{ method: string; payload: any }> = []
+  const apiCalls: Array<{ method: string; payload: any; aborted?: boolean }> = []
   const requests: string[] = []
   const messages: Array<{ sessionId: string; message: any }> = []
   const sockets = new Map<string, Set<ServerWebSocket<{ sessionId: string }>>>()
@@ -162,8 +162,8 @@ describe('Telegram entrypoint session routing', () => {
     store = new SessionStore(join(directory, 'adapter-sessions.json'))
     entry = await import('../runtime.js')
     entry.bot.botInfo = { id: 12345, is_bot: true, first_name: 'Fixture', username: 'fixture_bot', can_join_groups: false, can_read_all_group_messages: false, supports_inline_queries: false, can_manage_bots: false, can_connect_to_business: false, has_main_web_app: false, has_topics_enabled: false, allows_users_to_create_topics: false }
-    entry.bot.api.config.use(async (_previous, method, payload) => {
-      apiCalls.push({ method, payload })
+    entry.bot.api.config.use(async (_previous, method, payload, signal) => {
+      apiCalls.push({ method, payload, aborted: signal?.aborted })
       if (method === 'getFile') {
         // All media is deferred until the authorized inbound lease is held.
         protectedDownloads.push(activeLeases.size > 0)
@@ -414,7 +414,9 @@ describe('Telegram entrypoint session routing', () => {
     broadcast(sessionId, { type: 'message_complete' })
     await eventually(() => expect(edits(chatId)).toContain('next answer'))
     expect(edits(chatId)).toEqual(['next answer'])
-    expect(apiCalls.filter(call => call.method === 'deleteMessage' && call.payload.chat_id === chatId)).toHaveLength(1)
+    const deletes = apiCalls.filter(call => call.method === 'deleteMessage' && call.payload.chat_id === chatId)
+    expect(deletes).toHaveLength(1)
+    expect(deletes[0]?.aborted).toBe(false)
     expect(store.get(String(chatId))?.sessionId).toBe(sessionId)
   })
 
@@ -488,6 +490,9 @@ describe('Telegram entrypoint session routing', () => {
       broadcast(sessionId, { type: 'thinking', text: 'old preview' })
       await eventually(() => expect(edit).toHaveBeenCalledTimes(1))
       const signal = edit.mock.calls[0]![4]
+      expect(signal?.aborted).toBe(false)
+      let cancellations = 0
+      signal?.addEventListener('abort', () => { cancellations++ })
       await text(chatId, '/new')
       const nextSession = store.get(String(chatId))!.sessionId
       expect(nextSession).not.toBe(sessionId)
@@ -499,6 +504,7 @@ describe('Telegram entrypoint session routing', () => {
       broadcast(nextSession, { type: 'message_complete' })
       await eventually(() => expect(edits(chatId)).toContain('new result'))
       expect(signal?.aborted).toBe(true)
+      expect(cancellations).toBe(1)
       expect(edits(chatId)).toEqual(['💭 new preview...', 'new result'])
     } finally {
       pending.resolve(true)
