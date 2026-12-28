@@ -76,35 +76,57 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
     },
     async start(input: RuntimeStartInput): Promise<RuntimeConnection> {
       const host = await options.connectHost()
-      const opening = new Map<string, Promise<HostSessionReference>>()
+      const opening = new Map<string, { cwd: string; nativeSessionId?: string; ready: Promise<HostSessionReference> }>()
+      const views = new Map<HostSessionReference, number>()
       const sessions = new Set<RuntimeSession>()
       let closed = false
 
-      async function retain(sessionId: string, cwd: string, create: boolean, nativeSessionId?: string): Promise<HostSessionReference> {
+      function releaseView(reference: HostSessionReference) {
+        const count = views.get(reference)
+        if (count === undefined) return
+        if (count > 1) {
+          views.set(reference, count - 1)
+          return
+        }
+        views.delete(reference)
+        reference.release()
+      }
+
+      async function retain(sessionId: string, cwd: string, nativeSessionId?: string) {
         const existing = opening.get(sessionId)
-        if (existing) return existing
-        const promise = (async () => {
-          const nativeId = create ? await host.sessions.create({ cwd, sessionId }) : nativeSessionId!
+        if (existing) {
+          if (existing.cwd !== cwd || existing.nativeSessionId !== nativeSessionId) {
+            throw new Error('dsh Host session is opening with a different binding')
+          }
+          return existing.ready
+        }
+        const ready = (async () => {
+          const nativeId = nativeSessionId ?? await host.sessions.create({ cwd, sessionId })
+          if (closed) throw new Error('dsh Host connection is closed')
           const reference = host.sessions.retain(nativeId, { source: 'echoflow-runtime' })
+          // A close can interrupt follow() before the initial snapshot arrives.
+          views.set(reference, 0)
           try {
             await reference.ready
             return reference
           } catch (error) {
-            reference.release()
+            releaseView(reference)
             throw new HostOpenError(`dsh Host failed to open session ${nativeId}`, error)
           }
         })()
-        opening.set(sessionId, promise)
+        opening.set(sessionId, { cwd, nativeSessionId, ready })
         try {
-          return await promise
+          return await ready
         } finally {
           opening.delete(sessionId)
         }
       }
 
-      async function open(input: { sessionId: string; nativeSessionId?: string; cwd: string; create: boolean; runId: string }): Promise<RuntimeSession> {
+      async function open(input: { sessionId: string; nativeSessionId?: string; cwd: string; runId: string }): Promise<RuntimeSession> {
         if (closed) throw new Error('dsh Host connection is closed')
-        const reference = await retain(input.sessionId, input.cwd, input.create, input.nativeSessionId)
+        const reference = await retain(input.sessionId, input.cwd, input.nativeSessionId)
+        if (closed) throw new Error('dsh Host connection is closed')
+        views.set(reference, (views.get(reference) ?? 0) + 1)
         const nativeSessionId = reference.sessionId
         const sessionId = input.sessionId
         const capabilities = dshHostCapabilities()
@@ -211,6 +233,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             }
           },
           onEngineTurn(listener) {
+            if (released) throw new Error('dsh Host session is closed')
             if (stopEngineListener) throw new Error('an engine turn listener is already registered')
             let stopped = false
             // The listener observes future engine turns. Existing Host records
@@ -252,11 +275,12 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             throw new UnsupportedRuntimeCapabilityError('approval.tool')
           },
           async updateQueue(itemId, action) {
+            if (released) throw new Error('dsh Host session is closed')
             const result = await reference.binding.session.updateQueue(itemId, action)
             if ('error' in result) throw result.error
           },
           async interrupt(): Promise<InterruptResult> {
-            if (!active) return { status: 'not-running', forcedTerminate: false }
+            if (released || !active) return { status: 'not-running', forcedTerminate: false }
             cancelRequested = true
             notifyEvents()
             const result = await reference.binding.session.cancel()
@@ -270,7 +294,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             notifyEvents()
             unsubscribe?.()
             unsubscribe = undefined
-            reference.release()
+            releaseView(reference)
             sessions.delete(session)
           },
         }
@@ -286,10 +310,11 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
           if (sessionInput.reasoningEffort !== undefined) throw new UnsupportedRuntimeCapabilityError('config.reasoningEffort')
           const server = sessionInput.mcpServers?.[0]
           if (server) throw new UnsupportedRuntimeCapabilityError(server.kind === 'http' ? 'extensions.mcpHttp' : 'extensions.mcpStdio')
-          return open({ ...sessionInput, create: true, runId: input.runId })
+          return open({ ...sessionInput, nativeSessionId: undefined, runId: input.runId })
         },
         async resumeSession(sessionInput) {
-          return open({ ...sessionInput, create: false, runId: input.runId })
+          if (!sessionInput.nativeSessionId) throw new Error('dsh Host resume requires a native session ID')
+          return open({ ...sessionInput, runId: input.runId })
         },
         async *listSessions() {
           for (const item of host.sessions.list.getSnapshot().items) yield { nativeSessionId: item.sessionId }
@@ -298,6 +323,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
           if (closed) return
           closed = true
           for (const session of [...sessions]) await session.close()
+          for (const reference of views.keys()) releaseView(reference)
           await host.close()
         },
         onExit() {
