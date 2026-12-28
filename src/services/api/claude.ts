@@ -2512,6 +2512,31 @@ async function* queryModel(
       }, STREAM_MAX_DURATION_MS);
     }
 
+    // Only an SDK read can report a transport EOF. Errors from processing
+    // events or the consumer must keep their own meaning.
+    let sdkEof: Error | undefined;
+    async function* readEvents(events: Stream<BetaRawMessageStreamEvent>) {
+      try {
+        yield* events;
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          !(error instanceof APIError) &&
+          error.message === "Unexpected EOF" &&
+          isRetryableStreamTransportError(error) &&
+          !signal.aborted &&
+          !streamIdleAborted &&
+          !stopReasonIsTerminal &&
+          !streamWatchdogState.snapshot().messageStopReceived
+        ) {
+          sdkEof = error;
+          return;
+        }
+        throw error;
+      }
+    }
+
+    let interruptedStream: StreamEndedEarlyError | undefined;
     startSessionActivity("api_call");
     try {
       // stream in and accumulate state
@@ -2521,7 +2546,7 @@ async function* queryModel(
       let totalStallTime = 0;
       let stallCount = 0;
 
-      for await (const part of stream) {
+      for await (const part of readEvents(stream)) {
         const receivedFirstContentDelta = streamWatchdogState.recordEvent(part);
         resetStreamIdleTimer();
         const now = Date.now();
@@ -3015,6 +3040,16 @@ async function* queryModel(
         throw new APIUserAbortError();
       }
 
+      if (sdkEof) {
+        // Use the original transport error for every replay decision.
+        interruptedStream = new StreamEndedEarlyError(
+          partialMessage ? "incomplete" : "no_events",
+          streamEndEvidence(),
+          sdkEof,
+        );
+        throw sdkEof;
+      }
+
       // Detect when the stream completed without producing any assistant messages.
       // This covers two proxy failure modes:
       // 1. No events at all (!partialMessage): proxy returned 200 with non-SSE body
@@ -3215,7 +3250,7 @@ async function* queryModel(
         for (const committedMessage of assistantCommitBuffer.flushWithoutToolUse()) {
           yield committedMessage;
         }
-        throw streamingError;
+        throw interruptedStream ?? streamingError;
       }
 
       // Instrumentation: if the watchdog had already fired and the for-await
@@ -3302,6 +3337,7 @@ async function* queryModel(
           streamingError,
           assistantCommitBuffer.flushWithoutToolUse(),
           retryKind,
+          interruptedStream,
         );
       }
 

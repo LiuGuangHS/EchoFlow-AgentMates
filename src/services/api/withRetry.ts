@@ -251,6 +251,8 @@ export class RetriableStreamError extends Error {
     public readonly originalError: unknown,
     bufferedMessages: readonly AssistantMessage[] = [],
     public readonly kind: StreamRetryKind = 'transient',
+    // Only for terminal display. Retries still carry the original SDK error.
+    public readonly interruptedStream?: StreamEndedEarlyError,
   ) {
     super(errorMessage(originalError))
     this.name = 'RetriableStreamError'

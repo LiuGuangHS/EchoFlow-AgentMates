@@ -116,7 +116,7 @@ export async function* withStreamRetry(
         for (const bufferedMessage of error.bufferedMessages) {
           yield bufferedMessage;
         }
-        yield getAssistantMessageFromError(error.originalError, model, {
+        yield getAssistantMessageFromError(error.interruptedStream ?? error.originalError, model, {
           messages,
           streamRetries: retries,
         });
