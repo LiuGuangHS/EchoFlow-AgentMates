@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { getSupportedEffortLevelsForModel } from '../../utils/effort.js'
+import { getSupportedEffortLevelsForModel, type EffortLevel } from '../../utils/effort.js'
 import { ModelInfoSchema } from './coreSchemas.js'
 
 describe('ModelInfoSchema effort capabilities', () => {
   test('accepts model-specific effort levels emitted by CLI initialization', () => {
-    const cases = [
+    const cases: Array<{ value: string; model: string; expected: EffortLevel[] }> = [
       {
         value: 'sonnet',
         model: 'claude-sonnet-4-6',

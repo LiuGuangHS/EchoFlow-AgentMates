@@ -124,10 +124,10 @@ import type {
   RewindFilesResult,
 } from 'src/entrypoints/agentSdkTypes.js'
 import type {
+  StdinMessage,
   StdoutMessage,
   SDKControlInitializeRequest,
   SDKControlInitializeResponse,
-  SDKControlRequest,
   SDKControlResponse,
   SDKControlMcpSetServersResponse,
   SDKControlReloadPluginsResponse,
@@ -3150,8 +3150,10 @@ function runHeadlessStreaming(
     return { ...current, forkContextMessages: messages }
   })
 
+  type InputControlRequest = Extract<StdinMessage, { type: 'control_request' }>
+
   const sendControlResponseSuccess = function (
-    message: SDKControlRequest,
+    message: InputControlRequest,
     response?: Record<string, unknown>,
   ) {
     output.enqueue({
@@ -3165,7 +3167,7 @@ function runHeadlessStreaming(
   }
 
   const sendControlResponseError = function (
-    message: SDKControlRequest,
+    message: InputControlRequest,
     errorMessage: string,
   ) {
     output.enqueue({

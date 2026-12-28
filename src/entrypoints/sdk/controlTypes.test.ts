@@ -68,6 +68,24 @@ test('input accepts normalized legacy controls and keeps the outer delivery ID',
   expect(StdinMessageSchema().parse(legacy)).toEqual({ ...response, uuid: 'delivery' })
 })
 
+test('graceful session shutdown is an input control, with an optional migration reason', () => {
+  const end = { type: 'control_request', request_id: 'stop', request: { subtype: 'end_session' } } as const
+  const migration = { ...end, request: { ...end.request, reason: 'data_migration' } }
+  expectTypeOf<typeof migration>().toExtend<StdinMessage>()
+  expectTypeOf<typeof migration>().not.toExtend<StdoutMessage>()
+  for (const frame of [end, migration]) {
+    expect(StdinMessageSchema().parse(frame)).toStrictEqual(frame)
+    expect(StdoutMessageSchema().safeParse(frame).success).toBe(false)
+  }
+  expect(StdinMessageSchema().safeParse({ ...end, request: { ...end.request, reason: 1 } }).success).toBe(false)
+  expect(StdinMessageSchema().safeParse({ ...end, request_id: undefined }).success).toBe(false)
+  expect(StdinMessageSchema().safeParse({ ...end, uuid: ' ' }).success).toBe(false)
+  expect(StdinMessageSchema().safeParse({
+    type: 'control_response',
+    response: { subtype: 'error', request_id: 'b', error: 'waiting', pending_permission_requests: [migration] },
+  }).success).toBe(false)
+})
+
 test('control payloads remain mandatory, including pending approvals in an error', () => {
   const missing = { type: 'control_request', request_id: 'a' } as const
   const error = {

@@ -9,9 +9,15 @@ import {
   isFirstPartyAnthropicBaseUrl,
 } from './model/providers.js'
 import { getCanonicalName } from './model/model.js'
+import { getAntModelOverrideConfig, resolveAntModel } from './model/antModels.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
 import { isEnvTruthy } from './envUtils.js'
-import type { EffortLevel as RuntimeEffortLevel } from 'src/entrypoints/sdk/runtimeTypes.js'
+import type { SettingsJson } from './settings/types.js'
+import {
+  isModelReasoningEffort as isEffortLevel,
+  MODEL_REASONING_EFFORTS as EFFORT_LEVELS,
+  type ModelReasoningEffort as EffortLevel,
+} from '../shared/modelReasoning.js'
 import {
   getOpenAIModelCatalogEntry,
   isOpenAIResponsesModel,
@@ -20,15 +26,7 @@ import { GROK_MODEL_CATALOG, getGrokRuntimeModelCatalog } from 'src/services/gro
 import { readProviderEnv } from './model/providerEnvScope.js'
 import { legacyEnvName } from '../shared/brandCompatibility.js'
 
-export type EffortLevel = RuntimeEffortLevel | 'xhigh'
-
-export const EFFORT_LEVELS = [
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-] as const satisfies readonly EffortLevel[]
+export { EFFORT_LEVELS, type EffortLevel, isEffortLevel }
 
 export type EffortValue = EffortLevel | number
 
@@ -183,10 +181,6 @@ export function getSupportedEffortLevelsForModel(
   )
 }
 
-export function isEffortLevel(value: string): value is EffortLevel {
-  return (EFFORT_LEVELS as readonly string[]).includes(value)
-}
-
 export function parseEffortValue(value: unknown): EffortValue | undefined {
   if (value === undefined || value === null || value === '') {
     return undefined
@@ -214,7 +208,7 @@ export function parseEffortValue(value: unknown): EffortValue | undefined {
  */
 export function toPersistableEffort(
   value: EffortValue | undefined,
-): RuntimeEffortLevel | undefined {
+): SettingsJson['effortLevel'] {
   if (value === 'low' || value === 'medium' || value === 'high') {
     return value
   }

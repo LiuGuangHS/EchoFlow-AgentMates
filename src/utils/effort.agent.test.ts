@@ -1,6 +1,9 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
+import type { ModelReasoningEffort } from '../shared/modelReasoning.js'
+import type { SettingsJson } from './settings/types.js'
 import {
   EFFORT_LEVELS,
+  getDefaultEffortForModel,
   getEffortLevelDescription,
   modelSupportsEffort,
   modelSupportsMaxEffort,
@@ -37,8 +40,26 @@ describe('agent effort values', () => {
     expect(parseEffortValue('7.5')).toBeUndefined()
   })
 
-  test('does not persist agent-only xhigh as a global Claude setting', () => {
+  test('keeps session effort distinct from the named levels accepted by settings', () => {
+    const level = parseEffortValue(' XHIGH ')
+    expectTypeOf(level).toEqualTypeOf<ModelReasoningEffort | number | undefined>()
+    expect(level).toBe('xhigh')
+    expectTypeOf(toPersistableEffort).returns.toEqualTypeOf<SettingsJson['effortLevel']>()
+    expect(toPersistableEffort('medium')).toBe('medium')
+    expect(toPersistableEffort(7)).toBeUndefined()
     expect(toPersistableEffort('xhigh')).toBeUndefined()
+  })
+
+  test('a missing model override gives no default or max capability in the internal profile', () => {
+    const previous = process.env.USER_TYPE
+    try {
+      process.env.USER_TYPE = 'ant'
+      expect(getDefaultEffortForModel('fixture-no-override')).toBeUndefined()
+      expect(modelSupportsMaxEffort('fixture-no-override')).toBe(false)
+    } finally {
+      if (previous === undefined) delete process.env.USER_TYPE
+      else process.env.USER_TYPE = previous
+    }
   })
 
   test('normalizes agent effort against the resolved model capability', () => {

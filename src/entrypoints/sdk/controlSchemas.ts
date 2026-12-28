@@ -8,6 +8,7 @@
  */
 
 import { z } from 'zod/v4'
+import { MODEL_REASONING_EFFORTS } from '../../shared/modelReasoning.js'
 import { PROMPT_OPTIMIZE_MAX_CHARS } from './coreTypes.js'
 import { scheduledTaskMessageInputSchema } from '../../utils/scheduledTaskMessage.js'
 import { sessionMessageInputSchema } from '../../utils/sessionMessageInbox.js'
@@ -627,7 +628,7 @@ export const SDKControlGetSettingsResponseSchema = lazySchema(() =>
           model: z.string(),
           // String levels only — numeric effort is ant-only and the
           // Zod→proto generator can't emit enum∪number unions.
-          effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).nullable(),
+          effort: z.enum(MODEL_REASONING_EFFORTS).nullable(),
         })
         .optional()
         .describe(
@@ -889,6 +890,10 @@ export const StdinMessageSchema = lazySchema(() =>
   z.union([
     SDKUserMessageSchema(),
     SDKControlRequestSchema(),
+    // The host can end the CLI over stdin. This is never an outbound approval.
+    SDKControlRequestSchema().extend({
+      request: z.object({ subtype: z.literal('end_session'), reason: z.string().optional() }),
+    }),
     SDKControlResponseSchema(),
     SDKKeepAliveMessageSchema(),
     SDKUpdateEnvironmentVariablesMessageSchema(),
