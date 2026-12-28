@@ -1052,7 +1052,10 @@ export const handleWebSocket = {
         return
       }
 
-      conversationService.attachSdkConnection(sessionId, ws)
+      if (!conversationService.attachSdkConnection(sessionId, ws)) {
+        ws.close(1011, 'SDK channel unavailable')
+        return
+      }
       console.log(`[WS] SDK connected for session: ${sessionId}`)
       return
     }
@@ -2908,6 +2911,17 @@ function sendApprovalError(ws: SessionConnection, message: Extract<ServerMessage
   }
 }
 
+function recordRejectedAttachment(
+  sessionId: string,
+  message: Extract<ClientMessage, { type: 'permission_response' }>,
+  input?: object,
+): string | undefined {
+  const attemptId = message.attachmentAttemptId
+  if (!attemptId || typeof attemptId !== 'string' || attemptId.length > 128) return
+  if (input) rejectedAttachments.set(input, { sessionId, requestId: message.requestId, attemptId })
+  return attemptId
+}
+
 function finalizePermissionResponse(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'permission_response' }>,
@@ -2943,6 +2957,16 @@ function finalizePermissionResponse(
       requestId: message.requestId,
       permissionType: 'tool',
       allowed: message.allowed,
+    })
+  } else if (conversationService.getPendingPermissionToolName(sessionId, message.requestId)) {
+    const input = contentBlocks && conversationService.getPendingPermissionRequests(sessionId)
+      .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
+    const attemptId = contentBlocks && recordRejectedAttachment(sessionId, message, input)
+    sendApprovalError(ws, {
+      type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', permissionType: 'tool',
+      message: 'The approval was not delivered. Reconnect and submit your decision again.',
+      requestId: message.requestId, approvalOutcome: 'rejected',
+      ...(attemptId && { attachmentAttemptId: attemptId }),
     })
   }
   console.log(`[WS] Permission response for ${message.requestId}: ${message.allowed}`)
@@ -3074,11 +3098,7 @@ async function handlePermissionResponse(
     } catch (err) {
       // Another window may have answered while the images were being prepared.
       if (superseded() || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return
-      const attemptId = typeof message.attachmentAttemptId === 'string' && message.attachmentAttemptId.length <= 128
-        ? message.attachmentAttemptId : undefined
-      if (input && attemptId) {
-        rejectedAttachments.set(input, { sessionId, requestId: message.requestId, attemptId })
-      }
+      const attemptId = recordRejectedAttachment(sessionId, message, input)
       console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
       sendApprovalError(ws, {
         type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED',
@@ -3165,6 +3185,12 @@ async function handlePlanApprovalWithRuntimeOverride(
   submission: { started: boolean },
 ): Promise<void> {
   const { sessionId } = ws.data
+  const submitApproval = () => {
+    // Keep the transition locked if a write throws, unlock on a known refusal.
+    submission.started = true
+    submission.started = finalizePermissionResponse(ws, message)
+    return submission.started
+  }
   if (rejectStartedSideChatProviderChange(ws, message.runtimeOverride!.providerId, message.requestId)) return
   const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!)
   if (normalized.ok === false) {
@@ -3207,8 +3233,7 @@ async function handlePlanApprovalWithRuntimeOverride(
     sameRuntimeModes(prevOverride ?? launchInfo, nextOverride)
   ) {
     rejectedRuntimeConfigs.delete(sessionId)
-    submission.started = true
-    finalizePermissionResponse(ws, message)
+    submitApproval()
     return
   }
 
@@ -3247,8 +3272,7 @@ async function handlePlanApprovalWithRuntimeOverride(
       await persistSessionRuntimeConfig(sessionId, appliedOverride)
       broadcastAppliedRuntimeConfig(sessionId)
     })
-    submission.started = true
-    finalizePermissionResponse(ws, message)
+    submitApproval()
     return
   }
 
@@ -3272,8 +3296,7 @@ async function handlePlanApprovalWithRuntimeOverride(
     }
   })
 
-  submission.started = true
-  if (!finalizePermissionResponse(ws, message)) return
+  if (!submitApproval()) return
   handleStopGeneration(ws)
   // Let the CLI write the interrupted result before the restart kills the
   // process. The timeout only bounds a wedged interrupt — the restart's own

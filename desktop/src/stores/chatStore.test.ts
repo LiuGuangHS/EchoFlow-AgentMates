@@ -11201,6 +11201,9 @@ describe('chatStore history mapping', () => {
       receive({ type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED', message: 'late', requestId: 'q',
         permissionType: 'tool', approvalOutcome: 'rejected', attachmentAttemptId: first })
       expect(pending()?.submitting).toBe(true)
+      receive({ type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', message: 'late SDK drop', requestId: 'q',
+        permissionType: 'tool', approvalOutcome: 'rejected', attachmentAttemptId: first })
+      expect(pending()?.submitting).toBe(true)
       receive({ ...request, submitting: true, rejectedAttachmentAttemptId: retry })
       receive({ ...request, rejectedAttachmentAttemptId: retry })
       receive({ type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED', message: 'legacy window', requestId: 'q',

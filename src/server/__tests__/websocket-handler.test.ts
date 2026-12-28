@@ -721,6 +721,14 @@ describe('WebSocket handler session isolation', () => {
     expect(handleSdkPayload.mock.calls[0]?.[1]).toBe(currentPayload)
   })
 
+  it('closes a dropped attach with a retryable status instead of reporting a usable socket', () => {
+    const socket = makeSdkSocket('sdk-drop', 'fixture')
+    spyOn(conversationService, 'authorizeSdkConnection').mockReturnValue(true)
+    spyOn(conversationService, 'attachSdkConnection').mockReturnValue(false)
+    handleWebSocket.open(socket)
+    expect(socket.close).toHaveBeenCalledWith(1011, 'SDK channel unavailable')
+  })
+
   it('rejects an SDK socket for a runtime the server does not own with a permanent close code', () => {
     const sessionId = `sdk-unknown-runtime-${crypto.randomUUID()}`
     const socket = makeSdkSocket(sessionId, 'token-from-a-forgotten-runtime')
@@ -6893,6 +6901,7 @@ describe('resumable streams over the real session handler', () => {
     ['Read', 'pending'], ['Read', 'before receipt'], ['Read', 'after receipt'],
     ['AskUserQuestion', 'pending'], ['AskUserQuestion', 'before receipt'], ['AskUserQuestion', 'after receipt'],
     ['AskUserQuestion', 'image rejected'],
+    ['Read', 'dropped'], ['AskUserQuestion', 'dropped'],
   ])('a cold phone sends only actionable %s decisions after desktop handoff (%s)', async (toolName, outcome) => {
     const sessionId = crypto.randomUUID()
     const requestId = 'approval'
@@ -6903,7 +6912,13 @@ describe('resumable streams over the real session handler', () => {
       : { file_path: 'fixture.txt' }
     const pending = new Map([[requestId, { toolName, input, autoAnswerCancelled: true }]])
     const received: unknown[] = []
+    const dropped = outcome === 'dropped'
+    let dropNext = dropped
     const sdkSend = mock((line: string) => {
+      if (dropNext) {
+        dropNext = false
+        return 0
+      }
       if (outcome === 'before receipt') throw new Error('SDK write failed')
       received.push(JSON.parse(line).response.response)
       if (outcome === 'after receipt') throw new Error('SDK receipt lost')
@@ -6957,7 +6972,14 @@ describe('resumable streams over the real session handler', () => {
         }))
         await flushMicrotasks()
         expect(prepare).toHaveBeenCalledTimes(question ? 1 : 0)
-        expect(sdkSend).toHaveBeenCalledTimes(uncertain ? 1 : 0)
+        expect(sdkSend).toHaveBeenCalledTimes(uncertain || dropped ? 1 : 0)
+        if (dropped) {
+          expect(frames(desktop).some(frame => frame.type === 'permission_resolved')).toBe(false)
+          expect(frames(desktop).at(-1)).toMatchObject({
+            type: 'error', permissionType: 'tool', approvalOutcome: 'rejected',
+            ...(question && { attachmentAttemptId: 'desktop-image' }),
+          })
+        }
       }
 
       // The phone never saw the desktop error. Only open and sync_state can restore the lock.
@@ -6982,7 +7004,10 @@ describe('resumable streams over the real session handler', () => {
       expect(sent).toBe(!uncertain)
       expect(notification).toEqual(question || uncertain ? null : answer)
       expect(replay.map(frame => !!frame.submitting)).toEqual([uncertain, uncertain])
-      expect(sdkSend).toHaveBeenCalledTimes(1)
+      expect(sdkSend).toHaveBeenCalledTimes(dropped ? 2 : 1)
+      if (dropped && question) {
+        expect(replay.map(frame => frame.rejectedAttachmentAttemptId)).toEqual(['desktop-image', 'desktop-image'])
+      }
       expect(received).toHaveLength(outcome === 'before receipt' ? 0 : 1)
       if (question && received.length) {
         expect(received[0]).toMatchObject({

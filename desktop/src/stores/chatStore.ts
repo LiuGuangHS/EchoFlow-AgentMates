@@ -6757,7 +6757,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }
         if (msg.requestId && msg.permissionType === 'tool' && msg.approvalOutcome === 'rejected') {
           const pending = getPendingPermission(get().sessions[sessionId], msg.requestId)
-          if (msg.code === 'ATTACHMENT_PROCESSING_FAILED' && msg.attachmentAttemptId !== pending?.attachmentAttemptId) break
+          if ((msg.code === 'ATTACHMENT_PROCESSING_FAILED' || msg.attachmentAttemptId !== undefined) &&
+              msg.attachmentAttemptId !== pending?.attachmentAttemptId) break
           const echo = pending?.runtimeEcho
           const runtime = useSessionRuntimeStore.getState()
           // A later user choice or server confirmation owns a different selection.
