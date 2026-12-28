@@ -4,7 +4,7 @@ import path from 'node:path'
 import { homedir } from 'node:os'
 import { resolveStorageBinding, retainedWindowsBrowserProfile, type StorageBinding } from '../../src/utils/echoFlowConfigRoot'
 import {
-  armStorageHandoff, assertUnlinkedDirectoryPath, canonicalPath, completeStorageMigration, executeStorageMigration,
+  armStorageHandoff, assertNoPendingWindowsImport, assertUnlinkedDirectoryPath, canonicalPath, completeStorageMigration, executeStorageMigration,
   isWithin, legacyControlNames, prepareStorageHandoff, prepareStorageMigration, readStorageHandoff, readStorageLocation, readStorageMigrationStatus, recoverStorageMigration, storageLocationFile,
   type StorageMigrationHooks, type StorageMigrationResult, type StorageMigrationSource,
 } from '../../src/services/storageMigration'
@@ -84,6 +84,7 @@ export async function recoverInstallerStorage(request: InstallerRecoveryRequest,
       }
     }
   }
+  await assertNoPendingWindowsImport(targetBinding)
   if (request.source === undefined) {
     // Accepted cleanup can retire the source and its pointer before the ready receipt is durable.
     const status = await readStorageMigrationStatus(targetBinding)

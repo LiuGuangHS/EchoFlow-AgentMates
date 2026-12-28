@@ -188,6 +188,46 @@ test('a completed transaction is recovered without requiring its retired source'
   expect((await readStorageMigrationStatus(f.binding))?.id).toBe(completed?.id)
 })
 
+test('a pending Windows split import blocks installer handoff before it can retire the source', async () => {
+  const f = await fixture()
+  const split = path.join(f.binding.internalDir, 'migration-history', 'windows-split-v1')
+  await fs.mkdir(split, { recursive: true })
+  await fs.writeFile(path.join(f.binding.root, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+  const pending = path.join(split, 'pending.json')
+  const receipt = JSON.stringify({ version: 1, digest: 'a'.repeat(64), provider: 'b'.repeat(64), extra: 42 })
+  await fs.writeFile(pending, receipt)
+
+  await expect(recoverInstallerStorage(f.request, { hooks: f.hooks })).rejects.toThrow('Windows profile import is pending')
+  expect(await readStorageHandoff(f.source, f.binding.root)).toBeUndefined()
+  expect(await readStorageMigrationStatus(f.binding)).toBeNull()
+  expect(await fs.readFile(pending, 'utf8')).toBe(receipt)
+  expect(await fs.readFile(path.join(f.source, 'opaque.bin'))).toEqual(Buffer.from([0, 255, 1, 128]))
+  expect(await fs.readFile(path.join(f.profile, 'app-mode.json'), 'utf8')).toBe(f.mode)
+})
+
+test('a ready migration journal cannot mask a pending Windows split import after source retirement', async () => {
+  const f = await fixture()
+  await recoverInstallerStorage(f.request, { hooks: f.hooks })
+  expect(await fs.exists(f.source)).toBe(false)
+  const request = { ...f.request, source: undefined }
+  const split = path.join(f.binding.internalDir, 'migration-history', 'windows-split-v1')
+  await fs.mkdir(split, { recursive: true })
+  const pending = path.join(split, 'pending.json')
+  const accepted = path.join(split, 'accepted.json')
+  const receipt = JSON.stringify({ version: 1, digest: 'a'.repeat(64), provider: 'b'.repeat(64), extra: 42 })
+  await fs.writeFile(pending, receipt)
+  await expect(recoverInstallerStorage(request)).rejects.toThrow('Windows profile import is pending')
+  await fs.rename(pending, accepted)
+  await expect(recoverInstallerStorage(request)).resolves.toEqual({ root: f.binding.root, state: 'ready' })
+
+  for (const raw of ['{"version":99,"future":true}', '{"version":']) {
+    await fs.writeFile(pending, raw)
+    await expect(recoverInstallerStorage(request)).rejects.toThrow('Windows profile import is pending')
+    expect(await fs.readFile(pending, 'utf8')).toBe(raw)
+    expect(await fs.readFile(accepted, 'utf8')).toBe(receipt)
+  }
+})
+
 test('a retry with no discoverable source refuses an accepted transaction at the default destination', async () => {
   const f = await fixture()
   let journalFile = ''

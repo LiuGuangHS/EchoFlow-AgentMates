@@ -7,7 +7,7 @@ import { original, seedWindowsSplitProfile, session, transcript } from '../../sc
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
-import { acquireStorageWriter, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
+import { acquireStorageWriter, assertNoPendingWindowsImport, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
 import { validateStorageSQLite } from './storageMigrationValidation'
 import { discoverHeadlessStorageSources } from './storageStartup'
 
@@ -125,6 +125,7 @@ test('Windows resumes a stopped snapshot without granting a writer or replaying 
   const f = await fixture()
   const permissions = { ...hooks.permissions!, preserve: async () => { throw new Error('copy interrupted') } }
   await expect(migrateStartupStorage({ ...f, hooks: { ...hooks, permissions } })).rejects.toThrow('copy interrupted')
+  await expect(assertNoPendingWindowsImport(f.binding)).rejects.toThrow('Windows profile import is pending')
   await expect(acquireStorageWriter(f.binding)).rejects.toThrow('pending')
   expect(await fs.exists(join(f.root, transcript))).toBe(false)
   expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
