@@ -268,7 +268,7 @@ function ChatSession({
   const [ui, setUi] = useState<StepUi>(() => ({ expanded: new Set(), open: new Set(), closed: new Set(), revealed: new Set() }))
   const [turnClock, setTurnClock] = useState<{ startedAt?: number; endedAt?: number; live?: boolean }>({})
   // 进页面时已经在跑的一轮，用电脑给的开始时间，和首页一致。
-  const { snapshot: dashboard, holdActivityScope } = useDashboard()
+  const { snapshot: dashboard, holdActivityScope, refresh: refreshDashboard } = useDashboard()
   // 聊天页只用到运行状态；聚焦期间不再反复拉整份会话列表，把隧道留给聊天。
   useFocusEffect(useCallback(() => holdActivityScope(), [holdActivityScope]))
   const liveActivity =
@@ -403,6 +403,8 @@ function ChatSession({
       },
     })
     const link = credential ? hostLinkFor(client.host, credential) : undefined
+    let pendingRequest: string | undefined
+    let wasRunning = false
     const channel = new SessionTransport({
       client,
       credential,
@@ -419,6 +421,14 @@ function ChatSession({
           : (link?.socketFactory ?? nativeSocketFactory)(options),
       onState: (value) => {
         if (alive) {
+          if (local) {
+            // The system may pause JS timers. Use the live chat to wake the
+            // existing notification path only when a decision or turn changes.
+            const request = value.permissions[0]?.requestId
+            if (request !== pendingRequest || (wasRunning && !value.turnActive)) refreshDashboard()
+            pendingRequest = request
+            wasRunning = value.turnActive
+          }
           checkFirstDelivery(value)
           if (value.error) cancelFirstTask(handoff.current)
           setState({ ...value, owner: client, taskNotifications: channel.historyPage?.taskNotifications })
@@ -481,7 +491,7 @@ function ChatSession({
       if (change === 'left') {
         cancelFirstTask(handoff.current)
         hiddenAt = Date.now()
-        channel.pause()
+        if (!local || !channel.state.turnActive) channel.pause()
       }
       if (change !== 'returned') return
       channel.resume(hiddenAt)
@@ -514,7 +524,7 @@ function ChatSession({
       channel.dispose()
       if (transport.current === channel) transport.current = null
     }
-  }, [client, credential, hostId, id, revision])
+  }, [client, credential, hostId, id, local, refreshDashboard, revision])
 
   const ready = connection === 'ready'
   const workbenchClient = ready && workbench?.client === client ? client : null
