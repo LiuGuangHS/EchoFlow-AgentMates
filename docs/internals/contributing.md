@@ -17,7 +17,9 @@ order: 14
 
 依赖安装、工具与缓存准备须在授权范围内显式进行，可以需要网络；确定性检查的执行阶段不得隐式下载缺失工具或自动授予信任。现有 `check:docs` 命令包含已声明的隔离依赖安装，应将该准备阶段与后续确定性构建、检查区分。缺少前置条件时，交接标为 `blocked` / `not run` 并说明补齐方式；自动化失败仍须非零退出，不能改报成功。目前尚无覆盖所有验证入口的统一 preflight；这里是执行要求，不代表已新增强制校验。
 
-根目录运行 `bun install`；涉及 `desktop/` 时在该目录安装依赖。涉及 `adapters/` 或运行 `check:adapters` / `check:native` 时，也在 `adapters/` 安装依赖。CI 的必需 PR job 使用匹配的 Bun 和 `bun install --frozen-lockfile`，不更新锁文件。
+复现 CI 时，先用仓库指定的 Bun 在根目录运行 `bun install --frozen-lockfile`。涉及 `desktop/` 或 `adapters/` 时，在对应目录执行同一命令。`check:adapters` 需要根目录和 `adapters/` 两份依赖。QQ 连接状态测试会启动真实入口，加载根项目的存储代码和 `lodash-es/memoize.js`。
+
+CI 为 `check:server` 常规分片、`check:desktop` 和 `check:native` 准备根目录、`desktop/` 和 `adapters/` 的依赖。服务端和原生检查还会执行 `npm --prefix harness ci`。桌面构建和原生打包会导出手机 H5，须获授权后再准备 `mobile/` 依赖。
 
 选中 harness 检查时，还需 Node `>= 24.9.0`，并单独用 `npm --prefix harness ci` 按独立锁文件准备依赖（可能联网）。准备后运行 `npm --prefix harness test`（现有 Bun 调度不改变 Node 运行时）及独立的 `bun run audit:harness`；必需 audit 失败必须传播。`bun run check:harness` 包含安装与 suite，不含 audit。详见 [harness 工具链说明](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/harness/README.md#工具链)。
 
@@ -37,7 +39,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 bun run prepare:cloudflared
 
 | 层级 | 触发 | 运行内容 | 约束 |
 | --- | --- | --- | --- |
-| 本地迭代 | 手动 | 覆盖改动的定向测试，跨模块时按影响面补测 | WSL 只做定向/模块验证，不重复云端全量 |
+| 本地迭代 | 手动 | 覆盖改动的定向测试，跨模块时按影响面补测 | WSL 做定向和模块验证，全量验收交给 GitHub Actions |
 | PR 门禁与主线检查 | `pull_request` 和每次 `main` 推送 | impact 选中的确定性 lane，含 `check:agent-flow`、`check:agent-e2e`；覆盖率只报告不阻塞 | 无模型、无 provider、无 secret、fork 可跑 |
 | 全量 | 发版候选调用 `nightly-quality.yml`，维护者也可手动触发 | 无路径选择地运行 workflow 列出的确定性检查、独立 macOS Swift 检查和模块图健康度；含 `check:release-surface`、`check:desktop-ui-smoke` | 无模型、无 secret；手动 `skip_coverage` 默认关闭，UI smoke 缺依赖会明确跳过 |
 | Release | 维护者手动 `bun run quality:release -- --allow-live --provider-model <selector>:main` | PR checks、baseline catalog/live、native 与当前平台打包 smoke；全量层另行执行，非自动包含其全部检查 | 真实模型需维护者显式授权；不是发布 workflow 本身 |
@@ -70,7 +72,35 @@ bun run check:impact
 
 ### 按改动范围补充测试
 
-运行 impact 输出的模块命令，不逐个运行所有 lane。完整命令以[根 package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json)的 `scripts` 为准，组合与选择见 [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts)；涉及持久化升级须运行 `bun run check:persistence-upgrade`，Electron/sidecar/打包须按 impact 跑 `check:native`，不能用 renderer 检查替代。移动端 `check:mobile` 包含类型、lint、测试及离线 H5 导出，H5/mock 不能替代原生设备证据。
+`bun run check:impact` 列出选检计划。按输出逐项执行并记录结果。命令映射见 [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts)，脚本定义见[根 package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json)，各模式的组合见 [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts)。`bun run check:pr` 在策略检查放行后执行所选命令，跳过覆盖率。
+
+改动文件或其引用方命中 `src/server/services/localIndex/` 或 `scripts/perf/local-index-*` 时，`checks.localIndex` 选中 `bun run check:local-index`。它用独立进程验证 10,000 个模拟会话的索引读取和增量更新。`check:policy` 中的索引测试只覆盖轻量语料。
+
+PR 和主线在 `local_index_checks` 为真时，由 `policy-enforcement` 单独执行索引验收。nightly 直接运行 `bun test ./scripts/perf/local-index-acceptance.test.ts`，兼容已有该测试、尚未定义 `check:local-index` 的旧版候选。
+
+涉及持久化升级须运行 `bun run check:persistence-upgrade`，Electron/sidecar/打包须按 impact 跑 `check:native`，不能用 renderer 检查替代。移动端 `check:mobile` 包含类型、lint、测试及离线 H5 导出，H5/mock 不能替代原生设备证据。
+
+### 可选的根项目类型比较
+
+`check:policy` 测试比较工具本身。nightly 的 `type-diagnostics` 以候选的第一父提交 `HEAD^1` 为基线，结果仅供排查，日志见 `artifacts/type-diagnostics.log`。旧版发布候选缺少比较脚本时，nightly 跳过这项诊断。
+
+本地复验时，两边使用相同的 Node、TypeScript 和同一次安装的依赖。在两个检出目录中，按各自项目的相对路径放置根目录及所需子项目的 `node_modules`。使用真实目录或逐文件硬链接，避免整目录软链接把解析路径指向另一份检出。
+
+从候选根目录运行下列命令。将 `BASE_DIR` 设为干净基线检出的绝对路径，`BASE_SHA` 设为预期的完整基线提交，`TYPE_BASELINE` 设为尚不存在的临时 JSON 文件的绝对路径。两次都使用候选的比较脚本，旧基线也可参与。
+
+```bash
+(
+  set -eu
+  candidate="$PWD"
+  export PR_BASE_REF="$BASE_SHA"
+  cd "$BASE_DIR"
+  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" --write-baseline "$TYPE_BASELINE"
+  cd "$candidate"
+  bun run check:types --baseline "$TYPE_BASELINE"
+)
+```
+
+核对输入文件的增删、诊断总数和新增数。出现新增诊断时，本地比较命令以非零状态退出。`0 new` 时总数仍可能包含已有诊断。
 
 ### 本机 Push 前提醒
 
@@ -87,6 +117,8 @@ push 不再自动运行本地质量门禁；`bun run verify` 不是 WSL 默认�
 `pr-quality.yml` 对 PR 和每次 `main` 推送按影响面选测。主线在推送后后台运行，涉及覆盖率时自动以推送前的 SHA 为基线生成增量报告。普通标签变更不重跑产品测试。维护者添加或撤销审批标签时，门禁重新读取当前标签。添加 `run-coverage` 可为涉及覆盖率的改动单独请求报告。标签事件不取消正在运行的代码检查。
 
 `pr-quality-gate` 核对同一候选的技术结果和当前审批。每个选择值须为 `true` 或 `false`，选中的阻塞 job 必须成功，未选中的必须跳过。server 和 desktop 分片合起来执行完整检查。提示性 `coverage-checks` 见[覆盖率策略](#覆盖率策略)。普通 PR 与主线 push 还用基线的 `selection-regressions.test.ts` 验证候选策略，防止规则和测试同时回退。首次引入或新建分支缺少基线样本时，运行当前样本。
+
+修改 `scripts/pr/contract-tests.ts` 时，若基线已有该清单，`scope-plan` 还会核对候选是否保留基线登记的 provider 和 chat 必测文件及具名用例。
 
 `Main delivery` 明列的维护者账号可以直推 `main`，直推无需 PR 审批标签。其他贡献须走 PR，更新到最新主线、通过 `pr-quality-gate` 并获得一次有效审核。新提交会撤销过期审核。维护者合入外部贡献前核对审核与检查结果。`Main history` 对所有账号禁止强推和删除主线。正式发版按[发布验收](#release-门禁)单独放行。
 

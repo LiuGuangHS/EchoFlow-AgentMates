@@ -9,21 +9,27 @@ order: 0
 
 首版目标是让用户在电脑关机时，用 Android 手机新建项目、选择在线模型、审批一次文件修改，重启后继续同一个会话。用户也可以随时选择已配对电脑，处理那台电脑上的任务。
 
-**当前状态**　Android ARM64 独立版的「此手机」与已配对电脑共用原有 React Native 工作区。本机任务由随包的 Server 和 CLI 执行，配对任务由所选电脑执行。[Build Mobile (Dev)](../../.github/workflows/build-mobile-dev.yml) 已配置测试签名和 APK 内容校验。开发包以对应提交的 GitHub Actions 成功记录和附件为准，Android 真机待验收。下文勾选项记录已接入的代码或注明平台的历史证据。
+**当前状态**　Android ARM64 独立开发包由 [Build Mobile (Dev)](../../.github/workflows/build-mobile-dev.yml) 构建并核对包内的桌面工作区与 ARM64 核心。Expo 选定设备并持有连接，包内的 [AppShell](../../desktop/src/components/layout/AppShell.tsx) 复用桌面侧栏、标签栏与内容路由。本机任务由随包的 Server 和 CLI 执行，配对任务由所选电脑执行。开发包以对应提交的 GitHub Actions 成功记录和附件为准，Android 真机待验收。下文勾选项记录已接入的代码或注明平台的历史证据。
 
 开发前先读[移动端维护资料](mobile-maintenance.md)、[执行与数据边界](../internals/execution-boundaries.md)和[仓库规范](../../AGENTS.md)。
 
 ## 当前操作路径
 
+包含桌面工作区的构建从[新会话](../../desktop/src/pages/EmptySession.tsx)进入。本机和已配对电脑共用桌面[设置](../../desktop/src/pages/Settings.tsx)的分组、搜索、[通用](../../desktop/src/pages/settings/GeneralSettings.tsx)和[模型配置](../../desktop/src/pages/settings/ProviderSettings.tsx)。窄屏将同一导航栏排成横向。原生扫码、通知、文件选择、返回键及换址由同一 Expo 应用承接。
+
+从四格按钮进入手机任务面板，分别点设置、模型和思考强度，验证[导航](../../mobile/src/ui/navigation.ts)复用当前设备已就绪的工作区。缺模型时配置后重新打开面板，确认草稿、引用和项目都在，手动发送前没有创建会话。切换设备和重建工作区后，验证旧连接收不到设置事件。其他设备、旧包及恢复流程使用原生入口。
+
+### 手机任务面板与旧版入口
+
 :::steps
 1. 全新安装默认启动「此手机」。已有选择时恢复原设备，电脑离线也保留选择。本机启动成功且没有任务时，首页直接显示[新任务输入框](../../mobile/src/ui/newtask/NewTask.tsx)。已有任务时，首页显示「最近」和「项目」，点底部「想在本机做什么」或项目行右侧的新任务按钮即可新建任务。
-2. 在首页点右上角「设置 → 模型配置」。首次添加服务商时选择 OpenAI Chat、Responses 或 Anthropic，填写服务地址、模型 ID 和 API 密钥，点「保存并使用」。已有配置时可添加或编辑服务商，切换已有服务商和模型后点「保存」。
+2. 在首页点右上角「设置 → 模型配置」。工作区内点「添加模型」，保存后设为默认。旧版首次添加服务商时选择 OpenAI Chat、Responses 或 Anthropic，填写服务地址、模型 ID 和 API 密钥，点「保存并使用」。
 3. 在「本机项目」中直接填写名称，留空使用默认项目，同名复用。输入「把下面的会议纪要整理成待办清单，保存为 tasks.md」和一段测试文本。发送时若缺少凭据，App 打开同一模型配置页，保存后返回核对草稿并手动发送。
 4. 在会话中核对审批前后的实际文件。点右上角「…」打开「会话操作」，选「文件」进入「所有文件」，选「更改」查看最近一轮检查点的「已修改」文件。冷启动后从「最近」或「项目」继续原会话，也可用顶栏搜索任务或项目。
 5. 点首页顶栏的设备名打开「切换设备」，选择已配对电脑，或点「添加电脑」扫码。验证成功并完成所需授权后直接进入该电脑的原生工作区。点顶栏「返回本机」或在设备列表中选「此手机」即可切回。
 :::
 
-[原生设置](../../mobile/src/app/settings.tsx)提供当前设备的模型配置、提醒、系统权限和设备管理。首次启动本机失败时，[欢迎页](../../mobile/src/ui/home/Welcome.tsx)可点「在本机使用」重试，也可「扫码连接」或「手动输入地址」。已进入本机首页后若服务断开，可点「重新连接本机」。
+[手机设置](../../mobile/src/app/settings.tsx)提供提醒、系统权限、设备管理和更新。首次启动本机失败时，[欢迎页](../../mobile/src/ui/home/Welcome.tsx)可点「在本机使用」重试，也可「扫码连接」或「手动输入地址」。已进入本机首页后若服务断开，可点「重新连接本机」。
 
 操作说明见[中文指南](../mobile/index.md)和[英文指南](../en/mobile/index.md)。项目、会话和模型配置归所选设备，在线模型会收到对话及相关文件内容。切换设备或进程被回收后，先核对原设备的任务和文件，再决定是否重试。
 
@@ -208,14 +214,18 @@ bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.
 
 ### A3　从「此手机」到首个文件写入
 
-[首页路由](../../mobile/src/app/index.tsx)按所选设备 ID 挂载同一个 [Dashboard](../../mobile/src/ui/home/Dashboard.tsx)。[扫码连接](../../mobile/src/app/connect.tsx)验证并保存电脑后直接返回首页。手机和电脑共用原生新任务、聊天、审批、文件和设置页面，各自管理项目、模型配置和会话。
+[扫码连接](../../mobile/src/app/connect.tsx)验证并保存电脑后返回[首页路由](../../mobile/src/app/index.tsx)。包含桌面工作区的独立版通过 [WorkspaceHome](../../mobile/src/ui/home/WorkspaceHome.tsx) 加载包内的桌面程序，所选设备提供项目、模型配置和会话。原生 [Dashboard](../../mobile/src/ui/home/Dashboard.tsx) 用于手机任务面板、旧版入口及连接恢复。
+
+桌面工作区用 [EmptySession](../../desktop/src/pages/EmptySession.tsx) 创建会话，经 [chatStore](../../desktop/src/stores/chatStore.ts) 连接、发送和接收审批。[ActiveSession](../../desktop/src/pages/ActiveSession.tsx) 负责续聊。[原生连接](../../mobile/src/core/workspaceBridge.ts) 将请求交给当前设备。验收时在「设置 → 模型配置」添加并选定来源，复核模型选择与实际请求，在等待写入审批时重开原会话，核对首发、审批和文件各一次。
+
+下表前两行适用于独立版所有入口，后四行记录原生面板与旧版的交接路径。
 
 | 调用位置 | 已接入的行为 | 真机验收点 |
 | --- | --- | --- |
 | 进程与就绪 | [LocalRuntime](../../mobile/modules/echoflow-local-runtime/android/src/main/java/com/echoflow/code/localruntime/LocalRuntime.kt) 从应用原生库目录启动 `server --app-root … --host 127.0.0.1 --port 0 --auth-required`。[移动入口](../../scripts/mobile-runtime.ts) 原子写入协议 2 的就绪回执，包含实例 ID、实际端口和项目根目录。启动凭据由原生端单独生成 | 并发启动只产生一个服务。超时、提前退出、实例变化时回收对应资源，核对 SQLite 重开 |
 | 设备和身份 | [openPhone](../../mobile/src/core/localRuntime.ts) 用本次凭据校验 `/api/status` 与实例 ID。[AppContext](../../mobile/src/state/AppContext.tsx) 将 `@phone` 与已配对电脑分开，单独保存本机选择标记 | 旧实例的凭据、回执和停止请求无法影响新实例。电脑离线或本机启动失败时由用户选择重试或切换 |
 | 首页与新任务 | 本机连接就绪且任务列表为空时，首页直接渲染 [NewTask](../../mobile/src/ui/newtask/NewTask.tsx)。有历史时展示「最近」和「项目」，底部或项目行通过[新任务页](../../mobile/src/app/new.tsx)复用同一输入框 | 首次进入可直接输入，首轮提交期间保留输入框。已有任务可搜索、续聊，也可从项目行新建任务并核对预填的项目名 |
-| 模型配置 | [设置](../../mobile/src/app/settings.tsx)和本机新任务共用[模型配置页](../../mobile/src/app/models.tsx)。创建本机会话前检查 `/api/providers/auth-status`。缺凭据时先进入配置页。点「保存并使用」后，[savePhoneModel](../../mobile/src/core/runtimeCatalog.ts) 写入服务商并设置默认模型 | 缺凭据时尚未创建会话。保存后返回核对草稿，由用户再次发送。更换服务地址或协议须重新输入密钥，核对切换设备后显示的默认模型 |
+| 模型配置 | 独立版从[桌面设置](../../desktop/src/pages/Settings.tsx)添加模型。任务面板在创建本机会话前检查 `/api/providers/auth-status`，缺凭据时打开当前工作区的模型配置。旧版从[原生配置页](../../mobile/src/app/models.tsx)调用 [savePhoneModel](../../mobile/src/core/runtimeCatalog.ts) | 缺凭据时尚未创建会话。保存后返回核对草稿，由用户再次发送。更换服务地址或协议须重新输入密钥，核对切换设备后显示的默认模型 |
 | 创建会话 | [会话接口](../../src/server/api/sessions.ts)校验并创建应用私有项目目录。[首条消息交接](../../mobile/src/core/pendingTask.ts)按设备 ID 和会话 ID 暂存首条消息、附件和模型选择 | 同名项目复用目录，新任务各有自己的会话。创建结果不明时回原设备核对「最近」，检查会话数和首条消息发送次数 |
 | 聊天与审批 | [原生聊天页](../../mobile/src/app/chat/[id].tsx)等待 [SessionTransport](../../mobile/src/core/sessionTransport.ts) 就绪，按需确认模型切换后发送首条消息。[ConversationService](../../src/server/services/conversationService.ts)在本机启动同一核心的 `cli` 模式 | 审批前文件不存在，允许后只写一次，拒绝后目标不存在。用[文件页](../../mobile/src/app/files.tsx)核对项目内容，重启后读回用户消息和助手回复并继续会话 |
 
@@ -226,10 +236,12 @@ bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.
 - [ ] 真机覆盖并发启动、进程中止、系统回收、重启与锁释放。验证项目、配置和历史持久化，清理失效的临时文件。版本、空间占用、诊断与手动停止入口列入后续设计。
 - [ ] 验证升级时已有电脑选择、未知字段、未来版本、写入失败和重新安装。双端使用相同会话 ID，分别触发审批，覆盖切换后的迟到回执、旧通知和断线重连。对照[原生传输测试](../../mobile/src/core/sessionTransport.test.ts)、[存储测试](../../mobile/src/state/storage.test.ts)和桌面会话行为，核对执行设备和写入次数。
 
-## C　原生工作区与本机能力边界
+## C　桌面工作区、原生面板与本机能力边界
 
-- [x] 本机与电脑共用[模型配置](../../mobile/src/app/models.tsx)、[模型选择器](../../mobile/src/ui/RuntimePicker.tsx)、[Provider API](../../src/server/api/providers.ts) 和[模型映射](../../src/shared/providerModelSlots.ts)。本机支持添加、改名、编辑和确认删除非默认服务商，配对电脑可选择该电脑已配置的服务商和模型。[旧服务商入口](../../mobile/src/app/providers.tsx)转到模型配置页。
-- [x] [首页](../../mobile/src/ui/home/Dashboard.tsx)下拉刷新模型，项目名展开会话，文件夹打开项目文件。首次发送附件时，生成标题前先从附件引用中还原正文或文件名。
+- [x] 独立版用桌面 [Settings](../../desktop/src/pages/Settings.tsx)、[ProviderSettings](../../desktop/src/pages/settings/ProviderSettings.tsx) 和 [ModelSelector](../../desktop/src/components/controls/ModelSelector.tsx) 管理模型。手机原生面板与桌面工作区共用[代答设置](../../src/shared/autoQuestionSettings.ts)和[定时任务绑定](../../src/shared/taskSchedule.ts)。配对电脑沿用桌面电脑操作设置及全局授权对话框。
+
+- [x] 旧版和恢复流程使用[原生模型配置](../../mobile/src/app/models.tsx)、[模型选择器](../../mobile/src/ui/RuntimePicker.tsx)，与工作区共用 [Provider API](../../src/server/api/providers.ts) 和[模型映射](../../src/shared/providerModelSlots.ts)。本机支持添加、改名、编辑和确认删除非默认服务商，配对电脑可选择该电脑已配置的服务商和模型。[旧服务商入口](../../mobile/src/app/providers.tsx)转到原生模型配置页。
+- [x] [手机任务面板](../../mobile/src/ui/home/Dashboard.tsx)下拉刷新模型，项目名展开会话，文件夹打开项目文件。首次发送附件时，生成标题前先从附件引用中还原正文或文件名。
 - [x] [定时任务](../../mobile/src/ui/schedules/ScheduleList.tsx)复用现有调度器、会话和执行回执。新会话使用创建计划时选定的本机模型与执行时的默认权限。已有会话沿用原绑定。应用重启后检查到期任务。
 - [x] [活动面板](../../mobile/src/ui/activity/ActivitySheet.tsx)接入团队时间线、归档记录与成员输出。服务端复用已有的计划审阅、分配和控制接口。
 - [x] [文件预览](../../mobile/src/app/file.tsx)支持 Android 系统文件夹另存，自动处理同名文件，保留系统分享。
