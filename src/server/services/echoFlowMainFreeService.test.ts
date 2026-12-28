@@ -80,7 +80,7 @@ function createService(options: {
 
 function stubDelivery(models: string[], delivery?: { chatModels?: string[]; intentChatModels?: string[] }) {
   const calls: string[] = []
-  globalThis.fetch = mock(async (input: string | URL | Request) => {
+  globalThis.fetch = Object.assign(mock(async (input: string | URL | Request) => {
     const url = String(input)
     calls.push(url)
     if (url.endsWith('/api/desktop-config/model-delivery')) {
@@ -97,7 +97,7 @@ function stubDelivery(models: string[], delivery?: { chatModels?: string[]; inte
       return Response.json({ success: true, data: { enabled: true, free_models: models, per_user_rpm: 3, per_user_daily_requests: 100, used_today: 7, remaining_today: 93, daily_reset_at: 1_800_000_000 } })
     }
     return Response.json({ success: false }, { status: 404 })
-  }) as typeof fetch
+  }), { preconnect() {} })
   return calls
 }
 
@@ -121,7 +121,10 @@ describe('main free-tier service', () => {
     stubDelivery(['model-removed'])
     const { service } = createService()
     const provider = await service.prepareProvider({})
-    globalThis.fetch = mock(async () => Response.json({ success: true, data: { free_models: ['model-still-free'] } })) as typeof fetch
+    globalThis.fetch = Object.assign(
+      mock(async () => Response.json({ success: true, data: { free_models: ['model-still-free'] } })),
+      { preconnect() {} },
+    )
     await expect(service.resolveInference(provider.source, 'model-removed')).rejects.toMatchObject({ code: 'model_not_free' })
   })
 
@@ -275,7 +278,7 @@ describe('free-tier status cache and stale fallback', () => {
   function stubStatusSequence(handlers: Array<() => Response | Promise<Response>>, model = 'model-free-a') {
     let idx = 0
     let deliveryCalls = 0
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = Object.assign(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith('/api/desktop-config/model-delivery')) {
         deliveryCalls += 1
@@ -287,7 +290,7 @@ describe('free-tier status cache and stale fallback', () => {
         return next()
       }
       return Response.json({ success: false }, { status: 404 })
-    }) as typeof fetch
+    }), { preconnect() {} })
     return { deliveryCount: () => deliveryCalls, statusCalls: () => idx }
   }
 

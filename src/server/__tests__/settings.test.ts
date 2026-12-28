@@ -1295,7 +1295,10 @@ describe('Models API', () => {
 
     const originalFetch = globalThis.fetch
     clearOpenAICodexModelCatalogCache()
-    globalThis.fetch = async () => new Response('offline', { status: 503 })
+    globalThis.fetch = Object.assign(
+      async () => new Response('offline', { status: 503 }),
+      { preconnect() {} },
+    )
     const { req, url, segments } = makeRequest('GET', '/api/models')
     const res = await handleModelsApi(req, url, segments).finally(() => {
       globalThis.fetch = originalFetch
