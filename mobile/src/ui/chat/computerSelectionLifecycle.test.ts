@@ -71,7 +71,9 @@ function runChat(scenario: string, platform = 'ios') {
         dispose() {}
       },
     }))
-    mock.module(${JSON.stringify(import.meta.resolve('../../state/DashboardContext'))}, () => ({ useDashboard: () => ({ snapshot: null, holdActivityScope: () => () => {} }) }))
+    let dashboardReads = 0
+    const refresh = () => { dashboardReads++ }
+    mock.module(${JSON.stringify(import.meta.resolve('../../state/DashboardContext'))}, () => ({ useDashboard: () => ({ snapshot: null, refresh, holdActivityScope: () => () => {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/useComputerUse'))}, () => ({ useComputerUse: () => ({ enabled: true }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/sessionActivity'))}, () => ({ teamMembersAllStopped: () => false, useSessionActivity: () => ({ runningCount: 0 }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => ({
@@ -645,6 +647,24 @@ const runtimeScenario = `
   }
   function event(fields) { channel.receive({ type: 'runtime_turn', runtime: { ...runtime, ...fields } }) }
 `
+
+test('a background phone approval and completion refresh activity without sending a decision', () => {
+  runChat(`
+    host.id = route.host = '@phone'
+    ${runtimeScenario}
+    channel.options.onState(channel.state = { ...channel.state, turnActive: true })
+    listeners.get('change')('background')
+    assert.equal(channel.pauses ?? 0, 0)
+    const request = { type: 'permission_request', requestId: 'write', toolName: 'Write', input: {} }
+    channel.receive(request)
+    channel.receive(request)
+    assert.equal(dashboardReads, 1)
+    channel.receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'write' })
+    channel.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+    assert.equal(dashboardReads, 3)
+    assert.deepEqual(sends, [])
+  `, 'android')
+})
 
 test('chat resumes once on real unlock, ignores background network and transient foreground interruptions', () => {
   runChat(runtimeScenario + `
