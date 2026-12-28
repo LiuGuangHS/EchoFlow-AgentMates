@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from 'bun:test'
 import { join } from 'node:path'
 import { createHostSessions } from '../../../../harness/src/hostSessions.js'
-import type { HostSessionLike } from '../dshHostDriver.js'
+import { createDshHostDriver, type HostSessionLike } from '../dshHostDriver.js'
 
 const accepted = { ok: true, value: { accepted: true } } as const
 const content = [{ type: 'text', text: 'same' }]
@@ -155,4 +155,51 @@ test('only a confirmed refusal frees the product ID for a new admission', async 
   expect(await send('corrected')).toEqual(lost)
   expect(await send('late')).toMatchObject({ ok: false })
   expect(prompt).toHaveBeenCalledTimes(2)
+})
+
+test('a closed follow stream settles an accepted prompt and rejects later sends', async () => {
+  const started = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  const prompt = mock(async () => {
+    started.resolve()
+    return accepted
+  })
+  const sessions = createHostSessions({
+    session: {
+      async *follow() {
+        yield { type: 'snapshot', records: [] }
+        await started.promise
+        yield { type: 'event', event: { type: 'turn/start', seq: 1 } }
+        await finish.promise
+      },
+      prompt,
+    },
+  })
+  const driver = createDshHostDriver({ connectHost: async () => ({ sessions, close: async () => sessions.dispose() }) })
+  const connection = await driver.start({ installation: {} as never, runId: 'follow', cwd: '/tmp' })
+  try {
+    const view = await connection.resumeSession({ sessionId: 'product', nativeSessionId: 'native', cwd: '/tmp' })
+    const background: string[] = []
+    const reading = Promise.withResolvers<void>()
+    view.onEngineTurn(async events => {
+      for await (const event of events) {
+        background.push(event.kind === 'turn.completed' ? event.reason : event.kind)
+        reading.resolve()
+      }
+    })
+    const events = Array.fromAsync(view.send({ text: 'hello', messageUuid: 'id' }))
+    await reading.promise
+    finish.resolve()
+    const result = await Promise.race([events, Bun.sleep(500).then(() => [])])
+    expect(result.filter(event => event.kind === 'turn.completed')).toEqual([
+      expect.objectContaining({ reason: 'error' }),
+    ])
+    expect(result.at(-1)).toMatchObject({ kind: 'session.state', state: 'idle' })
+    expect(background).toEqual(['turn.started', 'error'])
+    await expect(Array.fromAsync(view.send({ text: 'late' }))).rejects.toThrow('stream')
+    expect(prompt).toHaveBeenCalledTimes(1)
+  } finally {
+    finish.resolve()
+    await connection.close()
+  }
 })

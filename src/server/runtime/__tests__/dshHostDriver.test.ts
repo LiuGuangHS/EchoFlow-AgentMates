@@ -463,6 +463,26 @@ describe('dsh Host runtime driver', () => {
     expect((await iterator.next()).done).toBe(true)
   })
 
+  test('closing a view after turn/end cannot replace or duplicate its terminal event', async () => {
+    const host = createHost()
+    const driver = createDshHostDriver({ connectHost: async () => host.client })
+    const connection = await driver.start({ installation: {} as never, runId: 'terminal', cwd: '/tmp' })
+    try {
+      const view = await connection.openSession({ sessionId: 'product', cwd: '/tmp' })
+      const events: RuntimeEvent[] = []
+      for await (const event of view.send({ text: 'hello' })) {
+        events.push(event)
+        if (event.kind === 'turn.completed') await view.close()
+      }
+      expect(events.filter(event => event.kind === 'turn.completed')).toEqual([
+        expect.objectContaining({ reason: 'end_turn' }),
+      ])
+      expect(events.at(-1)).toMatchObject({ kind: 'session.state', state: 'idle' })
+    } finally {
+      await connection.close()
+    }
+  })
+
   test('early iterator return releases the active turn', async () => {
     const host = createHost()
     const driver = createDshHostDriver({ connectHost: async () => host.client })

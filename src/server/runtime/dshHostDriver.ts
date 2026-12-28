@@ -28,7 +28,7 @@ export type HostSessionLike = {
 export type HostSessionBinding = {
   session: HostSessionLike
   eventSource: {
-    getSnapshot(): { entries: Array<{ type: string; event: HostRecord }> }
+    getSnapshot(): { entries: Array<{ type: string; event: HostRecord }>; error?: Error }
     subscribe(listener: () => void): () => void
   }
 }
@@ -141,9 +141,10 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
         let stopEngineListener: (() => void) | undefined
         const wakeEvents = new Set<() => void>()
 
+        const source = reference.binding.eventSource
         const recordKey = (record: HostRecord) => `${String(record.eventId ?? record.type)}:${record.seq}:${record.time ?? ''}`
         const readProjected = (state: { cursor: number; seen: Set<string> }) => {
-          const snapshot = reference.binding.eventSource.getSnapshot()
+          const snapshot = source.getSnapshot()
           const projected: RuntimeEvent[] = []
           for (const entry of snapshot.entries.slice(state.cursor)) {
             state.cursor += 1
@@ -171,8 +172,10 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
           async *send(turn: UserTurn) {
             if (released) throw new Error('dsh Host session is closed')
             if (activeTurns.has(nativeSessionId)) throw new RuntimeBusyError()
+            const initial = source.getSnapshot()
+            if (initial.error) throw initial.error
             const sendState = {
-              cursor: reference.binding.eventSource.getSnapshot().entries.length,
+              cursor: initial.entries.length,
               seen: new Set<string>(),
             }
             activeTurns.set(nativeSessionId, session)
@@ -184,53 +187,51 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             try {
               yield eventStamp({ kind: 'session.state', state: 'running' }, 'echoflow')
               let failure: unknown = null
-              const prompt = (async () => {
+              void (async () => {
                 try {
-                  if (cancelRequested || released) return
+                  if (cancelRequested || released || source.getSnapshot().error) return
                   handle = reference.binding.session.beginSubmission({ mode: 'queue', text: turn.text, attachments: [] })
                   dispatched = true
                   const result = await reference.binding.session.prompt(
                     contentBlocks(turn), 'queue', controller.signal, handle.requestId, turn.messageUuid,
                   )
-                  if ('error' in result) failure = result.error
+                  if ('error' in result) failure = result.error ?? new Error('dsh Host prompt failed')
                 } catch (error) {
-                  failure = error
+                  failure = error ?? new Error('dsh Host prompt failed')
                 } finally {
                   promptDone = true
                   notifyEvents()
                 }
               })()
               // prompt() only acknowledges the inbox; the turn ends on the Host's turn/end record.
-              let sawTurnEnd = false
-              while (!sawTurnEnd && failure === null && !cancelRequested && !released) {
-                const events = readProjected(sendState)
+              while (true) {
+                const events = released ? [] : readProjected(sendState)
                 if (events.length) {
-                  for (const event of events) {
-                    yield event
-                    if (event.kind === 'turn.completed') sawTurnEnd = true
-                  }
-                  continue
+                  const completed = events.some(event => event.kind === 'turn.completed')
+                  if (completed) dispatched = false
+                  yield* events
+                  // An observed turn/end wins over a concurrent RPC failure or close.
+                  if (completed) break
+                  if (!cancelRequested && !released) continue
+                }
+                if (released) {
+                  yield eventStamp({ kind: 'turn.completed', reason: 'error', native: new Error('dsh Host session closed') })
+                  break
+                }
+                if (cancelRequested) {
+                  yield eventStamp({ kind: 'turn.completed', reason: 'cancelled', native: null })
+                  break
+                }
+                const error = failure ?? source.getSnapshot().error
+                if (error !== undefined) {
+                  if (promptDone) handle?.abandon()
+                  yield eventStamp({ kind: 'diagnostic', level: 'error', code: 'host.prompt_failed', message: String(error), native: error })
+                  yield eventStamp({ kind: 'turn.completed', reason: 'error', native: error })
+                  break
                 }
                 await waitForEvents()
               }
-              const remaining = released || sawTurnEnd ? [] : readProjected(sendState)
-              for (const event of remaining) {
-                yield event
-                if (event.kind === 'turn.completed') sawTurnEnd = true
-              }
-              if (released) {
-                yield eventStamp({ kind: 'turn.completed', reason: 'error', native: new Error('dsh Host session closed') })
-              } else if (cancelRequested) {
-                if (!sawTurnEnd) yield eventStamp({ kind: 'turn.completed', reason: 'cancelled', native: null })
-              } else if (failure !== null) {
-                handle?.abandon()
-                yield eventStamp({ kind: 'diagnostic', level: 'error', code: 'host.prompt_failed', message: String(failure), native: failure })
-                yield eventStamp({ kind: 'turn.completed', reason: 'error', native: failure })
-              } else if (!sawTurnEnd) {
-                yield eventStamp({ kind: 'turn.completed', reason: 'end_turn', native: null })
-              }
               yield eventStamp({ kind: 'session.state', state: 'idle' }, 'echoflow')
-              void prompt
             } finally {
               if (!promptDone) {
                 controller.abort()
@@ -245,11 +246,12 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             let stopped = false
             // The listener observes future engine turns. Existing Host records
             // belong to earlier turns and must not be replayed on registration.
-            const state = { cursor: reference.binding.eventSource.getSnapshot().entries.length, seen: new Set<string>() }
+            const state = { cursor: source.getSnapshot().entries.length, seen: new Set<string>() }
             const deliver = async () => {
               while (!stopped && !released) {
                 const first = readProjected(state)
                 if (!first.length) {
+                  if (source.getSnapshot().error) return
                   await waitForEvents()
                   continue
                 }
@@ -262,7 +264,14 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
                       if (event.kind === 'turn.completed') return
                     }
                     batch = readProjected(state)
-                    if (!batch.length) await waitForEvents()
+                    if (!batch.length) {
+                      const error = source.getSnapshot().error
+                      if (error) {
+                        yield eventStamp({ kind: 'turn.completed', reason: 'error', native: error })
+                        return
+                      }
+                      await waitForEvents()
+                    }
                   }
                 }
                 await listener(turn())
@@ -275,7 +284,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
               notifyEvents()
             }
             stopEngineListener = stop
-            void deliver().catch(stop)
+            void deliver().then(stop, stop)
             return stop
           },
           async respondApproval() {
@@ -307,7 +316,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             sessions.delete(session)
           },
         }
-        unsubscribe = reference.binding.eventSource.subscribe(notifyEvents)
+        unsubscribe = source.subscribe(notifyEvents)
         sessions.add(session)
         return session
       }

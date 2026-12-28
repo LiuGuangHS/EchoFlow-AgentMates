@@ -95,6 +95,7 @@ export function createHostSessions(remote) {
     const abort = new AbortController()
     let released = false
     let settled = false
+    let streamError
     let resolveReady
     let rejectReady
     const ready = new Promise((resolve, reject) => {
@@ -108,7 +109,7 @@ export function createHostSessions(remote) {
       for (const listener of [...listeners]) listener()
     }
     const eventSource = {
-      getSnapshot: () => ({ entries }),
+      getSnapshot: () => ({ entries, error: streamError }),
       subscribe(listener) {
         listeners.add(listener)
         return () => {
@@ -151,6 +152,8 @@ export function createHostSessions(remote) {
       if (!settled) {
         settled = true
         rejectReady(failure)
+      } else {
+        streamError = new Error('dsh Host session stream ended', { cause: failure })
       }
       notify()
     })()
