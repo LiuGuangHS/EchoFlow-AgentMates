@@ -4,6 +4,7 @@ import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { LEGACY_SIDECAR_PREFIX, LEGACY_UPSTREAM } from '../../src/shared/brandCompatibility'
 import { createSandboxedTestEnvironment } from './test-environment'
 import { removeWindowsInstallerFixture } from './windows-installer-fixture'
 import { renderInstallProcessHelperNsh } from '../../desktop/scripts/generate-install-process-helper-nsh'
@@ -59,6 +60,56 @@ describe('Windows installer storage recovery wiring', () => {
 })
 
 describe('Windows installer process matching', () => {
+  test.skipIf(!Bun.which('powershell.exe'))('limits process stops to the selected install directory in both scopes', () => {
+    const helper = readFileSync('desktop/build/check-install-processes.ps1', 'utf8')
+      .replace(/\bGet-CimInstance\b/gi, 'Get-FixtureProcesses')
+      .replace(/\bStop-Process\b/gi, 'Record-FixtureStop')
+      .replace(/\bexit ([01])\b/g, 'return $1')
+    expect(helper).toContain('Get-FixtureProcesses')
+    expect(helper).toContain('Record-FixtureStop')
+    const script = String.raw`
+$ErrorActionPreference = 'Stop'
+function Invoke-Probe {
+${helper}
+}
+function Get-FixtureProcesses { $rows }
+function Record-FixtureStop([int]$Id, [switch]$Force) {
+  $stops.Add("$Id/$Force")
+}
+$main = 'EchoFlow AgentMates.exe'
+$otherApp = '${LEGACY_UPSTREAM.brandName}'
+$sidecar = '${LEGACY_SIDECAR_PREFIX}.exe'
+$roots = @('C:\Fixture\Local\Programs', 'C:\Fixture\Program Files')
+foreach ($root in $roots) {
+  $install = "$root\EchoFlow AgentMates"
+  foreach ($other in $roots) {
+    $foreign = "$other\$otherApp"
+    $rows = @(
+      @{ ProcessId = 1; Name = "$otherApp.exe"; ExecutablePath = "$foreign\$otherApp.exe" }
+      @{ ProcessId = 2; Name = $sidecar; ExecutablePath = "$foreign\resources\$sidecar" }
+      @{ ProcessId = 3; Name = $main; ExecutablePath = "$install Tools\$main" }
+      @{ ProcessId = 4; Name = $main; ExecutablePath = "$install\$main" }
+    )
+    $stops = New-Object 'System.Collections.Generic.List[string]'
+    $params = @{ InstallDir = $install; ProcessName = $main; InstallerPid = 4 }
+    if ((Invoke-Probe @params -Action Find) -ne 1) { throw 'Sibling blocked install' }
+    $rows += @{ ProcessId = 5; Name = $main; ExecutablePath = $null }
+    if ((Invoke-Probe @params -Action KillForce) -ne 0 -or $stops.Count) { throw 'Unknown path was not protected' }
+    $rows += @{ ProcessId = 6; Name = $sidecar; ExecutablePath = "$install\resources\$sidecar" }
+    foreach ($action in 'Find', 'Kill', 'KillForce') {
+      if ((Invoke-Probe @params -Action $action) -ne 0) { throw "Missed local process in $install" }
+    }
+    if (($stops -join ',') -ne '6/False,6/True') { throw "Unexpected stops in $install with $foreign ($stops)" }
+  }
+}
+'process fixtures passed'`
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true })
+    expect(result.status, result.stderr || result.stdout).toBe(0)
+    expect(result.stdout).toContain('process fixtures passed')
+  }, 20_000)
+
   test('retries temporary Windows locks but propagates permanent fixture cleanup failures', () => {
     let attempts = 0
     removeWindowsInstallerFixture('fixture', () => {
