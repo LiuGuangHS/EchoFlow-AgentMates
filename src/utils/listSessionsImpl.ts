@@ -21,6 +21,7 @@ import {
   getProjectsDir,
   MAX_SANITIZED_LENGTH,
   readSessionLite,
+  resolveSessionFilePath,
   sanitizePath,
   validateUuid,
 } from './sessionStoragePortable.js'
@@ -401,9 +402,9 @@ async function gatherProjectCandidates(
 }
 
 /**
- * Gathers candidate session files across all project directories.
+ * Use the same project directories for unscoped listing and lookup.
  */
-async function gatherAllCandidates(doStat: boolean): Promise<Candidate[]> {
+async function projectDirectories(): Promise<string[]> {
   const projectsDir = getProjectsDir()
 
   let dirents: Dirent[]
@@ -413,13 +414,34 @@ async function gatherAllCandidates(doStat: boolean): Promise<Candidate[]> {
     return []
   }
 
-  const perProject = await Promise.all(
-    dirents
-      .filter(d => d.isDirectory())
-      .map(d => listCandidates(join(projectsDir, d.name), doStat)),
-  )
+  return dirents.filter(d => d.isDirectory()).map(d => join(projectsDir, d.name))
+}
 
+async function gatherAllCandidates(doStat: boolean): Promise<Candidate[]> {
+  const dirs = await projectDirectories()
+  const perProject = await Promise.all(dirs.map(dir => listCandidates(dir, doStat)))
   return perProject.flat()
+}
+
+export async function getSessionInfoImpl(
+  sessionId: string,
+  dir?: string,
+): Promise<SessionInfo | undefined> {
+  if (!validateUuid(sessionId)) return undefined
+  if (dir) {
+    const resolved = await resolveSessionFilePath(sessionId, dir)
+    if (!resolved) return undefined
+    return (await readCandidate({ sessionId, ...resolved, mtime: 0 })) ?? undefined
+  }
+
+  // Match the list's newest valid copy, reading only this ID in each project.
+  const dirs = await projectDirectories()
+  const candidates = dirs.map(project => ({
+    sessionId,
+    filePath: join(project, sessionId + '.jsonl'),
+    mtime: 0,
+  }))
+  return (await readAllAndSort(candidates))[0]
 }
 
 /**

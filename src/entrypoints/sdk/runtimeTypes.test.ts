@@ -1,9 +1,40 @@
 import { expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 import { getSessionInfo, listSessions } from '../agentSdkTypes.js'
+
+test('lookup selects the same newest valid copy as both session listing paths', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  const root = await mkdtemp(join(tmpdir(), 'sdk-copies-'))
+  try {
+    process.env.CLAUDE_CONFIG_DIR = root
+    const projects = join(root, 'projects')
+    for (const name of ['first', 'second']) await mkdir(join(projects, name), { recursive: true })
+    const dirs = await readdir(projects)
+    const duplicate = crypto.randomUUID()
+    const shadowed = crypto.randomUUID()
+    async function seed(index: number, id: string, text: string, time: number, isSidechain = false) {
+      const path = join(projects, dirs[index]!, id + '.jsonl')
+      const entry = { type: 'user', isSidechain, message: { role: 'user', content: text } }
+      await writeFile(path, JSON.stringify(entry))
+      await utimes(path, time, time)
+    }
+    await seed(0, duplicate, 'Older', 100)
+    await seed(1, duplicate, 'Newer', 200)
+    await seed(0, shadowed, 'Sidechain', 400, true)
+    await seed(1, shadowed, 'Main', 300)
+    const listed = await listSessions()
+    expect(listed.map(row => row.summary)).toEqual(['Main', 'Newer'])
+    expect(await listSessions({ limit: 2 })).toStrictEqual(listed)
+    expect(await Promise.all(listed.map(row => getSessionInfo(row.sessionId)))).toStrictEqual(listed)
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test('the SDK lists and looks up the same read-only session metadata', async () => {
   const previous = process.env.CLAUDE_CONFIG_DIR

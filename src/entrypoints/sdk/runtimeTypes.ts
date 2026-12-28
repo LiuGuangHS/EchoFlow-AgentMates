@@ -31,8 +31,8 @@ export async function listSessions(
 }
 
 /**
- * Reads metadata for a single session by ID. Unlike `listSessions`, this only
- * reads the single session file rather than every session in the project.
+ * Reads metadata only for the requested ID. Across projects, use the newest
+ * valid copy, matching the entry returned by `listSessions`.
  * Returns undefined if the session file is not found, is a sidechain session,
  * or has no extractable summary.
  *
@@ -43,14 +43,6 @@ export async function getSessionInfo(
   sessionId: string,
   options?: GetSessionInfoOptions,
 ): Promise<SDKSessionInfo | undefined> {
-  const { readSessionLite, resolveSessionFilePath, validateUuid } = await import(
-    '../../utils/sessionStoragePortable.js'
-  )
-  if (!validateUuid(sessionId)) return undefined
-  const resolved = await resolveSessionFilePath(sessionId, options?.dir)
-  if (!resolved) return undefined
-  const lite = await readSessionLite(resolved.filePath)
-  if (!lite) return undefined
-  const { parseSessionInfoFromLite } = await import('../../utils/listSessionsImpl.js')
-  return parseSessionInfoFromLite(sessionId, lite, resolved.projectPath) ?? undefined
+  const { getSessionInfoImpl } = await import('../../utils/listSessionsImpl.js')
+  return getSessionInfoImpl(sessionId, options?.dir)
 }
