@@ -17,8 +17,10 @@ function numberField(body: Record<string, unknown>, name: string): number | unde
 }
 
 const identifier = z.string().trim().min(1).max(200)
+// Keep the key required even when Zod's nullable output is inferred as optional without strictNullChecks.
+const runtimeProviderId: z.ZodType<string | null, string | null> = identifier.nullable()
 const runtimeSchema = z.strictObject({
-  providerId: identifier.nullable(), modelId: identifier,
+  providerId: runtimeProviderId, modelId: identifier,
   effortLevel: z.string().min(1).max(30).optional(), openAIFastMode: z.boolean().optional(),
 })
 const delegationEntrySchema = z.strictObject({
