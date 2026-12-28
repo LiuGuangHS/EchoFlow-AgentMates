@@ -246,9 +246,11 @@ describe('Cloudflare proxy transport', () => {
     expect(result.body).not.toContain('credential')
     expect(result.body).not.toContain('127.0.0.1')
 
+    // A client-side connect can precede the edge listener accepting the socket.
+    const pendingAttempt = once(proxy, 'connection')
     const socket = connectAddress(transport.edgeAddresses[0]!)
-    await once(socket, 'connect')
     const closed = waitClosed(socket)
+    await pendingAttempt
     await transport.stop()
     await closed
     for (const address of transport.edgeAddresses) await expectConnectionRefused(address)
@@ -267,8 +269,10 @@ describe('Cloudflare proxy transport', () => {
     const controller = new AbortController()
     const transport = await start(proxy, { signal: controller.signal })
     const socket = connectAddress(transport.edgeAddresses[0]!)
-    await once(socket, 'connect')
     const closed = waitClosed(socket)
+    const reply = readBytes(socket, 4)
+    socket.write('ping')
+    expect((await reply).toString()).toBe('ping')
     controller.abort()
     await closed
     await transport.stop()
