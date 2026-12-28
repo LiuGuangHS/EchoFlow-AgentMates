@@ -257,7 +257,10 @@ function mergeSavedOrderIntoDisplayOrder(providerOrder: string[], savedOrder: st
   })
 }
 
-function buildSavedProvider(input: CreateProviderInput): SavedProvider {
+// Older service callers rely on the same API format default as CreateProviderSchema.
+type ProviderDraft = Omit<CreateProviderInput, 'apiFormat'> & { apiFormat?: ApiFormat }
+
+function buildSavedProvider(input: ProviderDraft): SavedProvider {
   const imageGeneration = normalizeImageGeneration(input.imageGeneration)
   return {
     id: crypto.randomUUID(),
@@ -625,7 +628,7 @@ export class ProviderService {
     }
   }
 
-  async addProvider(input: CreateProviderInput): Promise<SavedProvider> {
+  async addProvider(input: ProviderDraft): Promise<SavedProvider> {
     const index = await this.readIndex()
 
     const provider = buildSavedProvider(input)
@@ -643,7 +646,7 @@ export class ProviderService {
    * failure cannot leave half the batch behind. The persisted shape is identical
    * to addProvider, so no storage migration is involved.
    */
-  async importProviders(inputs: CreateProviderInput[]): Promise<SavedProvider[]> {
+  async importProviders(inputs: ProviderDraft[]): Promise<SavedProvider[]> {
     if (inputs.length === 0) return []
 
     const index = await this.readIndex()

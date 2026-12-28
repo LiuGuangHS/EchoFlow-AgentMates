@@ -299,6 +299,17 @@ describe('ProviderService', () => {
   // ─── addProvider ─────────────────────────────────────────────────────────
 
   describe('addProvider', () => {
+    test('fills protocol defaults for legacy single and bulk inputs before saving', async () => {
+      const svc = new ProviderService()
+      const { apiFormat, ...legacy } = sampleInput()
+      const single = await svc.addProvider(legacy)
+      const [imported] = await svc.importProviders([{ ...legacy, name: 'Imported' }])
+      const defaults = { apiFormat, runtimeKind: 'anthropic_compatible' }
+      expect(single).toMatchObject(defaults)
+      expect(imported).toMatchObject(defaults)
+      expect((await readProvidersConfig()).providers).toMatchObject([defaults, defaults])
+    })
+
     test('should add a provider and return it with generated fields', async () => {
       const svc = new ProviderService()
       const provider = await svc.addProvider(sampleInput())
