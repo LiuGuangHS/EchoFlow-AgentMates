@@ -2,9 +2,7 @@
  * SDK Core Schemas - Zod schemas for serializable SDK data types.
  *
  * These schemas are the single source of truth for SDK data types.
- * TypeScript types are generated from these schemas and committed for IDE support.
- *
- * @see scripts/generate-sdk-types.ts for type generation
+ * Core SDK types infer their wire fields from these schemas.
  */
 
 import { scheduledTaskMetadataSchema } from '../../utils/scheduledTaskMessage.js'
@@ -1871,7 +1869,9 @@ export const SDKSessionInfoSchema = lazySchema(() =>
 export const SDKMessageSchema = lazySchema(() =>
   z.union([
     SDKAssistantMessageSchema(),
-    SDKUserMessageSchema(),
+    // A replay must satisfy its own required fields. The generic user
+    // schema otherwise silently strips isReplay and scheduledTask.
+    SDKUserMessageSchema().extend({ isReplay: z.literal(false).optional() }),
     SDKUserMessageReplaySchema(),
     SDKResultMessageSchema(),
     SDKSystemMessageSchema(),

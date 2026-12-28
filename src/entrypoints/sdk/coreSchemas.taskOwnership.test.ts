@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { StdoutMessageSchema } from './controlSchemas.js'
 import {
+  SDKMessageSchema,
   SDKTaskNotificationMessageSchema,
   SDKTaskProgressMessageSchema,
   SDKTaskStartedMessageSchema,
@@ -12,6 +14,32 @@ const identity = {
 }
 
 describe('SDK task ownership schemas', () => {
+  test('scheduled replays keep delivery identity and task provenance through both output schemas', () => {
+    const input = {
+      type: 'user',
+      parent_tool_use_id: null,
+      message: { role: 'user', content: 'Check docs' },
+    } as const
+    const original = { ...input, isReplay: false } as const
+    const replay = { ...input, isReplay: true, uuid: 'event', session_id: 'session' } as const
+    const scheduledTask = {
+      taskId: 'docs',
+      runId: 'run-1',
+      taskName: 'Review',
+      scheduledFor: '2026-01-01T00:00:00Z',
+    }
+    const scheduledReplay = { ...replay, scheduledTask }
+    for (const schema of [SDKMessageSchema(), StdoutMessageSchema()]) {
+      expect(schema.parse(input)).toStrictEqual(input)
+      expect(schema.parse(original)).toStrictEqual(original)
+      expect(schema.parse(replay)).toStrictEqual(replay)
+      expect(schema.parse(scheduledReplay)).toStrictEqual(scheduledReplay)
+      expect(schema.safeParse({ ...replay, uuid: undefined }).success).toBe(false)
+      expect(schema.safeParse({ ...replay, session_id: undefined }).success).toBe(false)
+      expect(schema.safeParse({ ...replay, scheduledTask: { taskId: 1 } }).success).toBe(false)
+    }
+  })
+
   test('preserves an owning agent across start, progress, and terminal events', () => {
     const started = SDKTaskStartedMessageSchema().parse({
       type: 'system',
