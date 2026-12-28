@@ -198,6 +198,29 @@ describe('dsh Host runtime driver', () => {
     expect(retry.some(event => event.kind === 'turn.completed' && event.reason === 'end_turn')).toBe(true)
   })
 
+  test.each(['interrupt', 'close'] as const)('%s after running prevents a late prompt', async operation => {
+    const host = createHost()
+    const driver = createDshHostDriver({ connectHost: async () => host.client })
+    const connection = await driver.start({ installation: {} as never, runId: 'before-prompt', cwd: '/tmp' })
+    try {
+      const session = await connection.openSession({ sessionId: 'product', cwd: '/tmp' })
+      const turn = session.send({ text: 'stop' })[Symbol.asyncIterator]()
+      expect((await turn.next()).value).toMatchObject({ kind: 'session.state', state: 'running' })
+      await session[operation]()
+      expect((await turn.next()).value).toMatchObject({
+        kind: 'turn.completed', reason: operation === 'interrupt' ? 'cancelled' : 'error',
+      })
+      expect(host.calls).not.toContain('prompt')
+      await turn.return?.()
+      if (operation === 'close') {
+        const late = session.send({ text: 'late' })[Symbol.asyncIterator]()
+        await expect(late.next()).rejects.toThrow('closed')
+      }
+    } finally {
+      await connection.close()
+    }
+  })
+
   test('interrupt completes a pending turn as cancelled', async () => {
     const gate = deferred<HostRemoteResult<{ accepted: true }>>()
     const host = createHost({ promptGate: gate })

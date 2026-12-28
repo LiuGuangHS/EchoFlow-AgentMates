@@ -1,0 +1,131 @@
+import { afterEach, expect, mock, test } from 'bun:test'
+import { join } from 'node:path'
+import { createHostSessions } from '../../../../harness/src/hostSessions.js'
+import type { HostSessionLike } from '../dshHostDriver.js'
+
+const accepted = { ok: true, value: { accepted: true } } as const
+const content = [{ type: 'text', text: 'same' }]
+const clients: ReturnType<typeof createHostSessions>[] = []
+
+afterEach(() => {
+  for (const client of clients.splice(0)) client.dispose()
+})
+
+function createSessions(methods: {
+  prompt?: () => unknown
+  updateQueue?: (request: { action: unknown }) => unknown
+}) {
+  const client = createHostSessions({
+    session: {
+      async *follow() { yield { type: 'snapshot', records: [] } },
+      ...methods,
+    },
+  })
+  clients.push(client)
+  return async (id = 'session'): Promise<HostSessionLike> => {
+    const ref = client.retain(id)
+    await ref.ready
+    return ref.binding.session
+  }
+}
+
+test('queue edits use locked Host text blocks without flattening native edits or retrying invalid input', async () => {
+  const harness = join(import.meta.dir, '../../../../harness')
+  const remote = await import(Bun.resolveSync('@deepseek-ai/dsh-api-session-controller/remote', harness))
+  const schema = remote.default.methods['session/updateQueue'].input().create()
+  const updateQueue = mock(async (request: { action: unknown }) => {
+    if (!schema.safeParse({ request }).success) return { ok: false, error: 'invalid' }
+    return accepted
+  })
+  const retain = createSessions({ updateQueue })
+  const session = await retain()
+  const legacy = Object.freeze({ kind: 'edit', text: '  changed\n' })
+  const native = { kind: 'edit', content: [...content, ...content] }
+  for (const action of [legacy, native, { kind: 'steer' }, { kind: 'remove' }]) {
+    expect(await session.updateQueue('item', action)).toEqual(accepted)
+  }
+  const invalid = { kind: 'edit', content: null, text: 'do not resend' }
+  expect(await session.updateQueue('item', invalid)).toMatchObject({ error: 'invalid' })
+  expect(updateQueue.mock.calls.map(([request]) => request.action)).toEqual([
+    { kind: 'edit', content: [{ type: 'text', text: legacy.text }] },
+    native,
+    { kind: 'steer' },
+    { kind: 'remove' },
+    invalid,
+  ])
+})
+
+test('only matching pending prompts share admission across references to the same native session', async () => {
+  const gate = Promise.withResolvers<typeof accepted>()
+  const prompt = mock(() => gate.promise)
+  const retain = createSessions({ prompt })
+  const [owner, peer, other] = await Promise.all([retain(), retain(), retain('other')])
+  const first = owner.prompt(content, 'queue', undefined, 'id')
+  const duplicate = peer.prompt(structuredClone(content), 'queue', undefined, 'id')
+  const conflict = peer.prompt(content, 'steer', undefined, 'id')
+  const others = [
+    other.prompt(content, 'queue', undefined, 'id'),
+    owner.prompt(content, 'queue', undefined, 'different'),
+    owner.prompt(content, 'queue'),
+    owner.prompt(content, 'queue'),
+  ]
+  gate.resolve(accepted)
+  for (const result of await Promise.all([first, duplicate, ...others])) expect(result).toEqual(accepted)
+  expect(await conflict).toMatchObject({ ok: false })
+  expect(prompt).toHaveBeenCalledTimes(5)
+})
+
+test('cancelling a duplicate stops only its own wait and a pre-aborted call sends nothing', async () => {
+  const gate = Promise.withResolvers<typeof accepted>()
+  const prompt = mock(() => gate.promise)
+  const retain = createSessions({ prompt })
+  const session = await retain()
+  const owner = new AbortController()
+  const follower = new AbortController()
+  const first = session.prompt(content, 'queue', owner.signal, 'id')
+  const duplicate = session.prompt(content, 'queue', follower.signal, 'id')
+  follower.abort()
+  gate.resolve(accepted)
+  expect(await duplicate).toMatchObject({ error: { code: 'gateway/cancelled' } })
+  expect(await first).toEqual(accepted)
+  expect(owner.signal.aborted).toBe(false)
+  expect(await session.prompt(content, 'queue', follower.signal, 'new')).toMatchObject({ error: { code: 'gateway/cancelled' } })
+  expect(prompt).toHaveBeenCalledTimes(1)
+})
+
+test.each(['gateway/internal', 'gateway/cancelled', 'session/agent-busy'])(
+  'a refusal releases the ID, but %s may follow admission and must not replay it',
+  async code => {
+    const invalid = { ok: false, error: { code: 'gateway/bad-request' } }
+    const unknown = { ok: false, error: { code } }
+    const results = [invalid, unknown]
+    const prompt = mock(async () => results.shift() ?? accepted)
+    const retain = createSessions({ prompt })
+    const send = async () => (await retain()).prompt(content, 'queue', undefined, 'id')
+    expect(await send()).toEqual(invalid)
+    expect(await send()).toEqual(unknown)
+    expect(await send()).toEqual(unknown)
+    expect(prompt).toHaveBeenCalledTimes(2)
+  },
+)
+
+test('a synchronous transport throw is shared with reentrant and later callers', async () => {
+  const failure = new Error('delivery unknown')
+  let nested: ReturnType<HostSessionLike['prompt']> | undefined
+  let reentered = false
+  const prompt = mock(() => {
+    if (!reentered) {
+      reentered = true
+      nested = session.prompt(content, 'queue', undefined, 'id')
+    }
+    throw failure
+  })
+  const retain = createSessions({ prompt })
+  const session = await retain()
+  const send = async () => session.prompt(content, 'queue', undefined, 'id')
+  const first = send()
+  const results = await Promise.allSettled([first, nested])
+  for (const result of results) expect(result).toEqual({ status: 'rejected', reason: failure })
+  await expect(send()).rejects.toBe(failure)
+  expect(prompt).toHaveBeenCalledTimes(1)
+})

@@ -112,7 +112,6 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
         let active = false
         let released = false
         let cancelRequested = false
-        let closeRequested = false
         let unsubscribe: (() => void) | undefined
         let stopEngineListener: (() => void) | undefined
         const wakeEvents = new Set<() => void>()
@@ -146,13 +145,13 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
           capabilities,
           async *send(turn: UserTurn) {
             if (active) throw new RuntimeBusyError()
+            if (released) throw new Error('dsh Host session is closed')
             const sendState = {
               cursor: reference.binding.eventSource.getSnapshot().entries.length,
               seen: new Set<string>(),
             }
             active = true
             cancelRequested = false
-            closeRequested = false
             const controller = new AbortController()
             let handle: ReturnType<HostSessionLike['beginSubmission']> | undefined
             let promptDone = false
@@ -161,6 +160,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
               let failure: unknown = null
               const prompt = (async () => {
                 try {
+                  if (cancelRequested || released) return
                   handle = reference.binding.session.beginSubmission({ mode: 'queue', text: turn.text, attachments: [] })
                   const result = await reference.binding.session.prompt(contentBlocks(turn), 'queue', controller.signal, handle.requestId)
                   if ('error' in result) failure = result.error
@@ -173,7 +173,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
               })()
               // prompt() only acknowledges the inbox; the turn ends on the Host's turn/end record.
               let sawTurnEnd = false
-              while (!sawTurnEnd && failure === null && !cancelRequested && !closeRequested) {
+              while (!sawTurnEnd && failure === null && !cancelRequested && !released) {
                 const events = readProjected(sendState)
                 if (events.length) {
                   for (const event of events) {
@@ -184,12 +184,12 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
                 }
                 await waitForEvents()
               }
-              const remaining = closeRequested || sawTurnEnd ? [] : readProjected(sendState)
+              const remaining = released || sawTurnEnd ? [] : readProjected(sendState)
               for (const event of remaining) {
                 yield event
                 if (event.kind === 'turn.completed') sawTurnEnd = true
               }
-              if (closeRequested) {
+              if (released) {
                 yield eventStamp({ kind: 'turn.completed', reason: 'error', native: new Error('dsh Host session closed') })
               } else if (cancelRequested) {
                 if (!sawTurnEnd) yield eventStamp({ kind: 'turn.completed', reason: 'cancelled', native: null })
@@ -266,7 +266,6 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
           async close() {
             if (released) return
             released = true
-            closeRequested = true
             stopEngineListener?.()
             notifyEvents()
             unsubscribe?.()
