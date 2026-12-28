@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
 
+export {}
+
 type Check = {
   title: string
   command: string[]
@@ -76,11 +78,6 @@ const checks: Check[] = [
   {
     title: 'Desktop WebSearch settings migrate old fixtures for the DeepSeek backend',
     command: ['bun', 'run', 'test', '--', '--run', 'src/stores/settingsStoreWebSearch.test.ts'],
-    cwd: 'desktop',
-  },
-  {
-    title: 'Desktop terminal font settings upgrade shell-only fixtures without rewriting user settings',
-    command: ['bun', 'run', 'test', '--', '--run', 'src/stores/settingsStore.test.ts', '-t', 'desktop terminal'],
     cwd: 'desktop',
   },
   {

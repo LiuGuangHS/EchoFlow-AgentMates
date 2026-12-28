@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
 import { applyUserStateGuard, createQualityGateSandbox } from '../sandbox'
+import { waitForHttp } from '../wait-for-http'
 import type { BaselineCase, BaselineTarget, LaneResult } from '../types'
 
 type ServerMessage = {
@@ -24,20 +25,6 @@ function getPort() {
       server.close(() => resolve(port))
     })
   })
-}
-
-async function waitForHttp(url: string, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url)
-      if (res.ok) return
-    } catch {
-      // Keep polling until timeout.
-    }
-    await Bun.sleep(500)
-  }
-  throw new Error(`Timed out waiting for ${url}`)
 }
 
 async function runCommand(command: string[], cwd: string) {

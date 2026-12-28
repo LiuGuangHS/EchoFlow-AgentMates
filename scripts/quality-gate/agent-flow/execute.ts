@@ -4,6 +4,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createQualityGateSandbox, sandboxTranscriptEvidence } from '../sandbox'
+import { waitForHttp as pollUntilReady } from '../wait-for-http'
 import {
   AGENT_FLOW_SCENARIOS,
   buildMockToolPrompt,
@@ -38,20 +39,8 @@ export function getPort() {
   })
 }
 
-export async function waitForHttp(url: string, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs
-  let lastError = ''
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url)
-      if (response.ok) return
-      lastError = `HTTP ${response.status}`
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-    }
-    await Bun.sleep(200)
-  }
-  throw new Error(`Timed out waiting for ${url}${lastError ? ` (${lastError})` : ''}`)
+export function waitForHttp(url: string, timeoutMs: number) {
+  return pollUntilReady(url, timeoutMs, 200)
 }
 
 export async function pipeToFile(stream: ReadableStream<Uint8Array> | null, path: string) {
@@ -148,7 +137,7 @@ type ScenarioContext = {
 
 export function assertOrder(messages: readonly ProtocolMessage[], types: readonly string[]) {
   const ordered = findOrderedTypes(messages, types)
-  if (!ordered.ok) {
+  if (ordered.ok === false) {
     throw new Error(`expected ${types.join(' -> ')} but ${ordered.missing} never arrived; saw ${ordered.seen.join(', ')}`)
   }
 }
@@ -298,14 +287,26 @@ const runners: Record<string, (ctx: ScenarioContext) => Promise<void>> = {
   async interrupt(ctx) {
     const sessionId = await ctx.createSession()
     const socket = await ctx.openSocket(sessionId)
+    const target = join(ctx.workRoot, 'interrupted.txt')
     try {
       // Park the turn on an unanswered permission request, then stop generation.
       const prompt = buildMockToolPrompt({
         tool: 'Write',
-        input: { file_path: join(ctx.workRoot, 'interrupted.txt'), content: 'x' },
+        input: { file_path: target, content: 'x' },
+        write: { path: target, content: 'x' },
       })
+      const start = socket.messages.length
       socket.send({ type: 'user_message', content: prompt })
-      const pending = await socket.waitFor((message) => message.type === 'permission_request', DEFAULT_STEP_TIMEOUT_MS, 'permission_request')
+      const pending = await socket.waitFor(
+        (message) => message.type === 'permission_request' && message.toolName === 'Write',
+        DEFAULT_STEP_TIMEOUT_MS,
+        'Write permission_request',
+        start,
+      )
+      if (typeof pending.requestId !== 'string' || !pending.requestId ||
+          typeof pending.toolUseId !== 'string' || !pending.toolUseId) {
+        throw new Error('The mock Write request is missing its requestId or toolUseId')
+      }
 
       const stopped = socket.messages.length
       socket.send({ type: 'stop_generation' })
@@ -319,12 +320,16 @@ const runners: Record<string, (ctx: ScenarioContext) => Promise<void>> = {
       if (state.turnState !== 'idle' && state.turnState !== 'running') {
         throw new Error(`sync_state returned an unknown turn state: ${JSON.stringify(state)}`)
       }
-      await socket.waitFor(
+      const resolution = await socket.waitFor(
         (message) => message.type === 'permission_resolved' && message.requestId === pending.requestId,
         DEFAULT_STEP_TIMEOUT_MS,
         'cancellation of the interrupted tool',
         stopped,
       )
+      // The mock SDK sends control_cancel_request without an allow/deny decision.
+      if (resolution.permissionType !== 'tool' || resolution.allowed !== undefined) {
+        throw new Error(`Expected a tool cancellation, got ${JSON.stringify(resolution)}`)
+      }
       const afterCancel = socket.messages.length
       socket.send({ type: 'sync_state' })
       const snapshot = await socket.waitFor(
@@ -335,6 +340,28 @@ const runners: Record<string, (ctx: ScenarioContext) => Promise<void>> = {
       )
       if (!Array.isArray(snapshot.toolRequestIds) || snapshot.toolRequestIds.includes(pending.requestId)) {
         throw new Error('The interrupted tool is still awaiting approval')
+      }
+      const finalState = await socket.waitFor(
+        (message) => message.type === 'session_state',
+        DEFAULT_STEP_TIMEOUT_MS,
+        'session_state after cancellation',
+        afterCancel,
+      )
+      if (finalState.turnState !== 'idle' || snapshot.turnActive !== false) {
+        throw new Error(`Expected idle after cancellation, got ${finalState.turnState} with turnActive=${snapshot.turnActive}`)
+      }
+
+      const turn = socket.messages.slice(start)
+      const resolutions = turn.filter(message => message.type === 'permission_resolved' && message.requestId === pending.requestId)
+      if (resolutions.length !== 1) {
+        throw new Error(`The interrupted tool must resolve exactly once, saw ${resolutions.length} resolutions`)
+      }
+      if (turn.some(message => message.type === 'tool_result' && message.toolUseId === pending.toolUseId)) {
+        throw new Error('The interrupted tool produced a tool_result')
+      }
+      // Stop can suppress the SDK's tool_result, so also check the mock's actual side effect.
+      if (await Bun.file(target).exists()) {
+        throw new Error('The interrupted tool wrote the fixture file')
       }
     } finally {
       socket.close()
@@ -582,4 +609,4 @@ export async function executeAgentFlow(options: {
   return results
 }
 
-export { AGENT_FLOW_SCENARIOS }
+export { AGENT_FLOW_SCENARIOS, runners as AGENT_FLOW_RUNNERS }

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -11,7 +11,28 @@ import {
   resolveAgentBrowserExecutable,
   resolveDesktopSmokeRuntimeSelection,
   resolveDesktopViteExecutable,
+  waitForHttp,
 } from './execute'
+
+test('health probes time out even if a late response succeeds', async () => {
+  let now = 1000
+  const clock = spyOn(Date, 'now').mockImplementation(() => now)
+  let signal: AbortSignal | null | undefined
+  const network: { fetch(url: string, options?: RequestInit): Promise<Response> } = globalThis
+  const request = spyOn(network, 'fetch').mockImplementation(async (_input, options) => {
+    signal = options?.signal
+    now += 31_000
+    return new Response('ready')
+  })
+  try {
+    await expect(waitForHttp('http://127.0.0.1/health', 30_000)).rejects.toThrow('Timed out waiting')
+    expect(signal).toBeInstanceOf(AbortSignal)
+    expect(request).toHaveBeenCalledTimes(1)
+  } finally {
+    request.mockRestore()
+    clock.mockRestore()
+  }
+})
 
 test('uses localhost for the browser origin so Windows proxy bypass applies to Vite modules', () => {
   expect(desktopSmokeAppUrl(5173)).toBe('http://localhost:5173')

@@ -6,6 +6,7 @@ import { basename, dirname, join } from 'node:path'
 import treeKill from 'tree-kill'
 import { changedFiles, writeDiffPatch } from '../baseline/execute'
 import { applyUserStateGuard, createQualityGateSandbox } from '../sandbox'
+import { waitForHttp } from '../wait-for-http'
 import type { BaselineTarget, LaneResult } from '../types'
 
 const FIXTURE = 'scripts/quality-gate/desktop-smoke/fixtures/chat-edit'
@@ -268,21 +269,7 @@ export async function pipeToFile(stream: ReadableStream<Uint8Array> | null, path
   }
 }
 
-export async function waitForHttp(url: string, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs
-  let lastError = ''
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url)
-      if (response.ok) return
-      lastError = `HTTP ${response.status}`
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-    }
-    await Bun.sleep(500)
-  }
-  throw new Error(`Timed out waiting for ${url}${lastError ? ` (${lastError})` : ''}`)
-}
+export { waitForHttp }
 
 export async function runLoggedCommand(
   command: string[],
