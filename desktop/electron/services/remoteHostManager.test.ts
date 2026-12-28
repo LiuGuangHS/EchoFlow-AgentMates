@@ -294,7 +294,7 @@ describe('paired workspace lifecycle', () => {
     expect(host.manager.activeId).toBe(oldTarget.id)
     const next = host.store.list().find(profile => profile.baseUrl === 'https://b.test')!
     expect((await host.select(next.id)).connection.hello?.hostId).toBe('b')
-    expect(host.calls.filter(([url]) => url.startsWith('https://b.test')).map(([, auth]) => auth))
+    expect(host.calls.filter(([url]) => new URL(url).origin === next.baseUrl).map(([, auth]) => auth))
       .toEqual([null, null, 'Bearer ' + native('b'), 'Bearer ' + native('b')])
   })
 
