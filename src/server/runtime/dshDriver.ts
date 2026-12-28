@@ -5,7 +5,7 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { stripVTControlCharacters } from 'node:util'
-import { antigravityEnvironment } from '../../shared/antigravityEnvironment.js'
+import { driverEnvironment } from '../../shared/driverEnvironment.js'
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -445,7 +445,7 @@ function createAcpDriver(engineId: 'dsh' | 'antigravity', options: DshDriverOpti
     const deadline = now() + (input.startupTimeoutMs ?? STARTUP_TIMEOUT_MS)
     const child = spawn(command, args, {
       cwd: input.cwd,
-      env: { ...(antigravity ? antigravityEnvironment(process.env) : process.env), ...input.env },
+      env: { ...driverEnvironment(engineId, process.env), ...input.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 

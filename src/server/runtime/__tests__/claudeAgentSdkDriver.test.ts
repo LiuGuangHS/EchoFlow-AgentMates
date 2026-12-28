@@ -40,6 +40,35 @@ describe('claudeAgentSdkDriver', () => {
     await expect(createClaudeAgentSdkDriver().start({ installation, runId: 'run-1', cwd: '/tmp' })).rejects.toBeInstanceOf(RuntimeStartupError)
   })
 
+  test('a synchronous query startup failure closes the input and aborts only that attempt', async () => {
+    const sdk = createFakeSdk()
+    let signal: AbortSignal | undefined
+    let firstRead: Promise<IteratorResult<unknown>>
+    const driver = createClaudeAgentSdkDriver({
+      query(args) {
+        if (signal) return sdk.query(args)
+        signal = args.options.abortController.signal
+        firstRead = args.prompt[Symbol.asyncIterator]().next()
+        throw new Error('fixture launch failure')
+      },
+    })
+    const cwd = mkdtempSync(join(tmpdir(), 'echoflow-sdk-'))
+    sandboxes.push(cwd)
+    const connection = await driver.start({ installation, runId: 'run-1', cwd, env: { CLAUDE_CONFIG_DIR: cwd } })
+    const request = { sessionId: 'session-1', cwd }
+    try {
+      await expect(connection.openSession(request)).rejects.toBeInstanceOf(RuntimeStartupError)
+      expect(signal?.aborted).toBe(true)
+      expect((await firstRead!).done).toBe(true)
+      const session = await connection.openSession(request)
+      expect(kinds(await runScriptedTurn(session, 'hello'))).toContain('assistant.delta')
+      expect(sdk.calls).toHaveLength(1)
+    } finally {
+      await connection.close()
+    }
+    expect(sdk.calls[0]!.aborted).toBe(true)
+  })
+
   test('opens the SDK in streaming-input mode with the given env and manual approvals', async () => {
     const { sdk, session, config, connection } = await open()
     expect(sdk.calls).toHaveLength(1)
@@ -96,6 +125,19 @@ describe('claudeAgentSdkDriver', () => {
       expect((leaf.note ?? '').length).toBeGreaterThan(0)
     }
     await connection.close()
+  })
+
+  test('a subagent delta cannot become part of the main SDK answer', async () => {
+    const { sdk, session, connection } = await open()
+    try {
+      const iterator = session.send({ text: 'hello' })[Symbol.asyncIterator]()
+      sdk.emit({ ...sdkDelta('child only'), parent_tool_use_id: 'child-tool' })
+      const events = await drain(iterator)
+      expect(events.filter(event => event.kind === 'assistant.delta').map(event => event.text)).toEqual(['one', 'two'])
+      expect(events.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['end_turn'])
+    } finally {
+      await connection.close()
+    }
   })
 
   test('a denied approval reaches the SDK as a deny with a message', async () => {

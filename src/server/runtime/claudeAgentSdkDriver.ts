@@ -25,6 +25,7 @@ import {
   type RuntimeStartInput,
   type UserTurn,
 } from './contract.js'
+import { driverEnvironment } from '../../shared/driverEnvironment.js'
 import { createEventStamper } from './eventStamp.js'
 
 export type SdkMessage = { type: string; [key: string]: any }
@@ -226,6 +227,7 @@ export function createClaudeAgentSdkDriver(options: ClaudeAgentSdkDriverOptions 
     async start(input: RuntimeStartInput): Promise<RuntimeConnection> {
       const query = options.query
       if (query === undefined) throw new RuntimeStartupError('the Claude Agent SDK is not available: no query() was injected', '')
+      const environment = { ...driverEnvironment('claude', process.env), ...input.env }
       const sessions = new Set<RuntimeSession>()
       const exitListeners = new Set<(exit: RuntimeExit) => void>()
       let closing: Promise<void> | null = null
@@ -365,7 +367,7 @@ export function createClaudeAgentSdkDriver(options: ClaudeAgentSdkDriverOptions 
             prompt: { [Symbol.asyncIterator]: () => ({ next: () => prompts.next() }) },
             options: {
               cwd,
-              env: { ...process.env, ...input.env },
+              env: { ...environment },
               sessionId: nativeSessionId,
               permissionMode: 'default',
               includePartialMessages: true,
@@ -375,6 +377,7 @@ export function createClaudeAgentSdkDriver(options: ClaudeAgentSdkDriverOptions 
             },
           })
         } catch (error) {
+          engineFailed(error)
           throw new RuntimeStartupError(error instanceof Error ? error.message : String(error), '')
         }
 

@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { RuntimeEvent } from '../contract.js'
+import { UnsupportedRuntimeCapabilityError, type RuntimeEvent, type RuntimeInstallation } from '../contract.js'
+import { createRuntimeHost } from '../controlPlane.js'
+import { createDshDriver } from '../dshDriver.js'
 import { createDshHostDriver } from '../dshHostDriver.js'
 import { connectDshHost } from '../../../../harness/src/hostClient.js'
 import { spawn } from 'node:child_process'
@@ -16,12 +18,9 @@ const TEST_TIMEOUT = 60_000
 const API_KEY = 'echoflow-real-host-key'
 const harnessDir = join(import.meta.dir, '..', '..', '..', '..', 'harness')
 const cleanups: Array<() => Promise<void> | void> = []
-const previousKey = process.env.ECHOFLOW_API_KEY
 
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!()
-  if (previousKey === undefined) delete process.env.ECHOFLOW_API_KEY
-  else process.env.ECHOFLOW_API_KEY = previousKey
 })
 
 // dsh's boot needs a real Node runtime, so the Host runs in a Node child and
@@ -56,7 +55,7 @@ async function startNodeHost(env: Record<string, string>) {
   }
 }
 
-async function boot(sequence: string[]) {
+async function mockProfile(sequence: string[]) {
   const { startMockLlmServer } = await import(Bun.resolveSync('@deepseek-ai/dsh-llm-mock-server', harnessDir))
   const root = mkdtempSync(join(tmpdir(), 'echoflow-real-host-'))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
@@ -68,10 +67,12 @@ async function boot(sequence: string[]) {
     XDG_CONFIG_HOME: join(root, 'home', '.config'),
     XDG_DATA_HOME: join(root, 'home', '.local', 'share'),
     XDG_CACHE_HOME: join(root, 'home', '.cache'),
+    XDG_STATE_HOME: join(root, 'home', '.local', 'state'),
+    XDG_RUNTIME_DIR: join(root, 'run'),
+    TMPDIR: join(root, 'tmp'),
   }
   for (const dir of Object.values(directories)) mkdirSync(dir, { recursive: true })
   const env = { ...directories, PATH: process.env.PATH ?? '' }
-  process.env.ECHOFLOW_API_KEY = API_KEY
   const mock = await startMockLlmServer({
     apiKey: API_KEY,
     sequence,
@@ -100,10 +101,20 @@ async function boot(sequence: string[]) {
     '  config:',
     '    provider: echoflow',
     '    model: echoflow-mock',
+    '- id: acp',
+    '  config:',
+    '    provider: echoflow',
+    '    model: echoflow-mock',
     '',
   ].join('\n'))
   const workspace = join(root, 'workspace')
-  const host = await startNodeHost({ ...env, ECHOFLOW_API_KEY: API_KEY, ECHOFLOW_HOST_CWD: workspace })
+  mkdirSync(workspace)
+  return { workspace, env: { ...env, ECHOFLOW_API_KEY: API_KEY } }
+}
+
+async function boot(sequence: string[]) {
+  const { workspace, env } = await mockProfile(sequence)
+  const host = await startNodeHost({ ...env, ECHOFLOW_HOST_CWD: workspace })
   cleanups.push(() => host.close())
   const driver = createDshHostDriver({ connectHost: () => connectDshHost({ origin: host.origin, token: host.token }) })
   const connection = await driver.start({ installation: {} as never, runId: 'run-real', cwd: workspace })
@@ -117,6 +128,34 @@ async function collect(iterable: AsyncIterable<RuntimeEvent>) {
   for await (const event of iterable) events.push(event)
   return events
 }
+
+test('DSH ACP rejects disabled account and API-key routes and runs the selected mock model', async () => {
+  const { workspace: cwd, env } = await mockProfile(['success'])
+  const node = process.env.ECHOFLOW_TEST_NODE ?? resolveTestNodeExecutable()
+  const installation: RuntimeInstallation = {
+    installationId: 'test-acp', engineId: 'dsh', driverId: 'dsh-acp',
+    distribution: 'bundled', location: { kind: 'local' }, executablePath: node, version: null,
+  }
+  const host = createRuntimeHost()
+  cleanups.push(() => host.close())
+  host.registerDriver(createDshDriver({ resolveCommand: () => [node, join(harnessDir, 'src', 'dshProcess.js')] }))
+  const { connection } = await host.connect({ installation, cwd, env })
+  const request = { installationId: installation.installationId, cwd, sessionId: 'product-acp' }
+  for (const provider of ['deepseek-account', 'deepseek-official']) {
+    const model = { provider, model: 'deepseek-flash' }
+    await expect(host.openSession({ ...request, model })).rejects.toThrow('unknown model option')
+  }
+  const session = await host.openSession({ ...request, model: { provider: 'echoflow', model: 'echoflow-mock' } })
+  const events = await collect(host.send(request.sessionId, { text: 'hi' }))
+  expect(events.filter(event => event.kind === 'assistant.delta').map(event => event.text).join('')).toBe('hello from mock')
+  expect(events.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['end_turn'])
+  // The server advertises these operations. The product DSH ACP driver cannot project them yet.
+  const list = connection.listSessions({ cwd })[Symbol.asyncIterator]()
+  await expect(list.next()).rejects.toBeInstanceOf(UnsupportedRuntimeCapabilityError)
+  await expect(connection.resumeSession({
+    sessionId: 'restore-acp', nativeSessionId: session.nativeSessionId, cwd,
+  })).rejects.toBeInstanceOf(UnsupportedRuntimeCapabilityError)
+}, TEST_TIMEOUT)
 
 describe('dshHostDriver against a real dsh Host', () => {
   test('a text turn yields the reply and ends with end_turn', async () => {
