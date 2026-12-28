@@ -1,10 +1,12 @@
+import '../../preload.ts'
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { mkdir, mkdtemp, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import * as os from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import React from 'react'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { installHandler } from '../cli/handlers/util.js'
 import { CLAUDE_CODE_INSTALL_HELP, getClaudeCodeInstallHelp } from '../constants/product.js'
 import * as ink from '../ink.js'
 import reconciler from '../ink/reconciler.js'
@@ -15,7 +17,9 @@ import { createStore } from '../state/store.js'
 import * as auth from '../utils/auth.js'
 import * as chromeSetup from '../utils/claudeInChrome/setup.js'
 import * as config from '../utils/config.js'
+import * as diagnostic from '../utils/doctorDiagnostic.js'
 import { env } from '../utils/env.js'
+import * as exec from '../utils/execFileNoThrow.js'
 import * as ide from '../utils/ide.js'
 import * as native from '../utils/nativeInstaller/index.js'
 import * as git from '../utils/plugins/gitAvailability.js'
@@ -26,6 +30,7 @@ import { OFFICIAL_MARKETPLACE_NAME, OFFICIAL_MARKETPLACE_SOURCE } from '../utils
 import * as plugins from '../utils/plugins/pluginLoader.js'
 import * as startup from '../utils/plugins/pluginStartupCheck.js'
 import * as settings from '../utils/settings/settings.js'
+import * as xdg from '../utils/xdg.js'
 import { call as chrome } from './chrome/chrome.js'
 import { call as connectIDE } from './ide/ide.js'
 import { install } from './install.js'
@@ -39,7 +44,7 @@ let home: string
 let close: (() => void) | undefined
 
 beforeEach(async () => {
-  home = await mkdtemp(join(tmpdir(), 'command-panels-'))
+  home = await mkdtemp(join(os.tmpdir(), 'command-panels-'))
   spyOn(analytics, 'logEvent').mockImplementation(noop)
   spyOn(config, 'getGlobalConfig').mockReturnValue(config.DEFAULT_GLOBAL_CONFIG)
   spyOn(settings, 'getInitialSettings').mockReturnValue({})
@@ -95,7 +100,7 @@ function terminal() {
     expect(frame).toContain(label)
     return frame
   }
-  return { render, screen, input }
+  return { render, screen, input, unmount: () => app?.unmount() }
 }
 
 test('/workflows explains both ways to start a run in an empty session', async () => {
@@ -300,7 +305,7 @@ for (const outcome of ['success', 'locked', 'download failed', 'cleanup incomple
       expect(aliases).not.toHaveBeenCalled()
     } else {
       const frame = await panel.screen('Claude Code successfully installed!')
-      const location = env.platform === 'win32' ? join(homedir(), '.local', 'bin', 'claude.exe') : '~/.local/bin/claude'
+      const location = env.platform === 'win32' ? join(os.homedir(), '.local', 'bin', 'claude.exe') : '~/.local/bin/claude'
       expect(frame).toContain('Version: 2.3.4')
       expect(frame).toContain(`Location: ${location}`)
       expect(frame).toContain('Next: Run claude --help to get started')
@@ -313,7 +318,217 @@ for (const outcome of ['success', 'locked', 'download failed', 'cleanup incomple
     await finished
     expect(done.mock.calls).toEqual([[
       failed ? 'Claude Code installation failed' : 'Claude Code installation completed successfully',
-      { display: 'system' },
+      { display: 'system', exitCode: failed ? 1 : 0 },
     ]])
   }, 9000)
 }
+
+async function installationFixture(pause?: (stage: 'npm' | 'alias') => Promise<void>) {
+  const bin = join(home, '.local', 'bin')
+  const launcher = join(bin, env.platform === 'win32' ? 'claude.exe' : 'claude')
+  const local = join(home, '.claude', 'local')
+  const oldCommand = join(local, 'claude')
+  const shellConfig = join(home, '.bashrc')
+  const alias = `alias claude='${oldCommand}'\n`
+  await mkdir(bin, { recursive: true })
+  await mkdir(local, { recursive: true })
+  await writeFile(oldCommand, '#!/usr/bin/env bun\nconsole.log("legacy CLI")\n', { mode: 0o755 })
+  await writeFile(shellConfig, alias)
+
+  spyOn(await import('../setup.js'), 'setup').mockResolvedValue(undefined)
+  spyOn(diagnostic, 'getCurrentInstallationType').mockResolvedValue('npm-local')
+  spyOn(xdg, 'getUserBinDir').mockReturnValue(bin)
+  spyOn(native, 'installLatest').mockResolvedValue({ latestVersion: '2.3.4', wasUpdated: true })
+  const cleanup = spyOn(native, 'cleanupNpmInstallations').mockImplementation(async () => {
+    await rm(local, { recursive: true })
+    await pause?.('npm')
+    return { removed: 1, errors: [], warnings: [] }
+  })
+  const aliases = spyOn(native, 'cleanupShellAliases').mockImplementation(async () => {
+    await pause?.('alias')
+    await writeFile(shellConfig, '')
+    return []
+  })
+  const save = spyOn(settings, 'updateSettingsForSource').mockReturnValue({ error: null })
+  const exit = spyOn(process, 'exit').mockImplementation(() => undefined as never)
+  const panel = terminal()
+  spyOn(ink, 'render').mockImplementation(async node => panel.render(node))
+
+  async function expectPreserved() {
+    expect(cleanup).not.toHaveBeenCalled()
+    expect(aliases).not.toHaveBeenCalled()
+    expect(save).not.toHaveBeenCalled()
+    expect(await Bun.file(shellConfig).text()).toBe(alias)
+    const old = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', oldCommand], {
+      cwd: home,
+      env: createSandboxedTestEnvironment(home, { ANTHROPIC_API_KEY: 'offline-fixture-key' }),
+    })
+    expect(old.exitCode).toBe(0)
+    expect(old.stdout.toString().trim()).toBe('legacy CLI')
+  }
+  return { launcher, oldCommand, shellConfig, panel, exit, cleanup, aliases, save, expectPreserved }
+}
+
+function mockNpmUninstall(prefix: string) {
+  spyOn(os, 'homedir').mockReturnValue(home)
+  expect(os.homedir()).toBe(home)
+  return spyOn(exec, 'execFileNoThrowWithCwd').mockImplementation(async (file, args) => {
+    expect(file).toBe('npm')
+    if (args[0] === 'config') return { code: 0, stdout: prefix, stderr: '' }
+    const stderr = args[2] === '@anthropic-ai/claude-code' ? 'npm error code ENOTEMPTY' : 'npm ERR! code E404'
+    return { code: 1, stdout: '', stderr }
+  })
+}
+
+test.skipIf(process.platform === 'win32')('install preserves the native launcher when npm shares ~/.local and reports ENOTEMPTY', async () => {
+  const fixture = await installationFixture()
+  fixture.cleanup.mockRestore()
+  const prefix = join(home, '.local')
+  mockNpmUninstall(prefix)
+  const versions = join(prefix, 'share', 'claude', 'versions')
+  await mkdir(versions, { recursive: true })
+  await writeFile(join(versions, '2.3.4'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const target = '../share/claude/versions/2.3.4'
+  await symlink(target, fixture.launcher)
+
+  await installHandler('stable', {})
+  expect(await readlink(fixture.launcher)).toBe(target)
+  expect(fixture.exit.mock.calls).toEqual([[0]])
+  expect(await fixture.panel.screen('Claude Code successfully installed!')).toContain('Cleanup was incomplete')
+  expect(await Bun.file(fixture.oldCommand).exists()).toBe(false)
+  expect(await Bun.file(fixture.shellConfig).text()).toBe('')
+}, 9000)
+
+test.skipIf(process.platform === 'win32')('install fallback removes only links owned by the npm package being uninstalled', async () => {
+  const prefix = join(home, 'npm')
+  const bin = join(prefix, 'bin')
+  const launcher = join(bin, 'claude')
+  await mkdir(bin, { recursive: true })
+  mockNpmUninstall(prefix)
+  spyOn(xdg, 'getUserBinDir').mockReturnValue(home)
+  await writeFile(join(home, 'claude'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  const other = '../lib/node_modules/@anthropic-ai/claude-code-other/cli.js'
+  await symlink(other, launcher)
+  expect((await native.cleanupNpmInstallations()).removed).toBe(0)
+  expect(await readlink(launcher)).toBe(other)
+  await rm(launcher)
+  await symlink('../lib/node_modules/@anthropic-ai/claude-code/cli.js', launcher)
+  const result = await native.cleanupNpmInstallations()
+  expect(result.removed).toBe(1)
+  expect(result.warnings).toHaveLength(1)
+  await expect(readlink(launcher)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+test('install keeps the old CLI and alias if npm removes the verified launcher', async () => {
+  const fixture = await installationFixture()
+  fixture.cleanup.mockRestore()
+  await writeFile(fixture.launcher, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  mockNpmUninstall(join(home, '.local')).mockImplementationOnce(async () => {
+    await rm(fixture.launcher)
+    return { code: 0, stdout: '', stderr: '' }
+  })
+  await installHandler('stable', {})
+  expect(fixture.exit.mock.calls).toEqual([[1]])
+  expect(await fixture.panel.screen('Claude Code installation failed')).toContain('Missing or invalid claude launcher after npm cleanup')
+  expect(await Bun.file(fixture.oldCommand).exists()).toBe(true)
+  expect(await Bun.file(fixture.shellConfig).text()).toContain(fixture.oldCommand)
+  expect(fixture.aliases).not.toHaveBeenCalled()
+  expect(fixture.save).not.toHaveBeenCalled()
+}, 9000)
+
+test('install rejects a missing launcher and cleans up once on a successful retry with a PATH note', async () => {
+  const fixture = await installationFixture()
+  await installHandler('stable', {})
+  expect(fixture.exit.mock.calls).toEqual([[1]])
+  await fixture.expectPreserved()
+  const error = await fixture.panel.screen('Claude Code installation failed')
+  expect(error).toContain(env.platform === 'win32' ? 'missing or invalid' : 'command not found')
+  expect(error).not.toContain('successfully installed')
+
+  await writeFile(fixture.launcher, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  await installHandler('stable', {})
+  expect(fixture.exit.mock.calls).toEqual([[1], [0]])
+  const success = await fixture.panel.screen('Claude Code successfully installed!')
+  expect(success).toContain('not in your PATH')
+  expect(fixture.cleanup).toHaveBeenCalledTimes(1)
+  expect(fixture.aliases).toHaveBeenCalledTimes(1)
+  expect(fixture.save.mock.calls).toEqual([['userSettings', { autoUpdatesChannel: 'stable' }]])
+}, 12_000)
+
+test('install preserves the old CLI when the launcher points to a missing binary', async () => {
+  const fixture = await installationFixture()
+  if (env.platform === 'win32') {
+    await writeFile(fixture.launcher, '')
+  } else {
+    await symlink('../missing-version', fixture.launcher)
+  }
+  await installHandler('latest', { force: true })
+  expect(fixture.exit.mock.calls).toEqual([[1]])
+  await fixture.expectPreserved()
+  const frame = await fixture.panel.screen('Claude Code installation failed')
+  expect(frame).toContain('missing or invalid')
+}, 9000)
+
+test('install preserves the old CLI when launcher verification throws', async () => {
+  const fixture = await installationFixture()
+  spyOn(native, 'checkInstall').mockRejectedValue(new Error('fixture verification failed'))
+  await installHandler('stable', {})
+  expect(fixture.exit.mock.calls).toEqual([[1]])
+  await fixture.expectPreserved()
+  expect(await fixture.panel.screen('Claude Code installation failed')).toContain('fixture verification failed')
+}, 9000)
+
+test('install ignores a successful verification that arrives after cancellation', async () => {
+  const fixture = await installationFixture()
+  const verification = Promise.withResolvers<native.SetupMessage[]>()
+  spyOn(native, 'checkInstall').mockReturnValue(verification.promise)
+  const running = installHandler('stable', {})
+  await fixture.panel.screen('Setting up the claude launcher')
+  fixture.panel.unmount()
+  verification.resolve([])
+  await verification.promise
+  await fixture.expectPreserved()
+  await running
+  expect(fixture.exit.mock.calls).toEqual([[1]])
+})
+
+test.each(['npm', 'alias'])('install waits for alias cleanup after unmount during %s cleanup', async stage => {
+  const paused = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const fixture = await installationFixture(async current => {
+    if (current !== stage) return
+    paused.resolve()
+    await resume.promise
+  })
+  await writeFile(fixture.launcher, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  const running = installHandler('stable', {})
+  await paused.promise
+  fixture.panel.unmount()
+  await Bun.sleep(0)
+  const earlyExits = fixture.exit.mock.calls.length
+  resume.resolve()
+  await running
+  expect({
+    earlyExits,
+    aliases: fixture.aliases.mock.calls.length,
+    shellConfig: await Bun.file(fixture.shellConfig).text(),
+  }).toEqual({ earlyExits: 0, aliases: 1, shellConfig: '' })
+  expect(fixture.save).not.toHaveBeenCalled()
+  expect(fixture.exit.mock.calls).toEqual([[1]])
+})
+
+test.each(['development', 'disabled checks'])('install still verifies the launcher with %s', async mode => {
+  spyOn(xdg, 'getUserBinDir').mockReturnValue(home)
+  spyOn(diagnostic, 'getCurrentInstallationType').mockResolvedValue(mode === 'development' ? 'development' : 'native')
+  const previous = process.env.DISABLE_INSTALLATION_CHECKS
+  try {
+    process.env.DISABLE_INSTALLATION_CHECKS = mode === 'development' ? '0' : '1'
+    expect(await native.checkInstall()).toEqual([])
+    expect(await native.checkInstall(true)).toContainEqual(expect.objectContaining({ type: 'error' }))
+  } finally {
+    if (previous === undefined) delete process.env.DISABLE_INSTALLATION_CHECKS
+    else process.env.DISABLE_INSTALLATION_CHECKS = previous
+  }
+})

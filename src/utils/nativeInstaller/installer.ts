@@ -29,7 +29,7 @@ import {
   writeFile,
 } from 'fs/promises'
 import { homedir } from 'os'
-import { basename, delimiter, dirname, join, resolve } from 'path'
+import { basename, delimiter, dirname, join, resolve, sep } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -800,31 +800,15 @@ async function updateSymlink(
 export async function checkInstall(
   force: boolean = false,
 ): Promise<SetupMessage[]> {
-  // Skip all installation checks if disabled via environment variable
-  if (isEnvTruthy(process.env.DISABLE_INSTALLATION_CHECKS)) {
-    return []
-  }
-
-  // Get the actual installation type and config
-  const installationType = await getCurrentInstallationType()
-
-  // Skip checks for development builds - config.installMethod from a previous
-  // native installation shouldn't trigger warnings when running dev builds
-  if (installationType === 'development') {
-    return []
-  }
-
-  const config = getGlobalConfig()
-
-  // Only show warnings if:
-  // 1. User is actually running from native installation, OR
-  // 2. User has explicitly set installMethod to 'native' in config (they're trying to use native)
-  // 3. force is true (used during installation process)
-  const shouldCheckNative =
-    force || installationType === 'native' || config.installMethod === 'native'
-
-  if (!shouldCheckNative) {
-    return []
+  // Explicit installs must verify the launcher before removing the old CLI.
+  // Only background diagnostics can skip this check.
+  if (!force) {
+    if (isEnvTruthy(process.env.DISABLE_INSTALLATION_CHECKS)) return []
+    const installationType = await getCurrentInstallationType()
+    if (installationType === 'development') return []
+    if (installationType !== 'native' && getGlobalConfig().installMethod !== 'native') {
+      return []
+    }
   }
 
   const dirs = getBaseDirectories()
@@ -1540,6 +1524,10 @@ async function manualRemoveNpmPackage(
     }
 
     const globalPrefix = prefixResult.stdout.trim()
+    const isWindows = getPlatform().startsWith('win32')
+    const nodeModulesPath = isWindows
+      ? join(globalPrefix, 'node_modules', packageName)
+      : join(globalPrefix, 'lib', 'node_modules', packageName)
     let manuallyRemoved = false
 
     // Helper to try removing a file. unlink alone is sufficient — it throws
@@ -1556,7 +1544,7 @@ async function manualRemoveNpmPackage(
       }
     }
 
-    if (getPlatform().startsWith('win32')) {
+    if (isWindows) {
       // Windows - only remove executables, not the package directory
       const binCmd = join(globalPrefix, 'claude.cmd')
       const binPs1 = join(globalPrefix, 'claude.ps1')
@@ -1574,20 +1562,19 @@ async function manualRemoveNpmPackage(
         manuallyRemoved = true
       }
     } else {
-      // Unix/Mac - only remove symlink, not the package directory
+      // npm and the native launcher can share ~/.local/bin/claude. A failed
+      // uninstall may also leave a dangling link, so inspect the link itself.
       const binSymlink = join(globalPrefix, 'bin', 'claude')
-
-      if (await tryRemove(binSymlink, 'bin symlink')) {
-        manuallyRemoved = true
+      const target = await readlink(binSymlink)
+      const absoluteTarget = resolve(dirname(binSymlink), target)
+      if (!absoluteTarget.startsWith(resolve(nodeModulesPath) + sep)) {
+        return { success: false }
       }
+      manuallyRemoved = await tryRemove(binSymlink, 'bin symlink')
     }
 
     if (manuallyRemoved) {
       logForDebugging(`Successfully removed ${packageName} manually`)
-      const nodeModulesPath = getPlatform().startsWith('win32')
-        ? join(globalPrefix, 'node_modules', packageName)
-        : join(globalPrefix, 'lib', 'node_modules', packageName)
-
       return {
         success: true,
         warning: `${packageName} executables removed, but node_modules directory was left intact for safety. You may manually delete it later at: ${nodeModulesPath}`,
@@ -1686,6 +1673,15 @@ export async function cleanupNpmInstallations(): Promise<{
     } else if (macroPackageResult.error) {
       errors.push(macroPackageResult.error)
     }
+  }
+
+  // npm itself can remove the shared launcher. Recheck it before deleting
+  // the local CLI and letting the caller remove its shell alias.
+  const { executable } = getBaseDirectories()
+  if (!(await isPossibleClaudeBinary(executable))) {
+    throw new Error(
+      `Missing or invalid claude launcher after npm cleanup: ${executable}`,
+    )
   }
 
   // Check for local installation at ~/.claude/local
