@@ -345,6 +345,7 @@ describe('local index config', () => {
   it('resolves the database path from the config active at startup time', async () => {
     const firstConfigDir = process.env.CLAUDE_CONFIG_DIR!
     const { getLocalIndexDatabasePath } = await loadConfig()
+    const { openLocalIndexDatabase } = await loadDatabase()
     const secondRoot = await createTempDir('local-index-second-profile')
     const secondConfigDir = join(secondRoot, 'config')
 
@@ -354,6 +355,14 @@ describe('local index config', () => {
       join(secondConfigDir, 'echoflow-code', 'db', 'index-v1.sqlite'),
     )
     expect(getLocalIndexDatabasePath()).not.toContain(firstConfigDir)
+
+    const database = openLocalIndexDatabase()
+    try {
+      const expected = getLocalIndexDatabasePath()
+      expect(await readdir(dirname(expected))).toContain(basename(expected))
+    } finally {
+      database.close()
+    }
   })
 })
 

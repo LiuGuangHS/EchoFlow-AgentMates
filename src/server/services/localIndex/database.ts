@@ -1,9 +1,10 @@
 import { statSync } from 'node:fs'
 import { Database } from 'bun:sqlite'
 import { getClaudeConfigHomeDir } from '../../../utils/envUtils.js'
-import { getLocalIndexDatabasePath } from './config.js'
 import {
+  getLocalIndexDatabasePath,
   LOCAL_INDEX_BUSY_TIMEOUT_MS,
+  LOCAL_INDEX_DATABASE_FILENAME,
   prepareManagedDatabasePath,
 } from './managedDatabasePath.js'
 import {
@@ -122,7 +123,7 @@ export function openLocalIndexDatabase(options?: {
   const databasePath = options?.path ?? getLocalIndexDatabasePath()
   prepareManagedDatabasePath({
     databasePath,
-    filename: 'index-v1.sqlite',
+    filename: LOCAL_INDEX_DATABASE_FILENAME,
     scope: options?.scope ?? (options?.path ? undefined : getClaudeConfigHomeDir()),
   })
   const database = new Database(databasePath)

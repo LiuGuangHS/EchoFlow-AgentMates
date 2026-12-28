@@ -15,6 +15,11 @@ import { getEchoFlowInternalDir } from '../../../utils/echoFlowConfigRoot.js'
 
 export const LOCAL_INDEX_UNSAFE_PATH = 'LOCAL_INDEX_UNSAFE_PATH' as const
 export const LOCAL_INDEX_BUSY_TIMEOUT_MS = 100
+export const LOCAL_INDEX_DATABASE_FILENAME = 'index-v1.sqlite'
+
+export function getLocalIndexDatabasePath(): string {
+  return join(getEchoFlowInternalDir(), 'db', LOCAL_INDEX_DATABASE_FILENAME)
+}
 
 export class UnsafeLocalIndexPathError extends Error {
   readonly code = LOCAL_INDEX_UNSAFE_PATH

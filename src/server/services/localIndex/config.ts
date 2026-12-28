@@ -1,7 +1,7 @@
-import { join } from 'node:path'
-import { getInternalStorageDir } from '../../../utils/envUtils.js'
 import type { LocalIndexMode } from './types.js'
 import { readLegacyProductEnv } from '../../../shared/brandCompatibility.js'
+
+export { getLocalIndexDatabasePath } from './managedDatabasePath.js'
 
 export const LOCAL_INDEX_INVALID_MODE = 'LOCAL_INDEX_INVALID_MODE' as const
 
@@ -25,8 +25,4 @@ export function resolveLocalIndexMode(
     return { mode: value, warningCode: null }
   }
   return { mode: 'on', warningCode: LOCAL_INDEX_INVALID_MODE }
-}
-
-export function getLocalIndexDatabasePath(): string {
-  return join(getInternalStorageDir(), 'db', 'index-v1.sqlite')
 }
