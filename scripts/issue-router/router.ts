@@ -92,9 +92,14 @@ class Router {
   }
 
   context(run: Run) {
-    const initial = this.db.query("SELECT payload FROM outbox WHERE run_id = ? AND generation = ? AND kind IN ('create', 'resume')").all(run.run_id, run.generation) as any[]
+    const actions = this.db.query("SELECT payload FROM outbox WHERE run_id = ? AND generation = ? AND kind IN ('create', 'resume') ORDER BY rowid")
+      .all(run.run_id, run.generation) as Pick<Action, 'payload'>[]
+    const payloads = actions.map((action) => JSON.parse(action.payload))
+    // A legacy or conflicting dispatch history cannot grant implementation authority.
+    const implementation = payloads.length > 0 && payloads.every((payload) => payload?.mode === 'implementation')
     return {
-      mode: initial.some((action) => JSON.parse(action.payload).mode === 'analysis') ? 'analysis' : 'implementation',
+      mode: implementation ? 'implementation' : 'analysis',
+      decision_reference: implementation ? payloads[0].decision_reference : undefined,
       original_pr: run.pr_number, marker: `issue-router:${run.run_id}:${run.generation}`,
     }
   }
@@ -103,6 +108,11 @@ class Router {
     const holder = this.db.query('SELECT * FROM resources WHERE name = ?').get(name) as any
     ensure(!holder || (holder.run_id === run.run_id && holder.generation === run.generation), 'resource_busy', `Resource ${name} is occupied`)
     this.db.query('INSERT OR IGNORE INTO resources(name, run_id, generation) VALUES (?, ?, ?)').run(name, run.run_id, run.generation)
+  }
+
+  cancelPendingMerge(run: Run) {
+    this.db.query("UPDATE outbox SET status = 'cancelled' WHERE run_id = ? AND kind = 'merge' AND status = 'pending'").run(run.run_id)
+    this.db.query("DELETE FROM resources WHERE run_id = ? AND name = 'main-merge'").run(run.run_id)
   }
 
   saveEvidence(run: Run, kind: string, evidence: unknown) {
@@ -326,10 +336,10 @@ class Router {
         number: issue.number, branch: issue.branch, fingerprint: issue.fingerprint,
         revision: issue.revision,
         marker: `issue-router:${run.run_id}:1`, session: command.adopt?.session,
-        mode: 'implementation', original_pr: run.pr_number,
+        mode: command.mode, original_pr: run.pr_number,
       })
-      this.event('claim', { ...run, discovery: command.discovery }, run.run_id)
-      return { run, action: { ...action, payload: JSON.parse(action.payload) } }
+      this.event('claim', { ...run, mode: command.mode, discovery: command.discovery }, run.run_id)
+      return { run: { ...run, mode: command.mode }, action: { ...action, payload: JSON.parse(action.payload) } }
     }
 
     const run = this.owned(command)
@@ -340,32 +350,49 @@ class Router {
       this.event('progress', command, run.run_id)
       return { updated: true }
     }
-    if (command.command === 'handoff') {
-      ensure(command.new_owner !== run.owner, 'handoff_owner', 'Handoff requires a new owner')
+    if (command.command === 'handoff' || command.command === 'promote') {
       ensure(!(this.db.query("SELECT 1 FROM outbox WHERE run_id = ? AND status IN ('sending', 'unknown')").get(run.run_id)),
-        'unresolved_dispatch', 'Resolve all external operations before handing off ownership')
-      this.db.query("UPDATE outbox SET status = 'cancelled' WHERE run_id = ? AND status = 'pending'").run(run.run_id)
-      const generation = run.generation + 1
+        'unresolved_dispatch', 'Resolve all external operations before changing generation')
+      const issue = this.issue(run.issue_number)
       const context = this.context(run)
-      const confirmed = this.db.query("SELECT * FROM outbox WHERE run_id = ? AND generation = ? AND kind = 'merge' AND status = 'sent' ORDER BY rowid DESC LIMIT 1").get(run.run_id, run.generation) as Action | null
-      this.db.query('UPDATE runs SET owner = ?, generation = ?, session = ?, worktree = ?, updated_at = ? WHERE run_id = ?')
-        .run(command.new_owner, generation, json(command.session), command.worktree, this.now, run.run_id)
+      const confirmed = this.db.query("SELECT * FROM outbox WHERE run_id = ? AND kind = 'merge' AND status = 'sent' ORDER BY generation DESC, rowid DESC LIMIT 1").get(run.run_id) as Action | null
+      const next = { ...run, generation: run.generation + 1 }
+      if (command.command === 'handoff') {
+        ensure(command.new_owner !== run.owner, 'handoff_owner', 'Handoff requires a new owner')
+        next.owner = command.new_owner
+        next.session = json(command.session)
+        next.worktree = command.worktree
+      } else {
+        ensure(context.mode === 'analysis', 'already_implementation', 'Only analysis runs can be promoted')
+        ensure(next.session && next.worktree, 'session_missing', 'Bind or reconcile the original session before promotion')
+        ensure(issue.state === 'open' && !issue.covered_by, 'issue_closed', 'Only open, uncovered issues can be promoted')
+        ensure(!confirmed && !this.db.query(`SELECT 1 FROM events WHERE run_id = ? AND
+          (kind = 'external_merge' OR (kind = 'pr' AND json_extract(data, '$.state') = 'merged'))`).get(run.run_id),
+        'pr_terminal', 'Cannot promote an already merged PR')
+        next.phase = 'dispatch'
+        next.next_step = 'Deliver implementation decision'
+      }
+      const { owner, generation } = next
+      if (context.mode === 'analysis' && confirmed?.generation !== run.generation) this.cancelPendingMerge(run)
+      this.db.query("UPDATE outbox SET status = 'cancelled' WHERE run_id = ? AND status = 'pending'").run(run.run_id)
+      this.db.query('UPDATE runs SET owner = ?, generation = ?, session = ?, worktree = ?, phase = ?, next_step = ?, updated_at = ? WHERE run_id = ?')
+        .run(owner, generation, next.session, next.worktree, next.phase, next.next_step, this.now, run.run_id)
       this.db.query('UPDATE resources SET generation = ? WHERE run_id = ?').run(generation, run.run_id)
       this.db.query('DELETE FROM evidence WHERE run_id = ?').run(run.run_id)
-      if (confirmed) {
+      if (confirmed?.generation === run.generation) {
         const key = `merge:${hash([run.run_id, generation, `confirmed:${confirmed.action_key}`])}`
         this.db.query("INSERT INTO outbox(action_key, run_id, generation, kind, status, payload, result, updated_at) VALUES (?, ?, ?, 'merge', 'sent', ?, ?, ?)")
           .run(key, run.run_id, generation, confirmed.payload, confirmed.result, this.now)
         this.event('confirmed_merge_transfer', { from: confirmed.action_key, to: key, generation }, run.run_id)
       }
-      this.event('handoff', command, run.run_id)
-      const issue = this.issue(run.issue_number)
-      const action = this.queue({ ...run, owner: command.new_owner, generation }, 'resume', 'handoff', {
-        number: issue.number, fingerprint: issue.fingerprint, session: command.session,
+      this.event(command.command, command, run.run_id)
+      const action = this.queue(next, 'resume', command.command, {
+        number: issue.number, fingerprint: issue.fingerprint, session: JSON.parse(next.session),
         revision: issue.revision,
         ...context, marker: `issue-router:${run.run_id}:${generation}`,
+        ...(command.command === 'promote' ? { mode: 'implementation', decision_reference: command.decision_reference } : {}),
       })
-      return { run_id: run.run_id, owner: command.new_owner, generation, action }
+      return { run_id: run.run_id, owner, generation, action }
     }
     if (['dispatch-start', 'dispatch-unknown', 'bind-session', 'ack', 'reconcile'].includes(command.command)) {
       const c = command as Extract<Command, { action_key: string }>
@@ -414,6 +441,9 @@ class Router {
     if (command.command === 'observe-external-merge') {
       ensure(run.pr_number === command.number && run.pr_url === command.url && run.branch === command.branch &&
         run.head === command.head && run.base === command.base, 'version_mismatch', 'External merge must match the original PR, branch, head and base')
+      // Legacy analysis merges that never started cannot be sent or reconciled.
+      // The transaction rolls back cancellation if the receipt fails validation.
+      if (this.context(run).mode === 'analysis') this.cancelPendingMerge(run)
       ensure(!this.db.query("SELECT 1 FROM outbox WHERE run_id = ? AND kind = 'merge' AND status != 'cancelled'").get(run.run_id),
         'merge_inflight', 'Reconcile the existing merge action; an external observation cannot replace it')
       this.fresh(command.observed_at)
@@ -442,8 +472,7 @@ class Router {
       ensure(!inflight, 'merge_inflight', 'Resolve/complete the merge before changing its PR versions')
       if (run.head !== command.head || run.base !== command.base) {
         this.db.query('DELETE FROM evidence WHERE run_id = ?').run(run.run_id)
-        this.db.query("DELETE FROM resources WHERE run_id = ? AND name = 'main-merge'").run(run.run_id)
-        this.db.query("UPDATE outbox SET status = 'cancelled' WHERE run_id = ? AND kind = 'merge' AND status = 'pending'").run(run.run_id)
+        this.cancelPendingMerge(run)
       }
       this.db.query('UPDATE runs SET pr_number = ?, pr_url = ?, head = ?, base = ?, updated_at = ? WHERE run_id = ?')
         .run(command.number, command.url, command.head, command.base, this.now, run.run_id)
@@ -532,6 +561,7 @@ class Router {
     const evidence = Object.fromEntries((this.db.query('SELECT kind, payload FROM evidence WHERE run_id = ?').all(run.run_id) as any[]).map((row) => [row.kind, JSON.parse(row.payload)]))
     for (const kind of ['pr', 'validation', 'review', 'ci', 'protection']) ensure(evidence[kind], 'evidence_missing', `Missing ${kind} evidence`)
     ensure(evidence.pr.state === 'open', 'pr_terminal', 'Only an open PR may acquire a merge action')
+    ensure(this.context(run).mode === 'implementation', 'analysis_only', 'An analysis run requires a recorded implementation decision before merging')
     for (const kind of ['pr', 'validation', 'review', 'ci']) this.versions(run, evidence[kind])
     for (const kind of ['pr', 'ci', 'protection']) this.fresh(evidence[kind].observed_at)
     ensure(evidence.validation.checks.every((check: any) => check.result === 'passed'), 'validation_failed', 'Every selected local check must pass')

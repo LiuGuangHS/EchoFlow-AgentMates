@@ -45,7 +45,7 @@ export const commandSchema = z.discriminatedUnion('command', [
   command('cover', { number, covered_by: number, reference: text }),
   command('claim', {
     number, owner: key, lease_seconds: number.max(86400).default(7200),
-    adopt: adoption.optional(), discovery,
+    mode: z.enum(['analysis', 'implementation']).default('implementation'), adopt: adoption.optional(), discovery,
   }),
   command('reopen', {
     number, owner: key, previous_generation: number, old_executor_stopped: z.literal(true), reference: text,
@@ -69,6 +69,7 @@ export const commandSchema = z.discriminatedUnion('command', [
     ...token, new_owner: key, stopped_reference: text, old_executor_stopped: z.literal(true),
     session, worktree: text,
   }),
+  command('promote', { ...token, decision_reference: text.trim().min(1) }),
   command('record-pr', { ...token, ...versioned, number, url: z.url(), branch: text, state: z.enum(['open', 'closed', 'merged']) }),
   command('observe-external-merge', {
     ...token, ...versioned, number, url: z.url(), branch: text, state: z.literal('merged'),

@@ -50,12 +50,12 @@ describe('issue router persistence upgrade', () => {
     snapshot.close()
     const state = f.call({ command: 'status' })
     expect(state.issues[0]).toMatchObject({ revision: 1, delivered_revision: 0 })
-    expect(state.runs[0]).toMatchObject({ owner: 'legacy-owner', generation: 3 })
+    expect(state.runs[0]).toMatchObject({ owner: 'legacy-owner', generation: 3, mode: 'analysis' })
     expect(state.actions[0].status).toBe('unknown')
     const token = { run_id: 'legacy-run', owner: 'legacy-owner', generation: 3 }
     f.call({ command: 'reconcile', ...token, action_key: 'legacy-action', outcome: 'found', reference: 'fixture://found', session, worktree: '/fixture' })
     const action = f.call({ command: 'consume', ...token }).action
-    expect(JSON.parse(action.payload).revision).toBe(1)
+    expect(JSON.parse(action.payload)).toMatchObject({ revision: 1, mode: 'analysis' })
     expect(action.kind).toBe('resume')
   })
 

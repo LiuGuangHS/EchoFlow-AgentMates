@@ -4,19 +4,23 @@ import { fixture, provenance, head, base, now, session, discovery, mergeSha } fr
 
 const fixtures: ReturnType<typeof fixture>[] = []
 afterEach(() => { for (const f of fixtures.splice(0)) f.cleanup() })
-function owned() {
+function queued() {
   const f = fixture()
   fixtures.push(f)
   f.init()
   f.observe([1])
   f.enqueue(1)
+  return f
+}
+
+function owned() {
+  const f = queued()
   const claimed = f.claim(1)
   f.bind(claimed)
   return { f, claimed }
 }
 
-function externalMerge() {
-  const { f, claimed } = owned()
+function externalMerge({ f, claimed } = owned()) {
   f.evidence(claimed.token, 101)
   f.call({ command: 'observe-main', ...provenance, sha: mergeSha, previous: base, descendant_verified: true })
   const receipt = { command: 'observe-external-merge', ...claimed.token, ...provenance,
@@ -205,6 +209,7 @@ test('completed issue reopening reuses its history in analysis mode and cannot r
   const token = { run_id: reopened.run_id, owner: reopened.owner, generation: reopened.generation }
   expect(token).toMatchObject({ run_id: claimed.token.run_id, generation: 2 })
   expect(JSON.parse(reopened.action.payload).mode).toBe('analysis')
+  expect(() => f.call({ command: 'promote', ...token, decision_reference: 'fixture://decision' })).toThrow('merged')
   f.call({ command: 'dispatch-start', ...token, action_key: reopened.action.action_key, sender: 'sender' })
   f.call({ command: 'ack', ...token, action_key: reopened.action.action_key, sender: 'sender', reference: 'fixture://analysis-request' })
   f.call({ command: 'consume', ...token })
@@ -245,8 +250,68 @@ test('equivalent timestamp encodings cannot replace a failed CI snapshot at the 
   expect(() => f.acquire(claimed.token)).toThrow('All selected CI')
 })
 
+test('initial analysis dispatch cannot acquire a merge even with passing evidence', () => {
+  const f = queued()
+  const claim = { command: 'claim', number: 1, owner: 'owner', discovery }
+  expect(() => f.call({ ...claim, mode: 'other' })).toThrow()
+  const { run, action } = f.call({ ...claim, mode: 'analysis' })
+  const token = { run_id: run.run_id, owner: run.owner, generation: run.generation }
+  expect(run.mode).toBe('analysis')
+  expect(action.kind).toBe('create')
+  expect(action.payload.mode).toBe('analysis')
+  f.bind({ run, action, token })
+  f.evidence(token, 101)
+  expect(() => f.acquire(token)).toThrow('analysis')
+  const state = f.call({ command: 'status' })
+  expect(state.runs[0].mode).toBe('analysis')
+  expect(state.resources).toHaveLength(0)
+  expect(state.actions).toHaveLength(0)
+  const { receipt, complete } = externalMerge({ f, claimed: { run, action, token } })
+  f.call(receipt)
+  expect(() => f.call({ command: 'promote', ...token, decision_reference: 'fixture://late' })).toThrow('merged')
+  expect(f.call(complete)).toEqual({ completed: true })
+})
+
+test('adopted analysis needs a decision, a new generation, delivery and fresh evidence to merge', () => {
+  const f = queued()
+  const pr = { number: 101, url: 'https://example.invalid/pr/101', branch: 'fix/issue-1-fixture' }
+  const { run, action } = f.call({ command: 'claim', number: 1, owner: 'owner', mode: 'analysis',
+    discovery: { ...discovery, sessions: [session], prs: [pr] }, adopt: { session, worktree: '/fixture' } })
+  const token = { run_id: run.run_id, owner: run.owner, generation: run.generation }
+  expect(action.kind).toBe('resume')
+  expect(action.payload).toMatchObject({ mode: 'analysis', original_pr: 101 })
+  const promote = { command: 'promote', ...token, decision_reference: 'fixture://product-decision' }
+  f.call({ command: 'dispatch-start', ...token, action_key: action.action_key, sender: 'sender' })
+  expect(() => f.call(promote)).toThrow('Resolve all external operations')
+  f.call({ command: 'ack', ...token, action_key: action.action_key, sender: 'sender', reference: 'fixture://analysis' })
+  f.evidence(token, pr.number)
+  expect(() => f.call({ command: 'promote', ...token })).toThrow()
+  expect(() => f.call({ ...promote, decision_reference: '  ' })).toThrow()
+  expect(() => f.call({ ...promote, owner: 'wrong-owner' })).toThrow('owner/generation changed')
+  expect(() => f.acquire(token)).toThrow('analysis')
+  const promoted = f.call(promote)
+  const next = { ...token, generation: 2 }
+  expect(promoted).toMatchObject(next)
+  expect(JSON.parse(promoted.action.payload)).toMatchObject({
+    mode: 'implementation', decision_reference: promote.decision_reference, original_pr: 101, session,
+    marker: `issue-router:${run.run_id}:2`,
+  })
+  expect(() => f.call(promote)).toThrow('owner/generation changed')
+  expect(() => f.acquire(next)).toThrow('Resolve all other external actions')
+  f.call({ command: 'observe', scan_id: 'new', cursor_before: 'c1', cursor_after: 'c2', complete: true,
+    candidates: [{ number: 1, title: 'More detail', state: 'open', fingerprint: 'new', updated_at: provenance.observed_at }] })
+  const resume = f.call({ command: 'consume', ...next }).action
+  expect(JSON.parse(resume.payload)).toMatchObject({ mode: 'implementation', decision_reference: promote.decision_reference })
+  f.call({ command: 'dispatch-start', ...next, action_key: resume.action_key, sender: 'sender' })
+  f.call({ command: 'ack', ...next, action_key: resume.action_key, sender: 'sender', reference: 'fixture://decision-delivered' })
+  expect(() => f.acquire(next)).toThrow('Missing pr evidence')
+  f.evidence(next, pr.number)
+  expect(f.acquire(next).resource).toBe('main-merge')
+})
+
 test('reopened analysis mode survives consumption and later owner handoff', () => {
   const { f, claimed } = owned()
+  expect(claimed.action.payload.mode).toBe('implementation')
   f.call({ command: 'retire', ...claimed.token, executor_stopped: true, outcome: 'not_planned', reference: 'fixture://stopped' })
   f.call({ command: 'observe', scan_id: 'new', cursor_before: 'c1', cursor_after: 'c2', complete: true,
     candidates: [{ number: 1, title: 'New material', state: 'open', fingerprint: 'new', updated_at: provenance.observed_at }] })
@@ -260,7 +325,41 @@ test('reopened analysis mode survives consumption and later owner handoff', () =
   const handed = f.call({ command: 'handoff', ...token, new_owner: 'handoff-owner', old_executor_stopped: true,
     stopped_reference: 'fixture://stopped', session, worktree: '/fixture' })
   expect(JSON.parse(handed.action.payload).mode).toBe('analysis')
+  const next = { run_id: handed.run_id, owner: handed.owner, generation: handed.generation }
+  f.call({ command: 'dispatch-start', ...next, action_key: handed.action.action_key, sender: 'sender' })
+  f.call({ command: 'ack', ...next, action_key: handed.action.action_key, sender: 'sender', reference: 'fixture://delivered' })
+  f.evidence(next, 101)
+  expect(() => f.acquire(next)).toThrow('analysis')
 })
+
+for (const started of [false, true]) {
+  test(`legacy analysis merge ${started ? 'can still be reconciled and completed' : 'cannot start sending'}`, () => {
+    const { f, claimed } = owned()
+    f.evidence(claimed.token, 101)
+    const merge = f.acquire(claimed.token).action
+    const send = { ...claimed.token, action_key: merge.action_key, sender: 'sender' }
+    if (started) f.call({ command: 'dispatch-start', ...send })
+    // Older routers could grant a merge even when the generation was analysis-only.
+    const db = new Database(f.layout().database)
+    db.query("UPDATE outbox SET payload = json_set(payload, '$.mode', 'analysis') WHERE kind = 'create'").run()
+    db.close()
+    if (!started) {
+      expect(() => f.call({ command: 'dispatch-start', ...send })).toThrow('analysis')
+      expect(f.call({ command: 'status' }).actions[0].status).toBe('pending')
+      const { receipt, complete } = externalMerge({ f, claimed })
+      f.call(receipt)
+      expect(f.call(complete)).toEqual({ completed: true })
+      return
+    }
+    f.call({ command: 'dispatch-unknown', ...send, reference: 'fixture://lost-response' })
+    expect(() => f.call({ command: 'promote', ...claimed.token, decision_reference: 'fixture://late' })).toThrow('Resolve all external operations')
+    f.call({ command: 'reconcile', ...claimed.token, action_key: merge.action_key, outcome: 'found',
+      reference: 'fixture://merged', merge_sha: mergeSha })
+    expect(() => f.call({ command: 'promote', ...claimed.token, decision_reference: 'fixture://late' })).toThrow('merged')
+    expect(f.call({ command: 'complete', ...claimed.token, merge_sha: mergeSha,
+      main_ci_reference: 'fixture://main-ci', scenario_reference: 'fixture://scenario' }).completed).toBe(true)
+  })
+}
 
 test('confirmed merge evidence transfers during handoff while reopened generations cannot reuse it', () => {
   const { f, claimed } = owned()
