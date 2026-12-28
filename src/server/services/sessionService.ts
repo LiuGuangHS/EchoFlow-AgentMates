@@ -5895,6 +5895,7 @@ export class SessionService {
     if (!info || binding?.driverId !== 'dsh-native' || !binding.nativeSessionId ||
         !info[runtimeTranscriptVersion] || !info[nativeHistory]) throw new NativeHistoryMismatchError()
     const history = info[nativeHistory]
+    if (history.staged === messageUuid) return { messageUuid, state: 'unknown' }
     if (history.last?.messageUuid === messageUuid) return history.last
     if (history.prepared === messageUuid || history.unsent === messageUuid) return { messageUuid, state: 'not_sent' }
     const reader = nativeHistoryReader(binding.nativeSessionId, messageUuid)
@@ -5922,6 +5923,7 @@ export class SessionService {
     sessionId: string,
     owner: Pick<RuntimeSession, 'nativeSessionId' | 'accountFingerprint' | 'modelId'>,
     message: { text: string; uuid: string; content?: Record<string, unknown>[] } |
+      { dispatch: string } |
       { delivery: NativeReceipt; [stoppedBeforeDispatch]?: true } |
       { blocks: RuntimeTranscriptBlock[]; parentUuid?: string; usage?: RuntimeUsage; fileHistory?: FileHistorySnapshot;
         compactBoundary?: { preTokens?: number; contextUsed?: number; contextSize?: number } },
@@ -5942,20 +5944,32 @@ export class SessionService {
       }
       const expectedVersion = native ? version : undefined
       const history = launch[nativeHistory]
+      if ('dispatch' in message) {
+        if (!native || !expectedVersion || !current || !history?.staged || history.staged !== message.dispatch ||
+            launch.runtimeTail?.uuid !== message.dispatch) throw new NativeHistoryMismatchError()
+        await this.appendJsonlEntry(launch.filePath, {
+          type: 'native-dispatch', schemaVersion: 1, nativeSessionId: binding.nativeSessionId,
+          messageUuid: message.dispatch, timestamp: new Date().toISOString(),
+        }, undefined, current, expectedVersion)
+        return
+      }
+      if (history?.staged && !('delivery' in message && message.delivery.state === 'not_sent' &&
+          message.delivery.messageUuid === history.staged)) throw new NativeHistoryMismatchError()
       if ('delivery' in message) {
         if (!native || !history || !expectedVersion) throw new NativeHistoryMismatchError()
-        const { messageUuid, state } = message.delivery
+        const { messageUuid, state, requiresDispatch } = message.delivery
+        if (requiresDispatch && state !== 'prepared') throw new NativeHistoryMismatchError()
         if (state === 'prepared') {
           if ((history.tracked && history.last && !terminalDelivery(history.last.state)) ||
               await this.getNativeDelivery(sessionId, messageUuid)) throw new NativeHistoryMismatchError()
         } else {
           if (history.unsent || (state === 'not_sent' && (!message[stoppedBeforeDispatch] || !current ||
-              !history.tracked || launch.runtimeTail?.uuid !== messageUuid))) throw new NativeHistoryMismatchError()
-          validateReceipt(history.last, { messageUuid, state })
+              (!history.tracked && !history.staged) || launch.runtimeTail?.uuid !== messageUuid))) throw new NativeHistoryMismatchError()
+          if (!history.staged) validateReceipt(history.last, { messageUuid, state })
         }
         await this.appendJsonlEntry(launch.filePath, {
           type: 'native-delivery', schemaVersion: 1, nativeSessionId: binding.nativeSessionId,
-          messageUuid, state, timestamp: new Date().toISOString(),
+          messageUuid, state, requiresDispatch, timestamp: new Date().toISOString(),
         }, undefined, current, expectedVersion)
         return
       }
@@ -6129,8 +6143,22 @@ export class SessionService {
         }
         if (expectedRuntime.executionBinding?.nativeSessionId && !expectedRuntime.currentOwner) {
           const recovery = expectedRuntime.nativeOwner?.nativeRecovery
-          if (!native || !recovery || !version) return
-          const last = storedInfo[nativeHistory]?.last
+          if (!native || !version) return
+          const history = storedInfo[nativeHistory]
+          if (!history) throw new NativeHistoryMismatchError()
+          const { last, staged } = history
+          if (staged) {
+            // The original worker has verified the prefix. A guarded input without
+            // its dispatch record could not have been passed to host.send.
+            if (storedInfo.runtimeTail?.uuid !== staged || last?.messageUuid !== recovery?.messageUuid ||
+                last?.state !== recovery?.outcome || recovery?.missingText) throw new NativeHistoryMismatchError()
+            await this.appendJsonlEntry(storedInfo.filePath, {
+              type: 'native-delivery', schemaVersion: 1, nativeSessionId: requested.nativeSessionId,
+              messageUuid: staged, state: 'not_sent', timestamp: new Date().toISOString(),
+            }, undefined, expectedRuntime.openingCurrent, version)
+            return
+          }
+          if (!recovery) return
           const { messageUuid, outcome, missingText } = recovery
           if (!last || last.messageUuid !== messageUuid || (missingText && outcome !== 'completed')) {
             throw new NativeHistoryMismatchError()

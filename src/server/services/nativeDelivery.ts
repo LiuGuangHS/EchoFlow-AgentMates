@@ -15,11 +15,12 @@ const receipt = z.object({
   nativeSessionId: z.string(),
   messageUuid: z.string().min(1).max(512),
   state: z.enum(['prepared', 'not_sent', 'accepted', 'consumed', 'completed', 'cancelled', 'error']),
+  requiresDispatch: z.literal(true).optional(),
   recovered: z.boolean().optional(),
 })
 
 type StoredReceipt = Pick<z.infer<typeof receipt>, 'messageUuid' | 'state' | 'recovered'>
-export type NativeReceipt = Omit<StoredReceipt, 'recovered'>
+export type NativeReceipt = Omit<StoredReceipt, 'recovered'> & { requiresDispatch?: true }
 
 export function terminalDelivery(state: NativeDelivery['state'] | 'prepared') {
   return state === 'completed' || state === 'cancelled' || state === 'error' || state === 'not_sent'
@@ -52,14 +53,17 @@ export function nativeHistoryReader(nativeSessionId: string, lookup?: string) {
   let tail: string | null = null
   let last: NativeDelivery | undefined
   let prepared: string | undefined
+  let requiresDispatch = false
   let tracked = false
   let found: NativeDelivery | undefined
   let pending: { messageUuid: string; text: string; tracked: boolean } | undefined
   let unsent: string | undefined
 
-  // Defer one input until its next record. EOF is uncertain and must include it.
+  // Only new reservations promise a synced dispatch record before host.send.
+  // Legacy user-only tails must still participate in the worker checkpoint.
   function includeInput() {
     if (!pending) return
+    if (requiresDispatch) throw new NativeHistoryMismatchError()
     const { messageUuid, text } = pending
     tracked = pending.tracked
     pending = undefined
@@ -71,12 +75,22 @@ export function nativeHistoryReader(nativeSessionId: string, lookup?: string) {
   }
 
   function consume(entry: Record<string, unknown>) {
+    if (entry.type === 'native-dispatch') {
+      if (!requiresDispatch || !pending || entry.schemaVersion !== 1 ||
+          entry.nativeSessionId !== nativeSessionId || pending.messageUuid !== entry.messageUuid) {
+        throw new NativeHistoryMismatchError()
+      }
+      requiresDispatch = false
+      return
+    }
     if (entry.type === 'native-delivery') {
       const parsed = receipt.safeParse(entry)
       if (!parsed.success || parsed.data.nativeSessionId !== nativeSessionId) throw new NativeHistoryMismatchError()
       const { messageUuid, state, recovered } = parsed.data
+      if (state !== 'prepared' && parsed.data.requiresDispatch) throw new NativeHistoryMismatchError()
       if (state === 'not_sent') {
         if (!pending?.tracked || pending.messageUuid !== messageUuid || recovered) throw new NativeHistoryMismatchError()
+        requiresDispatch = false
         pending = undefined
         unsent = messageUuid
         if (lookup === messageUuid) found = { messageUuid, state }
@@ -87,6 +101,7 @@ export function nativeHistoryReader(nativeSessionId: string, lookup?: string) {
         if (recovered || prepared === messageUuid || unsent === messageUuid || last?.messageUuid === messageUuid ||
             (tracked && last && !terminalDelivery(last.state))) throw new NativeHistoryMismatchError()
         prepared = messageUuid
+        requiresDispatch = !!parsed.data.requiresDispatch
         if (lookup === messageUuid) found = { messageUuid, state: 'not_sent' }
         return
       }
@@ -124,10 +139,12 @@ export function nativeHistoryReader(nativeSessionId: string, lookup?: string) {
   }
 
   function finish() {
-    includeInput()
+    const staged = requiresDispatch ? pending?.messageUuid : undefined
+    if (!staged) includeInput()
+    else if (lookup === staged) found = { messageUuid: staged, state: 'unknown' }
     const checkpoint: NativeCheckpoint = { inputsHash: inputs.digest('hex') }
     if (last) checkpoint.last = { messageUuid: last.messageUuid, replyLength, replyHash: reply.digest('hex') }
-    return { checkpoint, last, prepared, tracked, found, unsent }
+    return { checkpoint, last, prepared, staged, tracked, found, unsent }
   }
   return { consume, finish }
 }

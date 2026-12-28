@@ -441,6 +441,54 @@ describe('native main chat', () => {
     }
   })
 
+  it.each(['empty', 'new draft', 'other id', 'truncated', 'changed connection'])(
+    'checks a cold native delivery by ID and restores only its confirmed unsent text (%s)', async scenario => {
+      const messageUuid = crypto.randomUUID()
+      const resume = { type: 'native_agent_session', state: 'resume', ...selection, pendingMessageUuid: messageUuid } as const
+      receive(resume)
+      receive(resume)
+      expect(sendMock.mock.calls).toEqual([[id, { type: 'get_native_delivery', messageUuid }]])
+      receive({ type: 'native_delivery', messageUuid, state: 'unknown' })
+      expect(session().composerDraft).toBeNull()
+      chat().openNativeAgent(id)
+      expect(sendMock.mock.lastCall).toEqual([id, { type: 'open_native_agent' }])
+      receive({ type: 'native_agent_session', state: 'active', ...selection })
+      expect(sendMock.mock.lastCall).toEqual([id, { type: 'get_native_delivery', messageUuid }])
+      const history = vi.mocked(sessionsApi.getHistoryPage).mockClear().mockResolvedValueOnce({
+        messages: [{ type: 'user', id: scenario === 'other id' ? 'other' : messageUuid, content: 'original text', timestamp: '' }],
+        page: {
+          nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'v1', scannedBytes: 100,
+          omittedOversizedEntries: 0, contentTruncated: scenario === 'truncated',
+        },
+      })
+      const recovered = { type: 'native_delivery', messageUuid, state: 'not_sent' } as const
+      receive(recovered)
+      receive(recovered)
+      if (scenario === 'new draft') chat().setComposerDraft(id, { input: 'new draft', attachments: [] })
+      if (scenario === 'changed connection') endConnection()
+      await vi.waitFor(() => expect(session().nativeDelivery?.state).toBe(scenario === 'changed connection' ? undefined : 'not_sent'))
+      expect(history).toHaveBeenCalledTimes(1)
+      const expected = scenario === 'empty' ? 'original text' : scenario === 'new draft' ? 'new draft' : undefined
+      expect(session().composerDraft?.input).toBe(expected)
+      expect(sendMock.mock.calls.map(call => call[1].type)).toEqual(['get_native_delivery', 'open_native_agent', 'get_native_delivery'])
+      history.mockClear()
+    },
+  )
+
+  it('keeps a cold accepted input out of the composer after a late unknown or not_sent', () => {
+    const messageUuid = crypto.randomUUID()
+    const history = vi.mocked(sessionsApi.getHistoryPage).mockClear()
+    receive({ type: 'native_agent_session', state: 'resume', ...selection, pendingMessageUuid: messageUuid })
+    receive({ type: 'native_delivery', messageUuid, state: 'accepted' })
+    receive({ type: 'native_delivery', messageUuid, state: 'unknown' })
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    receive({ type: 'native_delivery', messageUuid, state: 'not_sent' })
+    expect(session().nativeDelivery?.state).toBe('unknown')
+    expect(session().composerDraft).toBeNull()
+    expect(history).not.toHaveBeenCalled()
+    expect(sendMock.mock.calls.every(call => call[1].type === 'get_native_delivery')).toBe(true)
+  })
+
   it('keeps newer drafts, assigns a fresh id and rejects stale receipts and duplicate replays', () => {
     receive({ type: 'native_agent_session', state: 'active', ...selection })
     chat().sendMessage(id, 'same')

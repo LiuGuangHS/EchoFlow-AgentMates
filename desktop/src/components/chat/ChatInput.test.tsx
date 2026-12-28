@@ -35,6 +35,7 @@ const mocks = vi.hoisted(() => ({
   discardPlaceholder: vi.fn(),
   list: vi.fn(),
   getMessages: vi.fn(),
+  getHistoryPage: vi.fn(),
   getGitInfo: vi.fn(),
   getSlashCommands: vi.fn(),
   listAgents: vi.fn(),
@@ -73,6 +74,7 @@ vi.mock('../../api/sessions', () => ({
     discardPlaceholder: mocks.discardPlaceholder,
     list: mocks.list,
     getMessages: mocks.getMessages,
+    getHistoryPage: mocks.getHistoryPage,
     getGitInfo: mocks.getGitInfo,
     getSlashCommands: mocks.getSlashCommands,
     getRepositoryContext: mocks.getRepositoryContext,
@@ -1290,6 +1292,26 @@ describe('ChatInput file mentions', () => {
       receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
       expect(getComposerText()).toBe(next || 'original  ')
     }
+  })
+
+  it.each(['', 'new text'])('keeps the mounted editor safe during native history recovery (%s)', async next => {
+    installElectronFileHost()
+    const messageUuid = crypto.randomUUID()
+    const receive = (frame: ServerMessage) => act(() => useChatStore.getState().handleServerMessage(sessionId, frame))
+    render(<ChatInput compact />)
+    receive({ type: 'native_agent_session', state: 'resume', pendingMessageUuid: messageUuid })
+    expect(screen.getByText(t('settings.runtime.native.unknown'))).toBeVisible()
+    expect(getComposerText()).toBe('')
+    act(() => useChatStore.getState().openNativeAgent(sessionId))
+    receive({ type: 'native_agent_session', state: 'active' })
+    let finish!: (page: unknown) => void
+    mocks.getHistoryPage.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    receive({ type: 'native_delivery', messageUuid, state: 'not_sent' })
+    if (next) setComposerText(next)
+    await act(async () => { finish({ messages: [{ type: 'user', id: messageUuid, content: 'saved' }] }) })
+    expect(screen.getByText(t('settings.runtime.native.not_sent'))).toBeVisible()
+    await waitFor(() => expect(getComposerText()).toBe(next || 'saved'))
+    expect(mocks.wsSend.mock.calls.map(call => call[1].type)).toEqual(['get_native_delivery', 'open_native_agent', 'get_native_delivery'])
   })
 
   it('restores a late native refusal in its own tab only', () => {

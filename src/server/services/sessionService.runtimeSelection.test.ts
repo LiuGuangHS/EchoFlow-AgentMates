@@ -187,6 +187,69 @@ test('only a stopped, reserved input can be excluded from cold recovery, without
   }, () => true)).rejects.toThrow()
 })
 
+test('cold recovery excludes only a guarded input before its dispatch and verifies the preceding worker turn', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const previous = crypto.randomUUID()
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid: previous, state: 'prepared' } })
+  await service.appendRuntimeMessage(id, owner, { text: 'first', uuid: previous })
+  for (const state of ['accepted', 'consumed', 'completed'] as const) {
+    await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid: previous, state } })
+  }
+  const checkpoint = (await service.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint
+  const messageUuid = crypto.randomUUID()
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'prepared', requiresDispatch: true } })
+  await service.appendNativeInput(id, owner, { text: 'second', uuid: messageUuid }, () => 'writing')
+  const original = await readFile(file, 'utf8')
+  const cold = new SessionService()
+  const resume = { ...input, nativeSessionId: owner.nativeSessionId }
+  expect((await cold.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint).toEqual(checkpoint)
+  expect((await cold.getNativeDelivery(id, messageUuid))?.state).toBe('unknown')
+  await expect(prepareRuntimeBinding(cold, installation, resume, account)).rejects.toThrow()
+  const request = { ...resume, nativeCheckpoint: checkpoint }
+  await expect(prepareRuntimeBinding(cold, installation, request, 'b'.repeat(64))).rejects.toThrow()
+  const recover = await prepareRuntimeBinding(cold, installation, request, account)
+  const nativeRecovery = { messageUuid: previous, outcome: 'completed' as const, missingText: '' }
+  await expect(recover!({ ...owner, nativeRecovery: { ...nativeRecovery, messageUuid } })).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, { dispatch: previous }, () => true)).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'accepted' } })).rejects.toThrow()
+  expect(await readFile(file, 'utf8')).toBe(original)
+  await recover!({ ...owner, nativeRecovery })
+  const restart = new SessionService()
+  expect((await restart.getNativeDelivery(id, messageUuid))?.state).toBe('not_sent')
+  expect((await restart.getNativeDelivery(id, previous))?.state).toBe('completed')
+  expect((await restart.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint).toEqual(checkpoint)
+  expect((await readFile(file, 'utf8')).startsWith(original)).toBe(true)
+})
+
+test('dispatch during recovery or an unreadable dispatch marker cannot certify a non-write', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const messageUuid = crypto.randomUUID()
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'prepared', requiresDispatch: true } })
+  await service.appendNativeInput(id, owner, { text: 'ambiguous', uuid: messageUuid }, () => 'writing')
+  const staged = await readFile(file, 'utf8')
+  const nativeCheckpoint = (await service.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint
+  const resume = { ...input, nativeSessionId: owner.nativeSessionId, nativeCheckpoint }
+  const stale = await prepareRuntimeBinding(service, installation, resume, account)
+  await service.appendRuntimeMessage(id, owner, { dispatch: messageUuid }, () => true)
+  const dispatched = await readFile(file, 'utf8')
+  await expect(stale!({ ...owner })).rejects.toThrow()
+  expect((await service.getNativeDelivery(id, messageUuid))?.state).toBe('unknown')
+  expect(await readFile(file, 'utf8')).toBe(dispatched)
+  const marker = JSON.parse(dispatched.slice(staged.length))
+  for (const suffix of ['{"type":', ...[{ schemaVersion: 2 }, { nativeSessionId: 'other' }, { messageUuid: 'other' }]
+    .map(patch => JSON.stringify({ ...marker, ...patch }) + '\n')]) {
+    await writeFile(file, staged + suffix)
+    const cold = new SessionService()
+    await expect(cold.getNativeDelivery(id, messageUuid)).rejects.toThrow()
+    await expect(prepareRuntimeBinding(cold, installation, resume, account)).rejects.toThrow()
+    expect(await readFile(file, 'utf8')).toBe(staged + suffix)
+  }
+})
+
 test('a delayed pre-send Stop cannot write across clear and rebind even with the same UUID', async () => {
   const { id, cwd, file, installation, input, owner } = await nativeFixture()
   const commit = await prepareRuntimeBinding(service, installation, input, account)

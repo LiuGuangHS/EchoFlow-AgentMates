@@ -275,8 +275,9 @@ export async function prepareRuntimeBinding(
     throw ApiError.conflict('Session binding does not match this runtime request')
   }
   if (native) {
-    if ('nativeSessionId' in request && (request.nativeCheckpoint || info[nativeHistory]?.tracked) &&
-        !isDeepStrictEqual(request.nativeCheckpoint, info[nativeHistory]?.checkpoint)) {
+    const history = info[nativeHistory]
+    if ('nativeSessionId' in request && (request.nativeCheckpoint || history?.tracked || history?.staged) &&
+        !isDeepStrictEqual(request.nativeCheckpoint, history?.checkpoint)) {
       throw new NativeHistoryMismatchError()
     }
     if (!info[runtimeTranscriptVersion] || !sessions.shouldPersistSession() || isSideChatId(sessionId) ||

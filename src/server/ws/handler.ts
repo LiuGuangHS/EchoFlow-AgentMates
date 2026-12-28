@@ -10,7 +10,7 @@ import { cancelRuntimeSuggestion, suggestRuntimePrompt } from '../services/runti
 
 import { antigravityInstallation } from '../services/antigravityLifecycle.js'
 import { startNativeAgent } from '../services/nativeAgentRuntime.js'
-import { nativeHistory, terminalDelivery, type NativeDelivery } from '../services/nativeDelivery.js'
+import { nativeHistory, runtimeTranscriptVersion, terminalDelivery, type NativeDelivery } from '../services/nativeDelivery.js'
 import { nativeMessageBytes } from '../runtime/dshNativeDriver.js'
 
 import { startRuntimeFileHistory } from '../services/runtimeFileHistory.js'
@@ -1628,17 +1628,24 @@ async function runBoundRuntimeTurn(
       if (bridgeChanged) return
       turn.nativeDispatch = 'writing'
       await sessionService.appendRuntimeMessage(sessionId, owner, {
-        delivery: { messageUuid: uuid, state: 'prepared' },
+        delivery: { messageUuid: uuid, state: 'prepared', requiresDispatch: true },
       }, canSubmit)
       if (!canSubmit()) return
-      const markUnsent = await sessionService.appendNativeInput(sessionId, owner, { text: historyText, uuid }, () => {
+      const phase = () => {
         if (!ownsTurn() || sessionClearInProgress.has(sessionId) || !isCurrentRuntime(host, sessionId, owner)) return
         if (turn.nativeDispatch === 'started' || (turn.cancelled && turn.nativeDispatch !== 'stopped')) return
         return turn.nativeDispatch
-      })
+      }
+      const markUnsent = await sessionService.appendNativeInput(sessionId, owner, { text: historyText, uuid }, phase)
       inputRecorded = true
       // Keep ownership through the unsent receipt, then retire the stale route.
       bridgeChanged = owner.isNativeBridgeCurrent?.() === false
+      if (!bridgeChanged && canSubmit()) {
+        // A durable intent makes every subsequent interruption ambiguous,
+        // including an exception thrown synchronously by host.send.
+        await sessionService.appendRuntimeMessage(sessionId, owner, { dispatch: uuid }, () => phase() !== undefined)
+        bridgeChanged = owner.isNativeBridgeCurrent?.() === false
+      }
       if (bridgeChanged && canSubmit()) turn.nativeDispatch = 'stopped'
       if (turn.cancelled || bridgeChanged) {
         await markUnsent()
@@ -2959,8 +2966,12 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
     if (nativeExit && (binding?.driverId !== 'dsh-native' || ws.data.runtimeHost?.hasSession(sessionId) ||
         sessionClearInProgress.has(sessionId) || ws.data.nativeSelectionFailed)) return
     if (binding?.driverId === 'dsh-native') {
+      const active = ws.data.runtimeHost?.hasSession(sessionId)
+      const history = launchInfo?.[runtimeTranscriptVersion] ? launchInfo[nativeHistory] : undefined
+      const pending = history?.staged ?? (history?.last && !terminalDelivery(history.last.state) ? history.last.messageUuid : undefined)
       sendMessage(ws, {
-        type: 'native_agent_session', state: ws.data.runtimeHost?.hasSession(sessionId) ? 'active' : 'resume',
+        type: 'native_agent_session', state: active ? 'active' : 'resume',
+        ...(!active && ws.data.nativeAgentNode && validNativeUuid(pending) && { pendingMessageUuid: pending }),
         providerId: binding.providerId, modelId: binding.modelId, workDir: binding.cwd,
       })
       return

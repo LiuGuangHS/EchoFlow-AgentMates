@@ -255,6 +255,76 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     second.send({ type: 'get_native_delivery', messageUuid: unsent })
     expect(await second.waitFor('native_delivery')).toMatchObject({ messageUuid: unsent, state: 'not_sent' })
     expect(mock.requests).toHaveLength(0)
+
+    // Lose the writer after the user row was synced, before the worker could be called.
+    const brokenSession = (await sessionService.createSession(sandbox.home)).sessionId
+    const sender = client(server.port, brokenSession)
+    clients.push(sender)
+    await sender.waitFor('native_agent_session', 'available')
+    sender.send({ type: 'open_native_agent', providerId, modelId })
+    await sender.waitFor('native_agent_session', 'active')
+    const originalLaunch = (await sessionService.getSessionLaunchInfo(brokenSession))!
+    const originalId = crypto.randomUUID()
+    const stopId = crypto.randomUUID()
+    const dispatching = Promise.withResolvers<void>()
+    const releaseDispatch = Promise.withResolvers<void>()
+    const record = spyOn(sessionService, 'appendRuntimeMessage').mockImplementation(async (...args) => {
+      if ('dispatch' in args[2] && args[2].dispatch === stopId) {
+        dispatching.resolve()
+        await releaseDispatch.promise
+      }
+      const result = await append(...args)
+      if ('text' in args[2] && args[2].uuid === originalId) throw new Error('fixture: lost writer after input sync')
+      return result
+    })
+    const submit = spyOn(host, 'send')
+    try {
+      sender.send({ type: 'user_message', content: 'recover this draft', nativeMessageUuid: originalId })
+      await sender.waitFor('status', 'idle')
+      await sender.waitFor('native_agent_session', 'resume')
+      sender.close()
+      await sender.closed
+      const before = readFileSync(originalLaunch.filePath, 'utf8')
+      expect(JSON.parse(before.trimEnd().split('\n').at(-1)!)).toMatchObject({ type: 'user', uuid: originalId })
+      const reopened = client(server.port, brokenSession)
+      clients.push(reopened)
+      const resumeFrame = await reopened.waitFor('native_agent_session', 'resume')
+      reopened.send({ type: 'get_native_delivery', messageUuid: originalId })
+      expect(await reopened.waitFor('native_delivery')).toMatchObject({ messageUuid: originalId, state: 'unknown' })
+      reopened.send({ type: 'open_native_agent' })
+      expect(await reopened.waitFor('native_agent_session')).toMatchObject({ state: 'active', providerId, modelId })
+      expect(resumeFrame).toMatchObject({ pendingMessageUuid: originalId })
+      reopened.send({ type: 'get_native_delivery', messageUuid: originalId })
+      expect(await reopened.waitFor('native_delivery')).toMatchObject({ messageUuid: originalId, state: 'not_sent' })
+      const restored = readFileSync(originalLaunch.filePath, 'utf8')
+      expect(restored.startsWith(before)).toBe(true)
+      expect(JSON.parse(restored.slice(before.length))).toMatchObject({ type: 'native-delivery', messageUuid: originalId, state: 'not_sent' })
+      expect((await sessionService.getSessionLaunchInfo(brokenSession))?.executionBinding).toEqual(originalLaunch.executionBinding)
+      expect((await sessionService.getSessionHistoryPage(brokenSession)).messages).toMatchObject([
+        { id: originalId, type: 'user', content: 'recover this draft' },
+      ])
+      reopened.send({ type: 'user_message', content: 'recover this draft', nativeMessageUuid: originalId })
+      expect(await reopened.waitFor('native_delivery')).toMatchObject({ messageUuid: originalId, state: 'not_sent' })
+      expect(readFileSync(originalLaunch.filePath, 'utf8')).toBe(restored)
+      // Stop can arrive while the durable dispatch record is waiting for the writer.
+      reopened.send({ type: 'user_message', content: 'stop during dispatch', nativeMessageUuid: stopId })
+      await dispatching.promise
+      reopened.stop()
+      reopened.send({ type: 'ping' })
+      await reopened.waitFor('pong')
+      releaseDispatch.resolve()
+      await reopened.waitFor('status', 'idle')
+      expect(await reopened.waitFor('native_delivery')).toMatchObject({ messageUuid: stopId, state: 'not_sent' })
+      expect((await sessionService.getNativeDelivery(brokenSession, originalId))?.state).toBe('not_sent')
+      expect(submit).not.toHaveBeenCalled()
+      expect(mock.requests).toHaveLength(0)
+      reopened.close()
+      await host.closeSession(brokenSession, true)
+    } finally {
+      releaseDispatch.resolve()
+      record.mockRestore()
+      submit.mockRestore()
+    }
     const firstId = crypto.randomUUID()
     const firstUuid = await first.chat('first turn', firstId)
     expect(firstUuid).toBe(firstId)
@@ -419,6 +489,11 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
       ])
       resumed.send({ type: 'get_native_delivery', messageUuid: thrownId })
       expect(await resumed.waitFor('native_delivery')).toMatchObject({ messageUuid: thrownId, state: 'unknown' })
+      const ambiguous = readFileSync(info.filePath, 'utf8')
+      resumed.send({ type: 'open_native_agent' })
+      expect(await resumed.waitFor('native_agent_session')).toMatchObject({ state: 'failed', reason: 'history' })
+      expect(resumed.frames.some(frame => frame.type === 'native_delivery' && frame.state === 'not_sent')).toBe(false)
+      expect(readFileSync(info.filePath, 'utf8')).toBe(ambiguous)
       expect(throwingSend).toHaveBeenCalledTimes(1)
       expect(mock.requests).toHaveLength(3)
     } finally {
@@ -568,6 +643,33 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     const longRows = readFileSync(launch!.filePath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
     expect(longRows.filter(row => row.type === 'assistant').map(row => row.message.content[0].text).join('')).toBe(longReply)
     expect(longMock.requests).toHaveLength(1)
+
+    // The real worker accepted this input, but its first acknowledgement never reached the transcript.
+    const lostId = crypto.randomUUID()
+    let accepted = false
+    const lost = spyOn(sessionService, 'appendRuntimeMessage').mockImplementation(async (...args) => {
+      if ('delivery' in args[2] && args[2].delivery.messageUuid === lostId && args[2].delivery.state === 'accepted') {
+        accepted = true
+        throw new Error('fixture: lost acceptance')
+      }
+      return append(...args)
+    })
+    const send = spyOn(server.runtimeHost, 'send')
+    try {
+      running.send({ type: 'user_message', content: 'lost acknowledgement', nativeMessageUuid: lostId })
+      await running.waitFor('status', 'idle')
+      expect(accepted).toBe(true)
+      expect(await running.waitFor('native_agent_session', 'resume')).toMatchObject({ pendingMessageUuid: lostId })
+      const original = readFileSync(launch!.filePath, 'utf8')
+      expect(JSON.parse(original.trimEnd().split('\n').at(-1)!)).toMatchObject({ type: 'native-dispatch', messageUuid: lostId })
+      running.send({ type: 'get_native_delivery', messageUuid: lostId })
+      expect(await running.waitFor('native_delivery')).toMatchObject({ messageUuid: lostId, state: 'unknown' })
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(readFileSync(launch!.filePath, 'utf8')).toBe(original)
+    } finally {
+      send.mockRestore()
+      lost.mockRestore()
+    }
   } finally {
     for (const connection of clients) connection.close()
   }

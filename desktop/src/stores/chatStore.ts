@@ -143,6 +143,7 @@ type NativeDelivery = {
   messageUuid: string
   state: Extract<ServerMessage, { type: 'native_delivery' }>['state'] | 'pending'
   draft?: string
+  fromHistory?: boolean
   queried?: boolean
   recovered?: boolean
 }
@@ -3433,7 +3434,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     stopDeliveryCheck(sessionId)
     const session = get().sessions[sessionId]
     const delivery = session?.nativeDelivery
-    if (!delivery || !awaitingDelivery(delivery) || session.connectionState !== 'connected' || !usesNativeAgent(session)) return
+    if (!delivery || delivery.recovered || !awaitingDelivery(delivery) || session.connectionState !== 'connected' || !usesNativeAgent(session)) return
     const { messageUuid } = delivery
     set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({
       nativeDelivery: { ...delivery, queried: true, state: delivery.state === 'pending' ? 'unknown' : delivery.state },
@@ -5827,14 +5828,36 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const delivery = session?.nativeDelivery
         if (!session || !usesNativeAgent(session) || !msg.messageUuid) break
         const { messageUuid, state } = msg
-        if (delivery && delivery.messageUuid !== messageUuid) break
+        if (delivery && (delivery.messageUuid !== messageUuid || delivery.recovered)) break
         // On cold resume the server can repair history from a previous window.
         if (!delivery || !awaitingDelivery(delivery)) {
-          if (msg.recovered && !delivery?.recovered && session.chatState === 'idle' &&
+          if (msg.recovered && session.chatState === 'idle' &&
               session.nativeAgent?.state === 'active' && (!delivery || delivery.state === state)) {
             update(() => ({ nativeDelivery: { messageUuid, state, recovered: true } }))
             reconcileCompletedTranscriptHistory(get, sessionId, true)
           }
+          break
+        }
+        if (state === 'not_sent' && delivery.fromHistory &&
+            session.nativeAgent?.state === 'active' && session.chatState === 'idle') {
+          // Read the exact saved input only after the original runtime verified non-dispatch.
+          stopDeliveryCheck(sessionId)
+          const signal = connectionSignal()
+          const restoring = { ...delivery, recovered: true }
+          update(() => ({ nativeDelivery: restoring }))
+          void sessionsApi.getHistoryPage(sessionId, undefined, { signal }).catch(() => undefined).then(page => {
+            const current = get().sessions[sessionId]
+            if (signal.aborted || current?.nativeDelivery !== restoring) return
+            const row = page?.messages.at(-1)
+            const restore = current.nativeAgent?.state === 'active' && current.chatState === 'idle' &&
+              !current.composerDraft && !current.composerPrefill && !page?.page?.contentTruncated &&
+              !page?.page?.omittedOversizedEntries && row?.type === 'user' && row.id === messageUuid &&
+              !row.sessionReferences && !row.collaboration && !row.scheduledTask && typeof row.content === 'string' && row.content
+            update(() => ({
+              nativeDelivery: { messageUuid, state, recovered: true },
+              ...(restore && { composerDraft: { input: restore, attachments: [] } }),
+            }))
+          })
           break
         }
         // A later unknown outcome can follow consumption, but cannot undo it.
@@ -5842,7 +5865,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         if (state === 'accepted' && delivery.state === 'consumed') break
         stopDeliveryCheck(sessionId)
         if (state === 'unknown' || state === 'accepted' || state === 'consumed') {
-          update(() => ({ nativeDelivery: { ...delivery, state, draft: state === 'unknown' ? delivery.draft : undefined } }))
+          update(() => ({ nativeDelivery: {
+            ...delivery, state, ...(state !== 'unknown' && { draft: undefined, fromHistory: undefined }),
+          } }))
           if (!delivery.queried || (state !== delivery.state && state !== 'unknown')) {
             scheduleDeliveryCheck(sessionId, messageUuid, state === 'unknown' ? 5000 : 30000)
           }
@@ -5886,7 +5911,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           break
         }
         const bound = msg.state === 'active' || msg.state === 'resume'
+        const pending = msg.state === 'resume' && isDesktopRuntime() && !current.nativeDelivery && msg.pendingMessageUuid
         update(() => ({
+          ...(pending && { nativeDelivery: { messageUuid: pending, state: 'unknown' as const, fromHistory: true } }),
           nativeAgent: {
             state: msg.state, providerId: msg.providerId ?? previous?.providerId, modelId: msg.modelId ?? previous?.modelId,
             reason: msg.reason, repositoryLaunch: msg.repositoryLaunch ?? previous?.repositoryLaunch,
@@ -5895,6 +5922,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           ...(bound && { repositoryLaunchDraft: null, antigravity: undefined, runtimeSnapshot: undefined }),
         }))
         if (bound && msg.workDir) useSessionStore.getState().updateSessionWorkDir(sessionId, msg.workDir)
+        // Opening the original worker may have settled a previously unknown input.
+        if (pending || (msg.state === 'active' && previous?.state !== 'active' && current.nativeDelivery?.state === 'unknown')) {
+          queryDelivery(sessionId)
+        }
         break
       }
 
