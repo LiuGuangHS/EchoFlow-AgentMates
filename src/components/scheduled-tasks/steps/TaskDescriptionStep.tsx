@@ -1,6 +1,7 @@
 import React, { type ReactNode, useState } from 'react'
 import { Box, Text } from '../../../ink.js'
-import { useKeybinding } from '../../../hooks/useKeybinding.js'
+import { useTerminalSize } from '../../../hooks/useTerminalSize.js'
+import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import TextInput from '../../TextInput.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
 import { useWizard } from '../../wizard/useWizard.js'
@@ -10,12 +11,14 @@ export function TaskDescriptionStep(): ReactNode {
   const { goNext, goBack, updateWizardData, wizardData } =
     useWizard<ScheduledTaskWizardData>()
   const [value, setValue] = useState(wizardData.description ?? '')
+  const [cursorOffset, setCursorOffset] = useState<number>(value.length)
+  const { columns } = useTerminalSize()
   const [error, setError] = useState<string | null>(null)
 
   useKeybinding('confirm:no', goBack, { context: 'Settings' })
 
-  const handleSubmit = () => {
-    const trimmed = value.trim()
+  const handleSubmit = (input: string) => {
+    const trimmed = input.trim()
     if (!trimmed) {
       setError('Description is required')
       return
@@ -35,6 +38,11 @@ export function TaskDescriptionStep(): ReactNode {
         </Box>
         <TextInput
           value={value}
+          columns={Math.max(2, columns - 4)}
+          cursorOffset={cursorOffset}
+          onChangeCursorOffset={setCursorOffset}
+          focus
+          showCursor
           onChange={setValue}
           onSubmit={handleSubmit}
           placeholder="e.g. Review yesterday's commits and flag anything concerning"

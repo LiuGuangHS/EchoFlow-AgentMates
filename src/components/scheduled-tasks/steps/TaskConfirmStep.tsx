@@ -1,6 +1,6 @@
 import React, { type ReactNode } from 'react'
 import { Box, Text } from '../../../ink.js'
-import { useKeybinding } from '../../../hooks/useKeybinding.js'
+import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import { cronToHuman } from '../../../utils/cron.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
 import { useWizard } from '../../wizard/useWizard.js'
@@ -11,6 +11,7 @@ export function TaskConfirmStep(): ReactNode {
     useWizard<ScheduledTaskWizardData>()
 
   useKeybinding('confirm:no', goBack, { context: 'Settings' })
+  useKeybinding('settings:close', goNext, { context: 'Settings' })
 
   const schedule = wizardData.cron
     ? cronToHuman(wizardData.cron)

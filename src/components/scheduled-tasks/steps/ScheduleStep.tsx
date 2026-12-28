@@ -1,6 +1,7 @@
 import React, { type ReactNode, useState } from 'react'
 import { Box, Text } from '../../../ink.js'
-import { useKeybinding } from '../../../hooks/useKeybinding.js'
+import { useTerminalSize } from '../../../hooks/useTerminalSize.js'
+import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import { Select } from '../../CustomSelect/select.js'
 import TextInput from '../../TextInput.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
@@ -21,6 +22,8 @@ export function ScheduleStep(): ReactNode {
   )
   const [showTimePicker, setShowTimePicker] = useState(false)
   const [time, setTime] = useState(wizardData.scheduledTime ?? '09:00')
+  const [cursorOffset, setCursorOffset] = useState<number>(time.length)
+  const { columns } = useTerminalSize()
 
   useKeybinding('confirm:no', goBack, { context: 'Settings' })
 
@@ -45,13 +48,13 @@ export function ScheduleStep(): ReactNode {
     }
   }
 
-  const handleTimeSubmit = () => {
+  const handleTimeSubmit = (input: string) => {
     // Validate time format HH:MM
-    if (!/^\d{1,2}:\d{2}$/.test(time)) return
-    const cron = frequencyToCron(frequency, time)
+    if (!/^\d{1,2}:\d{2}$/.test(input)) return
+    const cron = frequencyToCron(frequency, input)
     updateWizardData({
       frequency,
-      scheduledTime: time,
+      scheduledTime: input,
       cron: cron || undefined,
     })
     goNext()
@@ -68,6 +71,11 @@ export function ScheduleStep(): ReactNode {
           </Box>
           <TextInput
             value={time}
+            columns={Math.max(2, columns - 4)}
+            cursorOffset={cursorOffset}
+            onChangeCursorOffset={setCursorOffset}
+            focus
+            showCursor
             onChange={setTime}
             onSubmit={handleTimeSubmit}
             placeholder="09:00"
@@ -92,6 +100,7 @@ export function ScheduleStep(): ReactNode {
         <Select
           options={FREQUENCY_OPTIONS}
           defaultValue={frequency}
+          defaultFocusValue={wizardData.frequency}
           onChange={handleFrequencySelect}
           onCancel={goBack}
         />

@@ -1,7 +1,8 @@
 import React, { type ReactNode, useMemo, useState } from 'react'
 import { Box, Text } from '../../../ink.js'
 import { getProjectRoot } from '../../../bootstrap/state.js'
-import { useKeybinding } from '../../../hooks/useKeybinding.js'
+import { useTerminalSize } from '../../../hooks/useTerminalSize.js'
+import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import TextInput from '../../TextInput.js'
 import { Select } from '../../CustomSelect/select.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
@@ -25,9 +26,14 @@ export function FolderStep(): ReactNode {
     useWizard<ScheduledTaskWizardData>()
   const [customPath, setCustomPath] = useState(false)
   const [pathValue, setPathValue] = useState(wizardData.folder ?? '')
+  const [cursorOffset, setCursorOffset] = useState<number>(pathValue.length)
+  const { columns } = useTerminalSize()
   const [pathError, setPathError] = useState<string | null>(null)
 
   const currentProject = getProjectRoot()
+  const selectedFolder = wizardData.folder && wizardData.folder !== currentProject
+    ? '__custom__'
+    : currentProject
 
   useKeybinding('confirm:no', () => {
     if (customPath) {
@@ -60,12 +66,17 @@ export function FolderStep(): ReactNode {
           </Box>
           <TextInput
             value={pathValue}
+            columns={Math.max(2, columns - 4)}
+            cursorOffset={cursorOffset}
+            onChangeCursorOffset={setCursorOffset}
+            focus
+            showCursor
             onChange={(v) => {
               setPathValue(v)
               setPathError(null)
             }}
-            onSubmit={() => {
-              const trimmed = pathValue.trim()
+            onSubmit={input => {
+              const trimmed = input.trim()
               if (!trimmed) {
                 setPathError('Path cannot be empty')
                 return
@@ -107,7 +118,8 @@ export function FolderStep(): ReactNode {
               description: 'Enter a custom path',
             },
           ]}
-          defaultValue={wizardData.folder ?? currentProject}
+          defaultValue={selectedFolder}
+          defaultFocusValue={selectedFolder}
           onChange={(value) => {
             if (value === '__custom__') {
               setCustomPath(true)
