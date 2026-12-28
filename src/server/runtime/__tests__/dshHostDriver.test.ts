@@ -112,6 +112,14 @@ describe('dsh Host runtime driver', () => {
       connection.openSession({ sessionId: 'same', cwd: '/tmp' }),
     ])
     expect(first.nativeSessionId).toBe(second.nativeSessionId)
+    const inFlight = first.send({ text: 'hello', messageUuid: 'message' })[Symbol.asyncIterator]()
+    await inFlight.next()
+    for (const messageUuid of ['message', 'different']) {
+      const other = second.send({ text: 'hello', messageUuid })[Symbol.asyncIterator]()
+      await expect(other.next()).rejects.toMatchObject({ name: 'RuntimeBusyError' })
+    }
+    expect((await second.interrupt()).status).toBe('not-running')
+    await inFlight.return?.()
     await first.updateQueue('item-1', { kind: 'edit', text: 'changed' })
     expect(host.calls[0]).toContain('queue:item-1')
   })
@@ -301,6 +309,7 @@ describe('dsh Host runtime driver', () => {
         kind: 'turn.completed', reason: operation === 'interrupt' ? 'cancelled' : 'error',
       })
       expect(host.calls).not.toContain('prompt')
+      expect(host.calls).not.toContain('cancel')
       await turn.return?.()
       if (operation === 'close') {
         const late = session.send({ text: 'late' })[Symbol.asyncIterator]()

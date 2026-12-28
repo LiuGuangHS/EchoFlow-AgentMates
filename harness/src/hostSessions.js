@@ -47,7 +47,11 @@ export function createHostSessions(remote) {
   // before awaiting attachment validation, so it cannot see another pending RPC.
   const submissions = new Map()
 
-  async function submitPrompt(request, signal) {
+  // Native RPCs have opaque IDs. A new view gets a new RPC ID even when
+  // it is resubmitting the same product message. Never send that ID upstream.
+  const submittedMessages = new Set()
+
+  async function submitPrompt(request, signal, messageUuid) {
     if (signal?.aborted) return cancelledFailure('session/prompt', signal.reason)
     const key = JSON.stringify([request.sessionId, request.requestId])
     const previous = submissions.get(key)
@@ -58,13 +62,23 @@ export function createHostSessions(remote) {
       return waitForPrompt(previous.promise, signal)
     }
 
+    const productKey = messageUuid === undefined ? undefined : JSON.stringify([request.sessionId, messageUuid])
+    if (productKey !== undefined) {
+      if (submittedMessages.has(productKey)) {
+        return { ok: false, error: new Error('dsh Host message already submitted; check the original turn') }
+      }
+      submittedMessages.add(productKey)
+    }
+
     // Publish the shared result before calling a transport that can reenter.
     const { promise, resolve, reject } = Promise.withResolvers()
     const submission = { request, promise }
     submissions.set(key, submission)
     try {
       const result = await remote.session.prompt(request, signal)
-      if (result.value?.accepted === true || preAdmissionErrors.has(result.error?.code)) submissions.delete(key)
+      const refused = preAdmissionErrors.has(result.error?.code)
+      if (refused && productKey !== undefined) submittedMessages.delete(productKey)
+      if (refused || result.value?.accepted === true) submissions.delete(key)
       resolve(result)
     } catch (error) {
       reject(error)
@@ -105,8 +119,8 @@ export function createHostSessions(remote) {
     const session = {
       sessionId,
       beginSubmission: () => ({ requestId: randomUUID(), abandon() {} }),
-      prompt: (content, mode, signal, requestId) =>
-        submitPrompt({ requestId: requestId ?? randomUUID(), sessionId, mode, content }, signal),
+      prompt: (content, mode, signal, requestId, messageUuid) =>
+        submitPrompt({ requestId: requestId ?? randomUUID(), sessionId, mode, content }, signal, messageUuid),
       updateQueue: (itemId, action) => remote.session.updateQueue({ sessionId, itemId, action: queueAction(action) }),
       cancel: () => remote.session.cancel({ sessionId }),
     }
@@ -174,6 +188,7 @@ export function createHostSessions(remote) {
     dispose() {
       for (const reference of [...references]) reference.release()
       submissions.clear()
+      submittedMessages.clear()
     },
   }
 }

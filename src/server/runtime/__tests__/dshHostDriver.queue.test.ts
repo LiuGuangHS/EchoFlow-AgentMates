@@ -12,7 +12,7 @@ afterEach(() => {
 })
 
 function createSessions(methods: {
-  prompt?: () => unknown
+  prompt?: (request: { requestId: string }) => unknown
   updateQueue?: (request: { action: unknown }) => unknown
 }) {
   const client = createHostSessions({
@@ -128,4 +128,31 @@ test('a synchronous transport throw is shared with reentrant and later callers',
   for (const result of results) expect(result).toEqual({ status: 'rejected', reason: failure })
   await expect(send()).rejects.toBe(failure)
   expect(prompt).toHaveBeenCalledTimes(1)
+})
+
+test('product IDs survive reference changes but never replace the native prompt ID', async () => {
+  const prompt = mock(async (_request: { requestId: string }) => accepted)
+  const retain = createSessions({ prompt })
+  const [owner, peer, other] = await Promise.all([retain(), retain(), retain('elsewhere')])
+  const send = (session: HostSessionLike, rpcId: string, messageId: string) =>
+    session.prompt(content, 'queue', undefined, rpcId, messageId)
+  expect(await send(owner, 'rpc-a', 'product-a')).toEqual(accepted)
+  expect(await send(peer, 'rpc-b', 'product-a')).toMatchObject({ ok: false })
+  expect(await send(other, 'rpc-c', 'product-a')).toEqual(accepted)
+  expect(await send(peer, 'rpc-d', 'product-b')).toEqual(accepted)
+  expect(prompt.mock.calls.map(([request]) => request.requestId)).toEqual(['rpc-a', 'rpc-c', 'rpc-d'])
+  for (const [request] of prompt.mock.calls) expect(request).not.toHaveProperty('messageUuid')
+})
+
+test('only a confirmed refusal frees the product ID for a new admission', async () => {
+  const invalid = { ok: false, error: { code: 'session/attachment-invalid' } }
+  const lost = { ok: false, error: { code: 'gateway/internal' } }
+  const results = [invalid, lost]
+  const prompt = mock(async () => results.shift() ?? accepted)
+  const retain = createSessions({ prompt })
+  const send = async (id: string) => (await retain()).prompt(content, 'queue', undefined, id, 'message')
+  expect(await send('first')).toEqual(invalid)
+  expect(await send('corrected')).toEqual(lost)
+  expect(await send('late')).toMatchObject({ ok: false })
+  expect(prompt).toHaveBeenCalledTimes(2)
 })

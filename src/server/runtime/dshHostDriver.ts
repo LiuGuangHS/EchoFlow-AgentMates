@@ -20,7 +20,7 @@ export type HostRemoteResult<T> = { value: T } | { error: unknown }
 export type HostSessionLike = {
   readonly sessionId: string
   beginSubmission(input: { mode: 'queue' | 'steer'; text: string; attachments: unknown[] }): { requestId: string; abandon(): void }
-  prompt(content: unknown[], mode: 'queue' | 'steer', signal?: AbortSignal, requestId?: string): Promise<HostRemoteResult<{ accepted: true }>>
+  prompt(content: unknown[], mode: 'queue' | 'steer', signal?: AbortSignal, requestId?: string, messageUuid?: string): Promise<HostRemoteResult<{ accepted: true }>>
   updateQueue(itemId: string, action: unknown): Promise<HostRemoteResult<{ accepted: true }>>
   cancel(): Promise<HostRemoteResult<{ accepted: true }>>
 }
@@ -78,6 +78,9 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
       const host = await options.connectHost()
       const opening = new Map<string, { cwd: string; nativeSessionId?: string; ready: Promise<HostSessionReference> }>()
       const views = new Map<HostSessionReference, number>()
+      // The Host follow stream is per native session, not per view. Only
+      // one foreground consumer may claim its next turn/end record.
+      const activeTurns = new Map<string, RuntimeSession>()
       const sessions = new Set<RuntimeSession>()
       let closed = false
 
@@ -131,7 +134,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
         const sessionId = input.sessionId
         const capabilities = dshHostCapabilities()
         const eventStamp = createEventStamper({ sessionId, runId: input.runId })
-        let active = false
+        let dispatched = false
         let released = false
         let cancelRequested = false
         let unsubscribe: (() => void) | undefined
@@ -166,13 +169,14 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
           nativeSessionId,
           capabilities,
           async *send(turn: UserTurn) {
-            if (active) throw new RuntimeBusyError()
             if (released) throw new Error('dsh Host session is closed')
+            if (activeTurns.has(nativeSessionId)) throw new RuntimeBusyError()
             const sendState = {
               cursor: reference.binding.eventSource.getSnapshot().entries.length,
               seen: new Set<string>(),
             }
-            active = true
+            activeTurns.set(nativeSessionId, session)
+            dispatched = false
             cancelRequested = false
             const controller = new AbortController()
             let handle: ReturnType<HostSessionLike['beginSubmission']> | undefined
@@ -184,7 +188,10 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
                 try {
                   if (cancelRequested || released) return
                   handle = reference.binding.session.beginSubmission({ mode: 'queue', text: turn.text, attachments: [] })
-                  const result = await reference.binding.session.prompt(contentBlocks(turn), 'queue', controller.signal, handle.requestId)
+                  dispatched = true
+                  const result = await reference.binding.session.prompt(
+                    contentBlocks(turn), 'queue', controller.signal, handle.requestId, turn.messageUuid,
+                  )
                   if ('error' in result) failure = result.error
                 } catch (error) {
                   failure = error
@@ -229,7 +236,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
                 controller.abort()
                 handle?.abandon()
               }
-              active = false
+              if (activeTurns.get(nativeSessionId) === session) activeTurns.delete(nativeSessionId)
             }
           },
           onEngineTurn(listener) {
@@ -280,9 +287,10 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             if ('error' in result) throw result.error
           },
           async interrupt(): Promise<InterruptResult> {
-            if (released || !active) return { status: 'not-running', forcedTerminate: false }
+            if (activeTurns.get(nativeSessionId) !== session) return { status: 'not-running', forcedTerminate: false }
             cancelRequested = true
             notifyEvents()
+            if (!dispatched) return { status: 'cancelled', forcedTerminate: false }
             const result = await reference.binding.session.cancel()
             if ('error' in result) return { status: 'cancelling', residualWork: ['prompt'], forcedTerminate: false }
             return { status: 'cancelled', forcedTerminate: false }
@@ -294,6 +302,7 @@ export function createDshHostDriver(options: DshHostDriverOptions): RuntimeDrive
             notifyEvents()
             unsubscribe?.()
             unsubscribe = undefined
+            if (activeTurns.get(nativeSessionId) === session) activeTurns.delete(nativeSessionId)
             releaseView(reference)
             sessions.delete(session)
           },
