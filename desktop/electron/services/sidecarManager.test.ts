@@ -466,7 +466,9 @@ describe('Electron sidecar manager', () => {
     try {
       mkdirSync(path.dirname(diagnosticsDir), { recursive: true })
       mkdirSync(unrelatedDir, { mode: 0o755 })
+      chmodSync(unrelatedDir, 0o755)
       writeFileSync(unrelatedLog, 'unrelated\n', { mode: 0o644 })
+      chmodSync(unrelatedLog, 0o644)
       symlinkSync(unrelatedDir, diagnosticsDir, 'dir')
 
       appendHostDiagnostic(path.join(diagnosticsDir, 'electron-host.log'), 'must not escape')
@@ -492,6 +494,7 @@ describe('Electron sidecar manager', () => {
     try {
       mkdirSync(configDir)
       mkdirSync(unrelatedDiagnosticsDir, { recursive: true, mode: 0o755 })
+      chmodSync(unrelatedDiagnosticsDir, 0o755)
       symlinkSync(unrelatedDir, path.join(configDir, 'echoflow-code'), 'dir')
 
       appendHostDiagnostic(path.join(diagnosticsDir, 'electron-host.log'), 'must not escape')

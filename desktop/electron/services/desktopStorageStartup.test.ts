@@ -66,6 +66,17 @@ function previousWindowsProfiles() {
   return { ...f, local, roaming, original, retained, discover, sentinel }
 }
 
+async function withLocalAppData(directory: string, run: () => Promise<void>) {
+  const previous = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = directory
+  try {
+    await run()
+  } finally {
+    if (previous === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = previous
+  }
+}
+
 describe('desktop cold storage discovery', () => {
   it('keeps the markerless Windows browser profile in place across adoption and relaunch', async () => {
     const { app, env, home, put } = fixture()
@@ -77,9 +88,7 @@ describe('desktop cold storage discovery', () => {
     const files = ['Local State', 'Preferences', '.updaterId', 'Local Storage/leveldb/000001.log', 'Partitions/login/keep', 'DIPS-wal', 'en-US-10-1.bdic']
     for (const name of files) put(browser, name, name)
     const discover = () => discoverDesktopStorage(app, env, 'win32', home)
-    const previousLocalAppData = process.env.LOCALAPPDATA
-    process.env.LOCALAPPDATA = env.LOCALAPPDATA!
-    try {
+    await withLocalAppData(env.LOCALAPPDATA!, async () => {
       const unexpected = async () => { throw new Error('browser state must not be merged') }
       for (let attempt = 0; attempt < 2; attempt++) {
         const launch = discover()
@@ -100,10 +109,7 @@ describe('desktop cold storage discovery', () => {
       put(browser, 'app-mode.json', JSON.stringify({ mode: 'portable', portable_dir: path.join(home, 'external') }))
       env.CLAUDE_CONFIG_DIR = local
       expect(discover).toThrow('Conflicting storage root selections')
-    } finally {
-      if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA
-      else process.env.LOCALAPPDATA = previousLocalAppData
-    }
+    })
   })
 
   it('admits the v0.7.7 Windows dual profile twice and retains Roaming and shared host data in place', async () => {
@@ -115,10 +121,9 @@ describe('desktop cold storage discovery', () => {
     f.put(shared, 'window-state.json', windowState)
     f.put(oldInternal, 'diagnostics/electron-host.log', 'old log')
     f.put(oldInternal, 'db/index-v1.sqlite', 'old index')
-    vi.stubEnv('LOCALAPPDATA', f.env.LOCALAPPDATA!)
     const unexpected = async () => { throw new Error('unexpected migration') }
     let firstMarker: string | undefined
-    try {
+    await withLocalAppData(f.env.LOCALAPPDATA!, async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         const launch = f.discover()
         expect(launch.binding.root).toBe(f.local)
@@ -141,7 +146,7 @@ describe('desktop cold storage discovery', () => {
         expect(readFileSync(path.join(shared, 'window-state.json'), 'utf8')).toBe(windowState)
         for (const parent of [f.env.LOCALAPPDATA!, f.env.APPDATA!]) expect(existsSync(path.join(parent, PRODUCT_IDENTITY.name))).toBe(false)
       }
-    } finally { vi.unstubAllEnvs() }
+    })
   })
 
   it('keeps v0.7.7 Roaming controls visible to portable selection and journal inspection', async () => {
@@ -195,8 +200,7 @@ describe('desktop cold storage discovery', () => {
       permissions: { restrictStaging: vi.fn(async () => {}), preflight: vi.fn(async () => {}), preserve: vi.fn(async () => {}) },
     }
     const validate = vi.fn(async () => {})
-    vi.stubEnv('LOCALAPPDATA', f.env.LOCALAPPDATA!)
-    try {
+    await withLocalAppData(f.env.LOCALAPPDATA!, async () => {
       const busy = async () => { throw new Error('writer busy') }
       await expect(initializeDesktopStorage(discover(), { ...hooks, assertQuiescent: busy }, validate)).rejects.toThrow('writer busy')
       expect(readFileSync(path.join(root, 'app.json'), 'utf8')).toBe(marker)
@@ -214,7 +218,7 @@ describe('desktop cold storage discovery', () => {
         expect(existsSync(path.join(f.env.LOCALAPPDATA!, PRODUCT_IDENTITY.name))).toBe(false)
       }
       expect(validate).toHaveBeenCalledOnce()
-    } finally { vi.unstubAllEnvs() }
+    })
   })
 
   it('admits the original v0.7.7 Local profile twice without a Windows migration or a competing root', async () => {
@@ -226,9 +230,7 @@ describe('desktop cold storage discovery', () => {
     put(root, sentinel, 'unchanged')
     const assertQuiescent = vi.fn(async () => { throw new Error('must not start a migration') })
     const validate = vi.fn(async () => { throw new Error('must not require a migration validation') })
-    const previousLocalAppData = process.env.LOCALAPPDATA
-    process.env.LOCALAPPDATA = env.LOCALAPPDATA!
-    try {
+    await withLocalAppData(env.LOCALAPPDATA!, async () => {
       for (let launchNumber = 0; launchNumber < 2; launchNumber++) {
         const launch = discoverDesktopStorage(app, env, 'win32', home)
         expect(launch.binding.root).toBe(root)
@@ -239,10 +241,7 @@ describe('desktop cold storage discovery', () => {
         expect(readFileSync(path.join(root, sentinel), 'utf8')).toBe('unchanged')
         expect(existsSync(path.join(env.LOCALAPPDATA!, PRODUCT_IDENTITY.name))).toBe(false)
       }
-    } finally {
-      if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA
-      else process.env.LOCALAPPDATA = previousLocalAppData
-    }
+    })
   })
 
   it.each(['echoflow-move-source', 'echoflow-move-request', 'echoflow-move-proof', 'user-data-dir'])('rejects a cold request missing %s instead of opening a default profile', missing => {

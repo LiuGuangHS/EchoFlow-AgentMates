@@ -71,7 +71,8 @@ describe('released v1 migration recovery fixtures', () => {
     const file = path.join(f.userData, MIGRATION_JOURNAL_FILE)
     await fs.writeFile(file, raw)
     const inspect = () => inspectLegacyDataMigrationRecovery(f.userData, { homeDir: f.home, platform: 'win32' })
-    vi.stubEnv('LOCALAPPDATA', local)
+    const previousLocalAppData = process.env.LOCALAPPDATA
+    process.env.LOCALAPPDATA = local
     try {
       expect(await inspect()).toMatchObject({ requiredRoot: source, protectedSources: [], rawJournal: raw })
       const other = path.join(f.target, 'app.json')
@@ -83,7 +84,10 @@ describe('released v1 migration recovery fixtures', () => {
       expect(await fs.readFile(file, 'utf8')).toBe(raw)
       expect(await fs.readFile(marker, 'utf8')).toBe(bytes)
       expect(await fs.readFile(path.join(f.userData, 'app-mode.json'), 'utf8')).toBe(f.pointer)
-    } finally { vi.unstubAllEnvs() }
+    } finally {
+      if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA
+      else process.env.LOCALAPPDATA = previousLocalAppData
+    }
   })
 
   it('cold-relaunches a verified restarting target without switching the live root or restoring its old pointer', async () => {
