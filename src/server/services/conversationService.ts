@@ -195,6 +195,12 @@ type AttachmentRef = {
 
 type UserContentBlock = Record<string, unknown>
 
+export type ScheduledTaskProcess = {
+  isCurrent(): boolean
+  /** Aborted only after this particular CLI exits and both output streams drain. */
+  drained: AbortSignal
+}
+
 type SendMessageOptions = {
   browserSessions?: BrowserSessions
   ultracode?: boolean
@@ -344,6 +350,7 @@ type SessionProcess = {
   stdoutLines: string[]
   stderrLines: string[]
   outputDrain: Promise<void>
+  scheduledTaskLifetime?: AbortController
   /**
    * UUID 的 SDK 消息一旦处理过就记在这里，用于挡掉 CLI 重连时的整轮重放。
    * 详见 handleSdkPayload 里的说明。插入顺序即淘汰顺序（Set 保序）。
@@ -1796,6 +1803,7 @@ export class ConversationService {
     signal?: AbortSignal,
     canSend?: () => boolean,
     beforeSend?: () => Promise<boolean>,
+    onScheduledDispatch?: (owner: ScheduledTaskProcess) => void,
   ): Promise<Record<string, unknown>> {
     if (signal?.aborted) {
       return Promise.reject(controlRequestAbortReason(signal))
@@ -1915,8 +1923,34 @@ export class ConversationService {
           finish(() => reject(new Error('CLI session is not running')))
           return
         }
+        // Pin the writer after the last admission check. A throwing socket can
+        // still have delivered the frame, and a replacement may reuse sessionId.
+        if (delivery === 'enqueue_scheduled_task' && onScheduledDispatch) {
+          if (session.proc.exitCode != null || session.scheduledTaskLifetime?.signal.aborted) {
+            finish(() => reject(new Error('CLI session is not running')))
+            return
+          }
+          if (!session.scheduledTaskLifetime) {
+            const lifetime = new AbortController()
+            session.scheduledTaskLifetime = lifetime
+            void Promise.all([session.proc.exited, session.outputDrain]).then(
+              () => lifetime.abort(),
+              error => console.error('[ConversationService] Scheduled CLI exit unconfirmed', error),
+            )
+          }
+          const isCurrent = () => this.sessions.get(sessionId) === session && session.proc.exitCode == null
+          onScheduledDispatch({ isCurrent, drained: session.scheduledTaskLifetime.signal })
+          // The synchronous observer may revoke admission or replace this CLI.
+          if (settled || (canSend && !canSend()) || !isCurrent() || !session.sdkSocket) {
+            finish(() => reject(new Error('CLI session is not running')))
+            return
+          }
+        }
         sentToRuntime = true
-        this.sendSdkMessage(sessionId, { type: 'control_request', request_id: requestId, request })
+        const accepted = this.sendSdkMessage(sessionId, { type: 'control_request', request_id: requestId, request })
+        if (delivery === 'enqueue_scheduled_task' && !accepted) {
+          finish(() => reject(new Error('Scheduled task control frame was not accepted')))
+        }
       } catch (error) {
         interrupted(error instanceof Error ? error : new Error(String(error)))
       }

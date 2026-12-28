@@ -84,7 +84,9 @@ import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 
 import {
   ConversationStartupError,
+  ControlRequestOutcomeUnknownError,
   conversationService,
+  type ScheduledTaskProcess,
 } from '../services/conversationService.js'
 
 import { endTeamsForParent, hasActiveTeamWorkForParent, listTeamPlanRuntimeParentIds, noteLeadUserMessage } from '../services/teamPlanRuntime.js'
@@ -297,6 +299,21 @@ type RuntimeOverride = RuntimeModes & {
 
 const strictCollaborationRuntimeSessions = new Set<string>()
 
+export type ScheduledTaskDispatch = {
+  isCurrent(): boolean
+  completed: Promise<Record<string, any> | undefined>
+}
+
+type TurnDelivery = {
+  messageId: string
+  sourceSessionId?: string
+  scheduledTask?: ScheduledTaskMetadata
+  canSend?: () => boolean
+  beforeSend?: () => Promise<boolean>
+  signal?: AbortSignal
+  onDispatch?: (turn: ScheduledTaskDispatch) => void
+}
+
 type ActiveUserTurnState = {
   runtimeHost?: RuntimeHost
   localController?: AbortController
@@ -313,6 +330,13 @@ type ActiveUserTurnState = {
   replacementAfterStop?: boolean
   expectedReplayUuid?: string
   scheduledTask?: ScheduledTaskMetadata
+  scheduledDelivery?: {
+    owner: ScheduledTaskProcess
+    started: boolean
+    consumed: boolean
+    exitFailure?: Record<string, any>
+    finish(message?: Record<string, any>): void
+  }
   expectedLocalCommand?: NonNullable<ReturnType<typeof parseSlashCommand>>
   cancelled?: boolean
 }
@@ -1761,7 +1785,7 @@ async function handleUserMessage(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'user_message' }>,
   activeTurn: ActiveUserTurnState,
-  delivery?: { messageId: string; sourceSessionId?: string; scheduledTask?: ScheduledTaskMetadata; canSend?: () => boolean; beforeSend?: () => Promise<boolean>; signal?: AbortSignal },
+  delivery?: TurnDelivery,
 ) {
   const persistTitleSource = sessionService.shouldPersistSession()
   const { sessionId } = ws.data
@@ -2037,14 +2061,36 @@ async function handleUserMessage(
           const request = delivery.scheduledTask
             ? { subtype: 'enqueue_scheduled_task', message_id: delivery.messageId, text: content, scheduled_task: delivery.scheduledTask, start_if_idle: true }
             : { subtype: 'enqueue_session_message', message_id: delivery.messageId, sender_session_id: delivery.sourceSessionId, text: content, start_if_idle: true }
-          const result = await conversationService.requestControl(sessionId, request, 10_000, delivery.signal,
-            () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && (delivery.canSend?.() ?? true), delivery.beforeSend)
+          const canSend = () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && (delivery.canSend?.() ?? true)
+          let result: Record<string, unknown>
+          try {
+            result = await conversationService.requestControl(
+              sessionId, request, 10_000, delivery.signal, canSend, delivery.beforeSend,
+              delivery.scheduledTask ? owner => bindScheduledDelivery(
+                sessionId, activeTurn, owner, removeActiveTurnOutputCallback, delivery.onDispatch,
+              ) : undefined,
+            )
+          } catch (error) {
+            const dispatched = activeTurn.scheduledDelivery
+            if (error instanceof ControlRequestOutcomeUnknownError && dispatched?.consumed) {
+              // A live receipt is stronger evidence than a lost queue acknowledgment.
+              activeTurn.collaborationAck = 'queued'
+              return true
+            }
+            if (!dispatched && delivery.scheduledTask) removeActiveTurnOutputCallback()
+            if (dispatched && !dispatched.started && !(error instanceof ControlRequestOutcomeUnknownError)) {
+              activeTurn.messageSent = false
+              dispatched.finish()
+            }
+            throw error
+          }
           if (result.status !== 'queued' && result.status !== 'consumed') return false
           activeTurn.collaborationAck = result.status
           activeTurn.messageSent = true
-          if (result.status === 'consumed') {
+          if (result.status === 'consumed' && !activeTurn.scheduledDelivery?.started) {
+            if (activeTurn.scheduledDelivery) activeTurn.scheduledDelivery.finish()
+            else removeActiveTurnOutputCallback()
             clearActiveUserTurn(sessionId, activeTurn)
-            removeActiveTurnOutputCallback()
           }
           return true
         })()
@@ -2138,10 +2184,37 @@ export async function submitSessionTurn(
   return { status: turn.collaborationAck }
 }
 
+function bindScheduledDelivery(
+  sessionId: string,
+  turn: ActiveUserTurnState,
+  owner: ScheduledTaskProcess,
+  removeOutput: () => void,
+  onDispatch: TurnDelivery['onDispatch'],
+): void {
+  const { promise, resolve } = Promise.withResolvers<Record<string, any> | undefined>()
+  const onExit = () => {
+    finish(turn.scheduledDelivery?.exitFailure)
+    if (activeUserTurns.get(sessionId) === turn && !turn.cancelled) failSessionChatActivity(sessionId)
+    releaseUserTurnWithoutResult(sessionId, turn)
+  }
+  function finish(message?: Record<string, any>) {
+    owner.drained.removeEventListener('abort', onExit)
+    removeOutput()
+    resolve(message)
+  }
+  turn.messageSent = true
+  turn.scheduledDelivery = { owner, started: false, consumed: false, finish }
+  owner.drained.addEventListener('abort', onExit, { once: true })
+  onDispatch?.({
+    isCurrent: () => activeUserTurns.get(sessionId) === turn && owner.isCurrent(),
+    completed: promise,
+  })
+}
+
 export async function submitScheduledTaskTurn(
   sessionId: string,
   content: string,
-  options: { serverHost: string; serverPort: number; messageId: string; scheduledTask: ScheduledTaskMetadata; canSend?: () => boolean; beforeSend?: () => Promise<boolean>; signal?: AbortSignal },
+  options: TurnDelivery & { serverHost: string; serverPort: number; scheduledTask: ScheduledTaskMetadata },
 ): Promise<{ status: 'queued' | 'consumed' }> {
   if (options.signal?.aborted || (options.canSend && !options.canSend())) throw new Error('Scheduled delivery was cancelled')
   if (getSessionTurnState(sessionId) !== 'idle') throw new Error('Session already has an active turn')
@@ -2149,11 +2222,15 @@ export async function submitScheduledTaskTurn(
   const connection = sessionTurnConnection(sessionId, options, message => {
     if (message.type === 'error') failure = message.message
   })
-  const turn: ActiveUserTurnState = { messageSent: false, expectedReplayUuid: sessionMessageUuid(options.messageId), scheduledTask: options.scheduledTask }
+  const turn: ActiveUserTurnState = {
+    messageSent: false,
+    expectedReplayUuid: sessionMessageUuid(options.messageId),
+    scheduledTask: options.scheduledTask,
+  }
   try {
     await handleUserMessage(connection, { type: 'user_message', content }, turn, options)
   } catch (error) {
-    if (activeUserTurns.get(sessionId) === turn) {
+    if (!turn.messageSent && activeUserTurns.get(sessionId) === turn) {
       releaseUserTurnWithoutResult(sessionId, turn)
       failSessionChatActivity(sessionId)
     }
@@ -2185,7 +2262,8 @@ export function stopSessionTurn(sessionId: string): void {
 }
 
 export function stopScheduledTaskTurn(sessionId: string, messageId: string): void {
-  if (activeUserTurns.get(sessionId)?.expectedReplayUuid !== sessionMessageUuid(messageId)) return
+  const turn = activeUserTurns.get(sessionId)
+  if (!turn?.scheduledTask || turn.expectedReplayUuid !== sessionMessageUuid(messageId) || turn.cancelled) return
   stopSessionTurn(sessionId)
 }
 
@@ -2402,6 +2480,8 @@ function removePendingInterruptedTurnResult(sessionId: string): void {
 }
 
 function forceStopSharedRuntimeForAgentCancellation(sessionId: string, keepTeamWorkers = false): void {
+  const scheduled = activeUserTurns.get(sessionId)?.scheduledDelivery
+  if (scheduled && !scheduled.owner.isCurrent()) return
   // A killed runtime cannot emit the foreground turn's interrupted result.
   // Remove that boundary before admitting a replacement (including a local
   // slash command), otherwise its result can be consumed as the dead turn's.
@@ -2413,7 +2493,12 @@ function forceStopSharedRuntimeForAgentCancellation(sessionId: string, keepTeamW
   // A shell or Agent may report its start after Stop. Its delayed fallback
   // owns the lead CLI only, even if a new team has since joined the session.
   const teamAfterStop = nonAgentStopRequestedSessions.has(sessionId) && listTeamPlanRuntimeParentIds().includes(sessionId)
-  if (keepTeamWorkers || teamAfterStop) conversationService.stopSession(sessionId, { keepTeamWorkers: true })
+  if (scheduled) {
+    // Detach the lead synchronously and let the existing TERM/KILL sequence
+    // escalate. Only the captured process's drain can release its execution lease.
+    void conversationService.stopSessionAndWait(sessionId, undefined, { keepTeamWorkers: true })
+      .catch(error => console.error('[WS] Scheduled CLI stop failed', error))
+  } else if (keepTeamWorkers || teamAfterStop) conversationService.stopSession(sessionId, { keepTeamWorkers: true })
   else conversationService.stopSession(sessionId)
   forgetRuntimeInput(sessionId)
   activeCliRuns.delete(sessionId)
@@ -2477,6 +2562,7 @@ function stopRuntimeStartedByCancelledAdmission(
 ): void {
   if (
     activeTurn.cancelled &&
+    !activeTurn.scheduledTask &&
     !activeUserTurns.has(sessionId) &&
     conversationService.hasSession(sessionId)
   ) {
@@ -2491,11 +2577,37 @@ function bindActiveUserTurnCompletion(
 ): () => void {
   const callback = (cliMsg: any) => {
     const isResult = cliMsg?.type === 'result'
+    const stillOwnsTurn = activeUserTurns.get(sessionId) === activeTurn
+    const scheduled = activeTurn.scheduledDelivery
+    if (scheduled) {
+      // A detached provider can publish a synthetic error before its CLI exits.
+      if (!scheduled.owner.isCurrent()) {
+        if (stillOwnsTurn && scheduled.consumed && isResult && !cliMsg.parent_tool_use_id && cliMsg.is_error === true) {
+          scheduled.exitFailure = cliMsg
+        }
+        return
+      }
+      const uuid = activeTurn.expectedReplayUuid!
+      if (inputTurnUuids(cliMsg)?.includes(uuid)) scheduled.started = true
+      if (cliMsg?.type === 'system' && cliMsg.subtype === 'session_message_receipt' &&
+        cliMsg.status === 'consumed' && !cliMsg.duplicate && typeof cliMsg.message_id === 'string' &&
+        sessionMessageUuid(cliMsg.message_id) === uuid && (!cliMsg.source_uuid || cliMsg.source_uuid === uuid)) {
+        scheduled.started = true
+        scheduled.consumed = true
+      }
+      // A newer human turn may already own the slot. Never accept an
+      // unscoped result for a displaced task, even after a prior receipt.
+      if (isResult && (!scheduled.started || cliMsg.parent_tool_use_id || typeof cliMsg.is_error !== 'boolean')) return
+      if (isResult && !stillOwnsTurn) {
+        const input = getResultInput(sessionId, cliMsg)
+        if (input?.consumedTurnUuid !== uuid && !input?.replyUuids.includes(uuid)) return
+      }
+    }
     const runtimeExit = isRuntimeExitResult(sessionId, cliMsg)
     const interruptedResult = !runtimeExit && consumeInterruptedTurnResult(sessionId, cliMsg)
-    const stillOwnsTurn = activeUserTurns.get(sessionId) === activeTurn
     const earlierInput = isResult && belongsToEarlierInput(sessionId, activeTurn, cliMsg)
     if (earlierInput) {
+      if (scheduled) return
       if (stillOwnsTurn) activeTurn.waitingAfterEarlierResult = true
       if (stillOwnsTurn && sessionStopRequested.has(sessionId) && activeTurn.messageSent && !activeTurn.collaborationAck) {
         // A late start can reveal that Stop interrupted the earlier input.
@@ -2513,14 +2625,15 @@ function bindActiveUserTurnCompletion(
       if (!isResult || (stillOwnsTurn && interruptedResult && pendingInterruptedTurnResults.has(sessionId))) return
     } else {
       acknowledgeActiveTurnReplay(sessionId, cliMsg)
-      if (!runtimeExit && (activeTurn.replacementAfterStop || interruptedResult)) return
+      if (!runtimeExit && (activeTurn.replacementAfterStop || (interruptedResult && (!scheduled || stillOwnsTurn)))) return
       if (stillOwnsTurn) mobileActivityClock.progress(sessionId)
       if (!isResult || (!activeTurn.messageSent && !cliMsg.is_error)) return
     }
 
     // Legacy runtimes may complete without publishing any consumed UUIDs.
     if (activeTurn.expectedReplayUuid) retireImReplyReceipt(sessionId, activeTurn.expectedReplayUuid)
-    conversationService.removeOutputCallback(sessionId, callback)
+    if (scheduled) scheduled.finish(scheduled.consumed ? cliMsg : undefined)
+    else conversationService.removeOutputCallback(sessionId, callback)
     if (!stillOwnsTurn) return
     settleSessionChatActivity(sessionId, cliMsg)
     clearActiveUserTurn(sessionId, activeTurn)
@@ -4257,12 +4370,23 @@ function handleStopGeneration(
   options: { reapBackgroundTasks?: boolean; stopTeam?: TeamPlanRecord } = {},
 ) {
   const { sessionId } = ws.data
-  emitSessionTurnEvent({ type: 'stopped', sessionId })
   const stoppedTurn = activeUserTurns.get(sessionId)
+  if (stoppedTurn?.scheduledDelivery && !stoppedTurn.scheduledDelivery.owner.isCurrent()) return
+  emitSessionTurnEvent({ type: 'stopped', sessionId })
+  // A reservation before the socket write owns no CLI work to interrupt.
+  const stopBackground = options.reapBackgroundTasks &&
+    (activeAgentTasks.get(sessionId)?.size || activeNonAgentTasks.get(sessionId)?.size)
+  if (stoppedTurn?.scheduledTask && !stoppedTurn.messageSent && !options.stopTeam && !stopBackground) {
+    stoppedTurn.cancelled = true
+    releaseUserTurnWithoutResult(sessionId, stoppedTurn)
+    mobileActivityClock.finish(sessionId)
+    sendToSession(sessionId, { type: 'status', state: 'idle' })
+    return
+  }
   stoppedTurn?.localController?.abort()
   const interruptedInput = executingInputUuids.get(sessionId)
   ws.data.browserSessions?.end(sessionId, undefined, true)
-  const queuedOrdinaryTurn = stoppedTurn?.messageSent && !stoppedTurn.collaborationAck &&
+  const queuedOrdinaryTurn = stoppedTurn?.messageSent && !stoppedTurn.collaborationAck && !stoppedTurn.scheduledTask &&
     (interruptedInput ? belongsToEarlierInput(sessionId, stoppedTurn) : stoppedTurn.waitingAfterEarlierResult === true)
   const agentTasks = [...(activeAgentTasks.get(sessionId)?.values() ?? [])]
   // A user-issued Stop ends the whole session's work. Background shell tasks
@@ -4340,7 +4464,13 @@ function handleStopGeneration(
   ) {
     // First try graceful interrupt via SDK control message
     if (stoppedTurn.messageSent) addPendingInterruptedTurnResult(sessionId)
-    const interruptSent = interrupt()
+    let interruptSent = false
+    try {
+      interruptSent = interrupt()
+    } catch (error) {
+      if (!stoppedTurn.scheduledDelivery) throw error
+      console.error('[WS] Scheduled interrupt failed, awaiting forced stop', error)
+    }
     if (stoppedTurn.messageSent) {
       if (interruptSent) {
         stoppedTurn.interruptBoundaryPending = true
@@ -4360,6 +4490,8 @@ function handleStopGeneration(
   ) {
     // Force-kill if still running after 3 seconds
     setTimeout(() => {
+      if (stoppedTurn?.scheduledDelivery && (!stoppedTurn.scheduledDelivery.owner.isCurrent() ||
+        activeUserTurns.get(sessionId) !== stoppedTurn)) return
       const stoppedForegroundStillCurrent = Boolean(
         stoppedTurn &&
         stoppedTurn.cancelled &&
@@ -4367,6 +4499,7 @@ function handleStopGeneration(
           activeUserTurns.get(sessionId) === stoppedTurn ||
           (
             stoppedTurn.sendStarted === true &&
+            !stoppedTurn.scheduledTask &&
             !stoppedTurn.messageSent &&
             !activeUserTurns.has(sessionId)
           )

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { conversationService } from './conversationService.js'
+import { ControlRequestOutcomeUnknownError, conversationService } from './conversationService.js'
 import { sessionService } from './sessionService.js'
 import { observeSessionTurns } from './sessionTurnEvents.js'
 import * as turnEvents from './sessionTurnEvents.js'
@@ -128,6 +128,154 @@ describe('background session turn admission', () => {
     for (const messages of [before, translateCliMessage(result, sessionId)]) {
       expect(messages.find(message => message.type === 'message_complete')).not.toHaveProperty('scheduledTask')
     }
+  })
+
+  function scheduledFixture() {
+    const callbacks = fixture()
+    const sessionId = 'scheduled-drain'
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    const drained = new AbortController()
+    const owner = { isCurrent: mock(() => true), drained: drained.signal }
+    const interrupt = spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    const force = spyOn(conversationService, 'stopSessionAndWait').mockResolvedValue()
+    const kill = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
+    const control = spyOn(conversationService, 'requestControl').mockImplementation(async (_id, _request, _ms, _signal, _canSend, _before, dispatch) => {
+      dispatch?.(owner)
+      return { status: 'queued' }
+    })
+    let completed = false
+    let result: Record<string, any> | undefined
+    const submit = () => submitScheduledTaskTurn(sessionId, 'Check', {
+      serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occurrence',
+      scheduledTask: { taskId: 'task', runId: 'run', scheduledFor: '2026-10-26T01:00:00Z', taskName: 'Check' },
+      onDispatch: turn => { void turn.completed.then(message => { result = message; completed = true }) },
+    })
+    const emit = (frame: object) => { for (const callback of [...callbacks]) callback(frame) }
+    const consume = () => emit({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', message_id: 'occurrence', source_uuid: sessionMessageUuid('occurrence') })
+    const stop = () => {
+      let forceTimer: (() => void) | undefined
+      const timers: { setTimeout(callback: () => void, delay?: number): number | ReturnType<typeof setTimeout> } = globalThis
+      const timer = spyOn(timers, 'setTimeout').mockImplementation((callback, delay) => {
+        if (delay === 3_000) forceTimer = callback
+        return 1
+      })
+      try { stopScheduledTaskTurn(sessionId, 'occurrence') } finally { timer.mockRestore() }
+      return forceTimer
+    }
+    return { submit, sessionId, stop, emit, consume, control, interrupt, force, kill, drained, owner, completed: () => completed, result: () => result }
+  }
+
+  it('only drains a consumed scheduled turn on its own root result', async () => {
+    const f = scheduledFixture()
+    await f.submit()
+    f.emit({ type: 'system', subtype: 'input_turn_start', message_uuids: ['earlier'] })
+    const force = f.stop()
+    f.emit({ type: 'result', is_error: true, result: 'earlier' })
+    f.emit({ type: 'system', subtype: 'input_turn_start', message_uuids: [sessionMessageUuid('occurrence')] })
+    f.consume()
+    f.emit({ type: 'result', parent_tool_use_id: 'child', is_error: false })
+    await Promise.resolve()
+    expect(f.completed()).toBe(false)
+    f.emit({ type: 'result', is_error: true, result: 'Interrupted' })
+    await Promise.resolve()
+    expect(f.completed()).toBe(true)
+    force?.()
+    expect(f.interrupt).toHaveBeenCalledTimes(1)
+    expect(f.force).not.toHaveBeenCalled()
+    expect(f.kill).not.toHaveBeenCalled()
+    expect(getSessionTurnState(f.sessionId)).toBe('idle')
+  })
+
+  it.each(['queued', 'unknown', 'replaced process', 'replacement user'] as const)('keeps the original exit barrier through %s', async scenario => {
+    const f = scheduledFixture()
+    if (scenario === 'unknown') {
+      f.control.mockImplementationOnce(async (_id, _request, _ms, _signal, _canSend, _before, dispatch) => {
+        dispatch?.(f.owner)
+        throw new ControlRequestOutcomeUnknownError('enqueue_scheduled_task')
+      })
+      await expect(f.submit()).rejects.toBeInstanceOf(ControlRequestOutcomeUnknownError)
+    } else {
+      await f.submit()
+    }
+    const force = f.stop()
+    expect(force).toBeDefined()
+    if (scenario === 'replaced process') {
+      f.consume()
+      f.owner.isCurrent.mockReturnValue(false)
+      f.emit({ type: 'result', is_error: true, result: 'Provider binding expired' })
+    }
+    if (scenario === 'replacement user') {
+      spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+      handleWebSocket.message(userSocket(f.sessionId), JSON.stringify({ type: 'user_message', content: 'Human' }))
+      for (let i = 0; i < 40; i++) await Promise.resolve()
+      expect(conversationService.sendMessage).toHaveBeenCalledTimes(1)
+      f.emit({ type: 'system', subtype: 'input_turn_start', message_uuids: ['other'] })
+      f.emit({ type: 'result', is_error: false, result: 'unrelated' })
+    }
+    force!()
+    await Promise.resolve()
+    expect(f.completed()).toBe(false)
+    expect(f.interrupt).toHaveBeenCalledTimes(1)
+    expect(f.control).toHaveBeenCalledTimes(1)
+    expect(f.force).toHaveBeenCalledTimes(scenario === 'queued' || scenario === 'unknown' ? 1 : 0)
+    expect(f.kill).not.toHaveBeenCalled()
+    f.drained.abort()
+    await Promise.resolve()
+    expect(f.completed()).toBe(true)
+    if (scenario === 'replaced process') expect(f.result()?.result).toBe('Provider binding expired')
+  })
+
+  it('retains a consumed task when the enqueue acknowledgment is lost', async () => {
+    const f = scheduledFixture()
+    f.control.mockImplementationOnce(async (_id, _request, _ms, _signal, _canSend, _before, dispatch) => {
+      dispatch?.(f.owner)
+      f.consume()
+      throw new ControlRequestOutcomeUnknownError('enqueue_scheduled_task')
+    })
+    expect(await f.submit()).toEqual({ status: 'queued' })
+    expect(f.completed()).toBe(false)
+    f.emit({ type: 'result', is_error: false, result: 'done' })
+    await Promise.resolve()
+    expect(f.completed()).toBe(true)
+    expect(f.control).toHaveBeenCalledTimes(1)
+    expect(f.interrupt).not.toHaveBeenCalled()
+  })
+
+  it.each(['batch', 'legacy replay'])('keeps the scheduled result separate after a human takes over via %s', async kind => {
+    const f = scheduledFixture()
+    await f.submit()
+    f.consume()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    handleWebSocket.message(userSocket(f.sessionId), JSON.stringify({ type: 'user_message', content: 'Human' }))
+    for (let i = 0; i < 40; i++) await Promise.resolve()
+    expect(send).toHaveBeenCalledTimes(1)
+    f.stop()
+    expect(f.interrupt).not.toHaveBeenCalled()
+    const uuid = send.mock.calls[0]![3]!.messageUuid
+    if (kind === 'batch') f.emit({ type: 'system', subtype: 'input_turn_start', message_uuids: [uuid] })
+    else f.emit({ type: 'user', isReplay: true, uuid, message: { role: 'user', content: 'Human' } })
+    f.emit({ type: 'result', is_error: false, result: 'human' })
+    f.emit({ type: 'result', is_error: false, result: 'unscoped' })
+    await Promise.resolve()
+    expect(f.completed()).toBe(false)
+    f.drained.abort()
+    await Promise.resolve()
+    expect(f.completed()).toBe(true)
+  })
+
+  it.each(['timeout', 'user stop'])('revokes an unsent scheduled admission on %s without interrupting the CLI', async reason => {
+    const f = scheduledFixture()
+    f.control.mockImplementationOnce(async (_id, _request, _ms, _signal, canSend) => {
+      if (reason === 'timeout') expect(f.stop()).toBeUndefined()
+      else stopSessionTurn(f.sessionId)
+      expect(canSend?.()).toBe(false)
+      throw new Error('cancelled before write')
+    })
+    await expect(f.submit()).rejects.toThrow('cancelled before write')
+    expect(f.interrupt).not.toHaveBeenCalled()
+    expect(f.force).not.toHaveBeenCalled()
+    expect(f.kill).not.toHaveBeenCalled()
+    expect(getSessionTurnState(f.sessionId)).toBe('idle')
   })
 
   it('uses the shared control turn without any renderer and observes completion', async () => {

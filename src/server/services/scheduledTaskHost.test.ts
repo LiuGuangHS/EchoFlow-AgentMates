@@ -8,7 +8,7 @@ import * as catalog from './sessionModelCatalog.js'
 import { emitSessionTurnEvent } from './sessionTurnEvents.js'
 import { executeScheduledSessionTask } from './scheduledTaskHost.js'
 import { reportScheduledTaskNotificationDecision } from './scheduledTaskNotificationDecision.js'
-import type { ScheduledSessionTaskInput } from './scheduledTaskExecution.js'
+import { ScheduledTaskBusyError, withScheduledTaskExecution, type ScheduledSessionTaskInput } from './scheduledTaskExecution.js'
 
 let dir: string
 beforeEach(async () => {
@@ -86,6 +86,58 @@ test('aborting after queue acceptance cancels this delivery before a consumed re
   })
   expect(await executeScheduledSessionTask({ ...input(), signal: controller.signal }, endpoint)).toMatchObject({ status: 'timeout' })
   expect(stop).toHaveBeenCalledWith('target', 'occurrence')
+})
+
+test.each(['timeout', 'user stop', 'unknown'] as const)('keeps the target lease until the dispatched turn drains after %s', async reason => {
+  const controller = new AbortController()
+  const dispatched = Promise.withResolvers<void>()
+  const done = Promise.withResolvers<undefined>()
+  const stop = spyOn(handler, 'stopScheduledTaskTurn').mockImplementation(() => {})
+  const send = spyOn(handler, 'submitScheduledTaskTurn').mockImplementation(async (_id, _content, options) => {
+    options.onDispatch?.({ isCurrent: () => true, completed: done.promise })
+    dispatched.resolve()
+    if (reason === 'unknown') throw new Error('Lost control response')
+    return { status: 'queued' }
+  })
+  const request = { ...input(), signal: controller.signal }
+  const contender = { ...request.task, id: 'second' }
+  const execute = withScheduledTaskExecution(dir, request.task, () => executeScheduledSessionTask(request, endpoint))
+  await Promise.race([dispatched.promise, execute])
+  if (reason === 'timeout') controller.abort()
+  if (reason === 'user stop') emitSessionTurnEvent({ type: 'stopped', sessionId: 'target' })
+  // Neither an unrelated result nor an idle snapshot proves the original writer stopped.
+  consumed()
+  emitSessionTurnEvent({ type: 'output', sessionId: 'target', message: { type: 'result', is_error: false, result: 'human' } })
+  try {
+    const state = await Promise.race([execute.then(() => 'released'), Bun.sleep(25).then(() => 'held')])
+    expect(state).toBe('held')
+    await expect(withScheduledTaskExecution(dir, contender, async () => 'ran')).rejects.toBeInstanceOf(ScheduledTaskBusyError)
+  } finally {
+    done.resolve(undefined)
+    await execute
+  }
+  expect(await execute).toMatchObject({
+    status: reason === 'timeout' ? 'timeout' : 'failed',
+    error: expect.stringContaining(reason === 'timeout' ? 'timed out' : reason === 'user stop' ? 'stopped' : 'Lost control response'),
+  })
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(stop).toHaveBeenCalledTimes(reason === 'user stop' ? 0 : 1)
+  expect(await withScheduledTaskExecution(dir, contender, async () => 'ran')).toBe('ran')
+})
+
+test('a replacement stop and result cannot finish the scheduled owner', async () => {
+  const done = Promise.withResolvers<Record<string, unknown>>()
+  const stop = spyOn(handler, 'stopScheduledTaskTurn')
+  spyOn(handler, 'submitScheduledTaskTurn').mockImplementation(async (_id, _content, options) => {
+    options.onDispatch?.({ isCurrent: () => false, completed: done.promise })
+    consumed()
+    emitSessionTurnEvent({ type: 'stopped', sessionId: 'target' })
+    emitSessionTurnEvent({ type: 'output', sessionId: 'target', message: { type: 'result', is_error: false, result: 'replacement' } })
+    done.resolve({ type: 'result', is_error: false, result: 'original' })
+    return { status: 'queued' }
+  })
+  expect(await executeScheduledSessionTask(input(), endpoint)).toMatchObject({ status: 'completed', output: 'original' })
+  expect(stop).not.toHaveBeenCalled()
 })
 
 test('a new scheduled conversation inherits source permissions and records its runtime before delivery', async () => {

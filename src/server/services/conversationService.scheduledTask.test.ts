@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { ConversationService, ControlRequestOutcomeUnknownError } from './conversationService.js'
+import { ConversationService, ControlRequestOutcomeUnknownError, type ScheduledTaskProcess } from './conversationService.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
@@ -112,6 +112,86 @@ describe('scheduled turn network refresh', () => {
     expect(beforeSend).not.toHaveBeenCalled()
     expect(f.frames.some(frame => frame.type === 'control_request')).toBe(false)
     expect(f.session.pendingControlRequests.size).toBe(0)
+  })
+
+  test('pins a dispatched task to its original process until exit and output drain, even after replacement', async () => {
+    const f = fixture()
+    const exit = Promise.withResolvers<number>()
+    const output = Promise.withResolvers<void>()
+    const kill = mock((signal: string) => {
+      if (signal === 'SIGKILL') exit.resolve(0)
+    })
+    Object.assign(f.session, {
+      proc: { pid: 0, exited: exit.promise, exitCode: null, kill },
+      pendingPermissionRequests: new Map(), outputDrain: output.promise,
+    })
+    const dispatch = mock((_owner: ScheduledTaskProcess) => { f.events.push('dispatch') })
+    const send = (beforeSend: () => Promise<boolean>) =>
+      f.service.requestControl('scheduled-session', scheduled, 1000, undefined, undefined, beforeSend, dispatch)
+    await expect(send(async () => false)).rejects.toThrow('changed before delivery')
+    expect(dispatch).not.toHaveBeenCalled()
+    f.events.length = 0
+    await send(async () => { f.events.push('ready'); return true })
+    expect(f.events).toEqual(['ready', 'dispatch', 'control_request'])
+    const owner = dispatch.mock.calls[0]![0]
+    expect(owner.isCurrent()).toBe(true)
+    const stopping = f.service.stopSessionAndWait('scheduled-session', 1, { keepTeamWorkers: true })
+    const replacement = { proc: { pid: 0, kill: mock(() => {}) } }
+    f.service.sessions.set('scheduled-session', replacement)
+    expect(owner.isCurrent()).toBe(false)
+    await stopping
+    expect(kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']])
+    expect(replacement.proc.kill).not.toHaveBeenCalled()
+    expect(f.service.sessions.get('scheduled-session')).toBe(replacement)
+    // The service's bounded wait can end before the old output streams close.
+    expect(owner.drained.aborted).toBe(false)
+    output.resolve()
+    await Bun.sleep(0)
+    expect(owner.drained.aborted).toBe(true)
+  })
+
+  test('does not forward the frame to a replacement created during dispatch', async () => {
+    const f = fixture()
+    const exit = Promise.withResolvers<number>()
+    Object.assign(f.session, { proc: { exited: exit.promise }, outputDrain: Promise.resolve() })
+    const send = mock(() => {})
+    const replace = () => f.service.sessions.set('scheduled-session', { ...f.session, sdkSocket: { send } })
+    await expect(f.service.requestControl('scheduled-session', scheduled, 1000, undefined, undefined, undefined, replace))
+      .rejects.toThrow('not running')
+    expect(send).not.toHaveBeenCalled()
+    expect(f.frames).toHaveLength(0)
+    expect(f.session.pendingControlRequests.size).toBe(0)
+    exit.resolve(0)
+  })
+
+  test('a refused scheduled frame fails immediately without leaving a pending control', async () => {
+    const f = fixture()
+    const send = mock(() => false)
+    f.service.sendSdkMessage = send
+    await expect(f.service.requestControl('scheduled-session', scheduled, 50)).rejects.toThrow('not accepted')
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(f.session.pendingControlRequests.size).toBe(0)
+    expect(f.session.outputCallbacks).toHaveLength(0)
+  })
+
+  test('a socket throwing after the write still leaves an observable owner', async () => {
+    const f = fixture()
+    const exit = Promise.withResolvers<number>()
+    Object.assign(f.session, { proc: { exited: exit.promise }, outputDrain: Promise.resolve() })
+    f.session.sdkSocket.send = line => {
+      if (JSON.parse(line).type === 'control_request') throw new Error('lost response')
+    }
+    const dispatch = mock((_owner: ScheduledTaskProcess) => {})
+    await expect(f.service.requestControl('scheduled-session', scheduled, 1000, undefined, undefined, undefined, dispatch))
+      .rejects.toBeInstanceOf(ControlRequestOutcomeUnknownError)
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    const owner = dispatch.mock.calls[0]![0]
+    f.service.sessions.delete('scheduled-session')
+    expect(owner.isCurrent()).toBe(false)
+    expect(owner.drained.aborted).toBe(false)
+    exit.resolve(0)
+    await Bun.sleep(0)
+    expect(owner.drained.aborted).toBe(true)
   })
 
   test('interrupt control does not refresh network settings or provider state', async () => {
