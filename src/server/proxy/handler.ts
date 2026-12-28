@@ -204,7 +204,8 @@ async function fetchUpstreamWithTimeout(
       // boundary before a credential leaves the server.
       await settings.native.validate()
       // Bun otherwise re-reads HTTP_PROXY when policy selected a direct hop.
-      requestInit = { ...requestInit, redirect: 'error', proxy: requestInit?.proxy ?? false }
+      const proxy = requestInit && 'proxy' in requestInit ? requestInit.proxy : undefined
+      requestInit = { ...requestInit, redirect: 'error', proxy: proxy ?? false }
     }
     const requestUrl = input instanceof Request ? input.url : String(input)
     if (requestUrl === url && typeof requestInit?.body === 'string') {

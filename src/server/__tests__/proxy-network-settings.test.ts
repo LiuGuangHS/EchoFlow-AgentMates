@@ -4,7 +4,7 @@ import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
 import { envNamesWithLegacy, legacyEnvName } from '../../shared/brandCompatibility.js'
-import { handleProxyRequest, withStreamIdleTimeout } from '../proxy/handler.js'
+import { handleNativeModelRequest, handleProxyRequest, withStreamIdleTimeout } from '../proxy/handler.js'
 import { ProviderService } from '../services/providerService.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import type { CreateProviderInput } from '../types/provider.js'
@@ -98,6 +98,37 @@ describe('native model routes', () => {
       headers: { 'content-type': 'application/json', 'x-api-key': key, 'x-dsh-auth-token': 'foreign-token' },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(2000),
+    })
+  }
+
+  for (const mode of ['direct', 'manual'] as const) {
+    test(`native inference preserves the selected ${mode} route at the final fetch`, async () => {
+      const saved = await save('https://model.fixture.invalid')
+      const config = await service.getProviderForProxy(saved.id)
+      if (!config) throw new Error('Missing fixture provider')
+      const url = mode === 'manual' ? 'http://127.0.0.1:9876' : ''
+      const originalFetch = globalThis.fetch
+      const sends: Array<{ proxy: unknown; redirect?: RequestRedirect }> = []
+      globalThis.fetch = offlineFetch(async (_, init) => {
+        sends.push({ proxy: init && 'proxy' in init ? init.proxy : undefined, redirect: init?.redirect })
+        return Response.json({ type: 'message', content: [] })
+      })
+      try {
+        const response = await handleNativeModelRequest(
+          new Request('http://127.0.0.1/v1/messages', { method: 'POST' }),
+          { model, max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] },
+          {
+            config,
+            network: { aiRequestTimeoutMs: 30_000, proxy: { mode, url } },
+            signal: new AbortController().signal,
+            validate: async () => {},
+          },
+        )
+        expect(response.status).toBe(200)
+        expect(sends).toEqual([{ proxy: mode === 'direct' ? false : url, redirect: 'error' }])
+      } finally {
+        globalThis.fetch = originalFetch
+      }
     })
   }
 
