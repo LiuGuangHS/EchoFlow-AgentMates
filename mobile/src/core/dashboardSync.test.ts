@@ -8,6 +8,7 @@ import {
   type DashboardSnapshot,
 } from './dashboardSync'
 import { ForegroundGate } from './foregroundGate'
+import { phoneId } from './localRuntime'
 import { groupDashboard } from './dashboard'
 import type { Session } from './types'
 
@@ -494,6 +495,51 @@ test('returning to the foreground lets a reconnecting chat go first, up to a cap
   time.advance(1)
   await flush()
   expect(loads).toBe(2)
+  poller.stop()
+})
+
+test.each([phoneId, 'paired'])('a background chat event reads local activity once without restarting polling (%s)', async hostId => {
+  const time = clock()
+  const seen = observer()
+  const paths: string[] = []
+  const api = client(path => {
+    paths.push(path)
+    return { sessions: [{ id: 'task', activityState: 'waiting', requestId: 'write' }] }
+  }, hostId)
+  const poller = new DashboardPoller(api, seen.callbacks, time, async () => snapshot(hostId))
+  poller.start()
+  await flush()
+  poller.setScope('activity')
+  poller.setActive(false)
+  poller.refresh()
+  await flush()
+  expect(paths).toEqual(hostId === phoneId ? ['/api/sessions/mobile-status'] : [])
+  expect(seen.state.fresh).toBe(hostId === phoneId)
+  if (hostId === phoneId) expect(seen.state.snapshots.at(-1)?.activity[0]?.requestId).toBe('write')
+  time.advance(30_000)
+  await flush()
+  expect(seen.state.fresh).toBe(false)
+  expect(paths).toHaveLength(hostId === phoneId ? 1 : 0)
+  poller.stop()
+})
+
+test('resuming the phone ignores an older background approval and refreshes the active chat', async () => {
+  const seen = observer()
+  const delayed = deferred<ReturnType<typeof snapshot>>()
+  let reads = 0
+  const poller = new DashboardPoller(client(() => ({}), phoneId), seen.callbacks, clock(),
+    async () => snapshot(phoneId), undefined,
+    async () => ++reads === 1 ? delayed.promise : snapshot(phoneId))
+  poller.start()
+  await flush()
+  poller.setScope('activity')
+  poller.setActive(false)
+  poller.refresh()
+  poller.setActive(true)
+  delayed.resolve({ ...snapshot(phoneId), activity: [{ id: 'task', activityState: 'waiting' }] })
+  await flush()
+  expect(reads).toBe(2)
+  expect(seen.state.snapshots.map(value => value.activity)).toEqual([[], []])
   poller.stop()
 })
 

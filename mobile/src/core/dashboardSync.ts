@@ -1,4 +1,5 @@
 import { ApiError, type ApiClient } from './client'
+import { phoneId } from './localRuntime'
 import type { Session } from './types'
 import type { MobileActivity } from './dashboard'
 
@@ -146,8 +147,8 @@ const timers: Timers = {
   now: Date.now,
 }
 
-/** Foreground-only polling with an explicit freshness lease. Resume always
- * revalidates; an in-flight request from a previous foreground cannot revive it. */
+/** Timed polling runs in the foreground. A live phone chat can also signal a
+ * one-shot activity read while hidden. Visibility changes invalidate older reads. */
 export class DashboardPoller {
   private alive = false
   private active = false
@@ -205,7 +206,8 @@ export class DashboardPoller {
     if (scope === 'full') this.refresh()
   }
   refresh() {
-    if (!this.alive || !this.active) return
+    if (!this.alive) return
+    if (!this.active && (this.client.host.id !== phoneId || this.scope !== 'activity')) return
     this.clock.clear(this.pollTimer)
     if (this.inFlight) {
       this.pending = true
@@ -229,7 +231,6 @@ export class DashboardPoller {
     if (!this.hasSnapshot) this.callbacks.loading(true)
     const current = () =>
       this.alive &&
-      this.active &&
       this.epoch === epoch &&
       !request.signal.aborted
     try {
@@ -269,12 +270,14 @@ export class DashboardPoller {
       }
     } finally {
       this.inFlight = false
-      if (this.alive && this.active) {
+      if (this.alive) {
         this.callbacks.loading(false)
         if (this.pending) {
           this.pending = false
           this.refresh()
-        } else this.pollTimer = this.clock.set(() => this.refresh(), POLL_MS[this.scope])
+        } else if (this.active) {
+          this.pollTimer = this.clock.set(() => this.refresh(), POLL_MS[this.scope])
+        }
       }
     }
   }
