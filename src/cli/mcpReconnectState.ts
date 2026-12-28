@@ -1,5 +1,5 @@
 import type { Command } from '../commands.js'
-import type { Tool } from '../Tool.js'
+import type { Tool, Tools } from '../Tool.js'
 import type {
   MCPServerConnection,
   ScopedMcpServerConfig,
@@ -15,9 +15,9 @@ interface McpState {
   resources: Record<string, ServerResource[]>
 }
 
-interface DynamicMcpState {
+export type DynamicMcpState = {
   clients: MCPServerConnection[]
-  tools: Tool[]
+  tools: Tools
   configs: Record<string, ScopedMcpServerConfig>
 }
 
