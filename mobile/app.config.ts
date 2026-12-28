@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import type { ConfigContext, ExpoConfig } from 'expo/config'
 import { readLegacyProductEnv } from '../src/shared/brandCompatibility.ts'
+import { PRODUCT_NAME } from './src/config/productIdentity.generated.ts'
 
 /** Build-time Firebase client metadata; service-account private keys belong on the desktop. */
 export function withGoogleServicesFile(
@@ -79,7 +80,7 @@ export function withH5Build(
   return {
     ...config,
     experiments: { ...config.experiments, baseUrl: H5_BASE_PATH },
-    web: { ...config.web, lang: 'zh-CN', name: 'EchoFlow AgentMates', themeColor: '#F4F3F0' },
+    web: { ...config.web, lang: 'zh-CN', name: PRODUCT_NAME, themeColor: '#F4F3F0' },
   }
 }
 

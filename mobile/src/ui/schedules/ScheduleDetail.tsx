@@ -1,7 +1,8 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
-import { router } from 'expo-router'
+import { router, useFocusEffect } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
+import { ApiError } from '../../core/client'
 import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask, TaskRun } from '../../core/operations'
 import type { scheduleUpdate } from '../../core/scheduleDraft'
@@ -14,6 +15,7 @@ import {
 import { useFocusedResource } from '../../core/useFocusedResource'
 import {
   Button,
+  Callout,
   Card,
   EmptyState,
   Footnote,
@@ -51,52 +53,103 @@ const confirmCopy = {
   },
 } as const
 
+function runRefused(error: unknown): error is ApiError {
+  if (!(error instanceof ApiError)) return false
+  const { status, code } = error
+  return (status === 400 && code === 'BAD_REQUEST') ||
+    (status === 404 && code === 'NOT_FOUND') ||
+    (status === 409 && (code === 'SCHEDULED_SESSION_BUSY' || code === 'SCHEDULED_TASK_RUNNING')) ||
+    (status === 503 && (code === 'SCHEDULED_TASK_UNAVAILABLE' || code === 'MIGRATION_IN_PROGRESS'))
+}
+
 /** 定时任务详情（ScheduleDetail 稿）：执行内容、现在跑一次、改执行时间、最近运行、删除。 */
 export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; id: string; phoneProject?: string }) {
   const colors = useColors()
   const local = hostId === phoneId
   const { client, error: connectionError } = useConnection(hostId)
+  const source = useMemo(() => ({ client, hostId, id }), [client, hostId, id])
+  const [conflict, setConflict] = useState<typeof source | null>(null)
+  const lastSubmission = useRef<{ hostId: string; id: string } | null>(null)
+  const [review, setReview] = useState<typeof lastSubmission.current>(null)
   const resource = useFocusedResource(
     useCallback(
       async (signal: AbortSignal) => {
+        const { client, id } = source
         if (!client) throw new Error(local ? '正在连接本机' : '正在连接电脑')
+        // 提交前已在途的轮询即使晚到，也不能作为这次提交后的核对依据。
+        const afterSubmission = lastSubmission.current
         const { tasks } = await client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', {
           signal,
         })
         const task = tasks.find((item) => item.id === id) ?? null
-        if (!task) return { task: null, runs: [] as RunSummary[] }
+        if (!task) return { source, task: null, runs: [] as RunSummary[] }
         const { runs } = await client.get<{ runs: RunSummary[] }>(
           `${schedulePath(id)}/runs?limit=20&summaryOnly=true`,
           { signal }
         )
-        return { task, runs: newestFirst(runs ?? []) }
+        return { source, task, runs: newestFirst(runs ?? []), afterSubmission }
       },
-      [client, id, local]
+      [source, local]
     ),
     5000
   )
-  const [confirm, setConfirm] = useState<'run' | 'delete' | null>(null)
+  // 删除成功后返回列表；返回动画期间继续显示原内容，不闪“已不在电脑上”。
+  const [leaving, setLeaving] = useState<ScheduledTask | null>(null)
+  const data = resource.value?.source === source ? resource.value : null
+  const task = data?.task ?? leaving
+  const runs = data?.runs ?? []
+  const latest = runs[0]
+  // 旧服务没有版本号时，轮询读到的内容变化也要撤销确认。请求只携带服务端给出的版本。
+  const legacyTask = task && task.revision === undefined ? JSON.stringify(task) : undefined
+  const snapshot = useMemo(() => ({
+    source,
+    taskId: task?.id,
+    revision: task?.revision,
+    legacyTask,
+    enabled: task?.enabled,
+    runId: latest?.id,
+    status: latest?.status,
+  }), [source, task?.id, task?.revision, legacyTask, task?.enabled, latest?.id, latest?.status])
+  const focused = useRef<typeof snapshot | null>(null)
+  const [pending, setPending] = useState<{
+    action: 'run' | 'delete'
+    snapshot: typeof snapshot
+    error?: string
+  } | null>(null)
+  const confirm = pending?.snapshot === snapshot ? pending : null
+  const activeConfirm = useRef<typeof confirm>(null)
   // 关闭动画期间文案保持不变。
   const [copy, setCopy] = useState<'run' | 'delete'>('run')
-  const ask = (action: 'run' | 'delete') => {
+  const ask = (action: 'run' | 'delete', error?: string) => {
+    if (focused.current !== snapshot) return
+    const next = { action, snapshot, error }
+    setConflict(null)
+    activeConfirm.current = next
     setCopy(action)
-    setConfirm(action)
+    setPending(next)
   }
+  const closeConfirm = useCallback((target: typeof confirm) => {
+    if (!target || activeConfirm.current !== target) return
+    activeConfirm.current = null
+    setPending(null)
+  }, [])
   const [editing, setEditing] = useState(false)
   const [editKey, setEditKey] = useState(0)
   const [result, setResult] = useState<TaskRun | null>(null)
-  // 删除成功后返回列表；返回动画期间继续显示原内容，不闪“已不在电脑上”。
-  const [leaving, setLeaving] = useState<ScheduledTask | null>(null)
-  const task = resource.value?.task ?? leaving
-  const runs = resource.value?.runs ?? []
-  const latest = runs[0]
+  useFocusEffect(useCallback(() => {
+    focused.current = snapshot
+    return () => {
+      focused.current = null
+      closeConfirm(activeConfirm.current)
+    }
+  }, [snapshot, closeConfirm]))
   const server = useMemo(
     () => new Map<string, boolean>(task ? [[task.id, task.enabled !== false]] : []),
     [task]
   )
   const switches = usePendingSwitches(server)
   const now = useNow(true, latest?.status === 'running' ? 1000 : 30000)
-  if (resource.loading)
+  if (resource.loading || (!data && !task && !connectionError && !resource.error))
     return (
       <ScreenView>
         <NavBar backLabel="定时任务" />
@@ -108,7 +161,7 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
       <ScreenView>
         <NavBar backLabel="定时任务" />
         <InlineError text={connectionError || resource.error} style={{ marginHorizontal: 16 }} />
-        {resource.value ? (
+        {data ? (
           <EmptyState
             icon="clock"
             title={local ? '本机找不到这个定时任务' : '这个定时任务已不在电脑上'}
@@ -141,19 +194,47 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
       }
     })
   }
+  const needsReview = review?.hostId === hostId && review.id === id
+  const canReview = needsReview && data?.afterSubmission === review &&
+    !!client && !resource.busy && !resource.error
+  const runDisabled = resource.busy || !client || task.id !== id || latest?.status === 'running' || needsReview
   const confirmAction = () => {
-    if (!client || !confirm) return
-    const action = confirm
+    if (!client || !confirm || activeConfirm.current !== confirm) return
+    const running = confirm.action === 'run'
+    if (running && runDisabled) return
+    const { revision } = confirm.snapshot
+    const body = revision === undefined ? undefined : { expectedRevision: revision }
     void resource.run(
-      (signal) =>
-        client.request(`${schedulePath(task.id)}${action === 'run' ? '/run' : ''}`, {
-          method: action === 'run' ? 'POST' : 'DELETE',
-          ...(action === 'run' ? { body: {} } : {}),
-          signal,
-        }),
-      () => {
-        setConfirm(null)
-        if (action === 'delete') {
+      async (signal) => {
+        try {
+          if (!running) {
+            await client.request(schedulePath(id), { method: 'DELETE', body, signal })
+            return 'deleted'
+          }
+          // 失焦会中止等待，但任务可能已启动，先保留待核对状态。
+          lastSubmission.current = { hostId, id }
+          setReview(lastSubmission.current)
+          const reply = await client.post<{ ok: boolean }>(`${schedulePath(id)}/run`, body ?? {}, { signal })
+          return reply?.ok === true ? 'accepted' : 'unknown'
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409 && error.code === 'CONFLICT') return 'conflict'
+          if (!running) throw error
+          if (!runRefused(error)) return 'unknown'
+          if (!signal.aborted) {
+            setReview(null)
+            if (activeConfirm.current === confirm) ask('run', error.message)
+          }
+          throw error
+        }
+      },
+      (outcome) => {
+        closeConfirm(confirm)
+        if (running && outcome !== 'unknown') setReview(null)
+        if (outcome === 'conflict') {
+          // run 会立即刷新，成功读取前不得再用旧任务发起操作。
+          setConflict(source)
+          resource.setValue(null)
+        } else if (outcome === 'deleted') {
           setLeaving(task)
           goBack()
         }
@@ -185,7 +266,8 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   }
   // 弹层打开时错误显示在弹层里，页面不再重复。
   const sheetOpen = !!confirm || editing
-  const pageError = connectionError || (sheetOpen ? '' : resource.error)
+  const changed = conflict === source ? '任务状态已变化，请核对最新内容后重新确认。' : ''
+  const pageError = connectionError || (sheetOpen ? '' : resource.error || changed)
   const phoneRunDetail = task.schedule?.kind === 'once' && task.enabled !== false
     ? '将在此手机上立即运行一次，原定时间不会再次执行。'
     : '将在此手机上立即运行。可在「最近运行」中查看结果。'
@@ -228,8 +310,10 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
             title="现在跑一次"
             primary
             play
-            disabled={resource.busy || !client || latest?.status === 'running'}
-            onPress={() => ask('run')}
+            disabled={runDisabled}
+            onPress={() => {
+              if (!runDisabled) ask('run')
+            }}
           />
           <ActionButton
             title="改执行时间"
@@ -240,7 +324,15 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
             }}
           />
         </View>
-        <SectionHeader title="最近运行" />
+        <SectionHeader
+          title="最近运行"
+          action={canReview
+            ? { label: '我已核对', onPress: () => setReview(current => current === review ? null : current) }
+            : undefined}
+        />
+        {needsReview && !resource.busy && (
+          <Callout style={{ marginBottom: 8 }}>尚未确认任务是否启动，请先核对「最近运行」，避免重复执行。</Callout>
+        )}
         <Group>
           {runs.length ? (
             runs.map((run, index) => (
@@ -271,9 +363,10 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
         confirmTitle={confirmCopy[copy].action}
         destructive={copy === 'delete'}
         busy={resource.busy}
-        error={confirm ? resource.error : ''}
+        disabled={confirm?.action === 'run' && runDisabled}
+        error={confirm && !resource.busy ? confirm.error || resource.error : ''}
         onConfirm={confirmAction}
-        onClose={() => setConfirm(null)}
+        onClose={() => closeConfirm(confirm)}
       />
       <EditTimeSheet
         key={editKey}

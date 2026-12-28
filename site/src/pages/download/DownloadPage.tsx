@@ -41,13 +41,13 @@ const ARCH_LABEL: Record<Arch, string> = {
 
 const copy = {
   zh: {
-    title: '下载 EchoFlow',
+    title: '下载 EchoFlow AgentMates',
     platform: '操作系统',
     arch: '处理器架构',
     download: '下载安装包',
     androidDownload: '下载 Android APK',
     androidHint: '正式版需要扫码连接电脑，任务在电脑上运行。',
-    androidUpdating: '更新时，在手机上打开「设置 → 关于 → 检查应用更新」。',
+    androidUpdating: '更新正式版时，在手机上打开「设置 → 关于 → 检查应用更新」。ARM64 本机开发版可在「此手机」运行任务，需从 GitHub Actions 手动下载安装。',
     loading: '正在加载安装包…',
     downloading: '正在准备下载…',
     version: '最新版本',
@@ -61,13 +61,13 @@ const copy = {
     macHint: 'Apple 芯片选 ARM64，Intel 芯片选 x64。',
   },
   en: {
-    title: 'Download EchoFlow',
+    title: 'Download EchoFlow AgentMates',
     platform: 'Operating system',
     arch: 'Architecture',
     download: 'Download installer',
     androidDownload: 'Download Android APK',
-    androidHint: 'Pair this release with a computer by scanning its QR code. Tasks run on that computer.',
-    androidUpdating: 'On your phone, go to Settings → About → Check for app updates.',
+    androidHint: 'Scan the QR code to pair the public release with a computer. Tasks run on that computer.',
+    androidUpdating: 'Update the public release in Settings → About → Check for app updates. The ARM64 standalone development build runs tasks on your phone. Install and update it manually from GitHub Actions.',
     loading: 'Loading installers…',
     downloading: 'Preparing download…',
     version: 'Latest version',
@@ -76,7 +76,7 @@ const copy = {
     unavailable: 'Couldn’t load the installer list.',
     missing: 'This release has no installer for your selection.',
     releases: 'Open GitHub Releases',
-    sources: 'If the mirrors are unavailable, EchoFlow downloads from GitHub.',
+    sources: 'If the mirrors are unavailable, EchoFlow AgentMates downloads from GitHub.',
     updating: 'Already installed? Use Settings → About → Check for updates in the app.',
     macHint: 'Choose ARM64 for Apple silicon or x64 for Intel.',
   },
@@ -95,10 +95,10 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
       alternate: en ? '/download' : '/en/download',
       canonical: en ? '/en/download' : '/download',
       description: en
-        ? 'Download EchoFlow for macOS, Windows, Linux and Android.'
-        : '下载 EchoFlow 的 macOS、Windows、Linux 与 Android 安装包。',
+        ? 'Download EchoFlow AgentMates for macOS, Windows, Linux and Android.'
+        : '下载 EchoFlow AgentMates 的 macOS、Windows、Linux 与 Android 安装包。',
       lang: en ? 'en' : 'zh-CN',
-      title: en ? 'Download · EchoFlow' : '下载 · EchoFlow',
+      title: en ? 'Download · EchoFlow AgentMates' : '下载 · EchoFlow AgentMates',
     })
   }, [en])
 

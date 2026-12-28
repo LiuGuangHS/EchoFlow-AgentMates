@@ -3,7 +3,8 @@ import { AppState, Linking, Pressable, ScrollView, StyleSheet, View } from 'reac
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { CameraView, scanFromURLAsync, useCameraPermissions } from 'expo-camera'
 import { getPendingResultAsync, launchImageLibraryAsync, type ImagePickerResult } from 'expo-image-picker'
-import { BrandMark, Icon, useColors, type IconName } from '../kit'
+import { Icon, useColors, type IconName } from '../kit'
+import { Logo } from '../Logo'
 import { Text } from '../Text'
 import { dark } from '../palette'
 import { errorText } from '../theme'
@@ -238,10 +239,14 @@ export function Scanner({
           {firstRun ? (
             <View
               accessibilityRole="header"
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
+              style={{ flexShrink: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
             >
-              <BrandMark size={22} />
-              <Text style={{ fontSize: 16, fontWeight: '600', color: '#FFFFFF' }}>
+              <Logo size={22} label="" />
+              <Text
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                style={{ flexShrink: 1, fontSize: 16, fontWeight: '600', color: '#FFFFFF' }}
+              >
                 {PRODUCT_NAME}
               </Text>
             </View>
@@ -300,7 +305,7 @@ export function Scanner({
               textAlign: 'center',
             }}
           >
-            {`在电脑的 ${PRODUCT_NAME} 里打开\n「设置 → 手机连接」，选择局域网或 Cloudflare 外出连接`}
+            {`在电脑上打开${firstRun ? '桌面应用' : ' ' + PRODUCT_NAME}，进入\n「设置 → 手机连接」，选择局域网或 Cloudflare 外出连接`}
           </Text>
           {notice ? (
             <View
@@ -352,7 +357,7 @@ export function Scanner({
               color: colors.ink3,
             }}
           >
-            {`只连你自己电脑上的 ${PRODUCT_NAME}，用不着模型的 API Key。`}
+            只连接你自己的电脑，无需提供模型的 API Key。
           </Text>
         </View>
       </ScrollView>

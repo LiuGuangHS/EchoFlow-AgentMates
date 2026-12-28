@@ -35,6 +35,8 @@ const taskMutationSchema = scheduledTaskEditableSchema.extend({
   expectedRevision: z.number().int().positive().optional(),
 })
 
+const actionSchema = taskMutationSchema.pick({ expectedRevision: true })
+
 export async function handleScheduledTasksApi(
   req: Request,
   _url: URL,
@@ -131,18 +133,15 @@ export async function handleScheduledTasksApi(
     }
 
     // ── POST /api/scheduled-tasks/:id/run ──────────────────────────────────
-    // Fire-and-forget: start execution in background, return immediately.
-    // The frontend polls GET /:id/runs to track progress.
     if (method === 'POST' && taskId && subResource === 'run') {
-      const tasks = await cronService.listTasks()
-      const task = tasks.find((t) => t.id === taskId)
+      const { expectedRevision } = await parseTaskAction(req)
+      const task = await cronService.getTask(taskId)
       if (!task) throw ApiError.notFound(`Task ${taskId} not found`)
+      if (expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1)) {
+        throw ApiError.conflict('Task was changed; reload before running')
+      }
       if (isMobileSidecar()) await validateMobileTask(task)
-      cronScheduler.executeTask(task, { createSession: true }).catch((err) => {
-        console.error(`[ScheduledTasks] Manual run failed for task ${taskId}:`, err)
-      })
-      // Small delay to let appendRun() write the "running" entry to disk
-      await new Promise((r) => setTimeout(r, 200))
+      await cronScheduler.startManualTask(task)
       return Response.json({ ok: true })
     }
 
@@ -156,7 +155,7 @@ export async function handleScheduledTasksApi(
 
     // ── DELETE /api/scheduled-tasks/:id ───────────────────────────────────
     if (method === 'DELETE' && taskId && !subResource) {
-      await cronService.deleteTask(taskId)
+      await cronService.deleteTask(taskId, await parseTaskAction(req))
       return Response.json({ ok: true })
     }
 
@@ -184,6 +183,20 @@ async function validateMobileTask(task: z.infer<typeof taskMutationSchema>) {
   task.folderPath = await resolveMobileProject(task.folderPath)
   if (!task.providerId || !(await new ProviderService().checkAuthStatus(task.providerId)).hasAuth)
     throw ApiError.badRequest('请在本机设置中配置模型后再运行任务')
+}
+
+// Legacy clients send either an empty request or {}. A malformed guard must never become unguarded.
+async function parseTaskAction(req: Request) {
+  const text = await req.text()
+  let value: unknown
+  try {
+    value = text === '' ? {} : JSON.parse(text)
+  } catch {
+    throw ApiError.badRequest('Invalid JSON body')
+  }
+  const parsed = actionSchema.safeParse(value)
+  if (!parsed.success) throw ApiError.badRequest('Expected an optional positive integer expectedRevision')
+  return parsed.data
 }
 
 async function parseJsonBody(req: Request): Promise<z.infer<typeof taskMutationSchema>> {

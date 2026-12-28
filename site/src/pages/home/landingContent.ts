@@ -75,9 +75,9 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
       desktop: '下载桌面端',
       android: 'Android 安装与更新',
       iphone: 'iPhone 分发状态',
-      androidLabel: '查看 EchoFlow Android 安装与更新指南',
-      iphoneLabel: '查看 EchoFlow iPhone 分发状态',
-      requirement: 'Android 正式版需要连接电脑。也可以直接用手机浏览器扫码。'
+      androidLabel: '查看 EchoFlow AgentMates Android 安装与更新指南',
+      iphoneLabel: '查看 EchoFlow AgentMates iPhone 分发状态',
+      requirement: 'Android 正式版需要连接电脑。ARM64 本机开发版可直接在手机上运行任务，请从 GitHub Actions 下载。'
     },
     mobile: {
       description: '用 Android 或 iPhone 的浏览器扫码连接。任务继续在电脑上跑，手机上就能看进度、做决定。',
@@ -123,7 +123,7 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
         title: '模型，随你选。',
         body: 'Claude、ChatGPT、Grok 官方账号直接登录，DeepSeek、Kimi、GLM 等常用 API 一键预设，本机的 Ollama、LM Studio 也能接。完整的 Agent 工作流需要模型支持工具调用。',
         route: '/start/models',
-        alt: '输入框的模型菜单：无凭据的 EchoFlow 演示目录，展示 3 个模型'
+        alt: '输入框的模型菜单：无凭据的 EchoFlow AgentMates 演示目录，展示 3 个模型'
       },
       {
         id: 'workbench',
@@ -176,9 +176,9 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
       desktop: 'Get the desktop app',
       android: 'Install and update on Android',
       iphone: 'iPhone availability',
-      androidLabel: 'How to install and update EchoFlow on Android',
-      iphoneLabel: 'Check EchoFlow iPhone availability',
-      requirement: 'The Android release requires a computer. You can also scan the QR code with your phone browser.'
+      androidLabel: 'How to install and update EchoFlow AgentMates on Android',
+      iphoneLabel: 'Check EchoFlow AgentMates iPhone availability',
+      requirement: 'The public Android release requires a computer. To run tasks on your phone, get the ARM64 standalone development build from GitHub Actions.'
     },
     mobile: {
       description: 'Scan a QR code in your Android or iPhone browser. Follow progress on your phone while tasks run on your computer.',
@@ -224,7 +224,7 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
         title: 'Any model you want.',
         body: 'Sign in with an official Claude, ChatGPT, or Grok account, pick a preset for DeepSeek, Kimi, GLM, and other APIs, or connect Ollama and LM Studio on your own machine. Full agent workflows need a model that supports tool calling.',
         route: '/en/start/models',
-        alt: 'Composer model menu (Chinese interface): EchoFlow demo catalog with 3 models, configured without credentials'
+        alt: 'Composer model menu (Chinese interface): EchoFlow AgentMates demo catalog with 3 models, configured without credentials'
       },
       {
         id: 'workbench',

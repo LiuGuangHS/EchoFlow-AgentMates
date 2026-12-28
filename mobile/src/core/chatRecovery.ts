@@ -5,7 +5,7 @@ import type { Session } from './types'
 type ChatRecoveryOptions = {
   loadSummary(signal: AbortSignal): Promise<Session>
   onSummary(session: Session): void
-  onConnectionError(message: string): void
+  onConnectionError(message: string, summaryFailed: boolean): void
   onBusinessError(error: Error): void
 }
 
@@ -77,7 +77,7 @@ export class ChatRecovery {
       )
         return
       this.#summaryError =
-        error instanceof Error ? error.message : '会话摘要加载失败，请重试'
+        error instanceof Error && error.message ? error.message : '会话摘要加载失败，请重试'
       this.#publish()
     } finally {
       if (this.#summaryRequest === request) this.#summaryRequest = undefined
@@ -85,6 +85,6 @@ export class ChatRecovery {
   }
 
   #publish() {
-    this.#options.onConnectionError(this.#transportError || this.#summaryError)
+    this.#options.onConnectionError(this.#transportError || this.#summaryError, !!this.#summaryError)
   }
 }

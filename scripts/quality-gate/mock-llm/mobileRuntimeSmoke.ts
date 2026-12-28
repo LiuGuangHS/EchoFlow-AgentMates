@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { ApiClient } from '../../../mobile/src/core/client'
+import { normalizeHistory } from '../../../mobile/src/core/chat'
 import { startLocalRuntimeTest, type LocalRuntimeConnection } from './mobileScenario'
 import { loadDashboardSnapshot } from '../../../mobile/src/core/dashboardSync'
 import { openPhone } from '../../../mobile/src/core/localRuntime'
@@ -10,7 +11,8 @@ import { savePhoneModel, type ProviderList } from '../../../mobile/src/core/runt
 import { createScheduleInput, newScheduleDraft } from '../../../mobile/src/core/scheduleDraft'
 import type { ScheduledTask, TaskRun } from '../../../mobile/src/core/operations'
 import { startMockLlmServer } from './server'
-import { writeOnce } from './mobileRuntime'
+import { matchesMobilePrompt, writeOnce, writePrompt } from './mobileRuntime'
+import type { MockRequest } from './scriptedModel'
 import { SessionTransport, type SocketLike } from '../../../mobile/src/core/sessionTransport'
 import { buildMobileRuntime } from '../../build-mobile-runtime'
 import { createQualityGateSandbox, realUserConfigDir } from '../sandbox'
@@ -49,15 +51,15 @@ async function runPhoneSchedule(client: ApiClient, providerId: string, sessionId
 async function continueConversation(client: ApiClient, credential: string, sessionId: string) {
   const prompt = '请把计划改为周六出发 ' + crypto.randomUUID()
   const answer = '已记下新的出发日期。'
-  let received = false
+  let received = 0
   const upstream = Bun.serve({
     hostname: '127.0.0.1', port: 0,
     async fetch(request) {
       if (new URL(request.url).pathname !== '/v1/chat/completions' ||
           request.headers.get('Authorization') !== 'Bearer fixture-openai')
         return new Response(null, { status: 400 })
-      const body = await request.text()
-      if (body.includes(prompt)) received = true
+      const body = await request.json() as MockRequest
+      if (matchesMobilePrompt(body, prompt)) received++
       const data = [{ role: 'assistant', content: answer }, {}].map((delta, index) => 'data: ' + JSON.stringify({
         id: 'chatcmpl-mobile', object: 'chat.completion.chunk', created: 1, model: 'custom-chat',
         choices: [{ index: 0, delta, finish_reason: index ? 'stop' : null }],
@@ -117,7 +119,7 @@ async function continueConversation(client: ApiClient, credential: string, sessi
     await assert.rejects(client.delete('/api/providers/' + providerId), { status: 409 })
     channel.start()
     await outcome.promise
-    assert.ok(received)
+    assert.equal(received, 1, 'Expected one resumed user prompt upstream')
     console.log('PASS resumed chat: user text, provider switch and streamed response')
     const created = await runPhoneSchedule(client, providerId)
     assert.notEqual(created, sessionId)
@@ -185,8 +187,9 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
       const session = snapshot.sessions[0]!
       assert.equal(session.workDir, workDir)
       const { messages } = await client.history(session.id)
-      assert.ok(messages.some(message => message.type === 'user' && JSON.stringify(message.content).includes('请把待办清单写入 tasks.md')))
-      assert.ok(messages.some(message => message.type === 'assistant' && JSON.stringify(message.content).includes('已写入 tasks.md。')))
+      const items = normalizeHistory(messages)
+      assert.equal(items.filter(item => item.type === 'user' && item.text === writePrompt).length, 1)
+      assert.equal(items.filter(item => item.type === 'assistant' && item.text === '已写入 tasks.md。').length, 1)
       assert.equal(readFileSync(file, 'utf8'), '# 待办清单\n\n- [ ] 确认本机运行\n')
       const fileView = await client.get<{ content: string }>('/api/sessions/' + session.id + '/workspace/file?path=tasks.md')
       assert.ok(fileView.content.includes('确认本机运行'))

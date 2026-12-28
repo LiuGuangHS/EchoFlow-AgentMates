@@ -54,6 +54,11 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     }
     await reply()
     const first = show()
+    assert.equal(find(page.render(), 'Logo').props.label, '')
+    const title = find(page.render(), 'Text')
+    assert.equal(title.props.children, 'EchoFlow AgentMates')
+    assert.equal(title.props.numberOfLines, 1)
+    assert.equal(title.props.adjustsFontSizeToFit, true)
     assert.match(first, /main-branch/)
     assert.match(first, /工作树/)
     assert.match(first, /tree-branch/)

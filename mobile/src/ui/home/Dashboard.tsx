@@ -54,8 +54,15 @@ export function Dashboard() {
   const local = host?.id === phoneId
   const phoneRoot = local ? phoneProject : undefined
   const snapshot = latest?.hostId === host?.id ? latest : null
-  const [searching, setSearching] = useState(false)
-  const [posting, setPosting] = useState(false)
+  const [mode, setMode] = useState<'home' | 'search' | { posting: typeof host }>('home')
+  const searching = mode === 'search'
+  const posting = typeof mode === 'object' && mode.posting === host
+  // 同一次 create 持有同一个回调。重连前的迟到回执只能结束自己的提交。
+  const submission = { posting: host }
+  function onPosting(active: boolean) {
+    if (active) setMode(submission)
+    else setMode(current => current === submission ? 'home' : current)
+  }
   // 状态筛选、项目展开都只在内存里，并且跟着电脑走：换电脑后回到默认。
   const [view, setView] = useState<{
     hostId: string
@@ -134,7 +141,7 @@ export function Dashboard() {
           projects={projects}
           phoneProject={phoneRoot}
           initialProject={null}
-          onCancel={() => setSearching(false)}
+          onCancel={() => setMode('home')}
           onOpen={(row) => open(row)}
         />
       </ScreenView>
@@ -193,7 +200,7 @@ export function Dashboard() {
           }}
         >
           <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-            {local || !startPhone ? <Logo size={35} /> : null}
+            {local || !startPhone ? <Logo size={35} label="" /> : null}
             {host && startPhone ? (
               <Pressable
                 accessibilityRole="button"
@@ -213,7 +220,10 @@ export function Dashboard() {
             ) : (
               <Text
                 accessibilityRole="header"
-                style={{ fontSize: 20, lineHeight: 24, fontWeight: '700', letterSpacing: -0.2, color: colors.ink }}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.65}
+                style={{ flexShrink: 1, fontSize: 20, lineHeight: 24, fontWeight: '700', letterSpacing: -0.2, color: colors.ink }}
               >
                 {PRODUCT_NAME}
               </Text>
@@ -224,8 +234,8 @@ export function Dashboard() {
           ) : null}
           <FloatButton
             label="搜索任务或项目"
-            disabled={!host || disconnected}
-            onPress={() => setSearching(true)}
+            disabled={!host || disconnected || posting}
+            onPress={() => setMode(current => current === mode && !posting ? 'search' : current)}
           >
             <Icon name="search" size={20} color={colors.ink} strokeWidth={2} />
           </FloatButton>
@@ -234,7 +244,7 @@ export function Dashboard() {
           </FloatButton>
         </View>
         {firstTask ? (
-          <NewTask hostId={phoneId} initialDir="" onPosting={setPosting}>
+          <NewTask hostId={phoneId} initialDir="" onPosting={onPosting}>
             {deviceCard}
           </NewTask>
         ) : <ScrollView

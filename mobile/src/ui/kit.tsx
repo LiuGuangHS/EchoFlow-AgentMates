@@ -1868,24 +1868,31 @@ export function TextButton({
   strong,
   disabled,
   color,
+  accessibilityLabel,
+  hitSlop = 8,
+  fontSize = 16,
 }: {
   title: string
   onPress(): void
   strong?: boolean
   disabled?: boolean
   color?: string
+  accessibilityLabel?: string
+  hitSlop?: number
+  fontSize?: number
 }) {
   const colors = useColors()
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled }}
       disabled={disabled}
-      hitSlop={8}
+      hitSlop={hitSlop}
       onPress={onPress}
       style={({ pressed }) => ({ height: 44, justifyContent: 'center', opacity: disabled ? 0.4 : pressed ? 0.5 : 1 })}
     >
-      <Text style={{ fontSize: 16, fontWeight: strong ? '600' : '400', color: color ?? (strong ? colors.ink : colors.ink2) }}>
+      <Text style={{ fontSize, fontWeight: strong ? '600' : '400', color: color ?? (strong ? colors.ink : colors.ink2) }}>
         {title}
       </Text>
     </Pressable>
@@ -2162,14 +2169,4 @@ export function EmptyState({
 export function Loading() {
   const colors = useColors()
   return <ActivityIndicator style={{ padding: 30 }} color={colors.ink3} />
-}
-
-/** EchoFlow 标识（陶土底 + 舷窗环），全应用唯一的品牌色出现处。 */
-export function BrandMark({ size = 22 }: { size?: number }) {
-  const colors = useColors()
-  return (
-    <View style={{ width: size, height: size, borderRadius: size * 0.27, backgroundColor: colors.brand, alignItems: 'center', justifyContent: 'center' }}>
-      <View style={{ width: size * 0.46, height: size * 0.46, borderRadius: size, boxShadow: `inset 0 0 0 ${Math.max(2, size * 0.09)}px ${colors.brandSoft}` }} />
-    </View>
-  )
 }
