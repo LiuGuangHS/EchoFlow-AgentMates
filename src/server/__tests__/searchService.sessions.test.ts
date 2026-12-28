@@ -17,6 +17,8 @@ import type { LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
 let tmpDir: string
 let service: SearchService
 
+const mockRipgrep = () => ({ rgPath: 'rg', rgArgs: [] })
+
 async function setupTmpConfigDir(): Promise<void> {
   tmpDir = path.join(
     os.tmpdir(),
@@ -68,14 +70,13 @@ describe('SearchService.searchSessions', () => {
     const phaseAArgs: string[][] = []
     const phaseBArgs: string[][] = []
     const escapedService = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       readEntriesAtLines: async (_requestedPath, lineNumbers) => ({
         entries: [...lineNumbers].map(lineNumber => ({ entry, lineNumber })),
         bytesRead: Buffer.byteLength(JSON.stringify(entry)) + 1,
         rangesRead: 1,
       }),
     } as never)
-    ;(escapedService as unknown as { commandExists: () => Promise<boolean> }).commandExists =
-      async () => true
     ;(escapedService as unknown as {
       runCommand: (
         command: string,
@@ -144,6 +145,7 @@ describe('SearchService.searchSessions', () => {
     }
     const lineScanPaths: string[] = []
     const rankedService = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getMetadataForPaths: async filePaths => new Map(filePaths.map(filePath => [
         path.resolve(filePath),
         metadata.get(path.resolve(filePath))!,
@@ -157,8 +159,6 @@ describe('SearchService.searchSessions', () => {
         rangesRead: 1,
       }),
     } as never)
-    ;(rankedService as unknown as { commandExists: () => Promise<boolean> }).commandExists =
-      async () => true
     ;(rankedService as unknown as {
       runCommand: (command: string, args: string[]) => Promise<string>
     }).runCommand = async () => `${paths.join('\n')}\n`
@@ -276,9 +276,9 @@ describe('SearchService.searchSessions', () => {
       projectPath: 'proj-a',
     }]])
     const indexed = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => metadata,
     } as never)
-    ;(indexed as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(indexed as unknown as {
       runCommand: (command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -314,11 +314,11 @@ describe('SearchService.searchSessions', () => {
       projectPath: 'proj-a',
     }]])
     const stale = new SearchService({
+      resolveRipgrepCommand: () => ({ rgPath: '', rgArgs: [] }),
       readEntriesAtLines: async () => null,
       getCandidatesForFilters: async () => null,
       getMetadataForPaths: async () => staleMetadata,
     })
-    ;(stale as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => false
 
     const { results } = await stale.searchSessions('currentmetadataneedle', {
       modifiedAfter: '2026-01-01T00:00:00.000Z',
@@ -350,11 +350,11 @@ describe('SearchService.searchSessions', () => {
       projectPath: 'proj-a',
     }]])
     const indexed = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => metadata,
       getMetadataForPaths: async () => null,
     })
     let calls = 0
-    ;(indexed as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(indexed as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -416,6 +416,7 @@ describe('SearchService.searchSessions', () => {
     })
     let filterCalls = 0
     const indexed = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => {
         filterCalls += 1
         return filterCalls === 1
@@ -428,7 +429,6 @@ describe('SearchService.searchSessions', () => {
       getMetadataForPaths: async () => null,
     })
     let rgCalls = 0
-    ;(indexed as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(indexed as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -488,6 +488,7 @@ describe('SearchService.searchSessions', () => {
     })
     let filterCalls = 0
     const indexed = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => {
         filterCalls += 1
         return filterCalls === 1
@@ -500,7 +501,6 @@ describe('SearchService.searchSessions', () => {
       getMetadataForPaths: async () => null,
     })
     let rgCalls = 0
-    ;(indexed as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(indexed as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -536,6 +536,7 @@ describe('SearchService.searchSessions', () => {
     await fs.utimes(entering, outOfRange, outOfRange)
     let filterCalls = 0
     const indexed = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => {
         filterCalls += 1
         if (filterCalls === 1) return new Map()
@@ -550,7 +551,6 @@ describe('SearchService.searchSessions', () => {
       getMetadataForPaths: async () => null,
     })
     let rgCalls = 0
-    ;(indexed as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(indexed as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -591,6 +591,7 @@ describe('SearchService.searchSessions', () => {
     })
     let filterCalls = 0
     const indexed = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => {
         filterCalls += 1
         const snapshot = await fs.stat(transcriptPath)
@@ -605,7 +606,6 @@ describe('SearchService.searchSessions', () => {
       getMetadataForPaths: async () => null,
     } as never)
     let rgCalls = 0
-    ;(indexed as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(indexed as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -655,10 +655,10 @@ describe('SearchService.searchSessions', () => {
       projectPath: 'proj-a',
     }]))
     const indexed = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => metadata,
     } as never)
     const batches: string[][] = []
-    ;(indexed as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(indexed as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -682,9 +682,9 @@ describe('SearchService.searchSessions', () => {
       message: { role: 'user', content: 'rootfallbackneedle' },
     }])
     const fallback = new SearchService({
+      resolveRipgrepCommand: mockRipgrep,
       getCandidatesForFilters: async () => null,
     } as never)
-    ;(fallback as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => true
     ;(fallback as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>
     }).runCommand = async (_command, args) => {
@@ -1064,8 +1064,7 @@ describe('SearchService.searchSessions', () => {
     const controller = new AbortController()
     let commandSignal: AbortSignal | undefined
     const commandStarted = withResolvers<void>()
-    ;(service as unknown as { commandExists: () => Promise<boolean> }).commandExists =
-      async () => true
+    service = new SearchService({ resolveRipgrepCommand: mockRipgrep })
     ;(service as unknown as {
       runCommand: (
         command: string,

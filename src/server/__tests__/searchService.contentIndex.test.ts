@@ -13,6 +13,8 @@ import { sessionService } from '../services/sessionService.js'
 let scope: string
 let previousConfigDir: string | undefined
 
+const noRipgrep = () => ({ rgPath: '', rgArgs: [] })
+
 beforeEach(async () => {
   scope = await mkdtemp(join(tmpdir(), 'agentmates-search-service-content-index-'))
   previousConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -118,6 +120,9 @@ describe('SearchService SQLite content path', () => {
     )
     let observedOptions: Record<string, unknown> | undefined
     const service = new SearchService({
+      resolveRipgrepCommand: () => {
+        throw new Error('rg must not run for a ready content index')
+      },
       searchIndexedContent: (_query, options) => {
         observedOptions = options
         return indexed
@@ -132,9 +137,6 @@ describe('SearchService SQLite content path', () => {
         }]])
       },
     } as never)
-    ;(service as unknown as { commandExists: () => never }).commandExists = () => {
-      throw new Error('rg must not run for a ready content index')
-    }
 
     const result = await service.searchSessions('needle', {
       project: '-repo',
@@ -177,8 +179,10 @@ describe('SearchService SQLite content path', () => {
       uuid: 'fallback-message',
       message: { role: 'user', content: 'canonical fallback needle' },
     })}\n`)
-    const service = new SearchService({ searchIndexedContent: () => null } as never)
-    ;(service as unknown as { commandExists: () => Promise<boolean> }).commandExists = async () => false
+    const service = new SearchService({
+      resolveRipgrepCommand: noRipgrep,
+      searchIndexedContent: () => null,
+    })
 
     const result = await service.searchSessions('fallback needle')
 
@@ -281,11 +285,10 @@ describe('SearchService SQLite content path', () => {
       message: { role: 'user', content: 'rewritten canonical content' },
     })}\n`)
     const service = new SearchService({
+      resolveRipgrepCommand: noRipgrep,
       searchIndexedContent: () => stale,
       getMetadataForPaths: async () => null,
     } as never)
-    ;(service as unknown as { commandExists: () => Promise<boolean> }).commandExists =
-      async () => false
 
     const result = await service.searchSessions('needle')
 
@@ -307,11 +310,10 @@ describe('SearchService SQLite content path', () => {
     )
     inconsistent.sessions[0]!.matches[0]!.body = 'stale needle content'
     const service = new SearchService({
+      resolveRipgrepCommand: noRipgrep,
       searchIndexedContent: () => inconsistent,
       getMetadataForPaths: async () => null,
     } as never)
-    ;(service as unknown as { commandExists: () => Promise<boolean> }).commandExists =
-      async () => false
 
     const result = await service.searchSessions('needle')
 
@@ -332,11 +334,10 @@ describe('SearchService SQLite content path', () => {
     )
     await rm(ownerPath)
     const service = new SearchService({
+      resolveRipgrepCommand: noRipgrep,
       searchIndexedContent: () => stale,
       getMetadataForPaths: async () => null,
     } as never)
-    ;(service as unknown as { commandExists: () => Promise<boolean> }).commandExists =
-      async () => false
 
     const result = await service.searchSessions('needle')
 
