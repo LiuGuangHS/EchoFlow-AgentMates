@@ -95,7 +95,7 @@ function stubCli(scheduler: CronScheduler, completion = deferred<number>()) {
     }
   }) as any)
   restores.push(() => environment.mockRestore(), () => spawn.mockRestore())
-  return { launched, completion, environment }
+  return { launched, completion, environment, spawn }
 }
 
 function observeStandalone(scheduler: CronScheduler) {
@@ -715,6 +715,44 @@ test('manual preparation failures keep their failed log and never acknowledge a 
     await migrationMaintenance.drain()
     cronScheduler.stop()
   }
+})
+
+test('a CLI spawn failure is a refusal with a terminal log, not an active manual run', async () => {
+  const task = await new CronService().createTask({
+    cron: '* * * * *', prompt: 'fixture', recurring: true, folderPath: root,
+  })
+  const cli = stubCli(cronScheduler)
+  cli.spawn.mockImplementationOnce(() => { throw new Error('fixture CLI missing') })
+  try {
+    const response = await runNow(task.id)
+    expect(response.status).toBe(503)
+    expect(await response.json()).toMatchObject({ error: 'SCHEDULED_TASK_UNAVAILABLE' })
+    expect(await cronScheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed', error: 'fixture CLI missing' }])
+    expect((await runNow(task.id)).status).toBe(200)
+    expect(cli.launched).toEqual([root])
+  } finally {
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    cronScheduler.stop()
+  }
+})
+
+test('an executor cannot deliver from an expired admission even when its task is unchanged', async () => {
+  const { setScheduledSessionTaskExecutor } = await import('./scheduledTaskExecution.js')
+  const task = await new CronService().createTask({
+    cron: '* * * * *', prompt: 'fixture', recurring: true, execution: { kind: 'session', targetSessionId: 'target' },
+  })
+  let checkDelivery: (() => Promise<boolean>) | undefined
+  restores.push(setScheduledSessionTaskExecutor({
+    canStart: async () => true,
+    async execute(input) {
+      checkDelivery = input.canSend
+      expect(await input.canSend()).toBe(true)
+      return { status: 'completed' }
+    },
+  }))
+  expect((await cronScheduler.executeTask(task)).status).toBe('completed')
+  expect(await checkDelivery?.()).toBe(false)
 })
 
 test('manual standalone runs acknowledge launch once while the CLI is still running', async () => {
