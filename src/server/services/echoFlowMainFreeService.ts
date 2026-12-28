@@ -560,8 +560,9 @@ export class EchoFlowMainFreeService {
 
     if (signal.aborted) return inactiveStatus()
 
-    const needDelivery = !attest || force || !this.deliveryCache || Date.now() - this.deliveryCache.at >= STATUS_TTL_MS
-    const delivery = needDelivery ? await this.fetchDeliverySafely(userId, signal) : this.deliveryCache.delivery
+    const deliveryCache = this.deliveryCache
+    const needDelivery = !attest || force || !deliveryCache || Date.now() - deliveryCache.at >= STATUS_TTL_MS
+    const delivery = needDelivery ? await this.fetchDeliverySafely(userId, signal) : deliveryCache.delivery
     if (signal.aborted) return inactiveStatus()
     if (needDelivery) this.deliveryCache = { delivery, at: Date.now() }
     const freeModels = delivery.freeModels

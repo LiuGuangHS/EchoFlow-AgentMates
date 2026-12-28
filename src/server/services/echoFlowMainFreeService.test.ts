@@ -528,6 +528,7 @@ describe('free-tier status cache and stale fallback', () => {
     const forced = await service.status(true)
     expect(forced.ready).toBe(true)
     expect(counts.statusCalls()).toBe(2)
+    expect(counts.deliveryCount()).toBe(2)
   })
 
   test('never claims enabled:true on network failure and serves stale usage without lying', async () => {
