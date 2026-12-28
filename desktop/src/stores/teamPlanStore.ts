@@ -1,6 +1,6 @@
 import { create } from 'zustand'
-import { ApiError } from '@/api/client'
-import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { ApiError } from '../api/client'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { isTeamPlanActive } from '@/lib/teamRunning'
 import { teamPlansApi, type TeamMemberChoice, type TeamPlanAction, type TeamPlanEdits, type TeamRuntimeControl } from '@/api/teamPlans'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'

@@ -1,5 +1,5 @@
 import type { BackgroundAgentTask } from '../types/chat'
-import type { TranslationKey } from '../i18n'
+import type { TranslationKey } from '../i18n/locales/en'
 
 type Translator = (key: TranslationKey, params?: Record<string, string | number>) => string
 
