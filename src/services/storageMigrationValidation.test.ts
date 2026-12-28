@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createStorageMigrationHooks, validateStorageSQLite } from './storageMigrationValidation.js'
+import { createStorageMigrationHooks, hasIndependentWindowsInstall, independentWindowsInstallProbe, validateStorageSQLite } from './storageMigrationValidation.js'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -44,10 +45,14 @@ test('hooks expose the Windows permission operations and add credential hooks on
   try {
     Object.defineProperty(process, 'platform', { value: 'linux' })
     const linux = createStorageMigrationHooks(binding(root))
+    expect(linux.hasIndependentWindowsInstall).toBeUndefined()
     expect(typeof linux.permissions?.restrictStaging).toBe('function')
     expect(typeof linux.permissions?.preflight).toBe('function')
     expect(typeof linux.permissions?.preserve).toBe('function')
     expect(linux.prepareResources).toBeUndefined()
+
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    expect(typeof createStorageMigrationHooks(binding(root)).hasIndependentWindowsInstall).toBe('function')
 
     Object.defineProperty(process, 'platform', { value: 'darwin' })
     const darwin = createStorageMigrationHooks(binding(root))
@@ -58,3 +63,63 @@ test('hooks expose the Windows permission operations and add credential hooks on
     Object.defineProperty(process, 'platform', platform)
   }
 })
+
+test('Windows migration needs an explicit installation result before selecting shared data', async () => {
+  const probe = (stdout: string) => hasIndependentWindowsInstall(async (file, args) => {
+    expect(file).toMatch(/WindowsPowerShell\\v1\.0\\powershell\.exe$/i)
+    expect(Buffer.from(args.at(-1)!, 'base64').toString('utf16le')).toBe(independentWindowsInstallProbe)
+    return { stdout }
+  })
+  expect(await probe('installed\r\n')).toBe(true)
+  expect(await probe('absent\r\n')).toBe(false)
+  await expect(probe('')).rejects.toThrow('Cannot verify Windows installation ownership')
+  await expect(hasIndependentWindowsInstall(async () => { throw new Error('timeout') }))
+    .rejects.toThrow('Cannot verify Windows installation ownership')
+})
+
+test.skipIf(!Bun.which('powershell.exe'))('only live independent uninstall registrations protect shared storage', () => {
+  const probe = independentWindowsInstallProbe
+    .replace('[Microsoft.Win32.RegistryKey]::OpenBaseKey', '[Fixture]::OpenBaseKey')
+    .replace('[IO.File]::Exists', '[Fixture]::Exists')
+  expect(probe).not.toMatch(/RegistryKey\]|IO\.File\]/)
+  const script = String.raw`
+class Fixture {
+  static [string] $registration
+  static [string] $command
+  [string] $prefix
+  static [Fixture] OpenBaseKey([Microsoft.Win32.RegistryHive] $hive, [Microsoft.Win32.RegistryView] $view) {
+    $base = [Fixture]::new()
+    $base.prefix = "$hive/$view/"
+    return $base
+  }
+  [Fixture] OpenSubKey([string] $key, [bool] $write) {
+    if (!$write -and ($this.prefix + $key) -eq [Fixture]::registration) { return $this }
+    return $null
+  }
+  [string] GetValue([string] $name, [object] $fallback, [Microsoft.Win32.RegistryValueOptions] $options) {
+    if ($name -eq 'UninstallString') { return [Fixture]::command }
+    return $null
+  }
+  static [bool] Exists([string] $file) { return $file -eq 'C:\测试 目录\Remove.exe' }
+  [void] Dispose() {}
+}
+function Probe { ${probe} }
+$ErrorActionPreference = 'Stop'
+$key = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
+[Fixture]::command = '"C:\测试 目录\Remove.exe" /currentuser'
+[Fixture]::registration = "CurrentUser/Registry64/$key\1308356a-d03c-56d4-a55d-66e6b0745a30"
+if ((Probe) -ne 'installed') { throw 'missing current user install' }
+[Fixture]::registration = "LocalMachine/Registry32/$key\f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe"
+if ((Probe) -ne 'installed') { throw 'missing machine install' }
+[Fixture]::command = '"C:\missing.exe" /allusers'
+if ((Probe) -ne 'absent') { throw 'stale registration' }
+[Fixture]::command = 'C:\测试 目录\Remove.exe /allusers'
+if ((Probe) -ne 'absent') { throw 'malformed uninstaller command' }
+[Fixture]::command = '"C:\测试 目录\Remove.exe" /allusers'
+[Fixture]::registration = "LocalMachine/Registry32/$key\07d0e591-9bc6-566f-a3d9-c3e3d8d98e53"
+if ((Probe) -ne 'absent') { throw 'direct predecessor' }
+`
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    windowsHide: true, timeout: 10_000,
+  })
+}, 15_000)

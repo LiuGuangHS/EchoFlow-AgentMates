@@ -79,6 +79,18 @@ function controlSnapshot(directory: string): ControlSnapshot | null {
   return Object.keys(values).length ? { directory, values, appModeBytes } : null
 }
 
+function sharedStorageDirectory(homeDir: string): string {
+  const directory = path.join(homeDir, '.claude')
+  // Resolving this link first would hide it from the transaction's source checks.
+  if (lstatSync(directory, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    const candidates = [...legacyControlNames, ...legacyDesktopStateNames, ...LEGACY_INTERNAL_DIRNAMES, PRODUCT_IDENTITY.configDir]
+    if (candidates.some(name => existsSync(path.join(directory, name)))) {
+      throw new Error(`Linked legacy storage requires explicit resolution: ${directory}`)
+    }
+  }
+  return desktopStorageIdentity(directory)
+}
+
 /** Discovery only. Receipt-associated pointers are not authoritative until cold inspection. */
 export function discoverDesktopStorage(
   app: DesktopStorageApp,
@@ -119,8 +131,8 @@ export function discoverDesktopStorage(
     : platform === 'darwin' ? [path.join(homeDir, 'Library', 'Application Support')] : [env.XDG_CONFIG_HOME || path.join(homeDir, '.config')]
   const candidates = new Set([app.getPath('userData'), defaultRoot, ...profileParents.flatMap(parent =>
     [PRODUCT_IDENTITY.storageName, ...PRODUCT_IDENTITY.legacyDesktopNames, ...PRODUCT_IDENTITY.legacyDesktopPackageNames].map(name => path.join(parent, name))), ...roots].map(desktopStorageIdentity))
-  const shared = path.join(homeDir, '.claude')
-  if (existsSync(path.join(shared, 'data-migration-v1.json')) || existsSync(path.join(shared, 'app-mode.json'))) candidates.add(desktopStorageIdentity(shared))
+  const shared = sharedStorageDirectory(homeDir)
+  if (legacyControlNames.some(name => existsSync(path.join(shared, name)))) candidates.add(shared)
   const portable = activeRoot ? [] : [...candidates].flatMap(directory => {
     if (existsSync(path.join(directory, 'data-migration-v1.json'))) return []
     const selected = retainedSelection(directory, app.getPath('exe'), homeDir)
@@ -166,7 +178,7 @@ async function resolveDesktopStorageLaunch(launch: DesktopStorageLaunch, options
   }
   const discovery = { ...launch.discovery, profileDirectories: [...launch.discovery.profileDirectories] }
   const { homeDir } = discovery
-  const shared = desktopStorageIdentity(path.join(homeDir, '.claude'))
+  const shared = sharedStorageDirectory(homeDir)
   const directories = new Set(discovery.profileDirectories)
   const consumed = new Map<string, { root: string; digest: string }>()
   // Parse hints only after looking for a current v2 receipt. Never revalidate an
@@ -271,7 +283,7 @@ function discoverDesktopStorageSources(binding: StorageBinding, discovery: NonNu
     if (!readdirSync(source.directory).length) return
     sources.push(source)
   }
-  const shared = desktopStorageIdentity(path.join(homeDir, '.claude'))
+  const shared = sharedStorageDirectory(homeDir)
   const scoped = new Set([shared, ...(recovery?.protectedDirectories ?? [])])
   const browser = retainedWindowsBrowserProfile(root, { platform: discovery.platform, env: discovery.windowsEnv })
   for (const directory of profileDirectories) {

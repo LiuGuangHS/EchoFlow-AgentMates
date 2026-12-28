@@ -276,7 +276,7 @@ export function listOrphanSidecarPids(
   const script = [
     `$targets = @($env:${ORPHAN_SIDECAR_EXE_ENV}, $env:${ORPHAN_SIDECAR_LEGACY_EXE_ENV})`,
     `$self = ${process.pid}`,
-    '$procs = Get-CimInstance Win32_Process',
+    '$procs = Get-CimInstance Win32_Process -ErrorAction Stop',
     '$alive = @{}; foreach ($p in $procs) { $alive[[int]$p.ProcessId] = $true }',
     '$procs | Where-Object { $_.ExecutablePath -and $targets -icontains $_.ExecutablePath -and (-not $alive.ContainsKey([int]$_.ParentProcessId) -or [int]$_.ParentProcessId -eq $self) } | ForEach-Object { $_.ProcessId }',
   ].join('; ')
@@ -292,7 +292,7 @@ export function listOrphanSidecarPids(
         env: { ...(deps.env ?? process.env), [ORPHAN_SIDECAR_EXE_ENV]: executable, [ORPHAN_SIDECAR_LEGACY_EXE_ENV]: legacyExecutable },
       },
     )
-    if (result.error || typeof result.stdout !== 'string') return []
+    if (result.error || result.status !== 0 || typeof result.stdout !== 'string') return []
     return filter(result.stdout.split(/\r?\n/)
       .map(line => line.trim())
       .filter(line => /^\d+$/.test(line))
@@ -370,12 +370,19 @@ export function readH5FixedPort(env: NodeJS.ProcessEnv = process.env): number | 
   }
 }
 
+function readServerState(file: string): Record<string, unknown> | null {
+  const stats = lstatSync(file, { throwIfNoEntry: false })
+  if (!stats) return {}
+  if (!stats.isFile() || stats.nlink !== 1) return null
+  const state: unknown = JSON.parse(readFileSync(file, 'utf-8'))
+  if (!state || typeof state !== 'object' || Array.isArray(state) || 'schemaVersion' in state) return null
+  return state as Record<string, unknown>
+}
+
 export function readLastServerPort(env: NodeJS.ProcessEnv = process.env): number | null {
   try {
     const statePath = path.join(claudeConfigDir(env), SERVER_STATE_FILE)
-    const state: unknown = JSON.parse(readFileSync(statePath, 'utf-8'))
-    if (!state || typeof state !== 'object') return null
-    const port = (state as Record<string, unknown>).lastPort
+    const port = readServerState(statePath)?.lastPort
     if (typeof port !== 'number' || !Number.isInteger(port)) return null
     return isBrowserSafePort(port) ? port : null
   } catch {
@@ -384,10 +391,20 @@ export function readLastServerPort(env: NodeJS.ProcessEnv = process.env): number
 }
 
 export function writeLastServerPort(port: number, env: NodeJS.ProcessEnv = process.env): void {
+  if (areStorageWritesFrozen()) return
   try {
     const dir = claudeConfigDir(env)
     mkdirSync(dir, { recursive: true })
-    writeFileSync(path.join(dir, SERVER_STATE_FILE), `${JSON.stringify({ lastPort: port }, null, 2)}\n`, 'utf-8')
+    const file = path.join(dir, SERVER_STATE_FILE)
+    const state = readServerState(file)
+    if (!state) return
+    const temporary = `${file}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(temporary, `${JSON.stringify({ ...state, lastPort: port }, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
+      renameSync(temporary, file)
+    } finally {
+      rmSync(temporary, { force: true })
+    }
   } catch (error) {
     console.error('[desktop] failed to persist server state', error)
   }
