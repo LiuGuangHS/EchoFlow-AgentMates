@@ -70,11 +70,15 @@ dispatcher.logger.error('dispatcher fixture', error, process.env.FEISHU_ENCRYPT_
 const generatedClient = new Lark.Client({
   appId: process.env.FEISHU_APP_ID!, appSecret: process.env.FEISHU_APP_SECRET!,
   disableTokenCache: true,
-  logger: (feishu.larkClient as unknown as LoggedClient).logger as any,
+  logger: feishu.larkClient.logger,
   httpInstance: { request: async () => { throw error } } as unknown as Lark.HttpInstance,
 })
-try { await generatedClient.im.message.create({ data: { receive_id: 'fixture', msg_type: 'text', content: '{}' } }) }
-catch (caught) { if (caught !== error) throw caught }
+try {
+  await generatedClient.im.message.create({
+    params: { receive_id_type: 'chat_id' },
+    data: { receive_id: 'fixture', msg_type: 'text', content: '{}' },
+  })
+} catch (caught) { if (caught !== error) throw caught }
 
 feishu.larkClient.im.message.create = async () => { throw error }
 await feishu.handleMessage({

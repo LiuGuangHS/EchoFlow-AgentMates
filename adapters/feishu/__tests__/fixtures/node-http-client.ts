@@ -1,6 +1,7 @@
 import http from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
+import type { AxiosRequestConfig } from 'axios'
 import { createFeishuHttpClient } from '../../http-client.js'
 import { FeishuProxyAgent } from '../../proxy-agent.js'
 
@@ -40,9 +41,8 @@ async function run(mode: string) {
     await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
     const port = (proxy.address() as AddressInfo).port
     process.env.HTTPS_PROXY = `${mode === 'unsupported-proxy' ? 'unsupported' : 'http'}://127.0.0.1:${port}`
-    const outcome = createFeishuHttpClient().get('https://127.0.0.1:1/', {
-      timeout: 100, signal: controller.signal,
-    }).then(
+    const options = { timeout: 100, signal: controller.signal } satisfies AxiosRequestConfig<unknown>
+    const outcome = createFeishuHttpClient().get('https://127.0.0.1:1/', options).then(
       () => ({ code: 'unexpected-success', message: '' }),
       error => ({ code: error.code, message: error.message }),
     )

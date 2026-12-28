@@ -176,10 +176,10 @@ beforeAll(async () => {
   // runs in child fixtures; the later test checks both clients' transport wiring.
   let started!: () => void
   const startup = new Promise<void>(resolve => { started = resolve })
-  const botInfo = spyOn(Lark.Client.prototype, 'request').mockImplementation(async () => ({
+  const botInfo = spyOn(Lark.Client.prototype, 'request').mockResolvedValue({
     code: 0, bot: { open_id: 'fixture-bot' },
-  }))
-  const wsStart = spyOn(Lark.WSClient.prototype, 'start').mockImplementation(async function () {
+  })
+  const wsStart = spyOn(Lark.WSClient.prototype, 'start').mockImplementation(async function (this: Lark.WSClient) {
     feishuStartupWsClient = this
     started()
   })

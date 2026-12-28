@@ -234,7 +234,7 @@ describe('pollFeishuRegistration', () => {
     ['expired_token', 'expired'],
     ['access_denied', 'denied'],
     ['something_else', 'failed'],
-  ])('maps %s to %s and ends the attempt', async (error, expected) => {
+  ] as const)('maps %s to %s and ends the attempt', async (error, expected) => {
     const { sessionKey, impl } = await begin([{ error }])
 
     expect((await pollFeishuRegistration({ sessionKey, fetchImpl: impl })).status).toBe(expected)

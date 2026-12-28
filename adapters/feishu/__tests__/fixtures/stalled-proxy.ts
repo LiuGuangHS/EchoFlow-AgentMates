@@ -3,7 +3,7 @@ import https from 'node:https'
 import net, { type Socket } from 'node:net'
 import { defaultHttpInstance } from '@larksuiteoapi/node-sdk'
 import { ProxyAgent } from 'proxy-agent'
-import { CancelToken } from 'axios'
+import axios, { type AxiosRequestConfig } from 'axios'
 import { createFeishuHttpClient } from '../../http-client.js'
 
 const mode = process.argv[2]
@@ -50,7 +50,7 @@ await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
 process.env.HTTPS_PROXY = `${mode.startsWith('https-') ? 'https' : 'http'}://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`
 
 const controller = new AbortController()
-const cancellation = CancelToken.source()
+const cancellation = axios.CancelToken.source()
 if (mode === 'pre-abort') controller.abort()
 const legacyAgent = new ProxyAgent()
 const client = process.env.FEISHU_PROXY_UNBOUNDED === '1'
@@ -59,12 +59,13 @@ const client = process.env.FEISHU_PROXY_UNBOUNDED === '1'
   }) }
   : createFeishuHttpClient()
 const url = mode.startsWith('redirect-') ? `https://127.0.0.1:${target.port}/redirect` : 'https://127.0.0.1:1/'
-const outcome = client.get(url, {
+const options = {
   timeout: mode.endsWith('timeout') ? 100 : 0,
   signal: controller.signal,
   ...(mode === 'cancel-token' ? { cancelToken: cancellation.token } : {}),
   ...(mode === 'clarified-timeout' ? { timeoutErrorMessage: 'fixture deadline', transitional: { clarifyTimeoutError: true } } : {}),
-}).then(() => ({ code: 'success' }), error => ({
+} satisfies AxiosRequestConfig<unknown>
+const outcome = client.get(url, options).then(() => ({ code: 'success' }), error => ({
   code: error.code,
   ...(mode === 'clarified-timeout' ? { message: error.message } : {}),
 }))
