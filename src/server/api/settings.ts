@@ -16,6 +16,7 @@ import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { ensureDesktopCliLauncherInstalled } from '../services/desktopCliLauncherService.js'
 import { conversationService } from '../services/conversationService.js'
 import {
+  DEFAULT_OUTPUT_STYLE_DESCRIPTION,
   DEFAULT_OUTPUT_STYLE_NAME,
   getAllOutputStyles,
   type OutputStyleConfig,
@@ -41,8 +42,6 @@ type OutputStyleListItem = {
 }
 
 const DEFAULT_OUTPUT_STYLE_LABEL = 'Default'
-const DEFAULT_OUTPUT_STYLE_DESCRIPTION =
-  'Claude completes coding tasks efficiently and provides concise responses'
 
 export async function handleSettingsApi(
   req: Request,

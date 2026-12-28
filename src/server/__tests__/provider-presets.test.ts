@@ -50,7 +50,13 @@ describe('provider presets API', () => {
     const response = await handleProvidersApi(req, url, segments)
 
     expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ presets: PROVIDER_PRESETS })
+    const body = await response.json() as { presets: typeof PROVIDER_PRESETS }
+    expect(body).toEqual({ presets: PROVIDER_PRESETS })
+    for (const [id, name] of [['lmstudio', 'LM Studio'], ['ollama', 'Ollama']] as const) {
+      const preset = body.presets.find(entry => entry.id === id)
+      expect(preset?.promoText).toContain('EchoFlow AgentMates 的提示词')
+      expect(preset?.promoText).toContain(name)
+    }
   })
 
   test('exposes the exact built-in provider list in order', () => {

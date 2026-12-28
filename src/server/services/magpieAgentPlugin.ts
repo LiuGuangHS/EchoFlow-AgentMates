@@ -61,7 +61,7 @@ export function buildMagpieAgentPluginSource(configPath: string): string {
     '  model: "env.ANTHROPIC_MODEL",',
     `  icon: ${JSON.stringify(iconUri)},`,
     '  ua: ["echoflow", "echoflow-agentmates"],',
-    '  notice: "Start a new EchoFlow AgentMates session for model changes to apply.",',
+    `  notice: "Start a new ${PRODUCT_NAME} session for model changes to apply.",`,
     `  website: ${JSON.stringify(PRODUCT_IDENTITY.docsUrl)},`,
     '};',
     '',

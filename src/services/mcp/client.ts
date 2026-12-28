@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { feature } from 'bun:bundle'
 import type {
   Base64ImageSource,
@@ -1139,9 +1140,9 @@ const connectToServerMemoized = memoize(
       const client = new Client(
         {
           name: 'agentmates',
-          title: 'EchoFlow AgentMates',
+          title: PRODUCT_NAME,
           version: MACRO.VERSION ?? 'unknown',
-          description: 'EchoFlow AgentMates coding workspace',
+          description: `${PRODUCT_NAME} coding workspace`,
           websiteUrl: PRODUCT_URL,
         },
         {
@@ -3731,9 +3732,9 @@ export async function setupSdkMcpClients(
       const client = new Client(
         {
           name: 'agentmates',
-          title: 'EchoFlow AgentMates',
+          title: PRODUCT_NAME,
           version: MACRO.VERSION ?? 'unknown',
-          description: 'EchoFlow AgentMates coding workspace',
+          description: `${PRODUCT_NAME} coding workspace`,
           websiteUrl: PRODUCT_URL,
         },
         {

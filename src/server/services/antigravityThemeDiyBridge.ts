@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import { toolError, type LocalToolService } from './antigravityLocalMcpBridge.js'
 import { parseTheme, themePalettes, ThemeValidationError, type ThemeManifest } from './themeSchema.js'
@@ -31,7 +32,7 @@ const properties = {
 
 const tool: Tool = {
   name: 'ThemeDiy',
-  description: 'Inspect the EchoFlow theme palette. Preview with name, baseGround, optional base and a tokens object of #RRGGBB colors. Save the latest preview in this turn as a new theme only when requested.',
+  description: `Inspect the ${PRODUCT_NAME} theme palette. Preview with name, baseGround, optional base and a tokens object of #RRGGBB colors. Save the latest preview in this turn as a new theme only when requested.`,
   inputSchema: { type: 'object', properties, required: ['action'], additionalProperties: false },
 }
 

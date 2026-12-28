@@ -167,6 +167,15 @@ await import(${JSON.stringify(mockCli)})
     expect(capture.env).toEqual(expectedEnv)
   }
 
+  test('desktop startup identifies the CLI that needs authentication', async () => {
+    await configure('bundled')
+    await writeFile(bundledPath, `#!${process.execPath}\nconsole.error('Login required')\nprocess.exit(1)\n`)
+    const result = await probe({ cliRuntimeId: 'bundled' })
+    expect(result.active).toBe(false)
+    expect(result.error).toContain('EchoFlow AgentMates CLI is not authenticated')
+    expect(result.error).toContain('./bin/agentmates /login')
+  }, 20_000)
+
   test('without a trusted runtime selection the published legacy script launcher still works', async () => {
     delete env.ECHOFLOW_CLAUDE_CODE_RUNTIME_CONFIG
     const result = await probe()

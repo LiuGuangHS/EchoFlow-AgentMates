@@ -101,7 +101,7 @@ import {
   maybeResizeAndDownsampleImageBuffer,
 } from '../../utils/imageResizer.js'
 import { deleteEnvWithLegacy, envNamesWithLegacy, readEnvWithLegacy } from '../../shared/brandCompatibility.js'
-import { PRODUCT_IDENTITY } from '../../utils/productIdentity.generated.js'
+import { PRODUCT_IDENTITY, PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 
 
 const MAX_CAPTURED_PROCESS_LINES = 80
@@ -3360,7 +3360,7 @@ export class ConversationService {
       )
     ) {
       return new ConversationStartupError(
-        'Desktop chat could not start because Claude CLI is not authenticated. Run `./bin/agentmates /login` or provide valid API credentials, then retry.',
+        `Desktop chat could not start because the ${PRODUCT_NAME} CLI is not authenticated. Run \`./bin/agentmates /login\` or provide valid API credentials, then retry.`,
         'CLI_AUTH_REQUIRED',
       )
     }
