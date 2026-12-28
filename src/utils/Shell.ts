@@ -12,6 +12,7 @@ import {
 } from '../bootstrap/state.js'
 import { generateTaskId } from '../Task.js'
 import { pwd } from './cwd.js'
+import { mobileInstanceId } from './desktopBundledCli.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, isENOENT } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
@@ -38,7 +39,7 @@ import { createBashShellProvider } from './shell/bashProvider.js'
 import { spawnWithParentProcessGuard } from './shell/parentProcessGuard.js'
 import { getCachedPowerShellPath } from './shell/powershellDetection.js'
 import { createPowerShellProvider } from './shell/powershellProvider.js'
-import type { ShellProvider, ShellType } from './shell/shellProvider.js'
+import { ANDROID_SYSTEM_SHELL, type ShellProvider, type ShellType } from './shell/shellProvider.js'
 import { subprocessEnv } from './subprocessEnv.js'
 import { posixPathToWindowsPath } from './windowsPaths.js'
 
@@ -89,6 +90,8 @@ export async function findSuitableShell(): Promise<string> {
       )
     }
   }
+
+  if (mobileInstanceId() && isExecutable(ANDROID_SYSTEM_SHELL)) return ANDROID_SYSTEM_SHELL
 
   // Check user's preferred shell from environment
   const env_shell = process.env.SHELL

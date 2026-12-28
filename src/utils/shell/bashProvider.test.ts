@@ -19,6 +19,15 @@ afterEach(() => {
 })
 
 describe('createBashShellProvider', () => {
+  test('the Android system shell uses a non-login command and system utilities', async () => {
+    const provider = await createBashShellProvider('/system/bin/sh')
+    const { commandString } = await provider.buildExecCommand('pwd', { id: 'phone', useSandbox: false })
+    expect(provider.getSpawnArgs(commandString)).toEqual(['-c', commandString])
+    expect(commandString).not.toContain('source ')
+    expect(commandString).toContain('pwd -P')
+    expect((await provider.getEnvironmentOverrides('pwd')).PATH).toBe('/system/bin')
+  })
+
   test('injects a bundled claude wrapper for desktop sidecars', async () => {
     process.env.CLAUDE_CLI_PATH = '/tmp/agentmates-sidecar'
     process.env.CLAUDE_APP_ROOT = '/tmp/claude-desktop-app'

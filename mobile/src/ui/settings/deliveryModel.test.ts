@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { phoneId } from '../../core/localRuntime'
 import {
   ANDROID_IMPORTANCE,
   aboutLinks,
@@ -111,6 +112,22 @@ describe('delivery card', () => {
     const card = deliveryStatus(input({ decisions: false }))
     expect(card.state).toBe('ok')
     expect(card.subtitle).toBe('离开 App 后也可接收电脑发来的提醒。')
+  })
+
+  test('phone alerts follow system permission independently of computer registration', () => {
+    const phone = input({ local: true, platform: 'android', push: undefined, hostName: '此手机' })
+    const card = deliveryStatus(phone)
+    expect(card.state).toBe('ok')
+    expect(card.rows.map(row => row.key)).toEqual(['system'])
+    expect(card.actions.map(action => action.kind)).toEqual(['test'])
+    expect(card.subtitle).not.toContain('电脑')
+    expect(card.guide).toBe(false)
+    expect(deliveryStatus({ ...phone, permission: null }).state).toBe('checking')
+    const first = deliveryStatus({ ...phone, permission: { status: 'undetermined', canAskAgain: true } })
+    expect(first.actions.map(action => action.kind)).toEqual(['request'])
+    const denied = deliveryStatus({ ...phone, permission: { status: 'denied', canAskAgain: false } })
+    expect(denied.state).toBe('blocked')
+    expect(denied.actions.map(action => action.kind)).toEqual(['settings'])
   })
 
   test('Android shows system and computer status without provider jargon', () => {
@@ -357,6 +374,15 @@ describe('remote test notification', () => {
     })
     await expect(runTestNotification(offline.deps)).rejects.toThrow('offline')
     expect(offline.calls).not.toContain('local')
+  })
+
+  test('this phone schedules a single system alert without registering or contacting a computer', async () => {
+    const { calls, deps: d } = deps({ hostId: phoneId })
+    const outcome = await runTestNotification(d)
+    expect(calls).toEqual(['local'])
+    expect(outcome.via).toBe('local')
+    expect(outcome.note).toContain('秒')
+    expect(outcome.note).not.toContain('电脑')
   })
 
   test('no computer connected: only the local banner is possible', async () => {

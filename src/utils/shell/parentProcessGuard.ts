@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'child_process'
+import { ANDROID_SYSTEM_SHELL } from './shellProvider.js'
 
 // Keep the guardian outside the target shell's job table: a command's bare
 // `wait` must not wait for our lifetime watcher. Arguments reach the original
@@ -57,7 +58,8 @@ export function spawnWithParentProcessGuard(
   // is reaped without depending on SDK task_started, a model loop, or graceful
   // cleanup. Normal completion kills and waits for the guardian in the
   // supervisor before returning the original exit code.
-  return spawn('/bin/sh', [
+  const supervisor = command === ANDROID_SYSTEM_SHELL ? ANDROID_SYSTEM_SHELL : '/bin/sh'
+  return spawn(supervisor, [
     '-c', PARENT_PROCESS_GUARD, 'agentmates-shell-lifetime', String(process.pid),
     command, ...args,
   ], {
