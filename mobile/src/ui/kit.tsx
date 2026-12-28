@@ -2257,8 +2257,10 @@ export function SearchField({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="清除搜索"
+          accessibilityState={{ disabled: !editable }}
+          disabled={!editable}
           hitSlop={size.hitSlop}
-          onPress={() => onChangeText('')}
+          onPress={editable ? () => onChangeText('') : undefined}
           style={{ width: size.target, height: size.target, marginRight: outlined ? -4 : 0, alignItems: 'center', justifyContent: 'center' }}
         >
           <View style={{ width: size.circle, height: size.circle, borderRadius: size.circle / 2, backgroundColor: colors.chevron, alignItems: 'center', justifyContent: 'center' }}>

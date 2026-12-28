@@ -130,6 +130,24 @@ test('search variants retain focus, accessible names, clearing and touch targets
   `)
 })
 
+test('read-only searches cannot be cleared in any variant', () => {
+  withKit(`
+    const { SearchField } = require('./kit')
+    for (const variant of ['default', 'outlined', 'floating']) {
+      const calls = []
+      const root = SearchField({
+        variant, value: '文件', placeholder: '查找', editable: false, onChangeText: value => calls.push(value),
+      })
+      const clear = nodes(root).find(n => n.props.accessibilityLabel === '清除搜索').props
+      assert.equal(nodes(root).find(n => n.type === 'TextInput').props.editable, false)
+      clear.onPress?.()
+      assert.deepEqual(calls, [])
+      assert.equal(clear.disabled, true)
+      assert.equal(clear.accessibilityState.disabled, true)
+    }
+  `)
+})
+
 test('kit controls keep editable state, layout, and button callbacks', () => {
   withKit(`
     const { Button, FieldRow, Input, TextButton, IconButton } = require('./kit')
