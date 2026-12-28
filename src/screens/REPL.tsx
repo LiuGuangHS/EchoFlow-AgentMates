@@ -4134,7 +4134,7 @@ export function REPL({
   useEffect(() => {
     const handleSuspend = () => {
       // Print suspension instructions
-      process.stdout.write(`\nEchoFlow ${PRODUCT_NAME} has been suspended. Run \`fg\` to resume.\nNote: ctrl + z now suspends the session, ctrl + _ undoes input.\n`);
+      process.stdout.write(`\n${PRODUCT_NAME} has been suspended. Run \`fg\` to resume.\nNote: ctrl + z now suspends the session, ctrl + _ undoes input.\n`);
     };
     const handleResume = () => {
       // Force complete component tree replacement instead of terminal clear
