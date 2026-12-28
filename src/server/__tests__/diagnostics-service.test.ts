@@ -179,7 +179,9 @@ describe('DiagnosticsService', () => {
     const unrelatedFile = path.join(unrelatedDir, 'diagnostics.jsonl')
     await fs.mkdir(path.join(tmpDir, 'echoflow-code'), { recursive: true })
     await fs.mkdir(unrelatedDir, { mode: 0o755 })
+    await fs.chmod(unrelatedDir, 0o755)
     await fs.writeFile(unrelatedFile, 'unrelated\n', { mode: 0o644 })
+    await fs.chmod(unrelatedFile, 0o644)
     await fs.symlink(unrelatedDir, service.getLogDir(), 'dir')
 
     await expect(service.getStatus()).rejects.toThrow(/symbolic link/i)
@@ -195,6 +197,7 @@ describe('DiagnosticsService', () => {
     const unrelatedFile = path.join(tmpDir, 'unrelated-diagnostics.jsonl')
     await fs.mkdir(service.getLogDir(), { recursive: true })
     await fs.writeFile(unrelatedFile, 'unrelated\n', { mode: 0o644 })
+    await fs.chmod(unrelatedFile, 0o644)
     await fs.symlink(unrelatedFile, service.getDiagnosticsPath(), 'file')
 
     const result = await service.recordEvent({

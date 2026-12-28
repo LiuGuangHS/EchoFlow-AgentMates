@@ -241,6 +241,7 @@ describe('ConversationService', () => {
     const unrelatedDir = path.join(tmpDir, 'unrelated-cli-diagnostics')
     const unrelatedDiagnosticsDir = path.join(unrelatedDir, 'diagnostics')
     await fs.mkdir(unrelatedDiagnosticsDir, { recursive: true, mode: 0o755 })
+    await fs.chmod(unrelatedDiagnosticsDir, 0o755)
     await fs.mkdir(getEchoFlowInternalDir(tmpDir), { recursive: true })
     await fs.rm(getEchoFlowInternalDir(tmpDir), { recursive: true, force: true })
     await fs.symlink(unrelatedDir, getEchoFlowInternalDir(tmpDir), 'dir')
