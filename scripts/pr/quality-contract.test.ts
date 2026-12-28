@@ -2,13 +2,22 @@ import { describe, expect, test } from 'bun:test'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { runContractTests } from './contract-tests'
+import { contractSuites, runContractTests } from './contract-tests'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const oauthFile = 'src/server/__tests__/echoflowsihub-app-oauth.test.ts'
 const credentialsFile = 'src/server/services/conversationService.providerCredentials.test.ts'
 const approvalFile = 'scripts/pr/approval-handoff.test.ts'
 const loginFile = 'src/components/settings/EchoFlowAPIOfficialLogin.test.tsx'
+
+test('the base contract exposes the required behaviors for the next change', () => {
+  expect(contractSuites.provider[oauthFile]).toContain(
+    'echoflowsihub app OAuth > logout cancels the pending browser grant and revokes both distinct refresh tokens',
+  )
+  expect(contractSuites.chat[approvalFile]).toContain(
+    'desktop consumes live and cold Read approvals after a phone write (after receipt)',
+  )
+})
 
 function runContractScript(root: string, lane: 'provider' | 'chat') {
   const result = Bun.spawnSync([process.execPath, '--no-env-file', `scripts/pr/run-${lane}-contract-tests.ts`], {

@@ -49,9 +49,10 @@ const chatTests: Record<string, string[]> = {
   ],
 }
 
-export function verifyContractPlan(lane: 'provider' | 'chat', files: string[]) {
-  const required = lane === 'provider' ? providerTests : chatTests
-  for (const file of Object.keys(required)) {
+export const contractSuites = { provider: providerTests, chat: chatTests }
+
+export function verifyContractPlan(lane: keyof typeof contractSuites, files: string[]) {
+  for (const file of Object.keys(contractSuites[lane])) {
     if (!files.includes(file)) throw new Error(`Missing required ${lane} contract suite: ${file}`)
   }
 }
