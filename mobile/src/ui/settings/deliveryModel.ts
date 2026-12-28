@@ -1,3 +1,4 @@
+import { phoneId } from '../../core/localRuntime'
 import { classifyPermission } from '../../state/notifyPromptGate'
 import type { LiveActivityMode } from '../../state/preferences'
 import type { PushState } from './settingsModel'
@@ -58,6 +59,7 @@ export type Delivery = {
 
 export type DeliveryInput = {
   platform: 'ios' | 'android'
+  local?: boolean
   permission: PermissionSnapshot | null
   push: { status: PushState; error?: string; issue?: PushIssue } | undefined
   /** 没有已连接的电脑时为 undefined。 */
@@ -146,12 +148,6 @@ export function liveActivityRow(input: DeliveryInput): DeliveryRow {
 
 export function deliveryStatus(input: DeliveryInput): Delivery {
   const system = systemRow(input.permission)
-  const push = pushRow(input)
-  const rows: DeliveryRow[] = [system, push]
-  if (input.platform === 'ios') rows.push(liveActivityRow(input))
-  const duty = input.duty
-  if (duty !== undefined) rows.push(backgroundRow(duty))
-
   const permission = input.permission
   const actions: DeliveryAction[] = []
   if (permission?.status === 'undetermined')
@@ -170,6 +166,19 @@ export function deliveryStatus(input: DeliveryInput): Delivery {
       label: '测试通知',
       look: 'secondary',
     })
+  if (input.local) {
+    const card = { rows: [system], actions, guide: false }
+    if (!permission)
+      return { ...card, state: 'checking', title: '正在检查通知', subtitle: '正在读取系统通知权限。' }
+    if (permission.status !== 'granted')
+      return { ...card, state: 'blocked', title: '通知未开启', subtitle: '开启系统通知，接收此手机上的任务提醒。' }
+    return { ...card, state: 'ok', title: '系统通知已开启', subtitle: '本机任务运行时可发送提醒。系统暂停应用后，提醒可能延迟。' }
+  }
+
+  const rows: DeliveryRow[] = [system, pushRow(input)]
+  if (input.platform === 'ios') rows.push(liveActivityRow(input))
+  const duty = input.duty
+  if (duty !== undefined) rows.push(backgroundRow(duty))
   const relayFailing = input.push?.status === 'registered' && input.push.issue === 'relayFailing'
   if (permission?.status === 'granted' && input.hasHost &&
     (input.push?.status === 'notConfigured' || relayFailing || (input.push?.status === 'error' &&
@@ -299,7 +308,8 @@ export const testNotificationContent = {
 }
 
 /** 电脑还不支持远程测试（旧版桌面没有接口）时退回本地通知，要说清它只测了系统横幅。 */
-const localTestInstruction = `请回到手机主屏幕，${TEST_NOTIFICATION_DELAY_SECONDS} 秒后查看通知。此次只测试手机通知，未验证电脑推送。`
+const phoneTestInstruction = `请回到手机主屏幕，${TEST_NOTIFICATION_DELAY_SECONDS} 秒后查看通知。`
+const localTestInstruction = `${phoneTestInstruction}此次只测试手机通知，未验证电脑推送。`
 export const noPushTokenNote = `暂时无法测试电脑推送。${localTestInstruction}`
 export const testNotificationNote = `请升级电脑端后再测试推送。${localTestInstruction}`
 export const noHostTestNote = `还未连接电脑。${localTestInstruction}`
@@ -343,9 +353,9 @@ export async function runTestNotification(deps: {
   scheduleLocal(): Promise<void>
   hostId: string | undefined
 }): Promise<TestNotificationOutcome> {
-  if (!deps.hostId) {
+  if (!deps.hostId || deps.hostId === phoneId) {
     await deps.scheduleLocal()
-    return { via: 'local', note: noHostTestNote }
+    return { via: 'local', note: deps.hostId === phoneId ? phoneTestInstruction : noHostTestNote }
   }
   let token: string
   try {

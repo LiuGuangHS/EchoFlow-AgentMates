@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from './productIdentity.generated.js'
 import { execFileSync } from 'child_process'
 import { constants as fsConstants, readFileSync, unlinkSync } from 'fs'
 import { type FileHandle, mkdir, open, realpath } from 'fs/promises'
@@ -11,6 +12,7 @@ import {
 } from '../bootstrap/state.js'
 import { generateTaskId } from '../Task.js'
 import { pwd } from './cwd.js'
+import { mobileInstanceId } from './desktopBundledCli.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, isENOENT } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
@@ -37,7 +39,7 @@ import { createBashShellProvider } from './shell/bashProvider.js'
 import { spawnWithParentProcessGuard } from './shell/parentProcessGuard.js'
 import { getCachedPowerShellPath } from './shell/powershellDetection.js'
 import { createPowerShellProvider } from './shell/powershellProvider.js'
-import type { ShellProvider, ShellType } from './shell/shellProvider.js'
+import { ANDROID_SYSTEM_SHELL, type ShellProvider, type ShellType } from './shell/shellProvider.js'
 import { subprocessEnv } from './subprocessEnv.js'
 import { posixPathToWindowsPath } from './windowsPaths.js'
 
@@ -89,6 +91,8 @@ export async function findSuitableShell(): Promise<string> {
     }
   }
 
+  if (mobileInstanceId() && isExecutable(ANDROID_SYSTEM_SHELL)) return ANDROID_SYSTEM_SHELL
+
   // Check user's preferred shell from environment
   const env_shell = process.env.SHELL
   // Only consider SHELL if it's bash or zsh
@@ -128,7 +132,7 @@ export async function findSuitableShell(): Promise<string> {
   // If no valid shell found, throw a helpful error
   if (!shellPath) {
     const errorMsg =
-      'No suitable shell found. Claude CLI requires a Posix shell environment. ' +
+      `No suitable shell found. The ${PRODUCT_NAME} CLI requires a POSIX shell environment. ` +
       'Please ensure you have a valid shell installed and the SHELL environment variable set.'
     logError(new Error(errorMsg))
     throw new Error(errorMsg)
@@ -233,7 +237,7 @@ export async function exec(
       cwd = fallback
     } catch {
       return createFailedCommand(
-        `Working directory "${cwd}" no longer exists. Please restart Claude from an existing directory.`,
+        `Working directory "${cwd}" no longer exists. Please restart ${PRODUCT_NAME} from an existing directory.`,
       )
     }
   }

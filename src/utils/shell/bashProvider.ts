@@ -24,7 +24,7 @@ import {
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import { resolveClaudeCliLauncher } from '../desktopBundledCli.js'
 import { getWslInteropEnvironmentOverrides } from './wslInterop.js'
-import type { ShellProvider } from './shellProvider.js'
+import { ANDROID_SYSTEM_SHELL, type ShellProvider } from './shellProvider.js'
 
 /**
  * Returns a shell command to disable extended glob patterns for security.
@@ -90,7 +90,9 @@ export async function createBashShellProvider(
   options?: { skipSnapshot?: boolean },
 ): Promise<ShellProvider> {
   let currentSandboxTmpDir: string | undefined
-  const snapshotPromise: Promise<string | undefined> = options?.skipSnapshot
+  // The Android app starts with a private home and has no desktop login profile.
+  const android = shellPath === ANDROID_SYSTEM_SHELL
+  const snapshotPromise: Promise<string | undefined> = android || options?.skipSnapshot
     ? Promise.resolve(undefined)
     : createAndSaveSnapshot(shellPath).catch(error => {
         logForDebugging(`Failed to create shell snapshot: ${error}`)
@@ -233,7 +235,7 @@ export async function createBashShellProvider(
     },
 
     getSpawnArgs(commandString: string): string[] {
-      const skipLoginShell = lastSnapshotFilePath !== undefined
+      const skipLoginShell = android || lastSnapshotFilePath !== undefined
       if (skipLoginShell) {
         logForDebugging('Spawning shell without login (-l flag skipped)')
       }
@@ -261,6 +263,7 @@ export async function createBashShellProvider(
       }
       const claudeTmuxEnv = getClaudeTmuxEnv()
       const env: Record<string, string> = {}
+      if (android) env.PATH = '/system/bin'
       // CRITICAL: Override TMUX to isolate ALL tmux commands to Claude's socket.
       // This is NOT the user's TMUX value - it points to Claude's isolated socket.
       // When null (before socket initializes), user's TMUX is preserved.

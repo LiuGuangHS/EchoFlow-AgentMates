@@ -105,6 +105,7 @@ export default function Settings() {
 
   const delivery = deliveryStatus({
     platform,
+    local,
     permission: permissions.notifications,
     push,
     hostName: host?.name,
@@ -113,7 +114,7 @@ export default function Settings() {
     liveActivity: preferences.liveActivity,
     duty,
   })
-  const note = deliveryNote(push, duty)
+  const note = local ? '' : deliveryNote(push, duty)
   const remind = remindFootnote(permissions.notifications)
 
   /** 向系统申请通知权限；申请过就记下，不再自动弹引导页。 */
@@ -137,7 +138,7 @@ export default function Settings() {
       else if (kind === 'battery') requestBackgroundRunning()
       else if (kind === 'appSettings') await openAppSettings()
       else {
-        if (host && !client) throw new Error('电脑还没连上，稍后再试')
+        if (host && !local && !client) throw new Error('电脑还没连上，稍后再试')
         const outcome = await runTestNotification({
           hostId: host?.id,
           // The test must reach the phone the same way the computer's real alerts do.
@@ -151,7 +152,7 @@ export default function Settings() {
         if (outcome.via === 'remote') retryPush()
       }
     } catch (e) {
-      setDeliveryError(kind === 'test' ? '测试未完成，请检查电脑连接后重试。' : errorText(e))
+      setDeliveryError(kind === 'test' && !local ? '测试未完成，请检查电脑连接后重试。' : errorText(e))
     } finally {
       setBusy(null)
     }
@@ -218,14 +219,14 @@ export default function Settings() {
         {/* 网页版收不到推送，也没有锁屏、系统权限：这些只在手机 App 里设置。 */}
         {isH5 ? null : (
           <>
-            {!local ? <DeliveryCard
+            <DeliveryCard
               delivery={delivery}
-              busy={busy ?? (push?.status === 'loading' ? 'retry' : null)}
+              busy={busy ?? (!local && push?.status === 'loading' ? 'retry' : null)}
               note={testNote || note}
               error={deliveryError}
               onAction={(kind) => void runAction(kind)}
               onGuide={() => void open(aboutLinks.pushSetup)}
-            /> : null}
+            />
             <SectionHeader title="提醒我" />
             <Group>
               {notificationRows.map((item, index) => (
