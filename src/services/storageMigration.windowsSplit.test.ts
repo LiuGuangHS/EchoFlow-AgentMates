@@ -7,7 +7,7 @@ import { original, seedWindowsSplitProfile, session, transcript } from '../../sc
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
-import { acquireStorageWriter, assertNoPendingWindowsImport, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
+import { acquireStorageWriter, assertNoPendingWindowsImport, completeStorageMigration, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
 import { validateStorageSQLite } from './storageMigrationValidation'
 import { discoverHeadlessStorageSources } from './storageStartup'
 
@@ -53,6 +53,27 @@ test('recognizes the nested product index using a private WAL snapshot', async (
   expect(await fs.readFile(wal)).toEqual(before)
 })
 
+test('independent installation defers a new split import but cannot mask a changed accepted snapshot', async () => {
+  const f = await fixture()
+  const run = (installed: boolean) => migrateStartupStorage({ ...f, hooks: { ...hooks, hasIndependentWindowsInstall: async () => installed } })
+  const local = await fs.readFile(join(f.local, 'providers.json'))
+  const originalProviders = await fs.readFile(join(f.old, 'providers.json'))
+  expect((await run(true)).state).toBe('ready')
+  expect(await fs.readFile(join(f.local, 'providers.json'))).toEqual(local)
+  expect(await fs.readFile(join(f.old, 'providers.json'))).toEqual(originalProviders)
+  expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  expect((await run(false)).state).toBe('ready')
+  expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe(original)
+  await fs.appendFile(join(f.old, 'settings.json'), ' ')
+  await expect(run(true)).rejects.toThrow(/changed after snapshot/)
+  await fs.rename(f.sibling, join(home, 'retained-index'))
+  const sources = await discoverHeadlessStorageSources(f.binding)
+  await expect(migrateStartupStorage({
+    binding: f.binding, sources, hooks: { ...hooks, hasIndependentWindowsInstall: async () => true },
+  })).rejects.toThrow(/changed after snapshot/)
+  expect(await fs.readFile(join(f.old, 'providers.json'))).toEqual(originalProviders)
+})
+
 test('Windows imports indexed sessions once, keeps the selected provider and preserves the original namespaces', async () => {
   const f = await fixture()
   const run = () => migrateStartupStorage({ ...f, hooks })
@@ -88,6 +109,32 @@ test('Windows imports indexed sessions once, keeps the selected provider and pre
   await expect(run()).rejects.toThrow(/changed/)
 })
 
+test.each(['pending', 'accepted'])('Windows snapshot (%s) cannot fall back to retiring a replacement shared subtree', async phase => {
+  const f = await fixture()
+  if (phase === 'pending') {
+    const permissions = { ...hooks.permissions!, preserve: async () => { throw new Error('copy interrupted') } }
+    await expect(migrateStartupStorage({ ...f, hooks: { ...hooks, permissions } })).rejects.toThrow('copy interrupted')
+  } else {
+    expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
+  }
+  const local = await fs.readFile(join(f.local, 'providers.json'))
+  await fs.rename(f.sibling, join(home, 'retained-sibling'))
+  await fs.rename(f.old, join(home, 'retained-old'))
+  await fs.mkdir(f.old)
+  await fs.writeFile(join(f.old, 'providers.json'), local)
+  await fs.writeFile(join(f.old, 'new.bin'), 'replacement')
+  const sources = await discoverHeadlessStorageSources(f.binding)
+  const cold = { ...hooks, assertQuiescent: async () => {} }
+  let result = await migrateStartupStorage({ binding: f.binding, sources, hooks: cold })
+  if (result.state === 'validation-required') result = await completeStorageMigration(f.binding, result.id!, cold)
+  expect(result.state, result.issues.join('\n')).toBe('blocked')
+  expect(result.issues.join('\n')).toContain('Windows legacy storage changed after snapshot')
+  expect(await fs.readFile(join(f.local, 'providers.json'))).toEqual(local)
+  expect(await fs.exists(join(f.local, 'new.bin'))).toBe(false)
+  expect(await fs.readFile(join(f.old, 'new.bin'), 'utf8')).toBe('replacement')
+  expect(await fs.readFile(join(f.old, 'providers.json'))).toEqual(local)
+})
+
 test.each(['provider', 'transcript', 'future', 'link', 'other root', 'extra source'])('Windows split snapshot refuses %s conflicts', async conflict => {
   const f = await fixture(conflict !== 'other root' && conflict !== 'extra source')
   if (conflict === 'provider') {
@@ -121,14 +168,15 @@ test.each(['provider', 'transcript', 'future', 'link', 'other root', 'extra sour
   if (conflict === 'transcript') expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe('different')
 })
 
-test('Windows resumes a stopped snapshot without granting a writer or replaying an accepted import', async () => {
+test.each(['absent', 'present'])('Windows resumes a stopped snapshot without granting a writer or replaying an accepted import (independent install %s)', async evidence => {
   const f = await fixture()
   const permissions = { ...hooks.permissions!, preserve: async () => { throw new Error('copy interrupted') } }
   await expect(migrateStartupStorage({ ...f, hooks: { ...hooks, permissions } })).rejects.toThrow('copy interrupted')
   await expect(assertNoPendingWindowsImport(f.binding)).rejects.toThrow('Windows profile import is pending')
   await expect(acquireStorageWriter(f.binding)).rejects.toThrow('pending')
   expect(await fs.exists(join(f.root, transcript))).toBe(false)
-  expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
+  const resumed = await migrateStartupStorage({ ...f, hooks: { ...hooks, hasIndependentWindowsInstall: async () => evidence === 'present' } })
+  expect(resumed.state).toBe('ready')
   expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe(original)
 })
 

@@ -287,6 +287,8 @@ export type StorageMigrationHooks = {
   /** Must drain/stop ALL known writers, including processes not using leases.
    * Throw if an external writer cannot be ruled out. Rechecked at boundaries. */
   assertQuiescent(roots: readonly string[]): Promise<void>
+  /** Positive NSIS evidence applies only when selecting new startup sources. */
+  hasIndependentWindowsInstall?(): Promise<boolean>
   /** Must validate a stopped SQLite snapshot including its WAL, without mutating it. */
   validateSQLite?(database: string, consume?: (copy: string) => void): Promise<void>
   /** Platform resources keep their receipts under transactionDir, never in old roots. */
@@ -2454,7 +2456,24 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
 }
 
 export async function migrateStartupStorage(input: StorageMigrationInput): Promise<StorageMigrationResult> {
-  if (await windowsSplitSources(input)) return importWindowsSplitProfile(input)
+  const split = await windowsSplitSources(input)
+  const { binding, hooks, sources } = input
+  const sharedLegacy = path.join(homedir(), '.claude', LEGACY_INTERNAL_DIR)
+  const isSharedLegacy = (source: StorageMigrationSource) =>
+    legacyInternalScope(source) && path.relative(sharedLegacy, source.directory) === ''
+  if (hooks.hasIndependentWindowsInstall && sources.some(isSharedLegacy) && await hooks.hasIndependentWindowsInstall()) {
+    const history = splitHistory(binding)
+    if (await present(path.join(history, 'pending.json')) || await present(path.join(history, 'accepted.json'))) {
+      if (!split) throw new Error('Windows legacy storage changed after snapshot')
+    } else {
+      // The split importer needs both namespaces as one snapshot. Never turn
+      // the remaining index or desktop state into a destructive move.
+      const remaining = split ? [] : sources.filter(source => !isSharedLegacy(source))
+      if (!remaining.length) return { state: 'ready', issues: [] }
+      input = { ...input, sources: remaining }
+    }
+  }
+  if (split) return importWindowsSplitProfile(input)
   await prepareStorageMigration(input)
   return executeStorageMigration(input)
 }
@@ -2509,6 +2528,15 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
   try {
     assertImTransactionScope(input.sources)
     release = await lockStorageMigration(binding)
+    // A split snapshot keeps its shared originals. A changed layout must never
+    // turn a retry into a move that retires those directories.
+    const shared = path.join(homedir(), '.claude')
+    if (input.sources.some(source => source.markerRoot === shared && (legacyInternalScope(source) || source.layout === 'desktop-state'))) {
+      const history = splitHistory(binding)
+      if (await present(path.join(history, 'pending.json')) || await present(path.join(history, 'accepted.json'))) {
+        throw new Error('Windows legacy storage changed after snapshot')
+      }
+    }
     const whatsapp = await whatsappTransaction(binding, input.sources)
     const previous = await readJournals(binding)
     for (const existing of previous) {

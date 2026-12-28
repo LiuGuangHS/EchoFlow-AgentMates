@@ -25,7 +25,7 @@ function createStartup() {
     globalThis.fetch = async () => { throw new Error('Unexpected network request') }
     let inventoryError = ''
     let onInventory
-    // Only replace the OS inventory: these private fixtures have no other owners.
+    // Keep process inventory and installation evidence private to the fixture.
     mock.module('./src/server/migrationInventory.ts', () => ({
       assertMigrationQuiescent: async (roots, owned) => {
         if (!roots.length || roots.some(value => !value.startsWith(home + path.sep))) throw new Error('Inventory escaped fixture')
@@ -34,6 +34,13 @@ function createStartup() {
         await onInventory?.()
       },
     }))
+    if (process.platform === 'win32') {
+      const validation = await import('./src/services/storageMigrationValidation.ts')
+      const create = validation.createStorageMigrationHooks
+      mock.module('./src/services/storageMigrationValidation.ts', () => ({
+        ...validation, createStorageMigrationHooks: binding => ({ ...create(binding), hasIndependentWindowsInstall: async () => false }),
+      }))
+    }
     const { initializeProcessStorage, releaseProcessStorage } = await import('./src/services/storageStartup.ts')
     const { openLocalIndexDatabase } = await import('./src/server/services/localIndex/database.ts')
     const { buildEchoFlowOwnershipMarker } = await import('./src/utils/echoFlowConfigRoot.ts')
@@ -87,6 +94,62 @@ const pendingAcceptedMigration = `
 `
 
 describe('default headless migration admission', () => {
+  test.each(['desktop', 'headless'])('%s protects only the shared subtree with independent Windows install evidence', async entry => {
+    const result = await startup(`
+      import assert from 'node:assert/strict'
+      const { LEGACY_INTERNAL_DIRNAMES } = await import('./src/shared/brandCompatibility.ts')
+      const { prepareHeadlessStorage } = await import('./src/services/storageStartup.ts')
+      const { discoverDesktopStorage, initializeDesktopStorage } = await import('./desktop/electron/services/desktopStorageStartup.ts')
+      const { upgradePersistentStorageValue } = await import('./src/server/services/persistentStorageMigrations.ts')
+      const legacy = LEGACY_INTERNAL_DIRNAMES[0]
+      const shared = path.join(home, '.claude', legacy)
+      const owned = path.join(root, legacy)
+      const original = JSON.stringify(providers)
+      await put(path.join(shared, 'providers.json'), original)
+      await put(path.join(shared, 'external.bin'), 'external')
+      await put(path.join(root, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+      await put(path.join(owned, 'owned.bin'), 'owned')
+      const app = {
+        getPath: name => name === 'home' ? home : name === 'exe' ? path.join(home, 'install', 'app') : root,
+        commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
+      }
+      let installed = true
+      const hooks = {
+        platform: 'win32', hasIndependentWindowsInstall: async () => installed,
+        permissions: { preflight: async () => {}, preserve: async () => {}, restrictStaging: async () => {} },
+        assertQuiescent: async roots => { if (installed) assert(!roots.includes(shared)) },
+        upgradeJson: upgradePersistentStorageValue,
+      }
+      const launch = () => ${JSON.stringify(entry)} === 'desktop'
+        ? initializeDesktopStorage(discoverDesktopStorage(app, process.env, 'win32', home), hooks, async () => {})
+        : prepareHeadlessStorage({ hooks, validateRestrictedStartup: async () => {} })
+      for (let i = 0; i < 2; i++) {
+        const lease = await launch()
+        try {
+          const current = lease.binding.internalDir
+          assert.equal(await fs.readFile(path.join(current, 'owned.bin'), 'utf8'), 'owned')
+          assert.equal(await fs.exists(owned), false)
+          assert.equal(await fs.exists(path.join(current, 'providers.json')), false)
+          assert.equal(await fs.exists(path.join(current, 'external.bin')), false)
+          assert.equal(await fs.readFile(path.join(shared, 'providers.json'), 'utf8'), original)
+          assert.equal(await fs.readFile(path.join(shared, 'external.bin'), 'utf8'), 'external')
+          const relocations = JSON.parse(await fs.readFile(path.join(current, 'storage-relocations.json'), 'utf8'))
+          assert(!relocations.mappings.some(mapping => mapping.from === shared))
+        } finally { await lease.release() }
+      }
+      installed = false
+      const migrated = await launch()
+      await migrated.release()
+      assert.equal(await fs.exists(shared), false)
+      assert.equal(await fs.readFile(path.join(migrated.binding.internalDir, 'external.bin'), 'utf8'), 'external')
+      installed = true
+      await put(path.join(shared, 'providers.json'), original)
+      await assert.rejects(launch(), /Retired storage root/)
+      assert.equal(await fs.readFile(path.join(shared, 'providers.json'), 'utf8'), original)
+    `)
+    expect(result).toEqual({ stdout: '', stderr: '', code: 0 })
+  })
+
   test.each(['unaccepted', 'accepted', 'missing journal'])('headless admission checks the legacy selection receipt: %s', async phase => {
     const result = await startup(`
       const phase = ${JSON.stringify(phase)}
