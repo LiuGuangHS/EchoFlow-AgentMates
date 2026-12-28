@@ -174,6 +174,12 @@ async function openSession(action: Action, name?: string) {
         output.mockRestore()
       }
     } else {
+      // A local command can finish before Ink commits the cleared prompt.
+      // Keep distinct timestamps even when both happen in one millisecond.
+      let now = Date.now()
+      clock.mockImplementation(() => ++now)
+      prompt().onChange('/cost')
+      await setImmediate()
       await withTimeout(Promise.resolve(prompt().onSubmit!('/cost')), 1_500, 'Local command timed out')
       await setImmediate()
       expect(costCall).toHaveBeenCalledTimes(1)

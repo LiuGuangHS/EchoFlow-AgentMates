@@ -1331,7 +1331,13 @@ export function REPL({
   } | null>(null);
   // Initialize input with any early input that was captured before REPL was ready.
   // Using lazy initialization ensures cursor offset is set correctly in PromptInput.
-  const [inputValue, setInputValueRaw] = useState(() => consumeEarlyInput());
+  const [inputValue, setInputValueState] = useState(() => consumeEarlyInput());
+  // Timestamp edits (including voice input) before Ink commits them. A fast
+  // local command can already have finished by the time an effect runs.
+  const setInputValueRaw = useCallback((value: React.SetStateAction<string>) => {
+    updateLastInteractionTime(true);
+    setInputValueState(value);
+  }, []);
   const inputValueRef = useRef(inputValue);
   inputValueRef.current = inputValue;
   const insertTextRef = useRef<{
@@ -1363,7 +1369,7 @@ export function REPL({
     inputValueRef.current = value;
     setInputValueRaw(value);
     setIsPromptInputActive(value.trim().length > 0);
-  }, [setIsPromptInputActive, repinScroll, trySuggestBgPRIntercept]);
+  }, [setIsPromptInputActive, repinScroll, trySuggestBgPRIntercept, setInputValueRaw]);
 
   // Schedule a timeout to stop suppressing dialogs after the user stops typing.
   // Only manages the timeout — the immediate activation is handled by setInputValue above.
@@ -3369,6 +3375,7 @@ export function REPL({
     if (submitsNow) {
       setInputMode('prompt');
       setIDESelection(undefined);
+      updateLastInteractionTime(true);
       setSubmitCount(_ => _ + 1);
       helpers.clearBuffer();
       tipPickedThisTurnRef.current = false;
@@ -3905,11 +3912,8 @@ export function REPL({
 
   // We'll use the global lastInteractionTime from state.ts
 
-  // Update last interaction time when input changes.
-  // Must be immediate because useEffect runs after the Ink render cycle flush.
   useEffect(() => {
     activityManager.recordUserActivity();
-    updateLastInteractionTime(true);
   }, [inputValue, submitCount]);
   useEffect(() => {
     if (submitCount === 1) {
