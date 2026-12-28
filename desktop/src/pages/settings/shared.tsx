@@ -17,6 +17,13 @@ export const WEB_SEARCH_MODE_LABEL_KEYS: Record<WebSearchMode, TranslationKey> =
   disabled: 'settings.general.webSearch.mode.disabled',
 }
 
+export function webSearchModeItems(t: (key: TranslationKey) => string) {
+  return WEB_SEARCH_MODE_VALUES.map(value => {
+    const label = t(WEB_SEARCH_MODE_LABEL_KEYS[value])
+    return { value, label, title: label }
+  })
+}
+
 const MAX_PROXY_URL_LENGTH = 2_048
 
 export function isValidHttpProxyUrl(value: string, allowCredentials = false): boolean {

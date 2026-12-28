@@ -89,6 +89,47 @@ describe('settings form controls', () => {
     }
   })
 
+  it('exposes the selected WebSearch button and keeps draft changes local to Network', () => {
+    useSettingsStore.setState({ webSearch: {} })
+    render(<NetworkSettings />)
+    const auto = screen.getByRole('button', { name: 'Auto' })
+    const brave = screen.getByRole('button', { name: 'Brave' })
+    expect(auto).toHaveAttribute('aria-pressed', 'true')
+    expect(brave).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(brave)
+    expect(auto).toHaveAttribute('aria-pressed', 'false')
+    expect(brave).toHaveAttribute('aria-pressed', 'true')
+    expect(useSettingsStore.getState().webSearch).toEqual({})
+  })
+
+  it.each([
+    ['General', GeneralSettings],
+    ['Network', NetworkSettings],
+  ] as const)('links manual proxy errors and restores the hint in %s', (_, Panel) => {
+    const initialTargets = useOpenTargetStore.getState()
+    useOpenTargetStore.setState({ ensureTargets: async () => {} })
+    useSettingsStore.setState({
+      network: { aiRequestTimeoutMs: 60000, proxy: { mode: 'manual', url: '' } },
+      fetchAppMode: async () => {},
+    })
+    try {
+      render(<Panel />)
+      const input = screen.getByLabelText(translate('en', 'settings.general.networkProxyUrl'))
+      expect(input).toBeInvalid()
+      expect(input).toHaveAccessibleDescription('Enter a proxy URL.')
+      expect(screen.getByRole('alert')).toHaveTextContent('Enter a proxy URL.')
+      fireEvent.change(input, { target: { value: 'invalid' } })
+      expect(input).toHaveAccessibleDescription('Enter an HTTP or HTTPS proxy URL.')
+      fireEvent.change(input, { target: { value: 'http://127.0.0.1:7890' } })
+      expect(input).toBeValid()
+      expect(input).toHaveAccessibleDescription(translate('en', 'settings.general.networkProxyUrlHint'))
+      expect(screen.queryByRole('alert')).toBeNull()
+    } finally {
+      cleanup()
+      useOpenTargetStore.setState(initialTargets)
+    }
+  })
+
   it('keeps Ctrl+End from saving a different language in General settings', () => {
     const initialTargets = useOpenTargetStore.getState()
     const initialLang = document.documentElement.lang

@@ -8,8 +8,8 @@ import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
 import { NETWORK_TIMEOUT_MAX_SECONDS, useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
-import type { NetworkProxyMode, WebSearchMode } from '@/types/settings'
-import { isValidHttpProxyUrl, WEB_SEARCH_MODE_VALUES, WEB_SEARCH_MODE_LABEL_KEYS } from './shared'
+import type { NetworkProxyMode } from '@/types/settings'
+import { isValidHttpProxyUrl, webSearchModeItems } from './shared'
 
 const NETWORK_TIMEOUT_MIN_SECONDS = 30
 const NETWORK_TIMEOUT_STEP_SECONDS = 30
@@ -51,11 +51,6 @@ export function NetworkSettings() {
   }, [network])
 
   const webSearchDirty = JSON.stringify(webSearchDraft) !== JSON.stringify(webSearch)
-
-  const WEB_SEARCH_MODES: Array<{ value: WebSearchMode; label: string }> = WEB_SEARCH_MODE_VALUES.map((value) => ({
-    value,
-    label: t(WEB_SEARCH_MODE_LABEL_KEYS[value]),
-  }))
 
   const NETWORK_PROXY_MODES: Array<{ value: NetworkProxyMode; label: string; description: string }> = [
     {
@@ -188,6 +183,8 @@ export function NetworkSettings() {
               <Input
                 id="network-proxy-url"
                 label={t('settings.general.networkProxyUrl')}
+                hint={t('settings.general.networkProxyUrlHint')}
+                error={networkProxyError ?? undefined}
                 value={networkDraft.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
@@ -199,9 +196,6 @@ export function NetworkSettings() {
                   setNetworkSaveError(null)
                 }}
               />
-              <p className={`mt-1 text-[11px] leading-4 ${networkProxyError ? 'text-[var(--color-error)]' : 'text-[var(--color-text-tertiary)]'}`}>
-                {networkProxyError ?? t('settings.general.networkProxyUrlHint')}
-              </p>
             </div>
           )}
 
@@ -306,21 +300,23 @@ export function NetworkSettings() {
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.webSearchTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.webSearchDescription')}</p>
         <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 mb-4">
-            {WEB_SEARCH_MODES.map(({ value, label }) => (
-              <button
-                key={value}
-                onClick={() => setWebSearchDraft({ ...webSearchDraft, mode: value })}
-                className={`h-9 px-2 text-xs font-semibold rounded-[var(--radius-lg)] border transition-all truncate ${
-                  (webSearchDraft.mode ?? 'auto') === value
-                    ? 'bg-[var(--color-brand)] text-[var(--color-on-primary)] border-[var(--color-brand)]'
-                    : 'border-[var(--color-border)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]'
-                }`}
-                title={label}
-              >
-                {label}
-              </button>
-            ))}
+          <div role="group" aria-label={t('settings.general.webSearchTitle')} className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 mb-4">
+            {webSearchModeItems(t).map(({ value, label, title }) => {
+              const selected = (webSearchDraft.mode ?? 'auto') === value
+              return (
+                <Button
+                  key={value}
+                  variant={selected ? 'tonal' : 'secondary'}
+                  size="md"
+                  className="min-w-0"
+                  aria-pressed={selected}
+                  onClick={() => setWebSearchDraft({ ...webSearchDraft, mode: value })}
+                  title={title}
+                >
+                  <span className="truncate">{label}</span>
+                </Button>
+              )
+            })}
           </div>
           <div className="grid grid-cols-1 gap-3">
             <Input

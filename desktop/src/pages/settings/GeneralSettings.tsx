@@ -43,7 +43,7 @@ import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
-import { isValidHttpProxyUrl, WEB_SEARCH_MODE_VALUES, WEB_SEARCH_MODE_LABEL_KEYS } from '../settings/shared'
+import { isValidHttpProxyUrl, webSearchModeItems } from '../settings/shared'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS } from '../../../../src/shared/autoQuestionSettings'
@@ -377,11 +377,6 @@ export function GeneralSettings() {
   // shown while following the system stay consistent with the flat picker.
   const LIGHT_THEMES = THEMES.filter(({ value }) => isLightThemeMode(value))
   const DARK_THEMES = THEMES.filter(({ value }) => isDarkThemeMode(value))
-
-  const WEB_SEARCH_MODES: Array<{ value: WebSearchMode; label: string }> = WEB_SEARCH_MODE_VALUES.map((value) => ({
-    value,
-    label: t(WEB_SEARCH_MODE_LABEL_KEYS[value]),
-  }))
 
   const NETWORK_PROXY_MODES: Array<{ value: NetworkProxyMode; label: string; description: string }> = [
     {
@@ -841,7 +836,6 @@ export function GeneralSettings() {
 
   const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === networkDraft.proxy.mode)
   const selectedSendBehavior = CHAT_SEND_BEHAVIORS.find((option) => option.value === chatSendBehavior)
-  const fieldInvalidClass = 'aria-[invalid=true]:border-[var(--color-error)]'
 
   return (
     <div className="w-full min-w-0">
@@ -1312,19 +1306,17 @@ export function GeneralSettings() {
             <SettingsRow
               title={t('settings.general.networkProxyUrl')}
               htmlFor="network-proxy-url"
-              description={networkProxyError
-                ? <span className="text-[var(--color-error)]">{networkProxyError}</span>
-                : t('settings.general.networkProxyUrlHint')}
             >
               <Input
                 id="network-proxy-url"
                 size="md"
                 containerClassName="w-full sm:w-[260px]"
-                className={`font-mono text-xs ${fieldInvalidClass}`}
+                className="font-mono text-xs"
                 value={networkDraft.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
-                aria-invalid={networkProxyError ? true : undefined}
+                hint={t('settings.general.networkProxyUrlHint')}
+                error={networkProxyError ?? undefined}
                 onChange={(event) => {
                   setNetworkDraft((current) => ({
                     ...current,
@@ -1430,7 +1422,7 @@ export function GeneralSettings() {
               size="sm"
               value={webSearchDraft.mode ?? 'auto'}
               onChange={(mode) => setWebSearchDraft({ ...webSearchDraft, mode })}
-              items={WEB_SEARCH_MODES.map(({ value, label }) => ({ value, label, title: label }))}
+              items={webSearchModeItems(t)}
             />
             <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{t('settings.general.webSearchHint')}</p>
           </SettingsBlock>
