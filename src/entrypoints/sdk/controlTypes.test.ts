@@ -35,7 +35,7 @@ test('draft optimization accepts up to 64,000 characters', () => {
   const schema = StdinMessageSchema()
   const draft = {
     subtype: 'optimize_prompt', request_id: crypto.randomUUID(), prompt: 'a'.repeat(64_000),
-  }
+  } satisfies SDKControlRequestInner
   expect(schema.parse({ ...request, request: draft })).toEqual({ ...request, request: draft })
   expect(schema.safeParse({ ...request, request: { ...draft, prompt: draft.prompt + 'b' } }).success).toBe(false)
 })
