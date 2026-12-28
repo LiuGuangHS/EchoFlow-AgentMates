@@ -12,6 +12,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { PRODUCT_NAME } from '../../src/utils/productIdentity.generated'
 import {
   LEGACY_ANDROID_DUTY,
   LEGACY_PERSISTED_TAGS,
@@ -171,6 +172,92 @@ export function isTestPath(relativePath: string): boolean {
   return /(\.test\.[cm]?[jt]sx?$|\.spec\.[cm]?[jt]sx?$|\/__tests__\/|\/Tests\/)/.test(relativePath)
 }
 
+// These labels describe the app or the assistant speaking to the user. Other
+// locale entries also name publishers, login services, external tools and models.
+const ASSISTANT_LOCALE_KEYS = new Set([
+  'app.name', 'app.title', 'product.name', 'empty.subtitle', 'empty.heroSubtitle',
+  'chat.placeholder', 'chat.placeholderQuestionPending', 'chat.capabilities.computerUseDescription',
+  'permission.planPreviewTitle', 'permission.planFeedbackPlaceholder', 'question.needsInput',
+  'question.chatAboutThisHint', 'question.chatRequested', 'question.expiredNotice', 'mobile.approval.questionTitle',
+  'notification.replyComplete', 'notification.approvalRequired', 'settings.general.notificationsTestTitle',
+  'settings.adapters.description', 'settings.skills.description', 'settings.memory.description',
+  'settings.mcp.description', 'settings.mcp.form.createHint',
+])
+
+const PRODUCT_LOCALE_KEYS = new Set([
+  ...ASSISTANT_LOCALE_KEYS,
+  'settings.runtime.description', 'settings.runtime.discovery.echoflow', 'settings.runtime.discovery.sourceBundled',
+  'settings.runtime.discovery.notExecution', 'settings.runtime.managed', 'settings.runtime.nodeManaged',
+  'settings.runtime.native.name',
+  'settings.runtime.claude.title', 'settings.runtime.claude.description', 'settings.runtime.deepseek.isolated',
+  'echoflowsihub.handoffNotConfigured', 'echoflowsihub.invalidRedirect', 'echoflowsihub.notConfigured',
+  'settings.providers.ccSwitch.unavailableSchema', 'settings.providers.magpie.unknownContextNote',
+  'settings.agents.description', 'settings.agents.emptyHint', 'settings.agents.form.modelDefaultDescription',
+  'settings.agents.overrideHint', 'settings.help.autoDream.when', 'publicAccess.namedStepCreate',
+  'settings.computerUse.description', 'settings.computerUse.enableRiskSummary', 'settings.computerUse.appsDescription',
+  'settings.computerUse.controlSubtitle', 'settings.computerUse.anyAppDesc', 'settings.computerUse.osPermHint',
+  'settings.computerUse.allowedAppsDesc', 'settings.general.migration.externalWarning',
+  'settings.general.migration.retainedSharedImDownloads',
+  'settings.general.h5AccessMobileDownloadDescription', 'settings.general.launchAtLogin',
+  'settings.general.responseLangDescription', 'settings.general.outputStyleDescription',
+  'settings.general.outputStyleBuiltin.default.description', 'settings.general.outputStyleBuiltin.explanatory.description',
+  'settings.general.outputStyleBuiltin.learning.description', 'settings.general.idlePowerScopeDescription',
+  'settings.general.preventSleepDescription', 'settings.general.traceHintOn',
+  'settings.about.community', 'settings.about.communityQrAlt',
+  'permMode.autoAcceptDesc', 'permMode.autoModeDesc', 'permMode.enableBypassBody', 'permMode.enableAutoDetail',
+  'voice.settings.enable.description', 'voice.settings.capture.unsupported', 'voice.settings.shortcut.description',
+  'voice.settings.shortcut.reason.app', 'voice.settings.shortcut.reason.inputMethod',
+  'voice.settings.vocabulary.bulk.placeholder', 'voice.settings.vocabulary.emptyDescription',
+  'voice.settings.vocabulary.history.sessionsWithHaha', 'expertMarket.subtitle', 'mainStationExt.connectorsSubtitle',
+])
+
+function inconsistentProductName(copy: string, checkAssistantName: boolean): boolean {
+  // Mask individual valid mentions, never the entire line. A service name and
+  // a shortened product name can occur in the same message.
+  const text = copy
+    .replace(/\$\{\s*(?:ECHOFLOW_)?PRODUCT_NAME\s*\}/g, PRODUCT_NAME)
+    .replaceAll(PRODUCT_NAME, '\0')
+    .replaceAll('EchoFlow SiHub', '')
+  if (/\0\s*\0|\bPRODUCT_(?:SHORT|BRAND)_NAME\b/.test(text)) return true
+  if (/(?<![\w@./-])(?:EchoFlow(?:Code|-?AgentMates)?|AgentMates)(?![\w/-])/.test(text)) return true
+  if (/与\s*Claude(?: Code)?\s*对话|Claude(?: Code)?\s*桌面端/.test(text)) return true
+  if (!checkAssistantName || text.includes('\0')) return false
+  const withoutModels = text.replace(/Claude\s+(?:[\d.]+\s+)?(?:Opus|Sonnet|Haiku|官方|公式|Official|모델|模型|モデル|models?)/gi, '')
+  return /(?<![\w@./-])Claude(?![\w/-]|\.ai)/.test(withoutModels)
+}
+
+function checkProductCopy(file: BrandInputFile): string[] {
+  const locale = /^desktop\/src\/i18n\/locales\/(?:zh|zh-TW|en|jp|kr)\.ts$/.test(file.path)
+  const download = file.path === 'site/src/pages/download/DownloadPage.tsx'
+  const metadata = file.path === 'site/src/content/landingMeta.js' || file.path === 'site/scripts/prepare-static-output.mjs'
+  const landing = file.path === 'site/src/pages/home/landingContent.ts'
+  const im = /^adapters\/[^/]+\/(?:pairing-notice|chat-runtime|runtime|commands|project-selection-router)\.ts$/.test(file.path)
+  if (!locale && !download && !metadata && !landing && !im) return []
+
+  // PR policy runs before dependency installation. Read literals without
+  // executing repository code, including escaped quotes and multiline templates.
+  const tokens = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|`(?:\\[\s\S]|[^`\\])*`|\bPRODUCT_(?:SHORT|BRAND)_NAME\b|<h1\b[^>]*>[^<{]*<\/h1>/g
+  const errors: string[] = []
+  for (const { 0: copy, index } of file.content.matchAll(tokens)) {
+    if (copy.startsWith('/') || !/EchoFlow|AgentMates|Claude|PRODUCT_/.test(copy)) continue
+    const before = file.content.slice(0, index)
+    const prefix = before.trimEnd()
+    const key = /['"]?([\w.]+)['"]?\s*:$/.exec(prefix.slice(prefix.lastIndexOf('\n') + 1))?.[1] ?? ''
+    if (locale && !PRODUCT_LOCALE_KEYS.has(key)) continue
+    // The page previously used separate conditional expressions for each language.
+    const downloadTitle = (download || metadata) && /^(?:['"`]|<h1\b[^>]*>)\s*(?:下载|Download\b)/i.test(copy)
+    if (metadata && !downloadTitle) continue
+    if (download && !downloadTitle && key !== 'title' && key !== 'sources') continue
+    if (landing && !/\b(?:EchoFlow|AgentMates) (?:Android|iPhone)\b/.test(copy)) continue
+    if (im && !/配对成功|配对码|未授权|与\s*(?:Claude Code|\S+)\s*对话|设置\s*→\s*IM|已就绪/.test(copy)) continue
+    if (!inconsistentProductName(copy, downloadTitle || ASSISTANT_LOCALE_KEYS.has(key))) continue
+
+    const line = before.split('\n').length
+    errors.push(`${file.path}:${line}: product-display-name: use "${PRODUCT_NAME}" in ${copy.slice(0, 160)}`)
+  }
+  return errors
+}
+
 function isScannablePath(relativePath: string): boolean {
   if (EXCLUDED_FILES.has(relativePath)) return false
   if (EXCLUDED_PREFIXES.some(prefix => relativePath.startsWith(prefix))) return false
@@ -296,6 +383,7 @@ export function auditBrandPolicy(
     const lines = file.content.split(/\r?\n/)
     const testPath = isTestPath(file.path)
     const nonTestAllowedReason = NON_TEST_COMPAT_ALLOWLIST[file.path]
+    if (!testPath) errors.push(...checkProductCopy(file))
 
     for (const rule of BRAND_RULES) {
       if (testPath && TEST_ALLOWLISTS[rule.id][file.path]) continue
