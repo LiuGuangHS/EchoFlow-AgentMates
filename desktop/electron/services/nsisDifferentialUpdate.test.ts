@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 import { NodeHttpExecutor } from 'builder-util/out/nodeHttpExecutor'
 import { CancellationError, CancellationToken, CURRENT_APP_INSTALLER_FILE_NAME, type DownloadOptions } from 'builder-util-runtime'
 import { ElectronHttpExecutor } from 'electron-updater/out/electronHttpExecutor'
+import { LEGACY_UPSTREAM } from '../../../src/shared/brandCompatibility'
 import { wrapDifferentialHttpExecutor } from './differentialHttpExecutor'
 import { DesktopNsisUpdater, ElectronUpdaterService } from './updater'
 
@@ -48,7 +49,7 @@ const blockmap = (chunks: Buffer[]) => gzipSync(JSON.stringify({
   }],
 }))
 
-async function fixture(mode: Mode, interruptFull = false, installers = ['fixture-2.0.0.exe']) {
+async function fixture(mode: Mode, interruptFull = false, installers = [nativeInstaller]) {
   const root = mkdtempSync(join(tmpdir(), 'echoflow-nsis-update-'))
   const cache = join(root, 'cache', 'fixture-updater')
   mkdirSync(cache, { recursive: true })
@@ -176,6 +177,31 @@ const otherInstaller = `EchoFlow-AgentMates-2.0.0-win-${process.arch === 'arm64'
 const legacyInstaller = `EchoFlow-Code-2.0.0-win-${process.arch}.exe`
 
 describe('真实 NsisUpdater downloadUpdate / doDownloadUpdate 离线入口', () => {
+  it.each([
+    `${LEGACY_UPSTREAM.brandName.replaceAll(' ', '-')}-2.0.0-${process.arch}.exe`,
+    `Other-2.0.0-win-${process.arch}.exe`,
+  ])('rejects a foreign installer selected from a mixed feed before download: %s', async sibling => {
+    const f = await fixture('valid', false, [sibling, nativeInstaller])
+    try {
+      const service = new ElectronUpdaterService(f.updater)
+      await service.checkForUpdates()
+      await expect(service.downloadUpdate(() => {})).rejects.toThrow(/Unexpected Windows installer/)
+      expect(installerRequests(f)).toEqual([])
+      expect(service.hasDownloadedUpdate()).toBe(false)
+      expect(f.updater.stagedInstaller).toBeNull()
+    } finally { await f.close() }
+  })
+
+  it('rejects an unbranded fallback when the feed has no native installer', async () => {
+    const f = await fixture('valid', false, ['setup.exe', otherInstaller])
+    try {
+      await f.updater.checkForUpdates()
+      await expect(f.updater.downloadUpdate()).rejects.toThrow(/Unexpected Windows installer/)
+      expect(installerRequests(f)).toEqual([])
+      expect(f.updater.stagedInstaller).toBeNull()
+    } finally { await f.close() }
+  })
+
   it('accepts the legacy Windows installer name during the compatibility window', async () => {
     const f = await fixture('valid', false, [legacyInstaller])
     try {
@@ -350,7 +376,7 @@ describe('真实 NsisUpdater downloadUpdate / doDownloadUpdate 离线入口', ()
         const restarted = new ElectronUpdaterService(next.updater)
         await restarted.checkForUpdates()
         await restarted.downloadUpdate(() => {})
-        expect(installerRequests(next)).toEqual([{ path: '/fixture-2.0.0.exe', range: 'bytes=32-', bytes: 64 }])
+        expect(installerRequests(next)).toEqual([{ path: '/' + nativeInstaller, range: 'bytes=32-', bytes: 64 }])
         expect(existsSync(join(next.cache, name))).toBe(false)
         await verifyArtifact(next, [next.updater.stagedInstaller!])
       } finally {
@@ -384,7 +410,7 @@ describe('真实 NsisUpdater downloadUpdate / doDownloadUpdate 离线入口', ()
     try {
       expect((await f.updater.checkForUpdates())?.isUpdateAvailable).toBe(true)
       await verifyArtifact(f, await f.updater.downloadUpdate())
-      expect(installerRequests(f)).toEqual([{ path: '/fixture-2.0.0.exe', range: 'bytes=32-63', bytes: 32 }])
+      expect(installerRequests(f)).toEqual([{ path: '/' + nativeInstaller, range: 'bytes=32-63', bytes: 32 }])
       expect(f.errors).toEqual([])
     } finally { await f.close() }
   })
@@ -398,13 +424,13 @@ describe('真实 NsisUpdater downloadUpdate / doDownloadUpdate 离线入口', ()
       await f.updater.checkForUpdates()
       await verifyArtifact(f, await f.updater.downloadUpdate())
       const installers = installerRequests(f)
-      expect(installers.filter(r => !r.range)).toEqual([{ path: '/fixture-2.0.0.exe', range: undefined, bytes: 96 }])
+      expect(installers.filter(r => !r.range)).toEqual([{ path: '/' + nativeInstaller, range: undefined, bytes: 96 }])
       const failsBeforeRange = ['missing-cache', 'missing-old-blockmap', 'missing-new-blockmap'].includes(mode)
       expect(installers.filter(r => r.range)).toHaveLength(failsBeforeRange ? 0 : 1)
       expect(f.errors.some(e => e.includes('fallback to full download'))).toBe(true)
       if (mode.endsWith('blockmap')) {
         const version = mode === 'missing-old-blockmap' ? '1.0.0' : '2.0.0'
-        expect(f.requests.some(r => r.path === `/fixture-${version}.exe.blockmap`)).toBe(true)
+        expect(f.requests.some(r => r.path === `/EchoFlow-AgentMates-${version}-win-${process.arch}.exe.blockmap`)).toBe(true)
       }
     } finally { await f.close() }
   })
@@ -434,7 +460,7 @@ describe('真实 NsisUpdater downloadUpdate / doDownloadUpdate 离线入口', ()
       expect(installerRequests(f).filter(r => !r.range)).toHaveLength(1)
       expect(f.downloaded).toBe(0)
       expect(f.updater.stagedInstaller).toBeNull()
-      expect(existsSync(join(f.cache, 'pending', 'fixture-2.0.0.exe'))).toBe(false)
+      expect(existsSync(join(f.cache, 'pending', nativeInstaller))).toBe(false)
     } finally { await f.close() }
   })
 })
