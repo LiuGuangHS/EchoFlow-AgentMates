@@ -1,12 +1,7 @@
 // SDK Core Types - Common serializable types used by both SDK consumers and SDK builders.
 //
-// Types are generated from Zod schemas in coreSchemas.ts.
-// To modify types:
-// 1. Edit Zod schemas in coreSchemas.ts
-// 2. Run: bun scripts/generate-sdk-types.ts
-//
-// Schemas are available in coreSchemas.ts for runtime validation but are not
-// part of the public API.
+// coreTypes.generated.ts infers the public types from the internal Zod
+// schemas in coreSchemas.ts and supplies their external SDK payload types.
 
 import type { z } from 'zod/v4'
 import type { ModelUsageSchema } from './coreSchemas.js'
@@ -18,7 +13,6 @@ export type {
   SandboxNetworkConfig,
   SandboxSettings,
 } from '../sandboxTypes.js'
-// Re-export all generated types
 export * from './coreTypes.generated.js'
 
 // Re-export utility types that can't be expressed as Zod schemas

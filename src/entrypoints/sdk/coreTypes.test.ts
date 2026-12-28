@@ -1,17 +1,35 @@
+import type { BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { expect, expectTypeOf, test } from 'bun:test'
+import type { UUID } from 'node:crypto'
+import { makeResultMessage } from '../../bridge/bridgeMessaging.js'
+import { convertSDKMessage, getResultText } from '../../remote/sdkMessageAdapter.js'
 import { parseSessionInfoFromLite } from '../../utils/listSessionsImpl.js'
 import {
   EXIT_REASONS,
   HOOK_EVENTS,
   type ExitReason,
   type HookEvent,
+  type HookInput,
   type ListSessionsOptions,
+  type McpServerStatus,
   type ModelUsage,
+  type NonNullableUsage,
+  type PermissionResult,
+  type PreCompactHookInput,
+  type SDKCompactBoundaryMessage,
+  type SDKPartialAssistantMessage,
+  type SDKResultMessage,
+  type SDKResultSuccess,
   type SDKSessionInfo,
 } from '../agentSdkTypes.js'
 import {
   ExitReasonSchema,
   HookEventSchema,
+  HookInputSchema,
+  McpServerConfigForProcessTransportSchema,
+  McpServerStatusSchema,
+  PermissionResultSchema,
+  SDKMessageSchema,
   SDKResultErrorSchema,
   SDKResultSuccessSchema,
   SDKSessionInfoSchema,
@@ -76,4 +94,107 @@ test('SDK results preserve per-model usage and cost on success and failure', () 
     expect(parsed).toEqual({ fixture: usage })
     expect(schema.safeParse({ fixture: { ...usage, costUSD: '0.012' } }).success).toBe(false)
   }
+})
+
+test('PreCompact distinguishes null instructions from a missing field', () => {
+  const missing = {
+    hook_event_name: 'PreCompact',
+    session_id: 'session',
+    transcript_path: 'session.jsonl',
+    cwd: '/project',
+    agent_id: 'child',
+    trigger: 'manual',
+  } as const
+  const input = { ...missing, custom_instructions: null } satisfies PreCompactHookInput
+  expectTypeOf<HookInput['hook_event_name']>().toEqualTypeOf<HookEvent>()
+  expect(HookInputSchema().parse(input)).toEqual(input)
+  expectTypeOf<typeof missing>().not.toExtend<HookInput>()
+  expect(HookInputSchema().safeParse(missing).success).toBe(false)
+})
+
+test('denial decisions require a reason', () => {
+  const missing = { behavior: 'deny', toolUseID: 'read-1' } as const
+  const denial = { ...missing, message: 'Outside project' } satisfies PermissionResult
+  expect(PermissionResultSchema().parse(denial)).toEqual(denial)
+  expectTypeOf<typeof missing>().not.toExtend<PermissionResult>()
+  expect(PermissionResultSchema().safeParse(missing).success).toBe(false)
+})
+
+test('proxy configuration is valid in MCP status and rejected as process input', () => {
+  const config = { type: 'claudeai-proxy', url: 'https://fixture.invalid', id: 'remote' } as const
+  const status: McpServerStatus = { name: 'docs', status: 'needs-auth', config }
+  expect(McpServerStatusSchema().parse(status)).toEqual(status)
+  expect(McpServerConfigForProcessTransportSchema().safeParse(config).success).toBe(false)
+})
+
+test('remote streaming preserves text deltas and requires explicit parent identity', () => {
+  const uuid = '00000000-0000-4000-8000-000000000001'
+  const missing = {
+    type: 'stream_event',
+    session_id: 'session',
+    uuid,
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hello' } },
+  } as const
+  const frame = { ...missing, parent_tool_use_id: 'parent' } satisfies SDKPartialAssistantMessage
+  expectTypeOf<typeof missing>().not.toExtend<SDKPartialAssistantMessage>()
+  expect(SDKMessageSchema().safeParse(missing).success).toBe(false)
+  expectTypeOf<SDKPartialAssistantMessage['event']>().toEqualTypeOf<BetaRawMessageStreamEvent>()
+  expect(SDKMessageSchema().parse(frame)).toEqual(frame)
+  expect(convertSDKMessage(frame)).toEqual({
+    type: 'stream_event',
+    event: { type: 'stream_event', event: frame.event },
+  })
+})
+
+test('remote compaction keeps all three segment anchors', () => {
+  const uuid = '00000000-0000-4000-8000-000000000001'
+  type Segment = NonNullable<SDKCompactBoundaryMessage['compact_metadata']['preserved_segment']>
+  expectTypeOf<Segment['anchor_uuid']>().toEqualTypeOf<UUID>()
+  const segment: Segment = {
+    head_uuid: '00000000-0000-4000-8000-000000000002',
+    anchor_uuid: uuid,
+    tail_uuid: '00000000-0000-4000-8000-000000000003',
+  }
+  const boundary: SDKCompactBoundaryMessage = {
+    type: 'system',
+    subtype: 'compact_boundary',
+    session_id: 'session',
+    uuid,
+    compact_metadata: { trigger: 'auto', pre_tokens: 120, preserved_segment: segment },
+  }
+  expect(SDKMessageSchema().parse(boundary)).toEqual(boundary)
+  expect(convertSDKMessage(boundary)).toMatchObject({
+    type: 'message',
+    message: {
+      compactMetadata: {
+        trigger: 'auto',
+        preTokens: 120,
+        preservedSegment: {
+          headUuid: segment.head_uuid,
+          anchorUuid: uuid,
+          tailUuid: segment.tail_uuid,
+        },
+      },
+    },
+  })
+})
+
+test('bridge results keep normalized usage and error results never yield success text', () => {
+  const success: SDKResultSuccess = makeResultMessage('session')
+  expect(SDKMessageSchema().parse(success)).toEqual(success)
+  expectTypeOf<SDKResultMessage['usage']>().toEqualTypeOf<NonNullableUsage>()
+  expect(success.usage.server_tool_use.web_search_requests).toBe(0)
+  const { stop_reason, ...withoutStopReason } = success
+  expect(stop_reason).toBeNull()
+  expectTypeOf<typeof withoutStopReason>().not.toExtend<SDKResultSuccess>()
+  expect(SDKMessageSchema().safeParse(withoutStopReason).success).toBe(false)
+  const { result, ...envelope } = success
+  expect(result).toBe('')
+  expect(getResultText({ ...success, result: 'done' })).toBe('done')
+  const missing = { ...envelope, subtype: 'error_max_turns', is_error: true } as const
+  const failure = { ...missing, errors: ['Turn limit'] } satisfies SDKResultMessage
+  expect(SDKMessageSchema().parse(failure)).toEqual(failure)
+  expect(getResultText(failure)).toBeNull()
+  expectTypeOf<typeof missing>().not.toExtend<SDKResultMessage>()
+  expect(SDKMessageSchema().safeParse(missing).success).toBe(false)
 })
