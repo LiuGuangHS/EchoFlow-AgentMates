@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { join } from 'node:path'
-import { runContractTests } from './contract-tests'
+import { runContractTests, verifyContractPlan } from './contract-tests'
 
 const root = join(import.meta.dir, '..', '..')
 // Keep this lane deterministic. Real credentials and third-party connectivity
@@ -53,6 +53,7 @@ const testFiles = [
   'src/utils/proxy.test.ts',
 ]
 
+verifyContractPlan('provider', testFiles)
 for (const testFile of testFiles) {
   console.log(`\n[provider-contract] ${testFile}`)
   const exitCode = await runContractTests(root, [testFile], 'bun')

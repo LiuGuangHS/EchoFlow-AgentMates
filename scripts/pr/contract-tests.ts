@@ -1,32 +1,81 @@
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { rootBunTestFilter } from './bun-test-filter'
 import { createSandboxedTestEnvironment, removeTestSandbox } from './test-environment'
 
 // Bind each required behavior to its file. Passing neighbors cannot replace it.
-const requiredTests: Record<string, string[]> = {
+const providerTests: Record<string, string[]> = {
   'src/server/__tests__/echoflowsihub-app-oauth.test.ts': [
-    'echoflowsihub app OAuth > the URL opened by Electron satisfies the dedicated app registration before token exchange',
-    'echoflowsihub app OAuth > keeps pre-channel OAuth sessions usable through refresh until reauthorization',
-  ],
+    'the URL opened by Electron satisfies the dedicated app registration before token exchange',
+    'keeps pre-channel OAuth sessions usable through refresh until reauthorization',
+    'coalesces expired requests and persists rotation before retrying a temporarily unavailable /me',
+    'browser callback returns the authorization code to the initiating desktop for one exchange',
+    'retries only the catalog after a browser exchange and commits the grant once',
+    'cancelling a catalog retry rejects a late success and revokes once',
+    'edits only a verified binding, preserves the model on reauthorization and rejects protocol conflicts',
+    'the first SiHub turn uses the selected model and cannot replay after an account switch',
+    'invalidates revoked grants and changed bindings and never retries a rejected inference',
+    'logout cancels the pending browser grant and revokes both distinct refresh tokens',
+    'equivalent sync keeps the in-flight response, tool continuation and next turn on the bound process',
+    'cancellation during inference keeps the old route retired when the session reopens',
+    'a pending SiHub process cannot inherit a replacement grant during startup',
+    ...['reauthorize', 'switch', 'logout', 'protocol'].map(action => `${action} retires the previous SiHub route without replay`),
+  ].map(name => 'echoflowsihub app OAuth > ' + name),
   'src/server/services/conversationService.providerCredentials.test.ts': [
     'a bound SiHub route checks the current grant and cannot follow a new authorization',
   ],
+}
+
+const chatTests: Record<string, string[]> = {
+  'scripts/pr/approval-handoff.test.ts': ['Read', 'AskUserQuestion'].flatMap(tool =>
+    ['dropped', 'before receipt', 'after receipt'].map(outcome =>
+      `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`)),
+  'src/server/__tests__/websocket-handler.test.ts': [],
+  'src/server/__tests__/conversations.test.ts': [
+    'WebSocket Chat Integration > should wait for a runtime restart queued during first-turn startup before sending that turn',
+  ],
+  'src/api/websocket.test.ts': [],
+  'src/stores/chatStore.test.ts': [],
+  'src/components/settings/EchoFlowAPIOfficialLogin.test.tsx': [
+    'shows and completes dedicated browser authorization on the local browser host (retry: true)',
+    'closes the local SiHub popup and cancels a late start after leaving settings',
+    ...['callback failure', 'callback success', 'provider reload'].map(phase =>
+      `keeps the new SiHub login when a cancelled attempt finishes during ${phase}`),
+  ].map(name => 'EchoFlowAPIOfficialLogin > ' + name),
   'src/pages/EmptySession.test.tsx': [
     'EmptySession > creates a new session with the draft Auto permission mode',
+    'EmptySession > checks the credentials of the model chosen in the draft, not the global default',
   ],
+}
+
+export function verifyContractPlan(lane: 'provider' | 'chat', files: string[]) {
+  const required = lane === 'provider' ? providerTests : chatTests
+  for (const file of Object.keys(required)) {
+    if (!files.includes(file)) throw new Error(`Missing required ${lane} contract suite: ${file}`)
+  }
 }
 
 function elements(node: Bun.XML.Node) {
   return node.children.filter((child): child is Bun.XML.Node => typeof child !== 'string' && 'name' in child)
 }
 
+type ContractCase = { name: string, skipped: boolean }
+
+function verifySummary(suite: Bun.XML.Node, cases: ContractCase[], startedAt: number) {
+  const { name, timestamp, failures, errors, tests, skipped } = suite.attributes
+  if (timestamp !== undefined && !(Date.parse(timestamp) >= startedAt)) throw new Error(`Stale contract results for ${name}`)
+  if (Number(failures ?? 0) !== 0 || Number(errors ?? 0) !== 0) throw new Error(`Invalid or failed contract suite: ${name}`)
+  if (Number(tests) !== cases.length || (skipped !== undefined && Number(skipped) !== cases.filter(test => test.skipped).length)) {
+    throw new Error(`Incomplete contract results for ${name}`)
+  }
+}
+
 // Bun nests describe blocks, Vitest puts the full name on each JUnit testcase.
-function testCases(suite: Bun.XML.Node, prefix = ''): { name: string, skipped: boolean }[] {
-  return elements(suite).flatMap(child => {
+function testCases(suite: Bun.XML.Node, startedAt: number, prefix = ''): ContractCase[] {
+  const cases = elements(suite).flatMap(child => {
     const name = prefix + child.attributes.name
-    if (child.name === 'testsuite') return testCases(child, name + ' > ')
+    if (child.name === 'testsuite') return testCases(child, startedAt, name + ' > ')
     if (child.name !== 'testcase') return []
     const result = elements(child)
     if (!child.attributes.name || result.some(item => item.name === 'failure' || item.name === 'error')) {
@@ -34,34 +83,40 @@ function testCases(suite: Bun.XML.Node, prefix = ''): { name: string, skipped: b
     }
     return [{ name, skipped: result.some(item => item.name === 'skipped') }]
   })
+  verifySummary(suite, cases, startedAt)
+  return cases
 }
 
-function verifyReport(path: string, files: string[]) {
+function verifyReport(path: string, files: string[], startedAt: number) {
   if (!existsSync(path)) throw new Error(`Missing contract report for ${files.join(', ')}`)
+  if (statSync(path).mtimeMs < startedAt) throw new Error(`Stale contract report for ${files.join(', ')}`)
   const report = Bun.XML.parse(readFileSync(path), { compact: false })
   const suites = elements(report).filter(node => node.name === 'testsuite')
   if (report.name !== 'testsuites' || suites.length !== files.length || !files.length) {
     throw new Error(`Expected a contract report for exactly ${files.join(', ')}`)
   }
-  for (const file of files) {
+  const allCases = files.flatMap(file => {
     const suite = suites.find(node => node.attributes.name?.replaceAll('\\', '/') === file)
     if (!suite) throw new Error(`Missing contract results for ${file}`)
-    const cases = testCases(suite)
-    if (cases.length !== Number(suite.attributes.tests)) throw new Error(`Incomplete contract results for ${file}`)
+    const cases = testCases(suite, startedAt)
     if (!cases.some(test => !test.skipped)) throw new Error(`No passing tests for ${file}`)
-    for (const name of requiredTests[file] ?? []) {
+    for (const name of providerTests[file] ?? chatTests[file] ?? []) {
       const matches = cases.filter(test => test.name === name)
       if (matches.length !== 1 || matches[0].skipped) {
         throw new Error(`Expected one passing contract test in ${file}: ${name}`)
       }
     }
-  }
+    return cases
+  })
+  verifySummary(report, allCases, startedAt)
 }
 
 export async function runContractTests(cwd: string, files: string[], runner: 'bun' | 'vitest') {
   const home = mkdtempSync(join(tmpdir(), 'agentmates-contract-'))
   try {
     const report = join(home, 'results.xml')
+    // Compare file times on the same filesystem, including coarse timestamp resolutions.
+    const startedAt = statSync(home).mtimeMs
     const args = runner === 'bun'
       ? ['test', ...files.map(rootBunTestFilter), '--reporter=junit', `--reporter-outfile=${report}`]
       : ['run', 'test', '--', '--run', ...files, '--reporter=default', '--reporter=junit', `--outputFile.junit=${report}`]
@@ -73,7 +128,7 @@ export async function runContractTests(cwd: string, files: string[], runner: 'bu
     })
     const exitCode = await proc.exited
     if (exitCode !== 0) return exitCode
-    verifyReport(report, files)
+    verifyReport(report, files, startedAt)
     return 0
   } finally {
     removeTestSandbox(home, 'contract tests')

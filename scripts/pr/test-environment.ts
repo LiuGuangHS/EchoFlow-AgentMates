@@ -102,7 +102,8 @@ export function createSandboxedTestEnvironment(
   return createOfflineTestEnvironment({
     ...disableToolInstallation,
     ...runtimePath,
-    ...(runtimeMiseDataDir ? { MISE_DATA_DIR: runtimeMiseDataDir } : {}),
+    // The child may run outside the repository that selects the installed Bun.
+    ...(runtimeMiseDataDir ? { MISE_DATA_DIR: runtimeMiseDataDir, MISE_BUN_VERSION: process.versions.bun } : {}),
     HOME: sandboxHome,
     USERPROFILE: sandboxHome,
     APPDATA: configHome,
