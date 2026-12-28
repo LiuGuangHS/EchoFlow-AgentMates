@@ -159,8 +159,8 @@ vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: getCurrentWindowMock,
 }))
 
-vi.mock('../../i18n', () => ({
-  useTranslation: () => (key: string, params?: Record<string, string | number>) => {
+vi.mock('../../i18n', () => {
+  const t = (key: string, params?: Record<string, string | number>) => {
     const translations: Record<string, string> = {
       'sidebar.extensions': 'Extension Market',
       'sidebar.sessionNeedsAttention': 'Waiting for your approval',
@@ -207,8 +207,9 @@ vi.mock('../../i18n', () => ({
       }
     }
     return text
-  },
-}))
+  }
+  return { t, useTranslation: () => t }
+})
 
 vi.mock('../../api/sessions', () => ({
   sessionsApi: sessionsApiMock,
