@@ -350,7 +350,9 @@ test('a permission request creates a callback card for the sender after finishin
   expect(creates[1]!.body).toMatchObject({
     cardTemplateId: 'tpl-fixture.schema', outTrackId: 'permission_req-card', callbackRouteKey: 'permission', callbackType: 'STREAM',
   })
-  expect(creates[1]!.body.cardData.cardParamMap).toMatchObject({ toolName: 'Bash', requestId: 'req-card' })
+  expect(creates[1]!.body.cardData.cardParamMap).toMatchObject({
+    title: 'EchoFlow AgentMates 需要权限确认', toolName: 'Bash', requestId: 'req-card',
+  })
   const [text] = webhookTexts()
   expect(text).toContain('已发送钉钉权限卡片')
   expect(text).toContain('/allow req-card')
@@ -454,12 +456,12 @@ test('robot stream callbacks are acknowledged, parsed from JSON and replays or n
 test('an unpaired sender with the valid pairing code is paired and persisted, and a wrong code is refused', async () => {
   await writeAdapterConfig({}, { code: 'ABC234', expiresAt: Date.now() + 60_000, createdAt: Date.now() })
   await runtime.handleRobotMessage(dmMessage('WRONG1', { senderStaffId: 'dt-stranger' }) as any)
-  expect(webhookTexts().at(-1)).toContain('未授权')
+  expect(webhookTexts().at(-1)).toContain('未授权。请先在 EchoFlow AgentMates 桌面端完成钉钉扫码绑定')
+  expect(calls.at(-1)?.body.markdown.title).toBe('EchoFlow AgentMates')
   expect((await Bun.file(join(root, 'adapters.json')).json()).dingtalk.pairedUsers).toBeUndefined()
 
   await runtime.handleRobotMessage(dmMessage(' abc234 ', { senderStaffId: 'dt-newcomer' }) as any)
-  expect(webhookTexts().at(-1)).toContain('配对成功')
-  expect(webhookTexts().at(-1)).toContain('AgentMates')
+  expect(webhookTexts().at(-1)).toContain('配对成功！现在可以与 EchoFlow AgentMates 对话了。')
   const saved = await Bun.file(join(root, 'adapters.json')).json()
   expect(saved.dingtalk.pairedUsers).toEqual([expect.objectContaining({ userId: 'dt-newcomer', displayName: 'Fixture Nick' })])
   expect(saved.pairing.code).toBeNull()

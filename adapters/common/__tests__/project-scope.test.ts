@@ -78,7 +78,7 @@ it.each(['/sessions', '/sessions projects', '/resume'])('%s explains mixed scope
   const text = await send(command)
   expect(text).toContain('1. public')
   expect(text).toContain('当前 IM 访问范围')
-  expect(text).toContain('EchoFlow')
+  expect(text).toContain('EchoFlow AgentMates 设置 → IM 接入')
   expect(text).not.toContain('private')
   expect(await send('2')).toContain('编号无效')
 })

@@ -4,6 +4,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleAdaptersApi, cleanupStaleWhatsAppLoginDirectories } from '../api/adapters.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
+import * as feishuRegistration from '../../../adapters/feishu/registration.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import * as whatsappProtocol from '../../../adapters/whatsapp/protocol.js'
 import { resetFeishuRegistrationsForTest } from '../../../adapters/feishu/registration.js'
 import { resetWecomQrLoginsForTest } from '../../../adapters/wecom/qr-auth.js'
@@ -1108,6 +1110,21 @@ describe('Adapters API — QR binding lifetime', () => {
 describe('Adapters API — Feishu scan-to-create', () => {
   beforeEach(setup)
   afterEach(teardown)
+
+  it('identifies the product once in the registration form', async () => {
+    const begin = spyOn(feishuRegistration, 'beginFeishuRegistration')
+      .mockRejectedValue(ApiError.badRequest('offline fixture'))
+    try {
+      const { req, url, segments } = makeRequest('POST', '/api/adapters/feishu/registration/begin')
+      expect((await handleAdaptersApi(req, url, segments)).status).toBe(400)
+      expect(begin).toHaveBeenCalledWith({
+        appName: 'EchoFlow AgentMates',
+        appDescription: '把飞书私聊接到本机的会话。',
+      })
+    } finally {
+      begin.mockRestore()
+    }
+  })
 
   it('reports an unknown registration session instead of failing', async () => {
     const poll = makeRequest('POST', '/api/adapters/feishu/registration/poll', {

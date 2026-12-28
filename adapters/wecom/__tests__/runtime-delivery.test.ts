@@ -178,7 +178,7 @@ test('falls back to markdown on a rejected final stream and delivers the uploade
   await until(() => sdk.markdown.mock.calls.length > 0 && sdk.sendImage.mock.calls.length > 0, 'markdown fallback and image')
   expect(sdk.stream.mock.calls).toEqual([[frame, expect.any(String), text, true]])
   expect(sdk.markdown.mock.calls).toEqual([[user, { msgtype: 'markdown', markdown: { content: text } }]])
-  expect(sdk.upload).toHaveBeenCalledWith(Buffer.from('image'), { type: 'image', filename: expect.stringMatching(/\.png$/) })
+  expect(sdk.upload).toHaveBeenCalledWith(Buffer.from('image'), { type: 'image', filename: expect.stringMatching(/^image-\d+\.png$/) })
   expect(sdk.sendImage.mock.calls).toEqual([[user, 'image', 'uploaded-image']])
 })
 

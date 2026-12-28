@@ -33,6 +33,7 @@ import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImP
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
+import { ECHOFLOW_PRODUCT_NAME } from '../common/brand.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { buildWhatsAppPairingNotice } from './pairing-notice.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
@@ -156,7 +157,7 @@ async function sendWhatsAppText(jid: string, text: string): Promise<void> {
 }
 
 async function sendHelp(jid: string): Promise<void> {
-  await sendWhatsAppText(jid, `EchoFlow AgentMates WhatsApp 已就绪。\n\n${formatImHelp()}`)
+  await sendWhatsAppText(jid, `${ECHOFLOW_PRODUCT_NAME} WhatsApp 已就绪。\n\n${formatImHelp()}`)
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<void> {

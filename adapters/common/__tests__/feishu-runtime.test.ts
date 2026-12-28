@@ -229,7 +229,7 @@ describe('inbound admission', () => {
 
     sent = []
     await say('PAIR42', { sender: stranger })
-    expect(notices()).toEqual(['✅ 配对成功！现在可以开始聊天了。\n\n发送消息即可与 AgentMates 对话。'])
+    expect(notices()).toEqual(['✅ 配对成功！现在可以与 EchoFlow AgentMates 对话了。发送 /help 查看可用命令。'])
 
     sent = []
     await say('/help', { sender: stranger })

@@ -228,7 +228,7 @@ describe('IM history selection (#1286)', () => {
     h.state.filteredCount = 2
     await h.controller.handleInput('chat', '/sessions')
     expect(h.notices.at(-1)).toContain('1. demo-1')
-    expect(h.notices.at(-1)).toEndWith('另有 2 个项目在当前 IM 访问范围外，已隐藏。请在 EchoFlow 设置 → IM 中检查允许访问的项目目录（allowedProjectRoots）。')
+    expect(h.notices.at(-1)).toEndWith('另有 2 个项目在当前 IM 访问范围外，已隐藏。请在 EchoFlow AgentMates 设置 → IM 接入中检查允许访问的项目目录（allowedProjectRoots）。')
 
     await h.controller.handleInput('chat', '/sessions next')
     expect(h.notices.at(-1)).toContain('第 2/2 页')

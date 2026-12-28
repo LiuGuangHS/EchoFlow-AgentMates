@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { enqueue } from '../chat-queue.js'
 
-test('WeChat retries a voice command reply without its expired context and ignores redelivery', async () => {
+test('WeChat retries a voice command without its expired context, deduplicates it and guides new senders through pairing', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wechat-reply-'))
   const user = 'fixture-voice-user'
   const base = 'https://wechat.fixture.invalid'
@@ -20,7 +20,10 @@ test('WeChat retries a voice command reply without its expired context and ignor
   let runtime: WechatRuntime | undefined
   try {
     Object.assign(process.env, env)
-    await writeFile(join(root, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: [user], defaultWorkDir: root } }))
+    await writeFile(join(root, 'adapters.json'), JSON.stringify({
+      wechat: { allowedUsers: [user], defaultWorkDir: root },
+      pairing: { code: 'ABC234', expiresAt: Date.now() + 60_000 },
+    }))
     globalThis.fetch = (async (input, init) => {
       const url = String(input)
       if (url === 'http://127.0.0.1:1/api/sessions/power-activity-lease') return Response.json({ ok: true })
@@ -43,6 +46,18 @@ test('WeChat retries a voice command reply without its expired context and ignor
     expect(attempts.map(msg => msg.context_token)).toEqual(['expired', undefined])
     expect(attempts[0]!.item_list[0]!.text_item.text).toContain('/sessions')
     expect(attempts[1]!.item_list).toEqual(attempts[0]!.item_list)
+
+    for (const [id, text] of ['wrong', 'ABC234'].entries()) {
+      await runtime.routeUserMessage({
+        message_id: 908 + id, from_user_id: 'new-user', context_token: 'valid',
+        item_list: [{ type: 1, text_item: { text } }],
+      })
+    }
+    await enqueue('new-user', async () => {})
+    expect(attempts.slice(2).map(msg => msg.item_list[0]!.text_item.text)).toEqual([
+      expect.stringContaining('未授权。请先在 EchoFlow AgentMates 桌面端完成微信扫码绑定'),
+      expect.stringContaining('配对成功！现在可以与 EchoFlow AgentMates 对话了。'),
+    ])
   } finally {
     runtime?.typingController.destroy()
     runtime?.bridge.destroy()

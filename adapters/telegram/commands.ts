@@ -1,3 +1,5 @@
+import { ECHOFLOW_PRODUCT_NAME } from '../common/brand.js'
+import { PAIRING_REQUIRED } from '../common/pairing-notice.js'
 import { formatImHelp } from '../common/format.js'
 import { listProjectScope, scopeNotice } from '../common/project-selection-router.js'
 import { listProjectSessionHistory, restoreSelectedSession } from '../common/session-selection.js'
@@ -125,7 +127,7 @@ export async function ensureAuthorizedTelegramPrivateChat(
 ): Promise<boolean> {
   if (!ctx.from || ctx.chat?.type !== 'private') return false
   if (isAllowedUser(ctx.from.id)) return true
-  await ctx.reply('🔒 未授权。请在 EchoFlow AgentMates 桌面端生成配对码后发送给我。')
+  await ctx.reply(`🔒 ${PAIRING_REQUIRED}`)
   return false
 }
 
@@ -778,7 +780,7 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
 
 export function buildTelegramHelpText(): string {
   return [
-    '👋 EchoFlow AgentMates Bot 已就绪。',
+    `👋 ${ECHOFLOW_PRODUCT_NAME} Bot 已就绪。`,
     '',
     formatImHelp(),
     '',

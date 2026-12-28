@@ -1,3 +1,4 @@
+import { ECHOFLOW_PRODUCT_NAME } from './brand.js'
 import { isPathLikeQuery, type AdapterHttpClient, type ProjectMatch, type ProjectScope, type RecentProject } from './http-client.js'
 
 type ProjectClient = Pick<AdapterHttpClient, 'listRecentProjects' | 'matchProject'> &
@@ -12,7 +13,8 @@ export function matchScopedProject(client: ProjectClient, query: string): Promis
   return client.matchProjectWithScope?.(query) ?? client.matchProject(query)
 }
 
-const SCOPE_HELP = '请在 EchoFlow 设置 → IM 中检查允许访问的项目目录（allowedProjectRoots）。'
+const IM_SETTINGS = `${ECHOFLOW_PRODUCT_NAME} 设置 → IM 接入`
+const SCOPE_HELP = `请在 ${IM_SETTINGS}中检查允许访问的项目目录（allowedProjectRoots）。`
 
 export function scopeNotice({ projects, filteredCount, issue }: ProjectScope): string {
   if (issue === 'no_allowed_roots') {
@@ -43,7 +45,7 @@ export function formatProjectPicker(scope: ProjectScope, defaultWorkDir: string)
     if (hint) return hint
     const defaultHint = defaultWorkDir
       ? '发送 /new 使用已配置的默认工作目录'
-      : '请先在 EchoFlow 设置 → IM 中配置默认工作目录'
+      : `请先在 ${IM_SETTINGS}中配置默认工作目录`
     return `没有找到可访问的项目。${defaultHint}，也可以发送 /new <项目绝对路径> 指定项目。`
   }
   const lines = scope.projects.slice(0, 10).map((project, index) =>

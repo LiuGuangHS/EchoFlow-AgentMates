@@ -12,6 +12,9 @@ describe('buildSlackAppManifest', () => {
   it('enables Socket Mode and subscribes to direct messages', () => {
     const manifest = buildSlackAppManifest() as any
 
+    expect(manifest.display_information.name).toBe('EchoFlow AgentMates')
+    expect(manifest.display_information.description).toContain('EchoFlow AgentMates session')
+    expect(manifest.features.bot_user.display_name).toBe('EchoFlow AgentMates')
     expect(manifest.settings.socket_mode_enabled).toBe(true)
     expect(manifest.settings.event_subscriptions.bot_events).toEqual(['message.im'])
   })

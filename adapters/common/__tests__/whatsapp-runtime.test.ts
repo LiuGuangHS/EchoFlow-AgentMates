@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 
-test('WhatsApp answers a replayed help command once per direct chat', async () => {
+test('WhatsApp answers help once per direct chat and guides new senders through pairing', async () => {
   const home = await mkdtemp(join(tmpdir(), 'whatsapp-runtime-'))
   try {
     const env = createSandboxedTestEnvironment(home, { ADAPTER_SERVER_URL: 'ws://127.0.0.1:1' })
@@ -36,9 +36,15 @@ test('WhatsApp answers a replayed help command once per direct chat', async () =
           await handleIncomingMessage({ key: { id: 'shared-id', remoteJid }, message: { conversation: '/help' } })
         }
         assert.deepEqual(replies.map(([jid]) => jid), [first, second])
-        for (const [, text] of replies) assert.match(text, /\\/sessions/)
-        await handleIncomingMessage({ key: { id: 'pair', remoteJid: '303@s.whatsapp.net' }, message: { conversation: 'ABC234' } })
-        assert.match(replies.at(-1)[1], /配对成功.*AgentMates/s)
+        for (const [, text] of replies) {
+          assert.match(text, /^EchoFlow AgentMates WhatsApp 已就绪/)
+          assert.match(text, /\\/sessions/)
+        }
+        for (const conversation of ['wrong', 'ABC234']) {
+          await handleIncomingMessage({ key: { id: conversation, remoteJid: '303@s.whatsapp.net' }, message: { conversation } })
+        }
+        assert.match(replies[2][1], /未授权。请在 EchoFlow AgentMates 桌面端生成配对码/)
+        assert.match(replies[3][1], /配对成功！现在可以与 EchoFlow AgentMates 对话了。/)
       } finally {
         bridge.destroy()
         dedup.destroy()

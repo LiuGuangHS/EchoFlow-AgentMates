@@ -10,6 +10,7 @@ import { adapterService, type AdapterFileConfig, type PairedUser } from '../serv
 import * as crypto from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
 import { relocateManagedStoragePath, resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
 import { expandTilde } from '../../utils/permissions/pathValidation.js'
@@ -458,10 +459,6 @@ type RegistrationBeginPayload = {
   qrDataUrl?: string
 }
 
-/** Pre-filled on Feishu's confirmation page; the user can still edit both. */
-const FEISHU_REGISTRATION_APP_NAME = 'EchoFlow AgentMates'
-const FEISHU_REGISTRATION_APP_DESC = '把飞书私聊接到本机的 Claude Code 会话。'
-
 const DINGTALK_REGISTRATION_BASE_URL =
   process.env.DINGTALK_REGISTRATION_BASE_URL?.trim() || 'https://oapi.dingtalk.com'
 const DINGTALK_REGISTRATION_SOURCE =
@@ -663,9 +660,10 @@ async function readSessionKey(req: Request): Promise<string> {
  */
 async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Response> {
   if (req.method === 'POST' && tail[0] === 'registration' && tail[1] === 'begin') {
+    // Both fields are editable on Feishu's confirmation page.
     const begun = await beginFeishuRegistration({
-      appName: FEISHU_REGISTRATION_APP_NAME,
-      appDescription: FEISHU_REGISTRATION_APP_DESC,
+      appName: PRODUCT_NAME,
+      appDescription: '把飞书私聊接到本机的会话。',
     })
     return Response.json({
       ...begun,

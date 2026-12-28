@@ -31,7 +31,9 @@ import {
   ProjectPicker,
 } from '../common/project-selection-router.js'
 import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
+import { ECHOFLOW_PRODUCT_NAME } from '../common/brand.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
+import { PAIRING_SUCCESS } from '../common/pairing-notice.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import { checkAttachmentLimit } from '../common/attachment/attachment-limits.js'
 import {
@@ -182,7 +184,7 @@ async function sendText(chatId: string, text: string, options: { requireDelivery
     const segment = `[DingTalk] sendText failed: segment ${index + 1}/${chunks.length}`
     const send = () => postDingTalk(sessionWebhook, {
       msgtype: 'markdown',
-      markdown: { title: 'EchoFlow AgentMates', text: chunk },
+      markdown: { title: ECHOFLOW_PRODUCT_NAME, text: chunk },
     }, token)
     let result
     try {
@@ -594,8 +596,8 @@ async function handleRobotMessage(data: DingTalkRobotMessage): Promise<void> {
     await sendText(
       chatId,
       success
-        ? '✅ 配对成功！现在可以开始聊天了。\n\n发送消息即可与 AgentMates 对话。发送 /help 查看可用命令。'
-        : '🔒 未授权。请先在 EchoFlow AgentMates 桌面端完成钉钉扫码绑定，再生成 IM 配对码后发送给我。',
+        ? `✅ ${PAIRING_SUCCESS}`
+        : `🔒 未授权。请先在 ${ECHOFLOW_PRODUCT_NAME} 桌面端完成钉钉扫码绑定，再生成 IM 配对码后发送给我。`,
     )
     return
   }

@@ -395,8 +395,7 @@ describe('ImChatRuntime authorization', () => {
     await inbound(runtime, 'hello')
 
     expect(bridge.sent).toHaveLength(0)
-    expect(notices[0]).toContain('未授权')
-    expect(notices[0]).toContain('EchoFlow AgentMates 桌面端')
+    expect(notices[0]).toContain('未授权。请在 EchoFlow AgentMates 桌面端生成配对码')
     expect(httpClient.acquiredLeases).toEqual([])
   })
 
@@ -408,8 +407,7 @@ describe('ImChatRuntime authorization', () => {
     const { runtime, notices, bridge } = createRuntime()
 
     await inbound(runtime, 'ABC234')
-    expect(notices[0]).toContain('配对成功')
-    expect(notices[0]).toContain('AgentMates')
+    expect(notices[0]).toContain('配对成功！现在可以与 EchoFlow AgentMates 对话了。')
 
     await inbound(runtime, 'hello there')
     expect(bridge.sent.map((item) => item.content)).toEqual(['hello there'])
@@ -606,7 +604,7 @@ describe('ImChatRuntime session lifecycle', () => {
     await inbound(runtime, '/projects')
     expect(notices.at(-1)).toContain('当前 IM 访问范围')
     await inbound(runtime, '/new /private/target')
-    expect(notices.at(-1)).toContain('EchoFlow')
+    expect(notices.at(-1)).toContain('EchoFlow AgentMates 设置 → IM 接入')
     expect(notices.at(-1)).not.toContain('/private/target')
     expect(sessionStore.get(CHAT_ID)).toEqual(previous)
     expect(bridge.getSessionId(CHAT_ID)).toBe(previous!.sessionId)
@@ -966,6 +964,13 @@ describe('ImChatRuntime server stream', () => {
 })
 
 describe('ImChatRuntime project selection', () => {
+  it('points to the desktop IM settings when neither projects nor a default directory exist', async () => {
+    const { runtime, notices } = createRuntime({ workDir: '' })
+    await inbound(runtime, '/projects')
+    expect(notices.at(-1)).toContain('EchoFlow AgentMates 设置 → IM 接入中配置默认工作目录')
+    expect(notices.at(-1)).toContain('/new <项目绝对路径>')
+  })
+
   it('opens the picker when no default work dir is configured, then binds the reply', async () => {
     const { runtime, httpClient, notices } = createRuntime({ workDir: '' })
     httpClient.projects = [{ projectName: 'demo', realPath: tmpDir, branch: 'main' }]

@@ -97,6 +97,14 @@ async function waitForSocketEvent(ready: () => boolean, event: string) {
   }
 }
 
+async function checkPairing(send: (text: string) => Promise<unknown>) {
+  await writeFile(join(root, 'adapters.json'), JSON.stringify({
+    pairing: { code: 'ABC234', expiresAt: Date.now() + 60_000 },
+  }))
+  expect(await send('wrong')).toContain('未授权。请在 EchoFlow AgentMates 桌面端生成配对码')
+  expect(await send('ABC234')).toContain('配对成功！现在可以与 EchoFlow AgentMates 对话了。')
+}
+
 function captureChatTransport() {
   let handler!: (message: ServerMessage) => void
   const forwarded = spyOn(WsBridge.prototype, 'sendUserMessage').mockReturnValue(true)
@@ -189,6 +197,13 @@ test('QQ answers commands and rejected prompts using their message targets and s
   await serverMessage({ type: 'input_turn_start', messageUuids: ['stream-b'] })
   expect(send).toHaveBeenLastCalledWith({ ...target, msgId: 'A' }, 'remaining text')
 
+  await checkPairing(async content => {
+    await handler!({} as Parameters<QQBotEventMap['message']>[0], {
+      kind: 'c2c', senderId: user, content, messageId: content,
+    } as Parameters<QQBotEventMap['message']>[1])
+    return send.mock.calls.at(-1)?.[1]
+  })
+
   await lifecycle.quiesce()
   expect(stop).toHaveBeenCalledTimes(1)
 })
@@ -255,6 +270,15 @@ test('WeCom answers a private help command and disconnects its client', async ()
   expect(send).toHaveBeenCalledTimes(1)
   expect(send).toHaveBeenCalledWith(user, {
     msgtype: 'markdown', markdown: { content: expect.stringContaining('/sessions') },
+  })
+
+  await checkPairing(async content => {
+    client!.emit('message', {
+      headers: { req_id: content },
+      body: { aibotid: 'fixture-wecom', chattype: 'single', from: { userid: user }, msgid: content, msgtype: 'text', create_time: 3, text: { content } },
+    })
+    await enqueue(user, async () => {})
+    return (send.mock.calls.at(-1)?.[1] as { markdown: { content: string } }).markdown.content
   })
 
   await lifecycle.quiesce()
@@ -386,6 +410,20 @@ test('Slack authenticates before Socket Mode, answers in the incoming thread and
     { channel: 'fixture-dm', text: expect.stringContaining('[limited]') },
     { channel: 'fixture-dm', text: expect.stringContaining('[not-member]') },
   ])
+
+  const upload = spyOn(SlackApiClient.prototype, 'uploadFile').mockResolvedValue(undefined)
+  spies.push(upload)
+  await serverMessage({ type: 'content_delta', text: '![preview](data:image/png;base64,aW1hZ2U=)' })
+  await serverMessage({ type: 'message_complete' })
+  await waitForSocketEvent(() => upload.mock.calls.length === 1, 'Slack image upload')
+  expect(upload.mock.calls[0]?.[0].filename).toMatch(/^image-\d+\.png$/)
+
+  await checkPairing(async text => {
+    const count = slackReplies.length
+    sendEvent(`${20 + count}.0`, undefined, text)
+    await waitForSocketEvent(() => slackReplies.length > count, 'Slack pairing response')
+    return (slackReplies[count] as { text: string }).text
+  })
 
   await lifecycle.quiesce()
   await waitForSocketEvent(() => closeCode !== undefined, 'Slack socket close')

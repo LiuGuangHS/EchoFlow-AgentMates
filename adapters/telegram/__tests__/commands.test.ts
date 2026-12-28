@@ -25,7 +25,7 @@ it('shows the IM scope notice alongside Telegram resume buttons with no hidden p
   })
   await controller.handleResumeCommand(createCommandContext().ctx)
   expect(sent[0]?.text).toContain('当前 IM 访问范围')
-  expect(sent[0]?.text).toContain('EchoFlow')
+  expect(sent[0]?.text).toContain('EchoFlow AgentMates 设置 → IM 接入')
   expect(JSON.stringify(sent[0]?.options)).toContain('repo')
 })
 

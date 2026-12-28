@@ -32,6 +32,7 @@ import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRest
 import { SessionSelectionController } from '../common/session-selection.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
+import { PAIRING_REQUIRED, PAIRING_SUCCESS } from '../common/pairing-notice.js'
 import { TelegramMediaService } from './media.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import { checkAttachmentLimit } from '../common/attachment/attachment-limits.js'
@@ -584,11 +585,7 @@ async function routeUserMessage(
   if (!isAllowedUser('telegram', userId)) {
     const displayName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ')
     const success = tryPair(text.trim(), { userId, displayName }, 'telegram')
-    if (success) {
-      await ctx.reply('✅ 配对成功！现在可以开始聊天了。\n\n发送消息即可与 AgentMates 对话。')
-    } else {
-      await ctx.reply('🔒 未授权。请在 EchoFlow AgentMates 桌面端生成配对码后发送给我。')
-    }
+    await ctx.reply(success ? `✅ ${PAIRING_SUCCESS}` : `🔒 ${PAIRING_REQUIRED}`)
     return
   }
 

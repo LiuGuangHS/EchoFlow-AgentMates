@@ -30,7 +30,7 @@ import type { AdapterHttpClient } from './http-client.js'
 import { MessageBuffer } from './message-buffer.js'
 import type { MessageDedup } from './message-dedup.js'
 import { isAllowedUser, tryPair, type ImPlatform } from './pairing.js'
-import { ECHOFLOW_PRODUCT_NAME } from './brand.js'
+import { PAIRING_REQUIRED, PAIRING_SUCCESS } from './pairing-notice.js'
 import {
   formatPermissionInstructions,
   parsePermissionCommand,
@@ -268,12 +268,7 @@ export class ImChatRuntime {
   private async handlePairing(message: InboundChatMessage): Promise<void> {
     const { chatId, userId, displayName, text } = message
     const paired = text ? tryPair(text, { userId, displayName }, this.port.platform) : false
-    await this.notifySafely(
-      chatId,
-      paired
-        ? `配对成功！现在可以开始聊天了。\n\n发送消息即可与 ${ECHOFLOW_PRODUCT_NAME} 对话，发送 /help 查看可用命令。`
-        : `未授权。请在 ${ECHOFLOW_PRODUCT_NAME} 桌面端生成配对码后发送给我。`,
-    )
+    await this.notifySafely(chatId, paired ? PAIRING_SUCCESS : PAIRING_REQUIRED)
   }
 
   private async routeInbound(

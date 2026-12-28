@@ -37,11 +37,16 @@ test('only a private Telegram message can redeem a pairing code', async () => {
     expect(replies).toEqual([])
     expect(JSON.parse(await readFile(configPath, 'utf8')).pairing.code).toBe(code)
 
-    await bot.handleUpdate({ update_id: 2, message: { ...message, chat: { type: 'private', id: from.id, first_name: from.first_name } } })
+    const chat = { type: 'private', id: from.id, first_name: from.first_name } as const
+    await bot.handleUpdate({ update_id: 2, message: { ...message, chat, text: 'wrong' } })
+    await bot.handleUpdate({ update_id: 3, message: { ...message, chat, message_id: 2 } })
     const saved = JSON.parse(await readFile(configPath, 'utf8'))
     expect(saved.telegram.pairedUsers).toEqual([{ userId: from.id, displayName: 'Fixture User', pairedAt: expect.any(Number) }])
     expect(saved.pairing.code).toBeNull()
-    expect(replies).toEqual([[from.id, expect.stringContaining('AgentMates')]])
+    expect(replies).toEqual([
+      [from.id, expect.stringContaining('未授权。请在 EchoFlow AgentMates 桌面端生成配对码')],
+      [from.id, expect.stringContaining('配对成功！现在可以与 EchoFlow AgentMates 对话了。')],
+    ])
   } finally {
     runtime?.stopTelegramAdapter()
     for (const [key, value] of previousEnv) {
