@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { providersApi } from '@/api/providers'
 import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import {
@@ -443,6 +444,33 @@ describe('AppShell boot flow', () => {
     act(() => navigate?.('unknown-destination'))
     expect(mocks.openTab).not.toHaveBeenCalled()
     expect(useUIStore.getState().pendingSettingsTab).toBe(section)
+  })
+
+  it('opens a queued quota panel after tab restore fails and cancels its read on Escape', async ({ onTestFinished }) => {
+    mocks.isTauriRuntime = true
+    mocks.restoreTabs.mockRejectedValueOnce(new Error('offline'))
+    const quota = vi.spyOn(providersApi, 'quota').mockResolvedValue({
+      providerId: 'grok-official', signedIn: true, status: 'ok', planLabel: 'Fixture plan', windows: [],
+    })
+    onTestFinished(() => {
+      quota.mockRestore()
+      vi.unstubAllGlobals()
+    })
+    const onNativeMenuNavigate = async (navigate: (target: string) => void) => {
+      navigate('quota')
+      return vi.fn()
+    }
+    vi.stubGlobal('desktopHost', { isDesktop: true, window: { onNativeMenuNavigate } })
+    render(<AppShell />)
+
+    const panel = await screen.findByRole('dialog', { name: 'quota.title' })
+    expect(panel).toHaveFocus()
+    expect(await screen.findByText('Fixture plan')).toBeVisible()
+    expect(mocks.openTab).not.toHaveBeenCalled()
+    expect(quota).toHaveBeenCalledOnce()
+    fireEvent.keyDown(panel, { key: 'Escape' })
+    expect(panel).not.toBeInTheDocument()
+    expect(quota.mock.calls[0]![2]?.aborted).toBe(true)
   })
 
   it('waits for tab restoration before subscribing to queued native navigation', async () => {

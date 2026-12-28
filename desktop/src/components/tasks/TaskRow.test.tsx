@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import '@testing-library/jest-dom'
 
 import { TaskRow } from './TaskRow'
+import { ScheduledTasks } from '@/pages/ScheduledTasks'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { tasksApi } from '@/api/tasks'
@@ -432,6 +433,47 @@ describe('TaskRow', () => {
     view.rerender(<TaskRow task={{ ...once, revision: 4, lastFiredAt: claimed.lastFiredAt }} showLogs={false} onToggleLogs={vi.fn()} />)
     expect(run).toBeEnabled()
     expect(screen.queryByText(t('tasks.runUnconfirmed'))).toBeNull()
+  })
+
+  it('reconciles a one-time run through the page and log polling after a missing receipt', async () => {
+    vi.useFakeTimers()
+    useSettingsStore.setState({ locale: 'en' })
+    const startedAt = '2026-07-26T10:00:00Z'
+    const once: CronTask = {
+      ...task, revision: 3, lastFiredAt: undefined, cron: '',
+      schedule: { kind: 'once', runAt: '2099-01-01T12:00:00Z', timeZone: 'UTC' },
+      nextRunAt: Date.parse('2099-01-01T12:00:00Z'),
+    }
+    const claimed = { ...once, lastFiredAt: startedAt, nextRunAt: undefined }
+    const run = { id: 'run', taskId: task.id, taskName: task.name, prompt: task.prompt, startedAt }
+    vi.spyOn(tasksApi, 'list')
+      .mockResolvedValueOnce({ tasks: [once] })
+      .mockResolvedValueOnce({ tasks: [claimed] })
+      .mockResolvedValue({ tasks: [{ ...claimed, revision: 4, enabled: false, scheduleState: 'completed' }] })
+    const logs = vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [] })
+    // Exercise the actual POST and acknowledgement check. The log starts empty.
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}))
+
+    await act(async () => { render(<ScheduledTasks />) })
+    fireEvent.click(button('Run now'))
+    expect(screen.getByText(t('tasks.confirmRunOnce'))).toBeInTheDocument()
+    await act(async () => { screen.getAllByRole('button', { name: 'Run now' })[1]!.click() })
+    expect(button('Logs')).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText(t('tasks.noLogs'))).toBeInTheDocument()
+    expect(screen.getByText(t('tasks.runUnconfirmed'))).toBeInTheDocument()
+    expect(button('Run now')).toBeDisabled()
+
+    logs.mockResolvedValue({ runs: [{ ...run, status: 'completed' }] })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(screen.getByText(t('tasks.runStatus.completed'))).toBeInTheDocument()
+    expect(screen.getByLabelText('Completed')).toBeInTheDocument()
+    expect(screen.queryByText(t('tasks.runUnconfirmed'))).toBeNull()
+    expect(button('Run now')).toBeDisabled()
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/\/api\/scheduled-tasks\/task-1\/run$/),
+      expect.objectContaining({ method: 'POST' }),
+    )
+    expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body))).toEqual({ expectedRevision: 3 })
   })
 
   it('withdraws a pending resume when a one-time task completes', () => {
