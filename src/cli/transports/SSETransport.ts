@@ -1,8 +1,8 @@
-import axios, { type AxiosError } from 'axios'
+import axios from 'axios'
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { logForDiagnosticsNoPII } from '../../utils/diagLogs.js'
-import { errorMessage } from '../../utils/errors.js'
+import { getErrnoCode } from '../../utils/errors.js'
 import { getSessionIngressAuthHeaders } from '../../utils/sessionIngressAuth.js'
 import { sleep } from '../../utils/sleep.js'
 import { jsonParse, jsonStringify } from '../../utils/slowOperations.js'
@@ -233,8 +233,7 @@ export class SSETransport implements Transport {
     if (initialSequenceNum !== undefined && initialSequenceNum > 0) {
       this.lastSequenceNum = initialSequenceNum
     }
-    logForDebugging(`SSETransport: SSE URL = ${url.href}`)
-    logForDebugging(`SSETransport: POST URL = ${this.postUrl}`)
+    logForDebugging(`SSETransport: SSE and POST origin = ${url.origin}`)
     logForDiagnosticsNoPII('info', 'cli_sse_transport_initialized')
   }
 
@@ -285,7 +284,7 @@ export class SSETransport implements Transport {
       headers['Last-Event-ID'] = String(this.lastSequenceNum)
     }
 
-    logForDebugging(`SSETransport: Opening ${sseUrl.href}`)
+    logForDebugging(`SSETransport: Opening ${sseUrl.origin}`)
     logForDiagnosticsNoPII('info', 'cli_sse_connect_opening')
 
     this.abortController = new AbortController()
@@ -344,7 +343,7 @@ export class SSETransport implements Transport {
       }
 
       logForDebugging(
-        `SSETransport: Connection error: ${errorMessage(error)}`,
+        `SSETransport: Connection error: ${getErrnoCode(error) ?? 'unknown'}`,
         { level: 'error' },
       )
       logForDiagnosticsNoPII('error', 'cli_sse_connect_error')
@@ -429,7 +428,7 @@ export class SSETransport implements Transport {
       }
       if (this.abortController?.signal.aborted) return
       logForDebugging(
-        `SSETransport: Stream read error: ${errorMessage(error)}`,
+        `SSETransport: Stream read error: ${getErrnoCode(error) ?? 'unknown'}`,
         { level: 'error' },
       )
       logForDiagnosticsNoPII('error', 'cli_sse_stream_read_error')
@@ -467,9 +466,9 @@ export class SSETransport implements Transport {
     let ev: StreamClientEvent
     try {
       ev = jsonParse(data) as StreamClientEvent
-    } catch (error) {
+    } catch {
       logForDebugging(
-        `SSETransport: Failed to parse client_event data: ${errorMessage(error)}`,
+        'SSETransport: Failed to parse client_event data',
         { level: 'error' },
       )
       return
@@ -657,9 +656,8 @@ export class SSETransport implements Transport {
           attempt,
         })
       } catch (error) {
-        const axiosError = error as AxiosError
         logForDebugging(
-          `SSETransport: POST error: ${axiosError.message}, attempt ${attempt}/${POST_MAX_RETRIES}`,
+          `SSETransport: POST error: ${getErrnoCode(error) ?? 'unknown'}, attempt ${attempt}/${POST_MAX_RETRIES}`,
         )
         logForDiagnosticsNoPII('warn', 'cli_sse_post_network_error', {
           attempt,

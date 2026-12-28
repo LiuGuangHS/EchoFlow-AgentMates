@@ -1,6 +1,7 @@
-import axios, { type AxiosError } from 'axios'
+import axios from 'axios'
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { getErrnoCode } from '../../utils/errors.js'
 import { logForDiagnosticsNoPII } from '../../utils/diagLogs.js'
 import { getSessionIngressAuthToken } from '../../utils/sessionIngressAuth.js'
 import { SerialBatchEventUploader } from './SerialBatchEventUploader.js'
@@ -103,7 +104,7 @@ export class HybridTransport extends WebSocketTransport {
       },
       send: batch => this.postOnce(batch),
     })
-    logForDebugging(`HybridTransport: POST URL = ${this.postUrl}`)
+    logForDebugging(`HybridTransport: POST origin = ${new URL(this.postUrl).origin}`)
     logForDiagnosticsNoPII('info', 'cli_hybrid_transport_initialized')
   }
 
@@ -224,8 +225,7 @@ export class HybridTransport extends WebSocketTransport {
         },
       )
     } catch (error) {
-      const axiosError = error as AxiosError
-      logForDebugging(`HybridTransport: POST error: ${axiosError.message}`)
+      logForDebugging(`HybridTransport: POST error: ${getErrnoCode(error) ?? 'unknown'}`)
       logForDiagnosticsNoPII('warn', 'cli_hybrid_post_network_error')
       throw error
     }
