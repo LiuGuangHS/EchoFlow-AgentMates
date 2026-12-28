@@ -23,6 +23,7 @@ function withNativeHome(stage: string, restart: boolean) {
     }
     run('open', restart ? 73 : 0)
     if (restart) run('cold', 0)
+    if (stage === 'turn-flushed') run('reopen', 0)
   } finally {
     removeTestSandbox(home, 'native-binding')
   }
@@ -30,6 +31,16 @@ function withNativeHome(stage: string, restart: boolean) {
 
 test.each(['opened', 'before-write', 'after-write', 'product-only'])(
   'cold start after the native Bun owner exits at %s', stage => withNativeHome(stage, true), 55_000,
+)
+
+test.each(['turn-flushed', 'turn-written', 'turn-before-broadcast'])(
+  'cold reconciliation keeps one reply and rejects late receipts and replay at %s',
+  stage => withNativeHome(stage, true), 80_000,
+)
+
+test.each(['turn-torn-product', 'turn-torn-native', 'turn-native-only', 'turn-input-mismatch', 'turn-reply-mismatch'])(
+  'cold reconciliation preserves both histories and refuses dispatch at %s',
+  stage => withNativeHome(stage, true), 55_000,
 )
 
 test.each(['replacement', 'late-grant'])(
