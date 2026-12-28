@@ -7,7 +7,7 @@ import type { SettingsTab } from '@/stores/uiStore'
 type Group = 'models' | 'preferences' | 'capabilities' | 'access' | 'tools'
 const entries: [Group, SettingsTab, TranslationKey, ...TranslationKey[]][] = [
   ['models', 'providers', 'settings.tab.providers'],
-  ['models', 'runtime', 'settings.tab.runtime', 'settings.runtime.antigravity.missing'],
+  ['models', 'runtime', 'settings.tab.runtime', 'settings.runtime.antigravity.name'],
   ['preferences', 'general', 'settings.tab.general', 'settings.general.appearanceTitle', 'settings.general.languageTitle',
     'settings.general.responseLangTitle', 'settings.general.outputStyleTitle', 'settings.general.thinkingEnabled',
     'settings.general.notificationsTitle', 'settings.general.sidebarPosition', 'settings.general.activityDisplay',
@@ -50,12 +50,13 @@ export function SettingsSearch({ onSelect, onLocate }: {
   const matches = open ? entries.flatMap(([group, tab, title, ...keys]) => {
     const heading = t(`settings.navGroup.${group}`)
     const label = t(title)
-    const controls = keys.map(key => t(key))
-    const haystack = [heading, label, tab, ...controls].join(' ').toLocaleLowerCase()
+    const controls = keys.map(key => ({ key, text: t(key) }))
+    const haystack = [heading, label, tab, ...controls.map(item => item.text)].join(' ').toLocaleLowerCase()
     if (!terms.every(term => haystack.includes(term))) return []
-    const control = controls.find(text => terms.every(term => text.toLocaleLowerCase().includes(term)))
-    const hint = control ?? controls.find(text => terms.some(term => text.toLocaleLowerCase().includes(term)))
-    return [{ tab, heading, label: hint ?? label, control }]
+    const match = controls.find(({ text }) => terms.every(term => text.toLocaleLowerCase().includes(term)))
+    const hint = match ?? controls.find(({ text }) => terms.some(term => text.toLocaleLowerCase().includes(term)))
+    const control = match?.key === 'settings.runtime.antigravity.name' ? t('settings.runtime.discovery.title') : match?.text
+    return [{ tab, heading, label: hint?.text ?? label, control }]
   }) : []
   const active = Math.max(0, Math.min(index, matches.length - 1))
 

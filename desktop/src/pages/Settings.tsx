@@ -125,14 +125,10 @@ function locateSetting(content: HTMLElement, title: string) {
     .find(element => element.dataset.settingTitle === title)
   const target = row ?? Array.from(content.querySelectorAll<HTMLElement>('[data-setting-section]'))
     .find(element => element.dataset.settingSection === title)
-  if (!target) return false
+  if (!target) return
 
   target.scrollIntoView?.({ block: row ? 'center' : 'start' })
-  const controls = row?.querySelector('[data-setting-controls]') ?? target
-  controls.querySelector<HTMLElement>(
-    ':is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])',
-  )?.focus({ preventScroll: true })
-  return true
+  return row?.querySelector('[data-setting-controls]') ?? target
 }
 
 export function DesktopSettings() {
@@ -148,7 +144,23 @@ export function DesktopSettings() {
   useEffect(() => {
     if (!target || pendingSettingsTab) return
     const content = contentRef.current
-    if (target.tab !== activeTab || !content || locateSetting(content, target.title)) {
+    if (target.tab !== activeTab || !content) {
+      setTarget(undefined)
+      return
+    }
+
+    // A row can mount before its control is enabled. Scroll once while waiting for it.
+    let controls: Element | undefined
+    const focusSetting = () => {
+      if (!controls?.isConnected) controls = locateSetting(content, target.title)
+      const control = controls?.querySelector<HTMLElement>(
+        ':is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])',
+      )
+      if (!control) return false
+      control.focus({ preventScroll: true })
+      return content.ownerDocument.activeElement === control
+    }
+    if (focusSetting()) {
       setTarget(undefined)
       return
     }
@@ -158,9 +170,9 @@ export function DesktopSettings() {
       setTarget(current => current === target ? undefined : current)
     }
     const observer = new MutationObserver(() => {
-      if (locateSetting(content, target.title)) cancel()
+      if (focusSetting()) cancel()
     })
-    observer.observe(content, { childList: true, subtree: true })
+    observer.observe(content, { childList: true, subtree: true, attributeFilter: ['disabled', 'aria-disabled', 'tabindex'] })
     const timeout = window.setTimeout(cancel, 3000)
     document.addEventListener('pointerdown', cancel, true)
     document.addEventListener('keydown', cancel, true)

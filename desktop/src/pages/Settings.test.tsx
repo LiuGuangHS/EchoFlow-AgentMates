@@ -80,6 +80,25 @@ it('focuses the setting rather than its adjacent help button', async () => {
   expect(screen.getByRole('switch', { name: '启用思考模式' })).toHaveFocus()
 })
 
+it.each([false, true])('waits for the output style on the current page unless interrupted (interrupted=%s)', async interrupted => {
+  useUIStore.setState({ activeSettingsTab: 'general' })
+  useSettingsStore.setState({ outputStylesLoading: true })
+  render(<Settings />)
+  await search('输出风格')
+  const trigger = screen.getByRole('button', { name: '选择输出风格' })
+  expect(trigger).toBeDisabled()
+  expect(scrolled[0]).toContainElement(trigger)
+  const other = screen.getByRole('switch', { name: '启用系统通知' })
+  if (interrupted) {
+    fireEvent.pointerDown(other)
+    other.focus()
+  }
+  await act(async () => { useSettingsStore.setState({ outputStylesLoading: false }) })
+  expect(trigger).toBeEnabled()
+  expect(interrupted ? other : trigger).toHaveFocus()
+  expect(scrolled).toHaveLength(1)
+})
+
 function renderWithDelayedStartup() {
   let finish!: (value: { enabled: boolean; hidden: boolean }) => void
   const loading = new Promise<{ enabled: boolean; hidden: boolean }>(resolve => { finish = resolve })
