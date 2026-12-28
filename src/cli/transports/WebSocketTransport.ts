@@ -662,10 +662,36 @@ export class WebSocketTransport implements Transport {
     return this.state
   }
 
+  // A result can survive a disconnect while the approval it closed stays
+  // pending on the desktop. Retain only the receipt, never answers or images.
+  private approvalReceipt(message: StdoutMessage) {
+    if (message.type !== 'control_cancel_request' && message.type !== 'control_response') return
+    const sessionId = process.env.ECHOFLOW_SESSION_ID
+    if (
+      this.isBridge || !sessionId || this.url.protocol !== 'ws:' ||
+      this.url.pathname !== `/sdk/${sessionId}` ||
+      process.env.ECHOFLOW_DESKTOP_SERVER_URL !== `http://${this.url.host}`
+    ) return
+
+    if (message.type === 'control_cancel_request') {
+      return { type: message.type, request_id: message.request_id }
+    }
+    if (message.response.subtype !== 'success') return
+    const { request_id, response } = message.response
+    const behavior = response?.behavior
+    if (behavior === 'allow' || behavior === 'deny') {
+      return { type: message.type, response: { subtype: 'success', request_id, response: { behavior } } } as const
+    }
+  }
+
   async write(message: StdoutMessage): Promise<void> {
-    if ('uuid' in message && typeof message.uuid === 'string') {
-      this.messageBuffer.add(message)
-      this.lastSentId = message.uuid
+    const receipt = this.approvalReceipt(message)
+    const existingId = 'uuid' in message && typeof message.uuid === 'string' ? message.uuid : undefined
+    const uuid = receipt ? existingId || crypto.randomUUID() : existingId
+    if (uuid !== undefined) {
+      if (receipt) message = { ...message, uuid }
+      this.messageBuffer.add(receipt ? { ...receipt, uuid } : message)
+      this.lastSentId = uuid
     }
 
     const line = jsonStringify(message) + '\n'
