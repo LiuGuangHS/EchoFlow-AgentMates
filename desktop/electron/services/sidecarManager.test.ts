@@ -6,6 +6,7 @@ import path from 'node:path'
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -763,7 +764,7 @@ describe('Electron sidecar manager', () => {
       // A browser-blocked port persisted by an older build is ignored.
       writeFileSync(
         path.join(configDir, SERVER_STATE_FILE),
-        JSON.stringify({ lastPort: 5061 }),
+        JSON.stringify({ lastPort: 5061, extension: { keep: true } }),
         'utf-8',
       )
       expect(readLastServerPort(env)).toBeNull()
@@ -772,6 +773,7 @@ describe('Electron sidecar manager', () => {
       // Sticky port from the previous run.
       writeLastServerPort(50123, env)
       expect(readLastServerPort(env)).toBe(50123)
+      expect(JSON.parse(readFileSync(path.join(configDir, SERVER_STATE_FILE), 'utf8')).extension).toEqual({ keep: true })
       expect(preferredServerPorts(env)).toEqual([50123])
 
       // An explicit fixed port wins over the sticky port.
@@ -787,8 +789,37 @@ describe('Electron sidecar manager', () => {
       // Identical fixed and sticky ports are not duplicated.
       writeLastServerPort(28670, env)
       expect(preferredServerPorts(env)).toEqual([28670])
+
+      const future = '{"schemaVersion":999,"lastPort":50123}'
+      writeFileSync(path.join(configDir, SERVER_STATE_FILE), future)
+      writeLastServerPort(28670, env)
+      expect(readFileSync(path.join(configDir, SERVER_STATE_FILE), 'utf8')).toBe(future)
     } finally {
       rmSync(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['hard link', 'symlink'])('ignores a %s to shared server state on read and write', kind => {
+    if (kind === 'symlink' && process.platform === 'win32') return
+    const home = mkdtempSync(path.join(tmpdir(), 'server-port-'))
+    const config = path.join(home, 'selected')
+    const env = { CLAUDE_CONFIG_DIR: config }
+    try {
+      const shared = path.join(home, '.claude', SERVER_STATE_FILE)
+      const state = path.join(config, SERVER_STATE_FILE)
+      mkdirSync(path.dirname(shared))
+      mkdirSync(config)
+      const bytes = '{"lastPort":34321,"foreign":true}'
+      writeFileSync(shared, bytes)
+      if (kind === 'symlink') symlinkSync(shared, state)
+      else linkSync(shared, state)
+      const ports = preferredServerPorts(env)
+      writeLastServerPort(50123, env)
+      expect(readFileSync(shared, 'utf8')).toBe(bytes)
+      expect(readFileSync(state, 'utf8')).toBe(bytes)
+      expect(ports).toEqual([])
+    } finally {
+      rmSync(home, { recursive: true, force: true })
     }
   })
 
@@ -923,6 +954,7 @@ describe('adapter flag parity across the launch path', () => {
 describe('orphan sidecar cleanup', () => {
   it('matches only this installation path and parent-dead or self-parented PIDs without splicing the path into the script', () => {
     const spawnSyncFn = vi.fn(() => ({
+      status: 0,
       stdout: `4321\r\n4321\r\njunk\n4321abc\n${process.pid}\n9999\n`,
     }))
     const pids = listOrphanSidecarPids('C:\\Apps\\O\'Brien “Echo”', {
@@ -944,6 +976,12 @@ describe('orphan sidecar cleanup', () => {
     expect(options.timeout).toBeGreaterThan(0)
   })
 
+  it('discards partial PID output from a failed Windows inventory', () => {
+    const spawnSyncFn = vi.fn(() => ({ status: 1, stdout: '4321\n' }))
+    expect(killOrphanSidecars('C:\\app', { platform: 'win32', spawnSyncFn: spawnSyncFn as never })).toBe(0)
+    expect(spawnSyncFn).toHaveBeenCalledTimes(1)
+  })
+
   it('ignores non-Windows hosts, probe errors and failing taskkill calls', () => {
     const spawnSyncFn = vi.fn(() => ({ stdout: '1\n' }))
     expect(listOrphanSidecarPids('/app', { platform: 'linux', spawnSyncFn: spawnSyncFn as never })).toEqual([])
@@ -954,7 +992,7 @@ describe('orphan sidecar cleanup', () => {
       spawnSyncFn: vi.fn(() => { throw new Error('timeout') }) as never,
     })).toEqual([])
     const mixed = vi.fn()
-      .mockImplementationOnce(() => ({ stdout: '101\n102\n103\n' }))
+      .mockImplementationOnce(() => ({ status: 0, stdout: '101\n102\n103\n' }))
       .mockImplementationOnce(() => ({ error: undefined, status: 1 }))
       .mockImplementationOnce(() => ({ error: undefined, status: 0 }))
       .mockImplementationOnce(() => { throw new Error('exited') })
