@@ -84,6 +84,8 @@ type Session = {
   closed: AbortController
   /** A user turn the server has not finished yet. */
   turnActive: boolean
+  /** Only a send on this socket can outrun its opening snapshot. */
+  openingSnapshot: 'pending' | 'sent' | 'done'
   /**
    * The CLI's own run state (`session_state_changed`). It stays running while
    * background tasks run and through the replies their results trigger.
@@ -221,6 +223,11 @@ export class WsBridge {
     return this.sessions.get(chatId)?.sessionId ?? null
   }
 
+  /** Identifies one socket, even across reconnects with the same session ID. */
+  getSessionSignal(chatId: string): AbortSignal | undefined {
+    return this.sessions.get(chatId)?.closed.signal
+  }
+
   isSessionOpen(chatId: string, sessionId?: string): boolean {
     const session = this.sessions.get(chatId)
     if (!session) return false
@@ -294,6 +301,7 @@ export class WsBridge {
       lastInboundAt: this.now(),
       closed: new AbortController(),
       turnActive: carried?.turnActive ?? false,
+      openingSnapshot: 'pending',
       cliRunning: false,
       pendingRequests: carried?.pendingRequests ?? new Set(),
       pendingComputerUseRequests: carried?.pendingComputerUseRequests ?? new Set(),
@@ -417,7 +425,10 @@ export class WsBridge {
     }
     session.ws.send(JSON.stringify(message))
     session.lastActivityAt = this.now()
-    if (message.type === 'user_message') session.turnActive = true
+    if (message.type === 'user_message') {
+      session.turnActive = true
+      if (session.openingSnapshot === 'pending') session.openingSnapshot = 'sent'
+    }
     return true
   }
 
@@ -425,13 +436,18 @@ export class WsBridge {
     session.lastActivityAt = this.now()
     switch (msg.type) {
       case 'status':
+        session.openingSnapshot = 'done'
         session.turnActive = msg.state !== 'idle'
         break
       case 'message_complete':
+        session.openingSnapshot = 'done'
         session.turnActive = false
         break
       case 'error':
-        if (msg.requestId === undefined && !isRuntimeGuideRejection(msg)) session.turnActive = false
+        if (msg.requestId === undefined && !isRuntimeGuideRejection(msg)) {
+          session.openingSnapshot = 'done'
+          session.turnActive = false
+        }
         break
       case 'permission_request':
         session.pendingRequests.add(msg.requestId)
@@ -444,6 +460,10 @@ export class WsBridge {
         else session.pendingComputerUseRequests.delete(msg.requestId)
         break
       case 'permission_requests_snapshot':
+        // The server takes its opening snapshot before processing any input on this socket.
+        // Reconcile approval IDs as usual and expose the same activity to the IM handler.
+        if (session.openingSnapshot === 'sent' && session.turnActive) msg.turnActive = true
+        session.openingSnapshot = 'done'
         session.turnActive = msg.turnActive
         if (msg.toolRequestIds !== undefined) session.pendingRequests = new Set(msg.toolRequestIds)
         if (msg.computerUseRequestIds !== undefined) session.pendingComputerUseRequests = new Set(msg.computerUseRequestIds)

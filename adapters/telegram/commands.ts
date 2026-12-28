@@ -83,6 +83,7 @@ export type TelegramCommandControllerDeps = {
   onBridgeServerMessage: (chatId: string, handler: (msg: ServerMessage) => void | Promise<void>) => void
   handleServerMessage: (chatId: string, msg: ServerMessage) => void | Promise<void>
   waitForBridgeOpen: (chatId: string) => Promise<boolean>
+  getBridgeSessionSignal?: (chatId: string) => AbortSignal | undefined
   sendUserMessage: (chatId: string, content: string) => boolean
   setRuntimeModel: RuntimeModelSetter
 }
@@ -218,6 +219,7 @@ export type TelegramRuntimeCommandControllerDeps = {
     connectSession: (chatId: string, sessionId: string) => boolean
     onServerMessage: (chatId: string, handler: (msg: unknown) => void | Promise<void>) => void
     waitForOpen: (chatId: string) => Promise<boolean>
+    getSessionSignal?: (chatId: string) => AbortSignal | undefined
     sendUserMessage: (chatId: string, content: string) => boolean
     requestSyncState?: (chatId: string) => boolean
     sendPermissionResponse: (
@@ -265,6 +267,7 @@ export function createTelegramRuntimeCommandController(
     ),
     handleServerMessage: deps.handleServerMessage,
     waitForBridgeOpen: (chatId) => deps.bridge.waitForOpen(chatId),
+    getBridgeSessionSignal: (chatId) => deps.bridge.getSessionSignal?.(chatId),
     sendUserMessage: (chatId, content) => {
       const sent = deps.bridge.sendUserMessage(chatId, content)
       if (sent) deps.setRuntimeBusy(chatId)
@@ -668,6 +671,7 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
         connectSession: deps.connectBridgeSession,
         onServerMessage: deps.onBridgeServerMessage,
         waitForOpen: deps.waitForBridgeOpen,
+        getSessionSignal: deps.getBridgeSessionSignal,
       },
       sessionStore: {
         get: deps.getStoredSession,

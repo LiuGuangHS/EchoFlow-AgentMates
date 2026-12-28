@@ -8,6 +8,7 @@ import type { ServerMessage, WsBridge } from './ws-bridge.js'
 export type SessionRestoreDeps = {
   httpClient: Pick<AdapterHttpClient, 'sessionExists'>
   bridge: Pick<WsBridge, 'resetSession' | 'connectSession' | 'onServerMessage' | 'waitForOpen'>
+    & Partial<Pick<WsBridge, 'getSessionSignal'>>
   sessionStore: Pick<SessionStore, 'get' | 'set' | 'delete'>
   onServerMessage: (chatId: string, message: ServerMessage) => void | Promise<void>
   clearTransientState: (chatId: string) => void
@@ -23,12 +24,18 @@ export type SessionSelectionDeps = SessionRestoreDeps & {
   now?: () => number
 }
 
+// Older servers open the socket without publishing an approval snapshot.
+const INITIAL_SNAPSHOT_GRACE_MS = 250
+
 /** Attaching an IM is a binding change, never a new transcript or a prompt. */
 export async function restoreSelectedSession(
   deps: SessionRestoreDeps,
   chatId: string,
   session: Pick<SessionListItem, 'id' | 'workDir' | 'title'>,
 ): Promise<{ ok: boolean; message: string }> {
+  const connection = () => deps.bridge.getSessionSignal?.(chatId)
+  const changed = { ok: false, message: '会话连接已更改，请重新选择。' }
+  const before = connection()
   const busy = () => deps.isBusy?.(chatId) ?? false
   if (busy()) return { ok: false, message: '当前会话正在运行或等待审批，请先处理审批或发送 /stop，等停止后再切换。' }
   try {
@@ -38,18 +45,37 @@ export async function restoreSelectedSession(
   } catch (err) {
     return { ok: false, message: `无法检查会话，当前绑定未改变：${err instanceof Error ? err.message : String(err)}。请重试。` }
   }
+  if (connection() !== before) return changed
   // A server event may have started a turn while the preflight was in flight.
   if (busy()) return { ok: false, message: '当前会话正在运行，请先发送 /stop，等停止后再切换。' }
 
   const previous = deps.sessionStore.get(chatId)
   const buffered: ServerMessage[] = []
+  let owner: AbortSignal | undefined
   deps.bridge.resetSession(chatId)
   try {
     deps.bridge.connectSession(chatId, session.id)
-    deps.bridge.onServerMessage(chatId, (message) => { buffered.push(message) })
+    owner = connection()
+    const snapshot = Promise.withResolvers<boolean>()
+    deps.bridge.onServerMessage(chatId, (message) => {
+      buffered.push(message)
+      if (message.type === 'permission_requests_snapshot') snapshot.resolve(true)
+    })
     if (!await deps.bridge.waitForOpen(chatId)) throw new Error('连接服务器超时')
+    // Wait for delivery through the bridge FIFO, including approvals queued before the snapshot.
+    const timer = setTimeout(() => snapshot.resolve(false), INITIAL_SNAPSHOT_GRACE_MS)
+    const received = await snapshot.promise
+    clearTimeout(timer)
+    if (connection() !== owner) return changed
+    if (owner?.aborted) throw new Error('连接已断开')
+    // Both fields postdate the snapshot protocol. A missing snapshot here is incomplete state.
+    if (!received && buffered.some(message => message.type === 'input_turn_snapshot' ||
+        (message.type === 'connected' && 'stopTurnId' in message))) {
+      throw new Error('等待会话状态超时')
+    }
     deps.sessionStore.set(chatId, session.id, session.workDir)
   } catch (err) {
+    if (connection() !== owner) return changed
     deps.bridge.resetSession(chatId)
     if (previous) {
       try {
@@ -62,13 +88,26 @@ export async function restoreSelectedSession(
     return { ok: false, message: `恢复失败，已保留原会话绑定：${err instanceof Error ? err.message : String(err)}。请重试。` }
   }
   deps.clearTransientState(chatId)
-  deps.bridge.onServerMessage(chatId, (message) => deps.onServerMessage(chatId, message))
-  for (const message of buffered) {
-    try {
-      await deps.onServerMessage(chatId, message)
-    } catch (err) {
-      console.warn('[SessionSelection] Failed to present restored state:', err)
+  // Queue live frames behind the initial batch, even while an approval notice is in flight.
+  const presented = Promise.withResolvers<void>()
+  deps.bridge.onServerMessage(chatId, async message => {
+    const current = connection()
+    await presented.promise
+    if (current?.aborted) return
+    return deps.onServerMessage(chatId, message)
+  })
+  try {
+    for (const message of buffered) {
+      if (owner?.aborted) return changed
+      try {
+        await deps.onServerMessage(chatId, message)
+      } catch (err) {
+        console.warn('[SessionSelection] Failed to present restored state:', err)
+      }
     }
+    if (owner?.aborted) return changed
+  } finally {
+    presented.resolve()
   }
   return { ok: true, message: `已恢复会话：${oneLine(session.title || '未命名会话', 80)}\n${session.workDir}\n会话 ID：${session.id}\n可以继续发送消息。` }
 }
