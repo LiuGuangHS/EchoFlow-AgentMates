@@ -341,6 +341,7 @@ export async function generateSuggestion(
     forkLabel: 'prompt_suggestion',
     overrides: {
       abortController,
+      requireCanUseTool: true,
     },
     skipTranscript: true,
     skipCacheWrite: true,

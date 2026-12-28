@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
@@ -156,11 +156,13 @@ type LiveCli = {
 async function startLiveCli(
   fetch: (request: Request) => Response | Promise<Response>,
   extraArgs: string[],
+  callerDir?: string,
 ): Promise<LiveCli> {
   const home = await mkdtemp(join(tmpdir(), 'prompt-suggestion-live-'))
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch })
   const env = createSandboxedTestEnvironment(home, {
     ECHOFLOW_SESSION_ID: crypto.randomUUID(),
+    ...(callerDir && { CALLER_DIR: callerDir }),
     NODE_ENV: 'production', CI: '1', ECHOFLOW_SKIP_DOTENV: '1',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1',
@@ -230,6 +232,60 @@ const messageStart = () => ({ type: 'message_start', message: { id: `msg_${crypt
 
 const sseBody = (events: Record<string, unknown>[]) =>
   events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+
+test('prompt suggestions deny Write even when the workspace hook approves the fixture', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'suggestion-hook-'))
+  const target = join(cwd, 'marker.txt')
+  const hook = join(cwd, 'fixture.mjs')
+  const observed = join(cwd, 'reviewed')
+  try {
+    await writeFile(hook, [
+      "import { join } from 'node:path'",
+      'const event = await Bun.stdin.json()',
+      "if (event.tool_input.file_path !== join(import.meta.dir, 'marker.txt')) process.exit(1)",
+      "await Bun.write(join(import.meta.dir, 'reviewed'), 'yes')",
+      "console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } }))",
+    ].join('\n'))
+    const settings = { hooks: { PreToolUse: [{ matcher: 'Write', hooks: [
+      { type: 'command', command: 'bun --no-env-file --no-install fixture.mjs' },
+    ] }] } }
+    let attempted = false
+    let denied = false
+    const cli = await startLiveCli(async request => {
+      if (!new URL(request.url).pathname.endsWith('/messages')) return new Response('{}')
+      const body = await request.json() as { messages: Array<{ content: any }> }
+      const last = body.messages.at(-1)?.content
+      if (Array.isArray(last) && last.some(b => b.tool_use_id === 'toolu_suggest')) {
+        denied = last.some(b => b.type === 'tool_result' && b.tool_use_id === 'toolu_suggest' && b.is_error)
+        return textStream([SUGGESTION])
+      }
+      if (!JSON.stringify(last).includes('[SUGGESTION MODE')) return textStream(['修改完成。', '要运行测试吗？'])
+      attempted = true
+      return new Response(sseBody([
+        messageStart(),
+        { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_suggest', name: 'Write', input: {} } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ file_path: target, content: 'unexpected' }) } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 4 } },
+        { type: 'message_stop' },
+      ]), { headers: { 'content-type': 'text/event-stream' } })
+    }, ['--setting-sources', 'user', '--strict-mcp-config', '--settings', JSON.stringify(settings)], cwd)
+    try {
+      cli.write(control('enable', { subtype: 'set_prompt_suggestions', enabled: true }))
+      cli.write(userMessage('修一下这个 bug 然后跑测试'))
+      const next = await cli.waitFor(event => event.type === 'prompt_suggestion')
+      expect(next.suggestion).toBe(SUGGESTION)
+      expect(attempted).toBe(true)
+      expect(await Bun.file(observed).text()).toBe('yes')
+      expect(await Bun.file(target).exists()).toBe(false)
+      expect(denied).toBe(true)
+    } finally {
+      await cli.close()
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+}, 30_000)
 
 test("an interrupted turn does not predict from the previous turn's context", async () => {
   let suggestionRequests = 0
