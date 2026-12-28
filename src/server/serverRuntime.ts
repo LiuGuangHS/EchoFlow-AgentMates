@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { configureScheduledTaskHost } from './services/scheduledTaskHost.js'
 import { configureSessionCollaborationHost, getSessionCollaborationService } from './services/sessionCollaborationHost.js'
 import { authenticateCollaborationCaller, collaborationToolAction } from './sessionCollaborationAuth.js'
@@ -1020,7 +1021,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     )
   })
 
-  console.log(`[Server] EchoFlow AgentMates API server running at http://${host}:${serverPort}`)
+  console.log(`[Server] ${PRODUCT_NAME} API server running at http://${host}:${serverPort}`)
   return Object.assign(server, { runtimeHost })
 }
 

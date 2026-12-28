@@ -2,6 +2,7 @@ import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { assertPreparedCloudflared } from './prepare-cloudflared'
 import { LEGACY_COMPUTER_USE_EXECUTABLE_NAMES } from '../../src/shared/brandCompatibility'
+import { PRODUCT_NAME } from '../../src/shared/brandIdentity.generated'
 import { assertWindowsConsoleSubsystem } from './assert-windows-console-subsystem'
 import { buildNativeAgentDesktop } from './native-agent-desktop'
 import {
@@ -67,7 +68,7 @@ await buildNativeAgentDesktop({ repoRoot, binariesDir, targetTriple })
 await compileExecutable({
   entrypoint: path.join(desktopRoot, 'sidecars/agentmates-sidecar.ts'),
   outfileBase: path.join(binariesDir, `agentmates-sidecar-${targetTriple}`),
-  productName: 'EchoFlow AgentMates Sidecar',
+  productName: `${PRODUCT_NAME} Sidecar`,
   bunTarget,
 })
 
@@ -75,7 +76,7 @@ if (bunTarget.startsWith('bun-windows-')) {
   await compileExecutable({
     entrypoint: path.join(desktopRoot, 'sidecars/installerStorageRecoveryMain.ts'),
     outfileBase: path.join(binariesDir, `installer-storage-recovery-${targetTriple}`),
-    productName: 'EchoFlow AgentMates Installer Storage Recovery',
+    productName: `${PRODUCT_NAME} Installer Storage Recovery`,
     bunTarget,
   })
 }
