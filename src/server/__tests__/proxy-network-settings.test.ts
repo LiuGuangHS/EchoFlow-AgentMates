@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -432,7 +433,7 @@ describe('proxy network settings', () => {
             error: { code: 'cyber_policy', message: 'Request denied' },
           }, { status: upstreamStatus })
         })
-        globalThis.fetch = upstreamFetch as unknown as typeof fetch
+        globalThis.fetch = offlineFetch(upstreamFetch)
         try {
           const req = new Request(`http://localhost:3456/proxy/providers/${provider.id}/v1/messages`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -479,7 +480,7 @@ describe('proxy network settings', () => {
     const originalFetch = globalThis.fetch
     const originalTimeout = AbortSignal.timeout
     const timeoutCalls: number[] = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, _init?: RequestInit) => {
       return new Response(JSON.stringify({
         id: 'chatcmpl-network-timeout',
         object: 'chat.completion',
@@ -495,7 +496,7 @@ describe('proxy network settings', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }))
     AbortSignal.timeout = ((ms: number) => {
       timeoutCalls.push(ms)
       return originalTimeout(ms)
@@ -555,7 +556,7 @@ describe('proxy network settings', () => {
     const originalFetch = globalThis.fetch
     const originalTimeout = AbortSignal.timeout
     const timeoutCalls: number[] = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, _init?: RequestInit) => {
       return new Response(JSON.stringify({
         id: 'resp-network-timeout',
         status: 'completed',
@@ -569,7 +570,7 @@ describe('proxy network settings', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }))
     AbortSignal.timeout = ((ms: number) => {
       timeoutCalls.push(ms)
       return originalTimeout(ms)
@@ -635,7 +636,7 @@ describe('proxy network settings', () => {
     process.env.HTTPS_PROXY = 'http://127.0.0.1:1181'
     delete process.env.http_proxy
     delete process.env.https_proxy
-    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({
         url: String(url),
         proxy: (init as RequestInit & { proxy?: string } | undefined)?.proxy,
@@ -655,7 +656,7 @@ describe('proxy network settings', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const body = {
@@ -717,7 +718,7 @@ describe('proxy network settings', () => {
 
     const originalFetch = globalThis.fetch
     const calls: Array<{ url: string; proxy?: string }> = []
-    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({
         url: String(url),
         proxy: (init as RequestInit & { proxy?: string } | undefined)?.proxy,
@@ -737,7 +738,7 @@ describe('proxy network settings', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const body = {
@@ -780,7 +781,7 @@ describe('proxy network settings', () => {
     })
 
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, _init?: RequestInit) => {
       return new Response(JSON.stringify({
         id: 'chatcmpl-trace-headers',
         object: 'chat.completion',
@@ -796,7 +797,7 @@ describe('proxy network settings', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -860,7 +861,7 @@ describe('proxy network settings', () => {
     const originalClearTimeout = globalThis.clearTimeout
     const timeoutCalls: number[] = []
     const timers: Array<{ ms: number | undefined; cleared: boolean }> = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       expect(init?.signal).toBeInstanceOf(AbortSignal)
       return new Response(
         new ReadableStream({
@@ -874,7 +875,7 @@ describe('proxy network settings', () => {
           headers: { 'Content-Type': 'text/event-stream' },
         },
       )
-    }) as typeof fetch
+    }))
     AbortSignal.timeout = ((ms: number) => {
       timeoutCalls.push(ms)
       return originalTimeout(ms)
@@ -884,10 +885,10 @@ describe('proxy network settings', () => {
       timers.push(timer)
       return timer as unknown as ReturnType<typeof setTimeout>
     }) as typeof setTimeout
-    globalThis.clearTimeout = ((timer?: ReturnType<typeof setTimeout>) => {
+    globalThis.clearTimeout = (timer?: unknown) => {
       const found = timers.find((entry) => entry === timer)
       if (found) found.cleared = true
-    }) as typeof clearTimeout
+    }
 
     try {
       const body = {
@@ -995,13 +996,13 @@ describe('gateway client headers in trace capture', () => {
     })
 
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => Response.json({
+    globalThis.fetch = offlineFetch(mock(async () => Response.json({
       id: 'chatcmpl-trace',
       object: 'chat.completion',
       model: 'glm-5.3',
       choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-    })) as typeof fetch
+    })))
 
     try {
       const sessionId = 'session-opencode-trace'

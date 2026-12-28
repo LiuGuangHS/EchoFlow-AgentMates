@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -54,7 +55,7 @@ describe('EchoFlow channel commits', () => {
 
   beforeEach(() => {
     original = globalThis.fetch
-    globalThis.fetch = (async (url, init) => {
+    globalThis.fetch = offlineFetch(async (url, init) => {
       if (String(url).endsWith('/self')) {
         return Response.json({ success: true, data: { id: new Headers(init?.headers).get('new-api-user') } })
       }
@@ -62,7 +63,7 @@ describe('EchoFlow channel commits', () => {
         return Response.json({ success: true, data: [{ id: 7, name: 'desk', key: 'sk-main-fixture' }] })
       }
       return Response.json(catalog)
-    }) as typeof fetch
+    })
   })
   afterEach(() => { globalThis.fetch = original })
 
@@ -103,13 +104,13 @@ describe('EchoFlow channel commits', () => {
     const started = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     let lookups = 0
-    globalThis.fetch = (async (url, init) => {
+    globalThis.fetch = offlineFetch(async (url, init) => {
       if (String(url).endsWith('/models')) {
         if (++lookups === 2) started.resolve()
         await release.promise
       }
       return gateway(url, init)
-    }) as typeof fetch
+    })
     const requests = [call('channel', { source: accountSource }), call('channel', { source: accountSource, model })]
     try {
       await started.promise
@@ -128,7 +129,7 @@ describe('EchoFlow channel commits', () => {
       [{ data: [] }, 'invalid_response'],
       [{ data: [...catalog.data, { id: model, protocol: 'anthropic_messages' }] }, 'invalid_response'],
     ] as const) {
-      globalThis.fetch = (async _url => Response.json(payload)) as typeof fetch
+      globalThis.fetch = offlineFetch(async _url => Response.json(payload))
       const response = await call('personal-keys', { action: 'add', name: 'desk', key })
       expect(await response.json()).toMatchObject({ error: code, detail: expect.any(String) })
     }
@@ -150,9 +151,9 @@ describe('EchoFlow channel commits', () => {
     const save = call('channel', { source: accountSource, model })
     try {
       await started.promise
-      globalThis.fetch = (async url => Response.json({
+      globalThis.fetch = offlineFetch(async url => Response.json({
         success: true, data: String(url).endsWith('/self') ? { id: 42 } : [{ id: 7, status: 2 }],
-      })) as typeof fetch
+      }))
       const refresh = makeApiRequest('/api/echoflow/account', 'PUT', { endpoint: 'main' })
       expect((await handleEchoFlowApi(refresh.req, refresh.url, refresh.segments)).status).toBe(200)
     } finally {
@@ -165,7 +166,7 @@ describe('EchoFlow channel commits', () => {
 
   test('a personal key loses only the stale group when revalidation no longer reports it', async () => {
     const gateway = globalThis.fetch
-    globalThis.fetch = (async _url => Response.json({ ...catalog, group_name: 'old' })) as typeof fetch
+    globalThis.fetch = offlineFetch(async _url => Response.json({ ...catalog, group_name: 'old' }))
     const source = await personal()
     globalThis.fetch = gateway
     expect(await (await call('channel', { source })).json()).toEqual({ models: catalog.data })
@@ -236,7 +237,7 @@ describe('EchoFlow channel commits', () => {
     const before = await service.getManagedSettings()
     const index = await service.listProviders()
     const next = 'OtherModel'
-    globalThis.fetch = (async _url => Response.json({ data: [{ id: next, protocol: 'anthropic_messages' }] })) as typeof fetch
+    globalThis.fetch = offlineFetch(async _url => Response.json({ data: [{ id: next, protocol: 'anthropic_messages' }] }))
     const renameFile = fs.rename
     const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
       if (String(to).endsWith('/providers.json')) throw new Error('fixture disk failure')
@@ -264,7 +265,7 @@ describe('EchoFlow channel commits', () => {
     const account = new EchoFlowApiService()
     const before = await account.personalKeys()
     const providers = await service.listProviders()
-    globalThis.fetch = (async _url => Response.json({ ...catalog, group_name: 'new' })) as typeof fetch
+    globalThis.fetch = offlineFetch(async _url => Response.json({ ...catalog, group_name: 'new' }))
     const renameFile = fs.rename
     const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
       if (String(to).endsWith('/providers.json')) throw new Error('fixture disk failure')
@@ -287,7 +288,7 @@ describe('EchoFlow account API', () => {
     const original = globalThis.fetch
     let group = 'standard'
     const key = 'sk-personal-fixture-8765'
-    globalThis.fetch = (async (url, init) => {
+    globalThis.fetch = offlineFetch(async (url, init) => {
       expect(String(url)).toBe('https://expapi.echoflowai.cc/v1/models')
       expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer ' + key)
       expect(init?.redirect).toBe('error')
@@ -295,7 +296,7 @@ describe('EchoFlow account API', () => {
         { id: 'CaseSensitive', protocol: 'anthropic_messages' },
         { id: 'Code', protocol: 'openai_responses' },
       ] })
-    }) as typeof fetch
+    })
     const call = async (action: string, body?: Record<string, unknown>, remoteBrowser = false) => {
       const { req, url, segments } = makeApiRequest('/api/echoflow/' + action, body ? 'POST' : 'GET', body)
       const response = await handleEchoFlowApi(req, url, segments, { remoteBrowser })
@@ -336,7 +337,7 @@ describe('EchoFlow account API', () => {
 
   test('scopes managed token catalogs to the account, masks missing ids and rejects disabled tokens', async () => {
     const original = globalThis.fetch
-    globalThis.fetch = (async input => {
+    globalThis.fetch = offlineFetch(async input => {
       if (String(input).endsWith('/api/user/self')) return Response.json({ success: true, data: { id: 42 } })
       if (String(input).includes('/api/token/')) return Response.json({ success: true, data: [
         { key: 'sk-private-no-id', group: 'code' },
@@ -344,7 +345,7 @@ describe('EchoFlow account API', () => {
         { id: 5, name: 'smart', key: 'sk-masked****', routing_priority: 'auto' },
       ] })
       return Response.json({ data: [{ id: 'model' }] })
-    }) as typeof fetch
+    })
     try {
       const binding = makeRequest({ userId: '42', managementToken: 'fixture' })
       const result = await handleEchoFlowApi(binding.req, binding.url, binding.segments)
@@ -369,7 +370,7 @@ describe('EchoFlow account API', () => {
 
   test('preserves boolean token quota flags while binding an account', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith('/api/user/self')) {
         return new Response(JSON.stringify({
@@ -381,7 +382,7 @@ describe('EchoFlow account API', () => {
         success: true,
         data: [{ id: 'token-1', key: 'sk-test', unlimited_quota: true }],
       }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const { req, url, segments } = makeRequest({ userId: '106452', managementToken: 'token' })
@@ -399,7 +400,7 @@ describe('EchoFlow account API', () => {
   test('loads all token pages and removes duplicate ids', async () => {
     const originalFetch = globalThis.fetch
     const requested: string[] = []
-    globalThis.fetch = (async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(async (input: string | URL | Request) => {
       const url = String(input)
       requested.push(url)
       const page = new URL(url).searchParams.get('page')
@@ -407,7 +408,7 @@ describe('EchoFlow account API', () => {
         ? Array.from({ length: 100 }, (_, index) => ({ id: 'token-' + index, key: 'key-' + index }))
         : [{ id: 'token-99', key: 'duplicate-key' }, { id: 'token-100', key: 'key-100' }]
       return new Response(JSON.stringify({ success: true, data }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    })
     try {
       const tokens = await new EchoFlowApiService().listTokens('user', 'management')
       expect(tokens).toHaveLength(101)
@@ -423,13 +424,13 @@ describe('EchoFlow account API', () => {
 
   test('classifies management-token auth failures as token_invalid', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => new Response(JSON.stringify({
+    globalThis.fetch = offlineFetch(mock(async () => new Response(JSON.stringify({
       success: false,
       message: '无权进行此操作',
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
-    })) as typeof fetch
+    })))
 
     try {
       const { req, url, segments } = makeRequest({
@@ -448,7 +449,7 @@ describe('EchoFlow account API', () => {
 
   test('keeps main and dedicated credentials, balances, and token namespaces isolated', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const headers = new Headers(init?.headers)
       const userId = headers.get('new-api-user')
@@ -475,7 +476,7 @@ describe('EchoFlow account API', () => {
           key: isDedicated ? 'dedicated-api-key' : 'main-api-key',
         }],
       }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       for (const account of [
@@ -574,7 +575,7 @@ describe('EchoFlow account API', () => {
 
   test('select-token only returns metadata without providerId and rejects non-EchoFlow updates', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith('/api/user/self')) {
         return new Response(JSON.stringify({
@@ -586,7 +587,7 @@ describe('EchoFlow account API', () => {
         success: true,
         data: [{ id: 'dedicated-token', name: 'Dedicated key', key: 'sk-test' }],
       }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({
@@ -654,7 +655,7 @@ describe('EchoFlow account API', () => {
 
   test('creates a provider with the server-resolved endpoint token', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const headers = new Headers(init?.headers)
       if (url.endsWith('/api/user/self')) {
@@ -664,7 +665,7 @@ describe('EchoFlow account API', () => {
         success: true,
         data: [{ id: 'same-token', name: 'Dedicated key', key: 'server-dedicated-key' }],
       }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({ endpoint: 'dedicated', userId: 'dedicated-user', managementToken: 'dedicated-management-token' })
@@ -717,7 +718,7 @@ describe('EchoFlow account API', () => {
   test('fetches models with the endpoint-scoped server token', async () => {
     const originalFetch = globalThis.fetch
     const requests: Array<{ url: string; authorization: string | null }> = []
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const headers = new Headers(init?.headers)
       requests.push({ url, authorization: headers.get('authorization') })
@@ -728,7 +729,7 @@ describe('EchoFlow account API', () => {
         return new Response(JSON.stringify({ success: true, data: [{ id: 'model-token', name: 'Model key', key: 'server-model-key' }] }), { headers: { 'Content-Type': 'application/json' } })
       }
       return new Response(JSON.stringify({ data: [{ id: 'echo-model', owned_by: 'echo' }] }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({ endpoint: 'dedicated', userId: 'user', managementToken: 'management' })
@@ -752,7 +753,7 @@ describe('EchoFlow account API', () => {
 
   test('does not resolve a token from another endpoint namespace', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const headers = new Headers(init?.headers)
       if (url.endsWith('/api/user/self')) {
@@ -765,7 +766,7 @@ describe('EchoFlow account API', () => {
         success: true,
         data: [{ id: 'shared-token-id', name: 'Endpoint key', key: `${headers.get('authorization')}-api-key` }],
       }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({ endpoint: 'main', userId: 'main-user', managementToken: 'main-management-token' })
@@ -794,7 +795,7 @@ describe('EchoFlow account API', () => {
   test('rejects cross-endpoint model discovery and connection tests', async () => {
     const originalFetch = globalThis.fetch
     let upstreamCalls = 0
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith('/api/status')) {
         return new Response(JSON.stringify({ success: true, data: {} }), { headers: { 'Content-Type': 'application/json' } })
@@ -807,7 +808,7 @@ describe('EchoFlow account API', () => {
       }
       upstreamCalls += 1
       return new Response(JSON.stringify({ data: [] }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({ endpoint: 'main', userId: 'main-user', managementToken: 'main-management-token' })
@@ -838,7 +839,7 @@ describe('EchoFlow account API', () => {
   test('tests OpenAI Responses with the server token and forced endpoint URL', async () => {
     const originalFetch = globalThis.fetch
     const requests: Array<{ url: string; authorization: string | null }> = []
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const headers = new Headers(init?.headers)
       if (url.endsWith('/api/user/self') || url.endsWith('/api/v1/auth/me')) {
@@ -849,7 +850,7 @@ describe('EchoFlow account API', () => {
       }
       requests.push({ url, authorization: headers.get('authorization') })
       return new Response(JSON.stringify({ output: [], model: 'responses-model' }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({ endpoint: 'dedicated', userId: 'dedicated-user', managementToken: 'dedicated-management-token' })
@@ -877,13 +878,13 @@ describe('EchoFlow account API', () => {
 
   test('updates an EchoFlow provider to the selected endpoint without exposing its key', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.endsWith('/api/user/self')) {
         return new Response(JSON.stringify({ success: true, data: { quota: 500_000, group: 'dedicated', username: 'dedicated-user' } }), { headers: { 'Content-Type': 'application/json' } })
       }
       return new Response(JSON.stringify({ success: true, data: [{ id: 'dedicated-token', name: 'Dedicated key', key: 'dedicated-api-key' }] }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({ endpoint: 'dedicated', userId: 'dedicated-user', managementToken: 'dedicated-management-token' })
@@ -921,7 +922,7 @@ describe('EchoFlow account API', () => {
   test('tests a provider with the server-resolved endpoint token and base URL', async () => {
     const originalFetch = globalThis.fetch
     const requests: Array<{ url: string; headers: Headers }> = []
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const headers = new Headers(init?.headers)
       requests.push({ url, headers })
@@ -932,7 +933,7 @@ describe('EchoFlow account API', () => {
         return new Response(JSON.stringify({ success: true, data: [{ id: 'test-token', name: 'Test key', key: 'server-test-key' }] }), { headers: { 'Content-Type': 'application/json' } })
       }
       return new Response(JSON.stringify({ type: 'message', model: 'test-model', content: [] }), { headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const bind = makeRequest({ endpoint: 'dedicated', userId: 'dedicated-user', managementToken: 'dedicated-management-token' })
@@ -965,11 +966,11 @@ describe('EchoFlow account API', () => {
     const originalFetch = globalThis.fetch
     const oldBridge = process.env.ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN
     process.env.ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN = 'electron-only-bridge-secret'
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       expect(String(input)).toBe('https://expapi.echoflowai.cc/api/v1/auth/me')
       expect(new Headers(init?.headers).get('authorization')).toBe('Bearer gateway-token')
       return Response.json({ data: { id: 7, username: 'gateway-user' } })
-    }) as typeof fetch
+    }))
 
     const makeBearerRequest = (headers: Record<string, string>) => {
       const req = new Request('http://localhost:3456/api/echoflow/account/credential', {
@@ -1003,10 +1004,10 @@ describe('EchoFlow account API', () => {
     const originalFetch = globalThis.fetch
     const oldBridge = process.env.ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN
     process.env.ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN = 'electron-only-bridge-secret'
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       expect(String(input)).toBe('https://api.echoflowai.cc/api/user/self')
       return Response.json({ success: true, data: { id: 851842, username: 'zhijun2003', quota: 1_000_000 } })
-    }) as typeof fetch
+    }))
 
     const makeSessionRequest = (headers: Record<string, string>) => {
       const req = new Request('http://localhost:3456/api/echoflow/account/credential', {
@@ -1041,12 +1042,12 @@ describe('EchoFlow credential bridge', () => {
   test('drops a credential the site rejects so the account stops looking live', async () => {
     const originalFetch = globalThis.fetch
     let rejected = false
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       expect(String(input)).toBe('https://api.echoflowai.cc/api/user/self')
       return Response.json(rejected
         ? { success: false, message: 'invalid session' }
         : { success: true, data: { id: 851842, username: 'zhijun2003', quota: 1_000_000 } })
-    }) as typeof fetch
+    }))
 
     try {
       const service = new EchoFlowApiService()
@@ -1091,10 +1092,10 @@ describe('EchoFlow credential bridge through the router', () => {
   test('blocks remote browsers before any credential side effect', async () => {
     const originalFetch = globalThis.fetch
     let fetchCalls = 0
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       fetchCalls += 1
       return Response.json({ success: true, data: { id: 106452, username: 'site-user' } })
-    }) as typeof fetch
+    }))
 
     try {
       const url = new URL('http://localhost:3456/api/echoflow/account/credential')
@@ -1120,10 +1121,10 @@ describe('EchoFlow credential bridge through the router', () => {
     const originalFetch = globalThis.fetch
     const oldBridge = process.env.ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN
     process.env.ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN = 'electron-only-bridge-secret'
-    globalThis.fetch = mock(async () => new Response(JSON.stringify({
+    globalThis.fetch = offlineFetch(mock(async () => new Response(JSON.stringify({
       success: true,
       data: { id: 106452, username: 'site-user', quota: 1_000_000 },
-    }), { headers: { 'Content-Type': 'application/json' } })) as typeof fetch
+    }), { headers: { 'Content-Type': 'application/json' } })))
 
     try {
       const url = new URL('http://localhost:3456/api/echoflow/account/credential')

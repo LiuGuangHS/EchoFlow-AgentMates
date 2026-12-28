@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -59,10 +60,10 @@ describe('EchoFlow remote browser authorization', () => {
     ['/api/echoflow/select-token', { endpoint: 'main', tokenId: 'token-1' }],
   ] as [string, unknown, string?][])('blocks remote %s %s before credential access', async (pathname, body, method = 'POST') => {
     let fetchCalls = 0
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       fetchCalls += 1
       return Response.json({ success: true, data: { items: [{ id: 'token-1', key: 'sk-secret-key' }] } })
-    }) as typeof fetch
+    }))
 
     const response = await request(pathname, method, body, true)
 
@@ -75,10 +76,10 @@ describe('EchoFlow remote browser authorization', () => {
 
   test('blocks remote free-tier status reads before reading the account', async () => {
     let fetchCalls = 0
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       fetchCalls += 1
       return Response.json({})
-    }) as typeof fetch
+    }))
     const response = await request('/api/echoflow/free-tier', 'GET', undefined, true)
     expect(response.status).toBe(403)
     expect(await response.json()).toEqual({ error: 'desktop_only' })
@@ -86,7 +87,7 @@ describe('EchoFlow remote browser authorization', () => {
   })
 
   test('keeps local token retrieval and account binding functional', async () => {
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).endsWith('/api/user/self')) {
         return Response.json({ success: true, data: { id: '123', username: 'test' } })
       }
@@ -94,7 +95,7 @@ describe('EchoFlow remote browser authorization', () => {
         return Response.json({ success: true, data: 'new-secret-key' })
       }
       return Response.json({ success: true, data: { items: [{ id: 'token-1', name: 'test-token', key: 'sk-secret-key' }] } })
-    }) as typeof fetch
+    }))
 
     const bind = await request('/api/echoflow/account', 'POST', { userId: '123', managementToken: 'fake-management-token' })
     expect(bind.status).toBe(200)
@@ -105,14 +106,14 @@ describe('EchoFlow remote browser authorization', () => {
 
   test('allows remote account status only as a secret-safe projection', async () => {
     const managementToken = 'fake-management-token'
-    globalThis.fetch = mock(async () => Response.json({
+    globalThis.fetch = offlineFetch(mock(async () => Response.json({
       success: true,
       data: {
         id: '123',
         username: 'test',
         items: [{ id: 'token-1', name: 'test-token', key: 'sk-secret-key' }],
       },
-    })) as typeof fetch
+    })))
 
     const bind = await request('/api/echoflow/account', 'POST', { userId: '123', managementToken })
     expect(bind.status).toBe(200)
@@ -145,7 +146,7 @@ describe('EchoFlow remoteBrowser explicit sensitive GET and desktop-auth denial'
     '/api/echoflow/token-key',
   ])('blocks remote GET %s with 403', async (pathname) => {
     let fetchCalls = 0
-    globalThis.fetch = mock(async () => { fetchCalls++; return Response.json({}) }) as typeof fetch
+    globalThis.fetch = offlineFetch(mock(async () => { fetchCalls++; return Response.json({}) }))
     const response = await request(pathname, 'GET', undefined, true)
     expect(response.status).toBe(403)
     expect(await response.json()).toEqual({ error: 'desktop_only' })

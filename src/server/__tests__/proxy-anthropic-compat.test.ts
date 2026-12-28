@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -143,7 +144,7 @@ describe('proxy anthropic-compatible path', () => {
 
     const originalFetch = globalThis.fetch
     const captured: Array<{ url: string; init: RequestInit }> = []
-    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request, init?: RequestInit) => {
       captured.push({ url: String(url), init: init ?? {} })
       return new Response(JSON.stringify({
         id: 'msg_relay',
@@ -157,7 +158,7 @@ describe('proxy anthropic-compatible path', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const body = {
@@ -228,7 +229,7 @@ describe('proxy anthropic-compatible path', () => {
 
     const originalFetch = globalThis.fetch
     const captured: Array<{ init: RequestInit }> = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       captured.push({ init: init ?? {} })
       return new Response(JSON.stringify({
         id: 'msg_relay',
@@ -239,7 +240,7 @@ describe('proxy anthropic-compatible path', () => {
         stop_reason: 'end_turn',
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -312,7 +313,7 @@ describe('proxy anthropic-compatible path', () => {
 
     const originalFetch = globalThis.fetch
     const captured: Headers[] = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       captured.push(new Headers(init?.headers))
       return new Response(JSON.stringify({
         type: 'message',
@@ -322,7 +323,7 @@ describe('proxy anthropic-compatible path', () => {
         stop_reason: 'end_turn',
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-custom-header-trace'
@@ -383,7 +384,7 @@ describe('proxy anthropic-compatible path', () => {
 
     const originalFetch = globalThis.fetch
     const captured: Headers[] = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       captured.push(new Headers(init?.headers))
       return new Response(JSON.stringify({
         type: 'message',
@@ -393,7 +394,7 @@ describe('proxy anthropic-compatible path', () => {
         stop_reason: 'end_turn',
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -442,7 +443,7 @@ describe('proxy anthropic-compatible path', () => {
 
     const originalFetch = globalThis.fetch
     const captured: Array<{ init: RequestInit }> = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       captured.push({ init: init ?? {} })
       return new Response(JSON.stringify({
         id: 'msg_relay',
@@ -453,7 +454,7 @@ describe('proxy anthropic-compatible path', () => {
         stop_reason: 'end_turn',
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -500,7 +501,7 @@ describe('proxy anthropic-compatible path', () => {
 
     const originalFetch = globalThis.fetch
     const captured: Array<{ init: RequestInit }> = []
-    globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       captured.push({ init: init ?? {} })
       return new Response(JSON.stringify({
         id: 'msg_relay',
@@ -511,7 +512,7 @@ describe('proxy anthropic-compatible path', () => {
         stop_reason: 'end_turn',
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -553,7 +554,7 @@ describe('proxy anthropic-compatible path', () => {
 
     const originalFetch = globalThis.fetch
     let forwardedHeaders: Record<string, string> | undefined
-    globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       forwardedHeaders = init?.headers as Record<string, string>
       return new Response(JSON.stringify({
         id: 'msg_dual',
@@ -564,7 +565,7 @@ describe('proxy anthropic-compatible path', () => {
         stop_reason: 'end_turn',
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -606,7 +607,7 @@ describe('proxy anthropic-compatible path', () => {
     })
 
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(JSON.stringify({
         type: 'error',
         error: { type: 'rate_limit_error', message: 'slow down' },
@@ -614,7 +615,7 @@ describe('proxy anthropic-compatible path', () => {
         status: 429,
         headers: { 'Content-Type': 'application/json', 'retry-after': '42' },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -667,7 +668,7 @@ describe('proxy anthropic-compatible path', () => {
       stop_reason: 'end_turn',
       usage: { input_tokens: 1, output_tokens: 1 },
     })
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(upstreamBody, {
         status: 200,
         headers: {
@@ -677,7 +678,7 @@ describe('proxy anthropic-compatible path', () => {
           'etag': '"v1"',
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -732,7 +733,7 @@ describe('proxy anthropic-compatible path', () => {
       usage: { input_tokens: 1, output_tokens: 1 },
     })
     const gzipBody = Bun.gzipSync(Buffer.from(upstreamBody))
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(gzipBody, {
         status: 200,
         headers: {
@@ -742,7 +743,7 @@ describe('proxy anthropic-compatible path', () => {
           'etag': '"gzip-v1"',
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-gzip-trace'
@@ -822,7 +823,7 @@ describe('proxy anthropic-compatible path', () => {
       '',
     ].join('\n')
     const gzipBody = Bun.gzipSync(Buffer.from(sseText))
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(gzipBody, {
         status: 200,
         headers: {
@@ -831,7 +832,7 @@ describe('proxy anthropic-compatible path', () => {
           'Content-Length': String(gzipBody.length),
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-gzip-stream-trace'
@@ -916,7 +917,7 @@ describe('proxy anthropic-compatible path', () => {
     expect(sseText.length).toBeGreaterThan(1024 * 1024)
     const gzipBody = Bun.gzipSync(Buffer.from(sseText))
     expect(gzipBody.length).toBeLessThan(1024 * 1024)
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(gzipBody, {
         status: 200,
         headers: {
@@ -925,7 +926,7 @@ describe('proxy anthropic-compatible path', () => {
           'Content-Length': String(gzipBody.length),
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-gzip-big-trace'
@@ -1017,7 +1018,7 @@ describe('proxy anthropic-compatible path', () => {
     let part2Released = false
     let upstreamCancelled = false
     let upstreamBody: ReadableStream<Uint8Array> | null = null
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       // Chunked body so the client can stop reading mid-member.
       upstreamBody = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -1042,7 +1043,7 @@ describe('proxy anthropic-compatible path', () => {
           'Content-Length': String(gzipBody.length),
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-gzip-cancel-trace'
@@ -1140,7 +1141,7 @@ describe('proxy anthropic-compatible path', () => {
     // change the assertion; the fixture stays semantically correct for any
     // future buffered decode test.
     const doubleEncoded = Bun.deflateSync(Bun.gzipSync(Buffer.from(sseText)))
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(new Uint8Array(doubleEncoded), {
         status: 200,
         headers: {
@@ -1149,7 +1150,7 @@ describe('proxy anthropic-compatible path', () => {
           'Content-Length': String(doubleEncoded.length),
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-gzip-stacked-trace'
@@ -1230,7 +1231,7 @@ describe('proxy anthropic-compatible path', () => {
     // compressed bytes as UTF-8 garbage. The body bytes themselves are
     // irrelevant here: the header alone drives the unavailable marker.
     const brBody = Bun.gzipSync(Buffer.from(upstreamBody))
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(brBody, {
         status: 200,
         headers: {
@@ -1239,7 +1240,7 @@ describe('proxy anthropic-compatible path', () => {
           'Content-Length': String(brBody.length),
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-br-trace'
@@ -1302,7 +1303,7 @@ describe('proxy anthropic-compatible path', () => {
     // member: the buffered path must mark the trace unavailable instead of
     // falling back to decoding the compressed bytes as UTF-8 garbage.
     const corruptGzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xde, 0xad, 0xbe, 0xef])
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(corruptGzip, {
         status: 200,
         headers: {
@@ -1311,7 +1312,7 @@ describe('proxy anthropic-compatible path', () => {
           'Content-Length': String(corruptGzip.length),
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-gzip-corrupt-trace'
@@ -1377,7 +1378,7 @@ describe('proxy anthropic-compatible path', () => {
     // valid gzip member: the streaming branch must record the failure instead
     // of storing a partial/empty decode as a successful trace.
     const corruptGzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xde, 0xad, 0xbe, 0xef])
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(corruptGzip, {
         status: 200,
         headers: {
@@ -1386,7 +1387,7 @@ describe('proxy anthropic-compatible path', () => {
           'Content-Length': String(corruptGzip.length),
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-gzip-corrupt-stream-trace'
@@ -1449,7 +1450,7 @@ describe('proxy anthropic-compatible path', () => {
     })
 
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       return new Response(JSON.stringify({
         id: 'msg_relay',
         type: 'message',
@@ -1467,7 +1468,7 @@ describe('proxy anthropic-compatible path', () => {
           'x-request-id': 'req_abc',
         },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -1511,7 +1512,7 @@ describe('proxy anthropic-compatible path', () => {
     })
 
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       // Status and headers arrive, then the body stream errors mid-read.
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -1523,7 +1524,7 @@ describe('proxy anthropic-compatible path', () => {
         status: 429,
         headers: { 'Content-Type': 'application/json', 'retry-after': '42' },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(
@@ -1566,7 +1567,7 @@ describe('proxy anthropic-compatible path', () => {
     })
 
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(new TextEncoder().encode('partial'))
@@ -1577,7 +1578,7 @@ describe('proxy anthropic-compatible path', () => {
         status: 429,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }))
 
     try {
       const sessionId = 'session-trace-body-read-fail'
@@ -1657,7 +1658,7 @@ describe('proxy anthropic-compatible path', () => {
     const sessionId = 'session-trace-upstream-failure'
     const originalFetch = globalThis.fetch
     const upstreamFetch = mock(async () => upstream())
-    globalThis.fetch = upstreamFetch as typeof fetch
+    globalThis.fetch = offlineFetch(upstreamFetch)
     try {
       const request = new Request(`http://localhost:3456/proxy/providers/${provider.id}/v1/messages`, {
         method: 'POST',
@@ -1703,7 +1704,7 @@ describe('proxy anthropic-compatible path', () => {
     const errorBody = JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'fixture upstream quota exhausted' } })
     const compressedBody = Bun.deflateSync(Buffer.from(errorBody))
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => new Response(compressedBody, {
+    globalThis.fetch = offlineFetch(mock(async () => new Response(compressedBody, {
       status: 429,
       headers: {
         'Content-Type': 'application/json',
@@ -1712,7 +1713,7 @@ describe('proxy anthropic-compatible path', () => {
         'retry-after': '42',
         'request-id': 'fixture-request-id',
       },
-    })) as typeof fetch
+    })))
     try {
       const request = new Request(`http://localhost:3456/proxy/providers/${provider.id}/v1/messages`, {
         method: 'POST',
@@ -1761,9 +1762,9 @@ describe('proxy anthropic-compatible path', () => {
     })
 
     const originalFetch = globalThis.fetch
-    globalThis.fetch = mock(async () => {
+    globalThis.fetch = offlineFetch(mock(async () => {
       throw new Error('fetch should not be called')
-    }) as typeof fetch
+    }))
 
     try {
       const req = new Request(

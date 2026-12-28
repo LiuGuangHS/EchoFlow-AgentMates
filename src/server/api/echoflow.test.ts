@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -35,7 +36,7 @@ afterEach(async () => {
 function stubSite(options: { selfStatus?: number; userId?: number; revoke?: () => Promise<Response> } = {}) {
   const calls: { url: string; headers: Headers }[] = []
   let tokens: unknown[] = []
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     calls.push({ url, headers: new Headers(init?.headers) })
     if (url.endsWith('/api/user/self')) {
@@ -67,7 +68,7 @@ function stubSite(options: { selfStatus?: number; userId?: number; revoke?: () =
       return Response.json({ success: true, data: 'rotated' })
     }
     return Response.json({ success: true, data: { items: tokens } })
-  }) as typeof fetch
+  }))
   return calls
 }
 
@@ -262,13 +263,13 @@ describe('EchoFlow account routes', () => {
   })
 
   test.each(['<html>PRIVATE BODY</html>', '{"opaque":"PRIVATE BODY"}', '{"message":"rejected session=live"}'])('omits unsafe upstream detail %#', async (body) => {
-    globalThis.fetch = mock(async () => new Response(body, { status: 401 })) as typeof fetch
+    globalThis.fetch = offlineFetch(mock(async () => new Response(body, { status: 401 })))
     const response = await signIn()
     expect(await response.json()).toEqual({ error: 'token_invalid' })
   })
 
   test('omits a bearer echoed in an HTTP 200 refusal', async () => {
-    globalThis.fetch = mock(async () => Response.json({ success: false, message: 'expired token fixture-bearer' })) as typeof fetch
+    globalThis.fetch = offlineFetch(mock(async () => Response.json({ success: false, message: 'expired token fixture-bearer' })))
     const response = await signIn({ kind: 'bearer', endpoint: 'dedicated', accessToken: 'fixture-bearer' })
     expect(await response.json()).toEqual({ error: 'token_invalid' })
   })
@@ -339,7 +340,7 @@ describe('EchoFlow stage 4B/4C API routes', () => {
     expect(await bad.json()).toMatchObject({ error: 'invalid_key_format' })
 
     const original = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/token/search')) {
         expect(new Headers(init?.headers).get('x-token-search')).toBe('sk-validPastedKey1234567890')
@@ -347,7 +348,7 @@ describe('EchoFlow stage 4B/4C API routes', () => {
         return Response.json({ success: true, data: [{ id: 9, name: 'bound', key_tail: '' }] })
       }
       return original(input, init)
-    }) as typeof fetch
+    }))
     const ok = await route('/api/echoflow/bind-token-key', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ endpoint: 'main', tokenId: '9', key: 'validPastedKey1234567890' }),
@@ -369,7 +370,7 @@ describe('EchoFlow stage 4B/4C API routes', () => {
   test('groups and token-usage GET routes return station data', async () => {
     stubSite()
     const original = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/user/self/groups')) {
         return Response.json({ success: true, group_ids: { default: 1 }, ratios: { default: 1 }, data: { default: 'Default' } })
@@ -379,7 +380,7 @@ describe('EchoFlow stage 4B/4C API routes', () => {
         return Response.json({ success: true, data: [{ token_name: 'desk', quota: 42 }] })
       }
       return original(input, init)
-    }) as typeof fetch
+    }))
     await signIn()
     const groups = await route('/api/echoflow/groups?endpoint=main')
     expect(groups.status).toBe(200)
