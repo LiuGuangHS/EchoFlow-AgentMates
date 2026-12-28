@@ -29,6 +29,7 @@ export function putPendingTask(
 export function peekPendingTask(hostId: string, sessionId: string) {
   return tasks.get(key(hostId, sessionId))
 }
+/** Only the chat that claimed this exact snapshot may auto-send it. */
 export function takePendingTask(hostId: string, sessionId: string, expected: PendingTask) {
   const identity = key(hostId, sessionId)
   return tasks.get(identity) === expected && tasks.delete(identity)

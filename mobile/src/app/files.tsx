@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Animated, BackHandler, Easing, Pressable, ScrollView, View, useWindowDimensions } from 'react-native'
+import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react'
+import { Animated, BackHandler, Easing, Platform, Pressable, ScrollView, View, useWindowDimensions } from 'react-native'
 import { LinearGradient } from 'expo-linear-gradient'
 import { Stack, router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -11,7 +11,7 @@ import { listCheckpoints, sessionPath } from '../core/operations'
 import type { Session } from '../core/types'
 import { useFocusedResource } from '../core/useFocusedResource'
 import { latestCheckpoint, translateReason } from '../core/changesView'
-import { EmptyState, FloatingButton, Icon, InlineError, Loading, useColors } from '../ui/kit'
+import { EmptyState, FloatingButton, Icon, InlineError, Loading, TextButton, useColors } from '../ui/kit'
 import { KeyboardViewport } from '../ui/KeyboardViewport'
 import { useCheckpointFileSummaries } from '../ui/results/hooks'
 import { checkpointLists, sessionKey } from '../ui/results/resultsCache'
@@ -63,6 +63,7 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
   const { client, error: connectionError } = useConnection(hostId)
   const [tab, setTab] = useState<FilesTab>(initialTab)
   const [query, setQuery] = useState('')
+  const [imported, setImported] = useState('')
   const needle = searchQuery(query)
 
   /* 进出动画：遮罩淡入、白底从下滑上来；关闭时反过来，动画结束才真正返回。 */
@@ -105,10 +106,11 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
     useCallback(async (signal: AbortSignal) => {
       if (!local || !client) return null
       const { workDir } = await client.get<Session>(`${sessionPath(id)}/summary`, { signal })
-      if (!workDir) return null
-      return workDir === phoneProject ? '默认项目' : projectNameFromPath(workDir)
-    }, [client, id, local, phoneProject])
+      return workDir
+    }, [client, id, local])
   )
+  const workDir = project.value
+  const projectName = workDir && (workDir === phoneProject ? '默认项目' : projectNameFromPath(workDir))
 
   /* 本机打开目录时，等切到「已修改」再读取检查点和逐文件差异。 */
   const key = sessionKey(hostId, id)
@@ -147,6 +149,37 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
     router.push({ pathname: '/file', params: { id, host: hostId, path } })
   const openChanges = () => router.push({ pathname: '/changes', params: { id, host: hostId } })
   const openWorkspace = () => router.push({ pathname: '/workspace', params: { id, host: hostId } })
+
+  const showImport = local && Platform.OS === 'android' && tab === 'all' && !needle && !connectionError
+  function directoryRow(path: string, row: ReactElement) {
+    const dir = tree.dirs[path]
+    if (!showImport || !client || !phoneProject || !workDir || !dir || dir === 'loading' || 'error' in dir)
+      return row
+    const importFile = () => {
+      setImported('')
+      return project.run(async (signal) => {
+        const { importWorkspaceFile } = await import('../core/workspaceImport')
+        return importWorkspaceFile(client, { id, phoneProject, workDir, path }, signal)
+      }, (copy) => {
+        if (!copy) return
+        setImported(copy)
+        tree.retry(path)
+      })
+    }
+    return (
+      <View key={path} style={{ flexDirection: 'row', alignItems: 'center', paddingRight: 16 }}>
+        <View style={{ flex: 1 }}>{row}</View>
+        <TextButton
+          title={path ? '导入到这里' : tree.open.size ? '导入到根目录' : '导入文件'}
+          accessibilityLabel={`导入文件到${path || '项目根目录'}`}
+          disabled={project.busy || closing}
+          onPress={importFile}
+          hitSlop={0}
+          fontSize={15}
+        />
+      </View>
+    )
+  }
 
   const pageError = connectionError || (checkpoints.value ? '' : checkpoints.error)
   const bottomGap = Math.max(insets.bottom, 12) + 22
@@ -221,15 +254,18 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
     body = connectionError ? (
       <InlineError text={connectionError} style={{ margin: 16 }} />
     ) : (
-      items.map((item) => (
-        <TreeFileRow
-          key={item.key}
-          item={item}
-          onToggle={tree.toggle}
-          onOpenFile={openFile}
-          onRetry={tree.retry}
-        />
-      ))
+      items.map((item) => {
+        const row = (
+          <TreeFileRow
+            key={item.key}
+            item={item}
+            onToggle={tree.toggle}
+            onOpenFile={openFile}
+            onRetry={tree.retry}
+          />
+        )
+        return item.kind === 'entry' && item.open ? directoryRow(item.entry.path, row) : row
+      })
     )
   }
 
@@ -294,7 +330,7 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
               numberOfLines={1}
               style={{ paddingHorizontal: 64, fontSize: 17, fontWeight: '600', color: colors.ink }}
             >
-              {project.value ? `文件 · ${project.value}` : '文件'}
+              {projectName ? `文件 · ${projectName}` : '文件'}
             </Text>
           </View>
           <View style={{ position: 'absolute', top: 14, right: 16 }}>
@@ -306,13 +342,24 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
             <FilesTabs value={tab} onChange={setTab} />
           </View>
           <View style={{ height: 1, backgroundColor: colors.hair }} />
+          {showImport && project.error ? <InlineError text={project.error} style={{ margin: 16 }} /> : null}
+          {showImport && (project.busy || imported) ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', minHeight: 44, gap: 12, paddingHorizontal: 16 }}>
+              <Text accessibilityLiveRegion="polite" numberOfLines={2} style={{ flex: 1, color: colors.ink }}>
+                {project.busy ? '正在导入…' : `已导入 ${imported}`}
+              </Text>
+              {imported ? (
+                <TextButton title="打开" accessibilityLabel={`打开 ${imported}`} onPress={() => openFile(imported)} />
+              ) : null}
+            </View>
+          ) : null}
           <ScrollView
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
             style={{ flex: 1 }}
             contentContainerStyle={{ paddingBottom: listPadding }}
           >
-            {local && <LinkRow title="查看项目文件" onPress={openWorkspace} />}
+            {local && directoryRow('', <LinkRow title="查看项目文件" onPress={openWorkspace} />)}
             {body}
             {tab === 'changed' && changed.length ? <Hairline inset={0} /> : null}
           </ScrollView>

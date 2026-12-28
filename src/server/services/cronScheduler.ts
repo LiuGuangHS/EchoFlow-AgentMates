@@ -834,7 +834,10 @@ export class CronScheduler {
       try {
         ready = await executor.canStart(task)
       } catch (error) {
-        if (manual?.onStarted) throw error
+        if (manual?.onStarted) {
+          if (error instanceof ApiError) throw error
+          throw new ApiError(503, 'Scheduled task executor is unavailable', 'SCHEDULED_TASK_UNAVAILABLE')
+        }
         preflightError = String(error)
       }
       if (!ready) return busySession()
@@ -857,6 +860,11 @@ export class CronScheduler {
       let timeout: ReturnType<typeof setTimeout> | undefined
       let completed: TaskRun
       let admissionError: unknown
+      const active = () => lease.active && !controller.signal.aborted && !migrationMaintenance.isActive
+      const isCurrent = async () => {
+        const latest = await this.cronService.getTask(task.id)
+        return !!latest && (!!manual || latest.enabled !== false) && (latest.revision ?? 1) === (task.revision ?? 1)
+      }
       try {
         await appendRun(run, logTarget)
         timeout = setTimeout(() => controller.abort(new Error('Scheduled task timed out')), resolveCronTaskTimeoutMs())
@@ -864,27 +872,37 @@ export class CronScheduler {
           controller.signal.throwIfAborted()
           migrationMaintenance.assertAvailable()
         }
-        receipt.admitted = manual
-          ? await this.cronService.admitManualRun(task, startedAt)
-          : await this.cronService.admitScheduledRun(task, startedAt)
-        if (!receipt.admitted) throw ApiError.conflict('Task changed before delivery')
+        if (!manual?.onStarted) {
+          receipt.admitted = manual
+            ? await this.cronService.admitManualRun(task, startedAt)
+            : await this.cronService.admitScheduledRun(task, startedAt)
+          if (!receipt.admitted) throw ApiError.conflict('Task changed before delivery')
+        }
         if (preflightError) throw new Error(preflightError)
         controller.signal.throwIfAborted()
         migrationMaintenance.assertAvailable()
-        if (!manual?.onStarted) {
-          const latest = await this.cronService.getTask(task.id)
-          if (!latest || (!manual && latest.enabled === false) || (latest.revision ?? 1) !== (task.revision ?? 1)) throw new Error('Task changed before delivery')
-          controller.signal.throwIfAborted()
-        }
-        manual?.onStarted?.()
+        if (!await isCurrent()) throw ApiError.conflict('Task changed before delivery')
+        controller.signal.throwIfAborted()
         const result = await executor.execute({ task, runId, occurrenceId, scheduledFor, signal: controller.signal, onSessionResolved: async sessionId => {
           releasePreparation?.()
           run.sessionId = sessionId
           await updateRun(run, logTarget)
         }, canSend: async () => {
-          const fresh = await this.cronService.getTask(task.id)
-          return lease.active && !controller.signal.aborted && !migrationMaintenance.isActive && !!fresh &&
-            (!!manual || fresh.enabled !== false) && (fresh.revision ?? 1) === (task.revision ?? 1)
+          // The host checks before creating a session, then again with a resolved target.
+          // Only the latter check can consume a manual run and acknowledge the request.
+          if (!active()) return false
+          if (manual?.onStarted && run.sessionId && !receipt.admitted) {
+            receipt.admitted = await this.cronService.admitManualRun(task, startedAt)
+            if (receipt.admitted) {
+              if (!active()) return false
+              manual.onStarted()
+              return true
+            }
+          } else if (await isCurrent()) {
+            return active()
+          }
+          if (!receipt.admitted) admissionError = ApiError.conflict('Task changed before delivery')
+          return false
         } })
         completed = { ...run, ...result, completedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(startedAt) }
       } catch (error) {
@@ -1133,7 +1151,7 @@ export class CronScheduler {
     await appendRun(run, runLogTarget)
     let admitted = false
     const failBeforeLaunch = async (error: unknown) => {
-      if (admitted && !directoryError && isOneShot(task)) {
+      if (admitted && !directoryError && (options.onStarted || isOneShot(task))) {
         await this.cronService.releaseUnstartedRun(beforeAdmission, startedAt).catch(cause => {
           console.error(`[CronScheduler] Cannot release unstarted task ${task.id}:`, cause)
         })
@@ -1156,6 +1174,7 @@ export class CronScheduler {
         }
         this.assertTaskPreparationAvailable(generation)
       }
+      if (directoryError && options.onStarted) return failBeforeLaunch(directoryError)
       if (!directoryError) childEnv = await this.buildTaskChildEnv(workDir, task)
       this.assertTaskPreparationAvailable(generation)
       admitted = manual

@@ -18,7 +18,7 @@ EchoFlow AgentMates is a **local-first desktop workspace for coding agents and m
 1. Download the installer for your operating system and architecture from [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases).
 2. Configure your model provider, API key, and default model in Settings.
 3. Check the release's signing status before installing. See the [installation guide](docs/en/start/install.md), [code signing policy](docs/en/start/code-signing.md), and [privacy and network access](docs/en/start/privacy.md).
-4. For phone access, see [Mobile app and remote connection](docs/en/desktop/remote.md). Mobile package availability must be checked against EchoFlow Releases; upstream APKs and TestFlight groups are not EchoFlow distribution channels.
+4. For phone access, see the [mobile guide](docs/en/mobile/index.md). The public Android APK is available through [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). The standalone Android development build is distributed through GitHub Actions.
 
 ## Desktop Highlights
 
@@ -38,7 +38,7 @@ EchoFlow AgentMates is a **local-first desktop workspace for coding agents and m
 - **Model trace and diagnostics**: local request status and timing, searchable failure evidence, upgrade-safe persistence, and controlled repair paths.
 - **Computer Use**: native desktop control on macOS / Windows / Linux without Python. macOS retains its native engine; Windows / Linux reuse agent-desktop. Supported background semantic actions leave the physical pointer alone; physical input still uses the foreground and remains subject to OS limits. Enabling and confirming consent authorizes all supported apps.
 - **Desktop pets**: Dada, Huhu, Bubu, and Huihui reflect task state, with custom pets supported (off by default).
-- **Mobile app and H5**: QR pairing lets a phone approve tools, answer questions, start tasks, review changes, or stop work. Paired tasks run on the computer. In the [Android ARM64 standalone development build](docs/en/mobile/index.md), use the top bar to switch between a paired computer and **此手机** (This phone) in the same native mobile workspace. Configure a model on the phone to run tasks without a computer. For development APKs, check the successful GitHub Actions run for the corresponding commit and its artifacts. Verification on a physical Android device is pending. The upstream mobile implementation requires desktop v0.7.6 or later; this is not an EchoFlow release-version promise.
+- **Mobile app and H5.** Pair with a computer to approve tools, answer questions, start tasks, review changes, or stop work. The [Android ARM64 standalone development build](docs/en/mobile/index.md) of EchoFlow AgentMates opens the same native workspace on **此手机** (This phone). Switch devices in the top bar, configure a model in Settings, and import files into a local project. Check the successful GitHub Actions run for the APK. Verification on a physical Android device is pending.
 - **IM integration**: Telegram / Feishu / WeChat / DingTalk / WhatsApp / WeCom / QQ / Slack support remote chat, project switching, and permission approval.
 - **Scheduled tasks and usage stats**: run planned tasks in independent sessions and track local token usage.
 

@@ -55,6 +55,10 @@ test('the landing page renders independent task and feature tabs and localized d
     assert.ok(html.includes(content.screenshotNote))
     assert.ok(html.includes(`href="${base}/mobile" aria-label="${content.downloads.androidLabel}"`))
     assert.ok(html.includes(`href="${base}/desktop/remote" aria-label="${content.downloads.iphoneLabel}"`))
+    assert.match(content.downloads.androidLabel, /EchoFlow AgentMates/)
+    assert.match(content.downloads.iphoneLabel, /EchoFlow AgentMates/)
+    assert.ok(html.includes(content.downloads.requirement))
+    assert.match(content.downloads.requirement, /GitHub Actions/)
     // Closed popovers are portaled on demand. Check the trigger and the rendered menu links.
     assert.ok(html.includes(`aria-label="${locale === 'en' ? 'Choose a platform' : '选择下载平台'}"`))
     const links = renderToStaticMarkup(createElement(PlatformLinks, { locale }))
@@ -64,6 +68,45 @@ test('the landing page renders independent task and feature tabs and localized d
     for (const path of ['/start', '/cases', '/desktop', '/desktop/remote', '/start/privacy']) {
       assert.ok(html.includes(`href="${base}${path}"`), `${locale}: ${path}`)
     }
+  }
+})
+
+test('an Android visitor gets the APK link from the home page in either language', async t => {
+  const vite = await loadSite(t)
+  const { default: HomePage } = await vite.ssrLoadModule('/src/pages/home/HomePage.tsx')
+  const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  t.after(() => {
+    if (navigator) Object.defineProperty(globalThis, 'navigator', navigator)
+    else delete globalThis.navigator
+  })
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { userAgent: 'Mozilla/5.0 (Linux; Android 15)', platform: 'Linux armv8l' }
+  })
+  for (const locale of ['zh', 'en']) {
+    const html = renderToStaticMarkup(createElement(HomePage, { locale }))
+    const base = locale === 'en' ? '/preview/en' : '/preview'
+    const hero = html.match(/<section class="wander-hero".*?<\/section>/s)?.[0]
+    assert.ok(hero?.includes(`href="${base}/download?platform=android"`))
+    assert.ok(hero.includes('Android APK'))
+  }
+})
+
+test('Android downloads distinguish the public APK from the standalone build in both languages', async t => {
+  const vite = await loadSite(t)
+  const { default: DownloadPage } = await vite.ssrLoadModule('/src/pages/download/DownloadPage.tsx')
+  const location = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  t.after(() => {
+    if (location) Object.defineProperty(globalThis, 'location', location)
+    else delete globalThis.location
+  })
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { search: '?platform=android' } })
+  for (const locale of ['zh', 'en']) {
+    const html = renderToStaticMarkup(createElement(DownloadPage, { locale }))
+    assert.ok(html.includes(`<h1>${locale === 'en' ? 'Download' : '下载'} EchoFlow AgentMates</h1>`))
+    assert.ok(html.includes(locale === 'en' ? 'Check for app updates' : '检查应用更新'))
+    assert.ok(html.includes('GitHub Actions') && html.includes('ARM64'))
+    assert.doesNotMatch(html, /aria-label="(?:Architecture|处理器架构)"/)
   }
 })
 

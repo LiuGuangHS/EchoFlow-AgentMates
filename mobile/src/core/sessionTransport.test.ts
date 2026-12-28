@@ -2162,6 +2162,78 @@ describe('resumable streams', () => {
     host.transport.dispose()
   })
 
+  test.each(['reconnect', 'migration', 'acknowledged', 'confirmed'])('a first task goes out once across %s', async outcome => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      const message = { type: 'user_message', content: 'start once' } as const
+      expect(h.transport.send(message, { firstTask: true })).toBe(true)
+      expect(socket.sent.at(-1)).toEqual({ cseq: 1, ...message })
+      if (outcome === 'migration') h.transport.migrate()
+      else {
+        socket.drop(1001)
+        h.timers.advance(500)
+        await flush()
+      }
+      const resumed = h.sockets.at(-1)!
+      expect(resumed).not.toBe(socket)
+      resumed.open()
+      resumed.attach({
+        resumed: true, next, last: outcome === 'confirmed' ? next : next - 1,
+        cack: outcome === 'acknowledged' ? 1 : 0,
+      })
+      const replay = { type: 'user_message_replay', content: message.content }
+      if (outcome === 'confirmed') resumed.frame(next, replay)
+      expect(h.transport.connection).toBe('ready')
+      expect(resumed.sent.filter(item => item.type === 'user_message')).toEqual([])
+      if (outcome === 'reconnect' || outcome === 'migration') {
+        expect(h.transport.state.items.at(-1)?.delivery).toBe('uncertain')
+        expect(h.transport.state.error?.code).toBe('DELIVERY_UNCONFIRMED')
+      } else expect(h.transport.state.error).toBeUndefined()
+      if (outcome !== 'confirmed') resumed.frame(next, replay)
+      expect(h.transport.state.items).toHaveLength(1)
+      expect(h.transport.state.items[0]?.delivery).toBe('confirmed')
+      expect(h.transport.state.error).toBeUndefined()
+    } finally { h.transport.dispose() }
+  })
+
+  test('reconnecting does not submit the first task configuration again', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      const config = { type: 'set_runtime_config', modelId: 'chosen', providerId: null } as const
+      expect(h.transport.send(config, { firstTask: true })).toBe(true)
+      socket.drop(1001)
+      h.timers.advance(500)
+      await flush()
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next, last: next - 1 })
+      expect(h.transport.connection).toBe('ready')
+      expect(h.transport.state.configPending).toBe(false)
+      expect(resumed.sent).toEqual([])
+    } finally { h.transport.dispose() }
+  })
+
+  test('a consumed first task cannot be issued on a fresh stream even if history is still empty', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      const first = { type: 'user_message', content: 'first' } as const
+      expect(h.transport.send(first, { firstTask: true })).toBe(true)
+      socket.frame(next, { type: 'user_message_replay', content: first.content })
+      socket.frame(next + 1, { type: 'status', state: 'idle' })
+      h.transport.reconnect()
+      const { socket: fresh } = await readyStream(h)
+      expect(h.transport.state.items).toHaveLength(0)
+      expect(h.transport.send(first, { firstTask: true })).toBe(false)
+      expect(h.transport.send({ type: 'user_message', content: 'manual' })).toBe(true)
+      expect(fresh.sent.filter(item => item.type === 'user_message')).toEqual([
+        { cseq: 2, type: 'user_message', content: 'manual' },
+      ])
+    } finally { h.transport.dispose() }
+  })
+
   test('a guide only belongs to its original turn, so a lost receipt never injects it into a later turn', async () => {
     const h = harness(undefined, undefined, undefined, { streams: true })
     try {

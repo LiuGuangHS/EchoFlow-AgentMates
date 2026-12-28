@@ -85,6 +85,32 @@ for (const locale of ['zh', 'en']) {
     }
   })
 
+  test(`${locale} phone guides distinguish Android channels and explain candidate file imports`, async () => {
+    const prefix = locale === 'en' ? '/en' : ''
+    for (const page of ['cases/phone-handoff', 'mobile/index']) {
+      const sourcePath = `docs${prefix}/${page}.md`
+      const markdown = await readFile(new URL(`../../../${sourcePath}`, import.meta.url), 'utf8')
+      const doc = { locale, sourcePath, path: `${prefix}/${page.replace(/\/index$/, '')}` }
+      const { html } = renderMarkdown(doc, markdown.replace(/^---\n[\s\S]*?\n---\n/, ''))
+      const text = html.replace(/<[^>]+>/g, '')
+      assert.ok(text.includes('EchoFlow AgentMates'), sourcePath)
+      assert.doesNotMatch(text.replaceAll('EchoFlow AgentMates', ''), /\b(?:EchoFlow|AgentMates)\b/, sourcePath)
+      assert.ok(text.includes('GitHub Releases') && text.includes('GitHub Actions'), sourcePath)
+      if (page !== 'mobile/index') continue
+
+      assert.ok(html.includes(`href="https://agentmates.echoflow.cn${prefix}/download?platform=android"`))
+      assert.ok(html.includes('/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess'))
+      assert.ok(text.includes('检查应用更新') && text.includes('获取本机版更新'))
+      assert.match(text, locale === 'en' ? /Import a file.*candidate build/ : /导入文件.*候选版/)
+      const steps = html.match(/<ol>.*?<\/ol>/gs)?.find(list => list.includes('导入到这里'))
+      assert.ok(steps, 'import to an expanded folder')
+      for (const label of ['所有文件', '导入文件', '导入到根目录', 'notes (1).txt']) {
+        assert.ok(steps.includes(label), `${sourcePath}: ${label}`)
+      }
+      assert.match(steps, locale === 'en' ? /expanded.*original/is : /展开.*原件/s)
+    }
+  })
+
   test(`${locale} consolidated contribution guidance retains published heading anchors and runbook links`, async () => {
     const prefix = locale === 'en' ? 'en/' : ''
     const markdown = await readFile(new URL(`../../../docs/${prefix}internals/contributing.md`, import.meta.url), 'utf8')

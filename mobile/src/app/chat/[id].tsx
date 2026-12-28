@@ -143,6 +143,7 @@ type EditPreview = RewindPreview & {
 }
 type TaskHandoff = {
   task?: PendingTask
+  address?: string
   phase: 'initial' | 'history' | 'config' | 'done' | 'failed'
   /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
   edit?: EditPreview
@@ -204,7 +205,7 @@ function ChatSession({
   const [draftOwner] = useState(() => composerLifetime(hostId))
   const deleted = useRef(false)
   const [initialTask] = useState(() => peekPendingTask(hostId, id))
-  const handoff = useRef<TaskHandoff>({ phase: 'initial' })
+  const handoff = useRef<TaskHandoff>({ phase: 'initial', address: host?.url })
   const [composer, setComposer] = useState<ComposerQueueState>(() => {
     const initial = initialTask && pendingTaskDraft(initialTask)
     const parked = initialTask ? undefined : parkedComposer(draftKey)
@@ -312,7 +313,8 @@ function ChatSession({
     if (!receipt) return
     const item = value.items.findLast(item => item.id === receipt.id)
     if (item?.pending) return
-    if (item?.delivery === 'uncertain') {
+    // 服务端拒绝会解除 pending，但这条本地消息仍在等回放确认。
+    if (item?.delivery === 'uncertain' || (item?.awaitingReplay && value.error)) {
       if (!receipt.restored) {
         changeDraft(receipt.submitted)
         firstDelivery.current = { ...receipt, restored: true }
@@ -330,8 +332,8 @@ function ChatSession({
     }
   }, [initialTask, draftOwner, hostId, id, draftKey, drafts])
   useEffect(() => {
-    if (connectionError) cancelFirstTask(handoff.current)
-  }, [connectionError])
+    if (connectionError || handoff.current.address !== host?.url) cancelFirstTask(handoff.current)
+  }, [connectionError, host?.url])
   useEffect(() => {
     mounted.current = true
     return () => {
@@ -429,6 +431,7 @@ function ChatSession({
             setOlderFailed(false)
           }
           recovery.onConnection(value)
+          // 订阅前的历史读取失败后，退避和重试开始都会通知 reconnecting。
           if (value === 'reconnecting' && handoff.current.phase === 'history' && channel.failures === 1) return
           if (value !== 'ready' && value !== 'syncing' && value !== 'connecting')
             cancelFirstTask(handoff.current)
@@ -440,7 +443,8 @@ function ChatSession({
             setSheetError('回退后同步失败，修改内容未发送。请复制保存后核对会话。')
           }
           const waitingForHistory = handoff.current.phase === 'initial' && !handoff.current.edit &&
-            connectionRef.current === 'connecting' && value instanceof ApiError && value.code === 'HISTORY_UNAVAILABLE'
+            connectionRef.current === 'connecting' && value instanceof ApiError &&
+            value.status >= 500 && value.code === 'HISTORY_UNAVAILABLE'
           handoff.current.phase = waitingForHistory ? 'history' : 'failed'
           recovery.onTransportError(value)
         }
@@ -804,7 +808,7 @@ function ChatSession({
       state.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId)
     )
     if (busy || workspaceMissing || staleEdit ||
-        (!edit && (agy || session.id !== id || client?.host.id !== hostId || queueGate.deliveryUncertain))) {
+        (!edit && (agy || session.id !== id || client?.host.id !== hostId || session.messageCount > 0 || lastUser))) {
       value.phase = 'failed'
       if (edit) setSheetError('会话或回退目标已变化，修改内容未发送。请复制保存后核对会话。')
       else setNotice('首条任务留在输入框里了，确认会话状态后再发送。')
@@ -819,7 +823,7 @@ function ChatSession({
           return
         }
         value.phase = 'config'
-        if (!transport.current?.send({ type: 'set_runtime_config', ...desired })) {
+        if (!transport.current?.send({ type: 'set_runtime_config', ...desired }, { firstTask: true })) {
           value.phase = 'failed'
           setError('模型还没准备好，首条任务留在输入框里了。')
         }
@@ -829,7 +833,7 @@ function ChatSession({
         edit?.sessionReferences ?? sessionTargets(value.task.references, hostId, id))
       validateMessageSize(message, host?.auth ?? 'lan')
       value.phase = 'done'
-      if (!transport.current?.send(message)) {
+      if (!transport.current?.send(message, { firstTask: !edit })) {
         throw new Error(edit ? '回退后未能发送，请复制修改内容并核对会话。' : '首条任务没发出去，确认连接后手动发送。')
       }
       if (edit) {
@@ -1403,8 +1407,10 @@ function ChatSession({
             variant="outline"
             pill
             onPress={() => {
-              if (local) void startPhone?.()
-              else if (connectionProblem.action !== 'hosts') reconnect()
+              if (local) {
+                cancelFirstTask(handoff.current)
+                void startPhone?.()
+              } else if (connectionProblem.action !== 'hosts') reconnect()
               else if (isH5) reconnectH5(host?.auth === 'remote')
               else router.push('/hosts')
             }}
@@ -2068,10 +2074,12 @@ function ChatSession({
         client={client}
         mode={permissionMode as PermissionMode | undefined}
         onMode={(mode: PermissionMode) => {
+          cancelFirstTask(handoff.current)
           dispatch({ type: 'set_permission_mode', mode }, setSheetError)
         }}
         runtime={runtime}
         onRuntime={(value, model) => {
+          cancelFirstTask(handoff.current)
           if (dispatch({ type: 'set_runtime_config', ...value }, setSheetError))
             setChosenModel(
               nextChosenModel({ picked: model, appliedModelId: value.modelId, currentModelId: runtime?.modelId, chosen: chosenModel })

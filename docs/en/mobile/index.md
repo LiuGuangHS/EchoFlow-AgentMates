@@ -7,7 +7,7 @@ order: 0
 
 # Mobile App
 
-Connect the EchoFlow app for iOS or Android to a computer to resume sessions and handle approvals from your phone. Projects stay on the selected computer, which runs the tasks. The Android ARM64 standalone version in development also offers **此手机** (This phone) for projects and tasks that run on the phone.
+Connect the EchoFlow AgentMates app for iOS or Android to a computer to resume sessions and handle approvals from your phone. Projects stay on the selected computer, which runs the tasks. The Android ARM64 standalone development build also offers **此手机** (This phone) for projects and tasks that run on the phone.
 
 For temporary access, open the computer’s H5 site in your phone browser to manage that computer’s tasks in the same mobile interface. Remote access requires a restricted entry on the computer and browser pairing. Native QR scanning, push notifications, secure storage, and OS-level background activities require the app.
 
@@ -15,7 +15,7 @@ For temporary access, open the computer’s H5 site in your phone browser to man
 
 | Need | Entry |
 | --- | --- |
-| Continue full sessions, approve permissions, and upload material | EchoFlow app |
+| Continue full sessions, approve permissions, and upload material | EchoFlow AgentMates app |
 | Temporary access or a device where installing the app is inconvenient | Desktop-hosted H5 (`/m/`) |
 | Quick task submission, reminders, and lightweight approvals | A configured [IM adapter](../im/index.md) |
 
@@ -26,7 +26,7 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer. The native app currently uses Chinese.
 
 :::info
-The standalone development build uses a test signature. Verification on a physical Android device is pending. Open **设置 → 关于 → 获取本机版更新** or go to [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). Sign in to GitHub, download the ARM64 archive under Artifacts, then extract and open the APK to update the app. Artifacts expire after seven days. The public release and the standalone build store data separately and cannot update each other.
+The standalone development build uses a test signature. Verification on a physical Android device is pending. Open **设置 → 关于 → 获取本机版更新** (Settings → About → Get standalone updates) and tap **查看本机版构建** (View standalone builds), or go to [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). Sign in to GitHub, download the ARM64 archive under Artifacts, then extract and open the APK to install or update the app manually. Artifacts expire after seven days. The public release and the standalone build store data separately and cannot update each other.
 :::
 
 ### Configure a model and start a conversation
@@ -61,19 +61,38 @@ Local projects, model settings, and sessions live in private app storage. Export
 
 If startup fails, tap **在本机使用** (Use this phone) on the welcome screen to retry, or scan a code to connect to a computer. Keep the app in the foreground for local tasks. Android can suspend background processes. The local runtime checks for overdue tasks when it restarts. If Android stops the app or the connection drops, check the original device’s session, run history and files before retrying.
 
-Local tasks use app-managed projects and API keys. When connected to a computer, you can select a provider and model configured on that computer for new tasks. Importing system files into a local project, sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
+Local tasks use app-managed projects and API keys. When connected to a computer, you can select a provider and model configured on that computer for new tasks. Sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
+
+### Resume work after an interruption
+
+If the server temporarily cannot read history before the first message goes out, the app waits for one automatic reconnect. Editing the draft, leaving the page, or changing networks cancels automatic sending.
+
+If the first message fails, open the session on the original device and check the composer. Reopening the chat or reconnecting does not automatically send the old draft. If you are unsure whether the computer received it, check the session history before editing and sending it manually. Attachments and references are kept only while the app is running. Keep the original files.
+
+If you lose the connection after tapping **现在跑一次** (Run now), open the task details and check **最近运行** (Recent runs). Wait for an updated list, check whether the task started, then tap **我已核对** (Checked). Only tap **Run now** again if you want another run. Running a one-time task early cancels its original scheduled run.
+
+On this phone, a resumed team member may show **已停止** (Stopped) with a prompt to continue. Send that member a message to resume the conversation.
+
+### Import a file into a local project (candidate build)
+
+:::steps
+1. In the Android ARM64 standalone build, select **此手机** (This phone). Open **文件 → 所有文件** (Files → All files) and clear any search.
+2. Tap **导入文件** (Import file) for the project root. With a subfolder expanded, the top button reads **导入到根目录** (Import to root). To use the subfolder, tap **导入到这里** (Import here) beside it.
+3. Select a file in the Android picker. The app copies it to the chosen folder. If the name is taken, the copy gets a number such as `notes (1).txt`. Both the original and the existing project file are preserved.
+:::
 
 ## Distribution and availability
 
 | How to open EchoFlow AgentMates on your phone | Availability | How to get started |
 |---|---|---|
-| Android release | Scan a QR code to pair with a computer. Tasks run on the computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the APK from [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). For updates, open Settings → About → Check for app updates and confirm installation in Android. |
-| iPhone / iPad app | No EchoFlow distribution channel verified | This page does not link the upstream TestFlight group; use the phone browser instead |
+| Public Android release | Scan a QR code to pair with a computer. Tasks run on the computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the APK from [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). For updates, open **设置 → 关于 → 检查应用更新** (Settings → About → Check for app updates) and confirm installation in Android. |
+| Android ARM64 standalone development build | Run tasks on **此手机** (This phone) or pair with a computer. | Install and update manually through GitHub Actions. See “Work on this phone” above. |
+| iPhone / iPad app | Distribution channel pending verification | This page does not link the upstream TestFlight group; use the phone browser instead |
 | Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
 
 If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
 
-Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible.
+Check the EchoFlow AgentMates release notes for mobile and desktop compatibility. The upstream desktop v0.7.6 requirement does not set the minimum version for this app or establish whether v0.7.4 is compatible.
 
 ## Capabilities and boundaries
 
@@ -130,7 +149,7 @@ Copying writes only to the clipboard. It sends no message, runs no command and m
 ## Connection and security
 
 :::steps
-1. Start EchoFlow Desktop or the local service on your computer. Follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or remote access and generate a QR code or pairing link.
+1. Start the EchoFlow AgentMates desktop app or the local service on your computer. Follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or remote access and generate a QR code or pairing link.
 2. Tap **扫码连接** (Scan to connect) on the app’s welcome screen, or tap the device name in the standalone app’s top bar and choose **添加电脑** (Add computer). Scan the code or paste the pairing link, then check the host.
 3. For a LAN connection, tap **连接** (Connect). For remote pairing, tap **请求电脑授权** (Request approval) and approve the device on the computer. After verification, the app takes you straight to the native workspace for that computer.
 :::
@@ -150,4 +169,4 @@ When the Android background service receives an address notice through the old c
 
 ## Support status
 
-Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Public downloads and installable release versions depend on actual EchoFlow release artifacts; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.
+Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Public downloads and installable release versions depend on the files listed on GitHub Releases. An unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.

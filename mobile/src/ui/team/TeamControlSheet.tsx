@@ -28,7 +28,7 @@ export function TeamControlSheet({ team, ready, onClose }: {
     <Sheet visible title="团队与任务" onClose={onClose}
       right={<TextButton title="刷新" onPress={() => void team.reload()} />}>
       {team.error ? <Callout tone="error">{team.error}</Callout> : null}
-      {!ready ? <Callout>连上电脑后再核对成员状态。</Callout> : null}
+      {!ready ? <Callout>重新连接后再核对成员状态。</Callout> : null}
       {!plan || plan.state !== 'running' ? <Callout>团队状态已改变，请返回会话核对。</Callout> : (
         <View style={{ gap: 12 }}>
           <Text style={{ color: colors.ink, fontSize: 16, fontWeight: '600' }}>
@@ -51,6 +51,10 @@ export function TeamControlSheet({ team, ready, onClose }: {
                       {[member.name, labels[member.state] ?? labels.unknown, enabled && (checked ? '已选' : '可选')].filter(Boolean).join(' · ')}
                     </Text>
                     {member.requestIds.length ? <Text style={{ color: colors.attnInk }}>请先在会话中处理审批</Text> : null}
+                    {ready && member.state === 'stopped' && !member.requestIds.length &&
+                      (control.state === 'running' || control.state === 'partial') ? (
+                      <Text style={{ color: colors.ink2 }}>发消息可从上次对话继续</Text>
+                    ) : null}
                     {plan.tasks.filter(task => task.ownerId === member.id).map(task => (
                       <Text key={task.id} style={{ color: colors.ink2 }}>{task.subject}</Text>
                     ))}
@@ -60,7 +64,7 @@ export function TeamControlSheet({ team, ready, onClose }: {
             </Card>
           ) : (
             <>
-              <Callout>电脑暂未提供成员控制状态。</Callout>
+              <Callout>暂时无法获取成员控制状态。</Callout>
               {plan.tasks.map(task => <Text key={task.id} style={{ color: colors.ink }}>{task.subject}</Text>)}
             </>
           )}
