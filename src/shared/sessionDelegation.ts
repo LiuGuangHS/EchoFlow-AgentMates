@@ -42,6 +42,15 @@ export type WorktreeSelection = {
   worktreeRevision?: string
 }
 
+/** A fresh choice pins the reviewed revision and cannot represent a reset. */
+export type ReviewedWorktree = Required<WorktreeSelection> & { worktreePath: string }
+
+export function resolveWorktreeSelection(tree: DelegationWorktree | undefined) {
+  if (!tree?.available || !tree.revision) return { reason: tree?.reason ?? 'unavailable' } as const
+  const selection: ReviewedWorktree = { worktreePath: tree.path, worktreeRevision: tree.revision }
+  return { selection }
+}
+
 export type SessionDelegationEntry = {
   id: string
   title?: string

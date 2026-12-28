@@ -49,6 +49,37 @@ test('CreateSessions review holds power after the root finishes until the user c
   expect(service.hasPendingPowerWork()).toBe(false)
 })
 
+test('worktree updates reject unverifiable or stale choices and resolve path-only requests from the current catalog', async () => {
+  const path = join(directory, 'task A')
+  const tree = { path, branch: 'feature', available: true, revision: 'a'.repeat(64) }
+  const proposal = await service.propose('root', input())
+  const update = (worktreeRevision?: string) => uiPost(`batches/${encodeURIComponent(proposal.id)}/update`, {
+    expectedRevision: proposal.revision, selections: [{ id: 'a', runtime, worktreePath: path, worktreeRevision }],
+  })
+  const conflict = async (message: string) => {
+    const response = await update('b'.repeat(64))
+    expect(response.status).toBe(409)
+    expect(await response.json()).toEqual({ error: 'CONFLICT', message })
+  }
+  deps.sessions.worktrees = async () => [{ ...tree, path: path + '-other' }]
+  await conflict('Cannot reuse this worktree: unavailable')
+  deps.sessions.worktrees = async () => [{ ...tree, revision: undefined }]
+  await conflict('Cannot reuse this worktree: unavailable')
+  deps.sessions.worktrees = async () => [{ ...tree, available: false, reason: 'dirty' }]
+  await conflict('Cannot reuse this worktree: dirty')
+  deps.sessions.worktrees = async () => [tree]
+  await conflict('The selected worktree changed')
+  const saved = await update()
+  expect(saved.status).toBe(200)
+  const batch = await saved.json()
+  const pinned = { id: 'a', worktreePath: path, worktreeRevision: tree.revision }
+  expect(batch.sessions[0]).toMatchObject(pinned)
+  const model = { ...runtime, modelId: 'other' }
+  const edited = await service.updateBatch('root', proposal.id, batch.revision, [{ id: 'a', runtime: model }])
+  expect(edited.sessions[0]).toMatchObject({ ...pinned, runtime: model })
+  expect(created).toBe(0)
+})
+
 test('worktree review survives restart, excludes competing tasks and releases on cancellation', async () => {
   const path = join(directory, 'existing')
   const candidate = { path, revision: 'a'.repeat(64), branch: 'feature', available: true }
@@ -71,6 +102,7 @@ test('worktree review survives restart, excludes competing tasks and releases on
   const chosen = await service.updateBatch('root', waiting.id, waiting.revision, [select('a')])
   const cleared = await service.updateBatch('root', chosen.id, chosen.revision, [{ id: 'a', runtime, worktreePath: null }])
   expect(cleared.sessions[0]).not.toHaveProperty('worktreePath')
+  expect(cleared.sessions[0]).not.toHaveProperty('worktreeRevision')
   expect(created).toBe(0)
 })
 

@@ -1,6 +1,6 @@
 import { lstat, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
-import type { DelegationWorktree } from '../../shared/sessionDelegation.js'
+import { resolveWorktreeSelection, type DelegationWorktree } from '../../shared/sessionDelegation.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { gitPathKey, readWorkspaceGit, readWorkspaceGitHead } from './workspaceGit.js'
 
@@ -68,10 +68,8 @@ export async function delegationWorktrees(source: string, occupied: string[], se
 }
 
 export function requireDelegationWorktree(worktrees: DelegationWorktree[], path: string, revision?: string) {
-  const candidate = worktrees.find(item => item.path === path)
-  if (!candidate?.available || !candidate.revision) {
-    throw ApiError.conflict('Cannot reuse this worktree: ' + (candidate?.reason ?? 'unavailable'))
-  }
-  if (revision !== undefined && candidate.revision !== revision) throw ApiError.conflict('The selected worktree changed')
-  return { worktreePath: candidate.path, worktreeRevision: candidate.revision }
+  const { selection, reason } = resolveWorktreeSelection(worktrees.find(item => item.path === path))
+  if (!selection) throw ApiError.conflict('Cannot reuse this worktree: ' + reason)
+  if (revision !== undefined && selection.worktreeRevision !== revision) throw ApiError.conflict('The selected worktree changed')
+  return selection
 }

@@ -9,11 +9,13 @@ import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation } from '@/i18n'
 import { useSessionDelegationStore } from '@/stores/sessionDelegationStore'
 import type { RuntimeSelection } from '@/types/runtime'
-import type {
-  DelegationWorktree,
-  SessionDelegationBatch,
-  SessionRuntimeSelection,
-  WorktreeSelection,
+import {
+  resolveWorktreeSelection,
+  type DelegationWorktree,
+  type ReviewedWorktree,
+  type SessionDelegationBatch,
+  type SessionRuntimeSelection,
+  type WorktreeSelection,
 } from '../../../../src/shared/sessionDelegation'
 import { DelegationChangeStatusList, DelegationSyncNotice } from './DelegationActivityExtras'
 import { delegatedSessionStatusLabel, delegatedSessionStatusTone, delegationApplyCountLabel, pendingSwitchLabel } from './delegationLabels'
@@ -22,7 +24,10 @@ import { activeModelChange, delegationEntries, isRuntimeAvailable, pendingRuntim
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 const EMPTY_ROWS: DelegatedSessionRow[] = []
 
-type ReviewDraft = { runtime?: SessionRuntimeSelection; workspace?: WorktreeSelection }
+type ReviewDraft = {
+  runtime?: SessionRuntimeSelection
+  workspace?: ReviewedWorktree | { worktreePath: null; worktreeRevision?: never }
+}
 type Catalogs = Record<string, DelegationWorktree[] | null>
 
 function canChooseWorktree(row: DelegationEntryView) {
@@ -111,21 +116,24 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
   const shown = (row: DelegationEntryView) => drafts[row.key]?.runtime ?? pendingRuntime(snapshot, row.entry.sessionId) ?? row.entry.runtime
   const effective = (row: DelegationEntryView) => drafts[row.key]?.runtime ?? row.entry.runtime
   const workspace = (row: DelegationEntryView): WorktreeSelection => drafts[row.key]?.workspace ?? row.entry
-  const unavailable = (row: DelegationEntryView, tree: DelegationWorktree) => {
-    if (!tree.available || !tree.revision) return tree.reason ?? 'unavailable'
-    if (entries.some(other => other.key !== row.key && !other.started && workspace(other).worktreePath === tree.path)) {
-      return 'occupied'
+  const worktreeChoice = (row: DelegationEntryView, tree: DelegationWorktree | undefined) => {
+    const choice = resolveWorktreeSelection(tree)
+    const { selection } = choice
+    if (selection && entries.some(other =>
+      other.key !== row.key && !other.started && workspace(other).worktreePath === selection.worktreePath
+    )) {
+      return { reason: 'occupied' } as const
     }
-    return null
+    return choice
   }
   const worktreeIssue = (row: DelegationEntryView) => {
     const { worktreePath, worktreeRevision } = workspace(row)
     if (!worktreePath || !canChooseWorktree(row)) return null
     const catalog = catalogs[row.batch.id]
     if (!catalog) return catalog === null ? 'unavailable' : 'loading'
-    const tree = catalog.find(item => item.path === worktreePath)
-    if (!tree) return 'unavailable'
-    return unavailable(row, tree) ?? (tree.revision !== worktreeRevision ? 'changed' : null)
+    const { reason, selection } = worktreeChoice(row, catalog.find(item => item.path === worktreePath))
+    if (!selection) return reason
+    return selection.worktreeRevision !== worktreeRevision ? 'changed' : null
   }
   const conflicted = (batch: SessionDelegationBatch) => draftRevisions.current.has(batch.id) && draftRevisions.current.get(batch.id) !== batch.revision
 
@@ -219,7 +227,7 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
     const catalog = catalogs[row.batch.id]
     if (!catalog?.length && !path) return null
     const options = (catalog ?? []).map(tree => {
-      const reason = unavailable(row, tree)
+      const { reason } = worktreeChoice(row, tree)
       const label = [tree.branch, tree.path, reason && t(`delegation.worktree.${reason}`)].filter(Boolean).join(' · ')
       return { value: tree.path, label, disabled: !!reason }
     })
@@ -242,12 +250,10 @@ function SessionDelegationDialogContent({ sessionId }: { sessionId: string }) {
         hint={path && <span className="break-all">{path}</span>}
         error={issue && issue !== 'loading' ? t(`delegation.worktree.${issue}`) : undefined}
         onChange={value => {
-          const tree = catalog?.find(item => item.path === value)
-          if (value && (!tree || unavailable(row, tree))) return
-          const workspace = tree
-            ? { worktreePath: tree.path, worktreeRevision: tree.revision }
+          const workspace = value
+            ? worktreeChoice(row, catalog?.find(item => item.path === value)).selection
             : { worktreePath: null }
-          edit([row], { workspace })
+          if (workspace) edit([row], { workspace })
         }}
       />
     )

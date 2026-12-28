@@ -83,6 +83,30 @@ describe('worktree review', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
 
+  it('requires reselecting a saved path without a revision and ignores unverifiable choices', async () => {
+    const data = fixture()
+    const batch = data.batches[0]!
+    const entry = batch.sessions[0]!
+    entry.worktreePath = tree.path
+    const incomplete = { path: '/repo/unverified', branch: null, available: true }
+    vi.mocked(sessionCollaborationApi.worktrees).mockResolvedValue({ worktrees: [tree, incomplete] })
+    vi.mocked(sessionCollaborationApi.update).mockResolvedValueOnce({ ...batch, revision: 2 })
+    openDialog(data)
+    await screen.findByText('Worktree changed. Select it again.')
+    expect(start()).toBeDisabled()
+    expect(screen.getAllByRole('option', { name: /unverified/ })[0]).toBeDisabled()
+    fireEvent.change(builder(), { target: { value: incomplete.path } })
+    expect(screen.getByText('Worktree changed. Select it again.')).toBeVisible()
+    expect(start()).toBeDisabled()
+    fireEvent.change(builder(), { target: { value: tree.path } })
+    expect(start()).toBeEnabled()
+    fireEvent.click(start())
+    await waitFor(() => expect(sessionCollaborationApi.update).toHaveBeenCalledExactlyOnceWith('parent', batch, [
+      { id: entry.id, runtime: entry.runtime, worktreePath: tree.path, worktreeRevision: tree.revision },
+    ]))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
   it('preserves a saved path when unavailable and resets only by explicit choice', async () => {
     const data = fixture()
     const entry = data.batches[0]!.sessions[0]!
