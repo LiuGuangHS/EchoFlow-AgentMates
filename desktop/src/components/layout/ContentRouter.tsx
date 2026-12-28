@@ -66,7 +66,8 @@ export function ContentRouter({ homePage }: ContentRouterProps = {}) {
   }, [draftVisible, retainsDraft, newSessionDraft])
   let page: ReactNode = null
   if (!activeTabId || !activeTabType) {
-    page = draft ? null : homePage ?? <EmptySession />
+    // Only the retained desktop draft may take focus, even on first mount.
+    page = homePage
   } else if (activeTabType === 'settings') {
     page = <Settings />
   } else if (activeTabType === 'trace') {

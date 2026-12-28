@@ -666,9 +666,12 @@ export const useTabStore = create<TabStore>((set, get) => ({
       const activeId = uniqueTabs.find(tab => tab.sessionId === data.activeTabId)?.sessionId ?? uniqueTabs[0]!.sessionId
       const { tabs: live, activeTabId } = get()
       const liveIds = new Set(live.map(tab => tab.sessionId))
+      // A new-session draft has no tab id. Restore tabs behind it if the user
+      // started typing while we were loading them.
+      const keepDraft = useUIStore.getState().newSessionDraft?.hasContent
       set({
         tabs: [...uniqueTabs.filter(tab => !liveIds.has(tab.sessionId)), ...live],
-        activeTabId: activeTabId ?? activeId,
+        activeTabId: activeTabId ?? (keepDraft ? null : activeId),
         pendingRestore: null,
       })
     } catch (error) {

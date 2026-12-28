@@ -527,7 +527,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   // text. A project, model or mode choice is not content either. A draft that is
   // being sent is not empty: Run is enabled with only a project chosen, and moving
   // that project mid-send would point the launch at another repository.
-  const hasUnsentContent = input.trim().length > 0 || attachments.length > 0 || isSubmitting
+  const hasDraftContent = (text: string) => text.trim().length > 0 || attachments.length > 0 || isSubmitting
+  const hasUnsentContent = hasDraftContent(input)
   useEffect(() => {
     if (draftRevision === undefined) return
     useUIStore.getState().setNewSessionDraftContent(draftRevision, hasUnsentContent)
@@ -923,6 +924,10 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const handleComposerChange = (value: string, nextMentions: ComposerMention[]) => {
     draftActions.edited()
+    // Tab restoration can finish before React commits this editor transaction.
+    if (draftRevision !== undefined) {
+      useUIStore.getState().setNewSessionDraftContent(draftRevision, hasDraftContent(value))
+    }
     if (launchAgentTypeRef.current && value.trim() === '') {
       launchAgentTypeRef.current = null
       setHasExpertLaunch(false)
