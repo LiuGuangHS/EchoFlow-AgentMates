@@ -1,5 +1,5 @@
 import { expect, expectTypeOf, test } from 'bun:test'
-import { BoundedUUIDSet, handleIngressMessage } from '../../bridge/bridgeMessaging.js'
+import { BoundedUUIDSet, type BridgeControlRequest, handleIngressMessage } from '../../bridge/bridgeMessaging.js'
 import { normalizeControlMessageKeys } from '../../utils/controlMessageCompat.js'
 import { StdinMessageSchema, StdoutMessageSchema } from './controlSchemas.js'
 import type {
@@ -33,7 +33,7 @@ const cancel: SDKControlCancelRequest = {
 }
 
 test('the bridge ignores incomplete controls and still routes legacy and future peers', () => {
-  const requests: SDKControlRequest[] = []
+  const requests: BridgeControlRequest[] = []
   const responses: SDKControlResponse[] = []
   const sent = new BoundedUUIDSet(4)
   const received = new BoundedUUIDSet(4)

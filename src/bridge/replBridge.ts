@@ -15,6 +15,7 @@ import {
 } from '../services/analytics/index.js'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
 import {
+  type BridgeControlRequest,
   handleIngressMessage,
   handleServerControlRequest,
   makeResultMessage,
@@ -1190,7 +1191,7 @@ export async function initBridgeCore(
       // Closure adapter over the shared handleServerControlRequest —
       // captures transport/currentSessionId so the transport.setOnData
       // callback below doesn't need to thread them through.
-      const onServerControlRequest = (request: SDKControlRequest): void =>
+      const onServerControlRequest = (request: BridgeControlRequest): void =>
         handleServerControlRequest(request, {
           transport,
           sessionId: currentSessionId,

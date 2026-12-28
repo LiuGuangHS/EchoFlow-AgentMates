@@ -11,10 +11,16 @@
  */
 
 import { randomUUID } from 'crypto'
+import type { z } from 'zod/v4'
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
+import {
+  SDKControlRequestSchema,
+  SDKControlSetPermissionModeRequestSchema,
+} from '../entrypoints/sdk/controlSchemas.js'
 import {
   isSDKControlRequest,
   isSDKControlResponse,
+  type SDKControlInitializeResponse,
   type SDKControlRequest,
   type SDKControlResponse,
 } from '../entrypoints/sdk/controlTypes.js'
@@ -27,7 +33,8 @@ import { normalizeControlMessageKeys } from '../utils/controlMessageCompat.js'
 import { logForDebugging } from '../utils/debug.js'
 import { stripDisplayTagsAllowEmpty } from '../utils/displayTags.js'
 import { errorMessage } from '../utils/errors.js'
-import type { PermissionMode } from '../utils/permissions/PermissionMode.js'
+import { lazySchema } from '../utils/lazySchema.js'
+import { externalPermissionModeSchema, type PermissionMode } from '../utils/permissions/PermissionMode.js'
 import { jsonParse } from '../utils/slowOperations.js'
 import type { ReplBridgeTransport } from './replBridgeTransport.js'
 
@@ -46,6 +53,27 @@ export function isSDKMessage(value: unknown): value is SDKMessage {
 }
 
 export { isSDKControlRequest, isSDKControlResponse }
+
+// The REPL accepts classifier-enabled modes subject to its session policy.
+// Keep the SDK command and permission grant schemas independent of that feature.
+const bridgeModeRequest = lazySchema(() =>
+  SDKControlRequestSchema().extend({
+    request: SDKControlSetPermissionModeRequestSchema().extend({
+      mode: externalPermissionModeSchema(),
+    }),
+  }),
+)
+
+export type BridgeControlRequest =
+  | SDKControlRequest
+  | z.infer<ReturnType<typeof bridgeModeRequest>>
+
+function isBridgeControlRequest(value: unknown): value is BridgeControlRequest {
+  return isSDKControlRequest(value) || (
+    typeof value === 'object' && value !== null && 'type' in value &&
+    value.type === 'control_request' && bridgeModeRequest().safeParse(value).success
+  )
+}
 
 /**
  * True for message types that should be forwarded to the bridge transport.
@@ -113,7 +141,7 @@ export function handleIngressMessage(
   recentInboundUUIDs: BoundedUUIDSet,
   onInboundMessage: ((msg: SDKMessage) => void | Promise<void>) | undefined,
   onPermissionResponse?: ((response: SDKControlResponse) => void) | undefined,
-  onControlRequest?: ((request: SDKControlRequest) => void) | undefined,
+  onControlRequest?: ((request: BridgeControlRequest) => void) | undefined,
 ): void {
   try {
     const parsed: unknown = normalizeControlMessageKeys(jsonParse(data))
@@ -127,7 +155,7 @@ export function handleIngressMessage(
 
     // control_request from the server (initialize, set_model, can_use_tool).
     // Must respond promptly or the server kills the WS (~10-14s timeout).
-    if (isSDKControlRequest(parsed)) {
+    if (isBridgeControlRequest(parsed)) {
       logForDebugging(
         `[bridge:repl] Inbound control_request subtype=${parsed.request.subtype}`,
       )
@@ -219,7 +247,7 @@ const OUTBOUND_ONLY_ERROR =
  * collaborators as params so both cores can use it.
  */
 export function handleServerControlRequest(
-  request: SDKControlRequest,
+  request: BridgeControlRequest,
   handlers: ServerControlRequestHandlers,
 ): void {
   const {
@@ -271,12 +299,13 @@ export function handleServerControlRequest(
           request_id: request.request_id,
           response: {
             commands: [],
+            agents: [],
             output_style: 'normal',
             available_output_styles: ['normal'],
             models: [],
             account: {},
             pid: process.pid,
-          },
+          } satisfies SDKControlInitializeResponse,
         },
       }
       break
@@ -343,7 +372,7 @@ export function handleServerControlRequest(
         error:
           'set_permission_mode is not supported in this context (onSetPermissionMode callback not registered)',
       }
-      if (verdict.ok) {
+      if (verdict.ok === true) {
         response = {
           type: 'control_response',
           response: {

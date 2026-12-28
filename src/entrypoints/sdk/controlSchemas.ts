@@ -64,7 +64,7 @@ export const SDKControlInitializeRequestSchema = lazySchema(() =>
     .object({
       subtype: z.literal('initialize'),
       hooks: z
-        .record(HookEventSchema(), z.array(SDKHookCallbackMatcherSchema()))
+        .partialRecord(HookEventSchema(), z.array(SDKHookCallbackMatcherSchema()))
         .optional(),
       sdkMcpServers: z.array(z.string()).optional(),
       jsonSchema: z.record(z.string(), z.unknown()).optional(),
