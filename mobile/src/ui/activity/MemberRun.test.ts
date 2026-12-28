@@ -133,9 +133,16 @@ test.each(['desk', '@phone'])('member questions use the leader socket across sep
     lead.publish(decisions)
     assert.ok(decision(), 'the member page and the leader restore separate clients for one pairing')
     const approval = screen(Approval)
+    const prior = approval.render(decision().props)
+    value.client = client = connect()
     const firstCard = decision().props
+    assert.equal(firstCard.ready, true)
+    assert.equal(prior.props.signalActivity(), false)
+    assert.equal(prior.props.submit({ choice: 'stale' }), false)
     const card = approval.render(firstCard)
     assert.equal(card.type, 'QuestionDecision')
+    value.member = { ...member }
+    assert.ok(decision(), 'an unchanged member remains interactive across polls')
     assert.ok(card.props.signalActivity())
     assert.ok(card.props.submit({ choice: 'blue' }))
     assert.deepEqual(calls, [
@@ -147,14 +154,20 @@ test.each(['desk', '@phone'])('member questions use the leader socket across sep
     assert.equal(decision(), undefined)
     assert.equal(card.props.submit({ choice: 'red' }), false)
     value.ended = false
+    const beforeReply = approval.render(decision().props)
+    lead.publish({ ...decisions, error: { requestId: 'previous', permissionType: 'tool', approvalOutcome: 'rejected' } })
+    assert.equal(approval.render(decision().props).props.sent, true, 'an old rejection cannot unlock this answer')
+    assert.equal(beforeReply.props.submit({ choice: 'late' }), false)
     const previous = decision().props
     assert.equal(find(page.render({ ...props, agentId: 'another' }), Approval), undefined)
     assert.equal(previous.send(calls[1]), false)
     const beforeBlur = decision().props
     focused = false
-    page.render(props)
+    assert.equal(decision().props.ready, false)
     assert.equal(beforeBlur.send(calls[1]), false)
     focused = true
+    assert.equal(decision().props.ready, true)
+    assert.equal(beforeBlur.send(calls[1]), false, 'refocusing must not revive the old answer')
     lead.publish({ ...decisions, requests: [{ ...request, submitting: true }] })
     assert.equal(decision().props.ready, false)
     assert.equal(decision().props.send(calls[1]), false)

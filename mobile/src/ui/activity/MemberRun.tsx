@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FlatList, View } from 'react-native'
-import { useFocusEffect } from 'expo-router'
+import { useFocusEffect, useIsFocused } from 'expo-router'
 import { ApiError, type ApiClient } from '../../core/client'
 import { phoneId } from '../../core/localRuntime'
 import { useConnection } from '../../state/AppContext'
@@ -89,10 +89,14 @@ export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
     resource.value.agentId === agentId ? resource.value : null
   const member = loaded?.member ?? null
   const images = useRunImages(member ? client : null, sessionId, member)
-  const eligible = client && decisions?.owns(client) && !loaded?.ended && member && member.state !== '已退出'
-    ? member.sessionId : undefined
-  const question = useMemo(() => memberQuestion(decisions, loaded?.incarnationId, eligible),
-    [client, decisions, loaded?.incarnationId, eligible])
+  const isFocused = useIsFocused()
+  const eligible = !loaded?.ended && member && member.state !== '已退出' ? member.sessionId : undefined
+  const question = useMemo(() => {
+    if (!client || !decisions?.owns(client)) return
+    const current = memberQuestion(decisions, loaded?.incarnationId, eligible)
+    // 失焦时保留答题草稿，回来后只接受当前页面的回调。
+    return current && { ...current, ready: isFocused && current.ready }
+  }, [client, decisions, loaded?.incarnationId, eligible, isFocused])
   const focused = useRef<typeof question>(undefined)
   useFocusEffect(useCallback(() => {
     focused.current = question

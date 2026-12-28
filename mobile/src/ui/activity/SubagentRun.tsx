@@ -180,9 +180,13 @@ export function SubagentRun({
   }
   const canStop = client?.host.id === hostId && !resource.error && !agentId && task?.status === 'running' && !task.stopping &&
     task.toolUseId === toolUseId && (!taskId || task.taskId === taskId)
-  const attempt = useMemo(() => canStop && task?.taskId ? { id: task.taskId } : null,
-    [canStop, task, client, sessionId])
+  // 轮询每次都会返回新对象，只有同一连接、会话和同一次执行才沿用确认。
+  const stopId = canStop ? task.taskId : undefined
+  const startedAt = task?.startedAt
+  const attempt = useMemo(() => client && stopId ? { client, sessionId, toolUseId, id: stopId, startedAt } : null,
+    [client, sessionId, toolUseId, stopId, startedAt])
   const [confirm, setConfirm] = useState<{ attempt: NonNullable<typeof attempt>; send: ReturnType<typeof captureSessionSender> } | null>(null)
+  const activeConfirm = useRef<typeof confirm>(null)
   const [stopping, setStopping] = useState(false)
   const [stopError, setStopError] = useState('')
   const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -194,24 +198,38 @@ export function SubagentRun({
     setStopError('')
     return () => {
       active.current = null
-      if (stopTimer.current) clearTimeout(stopTimer.current)
+      activeConfirm.current = null
+      if (stopTimer.current !== null) clearTimeout(stopTimer.current)
       stopTimer.current = null
     }
-  }, [attempt, setConfirm, setStopping, setStopError]))
-  const stop = () => {
-    if (!attempt || confirm?.attempt !== attempt || active.current !== attempt || stopTimer.current) return
+  }, [attempt]))
+  const ask = () => {
+    if (!attempt || active.current !== attempt || activeConfirm.current || stopTimer.current !== null) return
+    const next = { attempt, send: captureSessionSender(attempt.client, attempt.sessionId) }
+    activeConfirm.current = next
+    setConfirm(next)
+  }
+  const closeConfirm = () => {
+    if (!confirm || activeConfirm.current !== confirm) return
+    activeConfirm.current = null
     setConfirm(null)
+  }
+  const stop = () => {
+    if (!attempt || active.current !== attempt || confirm?.attempt !== attempt || activeConfirm.current !== confirm) return
+    closeConfirm()
     if (!confirm.send({ type: 'stop_background_task', taskId: attempt.id })) {
       setStopError('连接已断开，请回到会话重新连接后再停止。')
       return
     }
     setStopError('')
     setStopping(true)
-    stopTimer.current = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (stopTimer.current !== timer) return
       stopTimer.current = null
       setStopping(false)
       setStopError('停止请求尚未收到回应，请稍后刷新查看状态。')
     }, STOP_TIMEOUT_MS)
+    stopTimer.current = timer
     void resource.refresh()
   }
   const stoppingNow = (stopping || !!task?.stopping) && live
@@ -242,13 +260,13 @@ export function SubagentRun({
           </View>
         }
         right={
-          attempt && client ? (
+          attempt ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`停止 ${header.title}`}
               accessibilityState={{ disabled: stoppingNow, busy: stoppingNow }}
               disabled={stoppingNow}
-              onPress={() => setConfirm({ attempt, send: captureSessionSender(client, sessionId) })}
+              onPress={ask}
               style={({ pressed }) => ({ height: 44, justifyContent: 'center', opacity: stoppingNow ? 0.5 : pressed ? 0.6 : 1 })}
             >
               <View
@@ -336,7 +354,7 @@ export function SubagentRun({
         confirmTitle="确认停止"
         destructive
         onConfirm={stop}
-        onClose={() => setConfirm(null)}
+        onClose={closeConfirm}
       />
     </ScreenView>
     </ToolImageLoaderContext.Provider>
