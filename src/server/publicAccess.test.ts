@@ -601,6 +601,24 @@ test('push route allowlist refuses extra segments and unsupported methods', () =
   expect(allowed('/api/sessions/mobile-push/test/extra', 'POST')).toBe(false)
 })
 
+test('paired phones can search session messages without enabling workspace search', async () => {
+  const calls: unknown[] = []
+  const f = fixture(async (request, url) => {
+    calls.push({ path: url.pathname, body: await request.json() })
+    return Response.json({ results: [], total: 0, truncated: false })
+  })
+  const path = '/api/search/sessions'
+  const body = { query: '周六早上', matchesPerSession: 1 }
+  const input = { method: 'POST', body: JSON.stringify(body) }
+  expect((await f.remote(path, body)).status).toBe(401)
+  const { claim } = await f.pairNative()
+  expect((await f.native(path, claim.token, input)).status).toBe(200)
+  for (const route of ['/api/search', '/api/search/sessions/other', '/api/search/sessions?cwd=other']) {
+    expect((await f.native(route, claim.token, input)).status).toBe(403)
+  }
+  expect(calls).toEqual([{ path, body }])
+})
+
 test('paired phones can browse directories without gaining file/search/write routes', async () => {
   const calls: string[] = []
   const f = fixture(async (_request, url) => {

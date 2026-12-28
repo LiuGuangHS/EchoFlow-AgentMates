@@ -6,7 +6,7 @@ const setup = `
   const session = (id, workDir = root) => ({ id, workDir, title: '任务' + id, modifiedAt: '2026-01-01' })
   const host = { id: '@phone', name: '此手机', auth: 'lan' }
   const app = { ready: true, phoneProject: root }
-  const client = { host, get: async () => ({ providers: [] }) }
+  let client = { host, get: async () => ({ providers: [] }) }
   let refreshes = 0, gitRefreshes = 0
   const dashboard = {
     fresh: true, loading: false, refresh: () => refreshes++,
@@ -31,7 +31,7 @@ const setup = `
   mock.module('./src/ui/kit', () => ({
     useColors: () => ({}), ScreenView: 'ScreenView', EmptyState: 'EmptyState', InlineError: 'InlineError', Loading: 'Loading',
     Icon: 'Icon', IconButton: 'IconButton', Mono: 'Mono', StatusGlyph: 'StatusGlyph', Dot: 'Dot', Spinner: 'Spinner',
-    Button: 'Button', SearchField: 'SearchField', TextButton: 'TextButton',
+    Button: 'Button', SearchField: 'SearchField', TextButton: 'TextButton', NavBar: 'NavBar',
   }))
   stub('expo-linear-gradient', 'LinearGradient')
   stub('./src/ui/Logo', 'Logo')
@@ -142,17 +142,26 @@ test('the paired computer keeps its repository name, model and public pairing st
   `)
 })
 
+const searchSetup = setup + `
+  const { HomeSearch } = require('./src/ui/home/HomeSearch')
+  const { SearchRow } = require('./src/ui/home/SessionRows')
+  const search = screen(HomeSearch)
+  const openSearch = () => press(find(home.render(), FloatButton, '搜索任务或项目'))
+  const results = () => search.render(find(home.render(), HomeSearch).props)
+  const query = value => {
+    find(results(), 'SearchField').props.onChangeText(value)
+    return results()
+  }
+  const chips = tree => find(tree, 'ScrollView').props.children.flat().filter(Boolean)
+  const chip = (tree, name) => chips(tree).find(item => item.props.label === name)
+`
+
 test('recent tasks, project filters and search results use the phone project name and hide the private path', () => {
-  phoneScreen(setup + `
-    const { HomeSearch } = require('./src/ui/home/HomeSearch')
-    const { SearchRow } = require('./src/ui/home/SessionRows')
+  phoneScreen(searchSetup + `
     dashboard.snapshot.sessions = [session('1', root + '/'), { ...session('2', root + '/笔记'), projectRoot: root }]
     assert.match(label(render(find(home.render(), RecentRow))), /任务1，默认项目/)
     assert.match(label(render(find(home.render(), ProjectHeader))), /默认项目/)
-    press(find(home.render(), FloatButton, '搜索任务或项目'))
-    const search = screen(HomeSearch)
-    const results = () => search.render(find(home.render(), HomeSearch).props)
-    const query = value => find(results(), 'SearchField').props.onChangeText(value)
+    openSearch()
     query('默认项目')
     const result = render(find(results(), SearchRow))
     assert.equal(result.props.accessibilityLabel, '任务1，默认项目')
@@ -166,11 +175,137 @@ test('recent tasks, project filters and search results use the phone project nam
     query('笔记')
     assert.equal(render(find(results(), SearchRow)).props.accessibilityLabel, '任务2，笔记')
     query('')
-    const chips = find(results(), 'ScrollView').props.children.flat()
-    const chip = chips.find(item => item.props.label === '默认项目')
-    press(find(render(chip), 'Pressable'))
+    press(render(chip(results(), '默认项目')))
     assert.equal(find(results(), 'Text').props.children.join(''), '在 默认项目 中找到 1 个任务')
     search.dispose()
+    home.dispose()
+  `)
+})
+
+test('the archive shortcut next to all projects is available only with an empty search', () => {
+  phoneScreen(searchSetup + `
+    const { ArchivedSessions } = require('./src/ui/home/ArchivedSessions')
+    openSearch()
+    const tree = results()
+    assert.deepEqual(chips(tree).slice(0, 2).map(item => item.props.label), ['全部项目', '已归档'])
+    const archive = render(chip(tree, '已归档'))
+    assert.equal(label(archive), '已归档')
+    press(archive)
+    find(home.render(), ArchivedSessions).props.onBack()
+    assert.equal(chip(query('任务'), '已归档'), undefined)
+    assert.ok(chip(query('  '), '已归档'))
+    search.dispose()
+    home.dispose()
+  `)
+})
+
+const bodySearchSetup = searchSetup + `
+  const { Highlight, RowGroup } = require('./src/ui/home/parts')
+  const timers = new Set()
+  const requests = []
+  globalThis.setTimeout = (fn, delay) => {
+    assert.ok(delay > 0)
+    timers.add(fn)
+    return fn
+  }
+  globalThis.clearTimeout = fn => timers.delete(fn)
+  client.post = (path, body, { signal }) => new Promise((resolve, reject) => {
+    requests.push({ path, body, signal, resolve, reject })
+  })
+  const send = () => {
+    assert.equal(timers.size, 1, 'only the latest search should be scheduled')
+    const [run] = timers
+    timers.clear()
+    run()
+    return requests.at(-1)
+  }
+  const hit = (sessionId, snippet) => ({ sessionId, title: '过期标题', matches: [{ snippet }] })
+  const rows = () => find(results(), RowGroup)?.props.children.flat().filter(node => node?.type === SearchRow) ?? []
+  const ids = () => rows().map(node => node.props.row.session.id)
+  const summary = () => find(results(), 'Text').props.children.join('')
+`
+
+test('debounced message search merges only current tasks, with project filters, snippets and a truncation notice', () => {
+  phoneScreen(bodySearchSetup + `
+    dashboard.snapshot.sessions = [
+      session('1'), { ...session('2', root + '/笔记'), title: '验收清单' }, session('3', root + '/验收'),
+    ]
+    openSearch()
+    query('验')
+    query(' 验收 ')
+    assert.deepEqual(ids(), ['2', '3'])
+    assert.equal(requests.length, 0)
+    const request = send()
+    assert.equal(request.path, '/api/search/sessions')
+    assert.deepEqual(request.body, { query: '验收', matchesPerSession: 1 })
+    request.resolve({
+      results: [hit('2', '讨论结束之后决定周五验收'), hit('other', '其他设备的验收'), hit('1', '明天验收'), hit('1', '明天验收')],
+      truncated: true,
+    })
+    await tick()
+    assert.deepEqual(ids(), ['1', '2', '3'])
+    assert.match(summary(), /找到 3 个任务.*部分/)
+    const first = render(rows()[0])
+    assert.equal(find(first.props.subtitle, Highlight).props.text, '明天验收')
+    assert.match(label(render(first)), /任务1.*默认项目.*明天验收/)
+    const second = render(rows()[1])
+    assert.match(find(second.props.subtitle, Highlight).props.text, /….*周五验收/)
+    assert.match(second.props.accessibilityLabel, /验收清单.*讨论结束之后决定周五验收/)
+    press(first)
+    assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { id: '1', host: '@phone' } })
+    press(render(chip(results(), '默认项目')))
+    assert.deepEqual(ids(), ['1'])
+    assert.equal(timers.size, 0)
+    dashboard.snapshot = { ...dashboard.snapshot, sessions: dashboard.snapshot.sessions.slice(1) }
+    assert.deepEqual(ids(), [])
+    assert.match(find(results(), 'EmptyState').props.detail, /部分/)
+    search.dispose()
+    home.dispose()
+  `)
+})
+
+test('changed queries and connections discard late replies, and older computers keep local results', () => {
+  phoneScreen(bodySearchSetup + `
+    client.host = { id: 'desktop', name: '书房电脑', auth: 'remote' }
+    dashboard.snapshot = { hostId: 'desktop', sessions: [session('1', '/笔记'), session('2', '/其他')], activity: [] }
+    openSearch()
+    query('旧词')
+    const stale = send()
+    query('笔记')
+    assert.ok(stale.signal.aborted)
+    const current = send()
+    current.resolve({ results: [hit('2', '记得写笔记')], truncated: false })
+    await tick()
+    assert.deepEqual(ids(), ['1', '2'])
+    stale.resolve({ results: [], truncated: true })
+    await tick()
+    assert.deepEqual(ids(), ['1', '2'])
+    assert.doesNotMatch(summary(), /部分/)
+    query('')
+    query('笔记')
+    assert.deepEqual(ids(), ['1'], 'retyping the query must not reuse old snippets')
+    const previous = send()
+    client = { ...client }
+    assert.deepEqual(ids(), ['1'])
+    assert.ok(previous.signal.aborted)
+    send().reject(new Error('404 Not Found'))
+    previous.resolve({ results: [hit('2', '之前的笔记')], truncated: true })
+    await tick()
+    assert.deepEqual(ids(), ['1'])
+    assert.match(summary(), /标题.*项目/)
+    query('任务2')
+    const cleared = send()
+    query('  ')
+    assert.ok(cleared.signal.aborted)
+    assert.equal(timers.size, 0)
+    cleared.reject(new Error('offline'))
+    await tick()
+    assert.deepEqual(ids(), ['1', '2'])
+    assert.doesNotMatch(summary(), /正文/)
+    query('任务1')
+    const last = send()
+    search.dispose()
+    assert.ok(last.signal.aborted)
     home.dispose()
   `)
 })

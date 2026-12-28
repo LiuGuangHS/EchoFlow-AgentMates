@@ -3,7 +3,7 @@ import { phoneScreen } from '../test/phoneScreen'
 
 test('home shows visible checkouts once, opens revision-bound PR checks and drops old host results', () => {
   phoneScreen(`
-    mock.module('react-native', () => ({ View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl' }))
+    mock.module('react-native', () => ({ BackHandler: AppState, View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl' }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     mock.module('./src/ui/kit', () => ({
       Button: 'Button', Group: 'Group', ListRow: 'ListRow', ScreenView: 'ScreenView', EmptyState: 'EmptyState', InlineError: 'InlineError', Loading: 'Loading', useColors: () => ({}),
@@ -12,6 +12,7 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     stub('./src/ui/Logo', 'Logo')
     stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
+    stub('./src/ui/home/ArchivedSessions', 'ArchivedSessions')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
     stub('./src/ui/home/Welcome', 'Welcome')
     stub('./src/ui/home/LightRows', 'RecentRow', 'SectionTitle', 'ProjectHeader', 'ProjectSessionRow',

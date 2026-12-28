@@ -61,14 +61,14 @@ function runChat(scenario: string, platform = 'ios') {
         dispose() {}
       },
     }))
-    let dashboardReads = 0
+    let dashboardReads = 0, backs = 0
     const refresh = () => { dashboardReads++ }
     mock.module(${JSON.stringify(import.meta.resolve('../../state/DashboardContext'))}, () => ({ useDashboard: () => ({ snapshot: null, refresh, holdActivityScope: () => () => {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/useComputerUse'))}, () => ({ useComputerUse: () => ({ enabled: true }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/sessionActivity'))}, () => ({ teamMembersAllStopped: () => false, useSessionActivity: () => ({ runningCount: 0 }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => ({
       ...Object.fromEntries(['ActionMenu', 'Button', 'Callout', 'Card', 'CodeBlock', 'DiffView', 'FloatingButton', 'InlineError', 'Mono', 'NavBar', 'ScreenView', 'Spinner', 'Toast', 'Sheet', 'TextButton', 'Icon'].map(name => [name, name])),
-      goBack() {}, useColors: () => ({}),
+      goBack() { backs++ }, useColors: () => ({}),
     }))
     mock.module(${JSON.stringify(import.meta.resolve('../Text'))}, () => ({ Text: 'Text' }))
     mock.module(${JSON.stringify(import.meta.resolve('../theme'))}, () => ({ errorText: String }))
@@ -772,6 +772,98 @@ test('session references stay separate from prompts through enqueue and withdraw
     running = false
     assert.equal(composer().onSend(), true)
     assert.deepEqual(sends.at(-1), queued.items[0].message)
+  `)
+})
+
+const archiveChat = `
+  const writes = []
+  client = {
+    host, async get() { return { id: route.id } },
+    request(path, options) {
+      return new Promise((resolve, reject) => writes.push({ path, ...options, resolve, reject }))
+    },
+  }
+  await enterChat()
+  const focus = () => {
+    const releases = focuses.map(start => start())
+    return () => releases.forEach(release => release?.())
+  }
+  const blur = focus()
+  const archive = () => {
+    find(view('NavBar').right, 'FloatingButton').props.onPress()
+    const menu = view('ActionMenu')
+    const item = menu.items.find(item => item.key === 'archive')
+    assert.ok(item, 'the session menu offers archive')
+    menu.onClose()
+    return item
+  }
+`
+
+test('archiving a phone chat waits for one matching receipt, refreshes and returns with the draft intact', () => {
+  runChat(`host.id = route.host = '@phone'` + archiveChat + `
+    composer().onDraft('留给下次')
+    running = true
+    assert.equal(archive().disabled, true)
+    running = false
+    const action = archive()
+    assert.ok(!action.disabled)
+    action.onPress()
+    action.onPress()
+    const menuWhileSaving = find(view('NavBar').right, 'FloatingButton')
+    assert.equal(archive().disabled, true)
+    assert.equal(writes.length, 1)
+    assert.equal(writes[0].method, 'PATCH')
+    assert.equal(writes[0].path, '/api/sessions/computer-lifecycle/archive')
+    assert.deepEqual(writes[0].body, { archived: true })
+    assert.deepEqual([dashboardReads, backs], [0, 0])
+    writes[0].resolve({ success: true, archived: true })
+    await Bun.sleep(0)
+    assert.deepEqual([dashboardReads, backs], [1, 1])
+    action.onPress()
+    assert.equal(writes.length, 1, 'the completed action stays consumed during navigation')
+    assert.equal(menuWhileSaving.props.disabled, true)
+    blur()
+    assert.equal(drafts.get(host.id + ':' + route.id), '留给下次')
+    assert.deepEqual(sends, [])
+  `)
+})
+
+test('old, mismatched and active-session replies keep chat open and allow an explicit retry', () => {
+  runChat(archiveChat + `
+    for (const response of [{ ok: true }, { success: true, archived: false }, new ApiError('wait', 409, 'SESSION_ACTIVE')]) {
+      const action = archive()
+      assert.ok(!action.disabled)
+      action.onPress()
+      const write = writes.at(-1)
+      if (response instanceof Error) write.reject(response)
+      else write.resolve(response)
+      await Bun.sleep(0)
+      assert.match(JSON.stringify(composer().above), /归档/)
+      assert.deepEqual([dashboardReads, backs], [0, 0])
+    }
+    assert.equal(writes.length, 3)
+    blur()
+  `)
+})
+
+test('a disconnected or replaced chat discards old archive clicks and late replies', () => {
+  runChat(archiveChat + `
+    const stale = archive()
+    stale.onPress()
+    channel.options.onConnection('reconnecting')
+    assert.equal(archive().disabled, true)
+    blur()
+    client = { ...client, host: { ...host, url: 'http://127.0.0.1:3458' } }
+    await enterChat()
+    const leave = focus()
+    stale.onPress()
+    assert.equal(writes.length, 1)
+    assert.ok(writes[0].signal.aborted)
+    writes[0].resolve({ success: true, archived: true })
+    await Bun.sleep(0)
+    assert.deepEqual([dashboardReads, backs], [0, 0])
+    assert.ok(!archive().disabled)
+    leave()
   `)
 })
 

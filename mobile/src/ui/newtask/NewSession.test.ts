@@ -37,6 +37,7 @@ const fixture = `
     useConnection: () => ({ host, client }), useApp: () => ({ ready: true, registry: {}, drafts, phoneProject: host.id === '@phone' ? '/private/project' : undefined }),
   }))
   mock.module('react-native', () => ({
+    BackHandler: AppState,
     Platform: { OS: 'android' }, FlatList: 'FlatList', RefreshControl: 'RefreshControl', useWindowDimensions: () => ({ height: 800 }),
     Pressable: 'Pressable', View: 'View', ScrollView: 'ScrollView', Alert: { alert: (...args) => alerts.push(args) },
     Image: 'Image', TextInput: 'TextInput', Keyboard: { addListener: () => ({ remove() {} }) },
@@ -190,6 +191,7 @@ test.each(['created', 'rejected', 'reconnected'])('home search cannot interrupt 
     mock.module('./src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
     stub('./src/ui/Logo', 'Logo')
     stub('./src/ui/home/Welcome', 'Welcome')
+    stub('./src/ui/home/ArchivedSessions', 'ArchivedSessions')
     stub('./src/ui/chat/ChatDetails', 'GitSheet')
     const { HomeSearch } = require('./src/ui/home/HomeSearch')
     const { FloatButton } = require('./src/ui/home/LightRows')
@@ -247,6 +249,17 @@ test.each(['created', 'rejected', 'reconnected'])('home search cannot interrupt 
     }
     assert.equal(find(home.render(), HomeSearch), undefined)
     assert.ok(!search().disabled)
+    search().onPress()
+    const { ArchivedSessions } = require('./src/ui/home/ArchivedSessions')
+    find(home.render(), HomeSearch).props.onArchived()
+    find(home.render(), ArchivedSessions).props.onBack()
+    find(home.render(), HomeSearch).props.onArchived()
+    assert.ok(find(home.render(), ArchivedSessions))
+    assert.equal(listeners.get('hardwareBackPress')(), true)
+    assert.ok(find(home.render(), HomeSearch))
+    assert.equal(listeners.get('hardwareBackPress')(), true)
+    assert.ok(find(home.render(), NewTask))
+    assert.equal(listeners.has('hardwareBackPress'), false)
     search().onPress()
     find(home.render(), HomeSearch).props.onCancel()
     assert.ok(find(home.render(), NewTask))

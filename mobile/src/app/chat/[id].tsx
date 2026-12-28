@@ -14,6 +14,7 @@ import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
 import { createChatState, type ChatState } from '../../core/chat'
 import { ChatRecovery } from '../../core/chatRecovery'
+import { setSessionArchived } from '../../core/sessionArchive'
 import { ApiError, type ApiClient } from '../../core/client'
 import {
   buildComposerMessage,
@@ -1083,6 +1084,45 @@ function ChatSession({
     }
     return false
   }
+  const [archiveTarget, setArchiveTarget] = useState<{ client: ApiClient; signal: AbortSignal }>()
+  const archiving = useRef(false)
+  useFocusEffect(useCallback(() => {
+    if (!client || !ready) return
+    const controller = new AbortController()
+    setArchiveTarget({ client, signal: controller.signal })
+    return () => {
+      controller.abort()
+      setPanel(current => current === 'menu' ? null : current)
+      if (archiving.current) {
+        archiving.current = false
+        setWorking(false)
+      }
+    }
+  }, [client, ready]))
+  const archiveDisabled = !ready || !client || client.host.id !== hostId || archiveTarget?.client !== client ||
+    session?.id !== id || busy || teamWorking || backgroundCount > 0 || working || !!menuBusy ||
+    state.configPending || queue.length > 0
+  async function archive() {
+    if (archiveDisabled || !archiveTarget || archiveTarget.signal.aborted || archiving.current ||
+        draftOwner.aborted || connectionRef.current !== 'ready') return
+    const { signal } = archiveTarget
+    archiving.current = true
+    setWorking(true)
+    setError('')
+    try {
+      await setSessionArchived(archiveTarget.client, id, true, signal)
+    } catch (e) {
+      if (signal.aborted) return
+      archiving.current = false
+      setWorking(false)
+      if (!draftOwner.aborted) setError(errorText(e))
+      return
+    }
+    // 成功后保持锁定到失焦，避免返回动画期间再次提交。
+    if (signal.aborted || draftOwner.aborted || connectionRef.current !== 'ready') return
+    refreshDashboard()
+    goBack()
+  }
   async function rename() {
     const nextTitle = titleDraft.trim()
     if (!client || !nextTitle || working) return
@@ -1544,6 +1584,13 @@ function ChatSession({
     },
     { key: 'sync', label: '重新同步', icon: 'refresh-cw', onPress: reconnect },
     {
+      key: 'archive',
+      label: '归档',
+      icon: 'arrow-down',
+      disabled: archiveDisabled,
+      onPress: () => void archive(),
+    },
+    {
       key: 'delete',
       label: '删除会话…',
       icon: 'trash',
@@ -1665,8 +1712,11 @@ function ChatSession({
               icon="more"
               label="会话操作"
               active={panel === 'menu'}
+              disabled={working}
               onPress={() => openPanel('menu')}
-            />
+            >
+              {working ? <Spinner /> : null}
+            </FloatingButton>
           </View>
         }
       />

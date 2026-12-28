@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react'
-import { Pressable, RefreshControl, ScrollView, View } from 'react-native'
-import { router } from 'expo-router'
+import { useCallback, useMemo, useState } from 'react'
+import { BackHandler, Pressable, RefreshControl, ScrollView, View } from 'react-native'
+import { router, useFocusEffect } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../Text'
 import { useApp, useConnection } from '../../state/AppContext'
@@ -22,6 +22,7 @@ import {
 } from './homeList'
 import { NewTask } from '../newtask/NewTask'
 import { HomeSearch } from './HomeSearch'
+import { ArchivedSessions } from './ArchivedSessions'
 import { ComputerCard } from './ComputerCard'
 import { useHostCardInfo } from './useHostCardInfo'
 import { phoneId } from '../../core/localRuntime'
@@ -54,8 +55,16 @@ export function Dashboard() {
   const local = host?.id === phoneId
   const phoneRoot = local ? phoneProject : undefined
   const snapshot = latest?.hostId === host?.id ? latest : null
-  const [mode, setMode] = useState<'home' | 'search' | { posting: typeof host }>('home')
-  const searching = mode === 'search'
+  const [mode, setMode] = useState<'home' | 'search' | 'archived' | { posting: typeof host }>('home')
+  const searching = mode === 'search' || mode === 'archived'
+  useFocusEffect(useCallback(() => {
+    if (!searching) return
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      setMode(mode === 'archived' ? 'search' : 'home')
+      return true
+    })
+    return () => subscription.remove()
+  }, [mode, searching]))
   const posting = typeof mode === 'object' && mode.posting === host
   // 同一次 create 持有同一个回调。重连前的迟到回执只能结束自己的提交。
   const submission = { posting: host }
@@ -133,7 +142,14 @@ export function Dashboard() {
   const canStart = canStartTask(link)
   const firstTask = local && (posting || (snapshot && !all.length && canStart && !phoneError))
 
-  if (searching && host)
+  if (mode === 'archived' && host)
+    return (
+      <ScreenView>
+        <ArchivedSessions phoneProject={phoneRoot} onBack={() => setMode('search')} />
+      </ScreenView>
+    )
+
+  if (mode === 'search' && host)
     return (
       <ScreenView>
         <HomeSearch
@@ -141,6 +157,7 @@ export function Dashboard() {
           projects={projects}
           phoneProject={phoneRoot}
           initialProject={null}
+          onArchived={() => setMode('archived')}
           onCancel={() => setMode('home')}
           onOpen={(row) => open(row)}
         />
