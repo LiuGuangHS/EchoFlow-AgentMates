@@ -1,5 +1,6 @@
-import type { z } from 'zod/v4'
-import type * as schemas from './controlSchemas.js'
+import { z } from 'zod/v4'
+import { lazySchema } from '../../utils/lazySchema.js'
+import * as schemas from './controlSchemas.js'
 
 type FromSchema<T extends () => z.ZodType> = z.infer<ReturnType<T>>
 
@@ -17,37 +18,21 @@ export type SDKControlInitializeResponse = FromSchema<typeof schemas.SDKControlI
 export type SDKControlMcpSetServersResponse = FromSchema<typeof schemas.SDKControlMcpSetServersResponseSchema>
 export type SDKControlReloadPluginsResponse = FromSchema<typeof schemas.SDKControlReloadPluginsResponseSchema>
 
-// @generated stub from scan-missing-imports
-// 该文件自动生成，对应 ant-internal 的 feature() gated 模块。
-// 所有外部 build 的代码路径在 DCE 后都不会真的执行这里的代码，这只是
-// bun build resolver 的占位符。
-const __target = function noop() {}
-const __handler: ProxyHandler<typeof __target> = {
-  get(_t, prop) {
-    if (prop === '__esModule') return true
-    if (prop === 'default') return new Proxy(__target, __handler)
-    if (prop === Symbol.toPrimitive) return () => undefined
-    if (prop === Symbol.iterator) return function* () {}
-    if (prop === Symbol.asyncIterator) return async function* () {}
-    if (prop === 'then') return undefined
-    return new Proxy(__target, __handler)
-  },
-  apply() {
-    return new Proxy(__target, __handler)
-  },
-  construct() {
-    return new Proxy(__target, __handler)
-  },
+// The bridge needs a request ID even for newer commands so it can reply
+// with an explicit unsupported-command error. Keep the original wire payload.
+const requestEnvelope = lazySchema(() => {
+  const request = schemas.SDKControlRequestInnerSchema()
+  const known = new Set<string>(request.options.map(option => option.shape.subtype.value))
+  const future = z.object({ subtype: z.string().regex(/\S/).refine(name => !known.has(name)) })
+  return schemas.SDKControlRequestSchema().extend({ request: request.or(future) })
+})
+
+export function isSDKControlRequest(value: unknown): value is SDKControlRequest {
+  return typeof value === 'object' && value !== null && 'type' in value &&
+    value.type === 'control_request' && requestEnvelope().safeParse(value).success
 }
-const stub = new Proxy(__target, __handler)
-export default stub
-export const __stubMissing = true
-// 兼容常见的命名导出 —— 没列在这里的也会通过 default Proxy 兜底
-export const createCachedMCState = stub
-export const isCachedMicrocompactEnabled = stub
-export const isModelSupportedForCacheEditing = stub
-export const getCachedMCConfig = stub
-export const markToolsSentToAPI = stub
-export const resetCachedMCState = stub
-export const checkProtectedNamespace = stub
-export const getCoordinatorUserContext = stub
+
+export function isSDKControlResponse(value: unknown): value is SDKControlResponse {
+  return typeof value === 'object' && value !== null && 'type' in value &&
+    value.type === 'control_response' && schemas.SDKControlResponseSchema().safeParse(value).success
+}

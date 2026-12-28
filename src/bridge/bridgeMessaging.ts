@@ -12,14 +12,16 @@
 
 import { randomUUID } from 'crypto'
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
-import type {
-  SDKControlRequest,
-  SDKControlResponse,
+import {
+  isSDKControlRequest,
+  isSDKControlResponse,
+  type SDKControlRequest,
+  type SDKControlResponse,
 } from '../entrypoints/sdk/controlTypes.js'
 import type { SDKResultSuccess } from '../entrypoints/sdk/coreTypes.js'
 import { installDesktopApprovalToken } from '../utils/computerUse/desktopApprovalAuth.js'
 import { logEvent } from '../services/analytics/index.js'
-import { EMPTY_USAGE } from '../services/api/emptyUsage.js'
+import { normalizeUsage } from '../services/api/emptyUsage.js'
 import type { Message } from '../types/message.js'
 import { normalizeControlMessageKeys } from '../utils/controlMessageCompat.js'
 import { logForDebugging } from '../utils/debug.js'
@@ -43,32 +45,7 @@ export function isSDKMessage(value: unknown): value is SDKMessage {
   )
 }
 
-/** Type predicate for control_response messages from the server. */
-export function isSDKControlResponse(
-  value: unknown,
-): value is SDKControlResponse {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'type' in value &&
-    value.type === 'control_response' &&
-    'response' in value
-  )
-}
-
-/** Type predicate for control_request messages from the server. */
-export function isSDKControlRequest(
-  value: unknown,
-): value is SDKControlRequest {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'type' in value &&
-    value.type === 'control_request' &&
-    'request_id' in value &&
-    'request' in value
-  )
-}
+export { isSDKControlRequest, isSDKControlResponse }
 
 /**
  * True for message types that should be forwarded to the bridge transport.
@@ -435,7 +412,7 @@ export function makeResultMessage(sessionId: string): SDKResultSuccess {
     result: '',
     stop_reason: null,
     total_cost_usd: 0,
-    usage: { ...EMPTY_USAGE },
+    usage: normalizeUsage(undefined),
     modelUsage: {},
     permission_denials: [],
     session_id: sessionId,

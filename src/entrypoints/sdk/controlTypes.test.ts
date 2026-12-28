@@ -1,4 +1,5 @@
 import { expect, expectTypeOf, test } from 'bun:test'
+import { BoundedUUIDSet, handleIngressMessage } from '../../bridge/bridgeMessaging.js'
 import { normalizeControlMessageKeys } from '../../utils/controlMessageCompat.js'
 import { StdinMessageSchema, StdoutMessageSchema } from './controlSchemas.js'
 import type {
@@ -30,6 +31,33 @@ const cancel: SDKControlCancelRequest = {
   type: 'control_cancel_request',
   request_id: 'a',
 }
+
+test('the bridge ignores incomplete controls and still routes legacy and future peers', () => {
+  const requests: SDKControlRequest[] = []
+  const responses: SDKControlResponse[] = []
+  const sent = new BoundedUUIDSet(4)
+  const received = new BoundedUUIDSet(4)
+  const deliver = (frame: unknown) => handleIngressMessage(
+    JSON.stringify(frame), sent, received, undefined,
+    frame => responses.push(frame), frame => requests.push(frame),
+  )
+  deliver({ ...request, request: {} })
+  deliver({ ...request, request_id: '   ' })
+  deliver({ ...request, request: { subtype: 'set_model', model: 1 } })
+  deliver({ ...request, request: { subtype: 'can_use_tool' } })
+  deliver({ ...response, response: { subtype: 'success' } })
+  deliver({ ...response, response: null })
+  expect(requests).toHaveLength(0)
+  expect(responses).toHaveLength(0)
+  const future = { ...request, request: { subtype: 'future_command' } }
+  deliver(future)
+  deliver({ type: 'control_request', requestId: 'a', request: permission })
+  deliver({ type: 'control_response', response: { requestId: 'a', subtype: 'success' } })
+  expect(requests).toHaveLength(2)
+  expect(requests[0]).toMatchObject(future)
+  expect(requests[1]).toEqual(request)
+  expect(responses).toEqual([{ type: 'control_response', response: { request_id: 'a', subtype: 'success' } }])
+})
 
 test('draft optimization accepts up to 64,000 characters', () => {
   const schema = StdinMessageSchema()
@@ -106,6 +134,17 @@ test('control payloads remain mandatory, including pending approvals in an error
   expectTypeOf<typeof missing>().not.toExtend<StdinMessage>()
   expectTypeOf<{ type: 'control_response' }>().not.toExtend<SDKControlResponse>()
   expectTypeOf<SDKControlCancelRequest>().not.toExtend<StdinMessage>()
+})
+
+test('each control message needs a request ID independent of the transport ID', () => {
+  const schema = StdoutMessageSchema()
+  for (const request_id of ['', '  ']) {
+    expect(schema.safeParse({ ...request, request_id, uuid: 'delivery' }).success).toBe(false)
+    expect(schema.safeParse({ ...cancel, request_id, uuid: 'delivery' }).success).toBe(false)
+    for (const payload of [response.response, { subtype: 'error', error: 'failed' }]) {
+      expect(schema.safeParse({ ...response, response: { ...payload, request_id } }).success).toBe(false)
+    }
+  }
 })
 
 test('stdout rejects input-only frames, missing fields and malformed replay IDs', () => {

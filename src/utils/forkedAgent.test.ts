@@ -134,6 +134,14 @@ describe('runForkedAgent usage', () => {
     }
   }
 
+  test('empty forks own separate usage counters', async () => {
+    const first = await replay()
+    const second = await replay()
+    expect(first.totalUsage.server_tool_use).not.toBe(second.totalUsage.server_tool_use)
+    expect(first.totalUsage.cache_creation).not.toBe(second.totalUsage.cache_creation)
+    expect(first.totalUsage.iterations).not.toBe(second.totalUsage.iterations)
+  })
+
   test('merges cumulative deltas with initial cache and tool usage exactly once', async () => {
     const initial = {
       input_tokens: 7,

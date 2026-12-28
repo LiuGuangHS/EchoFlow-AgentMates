@@ -712,6 +712,7 @@ export const SDKControlRequestInnerSchema = lazySchema(() =>
 // Replayed controls carry a transport ID separate from request_id. Older
 // peers omit it or use an opaque string instead of a canonical UUID.
 const controlUuid = lazySchema(() => UUIDPlaceholder().regex(/\S/).optional())
+const controlRequestId = lazySchema(() => z.string().regex(/\S/))
 
 // Without strictNullChecks Zod infers union-valued object fields as optional.
 // Keep the same validator and its exact input/output, including required payloads.
@@ -723,7 +724,7 @@ export const SDKControlRequestSchema = lazySchema(() =>
   z.object({
     type: z.literal('control_request'),
     uuid: controlUuid(),
-    request_id: z.string(),
+    request_id: controlRequestId(),
     request: requiredPayload(SDKControlRequestInnerSchema()),
   }),
 )
@@ -731,7 +732,7 @@ export const SDKControlRequestSchema = lazySchema(() =>
 export const ControlResponseSchema = lazySchema(() =>
   z.object({
     subtype: z.literal('success'),
-    request_id: z.string(),
+    request_id: controlRequestId(),
     response: z.record(z.string(), z.unknown()).optional(),
   }),
 )
@@ -739,7 +740,7 @@ export const ControlResponseSchema = lazySchema(() =>
 export const ControlErrorResponseSchema = lazySchema(() =>
   z.object({
     subtype: z.literal('error'),
-    request_id: z.string(),
+    request_id: controlRequestId(),
     error: z.string(),
     pending_permission_requests: z
       .array(z.lazy(() => SDKControlRequestSchema()))
@@ -762,7 +763,7 @@ export const SDKControlCancelRequestSchema = lazySchema(() =>
     .object({
       type: z.literal('control_cancel_request'),
       uuid: controlUuid(),
-      request_id: z.string(),
+      request_id: controlRequestId(),
     })
     .describe('Cancels a currently open control request.'),
 )

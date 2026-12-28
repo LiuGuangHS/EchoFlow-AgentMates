@@ -1,8 +1,20 @@
 import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { expect, expectTypeOf, test } from 'bun:test'
+import { makeResultMessage } from '../../bridge/bridgeMessaging.js'
 import { accumulateUsage, updateUsage } from '../../services/api/claude.js'
 import { EMPTY_USAGE, normalizeUsage } from '../../services/api/emptyUsage.js'
 import type { NonNullableUsage } from '../agentSdkTypes.js'
+
+test('independent results and missing provider usage own their mutable counters', () => {
+  const first = makeResultMessage('first').usage
+  const second = makeResultMessage('second').usage
+  for (const usage of [second, EMPTY_USAGE, normalizeUsage(null)]) {
+    expect(first.server_tool_use).not.toBe(usage.server_tool_use)
+    expect(first.cache_creation).not.toBe(usage.cache_creation)
+    expect(first.iterations).not.toBe(usage.iterations)
+  }
+  expect(normalizeUsage(null).iterations).not.toBe(EMPTY_USAGE.iterations)
+})
 
 test('SDK usage defaults missing counters without inventing provider details', () => {
   const usage: NonNullableUsage = normalizeUsage(null)

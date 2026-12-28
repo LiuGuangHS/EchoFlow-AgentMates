@@ -523,7 +523,7 @@ export async function runForkedAgent({
 }: ForkedAgentParams): Promise<ForkedAgentResult> {
   const startTime = Date.now()
   const outputMessages: Message[] = []
-  let totalUsage: NonNullableUsage = { ...EMPTY_USAGE }
+  let totalUsage = normalizeUsage(undefined)
 
   // query.ts starts each turn with stream_request_start. A fallback or
   // retry starts a separate request within that turn. Raw message frames
