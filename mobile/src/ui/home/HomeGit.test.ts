@@ -6,6 +6,7 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     const opened = [], copied = []
     mock.module('expo-clipboard', () => ({ async setStringAsync(text) { copied.push(text); return true } }))
     mock.module('react-native', () => ({
+      BackHandler: AppState,
       View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl',
       Platform: { OS: 'android' }, Linking: { async openURL(url) { opened.push(url) } },
     }))
@@ -17,6 +18,7 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     stub('./src/ui/Logo', 'Logo')
     stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
+    stub('./src/ui/home/ArchivedSessions', 'ArchivedSessions')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
     stub('./src/ui/home/Welcome', 'Welcome')
     stub('./src/ui/home/LightRows', 'RecentRow', 'SectionTitle', 'ProjectHeader', 'ProjectSessionRow',

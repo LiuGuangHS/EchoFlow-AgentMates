@@ -68,7 +68,8 @@ Local projects, model settings, and sessions live in private app storage. Export
 
 | Action | Where to go |
 | --- | --- |
-| Resume a session | Once you have tasks, the home screen shows **最近** (Recent) and **项目** (Projects). Tap a task to resume it or use the magnifying glass in the top bar to search for a task or project. |
+| Find a session | Tap a task under **最近** (Recent) or **项目** (Projects) to resume it. Tap the magnifying glass and enter a title, project name, or phrase from a conversation. Search covers unarchived sessions on the selected device. Title and project filters still work on older computers that lack message search. |
+| Archive and restore | After a task finishes, tap **… → 归档** (Archive session) to keep the conversation and project files. To bring it back, tap the magnifying glass on the home screen, clear the search field, select **已归档** (Archived), and tap **恢复** (Restore) next to the session. |
 | Start a task | Tap **想在本机做什么** (This phone) or **想让电脑做什么** (Computer) at the bottom of the home screen. To use a specific project, tap the new task button on its row. |
 | Browse phone files | Under **项目** (Projects), tap a folder to open files or a project name with an arrow to expand its sessions. You can also open **… → 文件** (Files) in a chat. Select **更改** (Changes) in the chat menu to review files and diffs. |
 | Save a copy | In a local file preview, tap **另存为** (Save as), select an Android folder and grant write access. Duplicate names get a numeric suffix. You can also share the file with another app. Each export supports up to 20 MiB. |

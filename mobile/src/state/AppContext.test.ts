@@ -49,7 +49,7 @@ function runCase(body: string, platform: 'ios' | 'android' = 'ios', setup = '') 
     const AppState = { currentState: 'active', addEventListener: (_name, listener) => { listeners.add(listener); return { remove: () => listeners.delete(listener) } } }
     const emit = state => { AppState.currentState = state; [...listeners].forEach(listener => listener(state)) }
     mock.module('react-native', () => ({
-      Platform: { OS: ${JSON.stringify(platform)} }, AppState,
+      Platform: { OS: ${JSON.stringify(platform)} }, AppState, BackHandler: AppState,
       View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl',
     }))
     let updates = 0
@@ -405,13 +405,14 @@ test('a saved pairing survives failed device selection, restart and retry withou
     assert.equal(metadata.get('agentmates.hosts'), expectedMetadata)
     assert.equal(await context.value.credential(hostA.id), 'native_paired')
     const navigation = []
-    mock.module('expo-router', () => ({ router: { push: path => navigation.push(path) } }))
+    mock.module('expo-router', () => ({ router: { push: path => navigation.push(path) }, useFocusEffect: fn => fn() }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     const stub = (path, ...names) => mock.module('../src/ui/' + path, () => Object.fromEntries(names.map(name => [name, name])))
     stub('Logo', 'Logo')
     stub('Text', 'Text')
     stub('newtask/NewTask', 'NewTask')
     stub('home/HomeSearch', 'HomeSearch')
+    stub('home/ArchivedSessions', 'ArchivedSessions')
     stub('home/ComputerCard', 'ComputerCard')
     stub('home/Welcome', 'Welcome')
     stub('home/LightRows', 'FilterPills', 'FloatingComposer', 'MoreSessions', 'OfflineRow',

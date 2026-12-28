@@ -5,9 +5,11 @@ import { type } from '../palette'
 import { KeyboardViewport } from '../KeyboardViewport'
 import { EmptyState, SearchField, TextButton, useColors } from '../kit'
 import type { DashboardRow } from '../../core/dashboard'
+import { useConnection } from '../../state/AppContext'
 import { inProject, matchesQuery, type Project } from './homeModel'
 import { RowGroup } from './parts'
 import { MoreRow, SearchRow } from './SessionRows'
+import { useSessionSearch } from './useSessionSearch'
 
 const page = 30
 
@@ -18,6 +20,7 @@ export function HomeSearch({
   phoneProject,
   initialProject,
   onCancel,
+  onArchived,
   onOpen,
 }: {
   rows: DashboardRow[]
@@ -25,18 +28,30 @@ export function HomeSearch({
   phoneProject?: string
   initialProject: string | null
   onCancel(): void
+  onArchived(): void
   onOpen(row: DashboardRow): void
 }) {
   const colors = useColors()
+  const { client } = useConnection()
   const [query, setQuery] = useState('')
   const [project, setProject] = useState<string | null>(initialProject)
   const [shown, setShown] = useState(page)
+  const needle = query.trim()
+  const { snippets, truncated, pending } = useSessionSearch(client, needle)
   const results = useMemo(
-    () => rows.filter((row) => inProject(row, project, phoneProject) && matchesQuery(row, query, phoneProject)),
-    [rows, project, query, phoneProject]
+    () => rows.filter((row) =>
+      inProject(row, project, phoneProject) &&
+      (matchesQuery(row, needle, phoneProject) || snippets?.has(row.session.id))
+    ),
+    [rows, project, needle, phoneProject, snippets]
   )
   const scope = projects.find((item) => item.key === project)?.name
   const visible = results.slice(0, shown)
+  const emptyDetail = scope ? `${scope} 里没有匹配的任务，换个关键词或看看全部项目。` : '换个关键词试试。'
+  let notice = ''
+  if (pending) notice = '正在搜索正文…'
+  else if (needle && !snippets) notice = '正文搜索暂不可用，仅按标题和项目筛选。'
+  else if (truncated) notice = '仅显示部分正文结果，试试更具体的关键词。'
   return (
     <KeyboardViewport style={{ flex: 1 }}>
       <View style={{ flex: 1 }}>
@@ -56,7 +71,7 @@ export function HomeSearch({
                 setQuery(value)
                 setShown(page)
               }}
-              placeholder="搜索任务或项目"
+              placeholder="搜索任务、项目或正文"
               autoFocus
             />
           </View>
@@ -78,6 +93,7 @@ export function HomeSearch({
               setShown(page)
             }}
           />
+          {!needle ? <FilterChip label="已归档" onPress={onArchived} /> : null}
           {projects.map((item) => (
             <FilterChip
               key={item.key}
@@ -103,6 +119,7 @@ export function HomeSearch({
                 style={{ paddingVertical: 8, paddingHorizontal: 4, ...type.meta, color: colors.ink3 }}
               >
                 在{scope ? ` ${scope} ` : '全部项目'}中找到 {results.length} 个任务
+                {notice && ` · ${notice}`}
               </Text>
               <RowGroup>
                 {visible.map((row) => (
@@ -110,7 +127,8 @@ export function HomeSearch({
                     key={row.session.id}
                     row={row}
                     phoneProject={phoneProject}
-                    query={query}
+                    query={needle}
+                    snippet={snippets?.get(row.session.id)}
                     onPress={() => onOpen(row)}
                   />
                 ))}
@@ -125,10 +143,8 @@ export function HomeSearch({
           ) : (
             <EmptyState
               icon="search"
-              title="没有找到任务"
-              detail={
-                scope ? `${scope} 里没有匹配的任务，换个关键词或看看全部项目。` : '换个标题或项目名称试试。'
-              }
+              title={pending ? notice : '没有找到任务'}
+              detail={pending ? undefined : notice || emptyDetail}
             />
           )}
         </ScrollView>
@@ -144,7 +160,7 @@ function FilterChip({
   onPress,
 }: {
   label: string
-  selected: boolean
+  selected?: boolean
   onPress(): void
 }) {
   const colors = useColors()
