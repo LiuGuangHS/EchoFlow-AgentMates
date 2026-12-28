@@ -46,11 +46,11 @@ Use `nightly-quality.yml` for manual full sweeps; the former `push-quality.yml` 
 
 ## AI Coding Agent Fix Loop
 
-Follow the [root rules](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md) for daily diagnosis, coordination, and authorization. This is the single change-to-delivery workflow. Compare expected behavior, actual outcomes, and logs along real call chains; separate observations, hypotheses, and unknowns rather than inferring defects from names. Preserve validation and error handling; redesign only when the existing contract cannot meet the goal.
+Use the delivery scope defined in the [root rules](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md). Verify ordinary fixes locally. A commit ends locally. A push includes checking the remote SHA. An authorized merge includes following the PR, CI and merge outcome. Publication requires separate authorization.
 
 ### PR Workflow
 
-1. Check that existing explicit authorization covers each intended branch, commit, push, PR, or merge operation. Do not ask again within the same scope; obtain authorization for uncovered operations. When authorized, use a normal product branch such as `fix/session-reconnect`.
+1. For a requested PR, confirm the target branch and the existing authorization. Use an authorized product branch such as `fix/session-reconnect` when needed.
 2. Name the surface (`desktop`, `mobile`, `server`, `adapter`, `native`, `docs`, `provider/runtime`, `agent-loop`, or `release`), add regressions under the [Feature Quality Contract](#feature-quality-contract), and make the smallest fix.
 3. On WSL, run the tests that cover the change. Use the [impact report](#path-aware-pr-checks) to select additional checks when the change crosses module boundaries. If live or release evidence is needed, meet the dedicated [Baseline](#live-model-baseline) or [Release](#release-gate) prerequisites.
 4. Record the candidate, commands, summaries, report paths, and gaps under [Evidence and Failure Diagnosis](#evidence-and-failure-diagnosis). Use the [PR template](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/.github/pull_request_template.md) for user impact, changed files, tests added, coverage/E2E/live reports or blockers, and remaining risks; then perform authorized commit, push, and PR operations.
