@@ -958,6 +958,39 @@ test.each(['none', 'history', 'receipt'])('a failed manual admission write prese
   }
 })
 
+test('stopping while manual admission is being recorded preserves the pending one-shot', async () => {
+  const cron = new CronService()
+  const { task, deliveries, notify, due } = await sessionOneShot(cron)
+  const restarted = new CronScheduler(cron)
+  const admit = CronService.prototype.admitManualRun
+  const stop = spyOn(CronService.prototype, 'admitManualRun').mockImplementationOnce(async function (this: CronService, candidate, timestamp) {
+    const recorded = await admit.call(this, candidate, timestamp)
+    cronScheduler.stop()
+    return recorded
+  })
+  restores.push(() => stop.mockRestore())
+  try {
+    expect((await runNow(task.id)).status).toBe(503)
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(deliveries).toHaveLength(0)
+    expect(await cron.getTask(task.id)).toEqual(task)
+    expect(notify).not.toHaveBeenCalled()
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ admitted: false, historyWritten: true }])
+
+    await recoverTwice(restarted)
+    await restarted.tick(due)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+    expect(notify).toHaveBeenCalledTimes(1)
+  } finally {
+    cronScheduler.stop()
+    restarted.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
 test('an admitted manual run interrupted before its first completion receipt is not replayed', async () => {
   const cron = new CronService()
   const scheduler = new CronScheduler(cron)

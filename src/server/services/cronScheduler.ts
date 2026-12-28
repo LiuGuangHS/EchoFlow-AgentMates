@@ -894,7 +894,12 @@ export class CronScheduler {
           if (manual?.onStarted && run.sessionId && !receipt.admitted) {
             receipt.admitted = await this.cronService.admitManualRun(task, startedAt)
             if (receipt.admitted) {
-              if (!active()) return false
+              if (!active()) {
+                // Stop won during the task write, before the host could submit this turn.
+                receipt.admitted = false
+                await this.cronService.releaseUnstartedRun(current, startedAt)
+                return false
+              }
               manual.onStarted()
               return true
             }
