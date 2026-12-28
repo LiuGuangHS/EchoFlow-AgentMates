@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
 import * as os from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { setProjectDirectoryWorkerFactoryForTests } from '../../services/mcp/projectDirectoryIo.js'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -76,22 +76,33 @@ async function tasks(cron: CronService, recurring: boolean, kind?: 'new-session'
   return created
 }
 
-function stubCli(scheduler: CronScheduler, completion = deferred<number>()) {
+function stubCli(scheduler: CronScheduler, completion = deferred<number>(), hooks?: {
+  stdoutClosed?: Promise<void>
+  spawned?(): void
+  write?(): void
+  kill?(): void
+}) {
   const launched: string[] = []
   const environment = spyOn(scheduler as any, 'buildTaskChildEnv').mockResolvedValue({ HOME: root, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR })
   const spawn = spyOn(Bun, 'spawn').mockImplementation(((_args: unknown, options: { cwd: string }) => {
     launched.push(options.cwd)
+    hooks?.spawned?.()
     return {
       pid: -1,
-      stdin: { write() {}, end() {} },
+      stdin: { write() { hooks?.write?.() }, end() {} },
       stdout: new ReadableStream({ async start(controller) {
+        if (hooks?.stdoutClosed) {
+          await hooks.stdoutClosed
+          controller.close()
+          return
+        }
         await completion.promise
         controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: 'result', is_error: false, result: 'fixture only' }) + '\n'))
         controller.close()
       } }),
       stderr: new ReadableStream({ start(controller) { controller.close() } }),
       exited: completion.promise,
-      kill() { completion.resolve(0) },
+      kill: hooks?.kill ?? (() => completion.resolve(0)),
     }
   }) as any)
   restores.push(() => environment.mockRestore(), () => spawn.mockRestore())
@@ -545,6 +556,120 @@ test('an edit after an automatic claim leaves the new revision due without a sta
   }
 })
 
+async function recordSessionDeliveries() {
+  const { setScheduledSessionTaskExecutor } = await import('./scheduledTaskExecution.js')
+  const deliveries: string[] = []
+  restores.push(setScheduledSessionTaskExecutor({
+    canStart: async () => true,
+    async execute(input) {
+      deliveries.push(input.occurrenceId)
+      return { status: 'completed', output: 'fixture result' }
+    },
+  }))
+  return deliveries
+}
+
+test.each(['automatic', 'manual', 'interrupted'])('first %s log failure repairs only the abandoned claim without delivery', async mode => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({
+    prompt: 'fixture',
+    schedule: { kind: 'once', runAt: '2099-01-01T12:00:00Z', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId: 'fixture' },
+  })
+  const due = new Date('2099-01-01T12:00:01Z')
+  const deliveries = await recordSessionDeliveries()
+  const fs = await import('node:fs/promises')
+  const rename = fs.rename
+  let failed = false
+  let interrupted = false
+  const write = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (!failed && String(to).endsWith('scheduled_tasks_log.json')) {
+      failed = true
+      throw new Error('fixture: first log failed')
+    }
+    if (mode === 'interrupted' && !interrupted && String(to).includes('scheduled_task_receipts')) {
+      interrupted = true
+      throw new Error('fixture: receipt failed')
+    }
+    return rename(from, to)
+  })
+  restores.push(() => write.mockRestore())
+  if (mode === 'manual') await expect(scheduler.startManualTask(task)).rejects.toThrow()
+  else await scheduler.tick(due)
+  await migrationMaintenance.drain()
+  expect(failed).toBe(true)
+  if (mode === 'interrupted') {
+    expect(interrupted).toBe(true)
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'claimed', ownerPid: process.pid }])
+  }
+  await scheduler.tick(mode === 'manual' ? new Date() : due)
+  await migrationMaintenance.drain()
+  expect(deliveries).toHaveLength(0)
+  expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+  expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: true }])
+  if (mode === 'manual') expect(await cron.getTask(task.id)).toEqual(task)
+  await scheduler.tick(due)
+  await migrationMaintenance.drain()
+  expect(deliveries).toHaveLength(mode === 'manual' ? 1 : 0)
+  expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+  if (mode === 'manual') {
+    const runs = await scheduler.getTaskRuns(task.id)
+    expect(runs.find(run => run.occurrenceId === deliveries[0])?.output).toBe('fixture result')
+  }
+})
+
+test('the next tick repairs a successful result after a history failure without sending again', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({
+    prompt: 'fixture', schedule: { kind: 'once', runAt: '2099-01-01T12:00:00Z', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId: 'fixture' },
+  })
+  const deliveries = await recordSessionDeliveries()
+  const fs = await import('node:fs/promises')
+  const rename = fs.rename
+  let failed = false
+  const write = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (!failed && deliveries.length && String(to).endsWith('scheduled_tasks_log.json')) {
+      failed = true
+      throw new Error('fixture: final log failed')
+    }
+    return rename(from, to)
+  })
+  restores.push(() => write.mockRestore())
+  const due = new Date('2099-01-01T12:00:01Z')
+  await scheduler.tick(due)
+  await migrationMaintenance.drain()
+  expect(failed).toBe(true)
+  expect(await readScheduledTaskReceipts()).toMatchObject([{ historyWritten: false, run: { output: 'fixture result' } }])
+  await scheduler.tick(due)
+  await migrationMaintenance.drain()
+  expect(deliveries).toHaveLength(1)
+  expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'completed', output: 'fixture result' }])
+  expect(await readScheduledTaskReceipts()).toMatchObject([{ historyWritten: true }])
+  expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+})
+
+test('a late legacy cron tick after a manual run does not claim a past minute', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({
+    cron: '* * * * *', recurring: true, prompt: 'fixture', execution: { kind: 'session', targetSessionId: 'fixture' },
+  })
+  const deliveries = await recordSessionDeliveries()
+  const manual = await scheduler.executeTask(task)
+  expect(manual.output).toBe('fixture result')
+  await scheduler.tick(new Date(Date.parse(manual.startedAt) - 60_000))
+  await migrationMaintenance.drain()
+  expect(deliveries).toEqual([manual.occurrenceId])
+  expect(await readScheduledTaskReceipts()).toHaveLength(1)
+  expect(await scheduler.getTaskRuns(task.id)).toHaveLength(1)
+  await scheduler.tick(new Date(Date.parse(manual.startedAt) + 60_000))
+  await migrationMaintenance.drain()
+  expect(deliveries).toHaveLength(2)
+})
+
 test.each(['admission', 'completion'])('an automatic %s write failure leaves the claimed occurrence recoverable', async stage => {
   const cron = new CronService()
   const scheduler = new CronScheduler(cron)
@@ -753,6 +878,66 @@ test('an executor cannot deliver from an expired admission even when its task is
   }))
   expect((await cronScheduler.executeTask(task)).status).toBe('completed')
   expect(await checkDelivery?.()).toBe(false)
+})
+
+test.each(['spawn', 'running'])('CLI lease loss during %s stops only that child and drains its exit', async stage => {
+  const locks = await import('../../utils/lockfile.js')
+  const acquire = locks.lock
+  const lost = new Error('fixture: execution lease lost')
+  const losses: Array<() => void> = []
+  const lock = spyOn(locks, 'lock').mockImplementation((file, options) => {
+    if (basename(file).startsWith('task-') && options?.onCompromised) {
+      const revoke = options.onCompromised
+      losses.push(() => revoke(lost))
+    }
+    return acquire(file, options)
+  })
+  restores.push(() => lock.mockRestore())
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture', recurring: true, folderPath: root })
+  let kills = 0
+  let writes = 0
+  let starts = 0
+  const exit = deferred<number>()
+  const output = deferred()
+  const cli = stubCli(scheduler, exit, {
+    stdoutClosed: output.promise,
+    spawned() { if (stage === 'spawn' && losses.length === 1) losses[0]!() },
+    write() { writes++ },
+    kill() { kills++ },
+  })
+  const result = scheduler.executeTask(task, { onStarted() { starts++ } }).catch(error => error)
+  try {
+    await until(() => cli.launched.length === 1)
+    if (stage === 'running') losses[0]!()
+    expect(kills).toBe(1)
+    let drained = false
+    const stopped = scheduler.stopAndWait().then(() => { drained = true })
+    output.resolve()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(drained).toBe(false)
+    await expect(scheduler.startManualTask(task)).rejects.toMatchObject({ statusCode: 409 })
+    expect(starts).toBe(stage === 'spawn' ? 0 : 1)
+    expect(writes).toBe(starts)
+    expect(scheduler.hasActiveWork()).toBe(true)
+    exit.resolve(0)
+    expect(await result).toBe(lost)
+    await stopped
+    const retry = await scheduler.executeTask(task, { onStarted() { losses[0]!() } })
+    expect(retry.status).toBe('completed')
+    expect(kills).toBe(1)
+    expect(writes).toBe(starts + 1)
+    // A late callback from a normally released lease must not target its successor.
+    const next = await scheduler.executeTask(task, { onStarted() { losses[1]!() } })
+    expect(next.status).toBe('completed')
+    expect(kills).toBe(1)
+  } finally {
+    output.resolve()
+    exit.resolve(0)
+    await result
+    scheduler.stop()
+  }
 })
 
 test('manual standalone runs acknowledge launch once while the CLI is still running', async () => {

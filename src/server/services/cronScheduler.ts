@@ -25,7 +25,7 @@ import { CronService, type CronTask } from './cronService.js'
 import { getScheduledSessionTaskExecutor, ScheduledTaskBusyError, withScheduledTaskExecution } from './scheduledTaskExecution.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import { nextScheduledTime } from './scheduledTaskSchedule.js'
-import { claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTaskReceipts, pruneScheduledTaskReceipts, isReceiptOwnerAlive, scheduledTaskReceiptsDir, type ScheduledTaskReceipt } from './scheduledTaskReceipts.js'
+import { claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTaskReceipt, readScheduledTaskReceipts, pruneScheduledTaskReceipts, isReceiptOwnerAlive, scheduledTaskReceiptsDir, type ScheduledTaskReceipt } from './scheduledTaskReceipts.js'
 import { SessionService } from './sessionService.js'
 import { resolveClaudeCodeRuntimePath } from './claudeCodeRuntimeService.js'
 import { sendTaskNotification } from './notificationService.js'
@@ -567,10 +567,12 @@ export class CronScheduler {
   private sessionTasks = new Map<string, AbortController>()
   private sessionTaskPromises = new Set<Promise<TaskRun | undefined>>()
   private standaloneTaskPromises = new Map<string, Promise<TaskRun>>()
+  // Only failed bookkeeping from a settled execution can override a live PID.
+  private pendingReceipts = new Set<{ directory: string; claim: ScheduledTaskReceipt }>()
   private stopGeneration = 0
   private runningTasks = new Map<
     string,
-    { proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>; startedAt: number; runId: string; resultReceived?: boolean; resultSucceeded?: boolean; migrationInterrupted?: boolean }
+    { proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>; leaseLoss: AbortSignal; startedAt: number; runId: string; resultReceived?: boolean; resultSucceeded?: boolean; migrationInterrupted?: boolean }
   >()
   /** Track which minute each task last fired (prevents same-process duplicate within a minute). */
   private lastFiredMinuteKey = new Map<string, string>()
@@ -623,7 +625,7 @@ export class CronScheduler {
     for (const controller of this.sessionTasks.values()) controller.abort(new Error('Scheduler stopped'))
     for (const [taskId, entry] of this.runningTasks) {
       try {
-        entry.proc.kill()
+        if (!entry.leaseLoss?.aborted) entry.proc.kill()
       } catch {
         // process may have already exited
       }
@@ -637,6 +639,7 @@ export class CronScheduler {
     if (migrationMaintenance.isActive) return
     const generation = this.stopGeneration
     try {
+      if (this.pendingReceipts.size) await migrationMaintenance.track(this.repairPendingReceipts())
       const tasks = await this.cronService.listTasks()
       const currentKey = CronScheduler.minuteKey(now)
 
@@ -645,6 +648,8 @@ export class CronScheduler {
         // Skip disabled tasks
         if (task.enabled === false || (!task.execution && isMobileSidecar())) continue
 
+        // Legacy cron matches the tick's minute even if a newer run already fired.
+        if (!task.schedule && task.lastFiredAt && Date.parse(task.lastFiredAt) >= Math.floor(now.getTime() / 60_000) * 60_000) continue
         if (task.execution) {
           if (task.schedule?.kind === 'once' && task.lastFiredAt && Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)) continue
           const due = task.schedule
@@ -720,6 +725,7 @@ export class CronScheduler {
     if (existing) return existing
     powerActivityClock.changed()
     const generation = this.stopGeneration
+    const ownership = new AbortController()
     const promise = migrationMaintenance.track(withScheduledTaskExecution(scheduledTaskReceiptsDir(), task, async () => {
       this.assertTaskPreparationAvailable(generation)
       if (options.automatic) {
@@ -727,8 +733,8 @@ export class CronScheduler {
         if (!latest || latest.enabled === false || latest.lastFiredAt !== task.lastFiredAt ||
             (latest.revision ?? 1) !== (task.revision ?? 1)) throw ApiError.conflict('Task changed before preparation')
       }
-      return this.executeTaskOnce(task, generation, options)
-    }))
+      return this.executeTaskOnce(task, generation, options, ownership.signal)
+    }, error => ownership.abort(error)))
     this.standaloneTaskPromises.set(task.id, promise)
     void promise.finally(() => {
       this.standaloneTaskPromises.delete(task.id)
@@ -755,10 +761,10 @@ export class CronScheduler {
     for (const entry of entries) {
       if (!entry.resultReceived) entry.migrationInterrupted = true
     }
-    const processes = entries.map(entry => entry.proc)
     if (this.intervalId) clearInterval(this.intervalId)
     this.intervalId = null
-    for (const proc of processes) {
+    for (const { proc, leaseLoss } of entries) {
+      if (leaseLoss?.aborted) continue
       try {
         proc.stdin.write(JSON.stringify({ type: 'control_request', request_id: crypto.randomUUID(), request: { subtype: 'end_session', reason: 'data_migration' } }) + '\n')
         proc.stdin.end()
@@ -766,7 +772,7 @@ export class CronScheduler {
         // A completed run may already have closed stdin; exit still must be confirmed.
       }
     }
-    for (const proc of processes) {
+    for (const { proc } of entries) {
       const exited = await waitForMigrationExit(proc.exited)
       if (!exited) throw new Error('Scheduled task process did not exit')
     }
@@ -804,6 +810,7 @@ export class CronScheduler {
     this.sessionTasks.set(task.id, controller)
     const logTarget = captureRunsFileMutationTarget()
     let releasePreparation: (() => void) | undefined
+    let unfinished: ScheduledTaskReceipt | undefined
     const execute = async (lease: LockLease) => {
       if (controller.signal.aborted || migrationMaintenance.isActive) return
       if (task.execution?.kind === 'new-session') {
@@ -829,16 +836,18 @@ export class CronScheduler {
       const receipt: ScheduledTaskReceipt = { version: 1, occurrenceId, taskId: task.id, taskRevision: task.revision ?? 1, runId, scheduledFor, claimedAt: startedAt, ownerPid: process.pid, state: 'claimed' }
       if (manual) receipt.admitted = false
       if (!await claimScheduledTaskReceipt(receipt, directory)) return
+      unfinished = receipt
       const run: TaskRun = {
         id: runId, taskId: task.id, taskName: task.name || task.prompt.slice(0, 60), prompt: task.prompt,
         startedAt, scheduledFor, occurrenceId, status: 'running', notificationPolicy: task.notificationPolicy,
         ...(task.execution?.kind === 'session' ? { sessionId: task.execution.targetSessionId } : {}),
       }
-      await appendRun(run, logTarget)
-      const timeout = setTimeout(() => controller.abort(new Error('Scheduled task timed out')), resolveCronTaskTimeoutMs())
+      let timeout: ReturnType<typeof setTimeout> | undefined
       let completed: TaskRun
       let admissionError: unknown
       try {
+        await appendRun(run, logTarget)
+        timeout = setTimeout(() => controller.abort(new Error('Scheduled task timed out')), resolveCronTaskTimeoutMs())
         if (manual) {
           controller.signal.throwIfAborted()
           migrationMaintenance.assertAvailable()
@@ -881,6 +890,7 @@ export class CronScheduler {
       }
       if (receipt.admitted) await this.completeOneShot(task, completed.completedAt)
       await finishScheduledTaskReceipt(receipt, completed, directory, true)
+      unfinished = undefined
       await pruneScheduledTaskReceipts(task.id, directory).catch(error => console.error('[CronScheduler] Receipt retention failed:', error))
       if (manual?.onStarted && admissionError instanceof ApiError && admissionError.statusCode === 409) throw admissionError
       return completed
@@ -891,6 +901,7 @@ export class CronScheduler {
       if (!manual && error instanceof ScheduledTaskBusyError) return
       throw error
     } finally {
+      if (unfinished) this.pendingReceipts.add({ directory, claim: unfinished })
       releasePreparation?.()
       this.sessionTasks.delete(task.id)
       if (targetKey) sessionTaskTargets.delete(targetKey)
@@ -913,46 +924,79 @@ export class CronScheduler {
     }
   }
 
+  private async repairPendingReceipts(): Promise<void> {
+    const directory = scheduledTaskReceiptsDir()
+    const target = captureRunsFileMutationTarget()
+    for (const pending of [...this.pendingReceipts]) {
+      if (pending.directory !== directory) continue
+      const { claim } = pending
+      try {
+        await withScheduledTaskExecution(directory, { id: claim.taskId }, async () => {
+          const receipt = await readScheduledTaskReceipt(claim.occurrenceId, directory)
+          if (!receipt || receipt.historyWritten || receipt.ownerPid !== process.pid ||
+              receipt.runId !== claim.runId || receipt.taskId !== claim.taskId ||
+              receipt.taskRevision !== claim.taskRevision || receipt.claimedAt !== claim.claimedAt ||
+              receipt.scheduledFor !== claim.scheduledFor) return
+          // The first terminal rename can fail after admission has already resolved.
+          await this.recoverSessionTaskReceipt(receipt, directory, target, claim)
+        })
+        this.pendingReceipts.delete(pending)
+      } catch (error) {
+        if (!(error instanceof ScheduledTaskBusyError)) console.error('[CronScheduler] Cannot repair scheduled receipt:', error)
+      }
+    }
+  }
+
   private async recoverSessionTaskReceipts(): Promise<void> {
     const directory = scheduledTaskReceiptsDir()
     const target = captureRunsFileMutationTarget()
     for (const receipt of await readScheduledTaskReceipts(directory)) {
       if (receipt.state === 'finished' && receipt.historyWritten) continue
       if (receipt.state === 'claimed' && isReceiptOwnerAlive(receipt.ownerPid)) continue
-      const existing = await this.getRunDetail(receipt.runId)
-      const task = await this.cronService.getTask(receipt.taskId)
-      // A manual owner can die after the task write but before finishing its receipt.
-      if (receipt.state === 'claimed' && receipt.admitted === false && task?.lastFiredAt === receipt.claimedAt) {
-        receipt.admitted = true
-      }
-      const run: TaskRun = receipt.run ?? (existing && existing.status !== 'running' ? existing : undefined) ?? {
-        id: receipt.runId, taskId: receipt.taskId, taskName: task?.name ?? existing?.taskName ?? receipt.taskId,
-        prompt: task?.prompt ?? existing?.prompt ?? '', startedAt: receipt.claimedAt, completedAt: new Date().toISOString(),
-        scheduledFor: receipt.scheduledFor, occurrenceId: receipt.occurrenceId, status: 'failed',
-        error: receipt.admitted === false ? 'Task admission was interrupted before delivery.'
-          : 'Execution was interrupted. Delivery may have occurred; automatic replay was suppressed.',
-        ...(existing?.sessionId ? { sessionId: existing.sessionId } : task?.execution?.kind === 'session' ? { sessionId: task.execution.targetSessionId } : {}),
-      }
-      if (receipt.state !== 'finished') await finishScheduledTaskReceipt(receipt, run, directory)
-      // Upsert under the log mutation queue: concurrent recovery must not append duplicates.
-      await updateRun(run, target)
-      // A claim interrupted before appendRun/updateLastFired must advance its original
-      // revision. A known refusal only needs its failed history repaired.
-      if (receipt.admitted !== false) {
-        const recoveryAnchor = new Date(Math.max(Date.parse(receipt.claimedAt), Date.parse(receipt.scheduledFor))).toISOString()
-        await this.cronService.updateLastFired(receipt.taskId, recoveryAnchor, { expectedRevision: receipt.taskRevision })
-        if (task) await this.completeOneShot(task, run.completedAt, receipt.taskRevision)
-      }
-      await finishScheduledTaskReceipt(receipt, run, directory, true)
+      await this.recoverSessionTaskReceipt(receipt, directory, target)
     }
   }
 
+  private async recoverSessionTaskReceipt(
+    receipt: ScheduledTaskReceipt, directory: string, target: RunsFileMutationTarget, localClaim?: ScheduledTaskReceipt,
+  ): Promise<void> {
+    const existing = await this.getRunDetail(receipt.runId)
+    const task = await this.cronService.getTask(receipt.taskId)
+    if (receipt.state === 'claimed') {
+      // Only a crashed owner needs admission inferred from the task write.
+      if (localClaim) receipt.admitted = localClaim.admitted
+      else if (receipt.admitted === false && task?.lastFiredAt === receipt.claimedAt) receipt.admitted = true
+    }
+    const run: TaskRun = receipt.run ?? (existing && existing.status !== 'running' ? existing : undefined) ?? {
+      id: receipt.runId, taskId: receipt.taskId, taskName: task?.name ?? existing?.taskName ?? receipt.taskId,
+      prompt: task?.prompt ?? existing?.prompt ?? '', startedAt: receipt.claimedAt, completedAt: new Date().toISOString(),
+      scheduledFor: receipt.scheduledFor, occurrenceId: receipt.occurrenceId, status: 'failed',
+      error: receipt.admitted === false ? 'Task admission was interrupted before delivery.'
+        : 'Execution was interrupted. Delivery may have occurred; automatic replay was suppressed.',
+      ...(existing?.sessionId ? { sessionId: existing.sessionId } : task?.execution?.kind === 'session' ? { sessionId: task.execution.targetSessionId } : {}),
+    }
+    assertHeld()
+    if (receipt.state !== 'finished') await finishScheduledTaskReceipt(receipt, run, directory)
+    // Upsert under the log mutation queue: concurrent recovery must not append duplicates.
+    await updateRun(run, target)
+    // A claim interrupted before appendRun/updateLastFired must advance its original
+    // revision. A known refusal only needs its failed history repaired.
+    if (receipt.admitted !== false) {
+      const recoveryAnchor = new Date(Math.max(Date.parse(receipt.claimedAt), Date.parse(receipt.scheduledFor))).toISOString()
+      await this.cronService.updateLastFired(receipt.taskId, recoveryAnchor, { expectedRevision: receipt.taskRevision })
+      if (task) await this.completeOneShot(task, run.completedAt, receipt.taskRevision)
+    }
+    assertHeld()
+    await finishScheduledTaskReceipt(receipt, run, directory, true)
+  }
+
   private assertTaskPreparationAvailable(generation: number): void {
+    assertHeld()
     migrationMaintenance.assertAvailable()
     if (generation !== this.stopGeneration) throw new Error('Scheduler stopped')
   }
 
-  private async executeTaskOnce(task: CronTask, generation: number, options: TaskExecutionOptions): Promise<TaskRun> {
+  private async executeTaskOnce(task: CronTask, generation: number, options: TaskExecutionOptions, leaseLoss: AbortSignal): Promise<TaskRun> {
     const runLogTarget = captureRunsFileMutationTarget()
     const manual = !options.automatic
 
@@ -1112,28 +1156,30 @@ export class CronScheduler {
       return failBeforeLaunch(error)
     }
 
-    const runningEntry = { proc, startedAt: Date.now(), runId, resultReceived: false, resultSucceeded: false, migrationInterrupted: false }
+    const runningEntry = { proc, leaseLoss, startedAt: Date.now(), runId, resultReceived: false, resultSucceeded: false, migrationInterrupted: false }
     this.runningTasks.set(task.id, runningEntry)
-    options.onStarted?.()
+    // A late renewal callback belongs only to this child. Keep tracking it
+    // until exit even if the lease was lost during spawn.
+    const killChild = () => {
+      if (this.runningTasks.get(task.id) !== runningEntry) return
+      try { proc.kill() } catch { /* already exited */ }
+    }
+    if (leaseLoss.aborted) killChild()
+    else {
+      leaseLoss.addEventListener('abort', killChild, { once: true })
+      options.onStarted?.()
+    }
 
     // Keep the control stream open until the terminal result so migration can
     // request a graceful stop even while this scheduled turn is running.
     try {
-      proc.stdin.write(inputPayload)
+      if (!leaseLoss.aborted) proc.stdin.write(inputPayload)
     } catch {
       // If writing fails, the process may have already exited
     }
 
     // Set up a timeout
-    const timeoutId = setTimeout(() => {
-      if (this.runningTasks.has(task.id)) {
-        try {
-          proc.kill()
-        } catch {
-          // ignore
-        }
-      }
-    }, taskTimeoutMs)
+    const timeoutId = setTimeout(killChild, taskTimeoutMs)
 
     try {
       // Collect stdout
@@ -1174,6 +1220,7 @@ export class CronScheduler {
 
       clearTimeout(timeoutId)
       this.runningTasks.delete(task.id)
+      leaseLoss.throwIfAborted()
 
       const completedAt = new Date().toISOString()
       const rawOutput = stdoutChunks.join('')
@@ -1212,6 +1259,7 @@ export class CronScheduler {
       await this.persistScheduledSessionPermission(sessionId, workDir, additionalDirectories)
       await updateRun(completedRun, runLogTarget)
 
+      leaseLoss.throwIfAborted()
       // Send IM notification if configured
       if (task.notification?.enabled && task.notification.channels.length > 0 && shouldNotifyScheduledRun(task, completedRun)) {
         migrationMaintenance.track(sendTaskNotification(completedRun, task.notification)).catch((err) => {
@@ -1227,6 +1275,7 @@ export class CronScheduler {
     } catch (err) {
       clearTimeout(timeoutId)
       this.runningTasks.delete(task.id)
+      leaseLoss.throwIfAborted()
 
       const completedAt = new Date().toISOString()
       const failedRun: TaskRun = {
@@ -1242,6 +1291,8 @@ export class CronScheduler {
       await updateRun(failedRun, runLogTarget)
 
       return failedRun
+    } finally {
+      leaseLoss.removeEventListener('abort', killChild)
     }
   }
 
