@@ -465,6 +465,35 @@ describe('SettingsService', () => {
     expect(settings.defaultMode).toBe('acceptEdits')
   })
 
+  it('updates official aliases alongside other settings and clears only the retired alias and context', async () => {
+    const svc = new SettingsService()
+    const models = { main: 'primary', haiku: 'quick', sonnet: 'regular', opus: 'long' }
+    await svc.updateUserSettings({ env: { CUSTOM_FLAG: 'keep' }, modelContext: 'old', future: { enabled: true } })
+    await Promise.all([
+      svc.updateOfficialModelMapping({ ...models, fable: 'extra' }),
+      new SettingsService().updateUserSettings({ theme: 'dark' }),
+    ])
+    const first = await svc.getUserSettings()
+    expect(first.env).toMatchObject({ ANTHROPIC_DEFAULT_FABLE_MODEL: 'extra', CUSTOM_FLAG: 'keep' })
+    expect(first).not.toHaveProperty('modelContext')
+
+    await svc.updateOfficialModelMapping(models)
+    const saved = await svc.getUserSettings()
+    expect(saved).toMatchObject({
+      model: 'primary',
+      theme: 'dark',
+      future: { enabled: true },
+      env: {
+        CUSTOM_FLAG: 'keep',
+        ANTHROPIC_MODEL: 'primary',
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: 'quick',
+        ANTHROPIC_DEFAULT_SONNET_MODEL: 'regular',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 'long',
+      },
+    })
+    expect(saved.env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
+  })
+
   it('should serialize concurrent user settings writes to the same file', async () => {
     const svc = new SettingsService()
     const originalNow = Date.now

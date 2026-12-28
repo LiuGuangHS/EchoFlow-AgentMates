@@ -166,10 +166,10 @@ export class SettingsService {
   // ---------------------------------------------------------------------------
 
   /** 原子写入 JSON 文件 */
-  private async withWriteLock<T>(
+  private async withWriteLock(
     filePath: string,
-    task: () => Promise<T>,
-  ): Promise<T> {
+    task: () => Promise<void>,
+  ): Promise<void> {
     const previousWrite = SettingsService.writeLocks.get(filePath) ?? Promise.resolve()
     const nextWrite = previousWrite
       .catch(() => {})
@@ -280,8 +280,8 @@ export class SettingsService {
     const filePath = this.getUserSettingsPath()
     await this.withWriteLock(filePath, async () => {
       const current = await this.readJsonFile(filePath)
-      const env = {
-        ...(normalizeJsonObject(current.env) as Record<string, string> | undefined),
+      const env: Record<string, unknown> = {
+        ...normalizeJsonObject(current.env),
         ANTHROPIC_MODEL: models.main,
         ANTHROPIC_DEFAULT_HAIKU_MODEL: models.haiku,
         ANTHROPIC_DEFAULT_SONNET_MODEL: models.sonnet,
@@ -293,7 +293,7 @@ export class SettingsService {
         delete env.ANTHROPIC_DEFAULT_FABLE_MODEL
       }
 
-      const next = {
+      const next: Record<string, unknown> = {
         ...current,
         model: models.main,
         env,
