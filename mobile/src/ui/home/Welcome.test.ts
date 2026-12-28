@@ -68,6 +68,7 @@ test('local startup and computer pairing open the same native home, settings and
     stub('./src/ui/Logo', 'Logo')
     stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
+    stub('./src/ui/home/ArchivedSessions', 'ArchivedSessions')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
     stub('expo-linear-gradient', 'LinearGradient')
     stub('./src/ui/home/parts', 'Elapsed', 'TimeLabel', 'useNow')
@@ -80,7 +81,6 @@ test('local startup and computer pairing open the same native home, settings and
     mock.module('./src/state/AppContext', () => ({ useApp: () => app, useConnection: () => connection }))
     const dashboard = { fresh: true }
     mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => dashboard }))
-    mock.module('expo-router', () => ({ router: { push: path => navigation.push(path) } }))
     mock.module('./src/state/h5', () => ({ isH5: false, reconnectH5() {} }))
     mock.module('./src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
     mock.module('./src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
@@ -91,7 +91,7 @@ test('local startup and computer pairing open the same native home, settings and
       IconButton: 'IconButton', FloatingButton: 'FloatingButton', Mono: 'Mono', StatusGlyph: 'StatusGlyph',
     }))
     const Platform = { OS: 'android' }
-    mock.module('react-native', () => ({ Platform, View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', RefreshControl: 'RefreshControl' }))
+    mock.module('react-native', () => ({ Platform, BackHandler: AppState, View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', RefreshControl: 'RefreshControl' }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     const entry = screen(require('./src/app/index').default)
     const home = screen(entry.render().type)

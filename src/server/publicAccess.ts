@@ -99,6 +99,7 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
     return parts.length === 4 && ((parts[3] === 'run' && method === 'POST') || (parts[3] === 'runs' && method === 'GET'))
   }
   if (method === 'PUT' && ['/api/models/current', '/api/effort'].includes('/' + parts.join('/'))) return true
+  if (method === 'POST' && url.pathname === '/api/search/sessions' && !url.search) return true
   if (method === 'GET' && ['/api/settings/user', '/api/permissions/mode', '/api/providers/auth-status'].includes('/' + parts.join('/'))) return true
   if (['sessions', 'conversations'].includes(parts[1] ?? '')) return true
   // A submitted team waits on a human review of its plan; the phone must be

@@ -6,6 +6,7 @@ import { ApiClient } from '../../../mobile/src/core/client'
 import { normalizeHistory } from '../../../mobile/src/core/chat'
 import { startLocalRuntimeTest, type LocalRuntimeConnection } from './mobileScenario'
 import { loadDashboardSnapshot } from '../../../mobile/src/core/dashboardSync'
+import { listArchivedSessions, setSessionArchived } from '../../../mobile/src/core/sessionArchive'
 import { openPhone } from '../../../mobile/src/core/localRuntime'
 import { savePhoneModel, type ProviderList } from '../../../mobile/src/core/runtimeCatalog'
 import { createScheduleInput, newScheduleDraft } from '../../../mobile/src/core/scheduleDraft'
@@ -196,6 +197,18 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
       const items = normalizeHistory(messages)
       assert.equal(items.filter(item => item.type === 'user' && item.text === writePrompt).length, 1)
       assert.equal(items.filter(item => item.type === 'assistant' && item.text === '已写入 tasks.md。').length, 1)
+      const search = await client.post<{ results: { sessionId: string }[] }>('/api/search/sessions', {
+        query: '已写入 tasks.md', matchesPerSession: 1,
+      })
+      assert.deepEqual(search.results.map(row => row.sessionId), [session.id])
+      const { signal } = new AbortController()
+      await setSessionArchived(client, session.id, true, signal)
+      assert.equal((await client.listSessions()).total, 0)
+      const archived = await listArchivedSessions(client, 0, signal)
+      assert.deepEqual(archived.sessions.map(row => row.id), [session.id])
+      await setSessionArchived(client, session.id, false, signal)
+      assert.deepEqual((await client.listSessions()).sessions.map(row => row.id), [session.id])
+      console.log('PASS phone history: search a reply, archive and restore before continuing')
       assert.equal(readFileSync(file, 'utf8'), '# 待办清单\n\n- [ ] 确认本机运行\n')
       const fileView = await client.get<{ content: string }>('/api/sessions/' + session.id + '/workspace/file?path=tasks.md')
       assert.ok(fileView.content.includes('确认本机运行'))

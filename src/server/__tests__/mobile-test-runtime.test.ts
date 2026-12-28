@@ -219,6 +219,7 @@ test('the phone API limits authenticated requests to supported methods and resou
   }
   for (const path of [
     '/api/providers/settings', '/api/providers/official', '/api/settings/project', '/api/remote-host',
+    '/api/search', '/api/search/sessions/extra',
     '/api/filesystem/browse', '/api/sessions/other/messages', '/api/sessions/live-status/messages',
     '/api/tasks/lists', '/api/tasks/lists/other', '/api/tasks/lists/' + id + '/reset',
     '/api/workflows/session-runs/other', '/api/workflows/runs/' + id, '/api/permissions/mode/extra',
@@ -266,6 +267,31 @@ async function createPhoneSession(rows: object[], workDir?: string) {
   await appendFile(filePath, lines.join('\n') + '\n')
   return { sessionId, session: base + '/api/sessions/' + sessionId, filePath }
 }
+
+test('phone search finds a reply in a conversation and keeps its history through archive and restore', async () => {
+  const { session, sessionId } = await createPhoneSession([
+    { type: 'user', message: { role: 'user', content: 'Plan the journey' } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '周六早上出发' }] } },
+  ])
+  const search = await fetch(base + '/api/search/sessions', {
+    method: 'POST', headers, body: JSON.stringify({ query: '周六早上', matchesPerSession: 1 }),
+  })
+  expect(search.status).toBe(200)
+  expect(await search.json()).toMatchObject({
+    results: [{ sessionId, matches: [{ role: 'assistant', snippet: expect.stringContaining('周六早上') }] }],
+  })
+  for (const archived of [true, false]) {
+    const response = await fetch(session + '/archive', { method: 'PATCH', headers, body: JSON.stringify({ archived }) })
+    expect(await response.json()).toMatchObject({ success: true, archived })
+    for (const filter of [true, false]) {
+      const page = await fetch(base + '/api/sessions?archived=' + filter, { headers })
+      const { sessions } = await page.json() as { sessions: { id: string }[] }
+      expect(sessions.some(row => row.id === sessionId)).toBe(filter === archived)
+    }
+  }
+  const history = await fetch(session + '/messages', { headers })
+  expect(await history.text()).toContain('周六早上出发')
+})
 
 async function createPhoneNote() {
   const firstId = crypto.randomUUID()

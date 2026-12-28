@@ -99,11 +99,13 @@ export function SearchRow({
   row,
   phoneProject,
   query,
+  snippet,
   onPress,
 }: {
   row: DashboardRow
   phoneProject?: string
   query: string
+  snippet?: string
   onPress(): void
 }) {
   const colors = useColors()
@@ -158,6 +160,23 @@ export function SearchRow({
     )
     subtitleColor = outcome === 'failed' ? colors.err : undefined
     description = outcomeLine(outcome, project)
+  }
+  if (snippet) {
+    // 副行只有一行，长摘要要让命中词出现在开头附近。
+    const index = snippet.toLowerCase().indexOf(query.toLowerCase())
+    let preview = snippet
+    if (index > 8) {
+      const context = Array.from(snippet.slice(0, index)).slice(-6).join('')
+      preview = `…${context}${snippet.slice(index)}`
+    }
+    subtitle = (
+      <>
+        <Highlight text={preview} query={query} />
+        {description ? ' · ' : ''}
+        {subtitle}
+      </>
+    )
+    description = [description, `正文，${snippet}`].filter(Boolean).join('，')
   }
   return (
     <TaskRow

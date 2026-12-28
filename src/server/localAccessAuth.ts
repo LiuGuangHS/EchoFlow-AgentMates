@@ -98,7 +98,7 @@ function isMobileRuntimeRoute(method: string, path: string): boolean {
   if (plan) return method === (plan[2] ? 'POST' : 'PATCH') && isTeamPathSegment(plan[1]!)
   if (method === 'POST') {
     return path === '/api/providers' || path === '/api/sessions' || path === '/api/sessions/prompt-history' ||
-      path === '/api/sessions/optimize-draft' || path === '/api/scheduled-tasks' ||
+      path === '/api/sessions/optimize-draft' || path === '/api/search/sessions' || path === '/api/scheduled-tasks' ||
       /^\/api\/scheduled-tasks\/[a-f0-9]{8}\/run$/.test(path) ||
       /^\/api\/providers\/[\w~-]+\/activate$/.test(path) ||
       /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path) ||
