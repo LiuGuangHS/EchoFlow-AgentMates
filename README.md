@@ -9,50 +9,69 @@
 
 [English](README.en.md) · [简体中文](README.zh-CN.md)
 
-EchoFlow AgentMates is a **local-first desktop workspace for coding agents and model providers** on macOS, Windows, and Linux. Run coding sessions, inspect every diff, coordinate Agent Teams and Dynamic Workflows, and keep control of every tool call and model connection.
+EchoFlow AgentMates is a **local-first AI coding workspace for macOS, Windows, and Linux**. Give agents a project, split the work across a team, and review the diff next to a running preview. When you step away, you can approve a command from your phone while the task runs on your computer.
 
-[Download desktop app](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest) · [Start in five minutes](docs/en/start/first-session.md) · [Documentation](https://agentmates.echoflow.cn) · [Feedback and discussions](https://github.com/LiuGuangHS/EchoFlow-AgentMates/discussions)
+[Download for desktop](https://agentmates.echoflow.cn/en/download) · [Start a session](docs/en/start/first-session.md) · [Try an example](docs/en/cases/index.md) · [Documentation](https://agentmates.echoflow.cn/en/start) · [Discussions](https://github.com/LiuGuangHS/EchoFlow-AgentMates/discussions)
 
-## Install
+<!-- release:start -->
+> **[v0.8.0 · Release notes](release-notes/v0.8.0.md)** — Install experts and their skills, then choose the built-in engine or Antigravity CLI for a new session. Take over a browser tab, pick up work on a second computer, or approve requests from your phone.
+<!-- release:end -->
 
-1. Download the installer for your operating system and architecture from [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases).
-2. Configure your model provider, API key, and default model in Settings.
-3. Check the release's signing status before installing. See the [installation guide](docs/en/start/install.md), [code signing policy](docs/en/start/code-signing.md), and [privacy and network access](docs/en/start/privacy.md).
-4. For phone access, see [Mobile app and remote connection](docs/en/desktop/remote.md). Mobile package availability must be checked against EchoFlow Releases; upstream APKs and TestFlight groups are not EchoFlow distribution channels.
+[![Review a sample conversation and its file changes side by side in EchoFlow AgentMates](docs/images/app/en/workspace-diff.webp)](docs/en/desktop/workspace.md)
 
-## Desktop Highlights
+*The desktop app showing a sample session and recorded changes. Open the [workspace guide](docs/en/desktop/workspace.md) to review individual lines, leave feedback, and undo edits covered by a checkpoint.*
 
-- **Multi-session workspace and global search**: tabs, project switching, terminal entry, resizable sidebar, and session history; Cmd+K searches across sessions and jumps to a match.
-- **Branch / Worktree launch**: choose a repository branch and use the current working tree or an isolated Worktree.
-- **File-by-file review**: syntax-highlighted diffs, line-level feedback, and an undo path keep every change inspectable.
-- **Built-in browser preview**: verify edited pages inside the app with real cookies and login state.
-- **Five permission modes**: approve commands, tool calls, and follow-up questions in the GUI, or select planning and other permission modes.
-- **Bring your own model**: official Claude, ChatGPT, and Grok sign-in; vendor APIs, presets, LM Studio, Ollama, and compatible custom endpoints.
-- **Image generation**: generate and edit images through ChatGPT / Grok sign-in or an OpenAI-compatible Images API.
-- **Visual MCP manager**: STDIO / Streamable HTTP / SSE transports with project-private, shared, and global scopes.
-- **Six colour themes**: white, paper, warm classic, celadon, ink night, and ink blue, optionally following system appearance.
-- **Skill marketplace**: discover, preview, and install third-party ClawHub / SkillHub skills, with source and safety status visible before installation.
-- **Session activity and SubAgents**: inspect task progress, background tasks and sources; configure SubAgent models, tools, and permissions visually.
-- **Agent Teams workbench**: members, shared tasks, communication, dependency lanes, and completed-session history in one place.
-- **Dynamic Workflow orchestration**: model-written scripts coordinate parallel or pipeline subagents with phase views, interrupts, and resume.
-- **Model trace and diagnostics**: local request status and timing, searchable failure evidence, upgrade-safe persistence, and controlled repair paths.
-- **Computer Use**: native desktop control on macOS / Windows / Linux without Python. macOS retains its native engine; Windows / Linux reuse agent-desktop. Supported background semantic actions leave the physical pointer alone; physical input still uses the foreground and remains subject to OS limits. Enabling and confirming consent authorizes all supported apps.
-- **Desktop pets**: Dada, Huhu, Bubu, and Huihui reflect task state, with custom pets supported (off by default).
-- **Mobile app and H5**: QR pairing lets a phone approve tools, answer questions, start tasks, review changes, or stop work. Paired tasks run on the computer. In the [Android ARM64 standalone development build](docs/en/mobile/index.md), use the top bar to switch between a paired computer and **此手机** (This phone) in the same native mobile workspace. Configure a model on the phone to run tasks without a computer. For development APKs, check the successful GitHub Actions run for the corresponding commit and its artifacts. Verification on a physical Android device is pending. The upstream mobile implementation requires desktop v0.7.6 or later; this is not an EchoFlow release-version promise.
-- **IM integration**: Telegram / Feishu / WeChat / DingTalk / WhatsApp / WeCom / QQ / Slack support remote chat, project switching, and permission approval.
-- **Scheduled tasks and usage stats**: run planned tasks in independent sessions and track local token usage.
+## Try it on a project
+
+| Task | What to ask for | What to check |
+| --- | --- | --- |
+| [Build a search box](docs/en/cases/ship-feature.md) | Filter the task list by title. Keep the existing layout. | Try a match, a missing title, and an empty query in the browser preview. |
+| [Fix duplicate submissions](docs/en/cases/fix-bug.md) | Reproduce the double click, add a regression test, then fix it. | The same test fails before the fix and passes after it. |
+| [Run a team review](docs/en/desktop/agent-teams.md) | Have one agent map entry points and another inspect tests. Ask a third to rank the gaps. | Review the dependencies, member reports, and three highest-priority tests. |
+| [Schedule a daily review](docs/en/cases/daily-review.md) | Review recent commits every weekday without editing files. | Follow each finding to a file and line, then try the suggested check. |
+
+| [Choose a model](docs/en/start/models.md) | [Preview the result](docs/en/cases/ship-feature.md) |
+| --- | --- |
+| ![Model picker with a sample catalog](docs/images/app/en/model-picker.webp) | ![Static sample page in the desktop browser](docs/images/app/en/workspace-preview.webp) |
+| Pick a model for the session. The menu shows demo entries. | Open the local site beside the conversation and send a screenshot back for another pass. |
+
+## Set up your workspace
+
+1. Pick your system and CPU on the [download page](https://agentmates.echoflow.cn/en/download). On [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases), look for an installer under **Assets**. Check the [installation guide](docs/en/start/install.md) and [signing policy](docs/en/start/code-signing.md) before upgrading.
+2. [Connect a model](docs/en/start/models.md) via [EchoFlow SiHub](docs/en/start/account.md), a supported account, a provider API, Magpie, Ollama, or LM Studio. Choose a model that supports tool calls.
+3. Open a project and select a branch, a working tree, and a [permission mode](docs/en/desktop/sessions.md). Try a read-only [project walkthrough](docs/en/cases/explore-project.md) or use a separate Git worktree for edits.
+
+## Work across agents and devices
+
+- **Coordinate a team.** Choose specialists and bundled skills in the [market](docs/en/desktop/skills.md). [Agent Teams](docs/en/desktop/agent-teams.md) shows members, dependencies, and messages. Use [Dynamic Workflows](docs/en/desktop/dynamic-workflow.md) for parallel checks and multi-stage handoffs.
+- **Choose the execution engine.** Start with the bundled runtime or connect Antigravity CLI in [Runtime management](docs/en/desktop/settings.md). The selected engine determines which commands, attachments, and team actions are available.
+- **Review work as it happens.** Search across sessions, inspect tool calls and model timings, review files line by line, and take over a browser tab during an authorized task. [Workspace](docs/en/desktop/workspace.md) · [Settings and diagnostics](docs/en/desktop/settings.md)
+- **Continue on another device.** [Pair a second computer](docs/en/desktop/remote-hosts.md) to open the host workspace. Scan a QR code in a [phone browser](docs/en/cases/phone-handoff.md) to respond to requests, or connect a [messaging platform](docs/en/im/index.md). Keep the host awake and running. Check [mobile availability](docs/en/mobile/index.md) for native builds.
+- **Extend the workspace.** Add MCP connectors, install community skills after reviewing their source, generate images with a compatible provider, and schedule recurring work. [Connectors](docs/en/desktop/connectors.md) · [Scheduled tasks](docs/en/desktop/schedule.md)
+- **Control desktop apps.** [Computer Use](docs/en/desktop/computer-use.md) requires consent for all supported apps and the relevant OS permissions. Unsigned macOS builds cannot use it and require manual updates. On Windows and Linux, supported background actions can leave the pointer free, while physical input may take focus.
+
+<details>
+<summary>More desktop features</summary>
+
+Customize subagents, tools, and permissions. Configure MCP over STDIO, Streamable HTTP, or SSE. Review local usage and diagnostics, choose a theme, or enable a [desktop pet](docs/en/desktop/pets.md) to follow task status. Supported messaging integrations include Telegram, Feishu, WeChat, DingTalk, WhatsApp, WeCom, QQ, and Slack.
+
+</details>
+
+## Run the CLI from source
+
+```bash
+bun install
+cp .env.example .env
+./bin/agentmates
+```
+
+[CLI setup](docs/en/cli/index.md) · [Commands](docs/en/cli/reference.md) · [Environment variables](docs/en/cli/env.md)
 
 ## Documentation
 
-Full documentation: <https://agentmates.echoflow.cn>
+[Getting started](docs/en/start/index.md) · [Desktop features](docs/en/desktop/index.md) · [Privacy and network access](docs/en/start/privacy.md) · [Troubleshooting](docs/en/start/troubleshooting.md) · [FAQ](docs/en/start/faq.md)
 
-| Area | Documents |
-|---|---|
-| Getting started | [Overview](docs/en/start/index.md) · [Install](docs/en/start/install.md) · [Models](docs/en/start/models.md) · [First session](docs/en/start/first-session.md) · [Troubleshooting](docs/en/start/troubleshooting.md) |
-| Desktop | [Overview](docs/en/desktop/index.md) · [Computer Use](docs/en/desktop/computer-use.md) · [Pets](docs/en/desktop/pets.md) · [Mobile, H5 and IM](docs/en/desktop/remote.md) |
-| IM | [Pairing and platforms](docs/en/im/index.md) |
-| CLI | [Setup](docs/en/cli/index.md) · [Reference](docs/en/cli/reference.md) · [Environment](docs/en/cli/env.md) |
-| Internals | [Desktop](docs/en/internals/desktop.md) · [Agents and Teams](docs/en/internals/agent.md) · [Skills](docs/en/internals/skills.md) · [Memory](docs/en/internals/memory.md) · [Computer Use](docs/en/internals/computer-use.md) · [Server API](docs/en/internals/server.md) · [Channels](docs/en/internals/channel.md) · [Structure](docs/en/internals/structure.md) · [Contributing](docs/en/internals/contributing.md) |
+[Architecture](docs/en/internals/desktop.md) · [Agents](docs/en/internals/agent.md) · [Skills](docs/en/internals/skills.md) · [Memory](docs/en/internals/memory.md) · [Computer Use](docs/en/internals/computer-use.md) · [Server API](docs/en/internals/server.md) · [Channels](docs/en/internals/channel.md) · [Source layout](docs/en/internals/structure.md) · [Contributing](docs/en/internals/contributing.md)
 
 ## Feedback
 
