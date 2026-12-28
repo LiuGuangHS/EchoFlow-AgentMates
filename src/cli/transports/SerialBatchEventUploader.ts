@@ -123,7 +123,7 @@ export class SerialBatchEventUploader<T> {
    * Used at turn boundaries and graceful shutdown.
    */
   flush(): Promise<void> {
-    if (this.pending.length === 0 && !this.draining) {
+    if (this.closed || (this.pending.length === 0 && !this.draining)) {
       return Promise.resolve()
     }
     void this.drain()
@@ -167,6 +167,8 @@ export class SerialBatchEventUploader<T> {
           await this.config.send(batch)
           failures = 0
         } catch (err) {
+          // close() may have cancelled the in-flight send after clearing the queue.
+          if (this.closed) return
           failures++
           if (
             this.config.maxConsecutiveFailures !== undefined &&

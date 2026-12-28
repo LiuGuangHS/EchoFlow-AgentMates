@@ -80,6 +80,56 @@ test.each([
   },
 )
 
+test.each(['headers', 'read', 'dispatch'])('a retired v2 bridge ignores queued SSE data (%s)', async phase => {
+  const pending = Promise.withResolvers<void>()
+  const http = axios.create({
+    adapter: async config => {
+      await pending.promise
+      return { config, status: 200, headers: {}, data: {}, statusText: '' }
+    },
+  })
+  const client = spyOn(proxy, 'createAxiosInstance').mockReturnValue(http)
+  let body!: ReadableStreamDefaultController<Uint8Array>
+  const stream = new ReadableStream<Uint8Array>({ start(controller) { body = controller } })
+  const fetch = spyOn(globalThis, 'fetch').mockResolvedValue(new Response(stream))
+  const bridge = await createV2ReplTransport({
+    sessionUrl: 'https://example.invalid/sessions/old', sessionId: 'old', initialSequenceNum: 3,
+    epoch: 7, ingressToken: 'fixture', getAuthToken: () => 'fixture',
+  })
+  const callbacks: string[] = []
+  try {
+    bridge.setOnConnect(() => callbacks.push('ready'))
+    bridge.setOnClose(() => callbacks.push('closed'))
+    bridge.setOnData(data => {
+      callbacks.push(data)
+      if (phase === 'dispatch') bridge.close()
+    })
+    bridge.connect()
+    if (phase !== 'headers') await Bun.sleep(0)
+    const frame = (id: number) => {
+      const event = { event_id: String(id), sequence_num: id, payload: { type: 'keep_alive' } }
+      return 'id: ' + id + '\nevent: client_event\ndata: ' + JSON.stringify(event) + '\n\n'
+    }
+    body.enqueue(new TextEncoder().encode(frame(4) + frame(5)))
+    body.close()
+    // Retire after fetch/read fulfilled but before its continuation, or inside the first callback.
+    if (phase !== 'dispatch') bridge.close()
+    pending.resolve()
+    await Bun.sleep(0)
+    expect({ callbacks, cursor: bridge.getLastSequenceNum() }).toStrictEqual(
+      phase === 'dispatch'
+        ? { callbacks: ['{"type":"keep_alive"}\n'], cursor: 4 }
+        : { callbacks: [], cursor: 3 },
+    )
+    expect(isSessionActivityTrackingActive()).toBe(false)
+  } finally {
+    pending.resolve()
+    bridge.close()
+    fetch.mockRestore()
+    client.mockRestore()
+  }
+})
+
 test('retiring an older bridge leaves the replacement activity callback registered', async () => {
   const bridge = await createV2ReplTransport({
     sessionUrl: 'https://example.invalid/sessions/older',

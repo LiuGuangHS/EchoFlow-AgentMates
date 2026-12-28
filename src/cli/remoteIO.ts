@@ -132,8 +132,7 @@ export class RemoteIO extends StructuredIO {
 
     // Set up close callback to handle connection failures
     this.transport.setOnClose((closeCode?: number) => {
-      // End the input stream to trigger graceful shutdown
-      this.inputStream.end()
+      this.endInput()
       // Ending the input still lets a run that waits on background tasks (a
       // dev server, a watcher) keep this process — and its MCP servers and
       // shells — alive for as long as they run. A permanent rejection means
@@ -170,7 +169,6 @@ export class RemoteIO extends StructuredIO {
         )
         void gracefulShutdown(1, 'other')
       })
-      registerCleanup(async () => this.ccrClient?.close())
 
       // Register internal event writer for transcript persistence.
       // When set, sessionStorage writes transcript messages as CCR v2
@@ -276,15 +274,18 @@ export class RemoteIO extends StructuredIO {
     }
   }
 
-  /**
-   * Clean up connections gracefully
-   */
-  close(): void {
+  // A terminal stream close can arrive while CCR is still restoring or registering.
+  private endInput(): void {
     if (this.keepAliveTimer) {
       clearInterval(this.keepAliveTimer)
       this.keepAliveTimer = null
     }
-    this.transport.close()
+    this.ccrClient?.close()
     this.inputStream.end()
+  }
+
+  close(): void {
+    this.transport.close()
+    this.endInput()
   }
 }

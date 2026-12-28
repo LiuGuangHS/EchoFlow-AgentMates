@@ -288,13 +288,17 @@ export class SSETransport implements Transport {
     logForDiagnosticsNoPII('info', 'cli_sse_connect_opening')
 
     this.abortController = new AbortController()
+    // close() clears the controller, but an already fulfilled fetch or read can
+    // still resume. Keep this attempt's signal through dispatch.
+    const { signal } = this.abortController
 
     try {
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       const response = await fetch(sseUrl.href, {
         headers,
-        signal: this.abortController.signal,
+        signal,
       })
+      if (signal.aborted) return
 
       if (!response.ok) {
         const isPermanent = PERMANENT_HTTP_CODES.has(response.status)
@@ -335,9 +339,9 @@ export class SSETransport implements Transport {
       this.resetLivenessTimer()
 
       // Read the SSE stream
-      await this.readStream(response.body)
+      await this.readStream(response.body, signal)
     } catch (error) {
-      if (this.abortController?.signal.aborted) {
+      if (signal.aborted) {
         // Intentional close
         return
       }
@@ -355,7 +359,10 @@ export class SSETransport implements Transport {
    * Read and process the SSE stream body.
    */
   // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-  private async readStream(body: ReadableStream<Uint8Array>): Promise<void> {
+  private async readStream(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+  ): Promise<void> {
     const reader = body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
@@ -363,6 +370,7 @@ export class SSETransport implements Transport {
     try {
       while (true) {
         const { done, value } = await reader.read()
+        if (signal.aborted) return
         if (done) break
 
         buffer += decoder.decode(value, STREAM_DECODE_OPTS)
@@ -370,6 +378,7 @@ export class SSETransport implements Transport {
         buffer = remaining
 
         for (const frame of frames) {
+          if (signal.aborted) return
           // Any frame (including keepalive comments) proves the connection is alive
           this.resetLivenessTimer()
 
@@ -426,7 +435,7 @@ export class SSETransport implements Transport {
         this.onCloseCallback?.()
         return
       }
-      if (this.abortController?.signal.aborted) return
+      if (signal.aborted) return
       logForDebugging(
         `SSETransport: Stream read error: ${getErrnoCode(error) ?? 'unknown'}`,
         { level: 'error' },
