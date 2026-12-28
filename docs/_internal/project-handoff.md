@@ -23,9 +23,10 @@ order: 17
 | 公开版 | [v0.8.0](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/tag/v0.8.0) 于 2026-12-26 发布，标签提交 `ccbbca5c80c8bcc4c62426b262c62fc94d96ec8a` | 以该版本为当前升级对照。v0.7.7 另保留 Windows 历史直升样本。下一版号与签名方式在冻结候选时确认 |
 | 本批基线 | [f5846f2c751613b8bc118e5e0f533f2f1fe36410](https://github.com/LiuGuangHS/EchoFlow-AgentMates/commit/f5846f2c751613b8bc118e5e0f533f2f1fe36410) 已含 QQ 修复、旧契约登记与升级治理，较公开标签增加 578 个提交 | 选检和增量覆盖按实际推送前的主线重算。切换基线时复核已合入的文件与独立补丁，逐项保留新断言 |
 | 已入主线 | `09db68846` 内置文本会话，`3f596fb7e` 未送达草稿恢复，`48ae9a31b` 冷启动回归，`8dc5902a5` 跨端审批与专线，`3bbf94b56` 计划准入，`58c7c212c` 产品全称 | 从真实入口重放已有证明。早期手机、UI、原功能清单和治理提交均随主线复验 |
-| 远端结果 | `9f71c6dad` 的[主线质量](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381316033)与 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381314780) 已通过。`f5846f2c7` 的 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838487) 通过，[质量检查](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561)覆盖 374 / 374 行，前两轮 Swift 在托管机排队时取消 | 每次发版按实际候选 SHA 核对重试与有效结论，检查选中但未执行的任务 |
+| 远端结果 | `9f71c6dad` 的[主线质量](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381316033)与 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381314780) 已通过。`f5846f2c7` 的 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838487) 通过，[质量检查](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561)覆盖 374 / 374 行，三轮 Swift 在托管机排队时取消 | 每次发版按实际候选 SHA 核对重试与有效结论，检查选中但未执行的任务 |
 | 本地验证 | 按上次实际推送范围增量覆盖 1,983 / 2,057 行（96.40%）。较早的大范围采集为 20,111 / 20,904 行（96.21%），根测试进程曾失败，五文件按原参数复测 87 项通过 | 复用失败样本，保留两组基线与退出结果。Linux x64 目录包已有离线记录，六目标正式升级另验 |
 | 集成复验 | `a44ee2285` 相对 `f5846f2c7` 的根类型诊断由 2,246 降至 1,636，新增 0，检查输入增加 11 个。`33224e5df` 修正了依赖路径造成的误报和旧候选的夜间检查。`967d064e3` 补齐纯类型文件与嵌套测试摘要的回归 | 保持同一编译器、依赖、选项和各自检出内的相对路径。后续迁移编译器时另建基线 |
+| 合并候选 | `4be369934` 通过 Electron 与渲染层类型检查。原生检查首次有两项迁移测试超过 5 秒，按原时限在磁盘和内存临时目录分别复验通过。重跑 Electron 1,833 项通过、34 项跳过，其中 24 项已另用真实 Electron 和临时配置验证通过 | Linux x64 目录包用离线模型连发两轮，退出后重启再发第三轮。原生 ID 一致，模型收到的历史长度为 1、3、5，持久化 6 条连续消息。接 H01 验收正式安装版 |
 | 旧副本 | 分离工作树 `88357c6a7` 有 11 个仅存在于该段历史的提交。`git cherry` 找到 5 个等价补丁，其余可在主线找到同主题实现，如 `81c9a348a` 的会话读写权限及[只读重试回归](../../src/server/services/sessionCollaborationService.test.ts) | 对照原动作和当前入口复验，登记仍有差异的行为。该副本的未提交原稿与 G47 的活跃副本分开交接 |
 
 ## 长期决定与边界
@@ -41,7 +42,7 @@ order: 17
 
 下表的状态描述特定版本的已知结果。末列用于定位[内核开发任务](runtime-development-plan.md)或[验收场景](runtime-parity.md)，供联测和后续迁移使用。前置条件以各行的下一步和专项任务为准。整版、升级、原功能清单和内核计划均使用 T 编号，交接时写全来源。
 
-**本次合入顺序**　`0c3f16dbc` 门禁与索引 → `7300db3e0` 手机工作区 → `12da1a3b3` 设备、团队和 WebSocket → `d3a698ae7` 微信 → `2df3e42bf` CLI → `a44ee2285` 核心与历史 → `33224e5df` 夜间检查 → `967d064e3` 覆盖统计 → `6dac0f612` 回放 → `f94a3ce65` 触控 → `79200f09c` 分片统计 → `f7fe1d1af` 工作流与选检回归。回归、平台实测和公开版本分别留证。
+**本次合入顺序**　`0c3f16dbc` 门禁与索引 → `7300db3e0` 手机工作区 → `12da1a3b3` 设备、团队和 WebSocket → `d3a698ae7` 微信 → `2df3e42bf` CLI → `a44ee2285` 核心与历史 → `33224e5df` 夜间检查 → `967d064e3` 覆盖统计 → `6dac0f612` 回放 → `f94a3ce65` 触控 → `79200f09c` 分片统计 → `f7fe1d1af` 工作流与选检回归 → `ef785970d` 双语文档和规划 → `73f8eafdd` 启动校验 → `4be369934` 合入 `baec7cba6` 的升级归档。回归、平台实测和公开版本分别留证。
 
 ### 主线修复与合入准备
 

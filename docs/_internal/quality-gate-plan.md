@@ -18,13 +18,13 @@ EchoFlow AgentMates 先修复会导致错发、重复执行、旧安装丢失的
 | 第二批 | 类型先做 G45.8，再按 G45.3、G45.5～7 推进。团队、移动、远程、微信做 G47.5～9。门禁做 G46、G48～54 | 同一模块先合前一项再重放后一项。每批都走 G38、G40 |
 | 发布与长期治理 | 专线与发布各自执行 G55～58。门禁从首批收集 G59 数据，再据 G60 精简 | 离线回归随代码交付，外部结论按同一候选逐项留证 |
 
-- [x] **G36 固定本批候选。** 基线 `18e411ea9a27b8a3df23582e399ec9b95918b342`，隔离验证提交 `90af36010777d9aabce5deadf88a511be4ff952e`。两份副本逐文件及 SHA 一致。104 个文件含 4 个新文件，增加 3,368 行、删除 1,163 行，锁文件差异 0。验收记录随后更新。交付基线前进时重新选检。
+- [x] **G36 固定本批候选。** 基线 `18e411ea9a27b8a3df23582e399ec9b95918b342`，首轮 104 文件 `90af36010777d9aabce5deadf88a511be4ff952e`，修复重连与统计后的 111 文件 `ddea5a8c1049e67c4d6b9dd33bc6617930f284d4`。后者两份隔离副本 SHA 一致，新增 4 个文件，增加 3,565 行、删除 1,185 行，锁文件差异 0。验收记录见 G38 和 G40。交付基线前进时重新选检。
 - [x] **G39 协调写入。** 质量线负责这批门禁、类型与 G47.1～4，后续 G47.5～9 已交接。三个共享文件按差异块核对。`publicAccess.test.ts` 取类型与夹具，`nightly-quality.yml` 取诊断报告，`package-smoke/index.ts` 取 `Dirent` 类型。集成负责人串行运行完整检查。
 - [ ] **G54 每次交接复用同一条记录。** 交接人填写「任务号 · 基线和候选 · 文件与行为 · 反例及复验命令 · 首败和最终结果 · 证据位置 · 下一位写入者」。接手人比对文件、后台任务和外部动作后接管。多人修改同一文件时按差异块验收，避免整文件覆盖。
 
 ## 代码质量与类型修复
 
-根项目使用 TypeScript 5.9.3 对比 G36 的两端，输入文件 4,094 → 4,098，移除 0 个。诊断 2,248 → 1,636，消除 612 条、新增 0 条。候选独立运行 `tsc --noEmit` 退出 2，556 个文件有诊断，其中 TS2339 共 537 条，TS2614 共 248 条。
+根项目按 TypeScript 5.9.3 与同一基线比较，两轮输入均为 4,094 → 4,098，移除 0 个。诊断 2,248 → 1,636，消除 612 条、新增 0 条。首轮独立运行 `tsc --noEmit` 退出 2，556 个文件有诊断，其中 TS2339 共 537 条，TS2614 共 248 条。
 
 - [x] **G45 增量比较入口。** `scripts/pr/type-diagnostics.ts` 以相对路径、代码、消息、源码行和高亮内容计数。`type-diagnostics.test.ts` 已覆盖换目录、挪行、重复错误、调用方受影响及损坏基线。`check:policy` 执行该脚本的测试，根项目比较由 `check:types` 显式启动。
 - [x] **G45.1 让比较可复验。** v2 临时基线记录来源提交、工程、编译器版本、解析后的选项和输入文件。来源、工程或选项不符时拒绝比较。范围变化报告新增和移除的文件，单独指出被配置排除的现存文件。v1 临时基线按下方命令重建。
@@ -39,7 +39,7 @@ EchoFlow AgentMates 先修复会导致错发、重复执行、旧安装丢失的
 ### 编译器升级顺序
 
 - [ ] **G45.8 在下一批类型清理前单独迁移编译器。** 根工程和桌面实际安装 5.9.3，移动端 6.0.3，站点 7.0.2。先移除根和桌面 `baseUrl`，将桌面 `@/*` 映射写为 `./src/*`，再迁移 `scripts/pr/type-diagnostics.ts` 和 8 个调用旧接口的测试。根项目、桌面 renderer 与 Electron 分开验收。用目标版本重建基线和候选报告，严格模式单独评估。
-  - G36 候选在隔离副本同时替换 7.1.2 编译器与 npm 包。原配置报 TS5102、TS5090。调整路径后，renderer 38 条，其中两个 AST 测试 36 条，`MockIntersectionObserver.scrollMargin` 2 条。Electron 5 个转译测试共 11 条。根项目新版默认值 6,267 条，在试验中沿用原 `strict` 和 `noUncheckedSideEffectImports` 设置为 1,661 条。跨版本差值只用于估算迁移成本。
+  - 在首轮 104 文件副本同时替换 7.1.2 编译器与 npm 包。原配置报 TS5102、TS5090。调整路径后，renderer 38 条，其中两个 AST 测试 36 条，`MockIntersectionObserver.scrollMargin` 2 条。Electron 5 个转译测试共 11 条。根项目新版默认值 6,267 条，在试验中沿用原 `strict` 和 `noUncheckedSideEffectImports` 设置为 1,661 条。跨版本差值只用于估算迁移成本。
   - 旧门禁在读取项目配置时失败，REPL 和窗口测试在加载时失败。7.1.2 的配置、AST、转译和 TS2322 探针在 Node 26.15.1 下使用 `typescript/sync`、`typescript/async` 均通过。Bun 1.4.3 下同步接口读取 `stdout._handle.fd` 失败，异步接口通过。迁移时先验证 Node 门禁与 Bun 异步调用，逐一复跑原有断言。
 
 `a44ee2285` 对 `f5846f2c7` 实测输入从 4,096 增至 4,107，诊断从 2,246 降至 1,636，新增 0。基线依赖目录指向候选的软链接曾使 12 条依赖声明诊断被重复计入。`33224e5df` 在夜间检查复制同一份锁定依赖。用依赖和业务各一条诊断的样本复验，仅新增的业务错误被拦截。
@@ -94,7 +94,7 @@ bun run check:types --baseline "$TYPE_BASELINE"
 ### 下一批可执行改动
 
 - [x] **G37 清除临时目录串扰。** `run-server-tests.ts` 用 `createServerTestSandbox` 在创建测试目录前解析真实路径，沿用产品的 Git 祖先判断。跳过工作树、只读和不存在的目录。候选耗尽时报告原因。Unix 默认先尝试 `/var/tmp`，避开其他任务会短暂创建 `.git` 的 `/tmp`。
-  - 原 `sessions.test.ts` 的 5 个失败在 G36 候选第 3 分片复验通过。三片分别通过 4,426、4,191、4,323 项，共 1,061 个不同文件、12,940 项，首跑失败 0 个。`test-environment.test.ts` 覆盖普通目录、Git 指针、真实祖先、不可写与清理。
+  - 原 `sessions.test.ts` 的 5 个失败在第 3 分片复验通过。111 文件候选的三片分别通过 4,428、4,193、4,323 项，共 1,061 个不同文件、12,944 项，首跑失败 0 个。`test-environment.test.ts` 覆盖普通目录、Git 指针、真实祖先、不可写与清理。
 - [ ] **G46 稳定时序和资源释放。** 沿用 `scripts/quality-gate/agent-flow/live.ts` 的中断校验、`scripts/quality-gate/desktop-smoke/execute.ts` 双端口检查和 `scripts/quality-gate/mock-llm/scenarios.ts` 的项目隔离。分别注入端口占用、服务迟到、子进程提前退出、取消后才到达的成功事件。等待实际 ready、退出或有界超时，检查子进程、监听器、临时目录和环境恢复。`server-test-flakes.ts` 保留第一次失败，单跑转绿只用于定位。
 - [x] **G46.1 接入索引回归。** `0c3f16dbc` 让 `check:policy` 覆盖轻量语料，`change-policy.ts` 对索引实现、语料、基准和验收脚本选取独立进程的万会话测试。单独文档变更跳过该专项。`33224e5df` 在夜间作业直接执行既有测试文件，兼容缺少 `check:local-index` 快捷命令的旧候选。合成后 12 项断言通过。
 - [x] **G46.2 处理回放差异。** 实跑 21 个场景，`drift.md` 的 63 处工具清单差异均为新增 `CreateSessions`、`ListSessionModels`、`ScheduledTask`。其中 30 处涉及 33 次调用，移除工具 0 个。`replay.test.ts` 用已有录制验证缺少实际调用的 `Grep` 或结果 ID 错配返回 400。仅替换未调用的 `Glob` 可回放，报告列出增删项与实际调用。
@@ -108,11 +108,19 @@ bun run check:types --baseline "$TYPE_BASELINE"
 
 `967d064e3` 的覆盖统计以最外层 Bun 最终摘要核对文件数，`79200f09c` 让服务端分片复用同一解析。纯类型文件按对应提交或工作区的实际编译结果另列。枚举、值导入、条件分支及无效源码缺失 LCOV 时仍会失败。覆盖脚本 68 项、CLI 安装 35 项、Azure 协议 24 项通过。
 
-- [ ] **G38 覆盖与测试结果逐项对账。** `b590d9b76` 到 `06b2cc158` 的五组采集给出 20,111 / 20,904 行，96.21%。根测试进程退出 1，涉及 5 文件，`18e411ea9` 上这 5 文件复跑 87 项通过。
-  - `6dac0f612` 复跑 `nativeAgentRuntime.crossExit`、`projectDirectories.ioStall`、`scheduledTaskFileLock`、`sessionService.runtimeSelection`、`traceCapture.bounds`，逐文件与同一进程隔离合跑各通过 87 项。完整覆盖另核对首败、退出码、信号和资源数据。`scripts/quality-gate/coverage.ts` 已能保留完整 LCOV 和异常退出说明，汇总时同时展示分片结果、应测文件数、未测行与进程状态。首批 35 文件命中生产行 0，记为无适用行。
-- [ ] **G40 每批验收。** 在隔离候选用 `PR_BASE_REF="$BASE_SHA" bun run check:impact --json` 选检，逐项核对范围和阻断原因。按交付起点用 `COVERAGE_BASE_REF="$BASE_SHA" bun run check:coverage` 或同口径 Actions 报告核对增量。首批优先补 server 1/3、3/3、mobile、native、docs 和 coverage，2/3 按 G37 重验。候选或依赖变化时按新计划补测。核对 `git diff --check`、暂存和未暂存差异、新文件与实际测试 SHA，记录平台跳过和首败。已授权直推时核对远端 SHA 和后台 CI，指定 PR 时核对 head、base、测试 SHA、审核和门禁。
+- [x] **G38 覆盖与测试结果逐项对账。** `b590d9b76` 到 `06b2cc158` 的增量为 20,111 / 20,904 行，根进程退出 1。涉及的 `nativeAgentRuntime.crossExit`、`projectDirectories.ioStall`、`scheduledTaskFileLock`、`sessionService.runtimeSelection`、`traceCapture.bounds` 在首轮候选逐个及同进程均通过 87 项，退出 0，同进程峰值 RSS 365,836 KiB。
+  - 首轮采集根进程退出 1，无信号，5 项失败、2 个测试间错误。重连的 2 项收到多余的旧配置确认。新增用例复现服务商已删除、异步读取期间切换两种情况，`syncCliRuntime` 在确认前检查服务商、选择和连接状态。另 3 项来自 `sideQuestion.integration` 和 `ultracode` 超时，按原时限单跑和合跑都通过 14 项。
+  - 服务端和覆盖率共用 Bun 最终摘要解析。首轮重放识别全部 1,061 个文件，保留退出码 1，增量 350 / 354。缺少 LCOV 时，按差异目标读取 `.ts` 源码，仅将转译后无输出的文件单列。值导入、枚举、死分支、读取或转译失败仍要求覆盖证据。
+  - 最终采集 1,061 个文件，根进程退出 0，无信号，12,976 项通过、80 项跳过、0 项失败。与分片相差的 32 项用 7 个文件复验，`TRANSCRIPT_CLASSIFIER` 关闭时通过 11 项、开启时通过 43 项，两次均发现 48 项。
+- [x] **G40 首批集成验收。** 用 `PR_BASE_REF="$BASE_SHA" bun run check:impact --json` 选出 14 项。104、106、109、111 文件候选的选择一致，PR 模式要求 CLI core 维护者批准和标签。下批在基线、依赖或输入变化时重新选检并复核差异。
+  - 111 文件候选运行 `COVERAGE_BASE_REF="$BASE_SHA" bun run check:coverage`，五组通过，耗时 1,930 秒，峰值 RSS 4,324,716 KiB。24 个文件的增量可执行行命中 370 / 370，未测 0，`src/types/message.ts` 仅含类型。`src/tools/` 和 `src/utils/` 的整体行覆盖率分别为 43.60%、47.78%，低于 60% 目标，共 5 项指标差距。
+  - 策略 1,357 项通过、12 项 Windows 用例跳过，隔离清单为空。复用本批相同输入的微信等适配器 1,331 项、移动 1,852 项及 H5 导出、桌面 13,538 项及生产构建、持久化 36 组、harness 99 项及必需审计、万会话 12 个断言。桌面 39 项跳过。
+  - 重连修复后 provider 44 文件、聊天 4 组通过。agent-flow 9 项、mock 32 项、回放 21 项通过，1 项平台跳过。WSL 首次打包缺少动态库，指定本机配套库目录后 Linux 原生检查、目录包静态检查通过，Electron 1,821 项通过、34 项跳过。Swift 仅适用 macOS。品牌、上游内容、发布门面、站点构建和 207 项站点检查通过。本机缺少 `actionlint`。
+  - 交付时核对 `git diff --check`、暂存和未暂存差异、新文件与实际测试 SHA。已授权直推时核对远端 SHA 和后台 CI，指定 PR 时核对 head、base、测试 SHA、审核和门禁。
 
-首批独立候选的策略检查 1,342 项通过、12 项 Windows 专属跳过。provider 44 文件、聊天 4 组、持久化 36 组、agent-flow 9 项、mock 32 项及回放 21 项通过，另有 1 项平台跳过。该轮环境缺少 `actionlint`。万会话验收 12 个断言通过。完整分片、原生升级和发布结论跟随各自候选。
+集成线在 `6dac0f612` 逐个复跑上述五文件，再以同一进程隔离合跑，两次各通过 87 项。较早的 35 文件批次没有增量可执行行。首轮独立候选的策略检查通过 1,342 项，12 项 Windows 专属跳过。
+
+合并候选 `4be369934` 相对 `baec7cba6` 选中 15 类检查。与 G36 独立候选的范围分别记录。每次按推送起点用 `COVERAGE_BASE_REF="$BASE_SHA" bun run check:coverage` 核对首败、文件数、未测行、退出码、信号和资源数据。主线 CI 核对三个服务端分片、五组覆盖和实际运行的 Swift 作业。正式安装升级另取同批制品验收。
 
 ## 专线与真实环境
 
