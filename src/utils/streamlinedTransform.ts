@@ -113,14 +113,24 @@ const assistantContent = lazySchema(() => z.object({
   ]).nullable().catch(null)),
 }))
 
-/**
- * Create a stateful transformer that accumulates tool counts between text messages.
- * Tool counts reset when a message with text content is encountered.
- */
+const userToolResults = lazySchema(() => z.object({
+  content: z.array(z.object({
+    type: z.literal('tool_result'),
+    tool_use_id: z.string(),
+  }).nullable().catch(null)),
+}))
+
+/** Count tools between visible text messages in each session and parent tool call. */
 export function createStreamlinedTransformer(): (
   message: StdoutMessage,
 ) => StdoutMessage | null {
-  let cumulativeCounts = createEmptyToolCounts()
+  const countsBySession = new Map<string, Map<string | null, ToolCounts>>()
+
+  function reset(sessionId: string, parent: string | null) {
+    const counts = countsBySession.get(sessionId)
+    counts?.delete(parent)
+    if (counts?.size === 0) countsBySession.delete(sessionId)
+  }
 
   return function transformToStreamlined(
     message: StdoutMessage,
@@ -131,13 +141,9 @@ export function createStreamlinedTransformer(): (
         if (!parsed.success) return null
         const content = parsed.data.content.filter(block => block !== null)
         const text = extractTextContent(content, '\n').trim()
-        for (const block of content) {
-          if (block.type === 'tool_use') cumulativeCounts[categorizeToolName(block.name)]++
-        }
-
+        const parent = message.parent_tool_use_id ?? null
         if (text.length > 0) {
-          // Text message: emit text only, reset counts
-          cumulativeCounts = createEmptyToolCounts()
+          reset(message.session_id, parent)
           return {
             type: 'streamlined_text',
             text,
@@ -146,11 +152,17 @@ export function createStreamlinedTransformer(): (
           }
         }
 
-        // Tool-only message: emit cumulative tool summary
+        const counts = countsBySession.get(message.session_id) ?? new Map<string | null, ToolCounts>()
+        const cumulativeCounts = counts.get(parent) ?? createEmptyToolCounts()
+        for (const block of content) {
+          if (block.type === 'tool_use') cumulativeCounts[categorizeToolName(block.name)]++
+        }
         const toolSummary = getToolSummaryText(cumulativeCounts)
         if (!toolSummary) {
           return null
         }
+        counts.set(parent, cumulativeCounts)
+        countsBySession.set(message.session_id, counts)
 
         return {
           type: 'streamlined_tool_use_summary',
@@ -162,10 +174,31 @@ export function createStreamlinedTransformer(): (
 
       case 'result':
         // Keep result messages as-is (they have structured_output, permission_denials)
+        countsBySession.delete(message.session_id)
         return message
 
       case 'system':
-      case 'user':
+        if (message.subtype === 'task_notification' && message.tool_use_id) {
+          reset(message.session_id, message.tool_use_id)
+        }
+        return null
+
+      case 'user': {
+        // Synchronous tools (including forked skills) can finish without a
+        // task notification. A background launch receipt is not completion.
+        if (message.isReplay || message.parent_tool_use_id != null || message.session_id === undefined) return null
+        const result = message.tool_use_result
+        if (result && typeof result === 'object' && 'status' in result && result.status === 'async_launched') {
+          return null
+        }
+        const parsed = userToolResults().safeParse(message.message)
+        if (!parsed.success) return null
+        for (const block of parsed.data.content) {
+          if (block) reset(message.session_id, block.tool_use_id)
+        }
+        return null
+      }
+
       case 'stream_event':
       case 'tool_progress':
       case 'auth_status':
@@ -184,7 +217,7 @@ export function createStreamlinedTransformer(): (
 
 /**
  * Check if a message should be included in streamlined output.
- * Useful for filtering before transformation.
+ * Feed the transformer all frames so it can retire finished tool calls.
  */
 export function shouldIncludeInStreamlined(message: StdoutMessage): boolean {
   return message.type === 'assistant' || message.type === 'result'
