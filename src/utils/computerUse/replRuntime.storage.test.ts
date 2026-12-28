@@ -7,7 +7,7 @@ import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environ
 
 const fixture = `
 import assert from 'node:assert/strict'
-import { mock, spyOn } from 'bun:test'
+import { spyOn } from 'bun:test'
 import { existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { bindStorageRoot, resolveStorageBinding } from './src/utils/echoFlowConfigRoot.ts'
@@ -22,7 +22,6 @@ if (linked) {
 }
 // Exercise allocation and build-failure cleanup without invoking a macOS worker.
 Object.defineProperty(process, 'platform', { value: 'darwin' })
-mock.module('./src/utils/bundledMode.ts', () => ({ isInBundledMode: () => false }))
 let directory
 spyOn(Bun, 'build').mockImplementation(async options => {
   directory = options.outdir
