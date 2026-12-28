@@ -3,7 +3,7 @@ import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate } from '@/lib/schedu
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { Clock, Info, TriangleAlert } from 'lucide-react'
 import { useTaskStore } from '../../stores/taskStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -37,6 +37,12 @@ const MINUTE_OFFSETS = [0, 15, 30, 45]
 export function NewTaskModal({ open, onClose, editTask }: Props) {
   const t = useTranslation()
   const { createTask, updateTask } = useTaskStore()
+  // A save can outlive this dialog and the next editor can have the same task ID.
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const sessions = useSessionStore((s) => s.sessions)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const activeSession = sessions.find((s) => s.id === activeSessionId)
@@ -188,7 +194,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
       } else {
         await createTask({ ...payload, cron: cronValue, enabled: true, recurring: frequency !== 'once' })
       }
-      onClose()
+      if (mounted.current) onClose()
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -219,9 +225,14 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
             {editTask ? <Button variant="secondary" size="base" disabled={isSubmitting} onClick={async () => {
               setIsSubmitting(true)
               setSubmitError(null)
-              try { await updateTask(editTask.id, { enabled: editTask.enabled === false, ...(editTask.revision === undefined ? {} : { revision: editTask.revision }) }); onClose() }
-              catch (error) { setSubmitError(error instanceof Error ? error.message : String(error)) }
-              finally { setIsSubmitting(false) }
+              try {
+                await updateTask(editTask.id, { enabled: editTask.enabled === false, ...(editTask.revision === undefined ? {} : { revision: editTask.revision }) })
+                if (mounted.current) onClose()
+              } catch (error) {
+                setSubmitError(error instanceof Error ? error.message : String(error))
+              } finally {
+                setIsSubmitting(false)
+              }
             }}>{editTask.enabled === false ? t('scheduledChat.resume') : t('scheduledChat.pause')}</Button> : null}
             <Button variant="secondary" size="base" onClick={onClose}>{t('common.cancel')}</Button>
             <Button size="base" onClick={handleSubmit} disabled={!canSubmit} loading={isSubmitting}>

@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import '@testing-library/jest-dom'
 
 import { NewTaskModal } from './NewTaskModal'
+import { TaskEditorHost } from './TaskEditorHost'
+import { tasksApi } from '@/api/tasks'
 import { useAdapterStore } from '../../stores/adapterStore'
 import { useHahaOAuthStore } from '@/stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '@/stores/hahaOpenAIOAuthStore'
@@ -247,6 +249,31 @@ describe('conversation schedules', () => {
       schedule: { kind: 'cron' as const, expression: '0 9 * * *', timeZone: 'UTC' },
     }
   }
+
+  it.each(['Save changes', 'Pause', 'Resume'])('keeps a reopened task draft after a late %s receipt', async action => {
+    const task = { ...inheritedNewChatTask(), enabled: action !== 'Resume', execution: { kind: 'session' as const, targetSessionId: 'source' } }
+    const saved = { ...task, revision: 2, ...(action === 'Save changes' ? { name: 'First edit' } : { enabled: !task.enabled }) }
+    let finish!: (value: { task: typeof saved }) => void
+    const saving = new Promise<{ task: typeof saved }>(resolve => { finish = resolve })
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [task] })
+    const update = vi.spyOn(tasksApi, 'update').mockReturnValue(saving)
+    useTaskStore.setState({ tasks: [task], editorTaskId: task.id })
+    render(<TaskEditorHost />)
+    const rename = (value: string) => fireEvent.change(screen.getByLabelText(/^Name/), { target: { value } })
+    if (action === 'Save changes') rename('First edit')
+    fireEvent.click(screen.getByRole('button', { name: action }))
+    expect(update).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    await act(async () => { useTaskStore.getState().openTaskEditor(task.id) })
+    rename('New unsaved draft')
+    await act(async () => { finish({ task: saved }) })
+
+    expect(useTaskStore.getState().tasks[0]).toEqual(saved)
+    expect(useTaskStore.getState().editorTaskId).toBe(task.id)
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('New unsaved draft')
+    expect(update).toHaveBeenCalledOnce()
+  })
 
   it.each([true, false])('keeps workspace and model inheritance when renamed from another chat (source loaded: %s)', async sourceLoaded => {
     const task = inheritedNewChatTask()
