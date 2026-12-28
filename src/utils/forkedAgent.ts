@@ -13,7 +13,6 @@ import { randomUUID } from 'crypto'
 import type { PromptCommand } from '../commands.js'
 import type { QuerySource } from '../constants/querySource.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
-import { query } from '../query.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -564,6 +563,8 @@ export async function runForkedAgent({
 
   // Run the query loop with isolated context (cache-safe params preserved)
   try {
+    const { query } = await import('../query.js')
+    isolatedToolUseContext.abortController.signal.throwIfAborted()
     for await (const message of query({
       messages: initialMessages,
       systemPrompt,

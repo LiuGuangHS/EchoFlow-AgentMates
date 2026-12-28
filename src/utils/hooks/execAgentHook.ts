@@ -1,6 +1,5 @@
 import { randomUUID } from 'crypto'
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
-import { query } from '../../query.js'
 import { logEvent } from '../../services/analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../services/analytics/metadata.js'
 import type { ToolUseContext } from '../../Tool.js'
@@ -185,6 +184,8 @@ When done, return your result using the ${SYNTHETIC_OUTPUT_TOOL_NAME} tool with:
       let hitMaxTurns = false
 
       // Use query() for multi-turn execution
+      const { query } = await import('../../query.js')
+      if (combinedSignal.aborted) return { hook, outcome: 'cancelled' }
       const stream = query({
         messages: agentMessages,
         systemPrompt,

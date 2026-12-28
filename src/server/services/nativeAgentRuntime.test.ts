@@ -2,7 +2,32 @@ import { expect, test } from 'bun:test'
 import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { createSandboxedTestEnvironment, removeTestSandbox } from '../../../scripts/pr/test-environment.js'
 import { resolveNativeWorkerPath } from './nativeAgentRuntime.js'
+
+test('loading the server and its native host leaves the legacy query loop unloaded', () => {
+  const home = mkdtempSync(join(tmpdir(), 'native-cold-start-'))
+  try {
+    const probe = Bun.spawnSync([
+      process.execPath, '--no-env-file', '--no-install', '-e', `
+        import assert from 'node:assert/strict'
+        const path = require.resolve('./src/query.ts')
+        await import('./src/server/serverRuntime.ts')
+        assert.equal(Boolean(require.cache[path]), false, 'server loaded the legacy query loop')
+        const { query } = await import('./src/query.ts')
+        assert.equal(typeof query, 'function')
+        assert.ok(require.cache[path])
+      `,
+    ], {
+      cwd: join(import.meta.dir, '../../..'),
+      env: createSandboxedTestEnvironment(home),
+      timeout: 15_000,
+    })
+    expect(probe.exitCode, probe.stderr.toString()).toBe(0)
+  } finally {
+    removeTestSandbox(home, 'native-cold-start')
+  }
+}, 20_000)
 
 test('a relocated native worker needs its own lock, restricted profile and startup dependencies', () => {
   const root = mkdtempSync(join(tmpdir(), 'native 安装目录-'))

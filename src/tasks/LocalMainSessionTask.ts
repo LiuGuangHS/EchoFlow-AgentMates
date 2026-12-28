@@ -19,7 +19,7 @@ import {
   TASK_NOTIFICATION_TAG,
   TOOL_USE_ID_TAG,
 } from '../constants/xml.js'
-import { type QueryParams, query } from '../query.js'
+import type { QueryParams } from '../query.js'
 import { roughTokenCountEstimation } from '../services/tokenEstimation.js'
 import type { SetAppState } from '../Task.js'
 import { createTaskStateBase } from '../Task.js'
@@ -381,25 +381,29 @@ export function startBackgroundSession({
       let tokenCount = 0
       let lastRecordedUuid: UUID | null = messages.at(-1)?.uuid ?? null
 
+      const stopIfAborted = () => {
+        if (!abortSignal.aborted) return false
+        // chat:killAgents path already marked notified + emitted; stopTask path did not.
+        let alreadyNotified = false
+        updateTaskState(taskId, setAppState, task => {
+          alreadyNotified = task.notified === true
+          return alreadyNotified ? task : { ...task, notified: true }
+        })
+        if (!alreadyNotified) {
+          emitTaskTerminatedSdk(taskId, 'stopped', {
+            summary: description,
+          })
+        }
+        return true
+      }
+
+      const { query } = await import('../query.js')
+      if (stopIfAborted()) return
       for await (const event of query({
         messages: bgMessages,
         ...queryParams,
       })) {
-        if (abortSignal.aborted) {
-          // Aborted mid-stream — completeMainSessionTask won't be reached.
-          // chat:killAgents path already marked notified + emitted; stopTask path did not.
-          let alreadyNotified = false
-          updateTaskState(taskId, setAppState, task => {
-            alreadyNotified = task.notified === true
-            return alreadyNotified ? task : { ...task, notified: true }
-          })
-          if (!alreadyNotified) {
-            emitTaskTerminatedSdk(taskId, 'stopped', {
-              summary: description,
-            })
-          }
-          return
-        }
+        if (stopIfAborted()) return
 
         if (
           event.type !== 'user' &&

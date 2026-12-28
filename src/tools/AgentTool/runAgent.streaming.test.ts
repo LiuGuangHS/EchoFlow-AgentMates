@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import type { AgentRunMessageEvent } from '../../utils/sdkEventQueue.js'
 
 let queryMessages: unknown[] = []
+let queryStarts = 0
 
 mock.module('../../query.js', () => ({
   query: async function* () {
+    queryStarts++
     for (const message of queryMessages) yield message
   },
 }))
@@ -127,7 +129,7 @@ describe('runAgent live stream bridge', () => {
     await rm(configDir, { recursive: true, force: true })
   })
 
-  async function createRun(routeOptions: RouteOptions) {
+  async function createRun(routeOptions: RouteOptions, abortController = new AbortController()) {
     const [
       { getDefaultAppState },
       { createFileStateCacheWithSizeLimit },
@@ -160,7 +162,7 @@ describe('runAgent live stream bridge', () => {
         isNonInteractiveSession: true,
         agentDefinitions: { activeAgents: [agentDefinition], allAgents: [agentDefinition] },
       },
-      abortController: new AbortController(),
+      abortController,
       readFileState: createFileStateCacheWithSizeLimit(),
       getAppState: () => parentState,
       setAppState: () => {},
@@ -261,6 +263,15 @@ describe('runAgent live stream bridge', () => {
     expect(events.every(event => event.target_agent_scope_id === (
       'streamTargetAgentId' in routeOptions ? 'team-stream-scope' : undefined
     ))).toBe(true)
+  })
+
+  test('a cancelled foreground agent never enters the query loop', async () => {
+    const controller = new AbortController()
+    const stream = await createRun({ spawningToolUseId: 'cancelled' }, controller)
+    const starts = queryStarts
+    controller.abort()
+    await expect(stream.next()).rejects.toMatchObject({ name: 'AbortError' })
+    expect(queryStarts).toBe(starts)
   })
 
   test('emits one terminal event when the consumer returns the generator early', async () => {
