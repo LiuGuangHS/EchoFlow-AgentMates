@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, mock } from 'bun:test'
 import { MessageBuffer } from '../../common/message-buffer.js'
 import { finishAndResetDingTalkStreamingState, flushDingTalkAiCard, resetDingTalkStreamingState, type DingTalkStreamingState } from '../stream-state.js'
 import type { DingTalkAiCardInstance } from '../ai-card.js'
@@ -126,5 +126,125 @@ describe('DingTalk streaming state', () => {
     expect(state.aiCardBuffers.has('chat-1')).toBe(false)
     expect(state.streamingCards.has('chat-1')).toBe(false)
     expect(state.streamingCardText.has('chat-1')).toBe(false)
+  })
+})
+
+describe('DingTalk reply delivery', () => {
+  function createChat() {
+    const chatId = 'chat-1'
+    const state: DingTalkStreamingState = {
+      aiCardBuffers: new Map(),
+      streamingCards: new Map(),
+      streamingCardText: new Map(),
+    }
+    const stream = mock(async () => {})
+    const finish = mock(async (_card: DingTalkAiCardInstance, _text: string) => {})
+    const sendText = mock(async (_text: string) => {})
+    const delivery = {
+      getOrCreateCard: () => state.streamingCards.get(chatId) ?? null,
+      aiCards: { stream, finish },
+      sendText,
+    }
+    const update = (text: string, complete = false) => flushDingTalkAiCard(state, chatId, text, complete, delivery)
+    state.finalize = () => update('', true)
+
+    function start(cardId: string | null) {
+      const card = cardId ? {
+        cardInstanceId: cardId, accessToken: 'fixture', tokenExpireTime: 0, inputingStarted: false,
+      } : null
+      const buffer = new MessageBuffer(update, 1000, 1)
+      state.aiCardBuffers.set(chatId, buffer)
+      state.streamingCards.set(chatId, Promise.resolve(card))
+      return buffer
+    }
+    return {
+      start, update, stream, finish, sendText,
+      cardFinishes: () => finish.mock.calls.map(([card, text]) => [card.cardInstanceId, text]),
+      complete: () => finishAndResetDingTalkStreamingState(state, chatId),
+      reset: () => resetDingTalkStreamingState(state, chatId),
+    }
+  }
+
+  function pendingDelivery() {
+    const started = Promise.withResolvers<void>()
+    const ack = Promise.withResolvers<void>()
+    return {
+      started: started.promise,
+      ack,
+      send: () => {
+        started.resolve()
+        return ack.promise
+      },
+    }
+  }
+
+  for (const target of ['card', 'markdown'] as const) {
+    it(`delivers the full ${target} reply once when two completion events race`, async () => {
+      const chat = createChat()
+      chat.start(target === 'card' ? 'first' : null)
+      await chat.update('full ')
+      await chat.update('answer')
+      await Promise.all([chat.complete(), chat.complete()])
+      expect(chat.cardFinishes()).toEqual(target === 'card' ? [['first', 'full answer']] : [])
+      expect(chat.sendText.mock.calls).toEqual(target === 'markdown' ? [['full answer']] : [])
+    })
+  }
+
+  it('propagates a rejected markdown delivery without replaying it on a later completion', async () => {
+    const chat = createChat()
+    chat.start(null)
+    await chat.update('first')
+    chat.sendText.mockRejectedValueOnce(new Error('webhook rejected'))
+    await expect(chat.complete()).rejects.toThrow('webhook rejected')
+    await chat.complete()
+
+    chat.start(null)
+    await chat.update('next')
+    await chat.complete()
+    expect(chat.sendText.mock.calls).toEqual([['first'], ['next']])
+  })
+
+  for (const outcome of ['success', 'failure'] as const) {
+    it(`keeps the next reply intact after a late card finish (${outcome})`, async () => {
+      const chat = createChat()
+      const pending = pendingDelivery()
+      chat.finish.mockImplementationOnce(pending.send)
+      chat.start('first')
+      await chat.update('old answer')
+      const completing = chat.complete()
+      await pending.started
+
+      chat.start('next')
+      await chat.update('new ')
+      if (outcome === 'success') pending.ack.resolve()
+      else pending.ack.reject(new Error('card finish rejected'))
+      await completing
+      await chat.update('answer')
+      await chat.complete()
+
+      expect(chat.cardFinishes()).toEqual([['first', 'old answer'], ['next', 'new answer']])
+      expect(chat.sendText.mock.calls).toEqual(outcome === 'success' ? [] : [['old answer']])
+    })
+  }
+
+  it('ignores a failed in-flight update and its pending completion after a stream reset', async () => {
+    const chat = createChat()
+    const pending = pendingDelivery()
+    chat.stream.mockImplementationOnce(pending.send)
+    chat.start('old').append('interrupted')
+    await pending.started
+    const completing = chat.complete()
+    chat.reset()
+
+    chat.start('next')
+    await chat.update('new ')
+    pending.ack.reject(new Error('stale card update'))
+    await completing
+    expect(chat.finish).not.toHaveBeenCalled()
+    expect(chat.sendText).not.toHaveBeenCalled()
+    await chat.update('answer')
+    await chat.complete()
+    expect(chat.cardFinishes()).toEqual([['next', 'new answer']])
+    expect(chat.sendText).not.toHaveBeenCalled()
   })
 })
