@@ -150,7 +150,7 @@ export default function SpreadsheetSurface({
 
   const viewToggle = delimited && source
     ? (
-      <SegmentedControl
+      <SegmentedControl<DelimitedView>
         label={t('workspace.delimited.view')}
         size="sm"
         value={view}
