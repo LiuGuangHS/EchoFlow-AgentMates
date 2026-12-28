@@ -95,6 +95,10 @@ export function buildCronTaskSpawnOptions(
   } as const
 }
 
+function isOneShot(task: CronTask): boolean {
+  return task.schedule?.kind === 'once' || !task.recurring
+}
+
 export function shouldNotifyScheduledRun(task: CronTask, run: TaskRun): boolean {
   if (task.notificationPolicy === 'none') return false
   if (task.notificationPolicy === 'failed') return run.status === 'failed' || run.status === 'timeout'
@@ -441,6 +445,7 @@ function trimRuns(data: RunsFile): void {
 // ─── Scheduler ─────────────────────────────────────────────────────────────────
 
 const DEFAULT_TASK_TIMEOUT_MS = 10 * 60 * 1000 // 10 minutes
+const MIGRATION_INTERRUPTED = 'Interrupted for data migration'
 
 export function resolveCronTaskTimeoutMs(
   env: Record<string, string | undefined> = process.env,
@@ -650,8 +655,9 @@ export class CronScheduler {
 
         // Legacy cron matches the tick's minute even if a newer run already fired.
         if (!task.schedule && task.lastFiredAt && Date.parse(task.lastFiredAt) >= Math.floor(now.getTime() / 60_000) * 60_000) continue
+        const firedSinceAnchor = task.lastFiredAt && Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)
         if (task.execution) {
-          if (task.schedule?.kind === 'once' && task.lastFiredAt && Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)) continue
+          if (task.schedule?.kind === 'once' && firedSinceAnchor) continue
           const due = task.schedule
             ? nextScheduledTime(task.schedule, Math.max(task.scheduleAnchorAt ?? task.createdAt, task.lastFiredAt ? Date.parse(task.lastFiredAt) : 0))
             : cronMatches(task.cron, now) ? Math.floor(now.getTime() / 60_000) * 60_000 : null
@@ -663,6 +669,12 @@ export class CronScheduler {
 
         // Skip if already running (in-memory guard — same process)
         if (this.runningTasks.has(task.id) || this.standaloneTaskPromises.has(task.id)) continue
+
+        // A CLI can finish and persist its result even if disabling the task fails.
+        if (isOneShot(task) && firedSinceAnchor) {
+          const skip = await migrationMaintenance.track(this.skipClaimedStandaloneRun(task))
+          if (skip || generation !== this.stopGeneration || migrationMaintenance.isActive) continue
+        }
 
         // Skip if this process already fired the task in the current minute
         if (this.lastFiredMinuteKey.get(task.id) === currentKey) continue
@@ -908,8 +920,30 @@ export class CronScheduler {
     }
   }
 
+  private async skipClaimedStandaloneRun(task: CronTask): Promise<boolean> {
+    try {
+      return await withScheduledTaskExecution(scheduledTaskReceiptsDir(), task, async () => {
+        const current = await this.cronService.getTask(task.id)
+        if (!current || current.revision !== task.revision || current.lastFiredAt !== task.lastFiredAt) return true
+        const { runs } = await readRunsFile()
+        const run = runs.findLast(item =>
+          item.taskId === task.id && item.startedAt === task.lastFiredAt && !item.occurrenceId,
+        )
+        // Only a graceful migration interruption explicitly keeps the next schedule.
+        if (run?.status === 'failed' && run.exitCode === 0 && run.error === MIGRATION_INTERRUPTED) return false
+        // An incomplete or missing log cannot establish that the CLI never ran.
+        if (!run || run.status === 'running' || (run.status === 'failed' && run.exitCode === undefined)) return true
+        await this.completeOneShot(task, run.completedAt, task.revision)
+        return true
+      })
+    } catch (error) {
+      if (!(error instanceof ScheduledTaskBusyError)) console.error('[CronScheduler] Cannot repair standalone task:', error)
+      return true
+    }
+  }
+
   private async completeOneShot(task: CronTask, completedAt: string | undefined, expectedRevision?: number): Promise<void> {
-    if (task.schedule?.kind !== 'once' && task.recurring) return
+    if (!isOneShot(task)) return
     try {
       await this.cronService.updateTask(task.id, {
         enabled: false,
@@ -1017,10 +1051,18 @@ export class CronScheduler {
     }
 
     const runId = crypto.randomBytes(6).toString('hex')
-    const startedAt = new Date().toISOString()
+    // Rearming can advance the anchor by 1 ms before the wall clock ticks.
+    const anchor = isOneShot(task) ? task.scheduleAnchorAt ?? 0 : 0
+    const startedMs = Math.max(Date.now(), anchor)
+    const startedAt = new Date(startedMs).toISOString()
+    const finishTiming = () => {
+      const endMs = Math.max(Date.now(), startedMs)
+      return { completedAt: new Date(endMs).toISOString(), durationMs: endMs - startedMs }
+    }
     let workDir = task.folderPath || os.homedir()
     let additionalDirectories: string[] = []
     let directoryError: string | undefined
+    let beforeAdmission = task
     let sessionId: string | undefined
     const releasePreparation = await acquireTaskPreparation()
     try {
@@ -1042,8 +1084,11 @@ export class CronScheduler {
         directoryError = error instanceof Error ? error.message : String(error)
       }
 
-      if (manual && (await this.cronService.getTask(task.id))?.revision !== (task.revision ?? 1)) {
-        throw ApiError.conflict('Task changed during preparation')
+      if (manual) {
+        const current = await this.cronService.getTask(task.id)
+        if (!current || current.revision !== (task.revision ?? 1)) throw ApiError.conflict('Task changed during preparation')
+        // Another run can advance lastFiredAt without changing the revision.
+        beforeAdmission = current
       }
       this.assertTaskPreparationAvailable(generation)
       // Only create a session when explicitly requested (manual "Run Now"),
@@ -1086,10 +1131,16 @@ export class CronScheduler {
 
     // Persist the "running" state
     await appendRun(run, runLogTarget)
+    let admitted = false
     const failBeforeLaunch = async (error: unknown) => {
+      if (admitted && !directoryError && isOneShot(task)) {
+        await this.cronService.releaseUnstartedRun(beforeAdmission, startedAt).catch(cause => {
+          console.error(`[CronScheduler] Cannot release unstarted task ${task.id}:`, cause)
+        })
+      }
       const failedRun: TaskRun = {
         ...run, status: 'failed', error: error instanceof Error ? error.message : String(error),
-        completedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(startedAt),
+        ...finishTiming(),
       }
       await updateRun(failedRun, runLogTarget)
       if (options.onStarted && error instanceof ApiError && error.statusCode === 409) throw error
@@ -1107,7 +1158,7 @@ export class CronScheduler {
       }
       if (!directoryError) childEnv = await this.buildTaskChildEnv(workDir, task)
       this.assertTaskPreparationAvailable(generation)
-      const admitted = manual
+      admitted = manual
         ? await this.cronService.admitManualRun(task, startedAt)
         : await this.cronService.admitScheduledRun(task, startedAt)
       if (!admitted) throw ApiError.conflict('Task changed before launch')
@@ -1222,10 +1273,8 @@ export class CronScheduler {
       this.runningTasks.delete(task.id)
       leaseLoss.throwIfAborted()
 
-      const completedAt = new Date().toISOString()
+      const { completedAt, durationMs } = finishTiming()
       const rawOutput = stdoutChunks.join('')
-      const durationMs =
-        new Date(completedAt).getTime() - new Date(startedAt).getTime()
 
       // Determine if this was a timeout
       const wasTimeout = durationMs >= taskTimeoutMs
@@ -1240,7 +1289,7 @@ export class CronScheduler {
         ...run,
         completedAt,
         status: runningEntry.migrationInterrupted ? 'failed' : wasTimeout ? 'timeout' : exitCode === 0 ? 'completed' : 'failed',
-        ...(runningEntry.migrationInterrupted ? { error: 'Interrupted for data migration' } : {}),
+        ...(runningEntry.migrationInterrupted ? { error: MIGRATION_INTERRUPTED } : {}),
         output: output.slice(0, 50_000), // cap after extraction
         exitCode,
         durationMs,
@@ -1277,14 +1326,11 @@ export class CronScheduler {
       this.runningTasks.delete(task.id)
       leaseLoss.throwIfAborted()
 
-      const completedAt = new Date().toISOString()
       const failedRun: TaskRun = {
         ...run,
-        completedAt,
+        ...finishTiming(),
         status: 'failed',
         error: (err as Error).message,
-        durationMs:
-          new Date(completedAt).getTime() - new Date(startedAt).getTime(),
       }
 
       await this.persistScheduledSessionPermission(sessionId, workDir, additionalDirectories)

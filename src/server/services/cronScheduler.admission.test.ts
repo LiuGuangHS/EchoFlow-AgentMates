@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from 'bun:test'
 import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
 import * as os from 'node:os'
 import { basename, join } from 'node:path'
@@ -509,6 +509,145 @@ async function failNextTaskWrite(interrupt?: string) {
   return () => rejected
 }
 
+test.each(['legacy', 'once'])('a %s standalone one-shot survives a lost completion write without replay on restart', async kind => {
+  const cron = new CronService()
+  const due = new Date('2099-01-01T12:00:00Z')
+  const task = await cron.createTask({
+    prompt: 'fixture', folderPath: root, enabled: true, recurring: false,
+    ...(kind === 'once'
+      ? { schedule: { kind: 'once' as const, runAt: due.toISOString(), timeZone: 'UTC' } }
+      : { cron: '* * * * *' }),
+  })
+  const cli = stubCli(cronScheduler)
+  const restarted = new CronScheduler(new CronService())
+  const environment = spyOn(restarted as any, 'buildTaskChildEnv').mockResolvedValue({ HOME: root })
+  restores.push(() => environment.mockRestore())
+  try {
+    expect((await taskRequest(task.id, 'POST', { expectedRevision: task.revision })).status).toBe(200)
+    expect((await runNow(task.id)).status).toBe(409)
+    await restarted.tick(due)
+    await until(() => !restarted.hasActiveWork())
+    expect((await cron.getTask(task.id))?.enabled).toBe(true)
+    const rejected = await failNextTaskWrite()
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    expect(rejected()).toBe(true)
+    const runs = await restarted.getTaskRuns(task.id)
+    expect(runs).toMatchObject([{ status: 'completed', exitCode: 0 }])
+    expect(await cron.getTask(task.id)).toMatchObject({ enabled: true, lastFiredAt: runs[0]!.startedAt })
+
+    await Promise.all([restarted.tick(due), cronScheduler.tick(due)])
+    await migrationMaintenance.drain()
+    await restarted.tick(new Date(due.getTime() + 60_000))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toEqual([root])
+    expect(await restarted.getTaskRuns(task.id)).toEqual(runs)
+    expect(await cron.getTask(task.id)).toMatchObject({ enabled: false, revision: 2 })
+    expect((await taskRequest(task.id, 'POST', { expectedRevision: task.revision })).status).toBe(409)
+  } finally {
+    cli.completion.resolve(0)
+    cronScheduler.stop()
+    restarted.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test.each(['legacy', 'once'])('changing the %s schedule after a lost completion write arms the new time', async kind => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture', folderPath: root, recurring: false, enabled: true })
+  const cli = stubCli(scheduler)
+  const run = scheduler.executeTask(task)
+  try {
+    await until(() => cli.launched.length === 1)
+    const rejected = await failNextTaskWrite()
+    cli.completion.resolve(0)
+    const finished = await run
+    expect(finished.status).toBe('completed')
+    expect(rejected()).toBe(true)
+    // Coarse clocks can give the edit and the previous admission the same timestamp.
+    setSystemTime(new Date(finished.startedAt))
+    restores.push(() => setSystemTime())
+    const due = new Date(2099, 0, 1, 12, 30)
+    const change = kind === 'once'
+      ? { schedule: { kind: 'once' as const, runAt: due.toISOString(), timeZone: 'UTC' } }
+      : { cron: '30 12 * * *' }
+    await cron.updateTask(task.id, change, { expectedRevision: task.revision })
+    await scheduler.tick(new Date(due.getTime() - 60_000))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(1)
+    const fail = spyOn(cron, 'updateTask').mockRejectedValueOnce(new Error('fixture: second completion write failed'))
+    restores.push(() => fail.mockRestore())
+    await scheduler.tick(due)
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(2)
+    expect((await cron.getTask(task.id))?.enabled).toBe(true)
+    await scheduler.tick(new Date(2099, 0, 2, 12, 30))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(2)
+    expect((await cron.getTask(task.id))?.enabled).toBe(false)
+  } finally {
+    cli.completion.resolve(0)
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('a refused manual retry preserves the previous automatic one-shot and its exit status', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture', folderPath: root, enabled: true })
+  const cli = stubCli(scheduler)
+  const due = new Date('2099-01-01T12:00:00Z')
+  try {
+    await scheduler.tick(due)
+    await until(() => cli.launched.length === 1)
+    const rejected = await failNextTaskWrite()
+    cli.completion.resolve(1)
+    await migrationMaintenance.drain()
+    expect(rejected()).toBe(true)
+    const fired = await cron.getTask(task.id)
+    expect(fired?.lastFiredAt).toBeDefined()
+    cli.spawn.mockImplementationOnce(() => { throw new Error('fixture CLI missing') })
+    // An explicit run may have read the same revision before the first admission.
+    await expect(scheduler.startManualTask(task)).rejects.toMatchObject({ statusCode: 503 })
+    expect(await cron.getTask(task.id)).toEqual(fired)
+    await scheduler.tick(new Date(due.getTime() + 60_000))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toEqual([root])
+    expect((await cron.getTask(task.id))?.enabled).toBe(false)
+    expect(await scheduler.getTaskRuns(task.id)).toMatchObject([
+      { status: 'failed', error: 'fixture CLI missing' },
+      { status: 'failed', exitCode: 1, startedAt: fired!.lastFiredAt },
+    ])
+  } finally {
+    cli.completion.resolve(1)
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('a standalone one-shot with missing history requires an explicit run', async () => {
+  const cron = new CronService()
+  const task = await cron.createTask({ cron: '* * * * *', recurring: false, prompt: 'fixture', folderPath: root })
+  const cli = stubCli(cronScheduler)
+  try {
+    await cron.updateLastFired(task.id, new Date(task.createdAt).toISOString())
+    cli.completion.resolve(0)
+    await cronScheduler.tick(new Date(task.createdAt + 60_000))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(0)
+    expect(await cronScheduler.getTaskRuns(task.id)).toHaveLength(0)
+    expect((await taskRequest(task.id, 'POST', { expectedRevision: task.revision })).status).toBe(200)
+    await migrationMaintenance.drain()
+    expect(cli.launched).toEqual([root])
+  } finally {
+    cli.completion.resolve(0)
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
 test('a standalone completion write failure preserves the actual CLI result', async () => {
   const cron = new CronService()
   const scheduler = new CronScheduler(cron)
@@ -859,6 +998,33 @@ test('a CLI spawn failure is a refusal with a terminal log, not an active manual
     cli.completion.resolve(0)
     await migrationMaintenance.drain()
     cronScheduler.stop()
+  }
+})
+
+test.each(['manual', 'automatic'])('a refused standalone one-shot remains available for %s execution', async mode => {
+  const cron = new CronService()
+  const due = new Date('2099-01-01T12:00:00Z')
+  const task = await cron.createTask({
+    prompt: 'fixture', enabled: true, folderPath: root,
+    schedule: { kind: 'once', runAt: due.toISOString(), timeZone: 'UTC' },
+  })
+  const cli = stubCli(cronScheduler)
+  cli.spawn.mockImplementationOnce(() => { throw new Error('fixture CLI missing') })
+  const run = () => taskRequest(task.id, 'POST', { expectedRevision: task.revision })
+  try {
+    expect((await run()).status).toBe(503)
+    expect(await cron.getTask(task.id)).toEqual(task)
+    expect(await cronScheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+    cli.completion.resolve(0)
+    if (mode === 'manual') expect((await run()).status).toBe(200)
+    else await cronScheduler.tick(due)
+    await migrationMaintenance.drain()
+    expect(cli.launched).toEqual([root])
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+  } finally {
+    cli.completion.resolve(0)
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
   }
 })
 

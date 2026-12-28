@@ -141,12 +141,16 @@ export class CronService {
       if ((updates.schedule || updates.enabled === true) && onceSchedule?.kind === 'once' && Date.parse(onceSchedule.runAt) <= Date.now()) throw ApiError.badRequest('One-time task must be scheduled in the future')
       // 不允许修改 id 和 createdAt
       const { id: _id, createdAt: _ca, revision: _revision, nextRunAt: _next, scheduleState: _state, ...safeUpdates } = updates
+      // A legacy cron edit has no schedule object to advance its one-shot anchor.
+      const rearmLegacy = !current.execution && !current.schedule && !(safeUpdates.recurring ?? current.recurring)
+        && (current.recurring || (safeUpdates.cron !== undefined && safeUpdates.cron !== current.cron))
+      const rearm = safeUpdates.schedule || rearmLegacy || (safeUpdates.enabled === true && current.enabled === false)
       data.tasks[index] = {
         ...data.tasks[index],
         ...safeUpdates,
         ...((safeUpdates.execution ?? data.tasks[index].execution) ? {} : { permissionMode: 'bypassPermissions' }),
         ...(safeUpdates.schedule ? { cron: safeUpdates.schedule.kind === 'cron' ? safeUpdates.schedule.expression : '', recurring: safeUpdates.schedule.kind === 'cron' } : {}),
-        ...(safeUpdates.schedule || (safeUpdates.enabled === true && data.tasks[index].enabled === false) ? { completedAt: undefined, scheduleAnchorAt: Math.max(Date.now(), data.tasks[index].lastFiredAt ? Date.parse(data.tasks[index].lastFiredAt) + 1 : 0) } : {}),
+        ...(rearm ? { completedAt: undefined, scheduleAnchorAt: Math.max(Date.now(), current.lastFiredAt ? Date.parse(current.lastFiredAt) + 1 : 0) } : {}),
         revision: (data.tasks[index].revision ?? 1) + 1,
       }
       await this.writeTasksFile(file, data)
@@ -194,6 +198,19 @@ export class CronService {
       task.lastFiredAt = timestamp
       await this.writeTasksFile(file, data)
       return true
+    })
+  }
+
+  // Only the execution owner can undo its own pre-spawn admission. This is
+  // bookkeeping, so it must not invalidate the user's confirmed task revision.
+  async releaseUnstartedRun(task: CronTask, startedAt: string): Promise<void> {
+    await withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const data = await this.readTasksFile(file)
+      const current = data.tasks.find(item => item.id === task.id)
+      if (!current || current.createdAt !== task.createdAt || current.lastFiredAt !== startedAt ||
+          (current.revision ?? 1) !== (task.revision ?? 1)) return
+      current.lastFiredAt = task.lastFiredAt
+      await this.writeTasksFile(file, data)
     })
   }
 
