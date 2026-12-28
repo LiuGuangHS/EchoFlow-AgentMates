@@ -288,6 +288,59 @@ test('cold recovery settles a lost native acknowledgement once and rejects confl
   expect(await readFile(file, 'utf8')).toBe(settled)
 })
 
+test.each([
+  ['accepted', 'cancelled'],
+  ['consumed', 'error'],
+] as const)('cold %s delivery blocks a new turn until the worker confirms %s for the original ID', async (state, outcome) => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const first = crypto.randomUUID()
+  const next = crypto.randomUUID()
+  async function submit(writer: SessionService, runtime: RuntimeSession, messageUuid: string) {
+    await writer.appendRuntimeMessage(id, runtime, { delivery: { messageUuid, state: 'prepared', requiresDispatch: true } })
+    await writer.appendNativeInput(id, runtime, { text: 'same question', uuid: messageUuid }, () => 'writing')
+    await writer.appendRuntimeMessage(id, runtime, { dispatch: messageUuid }, () => true)
+    await writer.appendRuntimeMessage(id, runtime, { delivery: { messageUuid, state: 'accepted' } })
+    if (state === 'consumed') await writer.appendRuntimeMessage(id, runtime, { delivery: { messageUuid, state } })
+  }
+  await submit(service, owner, first)
+  const before = await readFile(file)
+  const cold = new SessionService()
+  const info = (await cold.getSessionLaunchInfo(id))!
+  expect(await cold.getNativeDelivery(id, first)).toEqual({ messageUuid: first, state })
+  await expect(submit(cold, owner, next)).rejects.toThrow(NativeHistoryMismatchError)
+  const resume = await prepareRuntimeBinding(cold, installation, {
+    ...input, nativeSessionId: owner.nativeSessionId, nativeCheckpoint: info[nativeHistory]!.checkpoint,
+  }, account)
+  const nativeRecovery = { messageUuid: first, outcome, missingText: '' }
+  await expect(resume!({ ...owner, nativeRecovery: { ...nativeRecovery, messageUuid: next } }))
+    .rejects.toThrow(NativeHistoryMismatchError)
+  expect(await readFile(file)).toEqual(before)
+
+  const resumed = { ...owner, nativeRecovery }
+  await resume!(resumed)
+  const settled = await readFile(file)
+  expect(settled.subarray(0, before.length)).toEqual(before)
+  expect(JSON.parse(settled.subarray(before.length).toString())).toMatchObject({
+    type: 'native-delivery', nativeSessionId: owner.nativeSessionId, messageUuid: first, state: outcome, recovered: true,
+  })
+  await expect(submit(cold, resumed, first)).rejects.toThrow(NativeHistoryMismatchError)
+  expect(await readFile(file)).toEqual(settled)
+  await submit(cold, resumed, next)
+  const pending = await readFile(file)
+  await expect(cold.appendRuntimeMessage(id, resumed, { delivery: { messageUuid: first, state: 'completed' } }))
+    .rejects.toThrow(NativeHistoryMismatchError)
+  const restart = new SessionService()
+  expect(await restart.getNativeDelivery(id, first)).toEqual({ messageUuid: first, state: outcome, recovered: true })
+  expect(await restart.getNativeDelivery(id, next)).toEqual({ messageUuid: next, state })
+  expect((await restart.getSessionMessages(id)).map(row => [row.id, row.content])).toEqual([
+    [first, 'same question'], [next, 'same question'],
+  ])
+  expect((await restart.getSessionLaunchInfo(id))?.executionBinding).toEqual(info.executionBinding)
+  expect(await readFile(file)).toEqual(pending)
+})
+
 test('a delayed pre-send Stop cannot write across clear and rebind even with the same UUID', async () => {
   const { id, cwd, file, installation, input, owner } = await nativeFixture()
   const commit = await prepareRuntimeBinding(service, installation, input, account)
