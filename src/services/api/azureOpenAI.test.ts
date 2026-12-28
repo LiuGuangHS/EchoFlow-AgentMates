@@ -29,11 +29,10 @@ test("requestAzureOpenAI sends only conversational input from a mixed transcript
       signal: new AbortController().signal,
     })
     expect(request).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body))).toMatchObject({
-      instructions: "instructions",
-      input: [{ type: "message", role: "user", content: "hello" }],
-    })
-    expect(response.content).toEqual([{ type: "text", text: "accepted" }])
+    const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body))
+    expect(body.instructions).toBe("instructions")
+    expect(body.input).toEqual([{ type: "message", role: "user", content: "hello" }])
+    expect(response.content).toMatchObject([{ type: "text", text: "accepted" }])
   } finally {
     request.mockRestore()
     for (const [key, value] of Object.entries(previous)) {

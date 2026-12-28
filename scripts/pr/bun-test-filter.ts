@@ -4,6 +4,12 @@ import { isAbsolute, join } from 'node:path'
 const WINDOWS_ABSOLUTE_PATH = /^(?:[a-zA-Z]:[\\/]|\\\\)/
 export const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/
 
+/** A test may print a child Bun runner's summary before the outer one. */
+export function parseBunTestFileCount(output: string) {
+  const match = output.match(/(?:^|\n)Ran \d+ tests? across (\d+) files?\.(?: \[[^\r\n]+\])?\s*$/)
+  return match ? Number(match[1]) : null
+}
+
 /** Server shards and root LCOV must start from the same sorted, repository-relative paths. */
 export function collectRootTestFiles(
   rootDir: string,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { rootBunTestFilter } from './bun-test-filter'
@@ -43,6 +43,8 @@ test('server runner executes root tests once and keeps skills-only restricted to
     for (const file of files) {
       writeFileSync(join(root, file), "import { test } from 'bun:test'\ntest('runs', () => {})\n")
     }
+    // A test may print a subprocess report before the runner writes its own summary.
+    appendFileSync(join(root, 'tests/first.test.ts'), "console.error(' 7 pass\\n 0 fail\\nRan 7 tests across 2 files. [1ms]')\n")
     const runner = join(import.meta.dir, 'run-server-tests.ts')
     const run = (...args: string[]) => {
       const result = Bun.spawnSync([process.execPath, '--no-env-file', runner, ...args], {

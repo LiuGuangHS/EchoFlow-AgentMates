@@ -4,7 +4,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep, win32 } from 'node:path'
 import { parsePatch } from 'diff'
-import { collectRootTestFiles, rootBunTestFilter, TEST_FILE_PATTERN } from '../pr/bun-test-filter'
+import { collectRootTestFiles, parseBunTestFileCount, rootBunTestFilter, TEST_FILE_PATTERN } from '../pr/bun-test-filter'
 import { createSandboxedTestEnvironment, removeTestSandbox } from '../pr/test-environment'
 import { loadQuarantineManifest, quarantinedPathSet } from './quarantine'
 
@@ -357,11 +357,7 @@ function isUsableLcovRecord(record: LcovRecord) {
     record.lineHits.size > 0
 }
 
-export function parseBunTestFileCount(output: string) {
-  // A failing test can print a child Bun runner's summary before the outer one.
-  const match = output.match(/(?:^|\n)Ran \d+ tests? across (\d+) files?\.(?: \[[^\r\n]+\])?\s*$/)
-  return match ? Number(match[1]) : null
-}
+export { parseBunTestFileCount }
 
 export function parseBunStartedTestFileCount(output: string) {
   const startedTestFiles = new Set<string>()

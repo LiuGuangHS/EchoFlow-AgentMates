@@ -3,7 +3,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadQuarantineManifest, quarantinedPathSet } from '../quality-gate/quarantine'
-import { collectRootTestFiles, rootBunTestFilter, TEST_FILE_PATTERN } from './bun-test-filter'
+import { collectRootTestFiles, parseBunTestFileCount, rootBunTestFilter, TEST_FILE_PATTERN } from './bun-test-filter'
 import { classifyFailedFiles, formatFlakeReport } from './server-test-flakes'
 import { createSandboxedTestEnvironment, createServerTestSandbox, resolveTestNodeExecutable } from './test-environment'
 import { parseShardArg, selectShard } from './test-shard'
@@ -76,11 +76,10 @@ async function runTestFile(file: string): Promise<TestFileResult> {
       proc.exited,
     ])
     const output = `${stdout}${stderr}`
-    const passedTests = summaryCount(output, 'pass')
-    const failedTests = summaryCount(output, 'fail')
-    const reportedFiles = Number(
-      output.match(/Ran\s+\d+\s+tests?\s+across\s+(\d+)\s+files?\./)?.[1] ?? 0,
-    )
+    const summary = output.trimEnd().split(/\r?\n\r?\n/).at(-1) ?? ''
+    const passedTests = summaryCount(summary, 'pass')
+    const failedTests = summaryCount(summary, 'fail')
+    const reportedFiles = parseBunTestFileCount(summary)
     const evidenceComplete =
       exitCode === 0 &&
       reportedFiles === 1 &&
