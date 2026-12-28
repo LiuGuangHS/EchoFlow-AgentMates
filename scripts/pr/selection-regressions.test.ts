@@ -9,7 +9,7 @@ test.each([
   ['desktop/sidecars/voiceWorker.test.ts', { desktop: true, desktopNative: true }],
   ['desktop/build/installer.nsh', { persistence: true }],
   ['desktop/scripts/windows-installer-smoke.ps1', { desktopNative: true, policy: true }],
-  ['harness/src/nativeWorker.js', { harness: true, server: true }],
+  ['harness/src/nativeWorker.js', { harness: true, server: true, desktopNative: true }],
   ['scripts/mobile-runtime.ts', { mobile: true }],
   ['scripts/quality-gate/compiled-cli-zip.ts', { mobile: true, desktopNative: true }],
   ['site/src/lib/androidRelease.js', { docs: true, policy: true }],

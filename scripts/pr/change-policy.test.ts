@@ -793,7 +793,7 @@ describe('independent harness check selection', () => {
     const files = ['harness/src/boot.js']
     const { dependents } = dependentFilesForChangeSet(process.cwd(), files, { roots: ['harness/src'] })
     expect(dependents).toContain(worker)
-    expect(evaluateChangePolicy(files, [], dependents).checks).toMatchObject({ harness: true, server: true })
+    expect(evaluateChangePolicy(files, [], dependents).checks).toMatchObject({ harness: true, server: true, desktopNative: true })
     expect(evaluateChangePolicy(['harness/src/acpClient.js']).checks).toMatchObject({ harness: true, server: false })
   })
 
@@ -808,7 +808,7 @@ describe('independent harness check selection', () => {
     'harness/bundles/egress-guard/src/index.js',
   ])('selects server and harness checks for native worker runtime input %s', file => {
     const result = evaluateChangePolicy([file])
-    expect(result.checks).toMatchObject({ harness: true, server: true })
+    expect(result.checks).toMatchObject({ harness: true, server: true, desktopNative: true })
     expect(result.requiredApprovalLabels).toEqual([])
   })
 

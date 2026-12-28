@@ -511,6 +511,8 @@ export function evaluateChangePolicy(
   // Both native smoke suites run the same offline plugin installation.
   const touchesCompiledCliZip = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts')
   const touchesDesktopNative = touchesCompiledCliZip || selectionFiles.some((file) => (
+    // The directory package reads the worker and its lockfile by path in directory-harness.mjs.
+    nativeWorkerExactPaths.has(file) ||
     (file.startsWith('desktop/build/') && file.endsWith('.bmp')) ||
     (file.startsWith('native/') && file !== nativePatchNotes) ||
     file.startsWith('desktop/electron/') ||
