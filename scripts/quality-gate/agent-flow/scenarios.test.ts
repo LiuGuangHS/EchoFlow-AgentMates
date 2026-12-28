@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { AGENT_FLOW_RUNNERS, SessionSocket } from './execute'
 import {
   AGENT_FLOW_COVERAGE,
   AGENT_FLOW_SCENARIOS,
@@ -9,6 +12,7 @@ import {
   firstOfType,
   selectScenarios,
   uncoveredSteps,
+  type ProtocolMessage,
 } from './scenarios'
 
 describe('agent-flow catalog', () => {
@@ -18,12 +22,8 @@ describe('agent-flow catalog', () => {
   })
 
   test('has a runner for every catalogued scenario', () => {
-    // The runner map lives in execute.ts, which boots a server on import of its
-    // dependencies; read it as text so this stays a unit test.
-    const execute = readFileSync('scripts/quality-gate/agent-flow/execute.ts', 'utf8')
     for (const scenario of AGENT_FLOW_SCENARIOS) {
-      const declared = new RegExp(`async\\s+'?${scenario.id.replace(/[-]/g, '\\-')}'?\\(ctx\\)`)
-      expect(declared.test(execute), `missing runner for ${scenario.id}`).toBe(true)
+      expect(typeof AGENT_FLOW_RUNNERS[scenario.id], `missing runner for ${scenario.id}`).toBe('function')
     }
   })
 
@@ -113,5 +113,92 @@ describe('protocol ordering assertions', () => {
   test('finds the first frame of a type', () => {
     expect(firstOfType(turn, 'permission_request')).toEqual({ type: 'permission_request', requestId: 'r1' })
     expect(firstOfType(turn, 'nope')).toBeUndefined()
+  })
+})
+
+describe('interrupt while Write is waiting for permission', () => {
+  const request = { type: 'permission_request', requestId: 'write', toolName: 'Write', toolUseId: 'tool-write' }
+  const cancelled = { type: 'permission_resolved', requestId: request.requestId, permissionType: 'tool' }
+  const cleared = { type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false }
+  const idle = { type: 'session_state', turnState: 'idle' }
+  const running = { type: 'session_state', turnState: 'running' }
+
+  async function replay(options: {
+    previous?: ProtocolMessage[]
+    stopped?: ProtocolMessage[]
+    synced?: ProtocolMessage[]
+    executeWrite?: boolean
+  } = {}) {
+    const workRoot = mkdtempSync(join(tmpdir(), 'agent-flow-interrupt-'))
+    const socket = new SessionSocket('http://127.0.0.1', 'fixture')
+    socket.messages.push(...(options.previous ?? []))
+    let syncs = 0
+    socket.send = message => {
+      if (message.type === 'user_message') {
+        const step = JSON.parse(String(message.content).slice('MOCK_TOOL '.length))
+        socket.messages.push({ ...request, input: step.input })
+        if (options.executeWrite && step.write) {
+          expect(step.write.path).toBe(join(workRoot, 'interrupted.txt'))
+          writeFileSync(step.write.path, step.write.content)
+        }
+      }
+      if (message.type === 'stop_generation') socket.messages.push(...(options.stopped ?? [cancelled]))
+      if (message.type === 'sync_state') {
+        // The first sync can race the SDK cancellation.
+        syncs += 1
+        if (syncs === 1) {
+          socket.messages.push({ ...cleared, turnActive: true, toolRequestIds: ['write'] }, running)
+        } else {
+          socket.messages.push(...(options.synced ?? [cleared, idle]))
+        }
+      }
+    }
+    try {
+      await AGENT_FLOW_RUNNERS.interrupt({
+        baseUrl: '', workRoot, sandboxConfigDir: workRoot, artifactDir: workRoot,
+        createSession: async () => 'fixture', openSocket: async () => socket,
+      })
+    } finally {
+      rmSync(workRoot, { recursive: true, force: true })
+    }
+  }
+
+  test('allows transient running and unrelated approvals and tool results', async () => {
+    await replay({
+      stopped: [cancelled, { type: 'tool_result', toolUseId: 'other', isError: false }],
+      synced: [{ ...cleared, toolRequestIds: ['other'] }, idle],
+    })
+  })
+
+  test('checks the new Write even if an older permission was replayed on open', async () => {
+    await expect(replay({
+      previous: [{ ...request, requestId: 'old', toolUseId: 'previous' }],
+      stopped: [{ ...cancelled, requestId: 'old' }, cancelled],
+      synced: [{ ...cleared, toolRequestIds: ['write'] }, idle],
+    })).rejects.toThrow(/still awaiting approval/)
+  })
+
+  for (const decision of [{ allowed: true }, { allowed: false }, { permissionType: 'computer_use' }]) {
+    test(`rejects a different resolution: ${JSON.stringify(decision)}`, async () => {
+      await expect(replay({ stopped: [{ ...cancelled, ...decision }] })).rejects.toThrow(/cancellation/)
+    })
+  }
+
+  test('rejects a duplicate resolution arriving during the final sync', async () => {
+    await expect(replay({ synced: [cleared, cancelled, idle] })).rejects.toThrow(/exactly once/)
+  })
+
+  test('rejects a result from the interrupted tool even without a visible edit', async () => {
+    const result = { type: 'tool_result', toolUseId: request.toolUseId, isError: false }
+    await expect(replay({ stopped: [cancelled, result] })).rejects.toThrow(/tool_result/)
+  })
+
+  test('detects an actual mock write even when Stop suppresses the tool result', async () => {
+    await expect(replay({ executeWrite: true })).rejects.toThrow(/wrote/)
+  })
+
+  test('requires idle and an inactive turn in the fresh sync', async () => {
+    await expect(replay({ synced: [cleared, running] })).rejects.toThrow(/idle/)
+    await expect(replay({ synced: [{ ...cleared, turnActive: true }, idle] })).rejects.toThrow(/idle/)
   })
 })
