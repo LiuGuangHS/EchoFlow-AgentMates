@@ -144,6 +144,7 @@
     "follow-redirects": "^1.16.0"
   },
   "devDependencies": {
+    "@types/proper-lockfile": "4.1.4",
     "@types/ws": "8.18.1",
     "bun-types": "1.4.3",
     "mermaid": "^11.14.0",

@@ -76,6 +76,7 @@
         "zod": "^4.3.6",
       },
       "devDependencies": {
+        "@types/proper-lockfile": "4.1.4",
         "@types/ws": "8.18.1",
         "bun-types": "1.4.3",
         "mermaid": "^11.14.0",
@@ -135,6 +136,10 @@
     "@types/normalize-package-data": ["@types/normalize-package-data@2.4.4","https://registry.npmmirror.com/@types/normalize-package-data/-/normalize-package-data-2.4.4.tgz",{},"sha512-37i+OaWTh9qeK4LSHPsyRC7NahnGotNuZvjLSgcPzblpHB3rrCJxAOgI5gCdKm7coonsaX1Of0ILiTcnZjbfxA=="],
 
     "@types/npm-package-arg": ["@types/npm-package-arg@6.1.4","https://registry.npmmirror.com/@types/npm-package-arg/-/npm-package-arg-6.1.4.tgz",{},"sha512-vDgdbMy2QXHnAruzlv68pUtXCjmqUk3WrBAsRboRovsOmxbfn/WiYCjmecyKjGztnMps5dWp4Uq2prp+Ilo17Q=="],
+
+    "@types/proper-lockfile": ["@types/proper-lockfile@4.1.4","",{"dependencies":{"@types/retry":"*"}},"sha512-uo2ABllncSqg9F1D4nugVl9v93RmjxF6LJzQLMLDdPaXCUIDPeOJ21Gbqi43xNKzBi/WQ0Q0dICqufzQbMjipQ=="],
+
+    "@types/retry": ["@types/retry@0.12.5","",{},"sha512-3xSjTp3v03X/lSQLkczaN9UIEwJMoMCA1+Nb5HfbJEQWogdeQIyVtTvxPXDQjZ5zws8rFQfVfRdz03ARihPJgw=="],
 
     "@types/unist": ["@types/unist@2.0.11","https://registry.npmmirror.com/@types/unist/-/unist-2.0.11.tgz",{},"sha512-CmBKiL6NNo/OqgmMn95Fk9Whlp2mtvIv+KNpQKN2F4SjvrEesubTRWGYSg+BnWZOnlCaSTU1sMpsBOzgbYhnsA=="],
 
