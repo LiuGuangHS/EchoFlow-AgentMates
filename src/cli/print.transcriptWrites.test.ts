@@ -20,6 +20,7 @@ const log = await import('../utils/log.js')
 const { QueryEngine } = await import('../QueryEngine.js')
 const { partitionBatchSegments } = await import('./print.js')
 const { createAssistantMessage } = await import('../utils/messages.js')
+const { normalizeUsage } = await import('../services/api/emptyUsage.js')
 const { createFileStateCacheWithSizeLimit } = await import('../utils/fileStateCache.js')
 const { getDefaultAppState } = await import('../state/AppStateStore.js')
 const { getCwd } = await import('../utils/cwd.js')
@@ -128,6 +129,122 @@ test('a failed background transcript write is logged and releases the result', a
     logged.mockRestore()
     flush.mockRestore()
     record.mockRestore()
+    model.mockRestore()
+  }
+})
+
+test('print counts each request across retries, fallbacks and subsequent submissions', async () => {
+  const request = { type: 'stream_request_start' } as const
+  const start = (tokens: number) => ({
+    type: 'stream_event', event: { type: 'message_start', message: {
+      id: 'reused', usage: { input_tokens: tokens, output_tokens: 0 },
+    } },
+  } as const)
+  const delta = (tokens: number) => ({
+    type: 'stream_event', event: { type: 'message_delta', delta: {}, usage: { output_tokens: tokens } },
+  } as const)
+  const stop = { type: 'stream_event', event: { type: 'message_stop' } } as const
+  const fallback = normalizeUsage({ input_tokens: 11, output_tokens: 13 })
+  const reply = createAssistantMessage({ content: 'reply', usage: fallback })
+  reply.message.model = 'fixture'
+  const model = spyOn(query, 'query').mockImplementation(async function* (params) {
+    yield request
+    yield start(37)
+    yield stop
+    yield { type: 'system', subtype: 'streaming_fallback', cause: 'stream_retry' }
+    yield start(7)
+    yield delta(2)
+    yield delta(9)
+    yield { type: 'system', subtype: 'streaming_fallback', cause: 'stream_error' }
+    yield reply
+    yield reply
+    params.onNonStreamingFallbackUsage?.(fallback)
+    yield request
+    yield start(3)
+    yield delta(5)
+    yield stop
+    yield stop
+    yield reply
+    return { reason: 'completed' } as never
+  })
+  try {
+    const engine = createEngine()
+    const results = []
+    for (const prompt of ['first', 'second']) {
+      for await (const event of engine.submitMessage(prompt, { isMeta: true })) {
+        if (event.type === 'result') results.push(event)
+      }
+    }
+    expect(results).toMatchObject([
+      { subtype: 'success', usage: { input_tokens: 21, output_tokens: 27 } },
+      { subtype: 'success', usage: { input_tokens: 42, output_tokens: 54 } },
+    ])
+  } finally {
+    model.mockRestore()
+  }
+})
+
+test('print excludes child progress, history and other model totals from parent usage', async () => {
+  const otherUsage = {
+    inputTokens: 41, outputTokens: 29, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+    webSearchRequests: 0, costUSD: 0, contextWindow: 10000, maxOutputTokens: 100,
+  }
+  const child = createAssistantMessage({
+    content: 'child', usage: normalizeUsage({ input_tokens: 101, output_tokens: 57 }),
+  })
+  child.message.model = 'fixture'
+  const model = spyOn(query, 'query').mockImplementation(async function* () {
+    yield { type: 'stream_request_start' }
+    yield {
+      type: 'progress', uuid: crypto.randomUUID(), parentToolUseID: 'agent', toolUseID: 'read',
+      data: { type: 'agent_progress', message: child },
+    }
+    yield child
+    yield createAssistantMessage({ content: 'done' })
+    return { reason: 'completed' } as never
+  })
+  const totals = spyOn(await import('../cost-tracker.js'), 'getModelUsage').mockReturnValue({ helper: otherUsage })
+  try {
+    const results = []
+    const parents = []
+    for await (const event of createEngine().submitMessage('notice', { isMeta: true })) {
+      if (event.type === 'assistant') parents.push(event.parent_tool_use_id)
+      if (event.type === 'result') results.push(event)
+    }
+    expect(parents).toEqual(['agent', null, null])
+    expect(results).toMatchObject([{
+      subtype: 'success',
+      modelUsage: { helper: otherUsage },
+      usage: { input_tokens: 0, output_tokens: 0 },
+    }])
+  } finally {
+    totals.mockRestore()
+    model.mockRestore()
+  }
+})
+
+test('a turn limit reports the non-streaming reply once even without a separate receipt', async () => {
+  const usage = normalizeUsage({ input_tokens: 7, output_tokens: 9 })
+  const model = spyOn(query, 'query').mockImplementation(async function* () {
+    yield { type: 'stream_request_start' }
+    yield { type: 'system', subtype: 'streaming_fallback', cause: '404_stream_creation' }
+    for (const content of ['first', 'last']) {
+      const block = createAssistantMessage({ content, usage })
+      block.message.model = 'fixture'
+      yield block
+    }
+    yield { type: 'attachment', attachment: { type: 'max_turns_reached', turnCount: 1, maxTurns: 1 } }
+    return { reason: 'completed' } as never
+  })
+  try {
+    const results = []
+    for await (const event of createEngine().submitMessage('limit', { isMeta: true })) {
+      if (event.type === 'result') results.push(event)
+    }
+    expect(results).toMatchObject([{
+      subtype: 'error_max_turns', num_turns: 1, usage: { input_tokens: 7, output_tokens: 9 },
+    }])
+  } finally {
     model.mockRestore()
   }
 })

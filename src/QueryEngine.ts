@@ -25,9 +25,7 @@ import type {
   SDKUserMessageReplay,
 } from 'src/entrypoints/agentSdkTypes.js'
 
-import { accumulateUsage, updateUsage } from 'src/services/api/claude.js'
-
-import type { NonNullableUsage } from 'src/services/api/logging.js'
+import { QueryUsage } from './query/requestUsage.js'
 
 import { EMPTY_USAGE } from 'src/services/api/logging.js'
 
@@ -312,7 +310,7 @@ export class QueryEngine {
   private mutableMessages: Message[]
   private abortController: AbortController
   private permissionDenials: SDKPermissionDenial[]
-  private totalUsage: NonNullableUsage
+  private readonly usage = new QueryUsage('sdk')
   private hasHandledOrphanedPermission = false
   private readFileState: FileStateCache
   // Turn-scoped skill discovery tracking (feeds was_discovered on
@@ -329,7 +327,6 @@ export class QueryEngine {
     this.abortController = config.abortController ?? createAbortController()
     this.permissionDenials = []
     this.readFileState = config.readFileCache
-    this.totalUsage = EMPTY_USAGE
   }
 
   async *submitMessage(
@@ -926,7 +923,7 @@ export class QueryEngine {
         stop_reason: null,
         session_id: getSessionId(),
         total_cost_usd: getTotalCost(),
-        usage: this.totalUsage,
+        usage: this.usage.total,
         modelUsage: getModelUsage(),
         permission_denials: this.permissionDenials,
         fast_mode_state: getFastModeState(
@@ -959,8 +956,6 @@ export class QueryEngine {
       if (persistSession && (checkpointMessage || eagerFlush())) await flushSessionStorage()
     }
 
-    // Track current message usage (reset on each message_start)
-    let currentMessageUsage: NonNullableUsage = EMPTY_USAGE
     let turnCount = 1
     let hasAcknowledgedInitialMessages = false
     // Track structured output from StructuredOutput tool calls
@@ -986,9 +981,11 @@ export class QueryEngine {
       toolUseContext: processUserInputContext,
       fallbackModel,
       querySource: 'sdk',
+      onNonStreamingFallbackUsage: this.usage.onNonStreamingFallbackUsage,
       maxTurns,
       taskBudget,
     }), completeCheckpoint)) {
+      this.usage.observe(message)
       // Record assistant, user, and compact boundary messages
       if (
         message.type === 'assistant' ||
@@ -1084,33 +1081,9 @@ export class QueryEngine {
           yield* normalizeMessage(message)
           break
         case 'stream_event':
-          if (message.event.type === 'message_start') {
-            // Reset current message usage for new message
-            currentMessageUsage = EMPTY_USAGE
-            currentMessageUsage = updateUsage(
-              currentMessageUsage,
-              message.event.message.usage,
-            )
-          }
-          if (message.event.type === 'message_delta') {
-            currentMessageUsage = updateUsage(
-              currentMessageUsage,
-              message.event.usage,
-            )
-            // Capture stop_reason from message_delta. The assistant message
-            // is yielded at content_block_stop with stop_reason=null; the
-            // real value only arrives here (see claude.ts message_delta
-            // handler). Without this, result.stop_reason is always null.
-            if (message.event.delta.stop_reason != null) {
-              lastStopReason = message.event.delta.stop_reason
-            }
-          }
-          if (message.event.type === 'message_stop') {
-            // Accumulate current message usage into total
-            this.totalUsage = accumulateUsage(
-              this.totalUsage,
-              currentMessageUsage,
-            )
+          if (message.event.type === 'message_delta' && message.event.delta?.stop_reason != null) {
+            // The last delta may only update usage. Keep the terminal reason.
+            lastStopReason = message.event.delta.stop_reason
           }
 
           if (includePartialMessages) {
@@ -1183,7 +1156,7 @@ export class QueryEngine {
               stop_reason: lastStopReason,
               session_id: getSessionId(),
               total_cost_usd: getTotalCost(),
-              usage: this.totalUsage,
+              usage: this.usage.total,
               modelUsage: getModelUsage(),
               permission_denials: this.permissionDenials,
               fast_mode_state: getFastModeState(
@@ -1320,7 +1293,7 @@ export class QueryEngine {
           stop_reason: lastStopReason,
           session_id: getSessionId(),
           total_cost_usd: getTotalCost(),
-          usage: this.totalUsage,
+          usage: this.usage.total,
           modelUsage: getModelUsage(),
           permission_denials: this.permissionDenials,
           fast_mode_state: getFastModeState(
@@ -1355,7 +1328,7 @@ export class QueryEngine {
             stop_reason: lastStopReason,
             session_id: getSessionId(),
             total_cost_usd: getTotalCost(),
-            usage: this.totalUsage,
+            usage: this.usage.total,
             modelUsage: getModelUsage(),
             permission_denials: this.permissionDenials,
             fast_mode_state: getFastModeState(
@@ -1404,7 +1377,7 @@ export class QueryEngine {
         stop_reason: lastStopReason,
         session_id: getSessionId(),
         total_cost_usd: getTotalCost(),
-        usage: this.totalUsage,
+        usage: this.usage.total,
         modelUsage: getModelUsage(),
         permission_denials: this.permissionDenials,
         fast_mode_state: getFastModeState(
@@ -1456,7 +1429,7 @@ export class QueryEngine {
       stop_reason: lastStopReason,
       session_id: getSessionId(),
       total_cost_usd: getTotalCost(),
-      usage: this.totalUsage,
+      usage: this.usage.total,
       modelUsage: getModelUsage(),
       permission_denials: this.permissionDenials,
       structured_output: structuredOutputFromTool,

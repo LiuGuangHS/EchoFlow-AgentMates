@@ -17,8 +17,8 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
-import { accumulateUsage, updateUsage } from '../services/api/claude.js'
-import { EMPTY_USAGE, normalizeUsage, type NonNullableUsage } from '../services/api/logging.js'
+import { QueryUsage } from '../query/requestUsage.js'
+import type { NonNullableUsage } from '../services/api/logging.js'
 import type { ToolUseContext } from '../Tool.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import type { AgentId } from '../types/ids.js'
@@ -31,7 +31,6 @@ import {
   createUserMessage,
   extractTextContent,
   getLastAssistantMessage,
-  SYNTHETIC_MODEL,
 } from './messages.js'
 import { createDenialTrackingState } from './permissions/denialTracking.js'
 import { parseToolListFromCLI } from './permissions/permissionSetup.js'
@@ -523,26 +522,7 @@ export async function runForkedAgent({
 }: ForkedAgentParams): Promise<ForkedAgentResult> {
   const startTime = Date.now()
   const outputMessages: Message[] = []
-  let totalUsage = normalizeUsage(undefined)
-
-  // query.ts starts each turn with stream_request_start. A fallback or
-  // retry starts a separate request within that turn. Raw message frames
-  // can repeat, and assistant blocks can arrive even after message_stop.
-  let streamUsage: NonNullableUsage | undefined
-  let hasStreamDelta = false
-  let assistantUsage: NonNullableUsage | undefined
-
-  function finishRequest() {
-    // As in claude.ts, wait for a delta before counting a stream.
-    if (streamUsage && hasStreamDelta) {
-      totalUsage = accumulateUsage(totalUsage, streamUsage)
-    } else if (!streamUsage && assistantUsage) {
-      totalUsage = accumulateUsage(totalUsage, assistantUsage)
-    }
-    streamUsage = undefined
-    hasStreamDelta = false
-    assistantUsage = undefined
-  }
+  const usage = new QueryUsage('fork')
 
   const {
     systemPrompt,
@@ -596,36 +576,15 @@ export async function runForkedAgent({
       maxOutputTokensOverride: maxOutputTokens,
       maxTurns,
       skipCacheWrite,
-      onNonStreamingFallbackUsage: usage => {
-        // Filtering a truncated tool call can leave no assistant block to count.
-        assistantUsage ??= usage
-      },
+      onNonStreamingFallbackUsage: usage.onNonStreamingFallbackUsage,
     })) {
+      usage.observe(message)
       if (message.type === 'stream_event') {
-        const { event } = message
-        onStreamEvent?.(event)
-        if (event?.type === 'message_start') {
-          streamUsage = updateUsage(streamUsage ?? EMPTY_USAGE, event.message?.usage)
-        } else if (event?.type === 'message_delta') {
-          streamUsage = updateUsage(streamUsage ?? EMPTY_USAGE, event.usage)
-          hasStreamDelta = true
-        }
+        onStreamEvent?.(message.event)
         continue
       }
       if (message.type === 'stream_request_start') {
-        finishRequest()
         continue
-      }
-      if (message.type === 'system' && message.subtype === 'streaming_fallback') {
-        finishRequest()
-      } else if (
-        !streamUsage &&
-        message.type === 'assistant' &&
-        !message.isApiErrorMessage &&
-        message.message?.usage &&
-        message.message.model !== SYNTHETIC_MODEL
-      ) {
-        assistantUsage = normalizeUsage(message.message.usage)
       }
 
       logForDebugging(
@@ -654,13 +613,13 @@ export async function runForkedAgent({
         }
       }
     }
-    finishRequest()
   } finally {
     // Release cloned file state cache memory (same pattern as runAgent.ts)
     isolatedToolUseContext.readFileState.clear()
     // Release the cloned fork context messages
     initialMessages.length = 0
   }
+  const totalUsage = usage.total
 
   logForDebugging(
     `Forked agent [${forkLabel}] finished: ${outputMessages.length} messages, types=[${outputMessages.map(m => m.type).join(', ')}], totalUsage: input=${totalUsage.input_tokens} output=${totalUsage.output_tokens} cacheRead=${totalUsage.cache_read_input_tokens} cacheCreate=${totalUsage.cache_creation_input_tokens}`,
