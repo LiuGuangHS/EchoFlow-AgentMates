@@ -1,4 +1,27 @@
+import { PRODUCT_CLI_COMMAND, PRODUCT_IDENTITY, PRODUCT_NAME } from '../utils/productIdentity.generated.js'
+
 export const PRODUCT_URL = 'https://claude.com/claude-code'
+
+export function getClaudeCodeInstallHelp(cliPackage: string | undefined) {
+  const npmCleanupTargets = ['@anthropic-ai/claude-code']
+  if (cliPackage && !npmCleanupTargets.includes(cliPackage)) {
+    npmCleanupTargets.push(cliPackage)
+  }
+  const identity = `This command downloads and installs Anthropic's Claude Code (claude), a separate CLI from ${PRODUCT_NAME} (${PRODUCT_CLI_COMMAND}).`
+  const cleanup = `After setup, the installer tries to uninstall ${npmCleanupTargets.join(' and ')} globally with npm. ` +
+    'Cleanup also targets the old ~/.claude/local installation and its claude shell alias.'
+  return {
+    summary: "Install Anthropic's native claude CLI (may remove global npm packages)",
+    description: `${identity} Use [target] to select stable, latest, or a specific version of the native build.\n\n${cleanup}`,
+    identity,
+    cleanup,
+    force: 'Reinstall Claude Code even if already installed',
+  }
+}
+
+export const CLAUDE_CODE_INSTALL_HELP = getClaudeCodeInstallHelp(
+  typeof MACRO === 'undefined' ? PRODUCT_IDENTITY.packages.cli : MACRO.PACKAGE_URL,
+)
 
 // Claude Code Remote session URLs
 export const CLAUDE_AI_BASE_URL = 'https://claude.ai'

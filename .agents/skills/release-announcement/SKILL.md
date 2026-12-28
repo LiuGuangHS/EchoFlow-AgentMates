@@ -1,6 +1,6 @@
 ---
 name: release-announcement
-description: 为 EchoFlow 指定版本（默认最新）制作微信群发布短文案或 PNG 长图。仅阅读、审查发布说明或操作 GitHub Release 时不触发。
+description: 为 EchoFlow AgentMates 指定版本（默认最新）制作微信群发布短文案或 PNG 长图。仅阅读、审查发布说明或操作 GitHub Release 时不触发。
 ---
 
 # 版本宣传材料
@@ -14,7 +14,7 @@ out=$(mktemp -d artifacts/release-posters/revision-XXXXXXXX) || exit 1
 python3 "$script" scan --repo . --out "$out/scan.json"
 ```
 
-指定版本时加 `--version <版本号>`。默认按语义版本比较工作区、HEAD、本地 main 与已有 origin/main 的文件树。交付时注明版本、文件及实际来源。
+指定版本时加 `--version <版本号>`。默认按语义版本比较工作区、HEAD、本地 main 与已有 origin/main 的文件树。交付时注明版本、文件及实际来源。群文案和长图使用 `scan.json` 的 `product` 全称，历史版本标题只用于核对原文。
 
 仅使用所选中文原文，保留适用条件，空类别留空。需要文案时按[编辑规范](references/editorial-brief.md)写 wechat-copy.txt，最多三句，包含版本、1–2 项实际变化、感谢与看图提示。下载入口先核实对应 Release，避免暗示未经核实的发布状态。
 

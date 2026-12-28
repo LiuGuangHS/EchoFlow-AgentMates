@@ -78,7 +78,7 @@ const groups = [
         zh: '偏好与个性化',
         en: 'Preferences',
         pages: [
-          ['/desktop/settings', '设置速查', 'Settings reference'],
+          ['/desktop/settings', '设置指南', 'Settings guide'],
           ['/desktop/pets', '桌面宠物', 'Desktop pet']
         ],
         next: '/desktop/agents'
@@ -131,7 +131,7 @@ const groups = [
           ['/mobile', '手机工作台与重连', 'Phone workspace and reconnection'],
           ['/desktop/remote', '浏览器扫码与外出连接', 'Browser pairing and remote access'],
           ['/desktop/remote-hosts', '远程主机与同步恢复', 'Remote hosts and sync recovery'],
-          ['/desktop/standalone', '独立部署与设备管理', 'Standalone server and devices']
+          ['/desktop/standalone', '部署独立服务', 'Deploy a standalone server']
         ],
         next: '/im'
       },

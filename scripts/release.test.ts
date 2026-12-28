@@ -46,7 +46,9 @@ describe('release script', () => {
     const dir = fixtureRepo()
     const cli = join(dir, 'scripts/release-highlights.mjs')
     mkdirSync(join(dir, 'scripts'))
-    copyFileSync(join(import.meta.dir, 'release-highlights.mjs'), cli)
+    for (const file of ['release-highlights.mjs', 'product-name.mjs']) {
+      copyFileSync(join(import.meta.dir, file), join(dir, 'scripts', file))
+    }
     const run = (mode: string) => Bun.spawnSync([process.execPath, cli, mode], { cwd: dir })
     writeFileSync(join(dir, 'desktop/package.json'), '{"version":"1.2.4"}')
     const file = join(dir, 'README.zh-CN.md')
@@ -65,6 +67,26 @@ describe('release script', () => {
     expect(run('--check').exitCode).toBe(0)
     expect(run('--write').exitCode).toBe(0)
     expect(run('--check').exitCode).toBe(0)
+  })
+
+  test('invalid product names in either highlight stop release preparation before writing', async () => {
+    const dir = fixtureRepo()
+    const notes = join(dir, 'release-notes/v1.2.4.md')
+    const original = readFileSync(notes, 'utf8')
+    for (const [zh, en] of [
+      ['请启动 EchoFlow 并检查本次更新。', 'Check for updates.'],
+      ['查看本次更新。', 'Start AgentMates to check the update.'],
+      ['打开 EchoFlow AgentMates 后，重启 AgentMates。', 'Check for updates.'],
+    ]) {
+      writeFileSync(notes, original.replace('新版功能。', zh).replace('New features.', en))
+      await expect(prepareRelease(dir, 'patch', { log: () => {} })).rejects.toThrow('EchoFlow AgentMates')
+      expect(git(dir, 'branch', '--show-current')).toBe('main')
+      expect(git(dir, 'diff', '--name-only', '--', 'desktop', 'README*')).toBe('')
+    }
+    writeFileSync(notes, original
+      .replace('新版功能。', '在 EchoFlow AgentMates 中连接 EchoFlow SiHub。')
+      .replace('New features.', 'Connect to EchoFlow SiHub from EchoFlow AgentMates.'))
+    await expect(prepareRelease(dir, 'patch', { dryRun: true, log: () => {} })).resolves.toMatchObject({ committed: false })
   })
 
   test('bumps versions', () => {

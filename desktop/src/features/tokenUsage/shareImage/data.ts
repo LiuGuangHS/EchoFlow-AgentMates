@@ -88,6 +88,7 @@ export function buildShareImageData(input: BuildShareImageDataInput): ShareImage
     displayName: profile.displayName,
     linkText: profile.subtitle,
     dateLabel: dateStamp(now),
+    usageTitle: t('settings.activity.title'),
     caption: t('settings.activity.totalTokens'),
     totalValue: total.value,
     totalUnit: total.unit,

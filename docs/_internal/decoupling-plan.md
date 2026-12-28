@@ -564,7 +564,7 @@ bun run verify
 - 旧 `set_runtime_config`、`runtime_config_applied` 和旧 session metadata 在迁移窗口内继续可用。
 - 旧 localStorage fixture 可升级。
 - 未知持久化字段不丢失。
-- 不破坏 CLI control protocol、插件接口和 EchoFlow provider policy。
+- 不破坏 CLI control protocol、插件接口和 EchoFlow AgentMates 的 provider policy。
 
 ## 12. 明确不做的事情
 

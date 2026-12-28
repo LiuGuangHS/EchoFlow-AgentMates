@@ -1,7 +1,7 @@
 ---
 title: Deploy a standalone server
-nav_title: Standalone server
-description: Run EchoFlow on headless Linux, pair a desktop over HTTPS and grant access to provider sign-in, extension sync and messaging per device.
+nav_title: Deploy a standalone server
+description: Run the EchoFlow AgentMates server on headless Linux, pair the desktop app over HTTPS, and grant each device access to provider sign-in, extension sync, and messaging.
 order: 11
 ---
 

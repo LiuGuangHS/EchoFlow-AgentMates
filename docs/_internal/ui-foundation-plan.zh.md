@@ -1,11 +1,11 @@
 ---
-title: EchoFlow UI 基础整理计划
+title: EchoFlow AgentMates UI 基础整理计划
 nav_title: UI 基础整理
 description: 桌面工作台与移动端分批任务清单、组件调用、依赖替换条件和验收记录。
 order: 14
 ---
 
-# EchoFlow UI 基础整理计划
+# EchoFlow AgentMates UI 基础整理计划
 
 [下一阶段](#下一阶段)从聊天输入开始，按工作台实际操作分批验收。上一轮交付基线为 `ac6e1482`。四端基础整理见 `f52d7f22` 至 `815c5162`，生产包启动修复与交互迁移见 `7cef6dcf` 至 `eeced223`。初始盘点来自原开发树 `20ffe2eb`，原树的 `3270581b` 至 `ba5ffa73` 对应本分支 `dc655eee` 至 `3a23aaed`。下文保留各阶段的原始计数和验收范围。
 

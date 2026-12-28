@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { ECHOFLOW_PRODUCT_NAME } from '../brand.js'
 import { currentReplyAnchor, ImChatRuntime, NoticeNotDeliveredError, type ChatPort, type ResponseStream } from '../chat-runtime.js'
 import { loadConfig } from '../config.js'
 import { MessageDedup } from '../message-dedup.js'
@@ -914,6 +915,34 @@ describe('ImChatRuntime server stream', () => {
 
     expect(httpClient.createdSessions).toHaveLength(1)
     expect(notices.join('\n')).toContain('boom')
+  })
+
+  it('forwards the built-in Agent resume error to the original thread without retrying or replacing the session', async () => {
+    const { runtime, port, bridge, httpClient, sessionStore, busy } = createRuntime()
+    httpClient.existingSessions.add('desktop-history')
+    sessionStore.set(CHAT_ID, 'desktop-history', tmpDir)
+    const notices: Array<[string, string | undefined, string]> = []
+    port.sendNotice = async (chatId, text) => { notices.push([chatId, currentReplyAnchor(), text]) }
+    const send = spyOn(bridge, 'sendUserMessage')
+    try {
+      await runtime.handleInbound({
+        chatId: CHAT_ID, userId: USER_ID, displayName: 'Tester',
+        text: 'continue', dedupKey: 'msg-1', replyAnchor: 'thread-1',
+      })
+      expect(send).toHaveBeenCalledWith(CHAT_ID, 'continue', undefined, expect.any(String), 'thread-1')
+      const receive = bridge.handlers.get(CHAT_ID)!
+      const message = `Resume ${ECHOFLOW_PRODUCT_NAME} built-in Agent on the desktop before sending a message`
+      await receive({ type: 'error', code: 'CONFLICT', retryable: true, replyAnchor: 'thread-1', message })
+      await receive({ type: 'status', state: 'idle' })
+      expect(notices).toEqual([[CHAT_ID, 'thread-1', `错误: ${message}`]])
+      expect(busy.at(-1)).toBe(false)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(httpClient.createdSessions).toEqual([])
+      expect(bridge.getSessionId(CHAT_ID)).toBe('desktop-history')
+      expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('desktop-history')
+    } finally {
+      send.mockRestore()
+    }
   })
 
   it('drives the busy indicator in both directions', async () => {

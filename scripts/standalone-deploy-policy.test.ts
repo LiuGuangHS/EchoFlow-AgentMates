@@ -6,6 +6,7 @@ import { assertStandaloneTemplates, dockerContextFilter, parseDeploymentCopy, re
 test('standalone templates expose only TLS and wait for the gateway before reporting startup', () => {
   assertStandaloneTemplates()
   const service = read('systemd/echoflow-server.service')
+  expect(service).toMatch(/^Description=EchoFlow AgentMates standalone server$/m)
   expect(service).toContain('ExecStart=/bin/sh deploy/standalone/run.sh start')
   expect(service).toContain('ExecStartPost=/bin/sh deploy/standalone/run.sh wait')
 })

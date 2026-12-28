@@ -1,4 +1,5 @@
-import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
+import { CLAUDE_CODE_INSTALL_HELP } from '../constants/product.js'
+import { PRODUCT_CLI_COMMAND } from '../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -114,7 +115,7 @@ function Install({
 
         // Check specifically for lock failure
         if (result.lockFailed) {
-          throw new Error(`Could not install - another process is currently installing ${PRODUCT_NAME}. Please try again in a moment.`);
+          throw new Error('Another process is installing Claude Code. Please try again in a moment.')
         }
 
         // If we couldn't get the version, there might be an issue
@@ -174,6 +175,9 @@ function Install({
 
         // Combine all warning/info messages (convert SetupMessage to string)
         const allWarnings = [...warnings, ...aliasMessages.map(m_0 => m_0.message)];
+        if (errors.length > 0) {
+          allWarnings.push('Cleanup was incomplete. Check your global npm packages and ~/.claude/local.')
+        }
 
         // Check if there were any setup errors or notes
         if (setupMessages.length > 0) {
@@ -211,26 +215,29 @@ function Install({
   useEffect(() => {
     if (state.type === 'success') {
       // Give success message time to render before exiting
-      setTimeout(onDone, 2000, `${PRODUCT_NAME} installation completed successfully`, {
+      setTimeout(onDone, 2000, 'Claude Code installation completed successfully', {
         display: 'system' as const
       });
     } else if (state.type === 'error') {
       // Give error message time to render before exiting
-      setTimeout(onDone, 3000, `${PRODUCT_NAME} installation failed`, {
+      setTimeout(onDone, 3000, 'Claude Code installation failed', {
         display: 'system' as const
       });
     }
   }, [state, onDone]);
   return <Box flexDirection="column" marginTop={1}>
-      {state.type === 'checking' && <Text color="claude">Checking installation status...</Text>}
+      {state.type === 'checking' && <Text color="claude">Checking Claude Code installation status...</Text>}
 
       {state.type === 'cleaning-npm' && <Text color="warning">Cleaning up old npm installations...</Text>}
 
-      {state.type === 'installing' && <Text color="claude">
-          Installing {PRODUCT_NAME} native build {state.version}...
-        </Text>}
+      {state.type === 'installing' && <Text color="claude">Installing Claude Code ({state.version}) as claude...</Text>}
 
-      {state.type === 'setting-up' && <Text color="claude">Setting up launcher and shell integration...</Text>}
+      {state.type === 'setting-up' && <Text color="claude">Setting up the claude launcher and shell integration...</Text>}
+
+      {(state.type === 'checking' || state.type === 'installing' || state.type === 'setting-up') && <>
+        <Text>{CLAUDE_CODE_INSTALL_HELP.identity}</Text>
+        <Text color="warning">{CLAUDE_CODE_INSTALL_HELP.cleanup}</Text>
+      </>}
 
       {state.type === 'set-up' && <SetupNotes messages={state.messages} />}
 
@@ -238,7 +245,7 @@ function Install({
           <Box>
             <StatusIcon status="success" withSpace />
             <Text color="success" bold>
-              {PRODUCT_NAME} successfully installed!
+              Claude Code successfully installed!
             </Text>
           </Box>
           <Box marginLeft={2} flexDirection="column" gap={1}>
@@ -266,11 +273,11 @@ function Install({
       {state.type === 'error' && <Box flexDirection="column" gap={1}>
           <Box>
             <StatusIcon status="error" withSpace />
-            <Text color="error">Installation failed</Text>
+            <Text color="error">Claude Code installation failed</Text>
           </Box>
           <Text color="error">{state.message}</Text>
           <Box marginTop={1}>
-            <Text dimColor>Try running with --force to override checks</Text>
+            <Text dimColor>Run {PRODUCT_CLI_COMMAND} install --help for installation options.</Text>
           </Box>
         </Box>}
     </Box>;
@@ -280,7 +287,7 @@ function Install({
 export const install = {
   type: 'local-jsx' as const,
   name: 'install',
-  description: `Install ${PRODUCT_NAME} native build`,
+  description: CLAUDE_CODE_INSTALL_HELP.description,
   argumentHint: '[options]',
   async call(onDone: (result: string, options?: {
     display?: CommandResultDisplay;

@@ -7,7 +7,7 @@ order: 0
 
 # agent-desktop 开发规范
 
-本文是 EchoFlow 第一方维护者中文参考，不替代 `native/agent-desktop/AGENTS.md` 的上游原文和仓库根规范。下文完整保留分离前的中文指导；文中的相对路径、命令和“本文件”均指上游 `native/agent-desktop/` 目录语境，不是本页所在目录。新增命令时，上游英文命令计数与本页中文说明应分别核对。
+本文是 EchoFlow AgentMates 第一方维护者的中文参考，不替代 `native/agent-desktop/AGENTS.md` 的上游原文和仓库根规范。下文完整保留分离前的中文指导；文中的相对路径、命令和“本文件”均指上游 `native/agent-desktop/` 目录语境，不是本页所在目录。新增命令时，上游英文命令计数与本页中文说明应分别核对。
 
 ## 原始字节与并行测试变更
 

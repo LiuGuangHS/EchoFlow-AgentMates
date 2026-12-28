@@ -1,7 +1,7 @@
 ---
 title: 未实现功能清单
 nav_title: 未实现清单
-description: EchoFlow 尚未实现或尚未闭环的产品功能。
+description: EchoFlow AgentMates 尚未实现或尚未闭环的产品功能。
 order: 12
 ---
 
@@ -9,11 +9,11 @@ order: 12
 
 本文保留最初核对时的缺口，不代表这些功能现在仍然缺失。原 50 项中，44 项已有对应入口，2 项安装验收尚未完成，4 项为产品规则。第三批复查的 20 处修复、受限能力和下一步实机验收见[本地开发与验收清单](backlog-delivery.md)。这些数字描述独立候选，不代表已合入主线或已发布。
 
-核对基线：EchoFlow `origin/main` `4768f6b9`。对照 cc-haha 正式版 `v0.9.6` 及其后主线 `849dd388`；只研究需求，不引入外部实现。保留原 50 项顺序方便交接。各项已有能力、尚缺部分、并行边界和验证入口见[实施清单](backlog-implementation-plan.md)。本地实现不等于远端已发布。
+核对基线：EchoFlow AgentMates `origin/main` `4768f6b9`。对照 cc-haha 正式版 `v0.9.6` 及其后主线 `849dd388`；只研究需求，不引入外部实现。保留原 50 项顺序方便交接。各项已有能力、尚缺部分、并行边界和验证入口见[实施清单](backlog-implementation-plan.md)。本地实现不等于远端已发布。
 
 ## 独立服务器与远程主机
 
-- **无显示器 Linux 服务入口**：支持直接启动完整 EchoFlow 服务，配置端口、监听地址、公开 HTTPS 地址和独立数据目录。
+- **无显示器 Linux 服务入口**：支持直接启动完整的 EchoFlow AgentMates 服务，配置端口、监听地址、公开 HTTPS 地址和独立数据目录。
 - **服务器配对命令**：支持生成配对链接、查看服务状态、撤销设备和管理访问令牌，桌面端可直接粘贴配对链接连接。
 - **服务器部署方案**：提供 Docker、Docker Compose、安装脚本、systemd 服务、健康检查、升级备份与失败恢复。
 - **HTTPS 反向代理模板**：提供 Caddy 和 Nginx 配置，覆盖 TLS、WebSocket、请求体限制、超时与日志。

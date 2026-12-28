@@ -17,11 +17,34 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
+PRODUCT_PATH = Path(__file__).resolve().parents[4] / "brand" / "product.json"
+
+
+def load_product():
+    product = json.loads(PRODUCT_PATH.read_text(encoding="utf-8"))
+    if not isinstance(product, dict):
+        raise ValueError(f"{PRODUCT_PATH} 必须是 JSON 对象")
+    for field in ("name", "brandName", "shortName", "slug", "repoUrl"):
+        if not isinstance(product.get(field), str) or not product[field].strip():
+            raise ValueError(f"{PRODUCT_PATH} 中的 {field} 必须是非空字符串")
+    for field in ("legacyDesktopNames", "legacyRepoUrls"):
+        values = product.get(field)
+        if not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError(f"{PRODUCT_PATH} 中的 {field} 必须由非空字符串组成数组")
+    return product
+
+
 VERSION_RE = re.compile(r"^release-notes/v(\d+)\.(\d+)\.(\d+)\.md$")
 LOGIN_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)")
-PRODUCT = json.loads((Path(__file__).resolve().parents[4] / "product.json").read_text(encoding="utf-8"))
+PRODUCT = load_product()
 USER_AGENT = PRODUCT["slug"] + "-release-announcement"
-RELEASE_HEADING_RE = re.compile(rf"(?m)^#\s+(?:{re.escape(PRODUCT['name'])}|Claude Code Haha) v\d+\.\d+\.\d+\s*$")
+REPO_FOOTER = PRODUCT["repoUrl"].removeprefix("https://")
+RELEASE_NAMES = (
+    PRODUCT["name"], PRODUCT["brandName"], PRODUCT["shortName"], *PRODUCT["legacyDesktopNames"], "Claude Code Haha",
+)
+RELEASE_HEADING_RE = re.compile(rf"(?m)^#\s+(?:{'|'.join(map(re.escape, RELEASE_NAMES))}) v\d+\.\d+\.\d+\s*$")
+DETAILS_RE = re.compile(r"(?is)(<details\b[^>]*>(?:\s*<summary\b[^>]*>.*?</summary\s*>)?|</details\s*>)")
+HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 CLOSING_PUNCTUATION = set("，。、；：！？）》」』】〕”’％")
 OPENING_PUNCTUATION = set("（《「『【〔“‘")
 POSTER_WIDTH = 1080
@@ -105,24 +128,46 @@ def release_candidates(repo):
     return candidates
 
 
+def release_sections(markdown):
+    blocks = [[]]
+    stack = [blocks[0]]
+    for part in DETAILS_RE.split(markdown):
+        if part.lower().startswith("<details"):
+            if stack[-1] is None or re.search(r"\bEnglish\b", part, re.IGNORECASE):
+                stack.append(None)
+            else:
+                block = []
+                blocks.append(block)
+                stack.append(block)
+        elif part.lower().startswith("</details"):
+            if len(stack) > 1:
+                stack.pop()
+        elif stack[-1] is not None and part.strip():
+            stack[-1].append(part.strip())
+
+    for block in blocks:
+        text = "\n\n".join(block)
+        starts = [heading.start() for heading in RELEASE_HEADING_RE.finditer(text)] or [0]
+        for start, end in zip(starts, starts[1:] + [len(text)]):
+            yield text[start:end].strip()
+
+
 def chinese_release_section(markdown):
-    headings = list(RELEASE_HEADING_RE.finditer(markdown))
-    if len(headings) >= 2:
-        sections = [
-            markdown[heading.start():(headings[index + 1].start() if index + 1 < len(headings) else len(markdown))]
-            for index, heading in enumerate(headings)
-        ]
-    else:
-        sections = [markdown]
-    # Older releases put English first and Chinese in <details>; others invert
-    # that order or repeat the H1 without <details>.
-    candidates = []
-    for section in sections:
-        candidates.extend(re.split(r"(?i)<details(?:\s[^>]*)?>", section))
-    selected = max(candidates, key=lambda part: len(re.findall(r"[\u4e00-\u9fff]", part)))
-    if len(re.findall(r"[\u4e00-\u9fff]", selected)) < 10:
+    paragraphs = re.split(r"\n[ \t]*\n+", markdown.strip(), maxsplit=3)
+    if len(paragraphs) >= 3 and RELEASE_HEADING_RE.fullmatch(paragraphs[0]):
+        chinese, english = paragraphs[1:3]
+        if (
+            "\n" not in chinese and HAN_RE.search(chinese)
+            and not HAN_RE.search(english)
+            and not re.search(r"^[#>-]|[\n`<>\[\]]", english)
+            and re.search(r"[a-zA-Z]", LOGIN_RE.sub("", english))
+        ):
+            markdown = "\n\n".join([paragraphs[0], chinese, *paragraphs[3:]])
+
+    selected = max(release_sections(markdown), key=lambda part: len(HAN_RE.findall(part)))
+    if len(HAN_RE.findall(selected)) < 10:
         raise ValueError("发布说明里未找到足够的中文正文，请人工核对语言版本")
-    return re.sub(r"(?is)</?details[^>]*>|<summary[^>]*>.*?</summary>", "", selected).strip() + "\n"
+    return selected + "\n"
 
 
 def is_explicit_credit(line, login):
@@ -211,12 +256,28 @@ def scan(repo, requested_version=None):
 
     return {
         "version": ".".join(map(str, version)),
+        "product": PRODUCT["name"],
+        "footer_url": REPO_FOOTER,
         "source": source,
         "path": relative,
         "sha256": hashlib.sha256(chinese.encode("utf-8")).hexdigest(),
         "chinese_markdown": chinese,
         "mentions": list(mentions.values()),
     }
+
+
+def poster_identity(spec):
+    name = str(spec.get("product") or "")
+    if not name.strip() or name.strip().casefold() in {alias.casefold() for alias in RELEASE_NAMES}:
+        name = PRODUCT["name"]
+    footer = str(spec.get("footer_url") or "")
+    link = footer.strip().rstrip("/")
+    for legacy_url in PRODUCT["legacyRepoUrls"]:
+        if link == legacy_url:
+            return name, PRODUCT["repoUrl"]
+        if link == legacy_url.removeprefix("https://"):
+            return name, REPO_FOOTER
+    return name, footer
 
 
 def choose_font(role):
@@ -320,7 +381,7 @@ def render(spec, scan_data, spec_path, output, allow_offline_avatars=False):
     p = PALETTE
     margin, right, content_width = MARGIN, RIGHT, CONTENT_WIDTH
     body_x, body_width = margin + 160, content_width - 160
-    product = str(spec.get("product") or PRODUCT["name"])
+    product, url = poster_identity(spec)
     features, extras, fixes, people = spec["features"], spec.get("extras", []), spec["fixes"], spec["contributors"]
     faces, strokes, avatars = {}, {}, {}
 
@@ -503,7 +564,6 @@ def render(spec, scan_data, spec_path, output, allow_offline_avatars=False):
         y += 30
         name_face, version_face, url_face = face(28, "bold"), face(28, "display"), face(28)
         row_step = 42
-        url = spec.get("footer_url") or ""
         name_lines = lines(product, name_face, content_width)
         version_width = ink_box(spec["version"], version_face)[2]
         tail = measure(name_lines[-1], name_face) + 14 + version_width

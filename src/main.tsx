@@ -31,7 +31,7 @@ import React from 'react';
 
 import { getOauthConfig } from './constants/oauth.js';
 
-import { getRemoteSessionUrl } from './constants/product.js';
+import { CLAUDE_CODE_INSTALL_HELP, getRemoteSessionUrl } from './constants/product.js'
 
 import { getSystemContext, getUserContext } from './context.js';
 
@@ -4629,7 +4629,10 @@ async function run(): Promise<CommanderCommand> {
   }
 
   // agentmates install
-  program.command('install [target]').description(`Install a native build. Use [target] to specify version (stable, latest, or specific version)`).option('--force', 'Force installation even if already installed').action(async (target: string | undefined, options: {
+  const installCommand = program.command('install [target]')
+    .summary(CLAUDE_CODE_INSTALL_HELP.summary)
+    .description(CLAUDE_CODE_INSTALL_HELP.description)
+  installCommand.option('--force', CLAUDE_CODE_INSTALL_HELP.force).action(async (target: string | undefined, options: {
     force?: boolean;
   }) => {
     const {

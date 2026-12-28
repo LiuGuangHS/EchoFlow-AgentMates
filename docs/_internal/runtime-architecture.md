@@ -7,7 +7,7 @@ order: 12
 
 # EchoFlow AgentMates 的 DSH 内核与官方运行时架构
 
-**EchoFlow 用 DSH 原生模块重做内置 Agent 的执行核心。项目、会话、任务、记忆、扩展、权限策略和多端协作归 EchoFlow 产品层。用户在运行时选择器中选择内置 Agent 或厂商 Agent，驱动负责对接官方 Agent SDK、ACP 或 App Server。**
+**EchoFlow AgentMates 用 DSH 原生模块重做内置 Agent 的执行核心。项目、会话、任务、记忆、扩展、权限策略和多端协作归产品层。用户在运行时选择器中选择内置 Agent 或厂商 Agent，驱动负责对接官方 Agent SDK、ACP 或 App Server。**
 
 **长期设计 · 2026-12-27**　现状以 `a46c5d4d3920` 及核对时的工作区为基线。本文承接[逐模块迁移计划](archive/planning/runtime-platform.md)的底座方向，以当前仓库的固定版本依赖和原生模块实验为起点。版本范围沿用 [v0.9.0 计划](v0.9.0-plan.md)，执行与数据归属遵循[现行契约](../internals/execution-boundaries.md)。默认切换、能力退役、分发和存量凭据迁移分别决策。
 
@@ -31,19 +31,19 @@ order: 12
 
 ```mermaid
 flowchart TB
-  clients["桌面 · Web · 手机 · IM"] --> product["EchoFlow 产品层 · 项目与会话 · 记忆与扩展 · 任务与团队 · 审批与通知"]
+  clients["桌面 · Web · 手机 · IM"] --> product["EchoFlow AgentMates 产品层 · 项目与会话 · 记忆与扩展 · 任务与团队 · 审批与通知"]
   product --> binding["目标设备 · 核验执行绑定、权限和能力"]
   binding --> host["现有 RuntimeHost · 一次提交选一个驱动"]
   binding -.-> legacy["迁移期 · 原绑定的旧 CLI"]
-  host --> builtin["EchoFlow 内置 Agent · 受控 Node 进程"]
+  host --> builtin["EchoFlow AgentMates 内置 Agent · 受控 Node 进程"]
   builtin --> core["DSH 原生模块 · 回合循环 · 上下文 · 工具执行 · 恢复"]
-  core --> providers["EchoFlow 模型路由 · 自配服务商或本地模型"]
+  core --> providers["EchoFlow AgentMates 模型路由 · 自配服务商或本地模型"]
   host --> adapters["厂商驱动 · Agent SDK / ACP / App Server"]
   adapters --> official["厂商 Agent · 原生回合与授权"]
   legacy --> events["回合事件 · 审批与回执"]
   core --> events
   official --> events
-  events --> history["EchoFlow 按会话归属写入产品历史并同步各端"]
+  events --> history["EchoFlow AgentMates 按会话归属写入产品历史并同步各端"]
 ```
 
 驱动统一注册到目标服务已有的 [RuntimeHost](../../src/server/runtime/controlPlane.ts)。内置路径建议沿用独立的 Node 进程，进程内直接调用 DSH 模块，进程间只传递运行时命令和事件。厂商路径由所选 Agent 完整执行回合，绕开内置 DSH 循环。迁移期由 [ConversationService](../../src/server/services/conversationService.ts) 管理旧 CLI。每次提交只进入一条路径。
@@ -64,7 +64,7 @@ flowchart TB
 
 ### 默认路径
 
-新建会话时，输入框附近显示「执行设备 · 运行时 · 模型」。选「EchoFlow 内置 Agent」后，用户可选已配置的 DeepSeek API Key 或兼容的本地模型。选「Codex」等外部运行时后，展示该安装和账号实际可用的模型与操作。展开可查看计费来源、工作目录、权限模式和受限功能。SDK、ACP、App Server 及其版本放在诊断信息中。
+新建会话时，输入框附近显示「执行设备 · 运行时 · 模型」。选「EchoFlow AgentMates 内置 Agent」后，用户可选已配置的 DeepSeek API Key 或兼容的本地模型。选「Codex」等外部运行时后，展示该安装和账号实际可用的模型与操作。展开可查看计费来源、工作目录、权限模式和受限功能。SDK、ACP、App Server 及其版本放在诊断信息中。
 
 运行时选择决定谁执行回合，模型选择决定该执行者使用哪个模型，账号选择决定授权和计费主体。沿用[模型与运行时解耦方案](decoupling-plan.md)的生效确认规则。旧选择器中的 `bundled / installed` 只表达旧 CLI 安装来源。新界面从服务端取得运行时清单、可用状态及受限原因，按引擎展示，安装位置和版本放在高级设置中。
 
@@ -123,7 +123,7 @@ flowchart TB
 
 ### 内置执行核心从哪里开始
 
-在 [harness](../../harness/README.md) 中用 `bootEchoFlowNativeAgent` 启动 `@deepseek-ai/dsh-base` 和 EchoFlow 的出站保护插件。当前[原生配置](../../harness/profile/native/cordis.patch.yml)和[启动检查](../../harness/src/boot.js)共同禁止挂载 ACP、Web Server、会话控制器和可调用工具。使用这个最小配置接通第一条产品路径。受控工具后续按独立配置逐项加入，保留纯文本模式的零工具约束。
+在 [harness](../../harness/README.md) 中用 `bootEchoFlowNativeAgent` 启动 `@deepseek-ai/dsh-base` 和 EchoFlow AgentMates 的出站保护插件。当前[原生配置](../../harness/profile/native/cordis.patch.yml)和[启动检查](../../harness/src/boot.js)共同禁止挂载 ACP、Web Server、会话控制器和可调用工具。使用这个最小配置接通第一条产品路径。受控工具后续按独立配置逐项加入，保留纯文本模式的零工具约束。
 
 **已验证的起点。** Node 26.15.1、DSH `0.2.1-rc.5` 下，[启动测试](../../harness/test/boot.test.ts) 8 项和[原生恢复测试](../../harness/test/native-profile.test.ts) 1 项通过。前者模拟启动依赖。后者用[真实子进程](../../harness/test/fixtures/native-profile.mjs)、临时目录、假密钥与本机回环模型，直接调用 `ctx.agents.create`、`handle.agent.followup` 发送两轮，退出后由新进程按原生 ID 调用 `ctx.agents.resume`。第三轮模型输入保留前两轮内容，两个进程都验证了 `agentLoop`、`sessionPersistence` 和零工具。测试中的 `whenIdle()` 只用于等待，消费和持久化仍需独立回执。
 
@@ -136,7 +136,7 @@ flowchart TB
 
 ### 自配模型与隔离
 
-内置 Agent 先使用 EchoFlow 模型路由。用户显式选择 DeepSeek API Key 时，由模型路由访问选定的服务商。验证时区分该请求、DSH 插件外发和用户批准的工具联网。核对[出站清单](../../harness/egress-blocklist.json)、运行中实际加载的插件和网络流量。受控配置继续隔离厂商账号、会话上报与遥测。
+内置 Agent 先使用 EchoFlow AgentMates 的模型路由。用户显式选择 DeepSeek API Key 时，由模型路由访问选定的服务商。验证时区分该请求、DSH 插件外发和用户批准的工具联网。核对[出站清单](../../harness/egress-blocklist.json)、运行中实际加载的插件和网络流量。受控配置继续隔离厂商账号、会话上报与遥测。
 
 主聊天通过 [ProviderService](../../src/server/services/providerService.ts) 开设[本机受限入口](../../src/server/proxy/nativeModelRoute.ts)。每个执行进程只拿到自己的临时密钥和回环地址。通常直连的 DeepSeek 预设也由[代理](../../src/server/proxy/handler.ts)核验目标和模型。[原生驱动](../../src/server/runtime/dshNativeDriver.ts)将产品消息 ID 交给[独立 Worker](../../harness/src/nativeWorker.js)，按原生事件分别记录接受、消费和持久化。当前验证范围见[首批联调结果](runtime-development-plan.md#首批联调结果)。
 
@@ -193,7 +193,7 @@ flowchart TB
 
 ## 六、产品能力上移与执行分工
 
-| 能力 | EchoFlow 产品层 | 内置 DSH 核心 | 厂商运行时与验收边界 |
+| 能力 | EchoFlow AgentMates 产品层 | 内置 DSH 核心 | 厂商运行时与验收边界 |
 | --- | --- | --- | --- |
 | 项目、工作区、Git 和文件 | 管理根目录、分支、工作树、附件和变更记录 | 在已核验的工作区运行获准工具 | 打开和恢复时核对真实路径，验证同名路径、链接、并行工作树及停止后的 Diff |
 | 会话、记忆与上下文 | 管理产品历史、记忆范围、来源、编辑、删除和可见性 | 组装获准片段，负责回合内压缩与原生恢复 | 按接口传递获准上下文。验证长会话、跨项目隔离、压缩后续聊和原生数据的实际删除范围 |

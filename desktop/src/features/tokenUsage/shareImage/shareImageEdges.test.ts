@@ -25,6 +25,7 @@ const DATA: ShareImageData = {
   displayName: 'Ada Lovelace',
   linkText: 'github.com/NanmiCoder/cc-haha',
   dateLabel: '2026.10.17',
+  usageTitle: 'Token 用量',
   caption: '累计 Token',
   totalValue: '241',
   totalUnit: '亿',

@@ -1,14 +1,18 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { hasProductShorthand } from '../product-name.mjs'
 import {
   auditBrandPolicy,
   BRAND_RULES,
+  collectBrandFiles,
   COMPATIBILITY_MODULE,
   runBrandPolicyAudit,
 } from './brand-policy-audit'
 import { RETIRED_BRAND_TEST_ALLOWLIST } from './brand-policy-allowlist'
 import { LEGACY_STORAGE_KEY_MAP } from '../../src/shared/brandCompatibility'
+import { createSandboxedTestEnvironment, removeTestSandbox } from './test-environment'
 
 const root = path.resolve(import.meta.dir, '../..')
 
@@ -43,6 +47,8 @@ describe('product display name in user-facing copy', () => {
     ['desktop/src/i18n/locales/kr.ts', "'notification.replyComplete': `EchoFlow ${PRODUCT_NAME} 응답 완료`"],
     ['desktop/src/i18n/locales/zh-TW.ts', "'settings.adapters.description': '與 EchoFlow AgentMates AgentMates 對話'"],
     ['desktop/src/i18n/locales/en.ts', "'echoflowsihub.invalidRedirect': 'The EchoFlowCode OAuth redirect URL must match EchoFlow SiHub.'"],
+    ['desktop/src/i18n/locales/en.ts', "'echoflowsihub.invalidRedirect': 'Register with EchoFlow SiHubPlus.'"],
+    ['desktop/src/i18n/locales/zh.ts', "'settings.adapters.description': '登录 EchoFlow 控制台后重启 AgentMates。'"],
     ['site/src/pages/download/DownloadPage.tsx', "title: '下载 EchoFlow',"],
     ['site/src/pages/download/DownloadPage.tsx', '<h1>Download AgentMates</h1>'],
     ['site/src/pages/download/DownloadPage.tsx', "title: en ? 'Download · EchoFlow' : '下载 · EchoFlow AgentMates',"],
@@ -92,6 +98,8 @@ describe('product display name in user-facing copy', () => {
       "'chat.placeholder': 'Try Claude 3.5 Sonnet or Claude Opus'",
       "'settings.adapters.description': 'agentmates / ECHOFLOW_TOKEN / EchoFlowClient / AgentMatesDuty'",
       "'settings.adapters.description': 'EchoFlow SiHub / EchoFlow AgentMates / @echoflow/agentmates'",
+      "'settings.adapters.description': '登录 EchoFlow 控制台或 EchoFlow SiHub。'",
+      "'echoflowsihub.invalidRedirect': 'Sign in to the EchoFlow console.'",
       "'settings.activity.defaultHandle': 'github.com/LiuGuangHS/EchoFlow-AgentMates'",
     ].join(',\n')
     expect(audit(file, valid)).toEqual([])
@@ -208,5 +216,113 @@ describe('unified brand policy gate', () => {
     for (const literal of ['cc-haha', 'CC_HAHA_', 'cchaha.ai', 'dev.cchaha.cu-helper']) {
       expect(pattern.test(literal)).toBe(true)
     }
+  })
+})
+
+describe('product names in maintainer guidance', () => {
+  test.each(['docs/start', 'docs/en/start'])('recognizes the service names and repository paths in %s', directory => {
+    for (const page of ['account', 'models', 'install']) {
+      const file = `${directory}/${page}.md`
+      expect(hasProductShorthand(readFileSync(path.join(root, file), 'utf8')), file).toBe(false)
+    }
+  })
+
+  test.each([
+    'DESIGN.md',
+    'docs/internals/contributing.md',
+    'docs/en/internals/contributing.md',
+  ])('checks the actual product heading or release title example in %s', file => {
+    const { name, brandName, shortName } = JSON.parse(readFileSync(path.join(root, 'brand/product.json'), 'utf8'))
+    const source = readFileSync(path.join(root, file), 'utf8')
+    const title = file === 'DESIGN.md' ? `# ${name}` : `# ${name} vX.Y.Z`
+    const line = source.split('\n').findIndex(text => text.includes(title)) + 1
+    expect(line).toBeGreaterThan(0)
+    for (const shortened of [brandName, shortName]) {
+      const content = source.replace(title, title.replace(name, shortened))
+      const { errors } = auditBrandPolicy([{ path: file, content }], { validateAllowlists: false })
+      expect(errors).toEqual([expect.stringContaining(`${file}:${line}: product-display-name`)])
+    }
+  })
+
+  const examples = [
+    ['AGENTS.md', '# EchoFlow 仓库规范'],
+    ['.github/copilot-instructions.md', '为 AgentMates 编写代码'],
+    ['.github/ISSUE_TEMPLATE/question.md', '使用 EchoFlow 的问题'],
+    ['docs/_internal/unimplemented-features-backlog.md', 'description: EchoFlow 尚未实现的功能'],
+    ['docs/_internal/backlog-implementation-plan.md', '| AgentMates 现状 |'],
+    ['docs/_internal/agent-desktop-development.zh.md', '本文是 EchoFlow 第一方维护者的中文参考。'],
+    ['docs/en/_internal/release-windows.md', 'Run EchoFlow on Windows.'],
+    ['docs/_internal/runtime-architecture.md', '打开 EchoFlow 团队面板。'],
+    ['docs/_internal/backlog-delivery.md', 'EchoFlow AgentMates 已支持。重启 EchoFlow 后再试。'],
+    ['docs/_internal/site-maintenance.md', '公开名 `EchoFlow`'],
+    ['docs/internals/contributing.md', '在 EchoFlow 控制台登录，重启 EchoFlow。'],
+    ['docs/en/internals/contributing.md', 'Sign in to the EchoFlow console, then open AgentMates.'],
+    ['DESIGN.md', '打开 EchoFlow 控制面板。'],
+    ['DESIGN.md', 'Open EchoFlow consoleTools.'],
+    ['DESIGN.md', 'Open EchoFlow Console.'],
+    ['DESIGN.md', 'Open EchoFlow SiHub/AgentMates.'],
+    ['DESIGN.md', '`cd EchoFlow-AgentMates` 后启动 EchoFlow。'],
+    ['DESIGN.md', 'Open EchoFlowAgentMates.'],
+    ['.agents/skills/release-announcement/SKILL.md', 'description: 为 EchoFlow 制作版本说明'],
+    ['.agents/skills/release-announcement/agents/openai.yaml', 'default_prompt: "制作 EchoFlow 版本长图"'],
+    ['.agents/skills/release-announcement/references/editorial-brief.md', '使用 EchoFlow Code 的用户'],
+    ['.agents/skills/release-announcement/references/poster-spec.md', '{"product":"AgentMates"}'],
+    ['.agents/workflows/issue-router.md', '{"repository":"LiuGuangHS/EchoFlow-ClaudeCode"}'],
+  ] as const
+
+  test('the repository scan reaches all guidance entry points but not private archives', () => {
+    const paths = new Set(collectBrandFiles(root).map(file => file.path))
+    for (const [file] of examples) expect(paths.has(file), file).toBe(true)
+    expect(paths.has('docs/_internal/archive/desktop-design.md')).toBe(false)
+    expect(paths.has('.agents/skills/release-announcement/scripts/test_release_poster.py')).toBe(false)
+  })
+
+  test('the release tool reads the same product names and repository as the guidance templates', () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'poster-identity-'))
+    try {
+      const result = Bun.spawnSync([
+        process.platform === 'win32' ? 'python' : 'python3',
+        '-I', '-B', '-m', 'unittest', 'discover', '-s', '.agents/skills/release-announcement/scripts',
+        '-p', 'test_release_poster.py', '-k', 'ReleaseIdentityTest',
+      ], { cwd: root, env: createSandboxedTestEnvironment(home) })
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      expect(result.stderr.toString()).toMatch(/Ran [1-9]\d* tests?/)
+    } finally {
+      removeTestSandbox(home, 'poster-identity')
+    }
+  })
+
+  test.each(examples)('reports the offending line in %s', (file, line) => {
+    const content = 'EchoFlow AgentMates\r\n' + line
+    const { errors } = auditBrandPolicy([{ path: file, content }], { validateAllowlists: false })
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain(file + ':2:')
+  })
+
+  test('preserves service, brand, URL, storage and upstream evidence without masking adjacent mistakes', () => {
+    const content = [
+      '品牌名：EchoFlow。产品全称：EchoFlow AgentMates。登录 EchoFlow SiHub。EchoFlow 品牌。',
+      '仓库 LiuGuangHS/EchoFlow-AgentMates、`agentmates`、`ECHOFLOW_HOME`、`getEchoFlowConfigDir`。',
+      '旧版路径 `~/Library/Application Support/EchoFlow Code`，研究对象 cc-haha。',
+      'EchoFlow SiHub 已登录，打开 AgentMates。',
+      '旧目录 `%LOCALAPPDATA%\\EchoFlow Code`，历史标题 `# EchoFlow Code v0.7.7`。',
+      '组织名：`EchoFlow`。EchoFlow 控制台账号。EchoFlow console account.',
+      'Brand: EchoFlow. The EchoFlow brand, EchoFlow SiHub and EchoFlow AgentMates.',
+      '历史标题 `# EchoFlow Code v0.7.7`，现在打开 EchoFlow。',
+    ].join('\n')
+    const { errors } = auditBrandPolicy([
+      { path: 'docs/_internal/new-plan.md', content },
+      { path: 'docs/_internal/archive/notes.md', content: '# EchoFlow Code' },
+      { path: 'release-notes/v0.5.4.md', content: '# EchoFlow Code' },
+    ], { validateAllowlists: false })
+    expect(errors).toEqual([4, 8].map(line => expect.stringContaining(`docs/_internal/new-plan.md:${line}:`)))
+  })
+
+  test('reports shorthand alongside a legacy violation on the same line', () => {
+    const { errors } = auditBrandPolicy([
+      { path: 'AGENTS.md', content: 'EchoFlow Code → AgentMates' },
+    ], { validateAllowlists: false })
+    expect(errors).toContainEqual(expect.stringContaining('AGENTS.md:1: legacy-display-name'))
+    expect(errors).toContainEqual(expect.stringContaining('AGENTS.md:1: product-display-name'))
   })
 })

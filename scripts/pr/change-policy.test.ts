@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { canFocusSkillTests, codeOwnerLogins, evaluateChangePolicy, requiresSwift } from './change-policy'
+import { canFocusSkillTests, codeOwnerLogins, evaluateChangePolicy, isProductGuidancePath, requiresSwift } from './change-policy'
 import { dependentFilesForChangeSet, WIDE_NET_FALLBACK_FILES } from './module-graph'
 import { createSandboxedTestEnvironment } from './test-environment'
 import { AGENT_DESKTOP_LICENSE_FILES, AGENT_DESKTOP_UPSTREAM_COMMIT, stageNativeAgentDesktopLicenses } from '../../desktop/scripts/native-agent-desktop'
@@ -162,6 +162,24 @@ describe('evaluateChangePolicy', () => {
     const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
     expect(scripts['check:policy'].split(/\s+/)).toContain('./scripts/generate-product-identity.test.ts')
   })
+
+  test('checks current product guidance without treating archived plans as active instructions', () => {
+    for (const file of ['DESIGN.md', 'docs/internals/contributing.md', 'docs/en/internals/contributing.md']) {
+      expect(isProductGuidancePath(file), file).toBe(true)
+      expect(evaluateChangePolicy([file]).checks, file).toMatchObject({ policy: true, docs: file.startsWith('docs/') })
+    }
+    for (const file of [
+      '.agents/skills/release-announcement/references/poster-spec.md',
+      '.agents/skills/release-announcement/scripts/release_poster.py',
+      'docs/_internal/unimplemented-features-backlog.md',
+      'docs/_internal/new-plan.md',
+      'docs/en/_internal/release-windows.md',
+    ]) {
+      expect(evaluateChangePolicy([file]).checks.policy, file).toBe(true)
+    }
+    expect(evaluateChangePolicy(['docs/_internal/archive/plan.md']).checks).toMatchObject({ docs: true, policy: false })
+  })
+
   test.each([
     'scripts/issue-router/cli.ts',
     'scripts/issue-router/store.ts',
@@ -204,8 +222,8 @@ describe('evaluateChangePolicy', () => {
     expect(scripts['check:policy'].split(/\s+/)).toContain('./scripts/quality-gate/mock-llm/mobileScenario.test.ts')
   })
 
-  test('checks the shared release summary generator with both the site and release tooling', () => {
-    const result = evaluateChangePolicy(['scripts/release-highlights.mjs'])
+  test.each(['scripts/release-highlights.mjs', 'scripts/product-name.mjs'])('checks %s with both the site and release tooling', file => {
+    const result = evaluateChangePolicy([file])
     expect(result.areas).toEqual(['docs', 'release'])
     expect(result.checks.docs).toBe(true)
     expect(result.checks.policy).toBe(true)

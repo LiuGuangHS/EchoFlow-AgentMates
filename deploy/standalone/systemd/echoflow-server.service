@@ -1,5 +1,5 @@
 [Unit]
-Description=EchoFlow standalone server
+Description=EchoFlow AgentMates standalone server
 After=network.target
 StartLimitIntervalSec=300
 StartLimitBurst=4

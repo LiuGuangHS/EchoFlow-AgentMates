@@ -39,7 +39,7 @@ CLI 解析 NUL porcelain 并验证共享 Git 目录身份，将唯一状态根�
 bun --no-env-file /path/to/checkout/scripts/issue-router/cli.ts locate --cwd /path/to/linked-worktree
 bun --no-env-file /path/to/checkout/scripts/issue-router/cli.ts install-exclude --cwd /path/to/primary
 bun --no-env-file /path/to/checkout/scripts/issue-router/cli.ts init --cwd /path/to/primary --input - <<'JSON'
-{"repository_id":"GITHUB_STABLE_REPOSITORY_ID","repository":"LiuGuangHS/EchoFlow-ClaudeCode","required_checks":["pr-quality-gate"]}
+{"repository_id":"GITHUB_STABLE_REPOSITORY_ID","repository":"LiuGuangHS/EchoFlow-AgentMates","required_checks":["pr-quality-gate"]}
 JSON
 bun --no-env-file /path/to/checkout/scripts/issue-router/cli.ts configure --cwd /path/to/primary --input - <<'JSON'
 {"created_since":"AUTHORIZED_CREATED_SINCE_UTC","reference":"已获用户授权的固定创建时间边界记录"}

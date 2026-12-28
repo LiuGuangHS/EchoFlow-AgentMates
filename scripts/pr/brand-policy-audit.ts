@@ -12,16 +12,18 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PRODUCT_NAME } from '../../src/utils/productIdentity.generated'
+import { PRODUCT_IDENTITY as product } from '../../src/shared/brandIdentity.generated'
 import {
   LEGACY_ANDROID_DUTY,
   LEGACY_PERSISTED_TAGS,
 } from '../../src/shared/brandCompatibility'
+import { hasProductShorthand } from '../product-name.mjs'
 import {
   LEGACY_DESKTOP_PACKAGE_TEST_ALLOWLIST,
   LEGACY_DISPLAY_NAME_TEST_ALLOWLIST,
   RETIRED_BRAND_TEST_ALLOWLIST,
 } from './brand-policy-allowlist'
+import { isProductGuidancePath } from './change-policy'
 
 export type BrandRuleId = 'retired-cc-haha' | 'legacy-desktop-package' | 'legacy-display-name'
 
@@ -168,6 +170,23 @@ const TEXT_EXTENSIONS = new Set([
 export type BrandInputFile = { path: string; content: string }
 export type BrandAuditResult = { errors: string[]; checkedFiles: number }
 
+const historicalTitle = new RegExp(`# ${RegExp.escape(product.storageName)} v\\d+\\.\\d+\\.\\d+\\b`, 'g')
+
+function checkGuidanceNames(file: BrandInputFile): string[] {
+  const errors: string[] = []
+  const checkLegacyNames = isScannablePath(file.path)
+  const lines = file.content.split(/\r?\n/)
+  for (const [index, line] of lines.entries()) {
+    if (file.path === 'docs/_internal/agent-desktop-development.zh.md' && line === '以下为完整中文指导。') break
+    const text = checkLegacyNames
+      ? line.replaceAll(product.storageName, '\0')
+      : line.replace(historicalTitle, '\0').replaceAll(`「${product.storageName} 移动端主题提案」`, '\0')
+    if (!hasProductShorthand(text)) continue
+    errors.push(`${file.path}:${index + 1}: product-display-name: use "${product.name}"`)
+  }
+  return errors
+}
+
 export function isTestPath(relativePath: string): boolean {
   return /(\.test\.[cm]?[jt]sx?$|\.spec\.[cm]?[jt]sx?$|\/__tests__\/|\/Tests\/)/.test(relativePath)
 }
@@ -212,14 +231,11 @@ const PRODUCT_LOCALE_KEYS = new Set([
 ])
 
 function inconsistentProductName(copy: string, checkAssistantName: boolean): boolean {
-  // Mask individual valid mentions, never the entire line. A service name and
-  // a shortened product name can occur in the same message.
+  if (hasProductShorthand(copy)) return true
   const text = copy
-    .replace(/\$\{\s*(?:ECHOFLOW_)?PRODUCT_NAME\s*\}/g, PRODUCT_NAME)
-    .replaceAll(PRODUCT_NAME, '\0')
-    .replaceAll('EchoFlow SiHub', '')
+    .replace(/\$\{\s*(?:ECHOFLOW_)?PRODUCT_NAME\s*\}/g, '\0')
+    .replaceAll(product.name, '\0')
   if (/\0\s*\0|\bPRODUCT_(?:SHORT|BRAND)_NAME\b/.test(text)) return true
-  if (/(?<![\w@./-])(?:EchoFlow(?:Code|-?AgentMates)?|AgentMates)(?![\w/-])/.test(text)) return true
   if (/与\s*Claude(?: Code)?\s*对话|Claude(?: Code)?\s*桌面端/.test(text)) return true
   if (!checkAssistantName || text.includes('\0')) return false
   const withoutModels = text.replace(/Claude\s+(?:[\d.]+\s+)?(?:Opus|Sonnet|Haiku|官方|公式|Official|모델|模型|モデル|models?)/gi, '')
@@ -253,12 +269,13 @@ function checkProductCopy(file: BrandInputFile): string[] {
     if (!inconsistentProductName(copy, downloadTitle || ASSISTANT_LOCALE_KEYS.has(key))) continue
 
     const line = before.split('\n').length
-    errors.push(`${file.path}:${line}: product-display-name: use "${PRODUCT_NAME}" in ${copy.slice(0, 160)}`)
+    errors.push(`${file.path}:${line}: product-display-name: use "${product.name}" in ${copy.slice(0, 160)}`)
   }
   return errors
 }
 
 function isScannablePath(relativePath: string): boolean {
+  if (relativePath.startsWith('.agents/')) return isProductGuidancePath(relativePath)
   if (EXCLUDED_FILES.has(relativePath)) return false
   if (EXCLUDED_PREFIXES.some(prefix => relativePath.startsWith(prefix))) return false
   if (relativePath.split('/').some(segment => EXCLUDED_DIRS.has(segment))) return false
@@ -276,11 +293,11 @@ export function collectBrandFiles(root: string): BrandInputFile[] {
       const full = path.join(current, entry.name)
       const relative = path.relative(root, full).split(path.sep).join('/')
       if (entry.isDirectory()) {
-        if (!EXCLUDED_DIRS.has(entry.name)) stack.push(full)
+        if (relative === '.agents' || !EXCLUDED_DIRS.has(entry.name)) stack.push(full)
         continue
       }
       if (!entry.isFile() && !entry.isSymbolicLink()) continue
-      if (!isScannablePath(relative)) continue
+      if (!isScannablePath(relative) && !isProductGuidancePath(relative)) continue
       try {
         const stat = statSync(full)
         if (stat.size > 2 * 1024 * 1024) continue
@@ -379,6 +396,7 @@ export function auditBrandPolicy(
   const fileMap = new Map(files.map(file => [file.path, file]))
 
   for (const file of files) {
+    if (isProductGuidancePath(file.path)) errors.push(...checkGuidanceNames(file))
     if (!isScannablePath(file.path) || file.path === COMPATIBILITY_MODULE) continue
     const lines = file.content.split(/\r?\n/)
     const testPath = isTestPath(file.path)

@@ -1,7 +1,7 @@
 ---
 title: 部署独立服务
 nav_title: 部署独立服务
-description: 在无图形桌面的 Linux 上运行 EchoFlow，用 HTTPS 网关配对桌面端，按设备授权模型登录、扩展同步和消息管理。
+description: 在无图形桌面的 Linux 上运行 EchoFlow AgentMates 独立服务，通过 HTTPS 网关配对桌面端，并为每台设备设置模型登录、扩展同步和消息管理权限。
 order: 11
 ---
 

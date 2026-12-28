@@ -14,8 +14,8 @@ order: 10
 | 来源 | 已核实锚点 | 与本地代码的关系 |
 | --- | --- | --- |
 | [NanmiCoder/cc-haha](https://github.com/NanmiCoder/cc-haha) | `HEAD=bb873bb00ad18a37fc64ef84d87cfecb0704e90e`（提交时间 2026-11-18 19:37 UTC）；[v0.7.8](https://github.com/NanmiCoder/cc-haha/releases/tag/v0.7.8) tag `98c9c08ce5d7e50b4314d99280b57376e8cfe513`（2026-11-10 发布） | 本地保存的 `refs/remotes/cc-haha/main` 停在 `f0df5ae36e5653909bbd4fd20a088a3f99c74a5d`（2026-11-08）。当前分支包含 v0.7.7 的 tag 提交，但不含 v0.7.8 tag 提交；两条 ref 都不是当前 HEAD 的祖先。原 HEAD 相对 v0.7.8 有 106 个提交。仓库已在 2026-11-09 经 `c32668dff`、`a1cf55542` 等提交合并运行时/桌面覆盖层，因此不能只按 commit number 判断功能是否缺失。 |
-| [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) | vendored 来源固定在 [`9eb9b296`](https://github.com/vercel-labs/agent-desktop/tree/9eb9b296192fcb70bda25e918cd6dd66abfa3d0d)、版本 1.0.2；当前公共 `HEAD=e8934a5e95e1d212c74ead95cd3e4701c04eca31`，[v1.3.1](https://github.com/vercel-labs/agent-desktop/releases/tag/v1.3.1) tag `b0b7277bea09b770ef9d1fb45aad667bc432cd57`（2026-11-13 发布） | `v1.0.2..v1.3.1` 有 44 个上游提交、569 个文件变化。本地 vendored 代码有大量 EchoFlow 适配，不能整目录覆盖；应只挑有回归证据的增量。来源、许可证与本地改动见 [PATCHES.md](../../native/agent-desktop/PATCHES.md)。 |
-| [EchoFlow 原仓库](https://github.com/LiuGuangHS/EchoFlow-ClaudeCode) | 本地 tag 包含 v0.5.1、v0.5.5、v0.5.6、v0.7.1–v0.7.4、v0.7.7 | 与 cc-haha 的 tag 编号和提交日期并不完全一致。发布判断使用本地 tag 和第一方说明，不用编号推断当前分支包含什么。 |
+| [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) | vendored 来源固定在 [`9eb9b296`](https://github.com/vercel-labs/agent-desktop/tree/9eb9b296192fcb70bda25e918cd6dd66abfa3d0d)、版本 1.0.2；当前公共 `HEAD=e8934a5e95e1d212c74ead95cd3e4701c04eca31`，[v1.3.1](https://github.com/vercel-labs/agent-desktop/releases/tag/v1.3.1) tag `b0b7277bea09b770ef9d1fb45aad667bc432cd57`（2026-11-13 发布） | `v1.0.2..v1.3.1` 有 44 个上游提交、569 个文件变化。本地 vendored 代码有大量针对 EchoFlow AgentMates 的适配，不能整目录覆盖；应只挑有回归证据的增量。来源、许可证与本地改动见 [PATCHES.md](../../native/agent-desktop/PATCHES.md)。 |
+| [EchoFlow AgentMates 原仓库](https://github.com/LiuGuangHS/EchoFlow-ClaudeCode) | 本地 tag 包含 v0.5.1、v0.5.5、v0.5.6、v0.7.1–v0.7.4、v0.7.7 | 与 cc-haha 的 tag 编号和提交日期并不完全一致。发布判断使用本地 tag 和第一方说明，不用编号推断当前分支包含什么。 |
 
 术语：`原上游` 指 `NanmiCoder/cc-haha`；`原生上游` 指 `vercel-labs/agent-desktop`；`同类项目` 指其他第一方项目。下文“差距”只描述本次采样证据，后续开发中需先逐项确认当前分支实现。
 
@@ -25,7 +25,7 @@ order: 10
 
 v0.7.8 的多数修复在本地其他 ref 中存在，但逐条 `git merge-base --is-ancestor <sha> HEAD` 显示以下提交都不在当前 HEAD：`1e216917d`(P2P)、`23dbacfbf`(打包 P2P)、`b5a8fa8bd`(外出连接)、`a8a288c18`(运行中权限切换)、`4334dc0ec`(长思考)、`b0f21b983`(跨会话串台)、`618105e09`(超大消息)、`525f82b7c`(provider 隔离)、`763cd86f2`(微信媒体)、`2f4257afc`(Fable 5.2) 以及错误分类 `a12ec2763`/`d87341a56`/`547955ab4`。因此下表是**分支落地/回归确认清单**，不能直接当作“功能尚未实现”。先确认当前 HEAD 是否有等价的自研实现，再决定是否 cherry-pick；不要整仓 merge。
 
-| 功能点 | 适合 EchoFlow 的下一步 | 初步优先级 | 本地核对 |
+| 功能点 | 适合 EchoFlow AgentMates 的下一步 | 初步优先级 | 本地核对 |
 | --- | --- | --- | --- |
 | 外出连接期间保持电脑唤醒；屏幕仍可睡眠 | 已有通用 `preventSleepWhileRunning` 与 `desktop/electron/services/preventSleep.ts`；不要新增第二个电源控制入口。待定的是外出连接开关是否复用现有服务。 | P1 | `desktop/src/stores/powerSettingsStore.ts`、`desktop/electron/services/preventSleep.ts` |
 | 桌面服务重启后沿用 cloudflared 地址；地址真变化时手机自动找回 | 先核对现有 cloudflared 生命周期与手机端地址刷新是否有幂等保护和可观测状态，再决定是否补地址迁移。 | P0 | `desktop/electron/services/cloudflareTunnel.ts`、`mobile/` |
@@ -42,7 +42,7 @@ v0.7.8 的多数修复在本地其他 ref 中存在，但逐条 `git merge-base 
 
 ## 3. 原上游 v0.7.8 之后的 HEAD 采样
 
-`v0.7.8..HEAD` 共 106 个提交；这里只记录已逐字核对的 `feat`/`fix`/`perf`/`security` 主题，作为后续逐项验证池，不表示当前 EchoFlow 一定缺少这些能力：
+`v0.7.8..HEAD` 共 106 个提交；这里只记录已逐字核对的 `feat`/`fix`/`perf`/`security` 主题，作为后续逐项验证池，不表示当前 EchoFlow AgentMates 一定缺少这些能力：
 
 - 团队：staged team member 向 lead 报告而非直接失败；durable pause 与显式 team resume。
 - Provider/运行时：保留 cc-switch usage scripts、显式 subagent model env；输出 token 上限 tri-state 与有界自动升级；plan mode/review 中 honoring model change；Codex stalled tool input 重试有界。
@@ -50,18 +50,18 @@ v0.7.8 的多数修复在本地其他 ref 中存在，但逐条 `git merge-base 
 - 远程/诊断：H5 control-plane 授权路径规范化；保留连接失败诊断到导出文件；Expo push credential 错误与代理失败区分。
 - 安全/正确性：OAuth stale generation 不再刷新；后台任务通知不进入对话；显式创建的嵌套项目保持独立；worktree 变更在 active turn 内同步；压缩计数不会回退旧摘要。
 
-这些条目里有的是原上游品牌环境下的修复，迁移前必须查 EchoFlow 当前代码和已有测试；例如计划使用额度显示一类能力可能与本地已有统计重复，先做 gap review 再开票。
+这些条目里有的是原上游品牌环境下的修复，迁移前必须查 EchoFlow AgentMates 的当前代码和已有测试；例如计划使用额度显示一类能力可能与本地已有统计重复，先做 gap review 再开票。
 
 ## 4. 原生上游 agent-desktop：v1.0.2 → v1.3.1
 
 固定版本比对来自 `git log v1.0.2..v1.3.1` 与第一方 release notes。按适配成本排序：
 
-1. **状态机与 ref 安全（优先）**：上游 `ab7dfb218` 关闭 sessions、refs、trace、MCP、wait 中可达的非法状态转换；`b4926b567`、`0dd484fb2` 重写 macOS/Windows/Linux ref 重识别。EchoFlow 的 Computer Use 是产品核心路径，先在本地对应代码上审查这些边界，再决定单列迁移票。证据：release notes 与 `native/agent-desktop/AGENTS.md` 的 ref 语义。
-2. **MCP 入口**：`v1.2.0` 引入 `agent-desktop mcp`，`v1.3.1` 修复 started sandbox 在 launcher 退出后存活问题。先确认产品是否需要让外部 agent 直接接入；若需要，必须按 EchoFlow 的权限与单授权边界适配，不能照搬。
+1. **状态机与 ref 安全（优先）**：上游 `ab7dfb218` 关闭 sessions、refs、trace、MCP、wait 中可达的非法状态转换；`b4926b567`、`0dd484fb2` 重写 macOS/Windows/Linux ref 重识别。EchoFlow AgentMates 的 Computer Use 是产品核心路径，先在本地对应代码上审查这些边界，再决定单列迁移票。证据：release notes 与 `native/agent-desktop/AGENTS.md` 的 ref 语义。
+2. **MCP 入口**：`v1.2.0` 引入 `agent-desktop mcp`，`v1.3.1` 修复 started sandbox 在 launcher 退出后存活问题。先确认产品是否需要让外部 agent 直接接入；若需要，必须按 EchoFlow AgentMates 的权限与单授权边界适配，不能照搬。
 3. **sandbox 命令与 macOS VM sandbox**：`v1.3.0` 新增，属于 P2 研究项；不要为了追平上游立刻引入新的执行边界。
 4. **部分快照**：`53e072dc6` 保留观察超时的 partial snapshot；本地 vendored 代码已有 truncated 语义，先核对差异，避免重复开发。
 5. **macOS 平台细节**：接入 Dock、菜单栏状态项和系统面板；光标覆盖系统菜单；列行选择；退出进程过滤；`libproc` 替代 `ps` 的性能改动。每一项都需要各 OS 的真实应用回归，不能由 Linux 单测证明。
-6. **进程模型**：上游 v1.1 系列移除长期 macOS command host，每次 CLI 调用独立进程，并处理升级残留 host。EchoFlow vendored 的调用架构若不同，应仅借鉴其升级清理与进程隔离测试，不通货式替换。
+6. **进程模型**：上游 v1.1 系列移除长期 macOS command host，每次 CLI 调用独立进程，并处理升级残留 host。EchoFlow AgentMates 中 vendored 版本的调用架构若不同，应仅借鉴其升级清理与进程隔离测试，不通货式替换。
 7. **依赖安全**：`rustix` 升级到 1.1.6（RUSTSEC-2026-0486）。这是可直接处理的升级项；先核对 vendored `Cargo.lock` 是否受影响，再按原生模块规则运行 host-package 检查。
 8. **stdin 文本命令**：`97125f6ac` 允许文本命令读 stdin。小功能，若产品侧有明确使用路径才开票。
 
@@ -83,17 +83,17 @@ v0.7.8 的多数修复在本地其他 ref 中存在，但逐条 `git merge-base 
 
 ### 2026-11-21 同行对照
 
-EchoFlow 的对照基线是电脑执行、手机/H5 和 IM 接回会话、桌面 Diff 审查、独立 worktree 与团队分派。原上游 v0.7.8 的 P2P、前台增量恢复和运行中权限切换，在 EchoFlow 当前代码里已有对应路径。安装包仍需按候选版本验证。[外出连接](../desktop/remote.md#直连与回到前台) · [会话分派](../desktop/sessions.md#引用历史会话与分派工作) · [权限切换](../../src/server/ws/handler.ts#L2415)
+EchoFlow AgentMates 的对照基线是电脑执行、手机/H5 和 IM 接回会话、桌面 Diff 审查、独立 worktree 与团队分派。原上游 v0.7.8 的 P2P、前台增量恢复和运行中权限切换，在本仓当前代码里已有对应路径。安装包仍需按候选版本验证。[外出连接](../desktop/remote.md#直连与回到前台) · [会话分派](../desktop/sessions.md#引用历史会话与分派工作) · [权限切换](../../src/server/ws/handler.ts#L2415)
 
 | 项目 | 对照点 | 第一方资料 |
 | --- | --- | --- |
 | HAPI | 用户电脑执行、自托管 Hub 保存会话，终端与手机可接回同一条运行。已停止会话的恢复按引擎支持。 | [架构](https://hapi.run/docs/guide/how-it-works) · [Codex 共享会话](https://hapi.run/docs/guide/codex-shared-sessions) |
 | Happier（源自 Happy） | 可把会话 ID、历史和执行归属交给另一台电脑，可选转移工作区文件。Codex 交接为实验支持。 | [跨机器交接](https://docs.happier.dev/sessions/session-handoff) |
-| OpenClaw | Gateway 决定多个交互入口是否汇入同一会话，也能按渠道和发送者隔离。对照 EchoFlow 的项目与工作目录绑定。 | [会话路由](https://docs.openclaw.ai/session) |
+| OpenClaw | Gateway 决定多个交互入口是否汇入同一会话，也能按渠道和发送者隔离。对照 EchoFlow AgentMates 的项目与工作目录绑定。 | [会话路由](https://docs.openclaw.ai/session) |
 | Codex | 从手机在已连接的开发机启动或引导任务，可选现有 checkout 或独立 worktree。 | [Codex Remote](https://developers.openai.com/blog/mastering-codex-remote-for-engineering) |
 | Cursor Cloud Agents | 桌面、Web、手机接入同一云任务。转云端时带对话上下文，云端从远端仓库的干净状态执行。 | [云端能力](https://cursor.com/docs/cloud-agent/capabilities) · [本地转云端](https://prod.cursor.com/help/ai-features/cloud-agents) |
 | OpenHands Agent Canvas | 由 Agent Server 持久化并执行。执行环境离线时仍可查看已保存历史，继续执行需要可用的运行环境。Canvas、ACP、Slack 的同一活跃会话互通待核实。 | [Canvas 会话](https://github.com/OpenHands/docs/blob/main/openhands/usage/agent-canvas/conversations.mdx) |
-| Conductor | 同一工作区的多条聊天共享分支与 checkout，Checks 面板跟踪 CI 和 PR 评审。与 EchoFlow 的工作会话独立 worktree 对照。 | [工作区](https://www.conductor.build/docs/first-workspace) · [Checks](https://www.conductor.build/docs/reference/checks) |
+| Conductor | 同一工作区的多条聊天共享分支与 checkout，Checks 面板跟踪 CI 和 PR 评审。与 EchoFlow AgentMates 的工作会话独立 worktree 对照。 | [工作区](https://www.conductor.build/docs/first-workspace) · [Checks](https://www.conductor.build/docs/reference/checks) |
 | Paradev（原 Superset） | 每任务一个 worktree，PR 面板可把选中的 Diff 和评审反馈交给 Agent。 | [仓库](https://github.com/paradevai/paradev) · [PR 反馈](https://docs.paradev.com/pull-requests#comment-straight-to-an-agent) |
 | Agent Orchestrator | CI 失败、评审意见、合并冲突回到负责该分支的 worker。 | [仓库](https://github.com/OrchestratorInc/agent-orchestrator) |
 | cmux | 用统一侧栏观察多个终端 Agent 的分支、PR、端口和待处理通知。 | [仓库](https://github.com/manaflow-ai/cmux) |
@@ -101,7 +101,7 @@ EchoFlow 的对照基线是电脑执行、手机/H5 和 IM 接回会话、桌面
 | Qoder 桌面版 | 新建时选择 Local 或 Worktree，计划展示影响文件与验证，审查可按文件暂存、撤回。 | [新建任务](https://docs.qoder.com/qoder/new-task) · [计划](https://docs.qoder.com/qoder/plan-driven) · [审查](https://docs.qoder.com/qoder/review-and-commit) |
 | OpenCode / Zed | OpenCode 区分加载、恢复、分叉及原工作目录约束。Zed 通过 ACP Registry 发现和接入外部引擎。分别对照会话能力和宿主职责。 | [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [Zed 外部 Agent](https://zed.dev/docs/ai/external-agents) |
 | Pi / Qwen Code | Pi 在同一会话里切换历史分支。Qwen Code 区分代码、对话、两者的回退，并提供工具调用粒度的检查点。 | [Pi 会话树](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md) · [Qwen 检查点](https://qwenlm.github.io/qwen-code-docs/en/users/features/checkpointing/) |
-| goose | Recipe 把指令和参数封成可共享、可定时运行的流程。对照 EchoFlow 定时任务和 Dynamic Workflow 的参数复用。 | [Recipes](https://goose-docs.ai/docs/guides/recipes/) |
+| goose | Recipe 把指令和参数封成可共享、可定时运行的流程。对照 EchoFlow AgentMates 的定时任务和 Dynamic Workflow 的参数复用。 | [Recipes](https://goose-docs.ai/docs/guides/recipes/) |
 
 优先跟踪 HAPI/Happier 的接力、Paradev/Agent Orchestrator 的任务交付、T3 Code/OpenCode/Zed 的引擎与会话边界。本次是公开资料和本地实现对照，延迟、可靠性及原生安装效果待实测。
 

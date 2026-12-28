@@ -59,6 +59,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
   if (!current) return null
 
   const kind = kindOf(current)
+  const detailLabel = t(kind === 'question' && !current.submitting ? 'mobile.approval.answer' : 'mobile.approval.viewDetails')
   const position = pending.length > 1 ? t('mobile.approval.position', { index: currentIndex + 1, total: pending.length }) : null
 
   let Icon = PERMISSION_TOOL_ICONS[current.toolName] ?? Shield
@@ -142,7 +143,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
           </div>
           <div className="flex items-center justify-between gap-2">
             <Button variant="ghost" size="md" onClick={() => setDetailOpen(true)}>
-              {t('mobile.approval.viewDetails')}
+              {detailLabel}
             </Button>
             {current.allowAlwaysLabel !== null && (
               <Button
@@ -192,16 +193,15 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
         </>
       ) : (
         <Button variant="primary" size="lg" block onClick={() => setDetailOpen(true)}>
-          {current.submitting
-            ? t('mobile.approval.viewDetails')
-            : kind === 'question' ? t('mobile.approval.answer') : t('mobile.approval.reviewPlan')}
+          {kind === 'plan' && !current.submitting ? t('mobile.approval.reviewPlan') : detailLabel}
         </Button>
       )}
 
       <MobileBottomSheet
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
-        title={title}
+        title={kind === 'plan' ? title : detailLabel}
+        ariaLabel={title}
         closeLabel={t('common.close')}
         testId="mobile-approval-sheet"
         tall
