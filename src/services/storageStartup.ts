@@ -1,8 +1,8 @@
 import { lstat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { bindStorageRoot, resolveStorageBinding, retainedWindowsBrowserProfile, type StorageBinding } from '../utils/echoFlowConfigRoot.js'
-import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated.js'
+import { bindStorageRoot, retainedWindowsProfile, retainedWindowsBrowserProfile, resolveStorageBinding, type StorageBinding } from '../utils/echoFlowConfigRoot.js'
+import { PRODUCT_IDENTITY, PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import type { StorageMigrationHooks, StorageMigrationResult, StorageMigrationSource } from './storageMigration.js'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility.js'
 
@@ -19,7 +19,7 @@ async function populated(directory: string): Promise<boolean> {
 
 /** Discovery never claims the shared .claude root or chooses a legacy profile over another. */
 export async function discoverHeadlessStorageSources(binding: StorageBinding): Promise<StorageMigrationSource[]> {
-  const { legacyDesktopStateNames } = await import('./storageMigration.js')
+  const { legacyControlNames, legacyDesktopStateNames } = await import('./storageMigration.js')
   const home = homedir()
   const sources: StorageMigrationSource[] = []
   const parents = process.platform === 'win32'
@@ -29,18 +29,25 @@ export async function discoverHeadlessStorageSources(binding: StorageBinding): P
       : [process.env.XDG_CONFIG_HOME || join(home, '.config')]
   const profiles = new Set(parents.flatMap(parent =>
     [PRODUCT_IDENTITY.storageName, ...PRODUCT_IDENTITY.legacyDesktopNames, ...PRODUCT_IDENTITY.legacyDesktopPackageNames].map(name => join(parent, name))))
+  const retained = retainedWindowsProfile(binding.root)
   const browser = retainedWindowsBrowserProfile(binding.root)
   if (browser) profiles.delete(browser)
   for (const directory of profiles) {
+    if (directory === retained?.roaming) {
+      const names = await readdir(directory)
+      if (legacyControlNames.some(name => names.includes(name))) throw new Error('Legacy storage controls require cold desktop inspection')
+      continue
+    }
     if (resolve(directory) !== binding.root && await populated(directory)) sources.push({ directory, markerRoot: directory })
   }
   for (const parent of new Set([join(home, '.claude'), binding.root])) {
     for (const name of [...LEGACY_INTERNAL_DIRNAMES, PRODUCT_IDENTITY.configDir]) {
       if (resolve(parent) === binding.root && name === PRODUCT_IDENTITY.configDir) continue
       const directory = join(parent, name)
+      if (parent === retained?.sharedHost && name === LEGACY_INTERNAL_DIRNAMES[0]) continue
       if (await populated(directory)) sources.push({ directory, markerRoot: parent, ownership: 'legacy-internal', destination: PRODUCT_IDENTITY.configDir })
     }
-    if (resolve(parent) !== binding.root) {
+    if (resolve(parent) !== binding.root && parent !== retained?.sharedHost) {
       try {
         if ((await readdir(parent)).some(name => legacyDesktopStateNames.includes(name as typeof legacyDesktopStateNames[number]))) {
           sources.push({ directory: parent, markerRoot: parent, layout: 'desktop-state' })
@@ -77,7 +84,7 @@ export async function prepareHeadlessStorage(options?: StorageStartupOptions): P
   const binding = selectStartupStorage(resolveStorageBinding(), storageLocationFile())
   const status = await readStorageMigrationStatus(binding)
   if (status && status.state !== 'ready' && status.state !== 'cleanup-pending' && (status.handoff || status.legacySelection)) {
-    throw new Error('A desktop storage migration is pending; open EchoFlow Desktop to finish it')
+    throw new Error(`A desktop storage migration is pending; open the ${PRODUCT_NAME} desktop app to finish it`)
   }
   let sources = await discoverHeadlessStorageSources(binding)
   if (sources.length || (status && status.state !== 'ready')) {

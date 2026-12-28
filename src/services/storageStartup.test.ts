@@ -68,6 +68,52 @@ describe('headless storage startup', () => {
     expect(result).toEqual({ code: 0, stdout: '', stderr: '' })
   })
 
+  test('admits the server beside a v0.7.7 Windows dual profile without importing the retained root', async () => {
+    const { env } = fixture()
+    delete env.CLAUDE_CONFIG_DIR
+    const result = await child(['--eval', prelude + `
+      import assert from 'node:assert/strict'
+      import fs from 'node:fs/promises'
+      import { PRODUCT_IDENTITY as product } from './src/utils/productIdentity.generated.ts'
+      import { LEGACY_INTERNAL_DIRNAMES } from './src/shared/brandCompatibility.ts'
+      import { acquireStorageWriter } from './src/services/storageMigration.ts'
+      import { discoverHeadlessStorageSources } from './src/services/storageStartup.ts'
+      import { resolveStorageBinding } from './src/utils/echoFlowConfigRoot.ts'
+      Object.defineProperty(process, 'platform', { value: 'win32' })
+      const local = join(process.env.LOCALAPPDATA, product.storageName)
+      const roaming = join(process.env.APPDATA, product.legacyDesktopPackageNames[0])
+      const marker = JSON.stringify({ owner: product.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, previousVersion: '0.7.7' })
+      const sentinel = join(product.configDir, 'previous-version.json')
+      for (const directory of [local, roaming]) {
+        await fs.mkdir(join(directory, product.configDir), { recursive: true })
+        await fs.writeFile(join(directory, 'app.json'), marker)
+        await fs.writeFile(join(directory, sentinel), JSON.stringify({ root: directory }))
+      }
+      const legacy = join(process.env.HOME, '.claude', LEGACY_INTERNAL_DIRNAMES[0])
+      await fs.mkdir(join(legacy, 'diagnostics'), { recursive: true })
+      await fs.writeFile(join(legacy, 'diagnostics', 'electron-host.log'), 'saved')
+      await fs.writeFile(join(process.env.HOME, '.claude', 'appearance-state.json'), '{"isDark":false,"followSystem":true,"background":"#FFFFFF","lightBackground":"#FFFFFF"}')
+      const binding = resolveStorageBinding()
+      assert.equal(binding.root, local)
+      const sources = await discoverHeadlessStorageSources(binding)
+      const desktop = await acquireStorageWriter(binding)
+      try {
+        process.env.CLAUDE_CONFIG_DIR = local
+        await initializeProcessStorage()
+        assert.deepEqual(sources, [])
+        assert.equal(getEchoFlowConfigDir(), local)
+        assert.equal((await readdir(join(getEchoFlowInternalDir(), 'migrations', 'writers'))).length, 2)
+        await releaseProcessStorage()
+        assert.equal(await fs.readFile(join(roaming, 'app.json'), 'utf8'), marker)
+        for (const root of [local, roaming]) assert.equal(await fs.readFile(join(root, sentinel), 'utf8'), JSON.stringify({ root }))
+        assert.equal(await fs.readFile(join(legacy, 'diagnostics', 'electron-host.log'), 'utf8'), 'saved')
+        await fs.writeFile(join(roaming, 'data-migration-v1.json'), '{"version":99}')
+        await assert.rejects(discoverHeadlessStorageSources(binding), /cold desktop inspection/)
+      } finally { await desktop.release() }
+    `], env)
+    expect(result).toEqual({ code: 0, stdout: '', stderr: '' })
+  })
+
   test('discovers overlapping legacy layouts without treating shared settings or current data as sources', async () => {
     const { root, env } = fixture()
     const result = await child(['--eval', String.raw`
@@ -144,7 +190,7 @@ describe('headless storage startup', () => {
     writeFileSync(join(location, 'active-root.sqlite'), '')
     const result = await child(['--eval', prelude + 'await initializeProcessStorage()'], env)
     expect(result.code).not.toBe(0)
-    expect(result.stderr).toContain('Invalid active EchoFlow storage location')
+    expect(result.stderr).toContain('Invalid active storage location')
     expect(existsSync(root)).toBe(false)
   })
 

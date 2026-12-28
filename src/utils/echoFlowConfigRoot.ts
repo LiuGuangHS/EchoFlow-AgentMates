@@ -1,9 +1,11 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
 import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_APP_ID, PRODUCT_CONFIG_DIR } from './productIdentity.generated'
+import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility'
 
 export const ECHOFLOW_APP_NAME = PRODUCT_NAME
 export const ECHOFLOW_APP_ID = PRODUCT_APP_ID
@@ -43,6 +45,7 @@ export function isEchoFlowOwnershipMarker(value: unknown, directory?: string): v
       path.join(home, 'Library', 'Application Support', PRODUCT_IDENTITY.storageName),
       getDefaultEchoFlowConfigDir({ platform: 'linux', homeDir: home }),
     ]
+    if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return false
     const canonical = realpathSync.native(directory)
     return previousRoots.some(root => lstatSync(root, { throwIfNoEntry: false })?.isDirectory()
       && realpathSync.native(root) === canonical)
@@ -105,6 +108,46 @@ export function retainedWindowsBrowserProfile(root: string, options: ResolveOpti
     required.delete(entry.name)
   }
   if (!required.size) return browser
+}
+
+function readWindowsProfileMarker(root: string): unknown {
+  const directory = lstatSync(root, { throwIfNoEntry: false })
+  if (!directory) return
+  if (!directory.isDirectory()) throw new Error('Linked or invalid previous Windows profile')
+  const marker = getEchoFlowMarkerPath(root)
+  const file = lstatSync(marker, { throwIfNoEntry: false })
+  if (!file) return
+  if (!file.isFile() || file.nlink !== 1) throw new Error('Linked or invalid previous Windows marker')
+  return JSON.parse(readFileSync(marker, 'utf8'))
+}
+
+/** v0.7.7 used Local for storage. Its separate Roaming profile is never proof of ownership elsewhere. */
+export function retainedWindowsProfile(root: string, options: ResolveOptions = {}): { roaming: string; sharedHost?: string } | undefined {
+  if ((options.platform ?? process.platform) !== 'win32') return
+  const env = options.env ?? process.env
+  const home = options.homeDir ?? os.homedir()
+  const local = path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), PRODUCT_IDENTITY.storageName)
+  if (root !== local) return
+  const roaming = path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
+  if (!path.isAbsolute(roaming) || !isPreviousMarker(readWindowsProfileMarker(roaming))) return
+  const marker = readWindowsProfileMarker(local)
+  if (!isPreviousMarker(marker) && !(isEchoFlowOwnershipMarker(marker, local) && marker.owner === PRODUCT_NAME)) return
+  if (realpathSync.native(local) !== local || realpathSync.native(roaming) !== roaming) return
+  const shared = path.join(home, '.claude')
+  return { roaming, sharedHost: hasOnlyLegacyHostState(shared) ? shared : undefined }
+}
+
+/** The old host left window state, diagnostics and disposable indexes in the shared home. */
+function hasOnlyLegacyHostState(shared: string): boolean {
+  if (!lstatSync(shared, { throwIfNoEntry: false })?.isDirectory() || realpathSync.native(shared) !== shared) return false
+  if (lstatSync(getEchoFlowMarkerPath(shared), { throwIfNoEntry: false }) ||
+    lstatSync(path.join(shared, PRODUCT_CONFIG_DIR, 'providers.json'), { throwIfNoEntry: false })) return false
+  const directory = path.join(shared, LEGACY_INTERNAL_DIRNAMES[0])
+  const stat = lstatSync(directory, { throwIfNoEntry: false })
+  if (!stat) return true
+  if (!stat.isDirectory()) return false
+  return readdirSync(directory, { withFileTypes: true }).every(entry =>
+    entry.isDirectory() && (entry.name === 'diagnostics' || entry.name === 'db'))
 }
 
 export function getDefaultEchoFlowConfigDir(options: ResolveOptions = {}): string {
@@ -181,22 +224,35 @@ export function buildEchoFlowOwnershipMarker(): EchoFlowOwnershipMarker {
   }
 }
 
+export function upgradeEchoFlowOwnershipMarker(value: unknown, directory: string): EchoFlowOwnershipMarker {
+  if (!isEchoFlowOwnershipMarker(value, directory)) {
+    throw new Error('Storage ownership marker is foreign, invalid, or from a future version')
+  }
+  return { ...value, ...buildEchoFlowOwnershipMarker() }
+}
+
 export async function ensureEchoFlowConfigRoot(configDir = getEchoFlowConfigDir()): Promise<void> {
   await fs.mkdir(configDir, { recursive: true })
   const markerPath = getEchoFlowMarkerPath(configDir)
-  const marker = buildEchoFlowOwnershipMarker()
-  try {
-    const raw = await fs.readFile(markerPath, 'utf-8')
-    const parsed = JSON.parse(raw) as unknown
-    if (!isEchoFlowOwnershipMarker(parsed, configDir)) {
-      throw new Error('Storage ownership marker is foreign, invalid, or from a future version')
-    }
-    const existing = parsed
-    const next = { ...existing, ...marker }
-    if (JSON.stringify(existing) === JSON.stringify(next)) return
-    await fs.writeFile(markerPath, JSON.stringify(next, null, 2) + '\n', 'utf-8')
-  } catch (error) {
+  const file = await fs.lstat(markerPath).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    await fs.writeFile(markerPath, JSON.stringify(marker, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+  })
+  if (!file) {
+    await fs.writeFile(markerPath, JSON.stringify(buildEchoFlowOwnershipMarker(), null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+    return
   }
+  if (!file.isFile() || file.nlink !== 1) throw new Error('Linked or invalid storage ownership marker')
+  const raw = await fs.readFile(markerPath, 'utf8')
+  const existing: unknown = JSON.parse(raw)
+  const next = upgradeEchoFlowOwnershipMarker(existing, configDir)
+  if (JSON.stringify(existing) === JSON.stringify(next)) return
+  const bytes = JSON.stringify(next, null, 2) + '\n'
+  const temporary = `${markerPath}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(temporary, bytes, { flag: 'wx', mode: 0o600, flush: true })
+    const current = await fs.readFile(markerPath, 'utf8')
+    if (current === bytes) return
+    if (current !== raw) throw new Error('Storage ownership marker changed during upgrade')
+    await fs.rename(temporary, markerPath)
+  } finally { await fs.rm(temporary, { force: true }) }
 }

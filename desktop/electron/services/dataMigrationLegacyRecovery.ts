@@ -130,9 +130,10 @@ async function productOwnedRoot(directory: string, shared: string): Promise<bool
   const file = path.join(directory, 'app.json')
   if (!await exists(file)) return false
   await assertUnlinkedDirectoryPath(directory)
-  if (!(await fs.lstat(file)).isFile()) throw new Error('Invalid legacy product ownership marker')
+  const stat = await fs.lstat(file)
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid legacy product ownership marker')
   const marker = JSON.parse(await fs.readFile(file, 'utf8'))
-  if (!isEchoFlowOwnershipMarker(marker)) throw new Error('Invalid or future legacy product ownership marker')
+  if (!isEchoFlowOwnershipMarker(marker, directory)) throw new Error('Invalid or future legacy product ownership marker')
   return !isWithin(real, shared) && !isWithin(shared, real)
 }
 

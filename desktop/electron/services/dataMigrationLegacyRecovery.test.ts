@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DataMigration, MIGRATION_JOURNAL_FILE, type DataMigrationHooks } from './dataMigration'
 import type { AppModeAppLike } from './appMode'
 import { buildEchoFlowOwnershipMarker } from '../../../src/utils/echoFlowConfigRoot'
+import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
 import { cleanupLegacyDataMigrationRecovery, inspectLegacyDataMigrationRecovery } from './dataMigrationLegacyRecovery'
 import { assertMigrationManifest, migrationDirectoryIdentity, migrationManifest, validateMigrationManifest } from './dataMigrationFiles'
 
@@ -56,6 +57,35 @@ async function restartingFixture() {
 }
 
 describe('released v1 migration recovery fixtures', () => {
+  it('accepts the previous appId for rollback only at its independent Local source', async () => {
+    const f = await restartingFixture()
+    const local = path.join(f.home, 'Local')
+    const source = path.join(local, PRODUCT_IDENTITY.storageName)
+    const marker = path.join(source, 'app.json')
+    const bytes = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, extra: true })
+    await fs.mkdir(source, { recursive: true })
+    await fs.writeFile(marker, bytes)
+    const journal = JSON.parse(f.receipt)
+    journal.status = { ...journal.status, stage: 'copying', sourceDir: source }
+    const raw = JSON.stringify(journal)
+    const file = path.join(f.userData, MIGRATION_JOURNAL_FILE)
+    await fs.writeFile(file, raw)
+    const inspect = () => inspectLegacyDataMigrationRecovery(f.userData, { homeDir: f.home, platform: 'win32' })
+    vi.stubEnv('LOCALAPPDATA', local)
+    try {
+      expect(await inspect()).toMatchObject({ requiredRoot: source, protectedSources: [], rawJournal: raw })
+      const other = path.join(f.target, 'app.json')
+      await fs.writeFile(other, bytes)
+      await expect(inspect()).rejects.toThrow('ownership marker')
+      await fs.writeFile(other, JSON.stringify(buildEchoFlowOwnershipMarker()))
+      await fs.link(marker, path.join(f.home, 'linked-marker'))
+      await expect(inspect()).rejects.toThrow('ownership marker')
+      expect(await fs.readFile(file, 'utf8')).toBe(raw)
+      expect(await fs.readFile(marker, 'utf8')).toBe(bytes)
+      expect(await fs.readFile(path.join(f.userData, 'app-mode.json'), 'utf8')).toBe(f.pointer)
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it('cold-relaunches a verified restarting target without switching the live root or restoring its old pointer', async () => {
     const f = await restartingFixture()
     expect(await f.migration.recover()).toBe('restart')

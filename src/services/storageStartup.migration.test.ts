@@ -128,16 +128,16 @@ describe('default headless migration admission', () => {
       if (phase === 'accepted') {
         if (failure || (await readStorageMigrationStatus(binding))?.state !== 'ready') throw new Error('Accepted migration was not completed: ' + failure)
       } else if (phase === 'missing journal') {
-        if (!failure?.includes('Missing active EchoFlow storage transaction')) throw new Error('Invalid selection was admitted: ' + failure)
+        if (!failure?.includes('Missing active storage transaction')) throw new Error('Invalid selection was admitted: ' + failure)
         try {
           const lease = await acquireStorageWriter(binding)
           await lease.release()
           throw new Error('Invalid selection was admitted by the writer lease')
         } catch (error) {
-          if (!String(error).includes('Missing active EchoFlow storage transaction')) throw error
+          if (!String(error).includes('Missing active storage transaction')) throw error
         }
       } else {
-        if (!failure?.includes('open EchoFlow Desktop')) throw new Error('Unexpected admission result: ' + failure)
+        if (!failure?.includes('open the EchoFlow AgentMates desktop app')) throw new Error('Unexpected admission result: ' + failure)
         if (readStorageLocation(file) || await fs.readFile(pointer, 'utf8') !== bytes) throw new Error('Pending legacy selection changed')
       }
     `)

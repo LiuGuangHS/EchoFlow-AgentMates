@@ -102,7 +102,7 @@ export async function recoverInstallerStorage(request: InstallerRecoveryRequest,
   const file = storageLocationFile(homeDir)
   const binding = { ...targetBinding, location: { file, moveSource: source } }
   const activeRoot = readStorageLocation(file)
-  if (activeRoot && activeRoot !== binding.root && activeRoot !== source) throw new Error('Installer source conflicts with the active EchoFlow storage directory')
+  if (activeRoot && activeRoot !== binding.root && activeRoot !== source) throw new Error('Installer source conflicts with the active storage directory')
   const target = await canonicalPath(binding.root)
   if (target !== binding.root) throw new Error('Installer target has an unresolved storage alias')
   if (!request.installDirs.length) throw new Error('Installer recovery needs protected install directories')

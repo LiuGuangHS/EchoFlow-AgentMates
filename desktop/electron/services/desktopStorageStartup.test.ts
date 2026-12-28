@@ -6,7 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
-import { acquireStorageWriter, completeStorageMigration, executeStorageMigration, readStorageLocation, readStorageMigrationStatus, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from '../../../src/services/storageMigration'
+import { LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
+import { acquireStorageWriter, armStorageHandoff, completeStorageMigration, executeStorageMigration, legacyStorageArchive, migrationManifest, prepareStorageHandoff, prepareStorageMigration, readStorageLocation, readStorageMigrationStatus, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from '../../../src/services/storageMigration'
 import { desktopStorageIdentity, desktopStorageRelaunchArgs, discoverDesktopStorage, initializeDesktopStorage, type DesktopStorageLaunch } from './desktopStorageStartup'
 import { desktopMoveRelaunchArgs } from './desktopStorageMove'
 
@@ -44,6 +45,25 @@ function fixture() {
   // Only these temporary fixtures exist; no desktop, adapter or provider is started.
   const hooks: StorageMigrationHooks = { assertQuiescent: vi.fn(async () => {}), platform: 'linux' }
   return { home, env, userData, switches, app, put, owned, discover, launch, hooks }
+}
+
+function previousWindowsProfiles() {
+  const f = fixture()
+  const local = path.join(f.env.LOCALAPPDATA!, PRODUCT_IDENTITY.storageName)
+  const roaming = path.join(f.env.APPDATA!, PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
+  const sentinel = path.join(PRODUCT_IDENTITY.configDir, 'previous-version.json')
+  function seed(directory: string, root: string) {
+    const unknown = { root, nested: { retain: true, values: [0, false, '中文', null] } }
+    const marker = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, previousVersion: '0.7.7', unknown })
+    const bytes = JSON.stringify({ version: '0.7.7', unknown })
+    f.put(directory, 'app.json', marker)
+    f.put(directory, sentinel, bytes)
+    return { marker, bytes, unknown }
+  }
+  const original = seed(local, 'Local')
+  const retained = seed(roaming, 'Roaming')
+  const discover = () => discoverDesktopStorage(f.app, f.env, 'win32', f.home)
+  return { ...f, local, roaming, original, retained, discover, sentinel }
 }
 
 describe('desktop cold storage discovery', () => {
@@ -84,6 +104,117 @@ describe('desktop cold storage discovery', () => {
       if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA
       else process.env.LOCALAPPDATA = previousLocalAppData
     }
+  })
+
+  it('admits the v0.7.7 Windows dual profile twice and retains Roaming and shared host data in place', async () => {
+    const f = previousWindowsProfiles()
+    const shared = path.join(f.home, '.claude')
+    const oldInternal = path.join(shared, LEGACY_INTERNAL_DIRNAMES[0])
+    f.put(shared, 'settings.json', '{"other":true}')
+    const windowState = '{"x":1,"y":2,"width":900,"height":600,"maximized":false}'
+    f.put(shared, 'window-state.json', windowState)
+    f.put(oldInternal, 'diagnostics/electron-host.log', 'old log')
+    f.put(oldInternal, 'db/index-v1.sqlite', 'old index')
+    vi.stubEnv('LOCALAPPDATA', f.env.LOCALAPPDATA!)
+    const unexpected = async () => { throw new Error('unexpected migration') }
+    let firstMarker: string | undefined
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const launch = f.discover()
+        expect(launch.binding.root).toBe(f.local)
+        const lease = await initializeDesktopStorage(launch, { platform: 'win32', assertQuiescent: unexpected }, unexpected)
+        try { expect(lease.binding.root).toBe(f.local) }
+        finally { await lease.release() }
+        expect(launch.sources).toEqual([])
+        const marker = readFileSync(path.join(f.local, 'app.json'), 'utf8')
+        expect(JSON.parse(marker)).toEqual({ ...buildEchoFlowOwnershipMarker(), previousVersion: '0.7.7', unknown: f.original.unknown })
+        firstMarker ??= marker
+        expect(marker).toBe(firstMarker)
+        expect(readFileSync(path.join(f.local, f.sentinel), 'utf8')).toBe(f.original.bytes)
+        expect(readFileSync(path.join(f.roaming, f.sentinel), 'utf8')).toBe(f.retained.bytes)
+        expect(readFileSync(path.join(f.roaming, 'app.json'), 'utf8')).toBe(f.retained.marker)
+        expect(readdirSync(f.roaming).sort()).toEqual(['app.json', PRODUCT_IDENTITY.configDir])
+        expect(readdirSync(path.join(f.roaming, PRODUCT_IDENTITY.configDir))).toEqual(['previous-version.json'])
+        expect(readFileSync(path.join(oldInternal, 'diagnostics/electron-host.log'), 'utf8')).toBe('old log')
+        expect(readFileSync(path.join(oldInternal, 'db/index-v1.sqlite'), 'utf8')).toBe('old index')
+        expect(readFileSync(path.join(shared, 'settings.json'), 'utf8')).toBe('{"other":true}')
+        expect(readFileSync(path.join(shared, 'window-state.json'), 'utf8')).toBe(windowState)
+        for (const parent of [f.env.LOCALAPPDATA!, f.env.APPDATA!]) expect(existsSync(path.join(parent, PRODUCT_IDENTITY.name))).toBe(false)
+      }
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('keeps v0.7.7 Roaming controls visible to portable selection and journal inspection', async () => {
+    const f = previousWindowsProfiles()
+    f.env.CLAUDE_CONFIG_DIR = f.local
+    f.put(f.roaming, 'app-mode.json', JSON.stringify({ mode: 'portable', portable_dir: path.join(f.home, 'other') }))
+    expect(f.discover).toThrow('Conflicting storage root selections')
+    f.put(f.roaming, 'data-migration-v1.json', '{"version":99}')
+    await expect(initializeDesktopStorage(f.discover(), f.hooks, async () => {})).rejects.toThrow('Unsupported migration recovery record')
+    expect(readFileSync(path.join(f.local, 'app.json'), 'utf8')).toBe(f.original.marker)
+    expect(readFileSync(path.join(f.roaming, 'data-migration-v1.json'), 'utf8')).toBe('{"version":99}')
+  })
+
+  it('limits v0.7.7 retention to verified Local and Roaming profiles', () => {
+    const f = previousWindowsProfiles()
+    const other = path.join(f.env.LOCALAPPDATA!, PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
+    f.put(other, 'app.json', f.retained.marker)
+    const sources = () => f.discover().sources.map(source => source.directory)
+    expect(sources()).toEqual([other])
+    const legacy = path.join(f.home, '.claude', LEGACY_INTERNAL_DIRNAMES[0])
+    f.put(legacy, 'providers.json', '{"providers":[],"activeId":null}')
+    expect(sources()).toContain(legacy)
+    f.env.CLAUDE_CONFIG_DIR = path.join(f.home, 'explicit')
+    expect(sources()).toContain(f.roaming)
+    delete f.env.CLAUDE_CONFIG_DIR
+    f.put(f.roaming, 'app.json', JSON.stringify({ ...JSON.parse(f.retained.marker), schemaVersion: 2 }))
+    expect(sources()).toContain(f.roaming)
+    f.put(f.roaming, 'app.json', f.retained.marker)
+    f.put(f.local, 'app.json', '{"owner":"other"}')
+    f.env.CLAUDE_CONFIG_DIR = f.local
+    expect(sources()).toContain(f.roaming)
+  })
+
+  it('retries a v1 restart into the original Windows Local root without invalidating its manifest', async () => {
+    const f = fixture()
+    const root = path.join(f.env.LOCALAPPDATA!, PRODUCT_IDENTITY.storageName)
+    const unknown = { keep: [false, 0, '中文'] }
+    const marker = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, unknown })
+    f.put(root, 'app.json', marker)
+    f.put(root, 'projects/keep.jsonl', 'saved')
+    const receipt = JSON.stringify({
+      version: 1, status: { id: 'local', stage: 'restarting', sourceDir: path.join(f.home, '.claude'), targetDir: root },
+      stagingDir: path.join(root, '.cc-haha-migration-local'), oldMode: null, manifest: await migrationManifest(root),
+      credentials: [], createdCredentials: [], future: { keep: true },
+    })
+    const journal = 'data-migration-v1.json'
+    f.put(f.userData, journal, receipt)
+    const discover = () => discoverDesktopStorage(f.app, f.env, 'win32', f.home)
+    const hooks: StorageMigrationHooks = {
+      ...f.hooks, platform: 'win32',
+      permissions: { restrictStaging: vi.fn(async () => {}), preflight: vi.fn(async () => {}), preserve: vi.fn(async () => {}) },
+    }
+    const validate = vi.fn(async () => {})
+    vi.stubEnv('LOCALAPPDATA', f.env.LOCALAPPDATA!)
+    try {
+      const busy = async () => { throw new Error('writer busy') }
+      await expect(initializeDesktopStorage(discover(), { ...hooks, assertQuiescent: busy }, validate)).rejects.toThrow('writer busy')
+      expect(readFileSync(path.join(root, 'app.json'), 'utf8')).toBe(marker)
+      expect(readFileSync(path.join(f.userData, journal), 'utf8')).toBe(receipt)
+      expect(readStorageLocation(storageLocationFile(f.home))).toBeUndefined()
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const lease = await initializeDesktopStorage(discover(), hooks, validate)
+        try { expect(lease.binding.root).toBe(root) }
+        finally { await lease.release() }
+        expect(JSON.parse(readFileSync(path.join(root, 'app.json'), 'utf8'))).toEqual({ ...buildEchoFlowOwnershipMarker(), unknown })
+        expect(readFileSync(path.join(root, 'projects/keep.jsonl'), 'utf8')).toBe('saved')
+        expect(readFileSync(path.join(root, legacyStorageArchive(f.userData), journal), 'utf8')).toBe(receipt)
+        expect(readStorageLocation(storageLocationFile(f.home))).toBe(root)
+        expect(existsSync(path.join(f.userData, journal))).toBe(false)
+        expect(existsSync(path.join(f.env.LOCALAPPDATA!, PRODUCT_IDENTITY.name))).toBe(false)
+      }
+      expect(validate).toHaveBeenCalledOnce()
+    } finally { vi.unstubAllEnvs() }
   })
 
   it('admits the original v0.7.7 Local profile twice without a Windows migration or a competing root', async () => {
@@ -193,6 +324,32 @@ describe('desktop cold storage discovery', () => {
     expect(f.discover).toThrow('Conflicting storage root selections')
     expect(readFileSync(path.join(f.userData, 'app-mode.json'), 'utf8')).toBe(pointer)
     expect(existsSync(f.env.CLAUDE_CONFIG_DIR)).toBe(false)
+  })
+
+  it('protects the active directory from stale discovery, explicit overrides and unrelated cold moves', async () => {
+    const f = fixture()
+    const stale = f.discover()
+    const active = path.join(f.home, 'portable-root')
+    f.put(f.userData, 'app-mode.json', JSON.stringify({ mode: 'portable', portable_dir: active }))
+    const lease = await initializeDesktopStorage(f.discover(), f.hooks, async () => {})
+    await lease.release()
+
+    const validate = vi.fn(async () => {})
+    await expect(initializeDesktopStorage(stale, f.hooks, validate)).rejects.toThrow('Active storage directory conflicts with startup discovery; restart with the active directory')
+    expect(existsSync(stale.binding.root)).toBe(false)
+    f.switches['user-data-dir'] = f.launch.binding.root
+    expect(f.discover).toThrow('Explicit storage root conflicts with the active storage directory')
+    expect(existsSync(f.launch.binding.root)).toBe(false)
+
+    const source = f.owned(path.join(f.home, 'other-root'), { 'saved.txt': 'original' })
+    const plan = await prepareStorageMigration({ binding: f.launch.binding, sources: [source] })
+    const move = await armStorageHandoff(await prepareStorageHandoff(plan), crypto.randomUUID(), { desktop: true })
+    Object.assign(f.switches, { 'echoflow-move-source': move.source, 'echoflow-move-request': move.id, 'echoflow-move-proof': move.proof })
+    await expect(initializeDesktopStorage(f.discover(), f.hooks, validate)).rejects.toThrow('Active storage location conflicts with this cold move')
+    expect(validate).not.toHaveBeenCalled()
+    expect(readStorageLocation(storageLocationFile(f.home))).toBe(active)
+    expect(readFileSync(path.join(source.directory, 'saved.txt'), 'utf8')).toBe('original')
+    expect(readdirSync(f.launch.binding.root)).toEqual([])
   })
 
   it('retains the legacy custom root after consuming the app-mode pointer', async () => {

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../src/utils/echoFlowConfigRoot'
-import { acquireStorageWriter, armStorageHandoff, legacyStorageArchive, prepareStorageHandoff, prepareStorageMigration, readStorageHandoff, readStorageMigrationStatus, type StorageMigrationHooks } from '../../src/services/storageMigration'
+import { acquireStorageWriter, armStorageHandoff, completeStorageMigration, executeStorageMigration, legacyStorageArchive, prepareStorageHandoff, prepareStorageMigration, readStorageHandoff, readStorageLocation, readStorageMigrationStatus, storageLocationFile, type StorageMigrationHooks } from '../../src/services/storageMigration'
 import { recoverInstallerStorage, parseInstallerRecoveryArgs } from './installerStorageRecovery'
 
 const directories: string[] = []
@@ -255,6 +255,29 @@ test('a retry with no discoverable source refuses an accepted transaction at the
   expect(await fs.readFile(path.join(f.binding.root, 'settings.json'), 'utf8')).toBe('{"unknown":{"future":42}}')
   await fs.writeFile(journalFile, ready)
   await expect(recoverInstallerStorage(request)).resolves.toEqual({ root: f.binding.root, state: 'ready' })
+})
+
+test('installer refuses an unrelated active directory before arming or changing the portable selection', async () => {
+  const f = await fixture()
+  const directory = path.join(f.home, 'previous-root')
+  await fs.mkdir(directory)
+  await fs.copyFile(path.join(f.source, 'app.json'), path.join(directory, 'app.json'))
+  const sources = [{ directory, markerRoot: directory }]
+  const file = storageLocationFile(f.home)
+  const active = resolveStorageBinding({ env: {}, roots: [path.join(f.home, 'active-root')] })
+  const binding = { ...active, location: { file, moveSource: directory } }
+  const plan = await prepareStorageMigration({ binding, sources })
+  await armStorageHandoff(await prepareStorageHandoff(plan), crypto.randomUUID())
+  const move = await executeStorageMigration({ binding, sources, hooks: f.hooks })
+  expect(move.state).toBe('validation-required')
+  expect((await completeStorageMigration(binding, move.id!, f.hooks)).state).toBe('ready')
+
+  await expect(recoverInstallerStorage(f.request, { hooks: f.hooks })).rejects.toThrow('Installer source conflicts with the active storage directory')
+  expect(readStorageLocation(file)).toBe(active.root)
+  expect(await readStorageHandoff(f.source, f.binding.root)).toBeUndefined()
+  expect(await fs.exists(f.binding.root)).toBe(false)
+  expect(await fs.readFile(path.join(f.profile, 'app-mode.json'), 'utf8')).toBe(f.mode)
+  expect(await fs.readFile(path.join(f.source, 'opaque.bin'))).toEqual(Buffer.from([0, 255, 1, 128]))
 })
 
 test('a request cannot resume a transaction belonging to a different source', async () => {

@@ -164,7 +164,7 @@ test('detects source changes by shape and by same-size content rewrites', async 
   await expect(verifyMigrationSource(files, await scanMigrationFiles(source), signal)).rejects.toThrow('Source data changed: data')
 
   await write(path.join(source, 'new.txt'), 'n')
-  await expect(verifyMigrationSource(files, await scanMigrationFiles(source), signal)).rejects.toThrow('Source data changed during migration')
+  await expect(verifyMigrationSource(files, await scanMigrationFiles(source), signal)).rejects.toThrow('Source data changed during migration. Close other processes using this directory and retry.')
 })
 
 test('builds a manifest and validates the copied tree against it', async () => {

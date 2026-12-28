@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import os from 'node:os'
 import path from 'node:path'
 import { PRODUCT_IDENTITY } from '../../src/lib/productIdentity.generated'
-import { resolveStorageBinding, retainedWindowsBrowserProfile, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
+import { retainedWindowsProfile, retainedWindowsBrowserProfile, resolveStorageBinding, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import { assertMigrationDirectory, isWithin, legacyControlNames, legacyDesktopStateNames, readConsumedStorageControls, readPendingDesktopStorageHandoff, readStorageLocation, selectStartupStorage, storageLocationFile, type StorageMigrationHooks, type StorageMigrationInput, type StorageMigrationSource } from '../../../src/services/storageMigration'
 import { determineStartupPortableDir, normalizedCustomDir, parseLegacyPortableSelection, type AppModeAppLike } from './appMode'
 import { cleanupLegacyDataMigrationRecovery, inspectLegacyDataMigrationRecovery, readLegacyDataMigrationReceipt, type LegacyDataMigrationRecoveryPlan } from './dataMigrationLegacyRecovery'
@@ -33,14 +33,7 @@ export type DesktopStorageLaunch = {
   move?: DesktopMoveLaunch
   adoption?: DesktopStorageAdoptionLaunch
   /** The worker must rediscover after recovery; callbacks cannot cross workerData. */
-  discovery?: {
-    profileDirectories: string[]
-    homeDir: string
-    defaultRoot?: string
-    executable?: string
-    platform?: NodeJS.Platform
-    windowsEnv?: Pick<NodeJS.ProcessEnv, 'APPDATA' | 'LOCALAPPDATA'>
-  }
+  discovery?: { profileDirectories: string[]; homeDir: string; defaultRoot?: string; executable?: string; platform?: NodeJS.Platform; windowsEnv?: Pick<NodeJS.ProcessEnv, 'LOCALAPPDATA' | 'APPDATA'> }
   recovery?: { protectedDirectories: string[]; archiveDirectories: string[]; controls: ControlSnapshot[] }
 }
 export type DesktopStorageApp = AppModeAppLike & {
@@ -112,7 +105,7 @@ export function discoverDesktopStorage(
     return { binding, sources: [], issues: [], controls, adoption }
   }
   const activeRoot = readStorageLocation(locationFile)
-  if (activeRoot && roots.some(root => root !== activeRoot)) throw new Error('Explicit storage root conflicts with the active EchoFlow storage directory')
+  if (activeRoot && roots.some(root => root !== activeRoot)) throw new Error('Explicit storage root conflicts with the active storage directory')
   const defaultRoot = desktopStorageIdentity(resolveStorageBinding({ env: { ...env, CLAUDE_CONFIG_DIR: undefined }, platform, homeDir }).root)
   const profileParents = platform === 'win32'
     ? [env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local')]
@@ -138,7 +131,7 @@ export function discoverDesktopStorage(
   }
   candidates.add(root)
   const binding = { ...resolveStorageBinding({ env: {}, roots: [root] }), selection: selections.length ? 'explicit' as const : 'default' as const }
-  const windowsEnv = platform === 'win32' ? { APPDATA: env.APPDATA, LOCALAPPDATA: env.LOCALAPPDATA } : undefined
+  const windowsEnv = platform === 'win32' ? { LOCALAPPDATA: env.LOCALAPPDATA, APPDATA: env.APPDATA } : undefined
   const discovery = { profileDirectories: [...candidates], homeDir, defaultRoot, executable: app.getPath('exe'), platform, windowsEnv }
   return { binding, ...discoverDesktopStorageSources(binding, discovery), discovery, controls, locationFile }
 }
@@ -233,7 +226,7 @@ async function resolveDesktopStorageLaunch(launch: DesktopStorageLaunch, options
   }
   const required = [...selected][0]
   if (activeRoot && (activeRoot !== launch.binding.root || (required && required !== activeRoot))) {
-    throw new Error('Active EchoFlow storage directory conflicts with startup discovery; restart with the active directory')
+    throw new Error('Active storage directory conflicts with startup discovery; restart with the active directory')
   }
   const hasProtectedSelection = plans.some(plan => plan.requiredRoot === null)
   const root = activeRoot || (required ?? launch.controls?.roots[0] ?? portable[0]?.root ?? (hasProtectedSelection ? discovery.defaultRoot! : launch.binding.root))
@@ -273,9 +266,12 @@ function discoverDesktopStorageSources(binding: StorageBinding, discovery: NonNu
   }
   const shared = desktopStorageIdentity(path.join(homeDir, '.claude'))
   const scoped = new Set([shared, ...(recovery?.protectedDirectories ?? [])])
+  const retained = retainedWindowsProfile(root, { platform: discovery.platform, homeDir, env: discovery.windowsEnv })
+  // Keep the profile in cold discovery for pointers and v1 receipts, but never merge its contents into Local.
+  if (retained) scoped.add(retained.roaming)
   const browser = retainedWindowsBrowserProfile(root, { platform: discovery.platform, env: discovery.windowsEnv })
+  if (browser) scoped.add(browser)
   for (const directory of profileDirectories) {
-    if (directory === browser) continue
     if (!existsSync(directory)) continue
     const controls = recovery?.controls.find(snapshot => snapshot.directory === directory)?.values
     const archive = recovery?.archiveDirectories.includes(directory) ? true : undefined
@@ -289,9 +285,10 @@ function discoverDesktopStorageSources(binding: StorageBinding, discovery: NonNu
       if (parent === root && name === 'echoflow-code') continue
       const directory = path.join(parent, name)
       if (existsSync(directory) && lstatSync(directory).isSymbolicLink()) throw new Error(`Linked legacy storage requires explicit resolution: ${directory}`)
+      if (parent === retained?.sharedHost && name === LEGACY_INTERNAL_DIRNAMES[0]) continue
       add({ directory, markerRoot: parent, ownership: 'legacy-internal', destination: 'echoflow-code', ...(archive ? { archive } : {}) })
     }
-    if (parent !== root && legacyDesktopStateNames.some(name => existsSync(path.join(parent, name)))) add({ directory: parent, markerRoot: parent, layout: 'desktop-state', ...(archive ? { archive } : {}) })
+    if (parent !== root && parent !== retained?.sharedHost && legacyDesktopStateNames.some(name => existsSync(path.join(parent, name)))) add({ directory: parent, markerRoot: parent, layout: 'desktop-state', ...(archive ? { archive } : {}) })
   }
   if (lstatSync(path.join(root, '.config.json'), { throwIfNoEntry: false })) add({ directory: root, markerRoot: root, layout: 'root-config' })
   if (existsSync(binding.internalDir) && readdirSync(binding.internalDir).some(name => flatIndexFile.test(name))) add({ directory: binding.internalDir, markerRoot: root, destination: 'echoflow-code', layout: 'flat-indexes' })
@@ -321,7 +318,7 @@ async function initializeDesktopMove(
   }
   if (launch.locationFile) {
     const activeRoot = readStorageLocation(launch.locationFile)
-    if (activeRoot && activeRoot !== move.request.source && activeRoot !== binding.root) throw new Error('Active EchoFlow storage location conflicts with this cold move')
+    if (activeRoot && activeRoot !== move.request.source && activeRoot !== binding.root) throw new Error('Active storage location conflicts with this cold move')
   }
   const original = typeof createHooks === 'function' ? createHooks(binding) : createHooks
   let collecting = !move.transaction

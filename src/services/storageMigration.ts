@@ -8,7 +8,7 @@ import { LOCAL_INDEX_SCHEMA_VERSION, migrateLocalIndexDatabase } from '../server
 
 import { constants, lstatSync, realpathSync } from 'node:fs'
 
-import { ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, isEchoFlowOwnershipMarker, resolveStorageBinding, type StorageBinding } from '../utils/echoFlowConfigRoot'
+import { ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, isEchoFlowOwnershipMarker, resolveStorageBinding, upgradeEchoFlowOwnershipMarker, type StorageBinding } from '../utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
 
 import { relocateManagedData } from '../utils/storageMigrationMetadata'
@@ -204,7 +204,7 @@ export async function restoreMigrationPermissions(files: MigrationFile[], staged
 
 export async function verifyMigrationSource(files: MigrationFile[], current: MigrationFile[], signal: AbortSignal): Promise<void> {
   const shape = (entries: MigrationFile[]) => JSON.stringify(entries.map(({ relative, kind, size, mtime, link }) => ({ relative, kind, size, mtime, link })))
-  if (shape(files) !== shape(current)) throw new Error('Source data changed during migration; close other Claude processes and retry')
+  if (shape(files) !== shape(current)) throw new Error('Source data changed during migration. Close other processes using this directory and retry.')
   for (const file of files) {
     signal.throwIfAborted()
     if (file.kind === 'file' && await hashFile(file.source, signal) !== file.digest) throw new Error(`Source data changed: ${file.relative}`)
@@ -1004,15 +1004,15 @@ export function storageLocationFile(home = homedir()): string {
 function readLocation(database: DatabaseSync): StorageLocation | undefined {
   if (database.prepare('PRAGMA user_version').get()?.user_version !== 1 ||
     !database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'active_root'").get()) {
-    throw new Error('Invalid active EchoFlow storage location database')
+    throw new Error('Invalid active storage location database')
   }
   const row = database.prepare('SELECT receipt FROM active_root WHERE id = 1').get()
-  if (!row) throw new Error('Missing active EchoFlow storage location receipt')
+  if (!row) throw new Error('Missing active storage location receipt')
   if (row.receipt === null) return
   const record = JSON.parse(String(row.receipt)) as StorageLocation
   if (!record || record.version !== 1 || !validDirectoryIdentity(record.target) ||
     record.target.canonical !== path.resolve(record.target.canonical) || !handoffName.test(`${record.transaction}.json`)) {
-    throw new Error('Invalid active EchoFlow storage location')
+    throw new Error('Invalid active storage location')
   }
   return record
 }
@@ -1020,7 +1020,7 @@ function readLocation(database: DatabaseSync): StorageLocation | undefined {
 function assertLocationFile(file: string): boolean {
   const stat = lstatSync(file, { throwIfNoEntry: false })
   if (!stat) return false
-  if (!stat.isFile() || stat.nlink !== 1 || realpathSync(file) !== file) throw new Error('Invalid active EchoFlow storage location file')
+  if (!stat.isFile() || stat.nlink !== 1 || realpathSync(file) !== file) throw new Error('Invalid active storage location file')
   return true
 }
 
@@ -1028,13 +1028,13 @@ function assertLocationTarget(target: MigrationDirectoryIdentity): void {
   const stat = lstatSync(target.canonical, { bigint: true, throwIfNoEntry: false })
   if (!stat?.isDirectory() || realpathSync(target.canonical) !== target.canonical ||
     String(stat.dev) !== target.dev || (target.ino !== '0' && String(stat.ino) !== target.ino)) {
-    throw new Error(`Active EchoFlow storage directory is unavailable or was replaced: ${target.canonical}`)
+    throw new Error(`Active storage directory is unavailable or was replaced: ${target.canonical}`)
   }
 }
 
 export function readStorageLocation(file: string): string | undefined {
   if (!lstatSync(path.dirname(file), { throwIfNoEntry: false })) return
-  if (!assertLocationFile(file)) throw new Error('Invalid active EchoFlow storage location: missing database')
+  if (!assertLocationFile(file)) throw new Error('Invalid active storage location: missing database')
   const database = openStorageLocation(file)
   try {
     const record = readLocation(database)
@@ -1046,20 +1046,20 @@ export function readStorageLocation(file: string): string | undefined {
 function openStorageLocation(file: string): DatabaseSync {
   assertLocationFile(`${file}-journal`)
   if (lstatSync(`${file}-wal`, { throwIfNoEntry: false }) || lstatSync(`${file}-shm`, { throwIfNoEntry: false })) {
-    throw new Error('Unexpected active EchoFlow storage location sidecar')
+    throw new Error('Unexpected active storage location sidecar')
   }
   return new DatabaseSync(file)
 }
 
 export function selectStartupStorage(binding: StorageBinding, file: string): StorageBinding {
   const root = readStorageLocation(file)
-  if (root && binding.selection === 'explicit' && binding.root !== root) throw new Error('Explicit storage root conflicts with the active EchoFlow storage directory')
+  if (root && binding.selection === 'explicit' && binding.root !== root) throw new Error('Explicit storage root conflicts with the active storage directory')
   return { ...(root ? resolveStorageBinding({ env: {}, roots: [root] }) : binding), location: { file } }
 }
 
 function assertSeparateLocation(file: string, root: string): void {
   const directory = path.dirname(file)
-  if (isWithin(root, directory) || isWithin(directory, root)) throw new Error('Storage root overlaps the active EchoFlow storage location')
+  if (isWithin(root, directory) || isWithin(directory, root)) throw new Error('Storage root overlaps the active storage location')
 }
 
 async function withStorageLocation<T>(binding: StorageBinding, action: (database?: DatabaseSync) => Promise<T>): Promise<T> {
@@ -1088,7 +1088,7 @@ async function withStorageLocation<T>(binding: StorageBinding, action: (database
     } finally { await fs.rm(temporary, { recursive: true, force: true }) }
   }
   await assertUnlinkedDirectoryPath(directory)
-  if (!assertLocationFile(file)) throw new Error('Invalid active EchoFlow storage location: missing database')
+  if (!assertLocationFile(file)) throw new Error('Invalid active storage location: missing database')
   const database = openStorageLocation(file)
   try {
     database.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=0')
@@ -1113,20 +1113,20 @@ async function assertLocationBinding(binding: StorageBinding, database?: Databas
   if (database && !binding.location?.moveSource &&
     database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retired_import_root'").get() &&
     database.prepare('SELECT 1 FROM retired_import_root WHERE root = ?').get(binding.root)) {
-    throw new Error('Retired storage root; use the current EchoFlow storage directory')
+    throw new Error('Retired storage root; use the current storage directory')
   }
   const current = database && readLocation(database)
   if (!current) return
   assertLocationTarget(current.target)
   if (current.target.canonical !== binding.root && current.target.canonical !== binding.location?.moveSource) {
-    throw new Error('Active EchoFlow storage directory changed; restart with the active directory')
+    throw new Error('Active storage directory changed; restart with the active directory')
   }
   const active = current.target.canonical === binding.root ? binding : resolveStorageBinding({ env: {}, roots: [current.target.canonical] })
   const [journal] = await readJournals(active, current.transaction)
-  if (!journal) throw new Error('Missing active EchoFlow storage transaction')
+  if (!journal) throw new Error('Missing active storage transaction')
   if (!((journal.phase === 'accepted' && journal.state === 'cleanup-pending') || (journal.phase === 'completed' && journal.state === 'ready')) ||
     !(journal.legacySelection || journal.sources.some(source => source.handoff && !source.handoff.import))) {
-    throw new Error('Invalid active EchoFlow storage transaction')
+    throw new Error('Invalid active storage transaction')
   }
 }
 
@@ -1166,7 +1166,7 @@ async function publishStorageLocation(binding: StorageBinding, journal: StorageJ
     }
     if (source) {
       if (binding.location?.moveSource !== source.directory || (current && current.target.canonical !== source.directory)) {
-        throw new Error('Active EchoFlow storage location conflicts with this cold move')
+        throw new Error('Active storage location conflicts with this cold move')
       }
       if (current) {
         assertLocationTarget(current.target)
@@ -1174,7 +1174,7 @@ async function publishStorageLocation(binding: StorageBinding, journal: StorageJ
       }
     } else if (current) {
       assertLocationTarget(current.target)
-      if (current.target.canonical !== binding.root) throw new Error('Active EchoFlow storage location conflicts with this legacy selection')
+      if (current.target.canonical !== binding.root) throw new Error('Active storage location conflicts with this legacy selection')
       return
     }
     assertLocationTarget(journal.rootIdentity)
@@ -1208,11 +1208,11 @@ async function ensureStorageTarget(binding: StorageBinding): Promise<void> {
   let ancestor = binding.root
   while (!await present(ancestor)) ancestor = path.dirname(ancestor)
   await assertUnlinkedDirectoryPath(ancestor)
-  if (await present(binding.root)) {
-    await assertUnlinkedDirectoryPath(binding.root)
-    if ((await fs.readdir(binding.root)).length) await ownership(binding.root)
-  }
-  await ensureEchoFlowConfigRoot(binding.root)
+  const rootExists = await present(binding.root)
+  if (rootExists) await assertUnlinkedDirectoryPath(binding.root)
+  // A v1 restart manifest can still cover app.json until the new journal is durable.
+  if (rootExists && (await fs.readdir(binding.root)).length) await ownership(binding.root)
+  else await ensureEchoFlowConfigRoot(binding.root)
   if (await present(binding.internalDir)) await assertUnlinkedDirectoryPath(binding.internalDir)
   await fs.mkdir(transactionHome(binding), { recursive: true, mode: 0o700 })
   await assertUnlinkedDirectoryPath(transactionHome(binding))
@@ -1332,6 +1332,7 @@ export async function acquireStorageWriter(binding: StorageBinding): Promise<{ r
     }
     // A source maintenance lock can become a durable handoff during registration.
     await assertNoSourceHandoff(binding.root)
+    await ensureEchoFlowConfigRoot(binding.root)
     return { release }
   } catch (error) { await release(); throw error }
 }
@@ -2808,9 +2809,13 @@ async function prepareMergedFiles(binding: StorageBinding, journal: StorageJourn
       throw new Error(`Conflicting storage entity (originals retained): ${first.destination}`)
     }
     const initial: unknown = first.baseline ? JSON.parse(await fs.readFile(target, 'utf8')) : JSON.parse(await fs.readFile(stagedFile(binding, journal, first), 'utf8'))
-    let merged: unknown = hooks.upgradeJson ? hooks.upgradeJson(first.destination, initial) : initial
+    const marker = first.destination === 'app.json'
+    let merged: unknown = marker
+      ? upgradeEchoFlowOwnershipMarker(initial, first.baseline ? binding.root : journal.sources[first.source]!.directory)
+      : hooks.upgradeJson ? hooks.upgradeJson(first.destination, initial) : initial
     for (const entry of entries) {
-      const value = JSON.parse(await fs.readFile(stagedFile(binding, journal, entry), 'utf8'))
+      const staged = JSON.parse(await fs.readFile(stagedFile(binding, journal, entry), 'utf8'))
+      const value = marker ? upgradeEchoFlowOwnershipMarker(staged, journal.sources[entry.source]!.directory) : staged
       if (first.destination.endsWith('providers.json') && merged && value && typeof merged === 'object' && typeof value === 'object' && Array.isArray((merged as any).providers) && Array.isArray(value.providers)) {
         merged = mergeProviderIndexes(merged as Record<string, unknown>, value, first.destination)
       } else merged = mergeObject(merged, value, first.destination)
@@ -3359,6 +3364,10 @@ async function cleanupTransaction(binding: StorageBinding, journal: StorageJourn
         await checkFile(original, entry.original)
       }
     }
+  }
+  // A v1 restart manifest can cover the old marker until acceptance is durable.
+  if (!journal.entries.some(entry => entry.destination === 'app.json')) {
+    await ensureEchoFlowConfigRoot(binding.root)
   }
   await publishStorageLocation(binding, journal)
   const cleanEntry = async (entry: ImportEntry) => {

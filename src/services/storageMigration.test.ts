@@ -4,6 +4,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { createHash } from 'node:crypto'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
+import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
 import { executeStorageMigration, recoverStorageMigration, completeStorageMigration, acquireStorageWriter, prepareStorageMigration, readStorageMigrationStatus, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from './storageMigration'
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
@@ -194,6 +195,36 @@ test('ready recovery can reap a stopped barrier while ordinary writer admission 
 })
 
 describe('single-root storage transaction', () => {
+  test.each([false, true])('merges the previous Local identity while protecting unknown fields (conflict: %s)', async conflict => {
+    const f = await fixture()
+    const previous = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, extra: { fromSource: 1 } })
+    const source = await f.owned(path.join('Local', PRODUCT_IDENTITY.storageName), { 'app.json': previous })
+    const current = JSON.stringify({ ...buildEchoFlowOwnershipMarker(), extra: conflict ? { fromSource: 2 } : { fromTarget: true } })
+    await f.owned('current', { 'app.json': current })
+    const saved = process.env.LOCALAPPDATA
+    process.env.LOCALAPPDATA = path.dirname(source.directory)
+    try {
+      const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+      expect(await fs.readFile(path.join(source.directory, 'app.json'), 'utf8')).toBe(previous)
+      const target = path.join(f.binding.root, 'app.json')
+      if (conflict) {
+        expect(result.state).toBe('blocked')
+        expect(result.issues.join(' ')).toContain('app.json.extra.fromSource')
+        expect(await fs.readFile(target, 'utf8')).toBe(current)
+        return
+      }
+      expect(result.state, result.issues.join(' ')).toBe('validation-required')
+      const merged = await fs.readFile(target, 'utf8')
+      expect(JSON.parse(merged)).toEqual({ ...buildEchoFlowOwnershipMarker(), extra: { fromSource: 1, fromTarget: true } })
+      expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+      expect((await recoverStorageMigration(f.binding, f.hooks)).state).toBe('ready')
+      expect(await fs.readFile(target, 'utf8')).toBe(merged)
+    } finally {
+      if (saved === undefined) delete process.env.LOCALAPPDATA
+      else process.env.LOCALAPPDATA = saved
+    }
+  })
+
   test('unions two proven sources with an existing target, retains backups inside root and deletes verified originals only after validation', async () => {
     const f = await fixture()
     await f.owned('current', { 'projects/current.jsonl': 'current' })
