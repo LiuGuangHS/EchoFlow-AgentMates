@@ -519,6 +519,15 @@ test.each(['npm', 'alias'])('install waits for alias cleanup after unmount durin
   expect(fixture.exit.mock.calls).toEqual([[1]])
 })
 
+test('an npm install checks the native launcher only when explicitly requested or configured', async () => {
+  spyOn(xdg, 'getUserBinDir').mockReturnValue(home)
+  spyOn(diagnostic, 'getCurrentInstallationType').mockResolvedValue('npm-local')
+  expect(await native.checkInstall()).toEqual([])
+  expect(await native.checkInstall(true)).toContainEqual(expect.objectContaining({ type: 'error' }))
+  spyOn(config, 'getGlobalConfig').mockReturnValue({ ...config.DEFAULT_GLOBAL_CONFIG, installMethod: 'native' })
+  expect(await native.checkInstall()).toContainEqual(expect.objectContaining({ type: 'error' }))
+})
+
 test.each(['development', 'disabled checks'])('install still verifies the launcher with %s', async mode => {
   spyOn(xdg, 'getUserBinDir').mockReturnValue(home)
   spyOn(diagnostic, 'getCurrentInstallationType').mockResolvedValue(mode === 'development' ? 'development' : 'native')

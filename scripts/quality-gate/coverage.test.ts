@@ -159,6 +159,13 @@ describe('coverage gate helpers', () => {
     expect(parseBunTestFileCount('process terminated before summary')).toBeNull()
   })
 
+  test('uses the final runner summary even when a failed test prints its child summary', () => {
+    const nested = 'Ran 1 test across 1 file. [5.59s]\n\nExpected: 0\nReceived: 1\n(fail) parent test'
+    expect(parseBunTestFileCount(`${nested}\nRan 13052 tests across 1061 files. [1885.58s]\n`)).toBe(1061)
+    expect(parseBunTestFileCount(nested)).toBeNull()
+    expect(parseBunTestFileCount(`${nested}\nRan 3 tests across 2 files.\r\n`)).toBe(2)
+  })
+
   test('rejects an empty root selection before Bun can run an unfiltered suite', () => {
     expect(() => buildRootCoverageCommand('/tmp/coverage', [])).toThrow('No runnable root tests')
     const result = evaluateRootCoverage('Ran 0 tests across 0 files.', 0, 'SF:src/utils/a.ts\nDA:1,1\nLF:1\nLH:1\nend_of_record')
@@ -725,6 +732,7 @@ describe('coverage gate helpers', () => {
 describe('coverage gate scope and process reporting', () => {
   async function fixture(options: {
     strategy: 'explicit-base' | 'dirty-worktree' | 'branch-fallback' | 'staged-only' | 'none'
+    missingSources?: Record<string, string>
     signal?: 'root-server' | 'adapters' | 'desktop'
     baseRef?: string
     missingDesktopLcov?: boolean
@@ -753,7 +761,14 @@ describe('coverage gate scope and process reporting', () => {
       git('checkout', '-b', 'fixture-branch')
       writeFileSync(join(root, files[0]!), 'export const first = 1\nexport const committed = 3\n')
       git('add', files[0]!)
+      for (const [file, source] of Object.entries(options.missingSources ?? {})) {
+        writeFileSync(join(root, file), source)
+        git('add', file)
+      }
       git('commit', '-m', 'fixture committed change')
+      for (const file of Object.keys(options.missingSources ?? {})) {
+        writeFileSync(join(root, file), 'export type Dirty = string\n')
+      }
       if (options.strategy === 'none' || options.strategy === 'staged-only') git('checkout', 'main')
       if (options.strategy !== 'none' && options.strategy !== 'branch-fallback') {
         writeFileSync(join(root, files[2]!), 'export const first = 1\nexport const staged = 4\n')
@@ -825,6 +840,35 @@ describe('coverage gate scope and process reporting', () => {
     expect(report.suites.slice(0, 3).every(suite => suite.status === 'passed')).toBe(true)
     expect(report.suites[0]).toMatchObject({ exitCode: 7, signalCode: null, lcovAvailable: true })
     expect(report.suites[0]?.note).toContain('exited with 7')
+  })
+
+  test('reports erased types but counts missing runtime code from the actual diff target', async () => {
+    const { report, persisted, markdown } = await fixture({
+      strategy: 'explicit-base',
+      missingSources: {
+        'src/services/message.ts': 'import type { User } from "./user"\nexport type Message = User | string\n',
+        'src/services/enum.ts': 'export enum State { Ready }\n',
+        'src/services/import.ts': 'import { run } from "./setup"\nexport type Result = ReturnType<typeof run>\n',
+        'src/services/mixed.ts': 'export type Message = string\nif (false) run()\n',
+        'src/services/invalid.ts': 'export const =\n',
+      },
+    })
+    expect(persisted.changedLines.noRuntimeOutput).toEqual(['src/services/message.ts'])
+    expect(markdown).toContain('src/services/message.ts')
+    expect(report.changedLines?.total).toBe(7)
+    expect(report.changedLines?.files.filter(file => !file.covered).map(file => file.file)).toEqual([
+      'src/services/enum.ts', 'src/services/import.ts', 'src/services/invalid.ts', 'src/services/mixed.ts',
+    ])
+    expect(report.failures).toContain('changed-lines: src/services/mixed.ts: no coverage data for changed source file')
+  })
+
+  test('checks type erasure against the working tree when the diff includes local edits', async () => {
+    const { report } = await fixture({
+      strategy: 'dirty-worktree',
+      missingSources: { 'src/services/local.ts': 'export const initial = 1\n' },
+    })
+    expect(report.changedLines?.noRuntimeOutput).toEqual(['src/services/local.ts'])
+    expect(report.failures).toEqual([])
   })
 
   test('uses HEAD for staged-only changes on main and excludes untracked files', async () => {

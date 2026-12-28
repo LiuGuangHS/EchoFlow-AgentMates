@@ -110,6 +110,7 @@ type FileLineCoverage = {
 
 type ChangedLineCoverage = {
   scope?: ChangedLineScope
+  noRuntimeOutput?: string[]
   minimumPercent: number
   covered: number
   total: number
@@ -357,7 +358,8 @@ function isUsableLcovRecord(record: LcovRecord) {
 }
 
 export function parseBunTestFileCount(output: string) {
-  const match = output.match(/^Ran \d+ tests? across (\d+) files?\./m)
+  // A failing test can print a child Bun runner's summary before the outer one.
+  const match = output.match(/(?:^|\n)Ran \d+ tests? across (\d+) files?\.(?: \[[^\r\n]+\])?\s*$/)
   return match ? Number(match[1]) : null
 }
 
@@ -732,6 +734,22 @@ function collectChangedLines(rootDir: string, baseRef?: string) {
   return { lines: new Map<string, Set<number>>(), scope }
 }
 
+function hasNoRuntimeOutput(file: string, rootDir: string, committed: boolean) {
+  if (!file.endsWith('.ts')) return false
+  try {
+    const source = committed ? readGitFile(rootDir, 'HEAD', file) : readFileSync(join(rootDir, file), 'utf8')
+    if (source === null) return false
+    // Only type erasure may remove the entire file. Preserve value imports and dead branches.
+    const transpiler = new Bun.Transpiler({
+      loader: 'ts', trimUnusedImports: false, treeShaking: false, deadCodeElimination: false,
+    })
+    return transpiler.transformSync(source).trim() === ''
+  } catch {
+    // Unreadable or malformed sources still require coverage evidence.
+    return false
+  }
+}
+
 export function evaluateChangedLineCoverage(
   changedLines: Map<string, Set<number>>,
   coverageByFile: Map<string, FileLineCoverage>,
@@ -739,8 +757,10 @@ export function evaluateChangedLineCoverage(
   minimumPercent: number,
   /** Scope id -> why its suite produced no coverage. The suite failure is reported on its own. */
   unavailableScopes: Map<string, string> = new Map(),
+  source?: { rootDir: string; committed: boolean },
 ): ChangedLineCoverage {
   const files: ChangedLineCoverage['files'] = []
+  const noRuntimeOutput: string[] = []
   let total = 0
   let covered = 0
   let unmeasured = 0
@@ -763,6 +783,10 @@ export function evaluateChangedLineCoverage(
         unmeasured: true,
         reason: `not measured: ${unavailable}`,
       })
+      continue
+    }
+    if (!fileCoverage && source && hasNoRuntimeOutput(file, source.rootDir, source.committed)) {
+      noRuntimeOutput.push(file)
       continue
     }
     // An LCOV summary without DA records gives no evidence of which lines ran.
@@ -809,6 +833,7 @@ export function evaluateChangedLineCoverage(
     total,
     pct: coverage,
     ...(unmeasured > 0 ? { unmeasured } : {}),
+    ...(noRuntimeOutput.length ? { noRuntimeOutput } : {}),
     files,
     failures,
   }
@@ -930,6 +955,9 @@ function renderReport(report: CoverageReport) {
       '- An explicit base selects committed changes since the merge base. Otherwise tracked changes against HEAD, including staged-only changes, select the working tree. Branch fallback compares committed changes with origin/main. Untracked files are excluded.',
       ...(scope.error ? [`- Scope diagnostic: ${scope.error}`] : []),
     )
+  }
+  for (const file of report.changedLines?.noRuntimeOutput ?? []) {
+    lines.push(`- No JavaScript emitted after type erasure: ${file}`)
   }
   if (report.changedLines?.unmeasured) {
     lines.push(`- Not measured: ${report.changedLines.unmeasured} changed lines belong to a suite that failed (see Failures); they are not counted as uncovered.`)
@@ -1137,6 +1165,7 @@ export async function runCoverageGate(options: {
         CHANGED_LINE_SCOPES,
         changedLineMinimum,
         unavailableScopes,
+        { rootDir, committed: changed.scope.includes.committed },
       ),
       scope: changed.scope,
     }
