@@ -3,18 +3,18 @@
 !include "getProcessInfo.nsh"
 !include "${BUILD_RESOURCES_DIR}\check-install-processes.nsh"
 !include "${BUILD_RESOURCES_DIR}\product-identity.generated.nsh"
+!ifndef BUILD_UNINSTALLER
+  !include "${BUILD_RESOURCES_DIR}\installer-scope.nsh"
+!else
+  !macro customUnWelcomePage
+    !include "${BUILD_RESOURCES_DIR}\installer-user-mode.nsh"
+    !insertmacro MUI_UNPAGE_WELCOME
+  !macroend
+!endif
 !define /ifndef INSTALL_REGISTRY_KEY "Software\${APP_GUID}"
 !define /ifndef UNINSTALL_REGISTRY_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}"
-; Pre-AgentMates electron-builder appId keys (UUID.v5 with electron-builder's
-; 50e065bc-3134-11e6-9bab-38c9862bdaf3 namespace). electron-builder does not set
-; UNINSTALL_REGISTRY_KEY_2 for this appId, so builder's native uninstallOldVersion
-; runs against the com.echoflow.code.desktop key; older keys are removed in
-; customInit before any new files are written.
+; Only our direct predecessor shares this upgrade path. Other desktop apps can coexist.
 !define /ifndef UNINSTALL_REGISTRY_KEY_2 "Software\Microsoft\Windows\CurrentVersion\Uninstall\07d0e591-9bc6-566f-a3d9-c3e3d8d98e53"
-!define ECHOFLOW_LEGACY_UNINSTALL_KEY_CLAUDE_DESKTOP "Software\Microsoft\Windows\CurrentVersion\Uninstall\1308356a-d03c-56d4-a55d-66e6b0745a30"
-!define ECHOFLOW_LEGACY_INSTALL_KEY_CLAUDE_DESKTOP "Software\1308356a-d03c-56d4-a55d-66e6b0745a30"
-!define ECHOFLOW_LEGACY_UNINSTALL_KEY_CCH_DESKTOP "Software\Microsoft\Windows\CurrentVersion\Uninstall\f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe"
-!define ECHOFLOW_LEGACY_INSTALL_KEY_CCH_DESKTOP "Software\f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe"
 Var pid
 Var agentMatesProcessDiagnostic
 Var agentMatesProcessHelperWriteBlocked
@@ -542,7 +542,7 @@ FunctionEnd
             MessageBox MB_ICONSTOP|MB_OK "安装已暂停，无法确定应使用哪份旧版数据。$\r$\n$\r$\n旧版仍可使用，原数据已保留。请通过项目的 GitHub 问题页反馈错误码 PROFILE_CONFLICT。" /SD IDOK
           ${Else}
             StrCpy $R2 "$1" 360
-            MessageBox MB_ICONSTOP|MB_OK "${ECHOFLOW_PRODUCT_NAME} stopped setup before removing the old version. Reason: $R2$\r$\n$\r$\nClose the app and retry. If the reason mentions an elevated installer, launch setup normally instead of using Run as administrator.$\r$\n$\r$\n${ECHOFLOW_PRODUCT_NAME} 已在删除旧版本前停止安装。原因：$R2$\r$\n$\r$\n请关闭旧程序后重试；如果原因提到安装器权限过高，请直接双击运行，不要使用“以管理员身份运行”。旧版本和原数据尚未删除。" /SD IDOK
+            MessageBox MB_ICONSTOP|MB_OK "${ECHOFLOW_PRODUCT_NAME} 暂时无法升级。请关闭应用，直接双击安装程序重试。$\r$\n$\r$\n$R2" /SD IDOK
           ${EndIf}
           SetErrorLevel 20
           Quit
@@ -824,49 +824,6 @@ FunctionEnd
   !insertmacro AgentMatesHandleOldUninstallerResult
 !macroend
 
-; Runs from customInit, before the install section runs old-uninstaller or writes
-; new files. customInit expands before installUtil.nsh, so only plain NSIS commands
-; and StdUtils (already included by electron-builder) may be used here. Never pass
-; --delete-app-data: user data stays with the upgraded app.
-!macro AgentMatesUninstallLegacyKey ROOT_KEY UNINSTALL_KEY INSTALL_KEY
-  ReadRegStr $R7 ${ROOT_KEY} "${UNINSTALL_KEY}" UninstallString
-  ${If} $R7 != ""
-    ; GetInQuotes and GetFileParent are Functions in installUtil.nsh, resolved at link time.
-    Push $R7
-    Call GetInQuotes
-    Pop $R6
-    ${If} ${FileExists} "$R6"
-      Push $R6
-      Call GetFileParent
-      Pop $R5
-      CopyFiles /SILENT "$R6" "$PLUGINSDIR\old-uninstaller-legacy.exe"
-      ${If} "${ROOT_KEY}" == "HKEY_CURRENT_USER"
-      ${OrIf} $installMode != "all"
-        StrCpy $R4 "/currentuser"
-      ${Else}
-        StrCpy $R4 "/allusers"
-      ${EndIf}
-      ExecWait '"$PLUGINSDIR\old-uninstaller-legacy.exe" /S /KEEP_APP_DATA $R4 --updated _?=$R5' $R0
-      ${If} $R0 != 0
-        ExecWait '"$R6" /S /KEEP_APP_DATA $R4 --updated _?=$R5' $R0
-      ${EndIf}
-      ${If} $R0 == 0
-        DeleteRegKey "${ROOT_KEY}" "${UNINSTALL_KEY}"
-        DeleteRegKey "${ROOT_KEY}" "${INSTALL_KEY}"
-      ${Else}
-        DetailPrint `Legacy pre-AgentMates uninstaller failed with exit code $R0; removing its stale registry entries so only one app is listed.`
-        DeleteRegKey "${ROOT_KEY}" "${UNINSTALL_KEY}"
-        DeleteRegKey "${ROOT_KEY}" "${INSTALL_KEY}"
-      ${EndIf}
-    ${Else}
-      DeleteRegKey "${ROOT_KEY}" "${UNINSTALL_KEY}"
-      DeleteRegKey "${ROOT_KEY}" "${INSTALL_KEY}"
-    ${EndIf}
-  ${Else}
-    DeleteRegKey "${ROOT_KEY}" "${INSTALL_KEY}"
-  ${EndIf}
-!macroend
-
 !macro customInit
   ; An ARM64-only archive has no payload on x64. Stop before the old uninstall.
   !ifdef APP_ARM64
@@ -893,12 +850,6 @@ FunctionEnd
   ${EndIf}
   StrCpy $agentMatesRecoveryDone "0"
   InitPluginsDir
-  !insertmacro AgentMatesUninstallLegacyKey HKEY_CURRENT_USER "${ECHOFLOW_LEGACY_UNINSTALL_KEY_CLAUDE_DESKTOP}" "${ECHOFLOW_LEGACY_INSTALL_KEY_CLAUDE_DESKTOP}"
-  !insertmacro AgentMatesUninstallLegacyKey HKEY_CURRENT_USER "${ECHOFLOW_LEGACY_UNINSTALL_KEY_CCH_DESKTOP}" "${ECHOFLOW_LEGACY_INSTALL_KEY_CCH_DESKTOP}"
-  ${If} $installMode == "all"
-    !insertmacro AgentMatesUninstallLegacyKey HKEY_LOCAL_MACHINE "${ECHOFLOW_LEGACY_UNINSTALL_KEY_CLAUDE_DESKTOP}" "${ECHOFLOW_LEGACY_INSTALL_KEY_CLAUDE_DESKTOP}"
-    !insertmacro AgentMatesUninstallLegacyKey HKEY_LOCAL_MACHINE "${ECHOFLOW_LEGACY_UNINSTALL_KEY_CCH_DESKTOP}" "${ECHOFLOW_LEGACY_INSTALL_KEY_CCH_DESKTOP}"
-  ${EndIf}
   ${If} ${UAC_IsInnerInstance}
   ${AndIf} ${Silent}
     !insertmacro AgentMatesRunLegacyRecovery

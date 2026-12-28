@@ -6,13 +6,26 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirS
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { LEGACY_ENV_PREFIXES, LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
-import { getDefaultEchoFlowConfigDir } from '../../../src/utils/echoFlowConfigRoot'
+import { buildEchoFlowOwnershipMarker, getDefaultEchoFlowConfigDir } from '../../../src/utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
 import { sanitizePath } from '../../../src/utils/sessionStoragePortable'
 import { createOfflineTestEnvironment } from '../../pr/test-environment'
 import { buildSandboxLaneEnv, fingerprintUserState } from '../sandbox'
 
-const previousVersion = '0.7.7'
+const legacyVersion = '0.7.7'
+
+export async function sha256File(file: string) {
+  const hash = new Bun.CryptoHasher('sha256')
+  for await (const chunk of Bun.file(file).stream()) hash.update(chunk)
+  return hash.digest('hex')
+}
+
+export function isSupportedPrevious(previous: string, candidate: string) {
+  const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+  return stable.test(previous) && stable.test(candidate) &&
+    Bun.semver.order(previous, legacyVersion) >= 0 && Bun.semver.order(previous, candidate) < 0 &&
+    (candidate !== '0.8.0' || previous === legacyVersion)
+}
 
 export function installDmg(file: string, directory: string, version: string, run: (tool: string, args: string[]) => string) {
   const mount = join(directory, 'volume')
@@ -66,22 +79,58 @@ function install(file: string, directory: string, env: NodeJS.ProcessEnv, versio
     execFileSync(tool, args, { cwd: directory, env, encoding: 'utf8', timeout: 120_000 }).trim())
 }
 
+async function request(port: number, path: string) {
+  const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    redirect: 'error', signal: AbortSignal.timeout(2000),
+  })
+  assert.equal(response.status, 200, `${path} returned HTTP ${response.status}`)
+  return response.text()
+}
+
 export async function checkReady(log: string, state: string) {
   const snapshots = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   assert(snapshots.some(s => s.reason === 'after-final-show' && s.visible === true && s.destroyed === false),
     'Waiting for visible Electron window')
   const { lastPort } = JSON.parse(readFileSync(state, 'utf8'))
   assert(Number.isInteger(lastPort) && lastPort > 0 && lastPort <= 65535, 'Invalid server port')
-  const request = async (path: string) => {
-    const response = await fetch(`http://127.0.0.1:${lastPort}${path}`, {
-      redirect: 'error', signal: AbortSignal.timeout(2000),
-    })
-    assert.equal(response.status, 200, `${path} returned HTTP ${response.status}`)
-    return response.text()
-  }
-  assert.equal(JSON.parse(await request('/health')).status, 'ok')
-  assert.match(await request('/'), /<html\b/i)
+  assert.equal(JSON.parse(await request(lastPort, '/health')).status, 'ok')
+  assert.match(await request(lastPort, '/'), /<html\b/i)
   return lastPort
+}
+
+type SessionFixture = { sessionId: string; messageId: string; content: string }
+
+async function verifyLaunch(port: number, stage: string, version: string, signal: AbortSignal, session?: SessionFixture) {
+  const status = JSON.parse(await request(port, '/api/status'))
+  const diagnostics = JSON.parse(await request(port, '/api/status/diagnostics'))
+  assert.equal(status.status, 'ok')
+  // The pinned original predates the desktop APP_VERSION injection.
+  assert(status.version === version || (version === legacyVersion && status.version === '999.0.0-local'),
+    `${stage} installed version mismatch: ${status.version}`)
+  assert.equal(diagnostics.platform, process.platform, `${stage} platform mismatch`)
+  assert.equal(diagnostics.arch, process.arch, `${stage} architecture mismatch`)
+  const target = `${process.platform === 'darwin' ? 'macos' : 'linux'}-${process.arch}`
+  console.log(`[upgrade] ${stage} ${target} installed ${version}, reported ${status.version}, window and server ready on port ${port}`)
+  if (!session) return { version: status.version }
+
+  const deadline = Date.now() + 10_000
+  while (true) {
+    signal.throwIfAborted()
+    const list = JSON.parse(await request(port, '/api/sessions'))
+    if (list.sessions.some((item: { id: string }) => item.id === session.sessionId)) break
+    assert(list.index?.state === 'building' && Date.now() < deadline, `${stage} session list missing original session`)
+    await Bun.sleep(250)
+  }
+  const history = JSON.parse(await request(port, `/api/sessions/${session.sessionId}/messages?mode=full`))
+  const message = history.messages?.[0]
+  assert(history.page?.historyComplete === true && Array.isArray(history.messages) && history.messages.length === 1 &&
+    message?.type === 'user' && message.id === session.messageId && message.content === session.content,
+    `${stage} message identity or content mismatch`)
+  console.log(`[upgrade] ${stage} ${target} reopened session ${session.sessionId} and verified original message ${session.messageId}`)
+  return {
+    version: status.version,
+    history: { sessionId: session.sessionId, messageId: message.id, sessionReopened: true, contentVerified: true },
+  }
 }
 
 // Storage validation starts a separate group. Match only its leader and the private request path.
@@ -141,7 +190,7 @@ async function stopGroup(pid: number) {
 }
 
 function diagnostics(stage: string, root: string, log: string, home: string) {
-  const internal = stage === previousVersion ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir
+  const internal = stage === legacyVersion ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir
   const host = join(root, internal, 'diagnostics', 'electron-host.log')
   const tail = (file: string) => {
     try {
@@ -163,13 +212,14 @@ function diagnostics(stage: string, root: string, log: string, home: string) {
   console.error(`[upgrade] ${stage} window log: ${tail(log)}\nHost diagnostics: ${tail(host)}`)
 }
 
-async function launch(command: string[], stage: string, env: Record<string, string>, signal: AbortSignal) {
+async function launch(command: string[], version: string, env: Record<string, string>, signal: AbortSignal, relaunch?: SessionFixture) {
   signal.throwIfAborted()
-  const previous = stage === previousVersion
-  const root = previous ? join(env.HOME, '.claude') : getDefaultEchoFlowConfigDir({ homeDir: env.HOME, env })
+  const stage = relaunch ? version + '-relaunch' : version
+  const legacy = version === legacyVersion
+  const root = legacy ? join(env.HOME, '.claude') : getDefaultEchoFlowConfigDir({ homeDir: env.HOME, env })
   const state = join(root, 'desktop-server-state.json')
   const log = join(env.HOME, `${stage}.jsonl`)
-  const prefix = previous ? LEGACY_ENV_PREFIXES[0] : 'ECHOFLOW_'
+  const prefix = legacy ? LEGACY_ENV_PREFIXES[0] : 'ECHOFLOW_'
   rmSync(state, { force: true })
   const [executable, ...args] = command
   const child = spawn(executable, args, {
@@ -187,15 +237,16 @@ async function launch(command: string[], stage: string, env: Record<string, stri
       signal.throwIfAborted()
       if (failure) throw failure
       assert(child.exitCode === null && child.signalCode === null, `${stage} exited early: ${child.exitCode ?? child.signalCode}`)
+      let port: number
       try {
-        const port = await checkReady(log, state)
-        if (child.exitCode !== null || child.signalCode !== null) continue
-        console.log(`[upgrade] ${stage} window, /health and HTML passed on port ${port}`)
-        return
+        port = await checkReady(log, state)
       } catch (error) {
         if (Date.now() >= deadline) throw new Error(`${stage} readiness timed out`, { cause: error })
         await Bun.sleep(250)
+        continue
       }
+      const result = await verifyLaunch(port, stage, version, signal, relaunch)
+      if (child.exitCode === null && child.signalCode === null) return result
     }
   } catch (error) {
     diagnostics(stage, root, log, env.HOME)
@@ -206,7 +257,7 @@ async function launch(command: string[], stage: string, env: Record<string, stri
         await stopGroup(child.pid)
         await closed
       } finally {
-        if (!previous) {
+        if (!legacy) {
           for (const group of validationGroups(root)) await stopGroup(group)
         }
       }
@@ -214,16 +265,18 @@ async function launch(command: string[], stage: string, env: Record<string, stri
   }
 }
 
-function seedLegacyProfile(env: Record<string, string>, id: string) {
+function seedProfile(env: Record<string, string>, id: string, previousVersion: string) {
   // The old server state lives in shared .claude, but user data belongs to the product profile.
   const currentRoot = () => getDefaultEchoFlowConfigDir({ homeDir: env.HOME, env })
-  const legacyRoot = process.platform === 'darwin'
+  const legacy = previousVersion === legacyVersion
+  const previousRoot = legacy && process.platform === 'darwin'
     ? join(env.HOME, 'Library', 'Application Support', PRODUCT_IDENTITY.storageName)
     : currentRoot()
   const project = join(env.HOME, 'project')
   mkdirSync(project)
   const projectData = join('projects', sanitizePath(project))
   const sessionId = crypto.randomUUID()
+  const messageId = crypto.randomUUID()
   const provider = {
     id, name: 'Upgrade fixture', presetId: 'custom', apiKey: 'fixture-only', baseUrl: 'http://127.0.0.1:1',
     models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
@@ -238,7 +291,7 @@ function seedLegacyProfile(env: Record<string, string>, id: string) {
   }
   const preserved = {
     [join(projectData, sessionId + '.jsonl')]: JSON.stringify({
-      type: 'user', sessionId, uuid: crypto.randomUUID(), parentUuid: null, timestamp: history.startedAt,
+      type: 'user', sessionId, uuid: messageId, parentUuid: null, timestamp: history.startedAt,
       cwd: project, version: previousVersion, isSidechain: false, userType: 'external', message: { role: 'user', content: id },
     }) + '\n',
     [join(projectData, 'memory', 'MEMORY.md')]: '# Fixture\n' + id,
@@ -248,23 +301,24 @@ function seedLegacyProfile(env: Record<string, string>, id: string) {
   }
   const files = {
     ...preserved,
-    [join(LEGACY_INTERNAL_DIRNAMES[0], 'providers.json')]: {
+    ...(!legacy && { 'app.json': buildEchoFlowOwnershipMarker() }),
+    [join(legacy ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir, 'providers.json')]: {
       schemaVersion: 5, activeId: null, providers: [provider], providerOrder: [id], fixture: id,
     },
     'scheduled_tasks.json': { schemaVersion: 1, tasks: [task] },
     'scheduled_tasks_log.json': { runs: [history] },
   }
   for (const [name, value] of Object.entries(files)) {
-    const file = join(legacyRoot, name)
+    const file = join(previousRoot, name)
     mkdirSync(dirname(file), { recursive: true })
     const data = typeof value === 'string' ? value : JSON.stringify(value)
     writeFileSync(file, data, { mode: 0o600, flag: 'wx' })
   }
 
-  return (stage: string) => {
+  function checkProfile(stage: string) {
     const previous = stage === previousVersion
-    const root = previous ? legacyRoot : currentRoot()
-    const internal = previous ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir
+    const root = previous ? previousRoot : currentRoot()
+    const internal = previous && legacy ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir
     const json = (name: string) => JSON.parse(readFileSync(join(root, name), 'utf8'))
     const index = json(join(internal, 'providers.json'))
     const saved = index.providers.find((item: { id: string }) => item.id === id)
@@ -280,16 +334,27 @@ function seedLegacyProfile(env: Record<string, string>, id: string) {
       assert(readFileSync(join(root, name)).equals(Buffer.from(data)), `${stage} changed ${basename(name)}`)
     }
   }
+  return { checkProfile, session: { sessionId, messageId, content: id } }
 }
 
 async function main(args: string[]) {
   assert(process.env.CI === 'true', 'Upgrade smoke requires CI')
-  const [previous, candidate, arch] = args
-  assert(args.length === 3 && (arch === 'arm64' || arch === 'x64') && arch === process.arch, 'Expected previousFile candidateFile nativeArch')
+  const [previous, candidate, arch, previousVersion, candidateVersion] = args
+  assert(args.length === 5 && (arch === 'arm64' || arch === 'x64') && arch === process.arch,
+    'Expected previousFile candidateFile nativeArch previousVersion candidateVersion')
+  assert(isSupportedPrevious(previousVersion, candidateVersion), 'Expected a supported previous version older than the candidate')
   assert(process.platform === 'darwin' || process.platform === 'linux', 'Expected macOS or Linux')
   const extension = process.platform === 'linux' ? '.AppImage' : '.dmg'
   assert(previous.endsWith(extension) && candidate.endsWith(extension), `Expected ${extension} files`)
   assert(realpathSync(previous) !== realpathSync(candidate), 'Expected distinct packages')
+  const { UPGRADE_REPORT, RELEASE_SHA, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env
+  const previousSha256 = await sha256File(previous)
+  const installerSha256 = await sha256File(candidate)
+  assert.notEqual(previousSha256, installerSha256, 'Expected distinct installer digests')
+  if (UPGRADE_REPORT) {
+    assert(RELEASE_SHA && /^[0-9a-f]{40}$/.test(RELEASE_SHA), 'Missing upgrade candidate SHA')
+    assert([GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT].every(value => value && /^[1-9]\d*$/.test(value)), 'Missing upgrade run')
+  }
 
   const profiles = process.platform === 'darwin'
     ? join(homedir(), 'Library', 'Application Support')
@@ -303,6 +368,7 @@ async function main(args: string[]) {
   const cancel = () => controller.abort()
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
   for (const signal of signals) process.on(signal, cancel)
+  let report: string
   try {
     const env = buildSandboxLaneEnv(home, { CFFIXED_USER_HOME: home, NO_PROXY: '127.0.0.1,localhost' }, createOfflineTestEnvironment({}))
     delete env.CLAUDE_CONFIG_DIR
@@ -320,19 +386,27 @@ async function main(args: string[]) {
     writeFileSync(settings, JSON.stringify({ upgradeUnknown: sentinel }), { flag: 'wx', mode: 0o600 })
     const checkSettings = (stage: string) => assert.deepEqual(
       JSON.parse(readFileSync(settings, 'utf8')).upgradeUnknown, sentinel, `${stage} changed shared settings`)
-    const checkProfile = seedLegacyProfile(env, sentinel.id)
+    const { checkProfile, session } = seedProfile(env, sentinel.id, previousVersion)
     const old = install(resolve(previous), join(home, 'previous'), env, previousVersion)
-    await launch(old, previousVersion, env, controller.signal)
+    const original = await launch(old, previousVersion, env, controller.signal)
     checkSettings(previousVersion)
     checkProfile(previousVersion)
     controller.signal.throwIfAborted()
-    const next = install(resolve(candidate), join(home, 'candidate'), env, '0.8.0')
-    for (const stage of ['0.8.0', '0.8.0-relaunch']) {
-      await launch(next, stage, env, controller.signal)
-      checkSettings(stage)
-      checkProfile(stage)
-      controller.signal.throwIfAborted()
-    }
+    const next = install(resolve(candidate), join(home, 'candidate'), env, candidateVersion)
+    const installed = await launch(next, candidateVersion, env, controller.signal)
+    checkSettings(candidateVersion)
+    checkProfile(candidateVersion)
+    const restarted = await launch(next, candidateVersion, env, controller.signal, session)
+    checkSettings(candidateVersion + '-relaunch')
+    checkProfile(candidateVersion + '-relaunch')
+    controller.signal.throwIfAborted()
+    assert(restarted.history, 'Missing reopened session evidence')
+    report = JSON.stringify({
+      schemaVersion: 1, status: 'passed', target: `${process.platform === 'darwin' ? 'macos' : 'linux'}-${arch}`,
+      nativeArch: process.arch, releaseSha: RELEASE_SHA, runId: Number(GITHUB_RUN_ID), runAttempt: Number(GITHUB_RUN_ATTEMPT),
+      previousVersion, previousReportedVersion: original.version, previousSha256, installerSha256,
+      upgradedVersion: installed.version, relaunchVersion: restarted.version, ...restarted.history,
+    })
   } finally {
     for (const signal of signals) process.off(signal, cancel)
     for (const stage of ['previous', 'candidate']) {
@@ -343,6 +417,7 @@ async function main(args: string[]) {
     rmSync(home, { recursive: true, force: true, maxRetries: 3 })
     assert.deepEqual(snapshot(), before, 'Real user state changed')
   }
+  if (UPGRADE_REPORT) writeFileSync(UPGRADE_REPORT, report + '\n', { flag: 'wx' })
   console.log('[upgrade] Shared settings preserved across upgrade and relaunch')
 }
 
