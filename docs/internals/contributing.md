@@ -38,7 +38,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 bun run prepare:cloudflared
 | 层级 | 触发 | 运行内容 | 约束 |
 | --- | --- | --- | --- |
 | 本地迭代 | 手动 | 覆盖改动的定向测试，跨模块时按影响面补测 | WSL 只做定向/模块验证，不重复云端全量 |
-| PR（必过） | `pull_request`，以及合入 `main` 后的 `push` | impact 选中的确定性 lane，含 `check:agent-flow`、`check:agent-e2e`；覆盖率只报告不阻塞 | 无模型、无 provider、无 secret、fork 可跑 |
+| PR 门禁与主线检查 | `pull_request` 和每次 `main` 推送 | impact 选中的确定性 lane，含 `check:agent-flow`、`check:agent-e2e`；覆盖率只报告不阻塞 | 无模型、无 provider、无 secret、fork 可跑 |
 | 全量 | 发版候选调用 `nightly-quality.yml`，维护者也可手动触发 | 无路径选择地运行 workflow 列出的确定性检查、独立 macOS Swift 检查和模块图健康度；含 `check:release-surface`、`check:desktop-ui-smoke` | 无模型、无 secret；手动 `skip_coverage` 默认关闭，UI smoke 缺依赖会明确跳过 |
 | Release | 维护者手动 `bun run quality:release -- --allow-live --provider-model <selector>:main` | PR checks、baseline catalog/live、native 与当前平台打包 smoke；全量层另行执行，非自动包含其全部检查 | 真实模型需维护者显式授权；不是发布 workflow 本身 |
 
@@ -46,7 +46,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 bun run prepare:cloudflared
 
 ## AI Coding Agent 修复循环
 
-按[根规则](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md)约定的交付目标执行。普通修复在当前工作区验证。“提交”止于本地，“提交并推送”核对远端 SHA。如需合并，按授权跟进 PR、CI 和合并结果。发布单独授权。
+按[根规则](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md)约定的交付目标执行。普通修复在当前工作区验证。“提交”止于本地，“提交并推送”由获准直推的维护者核对全部待推送提交，快进更新 `main` 并核对远端 SHA。其他账号推送任务分支或 fork。“全部完成”还需跟进 CI 并修复本次失败。用户要求 PR 时优先复用现有任务分支和 PR。发布单独授权。
 
 ### PR 提交流程
 
@@ -84,19 +84,21 @@ push 不再自动运行本地质量门禁；`bun run verify` 不是 WSL 默认�
 
 ### PR CI 合并门禁
 
-`pr-quality.yml` 对 PR 的代码事件和合入 `main` 的 push 按改动范围运行检查。普通标签变更不重跑产品测试。维护者添加或撤销审批标签时，门禁重新读取当前标签。添加 `run-coverage` 可为涉及覆盖率的改动单独请求报告。标签事件不取消正在运行的代码检查。
+`pr-quality.yml` 对 PR 和每次 `main` 推送按影响面选测。主线在推送后后台运行，涉及覆盖率时自动以推送前的 SHA 为基线生成增量报告。普通标签变更不重跑产品测试。维护者添加或撤销审批标签时，门禁重新读取当前标签。添加 `run-coverage` 可为涉及覆盖率的改动单独请求报告。标签事件不取消正在运行的代码检查。
 
 `pr-quality-gate` 要求当前 PR 候选的技术检查和审批都通过。选中的阻塞 job 必须成功，未选中的必须跳过。缺失、取消或属于其他候选的结果无法放行。提示性的 `coverage-checks` 独立报告（见[覆盖率策略](#覆盖率策略)）。PR 的 server 和 desktop 分片合起来运行完整检查，desktop 第一片 lint、最后一片 build。任一分片失败即 job 失败。
 
-`main` 的分支保护要求 `pr-quality-gate`，管理员同样适用，发布也走 PR。个人 CODEOWNER 作者可免 `allow-cli-core-change`；作者身份和 CODEOWNERS 必须取可信 PR/base，其他贡献者改 CLI 核心仍需维护者标签，其他例外不变。必需 PR job 离线、无 provider/secret/付费服务、fork 可跑；`pull_request_target` 只用可信 base 检查元数据，不执行 PR head、不安装其依赖或向其暴露 secrets。更改 workflow 不授权更改分支保护或仓库设置。
+`Main delivery` 明列的维护者账号可以直推 `main`，直推无需 PR 审批标签。其他贡献须走 PR，更新到最新主线、通过 `pr-quality-gate` 并获得一次有效审核。新提交会撤销过期审核。维护者合入外部贡献前核对审核与检查结果。`Main history` 对所有账号禁止强推和删除主线。正式发版按[发布验收](#release-门禁)单独放行。
+
+个人 CODEOWNER 作者可免 `allow-cli-core-change`；作者身份和 CODEOWNERS 必须取可信 PR/base，其他贡献者改 CLI 核心仍需维护者标签，其他例外不变。必需 PR job 离线、无 provider/secret/付费服务、fork 可跑；`pull_request_target` 只用可信 base 检查元数据，不执行 PR head、不安装其依赖或向其暴露 secrets。更改 workflow 不授权更改分支保护或仓库设置。
 
 ## 功能质量契约
 
 新功能、bugfix 和行为变化均须交付可验证证据，人和 AI Coding Agent 同样适用：
 
-- 可执行 JS/TS 生产改动同 PR 带同区域测试。`change-policy.ts` 分别检查 `desktop/src/`、`src/server/`、其余 `src/` 和 `adapters/`；只有维护者确认不适合自动化并显式加 `allow-missing-tests` 才可例外。文案/CSS 不单独要求新增测试，仍须完成 impact 检查。
+- 可执行 JS/TS 生产改动在同次交付中带同区域测试。`change-policy.ts` 分别检查 `desktop/src/`、`src/server/`、其余 `src/` 和 `adapters/`；只有维护者确认不适合自动化并显式加 `allow-missing-tests` 才可例外。文案/CSS 不单独要求新增测试，仍须完成 impact 检查。
 - 纯逻辑用单测；server/API/provider/runtime 用 API 或 request-shape 测试；桌面 UI/store/API 用 Vitest/Testing Library；跨 UI、WebSocket、provider proxy、native sidecar 或发布打包的用户流程补 E2E/桌面 smoke。
-- agent loop、工具、provider 路由、模型选择、文件编辑、权限、恢复及桌面聊天必须在 PR 中有 mock/fixture 契约（见[无模型门禁](#无模型的端到端-agent-门禁)）；不能用 live 替代确定性回归。
+- agent loop、工具、provider 路由、模型选择、文件编辑、权限、恢复及桌面聊天必须随改动提供 mock/fixture 契约（见[无模型门禁](#无模型的端到端-agent-门禁)）；不能用 live 替代确定性回归。
 
 ### 回归测试设计
 

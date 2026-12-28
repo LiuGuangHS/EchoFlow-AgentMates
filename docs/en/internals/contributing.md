@@ -38,7 +38,7 @@ Do not commit local artifacts such as `artifacts/quality-runs/`, `node_modules/`
 | Tier | Trigger | What runs | Constraint |
 | --- | --- | --- | --- |
 | Local | manual | Focused tests covering the change, with additional checks for cross-module behavior | WSL runs focused/module validation only, not a duplicate of the cloud full sweep |
-| PR (required) | `pull_request`, and `push` to `main` after a merge | The deterministic lanes the impact report selects, including `check:agent-flow` and `check:agent-e2e`; coverage is reported, not blocking | no model, no provider, no secret, runs on an untrusted fork |
+| PR gate and main checks | `pull_request` and every push to `main` | The deterministic lanes the impact report selects, including `check:agent-flow` and `check:agent-e2e`; coverage is reported, not blocking | no model, no provider, no secret, runs on an untrusted fork |
 | Full sweep | Release candidates call `nightly-quality.yml`, also available by manual dispatch | The workflow's configured deterministic checks without path selection, separate macOS Swift checks, and module-graph health; includes `check:release-surface` and `check:desktop-ui-smoke` | no model, no secret; manual `skip_coverage` defaults off, and UI smoke explicitly skips missing dependencies |
 | Release | maintainer-run `bun run quality:release -- --allow-live --provider-model <selector>:main` | PR checks, baseline catalog/live, native and current-platform packaging smoke; the full sweep runs separately, not all of its checks are automatically included | live models require explicit maintainer authorization; this is not the publication workflow |
 
@@ -46,7 +46,7 @@ Use `nightly-quality.yml` for manual full sweeps; the former `push-quality.yml` 
 
 ## AI Coding Agent Fix Loop
 
-Use the delivery scope defined in the [root rules](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md). Verify ordinary fixes locally. A commit ends locally. A push includes checking the remote SHA. An authorized merge includes following the PR, CI and merge outcome. Publication requires separate authorization.
+Use the delivery scope defined in the [root rules](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md). Verify ordinary fixes locally. A commit ends locally. For a push, designated maintainers review all outgoing commits, fast-forward `main` and verify the remote SHA. Other contributors push to a topic branch or fork. Full delivery includes following CI and fixing failures introduced by the change. Reuse the task branch and PR when a PR is requested. Publication requires separate authorization.
 
 ### PR Workflow
 
@@ -84,19 +84,21 @@ push no longer runs a local quality gate. `bun run verify` is neither the WSL de
 
 ### PR CI Merge Gate
 
-`pr-quality.yml` selects checks by impact for PR code events and pushes to `main`. Ordinary label changes skip product tests. Adding or removing an approval label makes the gate check current labels. Adding `run-coverage` requests a separate report for coverage-relevant changes. Label events leave in-progress code checks running.
+`pr-quality.yml` selects checks by impact for PRs and every push to `main`. After a push, CI runs in the background and measures coverage for relevant changes against the previous tip. Ordinary label changes skip product tests. Adding or removing an approval label makes the gate check current labels. Adding `run-coverage` requests a separate report for coverage-relevant changes. Label events leave in-progress code checks running.
 
 `pr-quality-gate` requires successful technical checks and current approval for the same PR candidate. Selected blocking jobs must succeed and unselected jobs must be skipped. Missing, cancelled, or different-candidate results cannot pass the gate. Advisory `coverage-checks` reports separately (see [Coverage Policy](#coverage-policy)). PR server and desktop shards together run the whole check, with desktop lint in the first shard and build in the last. A failing shard fails the job.
 
-Branch protection on `main` requires `pr-quality-gate`, including for admins, so releases also go through PRs. Individual CODEOWNER authors need no `allow-cli-core-change`; author identity and CODEOWNERS must come from trusted PR/base context. Other contributors' CLI core changes still need the maintainer label; other exceptions remain unchanged. Required PR jobs are offline, need no provider/secrets/paid services, and run on forks. `pull_request_target` may only inspect metadata using trusted base code, never execute PR head, install its dependencies, or expose secrets to it. Editing workflows does not authorize changing branch protection or repository settings.
+Maintainers listed in `Main delivery` can push directly to `main` without PR approval labels. Other contributions require an up-to-date PR, a passing `pr-quality-gate` and one current approval. New commits dismiss stale approvals. Maintainers verify reviews and checks before merging external contributions. `Main history` blocks force pushes and deletion of `main` for everyone. Publication requires separate [release approval](#release-gate).
+
+Individual CODEOWNER authors need no `allow-cli-core-change`; author identity and CODEOWNERS must come from trusted PR/base context. Other contributors' CLI core changes still need the maintainer label; other exceptions remain unchanged. Required PR jobs are offline, need no provider/secrets/paid services, and run on forks. `pull_request_target` may only inspect metadata using trusted base code, never execute PR head, install its dependencies, or expose secrets to it. Editing workflows does not authorize changing branch protection or repository settings.
 
 ## Feature Quality Contract
 
 Every feature, bugfix, and behavior change needs verifiable delivery evidence, for humans and AI coding agents alike:
 
-- Executable JS/TS production changes need same-area tests in the same PR. `change-policy.ts` checks `desktop/src/`, `src/server/`, the rest of `src/`, and `adapters/` separately. Only a maintainer confirming automation is unsuitable and explicitly applying `allow-missing-tests` can grant an exception. Prose/CSS do not independently require new tests, but still need impact-selected checks.
+- Executable JS/TS production changes must include same-area tests in the same delivery. `change-policy.ts` checks `desktop/src/`, `src/server/`, the rest of `src/`, and `adapters/` separately. Only a maintainer confirming automation is unsuitable and explicitly applying `allow-missing-tests` can grant an exception. Prose/CSS do not independently require new tests, but still need impact-selected checks.
 - Use unit tests for pure logic, API or request-shape tests for server/API/provider/runtime, and Vitest/Testing Library for desktop UI/store/API. Cross-boundary user flows through UI, WebSocket, provider proxies, native sidecars, or release packaging need E2E/desktop smoke.
-- Agent loops, tools, provider routing, model selection, file edits, permissions, recovery, and desktop chat require PR mock/fixture contracts (see the [deterministic gate](#deterministic-agent-gate-no-model-required)); live evidence cannot replace deterministic regressions.
+- Agent loops, tools, provider routing, model selection, file edits, permissions, recovery, and desktop chat require mock/fixture contracts with the change (see the [deterministic gate](#deterministic-agent-gate-no-model-required)); live evidence cannot replace deterministic regressions.
 
 ### Regression Test Design
 

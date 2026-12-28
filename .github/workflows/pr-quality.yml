@@ -1,9 +1,7 @@
 name: PR Quality
 run-name: ${{ github.event_name == 'push' && 'Main · Quality' || format('{0} PR {1}', github.event.label && 'Labels' || 'Code', github.event.pull_request.number) }} @ ${{ github.sha }}
 
-# Also runs after every merge to main, scoped to what that push changed. A gate
-# that only ever looks at pull requests lets main drift red unnoticed, and then
-# every later pull request inherits failures it did not cause.
+# Check every main push, including direct deliveries, against its previous tip.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
@@ -587,11 +585,15 @@ jobs:
       - name: Run docs checks
         run: npm --prefix site ci && npm --prefix site run build && npm --prefix site run check
 
-  # An opt-in PR report reruns the suites with instrumentation against the PR base.
+  # Report relevant main pushes in the background. PRs opt in with run-coverage.
   coverage-checks:
     name: coverage-checks
     needs: scope-plan
-    if: github.event_name == 'pull_request' && needs.scope-plan.outputs.coverage_checks == 'true' && contains(github.event.pull_request.labels.*.name, 'run-coverage') && (!github.event.label || (github.event.action == 'labeled' && github.event.label.name == 'run-coverage'))
+    if: >-
+      needs.scope-plan.outputs.coverage_checks == 'true' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-coverage') &&
+        (!github.event.label || (github.event.action == 'labeled' && github.event.label.name == 'run-coverage'))))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -628,7 +630,7 @@ jobs:
         run: npm --prefix harness ci
       - name: Run coverage checks
         env:
-          COVERAGE_BASE_REF: origin/${{ github.base_ref }}
+          COVERAGE_BASE_REF: ${{ github.event.before || github.event.pull_request.base.sha }}
         run: bun run check:coverage
       - name: Summarize coverage report
         if: always()
