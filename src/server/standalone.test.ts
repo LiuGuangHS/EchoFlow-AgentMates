@@ -66,12 +66,12 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     const timer = setTimeout(() => child.kill('SIGTERM'), 15000)
     async function link() {
       for await (const line of lines) {
-        if (line.startsWith(origin)) {
+        const parsed = readRemotePairLink(line)
+        if (parsed) {
           clearTimeout(timer)
-          const parsed = readRemotePairLink(line)
-          expect(parsed?.baseUrl).toBe(origin)
-          expect(errors).not.toContain(parsed!.secret)
-          return parsed!.secret
+          expect(parsed.baseUrl).toBe(origin)
+          expect(errors).not.toContain(parsed.secret)
+          return parsed.secret
         }
       }
       throw new Error('Server stopped before pairing: ' + errors)
