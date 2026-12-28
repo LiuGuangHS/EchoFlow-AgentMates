@@ -363,7 +363,8 @@ type SessionProcess = {
   officialOAuthToken: string | null
   officialOAuthRefreshPromise?: Promise<void>
   pendingPermissionRequests: Map<string, TrackedPermissionRequest>
-  // Keep submitted IDs until this owner retires: send can throw after consumption.
+  // A claimed ID with a pending request has unknown delivery. Once the request
+  // closes, remember the ID until its owner retires to suppress late replays.
   permissionResponseRequestIds?: Set<string>
   autoResolvedRequestIds?: Set<string>
   pendingControlRequests: Map<string, (reason: Error) => void>
@@ -537,10 +538,14 @@ export class ConversationService {
       },
     }
     this.notifyOutputCallbacks(sessionId, session.outputCallbacks, message)
-    if (session.teamWorker) {
-      const parent = this.sessions.get(session.teamWorker.parentSessionId)
-      if (parent) this.notifyOutputCallbacks(session.teamWorker.parentSessionId, parent.outputCallbacks, message)
-    }
+    this.notifyWorkerLead(session, message)
+  }
+
+  private notifyWorkerLead(session: SessionProcess, message: unknown): void {
+    if (!session.teamWorker) return
+    const { parentSessionId } = session.teamWorker
+    const parent = this.sessions.get(parentSessionId)
+    if (parent) this.notifyOutputCallbacks(parentSessionId, parent.outputCallbacks, message)
   }
 
   /** Apply setting changes to questions that are already waiting. */
@@ -663,10 +668,12 @@ export class ConversationService {
       if (!resolved) return
       session.autoResolvedRequestIds ??= new Set()
       session.autoResolvedRequestIds.add(requestId)
-      this.notifyOutputCallbacks(sessionId, session.outputCallbacks, {
+      const receipt = {
         type: 'control_response',
         response: { request_id: requestId, response: { behavior: 'allow' } },
-      })
+      }
+      this.notifyOutputCallbacks(sessionId, session.outputCallbacks, receipt)
+      this.notifyWorkerLead(session, receipt)
     } catch (error) {
       console.warn(`[ConversationService] Automatic answer failed for ${sessionId}:`, error)
     } finally {
@@ -2211,23 +2218,31 @@ export class ConversationService {
           powerActivityClock.changed()
           void this.scheduleAutoQuestionAnswer(sessionId, session, msg.request_id, request)
         }
-        if (
-          (msg?.type === 'control_cancel_request' || msg?.type === 'control_response') &&
-          typeof msg.request_id === 'string'
-        ) {
-          this.clearAutoAnswerWait(session.pendingPermissionRequests.get(msg.request_id))
-          if (session.pendingPermissionRequests.delete(msg.request_id)) powerActivityClock.changed()
-        }
-        if (
-          msg?.type === 'control_response' &&
-          typeof msg.response?.request_id === 'string'
-        ) {
-          this.clearAutoAnswerWait(session.pendingPermissionRequests.get(msg.response.request_id))
-          if (session.pendingPermissionRequests.delete(msg.response.request_id)) powerActivityClock.changed()
+        if (msg?.type === 'control_cancel_request' || msg?.type === 'control_response') {
+          const id = msg.type === 'control_response' && typeof msg.response?.request_id === 'string'
+            ? msg.response.request_id : msg.request_id
+          if (typeof id === 'string') {
+            const pending = session.pendingPermissionRequests.get(id)
+            if (pending) {
+              session.pendingPermissionRequests.delete(id)
+              session.permissionResponseRequestIds ??= new Set()
+              session.permissionResponseRequestIds.add(id)
+              this.clearAutoAnswerWait(pending)
+              powerActivityClock.changed()
+              // Only the decision belongs to the lead, never answer text or images.
+              const behavior = msg.response?.response?.behavior
+              this.notifyWorkerLead(session, msg.type === 'control_response' && (behavior === 'allow' || behavior === 'deny')
+                ? { type: msg.type, response: { subtype: 'success', request_id: id, response: { behavior } } }
+                : { type: msg.type, request_id: id })
+            } else if (!session.teamWorker && session.permissionResponseRequestIds?.has(id)) {
+              // The lead already announced the decision. Workers still need
+              // their own callback to update the team's approval snapshot.
+              continue
+            }
+          }
         }
         if (session.teamWorker && msg?.type === 'control_request' && msg.request?.subtype === 'can_use_tool') {
-          const parent = this.sessions.get(session.teamWorker.parentSessionId)
-          if (parent) this.notifyOutputCallbacks(session.teamWorker.parentSessionId, parent.outputCallbacks, {
+          this.notifyWorkerLead(session, {
             ...msg, request: { ...msg.request, agent_id: `${session.teamWorker.name}@${session.teamWorker.teamName}`, display_name: session.teamWorker.name },
           })
         }
@@ -2379,11 +2394,8 @@ export class ConversationService {
     reason = new Error('CLI session stopped'),
   ): void {
     if (session.teamWorker) {
-      const parent = this.sessions.get(session.teamWorker.parentSessionId)
-      if (parent) {
-        for (const requestId of session.pendingPermissionRequests.keys()) {
-          this.notifyOutputCallbacks(session.teamWorker.parentSessionId, parent.outputCallbacks, { type: 'control_cancel_request', request_id: requestId })
-        }
+      for (const requestId of session.pendingPermissionRequests.keys()) {
+        this.notifyWorkerLead(session, { type: 'control_cancel_request', request_id: requestId })
       }
     }
     const pending = session.pendingControlRequests

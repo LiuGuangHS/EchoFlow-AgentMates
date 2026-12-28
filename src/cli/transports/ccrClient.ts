@@ -1,8 +1,9 @@
 import { randomUUID } from 'crypto'
+import { z } from 'zod/v4'
 import type {
   SDKPartialAssistantMessage,
   StdoutMessage,
-} from 'src/entrypoints/sdk/controlTypes.js'
+} from '../../entrypoints/sdk/controlTypes.js'
 import { decodeJwtExpiry } from '../../bridge/jwtUtils.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { logForDiagnosticsNoPII } from '../../utils/diagLogs.js'
@@ -20,6 +21,7 @@ import type {
   RequiresActionDetails,
   SessionState,
 } from '../../utils/sessionState.js'
+import { lazySchema } from '../../utils/lazySchema.js'
 import { sleep } from '../../utils/sleep.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import {
@@ -96,32 +98,32 @@ type CoalescedStreamEvent = {
 }
 
 /**
- * Accumulator state for text_delta coalescing. Keyed by API message ID so
- * lifetime is tied to the assistant message — cleared when the complete
- * SDKAssistantMessage arrives (writeEvent), which is reliable even when
- * abort/error paths skip content_block_stop/message_stop delivery.
+ * Deltas omit their message ID. Keep the ID and text blocks together in
+ * the active session/tool scope since providers may reuse IDs across scopes.
  */
-export type StreamAccumulatorState = {
-  /** API message ID (msg_...) → blocks[blockIndex] → chunk array. */
-  byMessage: Map<string, string[][]>
-  /**
-   * {session_id}:{parent_tool_use_id} → active message ID.
-   * content_block_delta events don't carry the message ID (only
-   * message_start does), so we track which message is currently streaming
-   * for each scope. At most one message streams per scope at a time.
-   */
-  scopeToMessage: Map<string, string>
-}
+export type StreamAccumulatorState = Map<string, { id: string; blocks: string[][] }>
 
 export function createStreamAccumulator(): StreamAccumulatorState {
-  return { byMessage: new Map(), scopeToMessage: new Map() }
+  return new Map()
 }
+
+// SDK stream events are opaque at the transport boundary. Inspect only the
+// two variants needed to coalesce text and forward other payloads unchanged.
+const messageIdentity = lazySchema(() => z.object({ id: z.string().min(1) }))
+const textStreamEvent = lazySchema(() => z.discriminatedUnion('type', [
+  z.object({ type: z.literal('message_start'), message: messageIdentity() }),
+  z.object({
+    type: z.literal('content_block_delta'),
+    index: z.int().nonnegative(),
+    delta: z.object({ type: z.literal('text_delta'), text: z.string() }),
+  }),
+]))
 
 function scopeKey(m: {
   session_id: string
-  parent_tool_use_id: string | null
+  parent_tool_use_id?: string | null
 }): string {
-  return `${m.session_id}:${m.parent_tool_use_id ?? ''}`
+  return JSON.stringify([m.session_id, m.parent_tool_use_id ?? null])
 }
 
 /**
@@ -144,27 +146,24 @@ export function accumulateStreamEvents(
 ): EventPayload[] {
   const out: EventPayload[] = []
   // chunks[] → snapshot already in `out` this flush. Keyed by the chunks
-  // array reference (stable per {messageId, index}) so subsequent deltas
+  // array reference (stable per active block) so subsequent deltas
   // rewrite the same entry instead of emitting one event per delta.
   const touched = new Map<string[], CoalescedStreamEvent>()
   for (const msg of buffer) {
-    switch (msg.event.type) {
+    const parsed = textStreamEvent().safeParse(msg.event)
+    if (!parsed.success) {
+      out.push(msg)
+      continue
+    }
+    const event = parsed.data
+    switch (event.type) {
       case 'message_start': {
-        const id = msg.event.message.id
-        const prevId = state.scopeToMessage.get(scopeKey(msg))
-        if (prevId) state.byMessage.delete(prevId)
-        state.scopeToMessage.set(scopeKey(msg), id)
-        state.byMessage.set(id, [])
+        state.set(scopeKey(msg), { id: event.message.id, blocks: [] })
         out.push(msg)
         break
       }
       case 'content_block_delta': {
-        if (msg.event.delta.type !== 'text_delta') {
-          out.push(msg)
-          break
-        }
-        const messageId = state.scopeToMessage.get(scopeKey(msg))
-        const blocks = messageId ? state.byMessage.get(messageId) : undefined
+        const blocks = state.get(scopeKey(msg))?.blocks
         if (!blocks) {
           // Delta without a preceding message_start (reconnect mid-stream,
           // or message_start was in a prior buffer that got dropped). Pass
@@ -173,8 +172,8 @@ export function accumulateStreamEvents(
           out.push(msg)
           break
         }
-        const chunks = (blocks[msg.event.index] ??= [])
-        chunks.push(msg.event.delta.text)
+        const chunks = (blocks[event.index] ??= [])
+        chunks.push(event.delta.text)
         const existing = touched.get(chunks)
         if (existing) {
           existing.event.delta.text = chunks.join('')
@@ -184,10 +183,10 @@ export function accumulateStreamEvents(
           type: 'stream_event',
           uuid: msg.uuid,
           session_id: msg.session_id,
-          parent_tool_use_id: msg.parent_tool_use_id,
+          parent_tool_use_id: msg.parent_tool_use_id ?? null,
           event: {
             type: 'content_block_delta',
-            index: msg.event.index,
+            index: event.index,
             delta: { type: 'text_delta', text: chunks.join('') },
           },
         }
@@ -195,8 +194,6 @@ export function accumulateStreamEvents(
         out.push(snapshot)
         break
       }
-      default:
-        out.push(msg)
     }
   }
   return out
@@ -211,14 +208,15 @@ export function clearStreamAccumulatorForMessage(
   state: StreamAccumulatorState,
   assistant: {
     session_id: string
-    parent_tool_use_id: string | null
-    message: { id: string }
+    parent_tool_use_id?: string | null
+    message: unknown
   },
 ): void {
-  state.byMessage.delete(assistant.message.id)
+  const parsed = messageIdentity().safeParse(assistant.message)
+  if (!parsed.success) return
   const scope = scopeKey(assistant)
-  if (state.scopeToMessage.get(scope) === assistant.message.id) {
-    state.scopeToMessage.delete(scope)
+  if (state.get(scope)?.id === parsed.data.id) {
+    state.delete(scope)
   }
 }
 
@@ -372,7 +370,7 @@ export class CCRClient {
           { worker_epoch: this.workerEpoch, events: batch },
           'client events',
         )
-        if (!result.ok) {
+        if (result.ok === false) {
           throw new RetryableError(
             'client event POST failed',
             result.retryAfterMs,
@@ -395,7 +393,7 @@ export class CCRClient {
           { worker_epoch: this.workerEpoch, events: batch },
           'internal events',
         )
-        if (!result.ok) {
+        if (result.ok === false) {
           throw new RetryableError(
             'internal event POST failed',
             result.retryAfterMs,
@@ -426,7 +424,7 @@ export class CCRClient {
           },
           'delivery batch',
         )
-        if (!result.ok) {
+        if (result.ok === false) {
           throw new RetryableError('delivery POST failed', result.retryAfterMs)
         }
       },
@@ -988,8 +986,7 @@ export class CCRClient {
       this.streamEventTimer = null
     }
     this.streamEventBuffer = []
-    this.streamTextAccumulator.byMessage.clear()
-    this.streamTextAccumulator.scopeToMessage.clear()
+    this.streamTextAccumulator.clear()
     this.workerState.close()
     this.eventUploader.close()
     this.internalEventUploader.close()

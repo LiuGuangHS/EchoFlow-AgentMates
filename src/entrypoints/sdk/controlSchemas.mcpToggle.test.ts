@@ -11,6 +11,6 @@ test.each([undefined, true, false])('preserves MCP toggle persistence ownership:
       enabled: false,
       ...(alreadyPersisted === undefined ? {} : { alreadyPersisted }),
     },
-  }
+  } as const
   expect(SDKControlRequestSchema().parse(request)).toEqual(request)
 })

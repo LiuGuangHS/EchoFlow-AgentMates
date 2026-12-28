@@ -1,6 +1,7 @@
+import { PROMPT_OPTIMIZE_MAX_CHARS } from '../entrypoints/sdk/coreTypes.js'
 import type { CacheSafeParams } from './forkedAgent.js'
 
-export const PROMPT_OPTIMIZE_MAX_CHARS = 64_000
+export { PROMPT_OPTIMIZE_MAX_CHARS }
 export const PROMPT_OPTIMIZE_TIMEOUT_MS = 120_000
 
 export const DRAFT_OPTIMIZE_INSTRUCTIONS = [

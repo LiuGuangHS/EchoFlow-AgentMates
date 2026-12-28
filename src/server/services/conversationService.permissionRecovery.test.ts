@@ -255,3 +255,63 @@ test('uncertain automatic answers retain pending without repeating model decisio
     warning.mockRestore()
   }
 })
+
+test('a local approval and its SDK echo do not publish another outcome', () => {
+  const sent: string[] = []
+  const { service } = createPendingService(line => sent.push(line))
+  const observed: unknown[] = []
+  service.onOutput('session-1', event => observed.push(event))
+
+  expect(service.respondToPermission('session-1', 'req-1', true)).toBe(true)
+  service.handleSdkPayload('session-1', sent[0]!)
+  // The submitting client already broadcast its decision. A separate SDK
+  // command still has to reach its own waiting callback.
+  const command = { type: 'control_response', response: { request_id: 'set-model' } }
+  service.handleSdkPayload('session-1', JSON.stringify(command))
+  expect(observed).toEqual([command])
+})
+
+test('a cancelled prompt cannot reopen or settle again without a frame UUID', () => {
+  const { service } = createPendingService()
+  const observed: unknown[] = []
+  service.onOutput('session-1', event => observed.push(event))
+  const cancel = { type: 'control_cancel_request', request_id: 'req-1' }
+
+  service.handleSdkPayload('session-1', JSON.stringify(cancel))
+  service.handleSdkPayload('session-1', permissionPayload)
+  service.handleSdkPayload('session-1', JSON.stringify(cancel))
+
+  expect(service.getPendingPermissionRequests('session-1')).toEqual([])
+  expect(observed).toEqual([cancel])
+  expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)
+})
+
+test('the lead sees only the matching worker resolution, including after uncertain delivery', () => {
+  const { service, session, request } = createPendingService(() => { throw new Error('lost acknowledgement') })
+  const worker = {
+    ...session, outputCallbacks: [],
+    teamWorker: { parentSessionId: 'session-1', teamName: 'fixture', name: 'reader' },
+  }
+  session.pendingPermissionRequests = new Map()
+  worker.pendingPermissionRequests.set('other', request)
+  ;(service as any).sessions.set('worker', worker)
+  const observed: unknown[] = []
+  service.onOutput('session-1', event => observed.push(event))
+  expect(() => service.respondToPermission('session-1', 'req-1', false)).toThrow('lost acknowledgement')
+
+  const response = { type: 'control_response', response: {
+    subtype: 'success', request_id: 'req-1',
+    response: { behavior: 'deny', message: 'private', contentBlocks: [{ type: 'image' }] },
+  } }
+  service.handleSdkPayload('worker', JSON.stringify({ type: 'control_response', request_id: 'set-model' }))
+  service.handleSdkPayload('worker', JSON.stringify(response))
+  service.handleSdkPayload('worker', JSON.stringify(response))
+  expect(service.getPendingPermissionRequests('session-1').map(entry => entry.requestId)).toEqual(['other'])
+  const cancel = { type: 'control_cancel_request', request_id: 'other' }
+  service.handleSdkPayload('worker', JSON.stringify(cancel))
+  expect(observed).toEqual([
+    { type: 'control_response', response: { subtype: 'success', request_id: 'req-1', response: { behavior: 'deny' } } },
+    cancel,
+  ])
+  expect(service.getPendingPermissionRequests('session-1')).toEqual([])
+})

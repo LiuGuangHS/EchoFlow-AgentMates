@@ -8,7 +8,7 @@
  */
 
 import { z } from 'zod/v4'
-import { PROMPT_OPTIMIZE_MAX_CHARS } from '../../utils/promptOptimize.js'
+import { PROMPT_OPTIMIZE_MAX_CHARS } from './coreTypes.js'
 import { scheduledTaskMessageInputSchema } from '../../utils/scheduledTaskMessage.js'
 import { sessionMessageInputSchema } from '../../utils/sessionMessageInbox.js'
 import { lazySchema } from '../../utils/lazySchema.js'
@@ -30,6 +30,7 @@ import {
   SDKStreamlinedToolUseSummaryMessageSchema,
   SDKUserMessageSchema,
   SlashCommandSchema,
+  UUIDPlaceholder,
 } from './coreSchemas.js'
 
 // ============================================================================
@@ -707,11 +708,22 @@ export const SDKControlRequestInnerSchema = lazySchema(() =>
   ]),
 )
 
+// Replayed controls carry a transport ID separate from request_id. Older
+// peers omit it or use an opaque string instead of a canonical UUID.
+const controlUuid = lazySchema(() => UUIDPlaceholder().regex(/\S/).optional())
+
+// Without strictNullChecks Zod infers union-valued object fields as optional.
+// Keep the same validator and its exact input/output, including required payloads.
+function requiredPayload<Output, Input>(schema: z.ZodType<Output, Input>) {
+  return schema
+}
+
 export const SDKControlRequestSchema = lazySchema(() =>
   z.object({
     type: z.literal('control_request'),
+    uuid: controlUuid(),
     request_id: z.string(),
-    request: SDKControlRequestInnerSchema(),
+    request: requiredPayload(SDKControlRequestInnerSchema()),
   }),
 )
 
@@ -737,7 +749,10 @@ export const ControlErrorResponseSchema = lazySchema(() =>
 export const SDKControlResponseSchema = lazySchema(() =>
   z.object({
     type: z.literal('control_response'),
-    response: z.union([ControlResponseSchema(), ControlErrorResponseSchema()]),
+    uuid: controlUuid(),
+    response: requiredPayload(
+      z.union([ControlResponseSchema(), ControlErrorResponseSchema()]),
+    ),
   }),
 )
 
@@ -745,6 +760,7 @@ export const SDKControlCancelRequestSchema = lazySchema(() =>
   z
     .object({
       type: z.literal('control_cancel_request'),
+      uuid: controlUuid(),
       request_id: z.string(),
     })
     .describe('Cancels a currently open control request.'),
@@ -754,6 +770,7 @@ export const SDKKeepAliveMessageSchema = lazySchema(() =>
   z
     .object({
       type: z.literal('keep_alive'),
+      uuid: controlUuid(),
     })
     .describe('Keep-alive message to maintain WebSocket connection.'),
 )

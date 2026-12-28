@@ -25,6 +25,9 @@ export * from './coreTypes.generated.js'
 export type { NonNullableUsage } from './sdkUtilityTypes.js'
 export type { SessionInfo as SDKSessionInfo } from '../../utils/listSessionsImpl.js'
 
+// Shared by the control schema and CLI handler without loading the agent.
+export const PROMPT_OPTIMIZE_MAX_CHARS = 64_000
+
 // Const arrays for runtime usage
 export const HOOK_EVENTS = [
   'PreToolUse',
