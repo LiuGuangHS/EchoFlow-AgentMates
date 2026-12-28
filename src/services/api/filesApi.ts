@@ -104,7 +104,7 @@ async function retryWithBackoff<T>(
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     const result = await attemptFn(attempt)
 
-    if (result.done) {
+    if (result.done === true) {
       return result.value
     }
 
@@ -469,13 +469,12 @@ export async function uploadFile(
           validateStatus: status => status < 500,
         })
 
-        if (response.status === 200 || response.status === 201) {
+        if (response.status >= 200 && response.status < 300) {
           const fileId = response.data?.id
-          if (!fileId) {
-            return {
-              done: false,
-              error: 'Upload succeeded but no file ID returned',
-            }
+          // The server already accepted the upload. Repeating the POST can
+          // create another file even when the receipt is unusable.
+          if (typeof fileId !== 'string' || !fileId.trim()) {
+            throw new UploadNonRetriableError('Upload accepted but no valid file ID returned')
           }
           logDebug(`Uploaded file ${filePath} -> ${fileId} (${fileSize} bytes)`)
           return {
@@ -516,7 +515,10 @@ export async function uploadFile(
           throw new UploadNonRetriableError('File too large for upload')
         }
 
-        return { done: false, error: `status ${response.status}` }
+        if (response.status === 429) {
+          return { done: false, error: `status ${response.status}` }
+        }
+        throw new UploadNonRetriableError(`Upload failed with status ${response.status}`)
       } catch (error) {
         // Non-retriable errors propagate up
         if (error instanceof UploadNonRetriableError) {
@@ -525,9 +527,9 @@ export async function uploadFile(
         if (axios.isCancel(error)) {
           throw new UploadNonRetriableError('Upload canceled')
         }
-        // Network errors are retriable
+        // A timeout or gateway error can happen after the file was stored.
         if (axios.isAxiosError(error)) {
-          return { done: false, error: error.message }
+          throw new UploadNonRetriableError(`Upload outcome unknown: ${error.message}`)
         }
         throw error
       }
