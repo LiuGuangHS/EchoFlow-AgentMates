@@ -238,10 +238,12 @@ export async function downloadAsset(
     })
   }
 
+  signal?.throwIfAborted()
   await fsCall(resource, () => mkdir(dirname(destination), { recursive: true }))
 
   /** One transfer against one URL. Returns `restart` when the partial file was discarded. */
   const transfer = async (url: string, allowResume: boolean): Promise<DownloadResult | 'restart'> => {
+    signal?.throwIfAborted()
     const source = sanitizeOrigin(url)
     let offset = allowResume ? await partSize(part, resource) : 0
     if (!allowResume) await removeQuietly(part)
@@ -254,6 +256,7 @@ export async function downloadAsset(
     // A complete .part from an earlier run only needs verification.
     if (offset === asset.bytes) {
       await fsCall(resource, () => feedPrefix(part, offset, hash))
+      signal?.throwIfAborted()
       if (!digestMatches(hash, asset.hash)) {
         await removeQuietly(part)
         return 'restart'
@@ -280,6 +283,8 @@ export async function downloadAsset(
       armIdle()
       let response: Response
       try {
+        const requestOptions = await resolveOptions(url)
+        signal?.throwIfAborted()
         response = await fetchImpl(url, {
           redirect: 'follow',
           keepalive: false,
@@ -288,7 +293,7 @@ export async function downloadAsset(
             'Accept-Encoding': 'identity',
             ...(offset > 0 ? { Range: `bytes=${offset}-` } : {}),
           },
-          ...(await resolveOptions(url)),
+          ...requestOptions,
         })
       } catch (error) {
         signal?.throwIfAborted()
@@ -352,7 +357,9 @@ export async function downloadAsset(
       let chunkStart = completed
       try {
         for (;;) {
+          signal?.throwIfAborted()
           const { done, value } = await reader.read()
+          signal?.throwIfAborted()
           if (done) break
           armIdle()
           if (completed + value.byteLength > asset.bytes) {
@@ -388,6 +395,7 @@ export async function downloadAsset(
 
       await handle.close()
       handle = undefined
+      signal?.throwIfAborted()
       if (!digestMatches(hash, asset.hash)) {
         await removeQuietly(part)
         // A bad prefix from an older run is recoverable; a bad fresh download is not.
