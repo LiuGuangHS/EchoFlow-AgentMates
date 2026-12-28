@@ -141,7 +141,7 @@ export class CronService {
   }
 
   /** 更新已有任务 */
-  async updateTask(id: string, updates: Partial<CronTask>, options?: { expectedRevision?: number }): Promise<CronTask> {
+  async updateTask(id: string, updates: Partial<CronTask>, options?: { expectedRevision?: number; expectedSchedule?: CronTask }): Promise<CronTask> {
     return runExclusive(this.getTasksFilePath(), async () => {
       const data = await this.readTasksFile()
       const index = data.tasks.findIndex((t) => t.id === id)
@@ -150,7 +150,15 @@ export class CronService {
       }
 
       if (options?.expectedRevision !== undefined && options.expectedRevision !== (data.tasks[index].revision ?? 1)) throw ApiError.conflict('Task was changed; reload before updating')
-      this.validateTask({ ...data.tasks[index], ...updates })
+      // A rename may race completion. Only retire the schedule that actually ran.
+      const expected = options?.expectedSchedule
+      const current = data.tasks[index]
+      if (expected && (current.enabled === false || current.createdAt !== expected.createdAt ||
+        current.scheduleAnchorAt !== expected.scheduleAnchorAt || current.cron !== expected.cron ||
+        !!current.recurring !== !!expected.recurring || JSON.stringify(current.schedule) !== JSON.stringify(expected.schedule))) {
+        throw ApiError.conflict('Task schedule changed before completion')
+      }
+      this.validateTask({ ...current, ...updates })
       const onceSchedule = updates.schedule ?? data.tasks[index].schedule
       if ((updates.schedule || updates.enabled === true) && onceSchedule?.kind === 'once' && Date.parse(onceSchedule.runAt) <= Date.now()) throw ApiError.badRequest('One-time task must be scheduled in the future')
       // 不允许修改 id 和 createdAt
@@ -184,18 +192,30 @@ export class CronService {
 
   /** 更新任务的最后执行时间 */
   async updateLastFired(taskId: string, timestamp: string, options?: { expectedRevision?: number }): Promise<void> {
+    await this.recordLastFired(taskId, timestamp, options?.expectedRevision)
+  }
+
+  // Unlike recovery, launches need a positive decision from the task-file mutation queue.
+  admitManualRun(task: CronTask, timestamp: string): Promise<boolean> {
+    return this.recordLastFired(task.id, timestamp, task.revision ?? 1)
+  }
+
+  admitScheduledRun(task: CronTask, timestamp: string): Promise<boolean> {
+    return this.recordLastFired(task.id, timestamp, task.revision ?? 1, task)
+  }
+
+  private recordLastFired(taskId: string, timestamp: string, expectedRevision?: number, scheduled?: CronTask): Promise<boolean> {
     return runExclusive(this.getTasksFilePath(), async () => {
       const data = await this.readTasksFile()
-      const index = data.tasks.findIndex((t) => t.id === taskId)
-      if (index === -1) {
-        return // Task may have been deleted; silently ignore
-      }
-      const task = data.tasks[index]
-      if (options?.expectedRevision !== undefined && options.expectedRevision !== (task.revision ?? 1)) return
+      const task = data.tasks.find(t => t.id === taskId)
+      if (!task || (expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1))) return false
+      // Another scheduler can advance the same revision during asynchronous preparation.
+      if (scheduled && (task.enabled === false || task.lastFiredAt !== scheduled.lastFiredAt)) return false
       // Recovery may race a later occurrence; an older receipt must not rewind it.
-      if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(timestamp)) return
+      if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(timestamp)) return true
       task.lastFiredAt = timestamp
       await this.writeTasksFile(data)
+      return true
     })
   }
 

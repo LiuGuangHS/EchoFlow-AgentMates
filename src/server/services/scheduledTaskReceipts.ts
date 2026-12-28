@@ -14,6 +14,8 @@ export type ScheduledTaskReceipt = {
   claimedAt: string
   ownerPid: number
   state: 'claimed' | 'finished'
+  // Manual claims start unadmitted. Unmarked v1 receipts retain conservative recovery.
+  admitted?: boolean
   run?: TaskRun
   historyWritten?: boolean
 }

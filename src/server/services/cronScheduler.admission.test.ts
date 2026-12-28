@@ -95,7 +95,7 @@ function stubCli(scheduler: CronScheduler, completion = deferred<number>()) {
     }
   }) as any)
   restores.push(() => environment.mockRestore(), () => spawn.mockRestore())
-  return { launched, completion }
+  return { launched, completion, environment }
 }
 
 function observeStandalone(scheduler: CronScheduler) {
@@ -186,10 +186,461 @@ function installSessionHost(blockProcesses = true) {
   return { deliveries, blockSpawn, state }
 }
 
-function runNow(taskId: string) {
-  const url = new URL(`http://localhost/api/scheduled-tasks/${taskId}/run`)
-  return handleScheduledTasksApi(new Request(url, { method: 'POST' }), url, url.pathname.slice(1).split('/'))
+function taskRequest(taskId: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown) {
+  const url = new URL(`http://localhost/api/scheduled-tasks/${taskId}${method === 'POST' ? '/run' : ''}`)
+  const request = new Request(url, { method, body: body === undefined ? undefined : JSON.stringify(body) })
+  return handleScheduledTasksApi(request, url, url.pathname.slice(1).split('/'))
 }
+
+function runNow(taskId: string) {
+  return taskRequest(taskId, 'POST')
+}
+
+test('a phone edit invalidates desktop run and delete confirmations before any delivery', async () => {
+  const cron = new CronService()
+  const task = await cron.createTask({
+    cron: '* * * * *', prompt: 'original', recurring: true,
+    execution: { kind: 'session', targetSessionId: 'fixture-target' },
+  })
+  const { deliveries } = installSessionHost()
+  const original = { expectedRevision: task.revision }
+  try {
+    const edit = await taskRequest(task.id, 'PUT', {
+      ...original, schedule: { kind: 'cron', expression: '30 8 * * *', timeZone: 'UTC' },
+    })
+    expect(edit.status).toBe(200)
+    const { task: edited } = await edit.json() as { task: CronTask }
+    for (const method of ['POST', 'DELETE'] as const) {
+      const response = await taskRequest(task.id, method, original)
+      expect(response.status).toBe(409)
+      expect(await response.json()).toMatchObject({ error: 'CONFLICT' })
+    }
+    expect(deliveries).toHaveLength(0)
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(await cronScheduler.getTaskRuns(task.id)).toHaveLength(0)
+    expect(await cron.getTask(task.id)).toMatchObject({ revision: edited.revision, schedule: edited.schedule })
+    expect((await cron.getTask(task.id))?.lastFiredAt).toBeUndefined()
+
+    expect((await taskRequest(task.id, 'POST', { expectedRevision: edited.revision })).status).toBe(200)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect((await taskRequest(task.id, 'DELETE', { expectedRevision: edited.revision })).status).toBe(200)
+    expect(await cron.getTask(task.id)).toBeUndefined()
+  } finally {
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('an edit after receipt claim blocks admission without completing the edited one-shot', async () => {
+  const cron = new CronService()
+  const task = await cron.createTask({
+    prompt: 'original', enabled: true,
+    schedule: { kind: 'once', runAt: '2099-01-01T12:00:00Z', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId: 'fixture-target' },
+  })
+  const { deliveries } = installSessionHost()
+  const receipts = await import('./scheduledTaskReceipts.js')
+  const claim = receipts.claimScheduledTaskReceipt
+  const edit = spyOn(receipts, 'claimScheduledTaskReceipt').mockImplementationOnce(async (receipt, directory) => {
+    const claimed = await claim(receipt, directory)
+    await cron.updateTask(task.id, { prompt: 'changed before delivery' })
+    return claimed
+  })
+  restores.push(() => edit.mockRestore())
+  try {
+    const response = await taskRequest(task.id, 'POST', { expectedRevision: task.revision })
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ error: 'CONFLICT' })
+    expect(deliveries).toHaveLength(0)
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: true }])
+    expect(await cronScheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+    const current = await cron.getTask(task.id)
+    expect(current).toMatchObject({ enabled: true, revision: 2, scheduleState: 'active' })
+    expect(current?.lastFiredAt).toBeUndefined()
+  } finally {
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('manual actions accept the phone request shapes and reject malformed revision guards', async () => {
+  const cron = new CronService()
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture only', recurring: true, folderPath: root })
+  const cli = stubCli(cronScheduler)
+  try {
+    for (const body of [null, { expectedRevision: '1' }, { expectedRevision: 0 }, { expectedRevision: 1.5 }, { revision: 1 }]) {
+      for (const method of ['POST', 'DELETE'] as const) {
+        expect((await taskRequest(task.id, method, body)).status).toBe(400)
+      }
+    }
+    expect(cli.launched).toHaveLength(0)
+    expect((await taskRequest(task.id, 'POST', {})).status).toBe(200)
+    expect(cli.launched).toEqual([root])
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    expect((await taskRequest(task.id, 'DELETE')).status).toBe(200)
+    expect(await cron.getTask(task.id)).toBeUndefined()
+  } finally {
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    cronScheduler.stop()
+  }
+})
+
+test('a manual CLI run cannot launch or consume a one-shot changed during environment preparation', async () => {
+  const cron = new CronService()
+  const task = await cron.createTask({
+    cron: '* * * * *', prompt: 'old', enabled: true, recurring: false, folderPath: root,
+  })
+  const cli = stubCli(cronScheduler)
+  cli.environment.mockImplementationOnce(async () => {
+    await cron.updateTask(task.id, { prompt: 'new' })
+    return { HOME: root }
+  })
+  try {
+    const refused = await taskRequest(task.id, 'POST', { expectedRevision: task.revision })
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'CONFLICT' })
+    expect(cli.launched).toHaveLength(0)
+    const current = await cron.getTask(task.id)
+    expect(current).toMatchObject({ prompt: 'new', enabled: true, revision: 2 })
+    expect(current?.lastFiredAt).toBeUndefined()
+    expect((await cronScheduler.getTaskRuns(task.id)).some(run => run.status === 'running')).toBe(false)
+  } finally {
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    cronScheduler.stop()
+  }
+})
+
+test('an explicit manual CLI run can execute a paused task without resuming its schedule', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture only', recurring: true, folderPath: root, enabled: false })
+  const cli = stubCli(scheduler)
+  cli.completion.resolve(0)
+  const result = await scheduler.executeTask(task, { createSession: true })
+  expect(result.status).toBe('completed')
+  expect(cli.launched).toHaveLength(1)
+  expect(await cron.getTask(task.id)).toMatchObject({ enabled: false, lastFiredAt: result.startedAt })
+})
+
+test.each(['manual', 'automatic'])('%s standalone completion retires a renamed one-shot exactly once', async mode => {
+  const cron = new CronService()
+  const task = await cron.createTask({
+    cron: '* * * * *', prompt: 'fixture only', folderPath: root, enabled: true, recurring: false,
+  })
+  const cli = stubCli(cronScheduler)
+  const now = new Date()
+  try {
+    if (mode === 'manual') expect((await runNow(task.id)).status).toBe(200)
+    else await cronScheduler.tick(now)
+    await until(() => cli.launched.length === 1)
+    await cron.updateTask(task.id, { name: 'renamed' })
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    await cronScheduler.tick(new Date(now.getTime() + 60_000))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(1)
+    expect(await cron.getTask(task.id)).toMatchObject({ name: 'renamed', enabled: false })
+  } finally {
+    cli.completion.resolve(0)
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test.each(['cron', 'recurring', 'resume', 'once'])('standalone completion preserves a new %s schedule', async change => {
+  const cron = new CronService()
+  const task = await cron.createTask({
+    cron: '* * * * *', prompt: 'fixture only', folderPath: root, enabled: true, recurring: false,
+  })
+  const cli = stubCli(cronScheduler)
+  try {
+    await cronScheduler.tick()
+    await until(() => cli.launched.length === 1)
+    if (change === 'cron') await cron.updateTask(task.id, { cron: '30 8 * * *' })
+    if (change === 'recurring') await cron.updateTask(task.id, { recurring: true })
+    if (change === 'once') await cron.updateTask(task.id, {
+      schedule: { kind: 'once', runAt: '2099-01-01T08:00:00Z', timeZone: 'UTC' },
+    })
+    if (change === 'resume') {
+      await cron.updateTask(task.id, { enabled: false })
+      await cron.updateTask(task.id, { enabled: true })
+    }
+    const edited = await cron.getTask(task.id)
+    cli.completion.resolve(0)
+    await migrationMaintenance.drain()
+    expect(await cron.getTask(task.id)).toEqual(edited)
+  } finally {
+    cli.completion.resolve(0)
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('a delayed automatic CLI cannot repeat an occurrence another scheduler has already started', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const other = new CronScheduler(new CronService())
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture only', recurring: true, folderPath: root })
+  const cli = stubCli(scheduler)
+  const environment = spyOn(other as any, 'buildTaskChildEnv').mockResolvedValue({ HOME: root })
+  restores.push(() => environment.mockRestore())
+  const gate = deferred()
+  let preparing = false
+  cli.environment.mockImplementationOnce(async () => {
+    preparing = true
+    await gate.promise
+    return { HOME: root }
+  })
+  cli.completion.resolve(0)
+  try {
+    const now = new Date()
+    await scheduler.tick(now)
+    await until(() => preparing)
+    await other.tick(now)
+    await until(() => !other.hasActiveWork())
+    gate.resolve()
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(1)
+    const fired = (await cron.getTask(task.id))!.lastFiredAt!
+    await scheduler.tick(new Date(Date.parse(fired) + 60_000))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(2)
+  } finally {
+    gate.resolve()
+    scheduler.stop()
+    other.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test.each(['edit', 'pause', 'delete'])('an automatic CLI cannot start after a concurrent %s during preparation', async change => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({
+    cron: '* * * * *', prompt: 'original', folderPath: root, enabled: true, recurring: false,
+  })
+  const cli = stubCli(scheduler)
+  cli.environment.mockImplementationOnce(async () => {
+    if (change === 'delete') await cron.deleteTask(task.id)
+    else if (change === 'pause') await cron.updateTask(task.id, { enabled: false })
+    else await cron.updateTask(task.id, { prompt: 'edited', recurring: true })
+    return { HOME: root }
+  })
+  try {
+    cli.completion.resolve(0)
+    const now = new Date()
+    await scheduler.tick(now)
+    await migrationMaintenance.drain()
+    expect(cli.launched).toHaveLength(0)
+    expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+    const current = await cron.getTask(task.id)
+    expect(current?.lastFiredAt).toBeUndefined()
+    if (change === 'delete') expect(current).toBeUndefined()
+    else expect(current).toMatchObject({ enabled: change !== 'pause', revision: 2 })
+    if (change === 'edit') {
+      await scheduler.tick(new Date(now.getTime() + 60_000))
+      await migrationMaintenance.drain()
+      expect(cli.launched).toHaveLength(1)
+      expect(await scheduler.getTaskRuns(task.id)).toContainEqual(expect.objectContaining({ prompt: 'edited', status: 'completed' }))
+    }
+  } finally {
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+async function sessionOneShot(cron: CronService) {
+  const task = await cron.createTask({
+    prompt: 'fixture only', enabled: true,
+    schedule: { kind: 'once', runAt: '2099-01-01T12:00:00Z', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId: 'fixture-target' },
+    notification: { enabled: true, channels: ['desktop'] },
+  })
+  const { deliveries } = installSessionHost()
+  const notifications = await import('./notificationService.js')
+  const notify = spyOn(notifications, 'sendTaskNotification').mockResolvedValue(undefined)
+  restores.push(() => notify.mockRestore())
+  return { task, deliveries, notify, due: new Date('2099-01-01T12:00:01Z') }
+}
+
+async function recoverTwice(scheduler: CronScheduler) {
+  const recovery = scheduler as unknown as { recoverSessionTaskReceipts(): Promise<void> }
+  await recovery.recoverSessionTaskReceipts()
+  await recovery.recoverSessionTaskReceipts()
+}
+
+async function failNextTaskWrite(interrupt?: string) {
+  const fs = await import('node:fs/promises')
+  const rename = fs.rename
+  let rejected = false
+  let interrupted = false
+  const write = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    const target = String(to)
+    if (!rejected && target.endsWith('scheduled_tasks.json')) {
+      rejected = true
+      throw Object.assign(new Error('fixture: task write failed'), { code: 'EIO' })
+    }
+    if (rejected && !interrupted && (
+      (interrupt === 'history' && target.endsWith('scheduled_tasks_log.json')) ||
+      (interrupt === 'receipt' && target.includes('scheduled_task_receipts'))
+    )) {
+      interrupted = true
+      throw new Error(`fixture: interrupted ${interrupt}`)
+    }
+    return rename(from, to)
+  })
+  restores.push(() => write.mockRestore())
+  return () => rejected
+}
+
+test('a standalone completion write failure preserves the actual CLI result', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture only', recurring: false, folderPath: root })
+  const cli = stubCli(scheduler)
+  const fail = spyOn(cron, 'updateTask').mockRejectedValueOnce(new Error('fixture: completion write failed'))
+  restores.push(() => fail.mockRestore())
+  cli.completion.resolve(0)
+  expect((await scheduler.executeTask(task)).status).toBe('completed')
+  expect(fail).toHaveBeenCalledTimes(1)
+  expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'completed', exitCode: 0 }])
+  expect(cli.launched).toHaveLength(1)
+})
+
+test('an edit after an automatic claim leaves the new revision due without a stale notification', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const { task, deliveries, notify, due } = await sessionOneShot(cron)
+  const receipts = await import('./scheduledTaskReceipts.js')
+  const claim = receipts.claimScheduledTaskReceipt
+  const edit = spyOn(receipts, 'claimScheduledTaskReceipt').mockImplementationOnce(async (receipt, directory) => {
+    const claimed = await claim(receipt, directory)
+    await cron.updateTask(task.id, { prompt: 'edited' })
+    return claimed
+  })
+  restores.push(() => edit.mockRestore())
+  try {
+    await scheduler.tick(due)
+    await migrationMaintenance.drain()
+    expect(deliveries).toHaveLength(0)
+    expect(notify).not.toHaveBeenCalled()
+    expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+    const edited = await cron.getTask(task.id)
+    expect(edited).toMatchObject({ prompt: 'edited', revision: 2, enabled: true })
+    expect(edited?.lastFiredAt).toBeUndefined()
+    await scheduler.tick(due)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+    expect(notify).toHaveBeenCalledTimes(1)
+  } finally {
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test.each(['admission', 'completion'])('an automatic %s write failure leaves the claimed occurrence recoverable', async stage => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const restarted = new CronScheduler(cron)
+  const { task, deliveries, notify, due } = await sessionOneShot(cron)
+  try {
+    if (stage === 'completion') {
+      await scheduler.tick(due)
+      await until(() => deliveries.length === 1)
+    }
+    const rejected = await failNextTaskWrite()
+    if (stage === 'admission') await scheduler.tick(due)
+    else deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect(rejected()).toBe(true)
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: false }])
+    const count = stage === 'completion' ? 1 : 0
+    expect(deliveries).toHaveLength(count)
+    expect(notify).toHaveBeenCalledTimes(count)
+    await recoverTwice(restarted)
+    await restarted.tick(due)
+    await migrationMaintenance.drain()
+    expect(deliveries).toHaveLength(count)
+    expect(notify).toHaveBeenCalledTimes(count)
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+    expect(await restarted.getTaskRuns(task.id)).toMatchObject([{ status: stage === 'completion' ? 'completed' : 'failed' }])
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: true }])
+  } finally {
+    scheduler.stop()
+    restarted.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test.each(['none', 'history', 'receipt'])('a failed manual admission write preserves the scheduled run through recovery (interruption=%s)', async interrupt => {
+  const cron = new CronService()
+  const { task, deliveries, notify, due } = await sessionOneShot(cron)
+  const receipts = await import('./scheduledTaskReceipts.js')
+  const owner = spyOn(receipts, 'isReceiptOwnerAlive').mockReturnValue(false)
+  restores.push(() => owner.mockRestore())
+  const rejected = await failNextTaskWrite(interrupt)
+  const restarted = new CronScheduler(cron)
+  try {
+    if (interrupt === 'none') expect((await runNow(task.id)).status).toBe(503)
+    else await expect(cronScheduler.startManualTask(task)).rejects.toThrow(`interrupted ${interrupt}`)
+    expect(rejected()).toBe(true)
+    const receipt = interrupt === 'receipt' ? { state: 'claimed' } : { state: 'finished', historyWritten: interrupt === 'none' }
+    expect(await readScheduledTaskReceipts()).toMatchObject([receipt])
+    await recoverTwice(restarted)
+    expect(deliveries).toHaveLength(0)
+    expect(notify).not.toHaveBeenCalled()
+    expect(await cron.getTask(task.id)).toEqual(task)
+    expect(await restarted.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: true }])
+
+    await restarted.tick(due)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+    expect(notify).toHaveBeenCalledTimes(1)
+  } finally {
+    cronScheduler.stop()
+    restarted.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('an admitted manual run interrupted before its first completion receipt is not replayed', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const restarted = new CronScheduler(cron)
+  const { task, deliveries, due } = await sessionOneShot(cron)
+  const receipts = await import('./scheduledTaskReceipts.js')
+  const owner = spyOn(receipts, 'isReceiptOwnerAlive').mockReturnValue(false)
+  const finish = spyOn(receipts, 'finishScheduledTaskReceipt').mockRejectedValueOnce(new Error('fixture: receipt lost'))
+  restores.push(() => finish.mockRestore(), () => owner.mockRestore())
+  try {
+    await scheduler.startManualTask(task)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'claimed' }])
+    expect((await cron.getTask(task.id))?.lastFiredAt).toBeDefined()
+    await recoverTwice(restarted)
+    await restarted.tick(due)
+    await migrationMaintenance.drain()
+    expect(deliveries).toHaveLength(1)
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+    expect(await restarted.getTaskRuns(task.id)).toMatchObject([{ status: 'failed', error: expect.stringContaining('replay was suppressed') }])
+  } finally {
+    scheduler.stop()
+    restarted.stop()
+    await migrationMaintenance.drain()
+  }
+})
 
 test('manual runs report busy admission and accept one retry before the model finishes', async () => {
   const cron = new CronService()
