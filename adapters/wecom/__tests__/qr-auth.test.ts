@@ -91,6 +91,18 @@ describe('startWecomQrLogin', () => {
 
     await expect(startWecomQrLogin({ fetchImpl: impl })).rejects.toThrow(/invalid data/i)
   })
+
+  it('releases an HTTP error body and allows a fresh QR request under the same key', async () => {
+    let released = 0
+    const body = new ReadableStream({ cancel() { released++ } })
+    const { impl, calls } = fakeFetch([Promise.resolve(new Response(body, { status: 503 })), GENERATED])
+    const start = () => startWecomQrLogin({ sessionKey: 'retry-start', fetchImpl: impl })
+
+    await expect(start()).rejects.toThrow('Enterprise WeChat QR service returned HTTP 503')
+    expect(released).toBe(1)
+    expect((await start()).verificationUrl).toBe(GENERATED.data.auth_url)
+    expect(calls.map(call => call.url.pathname)).toEqual(['/ai/qc/generate', '/ai/qc/generate'])
+  })
 })
 
 describe('pollWecomQrLogin', () => {
@@ -110,6 +122,28 @@ describe('pollWecomQrLogin', () => {
       botId: 'bot-1',
       secret: 'secret-1',
     })
+  })
+
+  it('keeps the same scan available after an invalid poll body and saves only the successful retry', async () => {
+    const sessionKey = 'retry-poll'
+    const { impl, calls } = fakeFetch([
+      GENERATED,
+      Promise.resolve(new Response('not JSON')),
+      { data: { status: 'success', bot_info: { botid: 'retry-bot', secret: 'fixture' } } },
+    ])
+    const saved: string[] = []
+    const poll = () => pollWecomQrLogin({
+      sessionKey, fetchImpl: impl, onSuccess: async result => { saved.push(result.botId) },
+    })
+    await startWecomQrLogin({ sessionKey, fetchImpl: impl })
+    await expect(poll()).rejects.toThrow('Enterprise WeChat QR service returned a non-JSON response')
+    expect(saved).toEqual([])
+    expect(await poll()).toEqual({ connected: true, botId: 'retry-bot', secret: 'fixture' })
+    expect(await poll()).toEqual({
+      connected: false, status: 'not_started', message: '当前没有进行中的企业微信绑定，请重新生成二维码。',
+    })
+    expect(saved).toEqual(['retry-bot'])
+    expect(calls.slice(1).map(call => call.url.searchParams.get('scode'))).toEqual(['scode-1', 'scode-1'])
   })
 
   it('retires a pending start on cancel and leaves the replacement available', async () => {

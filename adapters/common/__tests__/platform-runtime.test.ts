@@ -2,9 +2,11 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { QQBot, type QQBotEventMap } from '@tencent-connect/qqbot-nodejs'
+import { MediaFileType, QQBot, type QQBotEventMap } from '@tencent-connect/qqbot-nodejs'
 import { WSClient } from '@wecom/aibot-node-sdk'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import * as storage from '../../../src/services/storageStartup.js'
+import { observeChannel } from '../channel-state.js'
 import { WsBridge, type ServerMessage } from '../ws-bridge.js'
 import { AdapterHttpClient } from '../http-client.js'
 import { enqueue } from '../chat-queue.js'
@@ -97,6 +99,18 @@ async function waitForSocketEvent(ready: () => boolean, event: string) {
   }
 }
 
+async function blockFirstStartup(platform: 'qq' | 'wecom' | 'slack') {
+  const blocked = new Error('Storage migration pending')
+  const initialize = spyOn(storage, 'initializeProcessStorage')
+    .mockResolvedValue(undefined)
+    .mockRejectedValueOnce(blocked)
+  spies.push(initialize)
+
+  // A failed launch must not contact the gateway, even with valid credentials.
+  await expect(import(`../../${platform}/index.ts?blocked`)).rejects.toBe(blocked)
+  return initialize
+}
+
 async function checkPairing(send: (text: string) => Promise<unknown>) {
   await writeFile(join(root, 'adapters.json'), JSON.stringify({
     pairing: { code: 'ABC234', expiresAt: Date.now() + 60_000 },
@@ -126,7 +140,10 @@ test('QQ answers commands and rejected prompts using their message targets and s
   const send = spyOn(QQBot.prototype, 'sendText').mockResolvedValue({ id: 'reply', timestamp: 0 })
   spies.push(start, stop, on, send)
 
-  await import('../../qq/runtime.js')
+  const initialize = await blockFirstStartup('qq')
+  expect(start).not.toHaveBeenCalled()
+  await import('../../qq/index.js')
+  expect(initialize).toHaveBeenCalledTimes(2)
   expect(start).toHaveBeenCalledTimes(1)
   const handler = on.mock.calls.find(([event]) => event === 'message')?.[1] as QQBotEventMap['message'] | undefined
   expect(handler).toBeDefined()
@@ -175,6 +192,22 @@ test('QQ answers commands and rejected prompts using their message targets and s
     [{ ...target, msgId: 'B' }, 'tail B'],
   ])
 
+  const media = spyOn(QQBot.prototype, 'sendMedia').mockResolvedValue({
+    upload: { file_uuid: 'photo', file_info: 'fixture', ttl: 60 }, message: undefined,
+  })
+  spies.push(media)
+  await serverMessage({ type: 'input_committed', messageUuid: 'photo-turn', replyAnchor: 'photo-request' })
+  await serverMessage({ type: 'input_turn_start', messageUuids: ['photo-turn'] })
+  const image = '![preview](data:image/png;base64,aW1hZ2U=)'
+  await serverMessage({ type: 'content_delta', text: '![unsupported](data:image/svg+xml;base64,PHN2Zy8+)' })
+  await serverMessage({ type: 'content_delta', text: image + image })
+  await serverMessage({ type: 'message_complete' })
+  await waitForSocketEvent(() => media.mock.calls.length > 0, 'QQ image upload')
+  expect(media.mock.calls).toEqual([[{
+    target: { scope: 'c2c', targetId: user, msgId: 'photo-request' },
+    fileType: MediaFileType.IMAGE, buffer: Buffer.from('image'), content: 'preview',
+  }]])
+
   // Exercise the SDK throttle, including its deferred second update.
   openStream.mockRestore()
   const prefix = 'a'.repeat(200)
@@ -205,6 +238,7 @@ test('QQ answers commands and rejected prompts using their message targets and s
   })
 
   await lifecycle.quiesce()
+  expect(media).toHaveBeenCalledTimes(1)
   expect(stop).toHaveBeenCalledTimes(1)
 })
 
@@ -254,8 +288,22 @@ test('WeCom answers a private help command and disconnects its client', async ()
   const send = spyOn(WSClient.prototype, 'sendMessage').mockResolvedValue({ headers: { req_id: 'reply' } })
   spies.push(connect, disconnect, send)
 
-  await import('../../wecom/runtime.js')
-  expect(connect).toHaveBeenCalledTimes(1)
+  const states: string[] = []
+  const release = observeChannel(status => states.push(status.state))
+  try {
+    const initialize = await blockFirstStartup('wecom')
+    expect(connect).not.toHaveBeenCalled()
+    await import('../../wecom/index.js')
+    expect(initialize).toHaveBeenCalledTimes(2)
+    expect(connect).toHaveBeenCalledTimes(1)
+    expect(states).toEqual([])
+    client!.emit('authenticated')
+    client!.emit('disconnected', 'connection lost')
+    client!.emit('authenticated')
+    expect(states).toEqual(['online', 'reconnecting', 'online'])
+  } finally {
+    release()
+  }
   client!.emit('message', {
     headers: { req_id: 'inbound' },
     body: { aibotid: 'fixture-wecom', chattype: 'single', from: { userid: user }, msgid: 'inbound', msgtype: 'text', create_time: 1 },
@@ -331,7 +379,10 @@ test('Slack authenticates before Socket Mode, answers in the incoming thread and
   })
   spies.push(open)
 
-  await import('../../slack/runtime.js')
+  const initialize = await blockFirstStartup('slack')
+  expect(slackRequests).toEqual([])
+  await import('../../slack/index.js')
+  expect(initialize).toHaveBeenCalledTimes(2)
   try {
     await waitForSocketEvent(() => acknowledge?.envelope_id === '2.0', 'both Slack acknowledgments')
   } finally { firstLookup.resolve() }

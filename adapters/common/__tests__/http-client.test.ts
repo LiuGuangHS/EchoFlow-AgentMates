@@ -244,6 +244,10 @@ describe('AdapterHttpClient', () => {
       await expect(client.matchProjectWithScope(path.join(rootDir, 'missing'))).resolves.toEqual({
         issue: 'path_not_found',
       })
+      await expect(client.matchProjectWithScope(path.join(rootDir, 'missing', 'child', 'project')))
+        .resolves.toEqual({ issue: 'path_not_found' })
+      await expect(client.matchProjectWithScope(path.join(aliasPath, 'missing', 'child', 'project')))
+        .resolves.toEqual({ issue: 'outside' })
       await expect(client.matchProjectWithScope(filePath)).resolves.toEqual({
         issue: 'not_directory',
       })
