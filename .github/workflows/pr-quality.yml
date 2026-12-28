@@ -217,15 +217,18 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
+      - &bun-version
+        name: Record Bun version
         id: bun-cache-version
         run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
+      - &cache-bun
+        name: Cache Bun downloads
         uses: actions/cache@v5
         with:
           path: ~/.bun/install/cache
           key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
+      - &install-root
+        name: Install root dependencies
         run: bun install --frozen-lockfile
       - name: Install desktop dependencies
         working-directory: desktop
@@ -262,16 +265,9 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Install mobile dependencies
         working-directory: mobile
         run: bun install --frozen-lockfile
@@ -299,19 +295,9 @@ jobs:
       - &install-rg
         name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
-      - &bun-version
-        name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - &cache-bun
-        name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - &install-root
-        name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
@@ -386,16 +372,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Run offline provider contracts
         run: bun run check:provider-contract
 
@@ -411,16 +390,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
@@ -439,16 +411,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Run deterministic agent flow
         run: bun run check:agent-flow
       - name: Upload agent flow artifacts
@@ -472,16 +437,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Run the agent loop against a mock LLM and recorded traffic
         run: bun run check:agent-e2e
       - name: Upload agent e2e artifacts
@@ -504,16 +462,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Install adapter dependencies
         working-directory: adapters
         run: bun install --frozen-lockfile
@@ -539,16 +490,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
@@ -611,16 +555,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
@@ -667,16 +604,9 @@ jobs:
           bun-version-file: package.json
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
-      - name: Record Bun version
-        id: bun-cache-version
-        run: printf 'version=%s\n' "$(bun --version)" >> "$GITHUB_OUTPUT"
-      - name: Cache Bun downloads
-        uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun-cache-version.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/bun.lock', '**/bun.lockb') }}
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - *bun-version
+      - *cache-bun
+      - *install-root
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile

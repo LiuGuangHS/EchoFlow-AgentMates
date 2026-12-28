@@ -1,6 +1,12 @@
-import { expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { evaluateChangePolicy } from './change-policy'
+import { expect, spyOn, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import * as quarantine from '../quality-gate/quarantine'
+import { buildChangePlan, evaluateChangePolicy } from './change-policy'
+import { parseGitPaths } from './changed-files'
+import { contractSuites, runContractTests } from './contract-tests'
+import { localCheckCommands } from './local-checks'
 
 // The scope job also runs the base revision of this file against the candidate.
 // Assert only the protections that have previously disappeared during integration.
@@ -28,6 +34,66 @@ test.each([
   expect(evaluateChangePolicy([file]).checks).toMatchObject(minimum)
 })
 
+// Imports from the two runners can mask a lost direct route for their shared executor.
+const direct = { dependencyGraph: false, verifyTestFiles: true }
+
+test.each([
+  [
+    'scripts/pr/contract-tests.ts',
+    { policy: 'path', providerContract: 'path', chatContract: 'path' },
+    ['policy', 'provider-contract', 'chat-contract'],
+  ],
+  ['scripts/pr/run-provider-contract-tests.ts', { policy: 'path', providerContract: 'path' }, ['policy', 'provider-contract']],
+  ['scripts/pr/run-chat-contract-tests.ts', { policy: 'path', chatContract: 'path' }, ['policy', 'chat-contract']],
+  ['mobile/src/core/sessionTransport.test.ts', { mobile: 'path', chatContract: 'path' }, ['mobile', 'chat-contract']],
+] as const)('routes %s alone to the required commands', (file, reasons, commands) => {
+  const { result, selectedBy } = buildChangePlan([file], [], direct)
+  expect(selectedBy).toMatchObject(reasons)
+  const argv = localCheckCommands(result.checks)
+  for (const name of commands) expect(argv).toContainEqual(['bun', 'run', `check:${name}`])
+})
+
+test('a documentation-only change runs just the docs command', () => {
+  const { result, selectedBy } = buildChangePlan(['docs/desktop/sessions.md'], [], direct)
+  expect(selectedBy).toEqual({ docs: 'path' })
+  expect(localCheckCommands(result.checks)).toEqual([['bun', 'run', 'check:docs']])
+})
+
+test.each([
+  [
+    'provider',
+    'src/server/__tests__/echoflowsihub-app-oauth.test.ts',
+    'echoflowsihub app OAuth > switch retires the previous SiHub route without replay',
+  ],
+  [
+    'chat',
+    'scripts/pr/approval-handoff.test.ts',
+    'desktop consumes live and cold AskUserQuestion approvals after a phone write (after receipt)',
+  ],
+] as const)('requires the selected %s contract to pass its named JUnit case in %s', async (lane, file, required) => {
+  const { result, selectedBy } = buildChangePlan([file], [], direct)
+  expect(selectedBy[`${lane}Contract`]).toBe('path')
+  expect(localCheckCommands(result.checks)).toContainEqual(['bun', 'run', `check:${lane}-contract`])
+  const names = contractSuites[lane][file]
+  expect(names).toContain(required)
+
+  // Exercise the real reporter without installing the product or running its suites.
+  const root = mkdtempSync(join(tmpdir(), 'selection-contract-'))
+  try {
+    const path = join(root, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, `
+      import { test } from 'bun:test'
+      for (const name of ${JSON.stringify(names)}) {
+        test.skipIf(name === ${JSON.stringify(required)})(name, () => {})
+      }
+    `)
+    await expect(runContractTests(root, [file], 'bun')).rejects.toThrow(`${file}: ${required}`)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('requires a regression from the affected adapter', () => {
   const plan = evaluateChangePolicy(['adapters/telegram/index.ts', 'adapters/wechat/index.test.ts'])
   expect(plan.requiredApprovalLabels).toContain('allow-missing-tests')
@@ -39,6 +105,7 @@ test('keeps regression suites in the policy command', () => {
   for (const file of [
     './scripts/pr/change-policy.test.ts',
     './scripts/pr/selection-regressions.test.ts',
+    './scripts/pr/quality-contract.test.ts',
     './scripts/pr/windows-installer-upgrade.test.ts',
     './scripts/standalone-deploy-policy.test.ts',
     './scripts/quality-gate/package-smoke/upgrade.test.ts',
@@ -59,6 +126,37 @@ test('server helpers cannot replace a discovered regression', () => {
   expect(approvals(regression)).toEqual([])
 })
 
+test('a deleted test still routes its old lane and a cross-area rename also routes the destination', () => {
+  const removed = 'src/server/__tests__/provider-retired.test.ts'
+  const moved = 'desktop/src/stores/chatStore.test.ts'
+  // --no-renames --name-only -z reports both sides, but only the destination can run.
+  const files = parseGitPaths(new TextEncoder().encode(`${removed}\0${moved}\0`))
+  const deletion = buildChangePlan([removed], [], direct)
+  expect(deletion.selectedBy).toMatchObject({ server: 'path', providerContract: 'path' })
+  const rename = buildChangePlan(files, [], direct)
+  expect(rename.selectedBy).toMatchObject({ server: 'path', providerContract: 'path', desktop: 'path', chatContract: 'path' })
+  const destination = buildChangePlan(['desktop/src/stores/chatStore.ts', ...files], [], direct)
+  expect(destination.result.requiredApprovalLabels).toEqual([])
+  for (const paths of [[removed], files]) {
+    const { result } = buildChangePlan(['src/server/services/sessionService.ts', ...paths], [], direct)
+    expect(result.requiredApprovalLabels).toEqual(['allow-missing-tests'])
+  }
+})
+
+test('a quarantined root test still selects its contract but cannot satisfy the runtime regression requirement', () => {
+  const regression = 'src/shared/modelReasoning.test.ts'
+  const files = ['src/shared/modelReasoning.ts', regression]
+  expect(buildChangePlan(files, [], direct).result.requiredApprovalLabels).toEqual([])
+  const excluded = spyOn(quarantine, 'quarantinedPathSet').mockReturnValue(new Set([regression]))
+  try {
+    const { selectedBy } = buildChangePlan([regression], [], direct)
+    expect(selectedBy).toMatchObject({ server: 'path', providerContract: 'path' })
+    expect(buildChangePlan(files, [], direct).result.requiredApprovalLabels).toEqual(['allow-missing-tests'])
+  } finally {
+    excluded.mockRestore()
+  }
+})
+
 const tabStore = 'desktop/src/stores/tabStore.ts'
 const tabRegression = 'desktop/src/stores/tabStore.test.ts'
 
@@ -69,8 +167,7 @@ test.each([
   { files: ['desktop/src/lib/tabBehavior.ts', 'desktop/src/lib/tabBehavior.test.ts'], reason: 'path' },
   { files: ['desktop/src/lib/legacyPreferenceMigration.ts', 'desktop/src/lib/legacyPreferenceMigration.test.ts'], reason: 'path' },
   { files: ['desktop/src/theme/globals.css'], reason: undefined },
-])('preserves direct persistence selection for %j', async ({ files, reason }) => {
-  const { buildChangePlan } = await import('./change-policy')
+])('preserves direct persistence selection for %j', ({ files, reason }) => {
   const plan = buildChangePlan([...files], [], { dependencyGraph: true, verifyTestFiles: true })
   expect(plan.dependency.degraded).toBe(false)
   expect(plan.selectedBy.persistence).toBe(reason)

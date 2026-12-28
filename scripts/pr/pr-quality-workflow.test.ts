@@ -35,6 +35,14 @@ function workflowJobs(workflow: string) {
 const technicalGate = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))['pr-quality-technical']
 const technicalStep = technicalGate.steps!.find(step => step.run?.includes('require_selected'))!
 
+function gateJobReferences(job: WorkflowJob) {
+  // Job and step conditions can omit the ${{ ... }} delimiters.
+  const expressions = JSON.stringify(job).match(/\$\{\{.*?\}\}/g) ?? []
+  const inputs = [job.if, ...job.steps!.map(step => step.if), ...expressions].join('\n')
+  return [...inputs.matchAll(/\bneeds\s*(?:\.\s*|\[\s*')([\w-]+)/gi)]
+    .map(match => match[1]!.toLowerCase())
+}
+
 function runTechnicalGate(flags: Record<string, string>, results: Record<string, string> = {}) {
   const outcomes: Record<string, string> = { 'scope-plan': 'success', 'policy-enforcement': 'success', ...results }
   const render = (value: string) => value.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_, expression: string) => {
@@ -669,16 +677,20 @@ describe('PR quality workflow', () => {
   })
 
   test('keeps advisory coverage off the required gate so the gate never waits for it', () => {
-    // The coverage lane takes ~25 minutes and never decides a merge. While the gate
-    // listed it in `needs`, every PR waited for it before turning green.
     const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
-    const gate = jobs['pr-quality-technical']!
-    const gateScript = gate.steps!.map(step => step.run ?? '').join('\n')
-
-    expect(gate.needs).not.toContain('coverage-checks')
-    expect(jobs['pr-quality-gate'].needs).not.toContain('coverage-checks')
-    expect(gateScript).not.toContain('coverage')
-    expect(JSON.stringify(gate.steps)).not.toContain('needs.coverage-checks')
+    for (const id of ['pr-quality-technical', 'pr-quality-gate']) {
+      expect(jobs[id].needs, id).not.toContain('coverage-checks')
+      expect(gateJobReferences(jobs[id]), id).not.toContain('coverage-checks')
+    }
+    for (const outcome of ['', 'success', 'failure', 'cancelled', 'skipped']) {
+      for (const policy of ['success', 'failure']) {
+        const result = runTechnicalGate({ coverage_checks: 'true' }, {
+          'coverage-checks': outcome,
+          'policy-enforcement': policy,
+        })
+        expect(result.status, result.stdout + result.stderr).toBe(policy === 'success' ? 0 : 1)
+      }
+    }
     // Still selected and still reported on the PR as its own check.
     expect(jobs['coverage-checks']!.needs).toBe('scope-plan')
     expect(jobs['coverage-checks']!.if).toContain("(!github.event.label || (github.event.action == 'labeled' && github.event.label.name == 'run-coverage'))")
@@ -801,9 +813,12 @@ describe('PR quality workflow', () => {
     let revoke = false
     let title = 'Code PR 35 @ merge'
     let results: Array<string | null> = ['success']
+    let coverage: string | null | undefined
     const paginate = Object.assign(async () => {
       if (revoke) labels = []
-      return [{ name: 'pr-quality-technical', conclusion: results.length > 1 ? results.shift() : results[0] }]
+      const checks = [{ name: 'pr-quality-technical', conclusion: results.length > 1 ? results.shift() : results[0] }]
+      if (coverage !== undefined) checks.unshift({ name: 'coverage-checks', conclusion: coverage })
+      return checks
     }, { async *iterator(_endpoint: unknown, query: { head_sha: string, workflow_id: string }) {
       expect(query.head_sha).toBe(pr.head.sha)
       expect(query.workflow_id).toBe('pr-quality.yml')
@@ -815,9 +830,18 @@ describe('PR quality workflow', () => {
     } }
     function run(label?: typeof approval, technical = 'skipped', pullRequest: typeof pr | null = pr) {
       const env = { SCOPE: 'success', TECHNICAL: technical, REQUIRED_LABELS: JSON.stringify([approval.name]) }
-      return execute(github, { sha: 'merge', payload: { pull_request: pullRequest, label } }, { env }, (next: () => void) => next())
+      let remainingWaits = results.length - 1
+      const retry = (next: () => void) => {
+        if (!remainingWaits) throw new Error('Unexpected wait after the technical verdict')
+        remainingWaits--
+        next()
+      }
+      return execute(github, { sha: 'merge', payload: { pull_request: pullRequest, label } }, { env }, retry)
     }
-    await run(approval)
+    for (const outcome of [undefined, null, 'failure', 'cancelled', 'skipped', 'success']) {
+      coverage = outcome
+      await run(approval)
+    }
     await run(undefined, 'success')
     for (const result of ['failure', 'skipped', 'cancelled', '']) {
       await expect(run(undefined, result)).rejects.toThrow('Technical checks failed')
@@ -887,10 +911,7 @@ describe('PR quality workflow', () => {
   })
 
   test('declares every quality job referenced by the stable gate as a dependency', () => {
-    const gateInputs = [technicalStep.run, ...Object.values(technicalStep.env ?? {})].join('\n')
-    const referencedJobs = [...gateInputs.matchAll(/needs\.([a-z0-9-]+)\.(?:result|outputs\.)/g)]
-      .map(match => match[1])
-      .filter((job): job is string => Boolean(job))
+    const referencedJobs = gateJobReferences(technicalGate)
     const dependencies = Array.isArray(technicalGate.needs) ? technicalGate.needs : [technicalGate.needs]
 
     expect(referencedJobs.length).toBeGreaterThan(0)
