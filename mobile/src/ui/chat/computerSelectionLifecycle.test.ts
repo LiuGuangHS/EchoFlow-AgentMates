@@ -64,8 +64,8 @@ function runChat(scenario: string, platform = 'ios') {
           if (event) this.options.onState(this.state = chat.chatReducer(this.state, event))
         }
         start() { connections++; this.options.onConnection(initialConnection) }
-        pause() { this.pauses = (this.pauses ?? 0) + 1 }
         reconnect() { this.options.onConnection('reconnecting') }
+        pause() { this.pauses = (this.pauses ?? 0) + 1 }
         resume(time) { resumes.push(time) }
         send(message) { return native.send(message) }
         dispose() {}
@@ -313,7 +313,7 @@ test.each(['offline', 'summary', 'timeout', 'blur', 'client', 'network', 'backgr
 })
 
 test.each([
-  'ready', 'edited', 'network', 'second failure', 'after subscription', 'summary failure',
+  'ready', 'edited', 'network', 'second failure', 'after subscription', 'summary failure', 'summary failure without message',
   'left', 'resuming', 'address', 'consumed', 'manual', 'phone retry', 'client error',
 ])('first read-only history failure followed by %s', outcome => {
   runChat(firstTask + `
@@ -321,7 +321,7 @@ test.each([
     if (outcome === 'phone retry') host.id = route.host = reference.hostId = '@phone'
     let rejectSummary
     initialConnection = 'connecting'
-    if (outcome === 'summary failure') client.get = () => new Promise((resolve, reject) => { rejectSummary = reject })
+    if (outcome.startsWith('summary failure')) client.get = () => new Promise((resolve, reject) => { rejectSummary = reject })
     putPendingTask(host.id, route.id, task)
     accepted = true
     await flushEffects()
@@ -353,8 +353,8 @@ test.each([
       client = { ...client, host: { ...host, url: 'http://127.0.0.1:4567' } }
       await flushEffects()
     }
-    if (outcome === 'summary failure') {
-      rejectSummary(new Error('summary failed'))
+    if (outcome.startsWith('summary failure')) {
+      rejectSummary(new Error(outcome === 'summary failure' ? 'summary failed' : ''))
       await Bun.sleep(0)
       client.get = async () => ({ id: route.id })
     }

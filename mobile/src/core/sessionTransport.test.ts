@@ -2162,7 +2162,7 @@ describe('resumable streams', () => {
     host.transport.dispose()
   })
 
-  test.each(['reconnect', 'migration', 'acknowledged', 'confirmed'])('a first task goes out once across %s', async outcome => {
+  test.each(['reconnect', 'migration', 'pause', 'acknowledged', 'confirmed'])('a first task goes out once across %s', async outcome => {
     const h = harness(undefined, undefined, undefined, { streams: true })
     try {
       const { socket, next } = await readyStream(h)
@@ -2170,7 +2170,10 @@ describe('resumable streams', () => {
       expect(h.transport.send(message, { firstTask: true })).toBe(true)
       expect(socket.sent.at(-1)).toEqual({ cseq: 1, ...message })
       if (outcome === 'migration') h.transport.migrate()
-      else {
+      else if (outcome === 'pause') {
+        h.transport.pause()
+        h.transport.resume()
+      } else {
         socket.drop(1001)
         h.timers.advance(500)
         await flush()
@@ -2186,7 +2189,7 @@ describe('resumable streams', () => {
       if (outcome === 'confirmed') resumed.frame(next, replay)
       expect(h.transport.connection).toBe('ready')
       expect(resumed.sent.filter(item => item.type === 'user_message')).toEqual([])
-      if (outcome === 'reconnect' || outcome === 'migration') {
+      if (outcome === 'reconnect' || outcome === 'migration' || outcome === 'pause') {
         expect(h.transport.state.items.at(-1)?.delivery).toBe('uncertain')
         expect(h.transport.state.error?.code).toBe('DELIVERY_UNCONFIRMED')
       } else expect(h.transport.state.error).toBeUndefined()
