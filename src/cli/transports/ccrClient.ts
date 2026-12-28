@@ -9,10 +9,7 @@ import { logForDebugging } from '../../utils/debug.js'
 import { logForDiagnosticsNoPII } from '../../utils/diagLogs.js'
 import { errorMessage, getErrnoCode } from '../../utils/errors.js'
 import { createAxiosInstance } from '../../utils/proxy.js'
-import {
-  registerSessionActivityCallback,
-  unregisterSessionActivityCallback,
-} from '../../utils/sessionActivity.js'
+import { registerSessionActivityCallback } from '../../utils/sessionActivity.js'
 import {
   getSessionIngressAuthHeaders,
   getSessionIngressAuthToken,
@@ -263,7 +260,8 @@ export class CCRClient {
   private readonly heartbeatJitterFraction: number
   private heartbeatTimer: NodeJS.Timeout | null = null
   private heartbeatInFlight = false
-  private closed = false
+  private readonly lifetime = new AbortController()
+  private releaseActivity?: () => void
   private consecutiveAuthFailures = 0
   private currentState: SessionState | null = null
   private readonly sessionBaseUrl: string
@@ -468,9 +466,21 @@ export class CCRClient {
     }
     this.workerEpoch = epoch
 
-    // Concurrent with the init PUT — neither depends on the other.
-    const restoredPromise = this.getWorkerState()
+    // Observe both promises immediately. Either request can supersede this
+    // worker while the other one is still waiting for a response.
+    const [{ metadata, durationMs }] = await Promise.all([
+      this.getWorkerState(),
+      this.registerWorker(startMs),
+    ])
+    if (this.lifetime.signal.aborted) return null
+    logForDiagnosticsNoPII('info', 'cli_worker_state_restored', {
+      duration_ms: durationMs,
+      had_state: metadata !== null,
+    })
+    return metadata
+  }
 
+  private async registerWorker(startMs: number): Promise<void> {
     const result = await this.request(
       'put',
       '/worker',
@@ -486,6 +496,7 @@ export class CCRClient {
       },
       'PUT worker (init)',
     )
+    if (this.lifetime.signal.aborted) return
     if (!result.ok) {
       // 409 → onEpochMismatch may throw, but request() catches it and returns
       // false. Without this check we'd continue to startHeartbeat(), leaking a
@@ -499,7 +510,7 @@ export class CCRClient {
     // sessionActivity's refcount-gated timer fires while an API call or tool
     // is in-flight; without a write the container lease can expire mid-wait.
     // v1 wires this in WebSocketTransport per-connection.
-    registerSessionActivityCallback(() => {
+    this.releaseActivity = registerSessionActivityCallback(() => {
       void this.writeEvent({ type: 'keep_alive' })
     })
 
@@ -508,19 +519,6 @@ export class CCRClient {
       epoch: this.workerEpoch,
       duration_ms: Date.now() - startMs,
     })
-
-    // Await the concurrent GET and log state_restored here, after the PUT
-    // has succeeded — logging inside getWorkerState() raced: if the GET
-    // resolved before the PUT failed, diagnostics showed both init_failed
-    // and state_restored for the same session.
-    const { metadata, durationMs } = await restoredPromise
-    if (!this.closed) {
-      logForDiagnosticsNoPII('info', 'cli_worker_state_restored', {
-        duration_ms: durationMs,
-        had_state: metadata !== null,
-      })
-    }
-    return metadata
   }
 
   // Control_requests are marked processed and not re-delivered on
@@ -573,6 +571,7 @@ export class CCRClient {
             'User-Agent': getClaudeCodeUserAgent(),
           },
           validateStatus: alwaysValidStatus,
+          signal: this.lifetime.signal,
           timeout,
         },
       )
@@ -905,7 +904,9 @@ export class CCRClient {
     authHeaders: Record<string, string>,
     context: string,
   ): Promise<T | null> {
+    const { signal } = this.lifetime
     for (let attempt = 1; attempt <= 10; attempt++) {
+      if (signal.aborted) return null
       let response
       try {
         response = await this.http.get<T>(url, {
@@ -915,9 +916,11 @@ export class CCRClient {
             'User-Agent': getClaudeCodeUserAgent(),
           },
           validateStatus: alwaysValidStatus,
+          signal,
           timeout: 30_000,
         })
       } catch (error) {
+        if (signal.aborted) return null
         logForDebugging(
           `CCRClient: GET ${url} failed (attempt ${attempt}/10): ${errorMessage(error)}`,
           { level: 'warn' },
@@ -925,7 +928,7 @@ export class CCRClient {
         if (attempt < 10) {
           const delay =
             Math.min(500 * 2 ** (attempt - 1), 30_000) + Math.random() * 500
-          await sleep(delay)
+          await sleep(delay, signal)
         }
         continue
       }
@@ -944,7 +947,7 @@ export class CCRClient {
       if (attempt < 10) {
         const delay =
           Math.min(500 * 2 ** (attempt - 1), 30_000) + Math.random() * 500
-        await sleep(delay)
+        await sleep(delay, signal)
       }
     }
 
@@ -978,9 +981,10 @@ export class CCRClient {
 
   /** Clean up uploaders and timers. */
   close(): void {
-    this.closed = true
+    this.lifetime.abort()
     this.stopHeartbeat()
-    unregisterSessionActivityCallback()
+    this.releaseActivity?.()
+    this.releaseActivity = undefined
     if (this.streamEventTimer) {
       clearTimeout(this.streamEventTimer)
       this.streamEventTimer = null

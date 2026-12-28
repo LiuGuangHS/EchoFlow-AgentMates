@@ -211,9 +211,7 @@ export async function createV2ReplTransport(opts: {
       // the caller (request()) — otherwise handleEpochMismatch's `never`
       // return type is violated at runtime and control falls through.
       try {
-        ccr.close()
-        sse.close()
-        onCloseCb?.(4090)
+        finish(4090)
       } catch (closeErr: unknown) {
         logForDebugging(
           `[bridge:repl] CCR v2: error during epoch-mismatch cleanup: ${errorMessage(closeErr)}`,
@@ -260,8 +258,20 @@ export async function createV2ReplTransport(opts: {
   // The SSE stream opens in parallel (~30ms) and starts delivering
   // inbound events via setOnData; outbound doesn't need to wait for it.
   let onConnectCb: (() => void) | undefined
-  let ccrInitialized = false
-  let closed = false
+  let state: 'idle' | 'connecting' | 'ready' | 'closed' = 'idle'
+
+  // Stream rejection, registration and local teardown can all race. Only the
+  // first terminal result owns the close notification and the retry decision.
+  function finish(code?: number) {
+    if (state === 'closed') return
+    state = 'closed'
+    ccr.close()
+    sse.close()
+    if (code !== undefined) onCloseCb?.(code)
+  }
+
+  // A stream that exhausts its reconnect budget has no HTTP status.
+  sse.setOnClose(code => finish(code ?? 4092))
 
   return {
     write(msg) {
@@ -273,25 +283,23 @@ export async function createV2ReplTransport(opts: {
       // Check closed between writes to avoid sending partial batches after
       // transport teardown (epoch mismatch, SSE drop).
       for (const m of msgs) {
-        if (closed) break
+        if (state === 'closed') break
         await ccr.writeEvent(m)
       }
     },
     close() {
-      closed = true
-      ccr.close()
-      sse.close()
+      finish()
     },
     isConnectedStatus() {
       // Write-readiness, not read-readiness — replBridge checks this
       // before calling writeBatch. SSE open state is orthogonal.
-      return ccrInitialized
+      return state === 'ready'
     },
     getStateLabel() {
       // SSETransport doesn't expose its state string; synthesize from
       // what we can observe. replBridge only uses this for debug logging.
-      if (sse.isClosedStatus()) return 'closed'
-      if (sse.isConnectedStatus()) return ccrInitialized ? 'connected' : 'init'
+      if (state === 'closed') return 'closed'
+      if (sse.isConnectedStatus()) return state === 'ready' ? 'connected' : 'init'
       return 'connecting'
     },
     setOnData(cb) {
@@ -299,15 +307,6 @@ export async function createV2ReplTransport(opts: {
     },
     setOnClose(cb) {
       onCloseCb = cb
-      // SSE reconnect-budget exhaustion fires onClose(undefined) — map to
-      // 4092 so ws_closed telemetry can distinguish it from HTTP-status
-      // closes (SSETransport:280 passes response.status). Stop CCRClient's
-      // heartbeat timer before notifying replBridge. (sse.close() doesn't
-      // invoke this, so the epoch-mismatch path above isn't double-firing.)
-      sse.setOnClose(code => {
-        ccr.close()
-        cb(code ?? 4092)
-      })
     },
     setOnConnect(cb) {
       onConnectCb = cb
@@ -330,6 +329,8 @@ export async function createV2ReplTransport(opts: {
       return ccr.flush()
     },
     connect() {
+      if (state !== 'idle') return
+      state = 'connecting'
       // Outbound-only: skip the SSE read stream entirely — no inbound
       // events to receive, no delivery ACKs to send. Only the CCRClient
       // write path (POST /worker/events) and heartbeat are needed.
@@ -341,13 +342,15 @@ export async function createV2ReplTransport(opts: {
       }
       void ccr.initialize(epoch).then(
         () => {
-          ccrInitialized = true
+          if (state === 'closed') return
+          state = 'ready'
           logForDebugging(
             `[bridge:repl] v2 transport ready for writes (epoch=${epoch}, sse=${sse.isConnectedStatus() ? 'open' : 'opening'})`,
           )
           onConnectCb?.()
         },
         (err: unknown) => {
+          if (state === 'closed') return
           logForDebugging(
             `[bridge:repl] CCR v2 initialize failed: ${errorMessage(err)}`,
             { level: 'error' },
@@ -356,9 +359,7 @@ export async function createV2ReplTransport(opts: {
           // so the poll loop can retry on the next work dispatch.
           // Without this callback, replBridge never learns the transport
           // failed to initialize and sits with transport === null forever.
-          ccr.close()
-          sse.close()
-          onCloseCb?.(4091) // 4091 = init failure, distinguishable from 4090 epoch mismatch
+          finish(4091) // init failure, distinguishable from 4090 epoch mismatch
         },
       )
     },

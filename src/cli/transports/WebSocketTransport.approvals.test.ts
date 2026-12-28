@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
 import { EMPTY_USAGE } from '../../services/api/emptyUsage.js'
 import * as debug from '../../utils/debug.js'
+import { isSessionActivityTrackingActive } from '../../utils/sessionActivity.js'
 import { HybridTransport } from './HybridTransport.js'
 import { WebSocketTransport } from './WebSocketTransport.js'
 
@@ -65,6 +66,29 @@ async function withSockets<T>(
     }
   }
 }
+
+test('closing during the connect callback leaves no activity sender behind', async () => {
+  await withSockets('main', new URL('ws://127.0.0.1:4987/sdk/main'), false, async (transport, connect) => {
+    transport.setOnConnect(() => transport.close())
+    await connect()
+    expect(transport.isConnectedStatus()).toBe(false)
+    expect(isSessionActivityTrackingActive()).toBe(false)
+  })
+})
+
+test('an older socket disconnect cannot remove a newer activity sender', async () => {
+  const url = new URL('ws://127.0.0.1:4987/sdk/main')
+  await withSockets('main', url, false, async (older, connect) => {
+    await connect()
+    await withSockets('main', url, false, async (newer, reconnect) => {
+      await reconnect()
+      older.close()
+      expect(newer.isConnectedStatus()).toBe(true)
+      expect(isSessionActivityTrackingActive()).toBe(true)
+    })
+    expect(isSessionActivityTrackingActive()).toBe(false)
+  })
+})
 
 function result(uuid: string) {
   return {

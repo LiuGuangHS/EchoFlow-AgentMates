@@ -11,10 +11,7 @@ import {
   getWebSocketProxyAgent,
   getWebSocketProxyUrl,
 } from '../../utils/proxy.js'
-import {
-  registerSessionActivityCallback,
-  unregisterSessionActivityCallback,
-} from '../../utils/sessionActivity.js'
+import { registerSessionActivityCallback } from '../../utils/sessionActivity.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import type { Transport } from './Transport.js'
 
@@ -79,6 +76,7 @@ type WebSocketLike = {
 
 export class WebSocketTransport implements Transport {
   private ws: WebSocketLike | null = null
+  private releaseActivity?: () => void
   private lastSentId: string | null = null
   protected url: URL
   protected state: WebSocketTransportState = 'idle'
@@ -210,7 +208,7 @@ export class WebSocketTransport implements Transport {
   // instability. Mirrors the pattern in src/utils/mcpWebSocketTransport.ts.
 
   private onBunOpen = () => {
-    this.handleOpenEvent()
+    if (!this.handleOpenEvent()) return
     // Bun's WebSocket doesn't expose upgrade response headers,
     // so replay all buffered messages. The server deduplicates by UUID.
     if (this.lastSentId) {
@@ -253,14 +251,9 @@ export class WebSocketTransport implements Transport {
   // --- Node (ws package) event handlers ---
 
   private onNodeOpen = () => {
-    // Capture ws before handleOpenEvent() invokes onConnectCallback — if the
-    // callback synchronously closes the transport, this.ws becomes null.
-    // The old inline-closure code had this safety implicitly via closure capture.
-    const ws = this.ws
-    this.handleOpenEvent()
-    if (!ws) return
+    if (!this.handleOpenEvent()) return
     // Check for last-id in upgrade response headers (ws package only)
-    const nws = ws as unknown as WsWebSocket & {
+    const nws = this.ws as unknown as WsWebSocket & {
       upgradeReq?: { headers?: Record<string, string> }
     }
     const upgradeResponse = nws.upgradeReq
@@ -308,7 +301,9 @@ export class WebSocketTransport implements Transport {
     this.pongReceived = true
   }
 
-  private handleOpenEvent(): void {
+  private handleOpenEvent(): boolean {
+    const socket = this.ws
+    if (!socket) return false
     const connectDuration = Date.now() - this.connectStartTime
     logForDebugging('WebSocketTransport: Connected')
     logForDiagnosticsNoPII('info', 'cli_websocket_connect_connected', {
@@ -330,6 +325,8 @@ export class WebSocketTransport implements Transport {
     this.lastActivityTime = Date.now()
     this.state = 'connected'
     this.onConnectCallback?.()
+    // A synchronous close or replacement owns all further work on this socket.
+    if (this.ws !== socket || this.state !== 'connected') return false
 
     // Start periodic pings to detect dead connections
     this.startPingInterval()
@@ -338,9 +335,10 @@ export class WebSocketTransport implements Transport {
     this.startKeepaliveInterval()
 
     // Register callback for session activity signals
-    registerSessionActivityCallback(() => {
+    this.releaseActivity = registerSessionActivityCallback(() => {
       void this.write({ type: 'keep_alive' })
     })
+    return true
   }
 
   protected sendLine(line: string): boolean {
@@ -398,7 +396,8 @@ export class WebSocketTransport implements Transport {
     this.stopKeepaliveInterval()
 
     // Unregister session activity callback
-    unregisterSessionActivityCallback()
+    this.releaseActivity?.()
+    this.releaseActivity = undefined
 
     if (this.ws) {
       // Remove listeners BEFORE close() so the old WS + closures can be
@@ -577,9 +576,6 @@ export class WebSocketTransport implements Transport {
     // Clear ping and keepalive intervals
     this.stopPingInterval()
     this.stopKeepaliveInterval()
-
-    // Unregister session activity callback
-    unregisterSessionActivityCallback()
 
     this.state = 'closing'
     this.deferredPrompts.clear()

@@ -57,11 +57,15 @@ function clearIdleTimer(): void {
   }
 }
 
-export function registerSessionActivityCallback(cb: () => void): void {
+export function registerSessionActivityCallback(cb: () => void): () => void {
   activityCallback = cb
   // Restart timer if work is already in progress (e.g. reconnect during streaming)
   if (refcount > 0 && heartbeatTimer === null) {
     startHeartbeatTimer()
+  }
+  // A superseded transport may finish closing after its replacement connected.
+  return () => {
+    if (activityCallback === cb) unregisterSessionActivityCallback()
   }
 }
 
