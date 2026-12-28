@@ -1684,6 +1684,7 @@ async function runBoundRuntimeTurn(
       turn.messageSent = true
       emitSessionTurnEvent({ type: 'input-committed', sessionId })
       if (!isAgyCompact) {
+        commitImReply(ws, uuid, message.replyAnchor)
         sendToSession(sessionId, {
           type: 'user_message_replay', content: message.content, messageUuid: uuid,
           ...(message.attachments?.length && typeof message.attachmentRequestId === 'string' &&
@@ -2115,9 +2116,7 @@ async function handleUserMessage(
         onCommitted: () => {
           userMessageSent = true
           activeTurn.messageSent = true
-          if (message.replyAnchor !== undefined) {
-            commitImReply(ws, { type: 'input_committed', messageUuid: activeTurn.expectedReplayUuid!, replyAnchor: message.replyAnchor })
-          }
+          commitImReply(ws, activeTurn.expectedReplayUuid!, message.replyAnchor)
         },
       },
     )
@@ -2439,6 +2438,7 @@ function clearSessionTurnObserver(sessionId: string): void {
 function clearActiveUserTurn(sessionId: string, activeTurn: ActiveUserTurnState): void {
   if (activeUserTurns.release(sessionId, activeTurn)) {
     const host = activeTurn.runtimeHost
+    if (host && activeTurn.expectedReplayUuid) retireImReplyReceipt(sessionId, activeTurn.expectedReplayUuid)
     if (host?.hasSession(sessionId)) flushAntigravityConfig(host, sessionId)
     powerActivityClock.changed()
     refreshBackgroundTaskDisconnectCeiling(sessionId)
@@ -2892,7 +2892,9 @@ function imReplyOwner(ws: SessionConnection): string | undefined {
   return ws.data.powerActivityLeaseAuthorized ? ws.data.replyOwner : undefined
 }
 
-function commitImReply(ws: SessionConnection, message: ImReplyReceipt): void {
+function commitImReply(ws: SessionConnection, messageUuid: string, replyAnchor: string | null | undefined): void {
+  if (replyAnchor === undefined) return
+  const message: ImReplyReceipt = { type: 'input_committed', messageUuid, replyAnchor }
   const { sessionId } = ws.data
   const owner = imReplyOwner(ws)
   if (!owner) {
@@ -2929,14 +2931,21 @@ function syncPermissionRequests(ws: SessionConnection): void {
       }
     }
   }
+  const executingInput = hasStoppedTurnBoundary(sessionId) ? undefined : executingInputUuids.get(sessionId)
+  let messageUuids = executingInput?.replyUuids ?? []
   const owner = imReplyOwner(ws)
   if (owner) {
+    const turn = activeUserTurns.get(sessionId)
     for (const receipt of imReplyReceipts.get(sessionId)?.values() ?? []) {
-      if (receipt.owner === owner) sendMessage(ws, receipt.message)
+      if (receipt.owner !== owner) continue
+      sendMessage(ws, receipt.message)
+      // Bound runtimes replay a single prompt and have no CLI input batch.
+      if (turn?.runtimeHost && !turn.cancelled && turn.expectedReplayUuid === receipt.message.messageUuid) {
+        messageUuids = [receipt.message.messageUuid]
+      }
     }
   }
-  const executingInput = hasStoppedTurnBoundary(sessionId) ? undefined : executingInputUuids.get(sessionId)
-  sendMessage(ws, { type: 'input_turn_snapshot', messageUuids: executingInput?.replyUuids ?? [] })
+  sendMessage(ws, { type: 'input_turn_snapshot', messageUuids })
   sendMessage(ws, {
     type: 'permission_requests_snapshot',
     toolRequestIds: [...replayPendingPermissionRequests(ws, sessionId), ...runtimeIds],

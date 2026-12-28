@@ -16,7 +16,8 @@ const finished = (event: ServerMessage) => idle(event) || event.type === 'messag
 const turns = (events: ServerMessage[]) => events.filter(e => e.type === 'runtime_turn').map(e => e.runtime)
 const text = (events: ServerMessage[]) => events.filter(e => e.type === 'content_delta').map(e => e.text).join('')
 
-function startGatedModel(cleanup: AsyncDisposableStack) {
+async function startGatedModel(cleanup: AsyncDisposableStack, node: string) {
+  process.env.PATH = [dirname(node), process.env.PATH].join(delimiter)
   const model = startMockLlmServer(() => ({
     kind: 'message', stopReason: 'end_turn', content: [{ type: 'text', text: 'native answer' }],
   }))
@@ -35,13 +36,67 @@ function startGatedModel(cleanup: AsyncDisposableStack) {
   })
   cleanup.defer(() => gate.stop(true))
   cleanup.defer(() => release.resolve())
+  const modelId = 'fixture-model'
+  const provider = await new ProviderService().addProvider({
+    presetId: 'custom', name: 'Offline', apiKey: 'loopback-only', apiFormat: 'anthropic', authStrategy: 'api_key',
+    baseUrl: 'http://127.0.0.1:' + gate.port, models: { main: modelId, haiku: modelId, sonnet: modelId, opus: modelId },
+  })
   return {
-    url: 'http://127.0.0.1:' + gate.port,
+    selection: { type: 'open_native_agent', providerId: provider.id, modelId },
     requests: model.requests,
     requested: requested.promise,
     release: release.resolve,
   }
 }
+
+test.each(['native', 'acp'] as const)('%s replies follow the IM owner across reconnect until the turn ends', async engine => {
+  await using cleanup = new AsyncDisposableStack()
+  const node = process.env.ECHOFLOW_TEST_NODE ?? resolveTestNodeExecutable()
+  const previousPort = ProviderService.getServerPort()
+  cleanup.defer(() => ProviderService.setServerPort(previousPort))
+  const lab = await startAcpWorkspace()
+  cleanup.defer(lab.close)
+  const { sessionId } = await lab.sessionService.createSession(lab.home)
+  const model = engine === 'native' ? await startGatedModel(cleanup, node) : undefined
+  const desktop = await lab.client(sessionId)
+  if (model) {
+    await desktop.wait(e => e.type === 'native_agent_session' && e.state === 'available')
+    desktop.send(model.selection)
+    await desktop.wait(e => e.type === 'native_agent_session' && e.state === 'active')
+  } else {
+    await desktop.open()
+  }
+  const owner = crypto.randomUUID()
+  const sender = await lab.client(sessionId, false, owner)
+  const replyAnchor = 'original-thread'
+  sender.send({ type: 'user_message', content: model ? 'native input' : 'hold-references', replyAnchor })
+  await sender.wait(e => model ? e.type === 'native_delivery' && e.state === 'consumed' : e.type === 'content_delta')
+  const replay = sender.events.find(e => e.type === 'user_message_replay')!
+  const messageUuid = replay.messageUuid
+  expect(messageUuid).toBeString()
+  const committed = { type: 'input_committed', messageUuid, replyAnchor } as const
+  expect(sender.events.filter(e => e.type === 'input_committed')).toEqual([committed])
+  expect(sender.events.findIndex(e => e.type === 'input_committed')).toBeLessThan(sender.events.indexOf(replay))
+  sender.socket.close()
+
+  const other = await lab.client(sessionId, false, crypto.randomUUID())
+  await other.wait(e => e.type === 'input_turn_snapshot')
+  const reconnected = await lab.client(sessionId, false, owner)
+  await reconnected.wait(e => e.type === 'input_turn_snapshot')
+  const receipts = (events: ServerMessage[]) => events.filter(e => e.type === 'input_committed' || e.type === 'input_turn_snapshot')
+  expect(receipts(reconnected.events)).toEqual([committed, { type: 'input_turn_snapshot', messageUuids: [messageUuid] }])
+  if (model) model.release()
+  else reconnected.send({ type: 'stop_generation' })
+  await reconnected.wait(idle)
+  for (const peer of [desktop, other]) {
+    await peer.wait(idle)
+    expect(JSON.stringify(peer.events)).not.toContain(replyAnchor)
+  }
+  const after = await lab.client(sessionId, false, owner)
+  await after.wait(e => e.type === 'input_turn_snapshot')
+  expect(receipts(after.events)).toEqual([{ type: 'input_turn_snapshot', messageUuids: [] }])
+  expect(model ? model.requests.length : lab.calls('session/prompt').length).toBe(1)
+}, 30_000)
 
 test.each(runtimes)('stop only %s while legacy CLI, native DSH and external ACP are all in flight', async stopped => {
   await using cleanup = new AsyncDisposableStack()
@@ -50,19 +105,13 @@ test.each(runtimes)('stop only %s while legacy CLI, native DSH and external ACP 
   cleanup.defer(() => ProviderService.setServerPort(previousPort))
   const lab = await startAcpWorkspace()
   cleanup.defer(lab.close)
-  process.env.PATH = [dirname(node), process.env.PATH].join(delimiter)
-  const model = startGatedModel(cleanup)
+  const model = await startGatedModel(cleanup, node)
   const launcher = spyOn(launchers, 'resolveClaudeCliLauncher').mockReturnValue({
     kind: 'script', command: join(import.meta.dir, 'fixtures/mock-sdk-cli.ts'), requiresAppRoot: false,
   })
   cleanup.defer(() => { launcher.mockRestore() })
   const { conversationService } = await import('../services/conversationService.js')
   const { getSessionTurnState } = await import('../ws/handler.js')
-  const modelId = 'fixture-model'
-  const provider = await new ProviderService().addProvider({
-    presetId: 'custom', name: 'Offline', apiKey: 'loopback-only', apiFormat: 'anthropic', authStrategy: 'api_key',
-    baseUrl: model.url, models: { main: modelId, haiku: modelId, sonnet: modelId, opus: modelId },
-  })
   const { sessionService, host } = lab
   const { sessionId: cliId } = await sessionService.createSession(lab.home)
   const { sessionId: nativeId } = await sessionService.createSession(lab.home)
@@ -75,7 +124,7 @@ test.each(runtimes)('stop only %s while legacy CLI, native DSH and external ACP 
   cli.send({ type: 'set_cli_runtime', cliRuntimeId: 'bundled' })
   await cli.wait(e => e.type === 'cli_runtime_applied')
   await native.wait(e => e.type === 'native_agent_session' && e.state === 'available')
-  native.send({ type: 'open_native_agent', providerId: provider.id, modelId })
+  native.send(model.selection)
   await native.wait(e => e.type === 'native_agent_session' && e.state === 'active')
   await acp.open()
   const bindings = await Promise.all(runtimes.map(async key =>

@@ -6,6 +6,8 @@ import { createQualityGateSandbox } from '../../../scripts/quality-gate/sandbox.
 import { createAntigravityDriver } from '../runtime/dshDriver.js'
 import type { ServerMessage } from '../ws/events.js'
 
+const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): WebSocket }
+
 type Call = { method: string; params: Record<string, unknown> & { sessionId?: string; prompt?: Array<{ text?: string }> } }
 
 export async function startAcpWorkspace(env: Record<string, string> = {}) {
@@ -45,9 +47,11 @@ export async function startAcpWorkspace(env: Record<string, string> = {}) {
       headers: { 'Content-Type': 'application/json', ...(local && { Authorization: 'Bearer fixture-desktop' }) },
     })
   }
-  async function client(id: string, suggestions = false) {
-    const socket = new WebSocket('ws://127.0.0.1:' + server.port + '/ws/' + id + '?localToken=fixture-desktop' +
-      (suggestions ? '&suggestions=1' : ''))
+  async function client(id: string, suggestions = false, replyOwner?: string) {
+    const socket = new BunSocket('ws://127.0.0.1:' + server.port + '/ws/' + id + '?localToken=fixture-desktop' +
+      (suggestions ? '&suggestions=1' : ''), {
+      headers: replyOwner ? { 'x-echoflow-reply-owner': replyOwner } : {},
+    })
     sockets.push(socket)
     const events: ServerMessage[] = []
     const send = (frame: object) => socket.send(JSON.stringify(frame))
