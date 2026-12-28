@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { VoiceServiceError } from '../errors.js'
 import { VOICE_LIMITS } from '../types.js'
 import { validateVoiceWav } from '../wav.js'
-import { makeWav } from './fakeProvider.js'
+import { makeWav } from '../__fixtures__/wav.js'
 
 function expectInvalid(bytes: Uint8Array, pattern: RegExp) {
   try {

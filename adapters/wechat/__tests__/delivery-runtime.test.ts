@@ -6,7 +6,7 @@ import { enqueue } from '../../common/chat-queue.js'
 import { createDecipheriv } from 'node:crypto'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
 import { createBatch, textItems, WechatDeliveryJournal } from '../delivery.js'
-import { makeWav } from '../../../src/server/services/voice/__tests__/fakeProvider.js'
+import { makeWav } from '../../../src/server/services/voice/__fixtures__/wav.js'
 import * as mediaTools from '../media-tools.js'
 
 const chat = 'fixture-user'
