@@ -9,7 +9,7 @@ order: 5
 
 电脑上有一条长任务正在跑，你要离开桌面一会儿。点击桌面左侧 **手机连接**，用手机浏览器扫码，就能看到同一条会话、回复问题和处理权限请求；任务仍在电脑上执行。
 
-EchoFlow AgentMates 的 Android 正式版需扫码连接电脑，APK 以 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest) 列出的文件为准。可在手机上运行任务的 ARM64 本机开发版通过 GitHub Actions 分发。请按[手机指南](../mobile/index.md)核对安装渠道和兼容版本，按[手机连接说明](../desktop/remote.md)配对。上游 APK、TestFlight 群组和桌面端 v0.7.6 要求仅适用于上游项目。
+EchoFlow AgentMates 的 Android 正式版需扫码连接电脑，APK 以 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases) 列出的文件为准。可在手机上运行任务的 ARM64 本机开发版通过 GitHub Actions 分发。请按[手机指南](../mobile/index.md)核对安装渠道和兼容版本，按[手机连接说明](../desktop/remote.md)配对。上游 APK、TestFlight 群组和桌面端 v0.7.6 要求仅适用于上游项目。
 
 下面以手机浏览器为例，无需安装 App。同一 Wi-Fi 可直接连接，外出连接由桌面管理 Cloudflare 隧道，无需手机 VPN。
 

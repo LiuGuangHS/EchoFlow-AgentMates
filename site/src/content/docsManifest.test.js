@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { docPages } from './docNavigation.js'
+import { landingMeta } from './landingMeta.js'
 
 const run = promisify(execFile)
 
@@ -22,11 +23,19 @@ test('internal docs never reach generated modules or static publication', async 
   await fs.mkdir(distDir, { recursive: true })
   await fs.mkdir(path.join(siteDir, 'src'), { recursive: true })
   await fs.writeFile(path.join(siteDir, 'package.json'), '{"type":"module"}\n')
+  await fs.mkdir(path.join(root, 'scripts'))
+  await fs.copyFile(new URL('../../../scripts/release-highlights.mjs', import.meta.url), path.join(root, 'scripts/release-highlights.mjs'))
   for (const name of ['generate-docs-manifest.mjs', 'image-size.mjs', 'prepare-static-output.mjs']) {
     await fs.copyFile(new URL(`../../scripts/${name}`, import.meta.url), path.join(scriptsDir, name))
   }
   await fs.mkdir(path.join(siteDir, 'src/content'), { recursive: true })
   await fs.copyFile(new URL('./docNavigation.js', import.meta.url), path.join(siteDir, 'src/content/docNavigation.js'))
+  await fs.copyFile(new URL('./landingMeta.js', import.meta.url), path.join(siteDir, 'src/content/landingMeta.js'))
+  await fs.mkdir(path.join(root, 'desktop'))
+  await fs.mkdir(path.join(root, 'release-notes'))
+  await fs.writeFile(path.join(root, 'desktop/package.json'), '{"version":"1.2.3"}')
+  await fs.writeFile(path.join(root, 'release-notes/v1.2.3.md'), '# EchoFlow AgentMates v1.2.3\n\n版本摘要。\n\nRelease summary.\n\n## Details\nLong text.')
+  await fs.writeFile(path.join(root, 'release-notes/v1.2.4.md'), 'Future version')
 
   const featuredDocs = [
     ['start/index.md', '/start', '开始使用', '公开中文正文'],
@@ -58,7 +67,10 @@ test('internal docs never reach generated modules or static publication', async 
   const expectedRoutes = publicDocs.map(([, route]) => route).sort()
 
   await t.test('index, lazy content and search include only public Chinese and English docs', async () => {
-    const { docsIndex, docsContent, navigationGroups, sections } = await import(pathToFileURL(path.join(generatedDir, 'docs-index.js')))
+    const { docsIndex, docsContent, navigationGroups, sections, releaseHighlights } = await import(pathToFileURL(path.join(generatedDir, 'docs-index.js')))
+    assert.deepEqual(releaseHighlights, {
+      tag: 'v1.2.3', file: 'release-notes/v1.2.3.md', zh: '版本摘要。', en: 'Release summary.'
+    })
     const { default: searchIndex } = await import(pathToFileURL(path.join(generatedDir, 'search-index.js')))
     assert.deepEqual(docsIndex.map((record) => record.path).sort(), expectedRoutes)
     assert.deepEqual(Object.keys(docsContent).sort(), expectedRoutes)
@@ -290,6 +302,14 @@ test('internal docs never reach generated modules or static publication', async 
     }
     const sitemap = await fs.readFile(path.join(distDir, 'sitemap.xml'), 'utf8')
     const published = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => new URL(match[1]).pathname)
+    for (const [locale, meta] of Object.entries(landingMeta)) {
+      const route = locale === 'zh' ? '/' : '/en'
+      const html = await fs.readFile(path.join(distDir, route, 'index.html'), 'utf8')
+      assert.ok(html.includes(`<title>${meta.title}</title>`))
+      assert.ok(html.includes(`<meta name="description" content="${meta.description}">`))
+      assert.ok(html.includes(`rel="canonical" href="https://agentmates.echoflow.cn${route}"`))
+      assert.equal(html.match(/rel="canonical"/g)?.length, 1)
+    }
     assert.deepEqual(published.filter((route) => route.includes('/internals/computer-use')).sort(), routes.sort())
     assert.ok(!JSON.stringify(docsIndex).includes('_internal'))
     assert.ok(!JSON.stringify(searchIndex).includes('focusSettleMs = 800'))

@@ -557,6 +557,34 @@ function Assert-NoUndiscoveredLegacySources {
   }
 }
 
+function Test-InstallProcessPath {
+  param([string]$InstallDir, [string]$ExecutablePath)
+
+  # InstallDirs have already passed Get-ExistingInstallDirs. On the same
+  # drive a distinct ordinary sibling cannot be inside the installation.
+  # Prove that boundary before descending into protected package folders.
+  $install = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\'
+  $image = [IO.Path]::GetFullPath($ExecutablePath)
+  if ($image.StartsWith($install, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+  $root = [IO.Path]::GetPathRoot($install)
+  if ($image.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+    $prefix = $root
+    foreach ($segment in $image.Substring($root.Length).Split('\')) {
+      $prefix = [IO.Path]::Combine($prefix, $segment)
+      if ($install.StartsWith($prefix + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+      # Use the existing alias and junction checks on the divergent entry.
+      # For a possible file alias or missing entry keep the full comparison.
+      if ([IO.Directory]::Exists($prefix)) {
+        Assert-NoUnsupportedPathAlias -Path $prefix
+        Assert-NoReparsePointInPath -Path $prefix
+        return $false
+      }
+      break
+    }
+  }
+  return Test-PathMayBeDeleted -InstallDir $InstallDir -Candidate $image
+}
+
 function Assert-NoRunningApplication {
   param(
     [Parameter(Mandatory = $true)][string[]]$InstallDirs,
@@ -582,7 +610,7 @@ function Assert-NoRunningApplication {
         continue
       }
       foreach ($installDir in $InstallDirs) {
-        if (Test-PathMayBeDeleted -InstallDir $installDir -Candidate $executablePath) {
+        if (Test-InstallProcessPath -InstallDir $installDir -ExecutablePath $executablePath) {
           $matching.Add($executablePath)
           break
         }
@@ -722,6 +750,29 @@ function Invoke-InstallerStorageRecovery {
   return $receipt.root
 }
 
+function Test-PreviousWindowsMarker {
+  param([string]$Directory, [switch]$AllowAdoptedLocal)
+
+  $path = Join-Path $Directory 'app.json'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop)) { return $false }
+  Assert-NoReparsePointInPath -Path $path
+  if ((Get-Item -LiteralPath $path -Force).LinkType) { return $false }
+  $text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($path))
+  if (-not $text.TrimStart().StartsWith('{')) { return $false }
+  $marker = $text | ConvertFrom-Json
+  if ($marker -isnot [pscustomobject]) { return $false }
+  foreach ($field in @('owner', 'appId', 'schemaVersion')) {
+    $property = $marker.PSObject.Properties[$field]
+    if ($null -eq $property -or $property.Name -cne $field) { return $false }
+  }
+  if (($marker.schemaVersion -isnot [int] -and $marker.schemaVersion -isnot [long]) -or
+      $marker.schemaVersion -ne 1 -or $marker.owner -isnot [string] -or $marker.appId -isnot [string]) {
+    return $false
+  }
+  return ($marker.owner.Equals('EchoFlow Code') -and $marker.appId.Equals('com.echoflow.code.desktop')) -or
+    ($AllowAdoptedLocal -and $marker.owner.Equals('EchoFlow AgentMates') -and $marker.appId.Equals('com.echoflow.agentmates.desktop'))
+}
+
 function Resolve-UserDataDirectory {
   param(
     [Parameter(Mandatory = $true)][string]$Current,
@@ -762,19 +813,28 @@ function Resolve-UserDataDirectory {
   }
   if ($null -ne $PopulatedRoots) { $PopulatedRoots.Value = $populated }
   if ($publishedHasState) { return $Published }
-  # 0.7.7 selected populated Local. Only the packaged bridge may confirm the
-  # second directory is a browser profile, before the old uninstaller runs.
-  if ($null -ne $RetainedBrowser -and $populated.Count -eq 2 -and $env:LOCALAPPDATA -and $env:APPDATA -and
+  # v0.7.7 used Local when populated. Only recognize that exact pair, with
+  # both roots still in PopulatedRoots for the journal and pointer checks.
+  if ($populated.Count -eq 2 -and $env:LOCALAPPDATA -and $env:APPDATA -and
       $Published -ceq (Join-Path $env:LOCALAPPDATA 'EchoFlow AgentMates') -and
       $Current -ceq (Join-Path $env:APPDATA 'EchoFlow AgentMates') -and
       -not (Test-Path -LiteralPath $Published -ErrorAction Stop)) {
-    $previous = Join-Path $env:LOCALAPPDATA 'EchoFlow Code'
-    $browser = Join-Path $env:APPDATA 'claude-code-desktop'
-    if ($populated -ccontains $previous -and $populated -ccontains $browser -and
-        -not (Test-JournalPathsOverlap $previous $browser) -and
-        (Test-Path -LiteralPath (Join-Path $previous 'app.json') -PathType Leaf -ErrorAction Stop)) {
-      $RetainedBrowser.Value = $browser
-      return $previous
+    $previousLocal = Join-Path $env:LOCALAPPDATA 'EchoFlow Code'
+    foreach ($roamingName in @('claude-code-desktop', 'EchoFlow Code')) {
+      $previousRoaming = Join-Path $env:APPDATA $roamingName
+      if ($populated -ccontains $previousLocal -and $populated -ccontains $previousRoaming -and
+          -not (Test-JournalPathsOverlap $previousLocal $previousRoaming) -and
+          (Test-PreviousWindowsMarker -Directory $previousLocal -AllowAdoptedLocal)) {
+        if (Test-PreviousWindowsMarker -Directory $previousRoaming) { return $previousLocal }
+        # Only the bridge can confirm an unmarked browser profile before uninstall.
+        if ($null -ne $RetainedBrowser -and $roamingName -ceq 'claude-code-desktop' -and
+            -not (Test-Path -LiteralPath (Join-Path $previousRoaming 'app.json') -ErrorAction Stop) -and
+            (Test-Path -LiteralPath (Join-Path $previousRoaming 'Local State') -PathType Leaf -ErrorAction Stop) -and
+            (Test-Path -LiteralPath (Join-Path $previousRoaming 'Preferences') -PathType Leaf -ErrorAction Stop)) {
+          $RetainedBrowser.Value = $previousRoaming
+          return $previousLocal
+        }
+      }
     }
   }
   if ($populated.Count -gt 1) {
@@ -950,8 +1010,17 @@ function Invoke-LegacyRecovery {
   $profileRoots = @()
   $retainedBrowser = ''
   $UserDataDir = Resolve-UserDataDirectory -Current $UserDataDir -Published $LocalUserDataDir -ProfileNames $ProfileNames -PopulatedRoots ([ref]$profileRoots) -RetainedBrowser ([ref]$retainedBrowser)
-  # Selecting the standard profile never grants permission to discard another profile's data.
+  # A verified previous pair is the only multi-root selection outside the current Local profile.
+  $previousPair = $profileRoots.Count -eq 2 -and $UserDataDir -cne $LocalUserDataDir
+  $pairPortable = $null
   foreach ($profileRoot in $profileRoots) {
+    if ($previousPair) {
+      foreach ($installDir in $potentialInstallDirs) {
+        if (Test-PathMayBeDeleted -InstallDir $installDir -Candidate $profileRoot) {
+          throw "Profile is inside an application install directory: $profileRoot"
+        }
+      }
+    }
     $isSelected = $profileRoot -ceq $UserDataDir -or (Test-SamePath -Left $profileRoot -Right $UserDataDir)
     $protectedRoots = if ($isSelected) { @() } else { $potentialInstallDirs }
     Assert-MigrationJournalAllowsRecovery -UserDataDir $profileRoot -ProtectedInstallDirs $protectedRoots | Out-Null
@@ -959,9 +1028,16 @@ function Invoke-LegacyRecovery {
     if ($null -eq $mode -or $mode.Mode -ne 'portable') { continue }
     if ([string]::IsNullOrWhiteSpace([string]$mode.PortableDir)) {
       if (-not $isSelected) { throw "Unselected profile has an unresolved portable data directory: $profileRoot" }
+      if ($previousPair) { throw "Previous profile has an unresolved portable data directory: $profileRoot" }
       continue
     }
     $portable = Resolve-LegacyConfiguredPath -Value $mode.PortableDir -Source (Join-Path $profileRoot 'app-mode.json')
+    if ($previousPair) {
+      if ($pairPortable -and -not (Test-SamePath -Left $pairPortable -Right $portable)) {
+        throw 'Conflicting portable directories in the previous Windows profiles'
+      }
+      $pairPortable = $portable
+    }
     foreach ($installDir in $potentialInstallDirs) {
       if (-not $isSelected -and (Test-PathMayBeDeleted -InstallDir $installDir -Candidate $portable)) {
         throw "Unselected profile references data that may be removed with an application installation. Preserve its data before upgrading: $profileRoot; $portable"
@@ -1095,8 +1171,8 @@ function Run-SelfTest {
   $testFinalRoot = Join-Path $testRoot 'final R'
   $pendingRetiredRoot = $null
   function Invoke-InstallerStorageRecovery {
-    param([string]$Bridge, [string]$Source, [string]$UserDataDir, [string[]]$InstallDirs, [string]$ExpectedRoot)
-    $bridgeCalls.Add([pscustomobject]@{ Source = $Source; UserDataDir = $UserDataDir; InstallDirs = $InstallDirs })
+    param([string]$Bridge, [string]$Source, [string]$UserDataDir, [string[]]$InstallDirs, [string]$ExpectedRoot, [string]$RetainedBrowser)
+    $bridgeCalls.Add([pscustomobject]@{ Source = $Source; UserDataDir = $UserDataDir; InstallDirs = $InstallDirs; ExpectedRoot = $ExpectedRoot; RetainedBrowser = $RetainedBrowser })
     if ($UserDataDir -eq $pendingRetiredRoot -and [string]::IsNullOrWhiteSpace($Source)) {
       throw 'Finish storage recovery in the application before upgrading (cleanup-pending)'
     }
@@ -1104,6 +1180,13 @@ function Run-SelfTest {
   }
   $unicodeName = "$([char]0x6570)$([char]0x636E)"
   try {
+    $processInstall = Join-Path $testRoot 'process-install'
+    $sibling = Join-Path $testRoot 'process-install Tools'
+    New-Item -ItemType Directory -Path $processInstall,$sibling | Out-Null
+    Assert-SelfTest -Condition (Test-InstallProcessPath $processInstall (Join-Path $processInstall 'bin\helper.exe')) -Message 'nested install process was missed'
+    Assert-SelfTest -Condition (-not (Test-InstallProcessPath $processInstall (Join-Path $sibling 'protected\MISSIN~1\helper.exe'))) -Message 'unrelated process required inspection below its sibling directory'
+    Remove-Item -LiteralPath $processInstall,$sibling
+
     $canonicalTestRoot = Get-CanonicalPathIdentity $testRoot
     Assert-SelfTest `
       -Condition ($canonicalTestRoot.StartsWith('\\?\Volume{', [StringComparison]::OrdinalIgnoreCase)) `
@@ -1634,6 +1717,103 @@ function Run-SelfTest {
       Resolve-UserDataDirectory -Current $legacyOnlyRoaming -Published $legacyOnlyLocal -ProfileNames @('claude-code-desktop') | Out-Null
     } catch { $legacyOnlyFailed = $_.Exception.Message.Contains('Both Windows data directories') }
     Assert-SelfTest -Condition $legacyOnlyFailed -Message 'multiple legacy profiles without standard state did not fail closed'
+
+    # Match the NSIS arguments, including both current names and historical aliases.
+    $savedLocal = $env:LOCALAPPDATA
+    $savedRoaming = $env:APPDATA
+    try {
+      foreach ($scenario in @('original', 'adopted-local', 'roaming-product-name', 'browser-only', 'browser-conflict', 'foreign-roaming', 'future-local', 'missing-marker',
+          'linked-marker', 'third-profile', 'unrelated-alias', 'local-install-pointer', 'conflicting-pointers',
+          'roaming-install-pointer', 'roaming-journal', 'install-overlap')) {
+        $caseRoot = Join-Path $testRoot "previous-pair-$scenario"
+        $caseInstall = Join-Path $caseRoot 'install'
+        $env:LOCALAPPDATA = Join-Path $caseRoot 'Local'
+        $env:APPDATA = Join-Path $caseRoot 'Roaming'
+        $local = Join-Path $env:LOCALAPPDATA 'EchoFlow Code'
+        $roaming = Join-Path $env:APPDATA 'claude-code-desktop'
+        if ($scenario -eq 'roaming-product-name') { $roaming = Join-Path $env:APPDATA 'EchoFlow Code' }
+        if ($scenario -eq 'unrelated-alias') { $roaming = Join-Path $env:APPDATA 'echoflow-code' }
+        New-Item -ItemType Directory -Path $caseInstall, $local, $roaming -Force | Out-Null
+        $arguments = @{
+          InstallDirs = @($caseInstall); UserDataDir = (Join-Path $env:APPDATA 'EchoFlow AgentMates')
+          LocalUserDataDir = (Join-Path $env:LOCALAPPDATA 'EchoFlow AgentMates')
+          ProfileNames = @('agentmates', 'claude-code-desktop', 'EchoFlow Code', 'echoflow-code')
+          ProcessName = $ProcessName; ActiveConfigDir = ''; SkipProcessCheck = $true
+        }
+        foreach ($directory in @($local, $roaming)) {
+          $marker = @{ owner = 'EchoFlow Code'; appId = 'com.echoflow.code.desktop'; schemaVersion = 1; unknown = @($false, 0, $directory) }
+          if ($scenario -eq 'adopted-local' -and $directory -eq $local) {
+            $marker.owner = 'EchoFlow AgentMates'
+            $marker.appId = 'com.echoflow.agentmates.desktop'
+          }
+          if ($scenario -eq 'foreign-roaming' -and $directory -eq $roaming) { $marker.appId = 'foreign' }
+          if ($scenario -eq 'future-local' -and $directory -eq $local) { $marker.schemaVersion = 2 }
+          if ($directory -eq $roaming -and $scenario -in @('browser-only', 'browser-conflict')) {
+            foreach ($file in @('Local State', 'Preferences')) {
+              [IO.File]::WriteAllText((Join-Path $directory $file), '{}')
+            }
+            continue
+          }
+          [IO.File]::WriteAllText((Join-Path $directory 'sentinel.txt'), $directory)
+          if ($scenario -ne 'missing-marker' -or $directory -ne $roaming) {
+            [IO.File]::WriteAllText((Join-Path $directory 'app.json'), ($marker | ConvertTo-Json -Compress))
+          }
+        }
+        $expected = 'Both Windows data directories'
+        $expectedSource = ''
+        switch ($scenario) {
+          { $_ -in @('original', 'adopted-local', 'roaming-product-name') } { $expected = '' }
+          'browser-only' { $expected = '' }
+          'browser-conflict' {
+            Write-TestMode -Dir $local -Value @{ mode = 'default' }
+            $expected = 'Conflicting Windows data selections'
+          }
+          'linked-marker' { New-Item -ItemType HardLink -Path (Join-Path $caseRoot 'link') -Value (Join-Path $roaming 'app.json') | Out-Null }
+          'third-profile' { Write-TestMode -Dir (Join-Path $env:APPDATA 'EchoFlow Code') -Value @{ mode = 'default' } }
+          'local-install-pointer' {
+            $expectedSource = Join-Path $caseInstall 'selected data'
+            New-Item -ItemType Directory -Path $expectedSource | Out-Null
+            [IO.File]::WriteAllText((Join-Path $expectedSource 'settings.json'), '{"keep":true}')
+            Write-TestMode -Dir $local -Value @{ mode = 'portable'; portable_dir = $expectedSource }
+            $expected = ''
+          }
+          'conflicting-pointers' {
+            Write-TestMode -Dir $local -Value @{ mode = 'portable'; portable_dir = (Join-Path $caseRoot 'first') }
+            Write-TestMode -Dir $roaming -Value @{ mode = 'portable'; portable_dir = (Join-Path $caseRoot 'second') }
+            $expected = 'Conflicting portable'
+          }
+          'roaming-install-pointer' {
+            Write-TestMode -Dir $roaming -Value @{ mode = 'portable'; portable_dir = (Join-Path $caseInstall 'data') }
+            $expected = 'Unselected profile references data'
+          }
+          'roaming-journal' {
+            [IO.File]::WriteAllText((Join-Path $roaming 'data-migration-v1.json'), '{broken')
+            $expected = 'Finish migration recovery'
+          }
+          'install-overlap' {
+            $arguments.InstallDirs += $env:APPDATA
+            $expected = 'Profile is inside an application install directory'
+          }
+        }
+        if ($expected) {
+          Assert-TestRecoveryRefused -Root $caseRoot -Arguments $arguments -Message $expected
+        } else {
+          $before = @(Get-TreeManifest -Root $caseRoot)
+          $count = $bridgeCalls.Count
+          $result = Invoke-LegacyRecovery @arguments
+          $call = $bridgeCalls[$count]
+          $expectedBrowser = if ($scenario -eq 'browser-only') { $roaming } else { '' }
+          Assert-SelfTest -Condition ($call.RetainedBrowser -ceq $expectedBrowser) -Message 'incorrect browser profile handed to the recovery bridge'
+          $expectedResult = if ($expectedSource) { $testFinalRoot } else { $null }
+          Assert-SelfTest -Condition ($result -eq $expectedResult -and $bridgeCalls.Count -eq ($count + 1) -and
+            [string]$call.Source -ceq $expectedSource -and $call.UserDataDir -ceq $local -and $call.ExpectedRoot -ceq $local) -Message 'original Windows pair did not select the historical Local destination'
+          Assert-TreeManifestsEqual -Expected $before -Actual @(Get-TreeManifest -Root $caseRoot) -Message 'previous Windows pair changed during discovery'
+        }
+      }
+    } finally {
+      $env:LOCALAPPDATA = $savedLocal
+      $env:APPDATA = $savedRoaming
+    }
 
     foreach ($scenario in @('safe', 'external-portable', 'portable', 'relative-portable', 'empty-portable', 'invalid-mode', 'pending-journal', 'invalid-journal', 'terminal-journal', 'terminal-install-journal')) {
       $caseRoot = Join-Path $testRoot "retained-profile-$scenario"

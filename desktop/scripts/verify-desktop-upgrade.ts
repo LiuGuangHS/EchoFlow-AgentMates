@@ -5,6 +5,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { parse } from 'yaml'
 import { z } from 'zod/v4'
 import { upgradePackages } from '../../scripts/quality-gate/package-smoke/previous'
+import { isSupportedPrevious } from '../../scripts/quality-gate/package-smoke/upgrade'
 import { validateWindowsInventory } from '../../src/server/migrationInventoryWindows'
 import { resolveUpdateFeedConfig } from '../electron/services/updateFeed'
 import { PRODUCT_REPO_URL } from '../src/lib/productIdentity.generated'
@@ -16,9 +17,12 @@ const positive = z.number().int().positive()
 const assets = z.array(z.object({
   name: z.string().min(1), state: z.literal('uploaded'), digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
 }))
+const previousRelease = z.object({
+  tag_name: z.string(), draft: z.literal(false), prerelease: z.literal(false), assets,
+})
 const options = z.object({
   bundle: z.string().min(1), version, sha, macos: z.enum(['signed', 'unsigned']),
-  phase: z.enum(['artifacts', 'windows-inputs', 'candidate', 'published']), previous: version.optional(),
+  phase: z.enum(['artifacts', 'windows-inputs', 'smoke', 'candidate', 'published']), previous: version.optional(),
   arch: z.enum(['x64', 'arm64']).optional(),
 })
 const receipt = z.object({
@@ -34,10 +38,17 @@ const snapshot = z.object({
   settings: digest, providers: digest, sessions: digest, skills: digest, agents: digest, memory: digest,
   pets: digest, customRoot: digest, attachments: digest, subagents: digest, tasks: digest,
 }).strict()
-const evidence = z.object({
+const packageEvidence = z.object({
   schemaVersion: z.literal(1), status: z.literal('passed'), target: z.string(), nativeArch: z.string(), releaseSha: sha,
   installerSha256: digest, previousSha256: digest, previousVersion: version,
-  freshVersion: version, upgradedVersion: version, relaunchVersion: version,
+  upgradedVersion: version, relaunchVersion: version,
+})
+const reopenedSession = {
+  sessionId: z.uuid(), messageId: z.uuid(), sessionReopened: z.literal(true), contentVerified: z.literal(true),
+}
+const upgradeSmoke = packageEvidence.extend({ runId: positive, runAttempt: positive, ...reopenedSession })
+const evidence = packageEvidence.extend({
+  freshVersion: version,
   before: snapshot, after: snapshot, relaunched: snapshot, recovered: snapshot,
   interrupted: z.literal(true), retryVersion: version,
   feed: z.object({
@@ -49,11 +60,12 @@ const passed = z.object({ status: z.literal('passed') })
 const smoke = z.object({
   schemaVersion: z.literal(1), status: z.literal('passed'), failure: z.literal(''), cleanupFailure: z.literal(''),
   checks: z.object({
-    'installer-identity': passed.extend({ arch: z.string(), installer: z.string(), sha256: digest }),
+    'installer-identity': passed.extend({ target: z.string(), version, arch: z.string(), installer: z.string(), sha256: digest }),
     'packaged-smoke': passed, 'packaged-recovery': passed, 'legacy-profile-refusal': passed,
     'packaged-profile-no-clr': passed, cleanup: passed,
     'previous-version-upgrade': passed.extend({
       launches: z.literal(2), sentinelSha256: digest, standardUser: z.literal(true),
+      relaunchVersion: version, ...reopenedSession, transcriptSha256: digest,
       source: z.object({ name: z.string(), version, sha256: digest }),
     }),
   }),
@@ -121,11 +133,45 @@ function targets(signed: boolean) {
   })
 }
 
+function previousInstallers(release: z.infer<typeof previousRelease>, previous: string, matrix: ReturnType<typeof targets>) {
+  check(release.tag_name === 'v' + previous, 'Previous release tag mismatch')
+  const older = indexAssets(release.assets)
+  const oldPrefix = (previous === '0.7.7' ? 'EchoFlow-Code-' : 'EchoFlow-AgentMates-') + previous + '-'
+  for (const { target, arch, installer } of matrix) {
+    if (previous === '0.7.7') {
+      const platform = target.startsWith('windows-') ? 'win32' : target.startsWith('macos-') ? 'darwin' : 'linux'
+      const original = upgradePackages(platform, arch)
+      check(older.get(original.previous) === original.sha256, 'Original installer digest mismatch for ' + target)
+    }
+    check(older.has(oldPrefix + installer), 'Missing previous installer ' + oldPrefix + installer)
+  }
+  return { older, oldPrefix }
+}
+
+// Select the release before looking at assets. A broken latest receipt must fail the run.
+export function selectUpgradePackages(input: unknown, candidate: string, platform: string, arch: string) {
+  const row = targets(false).find(row => row.target === platform + '-' + arch)
+  check(row, 'Unsupported upgrade platform or architecture')
+  const releases = z.array(z.object({
+    tag_name: z.string(), draft: z.boolean(), prerelease: z.boolean(), assets: z.unknown(),
+  })).parse(input)
+  const eligible = releases.filter(release => !release.draft && !release.prerelease &&
+    release.tag_name.startsWith('v') && isSupportedPrevious(release.tag_name.slice(1), candidate))
+  eligible.sort((a, b) => Bun.semver.order(b.tag_name.slice(1), a.tag_name.slice(1)))
+  const selected = eligible[0]
+  check(selected, 'Expected a supported previous version older than the candidate')
+  check(eligible[1]?.tag_name !== selected.tag_name, 'Duplicate previous desktop release')
+  const previousVersion = selected.tag_name.slice(1)
+  const { older, oldPrefix } = previousInstallers(previousRelease.parse(selected), previousVersion, [row])
+  const previous = oldPrefix + row.installer
+  return { previous, previousVersion, sha256: older.get(previous)!, candidate: 'EchoFlow-AgentMates-' + candidate + '-' + row.installer }
+}
+
 export async function verifyDesktopUpgrade(input: unknown) {
   const config = options.parse(input)
   const { bundle, version, sha, previous, phase } = config
   check((phase === 'windows-inputs') === !!config.arch, 'Specify --arch only and always for windows-inputs')
-  if (phase === 'artifacts') check(!previous, 'Previous version requires candidate or published evidence')
+  if (phase === 'artifacts') check(!previous, 'Previous version requires upgrade evidence')
   const prefix = 'EchoFlow-AgentMates-' + version + '-'
   const matrix = targets(config.macos === 'signed')
   const files = matrix.flatMap(row => [row.update, ...row.extras]).flatMap(name =>
@@ -162,22 +208,12 @@ export async function verifyDesktopUpgrade(input: unknown) {
       update: row.channel ? prefix + row.update : 'manual', channel: row.channel })),
   }
   if (phase === 'artifacts') return summary
-  check(previous && Bun.semver.order(previous, version) < 0 && Bun.semver.order(previous, '0.7.7') >= 0,
+  check(previous && isSupportedPrevious(previous, version),
     'Expected a supported previous version older than the candidate')
   const root = join(bundle, 'evidence')
-  const original = read(root, 'previous.json', z.object({
-    tag_name: z.literal('v' + previous), draft: z.literal(false), prerelease: z.literal(false), assets,
-  }))
-  const older = indexAssets(original.assets)
-  if (previous === '0.7.7') {
-    for (const { target, arch } of matrix) {
-      if (config.arch && target !== 'windows-' + config.arch) continue
-      const platform = target.startsWith('windows-') ? 'win32' : target.startsWith('macos-') ? 'darwin' : 'linux'
-      const originalPackage = upgradePackages(platform, arch)
-      check(older.get(originalPackage.previous) === originalPackage.sha256, 'Original installer digest mismatch for ' + target)
-    }
-  }
-  const oldPrefix = (previous === '0.7.7' ? 'EchoFlow-Code-' : 'EchoFlow-AgentMates-') + previous + '-'
+  const original = read(root, 'previous.json', previousRelease)
+  const { older, oldPrefix } = previousInstallers(original, previous,
+    matrix.filter(row => !config.arch || row.target === 'windows-' + config.arch))
   if (phase === 'windows-inputs' && config.arch) {
     const target = 'windows-' + config.arch
     const installer = 'win-' + config.arch + '.exe'
@@ -198,20 +234,28 @@ export async function verifyDesktopUpgrade(input: unknown) {
   const feeds = resolveUpdateFeedConfig({})
   for (const { target, arch, installer, channel, update } of matrix) {
     const folder = join(root, target)
-    const record = read(folder, 'upgrade.json', evidence)
+    const record = phase === 'smoke'
+      ? read(root, 'upgrade-' + target + '.json', upgradeSmoke)
+      : read(folder, 'upgrade.json', evidence)
     check(record.target === target && record.nativeArch === arch && record.releaseSha === sha &&
       record.installerSha256 === hashes.get(prefix + installer) && record.previousVersion === previous &&
       record.previousSha256 === older.get(oldPrefix + installer) && record.previousSha256 !== record.installerSha256,
       'Package identity mismatch for ' + target)
-    check([record.freshVersion, record.upgradedVersion, record.relaunchVersion, record.retryVersion].every(value => value === version),
+    check(record.upgradedVersion === version && record.relaunchVersion === version,
       'Installed version mismatch for ' + target)
+    if ('runId' in record) {
+      check(record.runId === candidate.run_id && record.runAttempt <= candidate.run_attempt, 'Upgrade run mismatch for ' + target)
+      continue
+    }
+    check(record.freshVersion === version && record.retryVersion === version, 'Installed version mismatch for ' + target)
     check([record.after, record.relaunched, record.recovered].every(value => isDeepStrictEqual(value, record.before)),
       'Data retention mismatch for ' + target)
     if (target.startsWith('windows-')) {
       const { checks } = read(folder, 'result.json', smoke)
       const identity = checks['installer-identity']
-      const source = checks['previous-version-upgrade'].source
-      check(identity.arch === arch && identity.installer === prefix + installer && identity.sha256 === record.installerSha256 &&
+      const { source, relaunchVersion } = checks['previous-version-upgrade']
+      check(identity.target === target && identity.arch === arch && identity.version === record.upgradedVersion &&
+        relaunchVersion === record.relaunchVersion && identity.installer === prefix + installer && identity.sha256 === record.installerSha256 &&
         source.version === previous && source.name === oldPrefix + installer && source.sha256 === record.previousSha256,
         'Windows installer report mismatch for ' + target)
       const proof = read(folder, 'inventory.json', inventory)
@@ -240,10 +284,12 @@ if (import.meta.main) {
     } })
     if (values.help) {
       console.log([
-        'bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --bundle DIR --version X.Y.Z --sha COMMIT --macos signed|unsigned --phase artifacts|windows-inputs|candidate|published [--previous X.Y.Z] [--arch x64|arm64]',
+        'bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --bundle DIR --version X.Y.Z --sha COMMIT --macos signed|unsigned --phase artifacts|windows-inputs|smoke|candidate|published [--previous X.Y.Z] [--arch x64|arm64]',
         'DIR contains desktop-release-receipt.json, release-assets/ and update-metadata-standard/.',
         'windows-inputs requires --arch, --previous, evidence/previous.json, windows-<arch>-inputs/ (candidate EXE) and windows-<arch>-previous/ (old EXE).',
         'Use parameters only on an ephemeral native Windows runner after independently confirming both release receipts.',
+        'smoke requires --previous, evidence/previous.json and evidence/upgrade-<target>.json from each desktop-release-artifacts bundle.',
+        'The checksum receipt identifies the candidate bytes. The six smoke reports attest to the upgrade, relaunch and history read for those bytes.',
         'candidate and published require --previous and evidence/{previous.json,<target>/upgrade.json}.',
         'Windows also needs result.json and inventory.json per architecture. published checks recorded update feeds.',
         'Read-only offline checks. Does not run installers, qualify Windows migration or contact release services.',

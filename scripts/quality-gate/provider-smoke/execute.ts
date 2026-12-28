@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { createServer } from 'node:net'
 import { ProviderService } from '../../../src/server/services/providerService'
 import { createQualityGateSandbox } from '../sandbox'
+import { waitForHttp } from '../wait-for-http'
 import type { BaselineTarget, LaneResult } from '../types'
 
 type SavedProvider = Awaited<ReturnType<ProviderService['getProvider']>>
@@ -17,20 +18,6 @@ function getPort() {
       server.close(() => resolve(port))
     })
   })
-}
-
-async function waitForHttp(url: string, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url)
-      if (response.ok) return
-    } catch {
-      // Keep polling until timeout.
-    }
-    await Bun.sleep(500)
-  }
-  throw new Error(`Timed out waiting for ${url}`)
 }
 
 function anthropicProbeBody(model: string, stream: boolean) {

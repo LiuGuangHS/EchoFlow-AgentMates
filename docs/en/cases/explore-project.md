@@ -7,7 +7,7 @@ order: 1
 
 # Understand an unfamiliar project in 10 minutes
 
-When you inherit a repository, ask Claude for an evidence-backed map before changing code. This guide does not require writing files.
+When you inherit a repository, ask the agent for an evidence-backed map before changing code. This guide does not require writing files.
 
 ## Before you start
 
@@ -52,7 +52,7 @@ A short project map: purpose, entry point, key directories, run and test command
 ## Check it and unblock yourself
 
 - Pick two claims at random and verify them in the referenced files. Run commands only after checking they make sense on your machine.
-- If Claude presents a framework convention as a project fact, ask it to mark that claim as an inference and find evidence.
+- If the agent presents a framework convention as a project fact, ask it to mark that claim as an inference and find evidence.
 - No README? Start from manifests, entry points, and tests, and call out what remains unknown.
 
 Next, practice a real edit with [Fix a bug](./fix-bug.md). [Sessions and permissions](../desktop/sessions.md) explains Plan mode and file references.

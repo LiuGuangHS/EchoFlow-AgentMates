@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse, stringify } from 'yaml'
@@ -1612,16 +1612,84 @@ fi
     }
   })
 
-  test('both Windows architectures and native Unix builds exercise the 0.7.7 upgrade', () => {
+  test.skipIf(process.platform !== 'linux').each(['x64', 'arm64'])('Linux %s upgrade verifies DEB and RPM version and architecture', arch => {
+    const step = parse(readReleaseWorkflow()).jobs.build.steps.find(
+      (step: { name: string }) => step.name === 'Verify installed package identity for Linux upgrades')
+    expect(step.env).toMatchObject({ ARCH: '${{ matrix.arch }}', APP_VERSION: '${{ steps.version.outputs.value }}' })
+    const dir = mkdtempSync(join(tmpdir(), 'linux packages-'))
+    try {
+      const cwd = join(dir, step['working-directory'])
+      mkdirSync(cwd, { recursive: true })
+      symlinkSync(join(process.cwd(), 'scripts'), join(dir, 'scripts'))
+      symlinkSync(process.execPath, join(dir, 'bun'))
+      writeFileSync(join(cwd, 'fixture.deb'), 'deb')
+      writeFileSync(join(cwd, 'fixture.rpm'), 'rpm')
+      writeFileSync(join(dir, 'dpkg-deb'), `#!/bin/sh
+[ "$1" = -f ] && [ "$2" = ./fixture.deb ] || exit 2
+case "$3" in
+  Package) echo "$DEB_NAME" ;;
+  Version) echo "$DEB_VERSION" ;;
+  Architecture) echo "$DEB_ARCH" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 })
+      writeFileSync(join(dir, 'rpm'), `#!/bin/sh
+[ "$1" = -qp ] && [ "$2" = --qf ] && [ "$4" = ./fixture.rpm ] || exit 2
+case "$3" in
+  '%{NAME}') echo "$RPM_NAME" ;;
+  '%{VERSION}') echo "$RPM_VERSION" ;;
+  '%{ARCH}') echo "$RPM_ARCH" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 })
+      const run = (overrides = {}) => Bun.spawnSync(['/bin/bash', '-ec', step.run], { cwd, env: {
+        HOME: dir, CLAUDE_CONFIG_DIR: join(dir, '.claude'), PATH: dir, ARCH: arch, APP_VERSION: '1.10.0',
+        DEB_NAME: 'echoflow-code', RPM_NAME: 'echoflow-code', DEB_VERSION: '1.10.0-42', RPM_VERSION: '1.10.0',
+        DEB_ARCH: arch === 'x64' ? 'amd64' : 'arm64', RPM_ARCH: arch === 'x64' ? 'x86_64' : 'aarch64', ...overrides,
+      } })
+      const result = run()
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      expect(run({ DEB_VERSION: '1.10.0' }).exitCode).toBe(0)
+      for (const field of ['DEB_NAME', 'RPM_NAME', 'DEB_VERSION', 'RPM_VERSION', 'DEB_ARCH', 'RPM_ARCH']) {
+        expect(run({ [field]: 'wrong' }).exitCode).not.toBe(0)
+      }
+      writeFileSync(join(cwd, 'extra.deb'), 'other')
+      expect(run().exitCode).not.toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('every release verifies the previous installer on six native targets and keeps the repair handoff', () => {
     const build = parse(readReleaseWorkflow()).jobs.build
     const steps = build.steps
     const previous = steps.find((step: { id?: string }) => step.id === 'previous-installer')
-    expect(previous.if).toContain("steps.version.outputs.value == '0.8.0'")
-    expect(previous.run).toContain('scripts/quality-gate/package-smoke/previous.ts')
+    expect(previous.if).toBeUndefined()
+    expect(previous.name).toBe('Verify original v0.7.7 installer and fingerprint the candidate')
+    expect(readFileSync('scripts/release-windows-repair.ts', 'utf8')).toContain(previous.name)
+    expect(previous.env.APP_VERSION).toBe('${{ steps.version.outputs.value }}')
+    expect(previous.env.ARCH).toBe('${{ matrix.arch }}')
+    expect(previous.env.PLATFORM).toBe('${{ matrix.smoke_platform }}')
+    expect(previous.run.trim()).toBe('bun --no-env-file scripts/quality-gate/package-smoke/previous.ts "$ARCH" "$APP_VERSION" "$PLATFORM"')
     const windows = steps.find((step: { name?: string }) => step.name === 'Verify Windows installer execution')
+    expect(windows.if).toBe("matrix.smoke_platform == 'windows'")
+    expect(windows.run).not.toContain('0.8.0')
+    expect(windows.run).toContain('Missing verified upgrade inputs')
     expect(windows.run).toContain('-PreviousInstallerSha256')
     expect(windows.run).toContain('-ExpectedInstallerSha256')
+    expect(windows.env.RELEASE_SHA).toBe('${{ inputs.release_sha || github.sha }}')
     const unix = steps.find((step: { name?: string }) => step.name === 'Verify native Unix upgrade')
+    expect(unix.if).toBe("matrix.smoke_platform != 'windows'")
+    expect(unix.env.PREVIOUS_VERSION).toBe('${{ steps.previous-installer.outputs.previous_version }}')
+    expect(unix.env.APP_VERSION).toBe('${{ steps.version.outputs.value }}')
+    expect(unix.env.RELEASE_SHA).toBe(windows.env.RELEASE_SHA)
+    expect(unix.env.UPGRADE_REPORT).toContain('upgrade-${{ matrix.smoke_platform }}-${{ matrix.arch }}.json')
+    expect(unix.run).toContain('UPGRADE_REPORT="$work/home/upgrade.json"')
+    expect(unix.run).toContain('cat "$work/home/upgrade.json" > "$report"')
+    const upload = steps.find((step: { name: string }) => step.name === 'Upload release artifacts for final publish')
+    expect(upload.with.path).toContain('desktop/build-artifacts/electron/upgrade-${{ matrix.smoke_platform }}-${{ matrix.arch }}.json')
+    expect(extractJob(readReleaseWorkflow(), 'publish-release')).not.toContain('artifacts/release-assets/*.json')
+    expect(unix.run.match(/"\$PREVIOUS_VERSION" "\$APP_VERSION"/g)).toHaveLength(2)
     expect(unix.run).toContain('scripts/quality-gate/package-smoke/upgrade.ts')
     expect(unix.run).toContain('xvfb-run')
     expect(unix.run).toContain('sudo -H -u "$account"')
@@ -1631,6 +1699,81 @@ fi
     expect(unix.run).toContain('cmp "$CANDIDATE"')
     expect(unix.run).toContain('sudo userdel "$account"')
     expect(build.strategy.matrix.include.find((row: MatrixRow) => row.label === 'macOS-x64').platform).toMatch(/-intel$/)
+  })
+
+  test.skipIf(process.platform !== 'linux')('upgrade step verifies paginated release bytes before exposing either installer', () => {
+    const step = parse(readReleaseWorkflow()).jobs.build.steps.find((step: { id?: string }) => step.id === 'previous-installer')
+    const dir = mkdtempSync(join(tmpdir(), 'upgrade inputs-'))
+    const output = join(dir, 'outputs')
+    const suffix = process.arch === 'x64' ? 'linux-x86_64.AppImage' : 'linux-arm64.AppImage'
+    const previous = 'EchoFlow-AgentMates-1.9.0-' + suffix
+    const candidate = 'EchoFlow-AgentMates-1.10.0-' + suffix
+    const hash = (content: string) => new Bun.CryptoHasher('sha256').update(content).digest('hex')
+    const prior = { tag_name: 'v1.9.0', draft: false, prerelease: false,
+      assets: [{ name: previous, state: 'uploaded', digest: 'sha256:' + hash('old') }] }
+    try {
+      const artifacts = join(dir, 'desktop/build-artifacts/electron')
+      mkdirSync(artifacts, { recursive: true })
+      symlinkSync(join(process.cwd(), 'scripts'), join(dir, 'scripts'))
+      symlinkSync(process.execPath, join(dir, 'bun'))
+      writeFileSync(join(artifacts, candidate), 'new')
+      const product = JSON.parse(readFileSync('brand/product.json', 'utf8'))
+      writeFileSync(join(dir, 'gh'), `#!/bin/sh
+[ "$*" = "api --paginate --slurp repos/${product.repoSlug}/releases?per_page=100" ] || exit 2
+printf %s "$PAGES"
+`, { mode: 0o700 })
+      writeFileSync(join(dir, 'curl'), `#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != --output ]; do shift; done
+[ "$#" -eq 3 ] && [ "$3" = "${product.repoUrl}/releases/download/v1.9.0/${previous}" ] || exit 2
+printf %s "$BYTES" > "$2"
+`, { mode: 0o700 })
+      const run = (bytes: string, releases = [prior], overrides = {}) => {
+        writeFileSync(output, '')
+        return Bun.spawnSync(['/bin/bash', '-c', step.run], {
+          cwd: dir, env: {
+            HOME: dir, CLAUDE_CONFIG_DIR: join(dir, '.claude'), PATH: dir, GITHUB_OUTPUT: output,
+            GITHUB_ACTIONS: 'true', RUNNER_TEMP: dir, PLATFORM: 'linux', ARCH: process.arch, APP_VERSION: '1.10.0', BYTES: bytes,
+            PAGES: JSON.stringify([[{ ...prior, tag_name: 'v1.10.0' }], releases]),
+            ...overrides,
+          },
+        })
+      }
+      const result = run('old')
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      const receipt = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=')))
+      expect(receipt).toMatchObject({
+        previous_version: '1.9.0', previous_sha256: hash('old'), candidate_sha256: hash('new'),
+        candidate: join(artifacts, candidate),
+      })
+      expect(receipt.previous.endsWith('/' + previous)).toBe(true)
+      expect(readFileSync(receipt.previous, 'utf8')).toBe('old')
+      expect(run('tampered').exitCode).not.toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('')
+      expect(readdirSync(dir).filter(name => name.startsWith('upgrade-'))).toHaveLength(1)
+      expect(run('old', []).exitCode).not.toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('')
+      expect(run('old', [prior], { PLATFORM: 'windows' }).exitCode).not.toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('')
+      const empty = { ...prior, assets: [{ ...prior.assets[0], digest: 'sha256:' + hash('') }] }
+      expect(run('', [empty]).exitCode).not.toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('')
+      writeFileSync(join(artifacts, candidate), 'old')
+      expect(run('old').exitCode).not.toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('')
+      writeFileSync(join(artifacts, 'EchoFlow-AgentMates-0.8.0-' + suffix), 'repair')
+      writeFileSync(join(dir, 'gh'), '#!/bin/sh\nexit 2\n')
+      writeFileSync(join(dir, 'curl'), `#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != --output ]; do shift; done
+[ "$3" = "${product.repoUrl}/releases/download/v0.7.7/EchoFlow-Code-0.7.7-${suffix}" ] || exit 2
+printf tampered > "$2"
+`)
+      const repair = run('old', [], { APP_VERSION: '0.8.0' })
+      expect(repair.exitCode).not.toBe(0)
+      expect(repair.stderr.toString()).toContain('Previous installer SHA-256 mismatch')
+      expect(readFileSync(output, 'utf8')).toBe('')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test('Windows build and release jobs execute helper and compiled-installer smoke tests', () => {
@@ -1656,7 +1799,7 @@ fi
     expect(installerSmoke).toContain('$Stage completed successfully.')
     expect(installerSmoke).toContain('Fresh install did not create the application executable')
     expect(installerSmoke).toContain('Reinstall removed the application executable')
-    expect(installerSmoke).toContain("'中文 安装目录\\EchoFlow AgentMates'")
+    expect(installerSmoke).toContain('"中文 安装目录\\$($productIdentity.name)"')
     expect(installerSmoke).toContain('Invoke-InstalledApplicationSmoke')
     expect(installerSmoke).toContain('ECHOFLOW_ELECTRON_WINDOW_SMOKE_LOG')
     expect(installerSmoke).toContain('desktop-server-state.json')

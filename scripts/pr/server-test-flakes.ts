@@ -1,12 +1,14 @@
 /**
  * A failed server test file is re-run once, alone, only to label it. A file that
  * passes the second time is FLAKY, and that is still a failure: the gate never
- * turns a red run green. The label tells the reader whether to look for a race
- * or for a real regression.
+ * turns a red run green. The runner also reports incomplete test evidence as
+ * failure, so the retry outcome alone cannot identify the cause.
  */
 export type FlakeVerdict = {
   file: string
   verdict: 'flaky' | 'failed'
+  /** The diagnostic run threw before returning a verdict. */
+  rerunError?: true
 }
 
 export type FlakeReport = {
@@ -22,15 +24,21 @@ export async function classifyFailedFiles(
 ): Promise<FlakeReport> {
   const verdicts: FlakeVerdict[] = []
   for (const file of failedFiles) {
-    verdicts.push({ file, verdict: (await rerunAlone(file)) ? 'flaky' : 'failed' })
+    try {
+      const passed = await rerunAlone(file)
+      verdicts.push({ file, verdict: passed ? 'flaky' : 'failed' })
+    } catch {
+      verdicts.push({ file, verdict: 'failed', rerunError: true })
+    }
   }
   return { schemaVersion: 1, verdicts, exitCode: failedFiles.length === 0 ? 0 : 1 }
 }
 
 export function formatFlakeReport(report: FlakeReport) {
-  return report.verdicts.map(({ file, verdict }) => (
-    verdict === 'flaky'
-      ? `[server-tests] FLAKY ${file}: failed, then passed when re-run alone. Still a failure: fix the race.`
-      : `[server-tests] FAILED ${file}: failed again when re-run alone.`
-  ))
+  return report.verdicts.map(({ file, verdict, rerunError }) => {
+    if (rerunError) return `[server-tests] FAILED ${file}: diagnostic re-run could not complete.`
+    return verdict === 'flaky'
+      ? `[server-tests] FLAKY ${file}: failed or incomplete, then passed when re-run alone. The gate still fails.`
+      : `[server-tests] FAILED ${file}: failed or incomplete again when re-run alone.`
+  })
 }

@@ -1,3 +1,5 @@
+import type { ChangePolicyResult } from '../pr/change-policy'
+
 export type QualityGateMode = 'pr' | 'baseline' | 'release'
 
 export type LaneKind = 'command' | 'baseline-case' | 'desktop-smoke' | 'provider-smoke'
@@ -74,6 +76,8 @@ export type ImpactSummary = {
   areas: string[]
   labels: string[]
   blocked?: boolean
+  checks?: ChangePolicyResult['checks']
+  selectedBy?: Partial<Record<keyof ChangePolicyResult['checks'], string>>
   requiredChecks: string[]
   testCoverageSignals: string[]
   riskNotes: string[]
@@ -111,6 +115,15 @@ export type QualityGateOptions = {
   runId?: string
   onlyLaneSelectors?: string[]
   skipLaneSelectors?: string[]
+  /** Caller-verified toolchain/dependencies and external inputs, including the resolved base. */
+  reuseEvidence?: { environmentSha256: string; inputsSha256: string; reportPath?: string }
+}
+
+export type LaneSelection = {
+  id: string
+  check?: keyof ChangePolicyResult['checks']
+  required: boolean | null
+  filteredBy?: 'only' | 'skip'
 }
 
 export type CandidateFingerprint = {
@@ -154,6 +167,14 @@ export type QualityGateReport = {
     arch: string
   }
   results: LaneResult[]
+  execution?: {
+    only: string[]
+    skip: string[]
+    lanes: LaneSelection[]
+    elapsedMs: number
+    laneDurationMs: number
+  }
+  reuse?: { key: string | null; reason?: string }
   impact?: ImpactSummary
   coverage?: {
     reportPath: string

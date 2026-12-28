@@ -9,11 +9,13 @@ import { onRequest } from '../../../site/cloud-functions/oauth/[action].js'
 import { middleware as echoflowsihubCallbackMiddleware } from '../../../site/middleware.js'
 import { handleProxyRequest } from '../proxy/handler.js'
 import { handleApiRequest } from '../router.js'
+import { ConversationService } from '../services/conversationService.js'
 import { EchoFlowSiHubOAuthService, echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
 import { ProviderService, type ProviderProcessBinding } from '../services/providerService.js'
 import { activeProviderNeedsProxy, readSavedProviderRuntime } from '../services/providerRuntimeEnv.js'
 import { CURRENT_PROVIDER_INDEX_SCHEMA_VERSION, resetPersistentStorageMigrationsForTests } from '../services/persistentStorageMigrations.js'
-import { legacyEnvName } from '../../shared/brandCompatibility.js'
+import { envNamesWithLegacy } from '../../shared/brandCompatibility.js'
+import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
 // Snapshot of the dedicated app's public registration. Update from the admin
 // console independently of the desktop request and the mocked token response.
 import registration from './fixtures/echoflowsihub-oauth-app.json'
@@ -42,7 +44,7 @@ const providers = new ProviderService()
 const originalFetch = globalThis.fetch
 const originalAdapter = axios.defaults.adapter
 const envNames = ['HOME', 'CLAUDE_CONFIG_DIR', 'ECHOFLOWSIHUB_OAUTH_CLIENT_SECRET', 'ECHOFLOWSIHUB_OAUTH_REDIRECT_URI',
-  legacyEnvName('LOCAL_ACCESS_TOKEN'), 'ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN']
+  ...envNamesWithLegacy('LOCAL_ACCESS_TOKEN'), 'ECHOFLOW_SITE_SESSION_BRIDGE_TOKEN', 'ECHOFLOW_DISABLE_TERMINAL_SHELL_ENV']
 let previous: Record<string, string | undefined>
 let root: string
 let directory: string
@@ -218,7 +220,8 @@ const complete = (callback: string) => api(route + '/callback', 'POST', { callba
 async function login() {
   const response = await complete((await start()).callback)
   expect(await response.json()).toEqual({ ok: true })
-  return (await providers.listProviders()).providers.find(provider => provider.presetId === 'echoflowsihub')!
+  return (await providers.listProviders()).providers.find(({ credentialSource }) =>
+    credentialSource?.kind === 'echoflowsihub-app-oauth' && credentialSource.subject === me.sub)!
 }
 async function expire() {
   const account = JSON.parse(await readFile(credentials, 'utf8'))
@@ -539,6 +542,59 @@ describe('echoflowsihub app OAuth', () => {
     expect(grants).toHaveLength(1)
     expect(revocations).toEqual(['art_fake-1'])
     expect(await Bun.file(credentials).exists()).toBe(false)
+  })
+
+  test('the first SiHub turn uses the selected model and cannot replay after an account switch', async () => {
+    // Keep terminal startup probes out of the CLI process mock, even in a direct test run.
+    process.env.ECHOFLOW_DISABLE_TERMINAL_SHELL_ENV = '1'
+    resetTerminalShellEnvironmentCacheForTests()
+    const service = new ConversationService({ platform: 'linux' })
+    const id = crypto.randomUUID()
+    const turns: Promise<Response>[] = []
+    const inputs: { model: string; text: string }[] = []
+    // Let the mock CLI use only the route, model and user frame it received at startup.
+    const spawn = spyOn(Bun, 'spawn').mockImplementation(((args: string[], { env }: { env: NodeJS.ProcessEnv }) => {
+      const exit = Promise.withResolvers<number>()
+      const reference = new URL(env.ANTHROPIC_BASE_URL!).pathname.split('/').pop()!
+      const model = args[args.indexOf('--model') + 1]!
+      queueMicrotask(() => service.attachSdkConnection(id, { send(line) {
+        const frame = JSON.parse(line)
+        if (frame.type !== 'user') return
+        inputs.push({ model, text: frame.message.content[0].text })
+        turns.push(send(model, reference, [frame.message]))
+      } }))
+      return { exited: exit.promise, kill: () => exit.resolve(143) }
+    }) as unknown as typeof Bun.spawn)
+    const firstTurn = async (providerId: string, text: string) => {
+      await service.startSession(id, root, 'ws://127.0.0.1/sdk/' + id + '?token=fixture', { providerId, model: 'fixture-extra' })
+      expect(await service.sendMessage(id, text)).toBe(true)
+      const response = await turns.at(-1)
+      expect(response?.status).toBe(200)
+      expect(await response?.json()).toMatchObject({ content: [{ type: 'text', text: 'ok' }] })
+      service.handleSdkPayload(id, JSON.stringify({ type: 'result', is_error: false }))
+    }
+    try {
+      const first = await login()
+      expect(first.models.main).toBe('fixture-default')
+      await firstTurn(first.id, 'hello first')
+      expect(inference).toEqual([{ url: issuer + '/v1/responses', authorization: 'Bearer ' + channelKey }])
+      me.sub = 'u_18'
+      channelData.api_key = 'sk-app.second-1234'
+      const second = await login()
+      expect(service.hasSession(id)).toBe(false)
+      expect(await service.sendMessage(id, 'stale')).toBe(false)
+      await firstTurn(second.id, 'hello second')
+      expect(inputs).toEqual([
+        { model: 'fixture-extra', text: 'hello first' },
+        { model: 'fixture-extra', text: 'hello second' },
+      ])
+      expect(inference).toHaveLength(2)
+      expect(inference[1]).toEqual({ url: issuer + '/v1/responses', authorization: 'Bearer sk-app.second-1234' })
+    } finally {
+      spawn.mockRestore()
+      resetTerminalShellEnvironmentCacheForTests()
+      await service.stopAllSessionsAndWait(1000)
+    }
   })
 
   test('equivalent sync keeps the in-flight response, tool continuation and next turn on the bound process', async () => {

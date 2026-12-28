@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createSandboxedTestEnvironment } from './test-environment'
-import { removeWindowsInstallerFixture } from './windows-installer-fixture'
+import { removeWindowsInstallerFixture, runWindowsSmokeFixture } from './windows-installer-fixture'
 import { renderInstallProcessHelperNsh } from '../../desktop/scripts/generate-install-process-helper-nsh'
 
 // The process probes include installer.nsh but never invoke storage recovery.
@@ -23,7 +23,30 @@ function decodeFileWrites(nsh: string): string {
     .join('')
 }
 
-describe('Windows installer storage recovery wiring', () => {
+describe('Windows assisted installer', () => {
+  test('keeps native scope selection and stops installation on recovery failure', () => {
+    const { build } = JSON.parse(readFileSync('desktop/package.json', 'utf8'))
+    expect(build.nsis).toMatchObject({
+      oneClick: false, selectPerMachineByDefault: true, allowToChangeInstallationDirectory: true,
+    })
+    const hook = readFileSync('desktop/build/installer.nsh', 'utf8')
+    const scope = readFileSync('desktop/build/installer-scope.nsh', 'utf8')
+    const mode = readFileSync('desktop/build/installer-user-mode.nsh', 'utf8')
+    expect(scope).toContain('MUI_PAGE_CUSTOMFUNCTION_SHOW AgentMatesShowScope')
+    expect(mode).toContain('MUI_PAGE_CUSTOMFUNCTION_SHOW AgentMatesShowDirectory')
+    expect(mode).toContain('!insertmacro MUI_PAGEDECLARATION_DIRECTORY')
+    expect(mode).toContain('${StdUtils.TrimStrRight} ${output}')
+    expect(scope).toContain('$mui.DirectoryPage.Directory')
+    expect(scope).toContain('$mui.DirectoryPage.BrowseButton')
+    expect(scope).toContain('$MultiUser.InstallModePage.AllUsers')
+    expect(scope).toContain('$MultiUser.InstallModePage.CurrentUser')
+    expect(scope).not.toMatch(/BM_SETCHECK|WriteReg|DeleteReg|ExecWait/)
+    const init = hook.match(/!macro customInit\b[\s\S]*?!macroend/)?.[0]
+    expect(init).toBeDefined()
+    const recovery = hook.match(/!macro AgentMatesRunLegacyRecovery\b[\s\S]*?!macroend/)?.[0]
+    expect(recovery).toMatch(/SetErrorLevel 20\s+Quit/)
+  })
+
   test('limits Windows upgrade registration to the current app and its direct predecessor', () => {
     const hook = readFileSync('desktop/build/installer.nsh', 'utf8')
     expect(hook).toContain('07d0e591-9bc6-566f-a3d9-c3e3d8d98e53')
@@ -31,6 +54,66 @@ describe('Windows installer storage recovery wiring', () => {
     expect(hook).not.toMatch(/AgentMatesUninstallLegacyKey|AgentMatesRemoveLegacyKeys|old-uninstaller-legacy\.exe/)
   })
 
+  test.skipIf(process.platform !== 'win32')('resolves the native per-user folder repeatedly and respects the directory override', () => {
+    const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
+      process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
+      'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
+    )
+    const root = mkdtempSync(path.join(tmpdir(), 'scope-path-'))
+    try {
+      const env = createSandboxedTestEnvironment(path.join(root, 'home'))
+      const source = path.join(root, 'probe.nsi')
+      const executable = path.join(root, 'probe.exe')
+      // Supply the builder's /D parser result without loading external plugins.
+      // The known-folder allocation and lookup use the actual Windows shell.
+      writeFileSync(source, String.raw`
+Unicode true
+RequestExecutionLevel user
+SilentInstall silent
+Name "Scope path regression"
+OutFile "${executable}"
+!include LogicLib.nsh
+!define APP_FILENAME "scope-probe"
+!define INSTALL_REGISTRY_KEY "${path.join('Software', path.basename(root))}"
+!define FOLDERID_UserProgramFiles "{5CD7AEE2-2219-4A67-B85D-6C9CE15660CB}"
+Var installMode
+Var perUserInstallationFolder
+Var overridePath
+!macro setInstallModePerUser
+!macroend
+!macro GetDParameter output
+  StrCpy ${'${output}'} "$overridePath"
+!macroend
+!include "${path.resolve('desktop/build/installer-user-mode.nsh')}"
+Section
+  StrCpy $9 0
+  loop:
+    !insertmacro setInstallModePerUser
+    StrCmp $installMode CurrentUser 0 failed
+    StrCpy $8 $INSTDIR 12 -12
+    StrCmp $8 "\scope-probe" 0 failed
+    IntOp $9 $9 + 1
+    IntCmp $9 32 done loop failed
+  done:
+    StrCpy $overridePath "${root}\中文 目录"
+    !insertmacro setInstallModePerUser
+    StrCmp $INSTDIR $overridePath +2
+  failed:
+    SetErrorLevel 29
+SectionEnd
+`)
+      const compile = spawnSync(compiler, ['/V2', '/INPUTCHARSET', 'UTF8', source], { env, encoding: 'utf8', timeout: 15_000 })
+      expect(compile.status, compile.stderr || compile.stdout).toBe(0)
+      const run = spawnSync(executable, ['/S'], { env, timeout: 15_000, windowsHide: true })
+      expect(run.status, run.error?.message).toBe(0)
+      expect(existsSync(path.join(root, '中文 目录'))).toBe(false)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 60_000)
+})
+
+describe('Windows installer storage recovery wiring', () => {
   test('adopts through the packaged shared transaction instead of selecting an independent recovered snapshot', () => {
     const helper = readFileSync('desktop/build/recover-legacy-install-data.ps1', 'utf8')
     const recovery = helper.slice(helper.indexOf('function Invoke-LegacyRecovery {'), helper.indexOf('function Assert-SelfTest {'))
@@ -59,16 +142,90 @@ describe('Windows installer storage recovery wiring', () => {
 })
 
 describe('Windows installer process matching', () => {
-  test('retries temporary Windows locks but propagates permanent fixture cleanup failures', () => {
+  test.each(['EPERM', 'EBUSY', 'ENOTEMPTY'])('bounds fixture cleanup retries for %s', code => {
     let attempts = 0
-    removeWindowsInstallerFixture('fixture', () => {
-      if (++attempts === 1) throw Object.assign(new Error('image still mapped'), { code: 'EPERM' })
-    })
+    const failure = Object.assign(new Error('image still mapped'), { code })
+    removeWindowsInstallerFixture('fixture', (root, options) => {
+      expect(root).toBe('fixture')
+      expect(options).toEqual({ recursive: true, force: true })
+      if (++attempts === 1) throw failure
+    }, 1)
     expect(attempts).toBe(2)
-    const failure = Object.assign(new Error('directory still locked'), { code: 'ENOTEMPTY' })
+    attempts = 0
+    expect(() => removeWindowsInstallerFixture('fixture', () => {
+      attempts++
+      throw failure
+    }, 1)).toThrow(failure)
+    expect(attempts).toBe(2)
     expect(() => removeWindowsInstallerFixture('fixture', () => { throw failure }, 0)).toThrow(failure)
-    expect(() => removeWindowsInstallerFixture('fixture', () => { throw new Error('unexpected') })).toThrow('unexpected')
   })
+
+  test('fails immediately for unrelated cleanup errors', () => {
+    let attempts = 0
+    expect(() => removeWindowsInstallerFixture('fixture', () => {
+      attempts++
+      throw Object.assign(new Error('unexpected'), { code: 'EINVAL' })
+    }, 2)).toThrow('unexpected')
+    expect(attempts).toBe(1)
+  })
+
+  test.skipIf(process.platform !== 'win32')('retains both exit diagnostics and requires a verified successful uninstall after a retry', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agentmates-uninstall-results-'))
+    try {
+      await runWindowsSmokeFixture(root, ['Invoke-CheckedProcess'], String.raw`
+$installScope = '/allusers'
+$expected = Join-Path $PSScriptRoot 'Uninstall fixture.exe'
+[IO.File]::WriteAllText($expected, 'fixture')
+function Write-SmokeDiagnostic($Message) { $script:log += $Message }
+function Start-Process {
+  param($FilePath, $ArgumentList, [switch]$PassThru)
+  $setup = [pscustomobject]@{ Id = 1; ExitCode = $outer; HasExited = $true; Attempts = $codes.Count }
+  $setup | Add-Member ScriptMethod WaitForExit { return $script:index -ge $this.Attempts }
+  $setup | Add-Member ScriptMethod Dispose {}
+  return $setup
+}
+function Get-CimInstance {
+  param($ClassName, $Filter)
+  $script:index++
+  return [pscustomobject]@{ ProcessId = $index + 10; ExecutablePath = $expected
+    CommandLine = "old-uninstaller.exe /S /KEEP_APP_DATA $scope --updated _?=$PSScriptRoot" }
+}
+function Get-Process {
+  param($Id, $ErrorAction)
+  $child = [pscustomobject]@{ Id = $Id; Handle = 1; ExitCode = $codes[$index - 1]; HasExited = $true }
+  $child | Add-Member ScriptMethod WaitForExit { return $true }
+  $child | Add-Member ScriptMethod Dispose { $script:disposed++ }
+  return $child
+}
+function Check-Result([int]$outer, [int[]]$codes, [string]$failure, [string]$scope = '/allusers') {
+  $script:index = 0
+  $script:disposed = 0
+  $script:log = @()
+  $message = ''
+  try {
+    Invoke-CheckedProcess -FilePath 'fixture' -Stage 'upgrade' -Arguments @('/S', '/allusers') -ObserveOldUninstaller -ExpectedOldUninstaller $expected
+  } catch { $message = $_.Exception.Message }
+  if ($message -notlike "*$failure*" -or (!$failure -and $message) -or $disposed -ne $codes.Count) {
+    throw "Unexpected result: $message, disposed $disposed"
+  }
+  if ($scope -ne $installScope) { return }
+  if ($log -notcontains "upgrade installer exit code $outer") { throw "Missing setup result: $log" }
+  foreach ($code in $codes) {
+    if ($log -notcontains "upgrade old uninstaller exit code $code") { throw "Missing attempt: $log" }
+  }
+  if (!$codes.Count -and !($log -match 'missing old uninstaller exit evidence')) { throw "Missing child diagnostic: $log" }
+}
+Check-Result 2 @(1, 22) 'process exit code 2'
+Check-Result 20 @() 'process exit code 20'
+Check-Result 0 @() 'missing old uninstaller exit evidence'
+Check-Result 0 @(2) 'old uninstaller failed'
+Check-Result 0 @(2, 0) ''
+Check-Result 0 @(0) 'unexpected old uninstaller' '/currentuser'
+`)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 50_000)
 
   test.skipIf(process.platform !== 'win32')('handles blocked helper writes and old-uninstaller results in native NSIS', () => {
     const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
@@ -436,7 +593,8 @@ SectionEnd
     )
 
     expect(installerSmoke).toContain("$siblingDir = \"$installDir Tools\"")
-    expect(installerSmoke).toContain("$siblingProbe = Join-Path $siblingDir 'EchoFlow AgentMates.exe'")
+    expect(installerSmoke).toContain('$executableName = "$($productIdentity.name).exe"')
+    expect(installerSmoke).toContain('$siblingProbe = Join-Path $siblingDir $executableName')
     expect(installerSmoke).toContain('Sibling-prefix process remains running')
     expect(installerSmoke).toContain('Install-directory process detection')
     expect(installerSmoke).toContain('Install-directory process was not terminated')

@@ -1,7 +1,7 @@
 ---
 title: Skills and the Skills Market
 nav_title: Skills
-description: A skill is a ready-made procedure for Claude. What to check before installing one.
+description: Find specialists, reuse examples, connect MCP tools, and check the source and scope of community skills.
 order: 4
 ---
 
@@ -10,6 +10,18 @@ order: 4
 A skill is a procedure someone else already worked out. Install it and Claude follows it whenever the matching situation comes up. A "PDF handling" skill, for instance, tells it which library to use, what order to split pages in, and what to do with an encrypted file — so you don't have to explain it every time.
 
 **How it differs from an agent**: an agent is a worker with its own context and tool scope; a skill is knowledge and procedure that an agent loads. Delegating to an agent is hiring someone; installing a skill is handing them a manual.
+
+## Choose an expert, connect a tool, or reuse an example
+
+Open **Skills · Connectors** in the sidebar. To browse experts, connectors, and examples from the main site, first bind a main site API key in [account settings](../start/account.md).
+
+| Goal | Tab | What happens next |
+| --- | --- | --- |
+| Divide work by role | Experts | Inspect an expert or team and its bundled skills before installing. Choose **Use expert** to draft a task with a suggested opener. |
+| Add an external tool | Connectors | Check the MCP settings, required commands, and authentication method. The desktop app installs to your local user configuration. OAuth services need separate authorization. |
+| Adapt an existing page | Scenes & cases | Choose a prompt or select **Create similar** on an HTML example. Edit the goal, project, and acceptance criteria in the new session draft before sending. |
+
+For coordinated work, see [how to review a team plan](./agent-teams.md). For a reusable procedure, explore community skills below.
 
 ## The Skills Market
 

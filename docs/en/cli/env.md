@@ -114,7 +114,7 @@ The repository `.env` is only for source launches. CLI processes created by Desk
 
 ### `settings.json`
 
-EchoFlow user settings live at `<data-root>/settings.json`:
+User settings live at `<data-root>/settings.json`:
 
 ```json
 {

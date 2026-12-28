@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { LaneCategory, QualityGateReport } from './types'
+import type { LaneCategory, LaneSelection, QualityGateReport } from './types'
 
 const categoryLabels: Record<LaneCategory, string> = {
   scope: 'Test scope',
@@ -66,7 +66,16 @@ export function renderMarkdownReport(report: QualityGateReport) {
     '',
   ]
 
-  if (report.status) lines.push(`- Overall status: ${report.status}`, '')
+  const execution = report.execution
+  const filtered = execution && (execution.only.length || execution.skip.length)
+  if (report.status) lines.push(`- Overall status: ${report.status}${filtered ? ' (selected scope)' : ''}`, '')
+  if (execution) {
+    lines.push(`- Elapsed: ${execution.elapsedMs}ms`, `- Sum of lane durations: ${execution.laneDurationMs}ms`)
+    if (execution.only.length) lines.push(`- --only: ${execution.only.join(', ')}`)
+    if (execution.skip.length) lines.push(`- --skip: ${execution.skip.join(', ')}`)
+    lines.push('')
+  }
+  if (report.reuse) lines.push(`- Local reuse: ${report.reuse.key ?? report.reuse.reason}`, '')
   if (report.candidate) {
     lines.push('## Candidate Provenance', '', `- Candidate status: ${report.candidate.status}`)
     lines.push(`- Limitation: ${report.candidate.limitation}`, '')
@@ -103,18 +112,21 @@ export function renderMarkdownReport(report: QualityGateReport) {
   }
 
   lines.push('## Result Matrix', '')
-  lines.push('| Category | Lane | Status | Live | Duration | Evidence |')
-  lines.push('| --- | --- | --- | --- | ---: | --- |')
-  for (const result of report.results) {
-    const evidence = result.artifactDir ? result.artifactDir : result.logPath ?? ''
+  lines.push('| Lane | Plan | Filter | Status | Selected by | Category | Live | Duration | Evidence |')
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | ---: | --- |')
+  const results = new Map(report.results.map(result => [result.id, result]))
+  const lanes: LaneSelection[] = execution?.lanes ?? report.results.map(({ id }) => ({ id, required: null }))
+  for (const lane of lanes) {
+    const result = results.get(lane.id)
+    const plan = lane.required === null ? 'unknown' : lane.required ? 'required' : 'not required'
     lines.push(`| ${[
-      escapeMarkdownTable(result.category ? categoryLabels[result.category] : 'Other'),
-      escapeMarkdownTable(result.title),
-      escapeMarkdownTable(result.status),
-      escapeMarkdownTable(result.live ? 'yes' : 'no'),
-      escapeMarkdownTable(formatDuration(result.durationMs)),
-      escapeMarkdownTable(evidence),
-    ].join(' | ')} |`)
+      lane.id, plan, lane.filteredBy ? `--${lane.filteredBy}` : '-', result?.status ?? 'not run',
+      lane.check ? report.impact?.selectedBy?.[lane.check] ?? '-' : '-',
+      result?.category ? categoryLabels[result.category] : '-',
+      result ? (result.live ? 'yes' : 'no') : '-',
+      result ? formatDuration(result.durationMs) : '-',
+      result?.artifactDir ?? result?.logPath ?? '',
+    ].map(escapeMarkdownTable).join(' | ')} |`)
   }
   lines.push('')
 

@@ -13,7 +13,7 @@ See [Mobile overview](../mobile/index.md) for access choices, distribution statu
 
 **Use phone browser** selects **Same Wi-Fi**. You still need to read the notice and enable the connection yourself. Connect directly when your phone and computer share a trusted Wi-Fi network. Use **Cloudflare remote connection** below over cellular data or another Wi-Fi network. Neither method needs another VPN app on the phone.
 
-Keep the computer on, awake, and running EchoFlow AgentMates. Tasks always execute on the computer. Cloudflare Tunnel provides connectivity while away; the EchoFlow AgentMates mobile app and browser let you check tasks and respond to approvals.
+Keep the computer on, awake, and running EchoFlow AgentMates. Tasks always execute on the computer. Cloudflare Tunnel provides connectivity while away; the mobile app and browser let you check tasks and respond to approvals.
 
 Approval, completion and error alerts after you leave the app need no setup on the computer. On iPhone, the Expo push service relays system notifications, so the computer must be able to reach `exp.host`. On Android, the persistent 「正在值守」 (on duty) notification keeps a direct connection to the computer without Google services; on Xiaomi, Huawei, OPPO, vivo and similar phones, also tap 「允许后台运行」 (allow background running) under the app's 设置 → 通知, and allow EchoFlow AgentMates to auto-start and stay locked in recent apps in the system settings.
 
@@ -80,7 +80,7 @@ Providers and API keys, MCP, skills and plugins, and configuration import remain
 
 ## Cloudflare remote connection
 
-Away from home or the office, use **Cloudflare** to connect to this computer. The desktop manages the connector automatically; neither the phone app nor the browser needs another VPN app. Requests pass through Cloudflare to EchoFlow AgentMates's separate, restricted gateway. Your computer still handles pairing, access authorization, and task execution.
+Away from home or the office, use **Cloudflare** to connect to this computer. The desktop manages the connector automatically; neither the phone app nor the browser needs another VPN app. Requests pass through Cloudflare to the separate, restricted gateway in EchoFlow AgentMates. Your computer still handles pairing, access authorization, and task execution.
 
 **Phone connection** opens on **Away from home → Quick connection**. Selecting a method only shows its settings. Access stays off until you enable it and confirm the notice.
 
@@ -106,7 +106,7 @@ This method requires a Cloudflare account and a domain already added to Cloudfla
 4. In Cloudflare, click **Continue** and add a **Published application**. Choose a hostname such as `phone.example.com`, and enter the local address shown in EchoFlow AgentMates as the **Service URL** exactly as shown, normally `http://127.0.0.1:17463`. Keep `http://`; do not change it to `https://` or add a path.
 5. Once it is saved, EchoFlow AgentMates picks up the hostname and checks the entry. When the check succeeds, scan with your phone and approve pairing on the computer.
 
-Enable the connection on the desktop first. Once the Cloudflare wizard sees the connector online, configure the route. By default, EchoFlow finds the hostname whose Service URL points to the local gateway. To specify an origin, use **Settings → Remote hosts → Share this computer**. If verification fails, check that the domain matches your tunnel route. See the [Cloudflare setup guide](https://developers.cloudflare.com/tunnel/get-started/).
+Enable the connection on the desktop first. Once the Cloudflare wizard sees the connector online, configure the route. By default, EchoFlow AgentMates finds the hostname whose Service URL points to the local gateway. To specify an origin, use **Settings → Remote hosts → Share this computer**. If verification fails, check that the domain matches your tunnel route. See the [Cloudflare setup guide](https://developers.cloudflare.com/tunnel/get-started/).
 
 EchoFlow AgentMates saves only the token from the command and never runs the command. The token is saved only on this computer and is never returned to the settings field. Leave the field blank to keep a saved token, or paste a new command to replace it. If you have left Cloudflare's creation page, click **Add a replica** on the tunnel's page to copy a command again. With the hostname unchanged and the phone authorization still valid, the phone can reuse its saved connection after the desktop restarts and the tunnel resumes.
 

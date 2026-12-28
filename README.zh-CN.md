@@ -7,55 +7,55 @@
   </picture>
 </p>
 
-<div align="center">
-
-[![GitHub Stars](https://img.shields.io/github/stars/LiuGuangHS/EchoFlow-AgentMates?style=social)](https://github.com/LiuGuangHS/EchoFlow-AgentMates/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/LiuGuangHS/EchoFlow-AgentMates?style=social)](https://github.com/LiuGuangHS/EchoFlow-AgentMates/network/members)
-[![GitHub Issues](https://img.shields.io/github/issues/LiuGuangHS/EchoFlow-AgentMates)](https://github.com/LiuGuangHS/EchoFlow-AgentMates/issues)
-[![GitHub Pull Requests](https://img.shields.io/github/issues-pr/LiuGuangHS/EchoFlow-AgentMates)](https://github.com/LiuGuangHS/EchoFlow-AgentMates/pulls)
-[![License](https://img.shields.io/badge/License-Proprietary-orange)](LICENSE)
-[![English](https://img.shields.io/badge/English-Available-green)](README.md)
-[![Docs](https://img.shields.io/badge/文档站点-Visit-FF7A00)](https://agentmates.echoflow.cn)
-
 [English](README.md) · **简体中文**
 
-</div>
+EchoFlow AgentMates 是一款**本地优先的 AI 编程工作台**，支持 macOS、Windows 和 Linux。打开项目，把开发和测试分给不同的 Agent，在桌面逐行审阅改动、预览网页。离开工位后，任务继续在电脑上运行，你可以用手机处理审批。
 
-EchoFlow AgentMates 是一个**本地优先的编程 Agent 与模型服务商桌面工作台**：运行编程会话、逐项审阅 Diff、编排 Agent Teams 与 Dynamic Workflow，并掌控每一次工具调用和模型连接。
+[下载桌面端](https://agentmates.echoflow.cn/download) · [开始第一条会话](docs/start/first-session.md) · [实战案例](docs/cases/index.md) · [使用文档](https://agentmates.echoflow.cn/start) · [反馈与讨论](https://github.com/LiuGuangHS/EchoFlow-AgentMates/discussions)
 
-<p align="center">
-  <a href="https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest"><strong>下载桌面端</strong></a> · <a href="docs/start/first-session.md"><strong>5 分钟跑通</strong></a> · <a href="https://agentmates.echoflow.cn">查看文档</a> · <a href="https://github.com/LiuGuangHS/EchoFlow-AgentMates/discussions">反馈与讨论</a>
-</p>
+<!-- release:start -->
+> **[v0.8.0 · 更新日志](release-notes/v0.8.0.md)** — 从市场安装专家和配套技能，为新会话选择内置引擎或 Antigravity CLI。需要自己操作时可以接管浏览器，离开工位后可以换台电脑继续工作，或用手机审批。
+<!-- release:end -->
 
-| 每次改动可审阅 | 复杂任务可编排 | 环境由你掌控 |
+[![在 EchoFlow AgentMates 工作区对照示例会话和文件差异](docs/images/app/zh-CN/workspace-diff.webp)](docs/desktop/workspace.md)
+
+*桌面端展示的是示例会话和录制的改动。打开[工作区指南](docs/desktop/workspace.md)，了解怎样逐行审阅、留下评论和撤销检查点记录的修改。*
+
+## 用自己的项目试一试
+
+| 想完成的任务 | 可以这样交代 | 怎样验收 |
 | --- | --- | --- |
-| 工具调用、工作区 Diff 和撤销都保持可见。 | SubAgent、Agent Teams 与 Dynamic Workflow 让并行工作可追踪。 | 使用官方 OAuth、厂商 API、本地模型或自定义兼容端点。 |
+| [给列表加搜索框](docs/cases/ship-feature.md) | 按标题过滤任务，沿用现有布局。 | 在内置浏览器里试试有结果、无匹配、清空输入三种情况。 |
+| [修复重复提交](docs/cases/fix-bug.md) | 先复现双击导致的重复提交，补一个回归测试，再修复。 | 同一条测试在修复前失败，修复后通过。 |
+| [组队审查测试覆盖](docs/desktop/agent-teams.md) | 一人查功能入口，一人查已有测试，第三人汇总缺口。 | 核对任务依赖和成员记录，列出最值得补的三个测试。 |
+| [安排每日审查](docs/cases/daily-review.md) | 每个工作日只读审查最近的提交。 | 按报告里的文件和行号定位问题，再试一遍建议的验证方法。 |
 
-## 桌面端预览
+| [选择模型](docs/start/models.md) | [预览页面](docs/cases/ship-feature.md) |
+| --- | --- |
+| ![显示演示目录的模型菜单](docs/images/app/zh-CN/model-picker.webp) | ![内置浏览器里的静态示例页面](docs/images/app/zh-CN/workspace-preview.webp) |
+| 每条会话都能选模型。图中使用演示目录。 | 在对话旁打开本地网页，把截图送回会话，指出要调整的地方。 |
 
-<p align="center">
-  <a href="https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases"><img src="https://img.shields.io/badge/下载桌面端-macOS_%7C_Windows_%7C_Linux-FF7A00?style=for-the-badge" alt="下载桌面端"></a>
-  <a href="docs/start/install.md"><img src="https://img.shields.io/badge/安装指南-Guide-gray?style=for-the-badge" alt="安装指南"></a>
-</p>
+## 开始使用
 
-<table>
-  <tr>
-    <td align="center" width="33.33%"><img src="docs/images/app/zh-CN/session-new.webp" alt="第一次任务前的空会话"><br><b>从清爽的空会话开始</b><br><sub>项目和权限都在首屏</sub></td>
-    <td align="center" width="33.33%"><img src="docs/images/app/zh-CN/session-main.webp" alt="打开活动面板的真实执行中任务"><br><b>跟着任务一步步往前</b><br><sub>工具调用与阶段进度都留在眼前</sub></td>
-    <td align="center" width="33.33%"><img src="docs/images/app/zh-CN/workspace-diff.webp" alt="工作区 Diff 评审"><br><b>改了什么，逐行看清楚</b><br><sub>放大的高亮 Diff，文字和代码更清楚</sub></td>
-  </tr>
-  <tr>
-    <td align="center" width="33.33%"><img src="docs/images/app/zh-CN/workspace-preview.webp" alt="内置浏览器预览刚改完的页面"><br><b>改完当场验证</b><br><sub>内置浏览器打开真实本地页面</sub></td>
-    <td align="center" width="33.33%"><img src="docs/images/app/zh-CN/model-picker.webp" alt="显示服务商、预设和本地端点的模型选择器"><br><b>每条会话自选模型</b><br><sub>自己的服务商、预设和本地端点都在一个列表里</sub></td>
-    <td align="center" width="33.33%"><img src="docs/images/app/zh-CN/skill-market.webp" alt="技能市场"><br><b>缺什么手艺装什么</b><br><sub>来源和安全状态摆在明处</sub></td>
-  </tr>
-</table>
+1. 在[下载页](https://agentmates.echoflow.cn/download)选择系统和处理器架构。使用 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases) 时，在 **Assets** 中查找安装包。升级前核对[安装指南](docs/start/install.md)和[签名说明](docs/start/code-signing.md)。
+2. [连接模型](docs/start/models.md)。可使用 [EchoFlow SiHub](docs/start/account.md)、官方账号、厂商 API、Magpie、Ollama 或 LM Studio。执行工具调用时，选择支持该能力的模型。
+3. 打开项目，选好分支、工作树和[权限模式](docs/desktop/sessions.md)。可以先让 Agent [只读梳理项目](docs/cases/explore-project.md)，需要试验性改动时再用独立的 Git 工作树。
 
-## 安装桌面端
+## 从分工到验收
 
-1. 前往 [Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases) 下载 macOS、Windows 或 Linux 安装包。
-2. 首次启动后，在桌面端设置里配置模型服务商、API Key 和默认模型。
-3. 正式 macOS Release 需要经过签名和公证；draft 或 unsigned 临时包可能需要手动放行。Windows 未签名安装包可能出现 SmartScreen 提示，点“更多信息”后选择“仍要运行”。详见[安装指南](docs/start/install.md)。
+- **组建团队。** 在[市场](docs/desktop/skills.md)选择专家和配套技能，在 [Agent Teams](docs/desktop/agent-teams.md) 里查看成员、依赖和消息。需要并行检查或分阶段交接时，可使用[动态工作流](docs/desktop/dynamic-workflow.md)。
+- **选择执行引擎。** 直接用内置运行时，或在[运行时管理](docs/desktop/settings.md)接入 Antigravity CLI。可用的命令、附件和团队操作取决于所选引擎。
+- **检查执行过程。** 跨会话搜索，查看工具调用和模型请求耗时，逐文件检查差异。开启浏览器操作并授权后，你可以在需要时接管标签页。[工作区](docs/desktop/workspace.md) · [设置与诊断](docs/desktop/settings.md)
+- **跨设备接力。** [配对另一台电脑](docs/desktop/remote-hosts.md)后打开原主机的工作区。也可以用[手机浏览器扫码](docs/cases/phone-handoff.md)处理请求，或从[聊天软件](docs/im/index.md)跟进。原电脑需要保持运行和唤醒。原生安装包见[移动端分发说明](docs/mobile/index.md)。
+- **扩展工作台。** 通过 MCP 连接外部工具，查看来源后安装社区技能，使用支持图像的服务生成或编辑图片，把重复工作设为定时任务。[连接器](docs/desktop/connectors.md) · [定时任务](docs/desktop/schedule.md)
+- **操作桌面应用。** [Computer Use](docs/desktop/computer-use.md) 需要一次确认授权所有受支持应用，并授予对应的系统权限。未签名的 macOS 包无法使用此功能，升级也要手动下载安装。Windows 和 Linux 的部分后台操作可以让出鼠标，物理输入可能占用前台。
+
+<details>
+<summary>更多桌面功能</summary>
+
+可以自定义子 Agent 的模型、工具和权限，管理 STDIO、Streamable HTTP、SSE 三种 MCP 连接，查看本地用量与诊断记录，选择主题或启用[桌面宠物](docs/desktop/pets.md)跟踪任务状态。消息平台支持 Telegram、飞书、微信、钉钉、WhatsApp、企业微信、QQ 和 Slack。
+
+</details>
 
 ## 从源码启动 CLI
 
@@ -65,53 +65,13 @@ cp .env.example .env
 ./bin/agentmates
 ```
 
-更多配置见[环境变量](docs/cli/env.md)和[命令行安装与启动](docs/cli/index.md)。
+[安装与启动](docs/cli/index.md) · [命令参考](docs/cli/reference.md) · [环境变量](docs/cli/env.md)
 
-## EchoFlow 的特别强化
+## 常见问题
 
-EchoFlow AgentMates 的目标不是再包一层聊天框，而是把 Coding Agent 变成看得见、审得了、能恢复的工作台。
+[首次使用](docs/start/index.md) · [桌面功能地图](docs/desktop/index.md) · [隐私与联网说明](docs/start/privacy.md) · [故障排查](docs/start/troubleshooting.md) · [常见问题解答](docs/start/faq.md)
 
-- **多 Agent 协作可视化**：Agent Teams 工作台集中展示成员、共享任务、通信流、依赖泳道和已完成会话历史；Dynamic Workflow 可并发或流水线编排，并显示阶段进度、中断与恢复。
-- **每一步都可审阅**：权限请求、工具调用、工作区 Diff、内置浏览器预览、模型 Trace、诊断和撤销路径都在界面中，不把 Agent 执行藏在一条回复后面。
-- **模型与权限由你掌控**：可连接 Claude、ChatGPT、Grok 官方登录、厂商 API、LM Studio、Ollama 和兼容的自定义端点；Provider 凭据、模型选择和权限模式都由你决定。
-- **不止一台桌面端**：通过 H5、Android 和 IM 接力同一个会话，同时仍以桌面端作为项目上下文与高风险审批的主界面。
-- **出问题有证据可查**：本地活动记录、诊断导出、兼容升级和受控修复路径帮助定位启动、Provider 或会话故障，同时避免暴露密钥。
-
-## 桌面端亮点
-
-- **多会话与全局搜索**：标签页、项目切换、终端入口、会话历史和跨会话全文搜索集中管理。
-- **分支 / Worktree 启动**：新会话可以选择仓库分支，并决定用当前工作树还是隔离 Worktree。
-- **改动逐个文件审阅**：右侧工作区列出本轮改动，点开就是带语法高亮的 Diff，整轮可撤销。
-- **内置浏览器预览**：Agent 刚改完的页面直接在应用内渲染，登录态和 Cookie 真实可用。
-- **五档权限模式**：从「询问权限」到「跳过权限」，危险命令、工具调用和 AI 反问都在桌面端审批。
-- **模型自选**：Claude / ChatGPT / Grok 官方账号可直接登录；DeepSeek、Kimi、智谱 GLM 等第三方 API 有现成预设；LM Studio、Ollama 的本地模型也接得上。
-- **图片生成**：聊天中直接生成和编辑图片——ChatGPT / Grok 授权登录即可使用，也支持接入任意 OpenAI 兼容的 Images API。
-- **MCP 图形化管理**：界面化增删改 MCP Server，支持 STDIO / Streamable HTTP / SSE 三种传输方式与项目私有、共享、全局三种作用域。
-- **六套配色主题**：纯白、纸墨、经典暖色、青瓷、墨夜、墨夜蓝，可跟随系统深浅色自动切换。
-- **技能市场**：发现、预览、安装 ClawHub / SkillHub 的第三方技能，来源和安全状态摆在明处。
-- **会话活动面板**：集中查看任务进度、后台任务、SubAgent 与来源。
-- **可视化 SubAgent 管理**：图形界面创建和调校子代理，选择模型、工具与权限模式。
-- **Agent Teams 协作工作台**：桌面端可视化多 Agent 协作团队——成员、任务、通信流和依赖泳道一目了然。
-- **动态 Workflow 编排**：模型当场编写并运行编排脚本，并发或流水线调度多个子代理，支持阶段视图、中断与断点续跑。
-- **模型请求追踪**：本地记录每轮模型请求的状态与耗时，可搜索筛选，快速定位卡死或失败调用。
-- **Computer Use**：macOS / Windows / Linux 原生桌面控制，无需 Python；一次确认授权所有受支持应用。macOS 保留原生引擎，Windows / Linux 复用 agent-desktop。支持的后台语义操作不移动真实鼠标；物理输入仍受前台和系统限制。
-- **桌面宠物**：搭搭、弧弧、补补、回回随任务状态换动作，也能自己做一只（默认关闭）。
-- **手机 App 与 H5。** 扫码连接电脑后，可审批工具调用、回答提问、派发任务、查看改动或停止工作。EchoFlow AgentMates 的 [Android ARM64 本机开发版](docs/mobile/index.md)打开即进入「此手机」工作区，可在顶栏切换设备，在设置里配置模型，将系统文件导入本机项目。正式版 APK 见 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest)，本机开发版通过 GitHub Actions 获取，Android 真机待验收。
-- **IM 接入**：通过 Telegram / 飞书 / 微信 / 钉钉 / WhatsApp / 企业微信 / QQ / Slack 远程对话、切换项目和审批权限。
-- **定时任务与用量统计**：创建计划任务在独立会话执行，并查看本机 Token 使用趋势。
-
----
-
-## 更多文档
-
-完整文档站：<https://agentmates.echoflow.cn>
-
-| 分区 | 文档 |
-|------|------|
-| 开始使用 | [下载与安装](docs/start/install.md) · [连接模型服务](docs/start/models.md) · [跑通第一条会话](docs/start/first-session.md) · [故障排查](docs/start/troubleshooting.md) |
-| 桌面端功能 | [功能总览](docs/desktop/index.md) · [Agent Teams](docs/desktop/agent-teams.md) · [Dynamic Workflow](docs/desktop/dynamic-workflow.md) · [Computer Use](docs/desktop/computer-use.md) · [桌面宠物](docs/desktop/pets.md) · [手机 H5 与 IM 接力](docs/desktop/remote.md) |
-| 命令行 | [安装与启动](docs/cli/index.md) · [命令参考](docs/cli/reference.md) · [环境变量](docs/cli/env.md) |
-| 深入原理 | [桌面端架构](docs/internals/desktop.md) · [多 Agent 系统](docs/internals/agent.md) · [Skills 系统](docs/internals/skills.md) · [本地 Server 与 API](docs/internals/server.md) · [参与贡献与质量门禁](docs/internals/contributing.md) |
+[桌面架构](docs/internals/desktop.md) · [多 Agent 系统](docs/internals/agent.md) · [技能](docs/internals/skills.md) · [记忆](docs/internals/memory.md) · [桌面控制](docs/internals/computer-use.md) · [服务端 API](docs/internals/server.md) · [消息通道](docs/internals/channel.md) · [源码结构](docs/internals/structure.md) · [参与贡献](docs/internals/contributing.md)
 
 ## 反馈与讨论
 

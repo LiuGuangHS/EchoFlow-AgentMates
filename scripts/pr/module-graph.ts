@@ -22,7 +22,12 @@ const RESOLUTION_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.m
 const INDEX_BASENAMES = ['index.ts', 'index.tsx', 'index.js', 'index.jsx', 'index.mjs', 'index.cjs'] as const
 const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', 'artifacts', 'electron-dist', 'build-artifacts', 'target'])
 
-export const GRAPH_SOURCE_ROOTS = ['src', 'desktop/src', 'desktop/electron', 'desktop/sidecars', 'desktop/package.json', 'adapters', 'mobile/src', 'mobile/modules', 'mobile/plugins', 'mobile/scripts', 'mobile/app.config.ts', 'site/src/lib', 'harness', 'scripts', 'preload.ts'] as const
+export const GRAPH_SOURCE_ROOTS = [
+  'src', 'desktop/src', 'desktop/electron', 'desktop/sidecars', 'desktop/package.json',
+  'desktop/scripts/verify-desktop-upgrade.ts', 'adapters', 'mobile/src', 'mobile/modules',
+  'mobile/plugins', 'mobile/scripts', 'mobile/app.config.ts', 'site/src/lib', 'harness',
+  'scripts', 'preload.ts',
+] as const
 
 /**
  * Matches `import ... from 'x'`, `export ... from 'x'`, bare `import 'x'`,
@@ -52,22 +57,10 @@ export function listGraphSourceFiles(rootDir: string, roots: readonly string[] =
   const files: string[] = []
 
   const walk = (absolute: string) => {
-    let entries: string[]
-    try {
-      entries = readdirSync(absolute)
-    } catch {
-      return
-    }
-
-    for (const entry of entries) {
+    for (const entry of readdirSync(absolute)) {
       if (SKIPPED_DIRECTORIES.has(entry)) continue
       const fullPath = join(absolute, entry)
-      let stat: ReturnType<typeof statSync>
-      try {
-        stat = statSync(fullPath)
-      } catch {
-        continue
-      }
+      const stat = statSync(fullPath)
       if (stat.isDirectory()) {
         walk(fullPath)
         continue
@@ -146,21 +139,20 @@ export function resolveSpecifier(
 export function buildModuleGraph(
   rootDir: string,
   roots: readonly string[] = GRAPH_SOURCE_ROOTS,
+  changedFiles: readonly string[] = [],
 ): ModuleGraph {
   const files = listGraphSourceFiles(rootDir, roots)
   const fileSet = new Set(files)
+  // Deleted files have no source to read, but surviving imports still need
+  // to select their consumers, including extensionless and .js -> .ts edges.
+  for (const file of changedFiles) fileSet.add(normalizeGraphPath(file))
   const imports = new Map<string, Set<string>>()
   const importedBy = new Map<string, Set<string>>()
   const unresolved: Array<{ file: string; specifier: string }> = []
 
   for (const file of files) {
     if (file.endsWith('.json')) continue
-    let source: string
-    try {
-      source = readFileSync(join(rootDir, file), 'utf8')
-    } catch {
-      continue
-    }
+    const source = readFileSync(join(rootDir, file), 'utf8')
 
     for (const specifier of extractRelativeSpecifiers(source)) {
       const target = resolveSpecifier(rootDir, file, specifier, fileSet)
@@ -210,8 +202,8 @@ export function dependentFilesForChangeSet(
   }
 
   try {
-    const graph = buildModuleGraph(rootDir, options.roots)
-    return { dependents: dependentsOf(changedFiles, graph), degraded: false }
+    const graph = buildModuleGraph(rootDir, options.roots, changedFiles)
+    return { dependents: dependentsOf(changedFiles, graph, graph.fileCount), degraded: false }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
     return {
@@ -247,10 +239,10 @@ export function dependentsOf(
   const queue = [...seeds]
   const dependents = new Set<string>()
 
-  while (queue.length > 0 && dependents.size < maxFiles) {
-    const current = queue.shift()!
+  for (const current of queue) {
     for (const importer of graph.importedBy.get(current) ?? []) {
       if (seen.has(importer)) continue
+      if (dependents.size >= maxFiles) return [...dependents].sort()
       seen.add(importer)
       dependents.add(importer)
       queue.push(importer)

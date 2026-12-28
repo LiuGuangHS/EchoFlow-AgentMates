@@ -8,7 +8,7 @@ import { localChecks } from '../pr/local-checks'
 import { createSandboxedTestEnvironment } from '../pr/test-environment'
 import { currentPackageSmokeArch, currentPackageSmokePlatform, currentReleaseArtifactsDir, lanesForMode } from './modes'
 import { renderJUnitReport, renderMarkdownReport } from './reporter'
-import { runQualityGate, runQualityGateLanes } from './runner'
+import { canReuseLocalReport, runQualityGate, runQualityGateLanes } from './runner'
 import type { LaneDefinition, QualityGateReport } from './types'
 
 function impactLane(files: string, ...args: string[]): LaneDefinition {
@@ -326,7 +326,7 @@ describe('runQualityGate', () => {
     ]
 
     try {
-      const { report } = await runQualityGateLanes(f.options, lanes)
+      const { report } = await runQualityGateLanes({ ...f.options, skipLaneSelectors: ['coverage'] }, lanes)
       expect(report.status).toBe('passed')
       expect(report.results.map(result => result.status)).toEqual(['passed', 'passed', 'skipped'])
       expect(readFileSync(report.results[1].logPath!, 'utf8')).toContain('\ndesktop ran\n')
@@ -382,10 +382,11 @@ describe('runQualityGate', () => {
         const { report } = await runQualityGateLanes(f.options, [impact, { ...lane, id: 'docs-checks' }], async (current, options) => {
           calls.push(current.id)
           writeFileSync(options.impactPlanPath, invalid)
-          return { id: current.id, title: current.title, status: 'passed', durationMs: 0 }
+          return { id: current.id, title: current.title, status: 'passed', durationMs: 0, exitCode: 0 }
         })
         expect(calls).toEqual(['impact-report'])
         expect(report.status).toBe('failed')
+        expect(report.results[0].error).toContain('impact plan')
         expect(report.summary.failed).toBe(2)
         expect(report.impact).toBeUndefined()
       }
@@ -410,6 +411,131 @@ describe('runQualityGate', () => {
       spawn.mockRestore()
       rmSync(f.dir, { recursive: true, force: true })
     }
+  })
+
+  test('a required PR check cannot pass with skipped, misattributed or incomplete execution evidence', async () => {
+    const f = fixture()
+    try {
+      const impact = impactLane('docs/guide.md')
+      const docs = { ...lane, id: 'docs-checks' }
+      for (const invalid of [
+        { status: 'skipped' as const, skipReason: 'missing tool' },
+        { id: 'server-checks' },
+        { exitCode: undefined },
+        { exitCode: 3 },
+        { signalCode: 'SIGTERM' },
+        { durationMs: -1 },
+        { command: ['different'] },
+        { command: undefined },
+        { logPath: undefined },
+      ]) {
+        const { report, outputDir } = await runQualityGateLanes(f.options, [impact, docs], async (current, options) => {
+          if (current === impact) writeFixturePlan(impact, options.impactPlanPath)
+          const logPath = join(f.dir, current.id + '.log')
+          writeFileSync(logPath, 'fixture\n')
+          return {
+            id: current.id, title: current.title, status: 'passed', durationMs: 1, exitCode: 0, command: current.command, logPath,
+            ...(current === docs ? invalid : {}),
+          }
+        })
+        expect(report.candidate?.status).toBe('stable')
+        expect(report.status).toBe('failed')
+        expect(report.results[1].id).toBe('docs-checks')
+        expect(report.summary.failed).toBe(1)
+        expect(readFileSync(join(outputDir, 'junit.xml'), 'utf8')).toContain('failures="1"')
+      }
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
+  test('the local CLI runs only planned fixture commands and records explicit exclusions', async () => {
+    const f = fixture()
+    try {
+      const entry = join(import.meta.dir, '../pr/impact-report.ts')
+      writeFileSync(join(f.root, 'package.json'), JSON.stringify({ scripts: {
+        'check:impact': 'bun impact.ts --files docs/guide.md --no-dependency-graph',
+        'check:docs': 'bun --version',
+        'check:server': 'exit 7',
+      } }))
+      symlinkSync(entry, join(f.root, 'impact.ts'))
+      const stdout = execFileSync(process.execPath, [
+        '--no-env-file', join(import.meta.dir, 'index.ts'), '--mode', 'pr', '--artifacts-dir', f.options.artifactsDir,
+        '--only', 'impact-report,docs-checks,server-checks,coverage', '--skip', 'coverage',
+      ], { cwd: f.root, env: createSandboxedTestEnvironment(join(f.dir, 'home')), encoding: 'utf8' })
+      expect(stdout).toContain('passed=2 failed=0 skipped=1')
+      const reportPath = stdout.match(/Quality gate report: (.+)\/report.md/)![1]
+      const report: QualityGateReport = JSON.parse(readFileSync(join(reportPath, 'report.json'), 'utf8'))
+      expect(report.results.map(result => [result.id, result.status])).toEqual([
+        ['impact-report', 'passed'], ['server-checks', 'skipped'], ['docs-checks', 'passed'],
+      ])
+      expect(report.execution?.lanes.find(entry => entry.id === 'coverage')?.filteredBy).toBe('skip')
+      expect(report.reuse?.key).toBeNull()
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
+  test('reports filtered checks separately from policy skips and accounts for actual time', async () => {
+    const f = fixture()
+    try {
+      const checks = ['desktop-checks', 'docs-checks', 'coverage', 'policy-checks'].map(id => ({ ...lane, id }))
+      const lanes = [impactLane('desktop/src/view.test.tsx'), ...checks]
+      const options = {
+        ...f.options,
+        onlyLaneSelectors: ['impact-report', 'desktop-*', 'docs-*', 'coverage'],
+        skipLaneSelectors: ['coverage'],
+      }
+      const { report, outputDir } = await runQualityGateLanes(options, lanes)
+      expect(report.status).toBe('passed')
+      expect(report.summary).toEqual({ passed: 2, failed: 0, skipped: 1 })
+      expect(report.execution.lanes).toMatchObject([
+        { id: 'impact-report', required: true },
+        { id: 'desktop-checks', required: true, check: 'desktop' },
+        { id: 'docs-checks', required: false },
+        { id: 'coverage', required: true, filteredBy: 'skip' },
+        { id: 'policy-checks', required: false, filteredBy: 'only' },
+      ])
+      expect(report.execution.only).toEqual(options.onlyLaneSelectors)
+      expect(report.execution.skip).toEqual(['coverage'])
+      expect(report.execution.laneDurationMs).toBe(report.results.reduce((sum, result) => sum + result.durationMs, 0))
+      expect(report.execution.elapsedMs).toBe(Date.parse(report.finishedAt) - Date.parse(report.startedAt))
+      const markdown = readFileSync(join(outputDir, 'report.md'), 'utf8')
+      expect(markdown).toContain('coverage | required | --skip | not run')
+      expect(markdown).toContain('docs-checks | not required')
+      expect(markdown).toContain('selected scope')
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
+  test('an omitted required lane cannot disappear from the PR result', async () => {
+    const f = fixture()
+    try {
+      const { report } = await runQualityGateLanes(f.options, [impactLane('harness/src/boot.js'), { ...lane, id: 'harness-checks' }])
+      expect(report.status).toBe('failed')
+      expect(report.results[0].error).toContain('harness-audit')
+      expect(report.results[1].status).toBe('passed')
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
+  test('missing or invalid selected coverage evidence fails and still writes the report', async () => {
+    const f = fixture()
+    try {
+      const coverage = { ...lane, id: 'coverage' }
+      const impact = impactLane('scripts/quality-gate/coverage.test.ts')
+      for (const data of [undefined, '{', '{"suites":[],"failures":[]}', '{"suites":[{"status":"failed"}],"failures":[]}']) {
+        const scoped = { ...f.options, onlyLaneSelectors: ['impact-report', 'coverage'] }
+        const { report, outputDir } = await runQualityGateLanes(scoped, [impact, coverage], async (current, options) => {
+          const logPath = join(f.dir, current.id + '.log')
+          if (current === impact) writeFixturePlan(impact, options.impactPlanPath)
+          if (current === coverage) {
+            writeFileSync(logPath, `Coverage report: ${join(f.dir, 'coverage-report.md')}\n`)
+            if (data) writeFileSync(join(f.dir, 'coverage-report.json'), data)
+          }
+          return { id: current.id, title: current.title, status: 'passed', durationMs: 0, exitCode: 0, command: current.command, logPath }
+        })
+        expect(report.status).toBe('failed')
+        expect(report.results[0].status).toBe('passed')
+        expect(report.results[1].status).toBe('failed')
+        expect(report.results[1].error).toMatch(/coverage (evidence|report)/)
+        expect(JSON.parse(readFileSync(join(outputDir, 'report.json'), 'utf8')).status).toBe('failed')
+      }
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
   })
 
   test('hydrates impact and coverage summaries from generated command artifacts', async () => {
@@ -448,7 +574,8 @@ describe('runQualityGate', () => {
     ]
 
     try {
-      const { report, outputDir } = await runQualityGateLanes(f.options, lanes, async (lane, options) => {
+      const scoped = { ...f.options, onlyLaneSelectors: ['impact-report', 'coverage'] }
+      const { report, outputDir } = await runQualityGateLanes(scoped, lanes, async (lane, options) => {
         const logPath = join(options.runOutputDir, 'logs', `${lane.id}.log`)
         mkdirSync(join(options.runOutputDir, 'logs'), { recursive: true })
         if (lane.id === 'impact-report') {
@@ -584,6 +711,102 @@ function fixture() {
 
 describe('candidate provenance', () => {
   const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+
+  test('the offline CLI rechecks impact and only reuses an explicit matching local pass', () => {
+    const f = fixture()
+    try {
+      symlinkSync(join(import.meta.dir, '../pr/impact-report.ts'), join(f.root, 'impact.ts'))
+      writeFileSync(join(f.root, 'package.json'), JSON.stringify({ scripts: {
+        'check:impact': 'bun impact.ts --files docs/guide.md --no-dependency-graph',
+        'check:upstream-content': 'bun --version',
+        'check:product-identity': 'bun --version',
+        'check:docs': 'bun check.ts',
+      } }))
+      writeFileSync(join(f.root, 'check.ts'), "require('node:fs').appendFileSync('../runs', 'D')")
+      const env = createSandboxedTestEnvironment(join(f.dir, 'home'), {
+        CI: '', GITHUB_ACTIONS: '',
+        QUALITY_GATE_ENVIRONMENT_SHA256: sha256('locked tools'),
+        QUALITY_GATE_INPUTS_SHA256: sha256('base and inputs'),
+      })
+      const run = (overrides: Record<string, string> = {}) => execFileSync(process.execPath, [
+        '--no-env-file', join(import.meta.dir, 'index.ts'), '--mode', 'pr', '--artifacts-dir', f.options.artifactsDir,
+      ], { cwd: f.root, env: { ...env, ...overrides }, encoding: 'utf8' })
+      const initial = run()
+      const dir = initial.match(/Quality gate report: (.+)\/report\.md/)![1]
+      env.QUALITY_GATE_REUSE_REPORT = join(dir, 'report.json')
+      expect(run()).toContain('Reused local report')
+      expect(readFileSync(join(f.dir, 'runs'), 'utf8')).toBe('D')
+      for (const changed of [
+        { QUALITY_GATE_INPUTS_SHA256: sha256('another base') },
+        { PR_LABELS: 'changed-plan' },
+        { CI: 'true' },
+      ]) {
+        expect(run(changed)).not.toContain('Reused local report')
+      }
+      expect(readFileSync(join(f.dir, 'runs'), 'utf8')).toBe('DDDD')
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
+  test('checks a saved local pass against current candidate, arguments, plan and verified external inputs', async () => {
+    const f = fixture()
+    try {
+      const impact = impactLane('docs/guide.md')
+      const lanes = [impact, { ...lane, id: 'docs-checks' }, { ...lane, id: 'desktop-checks' }]
+      const planPath = join(f.dir, 'current-plan.json')
+      writeFixturePlan(impact, planPath)
+      const evidence = { environmentSha256: sha256('offline tools'), inputsSha256: sha256('resolved fixture base') }
+      const options = { ...f.options, reuseEvidence: evidence }
+      const { outputDir } = await runQualityGateLanes(options, lanes)
+      const report: QualityGateReport = JSON.parse(readFileSync(join(outputDir, 'report.json'), 'utf8'))
+      expect(report.reuse?.key).toMatch(/^[a-f0-9]{64}$/)
+      expect(await canReuseLocalReport(report, options, planPath, lanes)).toBe(true)
+      for (const changed of [
+        { dryRun: true }, { allowLive: true }, { skipLaneSelectors: ['desktop-checks'] }, { onlyLaneSelectors: ['*'] },
+        { reuseEvidence: undefined }, { reuseEvidence: { ...evidence, environmentSha256: sha256('changed tools') } },
+        { reuseEvidence: { ...evidence, inputsSha256: sha256('changed base') } },
+        { baselineTargets: [{ providerId: null, modelId: 'fixture', label: 'fake' }] },
+      ]) {
+        expect(await canReuseLocalReport(report, { ...options, ...changed }, planPath, lanes)).toBe(false)
+      }
+      const invalidReports: Partial<QualityGateReport>[] = [
+        { status: 'failed' }, { status: undefined }, { candidate: undefined }, { execution: undefined }, { finishedAt: '' },
+        { runtime: { ...report.runtime!, argv: ['different'] } },
+        { results: report.results.slice(0, 1) }, { summary: { ...report.summary, failed: 1 } },
+        { candidate: { ...report.candidate!, after: { status: 'unknown', error: 'fixture' } } },
+        { results: report.results.map(result => ({ ...result, exitCode: 1 })) },
+      ]
+      for (const changed of invalidReports) {
+        expect(await canReuseLocalReport({ ...report, ...changed }, options, planPath, lanes)).toBe(false)
+      }
+      const changedCommand = [impact, { ...lanes[1], command: ['true', 'changed'] }, lanes[2]]
+      expect(await canReuseLocalReport(report, options, planPath, changedCommand)).toBe(false)
+      const other = join(f.dir, 'other-plan.json')
+      writeFixturePlan(impactLane('docs/guide.md', '--labels', 'other'), other)
+      expect(await canReuseLocalReport(report, options, other, lanes)).toBe(false)
+      writeFileSync(join(f.root, 'untracked'), 'new input')
+      expect(await canReuseLocalReport(report, options, planPath, lanes)).toBe(false)
+      unlinkSync(join(f.root, 'untracked'))
+      unlinkSync(report.results[1].logPath!)
+      expect(await canReuseLocalReport(report, options, planPath, lanes)).toBe(false)
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
+  test('records why filtered or unverified local passes cannot be reused', async () => {
+    const f = fixture()
+    try {
+      const lanes = [impactLane('docs/guide.md'), { ...lane, id: 'docs-checks' }]
+      const { report } = await runQualityGateLanes(f.options, lanes)
+      expect(report.status).toBe('passed')
+      expect(report.reuse.key).toBeNull()
+      expect(report.reuse.reason).toContain('external input fingerprint')
+      const filtered = await runQualityGateLanes({
+        ...f.options, skipLaneSelectors: ['docs-checks'],
+        reuseEvidence: { environmentSha256: sha256('tools'), inputsSha256: sha256('inputs') },
+      }, lanes)
+      expect(filtered.report.status).toBe('passed')
+      expect(filtered.report.reuse.key).toBeNull()
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
 
   test('a successful impact command with only display text cannot pass the gate', async () => {
     const f = fixture()
@@ -748,7 +971,7 @@ describe('candidate provenance', () => {
           writeFileSync(join(options.runOutputDir!, 'logs', 'fixture.log'), 'partial output\n')
           throw new Error('executor fixture rejection')
         }
-        return { id: current.id, title: current.title, status: 'passed', durationMs: 0 }
+        return { id: current.id, title: current.title, status: 'passed', durationMs: 0, exitCode: 0 }
       })
       expect(report.results.map(result => result.status)).toEqual(['failed', 'passed'])
       expect(report.summary).toEqual({ passed: 1, failed: 1, skipped: 0 })

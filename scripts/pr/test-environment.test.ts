@@ -50,7 +50,7 @@ describe('offline test environment', () => {
       }
 
       expect(environment.MISE_DATA_DIR).toBe(miseDataDir)
-      expect(execFileSync('bun', ['--version'], { env: environment, encoding: 'utf8' }).trim()).toBe(process.versions.bun)
+      expect(execFileSync('bun', ['--version'], { cwd: directory, env: environment, encoding: 'utf8' }).trim()).toBe(process.versions.bun)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

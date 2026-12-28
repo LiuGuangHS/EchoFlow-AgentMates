@@ -23,6 +23,16 @@ import {
   runCoverageGate,
 } from './coverage'
 
+// The coverage runner only spawns children with both streams bound to file descriptors.
+const coverageRuntime: {
+  spawn(command: string[], options: {
+    cwd: string
+    env: Record<string, string>
+    stdout: number
+    stderr: number
+  }): Pick<Bun.Subprocess, 'exited' | 'signalCode'>
+} = Bun
+
 describe('coverage gate helpers', () => {
   test('collects isolated root coverage with the transcript classifier and an explicit target-root preload', () => {
     const root = join(tmpdir(), 'agentmates-coverage-command-fixture')
@@ -149,6 +159,12 @@ describe('coverage gate helpers', () => {
     expect(parseBunTestFileCount('process terminated before summary')).toBeNull()
   })
 
+  test('rejects an empty root selection before Bun can run an unfiltered suite', () => {
+    expect(() => buildRootCoverageCommand('/tmp/coverage', [])).toThrow('No runnable root tests')
+    const result = evaluateRootCoverage('Ran 0 tests across 0 files.', 0, 'SF:src/utils/a.ts\nDA:1,1\nLF:1\nLH:1\nend_of_record')
+    expect(result.available).toBe(false)
+  })
+
   test('keeps started CI file groups separate from final summary counts', () => {
     const output = [
       '::group::src/server/a.test.ts:',
@@ -207,7 +223,8 @@ describe('coverage gate helpers', () => {
   })
 
   test.each([
-    [{ exitCode: 0, signalCode: 'SIGTERM' }, 'signal SIGTERM'],
+    [{ exitCode: 0, signalCode: 'SIGTERM' as const }, 'signal SIGTERM'],
+    [{ exitCode: 0, signalCode: 15 }, 'signal 15'],
     [{ exitCode: null, signalCode: null, error: 'spawn fixture failed' }, 'spawn fixture failed'],
     [{ exitCode: null, signalCode: null }, 'unknown exit'],
   ])('never admits abnormal termination with complete LCOV: %j', (process, error) => {
@@ -287,12 +304,126 @@ describe('coverage gate helpers', () => {
     expect(failures).toEqual(['changed-lines: coverage 50% is below minimum 90%'])
   })
 
+  test('counts prefix increments as additions without shifting subsequent lines or changing files', () => {
+    const changes = parseChangedLinesFromDiff([
+      '--- a/src/utils/count.ts',
+      '+++ b/src/utils/count.ts',
+      '@@ -7,2 +7,4 @@',
+      ' let count = 0',
+      '-count++',
+      '\\ No newline at end of file',
+      '+++count',
+      '+++ count',
+      '+return count',
+      '@@ -20,0 +23 @@',
+      '+done()',
+      '--- a/src/utils/old.ts',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-removed()',
+      '--- /dev/null',
+      '+++ b/src/utils/new.ts',
+      '@@ -0,0 +1 @@',
+      '+++other',
+    ].join('\r\n'))
+
+    expect(changes).toEqual(new Map([
+      ['src/utils/count.ts', new Set([8, 9, 10, 23])],
+      ['src/utils/new.ts', new Set([1])],
+    ]))
+  })
+
+  test('matches Git-quoted UTF-8 filenames to LCOV source paths', () => {
+    const changed = parseChangedLinesFromDiff([
+      '--- /dev/null',
+      '+++ "b/src/utils/\\350\\256\\241\\346\\225\\260.ts"',
+      '@@ -0,0 +1 @@',
+      '+++count',
+    ].join('\n'))
+    expect(changed).toEqual(new Map([['src/utils/计数.ts', new Set([1])]]))
+  })
+
+  test('counts missing files and files without LCOV line records even alongside covered files', () => {
+    const changes = new Map([
+      ['src/utils/missing.ts', new Set([2])],
+      ['src/utils/summary.ts', new Set([1, 2])],
+      ['src/utils/measured.ts', new Set([3, 4])],
+    ])
+    const coverage = new Map([
+      ['src/utils/summary.ts', { suiteId: 'agent-utils', executableLines: new Set<number>(), coveredLines: new Set<number>() }],
+      ['src/utils/measured.ts', { suiteId: 'agent-utils', executableLines: new Set([3]), coveredLines: new Set([3]) }],
+    ])
+    const result = evaluateChangedLineCoverage(changes, coverage, CHANGED_LINE_SCOPES, 90)
+
+    expect(result).toMatchObject({ covered: 1, total: 4, pct: 25 })
+    expect(result.files).toMatchObject([
+      { file: 'src/utils/measured.ts', total: 1, covered: 1 },
+      { file: 'src/utils/missing.ts', total: 1, covered: 0, reason: 'no coverage data for changed source file' },
+      { file: 'src/utils/summary.ts', total: 2, covered: 0, reason: 'no line records for changed source file' },
+    ])
+    expect(result.failures).toEqual([
+      'changed-lines: coverage 25% is below minimum 90%',
+      'changed-lines: src/utils/missing.ts: no coverage data for changed source file',
+      'changed-lines: src/utils/summary.ts: no line records for changed source file',
+    ])
+  })
+
+  test('a high aggregate cannot hide missing line data or a wholly uncovered file', () => {
+    const covered = new Set(Array.from({ length: 100 }, (_, i) => i + 1))
+    const changes = new Map([
+      ['src/utils/high.ts', covered],
+      ['src/utils/missing.ts', new Set([1])],
+      ['src/utils/unhit.ts', new Set([1])],
+      ['src/utils/partial.ts', new Set([1, 2])],
+    ])
+    const coverage = new Map([
+      ['src/utils/high.ts', { suiteId: 'agent-utils', executableLines: covered, coveredLines: covered }],
+      ['src/utils/unhit.ts', { suiteId: 'agent-utils', executableLines: new Set([1]), coveredLines: new Set<number>() }],
+      ['src/utils/partial.ts', { suiteId: 'agent-utils', executableLines: new Set([1, 2]), coveredLines: new Set([1]) }],
+    ])
+    const result = evaluateChangedLineCoverage(changes, coverage, CHANGED_LINE_SCOPES, 90)
+    expect(result.pct).toBeGreaterThan(90)
+    expect(result.failures).toEqual([
+      'changed-lines: src/utils/missing.ts: no coverage data for changed source file',
+      'changed-lines: src/utils/unhit.ts: no changed executable lines covered',
+    ])
+  })
+
+  test('excludes tests, declarations and fixtures from missing production files', () => {
+    const changes = new Map([
+      ['src/utils/count.test.mjs', new Set([1])],
+      ['src/utils/count.mjs', new Set([1])],
+      ['src/tools/count.d.ts', new Set([1])],
+      ['desktop/src/__fixtures__/count.ts', new Set([1])],
+    ])
+    const result = evaluateChangedLineCoverage(changes, new Map(), CHANGED_LINE_SCOPES, 90)
+    expect(result.files.map(file => file.file)).toEqual(['src/utils/count.mjs'])
+    expect(result.total).toBe(1)
+    expect(result.pct).toBe(0)
+  })
+
+  test('reports no percentage for an empty or entirely unmeasured changed-line denominator', () => {
+    const file = 'src/utils/changed.ts'
+    const changes = new Map([[file, new Set([2])]])
+    const coverage = new Map([[file, { suiteId: 'agent-utils', executableLines: new Set([1]), coveredLines: new Set([1]) }]])
+    const unavailable = new Map([['agent-utils', 'suite failed']])
+    for (const result of [
+      evaluateChangedLineCoverage(new Map(), coverage, CHANGED_LINE_SCOPES, 90),
+      evaluateChangedLineCoverage(changes, coverage, CHANGED_LINE_SCOPES, 90),
+      evaluateChangedLineCoverage(changes, new Map(), CHANGED_LINE_SCOPES, 90, unavailable),
+    ]) {
+      expect(result).toMatchObject({ total: 0, covered: 0, pct: null, failures: [] })
+    }
+    const stale = evaluateChangedLineCoverage(changes, coverage, CHANGED_LINE_SCOPES, 90, unavailable)
+    expect(stale.unmeasured).toBe(1)
+  })
+
   test('excludes non-instrumented desktop styles from changed-line coverage', () => {
     const changedLines = parseChangedLinesFromDiff([
       'diff --git a/desktop/src/theme/globals.css b/desktop/src/theme/globals.css',
       '--- a/desktop/src/theme/globals.css',
       '+++ b/desktop/src/theme/globals.css',
-      '@@ -10,0 +11,2 @@',
+      '@@ -10,0 +11,3 @@',
       '+.sidebar {',
       '+  color: var(--color-text-primary);',
       '+}',
@@ -420,7 +551,10 @@ describe('coverage gate helpers', () => {
     const result = evaluateChangedLineCoverage(changed, new Map(), CHANGED_LINE_SCOPES, 90)
     expect(result.files.map(file => file.file)).toEqual(['adapters/feishu/http-client.ts'])
     expect(result.total).toBe(1)
-    expect(result.failures).toEqual(['changed-lines: coverage 0% is below minimum 90%'])
+    expect(result.failures).toEqual([
+      'changed-lines: coverage 0% is below minimum 90%',
+      'changed-lines: adapters/feishu/http-client.ts: no coverage data for changed source file',
+    ])
   })
 
   test('reports changed lines of a failed suite as unmeasured instead of uncovered', () => {
@@ -525,28 +659,30 @@ describe('coverage gate helpers', () => {
       mkdirSync(join(root, 'src/services'), { recursive: true })
       mkdirSync(join(root, 'src/tools'), { recursive: true })
       mkdirSync(join(root, 'src/utils'), { recursive: true })
+      mkdirSync(join(root, 'tests'), { recursive: true })
       writeFileSync(join(root, 'src/server/__tests__/active.test.ts'), '')
       writeFileSync(join(root, 'src/server/__tests__/component.test.tsx'), '')
-      writeFileSync(join(root, 'src/server/__tests__/quarantined.test.ts'), '')
       writeFileSync(join(root, 'src/services/runtime.test.ts'), '')
+      writeFileSync(join(root, 'tests/root.test.ts'), '')
+      const quarantined = ['src/server/__tests__/quarantined.test.ts', 'tests/quarantined.test.ts']
+      for (const path of quarantined) writeFileSync(join(root, path), '')
 
       const files = collectServerTestFiles(root, {
-        quarantined: [
-          {
-            id: 'server:expired',
-            path: 'src/server/__tests__/quarantined.test.ts',
-            reason: 'Known instability under review.',
-            owner: 'maintainers',
-            reviewAfter: '2026-01-01',
-            exitCriteria: 'Make deterministic or remove from quarantine.',
-          },
-        ],
+        quarantined: quarantined.map(path => ({
+          id: path,
+          path,
+          reason: 'Known instability under review.',
+          owner: 'maintainers',
+          reviewAfter: '2026-01-01',
+          exitCriteria: 'Make deterministic or remove from quarantine.',
+        })),
       })
 
       expect(files).toEqual([
         'src/server/__tests__/active.test.ts',
         'src/server/__tests__/component.test.tsx',
         'src/services/runtime.test.ts',
+        'tests/root.test.ts',
       ])
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -587,7 +723,12 @@ describe('coverage gate helpers', () => {
 })
 
 describe('coverage gate scope and process reporting', () => {
-  async function fixture(options: { strategy: 'explicit-base' | 'dirty-worktree' | 'branch-fallback' | 'none'; signal?: 'root-server' | 'adapters' | 'desktop'; baseRef?: string }) {
+  async function fixture(options: {
+    strategy: 'explicit-base' | 'dirty-worktree' | 'branch-fallback' | 'staged-only' | 'none'
+    signal?: 'root-server' | 'adapters' | 'desktop'
+    baseRef?: string
+    missingDesktopLcov?: boolean
+  }) {
     const root = mkdtempSync(join(tmpdir(), 'agentmates-coverage-scope-'))
     const git = (...args: string[]) => {
       const result = Bun.spawnSync(['git', ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' })
@@ -613,16 +754,18 @@ describe('coverage gate scope and process reporting', () => {
       writeFileSync(join(root, files[0]!), 'export const first = 1\nexport const committed = 3\n')
       git('add', files[0]!)
       git('commit', '-m', 'fixture committed change')
-      writeFileSync(join(root, files[2]!), 'export const first = 1\nexport const staged = 4\n')
-      git('add', files[2]!)
+      if (options.strategy === 'none' || options.strategy === 'staged-only') git('checkout', 'main')
+      if (options.strategy !== 'none' && options.strategy !== 'branch-fallback') {
+        writeFileSync(join(root, files[2]!), 'export const first = 1\nexport const staged = 4\n')
+        git('add', files[2]!)
+      }
       if (options.strategy === 'explicit-base' || options.strategy === 'dirty-worktree') {
         writeFileSync(join(root, files[1]!), 'export const first = 1\nexport const unstaged = 5\n')
       }
-      if (options.strategy === 'none') git('checkout', 'main')
       writeFileSync(join(root, 'src/server/untracked.ts'), 'export const untracked = true\n')
       const thresholdsPath = join(root, 'thresholds.json')
       writeFileSync(thresholdsPath, JSON.stringify({ schemaVersion: 1, minimums: {}, changedLines: { minimumPercent: 90 } }))
-      spawn = spyOn(Bun, 'spawn').mockImplementation(((command, config) => {
+      spawn = spyOn(coverageRuntime, 'spawn').mockImplementation((_command, config) => {
         expect(fstatSync(config.stdout).isFile()).toBe(true)
         expect(config.stderr).toBe(config.stdout)
         const rootRun = config.cwd === root
@@ -630,9 +773,11 @@ describe('coverage gate scope and process reporting', () => {
         const directory = join(root, 'artifacts', 'fixture', suite)
         mkdirSync(directory, { recursive: true })
         const sources = rootRun ? files : [suite === 'adapters' ? 'adapters/a.ts' : 'desktop/src/a.ts']
-        writeFileSync(join(directory, 'lcov.info'), sources.map(file => (
-          `SF:${file}\nDA:1,1\nDA:2,1\nLF:2\nLH:2\nend_of_record\n`
-        )).join(''))
+        if (suite !== 'desktop' || !options.missingDesktopLcov) {
+          writeFileSync(join(directory, 'lcov.info'), sources.map(file => (
+            `SF:${file}\nDA:1,1\nDA:2,1\nLF:2\nLH:2\nend_of_record\n`
+          )).join(''))
+        }
         if (suite === 'desktop') {
           const metric = { total: 2, covered: 2, pct: 100 }
           writeFileSync(join(directory, 'coverage-summary.json'), JSON.stringify({
@@ -642,7 +787,7 @@ describe('coverage gate scope and process reporting', () => {
         writeSync(config.stdout, 'Ran 1 test across 1 file.\n')
         // A signal can accompany a misleading zero exit in a subprocess result.
         return { exited: Promise.resolve(rootRun && options.signal !== suite ? 7 : 0), signalCode: options.signal === suite ? 'SIGTERM' : null }
-      }) as typeof Bun.spawn)
+      })
       const report = await runCoverageGate({
         rootDir: root,
         artifactsDir: join(root, 'artifacts'),
@@ -682,22 +827,64 @@ describe('coverage gate scope and process reporting', () => {
     expect(report.suites[0]?.note).toContain('exited with 7')
   })
 
-  test('discloses no selected diff when staged-only changes are on main', async () => {
+  test('uses HEAD for staged-only changes on main and excludes untracked files', async () => {
+    const { report, persisted, markdown } = await fixture({ strategy: 'staged-only' })
+    expect(report.changedLines?.scope).toEqual({
+      strategy: 'dirty-worktree',
+      baseRef: 'HEAD',
+      diffArgs: ['diff', '--unified=0', '--no-ext-diff', 'HEAD', '--'],
+      includes: { committed: false, staged: true, unstaged: true, untracked: false },
+    })
+    expect(report.changedLines?.files.map(file => file.file)).toEqual(['src/utils/util.ts'])
+    expect(persisted.changedLines).toEqual(report.changedLines)
+    expect(markdown).toContain('including staged-only')
+  })
+
+  test('discloses no selected diff when only untracked changes are on main', async () => {
     const { report } = await fixture({ strategy: 'none' })
     expect(report.changedLines?.scope).toEqual({
       strategy: 'none', includes: { committed: false, staged: false, unstaged: false, untracked: false },
     })
     expect(report.changedLines?.total).toBe(0)
+    expect(report.changedLines?.pct).toBeNull()
+    expect(report.failures).toEqual([])
   })
 
-  test('reports an unreadable explicit diff as unknown, without changing the empty-fallback scoring', async () => {
-    const { report, markdown } = await fixture({ strategy: 'explicit-base', baseRef: 'missing-fixture-ref' })
+  test('fails with an unknown scope when an explicit diff cannot be collected', async () => {
+    const { report, persisted, markdown } = await fixture({ strategy: 'explicit-base', baseRef: 'missing-fixture-ref' })
     expect(report.changedLines?.scope).toMatchObject({ strategy: 'explicit-base', baseRef: 'missing-fixture-ref' })
     expect(report.changedLines?.scope?.error).toContain('unknown')
     expect(report.changedLines?.total).toBe(0)
-    expect(report.changedLines?.failures).toEqual([])
+    expect(report.changedLines?.pct).toBeNull()
+    expect(report.changedLines?.failures).toEqual([`changed-lines: ${report.changedLines?.scope?.error}`])
+    expect(report.failures).toEqual(report.changedLines?.failures)
+    expect(persisted.failures).toEqual(report.failures)
     expect(markdown).toContain('Changed lines are unknown')
     expect(markdown).not.toContain('No changed executable production lines')
+  })
+
+  test('a failed HEAD probe cannot fall through to a successful branch comparison', async () => {
+    const spawnSync = Bun.spawnSync
+    const probe = spyOn(Bun, 'spawnSync').mockImplementation(((command, options) => {
+      if (command[0] === 'git' && command[1] === 'diff' && command[2] === '--name-only') {
+        return { exitCode: 128, stdout: Buffer.alloc(0) }
+      }
+      return spawnSync(command, options)
+    }) as typeof Bun.spawnSync)
+    try {
+      const { report } = await fixture({ strategy: 'branch-fallback' })
+      expect(report.changedLines?.scope?.strategy).toBe('none')
+      expect(report.changedLines?.scope?.error).toContain('scope discovery failed')
+      expect(report.failures).toEqual([`changed-lines: ${report.changedLines?.scope?.error}`])
+    } finally {
+      probe.mockRestore()
+    }
+  })
+
+  test('requires desktop LCOV even when a valid summary exists and the diff is empty', async () => {
+    const { report } = await fixture({ strategy: 'none', missingDesktopLcov: true })
+    expect(report.suites.find(suite => suite.id === 'desktop')?.status).toBe('failed')
+    expect(report.failures).toEqual([expect.stringContaining('desktop: coverage command produced no usable LCOV')])
   })
 
   test.each(['adapters', 'desktop'] as const)('does not mistake a signalled %s process for a successful exit', async signal => {
@@ -772,13 +959,13 @@ describe('coverage subprocess output', () => {
     const logPath = join(root, 'coverage.log')
     const failure = new Error('fixture spawn failed')
     let sandboxHome = ''
-    const spawn = spyOn(Bun, 'spawn').mockImplementation(((_command, options) => {
+    const spawn = spyOn(coverageRuntime, 'spawn').mockImplementation((_command, options) => {
       sandboxHome = options.env.HOME
       expect(fstatSync(options.stdout).isFile()).toBe(true)
       expect(options.stderr).toBe(options.stdout)
       writeSync(options.stdout, 'partial spawn diagnostic\n')
       throw failure
-    }) as typeof Bun.spawn)
+    })
     try {
       await expect(runCommand(['fixture-command'], root, logPath)).rejects.toBe(failure)
       expect(existsSync(sandboxHome)).toBe(false)
@@ -811,10 +998,10 @@ describe('coverage subprocess output', () => {
     const root = mkdtempSync(join(tmpdir(), 'agentmates-coverage-signal-'))
     const logPath = join(root, 'coverage.log')
     const command = ['fixture-signalled-command']
-    const spawn = spyOn(Bun, 'spawn').mockImplementation(((_command, options) => {
+    const spawn = spyOn(coverageRuntime, 'spawn').mockImplementation((_command, options) => {
       writeSync(options.stderr, 'partial signal output\n')
       return { exited: Promise.resolve(143), signalCode: 'SIGTERM' }
-    }) as typeof Bun.spawn)
+    })
     try {
       const result = await runCommand(command, root, logPath)
       const diagnostics = JSON.parse(readFileSync(`${logPath}.process.json`, 'utf8'))
@@ -842,6 +1029,7 @@ describe('coverage subprocess output', () => {
     const outputDir = join(root, 'coverage')
     try {
       mkdirSync(join(root, 'src'))
+      mkdirSync(join(root, 'tests'))
       writeFileSync(join(root, 'preload.ts'), 'globalThis.coverageFixturePreload = true\n')
       writeFileSync(join(root, 'src', 'shared.ts'), [
         'let cached: string | undefined',
@@ -855,13 +1043,13 @@ describe('coverage subprocess output', () => {
         "  return 'unused'",
         '}',
       ].join('\n'))
-      const files = ['first', 'second'].map(name => {
+      for (const name of ['first', 'second']) {
         writeFileSync(join(root, 'src', `${name}.ts`), `export function value() { return '${name}' }\n`)
-        const file = `src/${name}.test.ts`
+        const file = `${name === 'first' ? 'src' : 'tests'}/${name}.test.ts`
         writeFileSync(join(root, file), `
           import { expect, test } from 'bun:test'
-          import { ${name} } from './shared'
-          import { value } from './${name}'
+          import { ${name} } from '../src/shared'
+          import { value } from '../src/${name}'
           test('${name} has a fresh global and module cache', () => {
             expect(globalThis.coverageFixturePreload).toBe(${suite === 'root' ? 'true' : 'undefined'})
             expect(globalThis.coverageFixtureState).toBeUndefined()
@@ -870,10 +1058,9 @@ describe('coverage subprocess output', () => {
             expect(value()).toBe('${name}')
           })
         `)
-        return file
-      })
+      }
       const command = suite === 'root'
-        ? buildRootCoverageCommand(outputDir, files, root)
+        ? buildRootCoverageCommand(outputDir, collectServerTestFiles(root), root)
         : buildAdaptersCoverageCommand(outputDir)
       command[0] = process.execPath
       const result = await runCommand(command, root, join(root, 'coverage.log'))

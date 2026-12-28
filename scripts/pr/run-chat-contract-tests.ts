@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { resolve } from 'node:path'
-import { runContractTests } from './contract-tests'
+import { runContractTests, verifyContractPlan } from './contract-tests'
 
 interface ContractSuite {
   name: string
@@ -12,6 +12,12 @@ interface ContractSuite {
 
 const root = resolve(import.meta.dir, '../..')
 const suites: ContractSuite[] = [
+  {
+    name: 'desktop and mobile approval handoff contracts',
+    cwd: root,
+    runner: 'bun',
+    files: ['scripts/pr/approval-handoff.test.ts'],
+  },
   {
     name: 'server WebSocket handler contracts',
     cwd: root,
@@ -25,12 +31,13 @@ const suites: ContractSuite[] = [
     files: ['src/server/__tests__/conversations.test.ts'],
   },
   {
-    name: 'desktop transport, store, and first-turn contracts',
+    name: 'desktop transport, store, SiHub login, and first-turn contracts',
     cwd: resolve(root, 'desktop'),
     runner: 'vitest',
     files: [
       'src/api/websocket.test.ts',
       'src/stores/chatStore.test.ts',
+      'src/components/settings/EchoFlowAPIOfficialLogin.test.tsx',
       'src/pages/EmptySession.test.tsx',
     ],
   },
@@ -40,6 +47,7 @@ function formatDuration(startedAt: number): string {
   return `${((performance.now() - startedAt) / 1000).toFixed(1)}s`
 }
 
+verifyContractPlan('chat', suites.flatMap(suite => suite.files))
 const runStartedAt = performance.now()
 
 for (const [index, suite] of suites.entries()) {

@@ -56,6 +56,16 @@ test('platform-specific builds retain native packaging while shared changes also
 })
 
 describe('evaluateChangePolicy', () => {
+  test.each([
+    'scripts/pr/approval-handoff.test.ts',
+    'mobile/src/core/approvalHandoff.ts',
+    'mobile/src/core/chatActions.ts',
+    'mobile/src/core/sessionTransport.ts',
+    'mobile/src/ui/approvalData.ts',
+  ])('checks both clients against the server when approval handling changes in %s', file => {
+    expect(evaluateChangePolicy([file]).checks.chatContract).toBe(true)
+  })
+
   test('routes each Windows upgrade helper to its offline regressions and native packaging', () => {
     for (const file of [
       'desktop/scripts/windows-installer-smoke.ps1',
@@ -93,6 +103,8 @@ describe('evaluateChangePolicy', () => {
       'desktop/build/check-install-processes.ps1',
       'desktop/build/recover-legacy-install-data.ps1',
       'desktop/build/windows-installer-binary.ps1',
+      'desktop/build/build-scope.cmd',
+      'desktop/build/installer-scope.cpp',
     ]) {
       const plan = evaluateChangePolicy([file])
       expect(plan.checks.persistence, file).toBe(true)
@@ -190,6 +202,13 @@ describe('evaluateChangePolicy', () => {
     const { checks } = evaluateChangePolicy(['scripts/quality-gate/mock-llm/mobileScenario.ts'])
     expect(checks).toMatchObject({ policy: true, agentE2e: true })
     expect(scripts['check:policy'].split(/\s+/)).toContain('./scripts/quality-gate/mock-llm/mobileScenario.test.ts')
+  })
+
+  test('checks the shared release summary generator with both the site and release tooling', () => {
+    const result = evaluateChangePolicy(['scripts/release-highlights.mjs'])
+    expect(result.areas).toEqual(['docs', 'release'])
+    expect(result.checks.docs).toBe(true)
+    expect(result.checks.policy).toBe(true)
   })
 
   test('validates mobile archive selection changes without desktop packaging', () => {
@@ -358,7 +377,60 @@ describe('evaluateChangePolicy', () => {
     expect(result.checks.desktopNative).toBe(false)
     expect(result.checks.coverage).toBe(true)
     expect(result.blocked).toBe(true)
-    expect(result.missingTestSignals).toEqual(['Adapter product files changed without an adapter test file in the PR.'])
+    expect(result.missingTestSignals).toEqual(['Adapter product files changed without a matching adapter test file in the PR: adapters/telegram'])
+  })
+
+  test('requires a regression for every changed adapter, including common', () => {
+    const files = [
+      'adapters/common/chat-runtime.ts',
+      'adapters/telegram/index.ts',
+      'adapters/telegram/formatting.ts',
+      'adapters/telegram-bot/index.test.ts',
+      'adapters/wechat/index.ts',
+      'adapters/wechat/__tests__/runtime.test.ts',
+    ]
+    const missing = evaluateChangePolicy(files)
+    expect(missing.missingTestSignals.map(signal => signal.split(': ').at(-1))).toEqual([
+      'adapters/common', 'adapters/telegram',
+    ])
+    expect(missing.blocked).toBe(true)
+    expect(evaluateChangePolicy(files, ['allow-missing-tests']).blocked).toBe(false)
+    expect(evaluateChangePolicy([...files, 'adapters/common/chat-runtime.test.ts', 'adapters/telegram/__tests__/commands.test.ts']).blocked).toBe(false)
+  })
+
+  test.each([
+    'desktop/index-html.test.ts', 'desktop/icon-assets.test.ts', 'desktop/vite-config.test.ts',
+    'desktop/gallery.html', 'desktop/bunfig.toml', 'desktop/eslint.config.js', 'desktop/public/site.webmanifest',
+  ])('selects the renderer suite for %s', file => {
+    expect(evaluateChangePolicy([file]).checks).toMatchObject({ desktop: true, desktopNative: false })
+  })
+
+  test.each(['desktop/build/entitlements.mac.plist', 'desktop/build/entitlements.mac.inherit.plist'])(
+    'runs the microphone, packaging and release checks for %s', file => {
+      expect(evaluateChangePolicy([file]).checks).toMatchObject({ desktop: true, desktopNative: true, policy: true })
+    },
+  )
+
+  test.each([
+    'bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json', 'fixtures/e8c7b0.json',
+    'stubs/color-diff-napi.ts', 'runtime/win_helper.py', 'runtime/win_cursor_badge.py',
+  ])('executes the affected root checks for %s', file => {
+    expect(evaluateChangePolicy([file]).checks).toMatchObject({ server: true, policy: true })
+  })
+
+  test.each([
+    '.github/signpath/windows-installer.xml', 'release-please-config.json', '.release-please-manifest.json',
+    'DESIGN.md', '.agents/skills/release-announcement/SKILL.md',
+  ])('routes governance and packaging inputs through the policy suite: %s', file => {
+    expect(evaluateChangePolicy([file]).checks.policy).toBe(true)
+  })
+
+  test('routes every root test to the server and coverage runners', () => {
+    for (const file of readdirSync('tests').filter(name => name.endsWith('.test.ts'))) {
+      const plan = evaluateChangePolicy([`tests/${file}`])
+      expect(plan.areas).toContain('server')
+      expect(plan.checks).toMatchObject({ server: true, coverage: true })
+    }
   })
 
   test('allows production changes when matching tests are included', () => {

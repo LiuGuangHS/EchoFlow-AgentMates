@@ -15,7 +15,14 @@ import { isAndroidDownload } from './androidRelease.js'
 export const DOWNLOAD_MANIFEST_PATH = '/download/manifest.json'
 export const DOWNLOAD_PAGE_PATH = '/download'
 export const GITHUB_REPOSITORY = 'LiuGuangHS/EchoFlow-AgentMates'
-export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPOSITORY}/releases/latest`
+export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPOSITORY}/releases`
+
+// The production download feed can point to a different tag than the site checkout.
+export function downloadSummary(manifest, locale, highlights) {
+  if (!manifest || manifest.tag !== `v${manifest.version}`) return ''
+  if (manifest.tag === highlights.tag) return highlights[locale]
+  return locale === 'zh' && typeof manifest.summary === 'string' ? manifest.summary : ''
+}
 // 下载页专用公共代理；桌面端自动更新仍维护自己的源列表。
 export const DOWNLOAD_PROXY_PREFIXES = [
   'https://gh-proxy.org/',

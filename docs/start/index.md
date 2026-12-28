@@ -1,5 +1,5 @@
 ---
-title: EchoFlow AgentMates 是什么
+title: 产品简介
 nav_title: 这是什么
 description: 跑在你自己电脑上的 AI 编程工作台：模型自己接，改动你审阅。
 order: 0

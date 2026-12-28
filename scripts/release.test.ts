@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { bumpVersion, prepareRelease, tagRelease } from './release'
@@ -25,7 +25,10 @@ function fixtureRepo() {
   writeFileSync(join(dir, 'desktop/package.json'), '{\n  "name": "d",\n  "version": "1.2.3"\n}\n')
   writeFileSync(join(dir, 'mobile/package.json'), JSON.stringify({ name: 'mobile', version: '0.1.0' }))
   writeFileSync(join(dir, 'mobile/app.json'), JSON.stringify({ expo: { version: '0.1.0', extra: { keep: true } } }))
-  writeFileSync(join(dir, 'release-notes/v1.2.4.md'), 'notes\n')
+  writeFileSync(join(dir, 'release-notes/v1.2.4.md'), '# EchoFlow AgentMates v1.2.4\n\n新版功能。\n\nNew features.\n\n## Details\n')
+  for (const readme of ['README.md', 'README.en.md', 'README.zh-CN.md']) {
+    writeFileSync(join(dir, readme), 'Before\n<!-- release:start -->\nPrevious\n<!-- release:end -->\nAfter\n')
+  }
   git(dir, 'init', '-q', '-b', 'main')
   // The release script commits and tags in this repo itself; a CI runner has
   // no global git identity, so the fixture carries its own.
@@ -39,6 +42,31 @@ function fixtureRepo() {
 }
 
 describe('release script', () => {
+  test('checks without editing, syncs all locales once, and preserves text outside the release block', () => {
+    const dir = fixtureRepo()
+    const cli = join(dir, 'scripts/release-highlights.mjs')
+    mkdirSync(join(dir, 'scripts'))
+    copyFileSync(join(import.meta.dir, 'release-highlights.mjs'), cli)
+    const run = (mode: string) => Bun.spawnSync([process.execPath, cli, mode], { cwd: dir })
+    writeFileSync(join(dir, 'desktop/package.json'), '{"version":"1.2.4"}')
+    const file = join(dir, 'README.zh-CN.md')
+    const original = readFileSync(file, 'utf8').replaceAll('\n', '\r\n')
+    writeFileSync(file, original)
+    expect(run('--check').exitCode).toBe(1)
+    expect(readFileSync(file, 'utf8')).toBe(original)
+    for (const broken of [original.replace('<!-- release:end -->', ''), original + '<!-- release:start -->']) {
+      writeFileSync(file, broken)
+      expect(run('--write').exitCode).toBe(1)
+      expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('Previous')
+    }
+    writeFileSync(file, original)
+    expect(run('--write').exitCode).toBe(0)
+    expect(readFileSync(file, 'utf8')).toBe(original.replace('Previous', '> **[v1.2.4 · 更新日志](release-notes/v1.2.4.md)** — 新版功能。'))
+    expect(run('--check').exitCode).toBe(0)
+    expect(run('--write').exitCode).toBe(0)
+    expect(run('--check').exitCode).toBe(0)
+  })
+
   test('bumps versions', () => {
     expect(bumpVersion('1.2.3', 'patch')).toBe('1.2.4')
     expect(bumpVersion('1.2.3', 'minor')).toBe('1.3.0')
@@ -56,6 +84,13 @@ describe('release script', () => {
     expect(git(dir, 'log', '-1', '--format=%s')).toBe('release: v1.2.4')
     expect(git(dir, 'rev-list', '--count', 'main')).toBe('1')
     expect(git(dir, 'tag', '--list')).toBe('')
+    for (const file of ['README.md', 'README.en.md', 'README.zh-CN.md']) {
+      const readme = git(dir, 'show', `HEAD:${file}`)
+      expect(readme).toContain('release-notes/v1.2.4.md')
+      expect(readme).toContain(file === 'README.zh-CN.md' ? '新版功能。' : 'New features.')
+      expect(readme).toStartWith('Before\n')
+      expect(readme).toEndWith('\nAfter')
+    }
     expect(JSON.parse(readFileSync(join(dir, 'desktop/package.json'), 'utf8')).version).toBe('1.2.4')
     expect(JSON.parse(readFileSync(join(dir, 'mobile/package.json'), 'utf8')).version).toBe('0.1.0')
   })
@@ -81,6 +116,21 @@ describe('release script', () => {
     await expect(prepareRelease(dir, 'minor', { log: () => {} })).rejects.toThrow('Missing release notes file: release-notes/v1.3.0.md')
     expect(git(dir, 'branch', '--show-current')).toBe('main')
     expect(git(dir, 'status', '--porcelain')).toBe('')
+  })
+
+  test('validates both languages and protects pending README edits before switching branches', async () => {
+    const dir = fixtureRepo()
+    const readme = join(dir, 'README.md')
+    const pending = 'My changes\n' + readFileSync(readme, 'utf8')
+    writeFileSync(readme, pending)
+    await expect(prepareRelease(dir, 'patch', { log: () => {} })).rejects.toThrow('pending README edits')
+    const synced = pending.replace('Previous', '> **[v1.2.4 · Release notes](release-notes/v1.2.4.md)** — New features.')
+    writeFileSync(readme, synced)
+    await expect(prepareRelease(dir, 'patch', { log: () => {} })).rejects.toThrow('pending README edits')
+    writeFileSync(join(dir, 'release-notes/v1.2.4.md'), '# EchoFlow AgentMates v1.2.4\n\n仅中文。\n\n## Changes\n')
+    await expect(prepareRelease(dir, 'patch', { log: () => {} })).rejects.toThrow('Chinese first and English second')
+    expect(git(dir, 'branch', '--show-current')).toBe('main')
+    expect(readFileSync(readme, 'utf8')).toBe(synced)
   })
 
   test('tags the merged release commit only once main carries that version', async () => {

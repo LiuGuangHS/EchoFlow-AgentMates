@@ -9,11 +9,11 @@ order: 1
 
 装完就能用，不需要另外安装 Node.js、Python 或任何外部命令行工具——CLI 内核和文件搜索用的 ripgrep 都已经打进安装包里了。
 
-产品名称统一为 **EchoFlow AgentMates**。旧版本升级到新版本后，数据目录、配置和登录态会自动迁移或原地保留。
+产品名称统一为 **EchoFlow AgentMates**。升级会检查已有数据、配置和登录状态。请保留旧目录，等迁移完成后核对项目和会话。
 
 ## 挑对安装包
 
-所有 EchoFlow 安装包都在 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest)，按系统和 CPU 架构选一个；以该发布页实际列出的文件名为准：
+从[下载页](https://agentmates.echoflow.cn/download)选择系统和处理器架构。也可以打开 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases)，展开 **Assets** 查找对应安装包。如果只看到源码压缩包，请从列表中选择提供桌面安装包的版本。旧版安装包的文件名前缀可能不同。
 
 | 你的系统 | 下载 |
 |---|---|
@@ -97,13 +97,13 @@ cp .env.example .env
 
 ## 升级
 
-**应用内更新（推荐）。** 打开「设置 → 关于 → 应用更新」，点「检查更新」。它会比对当前版本和 GitHub Releases 上的最新版本，有新版就下载，下载完提示「安装并重启」。
+**应用内更新。** Windows 和 Linux AppImage 用户可打开「设置 → 关于 → 应用更新」，点「检查更新」。对应平台提供更新时，下载完点「安装并重启」。未签名的 macOS 构建需要手动升级，且无法使用 Computer Use。deb 和 rpm 包请用系统包管理器升级。
 
 更新前先把正在跑的会话停掉，未提交的代码存好。
 
 下载卡住不动，多半是网络到不了 GitHub。同一个面板里有「高级更新代理」，可以切成系统代理或填一个本地 HTTP 代理地址（例如 `http://127.0.0.1:7890`）。这个代理只管应用自己的更新下载，不影响模型请求。
 
-**手动换包。** 从 Releases 下新版安装包，按上面各平台的步骤重装一遍即可。会话、服务商配置、技能、Agent、记忆都存在 `~/.claude` 下，不在应用目录里，覆盖安装不会动它们。
+**手动换包。** 从 Releases 下载对应的安装包，按上面的平台步骤安装。先在[数据与存储](../desktop/settings.md)核对实际的数据位置。遇到迁移冲突时，保留旧目录和恢复记录，按提示处理。
 
 :::warning
 安装器的数据保护不等于备份。真正重要的东西请自己另存一份。

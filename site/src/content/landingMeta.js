@@ -1,12 +1,19 @@
-// 落地页的 title / description：运行时的 setPageMeta 和静态构建
-// （scripts/prepare-static-output.mjs）共用这一份，两边不会漂移。
+function home(title, lines, separator) {
+  return { title, lines, description: lines.join(separator) }
+}
+
 export const landingMeta = {
-  zh: {
-    title: 'EchoFlow AgentMates — 本地优先的编程 Agent 工作台',
-    description: 'EchoFlow AgentMates 是本地优先的编程 Agent 工作台（macOS、Windows、Linux）：多 Agent 协作看得见，每处改动逐文件审阅并可撤销，手机或 IM 里就能批准权限，模型自己选。'
-  },
-  en: {
-    title: 'EchoFlow AgentMates — a local-first coding-agent workspace',
-    description: 'A local-first coding-agent workspace for macOS, Windows and Linux. Watch Agent Teams work, review and undo every change, approve from your phone or IM, and bring your own model.'
-  }
+  zh: home('EchoFlow AgentMates — 本地优先的 AI 编程工作台', [
+    '在本地项目里分派任务，逐行审阅代码，预览网页。',
+    '电脑继续运行，手机扫码就能跟进和审批。'
+  ], ''),
+  en: home('EchoFlow AgentMates — A local-first workspace for coding agents', [
+    'Run coding agents in parallel and review each diff in your local project.',
+    'Preview the result on desktop and approve requests from your phone.'
+  ], ' ')
+}
+
+export const downloadMeta = {
+  zh: { title: '下载 · EchoFlow AgentMates', description: '下载 EchoFlow AgentMates 的 macOS、Windows、Linux 与 Android 安装包。' },
+  en: { title: 'Download · EchoFlow AgentMates', description: 'Download EchoFlow AgentMates for macOS, Windows, Linux and Android.' }
 }

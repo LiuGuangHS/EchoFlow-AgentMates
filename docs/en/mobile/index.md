@@ -1,15 +1,15 @@
 ---
 title: Mobile App
 nav_title: Mobile
-description: Connect to a computer, resume sessions, and handle approvals in the native mobile workspace. Configure a model and run tasks on the phone with the Android ARM64 standalone development build.
+description: Install and update the public Android release, pair with a computer to resume sessions and handle approvals, or run tasks on the phone with the Android ARM64 standalone development build.
 order: 0
 ---
 
 # Mobile App
 
-Connect the EchoFlow AgentMates app for iOS or Android to a computer to resume sessions and handle approvals from your phone. Projects stay on the selected computer, which runs the tasks. The Android ARM64 standalone development build also offers **此手机** (This phone) for projects and tasks that run on the phone.
+EchoFlow AgentMates has one mobile app for iOS and Android, built with Expo and React Native. Connect to a computer to resume sessions, handle approvals, answer questions, and submit tasks from your phone. The selected computer stores the projects and runs the tasks. The Android ARM64 standalone development build also offers **此手机** (This phone) to create projects and run tasks on the phone.
 
-For temporary access, open the computer’s H5 site in your phone browser to manage that computer’s tasks in the same mobile interface. Remote access requires a restricted entry on the computer and browser pairing. Native QR scanning, push notifications, secure storage, and OS-level background activities require the app.
+The H5 browser entry shares the same UI and session protocol and is useful for temporary access. Remote browser access still requires a restricted entry configured on the computer and browser pairing. H5 is not a second app: it has no native scanner, push notifications, SecureStore, or OS-level background activities, but it can display and control tasks running on the computer.
 
 ## Choose an access method
 
@@ -21,12 +21,31 @@ For temporary access, open the computer’s H5 site in your phone browser to man
 
 See [desktop remote access](../desktop/remote.md) for enabling connections on the computer, browser pairing, and the remote entry. See [IM integrations](../im/index.md) for platform credentials, pairing codes, and access boundaries. This page covers user operations and support limits; development, Expo configuration, platform differences, and build commands belong in `mobile/README.md` at the repository root.
 
+## Distribution and availability
+
+| How to open EchoFlow AgentMates on your phone | Availability | How to get started |
+|---|---|---|
+| Android release | Scan a QR code to pair with a computer. Tasks run on that computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the published APK from [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases). For updates, open **设置 → 关于 → 检查应用更新** (Settings → About → Check for app updates), download the update, and confirm installation in Android. |
+| Android ARM64 standalone development build | Choose **此手机** (This phone) to run tasks on your phone, or pair with a computer. | Install and update manually through GitHub Actions. See “Work on this phone” below. |
+| iPhone / iPad app | Distribution channel pending verification | This page does not link the upstream TestFlight group; use the phone browser instead |
+| Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
+
+If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
+
+Use the corresponding release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement does not set the minimum version for this app and does not establish whether v0.7.4 is compatible. The interface is currently Chinese only.
+
 ## Work on this phone
 
-The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer. The native app currently uses Chinese.
+The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer.
 
 :::info
-The standalone development build uses a test signature. Verification on a physical Android device is pending. Open **设置 → 关于 → 获取本机版更新** (Settings → About → Get standalone updates) and tap **查看本机版构建** (View standalone builds), or go to [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). Sign in to GitHub, download the ARM64 archive under Artifacts, then extract and open the APK to install or update the app manually. Artifacts expire after seven days. The public release and the standalone build store data separately and cannot update each other.
+The standalone development build uses a test signature. Verification on a physical Android device is pending. The public release and the standalone build store data separately and cannot update each other.
+:::
+
+:::steps
+1. Open [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). If you have the standalone build, you can also open **设置 → 关于 → 获取本机版更新** (Settings → About → Get standalone updates) and tap **查看本机版构建** (View standalone builds).
+2. Sign in to GitHub and download the ARM64 archive under Artifacts on a successful run. Artifacts expire after seven days.
+3. Extract the archive and open the APK. Follow the Android prompts to install or update the standalone build.
 :::
 
 ### Configure a model and start a conversation
@@ -63,36 +82,13 @@ If startup fails, tap **在本机使用** (Use this phone) on the welcome screen
 
 Local tasks use app-managed projects and API keys. When connected to a computer, you can select a provider and model configured on that computer for new tasks. Sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
 
-### Resume work after an interruption
-
-If the server temporarily cannot read history before the first message goes out, the app waits for one automatic reconnect. Editing the draft, leaving the page, or changing networks cancels automatic sending.
-
-If the first message fails, open the session on the original device and check the composer. Reopening the chat or reconnecting does not automatically send the old draft. If you are unsure whether the computer received it, check the session history before editing and sending it manually. Attachments and references are kept only while the app is running. Keep the original files.
-
-If you lose the connection after tapping **现在跑一次** (Run now), open the task details and check **最近运行** (Recent runs). Wait for an updated list, check whether the task started, then tap **我已核对** (Checked). Only tap **Run now** again if you want another run. Running a one-time task early cancels its original scheduled run.
-
-On this phone, a resumed team member may show **已停止** (Stopped) with a prompt to continue. Send that member a message to resume the conversation.
-
 ### Import a file into a local project (candidate build)
 
 :::steps
 1. In the Android ARM64 standalone build, select **此手机** (This phone). Open **文件 → 所有文件** (Files → All files) and clear any search.
 2. Tap **导入文件** (Import file) for the project root. With a subfolder expanded, the top button reads **导入到根目录** (Import to root). To use the subfolder, tap **导入到这里** (Import here) beside it.
-3. Select a file in the Android picker. The app copies it to the chosen folder. If the name is taken, the copy gets a number such as `notes (1).txt`. Both the original and the existing project file are preserved.
+3. Select a file in the Android picker. The app copies it to the chosen folder. If the name is taken, the copy gets a number such as `notes (1).txt`. Both the original and the existing project file are preserved. Tap **打开** (Open) to preview the copy.
 :::
-
-## Distribution and availability
-
-| How to open EchoFlow AgentMates on your phone | Availability | How to get started |
-|---|---|---|
-| Public Android release | Scan a QR code to pair with a computer. Tasks run on the computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the APK from [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). For updates, open **设置 → 关于 → 检查应用更新** (Settings → About → Check for app updates) and confirm installation in Android. |
-| Android ARM64 standalone development build | Run tasks on **此手机** (This phone) or pair with a computer. | Install and update manually through GitHub Actions. See “Work on this phone” above. |
-| iPhone / iPad app | Distribution channel pending verification | This page does not link the upstream TestFlight group; use the phone browser instead |
-| Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
-
-If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
-
-Check the EchoFlow AgentMates release notes for mobile and desktop compatibility. The upstream desktop v0.7.6 requirement does not set the minimum version for this app or establish whether v0.7.4 is compatible.
 
 ## Capabilities and boundaries
 
@@ -134,6 +130,8 @@ If the connection drops while you control the computer's browser from your phone
 
 With remote pairing, check team progress on the phone and pause or resume members on the computer. If cleanup stops while ending a team, reopen the original session and tap **重试结束团队** (Retry ending team). Do not create a replacement team with the same name.
 
+On this phone, a resumed team member may show **已停止** (Stopped) with a prompt to continue. Send that member a message to resume the conversation.
+
 ## Inspect Git and failed checks on your phone
 
 First switch to the computer running the project. The 此手机 (This phone) workspace shows the local project directory but does not support Git, PR, or CI queries. On development builds with check details and log actions, tap a project's branch or worktree on the home screen. From a chat, open the session menu and tap the directory and branch row at the top. The phone interface uses Chinese labels.
@@ -169,4 +167,4 @@ When the Android background service receives an address notice through the old c
 
 ## Support status
 
-Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Public downloads and installable release versions depend on the files listed on GitHub Releases. An unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.
+Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Public downloads and installable release versions depend on the files listed on GitHub Releases; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.

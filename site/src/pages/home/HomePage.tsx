@@ -13,6 +13,8 @@ import { ButtonLink, IconButton } from '@/components/ui/Button'
 import { PlatformSelector, type Platform } from '@/components/download/PlatformSelector'
 import ImageViewer from '@/components/ImageViewer'
 import { toSiteHref } from '@/content/docs'
+import { landingMeta } from '@/content/landingMeta'
+import { releaseHighlights } from '../../generated/docs-index'
 import { setPageMeta } from '@/lib/meta'
 import { DEFAULT_PLATFORM, detectDownloadPlatform, downloadPagePath, platformLabel } from '@/lib/releaseDownload'
 import { landingContent, MOBILE_LINKS } from './landingContent'
@@ -95,6 +97,9 @@ function Hero({ locale, platform }: LocaleProps & { platform: Platform | null })
     <section className="wander-hero" aria-labelledby="wander-title">
       <AmbientScene src={VIDEO} poster={poster} paused={paused} />
       <div className="wander-hero__body">
+        <a className="wander-release-link" href="#whats-new">
+          {en ? 'What’s new in' : '版本亮点'} {releaseHighlights.tag}<ChevronRight size={16} />
+        </a>
         <h1 id="wander-title">{hero.headline}<em>{hero.accent}</em></h1>
         <p className="wander-hero__description">
           {hero.description.map(sentence => <span key={sentence}>{sentence}</span>)}
@@ -116,6 +121,19 @@ function Hero({ locale, platform }: LocaleProps & { platform: Platform | null })
       >
         {paused ? <Play size={16} /> : <Pause size={16} />}
       </IconButton>
+    </section>
+  )
+}
+
+function ReleaseHighlights({ locale }: LocaleProps) {
+  const en = locale === 'en'
+  return (
+    <section id="whats-new" className="wander-section wander-release" aria-labelledby="release-title">
+      <h2 id="release-title">{releaseHighlights.tag}</h2>
+      <p>{releaseHighlights[locale]}</p>
+      <a href={`${GITHUB_URL}/blob/main/${releaseHighlights.file}`} className="wander-text-link">
+        {en ? 'Release notes' : '完整更新日志'}<ArrowUpRight size={17} />
+      </a>
     </section>
   )
 }
@@ -209,6 +227,9 @@ function Mobile({ locale, enlarge }: GalleryProps) {
             })}
           </ul>
           <GuideLink href={mobile.route}>{mobile.docs}</GuideLink>
+          <GuideLink href={en ? '/en/desktop/remote-hosts' : '/desktop/remote-hosts'}>
+            {en ? 'Pair another computer' : '配对另一台电脑'}
+          </GuideLink>
         </div>
         <div className="wander-mobile__screens">
           {mobile.screens.map((screen, index) => (
@@ -331,9 +352,8 @@ export default function HomePage({ locale = 'en' }: { locale?: LandingLocale }) 
     setPageMeta({
       alternate: en ? '/' : '/en',
       canonical: en ? '/en' : '/',
-      description: landingContent[locale].hero.description.join(en ? ' ' : ''),
       lang: en ? 'en' : 'zh-CN',
-      title: en ? 'EchoFlow AgentMates — One workspace, on your desktop and in your pocket' : 'EchoFlow AgentMates — 同一个工作台，在桌面，也在口袋'
+      ...landingMeta[locale]
     })
     const section = window.location.hash.slice(1)
     if (section) document.getElementById(section)?.scrollIntoView({ behavior: 'instant' })
@@ -345,6 +365,7 @@ export default function HomePage({ locale = 'en' }: { locale?: LandingLocale }) 
       <SiteHeader key={locale} locale={locale} homePage platform={platform} />
       <main id="main" tabIndex={-1}>
         <Hero locale={locale} platform={platform} />
+        <ReleaseHighlights locale={locale} />
         <Discover locale={locale} enlarge={setImage} />
         <Mobile locale={locale} enlarge={setImage} />
         <Journey locale={locale} />

@@ -64,7 +64,21 @@ JSON
 
 上例候选只是输入形状示例，正式 baseline 必须提交已完整读取的所有候选。启用后的每轮两小时扫描处理全部符合创建边界和其他派单条件的 issue；发现五个就可领取五个，不设在办总数上限。同模块也可并行，每个 issue 使用独立会话和 worktree；modules 保留为影响范围记录，业务交叉在集成和审查时核对。`cover` 输入 number/covered_by/reference，记录有复现证据支持的重复覆盖；相似标题不足以判重。
 
-claim 前适配器按 issue、稳定分支、PR 和历史标记搜索所有相关会话/PR，记录完整结果；discovery.observed_at 取本次真实查询时间，需在 15 分钟内。owner 是本轮协调持有者的稳定不透明 ID。claim 返回 run 和 action；后续所有 run 操作传同一组 `run_id` / `owner` / `generation`（下称 token）。不能把整个返回对象原样作为请求。
+claim 前适配器按 issue、稳定分支、PR 和历史标记搜索所有相关会话/PR，记录完整结果。discovery.observed_at 取 15 分钟内的真实查询时间。owner 是本轮协调持有者的稳定不透明 ID。claim 返回 run 和 action。后续操作只传对应的 `run_id` / `owner` / `generation`（下称 token）及命令字段。
+
+仅分析或缺少产品决策时，claim 显式传 `"mode":"analysis"`。省略 mode 时沿用 `implementation`。reopen 固定进入分析，consume、handoff 和 status 延续当前模式。旧记录的模式缺失或冲突时按分析处理。分析任务禁止领取合并名额或发送合并。已发出或结果未知的动作继续 reconcile，已发生的外部合并用 observe-external-merge 核实。
+
+当前 owner 在会话已绑定、原 PR 尚未合并、所有 sending/unknown 动作已对账且获得明确实施决策后，用真实决策记录升级。
+
+```bash
+bun run issue-router promote --input - <<'JSON'
+{"run_id":"当前运行ID","owner":"当前持有者","generation":1,"decision_reference":"实际决策记录路径或 URL"}
+JSON
+```
+
+promote 保留 owner、会话、工作区和 PR，递增 generation，清除旧门禁证据。用新 token 投递返回的 resume，重新记录验证、审查和 CI 结果。
+
+首次领取及投递示例
 
 ```bash
 bun run issue-router claim --input - <<'JSON'

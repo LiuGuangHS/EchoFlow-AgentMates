@@ -68,11 +68,11 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           if [[ -n "$PR_HEAD" ]]; then
-            git diff --name-only -z "$PR_BASE...$PR_HEAD" > "$RUNNER_TEMP/native-paths"
+            git diff --no-renames --name-only -z "$PR_BASE...$PR_HEAD" > "$RUNNER_TEMP/native-paths"
           elif git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            git diff --name-only -z "$BEFORE" HEAD > "$RUNNER_TEMP/native-paths"
+            git diff --no-renames --name-only -z "$BEFORE" HEAD > "$RUNNER_TEMP/native-paths"
           else
-            git diff --name-only -z HEAD^ HEAD > "$RUNNER_TEMP/native-paths"
+            git ls-tree -r -z --name-only HEAD > "$RUNNER_TEMP/native-paths"
           fi
           bun run scripts/pr/change-policy.ts --files0 "$RUNNER_TEMP/native-paths" --plan-only
       - name: Run deterministic core, cursor and CLI tests in an isolated home

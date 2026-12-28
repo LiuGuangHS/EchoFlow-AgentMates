@@ -1,4 +1,14 @@
-import type { ChangePolicyResult } from './change-policy'
+import { buildChangePlan, type ChangePolicyResult } from './change-policy'
+import { changedFilesForLocalPrCheck } from './changed-files'
+
+export async function localChangePlan(explicitFiles: string[], labels: string[] = [], dependencyGraph = true) {
+  const files = await changedFilesForLocalPrCheck(explicitFiles)
+  const approvals = [...labels, ...(process.env.PR_LABELS?.split(',') ?? [])]
+  if (process.env.ALLOW_CLI_CORE_CHANGE === '1') approvals.push('allow-cli-core-change')
+  if (process.env.ALLOW_MISSING_TESTS === '1') approvals.push('allow-missing-tests')
+  if (process.env.ALLOW_COVERAGE_BASELINE_CHANGE === '1') approvals.push('allow-coverage-baseline-change')
+  return buildChangePlan(files, approvals, { dependencyGraph, verifyTestFiles: explicitFiles.length === 0 })
+}
 
 export const localChecks: Array<[check: keyof ChangePolicyResult['checks'], laneId: string, argv: string[]]> = [
   ['policy', 'policy-checks', ['bun', 'run', 'check:policy']],

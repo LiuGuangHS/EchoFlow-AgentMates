@@ -9,11 +9,11 @@ order: 1
 
 Install and go. You don't need Node.js, Python, or any external CLI tool — the CLI engine and the ripgrep binary used for file search are both bundled inside the installer.
 
-The product is now called **EchoFlow AgentMates**. Upgrading from an older release preserves or migrates your data directory, configuration, and sign-in state automatically.
+The product is now called **EchoFlow AgentMates**. An upgrade checks existing data, settings, and sign-in state. Keep the previous directories until migration completes and you have verified your projects and sessions.
 
 ## Pick the right package
 
-EchoFlow installers live on [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). Choose by operating system and CPU architecture, using the filenames actually listed there:
+Choose your OS and CPU on the [download page](https://agentmates.echoflow.cn/en/download). You can also expand **Assets** on [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases). If a release contains only source archives, look for a release with a desktop installer. Older builds may use a different filename prefix.
 
 | Your system | Download |
 |---|---|
@@ -97,13 +97,13 @@ Requires [Bun](https://bun.sh) and Git. This runs the CLI only; for building the
 
 ## Updating
 
-**In-app updates (recommended).** Open Settings → About → App Updates and click "Check now". It compares your installed version against the latest GitHub Release, downloads the new build, and offers "Install and restart".
+**In-app updates.** On Windows or Linux AppImage, open Settings → About → App Updates and select “Check now”. If an update is available for your platform, download it and select “Install and restart”. Unsigned macOS builds require manual updates and cannot use Computer Use. Update deb and rpm packages with your system package manager.
 
 Before updating, stop any running sessions and save uncommitted work.
 
 If the download stalls, you probably can't reach GitHub. The same panel has an "Advanced update proxy" setting where you can switch to the system proxy or enter a local HTTP proxy address (`http://127.0.0.1:7890`, for instance). This proxy only affects the app's own update downloads — it has no effect on model requests.
 
-**Manual replacement.** Download the new installer from Releases and repeat the steps for your platform. Sessions, provider configuration, skills, agents, and memory live under `~/.claude`, not in the application directory, so installing over the top doesn't touch them.
+**Manual replacement.** Download the installer from Releases and follow the steps for your platform. Check the actual location in [Data and storage](../desktop/settings.md) first. If migration reports a conflict, keep the old directory and recovery records and follow the prompts.
 
 :::warning
 The installer's data protection is not a backup. Keep your own copy of anything you can't afford to lose.

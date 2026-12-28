@@ -4,6 +4,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createQualityGateSandbox, sandboxTranscriptEvidence } from '../sandbox'
+import { waitForHttp as pollUntilReady } from '../wait-for-http'
 import {
   AGENT_FLOW_SCENARIOS,
   buildMockToolPrompt,
@@ -38,20 +39,8 @@ export function getPort() {
   })
 }
 
-export async function waitForHttp(url: string, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs
-  let lastError = ''
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url)
-      if (response.ok) return
-      lastError = `HTTP ${response.status}`
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error)
-    }
-    await Bun.sleep(200)
-  }
-  throw new Error(`Timed out waiting for ${url}${lastError ? ` (${lastError})` : ''}`)
+export function waitForHttp(url: string, timeoutMs: number) {
+  return pollUntilReady(url, timeoutMs, 200)
 }
 
 export async function pipeToFile(stream: ReadableStream<Uint8Array> | null, path: string) {
@@ -148,7 +137,7 @@ type ScenarioContext = {
 
 export function assertOrder(messages: readonly ProtocolMessage[], types: readonly string[]) {
   const ordered = findOrderedTypes(messages, types)
-  if (!ordered.ok) {
+  if (ordered.ok === false) {
     throw new Error(`expected ${types.join(' -> ')} but ${ordered.missing} never arrived; saw ${ordered.seen.join(', ')}`)
   }
 }

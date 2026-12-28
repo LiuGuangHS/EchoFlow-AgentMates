@@ -17,6 +17,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { readHighlights, readmeLocales, readmeUpdates } from './release-highlights.mjs'
 
 const VERSION_FILES = [
   {
@@ -95,15 +96,21 @@ export async function prepareRelease(root: string, bumpArg: string, options: { d
   log(`  Notes:   ${notes}`)
   log(`  Dry run: ${Boolean(options.dryRun)}\n`)
 
+  const hasNotes = existsSync(path.join(root, notes))
+  if (hasNotes) updates.push(...readmeUpdates(root, readHighlights(root, next)))
+
   if (options.dryRun) {
     log('Files that would be updated:')
     for (const file of updates) log(`  - ${file.path}`)
-    log(`  - ${notes} ${existsSync(path.join(root, notes)) ? '(present)' : '(missing)'}`)
+    log(`  - ${notes} ${hasNotes ? '(present)' : '(missing)'}`)
     return { version: next, branch, committed: false }
   }
 
-  if (!existsSync(path.join(root, notes))) {
+  if (!hasNotes) {
     throw new Error(`Missing release notes file: ${notes}\nCreate it before releasing so GitHub Release can use it automatically.`)
+  }
+  if (await run(['git', 'status', '--porcelain', '--', ...Object.keys(readmeLocales)], root)) {
+    throw new Error('Resolve pending README edits before preparing the release.')
   }
 
   await run(['git', 'switch', '-c', branch], root)

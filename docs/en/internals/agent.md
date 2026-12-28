@@ -7,13 +7,13 @@ order: 4
 
 # Multi-Agent Usage Guide
 
-Let Claude Code orchestrate multiple specialized agents to handle complex tasks in parallel.
+Use EchoFlow AgentMates to orchestrate multiple specialized agents to handle complex tasks in parallel.
 
 ![Multi-Agent System Overview](../../internals/images/01-agent-overview.png)
 
 ## What Is the Multi-Agent System?
 
-Claude Code's multi-agent system is an **intelligent task orchestration framework** that enables the primary agent to spawn multiple specialized subagents, each executing different tasks independently, then aggregating results for the user.
+The multi-agent system is an **intelligent task orchestration framework** that enables the primary agent to spawn multiple specialized subagents, each executing different tasks independently, then aggregating results for the user.
 
 Core philosophy: **Break large tasks into specialized subtasks, execute them in parallel, and boost efficiency.**
 
@@ -28,7 +28,7 @@ Core philosophy: **Break large tasks into specialized subtasks, execute them in 
 
 ![Six Built-in Agents](../../internals/images/02-agent-types.png)
 
-Claude Code ships with 6 specialized agent types, each with a specific tool pool and intended use case:
+The runtime ships with 6 specialized agent types, each with a specific tool pool and intended use case:
 
 ### general-purpose (General Agent)
 

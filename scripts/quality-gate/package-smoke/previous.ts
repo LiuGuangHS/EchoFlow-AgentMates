@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, mkdtempSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdtempSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
+import { sha256File } from './upgrade'
+
+export { sha256File }
 
 // Pin the original public binaries used for the 0.7.7 → 0.8.0 upgrade.
 const digests = new Map([
@@ -31,27 +34,71 @@ export function upgradePackages(platform: string, arch: string) {
   }
 }
 
-export async function sha256File(file: string) {
-  const hash = new Bun.CryptoHasher('sha256')
-  for await (const chunk of Bun.file(file).stream()) hash.update(chunk)
-  return hash.digest('hex')
+async function resolvePackages(version: string, platform: string, arch: string) {
+  if (version === '0.8.0') return { ...upgradePackages(process.platform, arch), previousVersion: '0.7.7' }
+  // The offline verifier imports the original digest pins from this module.
+  const { selectUpgradePackages } = await import('../../../desktop/scripts/verify-desktop-upgrade')
+  const pages = execFileSync('gh', [
+    'api', '--paginate', '--slurp', `repos/${PRODUCT_IDENTITY.repoSlug}/releases?per_page=100`,
+  ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  return selectUpgradePackages(JSON.parse(pages).flat(), version, platform, arch)
 }
 
-if (import.meta.main) {
+function installerDigest(file: string) {
+  const stat = lstatSync(file)
+  assert(stat.isFile() && stat.size > 0, `Invalid installer: ${file}`)
+  return sha256File(file)
+}
+
+function verifyLinuxPackages(args: string[]) {
+  const [arch, version, deb, rpm] = args
+  assert(arch === 'x64' || arch === 'arm64', 'Unsupported Linux architecture')
+  assert(args.length === 4 && deb.endsWith('.deb') && rpm.endsWith('.rpm'), 'Expected one DEB and one RPM')
+  const debField = (field: string) => execFileSync('dpkg-deb', ['-f', deb, field], { encoding: 'utf8' }).trim()
+  const rpmField = (field: string) => execFileSync('rpm', ['-qp', '--qf', `%{${field}}`, rpm], { encoding: 'utf8' }).trim()
+  assert.equal(debField('Package'), PRODUCT_IDENTITY.configDir, 'Unexpected DEB package')
+  assert.equal(rpmField('NAME'), PRODUCT_IDENTITY.configDir, 'Unexpected RPM package')
+  assert.equal(debField('Architecture'), arch === 'x64' ? 'amd64' : 'arm64', 'Unexpected DEB architecture')
+  assert.equal(rpmField('ARCH'), arch === 'x64' ? 'x86_64' : 'aarch64', 'Unexpected RPM architecture')
+  // FPM can append a numeric Debian revision to the application version.
+  assert.equal(debField('Version').replace(/-\d+$/, ''), version, 'Unexpected DEB version')
+  assert.equal(rpmField('VERSION'), version, 'Unexpected RPM version')
+  console.log(`[upgrade] Verified Linux ${arch} v${version} ${PRODUCT_IDENTITY.configDir} DEB and RPM`)
+}
+
+async function main() {
+  if (process.argv[2] === '--linux-packages') return verifyLinuxPackages(process.argv.slice(3))
   const { RUNNER_TEMP, GITHUB_OUTPUT } = process.env
   assert.ok(RUNNER_TEMP && GITHUB_OUTPUT && process.env.GITHUB_ACTIONS === 'true')
-  const arch = process.argv[2]
+  const [arch, version, platform] = process.argv.slice(2)
   assert.equal(process.arch, arch, 'Upgrade verification requires a native runner')
-  const pkg = upgradePackages(process.platform, arch)
+  const nativePlatform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform
+  assert.equal(nativePlatform, platform, 'Upgrade platform mismatch')
+  const pkg = await resolvePackages(version, platform, arch)
   const candidate = resolve('desktop/build-artifacts/electron', pkg.candidate)
-  const candidateHash = await sha256File(candidate)
-  const previous = join(mkdtempSync(join(RUNNER_TEMP, 'upgrade-')), pkg.previous)
-  execFileSync('curl', [
-    '--fail', '--location', '--proto', '=https', '--retry', '3', '--max-time', '300',
-    '--silent', '--show-error', '--output', previous,
-    `${PRODUCT_IDENTITY.repoUrl}/releases/download/v0.7.7/${pkg.previous}`,
-  ], { stdio: 'inherit' })
-  assert.equal(await sha256File(previous), pkg.sha256, 'Original installer SHA-256 mismatch')
-  console.log(pkg.previous, pkg.sha256, pkg.candidate, candidateHash)
-  appendFileSync(GITHUB_OUTPUT, `previous=${previous}\nprevious_sha256=${pkg.sha256}\ncandidate=${candidate}\ncandidate_sha256=${candidateHash}\n`)
+  const candidateHash = await installerDigest(candidate)
+  assert.notEqual(candidateHash, pkg.sha256, 'Expected distinct installer digests')
+  const directory = mkdtempSync(join(RUNNER_TEMP, 'upgrade-'))
+  const previous = join(directory, pkg.previous)
+  try {
+    execFileSync('curl', [
+      '--fail', '--location', '--proto', '=https', '--retry', '3', '--max-time', '300',
+      '--silent', '--show-error', '--output', previous,
+      `${PRODUCT_IDENTITY.repoUrl}/releases/download/v${pkg.previousVersion}/${pkg.previous}`,
+    ], { stdio: 'inherit' })
+    assert.equal(await installerDigest(previous), pkg.sha256, 'Previous installer SHA-256 mismatch')
+    console.log(pkg.previous, pkg.sha256, pkg.candidate, candidateHash)
+    appendFileSync(GITHUB_OUTPUT, [
+      `previous=${previous}`, `previous_version=${pkg.previousVersion}`, `previous_sha256=${pkg.sha256}`,
+      `candidate=${candidate}`, `candidate_sha256=${candidateHash}`, '',
+    ].join('\n'))
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true })
+    throw error
+  }
 }
+
+if (import.meta.main) main().catch(error => {
+  console.error(error.message)
+  process.exitCode = 1
+})

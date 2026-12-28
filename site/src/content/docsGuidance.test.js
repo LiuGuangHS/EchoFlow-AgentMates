@@ -85,29 +85,39 @@ for (const locale of ['zh', 'en']) {
     }
   })
 
-  test(`${locale} phone guides distinguish Android channels and explain candidate file imports`, async () => {
-    const prefix = locale === 'en' ? '/en' : ''
-    for (const page of ['cases/phone-handoff', 'mobile/index']) {
-      const sourcePath = `docs${prefix}/${page}.md`
-      const markdown = await readFile(new URL(`../../../${sourcePath}`, import.meta.url), 'utf8')
-      const doc = { locale, sourcePath, path: `${prefix}/${page.replace(/\/index$/, '')}` }
-      const { html } = renderMarkdown(doc, markdown.replace(/^---\n[\s\S]*?\n---\n/, ''))
-      const text = html.replace(/<[^>]+>/g, '')
-      assert.ok(text.includes('EchoFlow AgentMates'), sourcePath)
-      assert.doesNotMatch(text.replaceAll('EchoFlow AgentMates', ''), /\b(?:EchoFlow|AgentMates)\b/, sourcePath)
-      assert.ok(text.includes('GitHub Releases') && text.includes('GitHub Actions'), sourcePath)
-      if (page !== 'mobile/index') continue
+  test(`${locale} phone guide links the public APK and standalone updates to their own channels`, async () => {
+    const html = await guide(locale, 'mobile/index')
+    const download = locale === 'en' ? '/en/download' : '/download'
+    assert.ok(html.includes(`href="https://agentmates.echoflow.cn${download}?platform=android"`))
+    assert.ok(html.includes('href="https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess"'))
+    assert.ok(html.includes('检查应用更新'))
+    assert.ok(html.includes('获取本机版更新'))
+    assert.ok(html.includes('导入文件') && html.includes('导入到这里'))
+    const handoff = await guide(locale, 'cases/phone-handoff')
+    for (const page of [html, handoff]) {
+      const content = page.replace(/<[^>]+>/g, '')
+      assert.ok(content.includes('GitHub Releases') && content.includes('GitHub Actions'))
+    }
+    const text = html.replace(/<[^>]+>/g, '')
+    assert.match(text, locale === 'en' ? /Import a file.*candidate build/ : /导入文件.*候选版/)
+    const steps = html.match(/<ol>.*?<\/ol>/gs)?.find(list => list.includes('导入到这里'))
+    assert.ok(steps, 'import to an expanded folder')
+    for (const label of ['所有文件', '导入文件', '导入到根目录', 'notes (1).txt']) {
+      assert.ok(steps.includes(label), `${locale}: ${label}`)
+    }
+    assert.match(steps, locale === 'en' ? /expanded.*original/is : /展开.*原件/s)
+  })
 
-      assert.ok(html.includes(`href="https://agentmates.echoflow.cn${prefix}/download?platform=android"`))
-      assert.ok(html.includes('/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess'))
-      assert.ok(text.includes('检查应用更新') && text.includes('获取本机版更新'))
-      assert.match(text, locale === 'en' ? /Import a file.*candidate build/ : /导入文件.*候选版/)
-      const steps = html.match(/<ol>.*?<\/ol>/gs)?.find(list => list.includes('导入到这里'))
-      assert.ok(steps, 'import to an expanded folder')
-      for (const label of ['所有文件', '导入文件', '导入到根目录', 'notes (1).txt']) {
-        assert.ok(steps.includes(label), `${sourcePath}: ${label}`)
-      }
-      assert.match(steps, locale === 'en' ? /expanded.*original/is : /展开.*原件/s)
+  test(`${locale} public guides identify the app consistently in rendered text`, async () => {
+    const prefix = locale === 'en' ? 'en/' : ''
+    for (const page of ['cases/phone-handoff', 'desktop/sessions', 'im/index', 'mobile/index', 'start/install']) {
+      const sourcePath = `docs/${prefix}${page}.md`
+      const markdown = await readFile(new URL(`../../../${sourcePath}`, import.meta.url), 'utf8')
+      const doc = { locale, sourcePath, path: `/${prefix}${page.replace(/\/index$/, '')}` }
+      const { html } = renderMarkdown(doc, markdown.replace(/^---\n[\s\S]*?\n---\n/, ''))
+      const text = html.replace(/<code\b[^>]*>.*?<\/code>|<[^>]+>/gs, '')
+      assert.match(text, /EchoFlow AgentMates/, sourcePath)
+      assert.doesNotMatch(text.replaceAll('EchoFlow AgentMates', ''), /\b(?:EchoFlow|AgentMates)\b/, sourcePath)
     }
   })
 

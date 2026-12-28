@@ -190,6 +190,8 @@ describe('quality CI dependency preparation', () => {
     const owner = steps.find(step => step.id === 'scope')
     expect(owner?.if).toBe("runner.os == 'Linux' && github.event_name != 'workflow_dispatch'")
     expect(owner?.run).toContain('scripts/pr/change-policy.ts --files0')
+    expect(owner?.run?.match(/git diff --no-renames --name-only -z/g)).toHaveLength(2)
+    expect(owner?.run).toContain('git ls-tree -r -z --name-only HEAD')
     const compile = steps.find(step => step.run?.includes('--all-targets'))
     expect(compile?.run).toContain('${{ matrix.target }}')
     expect(compile?.if).toBeUndefined()

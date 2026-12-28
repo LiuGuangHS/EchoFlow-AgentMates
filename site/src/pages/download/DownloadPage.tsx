@@ -8,11 +8,14 @@ import { PlatformSelector, type Platform } from '../../components/download/Platf
 import { Button, ButtonLink } from '../../components/ui/Button'
 import { setPageMeta } from '../../lib/meta'
 import { toSiteHref } from '../../content/docs'
+import { downloadMeta } from '../../content/landingMeta'
+import { releaseHighlights } from '../../generated/docs-index'
 import {
   GITHUB_RELEASES_URL,
   PLATFORM_ARCHES,
   buildDownloadCandidates,
   downloadPagePath,
+  downloadSummary,
   loadDownloadManifest,
   resolveDownloadTarget,
   resolveExtraDownloads,
@@ -47,18 +50,21 @@ const copy = {
     arch: '处理器架构',
     download: '下载安装包',
     androidDownload: '下载 Android APK',
+    androidVersion: 'Android 版本',
     androidHint: '正式版需要扫码连接电脑，任务在电脑上运行。',
     androidUpdating: '更新正式版时，在手机上打开「设置 → 关于 → 检查应用更新」。ARM64 本机开发版可在「此手机」运行任务，需从 GitHub Actions 手动下载安装。',
+    androidGuide: 'Android 安装与更新指南',
+    guide: '查看安装指南',
     loading: '正在加载安装包…',
     downloading: '正在准备下载…',
-    version: '最新版本',
+    version: '桌面版本',
     releaseNotes: '本次更新',
     otherFormats: '其他格式',
-    unavailable: '暂时无法加载安装包列表。',
+    unavailable: '暂时无法加载安装包列表。请前往 GitHub Releases，在 Assets 中选择含有对应系统安装包的版本。',
     missing: '该版本暂无对应安装包。',
     releases: '前往 GitHub Releases',
     sources: '优先使用加速线路，连接失败时自动切换到 GitHub。',
-    updating: '已安装？在应用内打开「设置 → 关于 → 检查更新」。',
+    updating: '更新前请保存工作。Windows 和 Linux AppImage 可在「设置 → 关于」检查更新。未签名的 macOS 包、deb 和 rpm 需要手动更新。',
     macHint: 'Apple 芯片选 ARM64，Intel 芯片选 x64。',
   },
   en: {
@@ -67,18 +73,21 @@ const copy = {
     arch: 'Architecture',
     download: 'Download installer',
     androidDownload: 'Download Android APK',
+    androidVersion: 'Android version',
     androidHint: 'Scan the QR code to pair the public release with a computer. Tasks run on that computer.',
     androidUpdating: 'Update the public release in Settings → About → Check for app updates. The ARM64 standalone development build runs tasks on your phone. Install and update it manually from GitHub Actions.',
+    androidGuide: 'Android installation and updates',
+    guide: 'Installation guide',
     loading: 'Loading installers…',
     downloading: 'Preparing download…',
-    version: 'Latest version',
+    version: 'Desktop version',
     releaseNotes: 'Release notes',
     otherFormats: 'Other formats',
-    unavailable: 'Couldn’t load the installer list.',
+    unavailable: 'The installer list is unavailable. On GitHub Releases, look for a version with an installer for your system under Assets.',
     missing: 'This release has no installer for your selection.',
     releases: 'Open GitHub Releases',
-    sources: 'If the mirrors are unavailable, EchoFlow AgentMates downloads from GitHub.',
-    updating: 'Already installed? Use Settings → About → Check for updates in the app.',
+    sources: 'If the mirrors are unavailable, the download switches to GitHub.',
+    updating: 'Save your work before updating. On Windows and Linux AppImage, check for updates in Settings → About. Update unsigned macOS builds, deb, and rpm packages manually.',
     macHint: 'Choose ARM64 for Apple silicon or x64 for Intel.',
   },
 } as const
@@ -95,13 +104,10 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
     setPageMeta({
       alternate: en ? '/download' : '/en/download',
       canonical: en ? '/en/download' : '/download',
-      description: en
-        ? 'Download EchoFlow AgentMates for macOS, Windows, Linux and Android.'
-        : '下载 EchoFlow AgentMates 的 macOS、Windows、Linux 与 Android 安装包。',
+      ...downloadMeta[locale],
       lang: en ? 'en' : 'zh-CN',
-      title: en ? 'Download · EchoFlow AgentMates' : '下载 · EchoFlow AgentMates',
     })
-  }, [en])
+  }, [en, locale])
 
   useEffect(() => {
     let cancelled = false
@@ -116,9 +122,12 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
   const candidates = manifest ? buildDownloadCandidates(manifest, selection.platform, selection.arch) : []
   const target = manifest ? resolveDownloadTarget(manifest, selection.platform, selection.arch) : null
   const android = selection.platform === 'android'
+  const downloadLabel = android ? c.androidDownload : c.download
   const extras = manifest && !android ? resolveExtraDownloads(manifest) : []
   const version = android ? (target && manifest?.android?.version) : manifest?.version
+  const guide = android ? '/mobile' : '/start/install'
   const loading = manifest === undefined
+  const summary = android ? '' : downloadSummary(manifest, locale, releaseHighlights)
   const hasTarget = target !== null
 
   function selectPlatform(platform: Platform) {
@@ -143,9 +152,9 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
         <div className="dl-page__inner">
           <header className="dl-page__head">
             <h1>{c.title}</h1>
-            {version && (
-              <a className="dl-version" href={GITHUB_RELEASES_URL} target="_blank" rel="noreferrer">
-                {c.version} v{version}
+            {manifest && version && (
+              <a className="dl-version" href={`${GITHUB_RELEASES_URL}/tag/${manifest.tag}`} target="_blank" rel="noreferrer">
+                {android ? c.androidVersion : c.version} v{version}
                 <ExternalLink size={15} aria-hidden="true" />
               </a>
             )}
@@ -160,7 +169,7 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
               </ButtonLink>
             </div>
           ) : (
-            <section className="dl-picker" aria-label={c.download}>
+            <section className="dl-picker" aria-label={downloadLabel}>
               <div className="dl-field">
                 <span className="dl-field__label">{c.platform}</span>
                 <PlatformSelector value={selection.platform} onChange={selectPlatform} label={c.platform} />
@@ -189,7 +198,7 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
                   aria-busy={loading || busy}
                 >
                   <Download size={18} aria-hidden="true" />
-                  {loading ? c.loading : busy ? c.downloading : android ? c.androidDownload : c.download}
+                  {loading ? c.loading : busy ? c.downloading : downloadLabel}
                 </Button>
                 {!loading && !hasTarget && (
                   <p className="dl-field__hint" role="status">
@@ -226,8 +235,11 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
           <div className="dl-content__intro">
             {manifest && !android && <p>{c.sources}</p>}
             <p>{android ? c.androidUpdating : c.updating}</p>
-            {!en && manifest?.summary && !android && (
-              <p className="dl-release-summary"><strong>{c.releaseNotes}</strong>{manifest.summary}</p>
+            <a className="dl-version" href={toSiteHref(en ? `/en${guide}` : guide)}>
+              {android ? c.androidGuide : c.guide}<ExternalLink size={15} aria-hidden="true" />
+            </a>
+            {summary && (
+              <p className="dl-release-summary"><strong>{c.releaseNotes}</strong>{summary}</p>
             )}
           </div>
         </div>

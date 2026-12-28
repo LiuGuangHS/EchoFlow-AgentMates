@@ -3,6 +3,14 @@
 !include "getProcessInfo.nsh"
 !include "${BUILD_RESOURCES_DIR}\check-install-processes.nsh"
 !include "${BUILD_RESOURCES_DIR}\product-identity.generated.nsh"
+!ifndef BUILD_UNINSTALLER
+  !include "${BUILD_RESOURCES_DIR}\installer-scope.nsh"
+!else
+  !macro customUnWelcomePage
+    !include "${BUILD_RESOURCES_DIR}\installer-user-mode.nsh"
+    !insertmacro MUI_UNPAGE_WELCOME
+  !macroend
+!endif
 !define /ifndef INSTALL_REGISTRY_KEY "Software\${APP_GUID}"
 !define /ifndef UNINSTALL_REGISTRY_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}"
 ; Only our direct predecessor shares this upgrade path. Other desktop apps can coexist.
@@ -534,7 +542,7 @@ FunctionEnd
             MessageBox MB_ICONSTOP|MB_OK "安装已暂停，无法确定应使用哪份旧版数据。$\r$\n$\r$\n旧版仍可使用，原数据已保留。请通过项目的 GitHub 问题页反馈错误码 PROFILE_CONFLICT。" /SD IDOK
           ${Else}
             StrCpy $R2 "$1" 360
-            MessageBox MB_ICONSTOP|MB_OK "${ECHOFLOW_PRODUCT_NAME} stopped setup before removing the old version. Reason: $R2$\r$\n$\r$\nClose the app and retry. If the reason mentions an elevated installer, launch setup normally instead of using Run as administrator.$\r$\n$\r$\n${ECHOFLOW_PRODUCT_NAME} 已在删除旧版本前停止安装。原因：$R2$\r$\n$\r$\n请关闭旧程序后重试；如果原因提到安装器权限过高，请直接双击运行，不要使用“以管理员身份运行”。旧版本和原数据尚未删除。" /SD IDOK
+            MessageBox MB_ICONSTOP|MB_OK "${ECHOFLOW_PRODUCT_NAME} 暂时无法升级。请关闭应用，直接双击安装程序重试。$\r$\n$\r$\n$R2" /SD IDOK
           ${EndIf}
           SetErrorLevel 20
           Quit

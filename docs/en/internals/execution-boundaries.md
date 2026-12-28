@@ -11,7 +11,7 @@ This standard defines responsibility from session input through execution, persi
 
 ## Four rules to remember
 
-1. **EchoFlow product capabilities are independent of the execution engine.** Projects, workspaces, session management, tasks, Agent Teams, schedules, memory, extensions, notifications, and IM integration belong to the product layer. Changing or adding an engine must not remove them or make the engine a second product entry point.
+1. **EchoFlow AgentMates product capabilities are independent of the execution engine.** Projects, workspaces, session management, tasks, Agent Teams, schedules, memory, extensions, notifications, and IM integration belong to the product layer. Changing or adding an engine must not remove them or make the engine a second product entry point.
 2. **One operation has one execution owner.** Select the execution binding before submission. After acceptance, consumption, or uncertain consumption, do not automatically switch engines and replay. Leave a diagnosable state and a manual recovery path; a successful retry is not proof of exactly-once execution.
 3. **Each kind of source data has explicit authority.** Sessions, approvals, archives, and attachments need their own writing and coordination contracts, not two unrelated writers both claiming authority. This does not require one process to write every record. Caches, indexes, and UI state are projections; they must not recreate deleted source data.
 4. **Test boundaries at real entry points.** Unit tests prove parsing and local logic. Cross-process flows, platform callbacks, file delivery, and Electron navigation need a real entry point or an isolated loopback fixture, not only a mock of the module under test.
@@ -20,7 +20,7 @@ This standard defines responsibility from session input through execution, persi
 
 | Object | Responsibility | Disallowed substitute |
 | --- | --- | --- |
-| Product capabilities | EchoFlow Server, desktop, and adapters orchestrate product features | Replacing product features with an Agent SDK or CLI's default behavior |
+| Product capabilities | The server, desktop app, and adapters orchestrate product features | Replacing product features with an Agent SDK or CLI's default behavior |
 | Agent turns | The current CLI/Agent core executes tools, permissions, compaction, subagents, and turn recovery | Implementing a second turn loop in Server, an adapter, or another sidecar |
 | Session source data | Preserve each transcript and metadata persistence contract; indexes and lists are rebuildable projections | Adding a second authoritative transcript beside legacy JSONL without an explicit ownership contract |
 | Execution binding | Choose the engine, process, and required capabilities before submission; an accepted operation must not silently change owner | Switching engines after delivery, double-running side-effecting tools, or unconditional replay |

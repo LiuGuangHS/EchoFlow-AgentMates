@@ -114,7 +114,7 @@ ANTHROPIC_DEFAULT_OPUS_MODEL=provider-model
 
 ### `settings.json`
 
-EchoFlow 用户级设置位于 `<data-root>/settings.json`：
+用户级设置位于 `<data-root>/settings.json`：
 
 ```json
 {

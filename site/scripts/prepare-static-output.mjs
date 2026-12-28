@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 
+import { downloadMeta, landingMeta } from '../src/content/landingMeta.js'
 import { generateDocsManifest, paths } from './generate-docs-manifest.mjs'
 
 const distDir = path.join(paths.siteDir, 'dist')
@@ -222,7 +223,12 @@ const legacyRoutes = [
 async function main() {
   const { records } = await generateDocsManifest()
   const shellPath = path.join(distDir, 'index.html')
-  const shell = await fs.readFile(shellPath, 'utf8')
+  const index = await fs.readFile(shellPath, 'utf8')
+  // A repeated postbuild must start from the original Vite shell, before root metadata was added.
+  const fallback = path.join(distDir, '404.html')
+  const shell = index.includes(`rel="canonical" href="https://${expectedCustomDomain}/"`)
+    ? await fs.readFile(fallback, 'utf8')
+    : index
 
   await copyDirectory(path.join(paths.docsDir, 'public'), distDir)
   await copyReferencedDocImages(records)
@@ -247,28 +253,9 @@ async function main() {
     })
   }
 
-  await createRouteEntry('/en', shell, {
-    alternate: '/',
-    description: 'Parallel sessions, Agent Teams, Computer Use, and any model you like. Pair your phone to approve and start tasks away from your desk.',
-    path: '/en',
-    title: 'EchoFlow AgentMates — One workspace, on your desktop and in your pocket'
-  })
-
-  // 下载页是产品动作页，不进 docs 路由树（无 frontmatter、不进侧边栏），
-  // 但要有自己的骨架和 canonical，否则直接访问 /download 会落到 SPA 的 404。
-  await createRouteEntry('/download', shell, {
-    alternate: '/en/download',
-    description: '下载 EchoFlow AgentMates 的 macOS、Windows、Linux 与 Android 安装包。',
-    path: '/download',
-    title: '下载 · EchoFlow AgentMates'
-  })
-
-  await createRouteEntry('/en/download', shell, {
-    alternate: '/download',
-    description: 'Download EchoFlow AgentMates for macOS, Windows, Linux and Android.',
-    path: '/en/download',
-    title: 'Download · EchoFlow AgentMates'
-  })
+  await createRouteEntry('/en', shell, { ...landingMeta.en, path: '/en', alternate: '/' })
+  await createRouteEntry('/download', shell, { ...downloadMeta.zh, path: '/download', alternate: '/en/download' })
+  await createRouteEntry('/en/download', shell, { ...downloadMeta.en, path: '/en/download', alternate: '/download' })
 
   for (const legacy of legacyRoutes) {
     await createRouteEntry(legacy, shell, null)
@@ -276,7 +263,8 @@ async function main() {
   }
 
   await writeSitemap(records)
-  await fs.writeFile(path.join(distDir, '404.html'), shell)
+  await fs.writeFile(fallback, shell)
+  await fs.writeFile(shellPath, shellForRoute(shell, { ...landingMeta.zh, path: '/', alternate: '/en' }))
   console.log(`Prepared static output for ${records.length} documentation routes and ${legacyRoutes.length * 2} redirects.`)
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFile, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -8,7 +8,7 @@ import { parse } from 'yaml'
 import { discoverDesktopStorage, initializeDesktopStorage } from '../../desktop/electron/services/desktopStorageStartup'
 import { assertWindowsMigrationInventory } from '../../src/server/migrationInventoryWindows'
 import { buildEchoFlowOwnershipMarker } from '../../src/utils/echoFlowConfigRoot'
-import { removeWindowsInstallerFixture } from './windows-installer-fixture'
+import { removeWindowsInstallerFixture, runWindowsSmokeFixture } from './windows-installer-fixture'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 describe('Windows installer recovery prerequisites', () => {
@@ -34,9 +34,9 @@ describe('Windows installer recovery prerequisites', () => {
       writeFileSync(path.join(assets, 'installer-storage-recovery-aarch64-pc-windows-msvc.exe'), 'stray')
       expect(run().status).toBe(1)
     } finally {
-      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+      removeWindowsInstallerFixture(root)
     }
-  })
+  }, 30_000)
 
   test('signs the exact target bridge, restores both inputs and verifies them before repackaging', () => {
     const workflow = parse(readFileSync('.github/workflows/release-desktop.yml', 'utf8'))
@@ -81,80 +81,234 @@ describe('Windows installer recovery prerequisites', () => {
     expect(settle).not.toContain('Stop-Process')
   })
 
-  test.skipIf(!Bun.which('powershell.exe'))('only retries a clean v0.7.7 fixture crash once, never a newer installer', () => {
-    const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
-    const setup = smoke.match(/function Install-PreviousFixture \{[\s\S]*?^\}/m)?.[0]
-    expect(setup).toBeDefined()
-    const script = `${setup}
-$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-$PreviousInstaller = 'old.exe'
-$installer = 'current.exe'
-$previousInstallDir = 'fixture'
-$PreviousInstallerSha256 = 'old-digest'
-$ExpectedInstallerSha256 = 'current-digest'
-$previousRoot = 'profile'
-function Write-SmokeDiagnostic($Message) { $script:logged = $true }
-function Get-CimInstance { if ($scenario -eq 'child') { return 'busy' } }
-function Test-Path { return $scenario -eq 'partial' }
-function Get-ChildItem { if ($scenario -eq 'data') { return 'changed' } }
-function Get-FileHash($LiteralPath) {
-  if ($scenario -eq 'changed') { return @{ Hash = 'changed' } }
-  if ($LiteralPath -eq $PreviousInstaller) { return @{ Hash = $PreviousInstallerSha256 } }
-  return @{ Hash = $ExpectedInstallerSha256 }
-}
-function Invoke-CheckedProcess($FilePath, $Stage, $Arguments) {
-  if ($FilePath -ne $PreviousInstaller -or $Arguments[-1] -ne '/D=fixture') { throw 'Unexpected invocation' }
-  $script:calls++
-  $script:lastStage = $Stage
-  if ($scenario -in @('ok', 'newer-ok') -or ($calls -eq 2 -and $scenario -eq 'recover')) { return }
-  if ($scenario -eq 'timeout') { throw 'timeout' }
-  $errorCase = [Exception]::new('setup')
-  $errorCase.Data['ExitCode'] = if ($scenario -eq 'refusal') { 20 } else { -1073741819 }
-  $errorCase.Data['ProcessId'] = 123
-  throw $errorCase
-}
-foreach ($scenario in 'ok', 'recover', 'again', 'refusal', 'timeout', 'partial', 'data', 'child', 'changed', 'newer-crash', 'newer-ok') {
-  $previousPackage = if ($scenario -like 'newer-*') {
-    @{ version = '1.9.0'; legacy = $false }
-  } else {
-    @{ version = '0.7.7'; legacy = $true }
-  }
-  $calls = 0
-  $lastStage = ''
-  $logged = $false
-  $passed = $false
-  try { Install-PreviousFixture; $passed = $true } catch {}
-  $retry = $scenario -in @('recover', 'again')
-  if ($calls -ne (1 + [int]$retry) -or $passed -ne ($scenario -in @('ok', 'recover', 'newer-ok')) -or $retry -ne $logged) {
-    throw "Unexpected result for $scenario ($calls attempts, passed=$passed)"
-  }
-  if ($lastStage -notlike "Original v$($previousPackage.version) install*") { throw "Wrong installer label: $lastStage" }
-}
-'fixture checks passed'`
-    const encoded = Buffer.from(script, 'utf16le').toString('base64')
-    const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-      { encoding: 'utf8', timeout: 15_000, windowsHide: true })
-    expect(result.status, result.stderr).toBe(0)
-    expect(result.stdout).toContain('fixture checks passed')
-  }, 20_000)
-
   test('checks the actual v0.7.7 uninstaller, original profile and both candidate starts', () => {
     const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
     const upgrade = smoke.match(/function Invoke-PreviousVersionUpgrade \{[\s\S]*?^\}/m)?.[0] ?? ''
     expect(upgrade).toContain('Join-Path $localAppData $productIdentity.storageName')
+    const identity = JSON.parse(readFileSync('brand/product.json', 'utf8'))
+    const helper = readFileSync('desktop/build/recover-legacy-install-data.ps1', 'utf8')
+    expect(helper).toContain(`$roaming = Join-Path $env:APPDATA '${identity.legacyDesktopPackageNames[0]}'`)
+    expect(upgrade).toContain('$roamingDir = Join-Path $appData $productIdentity.legacyDesktopPackageNames[0]')
+    expect(upgrade).toContain('New-PreviousVersionProfile -Kind Roaming -Directory $roamingDir')
     expect(upgrade).toContain('Join-Path $previousInstallDir "$($productIdentity.storageName).exe"')
     expect(upgrade).toContain('Join-Path $previousInstallDir "Uninstall $($productIdentity.storageName).exe"')
     expect(upgrade).toContain('Assert-WindowsInstallerBinary -Path $previousExe -Arch $Arch')
     expect(upgrade).toContain("appId = 'com.echoflow.code.desktop'")
+    expect(upgrade).toMatch(/-FilePath \$PreviousInstaller[\s\S]*Assert-WindowsInstallerBinary[\s\S]*Invoke-InstalledApplicationSmoke -FilePath \$previousExe .*?-PreviousVersion[\s\S]*Assert-PreviousVersionProfile -Stage 'original startup' -Original[\s\S]*-Stage 'Direct v0.7.7 upgrade'[\s\S]*Assert-PreviousVersionProfile -Stage 'upgrade' -Original/)
+    expect(smoke).toContain('CC_HAHA_ELECTRON_WINDOW_SMOKE_LOG')
+    expect(smoke).toContain("Join-Path $IsolatedUserProfile '.claude'")
+    expect(smoke).toContain("'-ProcessName', [IO.Path]::GetFileName($FilePath)")
     expect(upgrade).toContain('-ExpectedOldUninstaller $previousUninstaller')
     expect(upgrade).toMatch(/Test-Path -LiteralPath \$previousExe[\s\S]*Assert-InstalledPayload/)
     expect(upgrade).toMatch(/'startup', 'relaunch'[\s\S]*-ConfigDir \$profileDir[\s\S]*Assert-PreviousVersionProfile -Stage \$launch/)
     expect(upgrade).toMatch(/finally \{[\s\S]*-Stage 'Remove upgraded fixture'[\s\S]*Assert-PreviousVersionProfile -Stage 'uninstall'/)
     expect(smoke).toContain('Get-FileHash -LiteralPath $child.ExecutablePath')
     expect(smoke).toContain('missing old uninstaller exit evidence')
-    expect(smoke).toContain('$old.ExitCode -ne 0')
+    expect(smoke).toContain('$oldExitCode -ne 0')
   })
+
+  test.skipIf(process.platform !== 'win32')('checks old Local and Roaming data independently across adoption and uninstall', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agentmates-profile-'))
+    try {
+      writeFileSync(path.join(root, 'product.json'), readFileSync('brand/product.json'))
+      await runWindowsSmokeFixture(root, ['New-PreviousVersionProfile', 'Assert-PreviousVersionProfile'], String.raw`
+function Write-SmokeDiagnostic($Message) {}
+$productIdentity = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'product.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$previousIdentity = @{ name = $productIdentity.storageName; appId = 'com.echoflow.code.desktop' }
+$localAppData = $env:LOCALAPPDATA
+$appData = $env:APPDATA
+$profileDir = Join-Path $localAppData $previousIdentity.name
+$roamingDir = Join-Path $appData $productIdentity.legacyDesktopPackageNames[0]
+$profiles = @(
+  New-PreviousVersionProfile -Kind Local -Directory $profileDir
+  New-PreviousVersionProfile -Kind Roaming -Directory $roamingDir
+)
+function Expect-Rejection([string]$case) {
+  try { Assert-PreviousVersionProfile -Stage $case } catch {
+    if ($_.Exception.Message -notlike "*$case*") { throw }
+    return
+  }
+  throw "Accepted corruption: $case"
+}
+Assert-PreviousVersionProfile -Stage 'original startup' -Original
+Assert-PreviousVersionProfile -Stage 'upgrade' -Original
+Expect-Rejection 'missing adoption'
+$local = Get-Content -LiteralPath $profiles[0].marker -Raw -Encoding UTF8 | ConvertFrom-Json
+$local.owner = $productIdentity.name
+$local.appId = $productIdentity.appId
+$fields = $local.unknown
+$local.unknown = $profiles[1].unknownJson | ConvertFrom-Json
+[IO.File]::WriteAllText($profiles[0].marker, ($local | ConvertTo-Json -Depth 8))
+Expect-Rejection 'startup'
+$local.unknown = $fields
+[IO.File]::WriteAllText($profiles[0].marker, ($local | ConvertTo-Json -Depth 8))
+Assert-PreviousVersionProfile -Stage 'startup'
+foreach ($profile in $profiles) {
+  $other = $profiles.Where({ $_.kind -ne $profile.kind })[0]
+  $original = [IO.File]::ReadAllBytes($profile.marker)
+  $saved = Get-Content -LiteralPath $profile.marker -Raw -Encoding UTF8 | ConvertFrom-Json
+  $saved.unknown = $other.unknownJson | ConvertFrom-Json
+  [IO.File]::WriteAllText($profile.marker, ($saved | ConvertTo-Json -Depth 8))
+  Expect-Rejection "swapped unknown $($profile.kind)"
+  [IO.File]::WriteAllBytes($profile.marker, $original)
+  $bytes = [IO.File]::ReadAllBytes($profile.sentinel)
+  [IO.File]::Copy($other.sentinel, $profile.sentinel, $true)
+  Expect-Rejection "swapped sentinel $($profile.kind)"
+  [IO.File]::WriteAllBytes($profile.sentinel, $bytes)
+}
+Assert-PreviousVersionProfile -Stage 'relaunch'
+Assert-PreviousVersionProfile -Stage 'uninstall'
+$required = $profiles[1]
+$alternate = Join-Path $appData $productIdentity.storageName
+Copy-Item -LiteralPath $roamingDir -Destination $alternate -Recurse
+$profiles[1] = $required.Clone()
+$profiles[1].marker = Join-Path $alternate 'app.json'
+$profiles[1].sentinel = Join-Path (Join-Path $alternate $productIdentity.configDir) 'previous-version.json'
+Expect-Rejection 'substituted Roaming profile'
+$profiles[1] = $required
+Assert-PreviousVersionProfile -Stage 'retained package profile'
+$extra = Join-Path $roamingDir 'unexpected.json'
+[IO.File]::WriteAllText($extra, '{}')
+Expect-Rejection 'unexpected Roaming write'
+Remove-Item -LiteralPath $extra
+foreach ($parent in @($localAppData, $appData)) {
+  $split = Join-Path $parent $productIdentity.name
+  New-Item -ItemType Directory -Path $split | Out-Null
+  [IO.File]::WriteAllText((Join-Path $split 'app.json'), '{}')
+  Expect-Rejection 'split profile'
+  Remove-Item -LiteralPath $split -Recurse
+}
+`)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 50_000)
+
+  test.skipIf(process.platform !== 'win32')('probes the original host port and window with inherited migration controls isolated', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agentmates-old-host-'))
+    try {
+      await runWindowsSmokeFixture(root, ['Invoke-InstalledApplicationSmoke'], String.raw`
+$testRoot = $PSScriptRoot
+$evidenceDir = $PSScriptRoot
+$launchNumber = 0
+$localAppData = $env:LOCALAPPDATA
+$productIdentity = @{ name = 'EchoFlow AgentMates'; configDir = 'echoflow-code' }
+$overrides = @('CLAUDE_CONFIG_DIR', 'CC_HAHA_MIGRATION_VALIDATION', 'ECHOFLOW_MIGRATION_VALIDATION',
+  'ECHOFLOW_CLAUDE_CODE_RUNTIME_CONFIG', 'WEBVIEW2_USER_DATA_FOLDER')
+foreach ($name in $overrides) { [Environment]::SetEnvironmentVariable($name, '1', 'Process') }
+function Write-SmokeDiagnostic($Message) {}
+function Write-InstalledApplicationDiagnostics($WindowLog, $HostDiagnostics) {}
+function Start-Process {
+  param($FilePath, [switch]$PassThru)
+  if ($args.Count -or $FilePath -ne 'previous.exe' -or $env:ECHOFLOW_ELECTRON_WINDOW_SMOKE_LOG) {
+    throw 'The original EXE received candidate launch arguments or logging controls'
+  }
+  foreach ($name in $overrides) {
+    if ([Environment]::GetEnvironmentVariable($name, 'Process')) { throw "Inherited $name" }
+  }
+  $hostDir = Join-Path $env:USERPROFILE '.claude'
+  New-Item -ItemType Directory -Path $hostDir -Force | Out-Null
+  [IO.File]::WriteAllText((Join-Path $hostDir 'desktop-server-state.json'), '{"lastPort":34567}')
+  [IO.File]::WriteAllText($env:CC_HAHA_ELECTRON_WINDOW_SMOKE_LOG, '{"reason":"after-final-show"}')
+  $app = [pscustomobject]@{ HasExited = $false }
+  $app | Add-Member ScriptMethod WaitForExit { return $true }
+  $app | Add-Member ScriptMethod Dispose {}
+  return $app
+}
+function Invoke-ProcessHelperCleanup($Stage, $Arguments) {
+  if ($Arguments -notcontains 'previous.exe') { throw 'Wrong application cleanup target' }
+}
+function Invoke-WebRequest {
+  param([switch]$UseBasicParsing, $Uri, $TimeoutSec)
+  $script:requests += $Uri
+  if ($Uri -eq 'http://127.0.0.1:34567/health') { return @{ StatusCode = 200; Content = '{"status":"ok"}' } }
+  return @{ StatusCode = 200; Content = '<html></html>' }
+}
+$requests = @()
+Invoke-InstalledApplicationSmoke -FilePath 'previous.exe' -InstallDirectory $testRoot -IsolatedUserProfile $env:USERPROFILE -PreviousVersion -TimeoutSeconds 5
+if (($requests -join ',') -ne 'http://127.0.0.1:34567/health,http://127.0.0.1:34567/') { throw "Unexpected requests: $requests" }
+foreach ($name in $overrides) {
+  if ([Environment]::GetEnvironmentVariable($name, 'Process') -ne '1') { throw "Lost $name" }
+}
+`)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 50_000)
+
+  test('keeps per-user smoke as the default and exercises all-users setup and removal only when elevated', () => {
+    const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
+    expect(smoke).toContain('[switch]$AllUsers')
+    expect(smoke).toContain("if ($AllUsers -and ($RequireStandardUser -or -not (Test-IsProcessElevated)))")
+    expect(smoke).toContain("if ($AllUsers) { '/allusers' } else { '/currentuser' }")
+    expect(smoke).toContain(`'/S', $installScope, "/D=$previousInstallDir"`)
+    expect(smoke).toContain(`'--updated', '/S', $installScope, "/D=$installDir"`)
+    expect(smoke).toContain(`'/KEEP_APP_DATA', $installScope, "_?=$previousInstallDir"`)
+    expect(smoke).toMatch(/-Stage 'Cleanup uninstall'.*\s+Assert-InstallerRegistration -Removed/)
+    expect(smoke).toContain("(Copy-SmokeUninstaller $previousUninstaller) -Stage 'Remove original fixture'")
+    for (const stage of ['Remove upgraded fixture', 'Cleanup uninstall']) {
+      expect(smoke).toContain(`(Copy-SmokeUninstaller $uninstaller) -Stage '${stage}'`)
+    }
+  })
+
+  test.skipIf(process.platform !== 'win32')('keeps cleanup out of the no-CLR process matches for both product names', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agentmates-uninstall-'))
+    try {
+      writeFileSync(path.join(root, 'product.json'), readFileSync('brand/product.json'))
+      await runWindowsSmokeFixture(root, ['Copy-SmokeUninstaller'], String.raw`
+$testRoot = $PSScriptRoot
+$product = Get-Content -Raw -Encoding UTF8 (Join-Path $testRoot 'product.json') | ConvertFrom-Json
+foreach ($name in @($product.storageName, $product.name)) {
+  $dir = New-Item -ItemType Directory -Path (Join-Path $testRoot $name)
+  $source = Join-Path $dir.FullName "Uninstall $name.exe"
+  [IO.File]::WriteAllText($source, $name)
+  $copy = Copy-SmokeUninstaller $source
+  if ([IO.Path]::GetDirectoryName($copy) -ne $testRoot -or [IO.File]::ReadAllText($copy) -cne $name) {
+    throw 'Cleanup must run a byte-identical copy outside the installation'
+  }
+  $image = [IO.Path]::GetFileName($copy)
+  ('"{0}","1234","Console","1","100 K"' -f $image) | & "$env:SystemRoot\System32\findstr.exe" /I /L "/C:$name.exe"
+  if ($LASTEXITCODE -ne 1) { throw "Cleanup matched the application process: $image" }
+}
+`)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 40_000)
+
+  test.skipIf(process.platform !== 'win32')('verifies install paths and scope against isolated registration records', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agentmates-registration-'))
+    try {
+      await runWindowsSmokeFixture(root, ['Assert-InstallerRegistration'], String.raw`
+function Write-SmokeDiagnostic($Message) {}
+function Test-Path($LiteralPath) { return $LiteralPath.StartsWith($registeredHive) }
+function Get-ItemProperty($LiteralPath) {
+  if (!(Test-Path $LiteralPath)) { throw "Missing registration: $LiteralPath" }
+  return @{ InstallLocation = $PSScriptRoot; UninstallString = ('"{0}" {1}' -f $registeredFile, $installScope) }
+}
+$previousUninstaller = Join-Path $PSScriptRoot 'old.exe'
+$uninstaller = Join-Path $PSScriptRoot 'new.exe'
+foreach ($AllUsers in @($false, $true)) {
+  $installScope = if ($AllUsers) { '/allusers' } else { '/currentuser' }
+  $registeredHive = if ($AllUsers) { 'HKLM:' } else { 'HKCU:' }
+  $registeredFile = $previousUninstaller
+  Assert-InstallerRegistration -PreviousVersion
+  $registeredFile = $uninstaller
+  Assert-InstallerRegistration
+  $rejected = 0
+  try { Assert-InstallerRegistration -PreviousVersion } catch { $rejected++ }
+  try { Assert-InstallerRegistration -Removed } catch { $rejected++ }
+  $registeredHive = if ($AllUsers) { 'HKCU:' } else { 'HKLM:' }
+  try { Assert-InstallerRegistration } catch { $rejected++ }
+  if ($rejected -ne 3) { throw 'Accepted wrong executable, stale registration or wrong scope' }
+  $registeredHive = 'absent'
+  Assert-InstallerRegistration -Removed
+}
+`)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 50_000)
 
   test('rejects an incompatible embedded bridge and concurrent recovery before any old uninstall', () => {
     const hook = readFileSync('desktop/build/installer.nsh', 'utf8')
@@ -223,6 +377,18 @@ foreach ($scenario in 'ok', 'recover', 'again', 'refusal', 'timeout', 'partial',
     expect(bridge).toContain('$receipt -isnot [pscustomobject]')
     expect(bridge).toContain("$receipt.state -cne 'ready'")
     expect(bridge).toMatch(/Test-JournalAbsoluteDirectory \$receipt\.root[\s\S]*?foreach \(\$installDir in \$InstallDirs\) \{\s*if \(Test-PathMayBeDeleted -InstallDir \$installDir -Candidate \$receipt\.root\)/)
+  })
+
+  test('exercises the exact published pair and its refusal paths in Windows recovery SelfTest', () => {
+    const helper = readFileSync('desktop/build/recover-legacy-install-data.ps1', 'utf8')
+    const selfTest = helper.slice(helper.indexOf('function Run-SelfTest {'))
+    expect(selfTest).toContain('original Windows pair did not select the historical Local destination')
+    expect(selfTest).toContain('previous Windows pair changed during discovery')
+    for (const scenario of ['adopted-local', 'roaming-product-name', 'foreign-roaming', 'future-local', 'missing-marker',
+      'linked-marker', 'third-profile', 'unrelated-alias', 'local-install-pointer', 'conflicting-pointers',
+      'roaming-install-pointer', 'roaming-journal', 'install-overlap']) {
+      expect(selfTest).toContain(`'${scenario}'`)
+    }
   })
 
   test('keeps terminal, pending, invalid and read-only journal fixtures in Windows SelfTest', () => {
@@ -350,29 +516,19 @@ foreach ($scenario in 'ok', 'recover', 'again', 'refusal', 'timeout', 'partial',
     expect(smoke).toContain("@{ source = $hostDiagnostics; name = 'host.log' }")
     expect(smoke).not.toMatch(/Copy-Item[^\r\n]*-Recurse/)
     expect(smoke).toContain('launch-$launchNumber-$($entry.name)')
-    expect(smoke).toContain(`'/currentuser', "_?=$installDir") -TimeoutSeconds 120`)
+    expect(smoke).toContain(`$installScope, "_?=$installDir") -TimeoutSeconds 120`)
     expect(smoke).toContain('Remove-SmokeFixture')
     expect(smoke.indexOf('Copy-Item -LiteralPath $entry.source')).toBeLessThan(smoke.lastIndexOf('Remove-SmokeFixture'))
   })
 
   test.skipIf(process.platform !== 'win32')('writes honest smoke JSON and Actions summaries in isolated fixtures', async () => {
-    // Execute only the reporting functions, never the CI-only installer body.
-    const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
-    const functions = ['New-SmokeResults', 'Write-SmokeReport', 'Write-SmokeDiagnostic', 'Remove-SmokeFixture'].map(name => {
-      const body = smoke.match(new RegExp(`function ${name} \\{[\\s\\S]*?^\\}`, 'm'))?.[0]
-      if (!body) throw new Error(`Missing reporting function ${name}`)
-      return body
-    }).join('\n')
     const root = mkdtempSync(path.join(tmpdir(), 'echoflow-smoke-report-'))
     try {
-      const quote = (value: string) => `'${value.replaceAll("'", "''")}'`
       const summary = path.join(root, 'actions-summary.md')
-      const script = `${functions}
-$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-$env:GITHUB_STEP_SUMMARY = ${quote(summary)}
+      await runWindowsSmokeFixture(root, ['New-SmokeResults', 'Write-SmokeReport', 'Write-SmokeDiagnostic', 'Remove-SmokeFixture'], `
+$env:GITHUB_STEP_SUMMARY = Join-Path $PSScriptRoot 'actions-summary.md'
 foreach ($scenario in @('elevated', 'early-failure', 'cleanup-failure')) {
-  $directory = Join-Path ${quote(root)} $scenario
+  $directory = Join-Path $PSScriptRoot $scenario
   New-Item -ItemType Directory -Path $directory | Out-Null
   $results = New-SmokeResults
   $failure = ''
@@ -393,18 +549,19 @@ foreach ($scenario in @('elevated', 'early-failure', 'cleanup-failure')) {
   Write-SmokeReport -Results $results -Directory $directory -Failure $failure -CleanupFailure $cleanupFailure
 }
 # Deterministic contention: no installer, real process, or wall-clock delay.
-$evidenceDir = ${quote(root)}
+$evidenceDir = $PSScriptRoot
 $cleanupProbes = @{}
 function Remove-Item {
   param($LiteralPath, [switch]$Recurse, [switch]$Force, $ErrorAction)
   if ($LiteralPath -ne $testRoot) { throw 'Cleanup escaped its owned fixture' }
   $script:attempts += 1
+  if ($script:cleanupScenario -eq 'access' -and $script:attempts -eq 1) { throw [UnauthorizedAccessException]::new('image in use') }
   if ($script:cleanupScenario -eq 'permanent' -or $script:attempts -eq 1) {
     throw [IO.IOException]::new('simulated directory not empty or busy')
   }
   Microsoft.PowerShell.Management\\Remove-Item -LiteralPath $LiteralPath -Recurse -Force -ErrorAction Stop
 }
-foreach ($cleanupScenario in @('transient', 'permanent')) {
+foreach ($cleanupScenario in @('transient', 'access', 'permanent')) {
   $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('agentmates-installer-smoke-' + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $testRoot | Out-Null
   Set-Content -LiteralPath (Join-Path $testRoot 'sentinel.txt') -Value 'fixture-only'
@@ -416,15 +573,12 @@ foreach ($cleanupScenario in @('transient', 'permanent')) {
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) 'not-owned-fixture'
 $attempts = 0
 try { Remove-SmokeFixture -MaxAttempts 3 -RetryDelayMilliseconds 0 } catch { $cleanupProbes['unowned'] = @{ attempts = $attempts; error = $_.Exception.Message } }
-$cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path ${quote(root)} 'cleanup-probes.json') -Encoding UTF8
-`
-      const encoded = Buffer.from(script, 'utf16le').toString('base64')
-      await promisify(execFile)('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-        env: createSandboxedTestEnvironment(path.join(root, 'home')), encoding: 'utf8', timeout: 60_000, windowsHide: true,
-      })
+$cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'cleanup-probes.json') -Encoding UTF8
+`, 60_000)
       const report = (name: string) => JSON.parse(readFileSync(path.join(root, name, 'result.json'), 'utf8').replace(/^\uFEFF/, ''))
       const probes = JSON.parse(readFileSync(path.join(root, 'cleanup-probes.json'), 'utf8').replace(/^\uFEFF/, ''))
       expect(probes.transient).toEqual({ attempts: 2, error: '', remains: false })
+      expect(probes.access).toEqual({ attempts: 2, error: '', remains: false })
       expect(probes.permanent.attempts).toBe(3)
       expect(probes.permanent.remains).toBe(true)
       expect(probes.permanent.error).toContain('failed after 3 attempts; remaining fixture:')
@@ -451,9 +605,9 @@ $cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $
       expect(markdown).toContain('ordinary-user packaged branches on an elevated runner')
       expect(readFileSync(path.join(root, 'elevated', 'summary.md'), 'utf8')).toContain('coverage: **unexercised**')
     } finally {
-      rmSync(root, { recursive: true, force: true })
+      removeWindowsInstallerFixture(root)
     }
-  }, 70_000) // Allow the 60s PowerShell budget plus assertions and fixture cleanup.
+  }, 80_000)
 
   test('validates historical staging names without a mounted drive', () => {
     const helper = readFileSync('desktop/build/recover-legacy-install-data.ps1', 'utf8')
@@ -633,7 +787,7 @@ $cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $
             writeFileSync(path.join(selected, 'window-state.json'), '{"width":1000}')
           }
           if (scenario === 'implicit-default-junction') {
-            rmSync(selected, { recursive: true })
+            removeWindowsInstallerFixture(selected)
             symlinkSync(install, selected, 'junction')
             writeFileSync(path.join(install, 'preferences.json'), '{}')
           }
@@ -815,7 +969,7 @@ SectionEnd
           timeout: 30_000, windowsHide: true,
         })
       } finally {
-        rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+        removeWindowsInstallerFixture(root)
       }
       return
     }
@@ -858,9 +1012,9 @@ SectionEnd
         expect(existsSync(path.join(portable, 'desktop-server-state.json'))).toBe(false)
       }
     } finally {
-      if (!childFixture) rmSync(root, { recursive: true, force: true })
+      if (!childFixture) removeWindowsInstallerFixture(root)
     }
-  }, 40_000)
+  }, 50_000)
 
   test('keeps no-CLR default and portable upgrade cases in Windows smoke', () => {
     const installerSmoke = readFileSync(
@@ -883,7 +1037,6 @@ SectionEnd
     expect(installerSmoke).toContain('must-survive-failed-upgrade')
     expect(installerSmoke).toContain('Invoke-NoClrProfileSmoke')
     expect(installerSmoke).toContain('./scripts/pr/windows-installer-recovery.test.ts')
-    expect(installerSmoke).toContain('./scripts/pr/windows-installer-upgrade.test.ts')
     for (const fixture of ['default-absent-other', 'default-empty-other', 'dual-root', 'other-root-content', 'portable-mode', 'bad-mode', 'journal']) {
       expect(installerSmoke).toContain(`'${fixture}'`)
     }

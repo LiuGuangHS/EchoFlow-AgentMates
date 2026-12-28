@@ -79,7 +79,7 @@ order: 3
 
 ## 权限审批与消息表现
 
-Claude 请求敏感权限时，微信里会收到一条带 request id 的文本消息。回复其中一条：
+Agent 请求敏感权限时，微信里会收到一条带 request id 的文本消息。回复其中一条：
 
 - `/allow <requestId>` — 允许这一次
 - `/always <requestId>` — 永久允许同类请求

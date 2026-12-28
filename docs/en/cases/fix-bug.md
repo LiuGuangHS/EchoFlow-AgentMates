@@ -1,7 +1,7 @@
 ---
 title: Fix a bug and check for regressions
 nav_title: Fix a bug
-description: Fix a bug with EchoFlow AgentMates: give Claude reproduction steps, have it find the cause and add a test, then review a focused fix and check for regressions.
+description: Fix a bug with EchoFlow AgentMates: give the agent reproduction steps, have it find the cause and add a test, then review a focused fix and check for regressions.
 order: 2
 ---
 
@@ -31,13 +31,13 @@ Do not refactor unrelated files. Explain the purpose of any command you need to 
 When done, list changed files, tests actually run and their results, and any remaining unverified risk.
 ```
 
-2. Read the tool cards and permission prompts. Confirm Claude is reading the right project and changing relevant files before allowing an action. Open **Show full input** for a command you do not understand.
+2. Read the tool cards and permission prompts. Confirm the agent is reading the right project and changing relevant files before allowing an action. Open **Show full input** for a command you do not understand.
 3. After the turn, open **Workspace → Changed files** and inspect every diff. Add a line comment if needed, such as “Cover empty input here”; the comment and its location go back to the composer.
 4. Reproduce the original steps locally and run the project's relevant tests. Check `git status` and `git diff` for unrelated changes.
 
 ## Expected result
 
-Claude should show the cause and supporting evidence, a test covering the original problem, and the result after the fix. A statement that a test “should pass” is not evidence it ran; check the command record.
+The agent should show the cause and supporting evidence, a test covering the original problem, and the result after the fix. A statement that a test “should pass” is not evidence it ran; check the command record.
 
 ## Acceptance and common snags
 

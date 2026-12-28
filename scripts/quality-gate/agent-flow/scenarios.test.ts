@@ -98,7 +98,7 @@ describe('protocol ordering assertions', () => {
   test('rejects a reversed order instead of just checking membership', () => {
     const result = findOrderedTypes(turn, ['tool_result', 'permission_request'])
     expect(result.ok).toBe(false)
-    if (!result.ok) {
+    if (result.ok === false) {
       expect(result.missing).toBe('permission_request')
       expect(result.seen).toContain('permission_request')
     }
@@ -107,7 +107,7 @@ describe('protocol ordering assertions', () => {
   test('names the first missing type so a failure is actionable', () => {
     const result = findOrderedTypes(turn, ['content_start', 'thinking'])
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.missing).toBe('thinking')
+    if (result.ok === false) expect(result.missing).toBe('thinking')
   })
 
   test('finds the first frame of a type', () => {

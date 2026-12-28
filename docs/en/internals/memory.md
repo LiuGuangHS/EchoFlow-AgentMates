@@ -7,13 +7,13 @@ order: 9
 
 # Memory System Usage Guide
 
-Let Claude Code remember who you are, what you prefer, and what's happening in your project across sessions.
+Let EchoFlow AgentMates remember who you are, what you prefer, and what's happening in your project across sessions.
 
 ![Memory System Overview](./images/01-memory-overview.png)
 
 ## What Is the Memory System?
 
-Claude Code's memory system is a **file-based persistent knowledge store** that allows Claude to continuously build understanding of you and your project across multiple conversations.
+The memory system is a **file-based persistent knowledge store** that allows the agent to continuously build understanding of you and your project across multiple conversations.
 
 Core principle: **Only remember things that cannot be inferred from the code itself.**
 
@@ -28,7 +28,7 @@ Core principle: **Only remember things that cannot be inferred from the code its
 
 ![Four Memory Types](./images/02-memory-types.png)
 
-Claude Code strictly categorizes memories into four types:
+The runtime categorizes memories into four types:
 
 ### User (User Profile)
 
@@ -120,7 +120,7 @@ Type `/remember` to trigger the memory review skill, which will:
 
 ## Where Are Memories Stored?
 
-`<data-root>` is EchoFlow's unified data root. See [Environment Variables](../cli/env.md#local-runtime-and-privacy) for platform defaults and the `CLAUDE_CONFIG_DIR` override. It is not a fixed `~/.claude` directory; project-level `.claude` paths are unchanged.
+`<data-root>` is the unified data root for EchoFlow AgentMates. See [Environment Variables](../cli/env.md#local-runtime-and-privacy) for platform defaults and the `CLAUDE_CONFIG_DIR` override. It is not a fixed `~/.claude` directory; project-level `.claude` paths are unchanged.
 
 ### Directory Structure
 
@@ -238,7 +238,7 @@ New information learned during conversation
 
 ### AutoDream -- "Dreaming" to Organize Memories
 
-Claude Code has a hidden **AutoDream** feature, analogous to how the human brain organizes memories during sleep. When the following conditions are met, Claude silently launches a "dreaming" subagent in the background:
+The runtime has a hidden **AutoDream** feature, analogous to how the human brain organizes memories during sleep. When the following conditions are met, the runtime silently launches a "dreaming" subagent in the background:
 
 - At least **>= 24 hours** since the last consolidation
 - At least **>= 5 sessions** accumulated in the interim

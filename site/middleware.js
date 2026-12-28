@@ -77,8 +77,8 @@ function callbackPage(state, code, denied) {
   const html = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1"><title>EchoFlow AgentMates</title>' +
     '<style nonce="' + nonce + '">body{color-scheme:light dark;font:16px/1.6 system-ui;color:CanvasText;background:Canvas;margin:15vh auto;padding:24px;max-width:430px}h1{font-size:24px}a{display:inline-block;border-radius:24px;padding:10px 22px;background:CanvasText;color:Canvas;text-decoration:none}</style>' +
-    '<h1>EchoFlow AgentMates</h1><p>正在返回 EchoFlow AgentMates。若应用没有自动打开，请点击下方按钮。<br>Returning to EchoFlow AgentMates. If it does not open, use the button below.</p>' +
-    '<a id="open-app" href="' + escapeHtmlAttribute(wakeUrl) + '">打开 EchoFlow AgentMates</a>' +
+    '<h1>EchoFlow AgentMates</h1><p>正在返回桌面应用。若未自动打开，请点击下方按钮。<br><span lang="en">Returning to the desktop app. If it does not open, use the button below.</span></p>' +
+    '<a id="open-app" href="' + escapeHtmlAttribute(wakeUrl) + '">打开应用 / <span lang="en">Open app</span></a>' +
     '<script nonce="' + nonce + '">' + handoff + '</script></html>'
 
   return new Response(html, {

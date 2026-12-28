@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep, win32 } from 'node:path'
-import { rootBunTestFilter } from '../pr/bun-test-filter'
+import { parsePatch } from 'diff'
+import { collectRootTestFiles, rootBunTestFilter, TEST_FILE_PATTERN } from '../pr/bun-test-filter'
 import { createSandboxedTestEnvironment, removeTestSandbox } from '../pr/test-environment'
 import { loadQuarantineManifest, quarantinedPathSet } from './quarantine'
 
@@ -31,7 +32,7 @@ type CoverageScope = {
 
 type CommandTermination = {
   exitCode: number | null
-  signalCode: NodeJS.Signals | null
+  signalCode: NodeJS.Signals | number | null
   error?: string
 }
 
@@ -52,7 +53,7 @@ type SuiteCoverage = {
   summary?: CoverageSummary
   logPath: string
   exitCode?: number | null
-  signalCode?: NodeJS.Signals | null
+  signalCode?: CommandTermination['signalCode']
   lcovAvailable?: boolean
   error?: string
   note?: string
@@ -112,7 +113,7 @@ type ChangedLineCoverage = {
   minimumPercent: number
   covered: number
   total: number
-  pct: number
+  pct: number | null
   /** Changed lines in scopes whose suite failed: not counted, never shown as 0%. */
   unmeasured?: number
   files: Array<{
@@ -186,6 +187,7 @@ const DESKTOP_SCOPE: CoverageScope = {
     // primitives render, which their own tests already do.
     'desktop/src/dev/',
   ],
+  excludePathFragments: ['/__tests__/', '/fixtures/', '/__fixtures__/'],
   excludeSuffixes: ['.test.ts', '.test.tsx', '.d.ts', 'vite-env.d.ts', '.css'],
 }
 
@@ -204,7 +206,6 @@ export const CHANGED_LINE_SCOPES = [
   ADAPTERS_SCOPE,
   DESKTOP_SCOPE,
 ]
-const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/
 
 function nowId() {
   return new Date().toISOString().replace(/[:.]/g, '-')
@@ -232,10 +233,6 @@ function pct(covered: number, total: number) {
 
 function metric(covered: number, total: number): CoverageMetric {
   return { covered, total, pct: pct(covered, total) }
-}
-
-function normalize(path: string, rootDir = ROOT_DIR) {
-  return relative(rootDir, path).split(sep).join('/')
 }
 
 function normalizeCoveragePath(path: string, rootDir = ROOT_DIR) {
@@ -286,27 +283,8 @@ function matchesScope(file: string, scope: CoverageScope) {
   return true
 }
 
-function walkTestFiles(path: string, files: string[], excluded: Set<string>, rootDir = ROOT_DIR) {
-  const stat = statSync(path)
-  if (stat.isDirectory()) {
-    for (const entry of readdirSync(path)) {
-      walkTestFiles(join(path, entry), files, excluded, rootDir)
-    }
-    return
-  }
-  if (!stat.isFile()) return
-
-  const normalized = normalize(path, rootDir)
-  if (TEST_FILE_PATTERN.test(normalized) && !excluded.has(normalized)) {
-    files.push(normalized)
-  }
-}
-
 export function collectServerTestFiles(rootDir = ROOT_DIR, quarantineManifest = loadQuarantineManifest()) {
-  const excluded = quarantinedPathSet(quarantineManifest)
-  const files: string[] = []
-  walkTestFiles(join(rootDir, 'src'), files, excluded, rootDir)
-  return files.sort()
+  return collectRootTestFiles(rootDir, TEST_FILE_PATTERN, quarantinedPathSet(quarantineManifest))
 }
 
 function parseLcovRecords(content: string, options: {
@@ -409,7 +387,7 @@ export function evaluateRootCoverage(output: string, expectedFiles: number, lcov
   const completedFiles = parseBunTestFileCount(output)
   const startedFiles = parseBunStartedTestFileCount(output)
   const lcovAvailable = hasUsableLcov(lcov, options)
-  const error = terminationError(options.process) ?? (completedFiles !== expectedFiles
+  const error = terminationError(options.process) ?? (expectedFiles === 0 || completedFiles !== expectedFiles
     ? `coverage command final test file summary ${completedFiles ?? 'unknown'}/${expectedFiles}; started ${startedFiles}/${expectedFiles} root test files`
     : !hasUsableLcov(lcov, { rootDir: options.rootDir })
       ? 'coverage command produced no usable LCOV records'
@@ -420,6 +398,7 @@ export function evaluateRootCoverage(output: string, expectedFiles: number, lcov
 }
 
 export function buildRootCoverageCommand(outputDir: string, serverFiles: string[], rootDir = ROOT_DIR) {
+  if (serverFiles.length === 0) throw new Error('No runnable root tests found for coverage')
   return [
     'bun',
     '--no-env-file',
@@ -545,7 +524,7 @@ export async function runCommand(command: string[], cwd: string, logPath: string
   const context = { command, cwd, logPath, capturePath, startedAt }
   let logFd: number | undefined
   let exitCode: number | null = null
-  let signalCode: NodeJS.Signals | null = null
+  let signalCode: CommandTermination['signalCode'] = null
   let failed = false
   let failure: unknown
   try {
@@ -680,38 +659,23 @@ function readGitFile(rootDir: string, ref: string, filePath: string) {
 
 export function parseChangedLinesFromDiff(diff: string) {
   const changed = new Map<string, Set<number>>()
-  let currentFile: string | null = null
-  let nextLine = 0
-
-  for (const rawLine of diff.split(/\r?\n/)) {
-    if (rawLine.startsWith('+++ ')) {
-      const file = rawLine.slice(4).trim()
-      currentFile = file === '/dev/null' ? null : file.replace(/^b\//, '')
-      continue
-    }
-
-    const hunk = rawLine.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/)
-    if (hunk) {
-      nextLine = Number(hunk[1])
-      continue
-    }
-
-    if (!currentFile || nextLine === 0) continue
-    if (rawLine.startsWith('+++')) continue
-    if (rawLine.startsWith('+')) {
-      let lines = changed.get(currentFile)
-      if (!lines) {
-        lines = new Set()
-        changed.set(currentFile, lines)
+  for (const patch of parsePatch(diff)) {
+    if (!patch.newFileName || patch.newFileName === '/dev/null') continue
+    // Git quotes non-ASCII bytes as octal escapes, while LCOV emits UTF-8 paths.
+    const file = patch.newFileName.replace(/^b\//, '').replace(/(?:\\[23][0-7]{2})+/g, octal => {
+      const bytes = octal.slice(1).split('\\').map(byte => Number.parseInt(byte, 8))
+      return Buffer.from(bytes).toString('utf8')
+    })
+    const lines = changed.get(file) ?? new Set<number>()
+    for (const hunk of patch.hunks) {
+      let nextLine = hunk.newStart
+      for (const line of hunk.lines) {
+        if (line.startsWith('-') || line.startsWith('\\')) continue
+        if (line.startsWith('+')) lines.add(nextLine)
+        nextLine += 1
       }
-      lines.add(nextLine)
-      nextLine += 1
-      continue
     }
-    if (rawLine.startsWith('-')) continue
-    if (rawLine.length > 0) {
-      nextLine += 1
-    }
+    if (lines.size > 0) changed.set(file, lines)
   }
 
   return changed
@@ -723,46 +687,48 @@ function gitOutput(rootDir: string, args: string[]) {
     stdout: 'pipe',
     stderr: 'pipe',
   })
-  if (proc.exitCode !== 0) return null
+  if (proc.exitCode !== 0 || proc.signalCode) throw new Error(`git ${args[0]} failed`)
   return new TextDecoder().decode(proc.stdout)
 }
 
 function collectChangedLines(rootDir: string, baseRef?: string) {
+  let scope: ChangedLineScope = {
+    strategy: 'none',
+    includes: { committed: false, staged: false, unstaged: false, untracked: false },
+  }
+
   function collect(strategy: ChangedLineScope['strategy'], base: string, comparison: string) {
     const diffArgs = ['diff', '--unified=0', '--no-ext-diff', comparison, '--']
-    const diff = gitOutput(rootDir, diffArgs)
     const dirty = strategy === 'dirty-worktree'
-    const scope: ChangedLineScope = {
+    scope = {
       strategy,
       baseRef: base,
       diffArgs,
       includes: { committed: !dirty, staged: dirty, unstaged: dirty, untracked: false },
-      ...(diff === null ? { error: 'git diff failed; changed lines are unknown, not an empty diff' } : {}),
     }
-    return { lines: diff ? parseChangedLinesFromDiff(diff) : new Map<string, Set<number>>(), scope }
+    return { lines: parseChangedLinesFromDiff(gitOutput(rootDir, diffArgs)), scope }
   }
 
-  const explicitBase = baseRef?.trim()
-  if (explicitBase) {
-    return collect('explicit-base', explicitBase, `${explicitBase}...HEAD`)
+  try {
+    const explicitBase = baseRef?.trim()
+    if (explicitBase) {
+      return collect('explicit-base', explicitBase, `${explicitBase}...HEAD`)
+    }
+
+    if (gitOutput(rootDir, ['diff', '--name-only', 'HEAD', '--']).trim()) {
+      return collect('dirty-worktree', 'HEAD', 'HEAD')
+    }
+
+    const branch = gitOutput(rootDir, ['branch', '--show-current']).trim()
+    if (branch && branch !== 'main') {
+      return collect('branch-fallback', 'origin/main', 'origin/main...HEAD')
+    }
+  } catch {
+    scope.error = scope.diffArgs
+      ? 'git diff collection failed; changed lines are unknown'
+      : 'git scope discovery failed; changed lines are unknown'
   }
 
-  const dirty = gitOutput(rootDir, ['diff', '--name-only', '--'])
-  if (dirty?.trim()) {
-    return collect('dirty-worktree', 'HEAD', 'HEAD')
-  }
-
-  const branch = gitOutput(rootDir, ['branch', '--show-current'])?.trim()
-  const hasOriginMain = gitOutput(rootDir, ['rev-parse', '--verify', 'origin/main'])
-  if (branch && branch !== 'main' && hasOriginMain) {
-    return collect('branch-fallback', 'origin/main', 'origin/main...HEAD')
-  }
-
-  const scope: ChangedLineScope = {
-    strategy: 'none',
-    includes: { committed: false, staged: false, unstaged: false, untracked: false },
-    ...(dirty === null || branch === undefined ? { error: 'git scope discovery failed; changed lines are unknown' } : {}),
-  }
   return { lines: new Map<string, Set<number>>(), scope }
 }
 
@@ -780,12 +746,13 @@ export function evaluateChangedLineCoverage(
   let unmeasured = 0
 
   for (const [file, lines] of [...changedLines.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (!lines.size || TEST_FILE_PATTERN.test(file) || /\.d\.[cm]?ts$/.test(file)) continue
     const scope = scopes.find((candidate) => matchesScope(file, candidate))
     if (!scope) continue
 
     const fileCoverage = coverageByFile.get(file)
     const unavailable = unavailableScopes.get(scope.id)
-    if (!fileCoverage && unavailable) {
+    if (unavailable) {
       unmeasured += lines.size
       files.push({
         file,
@@ -798,7 +765,8 @@ export function evaluateChangedLineCoverage(
       })
       continue
     }
-    if (!fileCoverage) {
+    // An LCOV summary without DA records gives no evidence of which lines ran.
+    if (!fileCoverage?.executableLines.size) {
       const lineCount = lines.size
       total += lineCount
       files.push({
@@ -807,7 +775,7 @@ export function evaluateChangedLineCoverage(
         covered: 0,
         total: lineCount,
         pct: 0,
-        reason: 'no coverage data for changed source file',
+        reason: fileCoverage ? 'no line records for changed source file' : 'no coverage data for changed source file',
       })
       continue
     }
@@ -826,10 +794,14 @@ export function evaluateChangedLineCoverage(
     })
   }
 
-  const coverage = pct(covered, total)
-  const failures = total > 0 && coverage + Number.EPSILON < minimumPercent
+  const coverage = total > 0 ? pct(covered, total) : null
+  const failures = coverage !== null && coverage + Number.EPSILON < minimumPercent
     ? [`changed-lines: coverage ${coverage}% is below minimum ${minimumPercent}%`]
     : []
+  for (const file of files) {
+    if (file.unmeasured || file.covered > 0) continue
+    failures.push(`changed-lines: ${file.file}: ${file.reason ?? 'no changed executable lines covered'}`)
+  }
 
   return {
     minimumPercent,
@@ -955,7 +927,7 @@ function renderReport(report: CoverageReport) {
       `- Strategy: ${scope.strategy}; base: ${scope.baseRef ?? 'none'}`,
       `- Diff: ${scope.diffArgs ? ['git', ...scope.diffArgs].join(' ') : 'none'}`,
       `- Included change categories: ${Object.entries(scope.includes).map(([kind, included]) => `${kind}=${included}`).join(', ')}`,
-      '- Selection preserves existing semantics: dirty fallback is triggered by unstaged tracked changes, not staged-only or untracked changes. Dirty diff is not whole-branch coverage; three-dot comparisons include committed changes since the merge base only. Untracked files are always excluded.',
+      '- An explicit base selects committed changes since the merge base. Otherwise tracked changes against HEAD, including staged-only changes, select the working tree. Branch fallback compares committed changes with origin/main. Untracked files are excluded.',
       ...(scope.error ? [`- Scope diagnostic: ${scope.error}`] : []),
     )
   }
@@ -972,7 +944,7 @@ function renderReport(report: CoverageReport) {
     }
   } else if (report.changedLines.total === 0) {
     lines.push(scope?.error
-      ? `- Changed lines are unknown; the existing empty-fallback scoring is unchanged, not evidence of no changes. Minimum: ${report.changedLines.minimumPercent}%`
+      ? `- Changed lines are unknown. Coverage collection failed. Minimum: ${report.changedLines.minimumPercent}%`
       : `- No changed executable production lines matched the coverage scopes. Minimum: ${report.changedLines.minimumPercent}%`)
   } else {
     lines.push(
@@ -1106,6 +1078,8 @@ export async function runCoverageGate(options: {
     }
   }
 
+  const desktopLcovPath = join(outputDir, 'desktop', 'lcov.info')
+  let desktopRecords: LcovRecord[] = []
   const desktop = await runSuite(
     'desktop',
     'Desktop React',
@@ -1124,13 +1098,19 @@ export async function runCoverageGate(options: {
     ],
     join(rootDir, 'desktop'),
     join(outputDir, 'desktop'),
-    () => parseVitestSummary(join(outputDir, 'desktop', 'coverage-summary.json')),
+    () => {
+      const summary = parseVitestSummary(join(outputDir, 'desktop', 'coverage-summary.json'))
+      const lcov = existsSync(desktopLcovPath) ? readFileSync(desktopLcovPath, 'utf8') : ''
+      desktopRecords = parseLcovRecords(prefixRelativeLcovSourcePaths(lcov, 'desktop'), { rootDir, scope: DESKTOP_SCOPE })
+      if (!desktopRecords.some(record => record.lineHits.size > 0)) {
+        throw new Error('coverage command produced no usable LCOV line records for desktop')
+      }
+      return summary
+    },
   )
   suites.push(desktop)
-  const desktopLcovPath = join(outputDir, 'desktop', 'lcov.info')
-  if (desktop.status === 'passed' && existsSync(desktopLcovPath)) {
-    const desktopLcov = prefixRelativeLcovSourcePaths(readFileSync(desktopLcovPath, 'utf8'), 'desktop')
-    for (const [file, coverage] of lcovLineCoverage(desktopLcov, 'desktop', DESKTOP_SCOPE, rootDir)) {
+  if (desktop.status === 'passed') {
+    for (const [file, coverage] of lcovRecordLineCoverage(desktopRecords, 'desktop')) {
       coverageByFile.set(file, coverage)
     }
   }
@@ -1162,6 +1142,9 @@ export async function runCoverageGate(options: {
     }
     : undefined
   if (changedLines) {
+    if (changedLines.scope.error) {
+      changedLines.failures.push(`changed-lines: ${changedLines.scope.error}`)
+    }
     failures.push(...changedLines.failures)
   }
   const targetGaps = evaluateTargetGaps(suites, thresholds)

@@ -9,7 +9,7 @@ order: 5
 
 A long task is running on your computer and you need to step away. Open **Phone connection** in the desktop's left sidebar and scan with your phone browser to see the same session, answer questions, and respond to permission requests. The work still runs on the computer.
 
-The public Android release of EchoFlow AgentMates pairs with a computer. Check [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest) for a published APK. The ARM64 standalone development build from GitHub Actions can run tasks on the phone. See the [mobile guide](../mobile/index.md) for installation and compatibility, and the [phone connection guide](../desktop/remote.md) for pairing. Upstream APKs, TestFlight groups, and the desktop v0.7.6 requirement apply only to the upstream project.
+The public Android release of EchoFlow AgentMates pairs with a computer. Check [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases) for a published APK. The ARM64 standalone development build from GitHub Actions can run tasks on the phone. See the [mobile guide](../mobile/index.md) for installation and compatibility, and the [phone connection guide](../desktop/remote.md) for pairing. Upstream APKs, TestFlight groups, and the desktop v0.7.6 requirement apply only to the upstream project.
 
 The steps below use the phone browser, with no app installation required. Connect directly on the same Wi-Fi, or use the desktop-managed Cloudflare tunnel while away. No phone VPN is needed.
 

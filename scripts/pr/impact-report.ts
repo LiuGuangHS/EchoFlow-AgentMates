@@ -1,14 +1,13 @@
 #!/usr/bin/env bun
 
 import { writeFileSync } from 'node:fs'
-import { evaluateChangePolicy, type ChangePolicyResult } from './change-policy'
-import { changedFilesForLocalPrCheck } from './changed-files'
-import { localCheckCommands } from './local-checks'
-import { dependentFilesForChangeSet } from './module-graph'
+import type { ChangePolicyResult } from './change-policy'
+import { localChangePlan, localCheckCommands } from './local-checks'
 
 export type ImpactPlan = Pick<ChangePolicyResult, 'areas' | 'labels' | 'blocked' | 'blockingReasons' | 'checks'> & {
   schemaVersion: 1
   changedFiles: number
+  selectedBy: Awaited<ReturnType<typeof localChangePlan>>['selectedBy']
   testCoverageSignals: string[]
   riskNotes: string[]
 }
@@ -25,11 +24,6 @@ function parseListArg(name: string) {
   }
 
   return value.split(',').map((item) => item.trim()).filter(Boolean)
-}
-
-async function changedFiles() {
-  const files = parseListArg('--files')
-  return changedFilesForLocalPrCheck(files)
 }
 
 function changedProductionFiles(files: string[], predicate: (file: string) => boolean) {
@@ -80,26 +74,9 @@ function riskNotes(files: string[]) {
   return notes
 }
 
-const labels = [
-  ...parseListArg('--labels'),
-  ...(process.env.PR_LABELS?.split(',').map((label) => label.trim()).filter(Boolean) ?? []),
-]
-
-if (process.env.ALLOW_CLI_CORE_CHANGE === '1') {
-  labels.push('allow-cli-core-change')
-}
-if (process.env.ALLOW_MISSING_TESTS === '1') {
-  labels.push('allow-missing-tests')
-}
-if (process.env.ALLOW_COVERAGE_BASELINE_CHANGE === '1') {
-  labels.push('allow-coverage-baseline-change')
-}
-
-const files = await changedFiles()
-const dependency = dependentFilesForChangeSet(process.cwd(), files, {
-  enabled: !process.argv.includes('--no-dependency-graph'),
-})
-const result = evaluateChangePolicy(files, labels, dependency.dependents)
+const { result, dependency, selectedBy } = await localChangePlan(
+  parseListArg('--files'), parseListArg('--labels'), !process.argv.includes('--no-dependency-graph'),
+)
 const testSignalStatus = result.labels.includes('allow-missing-tests') ? 'OVERRIDDEN' : 'BLOCKING'
 const signals = [
   ...result.missingTestSignals.map(signal => `${testSignalStatus}: ${signal}`),
@@ -114,6 +91,7 @@ const plan: ImpactPlan = {
   blocked: result.blocked,
   blockingReasons: result.blockingReasons,
   checks: result.checks,
+  selectedBy,
   testCoverageSignals: signals.length ? signals : ['No obvious missing-test signal from changed paths.'],
   riskNotes: notes.length ? notes : ['No special risk notes from changed paths.'],
 }
@@ -154,25 +132,12 @@ function printMarkdown() {
   } else if (dependency.dependents.length === 0) {
     console.log('- No file outside the diff imports a changed file.')
   } else {
-    const pathOnly = evaluateChangePolicy(files, labels)
-    const widened = (Object.keys(result.checks) as Array<keyof typeof result.checks>)
-      .filter((check) => result.checks[check] && !pathOnly.checks[check])
+    const widened = Object.entries(selectedBy).filter(([, reason]) => reason === 'importer')
     console.log(`- ${dependency.dependents.length} file(s) outside the diff import a changed file.`)
     if (widened.length === 0) {
       console.log('- Path-based routing already covered every importing surface.')
     } else {
-      for (const check of widened) {
-        const example = dependency.dependents.find((file) => (
-          check === 'desktop' ? file.startsWith('desktop/src/')
-            : check === 'desktopNative' ? file.startsWith('desktop/electron/') || file.startsWith('desktop/scripts/')
-              : check === 'mobile' ? file.startsWith('mobile/')
-                : check === 'adapters' ? file.startsWith('adapters/')
-                  : check === 'server' ? file.startsWith('src/')
-                    : check === 'harness' ? file.startsWith('harness/')
-                      : true
-        ))
-        console.log(`- Selected \`${check}\` because a changed file is imported by \`${example ?? dependency.dependents[0]}\`.`)
-      }
+      console.log(`- Importers added these checks: ${widened.map(([check]) => check).join(', ')}.`)
     }
   }
 

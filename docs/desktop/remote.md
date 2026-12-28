@@ -13,7 +13,7 @@ order: 9
 
 「先用浏览器连接」会切换到 **同一 Wi-Fi**，需要你阅读提示并主动开启连接。手机和电脑在同一个可信 Wi-Fi 时可以直接连接；外出、使用蜂窝网络或其他 Wi-Fi 时，使用下方的 **Cloudflare 外出连接**。两种方式都无需在手机上额外安装 VPN。
 
-这些方式都需要电脑开着、EchoFlow AgentMates 正在运行且未休眠。任务始终在电脑上执行。Cloudflare 隧道负责外出时的网络通路，EchoFlow AgentMates 手机 App 和浏览器负责查看任务与处理审批。
+这些方式都需要电脑开着、EchoFlow AgentMates 正在运行且未休眠。任务始终在电脑上执行。Cloudflare 隧道负责外出时的网络通路，手机 App 和浏览器负责查看任务与处理审批。
 
 离开 App 后的审批、完成和出错提醒不需要在电脑上额外配置。iPhone 由 Expo 推送服务转发系统通知，电脑需要能访问 `exp.host`。Android 靠通知栏里常驻的「正在值守」直接连着电脑，不依赖 Google 服务；小米、华为、OPPO、vivo 等手机还要在 App 的「设置 → 通知」里点「允许后台运行」，并在系统设置里允许 EchoFlow AgentMates 自启动、在最近任务里锁定它。
 

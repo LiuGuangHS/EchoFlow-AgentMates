@@ -52,6 +52,10 @@ If you cancel and start again, approve access on the new page. A late response f
    Then go to [Run your first session](./first-session.md). A passing test proves reachability and authentication; the real check is a task that actually edits a file.
 :::
 
+## Check limited-time models on the main site
+
+After signing in to the main site, open **Limited-time benefits · free models** to check available models, remaining daily quota, and rate limits. If your account qualifies during an active offer, look for the models in the session picker. Refresh an empty list or choose another configured model. The dedicated line has its own settings.
+
 ## Advanced configuration
 
 ### Switching lines: main site and dedicated line

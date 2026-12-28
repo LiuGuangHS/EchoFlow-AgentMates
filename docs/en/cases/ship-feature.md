@@ -25,10 +25,10 @@ First find the existing list component and tests, then tell me which files you p
 When finished, run relevant tests and tell me the local preview command, expected URL, and what you actually verified.
 ```
 
-2. Review permission prompts and inline diffs. If Claude proposes installing dependencies or a broad redesign, ask why before proceeding.
+2. Review permission prompts and inline diffs. If the agent proposes installing dependencies or a broad redesign, ask why before proceeding.
 3. Start the development server following the project's instructions. Switch the right [workspace](../desktop/workspace.md) to **Browser** and open the local URL, such as `http://localhost:3000`. Use the port printed by your server.
 4. Try three states: the original list, a query with results, and a query without results. The workspace browser's **Screenshot** button can send the current page back to the session; **Select element** can send a specific element's position and screenshot.
-5. If something fails, comment on the relevant diff line or send reproduction steps in the session. Ask Claude to fix that issue only. Repeat the three checks and inspect `git diff`.
+5. If something fails, comment on the relevant diff line or send reproduction steps in the session. Ask the agent to fix that issue only. Repeat the three checks and inspect `git diff`.
 
 ## Expected result
 
@@ -38,5 +38,5 @@ The list updates as you type, resets when cleared, and shows an empty state for 
 
 - Do not rely on a screenshot alone: type, erase, and rapidly change a query yourself.
 - If the page will not load, confirm the development server is still running and its address and port match the terminal output.
-- Screenshot and Select element send the page state to Claude. Check for personal data before capturing or sharing a signed-in page.
+- Screenshot and Select element send the page state to the agent. Check for personal data before capturing or sharing a signed-in page.
 - Review worktree changes and decide how to keep them before the temporary workspace is cleaned up; do not treat it as a backup.

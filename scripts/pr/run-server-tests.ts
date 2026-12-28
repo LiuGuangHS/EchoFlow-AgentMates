@@ -1,58 +1,23 @@
 #!/usr/bin/env bun
 
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, sep } from 'node:path'
+import { join } from 'node:path'
 import { loadQuarantineManifest, quarantinedPathSet } from '../quality-gate/quarantine'
-import { rootBunTestFilter } from './bun-test-filter'
+import { collectRootTestFiles, rootBunTestFilter, TEST_FILE_PATTERN } from './bun-test-filter'
 import { classifyFailedFiles, formatFlakeReport } from './server-test-flakes'
 import { createSandboxedTestEnvironment, resolveTestNodeExecutable } from './test-environment'
 import { parseShardArg, selectShard } from './test-shard'
 
 const root = process.cwd()
-// The root runtime is wider than src/server: CLI commands, query handling,
-// shared services, tools, and utils all ship in the same Bun product. Keeping a
-// single src root prevents approved CLI/core changes from receiving a green
-// server check without their existing tests ever being discovered.
 const skillsOnly = process.argv.slice(2).includes('--skills-only')
-const roots = skillsOnly ? ['src/skills'] : ['src']
 const excludedFiles = quarantinedPathSet(loadQuarantineManifest())
 const TEST_PROCESS_CONCURRENCY = 4
-const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/
 // CI splits the suite across runners with --shard=<index>/<total>; locally and in
 // the nightly sweep there is no flag and every file runs here.
 const shard = parseShardArg(process.argv.slice(2))
 
-function normalize(path: string) {
-  return relative(root, path).split(sep).join('/')
-}
-
-function walk(path: string, files: string[]) {
-  const stat = statSync(path)
-
-  if (stat.isDirectory()) {
-    for (const entry of readdirSync(path)) {
-      walk(join(path, entry), files)
-    }
-    return
-  }
-
-  if (!stat.isFile()) {
-    return
-  }
-
-  const normalized = normalize(path)
-  if (TEST_FILE_PATTERN.test(normalized) && !excludedFiles.has(normalized)) {
-    files.push(normalized)
-  }
-}
-
-const testFiles: string[] = []
-for (const testRoot of roots) {
-  walk(join(root, testRoot), testFiles)
-}
-
-testFiles.sort()
+const testFiles = collectRootTestFiles(root, TEST_FILE_PATTERN, excludedFiles, skillsOnly)
 
 if (testFiles.length === 0) {
   if (skillsOnly) throw new Error('No runnable skill tests found')

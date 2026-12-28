@@ -5,18 +5,70 @@ import { dirname, join } from 'node:path'
 import { runContractTests } from './contract-tests'
 import { createSandboxedTestEnvironment } from './test-environment'
 
-test('a passing neighbor cannot cover missing SiHub registration or bound grant checks', async () => {
+const oauthFile = 'src/server/__tests__/echoflowsihub-app-oauth.test.ts'
+const credentialsFile = 'src/server/services/conversationService.providerCredentials.test.ts'
+const approvalFile = 'scripts/pr/approval-handoff.test.ts'
+const loginFile = 'src/components/settings/EchoFlowAPIOfficialLogin.test.tsx'
+
+function runContractScript(root: string, lane: 'provider' | 'chat') {
+  const result = Bun.spawnSync([process.execPath, '--no-env-file', `scripts/pr/run-${lane}-contract-tests.ts`], {
+    cwd: root,
+    env: createSandboxedTestEnvironment(join(root, 'home')),
+  })
+  return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString() }
+}
+
+test('specialist contracts reject an omitted suite before running its neighbors', () => {
+  const root = mkdtempSync(join(tmpdir(), 'contract-plan-'))
+  try {
+    cpSync('scripts/pr', join(root, 'scripts/pr'), { recursive: true })
+    for (const [lane, file] of [
+      ['provider', oauthFile],
+      ['provider', credentialsFile],
+      ['chat', approvalFile],
+      ['chat', loginFile],
+      ['chat', 'src/pages/EmptySession.test.tsx'],
+    ] as const) {
+      const script = `scripts/pr/run-${lane}-contract-tests.ts`
+      const source = readFileSync(script, 'utf8')
+      const omitted = source.replace(`'${file}',`, '').replace(`'${file}'`, '')
+      expect(omitted).not.toBe(source)
+      writeFileSync(join(root, script), omitted)
+      expect(runContractScript(root, lane)).toMatchObject({
+        code: 1, output: expect.stringContaining(`Missing required ${lane} contract suite: ${file}`),
+      })
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a passing neighbor cannot cover missing or skipped SiHub behaviors', async () => {
   const root = mkdtempSync(join(tmpdir(), 'provider-contract-'))
   try {
     for (const [file, required] of [
-      ['src/server/__tests__/echoflowsihub-app-oauth.test.ts', 'dedicated app registration'],
-      ['src/server/services/conversationService.providerCredentials.test.ts', 'a bound SiHub route'],
+      [oauthFile, 'dedicated app registration'],
+      [credentialsFile, 'a bound SiHub route'],
     ]) {
       const path = join(root, file)
       mkdirSync(dirname(path), { recursive: true })
       writeFileSync(path, "import { test } from 'bun:test'\ntest('ordinary', () => {})")
       await expect(runContractTests(root, [file], 'bun')).rejects.toThrow(required)
     }
+    writeFileSync(join(root, oauthFile), `
+      import { describe, test } from 'bun:test'
+      describe('echoflowsihub app OAuth', () => {
+        test('the URL opened by Electron satisfies the dedicated app registration before token exchange', () => {})
+        test('keeps pre-channel OAuth sessions usable through refresh until reauthorization', () => {})
+      })
+    `)
+    await expect(runContractTests(root, [oauthFile], 'bun')).rejects.toThrow('coalesces expired requests')
+    writeFileSync(join(root, credentialsFile), `
+      import { test } from 'bun:test'
+      test('ordinary', () => {})
+      test.skip('a bound SiHub route checks the current grant and cannot follow a new authorization', () => {})
+    `)
+    await expect(runContractTests(root, [credentialsFile], 'bun')).rejects.toThrow('a bound SiHub route')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -26,46 +78,88 @@ test('chat contracts require fresh results for every file and the first turn', (
   const root = mkdtempSync(join(tmpdir(), 'contract-runner-'))
   const server = join(root, 'src/server/__tests__')
   const desktop = join(root, 'desktop')
-  const run = () => {
-    const result = Bun.spawnSync([process.execPath, '--no-env-file', 'scripts/pr/run-chat-contract-tests.ts'], {
-      cwd: root,
-      env: createSandboxedTestEnvironment(join(root, 'home')),
-    })
-    return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString() }
-  }
+  const run = () => runContractScript(root, 'chat')
   try {
     cpSync('scripts/pr', join(root, 'scripts/pr'), { recursive: true })
     mkdirSync(server, { recursive: true })
     mkdirSync(desktop)
     const passing = "import { test } from 'bun:test'\ntest('ordinary', () => {})"
     writeFileSync(join(server, 'websocket-handler.test.ts'), passing)
-    writeFileSync(join(server, 'conversations.test.ts'), passing)
+    const approval = join(root, approvalFile)
+    expect(existsSync(approval)).toBe(true)
+    const handoff = `
+      import { expect, test } from 'bun:test'
+      import { resolve } from 'node:path'
+      for (const tool of ['Read', 'AskUserQuestion']) {
+        test.each(['dropped', 'before receipt', 'after receipt'])(
+          'desktop consumes live and cold ' + tool + ' approvals after a phone write (%s)',
+          () => expect(import.meta.path).toBe(resolve('${approvalFile}')),
+        )
+      }
+    `
+    writeFileSync(approval, handoff)
+    const conversation = `
+      import { describe, test } from 'bun:test'
+      describe('WebSocket Chat Integration', () => {
+        test('should wait for a runtime restart queued during first-turn startup before sending that turn', () => {})
+      })
+    `
+    writeFileSync(join(server, 'conversations.test.ts'), conversation)
 
     // Policy jobs install root dependencies only. Supply the desktop reporter's
-    // output while exercising the real runner and both isolated Bun processes.
+    // output while exercising the real runner and the isolated Bun processes.
     writeFileSync(join(desktop, 'package.json'), JSON.stringify({ scripts: { test: 'bun report.ts' } }))
     const reporter = join(desktop, 'report.ts')
     const firstTurn = 'EmptySession &gt; creates a new session with the draft Auto permission mode'
-    const report = (status: string, storeFile = 'src/stores/chatStore.test.ts') => {
-      const xml = `<testsuites tests="4" failures="0">
+    const report = ({ status = '', callback = 'callback success', storeFile = 'src/stores/chatStore.test.ts', storeAttributes = '', backdate = false } = {}) => {
+      const xml = `<testsuites tests="9" failures="0">
         <testsuite name="src/api/websocket.test.ts" tests="1"><testcase name="socket"/></testsuite>
-        <testsuite name="${storeFile}" tests="1"><testcase name="store"/></testsuite>
+        <testsuite name="${storeFile}" tests="1" ${storeAttributes}><testcase name="store"/></testsuite>
+        <testsuite name="${loginFile}" tests="5">
+          <testcase name="EchoFlowAPIOfficialLogin &gt; shows and completes dedicated browser authorization on the local browser host (retry: true)"/>
+          <testcase name="EchoFlowAPIOfficialLogin &gt; closes the local SiHub popup and cancels a late start after leaving settings"/>
+          <testcase name="EchoFlowAPIOfficialLogin &gt; keeps the new SiHub login when a cancelled attempt finishes during callback failure"/>
+          <testcase name="EchoFlowAPIOfficialLogin &gt; keeps the new SiHub login when a cancelled attempt finishes during ${callback}"/>
+          <testcase name="EchoFlowAPIOfficialLogin &gt; keeps the new SiHub login when a cancelled attempt finishes during provider reload"/>
+        </testsuite>
         <testsuite name="src/pages/EmptySession.test.tsx" tests="2">
-          <testcase name="ordinary"/><testcase name="${firstTurn}">${status}</testcase>
+          <testcase name="EmptySession &gt; checks the credentials of the model chosen in the draft, not the global default"/>
+          <testcase name="${firstTurn}">${status}</testcase>
         </testsuite></testsuites>`
-      writeFileSync(reporter, `const flag = '--outputFile.junit='
+      writeFileSync(reporter, `import { utimesSync } from 'node:fs'
+        const flag = '--outputFile.junit='
         const path = process.argv.find(a => a.startsWith(flag))?.slice(flag.length)
-        if (path) await Bun.write(path, ${JSON.stringify(xml)})`)
+        if (path) await Bun.write(path, ${JSON.stringify(xml)})
+        if (${backdate}) utimesSync(path, 1, 1)`)
     }
-    report('')
+    report()
     expect(run().code).toBe(0)
-    report('<skipped/>')
+    writeFileSync(approval, 'process.exit(0)')
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing contract report for ${approvalFile}`) })
+    writeFileSync(approval, passing.replace('test(', 'test.skip('))
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`No passing tests for ${approvalFile}`) })
+    writeFileSync(approval, handoff.replace("'after receipt'", "'unrelated'"))
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('approvals after a phone write (after receipt)') })
+    writeFileSync(approval, handoff)
+    report({ callback: 'unrelated' })
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('cancelled attempt finishes during callback success') })
+    report({ status: '<skipped/>' })
     expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('draft Auto permission mode') })
-    report('', 'src/stores/unrelated.test.ts')
+    report({ storeFile: 'src/stores/unrelated.test.ts' })
     expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Missing contract results for src/stores/chatStore.test.ts') })
+    report({ storeAttributes: 'skipped="1"' })
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Incomplete contract results') })
+    report({ storeAttributes: 'failures="1"' })
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Invalid or failed contract') })
+    report({ storeAttributes: 'timestamp="2001-01-01T00:00:00Z"' })
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Stale contract') })
+    report({ backdate: true })
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Stale contract') })
     writeFileSync(reporter, 'process.exit(0)')
     expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Missing contract report') })
-    writeFileSync(join(server, 'conversations.test.ts'), passing.replace('test(', 'test.skip('))
+    writeFileSync(join(server, 'conversations.test.ts'), passing)
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('first-turn startup') })
+    writeFileSync(join(server, 'conversations.test.ts'), conversation.replace('test(', 'test.skip('))
     expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('No passing tests for src/server/__tests__/conversations.test.ts') })
   } finally {
     rmSync(root, { recursive: true, force: true })

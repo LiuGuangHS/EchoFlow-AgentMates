@@ -66,7 +66,7 @@ WhatsApp has no tappable buttons, so a permission request is answered by replyin
 - `2` or `/always <requestId>` — persist the matching approval
 - `3` or `/deny <requestId>` — deny
 
-The adapter does not rely on repeatedly editing one message for token-level streaming: a short status message is sent while Claude thinks, completed text is split into platform-sized messages, and Markdown image output is recognized and sent as an image message.
+The adapter does not rely on repeatedly editing one message for token-level streaming: a short status message is sent while the agent thinks, completed text is split into platform-sized messages, and Markdown image output is recognized and sent as an image message.
 
 ## Unbind
 

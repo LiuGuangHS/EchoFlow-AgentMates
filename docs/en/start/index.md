@@ -1,5 +1,5 @@
 ---
-title: What EchoFlow AgentMates is
+title: Product overview
 nav_title: What it is
 description: An AI coding workbench that runs on your own machine. You pick the model; you approve every change.
 order: 0

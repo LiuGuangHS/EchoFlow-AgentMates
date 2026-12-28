@@ -23,7 +23,7 @@ order: 0
 
 - `site/` 保持可独立 `npm ci`、`npm run build` 和离线 `npm run check`；生产域名为 `agentmates.echoflow.cn`，资源和路由从根路径工作，保留 CNAME 校验。部署在 EdgeOne，`site/middleware.js` 将 `code.echoflow.cn` 的页面 GET 请求 301 到新域（保留路径与 query）；`/oauth/*` 与 `/update/*` 在旧域直接服务、禁止 301（避免 POST body 丢失与旧客户端更新检查中断）。`/update/*` 和 `/download/manifest.json` 的 Cloud Functions 生产环境必须配置固定 `RELEASE_TAG` 与只读 `GITHUB_TOKEN`；只有预览环境允许显式设置 `ALLOW_LATEST_RELEASE=true`，不能让生产环境回退到 `releases/latest`。OAuth 回调仍注册在 `https://code.echoflow.cn/oauth/callback`，换域名前必须先在身份提供方登记新 redirect URI。
 - generator 输出的索引保持轻量，正文按篇动态加载，搜索索引仅由搜索弹窗延迟加载；不把全文塞进首屏。保留按需 Mermaid 支持与主题 token，即使暂无文档使用。
-- 站点沿用 Wandor：暖纸张插画、白色渐隐环境视频、Geist、Special Elite 字标、液态玻璃和黑色胶囊控件；公开名 `EchoFlow`，产物相关路径/文件名保持实际契约。文档样式用 `doc-wandor.css` 隔离，复用 `base.css` token，不在组件写原始 hex；断点仅 1180 / 900 / 620。
+- 站点沿用 Wandor：暖纸张插画、白色渐隐环境视频、Geist、Special Elite 字标、液态玻璃和黑色胶囊控件；公开名 `EchoFlow AgentMates`，产物相关路径/文件名保持实际契约。文档样式用 `doc-wandor.css` 隔离，复用 `base.css` token，不在组件写原始 hex；断点仅 1180 / 900 / 620。
 - 文档正文用 `:::steps` 表达有先后的操作，用 `:::cards` 表达相关入口，info/tip/warning/danger 表达提示与风险。渲染复用现有 Base UI、lucide、marked 和 highlight.js；目录折叠、搜索浮层和代码复制保留键盘、焦点与主题行为。新增同类内容先扩展这些共享组件，不在单篇 Markdown 里手写 HTML 或重复 React 挂载逻辑。
 - 两种主题均可读，`index.html` 首次绘制前设置 `data-theme`；减少/暂停动效时内容完整。保留要求的 Google Fonts 链接及自托管 latin 字体回退，中文用平台字体。
 - 首页首次按浏览器语言选中/英文，保存的手动选择优先；`/en`、`/en/start` 为英文，`/`、`/start` 保持中文路由。

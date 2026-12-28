@@ -54,7 +54,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 bun run prepare:cloudflared
 2. 声明变更面（`desktop`、`mobile`、`server`、`adapter`、`native`、`docs`、`provider/runtime`、`agent-loop` 或 `release`），按[功能质量契约](#功能质量契约)补回归并完成最小修复。
 3. WSL 本地运行覆盖改动的定向测试。还有跨模块行为需要验证时，再按[影响面检查](#普通-pr-的影响面检查)选取相应检查。需要 live 或发布证据时，再满足[Baseline](#真实模型-baseline)或[Release](#release-门禁)的专用前提。
 4. 按[证据与失败诊断](#证据与失败诊断)记录候选、命令、summary、报告路径和缺口；用 [PR 模板](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/.github/pull_request_template.md)交付用户影响、变更文件、所补测试、coverage/E2E/live 报告或 blocker、剩余风险，再执行已获授权的提交、推送和 PR 操作。
-5. 收集候选对应的 PR Actions 结果。PR-ready/push-ready 须区分「本地模块验证完成，可提交/推送供 CI 验证」与「候选 PR Actions 门禁已通过」；前者不证明可合并，也不授予操作权限。
+5. 核对 PR 对应的 Actions 结果。将本地通过和候选 CI 通过分别记录。
 
 PR 门禁通过须有候选完整 SHA 对应的 Actions run 链接、最终 `pr-quality-gate` 和所选 job 结果，并记录实际测试的 checkout/merge SHA 与 PR head/base 的对应关系。未提交工作区、后续修改或其他 SHA 不能复用旧 CI 绿灯；尚无对应运行时标为 `not run` / pending。full validation 必须注明范围及 Actions 证据；nightly 只证明该 SHA 的确定性全量，不替代 PR 门禁或 release 的 live、各平台产物、安装/升级及发布验收。
 
@@ -64,7 +64,7 @@ PR 门禁通过须有候选完整 SHA 对应的 Actions run 链接、最终 `pr-
 bun run check:impact
 ```
 
-`check:impact` 只选范围，不证明行为正确。`scripts/pr/change-policy.ts` 是路由事实来源；路径前缀决定 area 和 blocking 规则，`scripts/pr/module-graph.ts` 的 importer 图只扩大检查选择，不要求为未触达区域补测试。报告的 `## Cross-surface impact` 指明额外检查的 importer。例如 renderer 的工具被 Electron host 引用时会选中 `check:native`，因为 renderer tsconfig 不编译 `desktop/electron/`。图构建失败则告警并选择全部 surface，不静默退回前缀路由。
+`scripts/pr/change-policy.ts` 为本地、PR 和主线生成检查计划。`bun run check:impact --json` 的 `checks` 记录选择结果，`selectedBy` 说明原因。直接路径（`path`）决定区域和审批，引用方（`importer`）只扩大检查范围，依赖图失败（`fallback`）时覆盖各产品区域。例如 Electron 引用 renderer 工具会追加 `check:native`。本地同时采集分支提交、暂存、未暂存和未跟踪文件。指定 `PR_BASE_REF` 时该基线必须可解析。重命名保留两侧路径，删除的测试只参与选检。
 
 本地 policy 需要例外判定却缺少可信 PR author 和 base branch CODEOWNERS 时，保持 `blocked`；缺上下文不等于已证实缺审批。不得从 `git user` 或工作区 CODEOWNERS 推断身份、伪造 label 或用 `ALLOW_*` 绕过；保留技术结果，等待可核验的 PR/base 上下文。
 
@@ -86,7 +86,7 @@ push 不再自动运行本地质量门禁；`bun run verify` 不是 WSL 默认�
 
 `pr-quality.yml` 对 PR 的代码事件和合入 `main` 的 push 按改动范围运行检查。普通标签变更不重跑产品测试。维护者添加或撤销审批标签时，门禁重新读取当前标签。添加 `run-coverage` 可为涉及覆盖率的改动单独请求报告。标签事件不取消正在运行的代码检查。
 
-`pr-quality-gate` 要求当前 PR 候选的技术检查和审批都通过。选中的阻塞 job 必须成功，未选中的必须跳过。缺失、取消或属于其他候选的结果无法放行。提示性的 `coverage-checks` 独立报告（见[覆盖率策略](#覆盖率策略)）。PR 的 server 和 desktop 分片合起来运行完整检查，desktop 第一片 lint、最后一片 build。任一分片失败即 job 失败。
+`pr-quality-gate` 核对同一候选的技术结果和当前审批。每个选择值须为 `true` 或 `false`，选中的阻塞 job 必须成功，未选中的必须跳过。server 和 desktop 分片合起来执行完整检查。提示性 `coverage-checks` 见[覆盖率策略](#覆盖率策略)。普通 PR 与主线 push 还用基线的 `selection-regressions.test.ts` 验证候选策略，防止规则和测试同时回退。首次引入或新建分支缺少基线样本时，运行当前样本。
 
 `main` 的分支保护要求 `pr-quality-gate`，管理员同样适用，发布也走 PR。个人 CODEOWNER 作者可免 `allow-cli-core-change`；作者身份和 CODEOWNERS 必须取可信 PR/base，其他贡献者改 CLI 核心仍需维护者标签，其他例外不变。必需 PR job 离线、无 provider/secret/付费服务、fork 可跑；`pull_request_target` 只用可信 base 检查元数据，不执行 PR head、不安装其依赖或向其暴露 secrets。更改 workflow 不授权更改分支保护或仓库设置。
 
@@ -94,7 +94,7 @@ push 不再自动运行本地质量门禁；`bun run verify` 不是 WSL 默认�
 
 新功能、bugfix 和行为变化均须交付可验证证据，人和 AI Coding Agent 同样适用：
 
-- 可执行 JS/TS 生产改动同 PR 带同区域测试。`change-policy.ts` 分别检查 `desktop/src/`、`src/server/`、其余 `src/` 和 `adapters/`；只有维护者确认不适合自动化并显式加 `allow-missing-tests` 才可例外。文案/CSS 不单独要求新增测试，仍须完成 impact 检查。
+- 可执行 JS/TS 生产改动同 PR 补对应区域的测试。`desktop/src/`、`src/server/`、其余 `src/` 和每个 `adapters/<包>/` 分别核对。改动 Telegram 时，微信测试无法抵扣。例外须维护者确认并加 `allow-missing-tests`。文案和 CSS 按影响面检查。
 - 纯逻辑用单测；server/API/provider/runtime 用 API 或 request-shape 测试；桌面 UI/store/API 用 Vitest/Testing Library；跨 UI、WebSocket、provider proxy、native sidecar 或发布打包的用户流程补 E2E/桌面 smoke。
 - agent loop、工具、provider 路由、模型选择、文件编辑、权限、恢复及桌面聊天必须在 PR 中有 mock/fixture 契约（见[无模型门禁](#无模型的端到端-agent-门禁)）；不能用 live 替代确定性回归。
 
@@ -151,7 +151,11 @@ bun run check:desktop-ui-smoke # 真实桌面 UI + 真实权限对话框 + mock 
 
 验证证据须绑定候选：完整 Git SHA、dirty diff 及相关未跟踪源码的内容指纹，并记录环境（OS/架构、工具版本与路径）、实际命令、退出状态、最终 summary 和日志；发布产物还须记录 SHA-256。相关源码、依赖或环境变化会使受影响的旧证据失效。交接明确区分 `passed`、`failed`、`skipped`、`blocked`、`not run`；运行未完成、缺最终 summary 或后台任务状态不明均不是 `passed`。共享证据须脱敏，不暴露凭据、用户配置、完整 transcript 或上游响应体。
 
-主报告 `artifacts/quality-runs/<timestamp>/report.md` / `report.json` 内嵌范围、结果矩阵和 coverage 摘要，链接同目录的 `junit.xml`、`logs/*.log` 及 `artifacts/coverage/<timestamp>/coverage-report.md` / `.json`。
+主报告 `artifacts/quality-runs/<timestamp>/report.md` / `report.json` 内嵌范围、结果矩阵和 coverage 摘要，链接同目录的 `junit.xml`、`logs/*.log` 及 `artifacts/coverage/<timestamp>/coverage-report.md` / `.json`。`execution.lanes` 逐项记录计划和筛选，结合 `results` 核对实际执行、耗时、失败和跳过原因。`--only` 或 `--skip` 的结果只证明所执行范围。
+
+本地离线 PR 检查可显式复用已通过的结果。首次执行和复核时，由调用方分别核实工具链与依赖、外部输入与基线提交，传入两个小写十六进制 SHA-256 值 `QUALITY_GATE_ENVIRONMENT_SHA256` 和 `QUALITY_GATE_INPUTS_SHA256`。复核时另用 `QUALITY_GATE_REUSE_REPORT` 指向原始 `report.json`。命令重新生成检查计划，核对候选、参数和执行证据。缺少证据或核对失败时重新执行。CI、发布和在线检查每次执行。
+
+复盘时用原变更重放选检。将确认的漏检补入 `selection-regressions.test.ts`，将误报补为 `change-policy.test.ts` 的反例。按相同的非空 `reuse.key` 对照不同运行 ID，统计重复执行次数和各项 `durationMs`，用 `execution.elapsedMs` 比较相同范围的总耗时。
 
 当前 quality runner 在 lane 执行前后采集 `candidate.before` / `candidate.after`：完整 HEAD、HEAD→index 的 `indexDiffSha256`、index→worktree 的 `worktreeDiffSha256`，以及非 ignored 未跟踪文件的 `untrackedSha256`（按原始文件名字节排序，包含路径、权限、类型及内容身份；符号链接只记录链接目标字节，不跟随读取）。读取或 Git 失败的端点标记为 `unknown`，不是干净候选。`candidate.status` 为 `stable`、`changed` 或 `invalid`；`candidate.failures` 独立于 lane 计数，候选变化或未知会使总体 `status` 与 CLI 退出失败，JSON、Markdown 和 JUnit 也保留此失败，即使所有 lane 通过。
 
@@ -172,7 +176,7 @@ Coverage 控制台以 `[coverage]` JSON 输出阶段开始/结束。开始事件
 
 Root coverage 保留既有 instrumentation 例外：普通非零 assertion exit 只有在测试文件发现/完成、最终 summary 和单进程 LCOV 完整可用时，才接受覆盖率并记录 note；原始断言失败并未消失，correctness 仍由独立 `check:server` 保证。signal、执行异常或未知退出不适用该例外；signal 即使伴随 exit 0 或 `lcovAvailable: true` 仍失败。`lcovAvailable` 对 root 独立记录，不等于 suite 成功；adapters/desktop 不评估此字段。
 
-Changed-line 数字必须连同 `changedLines.scope` 阅读：它记录 `strategy`、可选 `baseRef` / `diffArgs`、`includes`（committed/staged/unstaged/untracked）和可选 `error`，不改变选择或评分。
+增量覆盖率须连同 `changedLines.scope` 阅读。核对 `strategy`、`baseRef`、`diffArgs`、`includes` 和 `error`。
 
 | Strategy | 实际比较 | 包含 | 不包含 |
 | --- | --- | --- | --- |
@@ -181,9 +185,9 @@ Changed-line 数字必须连同 `changedLines.scope` 阅读：它记录 `strateg
 | `branch-fallback` | `origin/main...HEAD` | 已提交差异 | 暂存、未暂存、未跟踪 |
 | `none` | 未选择 diff | 无 | 所有变更类型 |
 
-Dirty fallback 仍只在存在未暂存 tracked 改动时触发；staged-only 可能选择 branch fallback，或在 main 上没有 diff。dirty coverage 不是整条分支覆盖率。diff/scope 采集失败会注明 unknown，但现有 empty-fallback 评分未改变；此时零行不证明没有变更，也不能宣称全分支达标。
+暂存或未暂存的已跟踪文件相对 HEAD 有净差异时，默认使用工作区范围。未跟踪文件参与影响分析，增量覆盖率只统计上表所列差异。采集失败会记录 `scope.error` 并使检查失败。单个生产文件缺少逐行记录或变更可执行行全部零命中时，即使总比例达标也会失败。
 
-覆盖率采集还有边界：`desktop/vitest.config.ts` 只采集 `src/**`，不包含 Electron main process。仓库现有 Bun coverage baseline 中分支总数为 0，`coverage.ts` 把 `0/0` 显示为 100%；这不代表测到了全部分支。查看当前配置和报告，不把历史覆盖率数字当作新改动的证明。
+增量覆盖率分母为零时 `changedLines.pct` 为 `null`。桌面 Vitest 仅统计 `src/**`，Electron 主进程另行验证。Bun 基线中的分支指标 `0/0` 仅表示没有分支数据。
 
 ### 门禁红了怎么办
 
@@ -266,6 +270,8 @@ bun run quality:gate --mode release --allow-live --provider-model <selector>:mai
 
 `release-desktop.yml` 将同一候选提交交给 `verify-governance`（含 `check:product-identity` 和 `check:upstream-content`）、`verify-runtime` 和 `verify-desktop`。`verify-full-quality` 补跑其余确定性检查，包括覆盖率和 macOS Swift。恢复旧版本时，覆盖率对比候选第一父系上的前一版本。四组检查全部通过 `release-verify-gate`，且构建和签名前置检查成功后，`publish-release` 才会暂存正式桌面草稿并生成校验回执。
 
+六个目标默认从上一稳定桌面版升级，v0.8.0 使用固定摘要的 v0.7.7 安装包。重启后读取旧会话并核对消息。将每个 `desktop-release-artifacts-*` 中的 `upgrade-<目标>.json` 放入验收包的 `evidence/`，将前序正式版信息保存为 `evidence/previous.json`。按 `bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --help` 准备校验回执、安装包和更新清单，用 `--phase smoke` 核对两版摘要、候选提交、运行编号及会话读回结果。
+
 发布证据应按目标 OS/架构区分以下层次，不能互相替代：
 
 | 证据层 | 证明范围 |
@@ -336,6 +342,10 @@ Windows 签名走 SignPath，审批通过前默认关闭：tag 推送、手动�
 application artifact configuration 也须与 `.github/signpath/windows-application.xml` 同步：除主程序与 sidecar，还包含从源码构建的 `agent-desktop.exe`。签名开启时，工作流会送签、恢复并验证这三个可执行文件后再制作安装包。添加原生运行组件后，应先同步 SignPath 后台配置并进行草稿试签；仅签安装包不会给内部的运行组件补签。
 
 ### 发版前检查
+
+从上一桌面版本到本次候选提交核对用户能完成的新任务、升级影响和平台限制。把结果写入 `release-notes/vX.Y.Z.md`。第一行用 `# EchoFlow AgentMates vX.Y.Z`，下方先写中文摘要，再写英文摘要。两段各占一行纯文本，用空行分隔，详细说明从二级标题开始。桌面版本以 `desktop/package.json` 为准，Android、iOS 交付另核对实际发布记录。
+
+版本 PR 中运行 `bun run sync:release`，检查并带上三个 README 的版本区块。使用 `scripts/release.ts` 准备版本时，脚本会自动带上这些区块。站点构建从同版日志提取双语摘要，下载页只为匹配的安装包展示该摘要。运行 `bun run check:release-surface` 检查版本与首页同步，再检查双语功能展示、操作入口和截图是否符合实际。PR 和正式构建都会校验同步状态。
 
 ```bash
 bun run scripts/release.ts <version> --dry

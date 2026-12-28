@@ -1,9 +1,38 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, test } from 'node:test'
+import {
+  GITHUB_RELEASES_URL,
+  buildDownloadCandidates,
+  downloadSummary,
+  resolveDownloadTarget,
+  resolveInitialSelection,
+  startDirectDownload,
+} from '../../lib/releaseDownload.js'
 
 const pageSource = await readFile(new URL('./DownloadPage.tsx', import.meta.url), 'utf8')
 const styleSource = await readFile(new URL('./download.css', import.meta.url), 'utf8')
+
+test('an Android link downloads the matching public APK directly from its desktop release tag', async () => {
+  const asset = 'agentmates-mobile-0.1.7-6b6aceb7-01f1-4690-bdbd-18a96142ba6a.apk'
+  const manifest = {
+    tag: 'v1.2.3', version: '1.2.3', assets: { 'win-x64': 'desktop.exe' },
+    android: { version: '0.1.7', asset },
+  }
+  const { platform, arch } = resolveInitialSelection('?platform=android', { userAgent: 'Windows' })
+  const target = resolveDownloadTarget(manifest, platform, arch)
+  assert.equal(target?.fileName, asset)
+  const requests = []
+  await startDirectDownload(buildDownloadCandidates(manifest, platform, arch), {
+    fallbackUrl: target.fallbackUrl,
+    fetchImpl: async url => { requests.push(['probe', url]) },
+    locationImpl: { assign: url => requests.push(['download', url]) },
+  })
+  assert.deepEqual(requests, [['download', `${GITHUB_RELEASES_URL}/download/v1.2.3/${asset}`]])
+  const mismatched = { ...manifest, android: { ...manifest.android, version: '0.1.8' } }
+  assert.equal(resolveDownloadTarget(mismatched, platform, arch), null)
+  assert.equal(resolveDownloadTarget(mismatched, 'win', 'x64').fileName, 'desktop.exe')
+})
 
 describe('download page theme contract', () => {
   test('does not pass the React click event as the candidate list', () => {
@@ -34,8 +63,21 @@ describe('download page theme contract', () => {
     assert.match(styleSource, /\.dl-picker,\s*\.dl-empty\s*\{[^}]*grid-column: 2;[^}]*grid-row: 1 \/ span 2;/s)
     assert.match(styleSource, /@media \(max-width: 900px\)[\s\S]*?\.dl-picker,\s*\.dl-empty\s*\{\s*grid-column: 1;\s*grid-row: 2;/)
     assert.match(styleSource, /\.dl-content__intro\s*\{[^}]*grid-row: 3;/s)
-    assert.match(pageSource, /!en && manifest\?\.summary/)
+    assert.match(pageSource, /downloadSummary\(manifest, locale, releaseHighlights\)/)
     assert.match(pageSource, /className="dl-release-summary"/)
+  })
+
+  test('shows bilingual notes only for the matching installer, retaining older Chinese feed summaries', () => {
+    const highlights = { tag: 'v1.2.3', zh: '新版功能', en: 'New features' }
+    const current = { tag: 'v1.2.3', version: '1.2.3' }
+    const older = { tag: 'v1.2.2', version: '1.2.2', summary: '旧版摘要' }
+    assert.equal(downloadSummary(current, 'zh', highlights), '新版功能')
+    assert.equal(downloadSummary(current, 'en', highlights), 'New features')
+    assert.equal(downloadSummary(older, 'zh', highlights), '旧版摘要')
+    assert.equal(downloadSummary(older, 'en', highlights), '')
+    assert.equal(downloadSummary({ ...current, version: '1.2.1' }, 'en', highlights), '')
+    assert.equal(downloadSummary(null, 'zh', highlights), '')
+    assert.ok(GITHUB_RELEASES_URL.endsWith('/releases'))
   })
 
   test('tightens the first-screen spacing while retaining shared breakpoints and theme tokens', () => {
