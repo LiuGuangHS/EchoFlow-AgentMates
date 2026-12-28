@@ -17,6 +17,7 @@ import { getSystemContext, getUserContext } from '../../context.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { getDumpPromptsPath } from '../../services/api/dumpPrompts.js'
+import { toSDKRetryMessage } from '../../services/api/errors.js'
 import { cleanupAgentTracking } from '../../services/api/promptCacheBreakDetection.js'
 import {
   connectToServer,
@@ -988,6 +989,8 @@ export async function* runAgent({
           ))
       ) {
         emitAgentRunMessage(agentRunRoute, { kind: 'message', message })
+      } else if (agentRunRoute && message.type === 'system' && message.subtype === 'api_error') {
+        emitAgentRunMessage(agentRunRoute, { kind: 'message', message: toSDKRetryMessage(message) })
       }
       // Forward subagent API request starts to parent's metrics display
       // so TTFT/OTPS update during subagent execution.

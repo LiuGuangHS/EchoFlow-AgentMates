@@ -1,3 +1,4 @@
+import type Anthropic from '@anthropic-ai/sdk'
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -293,6 +294,76 @@ describe('runAgent live stream bridge', () => {
     expect(events.every(event => event.target_agent_scope_id === (
       'streamTargetAgentId' in routeOptions ? 'team-stream-scope' : undefined
     ))).toBe(true)
+  })
+
+  test('forwards child query retries in order with diagnostics scoped to each request', async () => {
+    const { APIConnectionError, APIError } = await import('@anthropic-ai/sdk')
+    const { withRetry } = await import('../../services/api/withRetry.js')
+    const { createSystemAPIErrorMessage, createSystemStreamingFallbackMessage } =
+      await import('../../utils/messages.js')
+    const queue = await import('../../utils/sdkEventQueue.js')
+    const retries = withRetry(
+      async () => ({} as Anthropic),
+      async () => {
+        throw new APIError(
+          503,
+          { error: { message: 'Unavailable password=fixture-secret' } },
+          '503 response',
+          new Headers({ 'request-id': 'req-child', 'retry-after': '2' }),
+        )
+      },
+      { model: 'claude-sonnet-4-6', thinkingConfig: { type: 'disabled' }, maxRetries: 3 },
+    )
+    queryMessages = []
+    for await (const notice of retries) {
+      queryMessages.push(notice)
+      break // Stop before the backoff timer.
+    }
+    const fallback = createSystemStreamingFallbackMessage('stream_retry')
+    const reset = new APIConnectionError({
+      message: 'Connection error.',
+      cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+    })
+    queryMessages.push(fallback, createSystemAPIErrorMessage(reset, 750, 2, 4))
+
+    const events: StdoutMessage[] = []
+    const removeSink = queue.setAgentRunMessageSink(event => events.push(event))
+    try {
+      const stream = await createRun({ spawningToolUseId: 'agent-tool' })
+      expect((await stream.next()).done).toBe(true)
+    } finally {
+      removeSink()
+    }
+
+    const frames = events.map(parseAgentFrame)
+    expect(frames.map(frame => frame.event_kind === 'message' ? frame.message : frame.event_kind)).toEqual([
+      {
+        type: 'system',
+        subtype: 'api_retry',
+        attempt: 1,
+        max_retries: 3,
+        retry_delay_ms: 2000,
+        error_status: 503,
+        error: 'server_error',
+        error_message: 'Unavailable password=[REDACTED]',
+        request_id: 'req-child',
+      },
+      fallback,
+      {
+        type: 'system',
+        subtype: 'api_retry',
+        attempt: 2,
+        max_retries: 4,
+        retry_delay_ms: 750,
+        error_status: null,
+        error: 'connection_error',
+        error_message: 'Connection error. · ECONNRESET: socket hang up',
+      },
+      'complete',
+    ])
+    expect(new Set(frames.map(frame => frame.stream_id)).size).toBe(1)
+    expect(frames.every(frame => frame.target_agent_id === 'physical-run-agent')).toBe(true)
+    expect(queue.drainSdkEvents()).toEqual([])
   })
 
   test('an owned run retains the assistant API error before the stream completes', async () => {

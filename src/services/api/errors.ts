@@ -1537,6 +1537,24 @@ export function categorizeRetryableAPIError(
   return 'unknown'
 }
 
+export function toSDKRetryMessage(message: {
+  error: APIError
+  retryAttempt: number
+  maxRetries: number
+  retryInMs: number
+}) {
+  return {
+    type: 'system' as const,
+    subtype: 'api_retry' as const,
+    attempt: message.retryAttempt,
+    max_retries: message.maxRetries,
+    retry_delay_ms: message.retryInMs,
+    error_status: message.error.status ?? null,
+    error: categorizeRetryableAPIError(message.error),
+    ...getRetryableAPIErrorDiagnostics(message.error),
+  }
+}
+
 export function getErrorMessageIfRefusal(
   stopReason: BetaStopReason | null,
   model: string,

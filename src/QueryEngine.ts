@@ -57,7 +57,7 @@ import { hasAutoMemPathOverride } from './memdir/paths.js'
 
 import { query } from './query.js'
 
-import { categorizeRetryableAPIError, getRetryableAPIErrorDiagnostics } from './services/api/errors.js'
+import { toSDKRetryMessage } from './services/api/errors.js'
 
 import type { MCPServerConnection } from './services/mcp/types.js'
 
@@ -1279,14 +1279,7 @@ export class QueryEngine {
           }
           if (message.subtype === 'api_error') {
             yield {
-              type: 'system',
-              subtype: 'api_retry' as const,
-              attempt: message.retryAttempt,
-              max_retries: message.maxRetries,
-              retry_delay_ms: message.retryInMs,
-              error_status: message.error.status ?? null,
-              error: categorizeRetryableAPIError(message.error),
-              ...getRetryableAPIErrorDiagnostics(message.error),
+              ...toSDKRetryMessage(message),
               session_id: getSessionId(),
               uuid: message.uuid,
             }
