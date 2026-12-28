@@ -155,7 +155,7 @@ export type LiveContext = {
   artifactDir: string
   target: ResolvedLiveTarget
   stepTimeoutMs: number
-  createSession(): Promise<string>
+  createSession(workDir?: string): Promise<string>
   openSocket(sessionId: string): Promise<SessionSocket>
   pinRuntime(socket: SessionSocket): void
 }
@@ -478,11 +478,11 @@ export async function executeAgentFlowAgainstProvider(
       artifactDir,
       target,
       stepTimeoutMs: options.stepTimeoutMs,
-      async createSession() {
+      async createSession(workDir = workRoot) {
         const response = await fetch(`${baseUrl}/api/sessions`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workDir: workRoot }),
+          body: JSON.stringify({ workDir }),
         })
         if (!response.ok) throw new Error(`session create failed: ${response.status}`)
         const body = await response.json() as { id?: string; sessionId?: string }

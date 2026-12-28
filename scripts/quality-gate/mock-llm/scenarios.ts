@@ -515,7 +515,10 @@ export function createMockOnlyRunners(
       }
     },
     async 'mock-mcp-late-reconnect'(ctx) {
-      const cwd = realpathSync(ctx.workRoot)
+      // Reconnect reaches every active CLI in the project, including earlier
+      // scenarios whose sockets closed. Pin both test CLIs to a fresh project.
+      const cwd = join(realpathSync(ctx.workRoot), 'late-mcp')
+      mkdirSync(join(cwd, '.git'), { recursive: true })
       let ready = false
       let calls = 0
       let unavailableAttempts = 0
@@ -549,7 +552,7 @@ export function createMockOnlyRunners(
       try {
         // Keep a CLI whose cached config predates this MCP alongside the CLI
         // that starts with the configured but unavailable service.
-        oldSocket = await ctx.openSocket(await ctx.createSession())
+        oldSocket = await ctx.openSocket(await ctx.createSession(cwd))
         ctx.pinRuntime(oldSocket)
         oldSocket.send({ type: 'user_message', content: 'Reply with one short sentence.' })
         await oldSocket.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, 'turn before adding MCP config')
@@ -558,7 +561,11 @@ export function createMockOnlyRunners(
           body: JSON.stringify({ cwd, name, scope: 'local', config: { type: 'http', url: `http://127.0.0.1:${mcp.port}/mcp` } }),
         })
         if (!created.ok) throw new Error(`creating the fixture MCP config failed: ${created.status}`)
-        const sessionId = await ctx.createSession()
+        const { server } = await created.json() as { server?: { scope: string; projectPath?: string } }
+        if (server?.scope !== 'local' || !server.projectPath || realpathSync(server.projectPath) !== cwd) {
+          throw new Error('The local MCP must belong to the isolated fixture project')
+        }
+        const sessionId = await ctx.createSession(cwd)
         socket = await ctx.openSocket(sessionId)
         ctx.pinRuntime(socket)
         socket.send({ type: 'user_message', content: 'Reply with one short sentence.' })
