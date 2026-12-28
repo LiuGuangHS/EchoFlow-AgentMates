@@ -14,11 +14,15 @@ const origin = 'https://standalone.example.test'
 const direct = [join(import.meta.dir, 'standalone.ts')]
 const cli = [join(import.meta.dir, '../../bin/agentmates'), 'standalone']
 
-function temporaryPort() {
-  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() })
-  const port = String(server.port)
-  void server.stop(true)
-  return port
+async function reserveStandalonePorts() {
+  const listen = () => Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() })
+  const main = listen()
+  try {
+    // Hold both sockets at once so the OS cannot reuse the main port for the gateway.
+    return { port: String(main.port), occupied: listen() }
+  } finally {
+    await main.stop(true)
+  }
 }
 
 test('standalone CLI and direct entry share the authenticated gateway and device lifecycle', async () => {
@@ -33,8 +37,8 @@ test('standalone CLI and direct entry share the authenticated gateway and device
   const directory = join(sandbox.home, 'standalone')
   const data = ['--data-dir', directory]
   const state = join(getEchoFlowInternalDir(directory), 'standalone.run')
-  const port = temporaryPort()
-  const gateway = temporaryPort()
+  const { port, occupied } = await reserveStandalonePorts()
+  const gateway = String(occupied.port)
   const start = ['start', '--im', '--public-url', origin, '--port', port, '--gateway-port', gateway]
   const base = 'http://127.0.0.1:' + gateway
   const options = {
@@ -100,9 +104,9 @@ test('standalone CLI and direct entry share the authenticated gateway and device
   })).json()
   let service: ReturnType<typeof launch> | undefined
   try {
-    const occupied = Bun.serve({ hostname: '127.0.0.1', port: Number(gateway), fetch: () => new Response() })
     try {
-      expect(await invoke(start, 1)).toContain('gateway port')
+      expect(port).not.toBe(gateway)
+      expect(await invoke(start, 1)).toContain('Check gateway port and device store.')
     } finally {
       await occupied.stop(true)
     }
