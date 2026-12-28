@@ -49,7 +49,7 @@ import {
   initTaskOutputAsSymlink,
 } from '../utils/task/diskOutput.js'
 import { registerTask, updateTaskState } from '../utils/task/framework.js'
-import type { LocalAgentTaskState } from './LocalAgentTask/LocalAgentTask.js'
+import { killAsyncAgent, type LocalAgentTaskState } from './LocalAgentTask/LocalAgentTask.js'
 
 // Main session tasks use LocalAgentTaskState with agentType='main-session'
 export type LocalMainSessionTaskState = LocalAgentTaskState & {
@@ -353,6 +353,7 @@ export function startBackgroundSession({
     description,
     setAppState,
     agentDefinition,
+    queryParams.toolUseContext.abortController,
   )
 
   // Persist the pre-backgrounding conversation to the task's isolated
@@ -374,6 +375,7 @@ export function startBackgroundSession({
   }
 
   void runWithAgentContext(agentContext, async () => {
+    let completed = false
     try {
       const bgMessages: Message[] = [...messages]
       const recentActivities: ToolActivity[] = []
@@ -381,29 +383,13 @@ export function startBackgroundSession({
       let tokenCount = 0
       let lastRecordedUuid: UUID | null = messages.at(-1)?.uuid ?? null
 
-      const stopIfAborted = () => {
-        if (!abortSignal.aborted) return false
-        // chat:killAgents path already marked notified + emitted; stopTask path did not.
-        let alreadyNotified = false
-        updateTaskState(taskId, setAppState, task => {
-          alreadyNotified = task.notified === true
-          return alreadyNotified ? task : { ...task, notified: true }
-        })
-        if (!alreadyNotified) {
-          emitTaskTerminatedSdk(taskId, 'stopped', {
-            summary: description,
-          })
-        }
-        return true
-      }
-
       const { query } = await import('../query.js')
-      if (stopIfAborted()) return
+      if (abortSignal.aborted) return
       for await (const event of query({
         messages: bgMessages,
         ...queryParams,
       })) {
-        if (stopIfAborted()) return
+        if (abortSignal.aborted) return
 
         if (
           event.type !== 'user' &&
@@ -473,10 +459,24 @@ export function startBackgroundSession({
         })
       }
 
-      completeMainSessionTask(taskId, true, setAppState)
+      completed = true
     } catch (error) {
-      logError(error)
-      completeMainSessionTask(taskId, false, setAppState)
+      if (!abortSignal.aborted) logError(error)
+    } finally {
+      if (abortSignal.aborted) {
+        // Cancellation can end the iterator without another frame or reject its pending read.
+        killAsyncAgent(taskId, setAppState)
+        let shouldNotify = false
+        updateTaskState(taskId, setAppState, task => {
+          // The bulk stop path already sent its own SDK notification.
+          if (task.notified) return task
+          shouldNotify = true
+          return { ...task, notified: true }
+        })
+        if (shouldNotify) emitTaskTerminatedSdk(taskId, 'stopped', { summary: description })
+      } else {
+        completeMainSessionTask(taskId, completed, setAppState)
+      }
     }
   })
 
