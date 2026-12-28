@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import { consumeSessionMessage, createSessionMessageInbox, sessionMessageInputSchema } from './sessionMessageInbox.js'
 import { getPendingScheduledTask } from './sessionMessageInbox.js'
 import type { QueuedCommand } from '../types/textInputTypes.js'
@@ -26,7 +26,10 @@ describe('session message inbox', () => {
   test('queues safely, deduplicates and acknowledges only at consumption', () => {
     const queue: QueuedCommand[] = []
     const receipts: unknown[] = []
-    const inbox = createSessionMessageInbox(cmd => queue.push(cmd), value => receipts.push(value))
+    const inbox = createSessionMessageInbox(cmd => queue.push(cmd), value => {
+      expectTypeOf(value.status).toEqualTypeOf<'consumed'>()
+      receipts.push(value)
+    })
     try {
       expect(inbox.accept(message)).toEqual({ message_id: message.message_id, status: 'queued', duplicate: false })
       expect(inbox.accept(message).duplicate).toBe(true)
@@ -35,7 +38,7 @@ describe('session message inbox', () => {
       expect(receipts).toHaveLength(0)
       consumeSessionMessage(queue[0]!.uuid!)
       consumeSessionMessage(queue[0]!.uuid!)
-      expect(receipts).toHaveLength(1)
+      expect(receipts).toEqual([{ message_id: message.message_id, status: 'consumed', duplicate: false }])
       expect(inbox.accept(message)).toMatchObject({ status: 'consumed', duplicate: true })
       expect(() => inbox.accept({ ...message, text: 'changed' })).toThrow('different content')
     } finally { inbox.dispose() }

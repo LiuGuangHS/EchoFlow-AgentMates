@@ -117,6 +117,7 @@ export function packageElectronDirectory({
     './node_modules/electron-builder/out/cli/cli.js',
     '--dir', '--publish', 'never',
     `--${platform === 'darwin' ? 'mac' : platform === 'win32' ? 'win' : 'linux'}`, `--${arch}`,
+    '--config.beforePack=./scripts/directory-harness.mjs',
     `--config.electronDist=${electronDist}`, `--config.electronVersion=${version}`,
     // Smoke packages use only local signing; release entrypoints keep their signing policy.
     ...(platform === 'darwin' ? ['--config.mac.identity=-', '--config.mac.notarize=false', '--config.mac.timestamp=none'] : []),

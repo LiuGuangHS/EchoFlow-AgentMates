@@ -111,6 +111,26 @@ describe('automatic AskUserQuestion answers', () => {
     expect(sent).toHaveLength(1)
   })
 
+  it('closes a worker question on its lead without forwarding automatic answers', async () => {
+    await fs.writeFile(path.join(configDir, 'settings.json'), JSON.stringify({
+      autoQuestion: { enabled: true, timeoutMinutes: 5 },
+    }))
+    const { service, session, request, sent } = createPendingService()
+    Object.assign(session, { teamWorker: { parentSessionId: 'lead-1', teamName: 'fixture', name: 'asker' } })
+    const leadOutput: unknown[] = []
+    ;(service as any).sessions.set('lead-1', {
+      pendingPermissionRequests: new Map(),
+      outputCallbacks: [(message: unknown) => leadOutput.push(message)],
+    })
+    await (service as any).autoAnswerQuestion('session-1', session, 'req-1', request)
+    expect(sent[0].response.response.updatedInput.metadata.autoAnswered).toBe(true)
+    expect(leadOutput).toEqual([{
+      type: 'control_response',
+      response: { request_id: 'req-1', response: { behavior: 'allow' } },
+    }])
+    expect(service.getPendingPermissionRequests('lead-1')).toEqual([])
+  })
+
   it('publishes the real deadline and retains it for reconnect, then clears it on user activity', async () => {
     await fs.writeFile(path.join(configDir, 'settings.json'), JSON.stringify({ autoQuestion: { enabled: true, timeoutMinutes: 5 } }))
     const { service, session, request, callbacks } = createPendingService()

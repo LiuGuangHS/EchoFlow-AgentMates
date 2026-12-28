@@ -1,12 +1,24 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { getIsInteractive, setIsInteractive } from '../bootstrap/state.js'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, test } from 'bun:test'
+import { getIsInteractive, getSessionId, setIsInteractive } from '../bootstrap/state.js'
+import { StdinMessageSchema, StdoutMessageSchema } from '../entrypoints/sdk/controlSchemas.js'
+import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
-import { emitAgentRunMessage, setAgentRunMessageSink } from '../utils/sdkEventQueue.js'
+import { emitAgentToolActivitiesForMessage } from '../tools/AgentTool/agentToolUtils.js'
+import { createAssistantMessage, createUserMessage } from '../utils/messages.js'
+import {
+  type AgentRunMessageEvent,
+  type AgentToolActivity,
+  drainSdkEvents,
+  emitAgentRunMessage,
+  setAgentRunMessageSink,
+} from '../utils/sdkEventQueue.js'
 import { Stream } from '../utils/stream.js'
+import { ndjsonSafeStringify } from './ndjsonSafeStringify.js'
 import {
   __runHeadlessStreamingForTests,
   bindAgentRunMessageSink,
+  bindBackgroundTaskNotifications,
 } from './print.js'
 import { RemoteIO } from './remoteIO.js'
 import { StructuredIO } from './structuredIO.js'
@@ -20,10 +32,12 @@ describe('headless Agent stream outbound binding', () => {
     wasInteractive = getIsInteractive()
     setIsInteractive(false)
     setAgentRunMessageSink(undefined)
+    drainSdkEvents()
   })
 
   afterEach(() => {
     setAgentRunMessageSink(undefined)
+    drainSdkEvents()
     setIsInteractive(wasInteractive)
   })
 
@@ -60,6 +74,96 @@ describe('headless Agent stream outbound binding', () => {
       event_kind: 'message',
     })
     removeRemote()
+  })
+
+  test('flushes owned child tool calls and errors before the task notification', async () => {
+    const io = new StructuredIO(emptyInput())
+    const input = { file_path: 'main.ts', options: { lines: [1, 2] } }
+    const content = [{ type: 'text' as const, text: 'missing file' }]
+    const call = createAssistantMessage({
+      content: [{ type: 'tool_use', name: 'Read', id: 'child', input }],
+    })
+    const result = createUserMessage({
+      content: [{ type: 'tool_result', tool_use_id: 'child', is_error: true, content }],
+    })
+    const binding = bindBackgroundTaskNotifications(io)
+    try {
+      emitAgentToolActivitiesForMessage(call, 'task', 'parent', 'owner')
+      emitAgentToolActivitiesForMessage(result, 'task', 'parent', 'owner')
+      binding.publish({
+        mode: 'task-notification',
+        value: '<task-notification><task-id>task</task-id><status>failed</status><summary>Failed</summary></task-notification>',
+      })
+    } finally {
+      binding.unsubscribe()
+      io.outbound.done()
+    }
+
+    const frames: StdoutMessage[] = []
+    for await (const frame of io.outbound) {
+      const wire = JSON.parse(ndjsonSafeStringify(frame))
+      const parsed = StdoutMessageSchema().parse(wire)
+      expect(parsed).toEqual(wire)
+      frames.push(parsed)
+    }
+    const parent = {
+      type: 'system', subtype: 'agent_tool_activity', task_id: 'task',
+      tool_use_id: 'parent', owner_agent_id: 'owner',
+      session_id: getSessionId(), uuid: expect.any(String),
+    }
+    expect(frames).toMatchObject([
+      { ...parent, activity: { kind: 'tool_use', tool_name: 'Read', tool_use_id: 'child', input } },
+      { ...parent, activity: { kind: 'tool_result', tool_use_id: 'child', is_error: true, content } },
+      { subtype: 'task_notification', task_id: 'task', status: 'failed' },
+    ])
+    expect(drainSdkEvents()).toEqual([])
+  })
+
+  test('requires directed agent routes, matching payloads and tool identities on stdout only', () => {
+    expectTypeOf<Extract<AgentRunMessageEvent, { event_kind: 'message' }>>()
+      .toExtend<{ message: unknown }>()
+    expectTypeOf<Extract<AgentRunMessageEvent, { event_kind: 'error' }>>()
+      .toExtend<{ error: string }>()
+    expectTypeOf<Extract<AgentToolActivity, { kind: 'tool_use' }>>()
+      .toExtend<{ input: unknown }>()
+    expectTypeOf<Extract<AgentToolActivity, { kind: 'tool_result' }>>()
+      .toExtend<{ content: unknown }>()
+
+    const envelope = { type: 'system', session_id: 'session', uuid: crypto.randomUUID() } as const
+    const run = {
+      ...envelope, subtype: 'agent_run_message', run_agent_id: 'run',
+      stream_id: 'stream', target_agent_id: 'worker', event_kind: 'complete',
+    } as const satisfies StdoutMessage
+    const activity = { kind: 'tool_use', tool_name: 'Read', tool_use_id: 'child', input: {} } as const
+    const tool = {
+      ...envelope, subtype: 'agent_tool_activity', task_id: 'task', tool_use_id: 'parent', activity,
+    } as const satisfies StdoutMessage
+    const schema = StdoutMessageSchema()
+    for (const frame of [run, tool]) {
+      expect(schema.parse(frame)).toEqual(frame)
+      expect(StdinMessageSchema().safeParse(frame).success).toBe(false)
+    }
+    for (const invalid of [
+      { ...run, run_agent_id: '' },
+      { ...run, stream_id: ' ' },
+      { ...run, target_agent_id: undefined },
+      { ...run, event_kind: 'message' },
+      { ...run, event_kind: 'message', message: { type: 'stream_event' } },
+      { ...run, event_kind: 'message', message: { type: 'assistant', message: {} } },
+      { ...run, event_kind: 'message', message: { type: 'system', subtype: 'init' } },
+      { ...run, event_kind: 'message', message: { type: 'attachment' } },
+      { ...run, event_kind: 'error' },
+      { ...run, error: 'contradictory terminal' },
+      { ...tool, task_id: '' },
+      { ...tool, tool_use_id: undefined },
+      { ...tool, activity: undefined },
+      { ...tool, activity: { ...activity, tool_use_id: '' } },
+      { ...tool, activity: { ...activity, input: undefined } },
+      { ...tool, activity: { kind: 'tool_result', tool_use_id: 'child', is_error: false } },
+      { ...tool, activity: { kind: 'tool_result', tool_use_id: 'child', content: 'bad' } },
+    ]) {
+      expect(schema.safeParse(invalid).success).toBe(false)
+    }
   })
 
   test('binds the real headless RemoteIO stream to the same outbound FIFO', async () => {

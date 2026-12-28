@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { createDshHostDriver, type HostClientLike, type HostRemoteResult } from '../dshHostDriver.js'
+import { createDshHostDriver, type HostClientLike, type HostRemoteResult, type HostSessionBinding } from '../dshHostDriver.js'
 import type { RuntimeEvent } from '../contract.js'
 import { projectHostRecord, type HostRecord } from '../hostProjection.js'
 
@@ -112,8 +112,104 @@ describe('dsh Host runtime driver', () => {
       connection.openSession({ sessionId: 'same', cwd: '/tmp' }),
     ])
     expect(first.nativeSessionId).toBe(second.nativeSessionId)
+    const inFlight = first.send({ text: 'hello', messageUuid: 'message' })[Symbol.asyncIterator]()
+    await inFlight.next()
+    for (const messageUuid of ['message', 'different']) {
+      const other = second.send({ text: 'hello', messageUuid })[Symbol.asyncIterator]()
+      await expect(other.next()).rejects.toMatchObject({ name: 'RuntimeBusyError' })
+    }
+    expect((await second.interrupt()).status).toBe('not-running')
+    await inFlight.return?.()
     await first.updateQueue('item-1', { kind: 'edit', text: 'changed' })
     expect(host.calls[0]).toContain('queue:item-1')
+  })
+
+  test('concurrent views keep their shared reference until the last close', async () => {
+    const host = createHost()
+    const connection = await createDshHostDriver({ connectHost: async () => host.client })
+      .start({ installation: {} as never, runId: 'views', cwd: '/tmp' })
+    try {
+      const input = { sessionId: 'product', cwd: '/tmp' }
+      const [first, second] = await Promise.all([connection.openSession(input), connection.openSession(input)])
+      await first.close()
+      expect(host.client.sessions.list.getSnapshot().items).toHaveLength(1)
+      await expect(first.updateQueue('item', { kind: 'remove' })).rejects.toThrow('closed')
+      expect(() => first.onEngineTurn(() => {})).toThrow('closed')
+      const events = await Array.fromAsync(second.send({ text: 'from surviving view' }))
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'turn.completed', reason: 'end_turn' }))
+      await second.close()
+      expect(host.client.sessions.list.getSnapshot().items).toHaveLength(0)
+    } finally {
+      await connection.close()
+    }
+  })
+
+  test('an opening view cannot inherit a different workspace or native identity', async () => {
+    const host = createHost()
+    const connection = await createDshHostDriver({ connectHost: async () => host.client })
+      .start({ installation: {} as never, runId: 'mismatch', cwd: '/tmp' })
+    try {
+      const input = { sessionId: 'product', cwd: '/tmp' }
+      const opening = connection.openSession(input)
+      const otherDir = connection.openSession({ ...input, cwd: '/elsewhere' })
+      const resume = connection.resumeSession({ ...input, nativeSessionId: 'other' })
+      const [owner, wrongDir, wrongResume] = await Promise.allSettled([opening, otherDir, resume])
+      expect(owner.status).toBe('fulfilled')
+      expect(wrongDir.status).toBe('rejected')
+      expect(wrongResume.status).toBe('rejected')
+      expect(host.client.sessions.list.getSnapshot().items).toHaveLength(1)
+    } finally {
+      await connection.close()
+    }
+  })
+
+  test('a connection closed during creation never retains the late native session', async () => {
+    const host = createHost()
+    const created = deferred<string>()
+    host.client.sessions.create = () => created.promise
+    let attempts = 0
+    const retain = host.client.sessions.retain
+    host.client.sessions.retain = (...args) => {
+      attempts++
+      return retain(...args)
+    }
+    const connection = await createDshHostDriver({ connectHost: async () => host.client })
+      .start({ installation: {} as never, runId: 'late-create', cwd: '/tmp' })
+    const opening = connection.openSession({ sessionId: 'product', cwd: '/tmp' })
+    await connection.close()
+    created.resolve('late')
+    await expect(opening).rejects.toThrow('closed')
+    expect(attempts).toBe(0)
+  })
+
+  test('closing during the initial snapshot releases exactly once and rejects both waiters', async () => {
+    const host = createHost()
+    const retained = deferred<void>()
+    const ready = deferred<HostSessionBinding>()
+    const retain = host.client.sessions.retain
+    let releases = 0
+    host.client.sessions.retain = (...args) => {
+      const ref = retain(...args)
+      retained.resolve()
+      return {
+        ...ref,
+        ready: ready.promise,
+        release() {
+          releases++
+          ref.release()
+          ready.resolve(ref.binding)
+        },
+      }
+    }
+    const connection = await createDshHostDriver({ connectHost: async () => host.client })
+      .start({ installation: {} as never, runId: 'late-snapshot', cwd: '/tmp' })
+    const input = { sessionId: 'product', cwd: '/tmp' }
+    const outcomes = Promise.allSettled([connection.openSession(input), connection.openSession(input)])
+    await retained.promise
+    await connection.close()
+    expect(releases).toBe(1)
+    expect((await outcomes).map(result => result.status)).toEqual(['rejected', 'rejected'])
+    expect(host.client.sessions.list.getSnapshot().items).toEqual([])
   })
 
   test('resume retains the native session while events keep the product session id', async () => {
@@ -146,6 +242,8 @@ describe('dsh Host runtime driver', () => {
     const host = createHost()
     const driver = createDshHostDriver({ connectHost: async () => host.client })
     const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    await expect(connection.resumeSession({ sessionId: 'missing', nativeSessionId: '', cwd: '/tmp' })).rejects.toThrow('native session ID')
+    expect(host.client.sessions.list.getSnapshot().items).toHaveLength(0)
     await expect(connection.resumeSession({ sessionId: 'missing', nativeSessionId: 'missing', cwd: '/tmp' })).rejects.toMatchObject({ openError: 'session/not-found' })
   })
 
@@ -196,6 +294,30 @@ describe('dsh Host runtime driver', () => {
     const retry: RuntimeEvent[] = []
     for await (const event of session.send({ text: 'retry' })) retry.push(event)
     expect(retry.some(event => event.kind === 'turn.completed' && event.reason === 'end_turn')).toBe(true)
+  })
+
+  test.each(['interrupt', 'close'] as const)('%s after running prevents a late prompt', async operation => {
+    const host = createHost()
+    const driver = createDshHostDriver({ connectHost: async () => host.client })
+    const connection = await driver.start({ installation: {} as never, runId: 'before-prompt', cwd: '/tmp' })
+    try {
+      const session = await connection.openSession({ sessionId: 'product', cwd: '/tmp' })
+      const turn = session.send({ text: 'stop' })[Symbol.asyncIterator]()
+      expect((await turn.next()).value).toMatchObject({ kind: 'session.state', state: 'running' })
+      await session[operation]()
+      expect((await turn.next()).value).toMatchObject({
+        kind: 'turn.completed', reason: operation === 'interrupt' ? 'cancelled' : 'error',
+      })
+      expect(host.calls).not.toContain('prompt')
+      expect(host.calls).not.toContain('cancel')
+      await turn.return?.()
+      if (operation === 'close') {
+        const late = session.send({ text: 'late' })[Symbol.asyncIterator]()
+        await expect(late.next()).rejects.toThrow('closed')
+      }
+    } finally {
+      await connection.close()
+    }
   })
 
   test('interrupt completes a pending turn as cancelled', async () => {
@@ -339,6 +461,26 @@ describe('dsh Host runtime driver', () => {
     await iterator.return?.()
     expect(first.value).toMatchObject({ kind: 'assistant.delta', text: 'once' })
     expect((await iterator.next()).done).toBe(true)
+  })
+
+  test('closing a view after turn/end cannot replace or duplicate its terminal event', async () => {
+    const host = createHost()
+    const driver = createDshHostDriver({ connectHost: async () => host.client })
+    const connection = await driver.start({ installation: {} as never, runId: 'terminal', cwd: '/tmp' })
+    try {
+      const view = await connection.openSession({ sessionId: 'product', cwd: '/tmp' })
+      const events: RuntimeEvent[] = []
+      for await (const event of view.send({ text: 'hello' })) {
+        events.push(event)
+        if (event.kind === 'turn.completed') await view.close()
+      }
+      expect(events.filter(event => event.kind === 'turn.completed')).toEqual([
+        expect.objectContaining({ reason: 'end_turn' }),
+      ])
+      expect(events.at(-1)).toMatchObject({ kind: 'session.state', state: 'idle' })
+    } finally {
+      await connection.close()
+    }
   })
 
   test('early iterator return releases the active turn', async () => {

@@ -1,18 +1,17 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import * as debug from '../../utils/debug.js'
 import {
   parseSSEFrames,
   SSE_MAX_FRAME_BYTES,
   SSETransport,
 } from './SSETransport.js'
 
-const originalFetch = globalThis.fetch
 const globals = globalThis as typeof globalThis & {
   MACRO?: { VERSION: string }
 }
 const originalMacro = globals.MACRO
 
 afterEach(() => {
-  globalThis.fetch = originalFetch
   if (originalMacro === undefined) delete globals.MACRO
   else globals.MACRO = originalMacro
 })
@@ -42,10 +41,10 @@ describe('parseSSEFrames size limits', () => {
 
 describe('SSETransport oversized frames', () => {
   it('closes permanently instead of reconnecting after a frame exceeds the limit', async () => {
-    globalThis.fetch = (async () => new Response(
+    const request = spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
       `data: ${'x'.repeat(SSE_MAX_FRAME_BYTES + 1)}`,
       { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
-    )) as typeof fetch
+    ))
     globals.MACRO = { VERSION: 'test' }
 
     const transport = new SSETransport(
@@ -67,6 +66,30 @@ describe('SSETransport oversized frames', () => {
       expect(closeCalls).toBe(1)
     } finally {
       transport.close()
+      request.mockRestore()
     }
   })
+})
+
+it('sends signed SSE URLs intact while keeping them out of connection and error logs', async () => {
+  const logs = spyOn(debug, 'logForDebugging').mockImplementation(() => {})
+  const url = new URL('https://example.test/worker/events/stream?ticket=fixture-ticket')
+  globals.MACRO = { VERSION: 'test' }
+  const request = spyOn(globalThis, 'fetch').mockRejectedValue(
+    Object.assign(new Error('failed at ' + url.href), { code: 'ECONNREFUSED' }),
+  )
+  const transport = new SSETransport(url, {}, 'fixture', undefined, undefined, () => ({}))
+  try {
+    await transport.connect()
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request.mock.calls[0]?.[0]).toBe(url.href)
+    const messages = logs.mock.calls.map(([message]) => message).join('\n')
+    expect(messages).toContain('SSETransport: Opening')
+    expect(messages).not.toContain('fixture-ticket')
+    expect(messages).toContain('ECONNREFUSED')
+  } finally {
+    transport.close()
+    request.mockRestore()
+    logs.mockRestore()
+  }
 })

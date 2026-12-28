@@ -7027,6 +7027,12 @@ describe('resumable streams over the real session handler', () => {
         expect(phone.state.permissions).toEqual([])
         expect(frames(desktop).at(-1)).toMatchObject({ type: 'permission_resolved', requestId, allowed: true })
       }
+
+      // A resolved phone card can hide a stale request until the next sync.
+      sockets.message(peer, JSON.stringify({ type: 'sync_state' }))
+      const snapshot = frames(peer).find(frame => frame.type === 'permission_requests_snapshot')
+      expect(snapshot?.toolRequestIds).toEqual(uncertain ? [requestId] : [])
+      deliver()
     } finally {
       // ApprovalHandoff keeps unresolved requests across page disposal.
       try {

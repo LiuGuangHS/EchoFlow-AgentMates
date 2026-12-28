@@ -7,6 +7,7 @@ import type {
   ToolUseBlock,
 } from '@anthropic-ai/sdk/resources/index.mjs'
 import type { CanUseToolFn } from './hooks/useCanUseTool.js'
+import type { Options as ModelOptions } from './services/api/claude.js'
 import { FallbackTriggeredError } from './services/api/withRetry.js'
 import {
   AUTOCOMPACT_THRASHING_MESSAGE,
@@ -203,6 +204,7 @@ export type QueryParams = {
   canUseTool: CanUseToolFn
   toolUseContext: ToolUseContext
   fallbackModel?: string
+  onNonStreamingFallbackUsage?: ModelOptions['onNonStreamingFallbackUsage']
   querySource: QuerySource
   maxOutputTokensOverride?: number
   maxTurns?: number
@@ -741,6 +743,7 @@ async function* queryLoop(
               onStreamingFallback: () => {
                 streamingFallbackOccured = true
               },
+              onNonStreamingFallbackUsage: params.onNonStreamingFallbackUsage,
               querySource,
               agents: toolUseContext.options.agentDefinitions.activeAgents,
               allowedAgentTypes:

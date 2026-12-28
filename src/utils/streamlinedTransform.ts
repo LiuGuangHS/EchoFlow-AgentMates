@@ -8,8 +8,9 @@
  * - Strips tool list and model info from init messages
  */
 
-import type { SDKAssistantMessage } from 'src/entrypoints/agentSdkTypes.js'
-import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
+import { z } from 'zod/v4'
+import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
+import { lazySchema } from './lazySchema.js'
 import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
@@ -103,25 +104,14 @@ function getToolSummaryText(counts: ToolCounts): string | undefined {
   return capitalize(parts.join(', '))
 }
 
-/**
- * Count tool uses in an assistant message and add to existing counts.
- */
-function accumulateToolUses(
-  message: SDKAssistantMessage,
-  counts: ToolCounts,
-): void {
-  const content = message.message.content
-  if (!Array.isArray(content)) {
-    return
-  }
-
-  for (const block of content) {
-    if (block.type === 'tool_use' && 'name' in block) {
-      const category = categorizeToolName(block.name as string)
-      counts[category]++
-    }
-  }
-}
+// The provider owns the remaining block types. Skip each unknown block
+// independently so future extensions cannot hide adjacent text or tools.
+const assistantContent = lazySchema(() => z.object({
+  content: z.array(z.discriminatedUnion('type', [
+    z.object({ type: z.literal('text'), text: z.string() }),
+    z.object({ type: z.literal('tool_use'), name: z.string() }),
+  ]).nullable().catch(null)),
+}))
 
 /**
  * Create a stateful transformer that accumulates tool counts between text messages.
@@ -137,13 +127,13 @@ export function createStreamlinedTransformer(): (
   ): StdoutMessage | null {
     switch (message.type) {
       case 'assistant': {
-        const content = message.message.content
-        const text = Array.isArray(content)
-          ? extractTextContent(content, '\n').trim()
-          : ''
-
-        // Accumulate tool counts from this message
-        accumulateToolUses(message, cumulativeCounts)
+        const parsed = assistantContent().safeParse(message.message)
+        if (!parsed.success) return null
+        const content = parsed.data.content.filter(block => block !== null)
+        const text = extractTextContent(content, '\n').trim()
+        for (const block of content) {
+          if (block.type === 'tool_use') cumulativeCounts[categorizeToolName(block.name)]++
+        }
 
         if (text.length > 0) {
           // Text message: emit text only, reset counts

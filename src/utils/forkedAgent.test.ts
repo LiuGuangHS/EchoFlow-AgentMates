@@ -1,9 +1,15 @@
-import { describe, expect, test } from 'bun:test'
+import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import { describe, expect, spyOn, test } from 'bun:test'
 import type { PromptCommand } from '../commands.js'
 import type { ToolUseContext } from '../Tool.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import { createFileStateCacheWithSizeLimit } from './fileStateCache.js'
-import { createSubagentContext, prepareForkedCommandContext } from './forkedAgent.js'
+import {
+  createSubagentContext,
+  prepareForkedCommandContext,
+  runForkedAgent,
+} from './forkedAgent.js'
+import { asSystemPrompt } from './systemPromptType.js'
 
 const makeAgent = (agentType: string): AgentDefinition => ({
   agentType,
@@ -76,5 +82,128 @@ describe('prepareForkedCommandContext', () => {
         },
       ),
     ).rejects.toThrow('Agent not available: debugger')
+  })
+})
+
+describe('runForkedAgent usage', () => {
+  const request = { type: 'stream_request_start' }
+  const stop = { type: 'stream_event', event: { type: 'message_stop' } }
+  const start = (usage: Partial<BetaUsage>) => ({
+    type: 'stream_event',
+    event: { type: 'message_start', message: { id: 'reused', usage } },
+  })
+  const delta = (usage: Partial<BetaUsage>) => ({
+    type: 'stream_event',
+    event: { type: 'message_delta', delta: {}, usage },
+  })
+  const reply = (usage: Partial<BetaUsage>) => ({
+    type: 'assistant',
+    message: { id: 'reused', model: 'fixture', usage },
+  })
+
+  async function replay(...frames: unknown[]) {
+    const query = spyOn(await import('../query.js'), 'query').mockImplementation(
+      async function* () {
+        yield* frames
+        return { reason: 'completed' } as const
+      },
+    )
+    try {
+      return await runForkedAgent({
+        promptMessages: [],
+        skipTranscript: true,
+        forkLabel: 'usage-fixture',
+        querySource: 'insights',
+        canUseTool: async () => {
+          throw new Error('Unexpected tool call')
+        },
+        cacheSafeParams: {
+          systemPrompt: asSystemPrompt([]),
+          userContext: {},
+          systemContext: {},
+          forkContextMessages: [],
+          toolUseContext: {
+            ...makeContext([]),
+            abortController: new AbortController(),
+            readFileState: createFileStateCacheWithSizeLimit(1),
+          },
+        },
+      })
+    } finally {
+      query.mockRestore()
+    }
+  }
+
+  test('merges cumulative deltas with initial cache and tool usage exactly once', async () => {
+    const initial = {
+      input_tokens: 7,
+      output_tokens: 0,
+      cache_read_input_tokens: 11,
+      cache_creation_input_tokens: 8,
+      cache_creation: { ephemeral_1h_input_tokens: 3, ephemeral_5m_input_tokens: 5 },
+      server_tool_use: { web_search_requests: 2, web_fetch_requests: 1 },
+    }
+    const tail = { output_tokens: 9, output_tokens_details: { thinking_tokens: 4 } }
+    const early = reply(initial)
+    const late = reply({ ...initial, ...tail })
+    const { totalUsage, messages } = await replay(
+      request, start(initial), early, delta({ output_tokens: 2 }),
+      delta(tail), delta(tail), stop, stop, late,
+    )
+    expect(totalUsage).toMatchObject({ ...initial, ...tail })
+    expect(messages).toEqual([early, late])
+  })
+
+  test('replayed start and stop frames within one request do not bill another turn', async () => {
+    const header = start({ input_tokens: 7, output_tokens: 0 })
+    const { totalUsage } = await replay(
+      request, header, delta({ output_tokens: 2 }), stop,
+      header, delta({ output_tokens: 9 }), stop,
+    )
+    expect(totalUsage).toMatchObject({ input_tokens: 7, output_tokens: 9 })
+  })
+
+  test('keeps separate requests when a gateway reuses message ids or omits the stop', async () => {
+    const { totalUsage } = await replay(
+      request, start({ input_tokens: 7, cache_read_input_tokens: 6 }),
+      delta({ output_tokens: 2 }),
+      request, start({ input_tokens: 3 }), delta({ output_tokens: 5 }), stop,
+    )
+    expect(totalUsage).toMatchObject({
+      input_tokens: 10, output_tokens: 7, cache_read_input_tokens: 6,
+    })
+  })
+
+  test('counts a broken stream and its non-streaming fallback once each', async () => {
+    const fallback = { type: 'system', subtype: 'streaming_fallback', cause: 'stream_error' }
+    const response = reply({ input_tokens: 11, output_tokens: 13 })
+    const { totalUsage, messages } = await replay(
+      request, start({ input_tokens: 7 }), delta({ output_tokens: 5 }),
+      fallback, response, response,
+    )
+    expect(totalUsage).toMatchObject({ input_tokens: 18, output_tokens: 18 })
+    expect(messages).toEqual([fallback, response, response])
+  })
+
+  test('counts assistant-only requests and ignores synthetic errors', async () => {
+    const { totalUsage } = await replay(
+      request, reply({ input_tokens: 4, output_tokens: 6 }),
+      { ...reply({ input_tokens: 20 }), isApiErrorMessage: true },
+      { type: 'assistant', message: { model: '<synthetic>', usage: { input_tokens: 30 } } },
+      request, reply({ input_tokens: 8, output_tokens: 1 }),
+    )
+    expect(totalUsage).toMatchObject({ input_tokens: 12, output_tokens: 7 })
+  })
+
+  test('keeps deltas through EOF and skips a start-only attempt before retry', async () => {
+    const { totalUsage } = await replay(
+      request, start({ input_tokens: 31, cache_read_input_tokens: 8 }),
+      reply({ input_tokens: 31 }),
+      { type: 'system', subtype: 'streaming_fallback', cause: 'stream_retry' },
+      start({ input_tokens: 7 }), delta({ output_tokens: 2 }), delta({ output_tokens: 9 }),
+    )
+    expect(totalUsage).toMatchObject({
+      input_tokens: 7, output_tokens: 9, cache_read_input_tokens: 0,
+    })
   })
 })

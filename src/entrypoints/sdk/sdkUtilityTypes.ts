@@ -1,3 +1,13 @@
+import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+
+// normalizeUsage fills in counters and defaults. A missing credit decision or
+// output breakdown has no equivalent zero value.
+export type NonNullableUsage = {
+  [K in keyof BetaUsage]: K extends 'fallback_credit' | 'output_tokens_details'
+    ? BetaUsage[K]
+    : NonNullable<BetaUsage[K]>
+}
+
 // @generated stub from scan-missing-imports
 // 该文件自动生成，对应 ant-internal 的 feature() gated 模块。
 // 所有外部 build 的代码路径在 DCE 后都不会真的执行这里的代码，这只是

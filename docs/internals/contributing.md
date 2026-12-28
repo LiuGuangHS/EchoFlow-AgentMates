@@ -46,11 +46,11 @@ HTTPS_PROXY=http://127.0.0.1:7890 bun run prepare:cloudflared
 
 ## AI Coding Agent 修复循环
 
-日常诊断、协作及授权以[根规则](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md)为准；以下是从改动到交付的统一流程。沿真实调用链核对预期、实际结果和日志，区分观察、推测与未知，不从命名推断缺陷；保留校验与错误处理，现有契约不能满足目标时才重设计。
+按[根规则](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md)约定的交付目标执行。普通修复在当前工作区验证。“提交”止于本地，“提交并推送”核对远端 SHA。如需合并，按授权跟进 PR、CI 和合并结果。发布单独授权。
 
 ### PR 提交流程
 
-1. 核对已有明确授权是否覆盖将要进行的分支、提交、推送、PR 或合并操作；同范围不重复确认，未覆盖的操作先取得授权。获授权时使用 `fix/session-reconnect` 等普通产品分支。
+1. 用户要求 PR 时，核对目标分支和已有授权。按需使用已获授权的产品分支，如 `fix/session-reconnect`。
 2. 声明变更面（`desktop`、`mobile`、`server`、`adapter`、`native`、`docs`、`provider/runtime`、`agent-loop` 或 `release`），按[功能质量契约](#功能质量契约)补回归并完成最小修复。
 3. WSL 本地运行覆盖改动的定向测试。还有跨模块行为需要验证时，再按[影响面检查](#普通-pr-的影响面检查)选取相应检查。需要 live 或发布证据时，再满足[Baseline](#真实模型-baseline)或[Release](#release-门禁)的专用前提。
 4. 按[证据与失败诊断](#证据与失败诊断)记录候选、命令、summary、报告路径和缺口；用 [PR 模板](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/.github/pull_request_template.md)交付用户影响、变更文件、所补测试、coverage/E2E/live 报告或 blocker、剩余风险，再执行已获授权的提交、推送和 PR 操作。

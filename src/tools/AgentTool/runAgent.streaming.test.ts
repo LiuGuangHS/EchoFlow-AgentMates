@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentRunMessageEvent } from '../../utils/sdkEventQueue.js'
+import { StdoutMessageSchema } from '../../entrypoints/sdk/controlSchemas.js'
+import type { StdoutMessage } from '../../entrypoints/sdk/controlTypes.js'
 
 let queryMessages: unknown[] = []
 let queryStarts = 0
@@ -10,7 +11,10 @@ let queryStarts = 0
 mock.module('../../query.js', () => ({
   query: async function* () {
     queryStarts++
-    for (const message of queryMessages) yield message
+    for (const message of queryMessages) {
+      if (message instanceof Error) throw message
+      yield message
+    }
   },
 }))
 
@@ -18,6 +22,17 @@ type RouteOptions =
   | { spawningToolUseId: string; isAsync?: boolean }
   | { querySource: 'workflow_agent' }
   | { streamTargetAgentId: string }
+  | { ownerAgentId: string }
+
+function parseAgentFrame(frame: StdoutMessage) {
+  const wire = JSON.parse(JSON.stringify(frame))
+  const parsed = StdoutMessageSchema().parse(wire)
+  expect(parsed).toEqual(wire)
+  if (parsed.type !== 'system' || parsed.subtype !== 'agent_run_message') {
+    throw new Error('Expected a directed agent frame')
+  }
+  return parsed
+}
 
 describe('runAgent live stream bridge', () => {
   let configDir: string
@@ -30,6 +45,7 @@ describe('runAgent live stream bridge', () => {
     queryMessages = [
       {
         type: 'stream_event',
+        ttftMs: 12,
         event: { type: 'message_start', message: { id: 'agent-message', usage: {} } },
       },
       {
@@ -102,6 +118,19 @@ describe('runAgent live stream bridge', () => {
         retry_delay_ms: 50,
         error_status: 503,
         error: 'server_error',
+        error_message: 'temporarily unavailable',
+        request_id: 'retry-request',
+      },
+      {
+        type: 'assistant',
+        uuid: '22222222-2222-4222-8222-222222222222',
+        timestamp: '2026-08-11T00:00:00.000Z',
+        requestId: 'assistant-request',
+        message: {
+          role: 'assistant',
+          id: 'agent-message',
+          content: [{ type: 'tool_use', name: 'Read', id: 'tool-call', input: { file_path: '/tmp/a' } }],
+        },
       },
       {
         type: 'user',
@@ -193,6 +222,7 @@ describe('runAgent live stream bridge', () => {
       ...('streamTargetAgentId' in routeOptions
         ? { streamTargetAgentId: routeOptions.streamTargetAgentId }
         : {}),
+      ...('ownerAgentId' in routeOptions ? { ownerAgentId: routeOptions.ownerAgentId } : {}),
     })
   }
 
@@ -210,7 +240,7 @@ describe('runAgent live stream bridge', () => {
     ])
     const remote = new structuredIoModule.StructuredIO((async function* () {})())
     Object.setPrototypeOf(remote, remoteIoModule.RemoteIO.prototype)
-    const events: Array<AgentRunMessageEvent & { uuid: string; session_id: string }> = []
+    const events: ReturnType<typeof parseAgentFrame>[] = []
     const removeSink = print.bindAgentRunMessageSink(remote)
     const yielded: unknown[] = []
     const consume = async () => {
@@ -240,18 +270,18 @@ describe('runAgent live stream bridge', () => {
       removeSink()
     }
     remote.outbound.done()
-    while (true) {
-      const next = await remote.outbound.next()
-      if (next.done) break
-      events.push(next.value as AgentRunMessageEvent & { uuid: string; session_id: string })
-    }
+    for await (const frame of remote.outbound) events.push(parseAgentFrame(frame))
 
-    expect(yielded).toEqual([queryMessages.at(-1)])
+    expect(yielded).toEqual(queryMessages.slice(-2))
     expect(events.map(event => event.event_kind)).toEqual([
       ...queryMessages.map(() => 'message' as const),
       'complete',
     ])
-    expect(events.slice(0, -1).map(event => event.message)).toEqual(queryMessages)
+    const forwarded: unknown[] = events
+      .filter(event => event.event_kind === 'message')
+      .map(event => event.message)
+    expect(forwarded).toEqual(queryMessages)
+    expect(new Set(events.map(event => event.uuid)).size).toBe(events.length)
     expect(events.every(event => event.run_agent_id === 'physical-run-agent')).toBe(true)
     expect(new Set(events.map(event => event.stream_id)).size).toBe(1)
     expect(events[0]?.stream_id).toBeString()
@@ -263,6 +293,71 @@ describe('runAgent live stream bridge', () => {
     expect(events.every(event => event.target_agent_scope_id === (
       'streamTargetAgentId' in routeOptions ? 'team-stream-scope' : undefined
     ))).toBe(true)
+  })
+
+  test('an owned run retains the assistant API error before the stream completes', async () => {
+    const queue = await import('../../utils/sdkEventQueue.js')
+    const { createAssistantAPIErrorMessage } = await import('../../utils/messages.js')
+    const failure = createAssistantAPIErrorMessage({
+      content: 'Temporarily unavailable',
+      error: 'server_error',
+      errorDetails: 'retry exhausted',
+    })
+    queryMessages = [failure]
+    const events: StdoutMessage[] = []
+    const removeSink = queue.setAgentRunMessageSink(event => events.push(event))
+    try {
+      const stream = await createRun({ ownerAgentId: 'parent-agent' })
+      expect((await stream.next()).value).toBe(failure)
+      expect((await stream.next()).done).toBe(true)
+    } finally {
+      removeSink()
+    }
+    const frames = events.map(parseAgentFrame)
+    expect(frames).toHaveLength(2)
+    expect(frames).toMatchObject([
+      {
+        event_kind: 'message',
+        run_agent_id: 'physical-run-agent',
+        message: {
+          type: 'assistant',
+          isApiErrorMessage: true,
+          error: 'server_error',
+          errorDetails: 'retry exhausted',
+        },
+      },
+      { event_kind: 'complete', run_agent_id: 'physical-run-agent' },
+    ])
+  })
+
+  test('filters unrelated query events and forwards one error terminal on the same stream', async () => {
+    const queue = await import('../../utils/sdkEventQueue.js')
+    const delta = queryMessages[2]
+    queryMessages = [
+      { type: 'stream_request_start' },
+      { type: 'system', subtype: 'init' },
+      delta,
+      new Error('child query failed'),
+    ]
+    const events: StdoutMessage[] = []
+    const removeSink = queue.setAgentRunMessageSink(event => events.push(event))
+    try {
+      const stream = await createRun({ streamTargetAgentId: 'worker@team' })
+      await expect(stream.next()).rejects.toThrow('child query failed')
+    } finally {
+      removeSink()
+    }
+    const frames = events.map(parseAgentFrame)
+    expect(frames).toHaveLength(2)
+    const route = {
+      run_agent_id: 'physical-run-agent',
+      stream_id: frames[0]?.stream_id,
+      target_agent_id: 'worker@team',
+    }
+    expect(frames).toMatchObject([
+      { ...route, event_kind: 'message', message: delta },
+      { ...route, event_kind: 'error', error: 'child query failed' },
+    ])
   })
 
   test('a cancelled foreground agent never enters the query loop', async () => {
@@ -298,19 +393,19 @@ describe('runAgent live stream bridge', () => {
         },
       },
     ]
-    const events: Array<AgentRunMessageEvent> = []
+    const events: StdoutMessage[] = []
     const removeSink = queue.setAgentRunMessageSink(event => events.push(event))
 
     try {
       const generator = await createRun({ spawningToolUseId: 'agent-tool' })
       expect((await generator.next()).value).toEqual(queryMessages[1])
-      expect(events.map(event => event.event_kind)).toEqual(['message'])
+      expect(events).toMatchObject([{ event_kind: 'message' }])
       await generator.return()
     } finally {
       removeSink()
     }
 
-    expect(events.map(event => event.event_kind)).toEqual(['message', 'cancelled'])
+    expect(events.map(parseAgentFrame).map(event => event.event_kind)).toEqual(['message', 'cancelled'])
   })
 
   test('drops directed stream events without occupying the generic SDK queue', async () => {
@@ -323,7 +418,7 @@ describe('runAgent live stream bridge', () => {
       targetAgentId: 'worker@team',
     }, {
       kind: 'message',
-      message: queryMessages[2],
+      message: { type: 'stream_event', event: { type: 'message_stop' } },
     })
     queue.enqueueSdkEvent({
       type: 'system',

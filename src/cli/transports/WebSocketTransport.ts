@@ -1,10 +1,11 @@
-import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
+import type { StdoutMessage } from '../../entrypoints/sdk/controlTypes.js'
 import type WsWebSocket from 'ws'
 import { logEvent } from '../../services/analytics/index.js'
 import { CircularBuffer } from '../../utils/CircularBuffer.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { logForDiagnosticsNoPII } from '../../utils/diagLogs.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
+import { getErrnoCode } from '../../utils/errors.js'
 import { getWebSocketTLSOptions } from '../../utils/mtls.js'
 import {
   getWebSocketProxyAgent,
@@ -109,6 +110,11 @@ export class WebSocketTransport implements Transport {
 
   // Message buffering for replay on reconnection
   private messageBuffer: CircularBuffer<StdoutMessage>
+  // Only unsent desktop prompts retain their input. A cancelled prompt or
+  // successful send releases it, independently of the ordinary replay window.
+  private readonly deferredPrompts = new Map<string, string>()
+  private readonly turnReceipts = new CircularBuffer<StdoutMessage>(DEFAULT_MAX_BUFFER_SIZE)
+  private readonly receiptsByResult = new WeakMap<object, StdoutMessage[]>()
   // Track which runtime's WS we're using so we can detach listeners
   // with the matching API (removeEventListener vs. off).
   private isBunWs = false
@@ -149,7 +155,7 @@ export class WebSocketTransport implements Transport {
     this.state = 'reconnecting'
 
     this.connectStartTime = Date.now()
-    logForDebugging(`WebSocketTransport: Opening ${this.url.href}`)
+    logForDebugging(`WebSocketTransport: Opening ${this.url.origin}`)
     logForDiagnosticsNoPII('info', 'cli_websocket_connect_opening')
 
     // Start with provided headers and add runtime headers
@@ -210,6 +216,7 @@ export class WebSocketTransport implements Transport {
     if (this.lastSentId) {
       this.replayBufferedMessages('')
     }
+    this.flushDeferredPrompts()
   }
 
   private onBunMessage = (event: MessageEvent) => {
@@ -260,7 +267,10 @@ export class WebSocketTransport implements Transport {
     if (upgradeResponse?.headers?.['x-last-request-id']) {
       const serverLastId = upgradeResponse.headers['x-last-request-id']
       this.replayBufferedMessages(serverLastId)
+    } else if (this.lastSentId && this.isDesktopSdk()) {
+      this.replayBufferedMessages('')
     }
+    this.flushDeferredPrompts()
   }
 
   private onNodeMessage = (data: Buffer) => {
@@ -275,7 +285,7 @@ export class WebSocketTransport implements Transport {
   }
 
   private onNodeError = (err: Error) => {
-    logForDebugging(`WebSocketTransport: Error: ${err.message}`, {
+    logForDebugging(`WebSocketTransport: Error: ${getErrnoCode(err) ?? 'unknown'}`, {
       level: 'error',
     })
     logForDiagnosticsNoPII('error', 'cli_websocket_connect_error')
@@ -345,7 +355,7 @@ export class WebSocketTransport implements Transport {
       this.lastActivityTime = Date.now()
       return true
     } catch (error) {
-      logForDebugging(`WebSocketTransport: Failed to send: ${error}`, {
+      logForDebugging(`WebSocketTransport: Failed to send: ${getErrnoCode(error) ?? 'unknown'}`, {
         level: 'error',
       })
       logForDiagnosticsNoPII('error', 'cli_websocket_send_error')
@@ -401,7 +411,7 @@ export class WebSocketTransport implements Transport {
 
   private handleConnectionError(closeCode?: number): void {
     logForDebugging(
-      `WebSocketTransport: Disconnected from ${this.url.href}` +
+      `WebSocketTransport: Disconnected from ${this.url.origin}` +
         (closeCode != null ? ` (code ${closeCode})` : ''),
     )
     logForDiagnosticsNoPII('info', 'cli_websocket_disconnected')
@@ -454,16 +464,14 @@ export class WebSocketTransport implements Transport {
       logForDiagnosticsNoPII('error', 'cli_websocket_permanent_close', {
         closeCode,
       })
-      this.state = 'closed'
-      this.onCloseCallback?.(closeCode)
+      this.finishClose(closeCode)
       return
     }
 
     // When autoReconnect is disabled, go straight to closed state.
     // The caller (e.g. REPL bridge poll loop) handles recovery.
     if (!this.autoReconnect) {
-      this.state = 'closed'
-      this.onCloseCallback?.(closeCode)
+      this.finishClose(closeCode)
       return
     }
 
@@ -542,20 +550,21 @@ export class WebSocketTransport implements Transport {
       }, delay)
     } else {
       logForDebugging(
-        `WebSocketTransport: Reconnection time budget exhausted after ${Math.round(elapsed / 1000)}s for ${this.url.href}`,
+        `WebSocketTransport: Reconnection time budget exhausted after ${Math.round(elapsed / 1000)}s for ${this.url.origin}`,
         { level: 'error' },
       )
       logForDiagnosticsNoPII('error', 'cli_websocket_reconnect_exhausted', {
         reconnectAttempts: this.reconnectAttempts,
         elapsedMs: elapsed,
       })
-      this.state = 'closed'
-
-      // Notify close callback
-      if (this.onCloseCallback) {
-        this.onCloseCallback(closeCode)
-      }
+      this.finishClose(closeCode)
     }
+  }
+
+  private finishClose(closeCode?: number): void {
+    this.state = 'closed'
+    this.deferredPrompts.clear()
+    this.onCloseCallback?.(closeCode)
   }
 
   close(): void {
@@ -573,11 +582,29 @@ export class WebSocketTransport implements Transport {
     unregisterSessionActivityCallback()
 
     this.state = 'closing'
+    this.deferredPrompts.clear()
     this.doDisconnect()
+  }
+
+  private flushDeferredPrompts(): void {
+    for (const [id, line] of this.deferredPrompts) {
+      if (!this.sendLine(line)) break
+      this.deferredPrompts.delete(id)
+    }
   }
 
   private replayBufferedMessages(lastId: string): void {
     const messages = this.messageBuffer.toArray()
+    // Only the first turn in the replay window can have lost its receipts.
+    // Their lifetime follows the result, even across another disconnect.
+    if (!lastId) {
+      const result = messages.find(message => message.type === 'result')
+      const receipts = result ? this.receiptsByResult.get(result) : this.turnReceipts.toArray()
+      if (receipts?.length) {
+        const present = new Set(messages)
+        messages.unshift(...receipts.filter(receipt => !present.has(receipt)))
+      }
+    }
     if (messages.length === 0) return
 
     // Find where to start replay based on server's last received message
@@ -662,35 +689,55 @@ export class WebSocketTransport implements Transport {
     return this.state
   }
 
+  private isDesktopSdk(): boolean {
+    const sessionId = process.env.ECHOFLOW_SESSION_ID
+    return !this.isBridge && !!sessionId && this.url.protocol === 'ws:' &&
+      this.url.pathname === `/sdk/${sessionId}` &&
+      process.env.ECHOFLOW_DESKTOP_SERVER_URL === `http://${this.url.host}`
+  }
+
   // A result can survive a disconnect while the approval it closed stays
   // pending on the desktop. Retain only the receipt, never answers or images.
   private approvalReceipt(message: StdoutMessage) {
     if (message.type !== 'control_cancel_request' && message.type !== 'control_response') return
-    const sessionId = process.env.ECHOFLOW_SESSION_ID
-    if (
-      this.isBridge || !sessionId || this.url.protocol !== 'ws:' ||
-      this.url.pathname !== `/sdk/${sessionId}` ||
-      process.env.ECHOFLOW_DESKTOP_SERVER_URL !== `http://${this.url.host}`
-    ) return
+    if (!this.isDesktopSdk()) return
 
     if (message.type === 'control_cancel_request') {
-      return { type: message.type, request_id: message.request_id }
+      return { type: 'control_cancel_request', request_id: message.request_id } as const
     }
     if (message.response.subtype !== 'success') return
     const { request_id, response } = message.response
     const behavior = response?.behavior
     if (behavior === 'allow' || behavior === 'deny') {
-      return { type: message.type, response: { subtype: 'success', request_id, response: { behavior } } } as const
+      return { type: 'control_response', response: { subtype: 'success', request_id, response: { behavior } } } as const
     }
   }
 
   async write(message: StdoutMessage): Promise<void> {
-    const receipt = this.approvalReceipt(message)
     const existingId = 'uuid' in message && typeof message.uuid === 'string' ? message.uuid : undefined
+    if (message.type === 'control_request' && message.request.subtype === 'can_use_tool' && this.isDesktopSdk()) {
+      // A send can throw after delivery. Use the same UUID on every attempt.
+      const line = jsonStringify({ ...message, uuid: existingId || crypto.randomUUID() }) + '\n'
+      if (!this.sendLine(line) && this.state === 'reconnecting') {
+        this.deferredPrompts.set(message.request_id, line)
+      }
+      return
+    }
+
+    const receipt = this.approvalReceipt(message)
     const uuid = receipt ? existingId || crypto.randomUUID() : existingId
     if (uuid !== undefined) {
       if (receipt) message = { ...message, uuid }
-      this.messageBuffer.add(receipt ? { ...receipt, uuid } : message)
+      const buffered = receipt ? { ...receipt, uuid } : message
+      if (receipt) {
+        const id = receipt.type === 'control_cancel_request' ? receipt.request_id : receipt.response.request_id
+        this.deferredPrompts.delete(id)
+        this.turnReceipts.add(buffered)
+      } else if (message.type === 'result' && this.turnReceipts.length()) {
+        this.receiptsByResult.set(buffered, this.turnReceipts.toArray())
+        this.turnReceipts.clear()
+      }
+      this.messageBuffer.add(buffered)
       this.lastSentId = uuid
     }
 
@@ -779,7 +826,7 @@ export class WebSocketTransport implements Transport {
         try {
           this.ws.ping?.()
         } catch (error) {
-          logForDebugging(`WebSocketTransport: Ping failed: ${error}`, {
+          logForDebugging(`WebSocketTransport: Ping failed: ${getErrnoCode(error) ?? 'unknown'}`, {
             level: 'error',
           })
           logForDiagnosticsNoPII('error', 'cli_websocket_ping_failed')
@@ -813,7 +860,7 @@ export class WebSocketTransport implements Transport {
           )
         } catch (error) {
           logForDebugging(
-            `WebSocketTransport: Periodic keep_alive failed: ${error}`,
+            `WebSocketTransport: Periodic keep_alive failed: ${getErrnoCode(error) ?? 'unknown'}`,
             { level: 'error' },
           )
           logForDiagnosticsNoPII('error', 'cli_websocket_keepalive_failed')

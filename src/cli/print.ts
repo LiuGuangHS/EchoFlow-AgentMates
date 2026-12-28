@@ -267,7 +267,7 @@ import {
   ElicitRequestSchema,
   ElicitationCompleteNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import { disableStaleMcpReconnect } from './mcpReconnectState.js'
+import { disableStaleMcpReconnect, type DynamicMcpState } from './mcpReconnectState.js'
 import {
   computerUsePermissionContext,
   computerUseUnavailableMessage,
@@ -5949,11 +5949,7 @@ export async function handleOrphanedPermissionResponse({
   return false
 }
 
-export type DynamicMcpState = {
-  clients: MCPServerConnection[]
-  tools: Tools
-  configs: Record<string, ScopedMcpServerConfig>
-}
+export type { DynamicMcpState } from './mcpReconnectState.js'
 
 /**
  * Converts a process transport config to a scoped config.

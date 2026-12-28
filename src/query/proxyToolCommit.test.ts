@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import type { Tool, ToolUseContext } from '../Tool.js'
 import type { QueryParams } from '../query.js'
+import type { ForkedAgentResult } from '../utils/forkedAgent.js'
 import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
 
 const outputCases = {
@@ -26,6 +27,9 @@ const fallbackCases = {
   'fallback-404-abort': [8000, 8000],
   'fallback-404-tool': [8000, 8000],
   'fallback-eof-tool-only': [8000, 8000],
+  'fallback-404-fork-tool-only': [8000, 8000],
+  'fallback-eof-fork-tool-only': [8000, 8000],
+  'fallback-eof-fork-text-tool': [8000, 8000],
   'fallback-eof-server-tool': [8000, 8000],
   'fallback-404-tool-complete': [8000, 8000, 8000, 8000],
 }
@@ -113,7 +117,8 @@ async function runScenario(root: string, scenario: Scenario) {
         ? Response.json({ type: 'error', error: { type: 'not_found_error', message: 'No stream' } }, { status: 404 })
         : new Response('', { headers: { 'content-type': 'text/event-stream' } })
       if (requests > 2) resumed = JSON.stringify(body.messages).includes('part-1')
-      const context = scenario.endsWith('-context') || scenario.endsWith('-tool-only')
+      const context = scenario.endsWith('-context') ||
+        (scenario.startsWith('fallback-eof') && scenario.endsWith('-tool-only'))
       const tool = requests === 2 && scenario.includes('-tool')
       const stopReason = context ? 'model_context_window_exceeded'
         : tool && scenario.endsWith('-complete') ? 'tool_use'
@@ -194,7 +199,31 @@ async function runScenario(root: string, scenario: Scenario) {
     deps: { callModel, microcompact: async messages => ({ messages }), autocompact: async () => ({}), uuid: randomUUID },
   }
   try {
-    for await (const message of query(params)) {
+    let fork: ForkedAgentResult | undefined
+    const forkEvents: string[] = []
+    if (scenario.includes('-fork-')) {
+      const { runForkedAgent } = await import('../utils/forkedAgent.js')
+      const { createFileStateCacheWithSizeLimit } = await import('../utils/fileStateCache.js')
+      fork = await runForkedAgent({
+        promptMessages: params.messages,
+        cacheSafeParams: {
+          systemPrompt: params.systemPrompt, userContext: {}, systemContext: {}, forkContextMessages: [],
+          toolUseContext: { ...toolUseContext, readFileState: createFileStateCacheWithSizeLimit(1) },
+        },
+        canUseTool: params.canUseTool,
+        querySource: 'insights',
+        forkLabel: 'fallback-usage',
+        skipTranscript: true,
+        maxTurns: params.maxTurns,
+        onStreamEvent: event => forkEvents.push(event.type),
+        onMessage: message => {
+          if (message.type === 'system') forkEvents.push(message.subtype)
+          else if (message.type === 'assistant') forkEvents.push(message.error ?? 'assistant')
+          else forkEvents.push(message.type)
+        },
+      })
+    }
+    for await (const message of fork?.messages ?? query(params)) {
       if (message.type === 'tombstone') tombstones++
       if (message.type === 'attachment' && message.attachment.type === 'max_turns_reached') maxTurnsReached = true
       if (message.type === 'assistant') {
@@ -209,7 +238,12 @@ async function runScenario(root: string, scenario: Scenario) {
         }
       }
     }
-    return { budgets, streams, replies, errors, tombstones, resumed, output: bootstrap.getTotalOutputTokens(), executions, requests, committedToolIds, executedPaths, feedback, maxTurnsReached }
+    return {
+      budgets, streams, replies, errors, tombstones, resumed, executions, requests,
+      committedToolIds, executedPaths, feedback, maxTurnsReached,
+      input: bootstrap.getTotalInputTokens(), output: bootstrap.getTotalOutputTokens(),
+      forkEvents, forkUsage: fork?.totalUsage,
+    }
   } finally {
     toolUseContext.abortController.abort()
     server.stop(true)
@@ -304,6 +338,13 @@ for (const scenario of scenarios) {
         expect(result.resumed).toBe(budgets.length === 4)
         expect(result.output).toBe(5 * budgets.length / 2)
         expect(result.replies).toEqual(scenario.endsWith('-tool-only') ? [] : budgets.length === 4 ? ['part-1', 'part-2'] : ['part-1'])
+        if (scenario.includes('-fork-')) {
+          expect(result.forkEvents).toEqual(scenario.endsWith('-tool-only')
+            ? ['streaming_fallback', 'max_output_tokens']
+            : ['streaming_fallback', 'assistant', 'max_output_tokens'])
+          expect(result.input).toBe(10)
+          expect(result.forkUsage).toMatchObject({ input_tokens: 10, output_tokens: 5 })
+        }
         if (complete || scenario.endsWith('-on') || scenario.endsWith('-abort')) expect(result.errors).toEqual([])
         else {
           expect(result.errors).toHaveLength(1)

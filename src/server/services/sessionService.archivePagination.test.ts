@@ -108,7 +108,8 @@ async function firstUseIndex(rows: Array<{ n: number; tail?: string }>, mode: 'o
   const workDir = join(root, 'workspace')
   const project = sanitizePath(workDir)
   const projectDir = join(root, 'projects', project)
-  await mkdir(workDir)
+  // Keep project history scoped to this fixture even when TMPDIR is inside a repository.
+  await mkdir(join(workDir, '.git'), { recursive: true })
   await mkdir(projectDir, { recursive: true })
   database = openLocalIndexDatabase({ scope: root, path: join(getEchoFlowInternalDir(root), 'db', 'index-v1.sqlite') })
   const index = createSessionIndex(database)
