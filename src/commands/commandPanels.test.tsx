@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import React from 'react'
+import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { CLAUDE_CODE_INSTALL_HELP, getClaudeCodeInstallHelp } from '../constants/product.js'
 import * as ink from '../ink.js'
 import reconciler from '../ink/reconciler.js'
 import { renderSync } from '../ink/root.js'
@@ -208,33 +210,101 @@ for (const [key, mode, action] of [
   }, 5000)
 }
 
-for (const locked of [true, false]) {
-  test(`install reports progress and persists the channel only after success (locked=${locked})`, async () => {
+test.each([
+  ['@echoflow/agentmates', '@anthropic-ai/claude-code and @echoflow/agentmates'],
+  ['@fixture/cli', '@anthropic-ai/claude-code and @fixture/cli'],
+  ['@anthropic-ai/claude-code', '@anthropic-ai/claude-code'],
+  ['', '@anthropic-ai/claude-code'],
+  [undefined, '@anthropic-ai/claude-code'],
+] as const)('install identifies the native CLI and npm cleanup targets for %j', (cliPackage, packages) => {
+  const help = getClaudeCodeInstallHelp(cliPackage)
+  expect(help.summary).toContain("Anthropic's native claude CLI")
+  expect(help.description).toContain("downloads and installs Anthropic's Claude Code (claude)")
+  expect(help.description).toContain('EchoFlow AgentMates (agentmates)')
+  expect(help.description).toContain('stable, latest, or a specific version')
+  expect(help.description).toContain(help.cleanup)
+  expect(help.cleanup).toContain(`uninstall ${packages} globally with npm.`)
+  expect(help.cleanup).toContain('~/.claude/local')
+  expect(help.cleanup).toContain('claude shell alias')
+  expect(help.force).toContain('Reinstall Claude Code')
+})
+
+test('agentmates install --help discloses cleanup for the default build', async () => {
+  const output = Bun.file(join(home, 'help.txt'))
+  const child = Bun.spawn([
+    process.execPath, '--no-env-file', '--no-install', join(import.meta.dir, '../../bin/agentmates'), 'install', '--help',
+  ], {
+    cwd: home,
+    env: createSandboxedTestEnvironment(home, {
+      ANTHROPIC_API_KEY: 'offline-fixture-key',
+      ECHOFLOW_SKIP_DOTENV: '1',
+      CLAUDE_CODE_SIMPLE: '1',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      DISABLE_AUTOUPDATER: '1',
+      DISABLE_TELEMETRY: '1',
+    }),
+    stdout: output,
+    stderr: 'pipe',
+    timeout: 15_000,
+  })
+  const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+  expect(code, stderr).toBe(0)
+  const help = (await output.text()).replace(/\s+/g, ' ')
+  expect(help).toContain('Usage: agentmates install [options] [target]')
+  expect(help).toContain(CLAUDE_CODE_INSTALL_HELP.description.replace(/\s+/g, ' '))
+  expect(help).toContain('uninstall @anthropic-ai/claude-code and @echoflow/agentmates globally with npm.')
+  expect(help).toContain('--force Reinstall Claude Code')
+}, 20_000)
+
+for (const outcome of ['success', 'locked', 'download failed', 'cleanup incomplete']) {
+  test(`install reports the Claude Code result and only cleans up after installation (${outcome})`, async () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof native.installLatest>>>()
     const request = spyOn(native, 'installLatest').mockReturnValue(pending.promise)
     const setup = spyOn(native, 'checkInstall').mockResolvedValue([])
-    const cleanup = spyOn(native, 'cleanupNpmInstallations').mockResolvedValue({ removed: 0, warnings: [], errors: [] })
+    const cleanup = spyOn(native, 'cleanupNpmInstallations').mockResolvedValue({
+      removed: 0,
+      warnings: [],
+      errors: outcome === 'cleanup incomplete' ? ['Failed to remove global npm installation of @echoflow/agentmates'] : [],
+    })
     const aliases = spyOn(native, 'cleanupShellAliases').mockResolvedValue([])
     const save = spyOn(settings, 'updateSettingsForSource').mockReturnValue({ error: null })
     const panel = terminal()
     spyOn(ink, 'render').mockImplementation(async node => panel.render(node))
     const { done, finished } = completion()
-    expect(install.description).toBe('Install EchoFlow AgentMates native build')
     await install.call(done, {}, ['--force', 'stable'])
-    await panel.screen('Installing EchoFlow AgentMates native build stable...')
+    const progress = await panel.screen('Installing Claude Code (stable) as claude')
+    expect(install.description).toContain("Anthropic's Claude Code (claude)")
+    expect(progress).toContain('EchoFlow AgentMates (agentmates)')
+    expect(progress.replace(/\s+/g, ' ')).toContain(CLAUDE_CODE_INSTALL_HELP.cleanup)
     expect(request.mock.calls).toEqual([['stable', true]])
     expect(save).not.toHaveBeenCalled()
-    pending.resolve({ lockFailed: locked, latestVersion: locked ? null : '2.3.4', wasUpdated: !locked })
-    if (locked) {
-      await panel.screen('Could not install - another process is currently installing EchoFlow AgentMates. Please try again in a moment.')
+    expect(cleanup).not.toHaveBeenCalled()
+    expect(aliases).not.toHaveBeenCalled()
+    if (outcome === 'download failed') {
+      pending.reject(new Error('Failed to download binary'))
+    } else {
+      const locked = outcome === 'locked'
+      pending.resolve({ lockFailed: locked, latestVersion: locked ? null : '2.3.4', wasUpdated: !locked })
+    }
+    const failed = outcome === 'locked' || outcome === 'download failed'
+    if (failed) {
+      const frame = await panel.screen('Claude Code installation failed')
+      expect(frame).toContain('agentmates install --help')
+      expect(frame).not.toContain('--force')
+      expect(frame).toContain(outcome === 'locked'
+        ? 'Another process is installing Claude Code. Please try again in a moment.'
+        : 'Failed to download binary')
       expect(save).not.toHaveBeenCalled()
       expect(setup).not.toHaveBeenCalled()
       expect(cleanup).not.toHaveBeenCalled()
       expect(aliases).not.toHaveBeenCalled()
     } else {
-      const frame = await panel.screen('EchoFlow AgentMates successfully installed!')
+      const frame = await panel.screen('Claude Code successfully installed!')
+      const location = env.platform === 'win32' ? join(homedir(), '.local', 'bin', 'claude.exe') : '~/.local/bin/claude'
       expect(frame).toContain('Version: 2.3.4')
+      expect(frame).toContain(`Location: ${location}`)
       expect(frame).toContain('Next: Run claude --help to get started')
+      expect(frame.includes('Cleanup was incomplete')).toBe(outcome === 'cleanup incomplete')
       expect(save.mock.calls).toEqual([['userSettings', { autoUpdatesChannel: 'stable' }]])
       expect(setup.mock.calls).toEqual([[true]])
       expect(cleanup).toHaveBeenCalledTimes(1)
@@ -242,7 +312,7 @@ for (const locked of [true, false]) {
     }
     await finished
     expect(done.mock.calls).toEqual([[
-      locked ? 'EchoFlow AgentMates installation failed' : 'EchoFlow AgentMates installation completed successfully',
+      failed ? 'Claude Code installation failed' : 'Claude Code installation completed successfully',
       { display: 'system' },
     ]])
   }, 9000)

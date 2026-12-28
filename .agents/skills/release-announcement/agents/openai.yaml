@@ -1,4 +1,4 @@
 interface:
   display_name: "版本发布长图"
   short_description: "根据指定或最新版本说明制作微信群短文案和带真实署名头像的发布长图"
-  default_prompt: "用 $release-announcement 读取本项目指定版本（默认最新）的发布说明，制作微信群短文案和发布长图。"
+  default_prompt: "用 $release-announcement 读取 EchoFlow AgentMates 指定版本（默认最新）的发布说明，制作微信群短文案和发布长图。"

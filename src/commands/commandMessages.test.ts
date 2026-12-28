@@ -4,6 +4,7 @@ import { mcpResetChoicesHandler } from '../cli/handlers/mcp.js'
 import * as tracker from '../cost-tracker.js'
 import * as analytics from '../services/analytics/index.js'
 import { currentLimits } from '../services/claudeAiLimits.js'
+import * as mcpConfig from '../services/mcp/config.js'
 import * as xaa from '../services/mcp/xaaIdpLogin.js'
 import * as auth from '../utils/auth.js'
 import * as config from '../utils/config.js'
@@ -29,7 +30,8 @@ test('mcp help distinguishes server arguments from the IdP client ID required fo
   const add = mcp()
   await expect(add.cli.parseAsync(['add', '--help'], { from: 'user' })).rejects.toMatchObject({ exitCode: 0 })
   expect(add.output()).toContain('Add an MCP server to EchoFlow AgentMates.')
-  expect(add.output()).toContain('claude mcp add my-server -- my-command --some-flag arg1')
+  expect(add.output()).toContain('agentmates mcp add my-server -- my-command --some-flag arg1')
+  expect(add.output()).not.toContain('claude mcp add')
   const setup = mcp()
   await expect(setup.cli.parseAsync(['xaa', 'setup', '-h'], { from: 'user' })).rejects.toMatchObject({ exitCode: 0 })
   expect(setup.output()).toMatch(/--client-id <id>\s+The client_id for EchoFlow AgentMates at the IdP/)
@@ -40,6 +42,49 @@ test('mcp help distinguishes server arguments from the IdP client ID required fo
   )).rejects.toMatchObject({ code: 'commander.missingMandatoryOptionValue', exitCode: 1 })
   expect(invalid.output()).toContain("required option '--client-id <id>' not specified")
   expect(save).not.toHaveBeenCalled()
+})
+
+test.each([
+  [['', 'fixture'], 'Server name is required', 'agentmates mcp add'],
+  [['fixture', ''], 'Command is required', 'agentmates mcp add'],
+  [['--xaa', '--transport', 'http', 'fixture', 'https://example.invalid/mcp'], 'settings.xaaIdp not configured', 'agentmates mcp xaa setup'],
+] as const)('mcp add rejects %j before saving and suggests the correct command', async (args, reason, command) => {
+  const { cli } = mcp()
+  spyOn(xaa, 'getXaaIdpSettings').mockReturnValue(undefined)
+  const save = spyOn(mcpConfig, 'addMcpConfig').mockResolvedValue(undefined)
+  const error = spyOn(console, 'error').mockImplementation(() => {})
+  spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit ${code}`) })
+  await expect(cli.parseAsync(['add', ...args], { from: 'user' })).rejects.toThrow('exit 1')
+  expect(error.mock.calls[0]?.[0]).toContain(reason)
+  expect(error.mock.calls[0]?.[0]).toContain(command)
+  expect(save).not.toHaveBeenCalled()
+})
+
+test.each(['http', 'sse'])('the suggested %s command retries a failed MCP save without changing the endpoint', async transport => {
+  const url = 'https://example.invalid/mcp'
+  const save = spyOn(mcpConfig, 'addMcpConfig')
+    .mockResolvedValue(undefined)
+    .mockRejectedValueOnce(new Error('Could not save'))
+  const exit = spyOn(process, 'exit').mockImplementation(() => undefined as never)
+  spyOn(analytics, 'logEvent').mockImplementation(() => {})
+  spyOn(process.stdout, 'write').mockReturnValue(true)
+  const warning = spyOn(process.stderr, 'write').mockReturnValue(true)
+  const error = spyOn(console, 'error').mockImplementation(() => {})
+  await mcp().cli.parseAsync(['add', 'fixture', url], { from: 'user' })
+  expect(exit.mock.calls).toEqual([[1]])
+  expect(error).toHaveBeenCalledWith('Could not save')
+  expect(save).toHaveBeenCalledTimes(1)
+  const suggestion = warning.mock.calls
+    .map(([line]) => String(line))
+    .find(line => line.includes(`--transport ${transport} `))
+  const [executable, group, ...args] = suggestion?.match(/\bagentmates mcp add .+/)?.[0].split(' ') ?? []
+  expect([executable, group]).toEqual(['agentmates', 'mcp'])
+  warning.mockClear()
+  await mcp().cli.parseAsync(args, { from: 'user' })
+  expect(exit.mock.calls).toEqual([[1], [0]])
+  expect(save).toHaveBeenCalledTimes(2)
+  expect(save).toHaveBeenLastCalledWith('fixture', expect.objectContaining({ type: transport, url }), 'local')
+  expect(warning).not.toHaveBeenCalled()
 })
 
 test('mcp reset clears project approvals and rejections while retaining explicit server toggles and trust', async () => {

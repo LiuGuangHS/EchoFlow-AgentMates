@@ -24,7 +24,9 @@ test('internal docs never reach generated modules or static publication', async 
   await fs.mkdir(path.join(siteDir, 'src'), { recursive: true })
   await fs.writeFile(path.join(siteDir, 'package.json'), '{"type":"module"}\n')
   await fs.mkdir(path.join(root, 'scripts'))
-  await fs.copyFile(new URL('../../../scripts/release-highlights.mjs', import.meta.url), path.join(root, 'scripts/release-highlights.mjs'))
+  for (const file of ['release-highlights.mjs', 'product-name.mjs']) {
+    await fs.copyFile(new URL(`../../../scripts/${file}`, import.meta.url), path.join(root, 'scripts', file))
+  }
   for (const name of ['generate-docs-manifest.mjs', 'image-size.mjs', 'prepare-static-output.mjs']) {
     await fs.copyFile(new URL(`../../scripts/${name}`, import.meta.url), path.join(scriptsDir, name))
   }
@@ -226,6 +228,27 @@ test('internal docs never reach generated modules or static publication', async 
       }
     })
   }
+
+  await t.test('standalone guides publish the full product name and matching navigation titles', async () => {
+    const { name } = JSON.parse(await fs.readFile(new URL('../../../brand/product.json', import.meta.url), 'utf8'))
+    const routes = ['/desktop/standalone', '/en/desktop/standalone']
+    for (const route of routes) {
+      const source = `docs${route}.md`
+      await fs.copyFile(new URL(`../../../${source}`, import.meta.url), path.join(root, source))
+    }
+    await run(process.execPath, [path.join(scriptsDir, 'prepare-static-output.mjs')], { cwd: root })
+    const { docsIndex } = await import(`${pathToFileURL(path.join(generatedDir, 'docs-index.js'))}?standalone`)
+    const { default: searchIndex } = await import(`${pathToFileURL(path.join(generatedDir, 'search-index.js'))}?standalone`)
+    for (const route of routes) {
+      const doc = docsIndex.find(record => record.path === route)
+      assert.ok(doc.description.includes(name), `${route}: ${doc.description}`)
+      assert.equal(doc.navTitle, doc.title, route)
+      assert.equal(searchIndex.find(entry => entry.p === route).d, doc.description, route)
+      const html = await fs.readFile(path.join(distDir, route.slice(1), 'index.html'), 'utf8')
+      assert.ok(html.includes(`<title>${doc.title} · ${name}</title>`), route)
+      assert.ok(html.includes(`<meta name="description" content="${doc.description}">`), route)
+    }
+  })
 
   await t.test('consolidated Computer Use docs retain bilingual legacy routes, anchors and static entries', async () => {
     const routes = ['', '/en'].flatMap((locale) => [

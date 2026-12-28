@@ -42,6 +42,7 @@ import { isRunningOnHomespace } from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
+import { PRODUCT_CLI_COMMAND } from '../../utils/productIdentity.generated.js'
 import { getInitialSettings } from '../../utils/settings/settings.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import {
@@ -308,7 +309,7 @@ export async function authStatus(opts: {
     if (opts.text) {
       if (!loggedIn) {
         process.stdout.write(
-          'Not logged in to OpenAI. Run claude auth login --openai to authenticate.\n',
+          `Not logged in to OpenAI. Run ${PRODUCT_CLI_COMMAND} auth login --openai to authenticate.\n`,
         )
       } else {
         process.stdout.write('Provider: openai\n')
@@ -409,7 +410,7 @@ export async function authStatus(opts: {
     }
     if (!loggedIn) {
       process.stdout.write(
-        'Not logged in. Run claude auth login to authenticate.\n',
+        `Not logged in. Run ${PRODUCT_CLI_COMMAND} auth login to authenticate.\n`,
       )
     }
   } else {

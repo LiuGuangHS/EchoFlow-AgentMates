@@ -1,6 +1,8 @@
 import '../../../preload.ts'
 import { expect, test, spyOn, beforeAll, afterAll } from 'bun:test'
-import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
+import { PRODUCT_CLI_COMMAND, PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
+import { getSteps, isProjectOnboardingComplete } from '../../projectOnboardingState.js'
+import { runWithCwdOverride } from '../../utils/cwd.js'
 import { renderToolResultMessage } from '../../tools/BriefTool/UI.js'
 import { HelpV2 } from '../HelpV2/HelpV2.js'
 import { SlashLoginFlow } from '../SlashLoginFlow.js'
@@ -17,7 +19,8 @@ import { AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
 import { LogoV2 } from './LogoV2.js'
 import { CondensedLogo } from './CondensedLogo.js'
-import { createWhatsNewFeed, createGuestPassesFeed } from './feedConfigs.js'
+import { FeedColumn } from './FeedColumn.js'
+import { createWhatsNewFeed, createGuestPassesFeed, createProjectOnboardingFeed } from './feedConfigs.js'
 import { BypassPermissionsModeDialog } from '../BypassPermissionsModeDialog.js'
 import { ClaudeInChromeOnboarding } from '../ClaudeInChromeOnboarding.js'
 import { TeleportRepoMismatchDialog } from '../TeleportRepoMismatchDialog.js'
@@ -40,8 +43,8 @@ import * as exitPanel from '../permissions/ExitPlanModePermissionRequest/ExitPla
 import * as fallbackPanel from '../permissions/FallbackPermissionRequest.js'
 import { Text } from '../../ink.js'
 import { PermissionRequest } from '../permissions/PermissionRequest.js'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const previousHome = process.env.HOME
@@ -89,6 +92,33 @@ function check(node: React.ReactElement, text: string, columns = 125) {
 test('welcome feed links to the current product changelog', () => {
   expect(createWhatsNewFeed([]).emptyMessage).toContain(PRODUCT_NAME)
   expect(JSON.stringify(createGuestPassesFeed())).toContain(PRODUCT_NAME)
+})
+
+test('empty workspace tips name the app that can create or clone a project', () => {
+  const project = mkdtempSync(join(temporaryHome, 'empty-'))
+  const feed = runWithCwdOverride(project, () => createProjectOnboardingFeed(getSteps()))
+  expect(feed.lines).toHaveLength(1)
+  check(<FeedColumn feeds={[feed]} maxWidth={68} />, `Ask ${PRODUCT_NAME} to create an app or clone a repository`)
+})
+
+test('project tips keep /init and recognize CLAUDE.md as the instruction file', () => {
+  const project = mkdtempSync(join(temporaryHome, 'project-'))
+  writeFileSync(join(project, 'README.md'), 'Fixture')
+  runWithCwdOverride(project, () => {
+    const feed = createProjectOnboardingFeed(getSteps())
+    expect(feed.lines).toHaveLength(1)
+    check(<FeedColumn feeds={[feed]} maxWidth={68} />, `Run /init to create CLAUDE.md with ${PRODUCT_NAME} instructions`)
+    expect(isProjectOnboardingComplete()).toBe(false)
+    writeFileSync(join(project, 'CLAUDE.md'), 'Instructions')
+    expect(isProjectOnboardingComplete()).toBe(true)
+  })
+})
+
+test('home directory tips show the app and the command to run in a project', () => {
+  const feed = runWithCwdOverride(homedir(), () => createProjectOnboardingFeed([]))
+  const screen = renderPanel(<FeedColumn feeds={[feed]} maxWidth={68} />)
+  expect(scanPositions(screen, `${PRODUCT_NAME} in your home directory`)).toHaveLength(1)
+  expect(scanPositions(screen, `Run ${PRODUCT_CLI_COMMAND} in a project directory`)).toHaveLength(1)
 })
 
 test('brief chat labels the reply once and preserves message text', () => {

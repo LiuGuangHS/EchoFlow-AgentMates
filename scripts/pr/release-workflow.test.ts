@@ -1171,6 +1171,53 @@ fi
     }
   })
 
+  test('new and existing releases use the same complete product title and packaged version', () => {
+    const { name } = JSON.parse(readFileSync('brand/product.json', 'utf8'))
+    const title = name + ' v${{ steps.version.outputs.value }}'
+    const { steps } = parse(readReleaseWorkflow()).jobs['publish-release']
+    const draft = steps.find((step: { env?: { RELEASE_NAME?: string } }) => step.env?.RELEASE_NAME)
+    expect(draft.env.RELEASE_NAME).toBe(title)
+    expect(draft.run).toContain('-f "name=${RELEASE_NAME}"')
+    const create = steps.find((step: { uses?: string }) => step.uses?.startsWith('softprops/action-gh-release@'))
+    if (create) {
+      expect(create.with.name).toBe(title)
+    } else {
+      expect(draft.run).toContain('method=POST')
+      expect(draft.run).toContain('method=PATCH')
+      expect(draft.run).toContain('gh api --method "$method"')
+    }
+  })
+
+  test('release notes require the exact full product name and packaged version on the first line', () => {
+    const { steps } = parse(readReleaseWorkflow()).jobs['release-contract']
+    const verify = steps.find((step: { name: string }) => step.name === 'Verify release notes exist')
+    const { name, brandName, shortName } = JSON.parse(readFileSync('brand/product.json', 'utf8'))
+    const version = '1.2.3'
+    const root = mkdtempSync(join(tmpdir(), 'release-note-title-'))
+    try {
+      mkdirSync(join(root, 'desktop'))
+      mkdirSync(join(root, 'release-notes'))
+      writeFileSync(join(root, 'desktop/package.json'), JSON.stringify({ version }))
+      const check = (title: string) => {
+        writeFileSync(join(root, `release-notes/v${version}.md`), `${title}\n\nRelease summary.\n`)
+        return Bun.spawnSync(['bash', '-e', '-c', verify.run], {
+          cwd: root,
+          env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: root, TMPDIR: root },
+        })
+      }
+      const expected = `# ${name} v${version}`
+      for (const title of [`# ${brandName} v${version}`, `# ${shortName} v${version}`, expected + '0', expected + '-beta', `Wrong title\n${expected}`]) {
+        const result = check(title)
+        expect(result.exitCode, title).toBe(1)
+        expect(result.stdout.toString()).toContain(`::error::Release note title does not match ${name} v${version}`)
+      }
+      expect(check(expected).exitCode).toBe(0)
+      expect(check(expected + '\r').exitCode).toBe(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('full quality checks the contracted commit with read-only access and deduplicates the release lanes', () => {
     const { jobs } = parse(readReleaseWorkflow())
     const contract = jobs['release-contract']

@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import * as path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { PRODUCT_NAME, PRODUCT_REPO_URL } from '../../utils/productIdentity.generated.js'
+import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_REPO_URL } from '../../utils/productIdentity.generated.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { readRecoverableJsonFile } from './recoverableJsonFile.js'
 import { ensurePersistentStorageUpgraded } from './persistentStorageMigrations.js'
@@ -100,6 +100,14 @@ const DEFAULT_PROFILE_PREFERENCES: DesktopProfilePreferences = {
   avatarFile: null,
   avatarUpdatedAt: null,
 }
+
+const LEGACY_PROFILE_DEFAULTS = [
+  LEGACY_UPSTREAM.legacyDesktopDefaults,
+  {
+    displayName: PRODUCT_IDENTITY.legacyDesktopNames[0],
+    subtitle: PRODUCT_IDENTITY.legacyRepoUrls[0].replace(/^https?:\/\//, ''),
+  },
+]
 
 const DEFAULT_PET_PREFERENCES: DesktopPetPreferences = {
   enabled: false,
@@ -268,8 +276,9 @@ function normalizeProfilePreferences(value: unknown): DesktopProfilePreferences 
   const record = value as Record<string, unknown>
   // Old defaults were persisted by unrelated UI preference writes before the rebrand.
   // Match the complete pair so either user-customized identity field is preserved.
-  const isLegacyDefault = record.displayName === LEGACY_UPSTREAM.legacyDesktopDefaults.displayName
-    && record.subtitle === LEGACY_UPSTREAM.legacyDesktopDefaults.subtitle
+  const isLegacyDefault = LEGACY_PROFILE_DEFAULTS.some(
+    defaults => record.displayName === defaults.displayName && record.subtitle === defaults.subtitle,
+  )
   return {
     ...record,
     displayName: isLegacyDefault ? PRODUCT_NAME : normalizeProfileDisplayName(record.displayName),

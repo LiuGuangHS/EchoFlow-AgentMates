@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from io import BytesIO
@@ -5,8 +6,86 @@ from pathlib import Path
 from unittest.mock import patch
 
 from release_poster import (
-    PALETTE, check_spec, chinese_release_section, get_avatar, new_output, render, scan, wrap_lines,
+    PALETTE, check_spec, chinese_release_section, get_avatar, load_product, new_output, poster_identity, render, scan, wrap_lines,
 )
+
+
+ROOT = Path(__file__).resolve().parents[4]
+BRAND = json.loads((ROOT / "brand" / "product.json").read_text(encoding="utf-8"))
+
+
+class ReleaseIdentityTest(unittest.TestCase):
+    def test_scan_keeps_chinese_summary_and_credits_around_english_details(self):
+        title = f"# {BRAND['name']} v0.8.0"
+        summary = "本版支持在手机上审批，感谢 @zh-summary。"
+        english = "Approve requests on your phone. Thanks @en-summary."
+        details = (
+            "<details open>\n<summary>English highlights and upgrade guide</summary>\n\n"
+            "Thanks **@en-before**.\n<details><summary>Upgrade</summary>\n"
+            "Thanks **@en-nested**.\n</details>\nThanks **@en-after**.\n</details>"
+        )
+        body = "## Agent Teams\n\n修复团队协作时的审批问题，感谢 **@zh-body**。"
+        with tempfile.TemporaryDirectory() as directory:
+            notes = Path(directory) / "release-notes"
+            notes.mkdir()
+            for extra in ([], [details]):
+                with self.subTest(folded=bool(extra)):
+                    markdown = "\n\n".join([title, summary, english, *extra, body])
+                    (notes / "v0.8.0.md").write_text(markdown, encoding="utf-8")
+                    result = scan(notes.parent, "v0.8.0")
+                    self.assertEqual(result["chinese_markdown"], f"{title}\n\n{summary}\n\n{body}\n")
+                    self.assertEqual(
+                        [(person["login"], person["credit_candidate"]) for person in result["mentions"]],
+                        [("zh-summary", True), ("zh-body", True)],
+                    )
+
+    def test_folded_chinese_ends_before_english_credits_resume(self):
+        chinese = "本次更新修复了桌面连接问题，感谢 **@zh-author**。\n"
+        markdown = (
+            "# EchoFlow Code v0.5.6\n\nThanks **@en-before**.\n\n"
+            f"<details>\n<summary><b>中文版本</b></summary>\n\n{chinese}</details>\n"
+            "Thanks **@en-after**.\n"
+        )
+        self.assertEqual(chinese_release_section(markdown), chinese)
+
+    def test_standalone_credit_is_not_an_english_summary(self):
+        intro = "# EchoFlow Code v0.5.6\n\n本次更新修复了桌面与手机的连接问题。"
+        english = "<details><summary>English Version</summary>Thanks **@en-only**.</details>"
+        credit = "**@zh-only**"
+        chinese = f"{intro}\n\n{credit}\n"
+        self.assertEqual(chinese_release_section(chinese), chinese)
+        self.assertEqual(chinese_release_section(f"{intro}\n\n{english}\n\n{credit}"), chinese)
+
+    def test_english_fold_with_quoted_chinese_is_not_a_chinese_release(self):
+        markdown = (
+            "# EchoFlow Code v0.5.6\n\n<details>\n<summary><b>English Version</b></summary>\n"
+            "The new label is “切换设备后可以继续审批请求”. Thanks **@en-only**.\n</details>\n"
+        )
+        with self.assertRaisesRegex(ValueError, "中文正文"):
+            chinese_release_section(markdown)
+
+    def test_invalid_product_fields_stop_before_output(self):
+        for field, invalid in (("name", " "), ("legacyDesktopNames", "name"), ("legacyRepoUrls", [None])):
+            with self.subTest(field=field), patch.object(Path, "read_text", return_value=json.dumps({**BRAND, field: invalid})):
+                with self.assertRaisesRegex(ValueError, field):
+                    load_product()
+
+    def test_poster_template_matches_product_identity(self):
+        template = Path(__file__).resolve().parents[1] / "references" / "poster-spec.md"
+        spec = json.loads(template.read_text(encoding="utf-8").split("```json\n", 1)[1].split("```", 1)[0])
+        self.assertEqual(spec["product"], BRAND["name"])
+        self.assertEqual(spec["footer_url"], "github.com/" + BRAND["repoSlug"])
+
+    def test_poster_identity_upgrades_old_templates_and_preserves_custom_text(self):
+        self.assertEqual(poster_identity({}), (BRAND["name"], ""))
+        old_url = BRAND["legacyRepoUrls"][0]
+        for name in (BRAND["brandName"], BRAND["shortName"], *BRAND["legacyDesktopNames"], "Claude Code Haha"):
+            with self.subTest(name=name):
+                spec = {"product": name, "footer_url": old_url.removeprefix("https://")}
+                self.assertEqual(poster_identity(spec), (BRAND["name"], "github.com/" + BRAND["repoSlug"]))
+        self.assertEqual(poster_identity({"footer_url": old_url + "/"}), (BRAND["name"], BRAND["repoUrl"]))
+        custom = {"product": "\n自定义标题", "footer_url": "https://example.invalid/custom"}
+        self.assertEqual(poster_identity(custom), (custom["product"], custom["footer_url"]))
 
 
 class ReleasePosterTest(unittest.TestCase):
@@ -41,14 +120,32 @@ class ReleasePosterTest(unittest.TestCase):
             self.assertEqual([person["login"] for person in older["mentions"]], ["old-user"])
 
     def test_chinese_section_in_either_order_and_without_details(self):
-        title = "# Claude Code Haha v0.5.4\n"
-        english_first = title + "English changes here.\n<details>\n<summary>中文版本</summary>\n" + title + "这里是中文修复内容和版本更新。\n</details>"
-        chinese_first = title + "这里是中文修复内容和版本更新。\n<details>\n<summary>English</summary>\n" + title + "English changes here.\n</details>"
-        no_details = title + "这里是中文修复内容和版本更新。\n" + title + "English changes here.\n"
-        for markdown in (english_first, chinese_first, no_details, no_details.replace("Claude Code Haha", "EchoFlow Code")):
-            selected = chinese_release_section(markdown)
-            self.assertIn("这里是中文修复内容", selected)
-            self.assertNotIn("English changes", selected)
+        for name in ("Claude Code Haha", "EchoFlow Code", BRAND["name"]):
+            title = f"# {name} v0.5.4\n"
+            chinese = title + "这里是中文修复内容和版本更新。\n"
+            english = title + "English changes here.\n"
+            for markdown in (
+                english + "<details>\n<summary>中文版本</summary>\n" + chinese + "</details>",
+                chinese + "<details>\n<summary>English</summary>\n" + english + "</details>",
+                english + chinese,
+                chinese + english,
+            ):
+                with self.subTest(name=name, markdown=markdown):
+                    self.assertEqual(chinese_release_section(markdown), chinese)
+
+    def test_scan_preserves_historical_source_but_supplies_current_poster_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            notes = Path(directory) / "release-notes"
+            notes.mkdir()
+            title = "# EchoFlow Code v0.5.6\n"
+            english = title + "Thanks **@english-only**.\n"
+            chinese = title + "本次修复桌面连接与显示问题，感谢 **@author**。\n"
+            (notes / "v0.5.6.md").write_text(english + chinese, encoding="utf-8")
+            result = scan(notes.parent, "v0.5.6")
+            self.assertEqual(result["chinese_markdown"], chinese)
+            self.assertEqual([person["login"] for person in result["mentions"]], ["author"])
+            self.assertEqual(result["product"], BRAND["name"])
+            self.assertEqual(result["footer_url"], "github.com/" + BRAND["repoSlug"])
 
     def test_incidental_mention_is_not_contributor_credit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -176,6 +273,7 @@ class ReleasePosterTest(unittest.TestCase):
                 }
                 texts, _ = self.render_fixture(spec, source, Path(directory))
                 labels = [entry[0] for entry in texts]
+                self.assertEqual(labels.count(BRAND["name"]), 2)
                 # The lead feature lives in the hero; the list starts at 02.
                 self.assertEqual("本版重点" in labels, bool(count))
                 self.assertEqual("新增与改进" in labels, count > 1)

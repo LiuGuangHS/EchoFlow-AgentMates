@@ -183,7 +183,7 @@ Lists model API call traces across sessions: call counts, failures, timing break
 
 ![Settings → Token usage: the default EchoFlow AgentMates profile before any usage is recorded](../../images/app/en/settings-usage.webp)
 
-The screenshot uses example conversation records with zero token usage; no online model was run.
+The screenshot shows a temporary profile with no sessions or token usage. No online model was called.
 
 A usage dashboard computed from the Claude Code session records on this machine. Everything is calculated locally and nothing is uploaded.
 

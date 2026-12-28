@@ -297,6 +297,7 @@ const policyPrefixes = [
   // cannot route a diff here on its own. `scripts/` also covers the git hooks, the
   // PR tooling and the quality gate, which selected this lane before.
   'adapters/',
+  '.agents/skills/release-announcement/',
   'scripts/',
   'src/',
 ]
@@ -346,6 +347,19 @@ function isCliCorePath(path: string) {
 
 function isAgentInstructionPath(path: string) {
   return /(^|\/)AGENTS(?:\.override)?\.md$/.test(path)
+}
+
+export function isProductGuidancePath(file: string) {
+  return file === 'AGENTS.md' ||
+    file === 'DESIGN.md' ||
+    /^docs\/(?:en\/)?internals\/contributing\.md$/.test(file) ||
+    file === '.github/copilot-instructions.md' ||
+    file === '.github/pull_request_template.md' ||
+    /^\.github\/ISSUE_TEMPLATE\/[^/]+\.md$/.test(file) ||
+    file === '.agents/skills/release-announcement/agents/openai.yaml' ||
+    file === '.agents/workflows/issue-router.md' ||
+    /^\.agents\/skills\/release-announcement\/(?:SKILL|references\/[^/]+)\.md$/.test(file) ||
+    (/^docs\/(?:en\/)?_internal\/[^/]+\.md$/.test(file) && file !== 'docs/_internal/workspace-integration.md')
 }
 
 function areasForPath(path: string): ChangeArea[] {
@@ -538,6 +552,7 @@ export function evaluateChangePolicy(
   const touchesPolicy = files.some((file) => (
     startsWithAny(file, policyPrefixes) ||
     policyExactPaths.has(file) ||
+    isProductGuidancePath(file) ||
     isAgentInstructionPath(file)
   ))
 

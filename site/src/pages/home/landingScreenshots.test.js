@@ -1,11 +1,25 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { readImageSize } from '../../../scripts/image-size.mjs'
 import { landingContent } from './landingContent.ts'
 
 const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const page = read('./HomePage.tsx')
 const guide = read('./guideContent.js')
+
+test('shared landing screenshots are the full Chinese desktop frames from the guides', async () => {
+  for (const [asset, guideName] of [
+    ['hero-desktop', 'session-main'],
+    ['models', 'model-picker'],
+    ['workbench', 'workspace-preview'],
+  ]) {
+    const landing = new URL(`./assets/real/${asset}.webp`, import.meta.url)
+    const source = new URL(`../../../../docs/images/app/zh-CN/${guideName}.webp`, import.meta.url)
+    assert.deepEqual(await readImageSize(landing), { width: 2000, height: 1250 }, asset)
+    assert.ok(readFileSync(source).equals(readFileSync(landing)), asset)
+  }
+})
 
 test('phone screenshots describe synthetic Chinese H5 sessions, not a native app or desktop continuation', () => {
   for (const [locale, c] of Object.entries(landingContent)) {

@@ -104,12 +104,37 @@ describe('MobileApprovalDock', () => {
     expect(screen.queryByRole('button', { name: /Allow for session/ })).toBeNull()
   })
 
+  describe.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('approval sheets in %s', (locale) => {
+    it.each([bash, edit, question])('names the $toolName dialog and shows the product once', (request) => {
+      useSettingsStore.setState({ locale })
+      seed([request])
+      render(<MobileApprovalDock sessionId={SESSION} />)
+
+      const title = screen.getByRole('heading', { name: /EchoFlow AgentMates/ }).textContent!
+      const action = t(request === question ? 'mobile.approval.answer' : 'mobile.approval.viewDetails')
+      const trigger = screen.getByRole('button', { name: action })
+      trigger.focus()
+      fireEvent.click(trigger)
+
+      const sheet = screen.getByRole('dialog', { name: title })
+      expect(sheet).toHaveFocus()
+      expect(within(sheet).getByText(action)).toBeVisible()
+      expect(within(sheet).getByText(request === question ? t('question.needsInput') : title)).toBeVisible()
+      expect(sheet.textContent?.match(/EchoFlow AgentMates/g)).toHaveLength(1)
+      fireEvent.keyDown(sheet, { key: 'Escape' })
+      expect(trigger).toHaveFocus()
+    })
+  })
+
   it('keeps a named agent as the actor in both approval surfaces', () => {
     seed([{ ...bash, displayName: 'Reviewer' }])
     render(<MobileApprovalDock sessionId={SESSION} />)
     expect(screen.getByRole('region', { name: 'Allow Reviewer to run this command?' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'View details' }))
-    expect(screen.getByRole('group', { name: /^Allow Reviewer to run this command/ })).toBeVisible()
+    const sheet = screen.getByRole('dialog', { name: 'Allow Reviewer to run this command?' })
+    expect(within(sheet).getByRole('group', { name: /^Allow Reviewer to run this command/ })).toBeVisible()
+    expect(within(sheet).getByText('Allow Reviewer to run this command?')).toBeVisible()
+    expect(sheet).not.toHaveTextContent('EchoFlow AgentMates')
   })
 
   it('disables every decision path while the tool request is submitting', () => {
@@ -204,6 +229,7 @@ describe('MobileApprovalDock', () => {
     fireEvent.click(screen.getByRole('button', { name: 'View details' }))
     const sheet = within(screen.getByTestId('mobile-approval-sheet'))
     if (first === question) {
+      expect(sheet.getByText('View details')).toBeVisible()
       expect(sheet.getByRole('button', { name: 'Stable' })).toHaveAttribute('aria-pressed', 'true')
       expect(sheet.getByRole('button', { name: 'Submit' })).toBeDisabled()
     } else {
@@ -236,12 +262,12 @@ describe('MobileApprovalDock', () => {
     expect(useChatStore.getState().sessions[SESSION]?.pendingComputerUsePermission?.submitting).toBe(true)
   })
 
-  it('opens the full card in a sheet to read an edit before allowing it', () => {
+  it('opens the full card in a sheet to read an edit before allowing it', async () => {
     seed([edit])
     render(<MobileApprovalDock sessionId={SESSION} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'View details' }))
-    const sheet = screen.getByTestId('mobile-approval-sheet')
+    const sheet = await screen.findByRole('dialog', { name: 'Allow EchoFlow AgentMates to Edit LoginForm.tsx?' })
     // The full card, with the same Allow the dock has.
     expect(within(sheet).getByRole('button', { name: /^Allow: / })).toBeInTheDocument()
   })

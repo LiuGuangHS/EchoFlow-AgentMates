@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { hasProductShorthand } from './product-name.mjs'
 
 export const readmeLocales = { 'README.md': 'en', 'README.en.md': 'en', 'README.zh-CN.md': 'zh' }
 const start = '<!-- release:start -->'
@@ -19,6 +20,9 @@ export function readHighlights(root, version) {
   if (!/\p{Script=Han}/u.test(zh ?? '') || !/[a-z]/i.test(en ?? '') || /\p{Script=Han}/u.test(en)
     || [zh, en].some(line => /[\n`*<>\[\]]/.test(line))) {
     throw new Error(`${file}: start with two plain-text paragraphs, Chinese first and English second`)
+  }
+  if ([zh, en].some(hasProductShorthand)) {
+    throw new Error(`${file}: use EchoFlow AgentMates in both summaries when naming the product`)
   }
   return { tag, file, zh, en }
 }

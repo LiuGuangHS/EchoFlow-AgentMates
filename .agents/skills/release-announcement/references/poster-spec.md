@@ -5,7 +5,7 @@
 ```json
 {
   "version": "0.6.7",
-  "product": "EchoFlow Code",
+  "product": "EchoFlow AgentMates",
   "features": [
     {"title": "侧边对话", "body": "输入 /btw，在右侧开启独立的临时对话，不打断主任务。"}
   ],
@@ -19,11 +19,12 @@
     {"login": "example-user", "contribution": "此人本次被署名的贡献"}
   ],
   "install_note": "仅在发布说明明确写有安装提醒时填写。",
-  "footer_url": "github.com/LiuGuangHS/EchoFlow-ClaudeCode"
+  "footer_url": "github.com/LiuGuangHS/EchoFlow-AgentMates"
 }
 ```
 
-- `version`、`features`、`fixes`、`contributors` 必填；`extras`、`install_note`、`footer_url` 可省略。纯修复版填 `"features": []`，纯功能版填 `"fixes": []`，两者不能同时为空。没有署名贡献者时 `contributors` 为 `[]`。
+- `version`、`features`、`fixes`、`contributors` 必填。纯修复版填 `"features": []`，纯功能版填 `"fixes": []`，两者不能同时为空。没有署名贡献者时 `contributors` 为 `[]`。
+- `product`、`footer_url`、`extras`、`install_note` 可省略。`product` 默认使用 `brand/product.json` 的产品全称。需要展示仓库地址时，从 `scan.json` 复制 `footer_url`。渲染旧模板时，脚本会将已知旧名、品牌简称和旧仓库主页换成当前全称与地址，保留自定义标题和链接。
 - `features` 一般选 2–4 项，大版本最多 6 项；按用户价值排序，第一项绘制在橙色首屏作为「本版重点」。其他功能为单列编号，说明不必手动添加换行。`fixes` 一般不超过 9 项，硬上限 12 项；`extras` 用于补充输入、模型或供应商变化，合并在「更多变化」区，不用于堆放剩余 commit。
 - 现有 JSON 无需新增样式字段即可使用新版模板。配色和字号统一由脚本维护；长标题、贡献说明、ID 和 URL 会自动换行，超长英文串仅在超出可用宽度时拆分，不裁切或省略内容。
 - `render --scan` 会校验版本及贡献者 ID 必须是 release note 中文部分的明确署名候选。普通提及不算署名；不要把示例 ID 写入真实结果。

@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleDesktopUiApi } from '../api/desktop-ui.js'
 import { DesktopUiPreferencesService, type DesktopVoiceInputPreferences } from '../services/desktopUiPreferencesService.js'
-import { PRODUCT_NAME, PRODUCT_REPO_URL } from '../../utils/productIdentity.generated.js'
+import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_REPO_URL } from '../../utils/productIdentity.generated.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
@@ -100,11 +100,23 @@ describe('DesktopUiPreferencesService', () => {
     })
   })
 
+  const upstreamDefaults = { displayName: 'cc-haha', subtitle: 'github.com/NanmiCoder/cc-haha' }
+  const v077Defaults = {
+    displayName: PRODUCT_IDENTITY.storageName,
+    subtitle: PRODUCT_IDENTITY.legacyRepoUrls[0].replace('https://', ''),
+  }
+
   test.each([
-    { displayName: 'Local Operator', subtitle: 'operator.example' },
-    { displayName: 'cc-haha', subtitle: 'operator.example' },
-    { displayName: 'Local Operator', subtitle: 'github.com/NanmiCoder/cc-haha' },
-  ])('preserves a saved schema-4 profile on read and unrelated writes: %j', async (identity) => {
+    { schemaVersion: 4, displayName: 'Local Operator', subtitle: 'operator.example' },
+    { schemaVersion: 4, ...upstreamDefaults, subtitle: 'operator.example' },
+    { schemaVersion: 4, ...upstreamDefaults, displayName: 'Local Operator' },
+    { schemaVersion: 7, ...v077Defaults, subtitle: 'operator.example' },
+    { schemaVersion: 7, ...v077Defaults, displayName: 'Local Operator' },
+    { schemaVersion: 7, ...v077Defaults, displayName: PRODUCT_IDENTITY.configDir },
+    { schemaVersion: 7, ...v077Defaults, subtitle: PRODUCT_IDENTITY.legacyRepoUrls[0] },
+    { schemaVersion: 7, ...v077Defaults, displayName: upstreamDefaults.displayName },
+    { schemaVersion: 7, ...v077Defaults, subtitle: upstreamDefaults.subtitle },
+  ])('normalizes old schema files without changing custom profiles: %j', async ({ schemaVersion, ...identity }) => {
     const profile = {
       ...identity,
       avatarFile: 'profile/avatar.png',
@@ -112,21 +124,26 @@ describe('DesktopUiPreferencesService', () => {
       futureProfile: { keep: true },
     }
     await fs.mkdir(path.join(tmpDir, 'echoflow-code'), { recursive: true })
-    const fixture = { schemaVersion: 4, profile, futureField: { keep: true } }
+    const fixture = { schemaVersion, profile, futureField: { keep: true } }
     await fs.writeFile(path.join(tmpDir, 'echoflow-code', 'desktop-ui.json'), JSON.stringify(fixture))
 
     const service = new DesktopUiPreferencesService()
     expect((await service.readPreferences()).preferences.profile).toEqual(profile)
+    expect(await service.readProfileSummary()).toEqual({ ...identity, avatarDataUrl: null })
     expect(await readDesktopUiFile()).toEqual(fixture)
     const after = await service.updateSidebarPreferences({ pinnedProjects: ['/workspace/alpha'] })
     expect(after.profile).toEqual(profile)
     expect(await readDesktopUiFile()).toMatchObject({ schemaVersion: 7, profile, futureField: { keep: true } })
+    expect((await new DesktopUiPreferencesService().readPreferences()).preferences.profile).toEqual(profile)
   })
 
-  test.each([4, 7])('normalizes old schema files with the known legacy default profile (schema %s)', async (schemaVersion) => {
+  test.each([
+    { schemaVersion: 4, ...upstreamDefaults },
+    { schemaVersion: 7, ...upstreamDefaults },
+    { schemaVersion: 7, ...v077Defaults },
+  ])('normalizes old schema files with the known legacy default profile: %j', async ({ schemaVersion, ...identity }) => {
     const profile = {
-      displayName: 'cc-haha',
-      subtitle: 'github.com/NanmiCoder/cc-haha',
+      ...identity,
       avatarFile: 'profile/avatar.png',
       avatarUpdatedAt: '2025-01-01T00:00:00.000Z',
       futureProfile: { keep: true },
@@ -137,22 +154,30 @@ describe('DesktopUiPreferencesService', () => {
       displayName: PRODUCT_NAME,
       subtitle: PRODUCT_REPO_URL.replace(/^https?:\/\//, ''),
     }
-    await fs.mkdir(path.join(tmpDir, 'echoflow-code'), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, 'echoflow-code', 'profile'), { recursive: true })
+    await fs.writeFile(path.join(tmpDir, 'echoflow-code', profile.avatarFile), new Uint8Array([137, 80, 78, 71]))
     await fs.writeFile(path.join(tmpDir, 'echoflow-code', 'desktop-ui.json'), JSON.stringify(fixture))
 
     const service = new DesktopUiPreferencesService()
     expect((await service.readPreferences()).preferences.profile).toEqual(expectedProfile)
-    expect(await service.readProfileSummary()).toMatchObject({
+    const summary = {
       displayName: expectedProfile.displayName,
       subtitle: expectedProfile.subtitle,
-    })
+      avatarDataUrl: 'data:image/png;base64,iVBORw==',
+    }
+    const request = makeRequest('GET', '/api/desktop-ui/preferences/profile')
+    const response = await handleDesktopUiApi(request.req, request.url, request.segments)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ profile: summary })
     expect(await readDesktopUiFile()).toEqual(fixture)
     await service.updateSidebarPreferences({ pinnedProjects: ['/workspace/alpha'] })
     expect(await readDesktopUiFile()).toMatchObject({ schemaVersion: 7, profile: expectedProfile, futureField: { keep: true } })
-    expect((await new DesktopUiPreferencesService().readPreferences()).preferences.profile).toEqual(expectedProfile)
+    const reloaded = new DesktopUiPreferencesService()
+    expect((await reloaded.readPreferences()).preferences.profile).toEqual(expectedProfile)
+    expect(await reloaded.readProfileSummary()).toEqual(summary)
 
     // Later user edits survive both normalization and unrelated writes after restart.
-    await service.updateProfilePreferences({ displayName: 'Local Operator', subtitle: 'operator.example' })
+    await reloaded.updateProfilePreferences({ displayName: 'Local Operator', subtitle: 'operator.example' })
     const restarted = new DesktopUiPreferencesService()
     await restarted.updatePetPreferences({ enabled: true })
     expect((await restarted.readPreferences()).preferences.profile).toEqual({

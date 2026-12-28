@@ -1,4 +1,4 @@
-import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
+import { PRODUCT_CLI_COMMAND, PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import figures from 'figures';
 import { homedir } from 'os';
 import * as React from 'react';
@@ -61,11 +61,11 @@ export function createProjectOnboardingFeed(steps: Step[]): FeedConfig {
       text: `${checkmark}${text}`
     };
   });
-  const warningText = getCwd() === homedir() ? 'Note: You have launched claude in your home directory. For the best experience, launch it in a project directory instead.' : undefined;
-  if (warningText) {
-    lines.push({
-      text: warningText
-    });
+  if (getCwd() === homedir()) {
+    lines.push(
+      { text: `You launched ${PRODUCT_NAME} in your home directory.` },
+      { text: `Run ${PRODUCT_CLI_COMMAND} in a project directory instead.` },
+    )
   }
   return {
     title: 'Tips for getting started',

@@ -47,6 +47,7 @@ export type ShareImageData = {
   /** The profile's second line, shown as the repo / link at the foot. */
   linkText: string
   dateLabel: string
+  usageTitle: string
   caption: string
   totalValue: string
   totalUnit: string
@@ -154,9 +155,10 @@ function streakTickCount(streak: NonNullable<ShareImageData['streak']>) {
   return Math.min(Math.max(streak.longest, streak.current, 1), MAX_TICKS)
 }
 
-function header(ops: DrawOp[], theme: ShareTheme, data: ShareImageData, x: number, right: number, y: number) {
+function header(ops: DrawOp[], theme: ShareTheme, data: ShareImageData, options: ShareOptions, x: number, right: number, y: number) {
+  const title = options.showIdentity && data.displayName === PRODUCT_NAME ? data.usageTitle : PRODUCT_NAME
   ops.push({ kind: 'image', source: 'icon', x, y, size: 34, round: false, radius: 8 })
-  ops.push({ kind: 'text', x: x + 46, y: y + 17, text: PRODUCT_NAME, size: 24, weight: 600, family: 'body', fill: theme.t1, baseline: 'middle', spacing: -0.01 })
+  ops.push({ kind: 'text', x: x + 46, y: y + 17, text: title, size: 24, weight: 600, family: 'body', fill: theme.t1, baseline: 'middle', spacing: -0.01 })
   ops.push({ kind: 'text', x: right, y: y + 17, text: data.dateLabel, size: 20, weight: 400, family: 'mono', fill: theme.t3, align: 'right', baseline: 'middle' })
 }
 
@@ -369,7 +371,7 @@ function stackedLayout(
   const inner = right - left
   let y = 64
 
-  header(ops, theme, data, left, right, y)
+  header(ops, theme, data, options, left, right, y)
   y += 34
 
   if (options.showIdentity) {
@@ -423,7 +425,7 @@ function wideLayout(data: ShareImageData, theme: ShareTheme, options: ShareOptio
   const rightX = pad + leftWidth + colGap
   const right = width - pad
 
-  header(ops, theme, data, pad, pad + leftWidth, 40)
+  header(ops, theme, data, options, pad, pad + leftWidth, 40)
 
   if (options.showIdentity) {
     identity(ops, theme, data, pad, 108, 88, 28, pad + leftWidth, measure)

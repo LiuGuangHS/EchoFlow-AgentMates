@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import type { ActivityStatsResponse } from '../../../api/activityStats'
-import { translate } from '../../../i18n'
+import { translate, type Locale } from '../../../i18n'
+import { DEFAULT_PROFILE } from '../useActivityProfile'
 import type { RankedModel } from '../usageModel'
 import { buildShareImageData, niceStep } from './data'
 import {
@@ -35,6 +36,7 @@ const DATA: ShareImageData = {
   displayName: 'Ada Lovelace',
   linkText: 'github.com/NanmiCoder/cc-haha',
   dateLabel: '2026.10.17',
+  usageTitle: 'Token 用量',
   caption: '累计 Token',
   totalValue: '241',
   totalUnit: '亿',
@@ -154,7 +156,7 @@ describe('buildShareImageData', () => {
     { id: 'a', label: 'A', series: 1, total: 900, fresh: 100, cached: 800, costUSD: 0, unpriced: true },
     { id: 'b', label: 'B', series: 2, total: 100, fresh: 100, cached: 0, costUSD: 2.5, unpriced: false },
   ]
-  const build = (locale: 'en' | 'zh') => buildShareImageData({
+  const build = (locale: Locale, profile = { displayName: 'Ada', subtitle: DATA.linkText }) => buildShareImageData({
     stats,
     models: ranked,
     daily: [
@@ -165,8 +167,32 @@ describe('buildShareImageData', () => {
     totalTokens: 24_100_000_000,
     locale,
     t: (key, params) => translate(locale, key, params),
-    profile: { displayName: 'Ada', subtitle: 'github.com/NanmiCoder/cc-haha' },
+    profile,
     now: new Date('2026-10-17T12:00:00'),
+  })
+
+  describe.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('usage cards in %s', (locale) => {
+    it.each(['portrait', 'square', 'wide'] as const)('shows the product once on the %s card', (size) => {
+      const data = build(locale, DEFAULT_PROFILE)
+      const { ops } = buildShareLayout(data, THEME, { ...OPTIONS, size }, measure)
+      const labels = texts(ops)
+      expect(labels.filter(text => text === 'EchoFlow AgentMates')).toHaveLength(1)
+      expect(labels[0]).toBe(translate(locale, 'settings.activity.title'))
+      expect(labels).toContain(DEFAULT_PROFILE.subtitle)
+
+      const hidden = buildShareLayout(data, THEME, { ...OPTIONS, size, showIdentity: false }, measure)
+      expect(texts(hidden.ops)[0]).toBe('EchoFlow AgentMates')
+      expect(texts(hidden.ops)).toContain(translate(locale, 'settings.activity.totalTokens'))
+    })
+  })
+
+  it.each(['EchoFlow AgentMates', 'EchoFlow AgentMates Lab', 'Ada'])('preserves the name %s with a custom subtitle', (displayName) => {
+    const subtitle = 'Distributed systems'
+    const data = build('en', { displayName, subtitle })
+    const labels = texts(buildShareLayout(data, THEME, OPTIONS, measure).ops)
+    expect(labels.slice(1)).toContain(displayName)
+    expect(labels).toContain(subtitle)
+    expect(labels.filter(text => text === 'EchoFlow AgentMates')).toHaveLength(1)
   })
 
   it('prints the total in the reader\'s units and names the other notation for Chinese readers only', () => {

@@ -25,6 +25,8 @@ import { isRuntimeIdentifier, persistRuntimeConfiguration, startAntigravitySessi
 
 import { isAbsolute } from 'node:path'
 
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
+
 import { readScheduledTaskMetadata, scheduledTaskDisplayText, type ScheduledTaskMetadata } from '../../utils/scheduledTaskMessage.js'
 
 import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
@@ -380,7 +382,8 @@ const deferredCliRuntimeRestarts = new Map<string, { runtimeId: ClaudeCodeRuntim
 const rejectedCliRuntimeConfigs = new Map<string, string>()
 
 const ANTIGRAVITY_OPEN_FAILED = 'Antigravity could not open the selected session.'
-const NATIVE_OPEN_FAILED = 'EchoFlow Agent could not open the selected session.'
+const NATIVE_AGENT_NAME = `${PRODUCT_NAME} built-in Agent`
+const NATIVE_OPEN_FAILED = `${NATIVE_AGENT_NAME} could not open the selected session.`
 
 const deferredPermissionModes = new Map<string, PermissionMode>()
 
@@ -1895,14 +1898,14 @@ async function handleUserMessage(
       ? (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding : undefined
     if (message.nativeMessageUuid || binding?.driverId === 'dsh-native' || host?.driverOf(sessionId) === 'dsh-native') {
       if (binding?.driverId !== 'dsh-native' || host?.driverOf(sessionId) !== 'dsh-native' || !ws.data.nativeAgentNode) {
-        throw ApiError.conflict('Resume EchoFlow Agent on the desktop before sending a message')
+        throw ApiError.conflict(`Resume ${NATIVE_AGENT_NAME} on the desktop before sending a message`)
       }
       if (delivery || desktopSlashCommand || message.ultracode || message.attachments?.length ||
           message.sessionReferences?.length || !message.content.trim()) {
-        throw ApiError.conflict('EchoFlow Agent currently accepts plain text only')
+        throw ApiError.conflict(`${NATIVE_AGENT_NAME} currently accepts plain text only`)
       }
       if (Buffer.byteLength(JSON.stringify({ type: 'user_message', content: message.content, nativeMessageUuid: message.nativeMessageUuid })) > nativeMessageBytes) {
-        throw ApiError.badRequest('EchoFlow Agent messages must fit in 4 MiB')
+        throw ApiError.badRequest(`${NATIVE_AGENT_NAME} messages must fit in 4 MiB`)
       }
       const owner = host.getSession(sessionId)
       if (message.nativeMessageUuid && await sessionService.getNativeDelivery(sessionId, message.nativeMessageUuid)) {
@@ -1916,7 +1919,7 @@ async function handleUserMessage(
           binding.accountFingerprint !== await providerService.nativeModelFingerprint(binding.providerId, binding.modelId)) {
         throw ApiError.conflict('Restore the selected model provider before sending a message')
       }
-      if (!isCurrentRuntime(host, sessionId, owner)) throw ApiError.conflict('EchoFlow Agent disconnected')
+      if (!isCurrentRuntime(host, sessionId, owner)) throw ApiError.conflict(`${NATIVE_AGENT_NAME} disconnected`)
     }
     if (host?.hasSession(sessionId)) {
       const isAgyCompact = binding?.engineId === 'antigravity' && desktopSlashCommand?.commandName === 'compact' &&
@@ -3814,7 +3817,7 @@ async function prepareBoundWorkspace(
 async function openNativeAgent(ws: SessionConnection, request: Extract<ClientMessage, { type: 'open_native_agent' }>) {
   const { sessionId, runtimeHost: host, localRuntimeControl, nativeAgentNode } = ws.data
   if (!localRuntimeControl || !nativeAgentNode || !host || isSideChatId(sessionId)) {
-    sendError(ws, 'Select EchoFlow Agent on the desktop host.', 'SESSION_ENGINE_UNAVAILABLE')
+    sendError(ws, `Select ${NATIVE_AGENT_NAME} on the desktop host.`, 'SESSION_ENGINE_UNAVAILABLE')
     return
   }
   const busy = activeUserTurns.has(sessionId)

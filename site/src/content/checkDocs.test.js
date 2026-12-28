@@ -40,7 +40,9 @@ test('the docs CLI checks all README links and screenshot locales', async (t) =>
     await fs.mkdir(path.dirname(target), { recursive: true })
     await fs.writeFile(target, content)
   }
-  await write('scripts/release-highlights.mjs', await fs.readFile(new URL('../../../scripts/release-highlights.mjs', import.meta.url), 'utf8'))
+  for (const file of ['release-highlights.mjs', 'product-name.mjs']) {
+    await write(`scripts/${file}`, await fs.readFile(new URL(`../../../scripts/${file}`, import.meta.url), 'utf8'))
+  }
   for (const name of ['check-docs.mjs', 'generate-docs-manifest.mjs', 'image-size.mjs']) {
     await fs.mkdir(path.join(root, 'site/scripts'), { recursive: true })
     await fs.copyFile(new URL(`../../scripts/${name}`, import.meta.url), path.join(root, 'site/scripts', name))

@@ -3,11 +3,13 @@ import { appendFileSync, readFileSync, symlinkSync, writeFileSync } from 'node:f
 import { delimiter, dirname, join } from 'node:path'
 import { createOfflineTestEnvironment, resolveTestNodeExecutable } from '../../../scripts/pr/test-environment.js'
 import { createQualityGateSandbox } from '../../../scripts/quality-gate/sandbox.js'
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { createAntigravityDriver } from '../runtime/dshDriver.js'
 import type { ClientMessage, ServerMessage } from '../ws/events.js'
 
 const key = 'native-loopback-only'
 const modelId = 'fixture-model'
+const nativeAgentName = `${PRODUCT_NAME} built-in Agent`
 const cleanups: Array<() => void | Promise<void>> = []
 
 afterEach(async () => {
@@ -169,7 +171,9 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     first.send({ type: 'open_native_agent', providerId, modelId: 'wrong-model' })
     await first.waitFor('native_agent_session', 'failed')
     first.send({ type: 'user_message', content: 'never reroute' })
-    await first.waitFor('error')
+    expect(await first.waitFor('error')).toMatchObject({
+      code: 'USER_TURN_FAILED', retryable: true, message: `${nativeAgentName} could not open the selected session.`,
+    })
     expect(conversationService.hasSession(sessionId)).toBe(false)
     expect((await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding).toBeUndefined()
     let second = client(server.port, sessionId)
@@ -208,7 +212,9 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     clients.push(other)
     await other.waitFor('connected')
     other.send({ type: 'open_native_agent' })
-    await other.waitFor('error')
+    expect(await other.waitFor('error')).toMatchObject({
+      code: 'SESSION_ENGINE_UNAVAILABLE', message: `Select ${nativeAgentName} on the desktop host.`,
+    })
     other.send({ type: 'user_message', content: '/clear' })
     await other.waitFor('error')
     expect(other.frames.some(frame => frame.type === 'native_agent_session')).toBe(false)
@@ -221,12 +227,16 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     await second.waitFor('native_agent_session', 'active')
     const beforeOversize = readFileSync(info.filePath)
     first.send({ type: 'user_message', content: '🌏'.repeat(1024 * 1024) })
-    await first.waitFor('error')
+    expect(await first.waitFor('error')).toMatchObject({
+      code: 'BAD_REQUEST', message: `${nativeAgentName} messages must fit in 4 MiB`,
+    })
     await first.waitFor('status', 'idle')
     expect(readFileSync(info.filePath).equals(beforeOversize)).toBe(true)
     for (const extra of [{ sessionReferences: [{ sessionId }] }, { ultracode: true }, { attachments: [{ type: 'file' as const, path: info.filePath }] }]) {
       first.send({ type: 'user_message', content: 'blocked', ...extra })
-      await first.waitFor('error')
+      expect(await first.waitFor('error')).toMatchObject({
+        code: 'CONFLICT', message: `${nativeAgentName} currently accepts plain text only`,
+      })
     }
     expect(mock.requests).toHaveLength(0)
     const sessionUrl = `http://127.0.0.1:${server.port}/api/sessions/${sessionId}`
@@ -409,7 +419,21 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
       held.mockRestore()
       dispatch.mockRestore()
     }
-    await host.closeSession(sessionId, true)
+    const disconnectedId = crypto.randomUUID()
+    const getDelivery = sessionService.getNativeDelivery.bind(sessionService)
+    const disconnect = spyOn(sessionService, 'getNativeDelivery').mockImplementationOnce(async (...args) => {
+      await host.closeSession(sessionId, true)
+      return getDelivery(...args)
+    })
+    try {
+      first.send({ type: 'user_message', content: 'disconnect before dispatch', nativeMessageUuid: disconnectedId })
+      expect(await first.waitFor('error')).toMatchObject({
+        code: 'CONFLICT', message: `${nativeAgentName} disconnected`,
+      })
+      expect(await first.waitFor('native_delivery', 'not_sent')).toMatchObject({ messageUuid: disconnectedId })
+    } finally {
+      disconnect.mockRestore()
+    }
     first.send({ type: 'open_native_agent' })
     await first.waitFor('native_agent_session', 'active')
     first.send({ type: 'user_message', content: 'stop before dispatch', nativeMessageUuid: stoppedId })
@@ -447,8 +471,11 @@ test('desktop native selection, text turns, cold resume across bridge ports, cle
     expect(readFileSync(info.filePath, 'utf8')).toBe(partial)
     resumed.send({ type: 'set_runtime_config', providerId, modelId })
     expect(await resumed.waitFor('error')).toMatchObject({ code: 'RUNTIME_CONFIG_INVALID' })
-    resumed.send({ type: 'user_message', content: 'do not launch the CLI' })
-    await resumed.waitFor('error')
+    resumed.send({ type: 'user_message', content: 'do not launch the CLI', replyAnchor: 'thread-1' })
+    expect(await resumed.waitFor('error')).toMatchObject({
+      code: 'CONFLICT', retryable: true, replyAnchor: 'thread-1',
+      message: `Resume ${nativeAgentName} on the desktop before sending a message`,
+    })
     expect(conversationService.hasSession(sessionId)).toBe(false)
     resumed.send({ type: 'open_native_agent' })
     expect(await resumed.waitFor('native_agent_session')).toMatchObject({ state: 'active', providerId, modelId })
