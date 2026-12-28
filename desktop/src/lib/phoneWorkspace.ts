@@ -79,8 +79,13 @@ export class PhoneWorkspace {
 
   start() {
     return this.handshake ??= new Promise<void>((resolve, reject) => {
-      const timeout = window.setTimeout(() => {
+      const cleanup = () => {
+        clearTimeout(timeout)
         window.removeEventListener('message', receive)
+        window.removeEventListener('pagehide', onPageHide)
+      }
+      const timeout = window.setTimeout(() => {
+        cleanup()
         reject(new Error('Android workspace did not respond'))
       }, 10000)
       const receive = (message: MessageEvent) => {
@@ -96,18 +101,27 @@ export class PhoneWorkspace {
           if (this.connected || typeof event.name !== 'string') return
           if (event.projectRoot !== undefined && typeof event.projectRoot !== 'string') return
           if (event.remote !== undefined && typeof event.remote !== 'boolean') return
-          this.connected = true
+          // Publish the host only after both parts of a restored draft are usable.
+          if (event.composer !== undefined) {
+            try {
+              const composer = JSON.parse(event.composer)
+              const attachments = event.attachments === undefined ? [] : JSON.parse(event.attachments)
+              if (typeof composer?.input !== 'string' || !Array.isArray(attachments)) {
+                throw new Error('Invalid draft contents')
+              }
+              this.newDraft = { ...composer, attachments }
+            } catch {
+              cleanup()
+              reject(new Error('Invalid Android workspace draft'))
+              return
+            }
+          }
           clearTimeout(timeout)
           this.name = event.name
           this.remote = event.remote === true
           this.voice = event.voice === true && event.projectRoot === undefined
           this.projectRoot = this.remote ? undefined : event.projectRoot
-          if (event.composer) {
-            this.newDraft = {
-              ...JSON.parse(event.composer),
-              attachments: event.attachments ? JSON.parse(event.attachments) : [],
-            }
-          }
+          this.connected = true
           resolve()
           return
         }
@@ -137,17 +151,17 @@ export class PhoneWorkspace {
           socket?.receive(event)
         }
       }
-      window.addEventListener('message', receive)
-      window.addEventListener('pagehide', () => {
-        window.removeEventListener('message', receive)
-        clearTimeout(timeout)
+      const onPageHide = () => {
+        cleanup()
         if (!this.connected) reject(new Error('Android workspace closed'))
         this.connected = false
         for (const id of this.pending.keys()) this.cancel(id)
         for (const socket of this.sockets.values()) socket.close()
         this.sockets.clear()
         this.disposed = true
-      }, { once: true })
+      }
+      window.addEventListener('message', receive)
+      window.addEventListener('pagehide', onPageHide, { once: true })
       this.post({ type: 'hello' })
     })
   }

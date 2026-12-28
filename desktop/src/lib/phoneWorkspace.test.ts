@@ -121,6 +121,46 @@ describe('phone workspace bootstrap', () => {
     ])
   })
 
+  it.each([
+    ['composer', '{'],
+    ['composer', 'null'],
+    ['attachments', '{'],
+    ['attachments', '{}'],
+  ] as const)('rejects a broken welcome draft (%s = %s) before connecting', async (field, value) => {
+    const rejected = vi.fn()
+    void renderer.initializePhoneWorkspace().catch(rejected)
+    const workspace = renderer.getPhoneWorkspace()!
+    const previous = { input: 'keep me', workDir: '/private/project', team: true, attachments: [] }
+    workspace.newDraft = previous
+    const draft = { composer: JSON.stringify({ input: 'replacement', workDir: '/repo', team: false }), attachments: '[]' }
+    draft[field] = value
+    receive({ type: 'welcome', name: 'Computer', remote: true, voice: true, ...draft })
+
+    // Flush promise callbacks without advancing to the handshake timeout.
+    await vi.advanceTimersByTimeAsync(0)
+    expect(rejected).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
+    expect(vi.getTimerCount()).toBe(0)
+    expect(workspace).toMatchObject({ connected: false, name: '', remote: false, voice: false })
+    expect(workspace.newDraft).toBe(previous)
+    expect(renderer.getPhoneTransport).toThrow('Android workspace unavailable')
+
+    workspace.startup('failed')
+    receive({ type: 'welcome', ...localDevice, composer: JSON.stringify({ input: 'late' }) })
+    expect(workspace.connected).toBe(false)
+    expect(workspace.projectRoot).toBeUndefined()
+    expect(workspace.newDraft).toBe(previous)
+    expect(outbound).toEqual([{ type: 'hello' }, { type: 'failed' }])
+  })
+
+  it('preserves unknown draft fields when the welcome omits attachments', async () => {
+    const composer = { input: 'draft', workDir: '/private/project', team: false, extra: { version: 2 } }
+    const started = renderer.initializePhoneWorkspace()
+    receive({ type: 'welcome', ...localDevice, composer: JSON.stringify(composer) })
+    await started
+    expect(renderer.getPhoneWorkspace()?.newDraft).toEqual({ ...composer, attachments: [] })
+    expect(outbound).toEqual([{ type: 'hello' }])
+  })
+
   it('waits for a native welcome and ignores unrelated page messages', async () => {
     const ready = vi.fn()
     const started = renderer.initializePhoneWorkspace().then(ready)
@@ -140,6 +180,7 @@ describe('phone workspace bootstrap', () => {
     receive({ type: 'welcome', name: 'Another device' })
     expect(renderer.getPhoneWorkspace()).toMatchObject(localDevice)
     expect(renderer.getPhoneWorkspace()?.remote).toBe(false)
+    expect(renderer.getPhoneWorkspace()?.newDraft).toBeUndefined()
     expect(vi.getTimerCount()).toBe(0)
   })
 
