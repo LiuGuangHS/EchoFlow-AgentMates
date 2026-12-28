@@ -171,7 +171,7 @@ flowchart TB
 
 固定版 `dsh-base` 将 `deepseek-account` 绑定到 `@deepseek-ai/dsh-deepseek-account-platform`，由它负责浏览器登录、凭据和退出，`llm-deepseek-account` 负责账号模型目录与准入。登录需要 Host 的 Web 回调，当前内置原生配置明确拒绝这项服务，出站保护也禁用了账号插件。优先在单独的官方运行环境内联调登录、账号模型和推理，客户端只调用获支持的账号操作。若将来获准随产品组合分发，需单独验证客户端身份、回调环境、凭据隔离和请求去向。[上游账号服务](https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master/packages/account/deepseek-account/README.zh.md)
 
-桌面侧栏的[独立窗口](../../desktop/electron/services/deepseekHarnessRuntime.ts)按需运行原版 DSH。设置页的[账号服务](../../src/server/services/hahaDeepSeekOAuthService.ts)由应用自行换取和保存凭据，[模型请求](../../src/services/deepseekAuth/fetch.ts)自行读入凭据。分别核对独立窗口、现有账号服务和内置 Agent 的授权状态。隔离各自的进程、配置目录与连接身份。独立窗口的一次性访问地址只用于打开本地服务。
+桌面「设置 → 运行时管理」中的[独立窗口](../../desktop/electron/services/deepseekHarnessRuntime.ts)按需运行原版 DSH。设置页的[账号服务](../../src/server/services/hahaDeepSeekOAuthService.ts)由应用自行换取和保存凭据，[模型请求](../../src/services/deepseekAuth/fetch.ts)自行读入凭据。分别核对独立窗口、现有账号服务和内置 Agent 的授权状态。隔离各自的进程、配置目录与连接身份。独立窗口的一次性访问地址只用于打开本地服务。
 
 ### 账号和凭据
 
