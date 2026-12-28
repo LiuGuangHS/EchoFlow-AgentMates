@@ -35,14 +35,14 @@ function controlledStream() {
   const started = deferred<void>()
   let emitted = false
   let returned = false
-  const stream = {
+  const stream: AsyncGenerator<Message, void> = {
     async next() {
       started.resolve()
       const error = await terminal.promise
       if (returned || emitted) return { done: true as const, value: undefined }
       if (error) throw error
       emitted = true
-      return { done: false as const, value: createAssistantMessage({ content: 'Finished fixture task.' }) as Message }
+      return { done: false as const, value: createAssistantMessage({ content: 'Finished fixture task.' }) }
     },
     async return() {
       returned = true
@@ -51,7 +51,8 @@ function controlledStream() {
     },
     async throw(error: Error) { throw error },
     [Symbol.asyncIterator]() { return this },
-  } as AsyncGenerator<Message, void>
+    async [Symbol.asyncDispose]() { await this.return(undefined) },
+  }
   return { stream, started: started.promise, finish: terminal.resolve, wasReturned: () => returned }
 }
 

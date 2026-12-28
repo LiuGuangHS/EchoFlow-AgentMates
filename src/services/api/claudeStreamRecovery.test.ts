@@ -18,6 +18,7 @@ let responses: Array<() => Response> = []
 let requests: Array<{ stream: unknown }> = []
 let queryModelWithStreaming: typeof import('./claude.js').queryModelWithStreaming
 let createUserMessage: typeof import('../../utils/messages.js').createUserMessage
+let createAssistantMessage: typeof import('../../utils/messages.js').createAssistantMessage
 let asSystemPrompt: typeof import('../../utils/systemPromptType.js').asSystemPrompt
 let getEmptyToolPermissionContext: typeof import('../../Tool.js').getEmptyToolPermissionContext
 const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
@@ -41,7 +42,7 @@ beforeAll(async () => {
   process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${server.port}`
   globals.MACRO = { BUILD_TIME: '' }
   ;({ queryModelWithStreaming } = await import('./claude.js'))
-  ;({ createUserMessage } = await import('../../utils/messages.js'))
+  ;({ createUserMessage, createAssistantMessage } = await import('../../utils/messages.js'))
   ;({ asSystemPrompt } = await import('../../utils/systemPromptType.js'))
   ;({ getEmptyToolPermissionContext } = await import('../../Tool.js'))
   const { enableConfigs } = await import('../../utils/config.js')
@@ -174,6 +175,10 @@ function contentOf(messages: AssistantMessage[]): string {
   return JSON.stringify(messages.map(message => message.message.content))
 }
 
+function textContent(content: string) {
+  return createAssistantMessage({ content }).message.content
+}
+
 // biome-ignore lint/suspicious/noExplicitAny: inspects heterogeneous stream messages
 function expectRetriedOnce(out: any[]) {
   expect(out.filter(message => message.type === 'system' && message.subtype === 'streaming_fallback')
@@ -193,7 +198,7 @@ test('a proxy stream_truncated event is re-sent and only the retry reaches the t
   expectRetriedOnce(out)
   expect(errors).toHaveLength(0)
   expect(replies).toHaveLength(1)
-  expect(replies[0]?.message.content).toEqual([{ type: 'text', text: 'recovered' }])
+  expect(replies[0]?.message.content).toEqual(textContent('recovered'))
   expect(contentOf(replies)).not.toContain('partial-attempt')
 }, 15_000)
 
@@ -218,7 +223,7 @@ test('an upstream overload reported inside the SSE body is re-sent on the API re
 
   expect(requests).toHaveLength(4)
   expect(errors).toHaveLength(0)
-  expect(replies.map(message => message.message.content)).toEqual([[{ type: 'text', text: 'recovered' }]])
+  expect(replies.map(message => message.message.content)).toEqual([textContent('recovered')])
   const statuses = out.filter(message => message.type === 'system' && message.subtype === 'api_error')
   expect(statuses.map(message => [message.retryAttempt, message.maxRetries])).toEqual([[1, 3], [2, 3], [3, 3]])
 }, 15_000)
@@ -344,8 +349,8 @@ test('an Unexpected EOF reset keeps the last attempt once and reports the interr
   expectRetriedOnce(out)
   expect(out.find(message => message.subtype === 'api_error')?.cause).toBe(reset)
   expect(replies.map(message => message.message.content)).toEqual([
-    [{ type: 'text', text: 'kept' }],
-    [{ type: 'text', text: 'partial' }],
+    textContent('kept'),
+    textContent('partial'),
   ])
   expect(errors).toHaveLength(1)
   expect(errors[0]?.businessErrorCode).toBe('upstream_stream_interrupted')
@@ -364,7 +369,7 @@ test('an Unexpected EOF reset after server-side tool work is reported without re
   const { errors, replies } = await run([], { CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '0' }, fetch)
 
   expect(fetch).toHaveBeenCalledTimes(1)
-  expect(replies.map(message => message.message.content)).toEqual([[{ type: 'text', text: 'visible' }]])
+  expect(replies.map(message => message.message.content)).toEqual([textContent('visible')])
   expect(errors).toHaveLength(1)
   expect(errors[0]?.businessErrorCode).toBe('upstream_stream_interrupted')
   expect(contentOf(errors)).toContain('Unexpected EOF')

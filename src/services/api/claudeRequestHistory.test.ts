@@ -135,7 +135,9 @@ test('an explicit image refusal is re-sent without images, then remembered for t
     { image: false, placeholder: true },
   ])
   expect(first.errors).toHaveLength(0)
-  expect(first.replies.map(reply => reply.message.content)).toEqual([[{ type: 'text', text: 'answered' }]])
+  expect(first.replies.map(reply => reply.message.content)).toEqual([
+    createAssistantMessage({ content: 'answered' }).message.content,
+  ])
 
   const next = await run('text-only-model', [answered])
   expect(next.sent).toEqual([{ image: false, placeholder: true }])
@@ -186,11 +188,11 @@ test('history from another model loses its signed thinking on every caller, the 
   const gemini = [
     createAssistantMessage({ content: [{ type: 'thinking', thinking: '', signature: '' }] }),
     createAssistantMessage({ content: [{ type: 'redacted_thinking', data: 'cc-haha:gemini-thought-signature:v1:abc' }] }),
-    createAssistantMessage({ content: [{ type: 'text', text: 'gemini answer' }] }),
+    createAssistantMessage({ content: 'gemini answer' }),
   ]
   const deepseek = [
     createAssistantMessage({ content: [{ type: 'thinking', thinking: 'deepseek plan', signature: 'deepseek-sig' }] }),
-    createAssistantMessage({ content: [{ type: 'text', text: 'deepseek answer' }] }),
+    createAssistantMessage({ content: 'deepseek answer' }),
   ]
   for (const message of gemini) {
     message.message.id = 'gemini-turn'

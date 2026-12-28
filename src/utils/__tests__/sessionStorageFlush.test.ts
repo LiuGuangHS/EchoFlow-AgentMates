@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
 import {
+  adoptResumedSessionFile,
+  buildConversationChain,
+  clearSessionMessagesCache,
   enqueueSessionEntryAfterPendingForTesting,
   flushSessionStorage,
+  getLastSessionLog,
   getTranscriptPathForSession,
   loadTranscriptFile,
   readAgentMetadata,
@@ -13,8 +18,9 @@ import {
   resetProjectForTesting,
   writeAgentMetadata,
 } from '../sessionStorage.js'
-import { switchSession } from '../../bootstrap/state.js'
-import { asAgentId, type SessionId } from '../../types/ids.js'
+import { createAssistantMessage, normalizeMessagesForAPI } from '../messages.js'
+import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
+import { asAgentId, asSessionId, type SessionId } from '../../types/ids.js'
 import type { CustomTitleMessage } from '../../types/logs.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
@@ -242,6 +248,72 @@ describe('sessionStorage flush', () => {
       'utf-8',
     )
     expect(cliTranscript).not.toContain('must remain filtered outside desktop')
+  })
+
+  it('resumes legacy JSONL across consecutive progress entries and appends after both tool results', async () => {
+    const sessionId = crypto.randomUUID()
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`)
+    const prompt = crypto.randomUUID()
+    const request = crypto.randomUUID()
+    const progress = crypto.randomUUID()
+    const moreProgress = crypto.randomUUID()
+    const first = crypto.randomUUID()
+    const second = crypto.randomUUID()
+    const calls = [
+      { type: 'text', text: 'Reading both files' },
+      { type: 'tool_use', id: 'read-a', name: 'Read', input: { file_path: 'a.txt' } },
+      { type: 'tool_use', id: 'read-b', name: 'Read', input: { file_path: 'b.txt' } },
+    ] satisfies ContentBlockParam[]
+    const resultA = { type: 'tool_result', tool_use_id: 'read-a', content: 'contents of A' } satisfies ContentBlockParam
+    const resultB = { type: 'tool_result', tool_use_id: 'read-b', content: 'contents of B' } satisfies ContentBlockParam
+    const rows = [
+      { type: 'user', uuid: prompt, parentUuid: null, message: { role: 'user', content: 'Read both' } },
+      {
+        type: 'assistant', uuid: request, parentUuid: prompt,
+        message: {
+          id: 'legacy-response', model: 'test-model', role: 'assistant', content: calls,
+          stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+      { type: 'progress', uuid: progress, parentUuid: request },
+      { type: 'progress', uuid: moreProgress, parentUuid: progress },
+      // The latest result is a sibling. Recovering A requires bridging both progress entries.
+      { type: 'user', uuid: first, parentUuid: moreProgress, message: { role: 'user', content: [resultA] } },
+      { type: 'user', uuid: second, parentUuid: request, message: { role: 'user', content: [resultB] } },
+    ]
+    const legacy = rows.map((row, index) => JSON.stringify({
+      sessionId, cwd: tmpDir, userType: 'external', version: '1.0.0', isSidechain: false,
+      timestamp: new Date(1_700_000_000_000 + index).toISOString(), ...row,
+    })).join('\n') + '\n'
+    await fs.writeFile(transcriptPath, legacy)
+
+    const previousSession = getSessionId()
+    const previousDir = getSessionProjectDir()
+    try {
+      switchSession(asSessionId(sessionId), tmpDir)
+      const resumed = await getLastSessionLog(sessionId)
+      expect(resumed?.messages.map(m => m.uuid)).toEqual([prompt, request, first, second])
+      adoptResumedSessionFile()
+      const reply = createAssistantMessage({ content: 'Read both files' })
+      await recordTranscript([...resumed!.messages, reply])
+      await flushSessionStorage()
+
+      const written = await fs.readFile(transcriptPath, 'utf8')
+      expect(written.startsWith(legacy)).toBe(true)
+      const appended = written.slice(legacy.length).trim().split('\n').map(line => JSON.parse(line))
+      expect(appended.filter(row => row.uuid).map(row => row.uuid)).toEqual([reply.uuid])
+      const { messages } = await loadTranscriptFile(transcriptPath)
+      expect([...messages.values()].map(m => [m.uuid, m.parentUuid])).toEqual([
+        [prompt, null], [request, prompt], [first, request], [second, request], [reply.uuid, second],
+      ])
+      const chain = buildConversationChain(messages, messages.get(reply.uuid)!)
+      expect(normalizeMessagesForAPI(chain).map(m => m.message.content)).toEqual([
+        'Read both', calls, [resultA, resultB], reply.message.content,
+      ])
+    } finally {
+      clearSessionMessagesCache()
+      switchSession(previousSession, previousDir)
+    }
   })
 
   it('drains writes that are queued by pending operations during flush', async () => {

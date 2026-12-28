@@ -1,6 +1,14 @@
-import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import type {
+  BetaMessage,
+  BetaMessageDeltaUsage,
+  BetaRawMessageDeltaEvent,
+  BetaUsage,
+} from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { describe, expect, spyOn, test } from 'bun:test'
 import type { PromptCommand } from '../commands.js'
+import type { QueryParams } from '../query.js'
+import type { QueryUsage } from '../query/requestUsage.js'
+import { normalizeUsage } from '../services/api/emptyUsage.js'
 import type { ToolUseContext } from '../Tool.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import { createFileStateCacheWithSizeLimit } from './fileStateCache.js'
@@ -9,6 +17,7 @@ import {
   prepareForkedCommandContext,
   runForkedAgent,
 } from './forkedAgent.js'
+import { createAssistantMessage, createSystemStreamingFallbackMessage } from './messages.js'
 import { asSystemPrompt } from './systemPromptType.js'
 
 const makeAgent = (agentType: string): AgentDefinition => ({
@@ -86,23 +95,43 @@ describe('prepareForkedCommandContext', () => {
 })
 
 describe('runForkedAgent usage', () => {
-  const request = { type: 'stream_request_start' }
-  const stop = { type: 'stream_event', event: { type: 'message_stop' } }
-  const start = (usage: Partial<BetaUsage>) => ({
+  // Gateways can omit output at start and send only changed counters in deltas.
+  type StartUsage = Pick<BetaUsage, 'input_tokens'> & Partial<BetaUsage>
+  type DeltaUsage = Pick<BetaMessageDeltaUsage, 'output_tokens'> & Partial<BetaMessageDeltaUsage>
+  type Frame = Parameters<QueryUsage['observe']>[0] | {
+    type: 'stream_event'
+    event:
+      | { type: 'message_start'; message: Omit<BetaMessage, 'usage'> & { usage: StartUsage } }
+      | { type: 'message_delta'; delta: Partial<BetaRawMessageDeltaEvent['delta']>; usage: DeltaUsage }
+  }
+  const request = { type: 'stream_request_start' } as const
+  const stop = { type: 'stream_event', event: { type: 'message_stop' } } as const
+  const start = (usage: StartUsage): Frame => ({
     type: 'stream_event',
-    event: { type: 'message_start', message: { id: 'reused', usage } },
+    event: {
+      type: 'message_start',
+      message: {
+        id: 'reused', type: 'message', role: 'assistant', model: 'fixture', content: [],
+        container: null, context_management: null, diagnostics: null,
+        stop_reason: null, stop_sequence: null, stop_details: null, usage,
+      },
+    },
   })
-  const delta = (usage: Partial<BetaUsage>) => ({
+  const delta = (usage: DeltaUsage): Frame => ({
     type: 'stream_event',
     event: { type: 'message_delta', delta: {}, usage },
   })
-  const reply = (usage: Partial<BetaUsage>) => ({
-    type: 'assistant',
-    message: { id: 'reused', model: 'fixture', usage },
-  })
 
-  async function replay(...frames: unknown[]) {
-    const query = spyOn(await import('../query.js'), 'query').mockImplementation(
+  function reply(usage: Partial<BetaUsage>) {
+    const response = createAssistantMessage({ content: 'reply', usage: normalizeUsage(usage) })
+    response.message.id = 'reused'
+    response.message.model = 'fixture'
+    return response
+  }
+
+  async function replay(...frames: Frame[]) {
+    const source: { query(params: QueryParams): AsyncIterable<Frame> } = await import('../query.js')
+    const query = spyOn(source, 'query').mockImplementation(
       async function* () {
         yield* frames
         return { reason: 'completed' } as const
@@ -183,7 +212,7 @@ describe('runForkedAgent usage', () => {
   })
 
   test('counts a broken stream and its non-streaming fallback once each', async () => {
-    const fallback = { type: 'system', subtype: 'streaming_fallback', cause: 'stream_error' }
+    const fallback = createSystemStreamingFallbackMessage('stream_error')
     const response = reply({ input_tokens: 11, output_tokens: 13 })
     const { totalUsage, messages } = await replay(
       request, start({ input_tokens: 7 }), delta({ output_tokens: 5 }),
@@ -197,7 +226,7 @@ describe('runForkedAgent usage', () => {
     const { totalUsage } = await replay(
       request, reply({ input_tokens: 4, output_tokens: 6 }),
       { ...reply({ input_tokens: 20 }), isApiErrorMessage: true },
-      { type: 'assistant', message: { model: '<synthetic>', usage: { input_tokens: 30 } } },
+      createAssistantMessage({ content: 'synthetic', usage: normalizeUsage({ input_tokens: 30 }) }),
       request, reply({ input_tokens: 8, output_tokens: 1 }),
     )
     expect(totalUsage).toMatchObject({ input_tokens: 12, output_tokens: 7 })
@@ -207,7 +236,7 @@ describe('runForkedAgent usage', () => {
     const { totalUsage } = await replay(
       request, start({ input_tokens: 31, cache_read_input_tokens: 8 }),
       reply({ input_tokens: 31 }),
-      { type: 'system', subtype: 'streaming_fallback', cause: 'stream_retry' },
+      createSystemStreamingFallbackMessage('stream_retry'),
       start({ input_tokens: 7 }), delta({ output_tokens: 2 }), delta({ output_tokens: 9 }),
     )
     expect(totalUsage).toMatchObject({

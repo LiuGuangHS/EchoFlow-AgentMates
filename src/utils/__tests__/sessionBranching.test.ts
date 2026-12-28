@@ -48,11 +48,17 @@ describe('sessionBranching', () => {
   it('derives a compact branch title from multiline user text', () => {
     const message = {
       type: 'user',
+      uuid: crypto.randomUUID(),
+      timestamp: '2026-01-01T00:00:00.000Z',
+      sessionId: crypto.randomUUID(),
+      cwd: tmpdir(),
+      userType: 'external',
+      version: '1.0.0',
       message: {
         role: 'user',
         content: '  first line\n\nsecond    line  ',
       },
-    } as SerializedMessage
+    } satisfies SerializedMessage
 
     expect(deriveFirstPrompt(message)).toBe('first line second line')
   })

@@ -2,7 +2,7 @@
 // Wire fields are inferred from the internal schemas. Type-only imports
 // keep the public constants independent of the validators at runtime.
 
-import type { BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import type { BetaMessage, BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import type { MessageParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import type { UUID } from 'node:crypto'
 import type { z } from 'zod/v4'
@@ -118,6 +118,7 @@ export type CwdChangedHookInput = InputFor<'CwdChanged'>
 export type FileChangedHookInput = InputFor<'FileChanged'>
 
 export type SDKStatus = FromSchema<typeof schemas.SDKStatusSchema>
+export type SDKAssistantMessageError = FromSchema<typeof schemas.SDKAssistantMessageErrorSchema>
 export type SDKRateLimitInfo = FromSchema<typeof schemas.SDKRateLimitInfoSchema>
 export type SDKPermissionDenial = FromSchema<typeof schemas.SDKPermissionDenialSchema>
 
@@ -137,6 +138,12 @@ type WireMessage = WithUUIDs<
 export type SDKUserMessageReplay = Extract<WireMessage, { type: 'user', isReplay: true }> & {
   message: MessageParam
 }
+export type SDKAssistantMessage = Extract<WireMessage, { type: 'assistant' }> & {
+  // Local providers and older transcripts can omit response-only SDK metadata.
+  message: Pick<BetaMessage, 'id' | 'model' | 'role' | 'content' | 'stop_reason' | 'usage'> &
+    Partial<BetaMessage>
+}
+export type SDKAPIRetryMessage = Extract<WireMessage, { subtype: 'api_retry' }>
 export type SDKSystemMessage = Extract<WireMessage, { type: 'system', subtype: 'init' }>
 export type SDKCompactBoundaryMessage = Extract<WireMessage, { subtype: 'compact_boundary' }>
 export type SDKToolProgressMessage = Extract<WireMessage, { type: 'tool_progress' }>

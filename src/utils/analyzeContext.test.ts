@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 
 let configDir: string
 const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -35,8 +35,13 @@ describe('analyzeContextUsage', () => {
       [
         {
           type: 'attachment',
-          attachment: { type: 'directory', path: configDir },
-          uuid: 'issue-1022',
+          attachment: {
+            type: 'directory',
+            path: configDir,
+            content: '',
+            displayPath: relative(process.cwd(), configDir),
+          },
+          uuid: '00000000-0000-4000-8000-000000001022',
           timestamp: '2026-07-17T00:00:00.000Z',
         },
       ],

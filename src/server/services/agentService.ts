@@ -7,6 +7,7 @@
  * differs from the frontmatter name remain editable without broad path access.
  */
 
+import type { Stats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -61,10 +62,7 @@ type ParsedAgentFile = {
   identity: FileIdentity
 }
 
-type FileIdentity = Pick<
-  Awaited<ReturnType<typeof fs.lstat>>,
-  'dev' | 'ino' | 'size' | 'mtimeMs'
->
+type FileIdentity = Pick<Stats, 'dev' | 'ino' | 'size' | 'mtimeMs'>
 
 type ResolvedAgentTarget = {
   agentsDir: string
@@ -114,7 +112,7 @@ export class AgentService {
     const agentsDir = await this.resolveAgentsDirForCreate(context)
     const filePath = this.resolveAgentPath(agentsDir, agent.name)
 
-    const document = new YAML.Document()
+    const document = new YAML.Document<YAML.YAMLMap>()
     document.contents = document.createNode({ name: agent.name })
     this.applyAgentFields(document, agent, true)
     const content = this.renderAgentFile(
@@ -635,7 +633,7 @@ export class AgentService {
 
   private async safeAgentFileStat(
     filePath: string,
-  ): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
+  ): Promise<Stats | null> {
     try {
       const fileStat = await fs.lstat(filePath)
       if (!fileStat.isFile()) {
@@ -917,9 +915,7 @@ function isPathWithin(root: string, candidate: string): boolean {
   )
 }
 
-function toFileIdentity(
-  fileStat: Awaited<ReturnType<typeof fs.lstat>>,
-): FileIdentity {
+function toFileIdentity(fileStat: Stats): FileIdentity {
   return {
     dev: fileStat.dev,
     ino: fileStat.ino,

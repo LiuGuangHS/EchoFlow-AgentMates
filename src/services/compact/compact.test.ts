@@ -10,6 +10,7 @@ import {
   truncateHeadForPTLRetry,
   type CompactionResult,
 } from './compact.js'
+import { normalizeUsage } from '../api/emptyUsage.js'
 import { setAgentProfile } from '../../utils/agentProfile.js'
 import * as attachments from '../../utils/attachments.js'
 import * as forkedAgent from '../../utils/forkedAgent.js'
@@ -18,64 +19,53 @@ import {
   rememberProviderContextLimit,
   resetProviderReportedContextLimitsForTesting,
 } from '../../utils/context.js'
-import { createAssistantAPIErrorMessage, createAssistantMessage, createUserMessage } from '../../utils/messages.js'
+import {
+  createAssistantAPIErrorMessage,
+  createAssistantMessage,
+  createCompactBoundaryMessage,
+  createUserMessage,
+} from '../../utils/messages.js'
 import { getCurrentUsage } from '../../utils/tokens.js'
 import type { AssistantMessage, Message } from '../../types/message.js'
 
-const PRE_COMPACT_USAGE = {
-  input_tokens: 150_000,
-  output_tokens: 900,
-  cache_creation_input_tokens: 2_000,
-  cache_read_input_tokens: 120_000,
-  service_tier: 'standard',
-}
-
 function makeBoundary(): CompactionResult['boundaryMarker'] {
   return {
-    type: 'system',
-    subtype: 'compact_boundary',
-    content: 'Conversation compacted',
-    isMeta: false,
-    timestamp: new Date().toISOString(),
+    ...createCompactBoundaryMessage('manual', 150_000),
     uuid: '00000000-0000-0000-0000-000000000001',
-    level: 'info',
-    compactMetadata: { trigger: 'manual', preTokens: 150_000 },
-  } as unknown as CompactionResult['boundaryMarker']
+  }
 }
 
 function makeSummaryMessage(): CompactionResult['summaryMessages'][number] {
-  return {
-    type: 'user',
+  return createUserMessage({
     uuid: '00000000-0000-0000-0000-000000000002',
-    timestamp: new Date().toISOString(),
     isCompactSummary: true,
-    message: { role: 'user', content: 'This session is being continued…' },
-  } as unknown as CompactionResult['summaryMessages'][number]
+    content: 'This session is being continued…',
+  })
 }
 
-function makePreservedAssistant(): Message {
-  return {
-    type: 'assistant',
-    uuid: '00000000-0000-0000-0000-000000000003',
-    timestamp: new Date().toISOString(),
-    message: {
-      id: 'msg_old',
-      role: 'assistant',
-      model: 'mock-model',
-      content: [{ type: 'text', text: 'old reply kept after compact' }],
-      stop_reason: 'end_turn',
-      usage: { ...PRE_COMPACT_USAGE },
-    },
-  } as unknown as Message
+function makePreservedAssistant(content = 'old reply kept after compact'): AssistantMessage {
+  const kept = createAssistantMessage({
+    content,
+    usage: normalizeUsage({
+      input_tokens: 150_000,
+      output_tokens: 900,
+      cache_creation_input_tokens: 2_000,
+      cache_read_input_tokens: 120_000,
+      service_tier: 'standard',
+    }),
+  })
+  kept.uuid = '00000000-0000-0000-0000-000000000003'
+  kept.message.id = 'msg_old'
+  kept.message.model = 'mock-model'
+  kept.message.stop_reason = 'end_turn'
+  return kept
 }
 
-function makePreservedUser(): Message {
-  return {
-    type: 'user',
+function makePreservedUser() {
+  return createUserMessage({
     uuid: '00000000-0000-0000-0000-000000000004',
-    timestamp: new Date().toISOString(),
-    message: { role: 'user', content: 'kept user message' },
-  } as unknown as Message
+    content: 'kept user message',
+  })
 }
 
 function makeResult(messagesToKeep?: Message[]): CompactionResult {
@@ -93,9 +83,8 @@ describe('buildPostCompactMessages stale-usage stripping (#743)', () => {
     const kept = makePreservedAssistant()
     const result = buildPostCompactMessages(makeResult([kept, makePreservedUser()]))
 
-    const assistant = result.find(m => m.type === 'assistant') as {
-      message: { usage: Record<string, unknown> }
-    }
+    const assistant = result.find(m => m.type === 'assistant')
+    if (!assistant) throw new Error('Missing preserved assistant message')
     expect(assistant.message.usage).toMatchObject({
       input_tokens: 0,
       output_tokens: 0,
@@ -110,10 +99,7 @@ describe('buildPostCompactMessages stale-usage stripping (#743)', () => {
     const kept = makePreservedAssistant()
     buildPostCompactMessages(makeResult([kept]))
 
-    expect(
-      (kept as unknown as { message: { usage: { input_tokens: number } } })
-        .message.usage.input_tokens,
-    ).toBe(150_000)
+    expect(kept.message.usage.input_tokens).toBe(150_000)
   })
 
   test('keeps ordering and passes non-assistant messages through untouched', () => {
@@ -148,19 +134,16 @@ describe('oversized compaction recovery (#1373)', () => {
     const content = 'historical log data '.repeat(28_000)
     const messages: Message[] = [makePreservedUser()]
     for (let index = 0; index < rounds; index++) {
-      messages.push({
-        ...makePreservedAssistant(),
-        uuid: crypto.randomUUID(),
-        message: {
-          id: `round-${index}`, role: 'assistant', model: 'deepseek-flash',
-          content: [{ type: 'tool_use', id: `read-${index}`, name: 'Read', input: { file_path: `/fixture/${index}` } }],
-          stop_reason: 'tool_use', usage: { input_tokens: 0, output_tokens: 0 },
-        },
-      } as Message, {
-        ...makePreservedUser(),
-        uuid: crypto.randomUUID(),
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `read-${index}`, content }] },
-      } as Message)
+      const id = `read-${index}`
+      const call = createAssistantMessage({
+        content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: `/fixture/${index}` } }],
+      })
+      call.message.id = `round-${index}`
+      call.message.model = 'deepseek-flash'
+      call.message.stop_reason = 'tool_use'
+      messages.push(call, createUserMessage({
+        content: [{ type: 'tool_result', tool_use_id: id, content }],
+      }))
     }
     messages.push(makePreservedAssistant(), makePreservedUser())
     return messages
@@ -168,10 +151,10 @@ describe('oversized compaction recovery (#1373)', () => {
 
   function overflow(errorDetails: string): AssistantMessage {
     return {
-      ...makePreservedAssistant(), isApiErrorMessage: true, errorDetails,
-      message: { ...(makePreservedAssistant() as AssistantMessage).message,
-        content: [{ type: 'text', text: 'Prompt is too long' }] },
-    } as AssistantMessage
+      ...makePreservedAssistant('Prompt is too long'),
+      isApiErrorMessage: true,
+      errorDetails,
+    }
   }
 
   test('fits the provider budget despite an overestimated local tokenizer, preserving recent tool pairs', () => {

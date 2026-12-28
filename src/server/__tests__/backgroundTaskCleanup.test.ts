@@ -423,8 +423,14 @@ describe('background task cleanup boundaries', () => {
 
   it.each(['disconnect', 'timeout'])('ignores a team lookup that completes after %s and admits only a fresh Stop', async reason => {
     const { sessionId, ws, client, close, timers } = setup()
-    const team = { incarnationId: 'run', planId: 'addition', parentPlanId: 'parent', approval: null }
-    const current = { ...team, sessionId, state: 'review_pending' } as TeamPlanRecord
+    const identity = { incarnationId: 'run', planId: 'addition', parentPlanId: 'parent' }
+    const team = { ...identity, approval: null }
+    const current: TeamPlanRecord = {
+      ...identity, sessionId, schemaVersion: 1, state: 'review_pending', revision: 1,
+      teamName: 'review', workDir: '/workspace',
+      leaderRuntime: { providerId: 'test', modelId: 'test' },
+      members: [], tasks: [], createdAt: 1, updatedAt: 1,
+    }
     const lookup = Promise.withResolvers<TeamPlanRecord>()
     spyOn(plans, 'findTeamPlanForSession').mockReturnValueOnce(lookup.promise).mockResolvedValue(current)
     const message = JSON.stringify({ type: 'stop_generation', target: { sessionId, turnId: null, team } })

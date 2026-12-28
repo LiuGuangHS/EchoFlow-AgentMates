@@ -55,11 +55,12 @@ function metaPromptText(result: Awaited<ReturnType<typeof processSlashCommand>>)
   const metaPrompt = result.messages.find(
     message => message.type === 'user' && message.isMeta,
   )
-  return Array.isArray(metaPrompt?.message.content)
-    ? metaPrompt.message.content
-        .map(block => ('text' in block ? block.text : ''))
-        .join('\n')
-    : ''
+  if (metaPrompt?.type !== 'user' || !Array.isArray(metaPrompt.message.content)) {
+    throw new Error('Expected a meta user message with content blocks')
+  }
+  return metaPrompt.message.content
+    .map(block => ('text' in block ? block.text : ''))
+    .join('\n')
 }
 
 describe('/agent slash command processing', () => {
@@ -89,16 +90,9 @@ describe('/agent slash command processing', () => {
       ),
     ).toBe(false)
 
-    const metaPrompt = result.messages.find(
-      message => message.type === 'user' && message.isMeta,
-    )
-    const metaPromptText = Array.isArray(metaPrompt?.message.content)
-      ? metaPrompt.message.content
-          .map(block => ('text' in block ? block.text : ''))
-          .join('\n')
-      : ''
-    expect(metaPromptText).toContain('subagent_type "debugger"')
-    expect(metaPromptText).toContain('fix failing tests')
+    const prompt = metaPromptText(result)
+    expect(prompt).toContain('subagent_type "debugger"')
+    expect(prompt).toContain('fix failing tests')
   })
 
   test('shows usage when the agent prompt is missing', async () => {
@@ -115,7 +109,7 @@ describe('/agent slash command processing', () => {
     expect(runAgentMock.mock.calls.length).toBe(0)
     expect(
       result.messages.some(
-        message => message.message.content === 'Usage: /agent <agent> <prompt>',
+        message => message.type === 'user' && message.message.content === 'Usage: /agent <agent> <prompt>',
       ),
     ).toBe(true)
   })

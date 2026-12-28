@@ -5,6 +5,7 @@ import type {
   SDKMessage,
   SDKUserMessage,
 } from 'src/entrypoints/agentSdkTypes.js'
+import { EMPTY_USAGE } from '../entrypoints/sdk/sdkUtilityTypes.js'
 import { PrintPartialOutputTracker } from './partialOutput.js'
 
 describe('PrintPartialOutputTracker', () => {
@@ -116,12 +117,7 @@ function assistant(
       content: [{ type: 'text', text, citations: null }],
       stop_reason: null,
       stop_sequence: null,
-      usage: {
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 0,
-      },
+      usage: EMPTY_USAGE,
     },
     parent_tool_use_id: null,
     session_id: 'test-session',

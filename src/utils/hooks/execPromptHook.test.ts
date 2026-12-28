@@ -91,7 +91,10 @@ describe('execPromptHook goal failures', () => {
     expect(result.outcome).toBe('non_blocking_error')
     expect(result.preventContinuation).toBeUndefined()
     expect(result.blockingError).toBeUndefined()
-    expect(result.message?.attachment.type).toBe('hook_non_blocking_error')
+    expect(result.message).toMatchObject({
+      type: 'attachment',
+      attachment: { type: 'hook_non_blocking_error' },
+    })
   })
 
   test('turns /goal evaluator schema failures into blocking continuation feedback', async () => {

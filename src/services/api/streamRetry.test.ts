@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { APIError } from '@anthropic-ai/sdk'
+import type { AssistantMessage } from '../../types/message.js'
+import { createAssistantMessage } from '../../utils/messages.js'
 import { withStreamRetry } from './streamRetry.js'
 import { RetriableStreamError } from './withRetry.js'
 
@@ -180,46 +182,27 @@ describe('withStreamRetry', () => {
 
   test('yields completed text from only the final exhausted attempt', async () => {
     process.env[RETRY_ENV] = '1'
-    let calls = 0
-    const attempt = () =>
-      // biome-ignore lint/suspicious/noExplicitAny: mock stream messages
-      (async function* (): AsyncGenerator<any, void> {
-        calls++
-        throw new RetriableStreamError(
-          new Error('socket reset'),
-          [
-            {
-              type: 'assistant',
-              message: {
-                id: `response-${calls}`,
-                type: 'message',
-                role: 'assistant',
-                model: 'test-model',
-                content: [{ type: 'text', text: `partial-${calls}` }],
-                stop_reason: null,
-                stop_sequence: null,
-                usage: {
-                  input_tokens: 0,
-                  output_tokens: 0,
-                },
-              },
-              uuid: `partial-${calls}`,
-              timestamp: new Date().toISOString(),
-            },
-          ],
-        )
-      })()
+    const attempts: AssistantMessage[] = []
+    async function* attempt(): AsyncGenerator<AssistantMessage, void> {
+      const index = attempts.length + 1
+      const partial = createAssistantMessage({ content: `partial-${index}` })
+      partial.message.id = `response-${index}`
+      partial.message.model = 'test-model'
+      partial.message.stop_reason = null
+      partial.message.stop_sequence = null
+      attempts.push(partial)
+      throw new RetriableStreamError(new Error('socket reset'), [partial])
+    }
 
     const out = await collect(withStreamRetry(attempt, 'test-model', [], { sleep: noSleep }))
-    const partials = out.filter(
-      message =>
-        message.type === 'assistant' &&
-        typeof message.uuid === 'string' &&
-        message.uuid.startsWith('partial-'),
-    )
+    const assistants = out.filter((message): message is AssistantMessage => message.type === 'assistant')
 
-    expect(calls).toBe(2)
-    expect(partials.map(message => message.uuid)).toEqual(['partial-2'])
+    expect(attempts).toHaveLength(2)
+    expect(assistants).toHaveLength(2)
+    expect(assistants[0]).toEqual(attempts[1])
+    const block = assistants[0]?.message.content[0]
+    expect(block?.type === 'text' ? block.text : undefined).toBe('partial-2')
+    expect(assistants[1]?.isApiErrorMessage).toBe(true)
     expect(out.at(-1)?.isApiErrorMessage).toBe(true)
     delete process.env[RETRY_ENV]
   })

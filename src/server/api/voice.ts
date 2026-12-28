@@ -77,10 +77,8 @@ export async function handleVoiceApi(
 
     if (sub === 'transcribe') {
       requireMethod(req, 'POST')
-      const language = url.searchParams.get('language') ?? undefined
-      if (language !== undefined && !isVoiceLanguage(language)) {
-        throw ApiError.badRequest(`Unsupported language: ${language}`)
-      }
+      const rawLanguage = url.searchParams.get('language') ?? undefined
+      const language = readOptional(rawLanguage, isVoiceLanguage, `Unsupported language: ${rawLanguage}`)
       const wav = await readAudioBody(req)
       const transcript = await service.transcribe(
         url.searchParams.get('provider') ?? undefined,
@@ -128,16 +126,13 @@ async function handleVocabulary(
     if (req.method === 'POST') {
       const body = requireObject(await parseJsonBody(req))
       if (!Array.isArray(body.entries)) throw ApiError.badRequest('entries must be an array')
-      if (body.source !== undefined && !isVoiceVocabularySource(body.source)) {
-        throw ApiError.badRequest(`Unsupported source: ${String(body.source)}`)
-      }
-      if (body.dismiss !== undefined && !isStringArray(body.dismiss)) {
-        throw ApiError.badRequest('dismiss must be an array of strings')
-      }
-      return Response.json(await vocabulary.add(body.entries.map(readEntry), {
-        source: body.source,
-        dismiss: body.dismiss,
-      }))
+      const source = readOptional(
+        body.source,
+        isVoiceVocabularySource,
+        typeof body.source === 'string' ? `Unsupported source: ${body.source}` : 'source must be a string',
+      )
+      const dismiss = readOptional(body.dismiss, isStringArray, 'dismiss must be an array of strings')
+      return Response.json(await vocabulary.add(body.entries.map(readEntry), { source, dismiss }))
     }
     if (req.method === 'PUT') {
       const body = requireObject(await parseJsonBody(req))
@@ -185,6 +180,16 @@ function readEntry(value: unknown): VoiceVocabularyInput {
     term: typeof record.term === 'string' ? record.term : '',
     aliases: isStringArray(record.aliases) ? record.aliases : [],
   }
+}
+
+function readOptional<T>(
+  value: unknown,
+  isValid: (value: unknown) => value is T,
+  message: string,
+): T | undefined {
+  if (value === undefined) return undefined
+  if (!isValid(value)) throw ApiError.badRequest(message)
+  return value
 }
 
 function isStringArray(value: unknown): value is string[] {

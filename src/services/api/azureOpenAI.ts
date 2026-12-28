@@ -10,6 +10,7 @@ import { getModelStrings } from 'src/utils/model/modelStrings.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { toolToAPISchema } from 'src/utils/api.js'
 import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
+import type { Message } from 'src/types/message.js'
 
 const DEFAULT_API_VERSION = '2025-04-01-preview'
 
@@ -339,8 +340,12 @@ function contentBlocksToOpenAIContent(
   return parts
 }
 
+type AzureInputMessage =
+  | { type: string; message: { content: unknown } }
+  | Exclude<Message, { type: 'user' | 'assistant' }>
+
 export function buildAzureOpenAIInput(
-  messages: Array<{ type: string; message: { content: unknown } }>,
+  messages: readonly AzureInputMessage[],
 ): OpenAIInputItem[] {
   const inputs: OpenAIInputItem[] = []
 
@@ -498,7 +503,7 @@ export function parseAzureOpenAIResponse(response: OpenAIResponse): {
 export async function requestAzureOpenAI(params: {
   model: string
   systemPrompt: string
-  messages: Array<{ type: string; message: { content: unknown } }>
+  messages: readonly AzureInputMessage[]
   tools: Tools
   toolChoice?: { type?: string; name?: string }
   maxOutputTokens: number

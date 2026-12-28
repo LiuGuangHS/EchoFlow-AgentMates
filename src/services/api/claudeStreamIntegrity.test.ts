@@ -13,6 +13,7 @@ let holdResponseOpen = false
 let requests = 0
 let queryModelWithStreaming: typeof import('./claude.js').queryModelWithStreaming
 let createUserMessage: typeof import('../../utils/messages.js').createUserMessage
+let partialContent: AssistantMessage['message']['content']
 let asSystemPrompt: typeof import('../../utils/systemPromptType.js').asSystemPrompt
 let getEmptyToolPermissionContext: typeof import('../../Tool.js').getEmptyToolPermissionContext
 const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
@@ -43,7 +44,9 @@ beforeAll(async () => {
   process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${server.port}`
   globals.MACRO = { BUILD_TIME: '' }
   ;({ queryModelWithStreaming } = await import('./claude.js'))
-  ;({ createUserMessage } = await import('../../utils/messages.js'))
+  const messages = await import('../../utils/messages.js')
+  createUserMessage = messages.createUserMessage
+  partialContent = messages.createAssistantMessage({ content: 'partial fixture' }).message.content
   ;({ asSystemPrompt } = await import('../../utils/systemPromptType.js'))
   ;({ getEmptyToolPermissionContext } = await import('../../Tool.js'))
   const { enableConfigs } = await import('../../utils/config.js')
@@ -100,7 +103,7 @@ async function receiveResponse(events: unknown[], fallback = false, { finalBlank
   return assistants
 }
 
-for (const block of ['text', 'tool_use']) {
+for (const block of ['text', 'tool_use'] as const) {
   test(`missing message_stop after the terminal stop_reason completes ${block}`, async () => {
     const reason = block === 'text' ? 'end_turn' : 'tool_use'
     const messages = await receiveResponse([...fixtureEvents(block), terminal(reason)], true)
@@ -181,11 +184,12 @@ test('normalizes absent and malformed gateway roles for complete and interrupted
     const events = fixtureEvents()
     const start = { ...events[0], message: { ...events[0]!.message, role } }
     const complete = await receiveResponse([start, ...events.slice(1), terminal(), { type: 'message_stop' }])
-    expect(complete[0]?.message.role).toBe('assistant')
-    expect(complete[0]?.message.content[0]?.text).toBe('partial fixture')
     const interrupted = await receiveResponse([start, ...events.slice(1, 3)], true)
-    expect(interrupted[0]?.message.role).toBe('assistant')
-    expect(interrupted[0]?.message.content[0]?.text).toBe('partial fixture')
+    for (const messages of [complete, interrupted]) {
+      expect(messages[0]?.message.role).toBe('assistant')
+      const block = messages[0]?.message.content[0]
+      expect(block?.type === 'text' ? block.text : undefined).toBe('partial fixture')
+    }
   }
 })
 
@@ -198,7 +202,7 @@ test('normal complete response is unchanged', async () => {
 test('open text block survives EOF as displayable partial text with an error', async () => {
   const messages = await receiveResponse(fixtureEvents().slice(0, 3), true)
   expect(messages).toHaveLength(2)
-  expect(messages[0]?.message.content).toEqual([{ type: 'text', text: 'partial fixture' }])
+  expect(messages[0]?.message.content).toEqual(partialContent)
   expect(messages[1]?.isApiErrorMessage).toBe(true)
 })
 test('user stop preserves streamed text without a provider error', async () => {
@@ -225,9 +229,7 @@ test('user stop preserves streamed text without a provider error', async () => {
   } finally {
     holdResponseOpen = false
   }
-  expect(assistants.map(message => message.message.content)).toEqual([
-    [{ type: 'text', text: 'partial fixture' }],
-  ])
+  expect(assistants.map(message => message.message.content)).toEqual([partialContent])
   expect(assistants.some(message => message.isApiErrorMessage)).toBe(false)
 })
 test('user stop after a clean partial EOF does not become a provider error', async () => {
@@ -249,9 +251,7 @@ test('user stop after a clean partial EOF does not become a provider error', asy
     }
     if (message.type === 'assistant') assistants.push(message)
   }
-  expect(assistants.map(message => message.message.content)).toEqual([
-    [{ type: 'text', text: 'partial fixture' }],
-  ])
+  expect(assistants.map(message => message.message.content)).toEqual([partialContent])
   expect(assistants.some(message => message.isApiErrorMessage)).toBe(false)
 })
 test('duplicate tool id at another index is emitted only once', async () => {

@@ -1417,7 +1417,7 @@ class Project {
 
   async appendEntry(entry: Entry, sessionId: UUID = getSessionId() as UUID) {
     if (this.shouldSkipPersistence()) {
-      if ('uuid' in entry) this.filterPersistableMessages([entry as TranscriptMessage], sessionId as SessionId)
+      if (isTranscriptMessage(entry)) this.filterPersistableMessages([entry], sessionId as SessionId)
       return
     }
 
@@ -2790,7 +2790,6 @@ function countVisibleMessages(transcript: TranscriptMessage[]): number {
         break
       case 'attachment':
       case 'system':
-      case 'progress':
         // These message types are not counted as visible conversation turns
         break
     }

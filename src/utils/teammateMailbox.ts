@@ -28,7 +28,7 @@ import { z } from 'zod/v4'
 import { TEAMMATE_MESSAGE_TAG } from '../constants/xml.js'
 import { PermissionModeSchema } from '../entrypoints/sdk/coreSchemas.js'
 import { SEND_MESSAGE_TOOL_NAME } from '../tools/SendMessageTool/constants.js'
-import { generateRequestId } from './agentId.js'
+import { formatAgentId, generateRequestId } from './agentId.js'
 import { logForDebugging } from './debug.js'
 import { getTeamsDir } from './envUtils.js'
 import { getErrnoCode } from './errors.js'
@@ -467,6 +467,10 @@ export async function writeToMailbox(
   teamName?: string,
 ): Promise<boolean> {
   const inboxPath = getInboxPath(recipientName, teamName)
+  // A teammate may be named "user". Only a direct user message can wake a stopped worker.
+  if (message.from === 'user' && getAgentName() === 'user') {
+    message = { ...message, from: formatAgentId('user', getTeamName() ?? teamName ?? 'default') }
+  }
 
   logForDebugging(
     `[TeammateMailbox] writeToMailbox: recipient=${recipientName}, from=${message.from}, path=${inboxPath}`,

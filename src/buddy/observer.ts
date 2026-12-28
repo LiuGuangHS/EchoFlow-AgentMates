@@ -28,18 +28,7 @@ const CODE_QUIPS = [
   'Ship it!',
 ]
 
-function pickQuip(messages: Message[]): string | undefined {
-  const lastAssistant = [...messages].reverse().find(m => m.role === 'assistant')
-  if (!lastAssistant) return undefined
-
-  const content = Array.isArray(lastAssistant.content)
-    ? lastAssistant.content.map(c => (typeof c === 'string' ? c : c.type === 'text' ? c.text : '')).join('')
-    : typeof lastAssistant.content === 'string'
-      ? lastAssistant.content
-      : ''
-
-  if (!content) return undefined
-
+function pickQuip(content: string): string | undefined {
   // Only react occasionally (1 in 5 turns)
   if (Math.random() > 0.2) return undefined
 
@@ -60,7 +49,13 @@ export async function fireCompanionObserver(
   const companion = getCompanion()
   if (!companion || getGlobalConfig().companionMuted) return
 
-  const quip = pickQuip(messages)
+  const { getLastAssistantMessage, getAssistantMessageText } = await import('../utils/messages.js')
+  const lastAssistant = getLastAssistantMessage(messages)
+  if (!lastAssistant) return
+  const content = getAssistantMessageText(lastAssistant)
+  if (!content) return
+
+  const quip = pickQuip(content)
   if (quip) {
     onReaction(quip)
   }

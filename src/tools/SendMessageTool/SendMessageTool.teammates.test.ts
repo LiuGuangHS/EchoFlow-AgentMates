@@ -236,9 +236,12 @@ describe('SendMessage to an in-process teammate that is not running', () => {
     expect(resumed.forkContextMessages?.map(message => message.uuid)).toEqual(
       earlier.map(message => message.uuid),
     )
-    const prompt = resumed.promptMessages[0]!.message.content as string
-    expect(prompt).toContain('Please update the docs too')
-    expect(prompt).toContain('teammate_id="team-lead"')
+    const prompt = resumed.promptMessages[0]
+    if (prompt?.type !== 'user' || typeof prompt.message.content !== 'string') {
+      throw new Error('Expected a text user message as the resumed teammate prompt')
+    }
+    expect(prompt.message.content).toContain('Please update the docs too')
+    expect(prompt.message.content).toContain('teammate_id="team-lead"')
     expect(readTeamFile(TEAM)?.members).toContainEqual(
       expect.objectContaining({ agentId: `worker@${TEAM}`, backendType: 'in-process' }),
     )

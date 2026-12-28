@@ -1,18 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 import type { AssistantMessage } from '../../types/message.js'
+import { createAssistantMessage } from '../../utils/messages.js'
 import { StreamAssistantCommitBuffer } from './streamAssistantCommitBuffer.js'
 import {
   commitOutputLimitResponse,
   createOutputLimitErrorMessage,
 } from './streamResponseBoundary.js'
 
-function assistant(uuid: string): AssistantMessage {
-  return {
-    type: 'assistant',
-    uuid,
-    timestamp: '2026-08-18T00:00:00.000Z',
-    message: { role: 'assistant', content: [] } as AssistantMessage['message'],
-  }
+function toolMessage() {
+  return createAssistantMessage({
+    content: [{ type: 'tool_use', id: 'tool_fixture', name: 'Bash', input: {} }],
+  })
 }
 
 describe('stream response boundary', () => {
@@ -31,8 +29,11 @@ describe('stream response boundary', () => {
     const buffer = new StreamAssistantCommitBuffer<AssistantMessage>({
       deferToolUseCommit: true,
     })
-    buffer.add(assistant('thinking'), 'thinking')
-    buffer.add(assistant('tool'), 'tool_use')
+    const thinking = createAssistantMessage({
+      content: [{ type: 'thinking', thinking: 'plan', signature: 'fixture' }],
+    })
+    buffer.add(thinking, 'thinking')
+    buffer.add(toolMessage(), 'tool_use')
 
     const result = commitOutputLimitResponse(buffer, 'max_tokens')
     const error = createOutputLimitErrorMessage({
@@ -42,7 +43,7 @@ describe('stream response boundary', () => {
     })
 
     expect(result).toEqual({
-      messages: [expect.objectContaining({ uuid: 'thinking' })],
+      messages: [thinking],
       truncatedToolUse: true,
     })
     expect(error).toMatchObject({
@@ -54,7 +55,8 @@ describe('stream response boundary', () => {
 
   test('keeps ordinary output-limit recovery when no tool is pending', () => {
     const buffer = new StreamAssistantCommitBuffer<AssistantMessage>()
-    buffer.add(assistant('text'), 'text')
+    const text = createAssistantMessage({ content: 'text' })
+    buffer.add(text, 'text')
 
     const result = commitOutputLimitResponse(buffer, 'max_tokens')
     const error = createOutputLimitErrorMessage({
@@ -64,7 +66,7 @@ describe('stream response boundary', () => {
     })
 
     expect(result).toEqual({
-      messages: [expect.objectContaining({ uuid: 'text' })],
+      messages: [text],
       truncatedToolUse: false,
     })
     expect(error.apiError).toBe('max_output_tokens')
@@ -74,7 +76,7 @@ describe('stream response boundary', () => {
     const buffer = new StreamAssistantCommitBuffer<AssistantMessage>({
       deferToolUseCommit: true,
     })
-    buffer.add(assistant('tool'), 'tool_use')
+    buffer.add(toolMessage(), 'tool_use')
 
     expect(commitOutputLimitResponse(buffer, 'tool_use')).toBeNull()
     const result = commitOutputLimitResponse(

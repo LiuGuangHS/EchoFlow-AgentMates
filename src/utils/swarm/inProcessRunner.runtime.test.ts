@@ -89,7 +89,11 @@ function apiError(value: string): Message {
 }
 
 function promptOf(input: RunAgentInput): string {
-  return input.promptMessages[0]!.message.content as string
+  const prompt = input.promptMessages[0]
+  if (prompt?.type !== 'user' || typeof prompt.message.content !== 'string') {
+    throw new Error('Expected a text user message as the teammate prompt')
+  }
+  return prompt.message.content
 }
 
 async function leadNotifications(): Promise<IdleNotificationMessage[]> {
