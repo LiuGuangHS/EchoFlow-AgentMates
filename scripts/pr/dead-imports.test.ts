@@ -11,7 +11,7 @@ import {
   findDeadImports,
   parseImportClause,
   scanDeadImports,
-} from './dead-imports.ts'
+} from './dead-imports'
 
 const ROOT = process.cwd()
 

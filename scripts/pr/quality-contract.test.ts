@@ -27,25 +27,34 @@ function runContractScript(root: string, lane: 'provider' | 'chat') {
   return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString() }
 }
 
-test('specialist contracts reject an omitted suite before running its neighbors', () => {
+test('specialist contracts reject missing or duplicate suites before running neighbors', () => {
   const root = mkdtempSync(join(tmpdir(), 'contract-plan-'))
   try {
     cpSync('scripts/pr', join(root, 'scripts/pr'), { recursive: true })
     for (const [lane, file] of [
+      ['provider', 'src/utils/proxy.test.ts'],
       ['provider', oauthFile],
       ['provider', credentialsFile],
+      ['chat', 'src/stores/chatStore.test.ts'],
       ['chat', approvalFile],
       ['chat', loginFile],
       ['chat', 'src/pages/EmptySession.test.tsx'],
     ] as const) {
       const script = `scripts/pr/run-${lane}-contract-tests.ts`
       const source = readFileSync(script, 'utf8')
-      const omitted = source.replace(`'${file}',`, '').replace(`'${file}'`, '')
-      expect(omitted).not.toBe(source)
-      writeFileSync(join(root, script), omitted)
-      expect(runContractScript(root, lane)).toMatchObject({
-        code: 1, output: expect.stringContaining(`Missing required ${lane} contract suite: ${file}`),
-      })
+      const files = lane === 'provider' ? 'testFiles' : `suites.find(s => s.files.includes('${file}')).files`
+      for (const [error, edit] of [
+        ['Missing required', `plan.splice(plan.indexOf('${file}'), 1)`],
+        ['Duplicate', `plan.push('${file}')`],
+      ]) {
+        const changed = source.replace('verifyContractPlan(', `{ const plan = ${files}\n${edit} }\nverifyContractPlan(`)
+        expect(changed).not.toBe(source)
+        writeFileSync(join(root, script), changed)
+        const result = runContractScript(root, lane)
+        expect(result.code).toBe(1)
+        expect(result.output).toContain(`${error} ${lane} contract suite: ${file}`)
+        expect(result.output).not.toContain(`[${lane}-contract]`)
+      }
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -143,6 +152,12 @@ test('chat contracts require fresh results for every file and the first turn', (
     }
     report()
     expect(run().code).toBe(0)
+    const script = join(root, 'scripts/pr/run-chat-contract-tests.ts')
+    const source = readFileSync(script, 'utf8')
+    const socketFile = 'src/server/__tests__/websocket-handler.test.ts'
+    writeFileSync(script, source.replace('suites.entries()', `suites.filter(s => !s.files.includes('${socketFile}')).entries()`))
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing required chat contract suite: ${socketFile}`) })
+    writeFileSync(script, source)
     writeFileSync(approval, 'process.exit(0)')
     expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing contract report for ${approvalFile}`) })
     writeFileSync(approval, passing.replace('test(', 'test.skip('))

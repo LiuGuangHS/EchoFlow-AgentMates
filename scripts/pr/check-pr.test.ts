@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { delimiter, dirname, join, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const checkPr = fileURLToPath(new URL('./check-pr.ts', import.meta.url))
 const impactReport = fileURLToPath(new URL('./impact-report.ts', import.meta.url))
 const surfaceCommands = [
+  ['bun', 'run', 'check:local-index'],
   ['bun', 'run', 'check:desktop'],
   ['bun', 'run', 'check:mobile'],
   ['bun', 'run', 'check:server'],
@@ -163,10 +164,9 @@ process.exit(process.env.FIXTURE_FAIL === command ? Number(process.env.FIXTURE_E
       'src/tools/consumer.ts', 'src/server/ws/handler.ts', 'src/server/services/providerService.ts',
       'desktop/electron/main.ts', 'mobile/src/app/index.tsx', 'adapters/bot.ts', 'harness/src/boot.js',
       'src/server/services/desktopUiPreferencesService.ts',
+      'src/server/services/localIndex/reader.ts',
     ]) {
-      const relative = path.startsWith('desktop/') ? '../src/shared' : path.startsWith('mobile/') ? '../../../desktop/src/shared'
-        : path.startsWith('adapters/') ? '../desktop/src/shared' : path.startsWith('src/server/') ? '../../../desktop/src/shared'
-          : '../../desktop/src/shared'
+      const relative = posix.relative(posix.dirname(path), 'desktop/src/shared')
       write(path, `import { value } from '${relative}'\n`)
     }
     const files = ['desktop/src/shared.ts', 'desktop/src/shared.test.ts']
@@ -185,7 +185,7 @@ process.exit(process.env.FIXTURE_FAIL === command ? Number(process.env.FIXTURE_E
     expect(impact.stdout).toContain('- `bun run check:coverage`')
     const json = await run(impactReport, ['--files', files.join(','), '--json'])
     const plan = JSON.parse(json.stdout)
-    expect(plan.selectedBy).toMatchObject({ desktop: 'path', mobile: 'importer', adapters: 'importer' })
+    expect(plan.selectedBy).toMatchObject({ desktop: 'path', mobile: 'importer', adapters: 'importer', localIndex: 'importer' })
     expect(Object.keys(plan.selectedBy).sort()).toEqual(Object.keys(plan.checks).filter(key => plan.checks[key]).sort())
     expect(calls()).toEqual(surfaceCommands)
   })

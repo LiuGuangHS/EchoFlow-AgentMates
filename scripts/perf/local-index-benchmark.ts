@@ -32,7 +32,6 @@ import type {
   SessionSourceCandidate,
 } from '../../src/server/services/localIndex/sessionProjector.js'
 import type { LocalIndexStatus } from '../../src/server/services/localIndex/types.js'
-import { legacyEnvName, readLegacyProductEnv , type LegacyEnvName } from '../../src/shared/brandCompatibility'
 
 type BenchmarkMode = 'file' | 'sqlite' | 'shadow'
 type BenchmarkScenario = 'baseline' | 'append'
@@ -239,6 +238,7 @@ export type DeterministicAcceptanceReport = {
   scheduling: {
     maxBatchSize: number
     yieldCount: number
+    sessionYieldCount: number
   }
   queries: {
     page1: { offset: number; rowCount: number; statementCount: number }
@@ -412,8 +412,8 @@ function restoreEnvironment(
   name:
     | 'HOME'
     | 'CLAUDE_CONFIG_DIR'
-    | LegacyEnvName<'LOCAL_INDEX'>
-    | LegacyEnvName<'LOCAL_ACCESS_TOKEN'>,
+    | 'ECHOFLOW_LOCAL_INDEX'
+    | 'ECHOFLOW_LOCAL_ACCESS_TOKEN',
   value: string | undefined,
 ): void {
   if (value === undefined) {
@@ -1245,7 +1245,7 @@ export async function runDeterministicAcceptance(
   const databasePath = join(getEchoFlowInternalDir(configDir), 'db', 'index-v1.sqlite')
   const originalHome = process.env.HOME
   const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
-  const originalLocalIndexMode = readLegacyProductEnv('LOCAL_INDEX')
+  const originalLocalIndexMode = process.env.ECHOFLOW_LOCAL_INDEX
   let coordinator: LocalIndexCoordinator | undefined
 
   try {
@@ -1263,21 +1263,16 @@ export async function runDeterministicAcceptance(
     const manifest = JSON.parse(
       await readFile(corpus.manifestPath, 'utf8'),
     ) as CorpusManifest
-    const targetPath = corpus.transcriptPaths[0]!
-    // The corpus normally aligns physical mtime with semantic modifiedAt. Move
-    // one physical mtime forward before indexing so the projector can prove a
-    // same-process append from reducer state instead of conservatively taking
-    // its file-mtime-fallback rebuild branch. Source bytes remain untouched.
-    const appendFixtureMtime = new Date('2080-01-01T00:00:00.000Z')
-    await utimes(targetPath, appendFixtureMtime, appendFixtureMtime)
     const expectedFingerprint = corpusFingerprint(manifest)
     const projectionIo = { filesOpened: 0, bytesRead: 0, statCalls: 0 }
     let recordingDatabase: RecordingDatabase | undefined
     let activeIndex: SessionIndex | undefined
     let activeProjector: SessionProjector | undefined
+    let sessionYieldCount: number | undefined
 
     const {
       createLocalIndexCoordinator,
+      discoverActivityTranscriptSources,
     } = await import('../../src/server/services/localIndex/coordinator.js')
     const {
       openLocalIndexDatabase,
@@ -1310,6 +1305,10 @@ export async function runDeterministicAcceptance(
         })
         return activeProjector
       },
+      discoverActivitySources(scope, signal) {
+        sessionYieldCount = coordinator?.getSchedulingMetrics().yieldCount
+        return discoverActivityTranscriptSources(scope, signal)
+      },
       // Task 8 owns watcher/recovery behavior. Keep this Task 9 proof scoped to
       // one deterministic startup generation so incidental filesystem events
       // cannot turn the scheduling invariant into a timing-dependent count.
@@ -1331,7 +1330,7 @@ export async function runDeterministicAcceptance(
 
     await coordinator.start()
     const readyStatus = await waitForIndexReady(coordinator, 120_000)
-    if (!recordingDatabase || !activeIndex || !activeProjector) {
+    if (!recordingDatabase || !activeIndex || !activeProjector || sessionYieldCount === undefined) {
       throw new Error('acceptance coordinator did not initialize its production dependencies')
     }
     if (
@@ -1379,13 +1378,17 @@ export async function runDeterministicAcceptance(
     const projectPath = page1.sessions[0]?.projectPath
     if (!projectPath) throw new Error('acceptance page 1 unexpectedly returned no sessions')
     recordingDatabase.beginRecording()
-    activeIndex.listSessions({ project: projectPath, limit: pageSize, offset: 0 })
+    const projectPage = activeIndex.listSessions({ project: projectPath, limit: pageSize, offset: 0 })
     const projectSql = recordingDatabase.endRecording()
+    if (!projectPage.sessions.length || projectPage.sessions.some(session => session.projectPath !== projectPath)) {
+      throw new Error('acceptance project page did not match the requested project')
+    }
     const projectSelect = requireSql(
       projectSql,
       record => record.kind === 'all' &&
         /FROM\s+sessions/i.test(record.sql) &&
-        /WHERE\s+project_path\s*=\s*\?/i.test(record.sql),
+        /\bproject_path\s*=\s*\?/i.test(record.sql) &&
+        record.bindings.includes(projectPath),
       'project session list',
     )
     const projectPlan = recordingDatabase.database.read(operation =>
@@ -1435,6 +1438,28 @@ export async function runDeterministicAcceptance(
     const transcriptBodyOpens =
       options.readTranscriptBodyOpenCount() - transcriptOpensBefore
 
+    const targetPath = corpus.transcriptPaths[0]!
+    const readTarget = async (): Promise<SessionSourceCandidate> => {
+      const targetStat = await stat(targetPath)
+      return {
+        path: targetPath,
+        sessionId: basename(targetPath, '.jsonl'),
+        projectPath: basename(dirname(targetPath)),
+        fallbackCreatedAt: targetStat.birthtime.toISOString(),
+        fallbackModifiedAt: targetStat.mtime.toISOString(),
+        fallbackWorkDir: null,
+        modifiedAtMs: targetStat.mtimeMs,
+      }
+    }
+    // Backfill evicts early reducer state. Reproject the unchanged bytes with a
+    // distinct mtime so the next write exercises a warm append without mtime fallback.
+    const appendFixtureMtime = new Date('2080-01-01T00:00:00.000Z')
+    await utimes(targetPath, appendFixtureMtime, appendFixtureMtime)
+    const refreshed = await activeProjector.projectSource(await readTarget())
+    if (refreshed.kind !== 'indexed' || refreshed.action !== 'rebuild') {
+      throw new Error('acceptance fixture failed to refresh the target projection')
+    }
+
     const sourceRowsBefore = recordingDatabase.database.read(operation =>
       operation.all<Record<string, unknown>>(
         'SELECT * FROM source_files ORDER BY path ASC',
@@ -1473,17 +1498,7 @@ export async function runDeterministicAcceptance(
       uuid: 'acceptance-append-entry',
       timestamp: appendTimestamp,
     })}\n`)
-    const targetStat = await stat(targetPath)
-    const candidate: SessionSourceCandidate = {
-      path: targetPath,
-      sessionId: basename(targetPath, '.jsonl'),
-      projectPath: basename(dirname(targetPath)),
-      fallbackCreatedAt: targetStat.birthtime.toISOString(),
-      fallbackModifiedAt: targetStat.mtime.toISOString(),
-      fallbackWorkDir: null,
-      modifiedAtMs: targetStat.mtimeMs,
-    }
-    const appendResult = await activeProjector.projectSource(candidate, {
+    const appendResult = await activeProjector.projectSource(await readTarget(), {
       state: 'ready',
       discovered: options.sessions,
       indexed: options.sessions,
@@ -1573,7 +1588,7 @@ export async function runDeterministicAcceptance(
         changedSourceCountAfterAppend: changedCorpusSources.length,
         unrelatedSourcesUnchangedAfterAppend,
       },
-      scheduling: coordinator.getSchedulingMetrics(),
+      scheduling: { ...coordinator.getSchedulingMetrics(), sessionYieldCount },
       queries: {
         page1: {
           offset: 0,
@@ -1629,7 +1644,7 @@ export async function runDeterministicAcceptance(
     }
     restoreEnvironment('HOME', originalHome)
     restoreEnvironment('CLAUDE_CONFIG_DIR', originalConfigDir)
-    restoreEnvironment(legacyEnvName('LOCAL_INDEX'), originalLocalIndexMode)
+    restoreEnvironment('ECHOFLOW_LOCAL_INDEX', originalLocalIndexMode)
     if (cleanupError) throw cleanupError
   }
 }
@@ -1653,8 +1668,8 @@ export async function runBenchmark(
   const databasePath = join(getEchoFlowInternalDir(configDir), 'db', 'index-v1.sqlite')
   const originalHome = process.env.HOME
   const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
-  const originalLocalIndexMode = readLegacyProductEnv('LOCAL_INDEX')
-  const originalLocalAccessToken = readLegacyProductEnv('LOCAL_ACCESS_TOKEN')
+  const originalLocalIndexMode = process.env.ECHOFLOW_LOCAL_INDEX
+  const originalLocalAccessToken = process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
   let coordinator: LocalIndexCoordinator | undefined
   let report: Record<string, unknown> | undefined
 
@@ -1918,8 +1933,8 @@ export async function runBenchmark(
     }
     restoreEnvironment('HOME', originalHome)
     restoreEnvironment('CLAUDE_CONFIG_DIR', originalConfigDir)
-    restoreEnvironment(legacyEnvName('LOCAL_INDEX'), originalLocalIndexMode)
-    restoreEnvironment(legacyEnvName('LOCAL_ACCESS_TOKEN'), originalLocalAccessToken)
+    restoreEnvironment('ECHOFLOW_LOCAL_INDEX', originalLocalIndexMode)
+    restoreEnvironment('ECHOFLOW_LOCAL_ACCESS_TOKEN', originalLocalAccessToken)
     if (cleanupError) throw cleanupError
   }
 

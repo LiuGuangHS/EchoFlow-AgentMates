@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { canFocusSkillTests, codeOwnerLogins, evaluateChangePolicy, isProductGuidancePath, requiresSwift } from './change-policy'
 import { dependentFilesForChangeSet, WIDE_NET_FALLBACK_FILES } from './module-graph'
 import { createSandboxedTestEnvironment } from './test-environment'
+import { contractSuites } from './contract-tests'
 import { AGENT_DESKTOP_LICENSE_FILES, AGENT_DESKTOP_UPSTREAM_COMMIT, stageNativeAgentDesktopLicenses } from '../../desktop/scripts/native-agent-desktop'
 
 test('native patch notes select attribution validation and preserve packaging for mixed changes', async () => {
@@ -511,6 +512,10 @@ describe('evaluateChangePolicy', () => {
     expect(evaluateChangePolicy([file]).checks.providerContract).toBe(true)
   })
 
+  test.each(Object.keys(contractSuites.provider))('routes registered provider suite %s without the import graph', file => {
+    expect(evaluateChangePolicy([file]).checks.providerContract).toBe(true)
+  })
+
   test('routes changes to the contract runners even without an import graph', () => {
     expect(evaluateChangePolicy(['scripts/pr/run-chat-contract-tests.ts']).checks.chatContract).toBe(true)
     const shared = evaluateChangePolicy(['scripts/pr/contract-tests.ts'])
@@ -704,20 +709,22 @@ describe('evaluateChangePolicy', () => {
       const filesPath = join(dir, 'files.txt')
       const labelsPath = join(dir, 'labels.txt')
       const outputPath = join(dir, 'github-output.txt')
+      mkdirSync(join(dir, 'desktop/src/pages'), { recursive: true })
+      writeFileSync(join(dir, 'desktop/src/pages/Settings.tsx'), 'export const Settings = () => null')
       writeFileSync(filesPath, 'desktop/src/pages/Settings.tsx\n')
       writeFileSync(labelsPath, labels)
 
       const proc = Bun.spawn([
         'bun',
         'run',
-        'scripts/pr/change-policy.ts',
+        join(import.meta.dir, 'change-policy.ts'),
         '--files',
         filesPath,
         '--labels-file',
         labelsPath,
         '--plan-only',
       ], {
-        cwd: process.cwd(),
+        cwd: dir,
         env: createSandboxedTestEnvironment(join(dir, 'home'), {
           GITHUB_OUTPUT: outputPath, GITHUB_EVENT_NAME: event, GITHUB_ACTIONS: 'true',
         }),

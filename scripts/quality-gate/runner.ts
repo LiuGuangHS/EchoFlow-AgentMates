@@ -10,7 +10,7 @@ import { executeBaselineCase } from './baseline/execute'
 import { executeDesktopSmoke } from './desktop-smoke/execute'
 import { lanesForMode } from './modes'
 import { executeProviderSmoke } from './provider-smoke/execute'
-import { writeReport } from './reporter'
+import { reportFiles, writeReport } from './reporter'
 import type {
   CandidateFingerprint,
   CoverageSuiteSummary,
@@ -462,11 +462,7 @@ function parseCoverageSummary(logPath: string | undefined, requireEvidence: bool
 }
 
 function collectReportArtifacts(outputDir: string, coveragePath?: string): ReportArtifact[] {
-  const artifacts: ReportArtifact[] = [
-    { title: 'Quality report markdown', path: join(outputDir, 'report.md') },
-    { title: 'Quality report JSON', path: join(outputDir, 'report.json') },
-    { title: 'Quality report JUnit', path: join(outputDir, 'junit.xml') },
-  ]
+  const artifacts: ReportArtifact[] = reportFiles.map(({ title, name }) => ({ title, path: join(outputDir, name) }))
 
   if (coveragePath) {
     artifacts.push({ title: 'Coverage report markdown', path: coveragePath })
@@ -554,11 +550,24 @@ function localReuse(
       return { key: null, reason: `Incomplete execution evidence for ${lane.id}` }
     }
   }
-  return { key: sha256(JSON.stringify({
-    current, runtime: report.runtime, rootDir: resolve(options.rootDir), only, skip, plan,
-    targets: options.baselineTargets, commands: lanes.map(lane => [lane.id, lane.command]),
-    environmentSha256, inputsSha256,
-  })) }
+  // The generated reports contain this key. Check their rendering separately
+  // and bind the raw logs, impact plan and coverage files to the saved run.
+  const evidence = [
+    ...report.results.map(result => result.logPath),
+    ...report.artifacts.slice(reportFiles.length).map(artifact => artifact.path),
+  ]
+  try {
+    const hashes = evidence.map(path => {
+      if (!path || !hasLog(path)) throw new Error('Missing evidence')
+      return sha256(readFileSync(path))
+    })
+    return { key: sha256(JSON.stringify({
+      report: { ...report, reuse: undefined }, hashes, targets: options.baselineTargets,
+      commands: lanes.map(lane => [lane.id, lane.command]), environmentSha256, inputsSha256,
+    })) }
+  } catch {
+    return { key: null, reason: 'Cannot fingerprint execution evidence' }
+  }
 }
 
 /** Read-only comparison with a fresh impact plan. */
@@ -570,7 +579,13 @@ export async function canReuseLocalReport(
 ) {
   if (!report?.reuse?.key) return false
   try {
-    if (!report.artifacts.length || report.artifacts.some(artifact => !hasLog(artifact.path))) return false
+    const outputDir = join(options.artifactsDir ?? join(options.rootDir, 'artifacts', 'quality-runs'), report.runId)
+    const source = options.reuseEvidence?.reportPath
+    if (source && resolve(source) !== resolve(outputDir, 'report.json')) return false
+    for (const file of reportFiles) {
+      const path = join(outputDir, file.name)
+      if (!hasLog(path) || readFileSync(path, 'utf8') !== file.render(report)) return false
+    }
     const plan = readImpactPlan(currentPlanPath)
     const current = await fingerprint(options.rootDir)
     return localReuse(report, options, lanes, current, plan).key === report.reuse.key

@@ -76,7 +76,7 @@ describe('quality CI dependency preparation', () => {
         for (const install of installs) {
           expect(steps.indexOf(cache)).toBeLessThan(steps.indexOf(install))
           const expectedCondition = name === 'pr-quality' && jobId === 'policy-enforcement'
-            ? "needs.scope-plan.outputs.policy_checks == 'true'"
+            ? "needs.scope-plan.outputs.policy_checks == 'true' || needs.scope-plan.outputs.local_index_checks == 'true'"
             : undefined
           const installCondition = name === 'pr-quality' && jobId === 'desktop-checks' && install['working-directory'] === 'mobile'
             ? 'matrix.shard == 2'

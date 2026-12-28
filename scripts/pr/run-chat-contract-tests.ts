@@ -49,6 +49,7 @@ function formatDuration(startedAt: number): string {
 
 verifyContractPlan('chat', suites.flatMap(suite => suite.files))
 const runStartedAt = performance.now()
+const completed: string[] = []
 
 for (const [index, suite] of suites.entries()) {
   const suiteStartedAt = performance.now()
@@ -64,7 +65,9 @@ for (const [index, suite] of suites.entries()) {
     process.exit(exitCode)
   }
 
+  completed.push(...suite.files)
   console.log(`[chat-contract] PASSED: ${suite.name} (${formatDuration(suiteStartedAt)})`)
 }
 
+verifyContractPlan('chat', completed)
 console.log(`\n[chat-contract] All chat contract suites passed (${formatDuration(runStartedAt)}).`)

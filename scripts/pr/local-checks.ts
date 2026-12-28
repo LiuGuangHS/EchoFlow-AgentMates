@@ -10,8 +10,9 @@ export async function localChangePlan(explicitFiles: string[], labels: string[] 
   return buildChangePlan(files, approvals, { dependencyGraph, verifyTestFiles: explicitFiles.length === 0 })
 }
 
-export const localChecks: Array<[check: keyof ChangePolicyResult['checks'], laneId: string, argv: string[]]> = [
+export const localChecks = [
   ['policy', 'policy-checks', ['bun', 'run', 'check:policy']],
+  ['localIndex', 'local-index-checks', ['bun', 'run', 'check:local-index']],
   ['desktop', 'desktop-checks', ['bun', 'run', 'check:desktop']],
   ['mobile', 'mobile-checks', ['bun', 'run', 'check:mobile']],
   ['server', 'server-checks', ['bun', 'run', 'check:server']],
@@ -26,8 +27,15 @@ export const localChecks: Array<[check: keyof ChangePolicyResult['checks'], lane
   ['persistence', 'persistence-upgrade', ['bun', 'run', 'check:persistence-upgrade']],
   ['docs', 'docs-checks', ['bun', 'run', 'check:docs']],
   ['coverage', 'coverage', ['bun', 'run', 'check:coverage']],
-]
+] as const satisfies ReadonlyArray<readonly [keyof ChangePolicyResult['checks'], string, readonly string[]]>
+
+export function routedCommand(id: typeof localChecks[number][1]) {
+  const entry = localChecks.find(([, lane]) => lane === id)
+  if (!entry) throw new Error(`Missing local check for ${id}`)
+  const command = [...entry[2]]
+  return { id, kind: 'command' as const, command, impactRequiredCheck: command.join(' ') }
+}
 
 export function localCheckCommands(checks: ChangePolicyResult['checks']): string[][] {
-  return localChecks.filter(([check]) => checks[check]).map(([, , command]) => command)
+  return localChecks.filter(([check]) => checks[check]).map(([, , command]) => [...command])
 }

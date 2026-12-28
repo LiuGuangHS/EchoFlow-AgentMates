@@ -1,55 +1,12 @@
 import { expect, it, mock } from 'bun:test'
 
-type DeterministicAcceptanceReport = {
-  schemaVersion: number
-  fixture: {
-    sessions: number
-    pageSize: number
-    corpusFingerprint: string
-  }
-  sourceIntegrity: {
-    unchangedAfterBackfill: boolean
-    changedSourceCountAfterAppend: number
-    unrelatedSourcesUnchangedAfterAppend: boolean
-  }
-  scheduling: {
-    maxBatchSize: number
-    yieldCount: number
-  }
-  queries: {
-    page1: { offset: number; rowCount: number; statementCount: number }
-    page100: { offset: number; rowCount: number; statementCount: number }
-    globalPlan: string[]
-    projectPlan: string[]
-  }
-  indexedSessionList: {
-    total: number
-    rowCount: number
-    transcriptBodyOpens: number
-  }
-  componentAppend: {
-    action: string
-    changedSourceRows: string[]
-    changedSessionRows: string[]
-    messageCountDelta: number
-  }
-  shadow: {
-    comparisonCount: number
-    mismatchCount: number
-    differenceCount: number
-    transcriptBodyOpens: number
-  }
-  productAppend: {
-    measured: boolean
-    reason: string
-  }
-}
-
 it('proves the deterministic 10k Slice 1 acceptance invariants', async () => {
+  const originalIndex = process.env.ECHOFLOW_LOCAL_INDEX
   const actualFs = await import('node:fs')
   const actualFsPromises = await import('node:fs/promises')
   const originalCreateReadStream = actualFs.createReadStream
   const originalReadFile = actualFsPromises.readFile
+  const originalOpen = actualFsPromises.open
   let transcriptBodyOpenCount = 0
   const isTranscriptBody = (path: unknown): boolean => {
     const normalized = String(path).replaceAll('\\', '/')
@@ -67,6 +24,10 @@ it('proves the deterministic 10k Slice 1 acceptance invariants', async () => {
   }))
   mock.module('node:fs/promises', () => ({
     ...actualFsPromises,
+    open(...args: Parameters<typeof originalOpen>) {
+      if (isTranscriptBody(args[0])) transcriptBodyOpenCount += 1
+      return originalOpen(...args)
+    },
     readFile: ((...args: Parameters<typeof originalReadFile>) => {
       if (isTranscriptBody(args[0])) transcriptBodyOpenCount += 1
       return originalReadFile(...args)
@@ -74,23 +35,16 @@ it('proves the deterministic 10k Slice 1 acceptance invariants', async () => {
   }))
 
   try {
-    const benchmark = await import('./local-index-benchmark.js') as {
-      runDeterministicAcceptance?: (options: {
-        sessions: number
-        entriesPerSession: number
-        seed: number
-        readTranscriptBodyOpenCount: () => number
-      }) => Promise<DeterministicAcceptanceReport>
-    }
-
-    expect(typeof benchmark.runDeterministicAcceptance).toBe('function')
-    const report = await benchmark.runDeterministicAcceptance!({
+    const { runDeterministicAcceptance } = await import('./local-index-benchmark.js')
+    expect(typeof runDeterministicAcceptance).toBe('function')
+    const report = await runDeterministicAcceptance({
       sessions: 10_000,
       entriesPerSession: 8,
       seed: 20260714,
       readTranscriptBodyOpenCount: () => transcriptBodyOpenCount,
     })
 
+    expect(process.env.ECHOFLOW_LOCAL_INDEX).toBe(originalIndex)
     expect(report).toMatchObject({
       schemaVersion: 1,
       fixture: {
@@ -104,7 +58,9 @@ it('proves the deterministic 10k Slice 1 acceptance invariants', async () => {
       },
       scheduling: {
         maxBatchSize: 25,
-        yieldCount: 400,
+        sessionYieldCount: 400,
+        // Activity backfill also visits 1,250 subagents and yields between batches.
+        yieldCount: 400 + Math.ceil((10_000 + 1_250) / 25) - 1,
       },
       queries: {
         page1: { offset: 0, rowCount: 100, statementCount: 2 },
@@ -124,9 +80,9 @@ it('proves the deterministic 10k Slice 1 acceptance invariants', async () => {
         mismatchCount: 0,
         differenceCount: 0,
       },
-    productAppend: {
-      measured: false,
-      reason: 'LOCAL_INDEX_RECONCILIATION_NOT_ACCEPTED',
+      productAppend: {
+        measured: false,
+        reason: 'LOCAL_INDEX_RECONCILIATION_NOT_ACCEPTED',
       },
     })
     expect(report.fixture.corpusFingerprint).toMatch(/^[a-f0-9]{64}$/)

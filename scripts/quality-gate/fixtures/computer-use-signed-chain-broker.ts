@@ -1,13 +1,15 @@
+export {}
+
 // Test-only launch shell. The worker branch enters the real merged desktop
 // sidecar; native calls use the production binder, executor and daemon client.
 if (process.argv[2] === '--computer-use-repl-worker') {
-  await import('../../../desktop/sidecars/agentmates-sidecar.ts')
+  await import('../../../desktop/sidecars/agentmates-sidecar')
 } else {
-  const { bindSessionContext } = await import('../../../src/vendor/computer-use-mcp/mcpServer.ts')
-  const { createCliExecutor } = await import('../../../src/utils/computerUse/executor.ts')
-  const { ComputerUseRepl } = await import('../../../src/utils/computerUse/replRuntime.ts')
-  const { callDaemon, shutdownDaemon } = await import('../../../src/utils/computerUse/cuHelperDaemon.ts')
-  const { ensureInstalledHelper } = await import('../../../src/utils/computerUse/cuHelperInstall.ts')
+  const { bindSessionContext } = await import('../../../src/vendor/computer-use-mcp/mcpServer')
+  const { createCliExecutor } = await import('../../../src/utils/computerUse/executor')
+  const { ComputerUseRepl } = await import('../../../src/utils/computerUse/replRuntime')
+  const { callDaemon, shutdownDaemon } = await import('../../../src/utils/computerUse/cuHelperDaemon')
+  const { ensureInstalledHelper } = await import('../../../src/utils/computerUse/cuHelperInstall')
   const logger = { silly() {}, debug() {}, info() {}, warn() {}, error() {} }
   let dispatch: ReturnType<typeof bindSessionContext> | undefined
   const report: Record<string, unknown> = { stage: 'start' }
@@ -20,7 +22,7 @@ if (process.argv[2] === '--computer-use-repl-worker') {
     report.ping = await callDaemon('ping')
     const { readdir, readFile, writeFile } = await import('node:fs/promises')
     const { join } = await import('node:path')
-    const { getRuntimePaths } = await import('../../../src/utils/computerUse/pythonBridge.ts')
+    const { getRuntimePaths } = await import('../../../src/utils/computerUse/pythonBridge')
     const stateRoot = getRuntimePaths().runtimeStateRoot
     const pidfile = (await readdir(stateRoot)).find(file => file.startsWith(`cu-helper.daemon.${process.pid}.`) && file.endsWith('.sock.pid'))
     if (!pidfile) throw new Error('Authenticated helper PID file was not found')

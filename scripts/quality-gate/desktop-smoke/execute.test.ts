@@ -8,11 +8,22 @@ import {
   DESKTOP_SMOKE_RUN_SELECTOR,
   desktopSmokeAppUrl,
   desktopSmokeTextShowsProject,
+  getDesktopSmokePorts,
   resolveAgentBrowserExecutable,
   resolveDesktopSmokeRuntimeSelection,
   resolveDesktopViteExecutable,
   waitForHttp,
 } from './execute'
+
+test('allocates distinct server and Vite ports and releases both for startup', async () => {
+  const { serverPort, vitePort } = await getDesktopSmokePorts()
+  expect(serverPort).not.toBe(vitePort)
+  for (const port of [serverPort, vitePort]) {
+    expect(port).toBeGreaterThan(0)
+    const server = Bun.serve({ hostname: '127.0.0.1', port, fetch: () => new Response() })
+    await server.stop(true)
+  }
+})
 
 test('health probes time out even if a late response succeeds', async () => {
   let now = 1000

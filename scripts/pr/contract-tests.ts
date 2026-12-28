@@ -1,11 +1,15 @@
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { rootBunTestFilter } from './bun-test-filter'
 import { createSandboxedTestEnvironment, removeTestSandbox } from './test-environment'
 
 // Bind each required behavior to its file. Passing neighbors cannot replace it.
 const providerTests: Record<string, string[]> = {
+  'src/server/__tests__/provider-settings-isolation.test.ts': [],
+  'src/server/__tests__/provider-presets.test.ts': [],
+  'src/server/__tests__/provider-runtime-env.test.ts': [],
+  'src/server/__tests__/provider-echoflow-browser-auth.test.ts': [],
   'src/server/__tests__/echoflowsihub-app-oauth.test.ts': [
     'the URL opened by Electron satisfies the dedicated app registration before token exchange',
     'keeps pre-channel OAuth sessions usable through refresh until reauthorization',
@@ -25,6 +29,44 @@ const providerTests: Record<string, string[]> = {
   'src/server/services/conversationService.providerCredentials.test.ts': [
     'a bound SiHub route checks the current grant and cannot follow a new authorization',
   ],
+  'src/server/services/ccSwitchImport.test.ts': [],
+  'src/server/services/providerModelCatalog.test.ts': [],
+  'src/shared/modelReasoning.test.ts': [],
+  'src/shared/modelApiFormats.test.ts': [],
+  'src/server/proxy/upstreamHeaders.test.ts': [],
+  'src/services/api/client.test.ts': [],
+  'src/services/api/providerMedia/deepseek.test.ts': [],
+  'src/services/api/providerMedia/fetch.test.ts': [],
+  'scripts/quality-gate/mock-llm/providerMediaTransport.test.ts': [],
+  'src/services/deepseekAuth/deepseekAuth.test.ts': [],
+  'src/server/proxy/handlerProviderMedia.test.ts': [],
+  'src/services/api/claudeRequiredThinking.test.ts': [],
+  'src/services/compact/autoCompact.test.ts': [],
+  'src/services/openaiAuth/client.test.ts': [],
+  'src/services/openaiAuth/fetch.test.ts': [],
+  'src/services/openaiAuth/models.test.ts': [],
+  'src/services/openaiAuth/storage.test.ts': [],
+  'src/utils/__tests__/providerManagedEnvCompat.test.ts': [],
+  'src/utils/managedEnv.test.ts': [],
+  'src/utils/model/modelContextWindows.test.ts': [],
+  'src/server/__tests__/providers.test.ts': [],
+  'src/server/services/providerRequestCompatibility.test.ts': [],
+  'src/server/proxy/transform/requestCompatibility.test.ts': [],
+  'src/server/proxy/handlerRequestCompatibility.test.ts': [],
+  'src/server/proxy/protocolTrace.test.ts': [],
+  'src/server/proxy/handlerProtocolTrace.test.ts': [],
+  'src/server/proxy/streaming/openaiChatStreamToAnthropic.test.ts': [],
+  'src/server/proxy/streaming/openaiResponsesContract.test.ts': [],
+  'src/server/proxy/transform/openaiChatToAnthropic.test.ts': [],
+  'src/services/api/outputBudget.test.ts': [],
+  'src/services/api/streamResponseBoundary.test.ts': [],
+  'src/utils/sideQuery.test.ts': [],
+  'src/query/proxyToolCommit.test.ts': [],
+  'src/server/__tests__/proxy-transform.test.ts': [],
+  'src/server/__tests__/proxy-streaming.test.ts': [],
+  'src/server/__tests__/network-settings.test.ts': [],
+  'src/server/__tests__/proxy-network-settings.test.ts': [],
+  'src/utils/proxy.test.ts': [],
 }
 
 const chatTests: Record<string, string[]> = {
@@ -52,8 +94,28 @@ const chatTests: Record<string, string[]> = {
 export const contractSuites = { provider: providerTests, chat: chatTests }
 
 export function verifyContractPlan(lane: keyof typeof contractSuites, files: string[]) {
+  const seen = new Set<string>()
+  for (const file of files) {
+    if (seen.has(file)) throw new Error(`Duplicate ${lane} contract suite: ${file}`)
+    seen.add(file)
+  }
   for (const file of Object.keys(contractSuites[lane])) {
-    if (!files.includes(file)) throw new Error(`Missing required ${lane} contract suite: ${file}`)
+    if (!seen.has(file)) throw new Error(`Missing required ${lane} contract suite: ${file}`)
+  }
+}
+
+// Replay the base contract when a change edits the registry and its tests together.
+if (import.meta.main) {
+  const base: typeof import('./contract-tests') = await import(resolve(process.argv[2]))
+  for (const lane of ['provider', 'chat'] as const) {
+    const current = contractSuites[lane]
+    base.verifyContractPlan(lane, Object.keys(current))
+    // The first version of the verifier only exported the file-level check.
+    for (const [file, tests] of Object.entries(base.contractSuites?.[lane] ?? {})) {
+      for (const test of tests) {
+        if (!current[file].includes(test)) throw new Error(`Missing required contract in ${file}: ${test}`)
+      }
+    }
   }
 }
 

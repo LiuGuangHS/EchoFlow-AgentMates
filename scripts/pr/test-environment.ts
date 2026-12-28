@@ -1,5 +1,8 @@
 import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import * as path from 'node:path'
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 
 const SAFE_INHERITED_ENV_NAMES = new Set([
@@ -79,6 +82,41 @@ export function resolveTestNodeExecutable(): string {
   }).trim()
   if (!isAbsolute(executable)) throw new Error('Could not resolve the installed Node executable before entering the test sandbox')
   return executable
+}
+
+function serverTestRoots() {
+  const preferred = [tmpdir(), process.env.RUNNER_TEMP, process.env.TMPDIR, process.env.TMP, process.env.TEMP]
+  if (process.platform === 'win32') return preferred
+  // Other sandboxes can mount a transient /tmp/.git after the initial check.
+  return [...preferred.filter(dir => dir !== '/tmp'), '/var/tmp', '/tmp']
+}
+
+export async function createServerTestSandbox(
+  candidates: readonly (string | undefined)[] = serverTestRoots(),
+): Promise<string> {
+  // Other contract runners also use this module in fixtures containing only scripts/pr.
+  const { findNativeGitRoot } = await import('../../src/utils/git/projectRoot')
+  const failures: string[] = []
+  for (const candidate of new Set(candidates)) {
+    if (!candidate) continue
+    try {
+      // Session fixtures use the same ancestor walk, even for an empty .git directory.
+      const directory = realpathSync(candidate)
+      const { root } = findNativeGitRoot(directory, fs, path)
+      if (root) {
+        failures.push(`${candidate}: found ${join(root, '.git')}`)
+        continue
+      }
+      return fs.mkdtempSync(join(directory, 'agentmates-server-test-'))
+    } catch (error) {
+      failures.push(`${candidate}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`)
+    }
+  }
+  throw new Error(
+    '[server-tests] No writable temporary directory outside Git repositories. ' +
+    'Set TMPDIR, TMP or TEMP to a writable directory without a .git ancestor. ' +
+    failures.join('; '),
+  )
 }
 
 export function createSandboxedTestEnvironment(

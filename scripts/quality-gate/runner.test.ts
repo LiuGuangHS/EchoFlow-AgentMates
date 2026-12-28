@@ -31,9 +31,11 @@ function writeFixturePlan(lane: LaneDefinition, path: string) {
 describe('quality gate modes', () => {
   test('every impact-routed PR lane has the matching local argv and a unique ID', () => {
     const routed = lanesForMode('pr').filter(lane => lane.impactRequiredCheck !== undefined)
-    expect(localChecks.map(([, id]) => id).sort()).toEqual(routed.map(lane => lane.id).sort())
+    const ids = routed.map(lane => lane.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(ids.sort()).toEqual(localChecks.map(([, id]) => id).sort())
     for (const [, id, argv] of localChecks) {
-      expect(routed.find(lane => lane.id === id)?.command).toEqual(argv)
+      expect(routed.find(lane => lane.id === id)?.command).toEqual([...argv])
     }
   })
 
@@ -55,11 +57,13 @@ describe('quality gate modes', () => {
     expect(lanes.some((lane) => lane.startsWith('baseline:'))).toBe(false)
   })
 
-  test('PR and release always check public content and generated product identity', () => {
+  test('PR and release always run the four policy checks required on main', () => {
     for (const mode of ['pr', 'release'] as const) {
       for (const [id, command] of [
         ['public-content-checks', 'check:upstream-content'],
         ['product-identity-checks', 'check:product-identity'],
+        ['brand-policy-checks', 'check:brand-policy'],
+        ['release-surface-checks', 'check:release-surface'],
       ]) {
         const lane = lanesForMode(mode).find(candidate => candidate.id === id)
         expect(lane, `${id} missing from ${mode}`).toBeDefined()
@@ -720,6 +724,8 @@ describe('candidate provenance', () => {
         'check:impact': 'bun impact.ts --files docs/guide.md --no-dependency-graph',
         'check:upstream-content': 'bun --version',
         'check:product-identity': 'bun --version',
+        'check:brand-policy': 'bun --version',
+        'check:release-surface': 'bun --version',
         'check:docs': 'bun check.ts',
       } }))
       writeFileSync(join(f.root, 'check.ts'), "require('node:fs').appendFileSync('../runs', 'D')")
@@ -736,6 +742,12 @@ describe('candidate provenance', () => {
       env.QUALITY_GATE_REUSE_REPORT = join(dir, 'report.json')
       expect(run()).toContain('Reused local report')
       expect(readFileSync(join(f.dir, 'runs'), 'utf8')).toBe('D')
+      const log = join(dir, 'logs', 'docs-checks.log')
+      const original = readFileSync(log)
+      writeFileSync(log, 'unrelated but nonempty log')
+      expect(run()).not.toContain('Reused local report')
+      writeFileSync(log, original)
+      expect(run()).toContain('Reused local report')
       for (const changed of [
         { QUALITY_GATE_INPUTS_SHA256: sha256('another base') },
         { PR_LABELS: 'changed-plan' },
@@ -743,7 +755,7 @@ describe('candidate provenance', () => {
       ]) {
         expect(run(changed)).not.toContain('Reused local report')
       }
-      expect(readFileSync(join(f.dir, 'runs'), 'utf8')).toBe('DDDD')
+      expect(readFileSync(join(f.dir, 'runs'), 'utf8')).toBe('DDDDD')
     } finally { rmSync(f.dir, { recursive: true, force: true }) }
   })
 
@@ -771,6 +783,8 @@ describe('candidate provenance', () => {
       const invalidReports: Partial<QualityGateReport>[] = [
         { status: 'failed' }, { status: undefined }, { candidate: undefined }, { execution: undefined }, { finishedAt: '' },
         { runtime: { ...report.runtime!, argv: ['different'] } },
+        { artifacts: report.artifacts.slice(0, -1) },
+        { results: report.results.map(result => ({ ...result, logPath: report.results[0].logPath })) },
         { results: report.results.slice(0, 1) }, { summary: { ...report.summary, failed: 1 } },
         { candidate: { ...report.candidate!, after: { status: 'unknown', error: 'fixture' } } },
         { results: report.results.map(result => ({ ...result, exitCode: 1 })) },
@@ -778,6 +792,13 @@ describe('candidate provenance', () => {
       for (const changed of invalidReports) {
         expect(await canReuseLocalReport({ ...report, ...changed }, options, planPath, lanes)).toBe(false)
       }
+      for (const { path } of report.artifacts) {
+        const original = readFileSync(path)
+        writeFileSync(path, Buffer.alloc(original.length, 65))
+        expect(await canReuseLocalReport(report, options, planPath, lanes), path).toBe(false)
+        writeFileSync(path, original)
+      }
+      expect(await canReuseLocalReport(report, options, planPath, lanes)).toBe(true)
       const changedCommand = [impact, { ...lanes[1], command: ['true', 'changed'] }, lanes[2]]
       expect(await canReuseLocalReport(report, options, planPath, changedCommand)).toBe(false)
       const other = join(f.dir, 'other-plan.json')

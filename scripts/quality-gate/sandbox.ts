@@ -2,6 +2,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSy
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { createSandboxedTestEnvironment } from '../pr/test-environment'
+import type { LaneResult } from './types'
 import { buildEchoFlowOwnershipMarker, getEchoFlowInternalDir, resolveStorageBinding } from '../../src/utils/echoFlowConfigRoot.js'
 import { legacyEnvName } from '../../src/shared/brandCompatibility'
 import { LEGACY_INTERNAL_DIRNAMES } from '../../src/shared/brandCompatibility'
@@ -221,11 +222,11 @@ export function describeUserStateMutations(
  * developer's real config. A leak is a gate failure, not a warning: the whole point
  * of the sandbox is that a QA run leaves user state untouched.
  */
-export function applyUserStateGuard<T extends { status: string; error?: string }>(
-  result: T,
+export function applyUserStateGuard(
+  result: LaneResult,
   sandbox: Pick<QualityGateSandbox, 'configDir' | 'detectUserStateMutations'>,
   artifactDir: string,
-): T {
+): LaneResult {
   const mutations = sandbox.detectUserStateMutations()
   const transcripts = sandboxTranscriptEvidence(sandbox.configDir)
   writeFileSync(

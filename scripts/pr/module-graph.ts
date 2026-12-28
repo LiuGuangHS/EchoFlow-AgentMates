@@ -222,6 +222,7 @@ export const WIDE_NET_FALLBACK_FILES = [
   'src/server/ws/handler.ts',
   'src/server/services/providerService.ts',
   'src/server/services/persistentStorageMigrations.ts',
+  'src/server/services/localIndex/managedDatabasePath.ts',
   'desktop/src/stores/chatStore.ts',
   'desktop/electron/main.ts',
   'adapters/index.ts',

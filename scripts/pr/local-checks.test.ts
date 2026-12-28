@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import { lanesForMode } from '../quality-gate/modes'
 import { evaluateChangePolicy } from './change-policy'
 import { localCheckCommands } from './local-checks'
@@ -8,6 +9,7 @@ test('local argv mapping covers every impact-required PR command, without uncond
     'package.json', 'desktop/src/view.test.tsx', 'src/server/ws/events.test.ts',
     'src/server/services/providerService.test.ts', 'adapters/fixture.test.ts',
     'src/server/__tests__/persistence-upgrade.test.ts',
+    'src/server/services/localIndex/managedDatabasePath.ts',
   ])
   expect(Object.values(checks).every(Boolean)).toBe(true)
   const commands = localCheckCommands(checks).map(command => command.join(' '))
@@ -18,6 +20,30 @@ test('local argv mapping covers every impact-required PR command, without uncond
   expect(commands[0]).toBe('bun run check:policy')
   expect(commands.at(-1)).toBe('bun run check:coverage')
   expect(localCheckCommands(evaluateChangePolicy([]).checks)).toEqual([])
+})
+
+test('runs the lightweight index corpus in policy and isolates the 10k filesystem mocks', () => {
+  const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+  const policy = scripts['check:policy'].split(/\s+/)
+  expect(policy).toContain('./scripts/perf/local-index-corpus.test.ts')
+  expect(policy).not.toContain('./scripts/perf/local-index-acceptance.test.ts')
+  expect(scripts['check:local-index']).toBe('bun test ./scripts/perf/local-index-acceptance.test.ts')
+})
+
+test.each([
+  'src/server/services/localIndex/managedDatabasePath.ts',
+  'scripts/perf/local-index-acceptance.test.ts',
+  'scripts/perf/local-index-benchmark.ts',
+  'scripts/perf/local-index-corpus.ts',
+  'scripts/perf/local-index-corpus.test.ts',
+])('selects exactly one independent index acceptance process for %s', file => {
+  const commands = localCheckCommands(evaluateChangePolicy([file]).checks)
+  expect(commands.filter(argv => argv.includes('check:local-index'))).toEqual([['bun', 'run', 'check:local-index']])
+})
+
+test('skips the index acceptance process on documentation-only changes', () => {
+  const { checks } = evaluateChangePolicy(['docs/desktop/sessions.md'])
+  expect(localCheckCommands(checks).flat()).not.toContain('check:local-index')
 })
 
 test('coverage remains separately selectable so check:pr can explicitly exclude it', () => {

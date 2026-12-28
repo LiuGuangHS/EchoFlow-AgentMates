@@ -9,8 +9,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-import { describeLiveTarget, executeLiveAgentFlow, resolveLiveTarget } from './live.ts'
-import { LIVE_AGENT_FLOW_SCENARIOS, LIVE_FLOW_EXCLUSIONS } from './liveScenarios.ts'
+import { describeLiveTarget, executeLiveAgentFlow, resolveLiveTarget } from './live'
+import { LIVE_AGENT_FLOW_SCENARIOS, LIVE_FLOW_EXCLUSIONS } from './liveScenarios'
 
 function flag(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(`--${name}`)

@@ -175,6 +175,18 @@ describe('PR quality workflow', () => {
     expect(workflow).toContain("if: needs.scope-plan.outputs.agent_e2e_checks == 'true'")
   })
 
+  test('routes the independent 10k index check through the PR policy job and nightly', () => {
+    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
+    const steps = jobs['policy-enforcement'].steps!
+    const indexCheck = 'bun run check:local-index'
+    const selected = steps.filter(step => step.run === indexCheck)
+    expect(selected).toHaveLength(1)
+    expect(selected[0].if).toBe("needs.scope-plan.outputs.local_index_checks == 'true'")
+    expect(steps.indexOf(selected[0])).toBeGreaterThan(steps.findIndex(step => step.run === 'bun run check:policy'))
+    const nightly = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))
+    expect(nightly['full-deterministic'].steps!.filter(step => step.run === indexCheck)).toHaveLength(1)
+  })
+
   test('installs frozen dependencies before policy regressions without blocking product routing', () => {
     const workflow = readFileSync('.github/workflows/pr-quality.yml', 'utf8')
     const jobs = workflowJobs(workflow)
@@ -387,6 +399,26 @@ describe('PR quality workflow', () => {
       }
       expect(run('0'.repeat(40)).status).not.toBe(0)
       expect(readdirSync(dir).sort()).toEqual(['change-policy.ts', 'selection-regressions.test.ts'])
+      const registry = join(dir, 'contract-tests.ts')
+      const catalog = readFileSync('scripts/pr/contract-tests.ts', 'utf8')
+      for (const file of ['bun-test-filter.ts', 'test-environment.ts']) {
+        writeFileSync(join(dir, file), readFileSync(join('scripts/pr', file)))
+      }
+      writeFileSync(registry, catalog)
+      git('add', 'scripts')
+      git('commit', '-m', 'protect existing contract suites')
+      const contractsBase = git('rev-parse', 'HEAD')
+      expect(run(contractsBase).status).toBe(0)
+      for (const [before, after] of [
+        ['src/utils/proxy.test.ts', 'src/utils/replacement.test.ts'],
+        ['keeps pre-channel OAuth sessions', 'a different behavior'],
+      ]) {
+        writeFileSync(registry, catalog.replace(before, after))
+        const result = run(contractsBase)
+        expect(result.status, result.stderr).not.toBe(0)
+        expect(result.stderr).toContain(before)
+      }
+      writeFileSync(registry, catalog)
       rmSync(suite)
       expect(run(base).status).not.toBe(0)
     } finally {
@@ -615,7 +647,7 @@ describe('PR quality workflow', () => {
   test('requires explicit scope flags even when policy enforcement succeeds and every optional job skips', () => {
     const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
     const flags = Object.keys(jobs['scope-plan'].outputs!).filter(key => key.endsWith('_checks') || key === 'skill_tests')
-    expect(flags).toEqual(expect.arrayContaining(['policy_checks', 'coverage_checks', 'skill_tests']))
+    expect(flags).toEqual(expect.arrayContaining(['policy_checks', 'local_index_checks', 'coverage_checks', 'skill_tests']))
     for (const flag of flags) {
       for (const value of ['', 'invalid', 'TRUE', ' false ', '"false"']) {
         const result = runTechnicalGate({ [flag]: value })
@@ -733,25 +765,31 @@ describe('PR quality workflow', () => {
     }
   })
 
-  test('main still rejects missing or malformed approval metadata', () => {
-    const technical = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))['pr-quality-technical']!
-    const step = technical.steps!.find(step => step.env?.REQUIRED_LABELS)!
+  test.each(['pr-quality-technical', 'pr-quality-gate'])('%s validates the approval label list before using it', job => {
+    const { steps } = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))[job]
+    const step = steps!.find(step => step.env?.REQUIRED_LABELS)!
     expect(step).toBeDefined()
-    expect(step.if).toBe("github.event_name == 'push'")
+    expect(step.if).toBe(job === 'pr-quality-technical' ? "github.event_name == 'push'" : undefined)
     expect(step.env!.REQUIRED_LABELS).toBe('${{ needs.scope-plan.outputs.required_approval_labels }}')
     expect(step['continue-on-error']).toBeUndefined()
-    for (const [value, status] of [['[]', 0], ['["allow-missing-tests"]', 0], ['', 1], ['[broken]', 1]] as const) {
+    expect(step.run).toBeDefined()
+    const valid = ['[]', '["allow-missing-tests"]', '["allow-cli-core-change","allow-coverage-baseline-change"]']
+    const invalid = [
+      '', '[broken]', 'null', '{}', 'false', '"allow-cli-core-change"', '[null]', '[1]',
+      '["allow-missing-tests",{}]', '["unrecognized"]', '["allow-missing-tests","allow-missing-tests"]',
+    ]
+    for (const value of [...valid, ...invalid]) {
       const result = spawnSync('bash', ['-e', '-c', step.run!], {
-        env: { PATH: process.env.PATH, REQUIRED_LABELS: value },
+        env: { PATH: process.env.PATH, ...step.env, REQUIRED_LABELS: value },
       })
-      expect(result.status, value).toBe(status)
+      expect(result.status, value).toBe(valid.includes(value) ? 0 : 1)
     }
   })
 
   test('checks the live approvals and the technical verdict of this candidate only', async () => {
     const { jobs } = parse(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
     const gate = jobs['pr-quality-gate']
-    const script = gate.steps[0].with.script
+    const script = gate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/github-script@')).with.script
     const execute = new Function('github', 'context', 'process', 'setTimeout', `return (async () => {${script}})()`)
     const pr = { number: 35, head: { sha: 'head' }, base: { sha: 'base' } }
     const approval = { name: 'allow-cli-core-change' }
@@ -995,6 +1033,19 @@ describe('full quality workflow', () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  test('full quality keeps the diagnostic report advisory and publishes its result', () => {
+    const steps = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))['full-deterministic'].steps!
+    const runtime = steps.find(step => step.id === 'diagnostic-node')
+    expect(runtime?.with?.['node-version']).toBe('26.15.1')
+    expect(runtime?.['continue-on-error']).toBe(true)
+    const report = steps.find(step => step.id === 'type-diagnostics')
+    expect(report?.['continue-on-error']).toBe(true)
+    expect(report?.if).toContain("steps.dependencies.outcome == 'success'")
+    expect(report?.if).toContain("steps.diagnostic-node.outcome == 'success'")
+    expect(report?.run).not.toMatch(/\b(?:npm|bun) (?:ci|install)\b/)
+    expect(steps.find(step => step.name === 'Upload nightly artifacts')?.with?.path).toContain('artifacts/type-diagnostics.log')
   })
 
   test('continues independent lanes after failures without masking their outcomes', () => {

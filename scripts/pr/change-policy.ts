@@ -4,6 +4,7 @@ import { existsSync, lstatSync, readFileSync, appendFileSync } from 'node:fs'
 import { quarantinedPathSet } from '../quality-gate/quarantine'
 import { areas as areaRules } from './area-routing.json'
 import { TEST_FILE_PATTERN } from './bun-test-filter'
+import { contractSuites } from './contract-tests'
 import { parseGitPaths } from './changed-files'
 import { dependentFilesForChangeSet, normalizeGraphPath } from './module-graph'
 
@@ -42,6 +43,7 @@ export type ChangePolicyResult = {
     agentE2e: boolean
     harness: boolean
     persistence: boolean
+    localIndex: boolean
     policy: boolean
     docs: boolean
     coverage: boolean
@@ -564,7 +566,8 @@ export function evaluateChangePolicy(
     file.startsWith('desktop/src-tauri/') ||
     desktopNativeExactPaths.has(file)
   ))
-  const touchesProviderContract = selectionFiles.some((file) => startsWithAny(file, providerContractPrefixes))
+  const touchesProviderContract = selectionFiles.some(file =>
+    Object.hasOwn(contractSuites.provider, file) || startsWithAny(file, providerContractPrefixes))
   const touchesChatContract = selectionFiles.some((file) => startsWithAny(file, chatContractPrefixes))
   const touchesAgentFlow = selectionFiles.some((file) => startsWithAny(file, agentFlowPrefixes))
   const touchesAgentE2e = selectionFiles.some((file) => (
@@ -578,6 +581,8 @@ export function evaluateChangePolicy(
     windowsInstallerInputs.has(file) ||
     (file.startsWith('desktop/build/') && /\.(?:nsh|nsi|ps1)$/i.test(file))
   ))
+  const touchesLocalIndex = selectionFiles.some(file =>
+    file.startsWith('src/server/services/localIndex/') || file.startsWith('scripts/perf/local-index-'))
   const touchesPolicy = files.some((file) => (
     startsWithAny(file, policyPrefixes) ||
     policyExactPaths.has(file) ||
@@ -643,6 +648,7 @@ export function evaluateChangePolicy(
       agentE2e: touchesAgentE2e,
       harness: selectionFiles.some((file) => file.startsWith('harness/') || harnessExactPaths.has(file)),
       persistence: touchesPersistence,
+      localIndex: touchesLocalIndex,
       policy: touchesPolicy,
       docs: areas.has('docs'),
       coverage: touchesCoverage,
@@ -700,7 +706,7 @@ function formatSummary(result: ChangePolicyResult) {
     'PR change policy',
     `  Areas: ${result.areas.length ? result.areas.join(', ') : 'none'}`,
     `  Labels: ${result.labels.length ? result.labels.join(', ') : 'none'}`,
-    `  Checks: desktop=${result.checks.desktop}, mobile=${result.checks.mobile}, server=${result.checks.server}, adapters=${result.checks.adapters}, desktopNative=${result.checks.desktopNative}, providerContract=${result.checks.providerContract}, chatContract=${result.checks.chatContract}, agentFlow=${result.checks.agentFlow}, agentE2e=${result.checks.agentE2e}, harness=${result.checks.harness}, persistence=${result.checks.persistence}, policy=${result.checks.policy}, docs=${result.checks.docs}, coverage=${result.checks.coverage}`,
+    `  Checks: desktop=${result.checks.desktop}, mobile=${result.checks.mobile}, server=${result.checks.server}, adapters=${result.checks.adapters}, desktopNative=${result.checks.desktopNative}, providerContract=${result.checks.providerContract}, chatContract=${result.checks.chatContract}, agentFlow=${result.checks.agentFlow}, agentE2e=${result.checks.agentE2e}, harness=${result.checks.harness}, persistence=${result.checks.persistence}, localIndex=${result.checks.localIndex}, policy=${result.checks.policy}, docs=${result.checks.docs}, coverage=${result.checks.coverage}`,
   ]
 
   if (result.cliCoreOverride) {
@@ -812,6 +818,7 @@ function writeGithubOutputs({ result, skillTests, swift, selectedBy }: ReturnTyp
     agent_e2e_checks: String(result.checks.agentE2e),
     harness_checks: String(result.checks.harness),
     persistence_checks: String(result.checks.persistence),
+    local_index_checks: String(result.checks.localIndex),
     policy_checks: String(result.checks.policy),
     docs_checks: String(result.checks.docs),
     coverage_checks: String(result.checks.coverage),

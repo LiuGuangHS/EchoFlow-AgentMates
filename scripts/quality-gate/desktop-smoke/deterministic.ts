@@ -15,7 +15,7 @@ import {
   DESKTOP_SMOKE_COMPOSER_SELECTOR,
   DESKTOP_SMOKE_RUN_SELECTOR,
   desktopSmokeAppUrl,
-  getPort,
+  getDesktopSmokePorts,
   pipeToFile,
   resolveAgentBrowserExecutable,
   resolveDesktopViteExecutable,
@@ -195,8 +195,7 @@ export async function executeDeterministicDesktopSmoke(
   const browserProfileDir = join(workRoot, 'browser-profile')
   cpSync(join(rootDir, FIXTURE), projectDir, { recursive: true })
 
-  const serverPort = await getPort()
-  const vitePort = await getPort()
+  const { serverPort, vitePort } = await getDesktopSmokePorts()
   const baseUrl = `http://127.0.0.1:${serverPort}`
   const appUrl = desktopSmokeAppUrl(vitePort)
   const sessionName = `quality-gate-ui-${serverPort}-${vitePort}`
