@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { formatTotalCost } from '../../cost-tracker.js'
 import { currentLimits } from '../../services/claudeAiLimits.js'
 import type { LocalCommandCall } from '../../types/command.js'
@@ -9,10 +10,10 @@ export const call: LocalCommandCall = async () => {
 
     if (currentLimits.isUsingOverage) {
       value =
-        'You are currently using your overages to power your Claude Code usage. We will automatically switch you back to your subscription rate limits when they reset'
+        `You are currently using your overages to power your ${PRODUCT_NAME} usage. We will automatically switch you back to your subscription rate limits when they reset`
     } else {
       value =
-        'You are currently using your subscription to power your Claude Code usage'
+        `You are currently using your subscription to power your ${PRODUCT_NAME} usage`
     }
 
     if (process.env.USER_TYPE === 'ant') {

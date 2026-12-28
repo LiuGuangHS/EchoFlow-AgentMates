@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import React from 'react';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
@@ -97,7 +98,7 @@ export function ManagedSettingsSecurityDialog(t0) {
       label: "Yes, I trust these settings",
       value: "accept"
     }, {
-      label: "No, exit AgentMates",
+      label: `No, exit ${PRODUCT_NAME}`,
       value: "exit"
     }];
     $[11] = t15;

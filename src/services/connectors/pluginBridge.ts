@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -181,7 +182,7 @@ export function installConnectorPlugin(definition: ConnectorDefinition, installa
     await writeAtomic(join(pluginRoot, '.claude-plugin', 'plugin.json'), JSON.stringify(manifest, null, 2))
     await writeAtomic(join(pluginRoot, 'skills', name, 'SKILL.md'), skill)
 
-    const market = state.market ?? { name: definition.pluginId.split('@')[1]!, owner: { name: 'EchoFlow AgentMates' }, plugins: [] }
+    const market = state.market ?? { name: definition.pluginId.split('@')[1]!, owner: { name: PRODUCT_NAME }, plugins: [] }
     const entry = { ...market.plugins.find(item => item.name === name), name, source: `./plugins/${name}`, version, strict: true }
     await writeAtomic(marketFile, JSON.stringify({
       ...market,

@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { feature } from 'bun:bundle'
 import { getModelOptions } from '../../utils/model/modelOptions.js'
 import { isVoiceGrowthBookEnabled } from '../../voice/voiceModeEnabled.js'
@@ -6,7 +7,7 @@ import {
   SUPPORTED_SETTINGS,
 } from './supportedSettings.js'
 
-export const DESCRIPTION = 'Get or set Claude Code configuration settings.'
+export const DESCRIPTION = `Get or set ${PRODUCT_NAME} configuration settings.`
 
 /**
  * Generate the prompt documentation from the registry
@@ -47,9 +48,9 @@ export function generatePrompt(): string {
 
   const modelSection = generateModelSection()
 
-  return `Get or set Claude Code configuration settings.
+  return `Get or set ${PRODUCT_NAME} configuration settings.
 
-  View or change Claude Code settings. Use when the user requests configuration changes, asks about current settings, or when adjusting a setting would benefit them.
+  View or change settings. Use when the user requests configuration changes, asks about current settings, or when adjusting a setting would benefit them.
 
 
 ## Usage

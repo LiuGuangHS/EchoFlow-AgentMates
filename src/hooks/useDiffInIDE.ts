@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { randomUUID } from 'crypto'
 import { basename } from 'path'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -60,7 +61,7 @@ export function useDiffInIDE({
 
   const sha = useMemo(() => randomUUID().slice(0, 6), [])
   const tabName = useMemo(
-    () => `✻ [Claude Code] ${basename(filePath)} (${sha}) ⧉`,
+    () => `✻ [${PRODUCT_NAME}] ${basename(filePath)} (${sha}) ⧉`,
     [filePath, sha],
   )
 

@@ -2,6 +2,7 @@ import type { ToolUseContext } from '../../Tool.js'
 
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
+import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import { withResolvers } from '../withResolvers.js'
 import { isLockHeldLocally, releaseComputerUseLock } from './computerUseLock.js'
 import { unregisterEscHotkey } from './escHotkey.js'
@@ -139,7 +140,7 @@ export async function cleanupComputerUseAfterTurn(
 
   if (await releaseComputerUseLock(ownedTurn)) {
     ctx.sendOSNotification?.({
-      message: 'Claude is done using your computer',
+      message: `${PRODUCT_NAME} is done using your computer`,
       notificationType: 'computer_use_exit',
     })
   }

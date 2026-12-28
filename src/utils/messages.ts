@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from './productIdentity.generated.js'
 import { describeWorkflowSizeGuideline } from './workflows/enabled.js'
 import {
   ULTRACODE_ENTER_REMINDER,
@@ -255,7 +256,7 @@ export function AUTO_REJECT_MESSAGE(toolName: string): string {
   return `Permission to use ${toolName} has been denied. ${DENIAL_WORKAROUND_GUIDANCE}`
 }
 export function DONT_ASK_REJECT_MESSAGE(toolName: string): string {
-  return `Permission to use ${toolName} has been denied because Claude Code is running in don't ask mode. ${DENIAL_WORKAROUND_GUIDANCE}`
+  return `Permission to use ${toolName} has been denied because ${PRODUCT_NAME} is running in don't ask mode. ${DENIAL_WORKAROUND_GUIDANCE}`
 }
 export const NO_RESPONSE_REQUESTED = 'No response requested.'
 

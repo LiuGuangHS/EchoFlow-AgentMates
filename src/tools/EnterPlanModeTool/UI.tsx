@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import * as React from 'react';
 import { BLACK_CIRCLE } from 'src/constants/figures.js';
 import { getModeColor } from 'src/utils/permissions/PermissionMode.js';
@@ -19,7 +20,7 @@ export function renderToolResultMessage(_output: Output, _progressMessagesForMes
       </Box>
       <Box paddingLeft={2}>
         <Text dimColor>
-          Claude is now exploring and designing an implementation approach.
+          {PRODUCT_NAME} is now exploring and designing an implementation approach.
         </Text>
       </Box>
     </Box>;

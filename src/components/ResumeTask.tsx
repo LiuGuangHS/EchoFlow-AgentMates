@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import React, { useCallback, useState } from 'react';
 import { useTerminalSize } from 'src/hooks/useTerminalSize.js';
 import { type CodeSession, fetchCodeSessionsFromSessionsAPI } from 'src/utils/teleport/api.js';
@@ -119,17 +120,17 @@ export function ResumeTask({
     return <Box flexDirection="column" padding={1}>
         <Box flexDirection="row">
           <Spinner />
-          <Text bold>Loading AgentMates sessions…</Text>
+          <Text bold>Loading {PRODUCT_NAME} sessions…</Text>
         </Box>
         <Text dimColor>
-          {retrying ? 'Retrying…' : 'Fetching your AgentMates sessions…'}
+          {retrying ? 'Retrying…' : 'Fetching session details…'}
         </Text>
       </Box>;
   }
   if (loadErrorType) {
     return <Box flexDirection="column" padding={1}>
         <Text bold color="error">
-          Error loading AgentMates sessions
+          Error loading {PRODUCT_NAME} sessions
         </Text>
 
         {renderErrorSpecificGuidance(loadErrorType)}
@@ -143,7 +144,7 @@ export function ResumeTask({
   if (sessions.length === 0) {
     return <Box flexDirection="column" padding={1}>
         <Text bold>
-          No AgentMates sessions found
+          No {PRODUCT_NAME} sessions found
           {currentRepo && <Text> for {currentRepo}</Text>}
         </Text>
         <Box marginTop={1}>
@@ -257,11 +258,11 @@ function renderErrorSpecificGuidance(errorType: LoadErrorType): React.ReactNode 
         </Box>;
     case 'api':
       return <Box marginY={1} flexDirection="column">
-          <Text dimColor>Sorry, Claude encountered an error</Text>
+          <Text dimColor>The server returned an error.</Text>
         </Box>;
     case 'other':
       return <Box marginY={1} flexDirection="row">
-        <Text dimColor>Sorry, AgentMates encountered an error</Text>
+        <Text dimColor>An unexpected error occurred.</Text>
         </Box>;
   }
 }

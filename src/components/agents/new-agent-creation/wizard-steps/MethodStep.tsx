@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import React, { type ReactNode } from 'react';
 import { Box } from '../../../../ink.js';
@@ -19,7 +20,7 @@ export function MethodStep() {
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = [{
-      label: "Generate with Claude (recommended)",
+      label: `Generate with ${PRODUCT_NAME} (recommended)`,
       value: "generate"
     }, {
       label: "Manual configuration",

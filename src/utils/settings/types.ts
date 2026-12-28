@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import { feature } from 'bun:bundle'
 
 import { z } from 'zod/v4'
@@ -64,7 +65,7 @@ export const PermissionsSchema = lazySchema(() =>
             : EXTERNAL_PERMISSION_MODES,
         )
         .optional()
-        .describe('Default permission mode when Claude Code needs access'),
+        .describe(`Default permission mode when ${PRODUCT_NAME} needs access`),
       disableBypassPermissionsMode: z
         .enum(['disable'])
         .optional()
@@ -208,7 +209,7 @@ export const SettingsSchema = lazySchema(() =>
       $schema: z
         .literal(CLAUDE_CODE_SETTINGS_SCHEMA_URL)
         .optional()
-        .describe('JSON Schema reference for Claude Code settings'),
+        .describe(`JSON Schema reference for ${PRODUCT_NAME} settings`),
       apiKeyHelper: z
         .string()
         .optional()
@@ -241,7 +242,7 @@ export const SettingsSchema = lazySchema(() =>
                   .describe('IdP issuer URL for OIDC discovery'),
                 clientId: z
                   .string()
-                  .describe("Claude Code's client_id registered at the IdP"),
+                  .describe(`The client_id for ${PRODUCT_NAME} registered at the IdP`),
                 callbackPort: z
                   .number()
                   .int()
@@ -282,7 +283,7 @@ export const SettingsSchema = lazySchema(() =>
         ),
       env: EnvironmentVariablesSchema()
         .optional()
-        .describe('Environment variables to set for Claude Code sessions'),
+        .describe(`Environment variables to set for ${PRODUCT_NAME} sessions`),
       // Retired: commit/PR attribution is no longer injected. Kept as
       // deprecated accept-and-ignore fields so existing settings files stay
       // schema-valid — validateSettingsFileContent() parses with .strict(),
@@ -303,7 +304,7 @@ export const SettingsSchema = lazySchema(() =>
         .boolean()
         .optional()
         .describe(
-          "Include built-in commit and PR workflow instructions in Claude's system prompt (default: true)",
+          "Include built-in commit and PR workflow instructions in the system prompt (default: true)",
         ),
       permissions: PermissionsSchema()
         .optional()
@@ -311,7 +312,7 @@ export const SettingsSchema = lazySchema(() =>
       model: z
         .string()
         .optional()
-        .describe('Override the default model used by Claude Code'),
+        .describe(`Override the default model used by ${PRODUCT_NAME}`),
       // Enterprise allowlist of models
       availableModels: z
         .array(z.string())
@@ -441,7 +442,7 @@ export const SettingsSchema = lazySchema(() =>
       agentTeamsEnabled: z
         .boolean()
         .optional()
-        .describe('Enable Agent Teams for new EchoFlow AgentMates managed sessions. Overrides the legacy team environment setting.'),
+        .describe(`Enable Agent Teams for new sessions managed by ${PRODUCT_NAME}. Overrides the legacy team environment setting.`),
       workflowKeywordTriggerEnabled: z
         .boolean()
         .optional()
@@ -460,8 +461,8 @@ export const SettingsSchema = lazySchema(() =>
         .enum(['unrestricted', 'small', 'medium', 'large'])
         .optional()
         .describe(
-          'How many subagents Claude should aim for when writing a dynamic workflow. ' +
-            'small < 5, medium < 15, large < 50, unrestricted lets Claude size it to the task. ' +
+          `How many subagents ${PRODUCT_NAME} should aim for when writing a dynamic workflow. ` +
+            'small < 5, medium < 15, large < 50, unrestricted adapts to the task. ' +
             'Advice to the model, not a runtime cap.',
         ),
       // Opt out of the cross-client `.agents/skills` convention (agentskills.io),
@@ -658,7 +659,7 @@ export const SettingsSchema = lazySchema(() =>
         .string()
         .optional()
         .describe(
-          'Preferred language for Claude responses and voice dictation (e.g., "japanese", "spanish")',
+          'Preferred language for responses and voice dictation (e.g., "japanese", "spanish")',
         ),
       skipWebFetchPreflight: z
         .boolean()
@@ -950,7 +951,7 @@ export const SettingsSchema = lazySchema(() =>
               .boolean()
               .optional()
               .describe(
-                'Start Claude in assistant mode (custom system prompt, brief view, scheduled check-in skills)',
+                `Start ${PRODUCT_NAME} in assistant mode (custom system prompt, brief view, scheduled check-in skills)`,
               ),
             assistantName: z
               .string()
@@ -1014,7 +1015,7 @@ export const SettingsSchema = lazySchema(() =>
         .boolean()
         .optional()
         .describe(
-          'Enable auto-memory for this project. When false, Claude will not read from or write to the auto-memory directory.',
+          `Enable auto-memory for this project. When false, ${PRODUCT_NAME} will not read from or write to the auto-memory directory.`,
         ),
       autoMemoryDirectory: z
         .string()

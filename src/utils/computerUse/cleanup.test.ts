@@ -57,15 +57,20 @@ test('a stale finalizer leaves the replacement turn’s overlay and lock alone',
     ])).toEqual([true, false])
     expect(await tryAcquireComputerUseLock(replacement)).toEqual({ kind: 'acquired', fresh: true })
 
+    const notifications: string[] = []
+    const ctx = makeCtx()
+    ctx.sendOSNotification = ({ message }) => { notifications.push(message) }
     let hides = 0
     const overlayHide = async () => { hides++ }
     const hideCursorBadge = () => {}
-    await cleanupComputerUseAfterTurn(makeCtx(), { overlayHide, hideCursorBadge, ownedTurn: first })
+    await cleanupComputerUseAfterTurn(ctx, { overlayHide, hideCursorBadge, ownedTurn: first })
     expect(await releaseComputerUseLock(first)).toBe(false)
     expect(hides).toBe(0)
+    expect(notifications).toEqual([])
     expect(await checkComputerUseLock()).toEqual({ kind: 'held_by_self' })
-    await cleanupComputerUseAfterTurn(makeCtx(), { overlayHide, hideCursorBadge, ownedTurn: replacement })
+    await cleanupComputerUseAfterTurn(ctx, { overlayHide, hideCursorBadge, ownedTurn: replacement })
     expect(hides).toBe(1)
+    expect(notifications).toEqual(['EchoFlow AgentMates is done using your computer'])
     expect(await checkComputerUseLock()).toEqual({ kind: 'free' })
   } finally {
     await releaseComputerUseLock()

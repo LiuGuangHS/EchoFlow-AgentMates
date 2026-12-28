@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -149,7 +150,7 @@ export function OpenAILoginFlow({
       setStatus({ state: 'success', warning })
       void sendNotification(
         {
-          message: 'EchoFlow AgentMates OpenAI login successful',
+          message: `${PRODUCT_NAME} OpenAI login successful`,
           notificationType: 'auth_success',
         },
         terminal,
@@ -219,7 +220,7 @@ export function OpenAILoginFlow({
       <Box flexDirection="column" gap={1}>
         <Text bold>
           {startingMessage ??
-            'Claude Code can also run through your ChatGPT subscription via OpenAI auth.'}
+            `${PRODUCT_NAME} can also run through your ChatGPT subscription via OpenAI auth.`}
         </Text>
 
         {status.state === 'waiting_for_login' && !showPastePrompt && (

@@ -15,6 +15,7 @@
  * Uses the same suspend-Ink pattern as the external editor (promptEditor.ts).
  */
 
+import { PRODUCT_NAME } from './productIdentity.generated.js'
 import { spawn, spawnSync } from 'child_process'
 import { getSessionId } from '../bootstrap/state.js'
 import instances from '../ink/instances.js'
@@ -118,7 +119,7 @@ class TerminalPanel {
       'bind-key', '-n', 'M-j', 'detach-client', ';',
       'set-option', '-g', 'status-style', 'bg=default', ';',
       'set-option', '-g', 'status-left', '', ';',
-      'set-option', '-g', 'status-right', ' Alt+J to return to Claude ', ';',
+      'set-option', '-g', 'status-right', ` Alt+J to return to ${PRODUCT_NAME} `, ';',
       'set-option', '-g', 'status-right-style', 'fg=brightblack',
     ])
 

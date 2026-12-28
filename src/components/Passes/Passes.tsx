@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import * as React from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import type { CommandResultDisplay } from '../../commands.js';
@@ -135,14 +136,14 @@ export function Passes({
       // Grayed out redeemed ticket with slashes
       return <Box key={pass.passNumber} flexDirection="column" marginRight={1}>
           <Text dimColor>{'┌─────────╱'}</Text>
-          <Text dimColor>{` ) CC ${TEARDROP_ASTERISK} ┊╱`}</Text>
+          <Text dimColor>{` ) ◇  ${TEARDROP_ASTERISK} ┊╱`}</Text>
           <Text dimColor>{'└───────╱'}</Text>
         </Box>;
     }
     return <Box key={pass.passNumber} flexDirection="column" marginRight={1}>
         <Text>{'┌──────────┐'}</Text>
         <Text>
-          {' ) CC '}
+          {' ) ◇  '}
           <Text color="claude">{TEARDROP_ASTERISK}</Text>
           {' ┊ ( '}
         </Text>
@@ -163,7 +164,8 @@ export function Passes({
 
         <Box flexDirection="column" marginLeft={2}>
           <Text dimColor>
-            {referrerReward ? `Share a free week of AgentMates with friends. If they love it and subscribe, you'll get ${formatCreditAmount(referrerReward)} of extra usage to keep building. ` : 'Share a free week of AgentMates with friends. '}
+            Share a free week of {PRODUCT_NAME} with friends.{' '}
+            {referrerReward && `If they love it and subscribe, you'll get ${formatCreditAmount(referrerReward)} of extra usage to keep building. `}
             <Link url={referrerReward ? 'https://support.claude.com/en/articles/13456702-claude-code-guest-passes' : 'https://support.claude.com/en/articles/12875061-claude-code-guest-passes'}>
               Terms apply.
             </Link>

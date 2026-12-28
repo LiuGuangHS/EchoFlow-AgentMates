@@ -15,6 +15,7 @@
  * GrowthBook gate `tengu_malort_pedway` (see gates.ts).
  */
 
+import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { bindSessionContext, type ComputerUseSessionContext, type CuCallToolResult, type ScreenshotDims } from '../../vendor/computer-use-mcp/index.js';
 import { getSessionId } from '../../bootstrap/state.js';
@@ -68,7 +69,7 @@ export function createComputerUseEscapeHandler(controller: AbortController): () 
 }
 
 function formatLockHeld(holder: string): string {
-  return `Computer use is in use by another Claude session (${holder.slice(0, 8)}…). Wait for that session to finish or run /exit there.`;
+  return `Another ${PRODUCT_NAME} session is using your computer (${holder.slice(0, 8)}…). Wait for that session to finish or run /exit there.`;
 }
 
 export function buildSessionContext(): ComputerUseSessionContext {
@@ -222,7 +223,7 @@ export function buildSessionContext(): ComputerUseSessionContext {
           createComputerUseEscapeHandler(tuc().abortController),
         );
         tuc().sendOSNotification?.({
-          message: escRegistered ? 'Claude is using your computer · press Esc to stop' : 'Claude is using your computer · press Ctrl+C to stop',
+          message: `${PRODUCT_NAME} is using your computer · press ${escRegistered ? 'Esc' : 'Ctrl+C'} to stop`,
           notificationType: 'computer_use_enter'
         });
       }

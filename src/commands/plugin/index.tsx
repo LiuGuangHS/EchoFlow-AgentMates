@@ -1,9 +1,10 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import type { Command } from '../../commands.js';
 const plugin = {
   type: 'local-jsx',
   name: 'plugin',
   aliases: ['plugins', 'marketplace'],
-  description: 'Manage Claude Code plugins',
+  description: `Manage ${PRODUCT_NAME} plugins`,
   immediate: true,
   load: () => import('./plugin.js')
 } satisfies Command;

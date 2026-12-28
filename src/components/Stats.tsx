@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import { feature } from 'bun:bundle';
 import { plot as asciichart } from 'asciichart';
@@ -94,7 +95,7 @@ export function Stats(t0) {
   const allTimePromise = t1;
   let t2;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Box marginTop={1}><Spinner /><Text> Loading your AgentMates stats…</Text></Box>;
+    t2 = <Box marginTop={1}><Spinner /><Text> Loading your {PRODUCT_NAME} stats…</Text></Box>;
     $[1] = t2;
   } else {
     t2 = $[1];
@@ -242,7 +243,7 @@ function StatsContent(t0) {
   if (allTimeResult.type === "empty") {
     let t7;
     if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
-      t7 = <Box marginTop={1}><Text color="warning">No stats available yet. Start using AgentMates!</Text></Box>;
+      t7 = <Box marginTop={1}><Text color="warning">No stats available yet. Start using {PRODUCT_NAME}!</Text></Box>;
       $[15] = t7;
     } else {
       t7 = $[15];

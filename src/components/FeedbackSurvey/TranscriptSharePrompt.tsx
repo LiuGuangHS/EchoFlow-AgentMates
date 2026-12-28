@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import React from 'react';
 import { BLACK_CIRCLE } from '../../constants/figures.js';
@@ -50,7 +51,7 @@ export function TranscriptSharePrompt(t0) {
   useDebouncedDigitInput(t2);
   let t3;
   if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = <Box><Text color="ansi:cyan">{BLACK_CIRCLE} </Text><Text bold={true}>Can Anthropic look at your session transcript to help us improve AgentMates?</Text></Box>;
+    t3 = <Box><Text color="ansi:cyan">{BLACK_CIRCLE} </Text><Text bold={true}>Can Anthropic look at your session transcript to help us improve {PRODUCT_NAME}?</Text></Box>;
     $[6] = t3;
   } else {
     t3 = $[6];

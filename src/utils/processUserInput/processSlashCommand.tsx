@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import { getAgentProfile, isAgentProfileCommandSupported } from '../agentProfile.js'
 import { feature } from 'bun:bundle';
 import type { ContentBlockParam, TextBlockParam } from '@anthropic-ai/sdk/resources';
@@ -569,7 +570,7 @@ async function getMessagesForSlashCommand(commandName: string, args: string, set
           precedingInputBlocks
         })
       }), createUserMessage({
-        content: `This skill can only be invoked by Claude, not directly by users. Ask Claude to use the "${commandName}" skill for you.`
+        content: `Ask ${PRODUCT_NAME} to use the "${commandName}" skill for you.`
       })],
       shouldQuery: false,
       command

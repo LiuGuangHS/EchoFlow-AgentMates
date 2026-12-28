@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import * as React from 'react';
 import { useCallback } from 'react';
@@ -68,7 +69,7 @@ export function RemoveWorkspaceDirectory(t0) {
   }
   let t4;
   if ($[10] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = <Text>AgentMates will no longer have access to files in this directory.</Text>;
+    t4 = <Text>{PRODUCT_NAME} will no longer have access to files in this directory.</Text>;
     $[10] = t4;
   } else {
     t4 = $[10];

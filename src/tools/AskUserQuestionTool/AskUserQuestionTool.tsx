@@ -82,7 +82,7 @@ export type QuestionOption = z.infer<ReturnType<typeof questionOptionSchema>>;
 export type Output = z.infer<OutputSchema>;
 function AskUserQuestionResultMessage({ answers, selectionSource }: Pick<Output, 'answers' | 'selectionSource'>) {
   return <Box flexDirection="column" marginTop={1}>
-    <Box flexDirection="row"><Text color={getModeColor('default')}>{BLACK_CIRCLE} </Text><Text>{selectionSource === 'automatic' ? 'Answers selected automatically after the timeout:' : "User answered Claude's questions:"}</Text></Box>
+    <Box flexDirection="row"><Text color={getModeColor('default')}>{BLACK_CIRCLE} </Text><Text>{selectionSource === 'automatic' ? 'Answers selected automatically after the timeout:' : "User answered the questions:"}</Text></Box>
     <MessageResponse><Box flexDirection="column">{Object.entries(answers).map(_temp)}</Box></MessageResponse>
   </Box>;
 }

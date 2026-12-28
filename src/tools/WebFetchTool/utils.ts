@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import axios, { type AxiosResponse } from 'axios'
 import { LRUCache } from 'lru-cache'
 import {
@@ -21,7 +22,7 @@ import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 // Custom error classes for domain blocking
 class DomainBlockedError extends Error {
   constructor(domain: string) {
-    super(`Claude Code is unable to fetch from ${domain}`)
+    super(`${PRODUCT_NAME} is unable to fetch from ${domain}`)
     this.name = 'DomainBlockedError'
   }
 }

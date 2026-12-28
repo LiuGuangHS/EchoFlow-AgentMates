@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import figures from 'figures';
 import { homedir } from 'os';
 import * as React from 'react';
@@ -39,7 +40,7 @@ export function createWhatsNewFeed(releaseNotes: string[]): FeedConfig {
       text: note
     };
   });
-  const emptyMessage = "external" === 'ant' ? 'Unable to fetch latest runtime commits' : 'Check the AgentMates changelog for updates';
+  const emptyMessage = "external" === 'ant' ? 'Unable to fetch latest runtime commits' : `Check the ${PRODUCT_NAME} changelog for updates`;
   return {
     title: "external" === 'ant' ? "What's new [ANT-ONLY: Latest CC commits]" : "What's new",
     lines,
@@ -73,7 +74,7 @@ export function createProjectOnboardingFeed(steps: Step[]): FeedConfig {
 }
 export function createGuestPassesFeed(): FeedConfig {
   const reward = getCachedReferrerReward();
-  const subtitle = reward ? `Share AgentMates and earn ${formatCreditAmount(reward)} of extra usage` : 'Share AgentMates with friends';
+  const subtitle = reward ? `Share ${PRODUCT_NAME} and earn ${formatCreditAmount(reward)} of extra usage` : `Share ${PRODUCT_NAME} with friends`;
   return {
     title: '3 guest passes',
     lines: [],

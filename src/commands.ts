@@ -1,4 +1,5 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
+import { PRODUCT_NAME } from './utils/productIdentity.generated.js'
 import addDir from './commands/add-dir/index.js'
 import autofixPr from './commands/autofix-pr/index.js'
 import backfillSessions from './commands/backfill-sessions/index.js'
@@ -190,7 +191,7 @@ import stats from './commands/stats/index.js'
 const usageReport: Command = {
   type: 'prompt',
   name: 'insights',
-  description: 'Generate a report analyzing your AgentMates sessions',
+  description: `Generate a report analyzing your ${PRODUCT_NAME} sessions`,
   contentLength: 0,
   progressMessage: 'analyzing your sessions',
   source: 'builtin',

@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import figures from 'figures'
 import React, { useCallback, useMemo, useState } from 'react'
 import type { LocalJSXCommandContext } from '../../commands.js'
@@ -166,7 +167,7 @@ function WorkflowsDialog({
         <Text bold>Dynamic workflows</Text>
         {runs.length === 0 ? (
           <Text dimColor>
-            No workflow runs in this session. Ask Claude to &quot;use a
+            No workflow runs in this session. Ask {PRODUCT_NAME} to &quot;use a
             workflow&quot;, or run a saved one with /&lt;name&gt;.
           </Text>
         ) : (

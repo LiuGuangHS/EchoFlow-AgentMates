@@ -1,9 +1,10 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import type { Command } from '../../commands.js'
 
 const memory: Command = {
   type: 'local-jsx',
   name: 'memory',
-  description: 'Edit Claude memory files',
+  description: `Edit ${PRODUCT_NAME} memory files`,
   load: () => import('./memory.js'),
 }
 
