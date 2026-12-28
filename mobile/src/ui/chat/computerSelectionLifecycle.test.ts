@@ -49,8 +49,9 @@ function runChat(scenario: string, platform = 'ios') {
     mock.module('expo-network', () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: handler => { network = handler; return () => { network = null } } }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({ useApp: () => ({ drafts, startPhone() { phoneStarts++ } }), useConnection: () => ({ client, host, credential: 'fixture' }) }))
-    const RealTransport = require(${JSON.stringify(import.meta.resolve('../../core/sessionTransport'))}).SessionTransport
+    const { SessionTransport: RealTransport, equivalentChatItem } = require(${JSON.stringify(import.meta.resolve('../../core/sessionTransport'))})
     mock.module(${JSON.stringify(import.meta.resolve('../../core/sessionTransport'))}, () => ({
+      equivalentChatItem,
       SessionTransport: class {
         constructor(options) {
           if (createTransport) return channel = createTransport(options)
@@ -510,6 +511,50 @@ test.each(['uncertain', 'rejected', 'confirmed', 'late', 'edited', 'cleared', 'e
     assert.deepEqual(composer().attachments, kept ? [attachment] : [])
     assert.deepEqual(composer().references, kept ? [reference] : [])
     assert.equal(composer().team, kept)
+    assert.equal(sends.length, 1)
+  `)
+})
+
+test.each(['missing', 'saved', 'other', 'corrected', 'confirmed'])('client replacement after first send keeps only the unconfirmed draft (%s)', outcome => {
+  runChat(firstTask + `
+    const outcome = ${JSON.stringify(outcome)}
+    host.url = 'http://127.0.0.1:3457'
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    channel.send = message => {
+      native.send(message)
+      channel.state = chat.appendPendingUserMessage(channel.state, message.content, message.attachments, message.sessionReferences)
+      channel.options.onState(channel.state)
+      return true
+    }
+    await flushEffects()
+    assert.equal(sends.length, 1)
+    assert.equal(composer().draft, '')
+    const old = channel
+    const submitted = old.state.items[0]
+    const saved = { ...submitted, id: 'saved:first', pending: false, awaitingReplay: false, delivery: undefined }
+    if (outcome === 'confirmed') old.receive({
+      type: 'user_message_replay', content: task.content, sessionReferences: [{ sessionId: reference.id }],
+    })
+    host.url = 'http://127.0.0.1:3458'
+    client = { ...client }
+    await enterChat()
+    assert.notEqual(old, channel)
+    channel.options.onState(channel.state)
+    if (outcome === 'corrected') composer().onDraft('corrected')
+    if (outcome === 'saved' || outcome === 'corrected') channel.options.onState({ ...channel.state, items: [saved] })
+    if (outcome === 'other') channel.options.onState({ ...channel.state, items: [{ ...saved, sessionReferences: [] }] })
+    old.options.onState({ ...old.state, items: [saved] })
+    await flushEffects()
+    const expected = outcome === 'saved' || outcome === 'confirmed' ? '' : outcome === 'corrected' ? 'corrected' : task.displayText
+    assert.equal(composer().draft, expected)
+    assert.deepEqual(composer().attachments, expected ? [attachment] : [])
+    assert.deepEqual(composer().references, expected ? [reference] : [])
+    assert.equal(composer().team, Boolean(expected))
+    leaveChat()
+    await enterChat()
+    assert.equal(composer().draft, expected)
     assert.equal(sends.length, 1)
   `)
 })

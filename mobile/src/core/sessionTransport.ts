@@ -1697,6 +1697,8 @@ function retire(socket: SocketLike) {
     /* Already closed. */
   }
 }
+export { equivalent as equivalentChatItem }
+
 function equivalent(a: ChatItem, b: ChatItem) {
   return (
     a.type === b.type &&

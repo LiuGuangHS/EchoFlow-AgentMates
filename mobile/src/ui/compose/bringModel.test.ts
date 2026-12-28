@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import type { ComposerCandidate, ComposerReference } from '../../core/composerReferences'
+import { parseSlashCommand } from '../../../../src/utils/slashCommandParsing'
+import { attachmentFromBase64, buildComposerMessage } from '../../core/chatComposer'
+import { serializeComposer, type ComposerCandidate, type ComposerReference } from '../../core/composerReferences'
 import type { RecentItem } from '../../core/recentSkills'
 import { normalizeConnectors, type Connector } from '../../core/connectors'
 import {
@@ -310,6 +312,31 @@ describe('selection and 完成', () => {
     const agent = agentBringItems([{ agentType: 'reviewer' }])[0]!
     const flow = workflowBringItems([{ name: 'ship' }])[0]!
     expect(applyBringSelection({ draft: '', initial: [], selected: [agent, flow] }).draft).toBe('/agent reviewer /ship ')
+  })
+
+  test('a workflow picked after typing reaches the slash parser with the draft as arguments and the file attached', () => {
+    const draft = '检查代码\n  保留说明  '
+    const file = attachmentFromBase64({ name: 'notes.txt', base64: 'aGk=', mimeType: 'text/plain' })
+    const flow = workflowBringItems([{ name: 'audit' }])[0]!
+    const next = applyBringSelection({ draft, initial: [], selected: toggleBringItem([], flow) })
+    const message = buildComposerMessage(serializeComposer(next.draft, next.references), [file], false)
+    expect(parseSlashCommand(message.content)).toEqual({ commandName: 'audit', args: draft.trim(), isMcp: false })
+    expect(next.draft).toBe('/audit ' + draft)
+    expect(message.attachments).toMatchObject([{ name: 'notes.txt', data: 'aGk=' }])
+  })
+
+  test('an Agent selected after typing receives the existing draft after its name', () => {
+    const selected = agentBringItems([{ agentType: 'reviewer' }])
+    const next = applyBringSelection({ draft: '检查代码', initial: [], selected })
+    expect(parseSlashCommand(next.draft)).toEqual({ commandName: 'agent', args: 'reviewer 检查代码', isMcp: false })
+  })
+
+  test('a workflow does not take over an existing slash command', () => {
+    const draft = '  /agent reviewer 检查代码'
+    const selected = workflowBringItems([{ name: 'audit' }])
+    const next = applyBringSelection({ draft, initial: [], selected })
+    expect(next.draft.startsWith(draft)).toBe(true)
+    expect(parseSlashCommand(next.draft)?.commandName).toBe('agent')
   })
 
   test('appending adds one space only when the draft does not already end in whitespace', () => {

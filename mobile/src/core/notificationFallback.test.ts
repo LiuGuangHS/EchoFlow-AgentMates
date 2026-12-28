@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { phoneId } from './localRuntime'
 import { NotificationFallback } from './notificationFallback'
 import type { NotificationEvent } from './notifications'
 import { migratePreferences } from '../state/preferences'
@@ -23,6 +24,44 @@ function delivery() {
     schedule: async (event: NotificationEvent) => { scheduled.push(event) },
   }
 }
+
+test('the phone has no push registration and schedules each local transition once', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const pending = waiting('request-1', phoneId)
+  const running = { hostId: phoneId, activity: [{ id: 'session', activityState: 'running' as const }] }
+  const completed = {
+    hostId: phoneId,
+    activity: [{ id: 'session', activityState: 'idle' as const, terminalOutcome: 'completed' as const, completedAt: 100 }],
+  }
+  const failed = { hostId: phoneId, activity: [{ id: 'session', activityState: 'failed' as const }] }
+  for (const snapshot of [pending, running, completed, running, failed]) {
+    await fallback.observe(snapshot, undefined, preferences, native)
+    await fallback.observe(snapshot, undefined, preferences, native)
+  }
+  expect(native.scheduled.map(event => event.key)).toEqual([
+    'session:decision:request-1', 'session:completed:100', 'session:error',
+  ])
+  expect(native.permissionReads).toBe(3)
+})
+
+test('switching to a paired computer cancels a pending phone alert and isolates identical request IDs', async () => {
+  const fallback = new NotificationFallback()
+  const local = delivery()
+  const paired = delivery()
+  const permission = deferred<boolean>()
+  const phone = waiting('request-1', phoneId)
+  const pending = fallback.observe(phone, undefined, preferences, { ...local, permitted: () => permission.promise })
+  await fallback.observe(waiting(), 'registered', preferences, paired)
+  permission.resolve(true)
+  await pending
+  expect(local.scheduled).toEqual([])
+  await fallback.observe(phone, undefined, preferences, local)
+  await fallback.observe(waiting(), 'notConfigured', preferences, paired)
+  await fallback.observe(phone, undefined, preferences, local)
+  expect(local.scheduled.map(event => event.requestId)).toEqual(['request-1'])
+  expect(paired.scheduled).toEqual([])
+})
 
 test('relaunch does not schedule local fallback before server configuration is known', async () => {
   for (const status of [undefined, 'loading', 'error', 'permissionRequired', 'unsupported']) {

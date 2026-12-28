@@ -95,7 +95,7 @@ for (const locale of ['zh', 'en']) {
     assert.ok(html.includes('导入文件') && html.includes('导入到这里'))
     const handoff = await guide(locale, 'cases/phone-handoff')
     for (const page of [html, handoff]) {
-      const content = page.replace(/<[^>]+>/g, '')
+      const content = page.match(/(?<=>)[^<]+/g).join('')
       assert.ok(content.includes('GitHub Releases') && content.includes('GitHub Actions'))
     }
     const text = html.replace(/<[^>]+>/g, '')

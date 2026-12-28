@@ -22,7 +22,7 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true })
 })
 
-function createPendingService(send?: (line: string) => void) {
+function createPendingService(send?: (line: string) => number | void) {
   const service = new ConversationService()
   const request = { toolName: 'Read', input: { file_path: '/fixture' } }
   const session = {
@@ -143,11 +143,15 @@ test('an explicitly dropped queued decision stays ahead of subsequent frames on 
   expect(service.respondToPermission('session-1', 'req-1', false)).toBe(true)
   session.pendingOutbound.push('next')
   const queued = session.pendingOutbound.slice()
+  let attached = 0
+  Object.assign(session, { resolveSdkAttached: () => { attached++ } })
   const first: string[] = []
   expect(service.attachSdkConnection('session-1', { send(line) {
     first.push(line)
     return 0
   } })).toBe(false)
+  expect(attached).toBe(0)
+  expect(session.sdkSocket).toBeNull()
   expect(first).toEqual([queued[0]!])
   expect(session.pendingOutbound).toEqual(queued)
   const received: string[] = []
@@ -155,6 +159,7 @@ test('an explicitly dropped queued decision stays ahead of subsequent frames on 
     received.push(line)
     return -1
   } })).toBe(true)
+  expect(attached).toBe(1)
   expect(received).toEqual(queued)
   expect(session.pendingOutbound).toEqual([])
   expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)

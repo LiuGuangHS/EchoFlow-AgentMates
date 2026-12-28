@@ -3177,8 +3177,7 @@ async function handlePermissionResponse(
 ) {
   const { sessionId } = ws.data
   if (typeof message.requestId === 'string' && /^runtime:[a-f0-9-]{36}:/.test(message.requestId)) {
-    void migrationMaintenance.track(respondRuntimePermission(ws, message))
-    return
+    return respondRuntimePermission(ws, message)
   }
   const toolName = conversationService.getPendingPermissionToolName(sessionId, message.requestId)
   if (!toolName) return

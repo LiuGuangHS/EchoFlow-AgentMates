@@ -5648,7 +5648,7 @@ describe('WebSocket handler session isolation', () => {
     ws.sent.length = 0
     handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
     expect(ws.sent.map(payload => JSON.parse(payload))).toContainEqual(expect.objectContaining({
-      type: 'permission_request', requestId: 'perm-plan-3', autoAnswerDeadline: null,
+      type: 'permission_request', requestId: 'perm-plan-3', autoAnswerDeadline: null, submitting: true,
     }))
     expect(ws.sent.map(payload => JSON.parse(payload))).toContainEqual(expect.objectContaining({
       type: 'permission_requests_snapshot', toolRequestIds: ['perm-plan-3'], computerUseRequestIds: [],
@@ -5729,6 +5729,43 @@ describe('WebSocket handler session isolation', () => {
     expect(respond).toHaveBeenCalledTimes(1)
     expect(interrupt).toHaveBeenCalledTimes(failure === 'stop' ? 1 : 0)
     expect(start).not.toHaveBeenCalled()
+  })
+
+  it('releases a dropped plan response for a fresh decision from another client', async () => {
+    const sessionId = crypto.randomUUID()
+    const requestId = 'dropped-plan'
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('ExitPlanMode')
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([{
+      requestId, toolName: 'ExitPlanMode', input: {},
+    }])
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: '/tmp/plan-session.jsonl', projectDir: '/tmp', workDir: '/tmp',
+      transcriptMessageCount: 0, customTitle: null,
+      runtimeProviderId: null, runtimeModelId: 'claude-sonnet-5',
+    })
+    const respond = spyOn(conversationService, 'respondToPermission').mockReturnValueOnce(false).mockReturnValue(true)
+    handleWebSocket.open(first)
+    handleWebSocket.message(first, JSON.stringify({
+      type: 'permission_response', requestId, allowed: true,
+      runtimeOverride: { providerId: null, modelId: 'claude-sonnet-5' },
+    }))
+    handleWebSocket.open(second)
+    const deny = JSON.stringify({ type: 'permission_response', requestId, allowed: false })
+    handleWebSocket.message(second, deny)
+    expect(respond).not.toHaveBeenCalled()
+    await flushMicrotasks(30)
+    for (const ws of [first, second]) {
+      expect(ws.sent.map(raw => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+        type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', requestId, approvalOutcome: 'rejected',
+      }))
+    }
+    handleWebSocket.message(second, JSON.stringify({ type: 'sync_state' }))
+    const replay = second.sent.map(raw => JSON.parse(raw)).filter(frame => frame.type === 'permission_request')
+    expect(replay.map(frame => frame.submitting)).toEqual([true, undefined])
+    handleWebSocket.message(second, deny)
+    expect(respond.mock.calls.map(call => call[2])).toEqual([true, false])
   })
 
   it('releases every submitting client after a definite plan approval rejection', async () => {
@@ -6977,6 +7014,7 @@ describe('resumable streams over the real session handler', () => {
           expect(frames(desktop).some(frame => frame.type === 'permission_resolved')).toBe(false)
           expect(frames(desktop).at(-1)).toMatchObject({
             type: 'error', permissionType: 'tool', approvalOutcome: 'rejected',
+            code: 'PERMISSION_RESPONSE_DROPPED', requestId,
             ...(question && { attachmentAttemptId: 'desktop-image' }),
           })
         }
@@ -7022,6 +7060,10 @@ describe('resumable streams over the real session handler', () => {
       }
       if (uncertain) {
         expect(phone.state.permissions).toMatchObject([{ requestId, submitting: true }])
+        // A stale client can still try to answer without checking the flag.
+        const respond = spyOn(conversationService, 'respondToPermission')
+        handleWebSocket.message(desktop, JSON.stringify(answer))
+        expect(respond).not.toHaveBeenCalled()
         if (question) expect(phone.send({ type: 'ask_user_question_activity', requestId })).toBe(false)
       } else {
         expect(phone.state.permissions).toEqual([])
