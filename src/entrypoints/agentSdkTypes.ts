@@ -13,6 +13,7 @@ import type {
   CallToolResult,
   ToolAnnotations,
 } from '@modelcontextprotocol/sdk/types.js'
+import type { CronTask } from '../utils/cron.js'
 
 // Control protocol types for SDK builders (bridge subpath consumers)
 /** @alpha */
@@ -235,13 +236,7 @@ export async function forkSession(
  * A scheduled task from `<dir>/.claude/scheduled_tasks.json`.
  * @internal
  */
-export type CronTask = {
-  id: string
-  cron: string
-  prompt: string
-  createdAt: number
-  recurring?: boolean
-}
+export type { CronTask }
 
 /**
  * Cron scheduler tuning knobs (jitter + expiry). Sourced at runtime from the
@@ -315,9 +310,7 @@ export function watchScheduledTasks(_opts: {
  * with the user (via AskUserQuestion) before executing.
  * @internal
  */
-export function buildMissedTaskNotification(_missed: CronTask[]): string {
-  throw new Error('not implemented')
-}
+export { buildMissedTaskNotification } from '../utils/cron.js'
 
 /**
  * A user message typed on claude.ai, extracted from the bridge WS.

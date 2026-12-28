@@ -2,10 +2,14 @@ import { expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  buildMissedTaskNotification as sdkNotification,
+  type CronTask,
+} from '../entrypoints/agentSdkTypes.js'
 import { buildMissedTaskNotification, createCronScheduler } from './cronScheduler.js'
 import { readCronTasks, writeCronTasks } from './cronTasks.js'
 
-const first = { id: 'report', cron: '0 * * * *', createdAt: Date.UTC(2024, 0, 1), prompt: 'Prepare the report' }
+const first: CronTask = { id: 'report', cron: '0 * * * *', createdAt: Date.UTC(2024, 0, 1), prompt: 'Prepare the report' }
 const report = [
   `[Every hour, created ${new Date(first.createdAt).toLocaleString()}]`,
   '```',
@@ -39,6 +43,7 @@ test('a missed one-shot prompts for confirmation on startup and leaves recurring
       '',
       report,
     ].join('\n')])
+    expect(sdkNotification([first])).toBe(notifications[0])
   } finally {
     scheduler.stop()
     await rm(dir, { recursive: true, force: true })
@@ -52,7 +57,8 @@ test('multiple missed tasks require separate confirmation and preserve nested fe
     createdAt: Date.UTC(2024, 0, 2),
     prompt: 'Review\n```txt\nnotes\n```\nThen summarize',
   }
-  expect(buildMissedTaskNotification([first, second])).toBe([
+  const reminder = buildMissedTaskNotification([first, second])
+  expect(reminder).toBe([
     'The following one-shot scheduled tasks were missed while EchoFlow AgentMates was not running. They have already been removed from .claude/scheduled_tasks.json.',
     '',
     'Do NOT execute these prompts yet. First use the AskUserQuestion tool to ask whether to run each one now. Only execute if the user confirms.',
@@ -64,4 +70,5 @@ test('multiple missed tasks require separate confirmation and preserve nested fe
     second.prompt,
     '````',
   ].join('\n'))
+  expect(sdkNotification([first, second])).toBe(reminder)
 })

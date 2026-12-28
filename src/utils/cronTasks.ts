@@ -20,7 +20,7 @@ import {
   removeSessionCronTasks,
   setScheduledTasksEnabled,
 } from '../bootstrap/state.js'
-import { computeNextCronRun, parseCronExpression } from './cron.js'
+import { computeNextCronRun, type CronTask as BaseCronTask, parseCronExpression } from './cron.js'
 import { logForDebugging } from './debug.js'
 import { isFsInaccessible } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
@@ -28,14 +28,7 @@ import { safeParseJSON } from './json.js'
 import { logError } from './log.js'
 import { jsonStringify } from './slowOperations.js'
 
-export type CronTask = {
-  id: string
-  /** 5-field cron string (local time) — validated on write, re-validated on read. */
-  cron: string
-  /** Prompt to enqueue when the task fires. */
-  prompt: string
-  /** Epoch ms when the task was created. Anchor for missed-task detection. */
-  createdAt: number
+export type CronTask = BaseCronTask & {
   /**
    * Epoch ms of the most recent fire. Written back by the scheduler after
    * each recurring fire so next-fire computation survives process restarts.
@@ -46,8 +39,6 @@ export type CronTask = {
    * Never set for one-shots (they're deleted on fire).
    */
   lastFiredAt?: number
-  /** When true, the task reschedules after firing instead of being deleted. */
-  recurring?: boolean
   /**
    * When true, the task is exempt from recurringMaxAgeMs auto-expiry.
    * System escape hatch for assistant mode's built-in tasks (catch-up/

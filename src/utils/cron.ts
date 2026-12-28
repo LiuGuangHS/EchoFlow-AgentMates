@@ -8,7 +8,22 @@
 // local timezone — "0 9 * * *" means 9am wherever the CLI is running.
 
 import type { CronFields } from '../shared/cron.js'
+import { PRODUCT_NAME } from './productIdentity.generated.js'
+
 export { parseCronExpression, type CronFields } from '../shared/cron.js'
+
+/** Task data shared by the scheduler and the SDK. */
+export type CronTask = {
+  id: string
+  /** 5-field cron string (local time) — validated on write, re-validated on read. */
+  cron: string
+  /** Prompt to enqueue when the task fires. */
+  prompt: string
+  /** Epoch ms when the task was created. Anchor for missed-task detection. */
+  createdAt: number
+  /** When true, the task reschedules after firing instead of being deleted. */
+  recurring?: boolean
+}
 
 /**
  * Compute the next Date strictly after `from` that matches the cron fields,
@@ -215,4 +230,33 @@ export function cronToHuman(cron: string, opts?: { utc?: boolean }): string {
   }
 
   return cron
+}
+
+/**
+ * Ask for confirmation before running missed tasks. Keep prompts verbatim
+ * inside fences, separate from the instructions to confirm each task.
+ */
+export function buildMissedTaskNotification(missed: CronTask[]): string {
+  const plural = missed.length > 1
+  const header =
+    `The following one-shot scheduled task${plural ? 's were' : ' was'} missed while ${PRODUCT_NAME} was not running. ` +
+    `${plural ? 'They have' : 'It has'} already been removed from .claude/scheduled_tasks.json.\n\n` +
+    `Do NOT execute ${plural ? 'these prompts' : 'this prompt'} yet. ` +
+    `First use the AskUserQuestion tool to ask whether to run ${plural ? 'each one' : 'it'} now. ` +
+    `Only execute if the user confirms.`
+
+  const blocks = missed.map(t => {
+    const meta = `[${cronToHuman(t.cron)}, created ${new Date(t.createdAt).toLocaleString()}]`
+    // Use a fence one longer than any backtick run in the prompt so a
+    // prompt containing ``` cannot close the fence early and un-wrap the
+    // trailing text (CommonMark fence-matching rule).
+    let longestRun = 0
+    for (const [run] of t.prompt.matchAll(/`+/g)) {
+      longestRun = Math.max(longestRun, run.length)
+    }
+    const fence = '`'.repeat(Math.max(3, longestRun + 1))
+    return `${meta}\n${fence}\n${t.prompt}\n${fence}`
+  })
+
+  return `${header}\n\n${blocks.join('\n\n')}`
 }
