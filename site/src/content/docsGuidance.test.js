@@ -71,8 +71,7 @@ for (const locale of ['zh', 'en']) {
 
   test(`${locale} model setup identifies the OpenRouter preset and compaction override`, async () => {
     const models = await guide(locale, 'start/models')
-    const examples = Array.from(models.matchAll(/<code>([^<]+)<\/code>/g), match => match[1])
-    assert.ok(examples.includes('https://openrouter.ai/api'), 'OpenRouter preset base URL')
+    assert.match(models, /<code>https:\/\/openrouter\.ai\/api<\/code>/, 'OpenRouter preset base URL')
     assert.ok(models.includes('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'), 'threshold precedence')
   })
 
