@@ -319,11 +319,11 @@ test('user input reopens the inbox only after the shared admission commits to a 
   })
   await service.onStopped('target')
   await service.send('sender', 'target', 'Previously queued message', 'pending')
-  await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId: 'target' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId: 'target' })).toBe(false)
   expect(delivered).toHaveLength(0)
   expect((await service.status()).messages[0]?.error).toBeUndefined()
   ready = true
-  await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId: 'target' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId: 'target' })).toBe(false)
   expect(delivered.map(message => message.id)).toEqual(['pending'])
 })
 
@@ -447,10 +447,13 @@ test('only an explicit successful root result persists completion, and a stop fe
   expect((await service.listCompletionStates())[0]).toEqual({ id: 'main', state: 'running' })
   await output('main', { type: 'result', is_error: false, result: 'Done', uuid: 'root-result' })
   expect((await service.listCompletionStates())[0]).toEqual({ id: 'main', state: 'completed', completedAt: '2026-10-24T01:00:00.000Z' })
-  await handleSessionCollaborationEvent(service, { type: 'stopped', sessionId: 'stopped' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'stopped', sessionId: 'stopped' })).toBe(false)
   await output('stopped', { type: 'result', is_error: false, result: 'Partial', uuid: 'late-result' })
-  await output('failed', { type: 'result', is_error: true, uuid: 'failed-result' })
+  expect(await output('failed', { type: 'result', is_error: true, uuid: 'failed-result' })).toBe(true)
   expect((await service.listCompletionStates()).filter(row => row.completedAt)).toHaveLength(1)
+  expect((await service.listCompletionStates()).find(row => row.id === 'failed')).toEqual({ id: 'failed', state: 'failed' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'deleted', sessionId: 'failed' })).toBe(false)
+  expect((await service.listCompletionStates()).find(row => row.id === 'failed')).toEqual({ id: 'failed', state: 'stopped' })
 })
 
 test('host rejects unavailable source workspace explicitly instead of silently choosing another directory', async () => {

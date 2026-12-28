@@ -254,10 +254,13 @@ export async function handleSessionCollaborationEvent(service: SessionCollaborat
   // A renderer input arrives before the CLI is started. Only reopen its fence
   // here; the shared admission's committed event proves the SDK can accept the
   // pending collaboration inbox without racing process startup.
-  if (event.type === 'user-input') { await service.onUserInput(event.sessionId, { dispatch: false }); return false }
-  if (event.type === 'input-committed') { await service.onSessionState(event.sessionId, 'running'); return false }
-  if (event.type === 'stopped') { await service.onStopped(event.sessionId); return false }
-  if (event.type === 'deleted') { await service.onDeleted(event.sessionId); return false }
+  if (event.type !== 'output') {
+    if (event.type === 'user-input') await service.onUserInput(event.sessionId, { dispatch: false })
+    else if (event.type === 'input-committed') await service.onSessionState(event.sessionId, 'running')
+    else if (event.type === 'stopped') await service.onStopped(event.sessionId)
+    else if (event.type === 'deleted') await service.onDeleted(event.sessionId)
+    return false
+  }
   const message = event.message
   let collaborationStateChanged = false
   if (message.type === 'system' && message.subtype === 'session_message_receipt' && message.status === 'consumed') {

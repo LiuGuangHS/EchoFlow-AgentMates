@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -110,9 +110,63 @@ async function createSession(options: {
 
   const projectDir = join(configDir, 'projects', `-checkpoint-scan-${sessionId.slice(0, 8)}`)
   await mkdir(projectDir, { recursive: true })
-  await writeFile(join(projectDir, `${sessionId}.jsonl`), rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
-  return { sessionId, workDir, historyDir }
+  const transcriptPath = join(projectDir, `${sessionId}.jsonl`)
+  await writeFile(transcriptPath, rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+  return { sessionId, workDir, historyDir, transcriptPath }
 }
+
+test('a root API error finishes a legacy turn, but a child error and stop marker cannot finish the next prompt', async () => {
+  const { sessionId, workDir, transcriptPath } = await createSession({ turns: 0, files: 0, editedFileOfTurn: () => null })
+  const failed = crypto.randomUUID()
+  const error = { type: 'assistant', isApiErrorMessage: true, message: { role: 'assistant', content: 'API Error: 500' } }
+  const rows = [
+    { type: 'user', uuid: failed, message: { role: 'user', content: 'First prompt' } },
+    { ...error, parentUuid: failed },
+    { type: 'user', message: { role: 'user', content: 'Next prompt' } },
+    { ...error, parent_tool_use_id: 'earlier-agent' },
+    { type: 'user', message: { role: 'user', content: '[Request interrupted by user]' } },
+  ]
+  await appendFile(transcriptPath, rows.map(row => JSON.stringify({ sessionId, cwd: workDir, uuid: crypto.randomUUID(), ...row })).join('\n') + '\n')
+
+  const checkpoints = await listSessionTurnCheckpoints(sessionId)
+  expect(checkpoints.map(checkpoint => checkpoint.target)).toEqual([
+    { targetUserMessageId: failed, userMessageIndex: 0, userMessageCount: 2 },
+  ])
+})
+
+test('legacy rewind distinguishes a missing backup from a deleted file and restores exact binary bytes', async () => {
+  const { executeSessionRewind, getSessionTurnCheckpointDiff } = await import('./sessionRewindService.js')
+  const { sessionId, workDir, historyDir, transcriptPath } = await createSession({ turns: 1, files: 2, editedFileOfTurn: () => null })
+  const target = { userMessageIndex: 0 }
+  const binary = join(workDir, 'src/f0.ts')
+  const deleted = join(workDir, 'src/f1.ts')
+  const backup = join(historyDir, 'f0@v1')
+  const transcript = await readFile(transcriptPath)
+  const before = Buffer.from([0xff])
+  const after = Buffer.from([0xfe])
+  expect(before.toString('utf8')).toBe(after.toString('utf8'))
+  await writeFile(binary, after)
+  await rm(deleted)
+  await rm(backup)
+
+  expect((await listSessionTurnCheckpoints(sessionId))[0]?.restoreAvailable).toBe(false)
+  await expect(executeSessionRewind(sessionId, target, 'code')).rejects.toThrow('without a complete restorable checkpoint')
+  expect(await readFile(binary)).toEqual(after)
+  await expect(readFile(deleted)).rejects.toMatchObject({ code: 'ENOENT' })
+
+  await writeFile(backup, before)
+  expect((await listSessionTurnCheckpoints(sessionId))[0]).toMatchObject({
+    restoreAvailable: true,
+    code: { filesChanged: [binary, deleted], insertions: 0, deletions: 1 },
+  })
+  const diff = await getSessionTurnCheckpointDiff(sessionId, target, 'src/f0.ts')
+  expect(diff).toMatchObject({ state: 'missing', error: 'This file cannot be compared as UTF-8 text.' })
+  expect(diff.diff).toBeUndefined()
+  await executeSessionRewind(sessionId, target, 'code')
+  expect(await readFile(binary)).toEqual(before)
+  expect(await readFile(deleted)).toEqual(await readFile(join(historyDir, 'f1@v1')))
+  expect(await readFile(transcriptPath)).toEqual(transcript)
+})
 
 test('keeps checkpoint path canonicalization linear in tracked files per turn', async () => {
   const turns = 8
