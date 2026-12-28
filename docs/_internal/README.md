@@ -18,6 +18,7 @@
 | `release-windows.md` | 桌面端发布与自动更新 runbook |
 | `quality-baseline.md` | 真实 provider、模型 baseline 与 release quality gate |
 | [质量门禁改进计划](quality-gate-plan.md) | 专线授权故障、关键测试执行证据、影响面路由与后台配置验收 |
+| [相对 v0.7.7 的变更治理任务清单](v077-change-governance-plan.md) | Windows 升级、桌面偏好、回归门禁与六目标制品的反例、依赖和验收条件 |
 | `computer-use-native-manual-qa.md` | macOS/Windows Computer Use 真机验收步骤 |
 | `computer-use-codex-impl-blueprint.md` | Codex 原生 Computer Use 兼容契约与实现边界 |
 | [原生桌面模块开发说明](agent-desktop-development.zh.md) | `native/agent-desktop/` 的上游开发指导中文参考；保留来源与版本边界 |
