@@ -613,6 +613,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
             </Button>}
             <Button
               size="base"
+              className={workspace ? 'min-h-11' : undefined}
               onClick={() => openCreateModal()}
               icon={<Plus size={14} strokeWidth={1.75} aria-hidden="true" />}
             >
@@ -673,6 +674,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
         />}
         {showSearch && (
           <SearchField
+            size={workspace ? 'xl' : 'md'}
             value={query}
             onChange={setQuery}
             label={t('settings.providers.search.label')}

@@ -57,6 +57,8 @@ it.each([true, false])('opens model configuration inside the desktop settings ta
   expect(!!within(frame).queryByRole('tab', { name: /官方登录/ })).toBe(!local)
   expect(navigate).not.toHaveBeenCalled()
   const navigation = within(screen.getByRole('navigation', { name: '设置' }))
+  expect(navigation.getByRole('combobox', { name: '搜索设置' })).toHaveClass('h-11')
+  expect(within(frame).getByRole('button', { name: '添加模型' })).toHaveClass('min-h-11')
   const models = navigation.getByRole('group', { name: '模型与运行' })
   expect(within(models).getByRole('button', { name: '模型配置' })).toHaveAttribute('aria-current', 'page')
   const preferences = navigation.getByRole('group', { name: '偏好' })

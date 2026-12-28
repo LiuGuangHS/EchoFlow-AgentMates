@@ -80,6 +80,7 @@ export function SettingsSearch({ onSelect, onLocate }: {
   return <div ref={root} className="relative min-w-0">
     <SearchField
       ref={input}
+      size={workspace ? 'xl' : 'md'}
       label={t('settings.search')}
       placeholder={t('settings.search')}
       clearLabel={t('common.clearSearch')}

@@ -1051,6 +1051,7 @@ describe('provider list tabs and search', () => {
     render(<ProviderSettings />)
     await screen.findByTestId('openai-official-provider')
     const search = screen.getByRole('searchbox', { name: 'Search providers' })
+    expect(search).toHaveClass('h-11')
     fireEvent.change(search, { target: { value: 'ChatGPT' } })
     fireEvent.click(screen.getByRole('button', { name: 'Add Model' }))
     const dialog = within(screen.getByRole('dialog'))
