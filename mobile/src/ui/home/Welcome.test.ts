@@ -1,6 +1,41 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
+test('the welcome screen names the product once and offers both connection methods in five languages', () => {
+  phoneScreen(`
+    stub('./src/ui/Logo', 'Logo')
+    stub('react-native-svg', 'default', 'Path', 'Rect')
+    mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
+    const { Welcome } = require('./src/ui/home/Welcome')
+    const page = screen(Welcome)
+    function visibleText(node) {
+      if (typeof node === 'string') return node
+      if (Array.isArray(node)) return node.map(visibleText).join(' ')
+      return node?.props ? visibleText(node.props.children) : ''
+    }
+    for (const [locale, tab, scan, manual] of [
+      ['zh-CN', '手机连接', '扫码连接', '手动输入地址'],
+      ['zh-TW', '手機連線', '掃碼連線', '手動輸入位址'],
+      ['en-US', 'Phone connection', 'Scan QR code', 'Enter address manually'],
+      ['ja-JP', 'スマートフォン接続', 'QR コードをスキャン', 'アドレスを手入力'],
+      ['ko-KR', '휴대폰 연결', 'QR 코드 스캔', '주소 직접 입력'],
+    ]) {
+      Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale })
+      const onScan = () => {}, onManual = () => {}
+      const tree = page.render({ onScan, onManual })
+      assert.equal(find(tree, 'Logo').props.label, '')
+      assert.equal(find(tree, 'Text').props.children, 'EchoFlow AgentMates')
+      const text = visibleText(tree)
+      assert.equal(text.match(/EchoFlow AgentMates/g)?.length, 1)
+      assert.ok(text.includes(tab))
+      assert.equal(find(tree, 'Button', scan).props.onPress, onScan)
+      assert.equal(find(tree, 'Button', manual).props.onPress, onManual)
+      assert.equal(find(tree, 'Button', '运行本机测试'), undefined)
+    }
+    page.dispose()
+  `)
+})
+
 test('local startup and computer pairing open the same native home, settings and chat routes', () => {
   phoneScreen(`
     stub('./src/ui/Logo', 'Logo')
@@ -11,6 +46,7 @@ test('local startup and computer pairing open the same native home, settings and
     stub('./src/ui/home/parts', 'Elapsed', 'TimeLabel', 'useNow')
     stub('./src/ui/chat/ChatDetails', 'GitSheet')
     stub('react-native-svg', 'default', 'Path', 'Rect')
+    Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale: 'zh-CN' })
     const registry = { hosts: [] }
     const app = { ready: true, registry }
     const connection = {}

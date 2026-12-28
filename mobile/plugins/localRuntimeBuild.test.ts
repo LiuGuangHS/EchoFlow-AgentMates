@@ -125,11 +125,13 @@ test('only the isolated local build opts into native executable packaging', () =
   const config = app.expo as never
   const enabled = { ECHOFLOW_MOBILE_RUNTIME_DIR: join(tmpdir(), 'input') }
   const ordinary = withLocalRuntime(config, {})
+  expect(ordinary.name).toBe('EchoFlow AgentMates')
   expect(ordinary.android?.package).toBe(app.expo.android.package)
   expect(ordinary.plugins).toContain('./plugins/withLocalRuntime')
   expect(() => withLocalRuntime(config, { ...enabled, EAS_BUILD: 'true' })).toThrow()
   const testConfig = withLocalRuntime(config, enabled)
   expect(withLocalRuntime(testConfig, enabled)).toEqual(testConfig)
+  expect(testConfig.name).toBe('EchoFlow AgentMates 本机版')
   expect(testConfig.android?.package).toBe(app.expo.android.package + '.standalone')
   expect(testConfig.plugins).toContainEqual(['expo-build-properties', expect.objectContaining({
     android: expect.objectContaining({

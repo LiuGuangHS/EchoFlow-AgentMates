@@ -60,7 +60,7 @@ test('only the desktop H5 export is served under a base path, and native builds 
   expect(withH5Build(base, {})).toBe(base)
   const h5 = withH5Build(base, { EXPO_PUBLIC_AGENTMATES_H5: '1' })
   expect(h5.experiments?.baseUrl).toBe(H5_BASE_PATH)
-  expect(h5.web).toMatchObject({ bundler: 'metro', lang: 'zh-CN' })
+  expect(h5.web).toMatchObject({ bundler: 'metro', lang: 'zh-CN', name: 'EchoFlow AgentMates' })
   expect(h5.extra).toEqual({ feature: true })
   // The server's fallback for /m/* reloads is keyed to the same path.
   const server = readFileSync(join(import.meta.dir, '..', '..', 'src', 'server', 'staticH5.ts'), 'utf8')

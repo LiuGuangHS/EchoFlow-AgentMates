@@ -200,7 +200,7 @@ export function Dashboard() {
           }}
         >
           <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-            {local || !startPhone ? <Logo size={35} /> : null}
+            {local || !startPhone ? <Logo size={35} label="" /> : null}
             {host && startPhone ? (
               <Pressable
                 accessibilityRole="button"
@@ -220,7 +220,10 @@ export function Dashboard() {
             ) : (
               <Text
                 accessibilityRole="header"
-                style={{ fontSize: 20, lineHeight: 24, fontWeight: '700', letterSpacing: -0.2, color: colors.ink }}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.65}
+                style={{ flexShrink: 1, fontSize: 20, lineHeight: 24, fontWeight: '700', letterSpacing: -0.2, color: colors.ink }}
               >
                 {PRODUCT_NAME}
               </Text>

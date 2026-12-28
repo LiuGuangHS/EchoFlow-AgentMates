@@ -6,6 +6,7 @@ import { Text } from '../Text'
 import { type } from '../palette'
 import { Button, Group, InlineError, useColors } from '../kit'
 import { Logo } from '../Logo'
+import { brandCopy } from '../brandCopy'
 import { PRODUCT_NAME } from '../../config/productIdentity.generated'
 
 /** 第一次打开（还没有电脑）：品牌、连接说明和可用入口。 */
@@ -27,6 +28,12 @@ export function Welcome({
 }) {
   const colors = useColors()
   const insets = useSafeAreaInsets()
+  const copy = brandCopy()
+  const steps = [
+    { title: copy.open },
+    { title: copy.settings, hint: copy.hint },
+    { title: copy.scanCode },
+  ]
   return (
     <ScrollView
       contentContainerStyle={{
@@ -38,10 +45,12 @@ export function Welcome({
     >
       <InlineError text={error} style={{ marginBottom: 12 }} />
       <View style={{ marginLeft: -4 }}>
-        <Logo size={78} />
+        <Logo size={78} label="" />
       </View>
       <Text
         accessibilityRole="header"
+        numberOfLines={1}
+        adjustsFontSizeToFit
         style={{
           marginTop: 18,
           fontSize: 32,
@@ -54,7 +63,7 @@ export function Welcome({
         {PRODUCT_NAME}
       </Text>
       <Text style={{ marginTop: 8, ...type.body, color: colors.ink2 }}>
-        {onPhone ? '在手机上直接创建项目、对话和处理文件，或连接电脑继续工作。' : '电脑上的任务在跑，你在手机上看着、拍板。'}
+        {onPhone ? '在手机上直接创建项目、对话和处理文件，或连接电脑继续工作。' : copy.intro}
       </Text>
 
       {onPhone ? (
@@ -65,7 +74,7 @@ export function Welcome({
           </Text>
           {onDevices ? <Button title="切换设备" variant="secondary" onPress={onDevices} disabled={busy} /> : null}
         </View>
-      ) : <SettingsSketch />}
+      ) : <SettingsSketch copy={copy} />}
 
       <Group style={{ marginTop: 14 }}>
         {steps.map((step, index) => (
@@ -109,20 +118,14 @@ export function Welcome({
       </Group>
 
       <View style={{ flex: 1, minHeight: 24 }} />
-      <Button title="扫码连接" icon="scan" size="lg" variant={onPhone ? 'secondary' : 'primary'} disabled={busy} onPress={onScan} />
-      <Button title="手动输入地址" variant="plain" disabled={busy} onPress={onManual} style={{ marginTop: 8 }} />
+      <Button title={copy.scan} icon="scan" size="lg" variant={onPhone ? 'secondary' : 'primary'} disabled={busy} onPress={onScan} />
+      <Button title={copy.manual} variant="plain" disabled={busy} onPress={onManual} style={{ marginTop: 8 }} />
     </ScrollView>
   )
 }
 
-const steps = [
-  { title: `在电脑上打开 ${PRODUCT_NAME}`, hint: '' },
-  { title: '进入 设置 → 手机连接', hint: '同一个 Wi-Fi 用局域网；外出选择 Cloudflare 快速连接或固定域名' },
-  { title: '用手机扫页面上的二维码', hint: '' },
-]
-
 /** 电脑「设置 → 手机连接」页的示意：侧栏 + 两段说明 + 二维码。只是装饰，读屏跳过。 */
-function SettingsSketch() {
+function SettingsSketch({ copy }: { copy: ReturnType<typeof brandCopy> }) {
   const colors = useColors()
   const side = (label: string, active?: boolean) => (
     <View
@@ -137,6 +140,8 @@ function SettingsSketch() {
       }}
     >
       <Text
+        numberOfLines={1}
+        adjustsFontSizeToFit
         style={{
           fontSize: 11,
           fontWeight: active ? '600' : '400',
@@ -175,10 +180,7 @@ function SettingsSketch() {
             />
           ))}
         </View>
-        {side('通用')}
-        {side('模型配置')}
-        {side('手机连接', true)}
-        {side('IM 接入')}
+        {copy.tabs.map((label, index) => side(label, index === 2))}
       </View>
       <View
         style={{
@@ -191,7 +193,7 @@ function SettingsSketch() {
         }}
       >
         <View style={{ flex: 1, gap: 6 }}>
-          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.ink }}>局域网直连</Text>
+          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.ink }}>{copy.lan}</Text>
           {bar(72)}
           {bar(54)}
           <Text style={{ fontSize: 12, fontWeight: '600', color: colors.ink, marginTop: 6 }}>

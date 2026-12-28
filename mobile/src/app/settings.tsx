@@ -439,7 +439,7 @@ export default function Settings() {
                   justifyContent: 'center',
                 }}
               >
-                <Logo size={27} />
+                <Logo size={27} label="" />
               </View>
             }
           />

@@ -2,7 +2,7 @@ import { classifyPermission } from '../../state/notifyPromptGate'
 import type { LiveActivityMode } from '../../state/preferences'
 import type { PushState } from './settingsModel'
 import type { PushIssue } from '../../state/PushRegistrationContext'
-import { PRODUCT_NAME } from '../../config/productIdentity.generated'
+import { PRODUCT_NAME, PRODUCT_REPO_URL } from '../../config/productIdentity.generated'
 
 /** 系统通知权限；null 表示还没读到。 */
 export type NotificationPermission = 'granted' | 'denied' | 'undetermined'
@@ -434,7 +434,7 @@ export function versionLabel(version: string | undefined, build?: string | null)
   return build ? `${version} (${build})` : version
 }
 
-export const repoUrl = 'https://github.com/LiuGuangHS/EchoFlow-AgentMates'
+export const repoUrl = PRODUCT_REPO_URL
 export const aboutLinks = {
   standalone: `${repoUrl}/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess`,
   guide: repoUrl,

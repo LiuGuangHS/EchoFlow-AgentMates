@@ -2304,13 +2304,3 @@ export function Loading() {
   const colors = useColors()
   return <ActivityIndicator style={{ padding: 30 }} color={colors.ink3} />
 }
-
-/** EchoFlow 标识（陶土底 + 舷窗环），全应用唯一的品牌色出现处。 */
-export function BrandMark({ size = 22 }: { size?: number }) {
-  const colors = useColors()
-  return (
-    <View style={{ width: size, height: size, borderRadius: size * 0.27, backgroundColor: colors.brand, alignItems: 'center', justifyContent: 'center' }}>
-      <View style={{ width: size * 0.46, height: size * 0.46, borderRadius: size, boxShadow: `inset 0 0 0 ${Math.max(2, size * 0.09)}px ${colors.brandSoft}` }} />
-    </View>
-  )
-}
