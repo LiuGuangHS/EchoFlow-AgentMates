@@ -20,10 +20,49 @@ function delivery() {
   return {
     scheduled,
     get permissionReads() { return permissionReads },
+    presented: async () => [],
+    dismiss: async (_identifier: string) => {},
     permitted: async () => { permissionReads++; return true },
     schedule: async (event: NotificationEvent) => { scheduled.push(event) },
   }
 }
+
+test('the phone withdraws resolved decisions on restart and when a pending request changes', async () => {
+  const fallback = new NotificationFallback()
+  const dismissed: string[] = []
+  const notice = (identifier: string, hostId = phoneId, eventType = 'decision') => ({
+    identifier, content: { data: { hostId, sessionId: 'session', requestId: identifier, eventType } },
+  })
+  const entries = [notice('old'), notice('current'), notice('computer', 'host-a'), notice('done', phoneId, 'completed')]
+  const native = {
+    ...delivery(),
+    presented: async () => entries.filter(entry => !dismissed.includes(entry.identifier)),
+    dismiss: async (identifier: string) => { dismissed.push(identifier) },
+  }
+  await fallback.observe(waiting('current', phoneId), undefined, preferences, native)
+  expect(dismissed).toEqual(['old'])
+  expect(native.scheduled).toHaveLength(0)
+  await fallback.observe(waiting('next', phoneId), undefined, preferences, native)
+  expect(dismissed).toEqual(['old', 'current'])
+  expect(native.scheduled.map(event => event.requestId)).toEqual(['next'])
+  entries.push(notice('next'))
+  await fallback.observe({ hostId: phoneId, activity: [] }, undefined, preferences, native)
+  expect(dismissed).toEqual(['old', 'current', 'next'])
+})
+
+test('leaving the phone while reading notifications preserves its pending decisions', async () => {
+  const fallback = new NotificationFallback()
+  const dismissed: string[] = []
+  const read = deferred<{ identifier: string; content: { data: object } }[]>()
+  const snapshot = fallback.observe({ hostId: phoneId, activity: [] }, undefined, preferences, {
+    ...delivery(), presented: () => read.promise,
+    dismiss: async identifier => { dismissed.push(identifier) },
+  })
+  fallback.cancel()
+  read.resolve([{ identifier: 'old', content: { data: { hostId: phoneId, sessionId: 'session', requestId: 'old', eventType: 'decision' } } }])
+  await snapshot
+  expect(dismissed).toEqual([])
+})
 
 test('the phone has no push registration and schedules each local transition once', async () => {
   const fallback = new NotificationFallback()

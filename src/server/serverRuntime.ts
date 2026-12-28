@@ -907,7 +907,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
 
       websocket: mainSockets,
     })
-    const disposeCollaboration = mobile ? undefined : configureSessionCollaborationHost(localConnectHost, server.port)
+    // Phone dashboards read the same durable turn outcomes as desktop clients.
+    const disposeCollaboration = configureSessionCollaborationHost(localConnectHost, server.port)
     const disposeScheduledTaskHost = configureScheduledTaskHost(localConnectHost, server.port)
     browserSessions.protectPort(server.port)
     if (!mobile) {
@@ -973,7 +974,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
       const closing = closeRuntimeHost(runtimeHost)
       disposeH5Connections()
       apiPerformanceMonitor.stop()
-      disposeCollaboration?.()
+      disposeCollaboration()
       if (mobile) {
         teamWatcher.stop()
         cronScheduler.stop()
