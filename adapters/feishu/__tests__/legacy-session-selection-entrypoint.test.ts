@@ -714,8 +714,23 @@ for (const platform of platforms) {
         await adapter.handleServerMessage(chatId, request)
         await send(platform, '1')
         expect(response).toHaveBeenCalledTimes(2)
-        await send(platform, '/new Fixture')
+        // The socket opens before the initial empty snapshot is necessarily handled.
+        // Keep the injected approval behind that snapshot, as it would be on the wire.
+        const snapshot = Promise.withResolvers<void>()
+        const register = adapter.bridge.onServerMessage.bind(adapter.bridge)
+        const listener = spyOn(adapter.bridge, 'onServerMessage').mockImplementationOnce((id, handler) => {
+          register(id, async message => {
+            await handler(message)
+            if (id === chatId && message.type === 'permission_requests_snapshot') snapshot.resolve()
+          })
+        })
+        try {
+          await send(platform, '/new Fixture')
+        } finally {
+          listener.mockRestore()
+        }
         expect(adapter.getRuntimeState(chatId).pendingPermissionCount).toBe(0)
+        await snapshot.promise
         await adapter.handleServerMessage(chatId, request)
         await send(platform, '1')
         expect(response).toHaveBeenCalledTimes(3)
