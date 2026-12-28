@@ -17,7 +17,7 @@ const setup = `
   const taskPath = base + '/' + taskId
   const reads = [], writes = []
   const tasks = [], runs = []
-  let replyToRun
+  let replyToRun, replyToDelete
   const responses = {
     [base]: { tasks },
     [base + '/runs?limit=100&summaryOnly=true']: { runs },
@@ -48,6 +48,7 @@ const setup = `
         return Response.json(responses[path])
       }
       writes.push([method, path, body && JSON.parse(body)])
+      if (replyToDelete && method === 'DELETE') return replyToDelete()
       if (replyToRun && method === 'POST' && path.endsWith('/run')) return replyToRun()
       return Response.json({ ok: true })
     },
@@ -300,7 +301,7 @@ test.each(['@phone', 'desk'])('%s 从列表进入详情，启停、改时间、�
     run()
     runs.push({ id: runId, taskId, status: 'completed', startedAt: new Date().toISOString() })
     await tick()
-    assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', {}]])
+    assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', { expectedRevision: 6 }]])
     responses[base + '/runs/' + runId] = { run: { ...runs[0], output: '完成报告' } }
     find(view(), RunRow).props.onPress()
     runs[0] = { ...runs[0], sessionId }
@@ -313,7 +314,7 @@ test.each(['@phone', 'desk'])('%s 从列表进入详情，启停、改时间、�
     find(view(), 'DangerRowButton', '删除这个定时任务').props.onPress()
     find(confirm(), 'Button', '确认删除').props.onPress()
     await tick()
-    assert.deepEqual(writes, [['DELETE', taskPath, undefined]])
+    assert.deepEqual(writes, [['DELETE', taskPath, { expectedRevision: 6 }]])
     assert.equal(navigation.pop(), 'back')
     detail.dispose()
   `)
@@ -333,6 +334,8 @@ function manualRun(host: string, scenario: string) {
     const run = () => find(view(), 'Button', '现在跑一次').props
     const sheet = () => find(view(), ConfirmSheet).props
     const submit = () => find(ConfirmSheet(sheet()), 'Button', '立即运行').props
+    const remove = () => find(view(), 'DangerRowButton', '删除这个定时任务').props
+    const confirmDelete = () => find(ConfirmSheet(sheet()), 'Button', '确认删除').props
     const review = () => find(view(), 'SectionHeader', '最近运行').props.action
     let poll
     const refresh = async () => { poll(); await tick() }
@@ -356,6 +359,128 @@ function manualRun(host: string, scenario: string) {
   `)
 }
 
+test.each(['@phone', 'desk'])('%s 轮询发现同一任务已修改，运行和删除都要重新确认', host => {
+  manualRun(host, `
+    const oldRun = submit().onPress
+    await refresh()
+    assert.equal(sheet().visible, true)
+    tasks[0] = { ...tasks[0], revision: 2, prompt: '检查最新记录' }
+    await refresh()
+    view()
+    assert.equal(sheet().visible, false)
+    oldRun()
+
+    remove().onPress()
+    const oldDelete = confirmDelete().onPress
+    const oldClose = sheet().onClose
+    await refresh()
+    assert.equal(sheet().visible, true)
+    tasks[0] = { ...tasks[0], revision: 3, prompt: '生成报告' }
+    await refresh()
+    view()
+    assert.equal(sheet().visible, false)
+    remove().onPress()
+    oldDelete()
+    oldClose()
+    assert.equal(sheet().visible, true)
+    assert.deepEqual(writes, [])
+    const current = confirmDelete().onPress
+    current()
+    current()
+    await tick()
+    assert.deepEqual(writes, [['DELETE', taskPath, { expectedRevision: 3 }]])
+    assert.deepEqual(navigation, ['back'])
+  `)
+})
+
+test.each(['@phone', 'desk'])('%s 运行和删除版本冲突立即刷新，旧操作在刷新失败或重试后都失效', host => {
+  manualRun(host, `
+    const conflict = () => Response.json({ error: 'CONFLICT', message: 'Task changed' }, { status: 409 })
+    for (const deleting of [false, true]) {
+      const open = deleting ? remove : run
+      const submitAction = deleting ? confirmDelete : submit
+      if (deleting) open().onPress()
+      const old = submitAction().onPress
+      const oldOpen = open().onPress
+      const previous = tasks[0].revision
+      const changed = { ...tasks[0], revision: previous + 1, prompt: '跨端修改 ' + previous }
+      const nextRead = Promise.withResolvers()
+      responses[base] = () => nextRead.promise
+      if (deleting) replyToDelete = conflict
+      else replyToRun = conflict
+      const count = reads.filter(path => path === base).length
+      old()
+      old()
+      await tick()
+      assert.equal(reads.filter(path => path === base).length, count + 1)
+      assert.ok(!find(view(), ConfirmSheet)?.props.visible)
+      assert.equal(find(view(), 'Callout'), undefined)
+      assert.deepEqual(navigation, [])
+      old()
+      nextRead.reject(new Error('断线'))
+      await tick()
+      assert.ok(find(view(), 'InlineError').props.text)
+      assert.equal(find(view(), 'Button', '现在跑一次'), undefined)
+      assert.equal(find(view(), 'DangerRowButton'), undefined)
+      old()
+      assert.equal(writes.length, 1)
+
+      tasks[0] = changed
+      responses[base] = { tasks }
+      await refresh()
+      assert.match(JSON.stringify(view()), /跨端修改/)
+      assert.match(find(view(), 'InlineError').props.text, /任务.*重新确认/)
+      assert.equal(find(view(), 'Callout'), undefined)
+      assert.equal(sheet().visible, false)
+      assert.equal(open().disabled, false)
+      open().onPress()
+      oldOpen()
+      old()
+      assert.equal(sheet().visible, true)
+      assert.equal(writes.length, 1)
+      replyToRun = replyToDelete = undefined
+      submitAction().onPress()
+      await tick()
+      const path = deleting ? taskPath : taskPath + '/run'
+      const method = deleting ? 'DELETE' : 'POST'
+      assert.deepEqual(writes.splice(0), [
+        [method, path, { expectedRevision: previous }],
+        [method, path, { expectedRevision: previous + 1 }],
+      ])
+      assert.deepEqual(navigation, deleting ? ['back'] : [])
+    }
+  `)
+})
+
+test('旧服务未返回任务版本时，已观察到的修改也撤销确认，运行和删除沿用原请求体', () => {
+  manualRun('desk', `
+    delete tasks[0].revision
+    await refresh()
+    view()
+    assert.equal(sheet().visible, false)
+    for (const edit of [{ enabled: false }, { prompt: '在电脑上修改了任务' }]) {
+      run().onPress()
+      const stale = submit().onPress
+      await refresh()
+      view()
+      assert.equal(sheet().visible, true)
+      tasks[0] = { ...tasks[0], ...edit }
+      await refresh()
+      view()
+      assert.equal(sheet().visible, false)
+      stale()
+    }
+    run().onPress()
+    submit().onPress()
+    await tick()
+    remove().onPress()
+    confirmDelete().onPress()
+    await tick()
+    assert.deepEqual(writes, [['POST', taskPath + '/run', {}], ['DELETE', taskPath, undefined]])
+    assert.deepEqual(navigation, ['back'])
+  `)
+})
+
 test.each(['@phone', 'desk'])('%s 立即运行丢失回执，轮询到完成后旧确认也不能再执行', host => {
   manualRun(host, `
     replyToRun = () => {
@@ -375,7 +500,7 @@ test.each(['@phone', 'desk'])('%s 立即运行丢失回执，轮询到完成后�
     await refresh()
     first()
     await tick()
-    assert.deepEqual(writes, [['POST', taskPath + '/run', {}]])
+    assert.deepEqual(writes, [['POST', taskPath + '/run', { expectedRevision: 1 }]])
     assert.equal(visibleWhileRunning, false)
     assert.equal(sheet().visible, false)
     assert.equal(find(view(), RunRow).props.run.status, 'completed')
@@ -420,12 +545,12 @@ test.each(['@phone', 'desk'])('%s 立即运行明确拒绝后保留提示，允�
       assert.ok(!submit().disabled)
       previous()
       await tick()
-      assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', {}]])
+      assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', { expectedRevision: 1 }]])
     }
     replyToRun = undefined
     submit().onPress()
     await tick()
-    assert.deepEqual(writes, [['POST', taskPath + '/run', {}]])
+    assert.deepEqual(writes, [['POST', taskPath + '/run', { expectedRevision: 1 }]])
     assert.equal(sheet().visible, false)
     assert.equal(find(view(), 'Callout'), undefined)
   `)
@@ -437,6 +562,7 @@ test('无效成功响应及状态码不符的拒绝都要先核对，读取失�
     for (const reply of [
       new Response(null), Response.json({ ok: false }), new Response('invalid JSON'),
       Response.json({ error: 'SCHEDULED_SESSION_BUSY' }, { status: 503 }),
+      Response.json({ error: 'CONFLICT' }, { status: 503 }),
     ]) {
       replyToRun = () => reply
       responses[path] = () => { throw new Error('读取运行记录时断线') }
@@ -453,7 +579,7 @@ test('无效成功响应及状态码不符的拒绝都要先核对，读取失�
       assert.equal(run().disabled, false)
       run().onPress()
     }
-    assert.equal(writes.length, 4)
+    assert.equal(writes.length, 5)
   `)
 })
 
@@ -487,7 +613,7 @@ test('任务运行中拒绝后保留提示，轮询发现已启动时旧确认�
     await tick()
     assert.equal(sheet().visible, true)
     assert.equal(sheet().error, '任务运行中')
-    assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', {}]])
+    assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', { expectedRevision: 1 }]])
     const first = submit().onPress
     await refresh()
     assert.equal(run().disabled, true)
@@ -501,7 +627,7 @@ test('任务运行中拒绝后保留提示，轮询发现已启动时旧确认�
     run().onPress()
     submit().onPress()
     await tick()
-    assert.deepEqual(writes, [['POST', taskPath + '/run', {}]])
+    assert.deepEqual(writes, [['POST', taskPath + '/run', { expectedRevision: 1 }]])
   `)
 })
 
@@ -534,7 +660,10 @@ test('切换任务后旧确认和迟到的响应都不能影响新任务', () =>
     replyToRun = undefined
     submit().onPress()
     await tick()
-    assert.deepEqual(writes, [['POST', taskPath + '/run', {}], ['POST', base + '/' + other + '/run', {}]])
+    assert.deepEqual(writes, [
+      ['POST', taskPath + '/run', { expectedRevision: 1 }],
+      ['POST', base + '/' + other + '/run', { expectedRevision: 1 }],
+    ])
   `)
 })
 
