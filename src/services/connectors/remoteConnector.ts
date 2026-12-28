@@ -5,7 +5,7 @@ import type { McpHTTPServerConfig, McpSSEServerConfig, ScopedMcpServerConfig } f
 import { savePluginOptions, loadPluginOptions, deletePluginOptions, type PluginOptionSchema, type PluginOptionValues } from '../../utils/plugins/pluginOptionsStorage.js'
 import { resolvePluginMcpEnvironment } from '../../utils/plugins/mcpPluginIntegration.js'
 
-import type { RemoteConnectorRecipe } from './types.js'
+import { isRemoteConnectorTransport, type RemoteConnectorRecipe } from './types.js'
 import { connectorPluginName } from './pluginIdentity.js'
 import { isBusinessEndpoint, jsonConnectorHeader } from './customConnector.js'
 export type { RemoteConnectorRecipe } from './types.js'
@@ -31,13 +31,14 @@ function validateRecipe(recipe: RemoteConnectorRecipe): void {
   ownedName(recipe)
   const endpoint = new URL(recipe.endpoint)
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.hash || recipe.endpoint.includes('${')) throw new Error('Remote connector requires an official HTTPS endpoint')
+  if (!isRemoteConnectorTransport(recipe.transport)) throw new Error('Unsupported remote connector transport')
   if (recipe.transport === 'json') {
     const { auth } = recipe
     const bearer = auth.type === 'api-key' && auth.in === 'header' && auth.name === 'Authorization' && auth.prefix === 'Bearer '
     if (!/^custom-[a-f0-9]{24}$/.test(recipe.id) || (auth.type !== 'none' && !bearer) || !isBusinessEndpoint(endpoint)) {
       throw new Error('Invalid JSON connector')
     }
-  } else if (!['http', 'sse'].includes(recipe.transport)) throw new Error('Unsupported remote connector transport')
+  }
   if (recipe.auth.type === 'api-key') {
     if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(recipe.auth.name)) throw new Error('Invalid remote connector credential field')
     if (/[\r\n]/.test(recipe.auth.prefix ?? '')) throw new Error('Invalid remote connector credential prefix')

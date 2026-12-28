@@ -1,5 +1,5 @@
 import { CONNECTOR_MARKETPLACE } from './pluginIdentity.js'
-import type { ConnectorDefinition } from './types.js'
+import { isRemoteConnectorTransport, type ConnectorDefinition } from './types.js'
 
 export const jsonConnectorHeader = 'X-EchoFlow-Json-Connector'
 
@@ -15,7 +15,7 @@ export function customConnectorDefinition(
   if (authMode !== 'oauth' && authMode !== 'api-key' && authMode !== 'none') return
   const { name, endpoint, transport } = input as Record<string, unknown>
   if (typeof name !== 'string' || !name.trim() || name.length > 80 || !/^[\p{L}\p{N}\p{M} ._()-]+$/u.test(name)) return
-  if (transport !== 'http' && transport !== 'sse' && transport !== 'json') return
+  if (!isRemoteConnectorTransport(transport)) return
   if (typeof endpoint !== 'string' || endpoint.length > 2048 || !/^https:\/\//i.test(endpoint)
     || /[\s?#\\]/.test(endpoint) || endpoint.includes('${')) return
   let url: URL

@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { customConnectorDefinition } from './customConnector.js'
+import { remoteRecipeFor } from './remoteCatalog.js'
 import { buildRemotePlugin, createRemoteConnectorBridge, saveRemoteApiKey, type RemoteConnectorDependencies, type RemoteConnectorRecipe } from './remoteConnector.js'
 import { resolvePluginMcpEnvironment, addPluginScopeToServers } from '../../utils/plugins/mcpPluginIntegration.js'
 
@@ -18,6 +20,90 @@ function fixture() {
   return { dependencies, calls, options }
 }
 const signal = () => new AbortController().signal
+
+describe('custom connector transport', () => {
+  const id = 'custom-0123456789abcdef01234567'
+  const input = { name: 'Reports', endpoint: 'https://reports.invalid/recent' }
+
+  // Simulate untyped input at the remote boundary, independently of the custom form.
+  function withUncheckedTransport(base: RemoteConnectorRecipe, transport: unknown): RemoteConnectorRecipe {
+    return { ...base, transport: transport as RemoteConnectorRecipe['transport'] }
+  }
+
+  test.each(['http', 'sse'])('preserves %s from registration through MCP discovery with OAuth', async transport => {
+    const custom = { ...input, transport }
+    const definition = customConnectorDefinition(id, custom, 'oauth')!
+    expect(definition.transport).toBe('mcp')
+    expect(definition.custom).toEqual(custom)
+    const remote = remoteRecipeFor(definition)!
+    const server = { type: transport, url: input.endpoint, oauth: {} }
+    expect(buildRemotePlugin(remote).mcpConfig.mcpServers.service).toEqual(server)
+
+    const f = fixture()
+    const bridge = createRemoteConnectorBridge(remote, f.dependencies)
+    expect(await bridge.check(signal())).toEqual({ authenticated: true, verification: 'remote', toolCount: 2 })
+    const config = { ...server, scope: 'dynamic', pluginSource: definition.pluginId }
+    expect(f.calls).toEqual([
+      { kind: 'disconnect', name: bridge.serverName, config },
+      { kind: 'probe', name: bridge.serverName, config },
+    ])
+  })
+
+  test.each(['none', 'api-key'])('routes JSON with %s auth to the marked HTTP server', authMode => {
+    const custom = { ...input, transport: 'json' } as const
+    const definition = customConnectorDefinition(id, custom, authMode)!
+    expect(definition.custom).toEqual(custom)
+    const remote = remoteRecipeFor(definition)!
+    expect(buildRemotePlugin(remote).mcpConfig.mcpServers.service).toEqual({
+      type: 'http', url: input.endpoint, headers: { 'X-EchoFlow-Json-Connector': authMode },
+    })
+  })
+
+  test('rejects unrecognized transports before plugin creation, discovery or key replacement', () => {
+    const f = fixture()
+    const base = recipe({ type: 'api-key', in: 'header', name: 'Authorization' })
+    f.options[base.pluginId] = { apiKey: 'saved' }
+    f.dependencies.loadOptions = () => { throw new Error('Unexpected credential lookup') }
+    const unsupported = /^Unsupported remote connector transport$/
+    for (const transport of ['stdio', 'ws', 'mcp', 'cli', 'skills', 'HTTP', ' sse', 'json ', '', null, undefined, 1, ['http'], {}]) {
+      expect(customConnectorDefinition(id, { ...input, transport }, 'api-key')).toBeUndefined()
+      const remote = withUncheckedTransport(base, transport)
+      expect(() => buildRemotePlugin(remote)).toThrow(unsupported)
+      expect(() => createRemoteConnectorBridge(remote, f.dependencies)).toThrow(unsupported)
+      expect(() => saveRemoteApiKey(remote, 'replacement', f.dependencies)).toThrow(unsupported)
+    }
+    expect(f.options[base.pluginId]).toEqual({ apiKey: 'saved' })
+    expect(f.calls).toEqual([])
+  })
+
+  test('reports identity and HTTPS errors before transport, then credential errors', () => {
+    const badField = recipe({ type: 'api-key', in: 'header', name: 'invalid field' })
+    const unsupported = withUncheckedTransport(badField, 'stdio')
+    expect(() => buildRemotePlugin({ ...unsupported, pluginId: 'foreign@other' }))
+      .toThrow(/^Invalid managed remote connector identity$/)
+    expect(() => buildRemotePlugin({ ...unsupported, endpoint: 'http://reports.invalid/' }))
+      .toThrow(/^Remote connector requires an official HTTPS endpoint$/)
+    expect(() => buildRemotePlugin(unsupported)).toThrow(/^Unsupported remote connector transport$/)
+    expect(() => buildRemotePlugin(badField)).toThrow(/^Invalid remote connector credential field$/)
+    const badPrefix = recipe({ type: 'api-key', in: 'header', name: 'Authorization', prefix: 'Bearer\n' })
+    expect(() => buildRemotePlugin(badPrefix)).toThrow(/^Invalid remote connector credential prefix$/)
+  })
+
+  test('keeps the additional JSON identity, endpoint and authentication restrictions', () => {
+    const custom = { ...input, transport: 'json' }
+    const endpoint = 'https://reports.invalid:8443/recent'
+    expect(customConnectorDefinition(id, custom, 'oauth')).toBeUndefined()
+    expect(customConnectorDefinition(id, { ...custom, endpoint }, 'none')).toBeUndefined()
+    const remote = remoteRecipeFor(customConnectorDefinition(id, custom, 'none')!)!
+    const invalid = /^Invalid JSON connector$/
+    expect(() => buildRemotePlugin({ ...recipe({ type: 'none' }), endpoint: input.endpoint, transport: 'json' })).toThrow(invalid)
+    expect(() => buildRemotePlugin({ ...remote, endpoint })).toThrow(invalid)
+    expect(() => buildRemotePlugin({ ...remote, auth: { type: 'oauth' } })).toThrow(invalid)
+    expect(() => buildRemotePlugin({ ...remote, auth: { type: 'api-key', in: 'query', name: 'key' } })).toThrow(invalid)
+    expect(() => buildRemotePlugin({ ...remote, auth: { type: 'api-key', in: 'header', name: 'Authorization' } }))
+      .toThrow(invalid)
+  })
+})
 
 describe('remote connector plugin integration', () => {
   test('rollback restores the encoded query key once and preserves a later replacement', () => {

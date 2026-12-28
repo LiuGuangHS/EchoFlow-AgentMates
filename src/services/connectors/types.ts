@@ -1,9 +1,16 @@
+const remoteConnectorTransports = ['http', 'sse', 'json'] as const
+type RemoteConnectorTransport = (typeof remoteConnectorTransports)[number]
+
+export function isRemoteConnectorTransport(value: unknown): value is RemoteConnectorTransport {
+  return remoteConnectorTransports.some(transport => transport === value)
+}
+
 export type NativeConnectorId = 'feishu' | 'dingtalk' | 'wecom'
 export type ConnectorId = string
 export type ConnectorCategory = 'office' | 'development' | 'search' | 'maps' | 'data' | 'design' | 'productivity' | 'finance' | 'legal'
 export type ConnectorAction = 'prepare' | 'authenticate' | 'check' | 'cancel' | 'deactivate' | 'remove' | 'set-tool' | 'revoke'
 export type ConnectorAuthMode = 'none' | 'oauth' | 'api-key'
-export type CustomConnector = { name: string; endpoint: string; transport: 'http' | 'sse' | 'json' }
+export type CustomConnector = { name: string; endpoint: string; transport: RemoteConnectorTransport }
 export type ConnectorStatus = 'not-installed' | 'preparing' | 'needs-auth' | 'authorizing' | 'configured' | 'ready' | 'disabled' | 'error'
 
 export type ConnectorDefinition = {
@@ -98,7 +105,7 @@ export type RemoteConnectorRecipe = {
   pluginId: string
   version: string
   endpoint: string
-  transport: CustomConnector['transport']
+  transport: RemoteConnectorTransport
   auth: { type: 'none' } | { type: 'oauth', clientId?: string } | { type: 'api-key', in: 'header' | 'query', name: string, prefix?: string }
 }
 
