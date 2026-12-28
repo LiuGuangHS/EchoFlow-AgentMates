@@ -1,7 +1,9 @@
 import type { BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import type { MessageParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { expect, expectTypeOf, test } from 'bun:test'
 import type { UUID } from 'node:crypto'
 import { makeResultMessage } from '../../bridge/bridgeMessaging.js'
+import { extractInboundMessageFields } from '../../bridge/inboundMessages.js'
 import { convertSDKMessage, getResultText } from '../../remote/sdkMessageAdapter.js'
 import { parseSessionInfoFromLite } from '../../utils/listSessionsImpl.js'
 import {
@@ -21,6 +23,8 @@ import {
   type SDKResultMessage,
   type SDKResultSuccess,
   type SDKSessionInfo,
+  type SDKSystemMessage,
+  type SDKUserMessageReplay,
 } from '../agentSdkTypes.js'
 import {
   ExitReasonSchema,
@@ -197,4 +201,53 @@ test('bridge results keep normalized usage and error results never yield success
   expect(getResultText(failure)).toBeNull()
   expectTypeOf<typeof missing>().not.toExtend<SDKResultMessage>()
   expect(SDKMessageSchema().safeParse(missing).success).toBe(false)
+})
+
+test('scheduled user replays preserve their delivery identity and task metadata', () => {
+  const replay: SDKUserMessageReplay = {
+    type: 'user',
+    isReplay: true,
+    parent_tool_use_id: null,
+    message: { role: 'user', content: 'Check docs' },
+    session_id: 'session',
+    uuid: '00000000-0000-4000-8000-000000000004',
+    scheduledTask: {
+      taskId: 'docs', runId: 'run-1', taskName: 'Review', scheduledFor: '2026-01-01T00:00:00Z',
+    },
+  }
+  expectTypeOf<SDKUserMessageReplay['isReplay']>().toEqualTypeOf<true>()
+  expectTypeOf<SDKUserMessageReplay['message']>().toEqualTypeOf<MessageParam>()
+  expectTypeOf<SDKUserMessageReplay['uuid']>().toEqualTypeOf<UUID>()
+  expectTypeOf<Omit<SDKUserMessageReplay, 'uuid'>>().not.toExtend<SDKUserMessageReplay>()
+  expectTypeOf<Omit<SDKUserMessageReplay, 'session_id'>>().not.toExtend<SDKUserMessageReplay>()
+  expect(SDKMessageSchema().parse(replay)).toStrictEqual(replay)
+  expect(extractInboundMessageFields(replay)).toEqual({ content: 'Check docs', uuid: replay.uuid })
+})
+
+test('remote initialization preserves both command formats and rejects internal modes', () => {
+  const init: SDKSystemMessage = {
+    type: 'system',
+    subtype: 'init',
+    session_id: 'session',
+    uuid: '00000000-0000-4000-8000-000000000005',
+    cwd: '/project',
+    apiKeySource: 'user',
+    claude_code_version: 'fixture',
+    model: 'local-model',
+    permissionMode: 'plan',
+    tools: ['Read'],
+    mcp_servers: [],
+    slash_commands: ['help', { name: 'review', description: 'Review changes', argumentHint: 'file' }],
+    output_style: 'default',
+    skills: [],
+    plugins: [],
+  }
+  expect(SDKMessageSchema().parse(init)).toEqual(init)
+  expect(convertSDKMessage(init)).toMatchObject({
+    type: 'message',
+    message: { uuid: init.uuid, content: 'Remote session initialized (model: local-model)' },
+  })
+  const invalid = { ...init, permissionMode: 'auto' } as const
+  expectTypeOf<typeof invalid>().not.toExtend<SDKSystemMessage>()
+  expect(SDKMessageSchema().safeParse(invalid).success).toBe(false)
 })
