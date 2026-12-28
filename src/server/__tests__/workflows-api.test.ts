@@ -13,10 +13,14 @@ import {
   runsForSession,
   useWorkflowStore,
 } from '../../../desktop/src/stores/workflowStore.js'
-import type { AppState } from '../../state/AppState.js'
+import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
+import { createStore } from '../../state/store.js'
 import type { SetAppState } from '../../Task.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { ToolUseContext } from '../../Tool.js'
+import type { Command } from '../../types/command.js'
+import { createAbortController } from '../../utils/abortController.js'
+import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import { cleanupTaskOutput } from '../../utils/task/diskOutput.js'
 import {
   completeWorkflowTask,
@@ -31,6 +35,7 @@ import type { WorkflowProgressEvent } from '../../utils/workflows/types.js'
 import { handleWorkflowsApi } from '../api/workflows.js'
 import { sessionService } from '../services/sessionService.js'
 import { workflowService } from '../services/workflowService.js'
+import { offlineFetch } from './helpers/offlineFetch.js'
 
 let tmpHome: string
 let projectDir: string
@@ -68,6 +73,33 @@ const VALID_SCRIPT = [
   'return out',
 ].join('\n')
 
+function makeToolUseContext(commands: Command[] = []): ToolUseContext {
+  const store = createStore(getDefaultAppState())
+  return {
+    options: {
+      commands,
+      tools: [],
+      mainLoopModel: 'test-model',
+      debug: false,
+      verbose: false,
+      thinkingConfig: { type: 'disabled' },
+      mcpClients: [],
+      mcpResources: {},
+      isNonInteractiveSession: true,
+      agentDefinitions: store.getState().agentDefinitions,
+    },
+    abortController: createAbortController(),
+    readFileState: createFileStateCacheWithSizeLimit(1),
+    getAppState: store.getState,
+    setAppState: store.setState,
+    messages: [],
+    setInProgressToolUseIDs: () => {},
+    setResponseLength: () => {},
+    updateFileHistoryState: () => {},
+    updateAttributionState: () => {},
+  }
+}
+
 function makeRuntimeHarness(
   runId: string,
   journal: WorkflowJournal,
@@ -78,11 +110,10 @@ function makeRuntimeHarness(
   return {
     events,
     harness: createWorkflowHarness({
-      toolUseContext: {
-        options: { mainLoopModel: 'test-model' },
-      } as unknown as ToolUseContext,
+      toolUseContext: makeToolUseContext(),
       canUseTool: (() => {}) as unknown as CanUseToolFn,
       runId,
+      workflowName: 'my-audit',
       emit: event => events.push(event),
       onAgentController: () => {},
       journal,
@@ -295,7 +326,8 @@ describe('Workflows API', () => {
       expect(command).toBeDefined()
       expect(command?.type).toBe('prompt')
       if (command?.type === 'prompt') {
-        expect(await command.getPromptForCommand('src/routes')).toEqual([
+        const context = makeToolUseContext([command])
+        expect(await command.getPromptForCommand('src/routes', context)).toEqual([
           expect.objectContaining({
             type: 'text',
             text: expect.stringContaining('{ name: "release-audit" }'),
@@ -307,6 +339,22 @@ describe('Workflows API', () => {
       if (originalApiKey === undefined) delete process.env.ANTHROPIC_API_KEY
       else process.env.ANTHROPIC_API_KEY = originalApiKey
     }
+  })
+
+  it('rejects non-string names instead of saving under the script name', async () => {
+    for (const name of [null, false, 0, ['audit'], { name: 'audit' }]) {
+      const response = await call('/api/workflows/save', {
+        method: 'POST',
+        body: { script: VALID_SCRIPT, name },
+      })
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({
+        error: 'BAD_REQUEST',
+        message: '`name` must be a string',
+      })
+    }
+    await expect(fs.stat(path.join(tmpHome, 'claude', 'workflows', 'my-audit.js')))
+      .rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('rejects a name intercepted by the desktop command router', async () => {
@@ -334,6 +382,20 @@ describe('Workflows API', () => {
       },
     })
     expect(response.status).toBe(400)
+  })
+
+  it('reports a compile error on validate and refuses to save the script', async () => {
+    // A second export parses as a module but cannot compile inside the workflow function.
+    const script = "export const meta = { name: 'broken', description: 'x' }\nexport const extra = 1"
+    const validate = await call('/api/workflows/validate', { method: 'POST', body: { script } })
+    expect(validate.status).toBe(200)
+    expect(await validate.json()).toEqual({ ok: false, error: expect.stringMatching(/^SyntaxError:/) })
+
+    const save = await call('/api/workflows/save', { method: 'POST', body: { script } })
+    expect(save.status).toBe(400)
+    expect(await save.json()).toEqual({ error: 'BAD_REQUEST', message: expect.stringMatching(/^SyntaxError:/) })
+    await expect(fs.stat(path.join(tmpHome, 'claude', 'workflows', 'broken.js')))
+      .rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('uses the CLI project scope when saving from a nested worktree', async () => {
@@ -1080,7 +1142,7 @@ describe('Workflows API', () => {
     const originalFetch = globalThis.fetch
     try {
       setBaseUrl('http://workflow.test')
-      globalThis.fetch = async (input, init) => {
+      globalThis.fetch = offlineFetch(async (input, init) => {
         const request = new Request(input, init)
         const url = new URL(request.url)
         return handleWorkflowsApi(
@@ -1088,7 +1150,7 @@ describe('Workflows API', () => {
           url,
           url.pathname.split('/').filter(Boolean),
         )
-      }
+      })
       useWorkflowStore.setState({ runs: {} })
       await useWorkflowStore.getState().hydrateSession(sessionId)
       await useWorkflowStore.getState().hydrateSession(sessionId)

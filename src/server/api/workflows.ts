@@ -82,7 +82,7 @@ export async function handleWorkflowsApi(
       if (typeof body.script !== 'string') {
         throw ApiError.badRequest('`script` is required')
       }
-      if (body.name !== undefined && typeof body.name !== 'string') {
+      if (typeof body.name !== 'undefined' && typeof body.name !== 'string') {
         throw ApiError.badRequest('`name` must be a string')
       }
       const saved = await workflowService.saveDefinition({

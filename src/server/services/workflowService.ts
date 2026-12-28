@@ -325,7 +325,7 @@ class WorkflowService {
     const parsed = parseWorkflowScript(script)
     if ('error' in parsed) return { ok: false, error: parsed.error }
     const compiled = compileWorkflowScript(parsed.scriptBody)
-    if (!compiled.ok) return { ok: false, error: compiled.error }
+    if (compiled.ok === false) return { ok: false, error: compiled.error }
     // A script can compile and still be guaranteed to throw on its first
     // Date.now()/Math.random(). Saying so here is the difference between a
     // squiggle in the editor and a failed run.
@@ -366,7 +366,7 @@ class WorkflowService {
     const parsed = parseWorkflowScript(script)
     if ('error' in parsed) throw ApiError.badRequest(parsed.error)
     const compiled = compileWorkflowScript(parsed.scriptBody)
-    if (!compiled.ok) throw ApiError.badRequest(compiled.error)
+    if (compiled.ok === false) throw ApiError.badRequest(compiled.error)
 
     const saved = await saveWorkflowScript({
       script,
