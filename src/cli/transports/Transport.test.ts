@@ -1,9 +1,40 @@
-import { expectTypeOf, test } from 'bun:test'
+import '../../../preload.ts'
+import { expect, expectTypeOf, spyOn, test } from 'bun:test'
+import * as ingress from '../../utils/sessionIngressAuth.js'
 import type { HybridTransport } from './HybridTransport.js'
 import type { SSETransport } from './SSETransport.js'
 import type { Transport } from './Transport.js'
-import type { getTransportForUrl } from './transportUtils.js'
+import { getTransportForUrl } from './transportUtils.js'
 import type { WebSocketTransport } from './WebSocketTransport.js'
+
+test('v2 reads signed worker streams without changing the session endpoint', async () => {
+  const previous = process.env.CLAUDE_CODE_USE_CCR_V2
+  process.env.CLAUDE_CODE_USE_CCR_V2 = '1'
+  const auth = spyOn(ingress, 'getSessionIngressAuthHeaders').mockReturnValue({})
+  const request = spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 403 }))
+  try {
+    for (const [protocol, scheme, slash] of [
+      ['ws', 'http', ''], ['wss', 'https', '/'], ['http', 'http', '/'], ['https', 'https', ''],
+    ]) {
+      const endpoint = `${protocol}://127.0.0.1:3123/sessions/a%2Fb${slash}?ticket=test%2Bvalue`
+      const url = new URL(endpoint)
+      const transport = getTransportForUrl(url)
+      try {
+        await transport.connect()
+        expect(request.mock.calls.at(-1)?.[0]).toBe(`${scheme}://127.0.0.1:3123/sessions/a%2Fb/worker/events/stream?ticket=test%2Bvalue`)
+        expect(url.href).toBe(endpoint)
+      } finally {
+        transport.close()
+      }
+    }
+    expect(request).toHaveBeenCalledTimes(4)
+  } finally {
+    request.mockRestore()
+    auth.mockRestore()
+    if (previous === undefined) delete process.env.CLAUDE_CODE_USE_CCR_V2
+    else process.env.CLAUDE_CODE_USE_CCR_V2 = previous
+  }
+})
 
 test('URL transports share the connection and callback contract', () => {
   expectTypeOf<ReturnType<typeof getTransportForUrl>>().toEqualTypeOf<Transport>()

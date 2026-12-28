@@ -2,6 +2,7 @@ import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import { CCRClient } from '../cli/transports/ccrClient.js'
 import type { HybridTransport } from '../cli/transports/HybridTransport.js'
 import { SSETransport } from '../cli/transports/SSETransport.js'
+import { workerEventsUrl } from '../cli/transports/Transport.js'
 import { logForDebugging } from '../utils/debug.js'
 import { errorMessage } from '../utils/errors.js'
 import { updateSessionIngressAuthToken } from '../utils/sessionIngressAuth.js'
@@ -185,13 +186,8 @@ export async function createV2ReplTransport(opts: {
     `[bridge:repl] CCR v2: worker sessionId=${sessionId} epoch=${epoch}${opts.epoch !== undefined ? ' (from /bridge)' : ' (via registerWorker)'}`,
   )
 
-  // Derive SSE stream URL. Same logic as transportUtils.ts:26-33 but
-  // starting from an http(s) base instead of a --sdk-url that might be ws://.
-  const sseUrl = new URL(sessionUrl)
-  sseUrl.pathname = sseUrl.pathname.replace(/\/$/, '') + '/worker/events/stream'
-
   const sse = new SSETransport(
-    sseUrl,
+    workerEventsUrl(sessionUrl),
     {},
     sessionId,
     undefined,
