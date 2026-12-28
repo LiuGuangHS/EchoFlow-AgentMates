@@ -318,6 +318,39 @@ describe('AgentTeamsPlanCard', () => {
     await waitFor(() => expect(teamPlansApi.act).toHaveBeenCalled())
     expect(vi.mocked(teamPlansApi.act).mock.calls[0]!.slice(1)).toEqual(['return', expect.any(String), 'Split implementation and review'])
   })
+  it('does not expand a team Stop to a turn that starts during the click', async () => {
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), parentPlanId: 'parent' } })
+    const { sessions, handleServerMessage } = useChatStore.getState()
+    useChatStore.setState({ sessions: { session: {
+      ...createDefaultSessionState(), connectionState: 'connected', stopTurnId: null,
+    } } })
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    try {
+      await open()
+      const button = screen.getByTestId('team-plan-stop')
+      button.addEventListener('click', () => {
+        handleServerMessage('session', { type: 'status', state: 'thinking', stopTurnId: 'replacement' })
+      }, { once: true })
+      fireEvent.click(button)
+      expect(send).not.toHaveBeenCalled()
+      expect(button).toBeEnabled()
+      fireEvent.click(button)
+      expect(send).toHaveBeenCalledExactlyOnceWith('session', {
+        type: 'stop_generation',
+        target: {
+          sessionId: 'session', turnId: 'replacement',
+          team: { incarnationId: 'incarnation', planId: 'plan', parentPlanId: 'parent', approval: null },
+        },
+      })
+    } finally {
+      send.mockRestore()
+      act(() => {
+        useChatStore.setState({ sessions })
+        useUIStore.setState({ toasts: [] })
+      })
+    }
+  })
+
   it.each(['draft', 'review_pending', 'cancelled'] as const)('keeps Stop available for existing workers while the incremental plan is %s', async state => {
     vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), state, parentPlanId: 'previous-running-plan' } })
     const { sessions, stopGeneration } = useChatStore.getState()
@@ -330,13 +363,14 @@ describe('AgentTeamsPlanCard', () => {
       await open()
       fireEvent.click(screen.getByRole('button', { name: 'Stop team and main task' }))
       expect(stop).toHaveBeenCalledExactlyOnceWith('session', {
-        team: { incarnationId: 'incarnation', planId: 'plan', parentPlanId: 'previous-running-plan' },
+        turnId: null,
+        team: { incarnationId: 'incarnation', planId: 'plan', parentPlanId: 'previous-running-plan', approval: null },
       })
       expect(send).toHaveBeenCalledExactlyOnceWith('session', {
         type: 'stop_generation',
         target: {
           sessionId: 'session', turnId: null,
-          team: { incarnationId: 'incarnation', planId: 'plan', parentPlanId: 'previous-running-plan' },
+          team: { incarnationId: 'incarnation', planId: 'plan', parentPlanId: 'previous-running-plan', approval: null },
         },
       })
       expect(screen.getByRole('button', { name: 'Stopping team and main task…' })).toBeDisabled()

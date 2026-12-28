@@ -23,6 +23,7 @@ export type ChatState = BaseChatState & RuntimeView & {
   timing?: Extract<ServerEvent, { type: 'message_complete' }>['timing']
   /** undefined: legacy connection; null: targeted stops supported, no known turn. */
   stopTurnId?: string | null
+  teamStopApproval?: boolean
   workflowRuns?: ChatWorkflow[]
   browserTabs?: BrowserTab[]
 }
@@ -760,6 +761,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             ...state, connected: true,
             stopTurnId: event.stopTurnId === undefined ? undefined
               : requestId(event.stopTurnId) ? event.stopTurnId : null,
+            teamStopApproval: event.teamStopApproval === true && (event.stopTurnId === null || requestId(event.stopTurnId)),
             workflowRuns: state.workflowRuns?.map(run => ({ ...run, beforeSync: true })),
           }
         : state

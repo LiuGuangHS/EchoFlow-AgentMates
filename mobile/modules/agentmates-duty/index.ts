@@ -12,6 +12,7 @@ export type DutyStatus = {
 type AgentMatesDutyModule = {
   pendingAddresses?(): Record<string, string>
   confirmAddress?(hostId: string, proof: string): void
+  retireAddress?(hostId: string, origin: string, proof: string, credential: string): void
   addListener?(event: 'onAddressChange', listener: () => void): { remove(): void }
   /** Adds or updates one `DutyHost` (JSON) and starts the service. */
   setHost(json: string): void

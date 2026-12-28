@@ -8,6 +8,7 @@ import {
   type TabType,
 } from '../../stores/tabStore'
 import {
+  captureTabStopTargets,
   closeTabsWithPolicy,
   getRunningSessionIds,
   isSessionTab,
@@ -111,6 +112,7 @@ const EMPTY_ACTIVITY_MESSAGES: UIMessage[] = []
 type PendingCloseRequest = {
   tabs: Tab[]
   runningSessionIds: string[]
+  stopTargets: ReturnType<typeof captureTabStopTargets>
 }
 
 export function TabBar() {
@@ -445,7 +447,8 @@ export function TabBar() {
     const runningSessionIds = getRunningSessionIds(targetTabs)
 
     if (runningSessionIds.length > 0) {
-      setPendingCloseRequest({ tabs: targetTabs, runningSessionIds })
+      const stopTargets = captureTabStopTargets(runningSessionIds)
+      setPendingCloseRequest({ tabs: targetTabs, runningSessionIds, stopTargets })
       return
     }
 
@@ -906,7 +909,8 @@ export function TabBar() {
               : t('tabs.closeConfirmStop'),
             onClick: () => {
               if (!pendingCloseRequest) return
-              closeTabsWithPolicy(pendingCloseRequest.tabs, pendingCloseRequest.runningSessionIds, true)
+              const { tabs, runningSessionIds, stopTargets } = pendingCloseRequest
+              closeTabsWithPolicy(tabs, runningSessionIds, true, stopTargets)
               setPendingCloseRequest(null)
             },
             variant: 'danger',

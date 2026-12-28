@@ -3304,6 +3304,7 @@ export const jp: Record<TranslationKey, string> = {
   'remoteHost.syncMatched': '同期先の設定と一致',
   'remoteHost.syncReview': '「選択」で同期先を再確認し、失敗または未実行の項目を選んで再試行してください。',
   'remoteHost.offline': 'ネットワークとリモートホストの接続状態を確認してください。',
+  'remoteHost.originRejected': 'ホストが現在のアドレスを拒否しました。アドレスを確認し、変更されている場合は新しいリンクでペアリングしてください。',
   'remoteHost.expired': 'もう一度ペアリングしてください。',
   'remoteHost.incompatible': 'ホストのプロトコルが一致しません。両方のアプリのバージョンを確認してください。',
   'remoteHost.storage': 'ペアリング情報を安全に保存できませんでした。',

@@ -3304,6 +3304,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'remoteHost.syncMatched': 'Remote settings match',
   'remoteHost.syncReview': 'Click Select to check the destination again, then choose failed or unstarted items to retry.',
   'remoteHost.offline': 'Check your network and make sure the remote host is online.',
+  'remoteHost.originRejected': 'The host rejected this address. Check the host address and pair with a new link if it changed.',
   'remoteHost.expired': 'Pair this device again to restore access.',
   'remoteHost.incompatible': 'Incompatible host protocol. Check the app version on both computers.',
   'remoteHost.storage': 'Could not save pairing details securely.',

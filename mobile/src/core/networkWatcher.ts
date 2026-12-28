@@ -1,6 +1,6 @@
 /**
  * 网络换了（Wi-Fi ↔ 蜂窝、断网后又连上）：旧套接字多半已经不通，
- * 却要等心跳漏掉才发现（15–30 秒）。一有变化就让会话立即探活。
+ * 却要等心跳漏掉才发现（15–30 秒）。立即通知变化，等网络稳定后再探活。
  */
 export type NetworkSnapshot = { type?: string; isConnected?: boolean }
 export type NetworkSubscribe = (listener: (state: NetworkSnapshot) => void) => { remove(): void }
@@ -25,9 +25,10 @@ const differs = (a: NetworkSnapshot, b: NetworkSnapshot) =>
  */
 export function watchNetwork(
   subscribe: NetworkSubscribe,
-  onChange: () => void,
+  onSettled: () => void,
   timers: Timers = defaultTimers,
-  readCurrent?: () => Promise<NetworkSnapshot>
+  readCurrent?: () => Promise<NetworkSnapshot>,
+  onImmediateChange?: () => void
 ) {
   let previous: NetworkSnapshot | undefined
   /** 基线读到之前收到的第一次报告：可能只是重报当前状态，也可能已经是一次变化。 */
@@ -36,13 +37,14 @@ export function watchNetwork(
   let stopped = false
   let pending: unknown
   const changed = (state: NetworkSnapshot) => {
+    onImmediateChange?.()
     // 断网时探也探不通；等网络回来那一次再探。
     timers.clear(pending)
     pending = undefined
-    if (state.isConnected === false) return
+    if (stopped || state.isConnected === false) return
     pending = timers.set(() => {
       pending = undefined
-      onChange()
+      onSettled()
     }, NETWORK_SETTLE_MS)
   }
   const subscription = subscribe((state) => {
@@ -54,7 +56,7 @@ export function watchNetwork(
       if (differs(before, next)) changed(next)
     } else if (reading) early = next
   })
-  readCurrent?.()
+  const baselineReady = readCurrent?.()
     .then((state) => {
       if (stopped) return
       const baseline = { type: state.type, isConnected: state.isConnected }
@@ -63,14 +65,15 @@ export function watchNetwork(
       else if (differs(baseline, early)) changed(previous!)
     })
     .catch(() => {
-      /* 读不到就退回旧办法：第一次报告当基线。 */
+      // 后续仍用第一次报告作基线。已收到的报告无法排除切网，先撤销自动首发。
+      if (!stopped && early) onImmediateChange?.()
     })
     .finally(() => {
       reading = false
     })
-  return () => {
+  return Object.assign(() => {
     stopped = true
     timers.clear(pending)
     subscription.remove()
-  }
+  }, { baselineReady })
 }

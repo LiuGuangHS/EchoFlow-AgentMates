@@ -3303,6 +3303,7 @@ export const zh: Record<TranslationKey, string> = {
   'remoteHost.syncMatched': '目標設定與本機一致',
   'remoteHost.syncReview': '點「選擇」重新核對目標主機，再勾選失敗或未執行的項目重試。',
   'remoteHost.offline': '無法連線至遠端主機，請檢查網路與主機狀態。',
+  'remoteHost.originRejected': '主機拒絕了目前的位址。請核對主機位址，若已變更，請用新連結配對。',
   'remoteHost.expired': '配對已失效，請重新配對。',
   'remoteHost.incompatible': '主機通訊協定版本不相容，請核對兩端版本。',
   'remoteHost.storage': '無法安全儲存配對資訊。',

@@ -1082,7 +1082,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(second)
 
     expect(second.sent.map((payload) => JSON.parse(payload))).toEqual([
-      { type: 'connected', sessionId, stopTurnId: null },
+      { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true },
       { type: 'input_turn_snapshot', messageUuids: [] },
       {
         type: 'computer_use_permission_request',
@@ -5221,6 +5221,53 @@ describe('WebSocket handler session isolation', () => {
         allowed: false,
       })
     }
+  })
+
+  it('only confirms a saved runtime on reconnect if its provider is available', async () => {
+    const ws = makeClientSocket(`saved-runtime-${crypto.randomUUID()}`)
+    const launch = {
+      filePath: '/tmp/saved.jsonl', projectDir: '/tmp', workDir: '/tmp',
+      transcriptMessageCount: 1, customTitle: null,
+      runtimeProviderId: 'deleted', runtimeModelId: 'old-model',
+    }
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(launch)
+    mockSavedDeepSeekProvider()
+    const applied = () => ws.sent.map(payload => JSON.parse(payload)).filter(m => m.type === 'runtime_config_applied')
+    handleWebSocket.open(ws)
+    await flushMicrotasks()
+    expect(applied()).toEqual([])
+
+    launch.runtimeProviderId = 'deepseek'
+    launch.runtimeModelId = 'deepseek-v4-pro'
+    handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+    await flushMicrotasks()
+    expect(applied()).toMatchObject([{ providerId: 'deepseek', modelId: 'deepseek-v4-pro' }])
+  })
+
+  it('does not repeat a selection acknowledgement when the reconnect read finishes late', async () => {
+    const sessionId = `late-runtime-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    const reading = deferred()
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null).mockImplementationOnce(async () => {
+      await reading.promise
+      return {
+        filePath: '/tmp/saved.jsonl', projectDir: '/tmp', workDir: '/tmp',
+        transcriptMessageCount: 1, customTitle: null,
+        runtimeProviderId: null, runtimeModelId: 'old-model',
+      }
+    })
+    spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue()
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp')
+    handleWebSocket.open(ws)
+    handleWebSocket.message(ws, JSON.stringify({
+      type: 'set_runtime_config', providerId: null, modelId: 'claude-opus-4-8',
+    }))
+    await __enqueueRuntimeTransitionForTests(sessionId, Promise.resolve())
+    reading.resolve()
+    await flushMicrotasks()
+    const applied = ws.sent.map(payload => JSON.parse(payload)).filter(m => m.type === 'runtime_config_applied')
+    expect(applied).toHaveLength(1)
+    expect(applied[0]).toMatchObject({ modelId: 'claude-opus-4-8' })
   })
 
   it('acknowledges independent Claude modes across windows, restores saved modes and rejects unavailable models', async () => {

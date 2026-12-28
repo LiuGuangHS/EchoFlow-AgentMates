@@ -1,9 +1,9 @@
-import { createHmac, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { isImPlatform, isImPlatformList, watchRemoteExpiry, type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
 import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
 import {
-  readRemotePairLink, validRemoteId, type RemoteConnection, type RemoteError, type RemoteHostRequest,
+  canKeepSeparatePairing, readRemotePairLink, validRemoteId, type RemoteConnection, type RemoteError, type RemoteHostRequest,
   type RemoteHostResult, type RemoteImRequest, type RemoteImStatus, type RemoteSyncChoice,
 } from '../../src/lib/desktopHost/remoteHosts'
 import { RemoteHostProfiles, isNativeToken } from './remoteHostProfiles'
@@ -163,7 +163,7 @@ export class RemoteHostManager {
 
   private disconnect(connection: Connection, error: RemoteError) {
     if (this.current !== connection) return
-    if (error !== 'offline' || this.pending?.baseUrl === connection.credential.baseUrl) this.cancelPair()
+    if (!canKeepSeparatePairing(error) || this.pending?.baseUrl === connection.credential.baseUrl) this.cancelPair()
     this.releaseConnection()
     this.error = error
     this.notify()
@@ -323,10 +323,37 @@ export class RemoteHostManager {
     return this.profiles?.get(this.activeId)?.syncResults?.[key]
   }
 
+  private async checkSkillResult(connection: Connection, item: RemoteSyncEntry, choice: RemoteSyncChoice, signal: AbortSignal) {
+    const saved = choice.status
+    choice.status = 'unknown'
+    if (signal.aborted) return
+    const source = item.data
+    if (typeof source !== 'string' && (!source || typeof source !== 'object' || !('id' in source))) return
+    const data = typeof source === 'string'
+      ? { action: 'verify', digest: createHash('sha256').update(source).digest('hex') }
+      : { action: 'verify', marketId: source.id, version: 'version' in source ? source.version : undefined }
+    const result = await this.operation(connection, '/sync/preview', { kind: 'skill', name: item.name, data }, signal)
+      .catch(() => undefined)
+    if (signal.aborted || !result) return
+    if (saved === 'unknown') {
+      if (result.status === 'conflict') choice.sameName = true
+      return
+    }
+    if (result.status === 'matched') choice.status = 'added'
+    if (result.status === 'conflict') choice.status = 'conflict'
+    if (result.status === 'missing') choice.status = 'ready'
+  }
+
   private async checkSyncResults(connection: Connection, prior: Map<RemoteSyncChoice, SyncCandidate>, signal: AbortSignal) {
     const catalogs = new Map<string, Record<string, unknown> | null>()
+    const checking = AbortSignal.any([signal, AbortSignal.timeout(20_000)])
     for (const [choice, { item }] of prior) {
-      const path = item.kind === 'settings' ? '/api/settings/user' : item.kind === 'provider' ? '/api/providers' : '/api/skills/mentions'
+      if (item.kind === 'skill') {
+        await this.checkSkillResult(connection, item, choice, checking)
+        signal.throwIfAborted()
+        continue
+      }
+      const path = item.kind === 'settings' ? '/api/settings/user' : '/api/providers'
       let catalog = catalogs.get(path)
       if (catalog === undefined) {
         try {
@@ -348,7 +375,7 @@ export class RemoteHostManager {
         if (choice.status === 'unknown' && matches) choice.status = 'matched'
         if (choice.status === 'added' && !matches) choice.status = 'ready'
       } else {
-        const list = item.kind === 'provider' ? catalog.providers : catalog.skills
+        const list = catalog.providers
         if (!Array.isArray(list)) continue
         const exists = list.some(entry => entry?.name === item.name)
         if (choice.status === 'unknown' && exists) choice.sameName = true
@@ -375,6 +402,7 @@ export class RemoteHostManager {
       const entries = new Map<string, SyncCandidate>()
       const prior = new Map<RemoteSyncChoice, SyncCandidate>()
       const saved = this.profiles?.get(this.activeId)?.syncResults
+      const current = new Set<string>()
       const names: string[] = []
       const servers: RemoteSyncEntry[] = []
       for (const item of items as RemoteSyncEntry[]) {
@@ -395,15 +423,16 @@ export class RemoteHostManager {
           choice.status = saved?.[candidate.key] ?? 'ready'
           if (choice.status === 'ready') entries.set(id, candidate)
           else prior.set(choice, candidate)
+        } else if (saved && item.kind === 'skill' && item.data) {
+          current.add(syncCandidate(connection, item).key)
         }
         choices.push(choice)
       }
       if (prior.size) await this.checkSyncResults(connection, prior, reading)
       reading.throwIfAborted()
-      const current = new Set<string>()
       for (const [choice, candidate] of prior) {
         if (choice.status === 'ready') entries.set(choice.id, candidate)
-        if (choice.status === 'added') current.add(candidate.key)
+        else current.add(candidate.key)
       }
       if (!connection.batch && saved && saved === this.profiles?.get(this.activeId)?.syncResults) {
         this.storage(store => store.retainSyncResults(current))

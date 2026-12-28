@@ -42,9 +42,9 @@ function setup() {
   const timers: Array<{ id: number; callback: () => void; delay: number }> = []
   const cancelled = new Set<number>()
   let runtimeAlive = true
-  spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay = 0) => {
+  spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, delay = 0, ...args: unknown[]) => {
     const id = timers.length + 1
-    timers.push({ id, callback, delay })
+    timers.push({ id, callback: () => callback(...args), delay })
     return id as any
   }) as any)
   spyOn(globalThis, 'clearTimeout').mockImplementation((id: any) => { cancelled.add(id) })
@@ -399,6 +399,107 @@ describe('background task cleanup boundaries', () => {
       expect(s.ws.sent.at(-1)).toMatchObject({ type: 'error', code: 'STOP_TARGET_CHANGED' })
     },
   )
+
+  it('allows a turn-only Stop only after ruling out team work for that lead', async () => {
+    const { sessionId, ws } = setup()
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'work' }))
+    await flushMicrotasks()
+    const turnId = ws.sent.findLast((message: any) => message.type === 'status').stopTurnId
+    const stop = JSON.stringify({ type: 'stop_generation', target: { sessionId, turnId } })
+    spyOn(plans, 'findTeamPlanForSession').mockRejectedValueOnce(new Error('read failed')).mockResolvedValue(null)
+    spyOn(teamPlanRuntime, 'listTeamPlanRuntimeParentIds').mockReturnValueOnce([sessionId]).mockReturnValue([])
+    for (const reason of ['unknown plan', 'live workers']) {
+      ws.sent.length = 0
+      handleWebSocket.message(ws, stop)
+      await flushMicrotasks()
+      expect(ws.sent, reason).toEqual([expect.objectContaining({ code: 'STOP_TARGET_CHANGED' })])
+      expect(conversationService.sendInterrupt).not.toHaveBeenCalled()
+    }
+    handleWebSocket.message(ws, stop)
+    await flushMicrotasks()
+    expect(ws.sent).toContainEqual({ type: 'stop_accepted' })
+    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId)
+  })
+
+  it.each(['disconnect', 'timeout'])('ignores a team lookup that completes after %s and admits only a fresh Stop', async reason => {
+    const { sessionId, ws, client, close, timers } = setup()
+    const team = { incarnationId: 'run', planId: 'addition', parentPlanId: 'parent', approval: null }
+    const current = { ...team, sessionId, state: 'review_pending' } as TeamPlanRecord
+    const lookup = Promise.withResolvers<TeamPlanRecord>()
+    spyOn(plans, 'findTeamPlanForSession').mockReturnValueOnce(lookup.promise).mockResolvedValue(current)
+    const message = JSON.stringify({ type: 'stop_generation', target: { sessionId, turnId: null, team } })
+    const next = reason === 'disconnect' ? client() : ws
+    handleWebSocket.message(ws, message)
+    if (reason === 'disconnect') {
+      close()
+      handleWebSocket.open(next)
+    } else {
+      const deadline = timers.findLast(timer => timer.delay === 10_000)
+      expect(deadline).toBeDefined()
+      deadline!.callback()
+      await flushMicrotasks()
+      expect(ws.sent.at(-1)).toMatchObject({ type: 'error', code: 'STOP_TARGET_CHANGED' })
+    }
+    lookup.resolve(current)
+    await flushMicrotasks()
+    expect(ws.sent).not.toContainEqual({ type: 'stop_accepted' })
+    expect(conversationService.sendInterrupt).not.toHaveBeenCalled()
+    handleWebSocket.message(next, message)
+    await flushMicrotasks()
+    expect(next.sent).toContainEqual({ type: 'stop_accepted' })
+    expect(conversationService.sendInterrupt).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects unverified or replaced approvals before stopping the lead or its tasks', async () => {
+    const session = setup()
+    const { sessionId, ws } = session
+    const team = { incarnationId: 'run', planId: 'addition', parentPlanId: 'parent' }
+    const approval = { requestId: 'approved', revision: 3 }
+    const current = {
+      sessionId, ...team, teamName: 'review', state: 'running', revision: 6, approvedSnapshot: approval,
+    } as TeamPlanRecord
+    spyOn(plans, 'findTeamPlanForSession').mockResolvedValue(current)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'work' }))
+    await flushMicrotasks()
+    const turnId = ws.sent.findLast((message: any) => message.type === 'status').stopTurnId
+    expect(turnId).toBeString()
+    session.startTask('shell')
+    for (const observed of [
+      undefined,
+      team,
+      { ...team, approval: null },
+      { ...team, approval: { ...approval, requestId: 'previous' } },
+      { ...team, approval: { ...approval, revision: 2 } },
+      { ...team, approval: { requestId: approval.requestId } },
+      { ...team, approval, incarnationId: 'same-name-previous-team' },
+    ]) {
+      ws.sent.length = 0
+      handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation', target: { sessionId, turnId, team: observed } }))
+      await flushMicrotasks()
+      expect(ws.sent).toEqual([expect.objectContaining({ type: 'error', code: 'STOP_TARGET_CHANGED' })])
+      expect(conversationService.sendInterrupt).not.toHaveBeenCalled()
+      expect(session.control).not.toHaveBeenCalled()
+    }
+    const target = { sessionId, turnId, team: { ...team, approval } }
+    handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation', target }))
+    await flushMicrotasks()
+    expect(ws.sent).toContainEqual({ type: 'stop_accepted' })
+    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId, current)
+    expect(session.control).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not treat an active addition without an approval snapshot as a pending team Stop', async () => {
+    const { sessionId, ws } = setup()
+    const team = { incarnationId: 'run', planId: 'addition', parentPlanId: 'parent' }
+    spyOn(plans, 'findTeamPlanForSession').mockResolvedValue({ ...team, sessionId, state: 'running' } as TeamPlanRecord)
+    for (const observed of [team, { ...team, approval: null }]) {
+      const target = { sessionId, turnId: null, team: observed }
+      handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation', target }))
+      await flushMicrotasks()
+      expect(ws.sent.at(-1)).toMatchObject({ type: 'error', code: 'STOP_TARGET_CHANGED' })
+      expect(conversationService.sendInterrupt).not.toHaveBeenCalled()
+    }
+  })
 
   it('does not treat an unidentified live turn as a background-only team', async () => {
     const s = setup()

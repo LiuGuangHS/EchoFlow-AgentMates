@@ -1,3 +1,4 @@
+import { teamStopTarget } from '../../../src/shared/stopTarget'
 import { hasRunningSubagentTasks } from '../lib/backgroundTasks'
 import { areTeamMembersAllStopped, isTeamPlanActive } from '../lib/teamRunning'
 import { useChatStore } from '../stores/chatStore'
@@ -13,7 +14,7 @@ import { useTeamStore } from '../stores/teamStore'
  * The composer and the 轨迹 toolbar both offer Stop. The rule lives here so the
  * view that hides the composer cannot drift from the one it replaces.
  */
-export type SessionStopOffer = 'turn' | 'background' | null
+export type SessionStopOffer = { kind: 'turn' | 'background'; stop: () => boolean } | null
 
 export function useSessionStopOffer(sessionId: string | null | undefined): SessionStopOffer {
   const isMemberSession = useTeamStore((state) => sessionId ? !!state.getMemberBySessionId(sessionId) : false)
@@ -21,19 +22,23 @@ export function useSessionStopOffer(sessionId: string | null | undefined): Sessi
     sessionId ? state.tabs.find((tab) => tab.sessionId === sessionId)?.type === 'subagent' : false,
   )
   const turnRunning = useChatStore((state) => sessionId ? (state.sessions[sessionId]?.chatState ?? 'idle') !== 'idle' : false)
+  const turnId = useChatStore(state => sessionId ? state.sessions[sessionId]?.stopTurnId ?? null : null)
+  const stopGeneration = useChatStore(state => state.stopGeneration)
   const hasRunningSubagents = useChatStore((state) =>
     sessionId ? hasRunningSubagentTasks(state.sessions[sessionId]?.backgroundAgentTasks) : false,
   )
   // Approved team processes are tracked by their plan, not background-agent
   // notifications. Keep Stop available after the review card is dismissed.
-  const teamPlanRunning = useTeamPlanStore((state) =>
-    isTeamPlanActive(sessionId ? state.bySession[sessionId]?.plan : undefined))
+  const plan = useTeamPlanStore(state => sessionId ? state.bySession[sessionId]?.plan : undefined)
   // Stop pauses a running team without ending its plan, so the plan alone
   // would keep offering Stop after every member is already stopped.
   const teamMembersAllStopped = useTeamStore((state) =>
     areTeamMembersAllStopped(sessionId ? state.workbenchesBySession[sessionId]?.snapshots.at(-1)?.team : undefined))
   if (!sessionId || isMemberSession || isSubagentTab) return null
-  if (turnRunning) return 'turn'
-  if (hasRunningSubagents || (teamPlanRunning && !teamMembersAllStopped)) return 'background'
-  return null
+  if (!turnRunning && !hasRunningSubagents && (!isTeamPlanActive(plan) || teamMembersAllStopped)) return null
+  const team = teamStopTarget(plan)
+  return {
+    kind: turnRunning ? 'turn' : 'background',
+    stop: () => stopGeneration(sessionId, { turnId, team }),
+  }
 }

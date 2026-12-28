@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { teamStopTarget, type TeamStopTarget } from '../../shared/stopTarget.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
 
 type CliRuntime = 'bundled' | 'installed' | 'legacy'
@@ -204,7 +205,7 @@ async function messageMember(h: Harness, to: string, from: string, text: string)
   await writeToMailbox(to, { from, text, timestamp: new Date().toISOString() }, h.teamName)
 }
 
-async function planRequest(h: Harness, action?: 'pause' | 'resume' | 'recover' | 'end', body?: object) {
+async function planRequest(h: Harness, action?: 'pause' | 'resume' | 'recover' | 'end' | 'approve', body?: object) {
   const { handleTeamsApi } = await import('../api/teams.js')
   const url = new URL(action
     ? `http://127.0.0.1/api/teams/${h.teamName}/plan/${action}`
@@ -480,6 +481,109 @@ test('a stale approval for the same plan cannot stop its current worker', async 
     expect((await h.teamMember('reader'))?.terminated).not.toBe(true)
   } finally {
     await h.cleanup()
+  }
+}, 30_000)
+
+async function openStopClient(sessionId: string) {
+  const { handleWebSocket, __resetWebSocketHandlerStateForTests } = await import('../ws/handler.js')
+  const channel = Bun.serve<import('../ws/handler.js').WebSocketData>({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      return server.upgrade(request, { data: {
+        sessionId, channel: 'client', clientKind: 'full', connectedAt: Date.now(),
+        sdkToken: null, serverPort: server.port!, serverHost: '127.0.0.1',
+      } }) ? undefined : new Response('Upgrade failed', { status: 400 })
+    },
+    websocket: handleWebSocket,
+  })
+  const client = new WebSocket(`ws://127.0.0.1:${channel.port}/ws/${sessionId}`)
+  const replies: import('../ws/events.js').ServerMessage[] = []
+  client.onmessage = event => {
+    const message = JSON.parse(String(event.data))
+    if (message.type === 'stop_accepted' || message.type === 'error') replies.push(message)
+  }
+  return {
+    client, replies,
+    async close() {
+      client.close()
+      await channel.stop(true)
+      __resetWebSocketHandlerStateForTests()
+    },
+  }
+}
+
+test('a legacy socket can still pause the original team before any addition', async () => {
+  const h = await startHarness(['reader'])
+  const { client, replies, close } = await openStopClient(h.parentId)
+  try {
+    await h.waitFor(() => client.readyState === WebSocket.OPEN, 'legacy client')
+    client.send(JSON.stringify({ type: 'stop_generation' }))
+    await h.waitFor(() => !h.service.hasSession(h.memberIds.reader!) || replies.length > 0, 'original team Stop')
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(replies).toEqual([])
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    expect(await h.teamMember('reader')).toMatchObject({ terminated: true, userStop: { planId: h.planId } })
+  } finally {
+    await close()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a delayed Stop from pending review spares the approved addition until a refreshed Stop', async () => {
+  const store = await import('../../utils/swarm/teamPlanStore.js')
+  const runtime = await import('./teamPlanRuntime.js')
+  const harness = await startHarness(['reader'])
+  const sessionId = harness.parentId
+  const { client, replies, close } = await openStopClient(sessionId)
+  let additionId: string | undefined
+  try {
+    await harness.waitFor(() => client.readyState === WebSocket.OPEN, 'reviewing window')
+    const { plan } = await planRequest(harness)
+    await store.mutateTeamPlan(harness.teamName, { ...plan, expectedRevision: plan.revision }, current => ({
+      ...current, agentCatalog: { research: { systemPrompt: 'Read only', tools: ['Read'], source: 'built-in', sourceIdentity: { kind: 'builtin' } } },
+    }))
+    const addition = await store.stageMember(harness.teamName, { ...plan.members[0]!, id: 'writer', name: 'writer', prompt: 'Work as writer' })
+    additionId = addition.planId
+    const review = await store.submitTeamPlan(harness.teamName, { ...addition, expectedRevision: addition.revision }, {
+      tasks: [{ id: 'write', subject: 'Write', ownerId: 'writer', dependencies: [] }],
+    })
+    const { incarnationId, planId, parentPlanId } = review
+    const stop = (team: TeamStopTarget) => JSON.stringify({
+      type: 'stop_generation', target: { sessionId, turnId: null, team },
+    })
+    const delayed = [
+      stop(teamStopTarget(review)!),
+      stop({ incarnationId, planId, parentPlanId }),
+      JSON.stringify({ type: 'stop_generation' }),
+    ]
+    const approved = await planRequest(harness, 'approve', {
+      sessionId, incarnationId, planId, expectedRevision: review.revision, requestId: 'approve-writer',
+    })
+    expect(approved.status).toBe(200)
+    await harness.waitFor(async () => (await store.readTeamPlan(harness.teamName))?.state === 'running' &&
+      (await harness.leadNotifications()).some(report => report.from === 'writer'), 'new member result')
+    const writer = (await harness.teamMember('writer'))!.sessionId!
+    expect(harness.service.hasSession(writer)).toBe(true)
+    for (const [index, message] of delayed.entries()) {
+      client.send(message)
+      await harness.waitFor(() => replies.length > index || !harness.service.hasSession(writer), 'delayed Stop response')
+      await harness.service.waitForTeamWorkersStopped(sessionId)
+      expect({ reply: replies[index], writerRunning: harness.service.hasSession(writer) }).toMatchObject({
+        reply: { type: 'error', code: 'STOP_TARGET_CHANGED' }, writerRunning: true,
+      })
+      expect(harness.service.hasSession(harness.memberIds.reader!)).toBe(true)
+    }
+    const { plan: refreshed } = await planRequest(harness)
+    client.send(stop(teamStopTarget(refreshed)!))
+    await harness.waitFor(() => replies.length > delayed.length, 'refreshed Stop response')
+    await harness.service.waitForTeamWorkersStopped(sessionId)
+    expect(replies[delayed.length]).toEqual({ type: 'stop_accepted' })
+    expect(harness.service.hasSession(writer)).toBe(false)
+    expect(harness.service.hasSession(harness.memberIds.reader!)).toBe(false)
+  } finally {
+    await close()
+    if (additionId) await runtime.stopTeamPlanRuntime(additionId)
+    await harness.cleanup()
   }
 }, 30_000)
 
@@ -1258,6 +1362,326 @@ test("the user's Stop pauses the team instead of ending it, and only an instruct
   }
 }, 30_000)
 
+test('Stop survives repeated plan reads after restart and only a new envelope wakes its member', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { teamService } = await import('./teamService.js')
+  const { readUnreadMessages, writeToMailbox } = await import('../../utils/teammateMailbox.js')
+  const initial = Promise.withResolvers<void>()
+  const h = await startHarness(['reader', 'writer'], { initialMemberReply: initial.promise })
+  try {
+    const at = Date.now()
+    const timestamp = new Date(at).toISOString()
+    const message = { from: 'user', timestamp, text: 'Check the release' }
+    expect(await writeToMailbox('reader', { ...message, id: 'queued' }, h.teamName)).toBe(true)
+    // The writer's envelope has been admitted, but its inbox does not exist yet.
+    const sending = teamService.sendMemberMessage(h.teamName, (await h.teamMember('writer'))!.agentId, '/compact')
+    const clock = spyOn(Date, 'now').mockReturnValue(at)
+    try {
+      h.service.sendInterrupt(h.parentId)
+    } finally { clock.mockRestore() }
+    await sending
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await h.waitFor(async () => !!(await h.teamMember('reader'))?.terminated && !!(await h.teamMember('writer'))?.terminated, 'stopped workers')
+    initial.resolve()
+    const starts = spyOn(h.service, 'startSession')
+    try {
+      for (let restart = 0; restart < 2; restart++) {
+        runtime.forgetTeamPlanRuntimesForTests()
+        expect((await planRequest(h)).plan.state).toBe('running')
+        expect((await planRequest(h)).plan.state).toBe('running')
+        await Bun.sleep(650)
+        expect(h.memberRequests('reader')).toHaveLength(1)
+        expect(starts).not.toHaveBeenCalled()
+        expect(await runtime.hasPendingTeamPowerWork()).toBe(false)
+      }
+      expect(await readUnreadMessages('reader', h.teamName)).toMatchObject([{ id: 'queued' }])
+      expect(await readUnreadMessages('writer', h.teamName)).toMatchObject([{ text: '/compact' }])
+      // Same sender, text and millisecond, distinct envelope. The other member stays stopped.
+      expect(await writeToMailbox('reader', { ...message, id: 'new' }, h.teamName)).toBe(true)
+      await h.waitFor(async () => h.memberRequests('reader').length > 1 && !(await readUnreadMessages('reader', h.teamName)).length, 'new instruction')
+      await Bun.sleep(550)
+      expect(starts.mock.calls.map(([id]) => id)).toEqual([h.memberIds.reader])
+      expect(h.memberRequests('reader')).toHaveLength(2)
+      expect(h.memberRequests('reader')[1]?.prompt).toContain(message.text)
+      expect(h.memberRequests('writer')).toHaveLength(1)
+      await messageMember(h, 'writer', 'user', 'Continue the review')
+      await h.waitFor(() => h.memberRequests('writer').some(request => request.prompt.includes('Continue the review')), 'writer resumes')
+      expect(h.memberRequests('writer')).toHaveLength(2)
+    } finally { starts.mockRestore() }
+  } finally {
+    initial.resolve()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('a late instruction and a lead message already queued when the user speaks cannot undo Stop', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { writeToMailbox } = await import('../../utils/teammateMailbox.js')
+  const h = await startHarness(['reader'])
+  try {
+    const before = new Date(Date.now() - 1_000).toISOString()
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await h.waitFor(async () => !!(await h.teamMember('reader'))?.terminated, 'stopped worker')
+    runtime.forgetTeamPlanRuntimesForTests()
+    await planRequest(h)
+    expect(await writeToMailbox('reader', { from: 'user', text: 'Late', timestamp: before }, h.teamName)).toBe(true)
+    const at = Date.now()
+    const message = { from: 'team-lead', text: 'Review the plan', timestamp: new Date(at).toISOString() }
+    expect(await writeToMailbox('reader', message, h.teamName)).toBe(true)
+    const clock = spyOn(Date, 'now').mockReturnValue(at)
+    try {
+      await userMessagesLead(h)
+    } finally { clock.mockRestore() }
+    expect(await runtime.hasPendingTeamPowerWork()).toBe(false)
+    await Bun.sleep(600)
+    expect(h.requests).toHaveLength(1)
+    expect(await writeToMailbox('reader', message, h.teamName)).toBe(true)
+    await userMessagesLead(h)
+    await h.waitFor(() => h.requests.length === 2, 'fresh lead instruction')
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test('an unreadable inbox at Stop holds even clock-skewed mail for review', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { getInboxPath, writeToMailbox, readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const initial = Promise.withResolvers<void>()
+  const h = await startHarness(['reader'], { initialMemberReply: initial.promise })
+  try {
+    const inbox = getInboxPath('reader', h.teamName)
+    const mail = { from: 'user', text: 'Queued before Stop', timestamp: new Date(Date.now() + 60_000).toISOString() }
+    expect(await writeToMailbox('reader', mail, h.teamName)).toBe(true)
+    const original = await readFile(inbox)
+    await writeFile(inbox, '[')
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await h.waitFor(async () => !!(await h.teamMember('reader'))?.terminated, 'stopped worker')
+    runtime.forgetTeamPlanRuntimesForTests()
+    await writeFile(inbox, original)
+    initial.resolve()
+    const { control } = await planRequest(h)
+    await Bun.sleep(700)
+    expect(h.requests).toHaveLength(1)
+    expect(control.members).toMatchObject([{ state: 'paused', selectable: true }])
+    expect(await readUnreadMessages('reader', h.teamName)).toMatchObject([mail])
+  } finally {
+    initial.resolve()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test('Stop records the boundary while a member is still draining', async () => {
+  const { memberControl } = await import('./teamRuntimeControl.js')
+  const h = await startHarness(['reader'])
+  const drain = Promise.withResolvers<void>()
+  const stop = h.service.stopSessionAndWait.bind(h.service)
+  const delayed = spyOn(h.service, 'stopSessionAndWait').mockImplementation(async (...args) => {
+    if (args[0] === h.memberIds.reader) await drain.promise
+    return stop(...args)
+  })
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'idle member')
+    h.service.sendInterrupt(h.parentId)
+    await h.waitFor(async () => !!memberControl((await h.teamMember('reader'))!).userStop, 'durable Stop before exit', 2_000)
+    expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
+    expect((await h.teamMember('reader'))?.terminated).not.toBe(true)
+    drain.resolve()
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    expect(await h.teamMember('reader')).toMatchObject({ isActive: false, terminated: true })
+  } finally {
+    drain.resolve()
+    delayed.mockRestore()
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await h.cleanup()
+  }
+}, 30_000)
+
+async function interruptWithoutRosterWrite(h: Harness) {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { migrationMaintenance } = await import('../migrationMaintenance.js')
+  const { getTeamFilePath } = await import('../../utils/swarm/teamHelpers.js')
+  const locks = await import('../../utils/lockfile.js')
+  const lock = locks.lock
+  let denied = 0
+  const unavailable = spyOn(locks, 'lock').mockImplementation(async (file, options) => {
+    if (file !== getTeamFilePath(h.teamName)) return lock(file, options)
+    denied++
+    throw new Error('fixture: roster unavailable during Stop')
+  })
+  try {
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await migrationMaintenance.drain()
+    expect(denied).toBeGreaterThan(0)
+    runtime.forgetTeamPlanRuntimesForTests()
+  } finally { unavailable.mockRestore() }
+}
+
+test.each(['busy', 'idle'])('an interrupted Stop write leaves %s legacy mail available for manual recovery', async activity => {
+  const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const initial = Promise.withResolvers<void>()
+  const h = await startHarness(['reader'], { initialMemberReply: initial.promise })
+  try {
+    if (activity === 'idle') {
+      initial.resolve()
+      await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'idle member')
+      expect((await h.teamMember('reader'))?.isActive).toBe(false)
+    }
+    await mutateTeamFileAsync(h.teamName, team => ({
+      ...team, members: team.members.map(member => ({ ...member, extension: 'keep' })),
+    }))
+    await messageMember(h, 'reader', 'user', 'Wait for my review')
+    await interruptWithoutRosterWrite(h)
+    initial.resolve()
+    const { plan, control } = await planRequest(h)
+    await Bun.sleep(700)
+    expect(h.requests).toHaveLength(1)
+    expect(control.members).toMatchObject([{ state: 'paused', selectable: true }])
+    expect(await h.teamMember('reader')).toMatchObject({ extension: 'keep' })
+    const resume = await planRequest(h, 'resume', {
+      sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId,
+      expectedRevision: plan.revision, controlRevision: control.revision, requestId: 'reviewed',
+      members: [{ id: 'reader', sessionId: h.memberIds.reader }],
+    })
+    expect(resume.status).toBe(200)
+    await h.waitFor(() => h.requests.length === 2, 'explicit recovery')
+    expect(h.requests[1]?.prompt).toContain('Wait for my review')
+  } finally {
+    initial.resolve()
+    await h.cleanup()
+  }
+}, 30_000)
+
+test.each(['plan lookup', 'notice delivery'])('Stop during %s revokes a pending lead message', async phase => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(() => h.leadRequests.length === 1, 'initial lead request')
+    if (phase === 'notice delivery') {
+      h.service.sendInterrupt(h.parentId)
+      await h.service.waitForTeamWorkersStopped(h.parentId)
+    }
+    const send = h.service.sendMessage.bind(h.service)
+    const delayed = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (phase === 'notice delivery' && args[0] === h.parentId) h.service.sendInterrupt(h.parentId)
+      return send(...args)
+    })
+    try {
+      const pending = runtime.noteLeadUserMessage(h.parentId)
+      if (phase === 'plan lookup') h.service.sendInterrupt(h.parentId)
+      await pending
+      await h.service.waitForTeamWorkersStopped(h.parentId)
+    } finally { delayed.mockRestore() }
+    await messageMember(h, 'reader', 'team-lead', 'Stale lead turn')
+    await Bun.sleep(750)
+    expect(h.requests).toHaveLength(1)
+    expect(h.leadRequests).toHaveLength(1)
+    expect(await userMessagesLead(h)).toHaveLength(1)
+    await messageMember(h, 'reader', 'team-lead', 'Fresh lead turn')
+    await h.waitFor(() => h.requests.length === 2, 'newly authorized lead')
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test('Stop during reservation releases only the unsent mail before cold recovery', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const locks = await import('../../utils/lockfile.js')
+  const { migrationMaintenance } = await import('../migrationMaintenance.js')
+  const { getTeamFilePath } = await import('../../utils/swarm/teamHelpers.js')
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const { memberControl } = await import('./teamRuntimeControl.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'idle member')
+    const gate = Promise.withResolvers<void>()
+    const replace = locks.replaceLockedFile
+    let reserved = false
+    const write = spyOn(locks, 'replaceLockedFile').mockImplementation(async (path, content) => {
+      await replace(path, content)
+      if (!reserved && path === getTeamFilePath(h.teamName) &&
+          memberControl((await h.teamMember('reader'))!).mailDelivery?.state === 'sending') {
+        reserved = true
+        await gate.promise
+      }
+    })
+    try {
+      await messageMember(h, 'reader', 'user', 'Reserved before Stop')
+      await h.waitFor(() => reserved, 'sending reservation on disk')
+      h.service.sendInterrupt(h.parentId)
+      gate.resolve()
+      await h.service.waitForTeamWorkersStopped(h.parentId)
+      await migrationMaintenance.drain()
+    } finally {
+      gate.resolve()
+      write.mockRestore()
+    }
+    runtime.forgetTeamPlanRuntimesForTests()
+    const { control } = await planRequest(h)
+    expect(control.members).toMatchObject([{ state: 'stopped' }])
+    await Bun.sleep(600)
+    expect(h.requests).toHaveLength(1)
+    expect(await readUnreadMessages('reader', h.teamName)).toMatchObject([{ text: 'Reserved before Stop' }])
+    await messageMember(h, 'reader', 'user', 'Continue after Stop')
+    await h.waitFor(() => h.requests.length === 2, 'fresh instruction after cancelled reservation')
+    expect(h.requests[1]?.prompt).toContain('Continue after Stop')
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test.each(['idle', 'terminated'])('legacy Stop recovery separates pending mail from an accepted delivery (%s)', async state => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const { receiptKey } = await import('./teamRuntimeControl.js')
+  const h = await startHarness(['reader', 'writer'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 2, 'initial reports')
+    runtime.forgetTeamPlanRuntimesForTests()
+    await h.service.stopSessionAndWait(h.memberIds.reader!)
+    await h.service.stopSessionAndWait(h.memberIds.writer!)
+    await messageMember(h, 'writer', 'user', 'Already accepted')
+    const [accepted] = await readUnreadMessages('writer', h.teamName)
+    await messageMember(h, 'writer', 'user', 'Queued before Stop')
+    await messageMember(h, 'reader', 'user', 'Pending with no activity flag')
+    await mutateTeamFileAsync(h.teamName, team => ({
+      ...team, members: team.members.map(entry => entry.name === 'writer'
+        ? { ...entry, terminated: state === 'terminated', mailDelivery: { id: 'accepted', state: 'accepted', brief: false, keys: [receiptKey(accepted!)] } }
+        : { ...entry, terminated: false, isActive: undefined }),
+    }))
+    await planRequest(h)
+    await h.waitFor(async () => (await readUnreadMessages('writer', h.teamName)).length === 1, 'accepted receipt repair')
+    await Bun.sleep(650)
+    expect(h.requests).toHaveLength(2)
+    expect((await readUnreadMessages('writer', h.teamName)).map(mail => mail.text)).toEqual(['Queued before Stop'])
+    expect((await planRequest(h)).control.members).toMatchObject([
+      { state: 'paused', selectable: true }, { state: 'paused', selectable: true },
+    ])
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test('unknown or mismatched Stop records block rehydration without rewriting the roster', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { getTeamFilePath, mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
+  const { memberControl } = await import('./teamRuntimeControl.js')
+  const h = await startHarness(['reader'])
+  try {
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await h.waitFor(async () => !!(await h.teamMember('reader'))?.terminated, 'stopped worker')
+    runtime.forgetTeamPlanRuntimesForTests()
+    const stop = memberControl((await h.teamMember('reader'))!).userStop
+    if (!stop || typeof stop !== 'object') throw new Error('Missing Stop record')
+    for (const change of [{ version: 2 }, { incarnationId: 'previous-team' }, { planId: 'other-plan' }, { sessionId: 'other-worker' }]) {
+      await mutateTeamFileAsync(h.teamName, team => ({
+        ...team, members: team.members.map(entry => ({ ...entry, userStop: { ...stop, ...change } })),
+      }))
+      const path = getTeamFilePath(h.teamName)
+      const before = await readFile(path, 'utf8')
+      expect((await planRequest(h)).status).toBe(409)
+      expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+      expect(await readFile(path, 'utf8')).toBe(before)
+    }
+  } finally { await h.cleanup() }
+}, 30_000)
+
 test("a user's direct message resumes a stopped member without waiting for the lead", async () => {
   const h = await startHarness(['reader'])
   try {
@@ -1569,12 +1993,13 @@ test('two restarts retire a lost automatic retry until an explicit instruction t
 test('rehydration honors queued lead retries and keeps ordinary stopped members resumable by teammates', async () => {
   const runtime = await import('./teamPlanRuntime.js')
   const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
-  const h = await startHarness(['reader', 'writer'])
+  const h = await startHarness(['reader', 'writer', 'reviewer'])
   try {
-    await h.waitFor(async () => (await h.leadNotifications()).length === 2, 'initial results')
+    await h.waitFor(async () => (await h.leadNotifications()).length === 3, 'initial results')
     runtime.forgetTeamPlanRuntimesForTests()
     await h.service.stopSessionAndWait(h.memberIds.reader!)
     await h.service.stopSessionAndWait(h.memberIds.writer!)
+    await h.service.stopSessionAndWait(h.memberIds.reviewer!)
     await mutateTeamFileAsync(h.teamName, team => ({
       ...team,
       members: team.members.map(entry => {
@@ -1585,10 +2010,12 @@ test('rehydration honors queued lead retries and keeps ordinary stopped members 
     }))
     await messageMember(h, 'reader', 'team-lead', 'Retry the review')
     await messageMember(h, 'writer', 'reader', 'Use this handoff')
+    await messageMember(h, 'reviewer', 'writer', 'Handoff to an idle member')
     expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
-    await h.waitFor(() => h.memberRequests('reader').length === 2 && h.memberRequests('writer').length === 2, 'queued instructions')
+    await h.waitFor(() => ['reader', 'writer', 'reviewer'].every(name => h.memberRequests(name).length === 2), 'queued instructions')
     expect(h.memberRequests('reader')[1]?.prompt).toContain('Retry the review')
     expect(h.memberRequests('writer')[1]?.prompt).toContain('Use this handoff')
+    expect(h.memberRequests('reviewer')[1]?.prompt).toContain('Handoff to an idle member')
   } finally {
     await h.cleanup()
   }
@@ -1901,6 +2328,35 @@ test('after a Stop, a member that has not started yet starts once the team runs 
   }
 }, 30_000)
 
+test('an interrupted Stop write holds queued user mail for a member waiting on dependencies', async () => {
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const h = await startDependentTeam()
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'recon report')
+    expect(await h.teamMember('analyst')).toMatchObject({ isActive: false, awaitingDependencies: true })
+    await messageMember(h, 'analyst', 'user', 'Start the review now')
+    await interruptWithoutRosterWrite(h)
+
+    const { plan, control } = await planRequest(h)
+    await Bun.sleep(700)
+    expect(h.service.hasSession(h.memberIds.analyst!)).toBe(false)
+    expect(h.memberRequests('analyst')).toHaveLength(0)
+    expect(control?.members.find(member => member.id === 'analyst')).toMatchObject({ state: 'paused', selectable: true })
+    expect(await readUnreadMessages('analyst', h.teamName)).toMatchObject([{ text: 'Start the review now' }])
+
+    const resume = await planRequest(h, 'resume', {
+      sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId,
+      expectedRevision: plan.revision, controlRevision: control!.revision, requestId: 'reviewed',
+      members: [{ id: 'analyst', sessionId: h.memberIds.analyst }],
+    })
+    expect(resume.status).toBe(200)
+    await h.waitFor(async () => h.analystBriefs().length === 1 && !(await readUnreadMessages('analyst', h.teamName)).length, 'reviewed instruction')
+    expect(h.memberRequests('analyst')).toMatchObject([{ prompt: expect.stringContaining('Start the review now') }])
+  } finally {
+    await h.cleanup()
+  }
+}, 30_000)
+
 test('a member still waiting after a server restart gets its approved instructions once a task is ready', async () => {
   const h = await startDependentTeam()
   try {
@@ -1909,6 +2365,7 @@ test('a member still waiting after a server restart gets its approved instructio
     await h.service.stopSessionAndWait(h.memberIds.recon!)
     await h.service.stopSessionAndWait(h.memberIds.analyst!)
     runtime.forgetTeamPlanRuntimesForTests()
+    await messageMember(h, 'analyst', 'recon', 'Inventory for review')
     expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
     await new Promise(resolve => setTimeout(resolve, 600))
     expect(h.analystBriefs()).toHaveLength(0)
@@ -1916,6 +2373,7 @@ test('a member still waiting after a server restart gets its approved instructio
     await updateTask(h.taskListId, h.map, { status: 'completed' })
     await h.waitFor(() => h.analystBriefs().length > 0, 'instructions after the restart')
     expect(h.service.hasSession(h.memberIds.analyst!)).toBe(true)
+    expect(h.analystBriefs()[0]!.prompt).toContain('Inventory for review')
     // The rebuilt instructions carry the live task ids.
     expect(h.analystBriefs()[0]!.prompt).toContain(`\\"id\\":\\"${h.review}\\"`)
   } finally {

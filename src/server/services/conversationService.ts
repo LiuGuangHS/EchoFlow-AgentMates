@@ -412,6 +412,7 @@ export type TeamInterrupt = {
   plan?: TeamPlanRecord
   cancelStartup: (plan: TeamPlanRecord) => void
   stopWorker: (sessionId: string, memberId: string, planId?: string) => Promise<void>
+  trackPause: (write: Promise<void>) => void
 }
 
 export type TeamRuntimeListener = {
@@ -1663,6 +1664,7 @@ export class ConversationService {
   sendInterrupt(sessionId: string, plan?: TeamPlanRecord): boolean {
     if (plan && plan.sessionId !== sessionId) return false
     const exits = new Map<string, Promise<void>>()
+    const pauseWrites: Promise<void>[] = []
     // A legacy Stop has no explicit target. Capture only the approvals that
     // already own a launch here, before the previous stop finishes draining.
     const startups = new Set<TeamPlanRecord>()
@@ -1670,6 +1672,7 @@ export class ConversationService {
     const interrupt: TeamInterrupt = {
       plan,
       cancelStartup: current => { if (!plan) startups.add(current) },
+      trackPause: write => { pauseWrites.push(write) },
       stopWorker: (id, memberId, planId) => {
         const exit = exits.get(id) ?? this.stopSessionAndWait(id, undefined, {
           requireExit: true, keepTeamWorkers: true, worker: { parentSessionId: sessionId, memberId, planId },
@@ -1695,7 +1698,8 @@ export class ConversationService {
         if (child.teamWorker?.parentSessionId === sessionId) interrupt.stopWorker(childId, child.teamWorker.memberId, child.teamWorker.planId)
       }
     }
-    const draining = Promise.allSettled(exits.values())
+    // A subsequent launch reads the roster as soon as the stop has drained.
+    const draining = Promise.allSettled([...exits.values(), ...pauseWrites])
     const stop = (this.teamStopOperations.get(sessionId) ?? Promise.resolve()).then(async () => {
       const results = await draining
       if (startups.size) {

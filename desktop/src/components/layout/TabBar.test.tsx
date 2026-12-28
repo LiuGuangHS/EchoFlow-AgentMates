@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
+import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
 import type { PerSessionState } from '../../stores/chatStore'
 import type { BackgroundAgentTask, ChatState, ServerMessage, UIMessage } from '../../types/chat'
 import type { TeamWorkbenchSessionTimeline, TeamWorkbenchTask, TeamWorkbenchTimeline } from '../../types/team'
@@ -3134,6 +3135,82 @@ describe('TabBar', () => {
     expect(useActivityPanelStore.getState().isOpen('tab-1')).toBe(false)
   })
 
+  it('keeps Stop & Close scoped to the approval shown when the dialog opened', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const { useTeamPlanStore } = await import('../../stores/teamPlanStore')
+    const { teamPlansApi } = await import('../../api/teamPlans')
+    const { wsManager } = await import('../../api/websocket')
+    const sessionId = 'lead'
+    const team = { planId: 'addition', incarnationId: 'run', parentPlanId: 'original' }
+    const approval = { requestId: 'approve-writer', revision: 3 }
+    const leaderRuntime = { providerId: 'fixture', modelId: 'test' }
+    const plan: TeamPlanRecord = {
+      ...team, sessionId, schemaVersion: 1, state: 'review_pending', revision: 3, teamName: 'review',
+      workDir: '/fixture', createdAt: 1, updatedAt: 1, leaderRuntime,
+      members: [{ id: 'writer', name: 'Writer', agentType: 'writer', prompt: 'Write', runtime: leaderRuntime }],
+      tasks: [{ id: 'write', subject: 'Write', ownerId: 'writer', dependencies: [] }],
+    }
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const lookup = vi.spyOn(teamPlansApi, 'get').mockResolvedValueOnce({ plan }).mockResolvedValue({ plan: {
+      ...plan, state: 'running', revision: 5,
+      approvedSnapshot: { ...approval, leaderRuntime, approvedAt: 2, members: plan.members, tasks: plan.tasks },
+    } })
+    try {
+      useTabStore.getState().openTab(sessionId, 'Lead')
+      useChatStore.setState({ sessions: { lead: makeChatSession('thinking', { stopTurnId: 'turn' }) } })
+      await useTeamPlanStore.getState().refresh(sessionId)
+      render(<TabBar />)
+      fireEvent.click(screen.getByLabelText('Close Lead'))
+      expect(screen.getByRole('dialog', { name: 'Session Running' })).toBeInTheDocument()
+      await act(() => useTeamPlanStore.getState().refresh(sessionId))
+      lookup.mockClear()
+      fireEvent.click(screen.getByText('Stop & Close'))
+      expect(send).toHaveBeenCalledExactlyOnceWith(sessionId, {
+        type: 'stop_generation', target: { sessionId, turnId: 'turn', team: { ...team, approval: null } },
+      })
+      await act(async () => useChatStore.getState().handleServerMessage(sessionId, {
+        type: 'error', code: 'STOP_TARGET_CHANGED', message: 'Changed',
+      }))
+      expect(useTabStore.getState().tabs).toHaveLength(1)
+      expect(lookup).toHaveBeenCalledWith(sessionId)
+      fireEvent.click(screen.getByLabelText('Close Lead'))
+      fireEvent.click(screen.getByText('Stop & Close'))
+      expect(send).toHaveBeenLastCalledWith(sessionId, {
+        type: 'stop_generation', target: { sessionId, turnId: 'turn', team: { ...team, approval } },
+      })
+      expect(useTabStore.getState().tabs).toHaveLength(1)
+      await act(async () => useChatStore.getState().handleServerMessage(sessionId, { type: 'stop_accepted' }))
+      expect(useTabStore.getState().tabs).toHaveLength(0)
+    } finally {
+      send.mockRestore()
+      lookup.mockRestore()
+      act(() => useTeamPlanStore.setState({ bySession: {} }))
+    }
+  })
+
+  it('keeps a replacement turn running when Stop & Close was opened on the previous turn', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const { wsManager } = await import('../../api/websocket')
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    try {
+      useTabStore.getState().openTab('lead', 'Lead')
+      useChatStore.setState({ sessions: { lead: makeChatSession('thinking', { stopTurnId: 'first' }) } })
+      render(<TabBar />)
+      fireEvent.click(screen.getByLabelText('Close Lead'))
+      act(() => useChatStore.setState({ sessions: { lead: makeChatSession('streaming', { stopTurnId: 'second' }) } }))
+      fireEvent.click(screen.getByText('Stop & Close'))
+      expect(send).not.toHaveBeenCalled()
+      expect(useTabStore.getState().tabs).toHaveLength(1)
+      expect(useChatStore.getState().sessions.lead?.chatState).toBe('streaming')
+    } finally {
+      send.mockRestore()
+    }
+  })
+
   it('asks before stopping running sessions when closing all tabs', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
@@ -3152,8 +3229,8 @@ describe('TabBar', () => {
     })
     useChatStore.setState({
       sessions: {
-        'tab-running': makeChatSession('streaming'),
-        'tab-thinking': makeChatSession('thinking'),
+        'tab-running': makeChatSession('streaming', { stopTurnId: 'first' }),
+        'tab-thinking': makeChatSession('thinking', { stopTurnId: 'second' }),
         'tab-idle': makeChatSession('idle'),
       },
       disconnectSession,
@@ -3176,8 +3253,8 @@ describe('TabBar', () => {
 
     fireEvent.click(screen.getByText('Stop All & Close'))
 
-    expect(stopGeneration).toHaveBeenCalledWith('tab-running')
-    expect(stopGeneration).toHaveBeenCalledWith('tab-thinking')
+    expect(stopGeneration).toHaveBeenCalledWith('tab-running', { turnId: 'first', team: undefined })
+    expect(stopGeneration).toHaveBeenCalledWith('tab-thinking', { turnId: 'second', team: undefined })
     expect(stopGeneration).toHaveBeenCalledTimes(2)
     expect(disconnectSession).toHaveBeenCalledWith('tab-running')
     expect(disconnectSession).toHaveBeenCalledWith('tab-thinking')

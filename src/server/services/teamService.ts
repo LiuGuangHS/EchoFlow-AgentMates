@@ -1,7 +1,7 @@
 import { LEGACY_TRANSCRIPT_BYTES, readLegacyTranscriptFiles } from './legacyTranscriptBudget.js'
 import { readBoundedHistoryPage, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { isNativeSwarmName, nativeTranscriptEntry, newSwarmRuntime, observeSwarmTurn, readNativeSwarm, type NativeSwarmRuntime } from './teamNativeSwarm.js'
-import { heldState, memberControl } from './teamRuntimeControl.js'
+import { heldState, memberControl, receiptKey } from './teamRuntimeControl.js'
 import type { SessionTurnEvent } from './sessionTurnEvents.js'
 import type { RuntimeTurnMessage } from '../ws/events.js'
 /**
@@ -24,8 +24,10 @@ import { readTeamTranscriptProjection } from './teamTranscriptProjection.js'
 import { readMemberFailure } from '../../utils/swarm/turnFailure.js'
 import { unescapeXmlAttr } from '../../utils/xml.js'
 import {
+  createMailboxMessage,
   MAILBOX_HISTORY_SUFFIX,
   readMailboxHistoryAtPath,
+  type TeammateMessage,
   writeToMailbox,
 } from '../../utils/teammateMailbox.js'
 import {
@@ -1622,7 +1624,7 @@ export class TeamService {
   private readonly localIndexGateway: LocalIndexGateway
   private readonly targetedEntryReader: typeof readSessionEntriesByLocator
   private readonly archiveWriteLocks = new Map<string, Promise<unknown>>()
-  private pendingMemberMessages = 0
+  private readonly pendingMemberMessages = new Map<TeammateMessage, string>()
 
   constructor(options: {
     sessionLocator?: Pick<typeof sessionService, 'findSessionFile'>
@@ -2110,7 +2112,15 @@ export class TeamService {
   }
 
   hasPendingMemberMessages(): boolean {
-    return this.pendingMemberMessages > 0
+    return this.pendingMemberMessages.size > 0
+  }
+
+  pendingMemberMessageKeys(teamName: string): string[] {
+    const keys: string[] = []
+    for (const [message, team] of this.pendingMemberMessages) {
+      if (team === teamName) keys.push(receiptKey(message))
+    }
+    return keys
   }
 
   async sendMemberMessage(
@@ -2132,18 +2142,19 @@ export class TeamService {
 
     // Own the accepted instruction before async lookup or a contended mailbox
     // write. The durable inbox owns it after this operation has settled.
-    this.pendingMemberMessages += 1
+    const message = createMailboxMessage({ from: 'user', text, timestamp: new Date().toISOString() })
+    this.pendingMemberMessages.set(message, teamName)
     powerActivityClock.changed()
     try {
       await withTaskListLifecycleLock(getCanonicalTeamTaskListId(teamName), () =>
-        this.writeMemberMessage(teamName, agentId, text, identity))
+        this.writeMemberMessage(teamName, agentId, message, identity))
     } finally {
-      this.pendingMemberMessages -= 1
+      this.pendingMemberMessages.delete(message)
       powerActivityClock.changed()
     }
   }
 
-  private async writeMemberMessage(teamName: string, agentId: string, text: string,
+  private async writeMemberMessage(teamName: string, agentId: string, message: TeammateMessage,
     identity: { sessionId?: string; incarnationId?: string }): Promise<void> {
     const config = await this.loadTeamConfig(teamName)
     const member = config.members.find(candidate => candidate.agentId === agentId || candidate.name === agentId)
@@ -2166,15 +2177,7 @@ export class TeamService {
       )
     }
 
-    const delivered = await writeToMailbox(
-      recipientName,
-      {
-        from: 'user',
-        text,
-        timestamp: new Date().toISOString(),
-      },
-      teamName,
-    )
+    const delivered = await writeToMailbox(recipientName, message, teamName)
     if (!delivered) {
       // The composer keeps the draft only if the request fails.
       throw new ApiError(

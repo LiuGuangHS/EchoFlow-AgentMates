@@ -69,6 +69,8 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
     const hostB = { id: 'fixture-b', name: 'Fixture B', url: 'http://127.0.0.1:3456', auth: 'lan' }
     const metadata = new Map([['agentmates.hosts', JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })]])
     const secrets = new Map([['agentmates.host.fixture-a', 'native_fake-a'], ['agentmates.host.fixture-b', 'fake-lan-b']])
+    let readMetadata = async key => metadata.get(key) ?? null
+    mock.module(${JSON.stringify(import.meta.resolve('../../modules/agentmates-duty'))}, () => ({ default: null }))
     ${setup}
     const originalMetadata = metadata.get('agentmates.hosts')
     let expectedMetadata = originalMetadata
@@ -76,7 +78,7 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
     let read = async key => secrets.get(key) ?? null
     let beforeWrite = async () => {}
     mock.module('@react-native-async-storage/async-storage', () => ({ default: {
-      getItem: async key => metadata.get(key) ?? null,
+      getItem: key => readMetadata(key),
       setItem: async (key, value) => { writes.push(['metadata-set', key]); await beforeWrite(key, value); metadata.set(key, value) },
       removeItem: async key => { writes.push(['metadata-remove', key]); await beforeWrite(key); metadata.delete(key) },
     } }))
@@ -95,10 +97,8 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
         hostId: hostA.id, url: 'https://new.fixture.invalid', issuedAt: Date.now(),
       })),
     }))
-    mock.module(${JSON.stringify(import.meta.resolve('../../modules/agentmates-duty'))}, () => ({ default: null }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushRegistrations'))}, () => ({ PushRegistrationCoordinator: class {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushProvider'))}, () => ({ PushTokens: class {} }))
-    mock.module(${JSON.stringify(import.meta.resolve('./backgroundDuty'))}, () => ({ BackgroundDuty: class { setAppActive() {} retain() {} } }))
     mock.module(${JSON.stringify(import.meta.resolve('./devicePushToken'))}, () => ({ getDevicePushToken() {}, getExpoPushToken() {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./h5'))}, () => ({ isH5: false, h5Location: () => null, reconnectH5() {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./api'))}, () => ({ createApiClient: (host, credential, instanceId) => ({
@@ -146,6 +146,273 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+const dutySetup = `
+  const proof = 'A'.repeat(64)
+  const pending = { [hostA.id]: proof }
+  const acknowledged = []
+  const retired = []
+  const requests = []
+  const issuedAt = Date.now()
+  Date.now = () => issuedAt
+  const moved = { ...hostA, url: 'https://new.fixture.invalid', addressUpdatedAt: issuedAt }
+  const checkMove = () => {
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [moved, hostB], selectedId: hostA.id })
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.hosts']])
+  }
+  const removed = []
+  const duty = {
+    pendingAddresses: () => ({ ...pending }),
+    confirmAddress(id, value) {
+      acknowledged.push([id, value])
+      if (pending[id] === value) delete pending[id]
+    },
+    retireAddress(id, origin, value, credential) {
+      if (id !== hostA.id || origin !== hostA.url || credential !== 'native_fake-a' || pending[id] !== value) return
+      retired.push(id)
+    },
+    removeHost(id) {
+      removed.push(id)
+      delete pending[id]
+    },
+    retainHosts(ids) {
+      for (const id of Object.keys(pending)) if (!JSON.parse(ids).includes(id)) delete pending[id]
+    },
+    setAppActive() {},
+  }
+  mock.module(${JSON.stringify(import.meta.resolve('../../modules/agentmates-duty'))}, () => ({ default: duty }))
+  mock.module('expo/fetch', () => ({ fetch: async (url, init) => {
+    requests.push([url, init.headers.Authorization])
+    return { url, status: 200, ok: true, text: async () => '{"authenticated":true}' }
+  } }))
+`
+
+const mountBridge = `
+  mock.module('expo-router', () => ({ router: {}, useRootNavigationState: () => null }))
+  mock.module('expo-notifications', () => ({
+    getPresentedNotificationsAsync: async () => [], getLastNotificationResponse: () => null,
+    addNotificationReceivedListener: () => ({ remove() {} }),
+    addNotificationResponseReceivedListener: () => ({ remove() {} }),
+    setNotificationHandler() {}, setNotificationCategoryAsync() {},
+  }))
+  mock.module('../src/state/notificationChannel', () => ({ ensureNotificationChannel() {} }))
+  mock.module('../src/state/PushRegistrationContext', () => ({ usePushRegistration: () => null }))
+  mock.module('../src/state/PreferencesContext', () => ({ usePreferences: () => ({}) }))
+  mock.module('../src/state/DashboardContext', () => ({ useDashboard: () => ({}) }))
+  const { NotificationBridge } = await import('../src/state/NotificationBridge')
+  const renderBridge = async () => {
+    slots = connectionSlots
+    cursor = 0
+    NotificationBridge()
+    await flushEffects()
+    await Bun.sleep(0)
+  }
+`
+
+test('Android keeps a duty address through registry read failures and verifies it once on foreground recovery', () => {
+  runCase(`
+    ${mountBridge}
+    await renderBridge()
+    assert.equal(context.value.ready, true)
+    assert.equal(context.value.error, 'device list unavailable')
+    assert.equal(await context.value.recoverAddress({ hostId: hostA.id, addressProof: proof }, new AbortController().signal), 'retry')
+    assert.deepEqual(acknowledged, [])
+    assert.deepEqual(reads, [])
+    emit('background')
+    emit('active')
+    await flush()
+    await renderProvider()
+    await renderBridge()
+    assert.equal(pending[hostA.id], proof)
+    assert.deepEqual(acknowledged, [])
+    assert.deepEqual(requests, [])
+    assert.deepEqual(writes, [])
+    readable = true
+    emit('background')
+    await advance(60000)
+    assert.equal(registryReads, 2)
+    emit('active')
+    await flush()
+    await renderProvider()
+    assert.equal(context.value.error, '')
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    await renderBridge()
+    await renderProvider()
+    await renderBridge()
+    emit('background')
+    emit('active')
+    await Bun.sleep(0)
+    assert.deepEqual(requests, [['https://new.fixture.invalid/api/public-access/session', 'Bearer native_fake-a']])
+    assert.deepEqual(acknowledged, [[hostA.id, proof]])
+    assert.deepEqual(pending, {})
+    assert.deepEqual(retired, [hostA.id])
+    assert.deepEqual(context.value.registry.hosts, [moved, hostB])
+    checkMove()
+    unmount()
+    providerSlots.forEach(slot => slot?.cleanup?.())
+    assert.equal(listeners.size, 0)
+  `, 'android', `
+    ${dutySetup}
+    let readable = false
+    let registryReads = 0
+    readMetadata = async key => {
+      if (key === 'agentmates.hosts') {
+        registryReads++
+        if (!readable) throw Error('device list unavailable')
+      }
+      return metadata.get(key) ?? null
+    }
+  `)
+})
+
+test('a failed registry reread defers the paired notice while an obsolete notice can be confirmed', () => {
+  runCase(`
+    ${mountBridge}
+    pending[hostB.id] = 'B'.repeat(64)
+    const originalRead = readMetadata
+    readMetadata = async () => { throw Error('device list unavailable') }
+    await renderBridge()
+    assert.deepEqual(acknowledged, [[hostB.id, 'B'.repeat(64)]])
+    assert.deepEqual(pending, { [hostA.id]: proof })
+    assert.deepEqual(requests, [])
+    assert.deepEqual(writes, [])
+    assert.deepEqual(retired, [])
+    readMetadata = originalRead
+    emit('background')
+    emit('active')
+    await Bun.sleep(0)
+    assert.deepEqual(acknowledged, [[hostB.id, 'B'.repeat(64)], [hostA.id, proof]])
+    assert.deepEqual(retired, [hostA.id])
+    assert.equal(requests.length, 1)
+    checkMove()
+  `, 'android', dutySetup)
+})
+
+test('finishing a verified address cannot discard a newer duty proof waiting for delivery', () => {
+  runCase(`
+    ${mountBridge}
+    const newer = 'B'.repeat(64)
+    beforeWrite = async () => { pending[hostA.id] = newer }
+    await renderBridge()
+    assert.deepEqual(acknowledged, [[hostA.id, proof]])
+    assert.equal(pending[hostA.id], newer)
+    assert.deepEqual(retired, [])
+    checkMove()
+  `, 'android', dutySetup)
+})
+
+test('only the original duty binding is offered for retirement when another proof arrives at the native boundary', () => {
+  runCase(`
+    ${mountBridge}
+    const newer = 'C'.repeat(64)
+    const attempts = []
+    beforeWrite = async () => {
+      duty.pendingAddresses = () => {
+        const snapshot = { ...pending }
+        pending[hostA.id] = newer
+        return snapshot
+      }
+      duty.retireAddress = (...args) => {
+        attempts.push(args)
+        pending[hostA.id] = newer
+      }
+    }
+    await renderBridge()
+    assert.equal(pending[hostA.id], newer)
+    assert.deepEqual(attempts, [[hostA.id, hostA.url, proof, 'native_fake-a']])
+    assert.deepEqual(removed, [])
+    assert.deepEqual(acknowledged, [[hostA.id, proof]])
+    checkMove()
+  `, 'android', dutySetup)
+})
+
+test('a failing retirement cannot fall back to clearing a replacement registration by ID', () => {
+  runCase(`
+    ${mountBridge}
+    let attempts = 0
+    duty.retireAddress = () => {
+      attempts++
+      throw Error('service unavailable')
+    }
+    await renderBridge()
+    await renderProvider()
+    assert.deepEqual(removed, [])
+    assert.equal(attempts, 1)
+    assert.equal(context.value.registry.hosts[0].url, moved.url)
+    checkMove()
+  `, 'android', dutySetup)
+})
+
+test('older duty bridges with pending addresses only receive proof-specific acknowledgements', () => {
+  runCase(`
+    ${mountBridge}
+    delete duty.retireAddress
+    await renderBridge()
+    assert.deepEqual(removed, [])
+    assert.deepEqual(acknowledged, [[hostA.id, proof]])
+    assert.deepEqual(pending, {})
+    checkMove()
+  `, 'android', dutySetup)
+})
+
+test('a verified push still retires the old connection on builds without duty address storage', () => {
+  runCase(`
+    delete duty.pendingAddresses
+    delete duty.retireAddress
+    const result = await context.value.recoverAddress({ hostId: hostA.id, addressProof: proof }, new AbortController().signal)
+    assert.equal(result, 'verified')
+    assert.deepEqual(removed, [hostA.id])
+    assert.deepEqual(acknowledged, [])
+    checkMove()
+  `, 'android', dutySetup)
+})
+
+test('a cancelled write completing after resume cannot remove a replacement by ID on older builds', () => {
+  runCase(`
+    delete duty.pendingAddresses
+    delete duty.retireAddress
+    const controller = new AbortController()
+    beforeWrite = async () => {
+      emit('background')
+      controller.abort()
+      emit('active')
+    }
+    const result = await context.value.recoverAddress({ hostId: hostA.id, addressProof: proof }, controller.signal)
+    assert.equal(result, 'retry')
+    assert.deepEqual(removed, [])
+    checkMove()
+  `, 'android', dutySetup)
+})
+
+test.each(['same proof', 'newer proof'])('backgrounding during a verified write retires the old duty binding on return even if registration fails: %s', outcome => {
+  runCase(`
+    ${mountBridge}
+    const newer = ${outcome === 'newer proof'} ? 'B'.repeat(64) : undefined
+    const confirm = duty.confirmAddress
+    duty.confirmAddress = (id, value) => {
+      if (newer) pending[id] = newer
+      confirm(id, value)
+    }
+    beforeWrite = async () => emit('background')
+    await renderBridge()
+    assert.deepEqual(acknowledged, [])
+    assert.deepEqual(retired, [])
+    assert.equal(pending[hostA.id], proof)
+    await renderProvider()
+    await renderBridge()
+    assert.equal(context.value.registry.hosts[0].url, moved.url)
+    emit('active')
+    duty.setHost = () => { throw Error('registration unavailable') }
+    module.backgroundDuty.set(hostA.id, { hostId: hostA.id, origin: moved.url })
+    await Bun.sleep(0)
+    assert.deepEqual(retired, [hostA.id])
+    assert.deepEqual(removed, [])
+    assert.deepEqual(acknowledged, [[hostA.id, proof]])
+    assert.deepEqual(pending, newer ? { [hostA.id]: newer } : {})
+    assert.equal(requests.length, 1)
+    checkMove()
+  `, 'android', dutySetup)
+})
 
 test('native provider publishes address progress and repair only for the verified computer', () => {
   runCase(`

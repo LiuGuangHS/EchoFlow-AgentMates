@@ -3306,6 +3306,7 @@ export const kr: Record<TranslationKey, string> = {
   'remoteHost.syncMatched': '대상 설정과 일치',
   'remoteHost.syncReview': '‘선택’을 눌러 대상 호스트를 다시 확인하고 실패했거나 실행되지 않은 항목을 선택해 재시도하세요.',
   'remoteHost.offline': '네트워크와 원격 호스트의 연결 상태를 확인하세요.',
+  'remoteHost.originRejected': '호스트가 현재 주소를 거부했습니다. 호스트 주소를 확인하고 변경된 경우 새 링크로 페어링하세요.',
   'remoteHost.expired': '기기를 다시 페어링하세요.',
   'remoteHost.incompatible': '호스트 프로토콜이 호환되지 않습니다. 양쪽 앱 버전을 확인하세요.',
   'remoteHost.storage': '페어링 정보를 안전하게 저장할 수 없습니다.',

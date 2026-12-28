@@ -63,6 +63,8 @@ const phoneSelection = 'agentmates.phone.selected'
 const runtime = Platform.OS === 'android' && localRuntime?.available ? localRuntime : null
 const workspaceAvailable = runtime?.workspaceAvailable === true
 
+type AddressOutcome = 'verified' | 'obsolete' | 'retry'
+
 type AppContextValue = {
   workspaceAvailable?: boolean
   startPhone?: () => Promise<boolean>
@@ -79,7 +81,7 @@ type AppContextValue = {
   add(host: Host, credential: string, signal?: AbortSignal): Promise<void>
   select(id: string): Promise<void>
   remove(id: string): Promise<void>
-  recoverAddress?(notice: AddressNotice, signal: AbortSignal): Promise<void>
+  recoverAddress?(notice: AddressNotice, signal: AbortSignal): Promise<AddressOutcome>
   addressRecovery?: ReadonlyMap<string, { issuedAt: number; status?: AddressRecovery }>
 }
 const Context = createContext<AppContextValue | null>(null)
@@ -213,58 +215,76 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
       listener.remove()
     }
   }, [phoneSelected, phone, startPhone])
-  const recoverAddress = useMemo(() => async (notice: AddressNotice, signal: AbortSignal) => {
+  const recoverAddress = useMemo(() => async (notice: AddressNotice, signal: AbortSignal): Promise<AddressOutcome> => {
+    if (!ready || error || signal.aborted) return 'retry'
     const host = registry.hosts.find(item => item.id === notice.hostId)
-    if (!host || host.auth !== 'remote' || signal.aborted) return
+    if (!host || host.auth !== 'remote') return 'obsolete'
     const pairing = repository.pairingSignal(host.id)
     const { fetch } = await import('expo/fetch')
-    if (pairing.aborted || signal.aborted) return
+    if (pairing.aborted || signal.aborted) return 'retry'
     const next = await recoverHostAddress(host, notice, repository, fetch, {
       signal,
+      onMoved: (origin, credential, stillCurrent) => {
+        if (Platform.OS !== 'android' || !AgentMatesDuty) return
+        if (AgentMatesDuty.retireAddress) {
+          backgroundDuty.retireAddress(host.id, origin, notice.addressProof, credential, pairing)
+        } else if (stillCurrent && !AgentMatesDuty.pendingAddresses) backgroundDuty.set(host.id, undefined)
+      },
       onStatus: (status, issuedAt) => setAddressRecovery(current => {
         if (pairing.aborted || (current.get(host.id)?.issuedAt ?? 0) > issuedAt) return current
         return new Map(current).set(host.id, { status, issuedAt })
       }),
     })
-    if (!next || pairing.aborted) return
+    if (pairing.aborted) return 'retry'
+    if (!next) return signal.aborted ? 'retry' : 'obsolete'
     const updated = next.hosts.find(item => item.id === host.id)!
-    if (updated.url !== host.url) {
-      hostLinks.forget(host.id)
-      backgroundDuty.set(host.id, undefined)
-    }
+    if (updated.url !== host.url) hostLinks.forget(host.id)
     setRegistry(current => pairing.aborted ? current : ({
       ...current,
       hosts: current.hosts.map(item => item.id === updated.id &&
         (item.addressUpdatedAt ?? 0) < updated.addressUpdatedAt! ? updated : item),
     }))
-  }, [registry.hosts])
+    return signal.aborted ? 'retry' : 'verified'
+  }, [ready, error, registry.hosts])
   useEffect(() => {
-    const version = targetVersion.current
-    repository
-      .load()
-      .then(async saved => {
+    let disposed = false
+    let retry = false
+    const restore = async () => {
+      retry = false
+      const version = targetVersion.current
+      try {
+        const saved = await repository.load()
         const selection = runtime && await AsyncStorage.getItem(phoneSelection)
-        if (version !== targetVersion.current) return
+        if (disposed || version !== targetVersion.current) return
         setRegistry(saved)
+        setError('')
         // A saved computer stays selected even if it is offline. Only a fresh
         // standalone install defaults to this phone.
         if (runtime && (selection === '1' || (selection === null && !saved.hosts.length))) {
           setPhoneSelected(true)
           await startPhone()
         }
-      })
-      .catch((e) => setError(e.message))
-      .finally(() => setReady(true))
-  }, [startPhone])
-  useEffect(() => {
+      } catch (failure) {
+        if (disposed) return
+        retry = true
+        setError(failure instanceof Error && failure.message ? failure.message : '主机列表无法读取，原始数据已保留')
+      } finally {
+        if (!disposed) setReady(true)
+      }
+    }
+    void restore()
     // The background service mutes its alerts while the app itself is on screen,
     // and can only (re)start from the foreground.
     backgroundDuty.setAppActive(AppState.currentState === 'active')
-    const listener = AppState.addEventListener('change', (state) =>
+    const listener = AppState.addEventListener('change', (state) => {
       backgroundDuty.setAppActive(state === 'active')
-    )
-    return () => listener.remove()
-  }, [])
+      if (state === 'active' && retry) void restore()
+    })
+    return () => {
+      disposed = true
+      listener.remove()
+    }
+  }, [startPhone])
   useEffect(() => {
     if (!ready || error) return
     backgroundDuty.retain(registry.hosts.map((host) => host.id))

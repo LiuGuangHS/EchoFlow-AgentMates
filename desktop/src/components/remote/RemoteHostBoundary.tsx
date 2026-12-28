@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/Button'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { useTranslation } from '@/i18n'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
-import type { RemoteHostsBridge } from '@/lib/desktopHost/remoteHosts'
+import { canKeepSeparatePairing, type RemoteHostsBridge } from '@/lib/desktopHost/remoteHosts'
 import { RemoteHostSettings } from '@/pages/settings/RemoteHostSettings'
 import { RemoteProviderLogins } from './RemoteProviderLogins'
 
@@ -47,7 +47,7 @@ export function RemoteHostBoundary({ children }: { children: ReactNode }) {
     ? <p role="alert">{t(remoteErrors[error])}</p>
     : <LoadingState label={t('app.launching')} />
   const { activeId: id, generation, hello } = connection
-  const manage = managed?.id === id && (managed.generation === generation || connection.error === 'offline')
+  const manage = managed?.id === id && (managed.generation === generation || canKeepSeparatePairing(connection.error))
   const login = connection.loginPanel !== undefined && connection.loginPanel !== dismissedLogin
   const profile = connection.profiles.find(item => item.id === id)
   return (

@@ -3,6 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
+import { writeTeamFileAsync } from '../../utils/swarm/teamHelpers.js'
+import { ensureTeamDraft } from '../../utils/swarm/teamPlanStore.js'
 import { CLAUDE_OFFICIAL_PROVIDER_ID } from '../types/provider.js'
 import { ProviderService } from './providerService.js'
 import { startTeamWorkersBarrier, validateTeamPlanRuntime } from './teamPlanRuntime.js'
@@ -23,12 +25,17 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true })
 })
 
-function modelPlan(providerId: string, modelId: string): TeamPlanRecord {
-  return {
+async function modelPlan(providerId: string, modelId: string) {
+  const team = {
+    name: 'fixture-team', createdAt: 1, leadAgentId: 'team-lead@fixture-team',
+    leadSessionId: 'fixture-session', members: [],
+  }
+  await writeTeamFileAsync(team.name, team)
+  return ensureTeamDraft(team.name, team.leadSessionId, { providerId, modelId }, {
     workDir: home,
     agentCatalog: { fixture: { systemPrompt: 'Fixture instructions', model: modelId, source: 'flagSettings', sourceIdentity: { kind: 'session' } } },
     members: [{ id: 'worker', name: 'worker', agentType: 'fixture', prompt: 'Work', runtime: { providerId, modelId } }],
-  } as TeamPlanRecord
+  })
 }
 
 test('runtime rejects a legacy review with a teammate name that cannot launch', async () => {
@@ -48,13 +55,13 @@ describe('team preset model resolution', () => {
       presetId: 'custom', name: 'Member provider', baseUrl: 'http://127.0.0.1:1', apiKey: 'fake-member-key',
       models: { main: 'member-main', sonnet: 'member-sonnet', opus: 'member-opus', haiku: 'member-haiku' },
     })
-    const validated = await validateTeamPlanRuntime(modelPlan(provider.id, requestedModel))
+    const validated = await validateTeamPlanRuntime(await modelPlan(provider.id, requestedModel))
     expect(validated.members[0]?.runtime).toEqual({ providerId: provider.id, modelId: expectedModel })
     expect(validated.members[0]?.agentSnapshot?.model).toBe(requestedModel)
   })
 
   test('retains an explicit Claude version for the official provider', async () => {
-    const validated = await validateTeamPlanRuntime(modelPlan(CLAUDE_OFFICIAL_PROVIDER_ID, 'claude-opus-4-6'))
+    const validated = await validateTeamPlanRuntime(await modelPlan(CLAUDE_OFFICIAL_PROVIDER_ID, 'claude-opus-4-6'))
     expect(validated.members[0]?.runtime).toEqual({ providerId: CLAUDE_OFFICIAL_PROVIDER_ID, modelId: 'claude-opus-4-6' })
   })
 
@@ -63,7 +70,7 @@ describe('team preset model resolution', () => {
       presetId: 'custom', name: 'Claude provider', baseUrl: 'http://127.0.0.1:1', apiKey: 'fake-claude-key',
       models: { main: 'claude-sonnet-5-5', sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5', haiku: 'claude-haiku-5-5' },
     })
-    const validated = await validateTeamPlanRuntime(modelPlan(provider.id, 'claude-opus-4-6'))
+    const validated = await validateTeamPlanRuntime(await modelPlan(provider.id, 'claude-opus-4-6'))
     expect(validated.members[0]?.runtime).toEqual({ providerId: provider.id, modelId: 'claude-opus-4-6' })
   })
 })
@@ -103,8 +110,6 @@ describe('team worker ready barrier', () => {
 describe('ending a team at the user\'s request', () => {
   const runtime = { providerId: 'fake', modelId: 'fixture' }
   async function team(members: Array<{ agentId: string; name: string }>) {
-    const { writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
-    const { ensureTeamDraft } = await import('../../utils/swarm/teamPlanStore.js')
     const tasks = await import('../../utils/tasks.js')
     const listId = tasks.getCanonicalTeamTaskListId('review')
     await tasks.withTaskListLifecycleLock(listId, () => tasks.beginTaskListLifecycle(listId, { teamName: 'review', createdAt: 1, leadSessionId: 'session' }))
@@ -172,7 +177,14 @@ describe('ending a team at the user\'s request', () => {
     const tasks = await import('../../utils/tasks.js')
     const listId = tasks.getCanonicalTeamTaskListId('review')
     const draft = await team([])
-    const plan = { ...draft, approvedSnapshot: { revision: 1, members: [{ id: 'w', name: 'worker' }], tasks: [], leaderRuntime: runtime, approvedAt: 1, requestId: 'r' } } as unknown as TeamPlanRecord
+    const plan: TeamPlanRecord = {
+      ...draft,
+      approvedSnapshot: {
+        revision: 1,
+        members: [{ id: 'w', name: 'worker', agentType: 'fixture', prompt: 'Work', runtime }],
+        tasks: [], leaderRuntime: runtime, approvedAt: 1, requestId: 'r',
+      },
+    }
     const own = (subject: string) => tasks.createTask(listId, { subject, description: '', status: 'pending', owner: 'worker', blocks: [], blockedBy: [], metadata: { teamPlanId: plan.planId, teamPlanTaskId: subject } })
     const subjects = async () => (await tasks.listTasks(listId)).map(task => task.subject).sort()
 

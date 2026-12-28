@@ -48,6 +48,14 @@ function setup(locale: keyof typeof dictionaries, onCommit?: () => void) {
   return { request, connection, labels, change: (next: RemoteConnection) => change(next) }
 }
 
+it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('explains a rejected host address in %s', async locale => {
+  const { connection, labels, change } = setup(locale)
+  await screen.findByText(labels['remoteHost.pairHint'])
+  act(() => change({ ...connection, generation: 2, hello: undefined, error: 'originRejected' }))
+  expect(screen.getByRole('alert')).toHaveTextContent(labels['remoteHost.originRejected'])
+  expect(screen.getByLabelText(labels['remoteHost.pairLink'])).toBeEnabled()
+})
+
 it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders the restricted IM workflow in %s', async locale => {
   const { request, connection, labels, change } = setup(locale)
   expect(await screen.findByText(labels['remoteHost.loadIm'])).toBeVisible()

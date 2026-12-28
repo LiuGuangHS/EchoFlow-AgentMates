@@ -18,12 +18,13 @@ export type AddressRecoveryOptions = {
   now?: () => number
   signal?: AbortSignal
   onStatus?: (status: AddressRecovery | undefined, issuedAt: number) => void
+  onMoved?: (previousOrigin: string, credential: string, stillCurrent: boolean) => void
 }
 
 const fresh = (issuedAt: number, now: number) => Number.isSafeInteger(issuedAt) &&
   issuedAt <= now + 30_000 && issuedAt > now - 300_000
 
-type Probe = { issuedAt: number; done: Promise<Registry | undefined>; checking: boolean }
+type Probe = { issuedAt: number; done: Promise<Registry | undefined>; checking: boolean; signal?: AbortSignal }
 const probes = new WeakMap<AbortSignal, Probe>()
 
 /** Verify locally before constructing a client. Never use a push URL or route the probe through the old tunnel. */
@@ -48,7 +49,7 @@ export async function recoverHostAddress(
       normalizeHostUrl(url, 'remote') !== url || isLocalHostname(new URL(url).hostname)) return
   // Serialize authenticated candidates per pairing, without holding the storage lock across I/O.
   const previous = probes.get(pairing)
-  if (previous && previous.issuedAt >= issuedAt) return
+  if (previous && !previous.signal?.aborted && previous.issuedAt >= issuedAt) return
   const current = () => probes.get(pairing) === probe && !pairing.aborted && !options.signal?.aborted
   let status: AddressRecovery | undefined
   const done = Promise.resolve(previous?.done).catch(() => undefined).then(async () => {
@@ -70,13 +71,16 @@ export async function recoverHostAddress(
         status = 'expired'
         return
       }
-      return await repository.move(host.id, credential, { url, issuedAt })
+      const moved = await repository.move(host.id, credential, { url, issuedAt })
+      // 写入已提交，回到前台时同一证明会被时间戳过滤。仍需交接原配对的旧连接。
+      if (moved && saved.url !== url && !pairing.aborted) options.onMoved?.(saved.url, credential, current())
+      return moved
     } catch (error) {
       status = error instanceof ApiError && error.status === 401 ? 'repair' : 'failed'
       throw error
     }
   })
-  const probe: Probe = { issuedAt, done, checking: previous?.checking ?? false }
+  const probe: Probe = { issuedAt, done, checking: previous?.checking ?? false, signal: options.signal }
   probes.set(pairing, probe)
   try {
     return await done

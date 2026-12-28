@@ -49,6 +49,7 @@ import {
 import type { ChatItem, ClientMessage, PermissionMode, Session } from '../../core/types'
 import { Approval } from '../../ui/Approval'
 import { teamLaunchNotice, teamPlanSurface, teamRuntime } from '../../core/teamPlan'
+import { teamStopTarget } from '../../../../src/shared/stopTarget'
 import { useTeamPlan } from '../../ui/team/useTeamPlan'
 import { TeamPlanCard } from '../../ui/team/TeamPlanCard'
 import { TeamPlanSheet } from '../../ui/team/TeamPlanSheet'
@@ -145,6 +146,7 @@ type EditPreview = RewindPreview & {
 type TaskHandoff = {
   task?: PendingTask
   address?: string
+  networkBaseline?: Promise<void>
   phase: 'initial' | 'history' | 'config' | 'done' | 'failed'
   /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
   edit?: EditPreview
@@ -400,7 +402,9 @@ function ChatSession({
         setRecoveryError(message)
       },
       onBusinessError: (value) => {
-        if (alive) setError(value.message)
+        if (!alive) return
+        setError(value.message)
+        if (value instanceof ApiError && value.code === 'STOP_TARGET_CHANGED') refreshStopTarget()
       },
     })
     const link = credential ? hostLinkFor(client.host, credential) : undefined
@@ -506,12 +510,14 @@ function ChatSession({
       if (alive) setLinkPath(path)
       if (path !== 'cf') channel.migrate()
     })
-    // 换了网络：不等心跳漏掉，马上探一次。
-    const stopNetwork = watchDeviceNetwork(() => {
-      if (!alive || hiddenAt !== undefined) return
-      cancelFirstTask(handoff.current)
-      channel.resume(undefined, true)
-    })
+    // 历史重试可能先于探活完成，切网时立即撤销自动首发。
+    const stopNetwork = watchDeviceNetwork(
+      () => {
+        if (alive && hiddenAt === undefined) channel.resume(undefined, true)
+      },
+      () => cancelFirstTask(handoff.current)
+    )
+    if (handoff.current.task && !handoff.current.edit) handoff.current.networkBaseline = stopNetwork.baselineReady
     return () => {
       alive = false
       registered()
@@ -714,6 +720,7 @@ function ChatSession({
     inspecting: panel === 'team',
     turnActive: state.turnActive,
   })
+  const refreshStopTarget = useEffectEvent(() => { void teamPlan.reload() })
   useEffect(() => {
     const incarnationId = teamPlan.plan?.incarnationId
     const members = teamPlan.control?.members
@@ -764,9 +771,7 @@ function ChatSession({
     !teamMembersAllStopped(activity.team)
 
   const plan = teamPlan.plan
-  const stopTeam = plan && (plan.parentPlanId || plan.state === 'launching' || plan.state === 'running')
-    ? { planId: plan.planId, incarnationId: plan.incarnationId, ...(plan.parentPlanId && { parentPlanId: plan.parentPlanId }) }
-    : undefined
+  const stopTeam = teamStopTarget(plan)
   // Bind both confirmation sheets to the work the user saw, including a team with an idle lead.
   const stopKey = JSON.stringify({
     workbenchEpoch, target, turnActive: state.turnActive, turnId: state.stopTurnId, stopTeam, signal: state.teamPlanSignal,
@@ -774,6 +779,10 @@ function ChatSession({
   const [confirmedStopKey, setConfirmedStopKey] = useState('')
   function stopGeneration(report = setError) {
     if (!ready || draftOwner.aborted || deleted.current) return false
+    if (stopTeam && (state.stopTurnId === undefined || !state.teamStopApproval)) {
+      report('当前电脑无法核对团队审批，请更新后再停止团队。')
+      return false
+    }
     if (state.stopTurnId === undefined) return dispatch({ type: 'stop_generation' }, report)
     if ((!state.stopTurnId && (state.turnActive || !stopTeam)) ||
         (stopTeam && (plan?.sessionId !== id || !stopTeam.incarnationId || !stopTeam.planId))) {
@@ -882,8 +891,10 @@ function ChatSession({
   })
   useEffect(() => {
     let active = true
-    queueMicrotask(() => {
-      if (active) deliverPendingTask()
+    // 历史可能先恢复。等早到的网络报告与基线比对后，再决定是否自动首发。
+    const task = handoff.current
+    void Promise.resolve(task.networkBaseline).then(() => {
+      if (active && task === handoff.current) deliverPendingTask()
     })
     return () => {
       active = false

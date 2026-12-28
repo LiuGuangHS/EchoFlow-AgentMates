@@ -2095,7 +2095,7 @@ describe('resumable streams', () => {
     const socket = h.sockets[0]!
     socket.open()
     socket.attach({ resumed: false, next: 1, last: 0 })
-    socket.frame(1, { type: 'connected', sessionId: 'session', stopTurnId: null })
+    socket.frame(1, { type: 'connected', sessionId: 'session', stopTurnId: null, teamStopApproval: true })
     socket.frame(2, emptyApprovals)
     socket.frame(3, { type: 'session_state', turnState: 'running', stopTurnId: 'first' })
     await flush()
@@ -2123,11 +2123,62 @@ describe('resumable streams', () => {
     resumed.frame(8, { type: 'status', state: 'idle' })
     expect(h.transport.state.stopTurnId).toBeNull()
     expect(h.transport.send({ type: 'stop_generation' })).toBe(false)
-    const team = { planId: 'plan', incarnationId: 'team', parentPlanId: 'original' }
+    const team = { planId: 'plan', incarnationId: 'team', parentPlanId: 'original', approval: null }
     const idle = { sessionId: 'session', turnId: null, team }
     expect(h.transport.send({ type: 'stop_generation', target: idle })).toBe(true)
     expect(resumed.sent.at(-1)).toEqual({ cseq: 2, type: 'stop_generation', target: idle })
     h.transport.dispose()
+  })
+
+  test('a team Stop is never replayed or downgraded when the next host only checks the turn', async () => {
+    const host = harness(undefined, undefined, undefined, { streams: true })
+    await flush()
+    const socket = host.sockets[0]!
+    socket.open()
+    socket.attach({ resumed: false, next: 1, last: 0 })
+    const connected = { type: 'connected', sessionId: 'session', stopTurnId: null } as const
+    socket.frame(1, { ...connected, teamStopApproval: true })
+    socket.frame(2, emptyApprovals)
+    socket.frame(3, { type: 'session_state', turnState: 'idle' })
+    await flush()
+    const team = { planId: 'addition', incarnationId: 'team', parentPlanId: 'original' }
+    const target = { sessionId: 'session', turnId: null, team: { ...team, approval: null } }
+    expect(host.transport.send({ type: 'stop_generation', target })).toBe(true)
+    expect(socket.sent.at(-1)).toEqual({ cseq: 1, type: 'stop_generation', target })
+    const late = socket.onmessage!
+    host.transport.pause()
+    expect(host.transport.send({ type: 'stop_generation', target })).toBe(false)
+    host.transport.resume()
+    const resumed = host.sockets.at(-1)!
+    resumed.open()
+    resumed.attach({ resumed: true, next: 4, last: 4, cack: 0 })
+    resumed.frame(4, { type: 'error', code: 'STOP_TARGET_CHANGED', message: 'changed' })
+    await flush()
+    expect(host.errors.at(-1)).toMatchObject({ code: 'STOP_TARGET_CHANGED' })
+    expect(resumed.sent.some(frame => frame.type === 'stop_generation')).toBe(false)
+    late({ data: JSON.stringify({ seq: 5, type: 'connected', sessionId: 'session' }) })
+    expect(host.transport.state).toMatchObject({ stopTurnId: null, teamStopApproval: true })
+    const refreshed = { ...target, team: { ...team, approval: { requestId: 'approved', revision: 3 } } }
+    expect(host.transport.send({ type: 'stop_generation', target: refreshed })).toBe(true)
+    expect(resumed.sent.at(-1)).toEqual({ cseq: 2, type: 'stop_generation', target: refreshed })
+
+    const lateApproval = resumed.onmessage!
+    host.transport.reconnect()
+    await flush()
+    const older = host.sockets.at(-1)!
+    older.open()
+    older.attach({ resumed: false, next: 1, last: 0 })
+    older.frame(1, connected)
+    older.frame(2, emptyApprovals)
+    older.frame(3, { type: 'session_state', turnState: 'idle' })
+    await flush()
+    expect(host.transport.connection).toBe('ready')
+    lateApproval({ data: JSON.stringify({ ...connected, seq: 4, teamStopApproval: true }) })
+    expect(host.transport.state.teamStopApproval).toBe(false)
+    expect(host.transport.send({ type: 'stop_generation', target })).toBe(false)
+    expect(host.transport.send({ type: 'stop_generation', target: refreshed })).toBe(false)
+    expect(older.sent.some(frame => frame.type === 'stop_generation')).toBe(false)
+    host.transport.dispose()
   })
 
   test('legacy sockets accept ordinary stops but never a target they would ignore', async () => {

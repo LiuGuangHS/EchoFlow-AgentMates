@@ -1,4 +1,5 @@
 import type { FastModeStatus, RuntimeConfig } from '../../shared/runtimeModes.js'
+import type { TeamStopTarget } from '../../shared/stopTarget.js'
 import type { ScheduledTaskMetadata } from '../../utils/scheduledTaskMessage.js'
 import type { ApprovalRequest, RuntimeEvent, RuntimeEventEnvelope, RuntimeSnapshot } from '../runtime/contract.js'
 /**
@@ -23,7 +24,7 @@ export type StopTarget = {
   sessionId: string
   /** null explicitly targets a lead with no foreground turn. */
   turnId: string | null
-  team?: { planId: string; incarnationId: string; parentPlanId?: string }
+  team?: TeamStopTarget
 }
 
 export type ClientMessage =
@@ -112,7 +113,7 @@ export type RuntimeTurnMessage = {
 
 export type ServerMessage =
   | RuntimeTurnMessage
-  | { type: 'connected'; sessionId: string; stopTurnId?: string | null }
+  | { type: 'connected'; sessionId: string; stopTurnId?: string | null; teamStopApproval?: boolean }
   | { type: 'stop_accepted' }
   | { type: 'antigravity_session'; state: 'available' | 'active' | 'resume' | 'failed'; modelId?: string; repositoryLaunch?: boolean; workDir?: string; image?: boolean; localSkills?: boolean; snapshot?: RuntimeSnapshot; canConfigure?: boolean; configStatus?: 'applied' | 'deferred' | 'failed' }
   | { type: 'native_agent_session'; state: 'available' | 'active' | 'resume' | 'failed'; providerId?: string; modelId?: string; workDir?: string; pendingMessageUuid?: string; reason?: 'unavailable' | 'provider' | 'binding' | 'startup' | 'history'; repositoryLaunch?: boolean }

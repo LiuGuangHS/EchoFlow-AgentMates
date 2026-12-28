@@ -5,6 +5,8 @@ import { StandaloneIm } from '../services/standaloneIm.js'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { RemoteHostManager } from '../../../desktop/electron/services/remoteHostManager.js'
+import { RemoteHostProfiles } from '../../../desktop/electron/services/remoteHostProfiles.js'
 import { createRemoteHostApi, isRemoteHostRoute } from './remoteHost.js'
 import { remoteHostDiagnostics, remoteHostIdentity } from '../services/remoteHostDiagnostics.js'
 import { REMOTE_HOST_HEADER, REMOTE_PROTOCOL_HEADER } from '../services/remoteHostProtocol.js'
@@ -279,6 +281,74 @@ test('independent server runtimes keep pending sign-ins separate even for identi
   expect((await login(second, 'cancel', { state: a })).ok).toBe(false)
   first.device.abort()
   expect((await login(second, 'cancel', { state: b })).ok).toBe(true)
+})
+
+test('limits a read-only skill receipt check to the original device and active extension grant', async () => {
+  const { dir, context, call, grant, identity } = fixture()
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = dir
+  try {
+    await call()
+    const item = { kind: 'skill', name: 'missing', data: { action: 'verify', digest: 'a'.repeat(64) } }
+    const request = { method: 'POST', headers: { [REMOTE_HOST_HEADER]: identity() }, body: JSON.stringify(item) }
+    const check = async () => (await call('/sync/preview', request)).json()
+    expect(await check()).toEqual({ status: 'unsupported' })
+    expect((await grant(true, 'extensions')).ok).toBe(true)
+    expect(await check()).toEqual({ status: 'missing' })
+    expect(await (await call('/sync/apply', request)).json()).toEqual({ status: 'unsupported' })
+    expect((await call('/sync/preview', request, { ...context, remoteDeviceId: 'other' })).status).toBe(403)
+    await grant(false, 'extensions')
+    expect(await check()).toEqual({ status: 'unsupported' })
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})
+
+test('a paired desktop rechecks visible and hidden skills on disk after reconnect without repeating either write', async () => {
+  const { dir, context, call, grant, identity } = fixture()
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = dir
+  cleanups.push(() => {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  })
+  const store = new RemoteHostProfiles(dir, {
+    isEncryptionAvailable: () => false, encryptString: () => { throw new Error() }, decryptString: () => { throw new Error() },
+  })
+  const items = ['visible', 'hidden'].map(name => ({
+    kind: 'skill', name, data: `---\nuser-invocable: ${name === 'visible'}\n---\n# ${name}`,
+  }))
+  const writes: string[] = []
+  const manager = new RemoteHostManager({
+    store: () => store, view: () => { throw new Error() }, open: async () => {}, changed: () => {},
+    local: async () => ({ baseUrl: 'http://127.0.0.1:8321', token: 'local-fixture' }),
+    transport: async (address, init) => {
+      if (address === 'http://127.0.0.1:8321/api/remote-host/sync/export') return Response.json({ items })
+      if (address.endsWith('/api/skills/mentions')) return Response.json({ skills: [{ name: 'visible' }] })
+      if (address.endsWith('/sync/apply')) writes.push(JSON.parse(String(init.body)).name)
+      return call(new URL(address).pathname.slice('/api/remote-host'.length), init)
+    },
+  })
+  cleanups.push(() => manager.reset())
+  const id = store.pair({
+    name: 'Target', baseUrl: 'https://fixture.test', hostId: identity(),
+    deviceId: context.remoteDeviceId, expiresAt: context.remoteDeviceExpiresAt,
+  }, 'native_' + 'x'.repeat(43))
+  const target = () => ({ id, generation: manager.status().generation })
+  const preview = async () => (await manager.request({ ...target(), action: 'preview' })).choices!
+  await manager.request({ ...target(), action: 'switch' })
+  expect((await grant(true, 'extensions')).ok).toBe(true)
+  await manager.request({ ...target(), action: 'reconnect' })
+  const selection = (await preview()).map(choice => choice.id)
+  await manager.request({ ...target(), action: 'apply', selection })
+  for (const item of items) expect(readFileSync(join(dir, 'skills', item.name, 'SKILL.md'), 'utf8')).toBe(item.data)
+  await manager.request({ ...target(), action: 'reconnect' })
+  expect((await preview()).map(choice => choice.status)).toEqual(['added', 'added'])
+  rmSync(join(dir, 'skills', 'visible'), { recursive: true })
+  writeFileSync(join(dir, 'skills', 'hidden', 'SKILL.md'), 'changed on the target')
+  expect((await preview()).map(choice => choice.status)).toEqual(['ready', 'conflict'])
+  expect(writes).toEqual(['visible', 'hidden'])
 })
 
 test('a delayed extension request cannot use a later approval of the same device', async () => {

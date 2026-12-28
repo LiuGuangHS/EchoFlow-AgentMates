@@ -9,6 +9,7 @@ type ConnectionStateHandler = (state: WebSocketConnectionState) => void
 
 const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
+const STOP_RECEIPT_TIMEOUT_MS = 15_000
 const DISCONNECT_TIMEOUT_MS = 2_000
 
 type PendingClose = {
@@ -25,6 +26,8 @@ type Connection = {
   reconnectAttempt: number
   awaitingReconnectSync: boolean
   supportsTargetedStop: boolean
+  supportsTeamStopApproval: boolean
+  stopTimeout?: ReturnType<typeof setTimeout>
   pingInterval: ReturnType<typeof setInterval> | null
   pongTimeout: ReturnType<typeof setTimeout> | null
   intentionalClose: boolean
@@ -114,6 +117,7 @@ class WebSocketManager {
       reconnectAttempt: existing?.reconnectAttempt ?? 0,
       awaitingReconnectSync: false,
       supportsTargetedStop: false,
+      supportsTeamStopApproval: false,
       pingInterval: null,
       pongTimeout: null,
       intentionalClose: false,
@@ -153,6 +157,7 @@ class WebSocketManager {
           // An old server ignores extra stop fields and would stop its current turn.
           conn.supportsTargetedStop = msg.sessionId === sessionId &&
             (msg.stopTurnId === null || typeof msg.stopTurnId === 'string')
+          conn.supportsTeamStopApproval = conn.supportsTargetedStop && msg.teamStopApproval === true
         }
         if (msg.type === 'session_state') {
           if (conn.state !== 'connected') return
@@ -160,6 +165,10 @@ class WebSocketManager {
         }
         if (msg.type === 'pong') {
           this.clearPongTimeout(conn)
+        }
+        if (msg.type === 'stop_accepted' ||
+            (msg.type === 'error' && (msg.code === 'STOP_TARGET_CHANGED' || msg.code === 'MIGRATION_IN_PROGRESS'))) {
+          this.clearStopTimeout(conn)
         }
         for (const handler of conn.handlers) {
           handler(msg)
@@ -232,7 +241,8 @@ class WebSocketManager {
       if (conn?.state !== 'connected' || conn.awaitingReconnectSync || conn.ws.readyState !== WebSocket.OPEN) {
         throw new Error('Stop requires a synchronized session')
       }
-      if (message.type === 'stop_generation' && message.target && !conn.supportsTargetedStop) {
+      if (message.type === 'stop_generation' && message.target &&
+          (!conn.supportsTargetedStop || (message.target.team && !conn.supportsTeamStopApproval))) {
         throw new Error('Server does not support targeted stop')
       }
     }
@@ -243,7 +253,15 @@ class WebSocketManager {
     }
 
     if (conn.ws.readyState === WebSocket.OPEN) {
+      const targetedStop = message.type === 'stop_generation' && message.target
+      if (targetedStop && conn.stopTimeout !== undefined) throw new Error('Stop is awaiting a receipt')
       conn.ws.send(JSON.stringify(message))
+      if (targetedStop) {
+        const socket = conn.ws
+        conn.stopTimeout = setTimeout(() => {
+          if (this.connections.get(sessionId)?.ws === socket && socket.readyState === WebSocket.OPEN) socket.close()
+        }, STOP_RECEIPT_TIMEOUT_MS)
+      }
       return
     }
 
@@ -324,6 +342,13 @@ class WebSocketManager {
       conn.pingInterval = null
     }
     this.clearPongTimeout(conn)
+    this.clearStopTimeout(conn)
+  }
+
+  private clearStopTimeout(conn: Connection) {
+    if (conn.stopTimeout === undefined) return
+    clearTimeout(conn.stopTimeout)
+    conn.stopTimeout = undefined
   }
 
   private clearPongTimeout(conn: Connection) {

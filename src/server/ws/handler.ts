@@ -34,6 +34,8 @@ import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
+import { teamStopTarget } from '../../shared/stopTarget.js'
+import { withTimeout } from '../../utils/sleep.js'
 import { findTeamPlanForSession } from '../../utils/swarm/teamPlanStore.js'
 
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
@@ -91,7 +93,7 @@ import {
   type ScheduledTaskProcess,
 } from '../services/conversationService.js'
 
-import { endTeamsForParent, hasActiveTeamWorkForParent, listTeamPlanRuntimeParentIds, noteLeadUserMessage } from '../services/teamPlanRuntime.js'
+import { endTeamsForParent, hasActiveTeamWorkForParent, hasApprovedTeamAddition, listTeamPlanRuntimeParentIds, noteLeadUserMessage } from '../services/teamPlanRuntime.js'
 
 import { powerActivityClock } from '../services/powerActivityClock.js'
 
@@ -1121,7 +1123,7 @@ export const handleWebSocket = {
 
     const msg: ServerMessage = {
       type: 'connected', sessionId,
-      ...(ws.data.clientKind !== 'pet' && { stopTurnId: currentStopTurnId(sessionId) }),
+      ...(ws.data.clientKind !== 'pet' && { stopTurnId: currentStopTurnId(sessionId), teamStopApproval: true }),
     }
     sendMessage(ws, msg)
     // The persisted transcript is authoritative for a custom title, while the
@@ -1357,8 +1359,13 @@ export const handleWebSocket = {
             sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
             break
           }
-          if (message.target === undefined) handleStopGeneration(ws, { reapBackgroundTasks: true })
-          else void migrationMaintenance.track(handleTargetedStop(ws, message.target))
+          if (message.target !== undefined) {
+            void migrationMaintenance.track(handleTargetedStop(ws, message.target))
+          } else if (hasApprovedTeamAddition(ws.data.sessionId)) {
+            rejectChangedStop(ws)
+          } else {
+            handleStopGeneration(ws, { reapBackgroundTasks: true })
+          }
           break
 
         case 'stop_background_task':
@@ -2970,9 +2977,10 @@ export async function notifyNativeAgentExit(sessionId: string) {
 
 async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promise<void> {
   const { sessionId } = ws.data
+  const selection = runtimeOverrides.get(sessionId)
   try {
-    const launchInfo = conversationService.hasSession(sessionId)
-      ? null : await sessionService.getSessionLaunchInfo(sessionId)
+    const running = conversationService.hasSession(sessionId)
+    const launchInfo = running ? null : await sessionService.getSessionLaunchInfo(sessionId)
     if (!activeSessions.get(sessionId)?.has(ws)) return
     const binding = launchInfo?.executionBinding
     if (nativeExit && (binding?.driverId !== 'dsh-native' || ws.data.runtimeHost?.hasSession(sessionId) ||
@@ -3001,17 +3009,25 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
       ? conversationService.getSessionCliRuntimeId(sessionId) : launchInfo?.cliRuntimeId
     if (cliRuntimeId) sendMessage(ws, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
     if (runtimeTransitionPromises.has(sessionId) && launchInfo?.executionBinding?.driverId !== 'antigravity-acp') return
-    if (!deferredRuntimeRestarts.has(sessionId) && !rejectedRuntimeConfigs.has(sessionId) && !launchInfo?.executionBinding) {
-      const selection = runtimeOverrides.get(sessionId)
-      if (selection) {
-        sendMessage(ws, appliedRuntimeConfig(sessionId, selection))
-      } else if (launchInfo?.runtimeModelId) {
-        sendMessage(ws, appliedRuntimeConfig(sessionId, {
+    if (!binding) {
+      let runtime = selection
+      if (!runtime && launchInfo?.runtimeModelId) {
+        runtime = {
           providerId: launchInfo.runtimeProviderId ?? null,
           modelId: launchInfo.runtimeModelId,
           effort: launchInfo.effortLevel,
           ...readRuntimeModes(launchInfo),
-        }))
+        }
+      }
+      if (!running && runtime && runtime.providerId !== null) {
+        const { providers } = await providerService.listProviders()
+        if (!isKnownRuntimeProviderId(runtime.providerId, providers)) runtime = undefined
+      }
+      // A selection made during either read sends its own acknowledgement.
+      if (runtime && activeSessions.get(sessionId)?.has(ws) &&
+          selection === runtimeOverrides.get(sessionId) && !runtimeTransitionPromises.has(sessionId) &&
+          !deferredRuntimeRestarts.has(sessionId) && !rejectedRuntimeConfigs.has(sessionId)) {
+        sendMessage(ws, appliedRuntimeConfig(sessionId, runtime))
       }
     }
     if (!launchInfo || ws.data.clientKind === 'pet') return
@@ -4368,17 +4384,33 @@ function currentStopTurnId(sessionId: string): string | null {
     engineOutputs.get(sessionId)?.stopTurnId ?? null
 }
 
+function rejectChangedStop(ws: SessionConnection) {
+  sendError(ws, 'The stop target changed. Check the current task and try again.', 'STOP_TARGET_CHANGED')
+}
+
 async function handleTargetedStop(ws: SessionConnection, target: StopTarget): Promise<void> {
   const { sessionId } = ws.data
-  const reject = () => sendError(ws, 'The stop target changed. Check the current task and try again.', 'STOP_TARGET_CHANGED')
+  const reject = () => rejectChangedStop(ws)
   if (target?.sessionId !== sessionId || (!target.team && !target.turnId)) return reject()
+  const plan = await withTimeout(findTeamPlanForSession(sessionId), 10_000, 'Stop target lookup timed out')
+    .catch(() => undefined)
+  if (!activeSessions.get(sessionId)?.has(ws)) return
+  if (plan === undefined) return reject()
   let stopTeam: TeamPlanRecord | undefined
   if (target.team !== undefined) {
-    const plan = await findTeamPlanForSession(sessionId).catch(() => null)
     if (!plan || !target.team || plan.sessionId !== sessionId ||
         plan.incarnationId !== target.team.incarnationId || plan.planId !== target.team.planId ||
         plan.parentPlanId !== target.team.parentPlanId) return reject()
+    const { approval } = target.team
+    if (plan.approvedSnapshot) {
+      if (!approval || approval.requestId !== plan.approvedSnapshot.requestId ||
+          approval.revision !== plan.approvedSnapshot.revision) return reject()
+    } else if (approval != null || (plan.parentPlanId && (plan.state === 'launching' || plan.state === 'running'))) {
+      return reject()
+    }
     stopTeam = plan
+  } else if (teamStopTarget(plan) || listTeamPlanRuntimeParentIds().includes(sessionId)) {
+    return reject()
   }
   // The lead may have started a replacement while the plan was being read.
   if (migrationMaintenance.isActive || target.turnId !== currentStopTurnId(sessionId)) return reject()

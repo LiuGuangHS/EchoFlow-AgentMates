@@ -18,7 +18,7 @@ import { hasWorkflowKeyword } from '../../../src/utils/workflows/keyword'
 import { sessionsApi, type SessionHistoryPage } from '../api/sessions'
 import { ApiError, ApiResponseParseError } from '../api/client'
 import { subagentsApi } from '../api/subagents'
-import { isTeamPlanActive } from '../lib/teamRunning'
+import { teamStopTarget } from '../../../src/shared/stopTarget'
 import { useTeamPlanStore } from './teamPlanStore'
 import { reconcileMemberReplies, useTeamStore } from './teamStore'
 import { useSessionStore } from './sessionStore'
@@ -669,7 +669,7 @@ type ChatStore = {
   openAntigravity: (sessionId: string, modelId?: string) => void
   setAntigravityConfig: (sessionId: string, key: 'model' | 'effort', value: string) => void
   setSessionPermissionMode: (sessionId: string, mode: PermissionMode) => void
-  stopGeneration: (sessionId: string, options?: { notifyOnFailure?: boolean; team?: StopTarget['team'] }) => boolean
+  stopGeneration: (sessionId: string, options?: { notifyOnFailure?: boolean; turnId?: StopTarget['turnId']; team?: StopTarget['team'] }) => boolean
   stopBackgroundTask: (sessionId: string, taskId: string) => boolean
   loadHistory: (
     sessionId: string,
@@ -4329,18 +4329,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   stopGeneration: (sessionId, options) => {
     const session = get().sessions[sessionId]
     if (session?.pendingStop) return false
+    const turnId = session?.stopTurnId ?? null
+    const team = options?.team ?? teamStopTarget(useTeamPlanStore.getState().bySession[sessionId]?.plan)
+    if (options?.turnId !== undefined && (options.turnId !== turnId || (!options.team && team))) {
+      if (options.notifyOnFailure !== false) useUIStore.getState().addToast({ type: 'error', message: t('chat.stopTargetChanged') })
+      return false
+    }
     if (usesNativeAgent(session)) {
-      if (!isDesktopRuntime() || session?.nativeAgent?.state !== 'active' || session.nativeStopPending ||
+      if (team || !isDesktopRuntime() || session?.nativeAgent?.state !== 'active' || session.nativeStopPending ||
           session.chatState === 'idle' || !wsManager.isConnected(sessionId)) return false
       if (!sendStop(sessionId, { type: 'stop_generation' }, options?.notifyOnFailure)) return false
       set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ nativeStopPending: true })) }))
       return true
     }
-    const plan = useTeamPlanStore.getState().bySession[sessionId]?.plan
-    const team = options?.team ?? (plan && (plan.parentPlanId || isTeamPlanActive(plan))
-      ? { incarnationId: plan.incarnationId, planId: plan.planId, parentPlanId: plan.parentPlanId }
-      : undefined)
-    const turnId = session?.stopTurnId ?? null
     if (team || turnId) {
       const target = { sessionId, turnId, team }
       if (!sendStop(sessionId, { type: 'stop_generation', target }, options?.notifyOnFailure)) return false

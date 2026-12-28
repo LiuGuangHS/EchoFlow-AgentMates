@@ -34,6 +34,69 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true })
 })
 
+test('verifies only the requested hidden skill on preview, without disclosing its contents or replaying writes', async () => {
+  const content = '---\nuser-invocable: false\n---\nprivate fixture'
+  const item = { kind: 'skill', name: 'hidden', data: content }
+  const digest = createHash('sha256').update(content).digest('hex')
+  const check = { ...item, data: { action: 'verify', digest } }
+  const verify = () => applyRemoteSync(false, check, signal, signal)
+  const folder = join(home, 'skills', item.name)
+  const file = join(folder, 'SKILL.md')
+  expect(await applyRemoteSync(false, check, signal)).toEqual({ status: 'unsupported' })
+  expect(await applyRemoteSync(true, check, signal, signal)).toEqual({ status: 'unsupported' })
+  expect(await applyRemoteSync(false, { ...check, name: '../hidden' }, signal, signal)).toEqual({ status: 'unsupported' })
+  expect(await applyRemoteSync(false, { ...check, data: { ...check.data, replace: digest } }, signal, signal)).toEqual({ status: 'unsupported' })
+  expect(await verify()).toEqual({ status: 'missing' })
+  expect(existsSync(folder)).toBe(false)
+  expect(await applyRemoteSync(true, item, signal, signal)).toEqual({ status: 'added' })
+  expect(await verify()).toEqual({ status: 'matched' })
+  expect(await applyRemoteSync(false, check, signal, AbortSignal.abort())).toEqual({ status: 'unsupported' })
+  await expect(applyRemoteSync(false, check, AbortSignal.abort(), signal)).rejects.toThrow()
+  writeFileSync(file, 'modified remotely')
+  expect(await verify()).toEqual({ status: 'conflict' })
+  expect(readFileSync(file, 'utf8')).toBe('modified remotely')
+  writeFileSync(file, content)
+  writeFileSync(join(folder, 'extra'), 'new file')
+  expect(await verify()).toEqual({ status: 'conflict' })
+  rmSync(folder, { recursive: true })
+  expect(await verify()).toEqual({ status: 'missing' })
+})
+
+test('never treats linked, oversized or unreadable skill data as an absent installation', async () => {
+  const file = join(source, 'SKILL.md')
+  const digest = createHash('sha256').update('# Example').digest('hex')
+  const item = { kind: 'skill', name: 'hidden', data: { action: 'verify', digest } }
+  const verify = () => applyRemoteSync(false, item, signal, signal)
+  const folder = join(home, 'skills', item.name)
+  mkdirSync(folder)
+  const targetFile = join(folder, 'SKILL.md')
+  symlinkSync(file, targetFile)
+  expect(await verify()).toEqual({ status: 'failed' })
+  rmSync(targetFile)
+  writeFileSync(targetFile, Buffer.alloc(512 * 1024 + 1))
+  expect(await verify()).toEqual({ status: 'failed' })
+  rmSync(folder, { recursive: true })
+  symlinkSync(source, folder, 'dir')
+  expect(await verify()).toEqual({ status: 'failed' })
+  expect(readFileSync(file, 'utf8')).toBe('# Example')
+})
+
+test('checks market installations against their source and version, not installation time or name alone', async () => {
+  const meta = { id: 'skillhub:example', source: 'skillhub', slug: 'example', installedAt: 'yesterday', fileCount: 2 }
+  const file = join(source, '.market-meta.json')
+  const data = { action: 'verify', marketId: meta.id, version: '1.0' }
+  const item = { kind: 'skill', name: 'example', data }
+  const verify = () => applyRemoteSync(false, item, signal, signal)
+  writeFileSync(file, JSON.stringify(meta))
+  expect(await verify()).toEqual({ status: 'failed' })
+  writeFileSync(file, JSON.stringify({ ...meta, version: '1.0' }))
+  expect(await verify()).toEqual({ status: 'matched' })
+  writeFileSync(file, JSON.stringify({ ...meta, version: '2.0' }))
+  expect(await verify()).toEqual({ status: 'conflict' })
+  writeFileSync(file, JSON.stringify({ ...meta, source: 'clawhub', id: 'clawhub:example', version: '1.0' }))
+  expect(await verify()).toEqual({ status: 'conflict' })
+})
+
 test('a fresh process recovers a killed replacement without overwriting an external edit', async () => {
   const [item] = await exportSkillBundle('example', true, signal)
   const config = join(home, 'remote')

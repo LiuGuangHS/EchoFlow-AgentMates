@@ -3301,6 +3301,7 @@ export const zh: Record<TranslationKey, string> = {
   'remoteHost.syncMatched': '目标设置与本机一致',
   'remoteHost.syncReview': '点「选择」重新核对目标主机，再勾选失败或未执行的项目重试。',
   'remoteHost.offline': '无法连接远程主机，请检查网络和主机状态。',
+  'remoteHost.originRejected': '主机拒绝了当前地址。请核对主机地址，若已变更，请用新链接配对。',
   'remoteHost.expired': '配对已失效，请重新配对。',
   'remoteHost.incompatible': '主机协议版本不兼容，请核对两端版本。',
   'remoteHost.storage': '无法安全保存配对信息。',

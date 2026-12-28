@@ -263,7 +263,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   }, [])
   const {
     sendMessage,
-    stopGeneration,
     clearComposerPrefill,
     clearComposerInsertion,
     queueUserMessage,
@@ -274,7 +273,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     dismissPromptSuggestion,
   } = useChatStore(useShallow((s) => ({
     sendMessage: s.sendMessage,
-    stopGeneration: s.stopGeneration,
     clearComposerPrefill: s.clearComposerPrefill,
     clearComposerInsertion: s.clearComposerInsertion,
     queueUserMessage: s.queueUserMessage,
@@ -401,7 +399,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const memberContextFull = memberInfo?.status === 'error' && memberHitContextLimit(memberInfo)
   const isActive = chatState !== 'idle'
   const resolvedPermissionMode = useResolvedPermissionMode(activeTabId ?? undefined)
-  const stopOffer = useSessionStopOffer(activeTabId)
+  const { kind: stopOffer, stop } = useSessionStopOffer(activeTabId) ?? {}
   const workspaceState = getSessionWorkspaceState(activeSession)
   const isWorkspaceMissing = workspaceState !== 'available'
   // Both composer branches (hero and inline) and the drop handler share this:
@@ -2179,7 +2177,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   variant="primary"
                   size="base"
                   shape="circle"
-                  onClick={() => stopGeneration(activeTabId!)}
+                  onClick={stop}
                   aria-label={t('common.stop')}
                   title={t('chat.stopTitle')}
                   className={`shrink-0 ${isMobileComposer ? 'h-11 w-11' : ''}`}
@@ -2207,7 +2205,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 variant={stopOffer === 'turn' ? 'primary' : 'accent'}
                 size="base"
                 shape="circle"
-                onClick={stopOffer === 'turn' ? () => stopGeneration(activeTabId!) : () => void handleSubmit()}
+                onClick={stopOffer === 'turn' ? stop : () => void handleSubmit()}
                 disabled={stopOffer === 'turn' ? native && (!nativeReady || sessionState?.nativeStopPending) : !canSubmit}
                 aria-label={stopOffer === 'turn' ? t('common.stop') : isMemberSession ? t('common.send') : t('common.run')}
                 title={

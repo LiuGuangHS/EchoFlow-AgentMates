@@ -12,15 +12,6 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** One computer the service pulls from; mirrors `DutyHost` in `src/state/backgroundDuty.ts`. */
-internal data class DutyHost(
-  val hostId: String,
-  val hostName: String,
-  val origin: String,
-  val headers: Map<String, String>,
-  val token: String
-)
-
 /**
  * The host list survives process death and reboots so the service can restart on
  * its own. It holds connection credentials, so it is sealed with a Keystore key,
@@ -58,7 +49,7 @@ internal object DutyStore {
       val original = previous.associateBy { it.hostId }
       for ((id, proof) in pending) {
         val host = current[id]
-        if (host == null || host.headers != original[id]?.headers || host.token != original[id]?.token) {
+        if (host == null || !host.sameBinding(original[id])) {
           confirmAddress(context, id, proof)
         }
       }
@@ -67,6 +58,16 @@ internal object DutyStore {
   }
 
   fun preferences(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+  @Synchronized
+  fun retireAddress(context: Context, id: String, origin: String, proof: String, credential: String): List<DutyHost>? {
+    val hosts = load(context)
+    val pending = preferences(context).getString(ADDRESS_PREFIX + id, null)
+    val old = hosts.singleOrNull { it.canRetire(id, origin, proof, credential, pending) } ?: return null
+    val remaining = hosts - old
+    save(context, remaining)
+    return remaining
+  }
 
   @Synchronized
   fun keepAddress(context: Context, host: DutyHost, proof: String) {
