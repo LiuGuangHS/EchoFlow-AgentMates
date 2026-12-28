@@ -895,6 +895,7 @@ export type Options = {
   maxOutputTokensOverride?: number;
   fallbackModel?: string;
   onStreamingFallback?: () => void;
+  onNonStreamingFallbackUsage?: (usage: Readonly<NonNullableUsage>) => void;
   querySource: QuerySource;
   agents: AgentDefinition[];
   allowedAgentTypes?: string[];
@@ -3683,6 +3684,7 @@ async function* queryModel(
         fallbackUsage,
         options.model,
       );
+      options.onNonStreamingFallbackUsage?.(fallbackUsage);
     }
   }
 

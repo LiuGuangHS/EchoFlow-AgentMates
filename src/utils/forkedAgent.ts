@@ -596,6 +596,10 @@ export async function runForkedAgent({
       maxOutputTokensOverride: maxOutputTokens,
       maxTurns,
       skipCacheWrite,
+      onNonStreamingFallbackUsage: usage => {
+        // Filtering a truncated tool call can leave no assistant block to count.
+        assistantUsage ??= usage
+      },
     })) {
       if (message.type === 'stream_event') {
         const { event } = message
