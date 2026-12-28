@@ -1,12 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod/v4'
 import { isBrowserKey, type BrowserKey } from '../services/browserPage.js'
-import type { BrowserUseService } from '../services/browserUseService.js'
-import type { BrowserSessions } from '../services/browserSessions.js'
+import type { BrowserActivity, BrowserStatus, BrowserUseService } from '../services/browserUseService.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 
 export type BrowserAccess = {
-  sessions: BrowserSessions
+  sessions: {
+    readonly signal: AbortSignal
+    active(sessionId: string): BrowserUseService | undefined
+    replay(sessionId: string, runId: string, tabId: string): BrowserActivity[]
+    settingsGrant(device: AbortSignal): object | undefined
+    status(): Promise<BrowserStatus>
+    configure(input: unknown, request: AbortSignal, authorized?: () => boolean): Promise<BrowserStatus>
+  }
   local: boolean
   canControl?: boolean
   settingsAllowed?: () => boolean
@@ -88,7 +94,7 @@ export async function handleBrowserAccess(request: Request, url: URL, access?: B
   const allowed = () => !signal.aborted && !request.signal.aborted && !sessions.signal.aborted &&
     (local || (!!grant && sessions.settingsGrant(signal) === grant && access.settingsAllowed?.() === true))
   if (!allowed()) return denied()
-  const settings = (status: Awaited<ReturnType<BrowserSessions['status']>>) => {
+  const settings = (status: BrowserStatus) => {
     if (!allowed()) return denied()
     const { enabled, driver, revision } = status
     return Response.json(local ? status : { enabled, driver, revision }, { headers })
