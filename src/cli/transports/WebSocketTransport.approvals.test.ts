@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from 'bun:test'
+import { EMPTY_USAGE } from '../../services/api/emptyUsage.js'
 import * as debug from '../../utils/debug.js'
 import { HybridTransport } from './HybridTransport.js'
 import { WebSocketTransport } from './WebSocketTransport.js'
@@ -65,6 +66,32 @@ async function withSockets<T>(
   }
 }
 
+function result(uuid: string) {
+  return {
+    type: 'result' as const,
+    subtype: 'success' as const,
+    uuid,
+    session_id: 'fixture',
+    duration_ms: 1,
+    duration_api_ms: 1,
+    is_error: false,
+    num_turns: 1,
+    result: 'done',
+    stop_reason: 'end_turn',
+    total_cost_usd: 0,
+    usage: EMPTY_USAGE,
+    modelUsage: {},
+    permission_denials: [],
+  }
+}
+
+function streamEvent(uuid: string) {
+  return {
+    type: 'stream_event' as const, uuid, session_id: 'fixture', parent_tool_use_id: null,
+    event: { type: 'message_stop' },
+  }
+}
+
 async function captureReplay(sessionId: string, url: URL, bridge = false) {
   return withSockets(sessionId, url, bridge, async (transport, connect) => {
     const first = await connect()
@@ -82,7 +109,7 @@ async function captureReplay(sessionId: string, url: URL, bridge = false) {
     await transport.write(cancel)
     await transport.write({ type: 'control_response',
       response: { subtype: 'success', request_id: 'rejected', response: { behavior: 'deny', message: 'private' } } })
-    await transport.write({ type: 'result', uuid: 'result' })
+    await transport.write(result('result'))
     const second = await connect()
     second.drop()
     const third = await connect()
@@ -113,7 +140,7 @@ test.each(['ws://127.0.0.1:4987/sdk/other', 'ws://127.0.0.1:5987/sdk/main', 'wss
     expect(first[3].uuid).toBeUndefined()
     expect(replay).toEqual([
       { type: 'control_cancel_request', request_id: 'b', uuid: 'existing' },
-      { type: 'result', uuid: 'result' },
+      result('result'),
     ])
   },
 )
@@ -123,7 +150,7 @@ test('an independent bridge keeps its own delivery contract', async () => {
   expect(first[3].uuid).toBeUndefined()
   expect(replay).toEqual([
     { type: 'control_cancel_request', request_id: 'b', uuid: 'existing' },
-    { type: 'result', uuid: 'result' },
+    result('result'),
   ])
 })
 
@@ -140,7 +167,7 @@ test('a prompt created offline follows replay and disappears once delivered or c
   await withSockets('main', assigned, false, async (transport, connect) => {
     const first = await connect()
     first.drop()
-    await transport.write({ type: 'result', uuid: 'prior' })
+    await transport.write(result('prior'))
     await transport.write(prompt('waiting'))
     await transport.write(prompt('cancelled'))
     await transport.write({ type: 'control_cancel_request', request_id: 'cancelled' })
@@ -177,13 +204,13 @@ test('long outputs keep only the approval receipt through replay of the matching
       subtype: 'success', request_id: 'early', response: { behavior: 'allow', updatedInput: { text: 'private' } },
     } })
     for (let i = 0; i < 1010; i++) {
-      await transport.write({ type: 'stream_event', uuid: 'chunk-' + i, event: { type: 'message_stop' } })
+      await transport.write(streamEvent('chunk-' + i))
     }
     const second = await connect()
     expect(second.sent[0]?.response?.response).toEqual({ behavior: 'allow' })
     second.drop()
     await transport.write({ type: 'control_cancel_request', request_id: 'late' })
-    await transport.write({ type: 'result', uuid: 'end' })
+    await transport.write(result('end'))
     const third = await connect()
     const decisions = third.sent.filter(frame => frame.type !== 'stream_event')
     expect(decisions.map(frame => frame.response?.request_id ?? frame.request_id ?? frame.type))
@@ -191,7 +218,7 @@ test('long outputs keep only the approval receipt through replay of the matching
     expect(decisions[0]).toEqual(second.sent[0])
     third.drop()
     for (let i = 0; i < 1000; i++) {
-      await transport.write({ type: 'stream_event', uuid: 'next-' + i, event: { type: 'message_stop' } })
+      await transport.write(streamEvent('next-' + i))
     }
     expect((await connect()).sent.every(frame => frame.type === 'stream_event')).toBe(true)
   })

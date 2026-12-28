@@ -1,3 +1,15 @@
+import type { StdoutMessage } from '../../entrypoints/sdk/controlTypes.js'
+
+export interface Transport {
+  connect(): Promise<void>
+  write(message: StdoutMessage): Promise<void>
+  close(): void
+  isConnectedStatus(): boolean
+  isClosedStatus(): boolean
+  setOnData(callback: (data: string) => void): void
+  setOnClose(callback: (closeCode?: number) => void): void
+}
+
 // @generated stub from scan-missing-imports
 // 该文件自动生成，对应 ant-internal 的 feature() gated 模块。
 // 所有外部 build 的代码路径在 DCE 后都不会真的执行这里的代码，这只是
