@@ -162,6 +162,24 @@ describe('useCapabilityMenu', () => {
     expect(result.current.agentTeamsNotice.open).toBe(false)
   })
 
+  it('cancels an unconfirmed team request when the runtime loses team support', () => {
+    const { result, rerender } = renderHook(({ supported }) => useCapabilityMenu({
+      open: false, cwd: '/repo', references: [], handlers: handlers(),
+      agentTeamDisabledReason: supported ? undefined : 'Unavailable',
+    }), { initialProps: { supported: true } })
+    act(() => result.current.onAction({ type: 'toggleAgentTeam' }))
+    expect(result.current.agentTeamsNotice.open).toBe(true)
+    rerender({ supported: false })
+    expect(result.current.agentTeamsNotice.open).toBe(false)
+    act(() => result.current.agentTeamsNotice.onConfirm({ dontRemind: true }))
+    expect(isAgentTeamsNoticeDismissed()).toBe(false)
+    act(() => result.current.onAction({ type: 'toggleAgentTeam' }))
+    expect(result.current.agentTeamsNotice.open).toBe(false)
+    rerender({ supported: true })
+    expect(result.current.agentTeamArmed).toBe(false)
+    expect(result.current.agentTeamsNotice.open).toBe(false)
+  })
+
   it('stops asking once the user chose not to be reminded', () => {
     const first = renderMenu()
     act(() => first.result.current.onAction({ type: 'toggleAgentTeam' }))

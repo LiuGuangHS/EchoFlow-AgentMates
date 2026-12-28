@@ -3469,6 +3469,44 @@ describe('ChatInput file mentions', () => {
     await waitFor(() => expect(row.querySelector('input[type="checkbox"]')).toBeChecked())
   })
 
+  it('disables the Agent Teams switch and row on an active Antigravity session', async () => {
+    act(() => useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'antigravity_session', state: 'active', localSkills: true,
+    }))
+    render(<ChatInput compact />)
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    const row = await screen.findByRole('option', { name: /Agent Teams/ })
+    expect(row).toHaveAttribute('aria-disabled', 'true')
+    expect(row).toHaveAttribute('title', t('settings.runtime.antigravity.teamUnavailable'))
+    expect(within(row).getByRole('switch')).toBeDisabled()
+    fireEvent.click(row)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByTestId('agent-team-chip')).toBeNull()
+  })
+
+  it.each(['antigravity_session', 'native_agent_session'] as const)(
+    'keeps an armed CLI draft blocked until explicitly disarmed after %s binds',
+    async type => {
+      installElectronFileHost()
+      const chat = useChatStore.getState()
+      act(() => chat.handleServerMessage(sessionId, { type: 'antigravity_session', state: 'available' }))
+      render(<ChatInput compact />)
+      setComposerText('Review this')
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      fireEvent.click(await screen.findByRole('option', { name: /Agent Teams/ }))
+      fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Turn on anyway' }))
+      act(() => chat.handleServerMessage(sessionId, { type, state: 'active' }))
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      expect(getComposerText()).toBe('Review this')
+      expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages ?? []).toHaveLength(0)
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Agent Teams' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(mocks.wsSend).toHaveBeenCalledTimes(1)
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message', content: 'Review this' }))
+    },
+  )
+
   it('sends one message as an Agent Team request while the bubble keeps the typed text', async () => {
     render(<ChatInput compact />)
     setComposerText('Ship the release checklist', 26)

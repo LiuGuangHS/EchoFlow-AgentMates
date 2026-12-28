@@ -138,6 +138,7 @@ export function resetPopularSkillsCache(): void {
 export function useCapabilityMenu(options: {
   open: boolean
   lean?: boolean
+  agentTeamDisabledReason?: string
   /**
    * Shows the Agent mode row. Without `onChange` the row is the read-only
    * record of a session's fixed mode.
@@ -166,8 +167,15 @@ export function useCapabilityMenu(options: {
   const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
   const installingSkillIds = useMarketStore(state => state.installingIds)
   const agentTeamArmed = armed && agentTeamsEnabled && !lean
+  // A runtime change can prevent arming, but only the user can drop a draft's team request.
+  const canArmAgentTeam = agentTeamsEnabled && !lean && !options.agentTeamDisabledReason
+  const disabledReason = agentTeamArmed ? undefined : options.agentTeamDisabledReason
   const profileValue = agentProfile?.value
   const profileLocked = agentProfile ? !agentProfile.onChange : undefined
+
+  useEffect(() => {
+    if (!canArmAgentTeam) setAgentTeamsNoticeOpen(false)
+  }, [canArmAgentTeam])
 
   useEffect(() => {
     if (!open || lean) return
@@ -218,12 +226,12 @@ export function useCapabilityMenu(options: {
     agents: data.agents,
     connectors: data.connectors,
     workflows: data.workflows,
-    agentTeam: { enabled: agentTeamsEnabled, armed: agentTeamArmed },
+    agentTeam: { enabled: agentTeamsEnabled, armed: agentTeamArmed, disabledReason },
     computerUse: data.computerUse,
     browserUse: getDesktopHost().isDesktop,
     agentProfile: profileValue ? { value: profileValue, locked: profileLocked ?? true } : undefined,
     t,
-  }), [references, recentSkillIds, popularSkills, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, profileValue, profileLocked, t])
+  }), [references, recentSkillIds, popularSkills, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, disabledReason, profileValue, profileLocked, t])
 
   const setComputerUseEnabled = (enabled: boolean) => setData(previous => previous.computerUse
     ? { ...previous, computerUse: { ...previous.computerUse, enabled } }
@@ -289,6 +297,7 @@ export function useCapabilityMenu(options: {
         void installSkill(action.id, action.name)
         return
       case 'toggleAgentTeam':
+        if (!armed && !canArmAgentTeam) return
         if (!armed && !isAgentTeamsNoticeDismissed()) {
           // Arming costs real tokens and time: say so first. Turning it off
           // never asks.
@@ -335,6 +344,7 @@ export function useCapabilityMenu(options: {
     open: agentTeamsNoticeOpen,
     onClose: () => setAgentTeamsNoticeOpen(false),
     onConfirm: ({ dontRemind }) => {
+      if (!canArmAgentTeam || !agentTeamsNoticeOpen) return
       if (dontRemind) dismissAgentTeamsNotice()
       setAgentTeamsNoticeOpen(false)
       setArmed(true)

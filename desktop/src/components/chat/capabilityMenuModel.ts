@@ -127,7 +127,7 @@ export type CapabilityMenuInput = {
   agents: AgentDefinition[]
   connectors: ConnectorDto[]
   workflows: WorkflowDefinition[]
-  agentTeam: { enabled: boolean, armed: boolean }
+  agentTeam: { enabled: boolean, armed: boolean, disabledReason?: string }
   computerUse: CapabilityMenuComputerUse
   browserUse?: boolean
   /**
@@ -396,7 +396,8 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
         label: t('chat.capabilities.teams'),
         description: t('chat.capabilities.teamsDescription'),
         icon: { kind: 'lucide', icon: Users },
-        switch: { checked: input.agentTeam.armed, disabled: false },
+        switch: { checked: input.agentTeam.armed, disabled: !!input.agentTeam.disabledReason },
+        disabledReason: input.agentTeam.disabledReason,
         action: { type: 'toggleAgentTeam' },
       }
     : {

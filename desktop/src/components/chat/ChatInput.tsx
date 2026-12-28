@@ -432,6 +432,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const isHeroComposer = variant === 'hero' && !isMemberSession && !compact
   const resolvedWorkDir = activeSession?.workDir || gitInfo?.workDir || undefined
   const boundEngine = hasBoundEngine(sessionState)
+  const agentTeamDisabledReason = boundEngine || engineState === 'failed'
+    ? t(native ? 'settings.runtime.native.textOnly' : 'settings.runtime.antigravity.teamUnavailable')
+    : undefined
   const showLaunchControls = !boundEngine && !isMemberSession && !sideChat && messageCount === 0
   const draftActions = useComposerDraftActions({
     editor: composerRef, text: input, mentions, update: setComposerInput,
@@ -1167,14 +1170,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const joinedContent = [workspaceReferencePrompt, prompt].filter(Boolean).join('\n\n')
     // Agent Team armed in the + menu: the model gets the team instruction, the
     // bubble keeps what the user typed.
-    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession && !native
+    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession
     if (engineState === 'active' && !sessionState?.antigravity?.image && composerAttachments.some(item =>
       item.type === 'image' || item.mimeType?.startsWith('image/') || /\.(?:png|jpe?g|webp|gif)$/i.test(item.name ?? ''))) {
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.imageUnsupported') })
       return
     }
-    if (engineState === 'active' && sendAsTeam) {
-      useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.teamUnavailable') })
+    if (sendAsTeam && agentTeamDisabledReason) {
+      useUIStore.getState().addToast({ type: 'info', message: agentTeamDisabledReason })
       return
     }
     const contentForModel = sendAsTeam ? withAgentTeamRequest(joinedContent) : joinedContent
@@ -1266,6 +1269,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
     const targetSession = useChatStore.getState().sessions[targetSessionId]
     if (isEngineUnresolved(targetSession) || native !== usesNativeAgent(targetSession)) return
+    if (sendAsTeam && hasBoundEngine(targetSession)) return
     const targetChatState = targetSession?.chatState ?? 'idle'
     const draft = {
       sessionReferences,
@@ -1633,6 +1637,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
   const capabilityMenu = useCapabilityMenu({
     open: plusMenuOpen && !isMemberSession && !native,
+    agentTeamDisabledReason,
     cwd: referenceCwd,
     references: composerReferences,
     lean: isLean,
