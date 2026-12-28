@@ -9,7 +9,7 @@ import { runtimeTurnOutput, RUNTIME_TEXT_CHECKPOINT_CHARS } from './runtimeTurnO
 import { createRuntimeHost } from '../runtime/controlPlane.js'
 import { createFakeMinimalDriver } from '../runtime/__fixtures__/fakeDrivers.js'
 import { createEventStamper } from '../runtime/eventStamp.js'
-import type { RuntimeSession } from '../runtime/contract.js'
+import { NativeHistoryMismatchError, type RuntimeSession } from '../runtime/contract.js'
 import { registerSideChat, closeSideChatsForParent } from './sideChatRegistry.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
@@ -248,6 +248,44 @@ test('dispatch during recovery or an unreadable dispatch marker cannot certify a
     await expect(prepareRuntimeBinding(cold, installation, resume, account)).rejects.toThrow()
     expect(await readFile(file, 'utf8')).toBe(staged + suffix)
   }
+})
+
+test('cold recovery settles a lost native acknowledgement once and rejects conflicting replies', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const messageUuid = crypto.randomUUID()
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'prepared', requiresDispatch: true } })
+  await service.appendNativeInput(id, owner, { text: 'question', uuid: messageUuid }, () => 'writing')
+  await service.appendRuntimeMessage(id, owner, { dispatch: messageUuid }, () => true)
+
+  async function recover(nativeRecovery: NonNullable<RuntimeSession['nativeRecovery']>) {
+    const cold = new SessionService()
+    const nativeCheckpoint = (await cold.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint
+    const resume = await prepareRuntimeBinding(cold, installation, {
+      ...input, nativeSessionId: owner.nativeSessionId, nativeCheckpoint,
+    }, account)
+    await resume!({ ...owner, nativeRecovery })
+  }
+
+  const dispatched = await readFile(file, 'utf8')
+  expect(await new SessionService().getNativeDelivery(id, messageUuid)).toEqual({ messageUuid, state: 'unknown' })
+  const completed = { messageUuid, outcome: 'completed' as const, missingText: 'answer' }
+  await expect(recover({ ...completed, outcome: 'cancelled' })).rejects.toThrow(NativeHistoryMismatchError)
+  expect(await readFile(file, 'utf8')).toBe(dispatched)
+
+  await recover(completed)
+  const settled = await readFile(file, 'utf8')
+  expect(settled.startsWith(dispatched)).toBe(true)
+  const appended = settled.slice(dispatched.length).trim().split('\n').map(line => JSON.parse(line))
+  expect(appended).toHaveLength(2)
+  expect(appended[0]).toMatchObject({ type: 'assistant', parentUuid: messageUuid })
+  expect(appended[0].message.content).toEqual([{ type: 'text', text: 'answer' }])
+  expect(appended[1]).toMatchObject({ type: 'native-delivery', messageUuid, state: 'completed', recovered: true })
+  await recover({ ...completed, missingText: '' })
+  await expect(recover(completed)).rejects.toThrow(NativeHistoryMismatchError)
+  await expect(recover({ messageUuid, outcome: 'error', missingText: '' })).rejects.toThrow(NativeHistoryMismatchError)
+  expect(await readFile(file, 'utf8')).toBe(settled)
 })
 
 test('a delayed pre-send Stop cannot write across clear and rebind even with the same UUID', async () => {
