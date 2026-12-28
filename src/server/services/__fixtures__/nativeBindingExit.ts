@@ -17,7 +17,8 @@ const state = join(home, 'interrupted.json')
 const sessions = new SessionService()
 const fingerprint = 'a'.repeat(64)
 const model = { provider: 'fixture', model: 'fixture-model' }
-const messageUuid = 'unconfirmed-input'
+const dispatch = stage.startsWith('dispatch-')
+const messageUuid = dispatch ? '11111111-2222-4333-8444-555555555555' : 'unconfirmed-input'
 const cold = action !== 'open'
 const turn = stage.startsWith('turn-')
 const prefix = 'a'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS)
@@ -39,7 +40,11 @@ function nativeLogs() {
 function interrupt(at: string, nativeSessionId?: string) {
   if (cold || stage !== at) return
   assert(nativeSessionId)
-  assert.equal(host.hasSession(sessionId), at === 'product-only' || turn)
+  assert.equal(host.hasSession(sessionId), at === 'product-only' || turn || dispatch)
+  if (dispatch) {
+    assert.equal(sends, 0)
+    assert.equal(mock.requests.length, 0)
+  }
   assert.equal(grants, 1)
   assert.equal(closes, 0)
   const native = nativeLogs()
@@ -88,7 +93,15 @@ async function startMock() {
   })
 }
 
-const mock = turn ? await startMock() : undefined
+let sends = 0
+if (dispatch) {
+  const send = host.send.bind(host)
+  host.send = (...args) => {
+    sends++
+    return send(...args)
+  }
+}
+const mock = turn || dispatch ? await startMock() : undefined
 const providers = new ProviderService()
 providers.openNativeModelRoute = async (provider, name) => {
   assert.deepEqual({ provider, model: name }, model)
@@ -229,11 +242,75 @@ async function verifyTurn() {
   }
 }
 
+async function verifyDispatch() {
+  const marked = stage === 'dispatch-after-marker'
+  const settled = !marked && action === 'reopen'
+  const records = original.slice(saved.original.length).trimEnd().split('\n').map(line => JSON.parse(line))
+  const [metadata, reservation, input, tail] = records
+  assert.equal(records.length, marked || settled ? 4 : 3)
+  assert.equal(info.transcriptMessageCount, 1)
+  assert.equal(info.runtimeTail?.uuid, messageUuid)
+  assert.deepEqual(info.executionBinding, metadata.executionBinding)
+  assert.equal(info.executionBinding?.nativeSessionId, saved.nativeSessionId)
+  assert.equal(info.executionBinding?.accountFingerprint, fingerprint)
+  assert.equal(reservation.type, 'native-delivery')
+  assert.equal(reservation.nativeSessionId, saved.nativeSessionId)
+  assert.equal(reservation.state, 'prepared')
+  assert.equal(reservation.requiresDispatch, true)
+  assert.equal(reservation.messageUuid, messageUuid)
+  assert.equal(input.type, 'user')
+  assert.equal(input.sessionId, sessionId)
+  assert.equal(input.uuid, messageUuid)
+  assert.equal(input.parentUuid, null)
+  if (marked) {
+    assert.equal(tail.type, 'native-dispatch')
+    assert.equal(tail.messageUuid, messageUuid)
+    assert.equal(tail.nativeSessionId, saved.nativeSessionId)
+  }
+  const query = () => sessions.getNativeDelivery(sessionId, messageUuid)
+  assert.deepEqual(await query(), { messageUuid, state: settled ? 'not_sent' : 'unknown' })
+  if (marked) {
+    // Even though this fixture stopped before host.send, the durable intent makes delivery ambiguous.
+    await assert.rejects(start(), NativeHistoryMismatchError)
+    assert.deepEqual(await query(), { messageUuid, state: 'unknown' })
+    assert.deepEqual(nativeLogs(), saved.native)
+  } else {
+    const owner = await start()
+    assert.equal(owner.nativeSessionId, saved.nativeSessionId)
+    assert.equal(host.driverOf(sessionId), 'dsh-native')
+    assert.deepEqual(await query(), { messageUuid, state: 'not_sent' })
+    if (!settled) {
+      expectedProduct = product()
+      assert(expectedProduct.startsWith(original))
+      const receipt = JSON.parse(expectedProduct.slice(original.length))
+      assert.equal(receipt.type, 'native-delivery')
+      assert.equal(receipt.messageUuid, messageUuid)
+      assert.equal(receipt.nativeSessionId, saved.nativeSessionId)
+      assert.equal(receipt.state, 'not_sent')
+    }
+    await assert.rejects(sessions.appendRuntimeMessage(sessionId, owner, {
+      delivery: { messageUuid, state: 'prepared', requiresDispatch: true },
+    }), NativeHistoryMismatchError)
+    await host.closeSession(sessionId, true)
+  }
+  assert.deepEqual((await sessions.getSessionLaunchInfo(sessionId))?.executionBinding, info.executionBinding)
+  // The desktop reads the exact last user row only after a not_sent receipt.
+  const page = await sessions.getSessionHistoryPage(sessionId)
+  assert(page.page.historyComplete)
+  assert.deepEqual(page.messages.map(row => [row.id, row.type, row.content]), [[messageUuid, 'user', 'fixture']])
+  assert.equal(sends, 0)
+  assert.equal(grants, 1)
+  if (action === 'cold') {
+    writeFileSync(state, JSON.stringify({ ...saved, pid: process.pid, product: expectedProduct, native: nativeLogs() }))
+  }
+}
+
 async function verifyCold() {
   assert.notEqual(saved.pid, process.pid)
   assert.equal(saved.at, stage)
   assert.equal(original, saved.product)
   assert.deepEqual(nativeLogs(), saved.native)
+  if (dispatch) return verifyDispatch()
   if (turn) return verifyTurn()
   assert.equal(info.transcriptMessageCount, stage === 'product-only' ? 1 : 0)
   assert.equal(info.runtimeTail?.uuid, stage === 'product-only' ? messageUuid : undefined)
@@ -287,17 +364,24 @@ try {
     assert.equal(grants, 1)
   } else {
     const owner = await start()
-    assert(stage === 'product-only' || turn)
+    assert(stage === 'product-only' || turn || dispatch)
     const bindingBytes = Buffer.byteLength(product())
     // Interrupt after product persistence, before any dispatch to the worker.
-    await sessions.appendRuntimeMessage(sessionId, owner, { delivery: { messageUuid, state: 'prepared' } })
+    await sessions.appendRuntimeMessage(sessionId, owner, {
+      delivery: { messageUuid, state: 'prepared', ...(dispatch && { requiresDispatch: true as const }) },
+    })
     await sessions.appendNativeInput(sessionId, owner, { text: 'fixture', uuid: messageUuid }, () => 'writing')
     interrupt('product-only', owner.nativeSessionId)
+    if (dispatch) {
+      interrupt('dispatch-before-marker', owner.nativeSessionId)
+      await sessions.appendRuntimeMessage(sessionId, owner, { dispatch: messageUuid }, () => host.getSession(sessionId) === owner)
+      interrupt('dispatch-after-marker', owner.nativeSessionId)
+    }
     await interruptTurn(owner, bindingBytes)
   }
   assert(!host.hasSession(sessionId))
   assert.equal(product(), expectedProduct)
-  if (turn) {
+  if (turn || dispatch) {
     assert.equal(mock.requests.length, 0)
     assert.deepEqual(retired, grants ? [sessionId] : [])
   }

@@ -23,7 +23,7 @@ function withNativeHome(stage: string, restart: boolean) {
     }
     run('open', restart ? 73 : 0)
     if (restart) run('cold', 0)
-    if (stage === 'turn-flushed') run('reopen', 0)
+    if (stage === 'turn-flushed' || stage.startsWith('dispatch-')) run('reopen', 0)
   } finally {
     removeTestSandbox(home, 'native-binding')
   }
@@ -31,6 +31,11 @@ function withNativeHome(stage: string, restart: boolean) {
 
 test.each(['opened', 'before-write', 'after-write', 'product-only'])(
   'cold start after the native Bun owner exits at %s', stage => withNativeHome(stage, true), 55_000,
+)
+
+test.each(['dispatch-before-marker', 'dispatch-after-marker'])(
+  'two cold starts recover only a confirmed unsent input without replay at %s',
+  stage => withNativeHome(stage, true), 80_000,
 )
 
 test.each(['turn-flushed', 'turn-written', 'turn-before-broadcast'])(
