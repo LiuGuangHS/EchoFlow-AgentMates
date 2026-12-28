@@ -172,7 +172,6 @@ describe('PR quality workflow', () => {
     expect(workflow).toContain("if: needs.scope-plan.outputs.adapter_checks == 'true'")
     expect(workflow).toContain("if: needs.scope-plan.outputs.desktop_native_checks == 'true'")
     expect(workflow).toContain("if: needs.scope-plan.outputs.docs_checks == 'true'")
-    expect(workflowJobs(workflow)['coverage-checks'].if).toContain("github.event_name == 'pull_request' && needs.scope-plan.outputs.coverage_checks == 'true' && contains(github.event.pull_request.labels.*.name, 'run-coverage')")
     expect(workflow).toContain("if: needs.scope-plan.outputs.agent_e2e_checks == 'true'")
   })
 
@@ -556,10 +555,18 @@ describe('PR quality workflow', () => {
     expect(result.stdout).toContain('harness-checks')
   })
 
+  test('reports coverage on relevant pushes and on requested PRs against their exact base', () => {
+    const coverage = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))['coverage-checks']!
+    expect(coverage.if).toContain("needs.scope-plan.outputs.coverage_checks == 'true' &&")
+    expect(coverage.if).toContain("(github.event_name == 'push' ||")
+    expect(coverage.if).toContain("github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-coverage')")
+    const step = coverage.steps!.find(step => step.run === 'bun run check:coverage')
+    expect(step?.env?.COVERAGE_BASE_REF).toBe('${{ github.event.before || github.event.pull_request.base.sha }}')
+  })
+
   test('keeps coverage artifacts observable in CI', () => {
     const workflow = readFileSync('.github/workflows/pr-quality.yml', 'utf8')
 
-    expect(workflow).toContain('COVERAGE_BASE_REF: origin/${{ github.base_ref }}')
     expect(workflow).toContain('cat "$latest_report" >> "$GITHUB_STEP_SUMMARY"')
     expect(workflow).toContain('uses: actions/upload-artifact@v6')
     expect(workflow).toContain('path: artifacts/coverage/')
