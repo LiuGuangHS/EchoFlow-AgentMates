@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Pressable, View } from 'react-native'
+import { router } from 'expo-router'
 import { Text } from '../Text'
+import { type } from '../palette'
 import { DetentSheet } from '../DetentSheet'
-import { Button, Callout, Footnote, Icon, InlineError, Segmented, Spinner, useColors } from '../kit'
+import { Button, Callout, Footnote, Group, Icon, InlineError, Segmented, Spinner, useColors } from '../kit'
 import { Glyph } from './glyphs'
 import { EffortSlider } from './EffortSlider'
 import type { ApiClient } from '../../core/client'
+import { phoneId } from '../../core/localRuntime'
 import type { ClientMessage, PermissionMode, RuntimeConfig } from '../../core/types'
 import type { AntigravityView } from '../../core/chatRuntime'
 import { currentModelEfforts, effortUnavailableReason } from '../../core/runtimeCatalog'
@@ -27,7 +30,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
     <View>
       <Text
         accessibilityRole="header"
-        style={{ paddingTop: 14, paddingBottom: 6, paddingHorizontal: 4, fontSize: 13, lineHeight: 18, fontWeight: '600', color: colors.ink2 }}
+        style={{ paddingTop: 14, paddingBottom: 6, paddingHorizontal: 4, ...type.section, color: colors.ink2 }}
       >
         {title}
       </Text>
@@ -40,7 +43,7 @@ function Tag({ text, tone }: { text: string; tone: 'attn' | 'err' }) {
   const colors = useColors()
   return (
     <View style={{ borderRadius: 6, paddingHorizontal: 6, paddingVertical: 1, backgroundColor: tone === 'err' ? colors.errSoft : colors.attnSoft }}>
-      <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: tone === 'err' ? colors.err : colors.attn }}>{text}</Text>
+      <Text style={{ ...type.caption, fontWeight: '600', color: tone === 'err' ? colors.err : colors.attn }}>{text}</Text>
     </View>
   )
 }
@@ -91,11 +94,11 @@ function ModeRow({ id, title, description, selected, disabled, onPress }: {
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
           {danger ? <Glyph name="shield-alert" size={16} color={colors.err} strokeWidth={2} /> : null}
-          <Text style={{ fontSize: 16, lineHeight: 21, fontWeight: '500', color: danger ? colors.err : colors.ink }}>{title}</Text>
+          <Text style={{ ...type.body, fontWeight: '500', color: danger ? colors.err : colors.ink }}>{title}</Text>
           {id === 'auto' ? <Tag text="需同意" tone="attn" /> : null}
           {danger ? <Tag text="有风险" tone="err" /> : null}
         </View>
-        {disabled || description ? <Text numberOfLines={1} style={{ fontSize: 13, lineHeight: 18, color: colors.ink3 }}>{disabled ?? description}</Text> : null}
+        {disabled || description ? <Text numberOfLines={1} style={{ ...type.meta, color: colors.ink3 }}>{disabled ?? description}</Text> : null}
       </View>
     </Pressable>
   )
@@ -225,6 +228,7 @@ export function RunSheet({
 }) {
   const colors = useColors()
   const [modelOpen, setModelOpen] = useState(false)
+  const local = client?.host?.id === phoneId
   // 每次打开都重读电脑上的来源和设置，丢掉上一次没保存的选择。
   const [shown, setShown] = useState(visible)
   const [epoch, setEpoch] = useState(0)
@@ -252,7 +256,7 @@ export function RunSheet({
     const change = modeChange(next, mode)
     if (change === 'apply') onMode(next)
     if (change !== 'confirm') return
-    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir)
+    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir, local)
     Alert.alert(copy.title, copy.message, [
       { text: '取消', style: 'cancel' },
       {
@@ -282,6 +286,11 @@ export function RunSheet({
   const effortWaiting =
     !!runtime && (choice.loading || (!choice.catalogReady && !choice.error && choice.source?.auth === 'ready'))
   const effortValue = runtime?.effortLevel ?? current?.defaultEffort
+  const needsProvider = local && choice.directory?.sources.length === 0
+  const modelLabel = needsProvider ? '添加服务商' : modelRowLabel({
+    source: choice.source?.name,
+    model: choice.model?.name ?? runtime?.modelId ?? (local ? '本机默认模型' : undefined),
+  })
 
   return (
     <DetentSheet
@@ -292,31 +301,36 @@ export function RunSheet({
       footer={<Button title="完成" size="lg" onPress={close} />}
     >
       <Section title="权限">
-        <View accessibilityRole="radiogroup" accessibilityLabel="权限" style={{ backgroundColor: colors.card, borderRadius: 16, overflow: 'hidden' }}>
+        <Group accessibilityRole="radiogroup" accessibilityLabel="权限">
           {modes.map((item, index) => (
             <View key={item.id}>
               {index > 0 ? <View style={{ height: 1, backgroundColor: colors.hair, marginLeft: 48 }} /> : null}
               <ModeRow
                 id={item.id}
                 title={item.title}
-                description={item.description}
+                description={local && item.id === 'auto' ? '按本机的自动审批规则处理' : item.description}
                 selected={(mode ?? 'default') === item.id}
                 disabled={reasons.mode ?? (item.id === 'plan' ? reasons.plan : undefined)}
                 onPress={() => chooseMode(item.id)}
               />
             </View>
           ))}
-        </View>
+        </Group>
         {reasons.mode ? <Footnote>{reasons.mode}</Footnote> : null}
       </Section>
 
       <Section title="模型">
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`模型：${modelRowLabel({ source: choice.source?.name, model: choice.model?.name ?? runtime?.modelId })}`}
+          accessibilityLabel={`模型：${modelLabel}`}
           accessibilityState={{ disabled: !!reasons.runtime || !client }}
           disabled={!!reasons.runtime || !client}
-          onPress={() => setModelOpen(true)}
+          onPress={() => {
+            if (needsProvider) {
+              onClose()
+              router.push({ pathname: '/models', params: { host: phoneId } })
+            } else setModelOpen(true)
+          }}
           style={({ pressed }) => ({
             height: 52,
             borderRadius: 16,
@@ -330,7 +344,7 @@ export function RunSheet({
         >
           <Icon name="cpu" size={20} color={colors.ink2} />
           <Text numberOfLines={1} style={{ flex: 1, fontSize: 16, color: colors.ink }}>
-            {modelRowLabel({ source: choice.source?.name, model: choice.model?.name ?? runtime?.modelId })}
+            {modelLabel}
           </Text>
           <Icon name="chevron-right" size={16} color={colors.chevron} strokeWidth={2.2} />
         </Pressable>

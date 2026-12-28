@@ -136,6 +136,8 @@ describe('this repository', () => {
   const graph = buildModuleGraph(process.cwd())
 
   test('links the cross-package couplings that prefix routing cannot see', () => {
+    expect(dependentsOf(['site/src/lib/androidRelease.js'], graph))
+      .toContain('scripts/site-release-manifest.ts')
     // desktop/src/config/providerPresets.ts bundles the root server preset JSON.
     expect(dependentsOf(['src/server/config/providerPresets.json'], graph))
       .toContain('desktop/src/config/providerPresets.ts')

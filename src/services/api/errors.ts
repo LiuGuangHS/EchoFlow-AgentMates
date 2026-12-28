@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import {
   APIConnectionError,
   APIConnectionTimeoutError,
@@ -1555,9 +1556,10 @@ export function getErrorMessageIfRefusal(
     })
   }
 
-  const baseMessage = getIsNonInteractiveSession()
-    ? `${API_ERROR_MESSAGE_PREFIX}: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup). Try rephrasing the request or attempting a different approach.`
-    : `${API_ERROR_MESSAGE_PREFIX}: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup). Please double press esc to edit your last message or start a new session for Claude Code to assist with a different task.`
+  const guidance = getIsNonInteractiveSession()
+    ? 'Try rephrasing the request or attempting a different approach.'
+    : 'Please double press esc to edit your last message or start a new session for a different task.'
+  const baseMessage = `${API_ERROR_MESSAGE_PREFIX}: ${PRODUCT_NAME} is unable to respond to this request, which appears to violate Anthropic's Usage Policy (https://www.anthropic.com/legal/aup). ${guidance}`
 
   const modelSuggestion =
     model !== 'claude-sonnet-4-20250514'

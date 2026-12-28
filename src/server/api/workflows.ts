@@ -40,6 +40,7 @@ export async function handleWorkflowsApi(
       const rawLimit = url.searchParams.get('limit')
       const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined
       const runs = await workflowService.listRuns({
+        signal: AbortSignal.any([req.signal, AbortSignal.timeout(30_000)]),
         sessionId: url.searchParams.get('sessionId') ?? undefined,
         limit: Number.isSafeInteger(limit) && limit! > 0 ? limit : undefined,
       })
@@ -81,7 +82,7 @@ export async function handleWorkflowsApi(
       if (typeof body.script !== 'string') {
         throw ApiError.badRequest('`script` is required')
       }
-      if (body.name !== undefined && typeof body.name !== 'string') {
+      if (typeof body.name !== 'undefined' && typeof body.name !== 'string') {
         throw ApiError.badRequest('`name` must be a string')
       }
       const saved = await workflowService.saveDefinition({
@@ -113,6 +114,9 @@ export async function handleWorkflowsApi(
       'METHOD_NOT_ALLOWED',
     )
   } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') {
+      return errorResponse(new ApiError(504, 'Workflow history timed out; retry the request', 'WORKFLOW_HISTORY_TIMEOUT'))
+    }
     return errorResponse(error)
   }
 }

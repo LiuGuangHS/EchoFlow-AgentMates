@@ -29,6 +29,12 @@ type SentMessage = { content: string; attachments?: unknown[] }
 
 class FakeBridge {
   sessions = new Map<string, string>()
+  private connections = new Map<string, AbortController>()
+
+  getSessionSignal(chatId: string) {
+    return this.connections.get(chatId)?.signal
+  }
+
   handlers = new Map<string, (msg: ServerMessage) => void | Promise<void>>()
   sent: SentMessage[] = []
   sentLeaseIds: Array<string | undefined> = []
@@ -44,6 +50,8 @@ class FakeBridge {
   sendResult = true
 
   connectSession(chatId: string, sessionId: string): boolean {
+    this.connections.get(chatId)?.abort()
+    this.connections.set(chatId, new AbortController())
     this.sessions.set(chatId, sessionId)
     return true
   }
@@ -68,6 +76,8 @@ class FakeBridge {
 
   resetSession(chatId: string): void {
     this.resets.push(chatId)
+    this.connections.get(chatId)?.abort()
+    this.connections.delete(chatId)
     this.sessions.delete(chatId)
     this.handlers.delete(chatId)
   }
@@ -124,6 +134,10 @@ class FakeHttpClient {
 
   async sessionExists(sessionId: string): Promise<boolean> {
     return this.existingSessions.has(sessionId)
+  }
+
+  resolveAllowedProjectPath(value?: string | null) {
+    return value ?? null
   }
 
   async listRecentProjects() {
@@ -263,6 +277,14 @@ describe('reply routing', () => {
     return { frame, delivered }
   }
 
+  it.each(['RUNTIME_BUSY', 'RUNTIME_GUIDE_UNSUPPORTED'])('retains the original thread and buffered text after %s', async code => {
+    const { delivered, frame } = await bufferedReply()
+    await frame({ type: 'error', code, message: 'busy' })
+    await frame({ type: 'content_delta', text: 'after' })
+    await frame({ type: 'message_complete' })
+    expect(delivered).toEqual([['thread-A', 'beforeafter']])
+  })
+
   it('does not reuse an active reply receipt after reconnect and completion', async () => {
     const { delivered, frame } = await bufferedReply()
     await frame({ type: 'connected', sessionId: 'reconnected' })
@@ -374,6 +396,7 @@ describe('ImChatRuntime authorization', () => {
 
     expect(bridge.sent).toHaveLength(0)
     expect(notices[0]).toContain('未授权')
+    expect(notices[0]).toContain('EchoFlow AgentMates 桌面端')
     expect(httpClient.acquiredLeases).toEqual([])
   })
 
@@ -386,6 +409,7 @@ describe('ImChatRuntime authorization', () => {
 
     await inbound(runtime, 'ABC234')
     expect(notices[0]).toContain('配对成功')
+    expect(notices[0]).toContain('AgentMates')
 
     await inbound(runtime, 'hello there')
     expect(bridge.sent.map((item) => item.content)).toEqual(['hello there'])
@@ -767,6 +791,24 @@ describe('ImChatRuntime server stream', () => {
     expect(bridge.permissionResponses).toEqual([{ requestId: 'req-1', allowed: true, rule: undefined }])
   })
 
+  it('locks an approval already submitted by another client on cold sync', async () => {
+    const { runtime, bridge, notices } = createRuntime()
+    await inbound(runtime, 'run something')
+    const request = { type: 'permission_request', requestId: 'req-1', toolName: 'Read', input: {}, submitting: true }
+    await runtime.handleServerMessage(CHAT_ID, request)
+    await runtime.handleServerMessage(CHAT_ID, { type: 'permission_requests_snapshot', toolRequestIds: ['req-1'], turnActive: true })
+    expect(notices).toEqual([])
+    await inbound(runtime, '/allow req-1')
+    expect(bridge.permissionResponses).toHaveLength(0)
+    expect(notices.at(-1)).toContain('等待')
+    await runtime.handleServerMessage(CHAT_ID, {
+      type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'rejected',
+      requestId: 'req-1', permissionType: 'tool', approvalOutcome: 'rejected',
+    })
+    await inbound(runtime, '/allow req-1')
+    expect(bridge.permissionResponses).toEqual([{ requestId: 'req-1', allowed: true, rule: undefined }])
+  })
+
   it('retains a sent decision until owner resolution and never reports it as approved', async () => {
     const { runtime, bridge, notices } = createRuntime()
     await inbound(runtime, 'run something')
@@ -1088,6 +1130,53 @@ describe('ImChatRuntime historical sessions', () => {
     }]
     httpClient.projects = [{ projectName: 'demo', realPath: tmpDir }]
   }
+
+  it.each(['finish', 'notice', 'same ID', 'create', 'create failure', 'open'])('keeps /resume when a stale rebuild is waiting for %s', async stage => {
+    const { runtime, httpClient, bridge, sessionStore, port, responses, notices } = createRuntime()
+    addHistory(httpClient)
+    await inbound(runtime, 'original')
+    const target = stage === 'same ID' ? bridge.getSessionId(CHAT_ID)! : 'desktop-history'
+    httpClient.sessions[0]!.id = target
+    await runtime.handleServerMessage(CHAT_ID, { type: 'content_delta', text: 'partial' })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const pause = async () => {
+      entered.resolve()
+      await release.promise
+    }
+    if (stage === 'finish') spyOn(responses[0]!, 'finish').mockImplementationOnce(pause)
+    if (stage === 'notice' || stage === 'same ID') spyOn(port, 'sendNotice').mockImplementationOnce(pause)
+    if (stage === 'create' || stage === 'create failure') spyOn(httpClient, 'createSession').mockImplementationOnce(async () => {
+      await pause()
+      if (stage === 'create failure') throw new Error('late create failed')
+      return 'late-session'
+    })
+    if (stage === 'open') spyOn(bridge, 'waitForOpen').mockImplementationOnce(async () => {
+      await pause()
+      return false
+    })
+    const error = runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+    try {
+      await entered.promise
+      await inbound(runtime, '/sessions demo')
+      await inbound(runtime, '/resume 1')
+      expect(sessionStore.get(CHAT_ID)?.sessionId).toBe(target)
+      const owner = bridge.getSessionSignal(CHAT_ID)
+      await runtime.handleServerMessage(CHAT_ID, { type: 'status', state: 'thinking' })
+      const before = notices.length
+      release.resolve()
+      await error
+      expect(sessionStore.get(CHAT_ID)?.sessionId).toBe(target)
+      expect(bridge.getSessionId(CHAT_ID)).toBe(target)
+      expect(bridge.getSessionSignal(CHAT_ID)).toBe(owner)
+      expect(runtime.getRuntimeState(CHAT_ID).state).toBe('thinking')
+      expect(notices).toHaveLength(before)
+      expect(bridge.sent.map(item => item.content)).toEqual(['original'])
+    } finally {
+      release.resolve()
+      await error
+    }
+  })
 
   it('continues a desktop session through the real command pipeline and forwards the next message to that ID', async () => {
     const { runtime, httpClient, bridge, sessionStore, notices } = createRuntime()

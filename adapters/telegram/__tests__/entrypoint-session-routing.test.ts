@@ -7,12 +7,11 @@ import { SessionStore } from '../../common/session-store.js'
 import { WsBridge } from '../../common/ws-bridge.js'
 import { AttachmentStore } from '../../common/attachment/attachment-store.js'
 import { adapterMigrationLifecycle } from '../../common/migration-lifecycle.js'
-import { legacyEnvName } from '../../../src/shared/brandCompatibility'
 
 // Exercise the registered runtime without binding this shared test process.
 // Telegram API calls terminate in grammY's transformer; HTTP and WS use loopback only.
 describe('Telegram entrypoint session routing', () => {
-  const envKeys = ['CLAUDE_CONFIG_DIR', 'TELEGRAM_BOT_TOKEN', 'ADAPTER_SERVER_URL', 'ADAPTER_ALLOWED_PROJECT_ROOTS', 'ADAPTER_DEFAULT_PROJECT_DIR', 'CLAUDE_ADAPTER_DEFAULT_WORK_DIR', legacyEnvName('LOCAL_ACCESS_TOKEN')]
+  const envKeys = ['HOME', 'CLAUDE_CONFIG_DIR', 'TELEGRAM_BOT_TOKEN', 'ADAPTER_SERVER_URL', 'ADAPTER_ALLOWED_PROJECT_ROOTS', 'ADAPTER_DEFAULT_PROJECT_DIR', 'CLAUDE_ADAPTER_DEFAULT_WORK_DIR', 'ECHOFLOW_LOCAL_ACCESS_TOKEN']
   const previousEnv = new Map<string, string | undefined>()
   let directory: string
   let project: string
@@ -21,11 +20,13 @@ describe('Telegram entrypoint session routing', () => {
   let server: ReturnType<typeof Bun.serve<{ sessionId: string }>>
   let store: SessionStore
   let nextId = 100
-  const apiCalls: Array<{ method: string; payload: any }> = []
+  const apiCalls: Array<{ method: string; payload: any; aborted?: boolean }> = []
   const requests: string[] = []
   const messages: Array<{ sessionId: string; message: any }> = []
   const sockets = new Map<string, Set<ServerWebSocket<{ sessionId: string }>>>()
   const sessionPaths = new Map<string, string>()
+  const historyIds = ['history', 'running', 'old']
+  const menuIds = new Map<number, number>()
   const approvalSnapshots = new Map<string, string[]>()
   const activeLeases = new Set<string>()
   const acceptedLeases: string[] = []
@@ -63,13 +64,22 @@ describe('Telegram entrypoint session routing', () => {
     await entry.bot.handleUpdate({ update_id: messageId, message } as any)
   }
 
-  async function callback(chatId: number, data: string, id = `callback-${nextId++}`): Promise<void> {
+  function menuButton(chatId: number, prefix: string): string {
+    const menu = apiCalls.findLast(call => call.payload.chat_id === chatId && call.payload.reply_markup?.inline_keyboard)
+    const buttons: Array<{ callback_data: string }> = menu?.payload.reply_markup.inline_keyboard.flat() ?? []
+    const button = buttons.find(item => item.callback_data.startsWith(prefix))
+    if (!button) throw new Error('Missing Telegram button: ' + prefix)
+    expect(Buffer.byteLength(button.callback_data)).toBeLessThanOrEqual(64)
+    return button.callback_data
+  }
+
+  async function callback(chatId: number, data: string, id = `callback-${nextId++}`, messageId = menuIds.get(chatId) ?? 1): Promise<void> {
     await entry.bot.handleUpdate({
       update_id: nextId++,
       callback_query: {
         id, data, chat_instance: 'fixture',
         from: { id: 7, is_bot: false, first_name: 'Fixture' },
-        message: { message_id: 1, date: 1, chat: { id: chatId, type: 'private' }, text: 'fixture menu' },
+        message: { message_id: messageId, date: 1, chat: { id: chatId, type: 'private' }, text: 'fixture menu' },
       },
     } as any)
   }
@@ -78,9 +88,27 @@ describe('Telegram entrypoint session routing', () => {
     for (const socket of sockets.get(sessionId) ?? []) socket.send(JSON.stringify(message))
   }
 
+  async function startStream(chatId: number): Promise<string> {
+    const sessionId = `reply-${chatId}`
+    sessionPaths.set(sessionId, project)
+    store.set(String(chatId), sessionId, project)
+    await text(chatId, 'Start reply')
+    await eventually(() => expect(messages.some(item => item.sessionId === sessionId)).toBe(true))
+    broadcast(sessionId, { type: 'status', state: 'thinking' })
+    await eventually(() => expect(texts(chatId)).toContain('💭 思考中...'))
+    return sessionId
+  }
+
+  function edits(chatId: number): string[] {
+    return apiCalls.filter(call => call.method === 'editMessageText' && call.payload.chat_id === chatId)
+      .map(call => call.payload.text)
+  }
+
   beforeAll(async () => {
     for (const key of envKeys) previousEnv.set(key, process.env[key])
     directory = realpathSync(mkdtempSync(join(tmpdir(), 'telegram-entry-')))
+    process.env.HOME = directory
+    process.env.CLAUDE_CONFIG_DIR = directory
     project = join(directory, 'repo')
     worktree = join(directory, 'repo-feature')
     mkdirSync(project)
@@ -109,7 +137,7 @@ describe('Telegram entrypoint session routing', () => {
           return Response.json({ sessionId })
         }
         if (url.pathname === '/api/sessions') return Response.json({
-          sessions: ['history', 'running', 'old'].map((id, index) => ({ id, title: `${id} title`, createdAt: '2026-01-01', modifiedAt: `2026-06-0${3 - index}`, workDir: sessionPaths.get(id), projectRoot: project, projectPath: '-fixture-repo', workDirExists: true, messageCount: 4 })), total: 3,
+          sessions: historyIds.map((id, index) => ({ id, title: `${id} title`, createdAt: '2026-01-01', modifiedAt: `2026-06-${String(historyIds.length - index).padStart(2, '0')}`, workDir: sessionPaths.get(id), projectRoot: project, projectPath: '-fixture-repo', workDirExists: true, messageCount: 4 })), total: historyIds.length,
         })
         const sessionId = url.pathname.split('/')[3]
         if (sessionPaths.has(sessionId)) return Response.json({ workDir: sessionPaths.get(sessionId), repoName: 'repo', branch: 'main' })
@@ -135,7 +163,6 @@ describe('Telegram entrypoint session routing', () => {
         close(socket) { sockets.get(socket.data.sessionId)?.delete(socket) },
       },
     })
-    process.env.CLAUDE_CONFIG_DIR = directory
     process.env.TELEGRAM_BOT_TOKEN = '12345:fixture-token'
     process.env.ADAPTER_SERVER_URL = `ws://127.0.0.1:${server.port}`
     process.env.ADAPTER_ALLOWED_PROJECT_ROOTS = directory
@@ -146,8 +173,11 @@ describe('Telegram entrypoint session routing', () => {
     store = new SessionStore(join(directory, 'adapter-sessions.json'))
     entry = await import('../runtime.js')
     entry.bot.botInfo = { id: 12345, is_bot: true, first_name: 'Fixture', username: 'fixture_bot', can_join_groups: false, can_read_all_group_messages: false, supports_inline_queries: false, can_manage_bots: false, can_connect_to_business: false, has_main_web_app: false, has_topics_enabled: false, allows_users_to_create_topics: false }
-    entry.bot.api.config.use(async (_previous, method, payload) => {
-      apiCalls.push({ method, payload })
+    entry.bot.api.config.use(async (_previous, method, payload, signal) => {
+      apiCalls.push({ method, payload, aborted: signal?.aborted })
+      if (method === 'sendMessage' && 'chat_id' in payload && typeof payload.chat_id === 'number' && 'reply_markup' in payload) {
+        menuIds.set(payload.chat_id, nextId)
+      }
       if (method === 'getFile') {
         // All media is deferred until the authorized inbound lease is held.
         protectedDownloads.push(activeLeases.size > 0)
@@ -285,6 +315,52 @@ describe('Telegram entrypoint session routing', () => {
     expect(texts(703).at(-1)).toContain('/stop')
   })
 
+  it('rejects old history buttons across messages and edits of the same message', async () => {
+    const chatId = nextId++
+    const saved = String(chatId)
+    store.set(saved, 'old', project)
+    const original = [...historyIds]
+    const extras = Array.from({ length: 6 }, (_, index) => `extra-${index}`)
+    const lastExtra = extras.at(-1)
+    if (lastExtra === undefined) throw new Error('Missing extra session fixture')
+    try {
+      await text(chatId, '/resume')
+      const oldMessage = menuIds.get(chatId)!
+      const projectButton = menuButton(chatId, 'tgsel:resume_project:pick:0')
+      await callback(chatId, projectButton)
+      const oldPick = menuButton(chatId, 'tgsel:resume_session:pick:0')
+
+      historyIds.splice(0, historyIds.length, 'running', 'history', 'old', ...extras)
+      for (const id of extras) sessionPaths.set(id, project)
+      await text(chatId, '/resume')
+      expect(menuIds.get(chatId)).not.toBe(oldMessage)
+      await callback(chatId, projectButton, 'expired-project', oldMessage)
+      expect(apiCalls.at(-1)?.payload.text).toContain('选择已过期')
+      await callback(chatId, menuButton(chatId, 'tgsel:resume_project:pick:0'))
+      const current = menuButton(chatId, 'tgsel:resume_session:pick:0')
+      await callback(chatId, 'tgsel:resume_session:pick:0')
+      expect(apiCalls.at(-1)?.payload.text).toContain('选择已过期')
+      await callback(chatId, oldPick, 'expired-history', oldMessage)
+      expect(apiCalls.at(-1)?.payload.text).toContain('选择已过期')
+      expect(store.get(saved)?.sessionId).toBe('old')
+
+      const message = menuIds.get(chatId)
+      await callback(chatId, menuButton(chatId, 'tgsel:resume_session:page:1'))
+      expect(menuIds.get(chatId)).toBe(message)
+      await callback(chatId, current)
+      expect(apiCalls.at(-1)?.payload.text).toContain('选择已过期')
+      expect(store.get(saved)?.sessionId).toBe('old')
+      await callback(chatId, menuButton(chatId, 'tgsel:resume_session:pick:8'))
+      expect(store.get(saved)?.sessionId).toBe(lastExtra)
+      await text(chatId, 'Continue selected history')
+      await eventually(() => expect(messages.filter(item => item.message.content === 'Continue selected history')
+        .map(item => item.sessionId)).toEqual([lastExtra]))
+    } finally {
+      historyIds.splice(0, historyIds.length, ...original)
+      for (const id of extras) sessionPaths.delete(id)
+    }
+  })
+
   it('serializes menu and text input and clears conflicting selection states', async () => {
     store.set('704', 'old', project)
     await Promise.all([text(704, '/sessions'), text(704, '/resume')])
@@ -295,7 +371,7 @@ describe('Telegram entrypoint session routing', () => {
     const afterFirst = requests.length
     await callback(704, 'tgsel:resume_project:pick:0', 'dedup-callback')
     expect(requests.length).toBe(afterFirst)
-    await callback(704, 'tgsel:resume_session:pick:0')
+    await callback(704, menuButton(704, 'tgsel:resume_session:pick:0'))
     expect(store.get('704')?.sessionId).toBe('history')
     await text(704, '/sessions')
     await text(704, '/projects')
@@ -381,6 +457,147 @@ describe('Telegram entrypoint session routing', () => {
     await eventually(() => expect(texts(708).some((value) => value.includes('Fixture turn failed'))).toBe(true))
     expect(texts(708).some((value) => value.includes('Result from the restored session.'))).toBe(true)
     expect(texts(708).some((value) => value.includes('Checking the previous context'))).toBe(true)
+  })
+
+  it('discards failed text before the error notice and a trailing completion, but not on an approval error', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    broadcast(sessionId, { type: 'content_delta', text: 'discard this' })
+    broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'generation failed' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(texts(chatId)).toContain('❌ generation failed'))
+
+    await text(chatId, 'Try again')
+    broadcast(sessionId, { type: 'content_delta', text: 'next ' })
+    broadcast(sessionId, { type: 'error', code: 'REJECTED', requestId: 'tool', permissionType: 'tool', message: 'approval rejected' })
+    broadcast(sessionId, { type: 'content_delta', text: 'answer' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(edits(chatId)).toContain('next answer'))
+    expect(edits(chatId)).toEqual(['next answer'])
+    const deletes = apiCalls.filter(call => call.method === 'deleteMessage' && call.payload.chat_id === chatId)
+    expect(deletes).toHaveLength(1)
+    expect(deletes[0]?.aborted).toBe(false)
+    expect(store.get(String(chatId))?.sessionId).toBe(sessionId)
+  })
+
+  it('keeps the original binding until the final Telegram edit has finished', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const pending = Promise.withResolvers<true>()
+    const edit = spyOn(entry.bot.api, 'editMessageText').mockImplementationOnce(() => pending.promise)
+    try {
+      broadcast(sessionId, { type: 'content_delta', text: 'final answer' })
+      broadcast(sessionId, { type: 'message_complete' })
+      await eventually(() => expect(edit).toHaveBeenCalledTimes(1))
+      const call = edit.mock.calls[0]!
+      expect(call[2]).toBe('final answer')
+      await text(chatId, '/sessions')
+      await text(chatId, '/resume 1')
+      expect(store.get(String(chatId))?.sessionId).toBe(sessionId)
+      expect(texts(chatId).at(-1)).toContain('/stop')
+      expect(call[4]?.aborted).toBe(false)
+      pending.resolve(true)
+      await new Promise<void>(resolve => setImmediate(() => resolve()))
+      await text(chatId, '/resume 1')
+      expect(store.get(String(chatId))?.sessionId).toBe('history')
+      expect(edit).toHaveBeenCalledTimes(1)
+      expect(texts(chatId)).not.toContain('final answer')
+    } finally {
+      pending.resolve(true)
+      edit.mockRestore()
+    }
+  })
+
+  it('starts a new reply when both the final edit and its fallback were rejected', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const edit = spyOn(entry.bot.api, 'editMessageText').mockRejectedValueOnce(new Error('edit rejected'))
+    const send = spyOn(entry.bot.api, 'sendMessage').mockRejectedValueOnce(new Error('fallback rejected'))
+    try {
+      broadcast(sessionId, { type: 'content_delta', text: 'undelivered' })
+      broadcast(sessionId, { type: 'message_complete' })
+      await eventually(() => expect(send).toHaveBeenCalledTimes(1))
+    } finally {
+      edit.mockRestore()
+      send.mockRestore()
+    }
+    broadcast(sessionId, { type: 'content_delta', text: 'second reply' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(texts(chatId)).toEqual(['💭 思考中...', '▍', 'second reply']))
+  })
+
+  it('does not reuse a disconnected stream when reconnecting the same session', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    broadcast(sessionId, { type: 'content_delta', text: 'incomplete' })
+    for (const socket of sockets.get(sessionId) ?? []) socket.close(1000, 'fixture reconnect')
+    await eventually(() => expect(sockets.get(sessionId)?.size).toBe(0))
+    await text(chatId, 'Continue')
+    await eventually(() => expect(sockets.get(sessionId)?.size).toBe(1))
+    broadcast(sessionId, { type: 'content_delta', text: 'after reconnect' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(edits(chatId)).toHaveLength(1))
+    expect(edits(chatId)).toEqual(['after reconnect'])
+  })
+
+  it('only discards the current stream after /stop is sent and ignores trailing output until idle', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    broadcast(sessionId, { type: 'content_delta', text: 'preserved' })
+    const stop = spyOn(WsBridge.prototype, 'sendStopGeneration').mockReturnValueOnce(false)
+    try {
+      await text(chatId, '/stop')
+      expect(texts(chatId).at(-1)).toContain('停止信号发送失败')
+      broadcast(sessionId, { type: 'message_complete' })
+      await eventually(() => expect(edits(chatId)).toContain('preserved'))
+    } finally {
+      stop.mockRestore()
+    }
+
+    await text(chatId, 'Another reply')
+    broadcast(sessionId, { type: 'content_delta', text: 'cancel this' })
+    await eventually(() => expect(texts(chatId)).toContain('▍'))
+    await text(chatId, '/stop')
+    await eventually(() => expect(messages.some(item => item.sessionId === sessionId && item.message.type === 'stop_generation')).toBe(true))
+    broadcast(sessionId, { type: 'content_delta', text: 'late' })
+    broadcast(sessionId, { type: 'status', state: 'idle' })
+    broadcast(sessionId, { type: 'content_start', blockType: 'text' })
+    broadcast(sessionId, { type: 'content_delta', text: 'fresh' })
+    broadcast(sessionId, { type: 'message_complete' })
+    await eventually(() => expect(edits(chatId).length).toBeGreaterThan(1))
+    expect(edits(chatId)).toEqual(['preserved', 'fresh'])
+    expect(texts(chatId).filter(value => value === '▍')).toHaveLength(2)
+  })
+
+  it('cancels a pending thinking edit on /new without affecting the replacement conversation', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const pending = Promise.withResolvers<true>()
+    const edit = spyOn(entry.bot.api, 'editMessageText').mockImplementationOnce(() => pending.promise)
+    try {
+      broadcast(sessionId, { type: 'thinking', text: 'old preview' })
+      await eventually(() => expect(edit).toHaveBeenCalledTimes(1))
+      const signal = edit.mock.calls[0]![4]
+      expect(signal?.aborted).toBe(false)
+      let cancellations = 0
+      signal?.addEventListener('abort', () => { cancellations++ })
+      await text(chatId, '/new')
+      const nextSession = store.get(String(chatId))!.sessionId
+      expect(nextSession).not.toBe(sessionId)
+      broadcast(nextSession, { type: 'status', state: 'thinking' })
+      broadcast(nextSession, { type: 'thinking', text: 'new preview' })
+      await eventually(() => expect(edits(chatId)).toContain('💭 new preview...'))
+      pending.resolve(true)
+      broadcast(nextSession, { type: 'content_delta', text: 'new result' })
+      broadcast(nextSession, { type: 'message_complete' })
+      await eventually(() => expect(edits(chatId)).toContain('new result'))
+      expect(signal?.aborted).toBe(true)
+      expect(cancellations).toBe(1)
+      expect(edits(chatId)).toEqual(['💭 new preview...', 'new result'])
+    } finally {
+      pending.resolve(true)
+      edit.mockRestore()
+    }
   })
 
   it('offers text decisions for scoped runtime approvals that exceed Telegram callback limits', async () => {

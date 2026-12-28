@@ -258,6 +258,15 @@ describe('native desktop CLI bridge', () => {
     expect(await getAgentDesktopStatus({ ...f.options, binaryPath: path.join(f.root, 'missing') })).toEqual({ available: false, binaryPath: null, reason: 'binary_missing' })
   })
 
+  test('cancelled status does not dispatch a native command after binary resolution', async () => {
+    const runtime = await fixture()
+    const controller = new AbortController()
+    const pending = getAgentDesktopStatus(runtime.options, controller.signal)
+    controller.abort()
+    expect(await pending).toMatchObject({ available: false, reason: 'aborted' })
+    expect(await runtime.calls()).toEqual([])
+  })
+
   test('Windows status checks native-created private storage and leaves the legacy runtime untouched', async () => {
     const f = await fixture({ CCH_DESKTOP_TEST_STORAGE_ERROR: 'private file DACL grants an untrusted principal' })
     const legacy = path.join(f.configRoot, '.runtime', 'agent-desktop')

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   ArrowLeft,
   Bot,
@@ -46,6 +46,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { FIELD_BASE_CLASSES, Input, fieldStateClasses } from '@/components/ui/Input'
 import { Modal } from '@/components/ui/Modal'
 import { SearchField } from '@/components/ui/SearchField'
+import { TextArea } from '@/components/ui/TextArea'
 import { SelectField } from '@/components/ui/SelectField'
 import {
   SettingsGroup,
@@ -444,31 +445,31 @@ function AgentDetailView({
         )}
       </div>
 
-      {/* The agent's own page header: same 22px title as every settings pane. */}
-      <header className="mt-5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span
-            aria-hidden="true"
-            className="h-2.5 w-2.5 shrink-0 rounded-full"
-            style={{ backgroundColor: getAgentDotColor(agent.color) }}
-          />
-          <h2 className="min-w-0 break-all text-[22px] font-semibold leading-tight tracking-[-0.015em] text-[var(--color-text-primary)]">
-            {agentDisplayName(agent, t)}
-          </h2>
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <MetaPill>{sourceLabel}</MetaPill>
-          <Badge tone={agent.isActive ? 'success' : 'neutral'}>
-            {agent.isActive ? t('settings.agents.status.active') : t('settings.agents.status.available')}
-          </Badge>
-          {agent.overriddenBy && (
-            <MetaPill>{t('settings.agents.overriddenByShort', { source: t(`settings.agents.source.${agent.overriddenBy}`) })}</MetaPill>
-          )}
-        </div>
-        <div className="mt-2 text-[13px] leading-5 text-[var(--color-text-tertiary)] [&_.prose]:text-[13px] [&_.prose]:leading-5 [&_.prose]:text-[var(--color-text-tertiary)]">
-          <MarkdownRenderer content={agentDescription(agent, t)} />
-        </div>
-      </header>
+      <SettingsPageHeader
+        className="mt-5"
+        title={(
+          <span className="flex min-w-0 items-center gap-2.5">
+            <span
+              aria-hidden="true"
+              className="h-2.5 w-2.5 shrink-0 rounded-full"
+              style={{ backgroundColor: getAgentDotColor(agent.color) }}
+            />
+            <span className="min-w-0 break-all">{agentDisplayName(agent, t)}</span>
+          </span>
+        )}
+      />
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <MetaPill>{sourceLabel}</MetaPill>
+        <Badge tone={agent.isActive ? 'success' : 'neutral'}>
+          {agent.isActive ? t('settings.agents.status.active') : t('settings.agents.status.available')}
+        </Badge>
+        {agent.overriddenBy && (
+          <MetaPill>{t('settings.agents.overriddenByShort', { source: t(`settings.agents.source.${agent.overriddenBy}`) })}</MetaPill>
+        )}
+      </div>
+      <div className="mt-2 text-[13px] leading-5 text-[var(--color-text-tertiary)] [&_.prose]:text-[13px] [&_.prose]:leading-5 [&_.prose]:text-[var(--color-text-tertiary)]">
+        <MarkdownRenderer content={agentDescription(agent, t)} />
+      </div>
 
       <SettingsSection title={t('settings.agents.entryEyebrow')}>
         <SettingsGroup>
@@ -739,24 +740,17 @@ function AgentFormModal({
           onChange={(event) => setDescription(event.target.value)}
         />
 
-        <Field
+        <TextArea
           label={t('settings.agents.form.systemPrompt')}
+          aria-label={t('settings.agents.form.systemPrompt')}
           error={fieldErrors.systemPrompt}
           required={mode === 'create'}
-        >
-          <textarea
-            aria-label={t('settings.agents.form.systemPrompt')}
-            value={systemPrompt}
-            rows={7}
-            placeholder={t('settings.agents.form.systemPromptPlaceholder')}
-            onChange={(event) => setSystemPrompt(event.target.value)}
-            className={cx(
-              FIELD_BASE_CLASSES,
-              'min-h-32 resize-y px-2.5 py-2 text-[13px] leading-6',
-              fieldStateClasses(Boolean(fieldErrors.systemPrompt)),
-            )}
-          />
-        </Field>
+          value={systemPrompt}
+          rows={7}
+          placeholder={t('settings.agents.form.systemPromptPlaceholder')}
+          onChange={(event) => setSystemPrompt(event.target.value)}
+          className="min-h-32 resize-y"
+        />
 
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label={t('settings.agents.form.model')}>
@@ -1454,8 +1448,6 @@ function AgentEffortField({
 }) {
   const t = useTranslation()
   const providers = useProviderStore((state) => state.providers)
-  const anchorRef = useRef<HTMLButtonElement>(null)
-  const [open, setOpen] = useState(false)
   const provider = runtime.providerId
     ? providers.find((entry) => entry.id === runtime.providerId)
     : undefined
@@ -1478,14 +1470,11 @@ function AgentEffortField({
   const triggerLabel = value === inheritValue ? inheritLabel : levelLabel(value)
 
   return (
-    <>
+    <ReasoningEffortPopover options={options} value={value} labels={labels} ariaLabel={label} onChange={onChange}>
       <button
-        ref={anchorRef}
         type="button"
         aria-label={`${label}: ${triggerLabel}`}
-        aria-expanded={open}
         disabled={disabled}
-        onClick={() => setOpen((current) => !current)}
         className={cx(
           FIELD_BASE_CLASSES,
           fieldStateClasses(false),
@@ -1496,17 +1485,7 @@ function AgentEffortField({
         <span className="min-w-0 flex-1 truncate">{triggerLabel}</span>
         <ChevronDown aria-hidden="true" size={16} strokeWidth={2} className="shrink-0 text-[var(--color-text-tertiary)]" />
       </button>
-      <ReasoningEffortPopover
-        open={open}
-        anchorRef={anchorRef}
-        options={options}
-        value={value}
-        labels={labels}
-        ariaLabel={label}
-        onChange={onChange}
-        onClose={() => setOpen(false)}
-      />
-    </>
+    </ReasoningEffortPopover>
   )
 }
 

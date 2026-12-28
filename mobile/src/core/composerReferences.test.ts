@@ -1,6 +1,6 @@
 import { parseUserMessageSegments } from '../../../src/shared/userMessageCapabilities'
 import { describe, expect, test } from 'bun:test'
-import type { ApiClient } from './client'
+import { ApiError, type ApiClient } from './client'
 import {
   candidateTypeLabel, composerTrigger, filterComposerCandidates, insertComposerCandidate, loadComposerCandidates,
   loadSessionChoices, mergeComposerReferences, serializeComposer, sessionTargets, type ComposerReference,
@@ -11,6 +11,15 @@ import { clearPendingTask, peekPendingTask, pendingTaskDraft, putPendingTask } f
 const skill: ComposerReference = { kind: 'skill', id: 'project:review', name: 'review', displayName: '代码审查', description: '检查代码', modelText: 'Use the Skill tool with skill: "review" for this request.' }
 
 describe('native composer references', () => {
+  test('phone session choices show project names instead of truncated Android storage paths', async () => {
+    const workDir = '/data/user/10/mobile/no_backup/agentmates/project/Notes'
+    const get = async () => ({ sessions: [{ id: 's1', title: 'Note', workDir }] })
+    const choices = (id: string) => loadSessionChoices({ host: { id }, get } as unknown as ApiClient,
+      undefined, new AbortController().signal)
+    expect((await choices('@phone'))[0]?.description).toBe('Notes')
+    expect((await choices('paired'))[0]?.description).toBe(workDir)
+  })
+
   test('recent session choices respect the runtime ID contract and are only searchable after @', async () => {
     const signal = new AbortController().signal
     const client = { host: { id: 'paired' }, get: async () => ({ sessions: [
@@ -95,6 +104,18 @@ describe('native composer references', () => {
     expect(result.filter((value) => value.name === 'review')).toHaveLength(1)
     expect(result[0].reference).toEqual(skill)
     expect(result.some((value) => value.name === 'compact')).toBe(true)
+  })
+  test('older computers can offer only skills or only commands without masking authorization failures', async () => {
+    function read(missing: string, status: number) {
+      const client = { async get(path: string) {
+        if (path.includes(missing)) throw new ApiError('fixture', status)
+        return path.includes('mentions') ? { skills: [skill] } : { commands: [{ name: 'compact', description: '' }] }
+      } } as unknown as ApiClient
+      return loadComposerCandidates(client, { sessionId: 's', lean: false }, new AbortController().signal)
+    }
+    expect((await read('slash-commands', 404))[0]?.reference).toEqual(skill)
+    expect((await read('mentions', 405))[0]?.name).toBe('compact')
+    for (const status of [401, 403, 500]) await expect(read('mentions', status)).rejects.toBeInstanceOf(ApiError)
   })
   test('withdrawn managed packages never reach the candidate list, same as the desktop composer', async () => {
     const withdrawnPlugin: ComposerReference = { ...skill, kind: 'plugin', id: 'office-mcp-builder@haha-connectors', name: 'office-mcp-builder', displayName: 'MCP Builder' }

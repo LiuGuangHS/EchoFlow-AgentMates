@@ -7,21 +7,28 @@
 | 文档 | 用途 |
 | --- | --- |
 | [文档与站点维护规范](site-maintenance.md) | 内容格式、公开路由、站点视觉与验证契约；修改 docs/site 前按需读取 |
+| [本地开发与验收清单](backlog-delivery.md) | 原 50 项复查、第三批 20 处增强、T1～T49 与 F01～F06 的入口、恢复流程和实机验收项 |
 | [v0.9.0 模块重构计划](v0.9.0-plan.md) | 当前版本的上游功能对照、首批分工、模块依赖和整版验收 |
+| [DSH 内核与官方运行时架构](runtime-architecture.md) | 用 DSH 原生模块重构内置 Agent，明确产品层职责、厂商 SDK 与 ACP 接入、账号授权、迁移和退役条件 |
+| [内核重构与多运行时开发任务](runtime-development-plan.md) | 从内置 Agent 接通主聊天到独立交付的任务、前置关系、并行分工与增强目标 |
+| [运行时功能保留与验收矩阵](runtime-parity.md) | 将用户入口、驱动能力、回合事件和在途版本工作关联到任务，按实际结果评审切换与退役 |
 | `decoupling-plan.md` | 脱钩与重写的现行重构计划（原根目录 `DECOUPLING_PLAN.md`） |
 | [工作区集成账本](workspace-integration.md) | 原根目录账本；保留阶段状态和未关闭项，历史验证不代表当前候选通过 |
 | [产品数据单根归并](storage-convergence.md) | 历史目录分布、完整归并的完成条件和验证边界；当前实施状态不作为迁移完成证明 |
 | `release-windows.md` | 桌面端发布与自动更新 runbook |
 | `quality-baseline.md` | 真实 provider、模型 baseline 与 release quality gate |
+| [质量门禁改进计划](quality-gate-plan.md) | 专线授权故障、关键测试执行证据、影响面路由与后台配置验收 |
 | `computer-use-native-manual-qa.md` | macOS/Windows Computer Use 真机验收步骤 |
 | `computer-use-codex-impl-blueprint.md` | Codex 原生 Computer Use 兼容契约与实现边界 |
 | [原生桌面模块开发说明](agent-desktop-development.zh.md) | `native/agent-desktop/` 的上游开发指导中文参考；保留来源与版本边界 |
 | [移动端维护资料](mobile-maintenance.md) | 实现、发布、推送和本地 fixture；原模块路径保留兼容入口 |
+| [手机版独立运行制作方案](mobile-standalone-plan.md) | Android 本机与连接电脑双模式、真机验证、资源交付和决策点 |
 | [cu-helper 兼容证据与历史集成方案](cu-helper-evidence.md) | 限定版本兼容证据与未实施提案，不作为新授权或完成证明 |
 | [连接器实现与接入证据](connectors-evidence.md) | 连接器说明、固定来源与供应商研究；保留历史数量差异和未联调状态 |
 | [上游学习与后续功能台账](upstream-learning-ledger.md) | 原上游、原生上游与同类项目的固定来源、版本锚点和待验证功能清单 |
-| [未实现功能清单](unimplemented-features-backlog.md) | 按当前 main 复核的未实现或尚未闭环的产品功能 |
-| [未实现功能分析与任务清单](backlog-implementation-plan.md) | 基于 origin/main 独立复核的优先级、证据、任务拆分与验证矩阵（规划稿） |
+| [未实现功能清单](unimplemented-features-backlog.md) | 原 50 项、后续功能差距及本地实现状态 |
+| [未实现功能分析与任务清单](backlog-implementation-plan.md) | 正式版与主线差异、代码入口、设计、任务分工和验收 |
+| [UI 基础整理计划](ui-foundation-plan.zh.md) | 四端组件调用、排版与状态、依赖升级优先级和单场景验证方案 |
 
 ## 归档
 

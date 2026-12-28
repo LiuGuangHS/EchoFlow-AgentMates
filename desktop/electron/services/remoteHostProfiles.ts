@@ -5,9 +5,11 @@ import { normalizePublicAccessOrigin } from '../../src/lib/desktopHost/publicAcc
 import { validRemoteId, validRemoteName, type RemoteProfile } from '../../src/lib/desktopHost/remoteHosts'
 import { areStorageWritesFrozen } from './storageMaintenance'
 
+type SyncResult = 'unknown' | 'added'
 type Stored = RemoteProfile & Record<string, unknown> & {
   encryptedToken: string | null
   deviceId: string | null
+  syncResults?: Record<string, SyncResult>
 }
 type Profiles = Record<string, unknown> & { version: 1; activeProfileId: string; profiles: Stored[] }
 export type HostCipher = {
@@ -29,6 +31,11 @@ function profile(raw: unknown): Stored {
   const baseUrl = normalizePublicAccessOrigin(value.baseUrl)
   const hostId = optionalText(value.hostId)
   const deviceId = optionalText(value.deviceId)
+  const results = value.syncResults
+  if (results !== undefined && (!results || typeof results !== 'object' || Array.isArray(results) ||
+      Object.entries(results).some(([key, status]) => !/^[a-f0-9]{64}$/.test(key) || (status !== 'unknown' && status !== 'added')))) {
+    throw new Error('Invalid sync results')
+  }
   if (!baseUrl || !validRemoteId(value.id) || value.id === 'local' || !validRemoteName(value.name) ||
       (hostId !== null && (!validRemoteId(hostId) || hostId === 'local')) ||
       (deviceId !== null && !validRemoteId(deviceId)) ||
@@ -155,9 +162,23 @@ export class RemoteHostProfiles {
     if (this.activeId !== id) this.commit(this.saved.profiles, id)
   }
 
-  update(id: string, patch: Partial<Pick<Stored, 'hostId' | 'deviceId' | 'expiresAt' | 'name'>>) {
+  update(id: string, patch: Partial<Pick<Stored, 'hostId' | 'deviceId' | 'expiresAt' | 'name' | 'syncResults'>>) {
     if (!this.get(id)) throw new Error('Unknown profile')
     this.commit(this.saved.profiles.map(it => it.id === id ? profile({ ...it, ...patch }) : it), this.activeId)
+  }
+
+  recordSync(key: string, status?: SyncResult) {
+    const syncResults = { ...this.get(this.activeId)?.syncResults }
+    if (status) syncResults[key] = status
+    else delete syncResults[key]
+    this.update(this.activeId, { syncResults })
+  }
+
+  retainSyncResults(current: Set<string>) {
+    const saved = this.get(this.activeId)?.syncResults
+    if (!saved) return
+    const keep = Object.entries(saved).filter(([key, status]) => status === 'unknown' || current.has(key))
+    if (keep.length !== Object.keys(saved).length) this.update(this.activeId, { syncResults: Object.fromEntries(keep) })
   }
 
   forget(id: string) {

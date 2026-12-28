@@ -11,6 +11,7 @@ import {
   type createAntigravitySessionReferences,
 } from './antigravitySessionReferences.js'
 import type { SessionReferences } from './sessionReferenceContext.js'
+import { createAntigravityTurnTools, resolveTurnTool } from './antigravityTurnTools.js'
 
 export type { AntigravityToolContext } from './antigravityLocalMcpBridge.js'
 
@@ -120,6 +121,7 @@ class LocalTurn {
 }
 
 type Binding = {
+  turnTools?: ReturnType<typeof createAntigravityTurnTools>
   owner?: RuntimeSession
   services: LocalToolService[]
   isCurrent: (owner: RuntimeSession) => boolean
@@ -155,6 +157,7 @@ export class AntigravityLocalTools {
     open: (specs: McpServerSpec[], systemPromptAppend?: string) => Promise<RuntimeSession>,
     isCurrent: (owner: RuntimeSession) => boolean = () => true,
     themeOnly = false,
+    cwd?: string,
   ): Promise<RuntimeSession> {
     if (this.closed || !sessionId) throw new Error('Local tools unavailable')
     if (this.opening.has(sessionId)) throw new Error('Local tools already open')
@@ -170,6 +173,9 @@ export class AntigravityLocalTools {
       }
       if (capabilities.extensions.mcpHttp.state !== 'native') return await open([])
       const services = await this.services(sessionId, themeOnly)
+      const turnTools = cwd && !themeOnly
+        ? createAntigravityTurnTools(cwd, capabilities.prompt.image.state === 'native') : undefined
+      if (turnTools) services.push(turnTools.service)
       if (this.closed) throw new Error('Local tools closed')
       if (!services.length) return await open([])
       const routes = this.bridge.mount(services, {
@@ -177,7 +183,7 @@ export class AntigravityLocalTools {
         disconnect: service => binding.turn?.disconnect(service),
       })
       const binding: Binding = {
-        isCurrent, services,
+        isCurrent, services, turnTools,
         async close() {
           await Promise.allSettled([routes.close(), binding.turn?.dispose()])
           await Promise.allSettled(services.map(service => service.close?.()))
@@ -197,6 +203,19 @@ export class AntigravityLocalTools {
     } finally {
       this.opening.delete(sessionId)
     }
+  }
+
+  hasLocalSkills(sessionId: string) {
+    const binding = this.bindings.get(sessionId)
+    return Boolean(binding?.turnTools && !binding.closing && binding.owner && binding.isCurrent(binding.owner))
+  }
+
+  questionImages(sessionId: string) {
+    const binding = this.bindings.get(sessionId)
+    const turn = binding?.turn
+    if (!turn || turn.signal.aborted || !binding?.turnTools || !binding.owner || !binding.isCurrent(binding.owner) ||
+        binding.owner.capabilities.prompt.image.state !== 'native' || !turn.capture(binding.turnTools.service)) return
+    return (result?: CallToolResult) => binding.turnTools?.setAnswers(turn.signal, result)
   }
 
   prepareInput(sessionId: string, owner: RuntimeSession, text: string, references: SessionReferences, signal: AbortSignal) {
@@ -220,7 +239,7 @@ export class AntigravityLocalTools {
       dispose: turn.dispose,
       replaceReferences: (next: SessionReferences) => { if (scope) scope.replace(next) },
       resolveTool(name: unknown) {
-        const tool = resolveAntigravitySessionReferenceToolName(name) ?? resolveAntigravityThemeDiyToolName(name) ??
+        const tool = resolveTurnTool(name) ?? resolveAntigravitySessionReferenceToolName(name) ?? resolveAntigravityThemeDiyToolName(name) ??
           resolveAntigravityComputerUseToolName(name)
         if (!tool) return
         const service = binding.services.find(entry => entry.tools.some(item => item.name === tool))

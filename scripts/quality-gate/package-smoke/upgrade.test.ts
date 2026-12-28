@@ -2,7 +2,8 @@ import { expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { LEGACY_ENV_PREFIXES } from '../../../src/shared/brandCompatibility'
+import { LEGACY_ENV_PREFIXES, LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
+import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
 import { checkReady, hasLiveGroup, installDmg } from './upgrade'
 import { sha256File, upgradePackages } from './previous'
 
@@ -115,7 +116,7 @@ test.skipIf(process.platform !== 'linux')('CLI runs both generations in one isol
     env: { CI: 'true', HOME: dir, TMPDIR: temp, DISPLAY: ':fixture', PATH: process.env.PATH, CLAUDE_CONFIG_DIR: dir },
     timeout: 15_000,
   })
-  function fixture(file: string, loseSettings = false) {
+  function fixture(file: string, damage?: 'settings' | 'provider' | 'memory' | 'history') {
     const old = file === previous
     const prefix = old ? LEGACY_ENV_PREFIXES[0] : 'ECHOFLOW_'
     writeFileSync(file, `#!/bin/sh
@@ -126,7 +127,8 @@ const home = env.HOME
 const log = env.${prefix}ELECTRON_WINDOW_SMOKE_LOG
 if (env.CI || env.CLAUDE_CONFIG_DIR || !log || home !== process.cwd()) process.exit(2)
 const shared = home + "/.claude"
-const root = ${old ? 'shared' : 'env.XDG_DATA_HOME + "/echoflow-code"'}
+const profile = env.XDG_DATA_HOME + "/${PRODUCT_IDENTITY.configDir}"
+const root = ${old ? 'shared' : 'profile'}
 fs.mkdirSync(root, { recursive: true })
 const state = root + "/desktop-server-state.json"
 if (fs.existsSync(state) || fs.existsSync(log)) process.exit(3)
@@ -135,7 +137,24 @@ const count = fs.existsSync(marker) ? Number(fs.readFileSync(marker)) : 0
 if ((count === 0) !== ${old}) process.exit(4)
 fs.writeFileSync(marker, String(count + 1))
 console.log("fixture-pid=" + process.pid)
-if (count === 2 && ${loseSettings}) fs.writeFileSync(shared + "/settings.json", "{}")
+if (count === 1) {
+  const internal = profile + "/${PRODUCT_IDENTITY.configDir}"
+  fs.renameSync(profile + "/${LEGACY_INTERNAL_DIRNAMES[0]}", internal)
+  if (${damage === 'provider'}) {
+    const file = internal + "/providers.json"
+    const index = JSON.parse(fs.readFileSync(file, "utf8"))
+    index.providers[0].models.main = "lost"
+    fs.writeFileSync(file, JSON.stringify(index))
+  }
+}
+if (count === 2 && ${damage === 'settings'}) fs.writeFileSync(shared + "/settings.json", "{}")
+if (count === 2 && ${damage === 'memory'}) {
+  const projects = profile + "/projects/"
+  fs.writeFileSync(projects + fs.readdirSync(projects)[0] + "/memory/MEMORY.md", "lost")
+}
+if (count === 2 && ${damage === 'history'}) {
+  fs.writeFileSync(profile + "/scheduled_tasks_log.json", JSON.stringify({ runs: [] }))
+}
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req =>
   req.url.endsWith("/health") ? Response.json({status:"ok"}) : new Response("<html>") })
 fs.writeFileSync(state, JSON.stringify({ lastPort: server.port }))
@@ -153,11 +172,19 @@ fs.writeFileSync(log, JSON.stringify({ reason: "after-final-show", visible: true
     const pids = [...result.stdout.toString().matchAll(/fixture-pid=(\d+)/g)]
     expect(pids).toHaveLength(3)
     for (const [, pid] of pids) expect(() => process.kill(Number(pid), 0)).toThrow('ESRCH')
-    fixture(candidate, true)
-    const failed = run()
-    expect(failed.exitCode).not.toBe(0)
-    expect(failed.stdout.toString()).toContain('0.8.0-relaunch')
-    expect(failed.stderr.toString()).toContain('0.8.0-relaunch changed shared settings')
+    for (const [damage, field] of [
+      ['settings', 'shared settings'],
+      ['provider', 'provider models'],
+      ['memory', 'MEMORY.md'],
+      ['history', 'task history'],
+    ] as const) {
+      fixture(candidate, damage)
+      const failed = run()
+      const stage = damage === 'provider' ? '0.8.0' : '0.8.0-relaunch'
+      expect(failed.exitCode).not.toBe(0)
+      expect(failed.stdout.toString()).toContain(stage)
+      expect(failed.stderr.toString()).toContain(`${stage} changed ${field}`)
+    }
     writeFileSync(previous, `#!/bin/sh
 echo '{"reason":"renderer-load-failed"}' > "$${LEGACY_ENV_PREFIXES[0]}ELECTRON_WINDOW_SMOKE_LOG"
 exit 9

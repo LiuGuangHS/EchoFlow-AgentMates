@@ -2,13 +2,14 @@ import { useEffect, useState } from 'react'
 
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
+import { Checkbox } from '@/components/ui/Checkbox'
 import { Input } from '@/components/ui/Input'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
 import { NETWORK_TIMEOUT_MAX_SECONDS, useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
-import type { NetworkProxyMode, WebSearchMode } from '@/types/settings'
-import { SETTINGS_CHECKBOX_INPUT_CLASS, SettingsCheckboxMark, isValidHttpProxyUrl, WEB_SEARCH_MODE_VALUES, WEB_SEARCH_MODE_LABEL_KEYS } from './shared'
+import type { NetworkProxyMode } from '@/types/settings'
+import { isValidHttpProxyUrl, webSearchModeItems } from './shared'
 
 const NETWORK_TIMEOUT_MIN_SECONDS = 30
 const NETWORK_TIMEOUT_STEP_SECONDS = 30
@@ -50,11 +51,6 @@ export function NetworkSettings() {
   }, [network])
 
   const webSearchDirty = JSON.stringify(webSearchDraft) !== JSON.stringify(webSearch)
-
-  const WEB_SEARCH_MODES: Array<{ value: WebSearchMode; label: string }> = WEB_SEARCH_MODE_VALUES.map((value) => ({
-    value,
-    label: t(WEB_SEARCH_MODE_LABEL_KEYS[value]),
-  }))
 
   const NETWORK_PROXY_MODES: Array<{ value: NetworkProxyMode; label: string; description: string }> = [
     {
@@ -187,6 +183,8 @@ export function NetworkSettings() {
               <Input
                 id="network-proxy-url"
                 label={t('settings.general.networkProxyUrl')}
+                hint={t('settings.general.networkProxyUrlHint')}
+                error={networkProxyError ?? undefined}
                 value={networkDraft.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
@@ -198,14 +196,11 @@ export function NetworkSettings() {
                   setNetworkSaveError(null)
                 }}
               />
-              <p className={`mt-1 text-[11px] leading-4 ${networkProxyError ? 'text-[var(--color-error)]' : 'text-[var(--color-text-tertiary)]'}`}>
-                {networkProxyError ?? t('settings.general.networkProxyUrlHint')}
-              </p>
             </div>
           )}
 
           <div className="mt-4">
-            <div className="mb-2 flex items-center justify-between gap-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
               <label htmlFor="network-timeout-seconds" className="text-sm font-medium text-[var(--color-text-primary)]">
                 {t('settings.general.networkTimeout')}
               </label>
@@ -213,68 +208,56 @@ export function NetworkSettings() {
                 {t('settings.general.networkTimeoutValue', { seconds: String(timeoutSeconds) })}
               </span>
             </div>
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                className="h-10 w-10 px-0"
-                aria-label={t('settings.general.networkTimeoutDecrease')}
-                onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) - NETWORK_TIMEOUT_STEP_SECONDS)}
-              >
-                -30
-              </Button>
-              <div className="relative min-w-0 flex-1">
-                <input
-                  id="network-timeout-seconds"
-                  type="number"
-                  min={NETWORK_TIMEOUT_MIN_SECONDS}
-                  max={NETWORK_TIMEOUT_MAX_SECONDS}
-                  step={1}
-                  inputMode="numeric"
-                  value={networkTimeoutInput}
-                  aria-invalid={networkTimeoutError ? true : undefined}
-                  aria-describedby="network-timeout-help"
-                  onChange={(event) => {
-                    const nextValue = event.currentTarget.value
-                    if (!/^\d*$/.test(nextValue)) return
-                    setNetworkTimeoutInput(nextValue)
-                    const seconds = Number(nextValue)
-                    if (nextValue.length > 0 && seconds >= NETWORK_TIMEOUT_MIN_SECONDS && seconds <= NETWORK_TIMEOUT_MAX_SECONDS) {
-                      setNetworkDraft((current) => ({
-                        ...current,
-                        aiRequestTimeoutMs: seconds * 1000,
-                      }))
-                    }
-                    setNetworkSaveError(null)
-                  }}
-                  className={`h-10 w-full rounded-[var(--radius-md)] border bg-[var(--color-surface)] px-3 pr-12 text-sm text-[var(--color-text-primary)] outline-none transition-colors duration-150 placeholder:text-[var(--color-text-tertiary)] ${
-                    networkTimeoutError
-                      ? 'border-[var(--color-error)] focus:shadow-[var(--shadow-error-ring)]'
-                      : 'border-[var(--color-border)] focus:border-[var(--color-border-focus)] focus:shadow-[var(--shadow-focus-ring)]'
-                  }`}
-                />
-                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-[var(--color-text-tertiary)]">
-                  {t('settings.general.networkTimeoutUnit')}
-                </span>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                className="h-10 w-10 px-0"
-                aria-label={t('settings.general.networkTimeoutIncrease')}
-                onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) + NETWORK_TIMEOUT_STEP_SECONDS)}
-              >
-                +30
-              </Button>
-            </div>
-            <p
-              id="network-timeout-help"
-              className={`mt-2 text-xs leading-5 ${networkTimeoutError ? 'text-[var(--color-error)]' : 'text-[var(--color-text-tertiary)]'}`}
-            >
-              {networkTimeoutError ?? t('settings.general.networkTimeoutHint')}
-            </p>
+            <Input
+              id="network-timeout-seconds"
+              hint={t('settings.general.networkTimeoutHint')}
+              error={networkTimeoutError ?? undefined}
+              type="number"
+              min={NETWORK_TIMEOUT_MIN_SECONDS}
+              max={NETWORK_TIMEOUT_MAX_SECONDS}
+              step={1}
+              inputMode="numeric"
+              value={networkTimeoutInput}
+              onChange={(event) => {
+                const nextValue = event.currentTarget.value
+                if (!/^\d*$/.test(nextValue)) return
+                setNetworkTimeoutInput(nextValue)
+                const seconds = Number(nextValue)
+                if (nextValue.length > 0 && seconds >= NETWORK_TIMEOUT_MIN_SECONDS && seconds <= NETWORK_TIMEOUT_MAX_SECONDS) {
+                  setNetworkDraft((current) => ({
+                    ...current,
+                    aiRequestTimeoutMs: seconds * 1000,
+                  }))
+                }
+                setNetworkSaveError(null)
+              }}
+              className="min-w-0 tabular-nums"
+              unit={t('settings.general.networkTimeoutUnit')}
+              actions={(
+                <>
+                  <Button
+                    type="button"
+                    size="lg"
+                    variant="secondary"
+                    className="w-10 shrink-0 px-0!"
+                    aria-label={t('settings.general.networkTimeoutDecrease')}
+                    onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) - NETWORK_TIMEOUT_STEP_SECONDS)}
+                  >
+                    -30
+                  </Button>
+                  <Button
+                    type="button"
+                    size="lg"
+                    variant="secondary"
+                    className="w-10 shrink-0 px-0!"
+                    aria-label={t('settings.general.networkTimeoutIncrease')}
+                    onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) + NETWORK_TIMEOUT_STEP_SECONDS)}
+                  >
+                    +30
+                  </Button>
+                </>
+              )}
+            />
           </div>
 
           <div className="mt-4 flex items-center justify-between gap-3">
@@ -304,45 +287,36 @@ export function NetworkSettings() {
       <div className="mt-8">
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.webFetchPreflightTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.webFetchPreflightDescription')}</p>
-        <label className="relative flex items-start gap-3 rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 cursor-pointer hover:border-[var(--color-border-focus)] transition-colors">
-          <input
-            type="checkbox"
-            aria-label={t('settings.general.webFetchPreflightEnabled')}
-            checked={skipWebFetchPreflight}
-            onChange={(e) => void setSkipWebFetchPreflight(e.target.checked)}
-            className={SETTINGS_CHECKBOX_INPUT_CLASS}
-          />
-          <SettingsCheckboxMark checked={skipWebFetchPreflight} />
-          <div className="min-w-0">
-            <div className="text-sm font-medium text-[var(--color-text-primary)]">
-              {t('settings.general.webFetchPreflightEnabled')}
-            </div>
-            <div className="text-xs text-[var(--color-text-tertiary)] mt-1 leading-5">
-              {t('settings.general.webFetchPreflightHint')}
-            </div>
-          </div>
-        </label>
+        <Checkbox
+          label={t('settings.general.webFetchPreflightEnabled')}
+          description={t('settings.general.webFetchPreflightHint')}
+          checked={skipWebFetchPreflight}
+          onChange={(e) => void setSkipWebFetchPreflight(e.target.checked)}
+          containerClassName="rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 hover:border-[var(--color-border-focus)] transition-colors"
+        />
       </div>
 
       <div className="mt-8">
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.webSearchTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.webSearchDescription')}</p>
         <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 mb-4">
-            {WEB_SEARCH_MODES.map(({ value, label }) => (
-              <button
-                key={value}
-                onClick={() => setWebSearchDraft({ ...webSearchDraft, mode: value })}
-                className={`h-9 px-2 text-xs font-semibold rounded-[var(--radius-lg)] border transition-all truncate ${
-                  (webSearchDraft.mode ?? 'auto') === value
-                    ? 'bg-[var(--color-brand)] text-[var(--color-on-primary)] border-[var(--color-brand)]'
-                    : 'border-[var(--color-border)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]'
-                }`}
-                title={label}
-              >
-                {label}
-              </button>
-            ))}
+          <div role="group" aria-label={t('settings.general.webSearchTitle')} className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 mb-4">
+            {webSearchModeItems(t).map(({ value, label, title }) => {
+              const selected = (webSearchDraft.mode ?? 'auto') === value
+              return (
+                <Button
+                  key={value}
+                  variant={selected ? 'tonal' : 'secondary'}
+                  size="md"
+                  className="min-w-0"
+                  aria-pressed={selected}
+                  onClick={() => setWebSearchDraft({ ...webSearchDraft, mode: value })}
+                  title={title}
+                >
+                  <span className="truncate">{label}</span>
+                </Button>
+              )
+            })}
           </div>
           <div className="grid grid-cols-1 gap-3">
             <Input

@@ -3,6 +3,7 @@
  * Single source of truth for all rate limit-related messages
  */
 
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import {
   getOauthAccountInfo,
   getSubscriptionType,
@@ -279,7 +280,7 @@ function getWarningUpsellText(
 
     // Pro/Max users: prompt to upgrade
     if (subscriptionType === 'pro' || subscriptionType === 'max') {
-      return '/upgrade to keep using Claude Code'
+      return `/upgrade to keep using ${PRODUCT_NAME}`
     }
   }
 

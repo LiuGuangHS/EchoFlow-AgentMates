@@ -4,12 +4,15 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { LEGACY_ENV_PREFIXES, LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
 import { getDefaultEchoFlowConfigDir } from '../../../src/utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
+import { sanitizePath } from '../../../src/utils/sessionStoragePortable'
 import { createOfflineTestEnvironment } from '../../pr/test-environment'
 import { buildSandboxLaneEnv, fingerprintUserState } from '../sandbox'
+
+const previousVersion = '0.7.7'
 
 export function installDmg(file: string, directory: string, version: string, run: (tool: string, args: string[]) => string) {
   const mount = join(directory, 'volume')
@@ -138,7 +141,7 @@ async function stopGroup(pid: number) {
 }
 
 function diagnostics(stage: string, root: string, log: string, home: string) {
-  const internal = stage === '0.7.7' ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir
+  const internal = stage === previousVersion ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir
   const host = join(root, internal, 'diagnostics', 'electron-host.log')
   const tail = (file: string) => {
     try {
@@ -162,7 +165,7 @@ function diagnostics(stage: string, root: string, log: string, home: string) {
 
 async function launch(command: string[], stage: string, env: Record<string, string>, signal: AbortSignal) {
   signal.throwIfAborted()
-  const previous = stage === '0.7.7'
+  const previous = stage === previousVersion
   const root = previous ? join(env.HOME, '.claude') : getDefaultEchoFlowConfigDir({ homeDir: env.HOME, env })
   const state = join(root, 'desktop-server-state.json')
   const log = join(env.HOME, `${stage}.jsonl`)
@@ -211,6 +214,74 @@ async function launch(command: string[], stage: string, env: Record<string, stri
   }
 }
 
+function seedLegacyProfile(env: Record<string, string>, id: string) {
+  // The old server state lives in shared .claude, but user data belongs to the product profile.
+  const currentRoot = () => getDefaultEchoFlowConfigDir({ homeDir: env.HOME, env })
+  const legacyRoot = process.platform === 'darwin'
+    ? join(env.HOME, 'Library', 'Application Support', PRODUCT_IDENTITY.storageName)
+    : currentRoot()
+  const project = join(env.HOME, 'project')
+  mkdirSync(project)
+  const projectData = join('projects', sanitizePath(project))
+  const sessionId = crypto.randomUUID()
+  const provider = {
+    id, name: 'Upgrade fixture', presetId: 'custom', apiKey: 'fixture-only', baseUrl: 'http://127.0.0.1:1',
+    models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
+  }
+  const task = {
+    id, name: 'Fixture', cron: '0 0 1 1 *', prompt: 'offline', enabled: false, createdAt: 1767225600000,
+    revision: 1, scheduleState: 'completed', completedAt: '2026-01-01T00:00:02Z',
+  }
+  const history = {
+    id: crypto.randomUUID(), taskId: id, sessionId, taskName: task.name, prompt: task.prompt,
+    startedAt: '2026-01-01T00:00:01Z', completedAt: task.completedAt, status: 'completed', output: id, exitCode: 0,
+  }
+  const preserved = {
+    [join(projectData, sessionId + '.jsonl')]: JSON.stringify({
+      type: 'user', sessionId, uuid: crypto.randomUUID(), parentUuid: null, timestamp: history.startedAt,
+      cwd: project, version: previousVersion, isSidechain: false, userType: 'external', message: { role: 'user', content: id },
+    }) + '\n',
+    [join(projectData, 'memory', 'MEMORY.md')]: '# Fixture\n' + id,
+    'agents/fixture.md': '---\nname: fixture\ndescription: Offline agent\n---\n' + id,
+    'skills/fixture/SKILL.md': '---\nname: fixture\ndescription: Offline skill\n---\n' + id,
+    'custom/fixture.txt': id,
+  }
+  const files = {
+    ...preserved,
+    [join(LEGACY_INTERNAL_DIRNAMES[0], 'providers.json')]: {
+      schemaVersion: 5, activeId: null, providers: [provider], providerOrder: [id], fixture: id,
+    },
+    'scheduled_tasks.json': { schemaVersion: 1, tasks: [task] },
+    'scheduled_tasks_log.json': { runs: [history] },
+  }
+  for (const [name, value] of Object.entries(files)) {
+    const file = join(legacyRoot, name)
+    mkdirSync(dirname(file), { recursive: true })
+    const data = typeof value === 'string' ? value : JSON.stringify(value)
+    writeFileSync(file, data, { mode: 0o600, flag: 'wx' })
+  }
+
+  return (stage: string) => {
+    const previous = stage === previousVersion
+    const root = previous ? legacyRoot : currentRoot()
+    const internal = previous ? LEGACY_INTERNAL_DIRNAMES[0] : PRODUCT_IDENTITY.configDir
+    const json = (name: string) => JSON.parse(readFileSync(join(root, name), 'utf8'))
+    const index = json(join(internal, 'providers.json'))
+    const saved = index.providers.find((item: { id: string }) => item.id === id)
+    assert(saved, `${stage} lost the legacy provider`)
+    for (const [key, value] of Object.entries(provider)) {
+      assert.deepEqual(saved[key], value, `${stage} changed provider ${key}`)
+    }
+    assert.equal(index.fixture, id, `${stage} lost the provider index extension`)
+    const stored = json('scheduled_tasks.json').tasks.find((item: { id: string }) => item.id === id)
+    assert(stored?.enabled === false && stored.scheduleState === 'completed', `${stage} changed the disabled task`)
+    assert.deepEqual(json('scheduled_tasks_log.json').runs, [history], `${stage} changed task history`)
+    for (const [name, data] of Object.entries(preserved)) {
+      assert(readFileSync(join(root, name)).equals(Buffer.from(data)), `${stage} changed ${basename(name)}`)
+    }
+  }
+}
+
 async function main(args: string[]) {
   assert(process.env.CI === 'true', 'Upgrade smoke requires CI')
   const [previous, candidate, arch] = args
@@ -249,14 +320,17 @@ async function main(args: string[]) {
     writeFileSync(settings, JSON.stringify({ upgradeUnknown: sentinel }), { flag: 'wx', mode: 0o600 })
     const checkSettings = (stage: string) => assert.deepEqual(
       JSON.parse(readFileSync(settings, 'utf8')).upgradeUnknown, sentinel, `${stage} changed shared settings`)
-    const old = install(resolve(previous), join(home, 'previous'), env, '0.7.7')
-    await launch(old, '0.7.7', env, controller.signal)
-    checkSettings('0.7.7')
+    const checkProfile = seedLegacyProfile(env, sentinel.id)
+    const old = install(resolve(previous), join(home, 'previous'), env, previousVersion)
+    await launch(old, previousVersion, env, controller.signal)
+    checkSettings(previousVersion)
+    checkProfile(previousVersion)
     controller.signal.throwIfAborted()
     const next = install(resolve(candidate), join(home, 'candidate'), env, '0.8.0')
     for (const stage of ['0.8.0', '0.8.0-relaunch']) {
       await launch(next, stage, env, controller.signal)
       checkSettings(stage)
+      checkProfile(stage)
       controller.signal.throwIfAborted()
     }
   } finally {

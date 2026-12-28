@@ -100,6 +100,7 @@ describe('provider refusal attribution', () => {
 
       const text = refusalText('claude-sonnet-4-6')
 
+      expect(text.match(/EchoFlow AgentMates/g)).toHaveLength(1)
       expect(text).toContain('https://www.anthropic.com/legal/aup')
       expect(text).toContain('Try rephrasing the request')
     })

@@ -19,6 +19,8 @@
 
 import * as crypto from 'node:crypto'
 import { gzipSync } from 'node:zlib'
+import { QrSessions, readQrJson } from '../common/qr-sessions.js'
+import { withDeadline } from '../common/transport.js'
 import { LEGACY_IM_OAUTH_SOURCES } from '../../src/shared/brandCompatibility.js'
 
 const FEISHU_ACCOUNTS_DOMAIN = 'accounts.feishu.cn'
@@ -69,13 +71,11 @@ export type FeishuRegistrationPoll =
   | { status: 'expired' | 'denied' | 'failed' | 'not_started'; message: string }
 
 type RegistrationSession = {
-  sessionKey: string
   deviceCode: string
   accountsDomain: string
   domain: 'feishu' | 'lark'
   intervalSeconds: number
   domainSwitched: boolean
-  startedAt: number
   expiresAt: number
 }
 
@@ -91,7 +91,14 @@ type RegistrationResponse = {
   error_description?: string
 }
 
-const sessions = new Map<string, RegistrationSession>()
+const sessions = new QrSessions<RegistrationSession, FeishuRegistrationBegin, FeishuRegistrationPoll>(
+  { status: 'not_started', message: '当前没有进行中的飞书扫码，请重新生成二维码。' },
+  session => ({
+    status: 'waiting',
+    intervalSeconds: session.intervalSeconds,
+    message: '等待飞书扫码确认...',
+  }),
+)
 
 /**
  * Incremental app configuration pre-filled into the confirmation page.
@@ -144,34 +151,28 @@ export function assertFeishuVerificationUrl(value: string | undefined): URL {
   return url
 }
 
-async function requestRegistration(
+function requestRegistration(
   accountsDomain: string,
   params: Record<string, string>,
   fetchImpl: typeof fetch,
+  parent: AbortSignal,
 ): Promise<RegistrationResponse> {
-  const response = await fetchImpl(`https://${accountsDomain}${REGISTRATION_PATH}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(params).toString(),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  })
-  // RFC 8628 delivers authorization_pending / slow_down with HTTP 400, so the
-  // body has to be read on failure too — only a missing body is a transport
-  // error.
-  const data = (await response.json().catch(() => null)) as RegistrationResponse | null
-  if (!data) {
-    throw new Error(`Feishu registration returned HTTP ${response.status}`)
-  }
-  return data
-}
-
-function purgeExpiredSessions(): void {
-  const now = Date.now()
-  for (const [key, session] of sessions) {
-    if (now - session.startedAt > SESSION_TTL_MS || now > session.expiresAt) {
-      sessions.delete(key)
+  return withDeadline('Feishu registration', async signal => {
+    const response = await fetchImpl(`https://${accountsDomain}${REGISTRATION_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+      signal,
+    })
+    // RFC 8628 delivers authorization_pending / slow_down with HTTP 400, so the
+    // body has to be read on failure too — only a missing body is a transport
+    // error.
+    const data = await readQrJson(response, signal) as RegistrationResponse | null
+    if (!data) {
+      throw new Error(`Feishu registration returned HTTP ${response.status}`)
     }
-  }
+    return data
+  }, { timeoutMs: REQUEST_TIMEOUT_MS, signal: parent })
 }
 
 export type BeginFeishuRegistrationOptions = {
@@ -189,8 +190,15 @@ export type BeginFeishuRegistrationOptions = {
 export async function beginFeishuRegistration(
   options: BeginFeishuRegistrationOptions = {},
 ): Promise<FeishuRegistrationBegin> {
-  purgeExpiredSessions()
+  const sessionKey = options.sessionKey || crypto.randomUUID()
+  return sessions.start(sessionKey, signal => createRegistration(options, sessionKey, signal))
+}
 
+async function createRegistration(
+  options: BeginFeishuRegistrationOptions,
+  sessionKey: string,
+  signal: AbortSignal,
+): Promise<{ session: RegistrationSession; result: FeishuRegistrationBegin }> {
   const fetchImpl = options.fetchImpl ?? fetch
   const domain = options.domain === 'lark' ? 'lark' : 'feishu'
   const accountsDomain = domain === 'lark' ? LARK_ACCOUNTS_DOMAIN : FEISHU_ACCOUNTS_DOMAIN
@@ -204,6 +212,7 @@ export async function beginFeishuRegistration(
       request_user_info: 'open_id',
     },
     fetchImpl,
+    signal,
   )
   if (begun.error) {
     throw new Error(`Feishu registration failed: ${begun.error_description || begun.error}`)
@@ -230,64 +239,57 @@ export async function beginFeishuRegistration(
     ? Number(begun.interval)
     : 5
 
-  const sessionKey = options.sessionKey || crypto.randomUUID()
-  const startedAt = Date.now()
-  sessions.set(sessionKey, {
-    sessionKey,
-    deviceCode,
-    accountsDomain,
-    domain,
-    intervalSeconds,
-    domainSwitched: false,
-    startedAt,
-    expiresAt: startedAt + expiresInSeconds * 1000,
-  })
-
   return {
-    sessionKey,
-    verificationUri: verificationUrl.toString(),
-    expiresInSeconds,
-    intervalSeconds,
-    message: '使用飞书扫描二维码，确认后会自动创建机器人。',
+    session: {
+      deviceCode,
+      accountsDomain,
+      domain,
+      intervalSeconds,
+      domainSwitched: false,
+      expiresAt: Date.now() + Math.min(SESSION_TTL_MS, expiresInSeconds * 1000),
+    },
+    result: {
+      sessionKey,
+      verificationUri: verificationUrl.toString(),
+      expiresInSeconds,
+      intervalSeconds,
+      message: '使用飞书扫描二维码，确认后会自动创建机器人。',
+    },
   }
 }
 
-export async function pollFeishuRegistration(options: {
+export function pollFeishuRegistration(options: {
   sessionKey: string
   fetchImpl?: typeof fetch
+  onSuccess?: (result: Extract<FeishuRegistrationPoll, { status: 'success' }>) => Promise<void>
 }): Promise<FeishuRegistrationPoll> {
-  purgeExpiredSessions()
-
-  const session = sessions.get(options.sessionKey)
-  if (!session) {
-    return {
-      status: 'not_started',
-      message: '当前没有进行中的飞书扫码，请重新生成二维码。',
-    }
-  }
-
-  const fetchImpl = options.fetchImpl ?? fetch
-  let data = await requestRegistration(
-    session.accountsDomain,
-    { action: 'poll', device_code: session.deviceCode },
-    fetchImpl,
+  return sessions.poll(
+    options.sessionKey,
+    (session, signal) => requestPoll(session, options.fetchImpl ?? fetch, signal),
+    result => result.status === 'success' ? options.onSuccess?.(result) : undefined,
   )
+}
+
+async function requestPoll(
+  session: RegistrationSession,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+): Promise<FeishuRegistrationPoll | undefined> {
+  const params = { action: 'poll', device_code: session.deviceCode }
+  let data = await requestRegistration(session.accountsDomain, params, fetchImpl, signal)
 
   // An international tenant finishes the flow on Lark's domain. The switch is
   // one-way and happens once, mirroring the official SDK.
   if (data.user_info?.tenant_brand === 'lark' && !session.domainSwitched) {
+    signal.throwIfAborted()
+    if (Date.now() >= session.expiresAt) return
     session.domainSwitched = true
     session.domain = 'lark'
     session.accountsDomain = LARK_ACCOUNTS_DOMAIN
-    data = await requestRegistration(
-      session.accountsDomain,
-      { action: 'poll', device_code: session.deviceCode },
-      fetchImpl,
-    )
+    data = await requestRegistration(session.accountsDomain, params, fetchImpl, signal)
   }
 
   if (data.client_id && data.client_secret) {
-    sessions.delete(options.sessionKey)
     return {
       status: 'success',
       appId: data.client_id,
@@ -301,27 +303,16 @@ export async function pollFeishuRegistration(options: {
     case undefined:
     case '':
     case 'authorization_pending':
-      return {
-        status: 'waiting',
-        intervalSeconds: session.intervalSeconds,
-        message: '等待飞书扫码确认...',
-      }
+      return
     case 'slow_down':
       // The server asks for a longer gap; honour it for the rest of this run.
       session.intervalSeconds += 5
-      return {
-        status: 'waiting',
-        intervalSeconds: session.intervalSeconds,
-        message: '等待飞书扫码确认...',
-      }
+      return
     case 'expired_token':
-      sessions.delete(options.sessionKey)
       return { status: 'expired', message: '二维码已过期，请重新生成。' }
     case 'access_denied':
-      sessions.delete(options.sessionKey)
       return { status: 'denied', message: '飞书授权被拒绝。' }
     default:
-      sessions.delete(options.sessionKey)
       // The description can echo server-side detail; keep it out of the API
       // surface and log nothing that could carry a credential.
       return { status: 'failed', message: '飞书扫码授权失败，请重试。' }
@@ -329,10 +320,12 @@ export async function pollFeishuRegistration(options: {
 }
 
 export function cancelFeishuRegistration(sessionKey: string): void {
-  sessions.delete(sessionKey)
+  sessions.cancel(sessionKey)
+}
+
+export function cancelAllFeishuRegistrations(): void {
+  sessions.cancelAll()
 }
 
 /** Test seam: the module-level session map must not leak across test cases. */
-export function resetFeishuRegistrationsForTest(): void {
-  sessions.clear()
-}
+export const resetFeishuRegistrationsForTest = cancelAllFeishuRegistrations

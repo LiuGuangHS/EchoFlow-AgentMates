@@ -5,12 +5,17 @@ import type { BrowserManualInput } from '../../../src/server/services/browserPag
 
 export type BrowserTab = Extract<ServerEvent, { type: 'browser_activity' }>['activities'][number]
 export type BrowserFrame = BrowserTab & { image?: string }
-type Action = 'takeover' | 'resume' | 'cancel'
+type Action = 'takeover' | 'rejoin' | 'resume' | 'cancel'
 type Client = Pick<ApiClient, 'events' | 'get' | 'post'>
+/** Keep one hold per open tab selection, outside published frames and replay. */
+export type BrowserHold = {
+  operator?: { client: Client; key: string; viewerId: string; revision: number }
+}
 export type BrowserView = {
   phase: 'loading' | 'live' | 'replay' | 'closed' | 'interrupted' | 'revoked' | 'unavailable' | 'stale'
   frames: BrowserFrame[]
   canControl: boolean
+  canRejoin?: boolean
   canCancel?: boolean
   canInput?: boolean
   inputIssue?: string
@@ -160,6 +165,11 @@ export const initialBrowserView = (): BrowserView => ({ phase: 'loading', frames
 /** One subscription and at most one control request, owned by this screen and connection. */
 export class BrowserViewer {
   private readonly controller = new AbortController()
+  private stream = new AbortController()
+  private deadline?: ReturnType<typeof setTimeout>
+  private retries = 0
+  private waitingForFrame = false
+  private allowed = false
   private view = initialBrowserView()
   private started = false
   private viewerId?: string
@@ -171,7 +181,12 @@ export class BrowserViewer {
     private readonly client: Client,
     private readonly target: BrowserTab,
     private readonly publish: (view: BrowserView) => void,
-  ) {}
+    private readonly hold: BrowserHold = {},
+  ) {
+    const operator = hold.operator
+    if (operator && (operator.client !== client || operator.key !== browserKey(target))) hold.operator = undefined
+    this.waitingForFrame = !!hold.operator
+  }
 
   private show(view: BrowserView) {
     if (this.controller.signal.aborted) return
@@ -180,6 +195,9 @@ export class BrowserViewer {
   }
 
   private finish(phase: BrowserView['phase']) {
+    if (phase === 'revoked' || phase === 'closed' || (phase === 'stale' && this.view.pending === 'takeover')) {
+      this.hold.operator = undefined
+    }
     this.show({ phase, canControl: false, frames: phase === 'closed' ? this.view.frames : [] })
     this.dispose()
   }
@@ -192,8 +210,13 @@ export class BrowserViewer {
     else this.finish('interrupted')
   }
 
+  private armDeadline() {
+    clearTimeout(this.deadline)
+    this.deadline = setTimeout(() => this.stream.abort(), 6000)
+  }
+
   private receive(value: unknown) {
-    if (this.controller.signal.aborted || !value || typeof value !== 'object') return false
+    if (this.stream.signal.aborted || !value || typeof value !== 'object') return false
     const data = value as Record<string, unknown>
     if (data.type === 'heartbeat') return true
     if (data.type === 'revoked') {
@@ -211,20 +234,35 @@ export class BrowserViewer {
           !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.viewerId)) throw invalid()
       this.viewerId = data.viewerId
     }
+    const operator = this.hold.operator
+    if (current.action === 'resume' || (history && operator &&
+        frames.some(row => row.state === 'active' && row.revision > operator.revision))) {
+      this.hold.operator = undefined
+    }
+    const fresh = !history && current.action === 'frame' && !!current.image
+    if (fresh) {
+      this.armDeadline()
+      this.retries = 0
+      this.waitingForFrame = false
+    }
+    if (current.action === 'gap' || current.action === 'changed') this.waitingForFrame = true
     // Legacy streams announce control only in history. New streams scope input to one live viewer.
-    const canControl = data.canControl === undefined && !this.viewerId ? this.view.canControl : data.canControl === true
-    const canInput = !!this.viewerId && !history && canControl && data.canInput === true &&
-      current.state === 'paused' && current.action === 'frame' && !!current.image && current.documentId !== undefined
-    if (canInput) this.frameReceivedAt = Date.now()
+    if (this.viewerId || data.canControl !== undefined) this.allowed = data.canControl === true
+    const canControl = this.allowed && !this.waitingForFrame
+    const manualFrame = !!this.viewerId && fresh && canControl && current.state === 'paused' && current.documentId !== undefined
+    const canInput = manualFrame && data.canInput === true && data.canRejoin !== true
+    const canRejoin = manualFrame && data.canRejoin === true && data.canInput !== true && !!operator &&
+      this.viewerId !== operator.viewerId && current.revision > operator.revision
+    if (canInput || canRejoin) this.frameReceivedAt = Date.now()
     const confirmed = this.awaitingRevision !== undefined && current.revision > this.awaitingRevision
     if (confirmed) {
       clearTimeout(this.controlTimeout)
       this.awaitingRevision = undefined
     }
     this.show({
-      phase: 'live', frames, canControl, canInput,
+      phase: 'live', frames, canControl, canInput, canRejoin,
       inputIssue: canControl && current.state === 'paused' ? this.view.inputIssue : undefined,
-      canCancel: data.canCancel === undefined ? this.view.canCancel : data.canCancel === true,
+      canCancel: canControl && (data.canCancel === undefined ? this.view.canCancel : data.canCancel === true),
       pending: confirmed ? undefined : this.view.pending,
     })
     if (current.state === 'closed') this.finish('closed')
@@ -242,23 +280,61 @@ export class BrowserViewer {
         if (!signal.aborted) this.show({ phase: 'replay', frames: appendFrames(this.target, [], data), canControl: false })
         return
       }
-      await this.client.events(path, signal, body => readEvents(body, signal, value => this.receive(value)))
-      if (!signal.aborted) this.finish('interrupted')
+      while (!signal.aborted) {
+        const stream = this.stream
+        this.armDeadline()
+        try {
+          await this.client.events(path, stream.signal, body => readEvents(body, stream.signal, value => this.receive(value)))
+        } catch (error) {
+          if (!stream.signal.aborted && error instanceof ApiError && error.status > 0 &&
+              error.status < 500 && error.status !== 429) throw error
+        } finally {
+          clearTimeout(this.deadline)
+          clearTimeout(this.controlTimeout)
+          stream.abort()
+        }
+        if (signal.aborted) return
+        if (this.retries >= 3) return this.finish('interrupted')
+        this.viewerId = undefined
+        this.awaitingRevision = undefined
+        this.waitingForFrame = true
+        this.allowed = false
+        this.show(initialBrowserView())
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer)
+            signal.removeEventListener('abort', finish)
+            resolve()
+          }
+          const timer = setTimeout(finish, 500 * 2 ** this.retries++)
+          if (signal.aborted) finish()
+          else signal.addEventListener('abort', finish)
+        })
+        if (!signal.aborted) this.stream = new AbortController()
+      }
     } catch (error) {
       if (!signal.aborted) this.failed(error)
     }
   }
 
   async control(action: Action, revision: number) {
-    const { signal } = this.controller
+    const { signal } = this.stream
     const current = this.view.frames.at(-1)
+    const paused = action === 'resume' || action === 'rejoin'
     if (signal.aborted || this.view.phase !== 'live' || this.view.pending || !this.view.canControl ||
-        !current || current.revision !== revision || current.state !== (action === 'resume' ? 'paused' : 'active') ||
+        !current || current.revision !== revision || current.state !== (paused ? 'paused' : 'active') ||
         (action === 'cancel' && !this.view.canCancel)) return
-    this.show({ ...this.view, pending: action })
+    const originalViewerId = this.hold.operator?.viewerId
+    if (action === 'rejoin' && (!this.view.canRejoin || !originalViewerId || Date.now() - this.frameReceivedAt >= 6000)) return
+    // A disconnect can lose the takeover acknowledgment. Only the server can confirm the original operator.
+    if (action === 'takeover' && this.viewerId) {
+      this.hold.operator = { client: this.client, key: browserKey(this.target), viewerId: this.viewerId, revision }
+    }
+    this.show({ ...this.view, pending: action, canRejoin: false, canCancel: action === 'cancel' ? false : this.view.canCancel })
     try {
       const ack = await this.client.post<{ ok: boolean }>(browserPath(this.target), {
         action, revision, ...(this.viewerId && { viewerId: this.viewerId }),
+        ...(action === 'rejoin' && { originalViewerId }),
       }, { signal })
       if (signal.aborted) return
       if (ack?.ok !== true) throw invalid()
@@ -274,10 +350,10 @@ export class BrowserViewer {
   }
 
   async input(frame: BrowserFrame, input: BrowserManualInput): Promise<boolean> {
-    const { signal } = this.controller
+    const { signal } = this.stream
     if (signal.aborted || !this.viewerId || this.view.phase !== 'live' || this.view.pending ||
         !this.view.canInput || this.view.frames.at(-1) !== frame) return false
-    if (Date.now() - this.frameReceivedAt > 6000) {
+    if (Date.now() - this.frameReceivedAt >= 6000) {
       this.show({ ...this.view, canInput: false, inputIssue: '画面已过期，请等待新画面。' })
       return false
     }
@@ -301,7 +377,9 @@ export class BrowserViewer {
   }
 
   dispose() {
+    clearTimeout(this.deadline)
     clearTimeout(this.controlTimeout)
+    this.stream.abort()
     this.controller.abort()
   }
 }

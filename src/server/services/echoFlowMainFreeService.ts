@@ -162,15 +162,42 @@ function isDisabledToken(status?: string): boolean {
   return /^(?:0|2|3|4|disabled|expired|revoked|inactive|exhausted)$/i.test(status?.trim() ?? '')
 }
 
+function inactiveStatus(): EchoFlowFreeTierSummary {
+  return { signedIn: false, ready: false, enabled: false, freeModels: [], chatFreeModels: [] }
+}
+
 export class EchoFlowMainFreeService {
   private readonly writes = new Map<string, Promise<void>>()
-  private inflightAttest?: { key: string; result: Promise<StoredAttest> }
-  private statusCache?: { summary: EchoFlowFreeTierSummary; fetchedAt: number; userId?: string }
-  private inflightStatus?: { generation: number; promise: Promise<EchoFlowFreeTierSummary> }
+  private inflightAttest?: { force: boolean; signal: AbortSignal; result: Promise<StoredAttest> }
+  private statusCache?: { summary: EchoFlowFreeTierSummary; fetchedAt: number }
+  private inflightStatus?: { signal: AbortSignal; promise: Promise<EchoFlowFreeTierSummary> }
   private deliveryCache?: { delivery: EchoFlowModelDelivery; at: number }
-  private generation = 0
+  private session?: { credential: AbortSignal; userId?: string; lifetime: AbortController }
 
   constructor(private readonly accounts: EchoFlowApiService = echoFlowAccountService) {}
+
+  private invalidate() {
+    this.session?.lifetime.abort()
+    this.inflightAttest = undefined
+    this.inflightStatus = undefined
+    this.statusCache = undefined
+    this.deliveryCache = undefined
+  }
+
+  private sessionFor(userId?: string) {
+    const { signal: credential } = this.accounts.accountVersion('main')
+    if (!this.session || credential !== this.session.credential ||
+        (!this.session.lifetime.signal.aborted && userId !== this.session.userId)) {
+      this.invalidate()
+      this.session = { credential, userId, lifetime: new AbortController() }
+    }
+    return this.session
+  }
+
+  private requestSignal(userId: string, signal?: AbortSignal) {
+    const { credential, lifetime } = this.sessionFor(userId)
+    return AbortSignal.any([credential, lifetime.signal, ...(signal ? [signal] : [])])
+  }
 
   private statePath(): string {
     return path.join(getEchoFlowInternalDir(getEchoFlowConfigDir()), 'echoflow-main-free.json')
@@ -202,15 +229,17 @@ export class EchoFlowMainFreeService {
     return result.data
   }
 
-  private async updateState(update: (state: StoredState) => StoredState): Promise<StoredState> {
+  private async updateState(update: (state: StoredState) => StoredState, signal: AbortSignal): Promise<StoredState> {
     const next = (this.writes.get('state') ?? Promise.resolve()).then(async () => {
       const current = await this.readState()
       const updated = update(current)
+      if (updated === current) return current
       const file = this.statePath()
       await fs.mkdir(path.dirname(file), { recursive: true })
       const tmp = `${file}.tmp.${randomBytes(4).toString('hex')}`
       try {
         await fs.writeFile(tmp, `${JSON.stringify({ ...updated, schemaVersion: 1 }, null, 2)}\n`, { mode: 0o600 })
+        signal.throwIfAborted()
         await fs.rename(tmp, file)
         await fs.chmod(file, 0o600).catch(() => {})
       } catch (error) {
@@ -276,17 +305,14 @@ export class EchoFlowMainFreeService {
     return (await this.fetchModelDelivery(skKey, signal)).freeModels
   }
 
-  private async issueAttest(force: boolean, signal?: AbortSignal): Promise<StoredAttest> {
-    const session = this.accounts.liveSessionCredential('main')
-    if (!session) throw new EchoFlowMainFreeError('session_required')
-
+  private async issueAttest(userId: string, force: boolean, signal: AbortSignal): Promise<StoredAttest> {
     const existing = await this.readState()
-    if (!force && existing.attest && existing.attest.userId === session.userId &&
+    signal.throwIfAborted()
+    if (!force && existing.attest && existing.attest.userId === userId &&
         existing.attest.expiresAt - Date.now() > RENEW_MARGIN_MS) {
       return existing.attest
     }
 
-    const generation = this.generation
     const deviceId = existing.deviceId
     let status: number
     let parsed: z.infer<typeof attestEnvelopeSchema>
@@ -296,7 +322,7 @@ export class EchoFlowMainFreeService {
         {
           method: 'POST',
           body: JSON.stringify({ device_id: deviceId, app_version: getAppVersion().slice(0, 32) }),
-          ...(signal ? { signal } : {}),
+          signal,
         },
       )
       status = result.status
@@ -326,24 +352,24 @@ export class EchoFlowMainFreeService {
     if (!expiresAt || expiresAt <= Date.now()) {
       throw new EchoFlowMainFreeError('attest_failed', status, 'attest credential is already expired')
     }
-    const record: StoredAttest = { userId: session.userId, key, expiresAt, savedAt: Date.now() }
-    if (generation === this.generation) {
-      await this.updateState(state => ({
-        ...state,
-        deviceId,
-        attest: record,
-      }))
-    }
+    const record: StoredAttest = { userId, key, expiresAt, savedAt: Date.now() }
+    signal.throwIfAborted()
+    await this.updateState(state => ({ ...state, deviceId, attest: record }), signal)
+    signal.throwIfAborted()
     return record
   }
 
   async ensureAttest(force = false, signal?: AbortSignal): Promise<StoredAttest> {
-    const coalesceKey = force ? `force:${Date.now()}` : 'reuse'
-    if (!force && this.inflightAttest?.key === coalesceKey) return this.inflightAttest.result
-    const result = this.issueAttest(force, signal).finally(() => {
+    const session = this.accounts.liveSessionCredential('main')
+    if (!session) throw new EchoFlowMainFreeError('session_required')
+    signal = this.requestSignal(session.userId, signal)
+    signal.throwIfAborted()
+    const inflight = this.inflightAttest
+    if (!force && inflight && !inflight.force && !inflight.signal.aborted) return inflight.result
+    const result = this.issueAttest(session.userId, force, signal).finally(() => {
       if (this.inflightAttest?.result === result) this.inflightAttest = undefined
     })
-    this.inflightAttest = { key: coalesceKey, result }
+    this.inflightAttest = { force, signal, result }
     return result
   }
 
@@ -454,8 +480,15 @@ export class EchoFlowMainFreeService {
     if (!source.freeModels.includes(modelId)) {
       throw new EchoFlowMainFreeError('model_not_free', 400, `model "${modelId}" is not in the free model list`)
     }
-    const sk = await this.selectSkKey(source.tokenId, source.accountId)
-    const delivery = await this.fetchModelDelivery(sk.key)
+    const { signal: credential, pending } = this.accounts.accountVersion('main')
+    const accountId = this.accounts.liveSessionCredential('main')?.userId ?? (await this.accounts.getAccount('main'))?.userId
+    if (pending || credential.aborted || !accountId || (source.accountId && source.accountId !== accountId)) {
+      throw new EchoFlowMainFreeError('session_required')
+    }
+    const signal = this.requestSignal(accountId)
+    const sk = await this.selectSkKey(source.tokenId, accountId, signal)
+    const delivery = await this.fetchModelDelivery(sk.key, signal)
+    if (signal.aborted) throw new EchoFlowMainFreeError('session_required')
     if (!delivery.freeModels.includes(modelId)) {
       throw new EchoFlowMainFreeError('model_not_free', 400, `model "${modelId}" is no longer in the free model list`)
     }
@@ -464,13 +497,13 @@ export class EchoFlowMainFreeService {
       attest = await this.ensureAttest(false)
     } catch (error) {
       const cached = await this.readState().then(state => state.attest).catch(() => undefined)
-      if (cached && cached.expiresAt > Date.now() && cached.userId === (source.accountId ?? cached.userId)) {
+      if (cached && cached.expiresAt > Date.now() && cached.userId === accountId) {
         attest = cached
       } else {
         throw error
       }
     }
-    if (source.accountId && attest.userId !== source.accountId) {
+    if (signal.aborted || attest.userId !== accountId) {
       throw new EchoFlowMainFreeError('session_required', undefined, 'signed-in account differs from the provider account')
     }
     return {
@@ -482,21 +515,24 @@ export class EchoFlowMainFreeService {
 
   async status(force = false, signal?: AbortSignal): Promise<EchoFlowFreeTierSummary> {
     const session = this.accounts.liveSessionCredential('main')
-    if (!force && this.statusCache && Date.now() - this.statusCache.fetchedAt < STATUS_TTL_MS &&
-        this.statusCache.userId === session?.userId) {
+    const { signal: credential, pending } = this.accounts.accountVersion('main')
+    if (pending) return inactiveStatus()
+    const userId = session?.userId ?? (await this.accounts.getAccount('main'))?.userId
+    if (!userId || credential.aborted) return inactiveStatus()
+    signal = this.requestSignal(userId, signal)
+    if (signal.aborted) return inactiveStatus()
+    if (!force && this.statusCache && Date.now() - this.statusCache.fetchedAt < STATUS_TTL_MS) {
       return this.statusCache.summary
     }
-    if (this.inflightStatus?.generation === this.generation) return this.inflightStatus.promise
-    const generation = this.generation
-    const promise = this.fetchStatus(generation, force, session?.userId, signal).finally(() => {
+    if (this.inflightStatus && !this.inflightStatus.signal.aborted) return this.inflightStatus.promise
+    const promise = this.fetchStatus(force, userId, Boolean(session), signal).finally(() => {
       if (this.inflightStatus?.promise === promise) this.inflightStatus = undefined
     })
-    this.inflightStatus = { generation, promise }
+    this.inflightStatus = { signal, promise }
     return promise
   }
 
-  private async fetchStatus(generation: number, force: boolean, sessionUserId: string | undefined, signal?: AbortSignal): Promise<EchoFlowFreeTierSummary> {
-    const session = sessionUserId ? this.accounts.liveSessionCredential('main') : null
+  private async fetchStatus(force: boolean, userId: string, signedIn: boolean, signal: AbortSignal): Promise<EchoFlowFreeTierSummary> {
     const stored = await this.readState().catch(() => undefined)
     const cached = stored?.attest
     let attest: StoredAttest | undefined
@@ -504,12 +540,14 @@ export class EchoFlowMainFreeService {
     try {
       attest = await this.ensureAttest(force, signal)
     } catch (error) {
-      attest = cached && cached.expiresAt > Date.now() ? cached : undefined
+      if (signal.aborted) return inactiveStatus()
+      attest = cached?.userId === userId && cached.expiresAt > Date.now() ? cached : undefined
       if (error instanceof EchoFlowMainFreeError) {
         if (error.code === 'free_not_enabled') {
-          const delivery = await this.fetchDeliverySafely(undefined, signal)
+          const delivery = await this.fetchDeliverySafely(userId, signal)
+          if (signal.aborted) return inactiveStatus()
           return {
-            signedIn: Boolean(session), ready: false, enabled: false,
+            signedIn, ready: false, enabled: false,
             freeModels: delivery.freeModels, chatFreeModels: chatCapableFreeModels(delivery),
             message: error.detail ?? error.code,
           }
@@ -520,22 +558,22 @@ export class EchoFlowMainFreeService {
       }
     }
 
-    if (generation !== this.generation) {
-      return { signedIn: Boolean(session), ready: false, enabled: false, freeModels: [], chatFreeModels: [] }
-    }
+    if (signal.aborted) return inactiveStatus()
 
-    const needDelivery = !attest || force || !this.deliveryCache || Date.now() - this.deliveryCache.at >= STATUS_TTL_MS
-    const delivery = needDelivery ? await this.fetchDeliverySafely(undefined, signal) : this.deliveryCache.delivery
+    const deliveryCache = this.deliveryCache
+    const needDelivery = !attest || force || !deliveryCache || Date.now() - deliveryCache.at >= STATUS_TTL_MS
+    const delivery = needDelivery ? await this.fetchDeliverySafely(userId, signal) : deliveryCache.delivery
+    if (signal.aborted) return inactiveStatus()
     if (needDelivery) this.deliveryCache = { delivery, at: Date.now() }
     const freeModels = delivery.freeModels
     const chatFreeModels = chatCapableFreeModels(delivery)
 
     if (!attest) {
       const summary: EchoFlowFreeTierSummary = {
-        signedIn: Boolean(session), ready: false, enabled: false, freeModels, chatFreeModels,
+        signedIn, ready: false, enabled: false, freeModels, chatFreeModels,
         ...(message ? { message } : {}),
       }
-      this.statusCache = { summary, fetchedAt: Date.now(), ...(session ? { userId: session.userId } : {}) }
+      this.statusCache = { summary, fetchedAt: Date.now() }
       return summary
     }
 
@@ -543,11 +581,12 @@ export class EchoFlowMainFreeService {
       const { status, body } = await this.bearerJson<unknown>(
         '/desktop/v1/free-tier/status', attest.key, {}, 8_000, signal, 'attest_failed',
       )
+      if (signal.aborted) return inactiveStatus()
       const envelope = freeTierEnvelopeSchema.safeParse(body)
       if (status >= 200 && status < 300 && envelope.success && envelope.data.success === true && envelope.data.data) {
         const data = envelope.data.data
         const summary: EchoFlowFreeTierSummary = {
-          signedIn: Boolean(session), ready: data.enabled === true, enabled: data.enabled === true,
+          signedIn, ready: data.enabled === true, enabled: data.enabled === true,
           expiresAt: attest.expiresAt,
           freeModels: freeModels.length ? freeModels : uniqueNames(data.free_models),
           chatFreeModels: freeModels.length ? chatFreeModels : uniqueNames(data.free_models),
@@ -557,20 +596,23 @@ export class EchoFlowMainFreeService {
           ...(data.remaining_today !== undefined ? { remainingToday: Math.max(0, data.remaining_today) } : {}),
           ...(data.daily_reset_at !== undefined ? { resetAt: data.daily_reset_at * 1000 } : {}),
         }
-        this.statusCache = { summary, fetchedAt: Date.now(), ...(session ? { userId: session.userId } : {}) }
+        this.statusCache = { summary, fetchedAt: Date.now() }
         return summary
       }
-      const reason = envelope.data?.message ?? envelope.message
+      const reason = envelope.success ? envelope.data.message : undefined
       if (status === 401) {
+        const rejected = attest
         await this.updateState(state => {
+          if (state.attest?.userId !== userId || state.attest.key !== rejected.key || state.attest.savedAt !== rejected.savedAt) return state
           const { attest: _removed, ...rest } = state
           return rest
-        }).catch(() => {})
+        }, signal).catch(() => {})
+        if (signal.aborted) return inactiveStatus()
         attest = undefined
       }
       const last = this.statusCache?.summary
       return {
-        signedIn: Boolean(session), ready: false, enabled: false,
+        signedIn, ready: false, enabled: false,
         ...(attest ? { expiresAt: attest.expiresAt } : {}),
         freeModels: last?.freeModels.length ? last.freeModels : freeModels,
         chatFreeModels: last?.chatFreeModels.length ? last.chatFreeModels : chatFreeModels,
@@ -580,9 +622,10 @@ export class EchoFlowMainFreeService {
         message: reason ?? `status_${status}`,
       }
     } catch (error) {
+      if (signal.aborted) return inactiveStatus()
       const last = this.statusCache?.summary
       return {
-        signedIn: Boolean(session), ready: false, enabled: false,
+        signedIn, ready: false, enabled: false,
         expiresAt: last?.expiresAt ?? attest.expiresAt,
         freeModels: last?.freeModels.length ? last.freeModels : freeModels,
         chatFreeModels: last?.chatFreeModels.length ? last.chatFreeModels : chatFreeModels,
@@ -594,11 +637,13 @@ export class EchoFlowMainFreeService {
     }
   }
 
-  private async fetchDeliverySafely(_tokenId?: string, signal?: AbortSignal): Promise<EchoFlowModelDelivery> {
+  private async fetchDeliverySafely(userId: string, signal: AbortSignal): Promise<EchoFlowModelDelivery> {
     const candidates = await this.candidateTokens().catch(() => [])
     for (const candidate of candidates) {
       try {
-        const selected = await this.accounts.selectAccountToken('main', candidate.id)
+        if (signal.aborted) break
+        const selected = await this.accounts.selectAccountToken('main', candidate.id, userId)
+        if (signal.aborted) break
         const rawKey = usableKey(selected.key)
         if (!rawKey) continue
         return await this.fetchModelDelivery(rawKey.startsWith('sk-') ? rawKey : `sk-${rawKey}`, signal)
@@ -616,26 +661,21 @@ export class EchoFlowMainFreeService {
 
   /** Revoke this device's free-tier credential on the station and remove it locally. */
   async revoke(): Promise<void> {
-    this.generation += 1
-    this.inflightAttest = undefined
-    this.inflightStatus = undefined
-    this.statusCache = undefined
     const session = this.accounts.liveSessionCredential('main')
-    const state = await this.readState().catch(() => undefined)
-    if (session && state?.attest) {
-      try {
-        await this.accounts.requestWithSession(
-          `/api/desktop/attest?device_id=${encodeURIComponent(state.deviceId)}`,
-          { method: 'DELETE' },
-        )
-      } catch {
-        // Local cleanup still runs; the server-side credential expires on its own.
-      }
-    }
+    const { credential } = this.sessionFor(session?.userId)
+    this.invalidate()
+    let deviceId: string | undefined
     await this.updateState(current => {
-      const { attest: _removed, ...rest } = current
+      const { attest, ...rest } = current
+      if (attest && attest.userId === session?.userId) deviceId = current.deviceId
       return rest
-    }).catch(() => {})
+    }, credential).catch(() => {})
+    if (deviceId && !credential.aborted) {
+      await this.accounts.requestWithSession(
+        `/api/desktop/attest?device_id=${encodeURIComponent(deviceId)}`,
+        { method: 'DELETE', clearOnInvalid: false },
+      ).catch(() => {})
+    }
   }
 }
 

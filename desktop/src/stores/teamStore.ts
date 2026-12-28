@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { teamsApi } from '../api/teams'
 import { ApiError } from '../api/client'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import type { TeamTaskAnchor } from '../api/teams'
 import type { SessionHistoryPage } from '../api/sessions'
 import type {
@@ -23,8 +24,10 @@ import {
   useChatStore,
   extractVisibleTeammateMessages,
   mapHistoryMessagesToUiMessages,
+  memberDeliveryRefusal,
   mergeReconstructedRunActivity,
   reconstructRunActivityFromTranscript,
+  settleAgentRunSession,
 } from './chatStore'
 import { useTabStore } from './tabStore'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
@@ -46,11 +49,9 @@ let memberPollTimer: ReturnType<typeof setInterval> | null = null
 let polledMemberSessionId: string | null = null
 const memberTranscriptCursors = new Map<string, {
   teamName: string
-  agentId: string
   incarnationId?: string
-  signature: string
-  cursor: string
-  afterOrdinal: number
+  incarnationKey: string
+  tail: { signature: string; cursor: string; afterOrdinal: number }
 }>()
 const memberTranscriptEntries = new Map<string, MessageEntry[]>()
 const memberTranscriptNotifications = new Map<string, AgentTaskNotification[]>()
@@ -63,8 +64,15 @@ const memberRefreshRequests = new Map<string, {
   promise: Promise<void>
 }>()
 const initialMemberSessionLoads = new Map<string, Promise<void>>()
-const workbenchRefreshGenerations = new Map<string, number>()
+const workbenchRefreshes = new Map<string, { sessionId?: string; order: number }>()
+// A name-only request first learns its lead when the response arrives.
+let workbenchReadOrder = 0
+const publishedWorkbenchReads = new Map<string, number>()
+const pendingWorkbenchLoads = new Map<string, number>()
 type AwaitingMemberReply = {
+  optimisticId?: string
+  delivery?: 'sending' | 'accepted' | 'uncertain' | 'refused'
+  deferredPromptKeys?: Set<string>
   content: string
   sentAt: number
   baselineMessageKeys: Set<string>
@@ -75,10 +83,11 @@ type AwaitingMemberReply = {
    * ends the wait.
    */
   failureAtSend?: string | null
+  waitingForResume?: boolean
 }
 const awaitingMemberReplies = new Map<string, AwaitingMemberReply[]>()
 const teamLifecycleGenerations = new Map<string, number>()
-const teamDiscoveryGenerations = new Map<string, number>()
+const teamDiscoveries = new Map<string, { explicit?: number; background?: number }>()
 const teamDiscoveryCompletedAt = new Map<string, number>()
 const absentWorkbenchCheckedAt = new Map<string, number>()
 const deletedTeamNames = new Set<string>()
@@ -89,17 +98,23 @@ const deletedTeamLifecycles = new Map<string, {
   createdAt?: number
   deletedAt: number
 }>()
-const teamRetryTimers = new Map<string, Array<ReturnType<typeof setTimeout>>>()
+const teamCreations = new Map<string, {
+  leadSessionId: string
+  identity?: TeamLifecycleIdentity
+  timers: Array<ReturnType<typeof setTimeout>>
+}>()
 let teamStoreGeneration = 0
 
 function clearTeamRetryTimers(teamName?: string) {
-  const entries = teamName
-    ? [[teamName, teamRetryTimers.get(teamName) ?? []] as const]
-    : Array.from(teamRetryTimers.entries())
-  for (const [name, timers] of entries) {
-    timers.forEach(clearTimeout)
-    teamRetryTimers.delete(name)
+  for (const name of teamName ? [teamName] : teamCreations.keys()) {
+    teamCreations.get(name)?.timers.forEach(clearTimeout)
+    teamCreations.delete(name)
   }
+}
+
+function pendingTeamCreation(state: TeamStore, teamName: string) {
+  const creation = teamCreations.get(teamName)
+  if (creation && !state.workbenchesBySession[creation.leadSessionId]?.snapshots.length) return creation
 }
 
 function createMemberSessionState() {
@@ -179,7 +194,7 @@ function toTeamMember(raw: Record<string, unknown>): TeamMember {
     color: raw.color as AgentColor | undefined,
     sessionId: raw.sessionId as string | undefined,
     model: typeof raw.model === 'string' ? raw.model : undefined,
-    providerId: raw.providerId === null || typeof raw.providerId === 'string' ? raw.providerId : undefined,
+    providerId: raw.providerId === null ? null : typeof raw.providerId === 'string' ? raw.providerId : undefined,
     providerName: typeof raw.providerName === 'string' ? raw.providerName : undefined,
     effortLevel: typeof raw.effortLevel === 'string' ? raw.effortLevel : undefined,
   }
@@ -203,6 +218,11 @@ export function teamIdentityKey(team: TeamDetail): string | undefined {
   return `legacy:${team.name}:${team.leadSessionId}:${team.createdAt}`
 }
 
+function sameWorkbenchRun(left: TeamDetail, right: TeamDetail): boolean {
+  return left.name === right.name && left.leadSessionId === right.leadSessionId &&
+    teamIdentityKey(left) === teamIdentityKey(right)
+}
+
 function memberSessionIdForTeam(team: TeamDetail, member: TeamMember): string {
   return memberSessionId(member.agentId, teamIdentityKey(team))
 }
@@ -217,7 +237,9 @@ function memberColorsForTeam(team: TeamDetail): Map<string, AgentColor> {
 
 function memberIncarnationKey(team: TeamDetail, member: TeamMember): string {
   return [
-    teamIdentityKey(team) ?? team.name,
+    team.name,
+    team.leadSessionId ?? '',
+    teamIdentityKey(team) ?? '',
     member.agentId,
     member.sessionId ?? '',
   ].join('\u0000')
@@ -320,22 +342,27 @@ function teamMatchesLifecycle(
   return true
 }
 
-/**
- * Applies a member's new runtime to `team` only when it is the same incarnation
- * as `target`, so the patch never lands on a later team that reuses the name.
- */
+// Legacy responses can omit the identity carried by the event. Reject
+// conflicting IDs or creation times when both sides provide them.
+function matchesTeamRead(team: TeamDetail, name: string, identity?: TeamLifecycleIdentity) {
+  if (team.name !== name) return false
+  if (identity?.incarnationId && team.incarnationId) return team.incarnationId === identity.incarnationId
+  const createdAt = teamTimestamp(team.createdAt, Number.NaN)
+  return identity?.createdAt === undefined || !Number.isFinite(createdAt) || createdAt === identity.createdAt
+}
+
+// The active roster, opened member tabs and latest workbench can update independently.
 function withMemberRuntime(
   team: TeamDetail,
-  target: TeamDetail,
-  agentId: string,
+  executionKey: string,
   runtime: Pick<TeamMember, 'model' | 'providerId' | 'providerName' | 'effortLevel'>,
 ): TeamDetail {
-  if (team.name !== target.name || teamIdentityKey(team) !== teamIdentityKey(target)) return team
-  if (!team.members.some((member) => member.agentId === agentId)) return team
+  const target = team.members.find(member => memberIncarnationKey(team, member) === executionKey)
+  if (!target) return team
   return {
     ...team,
     members: team.members.map((member) => (
-      member.agentId === agentId ? { ...member, ...runtime } : member
+      member === target ? { ...member, ...runtime } : member
     )),
   }
 }
@@ -412,6 +439,109 @@ function appendWorkbenchSnapshot(
   }
 }
 
+// A version is a content hash and can recur after an intervening change (X, Y, X).
+// Reposition the selection before publishing a shifted window or a reloaded archive.
+function alignHistory(
+  previous: TeamWorkbenchTimeline | undefined,
+  next: TeamWorkbenchTimeline,
+  index: number | null | undefined,
+): number | null {
+  if (index == null || !previous) return null
+  const selected = previous.snapshots[index]
+  if (!selected) return null
+  const matches = next.snapshots.flatMap((frame, position) => frame.version === selected.version ? [position] : [])
+  const exact = matches.filter(position => next.snapshots[position]!.generatedAt === selected.generatedAt)
+  // A named read and the archive can capture the same sequence at different
+  // times. Without a time anchor, require a unique version in both windows
+  // and a matching neighbor so a later occurrence cannot stand in for an eviction.
+  const unique = matches.length === 1 &&
+    previous.snapshots.filter(frame => frame.version === selected.version).length === 1
+  const anchored = matches.filter(candidate =>
+    [-1, 1].some(offset => {
+      const neighbor = previous.snapshots[index + offset]
+      const other = next.snapshots[candidate + offset]
+      return neighbor && neighbor.version === other?.version && (unique || neighbor.generatedAt === other.generatedAt)
+    }),
+  )
+  const position = exact.length === 1 ? exact[0] : anchored.length === 1 ? anchored[0] : undefined
+  if (position === undefined || previous.historyEvicted) next.historyEvicted = true
+  return position ?? 0
+}
+
+function updateTimeline(state: TeamStore, sessionId: string, next: TeamWorkbenchTimeline, reset = false) {
+  const index = reset ? null : alignHistory(
+    state.workbenchesBySession[sessionId], next, state.workbenchHistoryIndexBySession[sessionId],
+  )
+  return {
+    workbenchesBySession: { ...state.workbenchesBySession, [sessionId]: next },
+    workbenchHistoryIndexBySession: { ...state.workbenchHistoryIndexBySession, [sessionId]: index },
+  }
+}
+
+function advanceTeamLifecycle(teamName: string): void {
+  teamLifecycleGenerations.set(teamName, (teamLifecycleGenerations.get(teamName) ?? 0) + 1)
+}
+
+function invalidateNamedReads(teamName: string): void {
+  advanceTeamLifecycle(teamName)
+  clearTeamRetryTimers(teamName)
+}
+
+/* A name can occur in several archived tabs. A pending read belongs only to
+ * the live lead that requested it, including on the error path. */
+function liveWorkbenchSession(state: TeamStore, teamName: string, identity?: TeamLifecycleIdentity) {
+  const matches = Object.entries(state.workbenchesBySession).filter(([sessionId, timeline]) => {
+    const latest = timeline?.snapshots.at(-1)
+    return latest && !latest.deletedAt && (!timeline?.source || timeline.source === 'live') &&
+      teamMatchesLifecycle(latest.team, teamName, sessionId, identity)
+  })
+  return matches.length === 1 ? matches[0]![0] : undefined
+}
+
+function supersededWorkbenchRead(state: TeamStore, sessionId: string, team: TeamDetail, order: number) {
+  if ((publishedWorkbenchReads.get(sessionId) ?? 0) > order) return true
+  const current = state.workbenchesBySession[sessionId]?.snapshots.at(-1)?.team
+  if (!current) return false
+  if ((teamDiscoveries.get(sessionId)?.explicit ?? 0) > order) return true
+  if (sameWorkbenchRun(current, team)) return false
+  return teamTimestamp(team.createdAt, Number.NaN) < teamTimestamp(current.createdAt, Number.NaN)
+}
+
+function publishWorkbenchRead(sessionId: string, order: number, timeline: TeamWorkbenchTimeline) {
+  publishedWorkbenchReads.set(sessionId, order)
+  const pending = pendingWorkbenchLoads.get(sessionId)
+  if (pending === undefined) return
+  const current = useTeamStore.getState().workbenchesBySession[sessionId]
+  const previous = current?.snapshots.at(-1)
+  const sameRunRetry = pending === teamDiscoveries.get(sessionId)?.explicit &&
+    previous && sameWorkbenchRun(previous.team, timeline.snapshots.at(-1)!.team)
+  if (pending > order || (pending !== order && sameRunRetry)) {
+    timeline.loading = true
+    timeline.error = current?.error ?? null
+  } else {
+    pendingWorkbenchLoads.delete(sessionId)
+  }
+}
+
+// Only publishing a valid timeline clears a previous failure. Rejected reads just stop loading.
+function finishWorkbenchRead(state: TeamStore, sessionId: string | undefined, order: number, error: string | null = null) {
+  if (!sessionId || pendingWorkbenchLoads.get(sessionId) !== order) return state
+  pendingWorkbenchLoads.delete(sessionId)
+  const timeline = state.workbenchesBySession[sessionId]
+  if (!timeline?.loading) return state
+  return {
+    workbenchesBySession: {
+      ...state.workbenchesBySession,
+      [sessionId]: { ...timeline, loading: false, error: error ?? timeline.error },
+    },
+  }
+}
+
+function memberKeyForSession(team: TeamDetail | undefined, sessionId: string) {
+  const member = team?.members.find(candidate => memberSessionIdForTeam(team, candidate) === sessionId)
+  return team && member ? memberIncarnationKey(team, member) : undefined
+}
+
 function teamForMemberSession(
   state: Pick<TeamStore, 'activeTeam' | 'memberTeamBySession' | 'workbenchesBySession'>,
   sessionId: string,
@@ -421,14 +551,12 @@ function teamForMemberSession(
   const tabTeam = leadSessionId
     ? state.workbenchesBySession[leadSessionId]?.snapshots.at(-1)?.team
     : undefined
-  if (tabTeam?.members.some((member) => memberSessionIdForTeam(tabTeam, member) === sessionId)) {
-    return tabTeam
-  }
-
   const openedTeam = state.memberTeamBySession[sessionId]
-  if (openedTeam?.members.some((member) => memberSessionIdForTeam(openedTeam, member) === sessionId)) {
-    return openedTeam
-  }
+  const openedKey = memberKeyForSession(openedTeam, sessionId)
+  const tabKey = memberKeyForSession(tabTeam, sessionId)
+  // Use fresh status/model data only while the roster describes the selected execution.
+  if (openedTeam && openedKey && openedKey !== tabKey) return openedTeam
+  if (tabTeam && tabKey) return tabTeam
 
   for (const timeline of Object.values(state.workbenchesBySession)) {
     const team = timeline?.snapshots.at(-1)?.team
@@ -442,6 +570,69 @@ function teamForMemberSession(
   ))
     ? state.activeTeam
     : null
+}
+
+function memberExecutionChanged(state: TeamStore, sessionId: string): boolean {
+  const opened = state.memberTeamBySession[sessionId]
+  if (!opened) return false
+  const roster = latestWorkbenchSnapshotForTeam(state.workbenchesBySession, opened)?.team ?? state.activeTeam
+  if (!roster || !sameWorkbenchRun(roster, opened)) return false
+  const key = memberKeyForSession(roster, sessionId)
+  return Boolean(key && key !== memberKeyForSession(opened, sessionId))
+}
+
+// A tab ID spans all CLI executions of a member in one team run. Only an
+// explicit open may move the selection to the execution in the live roster.
+function currentMemberExecution(state: TeamStore, sessionId: string) {
+  const openedSnapshot = state.memberSnapshotBySession[sessionId]
+  const openedTeam = state.memberTeamBySession[sessionId] ?? openedSnapshot?.team ??
+    teamForMemberSession(state, sessionId)
+  if (!openedTeam || teamIsDeleted(openedTeam) || openedSnapshot?.deletedAt) return null
+  const [openedMember, duplicate] = openedTeam.members.filter(member => (
+    memberSessionIdForTeam(openedTeam, member) === sessionId
+  ))
+  if (!openedMember || duplicate) return null
+
+  const snapshot = openedTeam.leadSessionId
+    ? state.workbenchesBySession[openedTeam.leadSessionId]?.snapshots.at(-1)
+    : latestWorkbenchSnapshotForTeam(state.workbenchesBySession, openedTeam)
+  const activeTeam = state.activeTeam?.name === openedTeam.name ? state.activeTeam : undefined
+  const team = snapshot?.team ?? activeTeam ?? openedTeam
+  if (!sameWorkbenchRun(team, openedTeam) || workbenchStopped(snapshot ?? openedSnapshot)) return null
+  const [member, other] = team.members.filter(candidate => candidate.agentId === openedMember.agentId)
+  if (!member || other || member.status === 'completed') return null
+  const key = memberIncarnationKey(team, member)
+  return { team, member, snapshot, key, changed: key !== memberIncarnationKey(openedTeam, openedMember) }
+}
+
+function memberWriteTarget(state: TeamStore, sessionId: string) {
+  const execution = currentMemberExecution(state, sessionId)
+  if (!execution || execution.changed) throw new Error('Team member session is no longer available')
+  return execution
+}
+
+function selectMemberExecution(
+  state: TeamStore,
+  sessionId: string,
+  team: TeamDetail,
+  snapshot?: TeamWorkbenchSnapshot,
+) {
+  const previousKey = memberKeyForSession(state.memberTeamBySession[sessionId], sessionId)
+  const selection = {
+    memberTeamBySession: { ...state.memberTeamBySession, [sessionId]: team },
+    memberSnapshotBySession: { ...state.memberSnapshotBySession, [sessionId]: snapshot },
+  }
+  if (!previousKey || previousKey === memberKeyForSession(team, sessionId)) return selection
+
+  const session = useChatStore.getState().sessions[sessionId]
+  if (session?.agentStreamRevision) settleAgentRunSession(sessionId, session.agentStreamRevision)
+  clearMemberSessionState([sessionId])
+  if (session?.composerDraft) useChatStore.getState().setComposerDraft(sessionId, session.composerDraft)
+  const memberOwnerAgentIdsBySession = { ...state.memberOwnerAgentIdsBySession }
+  const memberTaskAnchorsBySession = { ...state.memberTaskAnchorsBySession }
+  delete memberOwnerAgentIdsBySession[sessionId]
+  delete memberTaskAnchorsBySession[sessionId]
+  return { ...selection, memberOwnerAgentIdsBySession, memberTaskAnchorsBySession }
 }
 
 /** A member transcript stays worth polling while its shared run desktop is active. */
@@ -504,23 +695,68 @@ function echoMatchesSend(echo: MemberUserEcho, content: string, sentAt: number):
 function pendingMessagesWithoutTranscriptEcho(
   pendingMessages: Array<Extract<UIMessage, { type: 'user_text' }> & { pending: true }>,
   transcriptMessages: UIMessage[],
+  replies: AwaitingMemberReply[],
+  prepend: boolean,
 ): UIMessage[] {
-  const availableEchoes = transcriptMessages
-    .filter(message => !isPendingMemberMessage(message))
-    .flatMap(memberUserEchoes)
-  return pendingMessages.filter((pendingMessage) => {
+  const availableEchoes: MemberUserEcho[] = []
+  for (const message of transcriptMessages) {
+    if (message.type !== 'user_text' || message.pending) continue
+    if (prepend) {
+      // History predates these sends. Keep it out of later tail settlements,
+      // but still reconcile echoes already reserved by an earlier poll.
+      const key = memberMessageKey(message)
+      for (const reply of replies) reply.baselineMessageKeys.add(key)
+    } else {
+      availableEchoes.push(...memberUserEchoes(message))
+    }
+  }
+  if (!pendingMessages.length) return pendingMessages
+  const deferred: AwaitingMemberReply[] = []
+  // Give confirmed deliveries first choice of compatible echoes. A timeout
+  // can still claim an older echo that predates the confirmed repeat.
+  const remaining = new Set(pendingMessages)
+  const byId = new Map(replies.map(reply => [reply.optimisticId, reply]))
+  const confirmed = pendingMessages.filter(message => byId.get(message.id)?.delivery === 'accepted')
+  const others = pendingMessages.filter(message => byId.get(message.id)?.delivery !== 'accepted')
+  for (const pending of [...confirmed, ...others]) {
+    const reply = byId.get(pending.id)
+    // A poll can finish between the POST rejection and the composer's catch.
+    if (reply?.delivery === 'refused') continue
+    if (reply && unconfirmedRepeat(reply, replies)) {
+      deferred.push(reply)
+      continue
+    }
+    const earlier = reply?.deferredPromptKeys?.values().next().value
+    if (earlier) {
+      for (const candidate of replies) candidate.deferredPromptKeys?.delete(earlier)
+      remaining.delete(pending)
+      continue
+    }
     const matchIndex = availableEchoes.findIndex(echo => (
-      echoMatchesSend(echo, pendingMessage.content, pendingMessage.timestamp)
+      echoMatchesSend(echo, pending.content, pending.timestamp)
     ))
-    if (matchIndex < 0) return true
+    if (matchIndex < 0) continue
     availableEchoes.splice(matchIndex, 1)
-    return false
-  })
+    remaining.delete(pending)
+  }
+
+  // A poll can see several echoes before either POST finishes. Keep only
+  // unspent occurrences eligible for these sends, never for a later repeat.
+  for (const reply of deferred) {
+    for (const echo of availableEchoes) {
+      if (!echoMatchesSend(echo, reply.content, reply.sentAt)) continue
+      reply.deferredPromptKeys ??= new Set()
+      reply.deferredPromptKeys.add(echo.key)
+    }
+  }
+  return [...remaining]
 }
 
 export function mergeMemberTranscriptMessages(
   existingMessages: UIMessage[],
   transcriptMessages: UIMessage[],
+  replies: AwaitingMemberReply[] = [],
+  prepend = false,
 ): UIMessage[] {
   const existingDurableIds = new Set(
     existingMessages.filter(message => !isPendingMemberMessage(message)).map(message => message.id),
@@ -536,6 +772,8 @@ export function mergeMemberTranscriptMessages(
     // Replaying a full transcript must not spend an already seen echo again
     // on a later identical send (or on the second of two queued sends).
     durableMessages.filter(message => !existingDurableIds.has(message.id)),
+    replies,
+    prepend,
   )
 
   return pendingMessages.length > 0
@@ -546,6 +784,8 @@ export function mergeMemberTranscriptMessages(
 export function mergeMemberTranscriptDelta(
   existingMessages: UIMessage[],
   deltaMessages: UIMessage[],
+  replies: AwaitingMemberReply[] = [],
+  prepend = false,
 ): UIMessage[] {
   const durableMessages = existingMessages.filter(message => !isPendingMemberMessage(message))
   const existingIds = new Set(durableMessages.map(message => message.id))
@@ -557,6 +797,8 @@ export function mergeMemberTranscriptDelta(
   const pendingMessages = pendingMessagesWithoutTranscriptEcho(
     existingMessages.filter(isPendingMemberMessage),
     appended,
+    replies,
+    prepend,
   )
   return [...durableMessages, ...appended, ...pendingMessages]
 }
@@ -635,7 +877,7 @@ function isMemberTurnMessage(message: UIMessage): boolean {
     message.type === 'tool_use' ||
     message.type === 'tool_result' ||
     message.type === 'permission_request' ||
-    message.type === 'error'
+    (message.type === 'error' && message.code !== 'TEAM_MEMBER_MESSAGE_FAILED')
 }
 
 export function memberReplySettlement(
@@ -676,6 +918,14 @@ export function memberReplySettlement(
     settled: lastMessage?.type === 'assistant_text' || lastMessage?.type === 'error',
     promptKey,
   }
+}
+
+// A mailbox echo has no client id. When sends overlap, let an accepted send
+// claim it before a request that could still be refused.
+function unconfirmedRepeat(reply: AwaitingMemberReply, replies: AwaitingMemberReply[]) {
+  if (reply.delivery === 'accepted') return false
+  return replies.some(other => other !== reply && other.content === reply.content &&
+    other.delivery !== 'refused' && (reply.delivery === 'sending' || other.delivery === 'sending'))
 }
 
 function removeAwaitingMemberReply(sessionId: string, reply: AwaitingMemberReply) {
@@ -872,8 +1122,10 @@ function mergeDurableMemberTranscriptWithLive(
       ? durable
       : mergeDurableMemberMessage(durable, liveMessages[liveIndex]!)
   })
+  // Pending rows already survived or were consumed in the transcript merge.
+  // A batched mailbox prompt need not resemble its individual live sends.
   for (const [liveIndex, live] of liveMessages.entries()) {
-    if (!claimedLive.has(liveIndex)) merged.push(live)
+    if (!claimedLive.has(liveIndex) && !isPendingMemberMessage(live)) merged.push(live)
   }
   return merged
 }
@@ -897,6 +1149,59 @@ function removePersistedMemberStreamingText(
   return streamingText
 }
 
+export function reconcileMemberReplies(
+  sessionId: string,
+  member: TeamMember,
+  messages: UIMessage[],
+  snapshot?: TeamWorkbenchSnapshot,
+) {
+  let isActive = memberIsWorking(member, snapshot)
+  let interrupted = false
+  const isTerminal = member.status === 'completed' || workbenchStopped(snapshot)
+  const failure = member.status === 'error' ? member.lastError ?? null : undefined
+  const awaitingReplies = awaitingMemberReplies.get(sessionId) ?? []
+  const unsettledReplies: AwaitingMemberReply[] = []
+  if (!isTerminal && awaitingReplies.length > 0) {
+    const pendingIds = new Set(messages.filter(isPendingMemberMessage).map(message => message.id))
+    awaitingReplies.forEach(reply => {
+      const pending = reply.optimisticId && pendingIds.has(reply.optimisticId)
+      if (reply.delivery === 'uncertain' || reply.delivery === 'refused') {
+        // A refused row must stay identifiable until the composer removes it.
+        if (pending) unsettledReplies.push(reply)
+        return
+      }
+      if (member.activity !== 'stopped') reply.waitingForResume = false
+      // A roster update can arrive before the transcript has assigned the echo.
+      const settlement = pending || unconfirmedRepeat(reply, awaitingReplies)
+        ? { settled: false }
+        : memberReplySettlement(messages, reply)
+      if (settlement.promptKey) {
+        for (const other of awaitingReplies) {
+          if (other !== reply) other.baselineMessageKeys.add(settlement.promptKey)
+        }
+      }
+      // A roster failure can end the previous turn while the mailbox POSTs
+      // are still outstanding. Keep their identities and reserved echoes.
+      const failedSince = failure !== undefined && failure !== reply.failureAtSend
+      const stopped = member.activity === 'stopped' && !reply.waitingForResume && settlement.promptKey !== undefined
+      if (stopped) interrupted = true
+      // A command runs in the member's own CLI and often answers with no reply
+      // at all (/compact records only its summary). Once the transcript shows
+      // it ran, the member's own activity says whether it is still busy.
+      const commandRan = settlement.promptKey !== undefined && isMemberCommandSend(reply.content)
+      const waiting = !settlement.settled && !commandRan && !failedSince && !stopped
+      if (pending || waiting) unsettledReplies.push(reply)
+      if (waiting) isActive = true
+    })
+  }
+  if (unsettledReplies.length === 0) {
+    awaitingMemberReplies.delete(sessionId)
+  } else if (unsettledReplies.length !== awaitingReplies.length) {
+    awaitingMemberReplies.set(sessionId, unsettledReplies)
+  }
+  return { isActive, isTerminal, interrupted: interrupted && !isActive }
+}
+
 function syncMemberSessionMessages(
   sessionId: string,
   member: TeamMember,
@@ -908,40 +1213,15 @@ function syncMemberSessionMessages(
   requestedStreamRevision?: number,
   history?: { page: SessionHistoryPage['page'] },
 ) {
-  const isTerminal = member.status === 'completed' || workbenchStopped(snapshot)
-  const failure = member.status === 'error' ? member.lastError ?? null : undefined
-  const awaitingReplies = awaitingMemberReplies.get(sessionId) ?? []
-  const unsettledReplies: AwaitingMemberReply[] = []
-  if (!isTerminal) {
-    awaitingReplies.forEach((reply, index) => {
-      const settlement = memberReplySettlement(messages, reply)
-      if (settlement.promptKey) {
-        for (let laterIndex = index + 1; laterIndex < awaitingReplies.length; laterIndex += 1) {
-          awaitingReplies[laterIndex]!.baselineMessageKeys.add(settlement.promptKey)
-        }
-      }
-      // A failure recorded after the message went out ends the wait: the turn
-      // that would have answered it is over.
-      const failedSince = failure !== undefined && failure !== reply.failureAtSend
-      // A command runs in the member's own CLI and often answers with no reply
-      // at all (/compact records only its summary). Once the transcript shows
-      // it ran, the member's own activity says whether it is still busy.
-      const commandRan = settlement.promptKey !== undefined && isMemberCommandSend(reply.content)
-      if (!settlement.settled && !commandRan && !failedSince) unsettledReplies.push(reply)
-    })
-  }
-  if (unsettledReplies.length === 0) {
-    awaitingMemberReplies.delete(sessionId)
-  } else if (unsettledReplies.length !== awaitingReplies.length) {
-    awaitingMemberReplies.set(sessionId, unsettledReplies)
-  }
-  const isActive = memberIsWorking(member, snapshot) || unsettledReplies.length > 0
+  const { isActive, isTerminal, interrupted } = reconcileMemberReplies(sessionId, member, messages, snapshot)
   useChatStore.getState().applyBoundedUpdate((state) => {
     const existing = state.sessions[sessionId]
     const nextState = existing ?? createMemberSessionState()
     const currentStreamRevision = nextState.agentStreamRevision ?? 0
+    // A stopped turn must release its stream before a new prompt can wake
+    // the same worker. A newer stream still wins over an older transcript read.
     const preserveLiveConversation = currentStreamRevision > 0 && (
-      nextState.chatState !== 'idle' ||
+      (!interrupted && nextState.chatState !== 'idle') ||
       (
         requestedStreamRevision !== undefined &&
         currentStreamRevision !== requestedStreamRevision
@@ -1007,7 +1287,7 @@ function syncMemberSessionMessages(
             agentTaskNotifications: mergedActivity!.agentTaskNotifications,
             backgroundAgentTasks: mergedActivity!.backgroundAgentTasks,
           } : {}),
-          connectionState: 'connected',
+          connectionState: history ? 'connected' : nextState.connectionState,
           chatState: preserveLiveConversation && !isTerminal
             ? nextState.chatState
             : isActive
@@ -1037,13 +1317,17 @@ function syncTeamMemberSessions(
     const sessionId = memberSessionIdForTeam(team, member)
     const session = sessions[sessionId]
     if (!session) continue
+    const openedKey = memberKeyForSession(useTeamStore.getState().memberTeamBySession[sessionId], sessionId)
+    if (openedKey && openedKey !== memberIncarnationKey(team, member)) continue
     syncMemberSessionMessages(sessionId, member, snapshot, session.messages)
     if (snapshot?.native?.state === 'stopped' && polledMemberSessionId === sessionId) {
       useTeamStore.getState().stopMemberPolling()
       // The last notification may have arrived during an earlier page read.
       // Drain its tail once, including any split pages, without a new timer.
+      const owner = connectionSignal()
       const inFlight = memberRefreshRequests.get(sessionId)?.promise
       void Promise.resolve(inFlight).then(() => {
+        if (owner.aborted) return
         const state = useTeamStore.getState()
         if (latestWorkbenchSnapshotForTeam(state.workbenchesBySession, team)?.native?.state === 'stopped') {
           return state.refreshMemberSession(sessionId)
@@ -1053,9 +1337,7 @@ function syncTeamMemberSessions(
   }
 }
 
-function clearMemberSessionState(sessionIds: Iterable<string>): void {
-  const ids = new Set(sessionIds)
-  if (ids.size === 0) return
+function invalidateMemberRequests(ids: Set<string>) {
   for (const sessionId of ids) {
     memberTranscriptCursors.delete(sessionId)
     memberTranscriptEntries.delete(sessionId)
@@ -1068,6 +1350,41 @@ function clearMemberSessionState(sessionIds: Iterable<string>): void {
     initialMemberSessionLoads.delete(sessionId)
     awaitingMemberReplies.delete(sessionId)
   }
+}
+
+subscribeConnection(() => {
+  // A recovered sidecar can reuse every member id. Its first read must own
+  // its cursor and must not spend an echo on an old connection's pending send.
+  const ids = new Set([
+    ...memberTranscriptEntries.keys(),
+    ...memberRefreshRequests.keys(),
+    ...initialMemberSessionLoads.keys(),
+    ...awaitingMemberReplies.keys(),
+  ])
+  if (!ids.size) return
+  invalidateMemberRequests(ids)
+  useChatStore.getState().applyBoundedUpdate(state => {
+    const sessions = { ...state.sessions }
+    for (const id of ids) {
+      const session = sessions[id]
+      if (!session) continue
+      sessions[id] = {
+        ...session,
+        messages: session.messages.filter(message => !isPendingMemberMessage(message)),
+        chatState: session.chatState === 'thinking' && !session.agentStreamRevision ? 'idle' : session.chatState,
+        connectionState: 'disconnected',
+        historyPage: undefined,
+        historyPageLoading: false,
+      }
+    }
+    return { sessions }
+  })
+})
+
+function clearMemberSessionState(sessionIds: Iterable<string>): void {
+  const ids = new Set(sessionIds)
+  if (ids.size === 0) return
+  invalidateMemberRequests(ids)
   useChatStore.getState().applyBoundedUpdate((state) => {
     const sessions = { ...state.sessions }
     for (const sessionId of ids) delete sessions[sessionId]
@@ -1097,6 +1414,46 @@ export type TeamLifecycleIdentity = {
   createdAt?: number
 }
 
+function retireMemberSessions(state: TeamStore, teams: TeamDetail[]) {
+  const ids = new Set(teams.flatMap(team =>
+    team.members.map(member => memberSessionIdForTeam(team, member)),
+  ))
+  for (const [id, owner] of Object.entries(state.memberTeamBySession)) {
+    if (owner && teams.some(team => sameWorkbenchRun(owner, team))) ids.add(id)
+  }
+  if (!ids.size) return {}
+  if (polledMemberSessionId && ids.has(polledMemberSessionId)) state.stopMemberPolling()
+  clearMemberSessionState(ids)
+  for (const id of ids) {
+    releaseWorkspaceSession(id)
+    useTabStore.getState().closeTab(id)
+  }
+  function remaining<T>(entries: Record<string, T>) {
+    return Object.fromEntries(Object.entries(entries).filter(([id]) => !ids.has(id)))
+  }
+  return {
+    memberTeamBySession: remaining(state.memberTeamBySession),
+    memberSnapshotBySession: remaining(state.memberSnapshotBySession),
+    memberOwnerAgentIdsBySession: remaining(state.memberOwnerAgentIdsBySession),
+    memberTaskAnchorsBySession: remaining(state.memberTaskAnchorsBySession),
+  }
+}
+
+// Either read endpoint can be the first to learn about a missed recreation.
+// Retire the previous run before publishing the new timeline and cursor together.
+function prepareWorkbenchRun(state: TeamStore, sessionId: string, team: TeamDetail, order: number) {
+  const previous = state.workbenchesBySession[sessionId]?.snapshots.at(-1)
+  if (!previous || sameWorkbenchRun(previous.team, team)) return
+
+  if (!previous.deletedAt) {
+    clearTeamRetryTimers(previous.team.name)
+    const pending = workbenchRefreshes.get(previous.team.name)
+    if (!pending || pending.order <= order) advanceTeamLifecycle(previous.team.name)
+  }
+  teamDiscoveryCompletedAt.delete(sessionId)
+  return retireMemberSessions(state, [previous.team])
+}
+
 type TeamStore = {
   teams: TeamSummary[]
   activeTeam: TeamDetail | null
@@ -1113,12 +1470,14 @@ type TeamStore = {
   memberTaskAnchorsBySession: Record<string, TeamTaskAnchor[] | undefined>
 
   fetchTeams: () => Promise<void>
-  fetchTeamDetail: (name: string) => Promise<void>
-  fetchTeamForSession: (sessionId: string, options?: { force?: boolean }) => Promise<void>
-  fetchWorkbench: (teamName: string) => Promise<void>
+  fetchTeamDetail: (name: string, identity?: TeamLifecycleIdentity) => Promise<void>
+  fetchTeamForSession: (sessionId: string, options?: { force?: boolean; explicit?: boolean }) => Promise<void>
+  fetchWorkbench: (teamName: string, identity?: TeamLifecycleIdentity) => Promise<void>
   setWorkbenchHistoryIndex: (sessionId: string, index: number | null) => void
   getTeamByMemberSessionId: (sessionId: string) => TeamDetail | null
   getMemberBySessionId: (sessionId: string) => TeamMember | null
+  getMemberWriteAccess: (sessionId: string) => 'current' | 'changed' | 'unavailable'
+  openCurrentMemberExecution: (sessionId: string) => void
   refreshMemberSession: (sessionId: string, olderCursor?: string) => Promise<void>
   loadOlderMemberHistory: (sessionId: string) => Promise<void>
   ensureMemberSession: (sessionId: string) => Promise<void>
@@ -1186,10 +1545,11 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     }
   },
 
-  fetchTeamDetail: async (name: string) => {
+  fetchTeamDetail: async (name, identity) => {
     if (deletedTeamNames.has(name)) return
     const storeGeneration = teamStoreGeneration
     const lifecycleGeneration = teamLifecycleGenerations.get(name) ?? 0
+    const order = ++workbenchReadOrder
     set({ error: null })
     try {
       const raw = await teamsApi.get(name) as Record<string, unknown>
@@ -1197,6 +1557,8 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       if (
         deletedTeamNames.has(name) ||
         teamIsDeleted(detail) ||
+        !matchesTeamRead(detail, name, identity) ||
+        (detail.leadSessionId && supersededWorkbenchRead(get(), detail.leadSessionId, detail, order)) ||
         teamStoreGeneration !== storeGeneration ||
         (teamLifecycleGenerations.get(name) ?? 0) !== lifecycleGeneration
       ) return
@@ -1218,7 +1580,9 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         latestWorkbenchSnapshotForTeam(get().workbenchesBySession, detail),
       )
     } catch (err) {
+      const lead = liveWorkbenchSession(get(), name)
       if (
+        (lead && (publishedWorkbenchReads.get(lead) ?? 0) > order) ||
         deletedTeamNames.has(name) ||
         teamStoreGeneration !== storeGeneration ||
         (teamLifecycleGenerations.get(name) ?? 0) !== lifecycleGeneration
@@ -1231,7 +1595,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     const absentAt = absentWorkbenchCheckedAt.get(sessionId)
     // Re-entering an ordinary session should not repeat a confirmed missing
     // lookup. Reconnect forces a fresh read; expiry also recovers missed events.
-    if (!options?.force && absentAt !== undefined && Date.now() - absentAt < ABSENT_WORKBENCH_TTL_MS) return
+    if (!options?.force && !options?.explicit && absentAt !== undefined && Date.now() - absentAt < ABSENT_WORKBENCH_TTL_MS) return
     absentWorkbenchCheckedAt.delete(sessionId)
     const known = get().workbenchesBySession[sessionId]
     if (known?.snapshots.length) {
@@ -1245,21 +1609,37 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       ))
       const lastDurableDiscovery = teamDiscoveryCompletedAt.get(sessionId) ?? 0
       if (
-        !options?.force &&
+        !options?.force && !options?.explicit &&
         !latest.deletedAt &&
         Date.now() - lastDurableDiscovery < TEAM_DISCOVERY_TTL_MS
       ) return
     }
 
-    const storeGeneration = teamStoreGeneration
-    const discoveryGeneration = (teamDiscoveryGenerations.get(sessionId) ?? 0) + 1
-    teamDiscoveryGenerations.set(sessionId, discoveryGeneration)
+    // Reconnect may discover a new run during a manual retry. Its failure
+    // must not consume the retry's result or finish the visible load.
+    const order = ++workbenchReadOrder
+    const lane = options?.explicit ? 'explicit' : 'background'
+    const reads = teamDiscoveries.get(sessionId)
+    teamDiscoveries.set(sessionId, options?.explicit
+      ? { explicit: order }
+      : { ...reads, background: order })
+    const isCurrent = () => teamDiscoveries.get(sessionId)?.[lane] === order
+    let error: string | null = null
+    if (options?.explicit) {
+      pendingWorkbenchLoads.set(sessionId, order)
+      set(state => ({
+        workbenchesBySession: {
+          ...state.workbenchesBySession,
+          [sessionId]: {
+            teamName: state.teamNameBySession[sessionId] ?? '', snapshots: [],
+            ...known, loading: true, error: known?.snapshots.length ? known.error : null,
+          },
+        },
+      }))
+    }
     try {
       const timeline = await teamsApi.getWorkbenchForSession(sessionId)
-      if (
-        teamStoreGeneration !== storeGeneration ||
-        teamDiscoveryGenerations.get(sessionId) !== discoveryGeneration
-      ) return
+      if (!isCurrent()) return
       const snapshots = timeline.snapshots.slice(-WORKBENCH_HISTORY_LIMIT).map((snapshot) => {
         const team = toTeamDetail(snapshot.team as unknown as Record<string, unknown>)
         if (!team.incarnationId && timeline.incarnationId) {
@@ -1268,17 +1648,31 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         return { ...snapshot, team }
       })
       const latest = snapshots.at(-1)
-      if (!latest) return
+      if (!latest) {
+        if (known?.snapshots.length) error = known.error ?? 'No team records'
+        return
+      }
       const detail = latest.team
-      const previousTeam = known?.snapshots.at(-1)?.team
-      let obsoleteMemberSessionIds: string[] = []
-      if (
-        previousTeam &&
-        teamIdentityKey(previousTeam) !== teamIdentityKey(detail)
-      ) {
-        obsoleteMemberSessionIds = previousTeam.members.map((member) => (
-          memberSessionIdForTeam(previousTeam, member)
-        ))
+      const state = get()
+      if (detail.leadSessionId && detail.leadSessionId !== sessionId) return
+      // An archive can still end at the previous run while the announced team starts up.
+      const creation = pendingTeamCreation(state, timeline.teamName)
+      if (creation?.leadSessionId === sessionId && (latest.deletedAt || timeline.source !== 'live') &&
+          !matchesTeamRead(detail, timeline.teamName, creation.identity)) return
+      if (supersededWorkbenchRead(state, sessionId, detail, order)) {
+        // Keep the live frames and their newer rosters where the two windows overlap.
+        const current = state.workbenchesBySession[sessionId]
+        const tail = current?.snapshots.at(-1)
+        if (!current || !tail || !sameWorkbenchRun(tail.team, detail)) return
+        const live = current.snapshots
+        const start = snapshots.findIndex((frame, index) =>
+          frame.version === live[0]!.version &&
+          snapshots.slice(index).every((item, offset) => item.version === live[offset]?.version),
+        )
+        if (start <= 0) return
+        const merged = [...snapshots.slice(0, start), ...live].slice(-WORKBENCH_HISTORY_LIMIT)
+        set(updateTimeline(state, sessionId, { ...current, snapshots: merged }))
+        return
       }
       const deletedLifecycle = deletedTeamLifecycles.get(timeline.teamName)
       const discoveredCreatedAt = detail.createdAt
@@ -1310,34 +1704,15 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       if (isNewIncarnation) {
         deletedTeamNames.delete(timeline.teamName)
         deletedTeamLifecycles.delete(timeline.teamName)
-        teamLifecycleGenerations.set(
-          timeline.teamName,
-          (teamLifecycleGenerations.get(timeline.teamName) ?? 0) + 1,
-        )
+        advanceTeamLifecycle(timeline.teamName)
       }
-      clearMemberSessionState(obsoleteMemberSessionIds)
-      for (const obsoleteSessionId of obsoleteMemberSessionIds) {
-        releaseWorkspaceSession(obsoleteSessionId)
-        useTabStore.getState().closeTab(obsoleteSessionId)
-      }
+      const runChange = prepareWorkbenchRun(state, sessionId, detail, order)
+      const next = { teamName: timeline.teamName, source: timeline.source, snapshots, loading: false, error: null }
+      publishWorkbenchRead(sessionId, order, next)
       set((state) => ({
+        ...runChange,
         activeTeam: detail,
         memberColors: memberColorsForTeam(detail),
-        memberTeamBySession: Object.fromEntries(
-          Object.entries(state.memberTeamBySession).filter(([memberSessionId]) => (
-            !obsoleteMemberSessionIds.includes(memberSessionId)
-          )),
-        ),
-        memberSnapshotBySession: Object.fromEntries(
-          Object.entries(state.memberSnapshotBySession).filter(([memberSessionId]) => (
-            !obsoleteMemberSessionIds.includes(memberSessionId)
-          )),
-        ),
-        memberOwnerAgentIdsBySession: Object.fromEntries(
-          Object.entries(state.memberOwnerAgentIdsBySession).filter(([memberSessionId]) => (
-            !obsoleteMemberSessionIds.includes(memberSessionId)
-          )),
-        ),
         ...updateActiveTeamScope(
           state.teamNameBySession,
           state.activeTeamStartedAtBySession,
@@ -1345,74 +1720,72 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           latest.deletedAt ? undefined : timeline.teamName,
           teamTimestamp(detail.createdAt),
         ),
-        workbenchesBySession: {
-          ...state.workbenchesBySession,
-          [sessionId]: {
-            teamName: timeline.teamName,
-            snapshots,
-            loading: false,
-            error: null,
-          },
-        },
+        ...updateTimeline(state, sessionId, next, Boolean(runChange)),
       }))
       syncTeamMemberSessions(detail, latest)
       teamDiscoveryCompletedAt.set(sessionId, Date.now())
     } catch (err) {
       // Only this endpoint's explicit absence is cacheable. Other 404s, server
       // failures and timeouts retain their API diagnostics and remain retryable.
-      if (
-        teamStoreGeneration === storeGeneration &&
-        teamDiscoveryGenerations.get(sessionId) === discoveryGeneration &&
-        get().workbenchesBySession[sessionId] === known &&
-        err instanceof ApiError &&
+      if (!isCurrent()) return
+      const missing = err instanceof ApiError &&
         err.status === 404 &&
         err.body !== null &&
         typeof err.body === 'object' &&
         'error' in err.body && err.body.error === 'NOT_FOUND' &&
         'message' in err.body && err.body.message === `No Agent Teams workbench for session: ${sessionId}`
-      ) {
+      if (missing && !get().workbenchesBySession[sessionId]?.snapshots.length) {
         absentWorkbenchCheckedAt.set(sessionId, Date.now())
+      } else {
+        error = err instanceof Error ? err.message : String(err)
       }
-      // Discovery is supplementary; a failure must not prevent chat from opening.
+    } finally {
+      if (options?.explicit) set(state => finishWorkbenchRead(state, sessionId, order, error))
     }
   },
 
-  fetchWorkbench: async (teamName) => {
+  fetchWorkbench: async (teamName, identity) => {
     if (deletedTeamNames.has(teamName)) return
-    const storeGeneration = teamStoreGeneration
     const lifecycleGeneration = teamLifecycleGenerations.get(teamName) ?? 0
-    const generation = (workbenchRefreshGenerations.get(teamName) ?? 0) + 1
-    workbenchRefreshGenerations.set(teamName, generation)
-    const knownSessionId = Object.entries(get().workbenchesBySession)
-      .find(([, timeline]) => timeline?.teamName === teamName)?.[0]
-    if (knownSessionId) {
-      set((state) => ({
+    const previous = workbenchRefreshes.get(teamName)
+    const order = ++workbenchReadOrder
+    const request = { sessionId: liveWorkbenchSession(get(), teamName, identity), order }
+    workbenchRefreshes.set(teamName, request)
+    const isCurrent = () => workbenchRefreshes.get(teamName) === request &&
+      (teamLifecycleGenerations.get(teamName) ?? 0) === lifecycleGeneration
+    set(state => {
+      const { sessionId } = request
+      const next = previous ? finishWorkbenchRead(state, previous.sessionId, previous.order) : state
+      if (!sessionId) return next
+      const pending = pendingWorkbenchLoads.get(sessionId)
+      if (pending !== undefined && pending === teamDiscoveries.get(sessionId)?.explicit) return next
+      pendingWorkbenchLoads.set(sessionId, order)
+      return {
         workbenchesBySession: {
-          ...state.workbenchesBySession,
-          [knownSessionId]: {
-            ...state.workbenchesBySession[knownSessionId]!,
-            loading: true,
-            error: null,
-          },
+          ...next.workbenchesBySession,
+          [sessionId]: { ...state.workbenchesBySession[sessionId]!, loading: true },
         },
-      }))
-    }
+      }
+    })
 
+    let error: string | null = null
     try {
       const raw = await teamsApi.getWorkbench(teamName)
       const team = toTeamDetail(raw.team as unknown as Record<string, unknown>)
-      if (
-        workbenchRefreshGenerations.get(teamName) !== generation ||
-        teamStoreGeneration !== storeGeneration ||
-        (teamLifecycleGenerations.get(teamName) ?? 0) !== lifecycleGeneration ||
-        teamIsDeleted(team)
-      ) return
+      if (!isCurrent() || teamIsDeleted(team) || !matchesTeamRead(team, teamName, identity)) return
       const snapshot: TeamWorkbenchSnapshot = { ...raw, team }
       const sessionId = team.leadSessionId
-      if (!sessionId) return
+      if (!sessionId || supersededWorkbenchRead(get(), sessionId, team, order)) return
       absentWorkbenchCheckedAt.delete(sessionId)
 
+      const state = get()
+      const runChange = prepareWorkbenchRun(state, sessionId, team, order)
+      const previousTimeline = runChange ? undefined : state.workbenchesBySession[sessionId]
+      const next = appendWorkbenchSnapshot(previousTimeline, snapshot)
+      next.source = 'live'
+      publishWorkbenchRead(sessionId, order, next)
       set((state) => ({
+        ...runChange,
         activeTeam: team,
         memberColors: memberColorsForTeam(team),
         ...updateActiveTeamScope(
@@ -1422,45 +1795,32 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           snapshot.deletedAt ? undefined : team.name,
           teamTimestamp(team.createdAt),
         ),
-        workbenchesBySession: {
-          ...state.workbenchesBySession,
-          [sessionId]: appendWorkbenchSnapshot(
-            state.workbenchesBySession[sessionId],
-            snapshot,
-          ),
-        },
+        ...updateTimeline(state, sessionId, next, Boolean(runChange)),
       }))
       syncTeamMemberSessions(team, snapshot)
     } catch (err) {
-      if (
-        workbenchRefreshGenerations.get(teamName) !== generation ||
-        teamStoreGeneration !== storeGeneration ||
-        (teamLifecycleGenerations.get(teamName) ?? 0) !== lifecycleGeneration ||
-        deletedTeamNames.has(teamName)
-      ) return
-      const message = err instanceof Error ? err.message : String(err)
-      const sessionId = Object.entries(get().workbenchesBySession)
-        .find(([, timeline]) => timeline?.teamName === teamName)?.[0]
-      if (!sessionId) return
-      set((state) => ({
-        workbenchesBySession: {
-          ...state.workbenchesBySession,
-          [sessionId]: {
-            ...state.workbenchesBySession[sessionId]!,
-            loading: false,
-            error: message,
-          },
-        },
-      }))
+      if (isCurrent()) error = err instanceof Error ? err.message : String(err)
+    } finally {
+      if (workbenchRefreshes.get(teamName) === request) {
+        workbenchRefreshes.delete(teamName)
+        set(state => finishWorkbenchRead(state, request.sessionId, order, error))
+      }
     }
   },
 
   setWorkbenchHistoryIndex: (sessionId, index) => set((state) => {
-    const snapshots = state.workbenchesBySession[sessionId]?.snapshots ?? []
+    const timeline = state.workbenchesBySession[sessionId]
+    const snapshots = timeline?.snapshots ?? []
     const nextIndex = index === null
       ? null
       : Math.max(0, Math.min(snapshots.length - 1, Math.round(index)))
     return {
+      ...(timeline?.historyEvicted ? {
+        workbenchesBySession: {
+          ...state.workbenchesBySession,
+          [sessionId]: { ...timeline, historyEvicted: false },
+        },
+      } : {}),
       workbenchHistoryIndexBySession: {
         ...state.workbenchHistoryIndexBySession,
         [sessionId]: nextIndex,
@@ -1476,15 +1836,33 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     return team.members.find((member) => memberSessionIdForTeam(team, member) === sessionId) ?? null
   },
 
+  getMemberWriteAccess: (sessionId) => {
+    const execution = currentMemberExecution(get(), sessionId)
+    if (!execution) return 'unavailable'
+    return execution.changed ? 'changed' : 'current'
+  },
+
+  openCurrentMemberExecution: (sessionId) => {
+    const execution = currentMemberExecution(get(), sessionId)
+    if (!execution?.changed) return
+    // Keep the tab, its draft and the workbench's replay position.
+    set(selectMemberExecution(get(), sessionId, execution.team, execution.snapshot))
+    void get().ensureMemberSession(sessionId)
+  },
+
   loadOlderMemberHistory: async sessionId => {
     const before = useChatStore.getState().sessions[sessionId]
     const cursor = before?.historyPage?.nextCursor
     if (!cursor || before.historyPageLoading) return
+    const owner = connectionSignal()
+    const generation = memberRefreshGenerations.get(sessionId)
     await memberRefreshRequests.get(sessionId)?.promise
+    if (owner.aborted || memberRefreshGenerations.get(sessionId) !== generation) return
     const chat = useChatStore.getState()
     const current = chat.sessions[sessionId]
-    if (!current || current.historyPage?.nextCursor !== cursor || current.historyPageLoading ||
-        !get().getTeamByMemberSessionId(sessionId) || !get().getMemberBySessionId(sessionId)) return
+    const member = get().getMemberBySessionId(sessionId)
+    if (!current || current.historyPage?.nextCursor !== cursor || current.historyPageLoading || !member ||
+        (!member.sessionId && memberExecutionChanged(get(), sessionId))) return
     chat.applyBoundedUpdate(state => ({
       sessions: { ...state.sessions, [sessionId]: { ...current, historyPageLoading: true } },
     }))
@@ -1495,9 +1873,15 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     const team = get().getTeamByMemberSessionId(sessionId)
     const member = get().getMemberBySessionId(sessionId)
     if (!team || !member) return Promise.resolve()
+    if (!member.sessionId && memberExecutionChanged(get(), sessionId)) return Promise.resolve()
 
     const storeGeneration = teamStoreGeneration
-    const lifecycleGeneration = teamLifecycleGenerations.get(team.name) ?? 0
+    // An identified archive can stay open while a different lead reuses the
+    // name. Retiring its actual execution already advances memberRefreshGenerations.
+    const readGeneration = () => team.incarnationId && team.leadSessionId
+      ? 0
+      : teamLifecycleGenerations.get(team.name) ?? 0
+    const lifecycleGeneration = readGeneration()
     const incarnationKey = memberIncarnationKey(team, member)
     const requestedSession = useChatStore.getState().sessions[sessionId]
     const requestedMutationEpoch = requestedSession?.historyMutationEpoch ?? 0
@@ -1518,9 +1902,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     const generation = (memberRefreshGenerations.get(sessionId) ?? 0) + 1
     memberRefreshGenerations.set(sessionId, generation)
     const previousCursor = memberTranscriptCursors.get(sessionId)
-    const cursorMatchesMember = previousCursor?.teamName === team.name &&
-      previousCursor.agentId === member.agentId &&
-      previousCursor.incarnationId === teamIdentityKey(team)
+    const cursorMatchesMember = previousCursor?.incarnationKey === incarnationKey
 
     let followTail = false
     const operation = (async () => {
@@ -1529,7 +1911,8 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           team.name,
           member.agentId,
           {
-            ...(olderCursor ? { olderCursor } : cursorMatchesMember ? previousCursor : {}),
+            ...(olderCursor ? { olderCursor } : cursorMatchesMember ? previousCursor.tail : {}),
+            ...(member.sessionId ? { memberSessionId: member.sessionId } : {}),
             ...(team.leadSessionId ? { leadSessionId: team.leadSessionId } : {}),
             ...(team.incarnationId ? { incarnationId: team.incarnationId } : {}),
           },
@@ -1539,11 +1922,17 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         if (
           memberRefreshGenerations.get(sessionId) !== generation ||
           teamStoreGeneration !== storeGeneration ||
-          (teamLifecycleGenerations.get(team.name) ?? 0) !== lifecycleGeneration ||
+          readGeneration() !== lifecycleGeneration ||
           currentTeam?.name !== team.name ||
           currentMember?.agentId !== member.agentId ||
           memberIncarnationKey(currentTeam, currentMember) !== incarnationKey
         ) return
+        // An older sidecar may ignore the execution parameter and serve the live roster.
+        if (response.memberSessionId
+          ? response.memberSessionId !== member.sessionId
+          : memberExecutionChanged(get(), sessionId)) {
+          throw new Error('Unconfirmed team member execution')
+        }
         const { messages } = response
         const asEntries: MessageEntry[] = messages.map((msg) => ({
           id: msg.id,
@@ -1556,7 +1945,6 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           // it here flattened every member tool call back to plain text.
           toolUseResult: msg.toolUseResult,
         }))
-        const existingMessages = useChatStore.getState().sessions[sessionId]?.messages ?? []
         const hasIncrementalMetadata = typeof response.signature === 'string' &&
           typeof response.cursor === 'string' &&
           response.afterOrdinal !== undefined
@@ -1600,20 +1988,21 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           mergedEntries,
           { includeTeammateMessages: true },
         )
-        const currentMutationEpoch = useChatStore.getState().sessions[sessionId]
-          ?.historyMutationEpoch ?? 0
-        const mergedMessages = currentMutationEpoch !== requestedMutationEpoch
-          ? mergeMemberTranscriptDelta(existingMessages, transcriptMessages)
-          : mergeMemberTranscriptMessages(existingMessages, transcriptMessages)
+        const currentSession = useChatStore.getState().sessions[sessionId]
+        const existingMessages = currentSession?.messages ?? []
+        const currentMutationEpoch = currentSession?.historyMutationEpoch ?? 0
+        const replies = awaitingMemberReplies.get(sessionId)
+        const merge = currentMutationEpoch !== requestedMutationEpoch
+          ? mergeMemberTranscriptDelta
+          : mergeMemberTranscriptMessages
+        const mergedMessages = merge(existingMessages, transcriptMessages, replies, prepend)
         const activity = reconstructRunActivityFromTranscript(mergedEntries, mergedNotifications)
         if (hasIncrementalMetadata && !prepend) {
           memberTranscriptCursors.set(sessionId, {
             teamName: team.name,
-            agentId: member.agentId,
+            incarnationKey,
             incarnationId: teamIdentityKey(team),
-            signature: response.signature!,
-            cursor: response.cursor!,
-            afterOrdinal: response.afterOrdinal!,
+            tail: { signature: response.signature!, cursor: response.cursor!, afterOrdinal: response.afterOrdinal! },
           })
         } else if (!hasIncrementalMetadata) {
           memberTranscriptCursors.delete(sessionId)
@@ -1648,14 +2037,14 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           requestedStreamRevision,
           { page },
         )
-        followTail = !olderCursor && page?.tailComplete === false && !!response.cursor && response.cursor !== previousCursor?.cursor
+        followTail = !olderCursor && page?.tailComplete === false && !!response.cursor && response.cursor !== previousCursor?.tail.cursor
       } catch (error) {
         const currentTeam = get().getTeamByMemberSessionId(sessionId)
         const currentMember = get().getMemberBySessionId(sessionId)
         if (
           memberRefreshGenerations.get(sessionId) !== generation ||
           teamStoreGeneration !== storeGeneration ||
-          (teamLifecycleGenerations.get(team.name) ?? 0) !== lifecycleGeneration ||
+          readGeneration() !== lifecycleGeneration ||
           !currentTeam ||
           !currentMember ||
           memberIncarnationKey(currentTeam, currentMember) !== incarnationKey
@@ -1690,14 +2079,22 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     })()
     const token = {}
     const request: Promise<void> = operation.finally(() => {
-      if (memberRefreshRequests.get(sessionId)?.token === token) {
-        memberRefreshRequests.delete(sessionId)
+      if (memberRefreshRequests.get(sessionId)?.token !== token) return
+      memberRefreshRequests.delete(sessionId)
+      // A name-only lifecycle change can invalidate a legacy page without
+      // closing the tab. Release just this request's cursor for a retry.
+      if (olderCursor && useChatStore.getState().sessions[sessionId]?.historyPageLoading) {
+        useChatStore.getState().applyBoundedUpdate(state => {
+          const current = state.sessions[sessionId]
+          if (current?.historyPage?.nextCursor !== olderCursor) return {}
+          return { sessions: { ...state.sessions, [sessionId]: { ...current, historyPageLoading: false } } }
+        })
       }
     }).then(() => {
       // A stopped member has no next polling tick. Drain complete lines while
       // this tab still owns the same generation and the cursor keeps advancing.
       if (followTail && memberRefreshGenerations.get(sessionId) === generation &&
-          teamStoreGeneration === storeGeneration && (teamLifecycleGenerations.get(team.name) ?? 0) === lifecycleGeneration) {
+          teamStoreGeneration === storeGeneration && readGeneration() === lifecycleGeneration) {
         return get().refreshMemberSession(sessionId)
       }
     })
@@ -1759,7 +2156,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
   },
 
   openMemberSession: (member: TeamMember, requestedTeam?: TeamDetail, snapshot?: TeamWorkbenchSnapshot) => {
-    const team = requestedTeam ?? get().activeTeam
+    const team = snapshot?.team ?? requestedTeam ?? get().activeTeam
     if (!team) return
 
     if (get().activeTeam?.name !== team.name) {
@@ -1770,18 +2167,14 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
 
     const incarnationId = teamIdentityKey(team)
     const sessionId = memberSessionId(member.agentId, incarnationId)
-    set((state) => ({
-      memberTeamBySession: {
-        ...state.memberTeamBySession,
-        [sessionId]: team,
-      },
-      memberSnapshotBySession: snapshot
-        ? {
-            ...state.memberSnapshotBySession,
-            [sessionId]: snapshot,
-          }
-        : state.memberSnapshotBySession,
-    }))
+    // An activity row can still refer to the previous CLI after a roster refresh.
+    const openedTeam = {
+      ...team,
+      members: team.members.map(candidate => (
+        candidate.agentId === member.agentId && candidate.sessionId !== member.sessionId ? member : candidate
+      )),
+    }
+    set(selectMemberExecution(get(), sessionId, openedTeam, snapshot))
     // Start the expensive transcript lookup in the click turn. The member
     // page's mount effect joins this promise, including React StrictMode's
     // second development mount, instead of launching another filesystem scan.
@@ -1815,18 +2208,16 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
   },
 
   sendMessageToMember: async (sessionId, content) => {
-    const team = get().getTeamByMemberSessionId(sessionId)
-    const member = get().getMemberBySessionId(sessionId)
-    if (!team || !member) {
-      throw new Error('Team member session is no longer available')
-    }
-    const incarnationKey = memberIncarnationKey(team, member)
+    const owner = connectionSignal()
+    const { team, member, key: incarnationKey } = memberWriteTarget(get(), sessionId)
 
     const messages = useChatStore.getState().sessions[sessionId]?.messages ?? []
     const optimisticMessage = [...messages].reverse().find((message) => (
       isPendingMemberMessage(message) && message.content === content
     ))
     const awaitingReply: AwaitingMemberReply = {
+      optimisticId: optimisticMessage?.id,
+      delivery: 'sending',
       content,
       sentAt: optimisticMessage?.timestamp ?? Date.now(),
       baselineMessageKeys: new Set(
@@ -1835,6 +2226,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           .map(memberMessageKey),
       ),
       ...(member.status === 'error' ? { failureAtSend: member.lastError ?? null } : {}),
+      waitingForResume: member.activity === 'stopped',
     }
     awaitingMemberReplies.set(sessionId, [
       ...(awaitingMemberReplies.get(sessionId) ?? []),
@@ -1849,37 +2241,31 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       } else {
         await teamsApi.sendMemberMessage(team.name, member.agentId, content)
       }
-      const currentTeam = get().getTeamByMemberSessionId(sessionId)
-      const currentMember = get().getMemberBySessionId(sessionId)
-      const snapshot = currentTeam
-        ? latestWorkbenchSnapshotForTeam(get().workbenchesBySession, currentTeam) ??
-          get().memberSnapshotBySession[sessionId]
-        : undefined
+      if (owner.aborted) return
+      awaitingReply.delivery = 'accepted'
       // A message is what brings a failed member back, so its conversation
       // keeps following the transcript like any other member's.
-      const sessionIsAvailable = Boolean(currentTeam && currentMember) &&
-        memberIncarnationKey(currentTeam!, currentMember!) === incarnationKey &&
-        currentMember?.agentId === member.agentId &&
-        currentMember.status !== 'completed' &&
-        !workbenchStopped(snapshot)
-      if (!sessionIsAvailable) {
+      const current = currentMemberExecution(get(), sessionId)
+      if (current?.key !== incarnationKey || current.changed) {
         removeAwaitingMemberReply(sessionId, awaitingReply)
         return
       }
       get().startMemberPolling(sessionId, true)
       await get().refreshMemberSession(sessionId)
     } catch (error) {
-      removeAwaitingMemberReply(sessionId, awaitingReply)
+      if (owner.aborted) throw error
+      if (awaitingReply.optimisticId) {
+        awaitingReply.delivery = memberDeliveryRefusal(error) ? 'refused' : 'uncertain'
+        awaitingReply.baselineMessageKeys.clear()
+      } else {
+        removeAwaitingMemberReply(sessionId, awaitingReply)
+      }
       throw error
     }
   },
 
   updateMemberRuntime: async (sessionId, selection) => {
-    const team = get().getTeamByMemberSessionId(sessionId)
-    const member = get().getMemberBySessionId(sessionId)
-    if (!team || !member) {
-      throw new Error('Team member session is no longer available')
-    }
+    const { team, member, key } = memberWriteTarget(get(), sessionId)
     const { member: updated } = await teamsApi.updateMemberRuntime(team.name, member.agentId, {
       ...(team.incarnationId ? { incarnationId: team.incarnationId } : {}),
       ...(member.sessionId ? { sessionId: member.sessionId } : {}),
@@ -1887,6 +2273,8 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       modelId: selection.modelId,
       ...(selection.effortLevel ? { effortLevel: selection.effortLevel } : {}),
     })
+    const current = currentMemberExecution(get(), sessionId)
+    if (current?.key !== key || current.changed) return
     // The picker shows the member's own entry; patch it now rather than leave
     // the old model on screen until the next workbench read lands.
     const runtime = {
@@ -1897,19 +2285,19 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     }
     set((state) => ({
       activeTeam: state.activeTeam
-        ? withMemberRuntime(state.activeTeam, team, member.agentId, runtime)
+        ? withMemberRuntime(state.activeTeam, key, runtime)
         : state.activeTeam,
       memberTeamBySession: Object.fromEntries(
         Object.entries(state.memberTeamBySession).map(([memberSessionId, memberTeam]) => [
           memberSessionId,
-          memberTeam ? withMemberRuntime(memberTeam, team, member.agentId, runtime) : memberTeam,
+          memberTeam ? withMemberRuntime(memberTeam, key, runtime) : memberTeam,
         ]),
       ),
       workbenchesBySession: Object.fromEntries(
         Object.entries(state.workbenchesBySession).map(([leadSessionId, timeline]) => {
           const latest = timeline?.snapshots.at(-1)
           if (!timeline || !latest) return [leadSessionId, timeline]
-          const patched = withMemberRuntime(latest.team, team, member.agentId, runtime)
+          const patched = withMemberRuntime(latest.team, key, runtime)
           if (patched === latest.team) return [leadSessionId, timeline]
           return [leadSessionId, {
             ...timeline,
@@ -1922,8 +2310,11 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
   },
 
   startMemberPolling: (sessionId, force = false) => {
+    // A late delivery can still refresh its own transcript once, but only the
+    // visible member may replace the shared timer, even on a forced restart.
+    if (!isMemberSessionWatched(sessionId)) return
     const team = get().getTeamByMemberSessionId(sessionId)
-    if (!team || teamIsDeleted(team)) return
+    if (!team || teamIsDeleted(team) || memberExecutionChanged(get(), sessionId)) return
     const snapshot = latestWorkbenchSnapshotForTeam(get().workbenchesBySession, team) ??
       get().memberSnapshotBySession[sessionId]
     if (workbenchStopped(snapshot)) return
@@ -1937,7 +2328,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     memberPollTimer = setInterval(() => {
       // The shared agent run desktop is ephemeral. Stop as soon as navigation
       // returns to the workbench so a hidden member cannot keep polling.
-      if (!isMemberSessionWatched(sessionId)) {
+      if (!isMemberSessionWatched(sessionId) || memberExecutionChanged(get(), sessionId)) {
         get().stopMemberPolling()
         return
       }
@@ -1967,10 +2358,12 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     memberRefreshGenerations.clear()
     memberRefreshRequests.clear()
     initialMemberSessionLoads.clear()
-    workbenchRefreshGenerations.clear()
+    workbenchRefreshes.clear()
+    publishedWorkbenchReads.clear()
+    pendingWorkbenchLoads.clear()
     awaitingMemberReplies.clear()
     teamLifecycleGenerations.clear()
-    teamDiscoveryGenerations.clear()
+    teamDiscoveries.clear()
     teamDiscoveryCompletedAt.clear()
     absentWorkbenchCheckedAt.clear()
     deletedTeamNames.clear()
@@ -1993,6 +2386,11 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
 
   handleTeamCreated: (teamName, leadSessionId, identity) => {
     const stateBeforeCreate = get()
+    const previous = stateBeforeCreate.workbenchesBySession[leadSessionId]?.snapshots.at(-1)
+    const keepTimeline = previous && !previous.deletedAt &&
+      teamMatchesLifecycle(previous.team, teamName, leadSessionId, identity)
+    const previousName = stateBeforeCreate.teamNameBySession[leadSessionId]
+    if (previousName && previousName !== teamName) invalidateNamedReads(previousName)
     const obsoleteTeams = [
       stateBeforeCreate.activeTeam,
       ...Object.values(stateBeforeCreate.memberTeamBySession),
@@ -2000,17 +2398,11 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         .map((timeline) => timeline?.snapshots.at(-1)?.team),
     ].filter((team): team is TeamDetail => Boolean(
       team &&
-      team.name === teamName &&
+      team.leadSessionId === leadSessionId &&
+      (team.name === teamName || team.name === previousName) &&
       !teamMatchesLifecycle(team, teamName, leadSessionId, identity),
     ))
-    const obsoleteSessionIds = obsoleteTeams.flatMap((team) => (
-      team.members.map((member) => memberSessionIdForTeam(team, member))
-    ))
-    clearMemberSessionState(obsoleteSessionIds)
-    for (const sessionId of obsoleteSessionIds) {
-      releaseWorkspaceSession(sessionId)
-      useTabStore.getState().closeTab(sessionId)
-    }
+    const memberChange = retireMemberSessions(stateBeforeCreate, obsoleteTeams)
     deletedTeamNames.delete(teamName)
     if (identity?.incarnationId) {
       deletedTeamIncarnations.delete(identity.incarnationId)
@@ -2023,17 +2415,10 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     ) {
       deletedTeamLifecycles.delete(teamName)
     }
-    teamLifecycleGenerations.set(
-      teamName,
-      (teamLifecycleGenerations.get(teamName) ?? 0) + 1,
-    )
-    teamDiscoveryGenerations.set(
-      leadSessionId,
-      (teamDiscoveryGenerations.get(leadSessionId) ?? 0) + 1,
-    )
+    invalidateNamedReads(teamName)
+    teamDiscoveries.delete(leadSessionId)
     teamDiscoveryCompletedAt.delete(leadSessionId)
     absentWorkbenchCheckedAt.delete(leadSessionId)
-    clearTeamRetryTimers(teamName)
     set((s) => ({
       teams: [
         ...s.teams.filter((team) => team.name !== teamName),
@@ -2049,32 +2434,12 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       activeTeam: s.activeTeam && obsoleteTeams.includes(s.activeTeam)
         ? null
         : s.activeTeam,
-      memberTeamBySession: Object.fromEntries(
-        Object.entries(s.memberTeamBySession).filter(([, team]) => (
-          !team || !obsoleteTeams.includes(team)
-        )),
+      ...memberChange,
+      workbenchesBySession: keepTimeline ? s.workbenchesBySession : Object.fromEntries(
+        Object.entries(s.workbenchesBySession).filter(([id]) => id !== leadSessionId),
       ),
-      memberSnapshotBySession: Object.fromEntries(
-        Object.entries(s.memberSnapshotBySession).filter(([sessionId]) => (
-          !obsoleteSessionIds.includes(sessionId)
-        )),
-      ),
-      memberOwnerAgentIdsBySession: Object.fromEntries(
-        Object.entries(s.memberOwnerAgentIdsBySession).filter(([sessionId]) => (
-          !obsoleteSessionIds.includes(sessionId)
-        )),
-      ),
-      workbenchesBySession: Object.fromEntries(
-        Object.entries(s.workbenchesBySession).filter(([sessionId, timeline]) => {
-          if (sessionId !== leadSessionId || !timeline) return true
-          const latest = timeline.snapshots.at(-1)
-          return Boolean(
-            latest &&
-            !latest.deletedAt &&
-            teamMatchesLifecycle(latest.team, teamName, leadSessionId, identity),
-          )
-        }),
-      ),
+      workbenchHistoryIndexBySession: keepTimeline ? s.workbenchHistoryIndexBySession
+        : { ...s.workbenchHistoryIndexBySession, [leadSessionId]: null },
       // This lifecycle event arrives before the first workbench request can
       // complete. Record ownership synchronously so TaskCreate/TaskUpdate
       // messages emitted in that window cannot be projected into the lead's
@@ -2088,12 +2453,17 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         [leadSessionId]: identity?.createdAt ?? Date.now(),
       },
     }))
-    void get().fetchTeamDetail(teamName)
-    void get().fetchWorkbench(teamName)
-    teamRetryTimers.set(teamName, [1500, 4000, 8000].map((delay) => setTimeout(() => {
-      void get().fetchTeamDetail(teamName)
-      void get().fetchWorkbench(teamName)
-    }, delay)))
+    const refresh = () => {
+      const current = get().workbenchesBySession[leadSessionId]?.snapshots.at(-1)
+      if (current && !teamMatchesLifecycle(current.team, teamName, leadSessionId, identity)) return
+      void get().fetchTeamDetail(teamName, identity)
+      void get().fetchWorkbench(teamName, identity)
+    }
+    teamCreations.set(teamName, {
+      leadSessionId, identity,
+      timers: [1500, 4000, 8000].map(delay => setTimeout(refresh, delay)),
+    })
+    refresh()
   },
 
   handleTeamUpdate: (teamName, members, identity) => {
@@ -2111,8 +2481,8 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     if (knownTeams.length && knownTeams.every(team => teamIsDeleted(team) ||
         workbenchStopped(latestWorkbenchSnapshotForTeam(state.workbenchesBySession, team)))) return
     if (knownTeams.length === 0) {
-      void get().fetchTeamDetail(teamName)
-      void get().fetchWorkbench(teamName)
+      void get().fetchTeamDetail(teamName, identity)
+      void get().fetchWorkbench(teamName, identity)
       return
     }
 
@@ -2121,8 +2491,8 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       return members.some((member) => !knownAgentIds.has(member.agentId))
     })
     if (hasUnknownMembers) {
-      void get().fetchTeamDetail(teamName)
-      void get().fetchWorkbench(teamName)
+      void get().fetchTeamDetail(teamName, identity)
+      void get().fetchWorkbench(teamName, identity)
     }
 
     set((current) => {
@@ -2137,7 +2507,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       const memberTeamBySession = Object.fromEntries(
         Object.entries(current.memberTeamBySession).map(([sessionId, memberTeam]) => [
           sessionId,
-          memberTeam && teamMatchesLifecycle(
+          memberTeam && !memberExecutionChanged(current, sessionId) && teamMatchesLifecycle(
             memberTeam,
             teamName,
             memberTeam.leadSessionId,
@@ -2197,6 +2567,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     if (
       currentTabId &&
       currentMemberTeam &&
+      !memberExecutionChanged(get(), currentTabId) &&
       teamMatchesLifecycle(
         currentMemberTeam,
         teamName,
@@ -2218,10 +2589,11 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     ].find((team): team is TeamDetail => Boolean(
       team && teamMatchesLifecycle(team, teamName, team.leadSessionId, identity),
     ))
-    if (identity?.incarnationId && !knownTeam) return
+    if (identity?.incarnationId && !knownTeam &&
+        pendingTeamCreation(get(), teamName)?.identity?.incarnationId !== identity.incarnationId) return
     if (knownTeam && teamIsDeleted(knownTeam)) return
-    void get().fetchTeamDetail(teamName)
-    void get().fetchWorkbench(teamName)
+    void get().fetchTeamDetail(teamName, identity)
+    void get().fetchWorkbench(teamName, identity)
   },
 
   handleTeamDeleted: (teamName, leadSessionId, identity) => {
@@ -2263,18 +2635,11 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       deletedAt: deletedAtTimestamp,
     })
     if (!hasConflictingNewIncarnation) {
-      teamLifecycleGenerations.set(
-        teamName,
-        (teamLifecycleGenerations.get(teamName) ?? 0) + 1,
-      )
-      clearTeamRetryTimers(teamName)
-      workbenchRefreshGenerations.delete(teamName)
+      invalidateNamedReads(teamName)
+      workbenchRefreshes.delete(teamName)
     }
     if (leadSessionId && !hasConflictingNewIncarnation) {
-      teamDiscoveryGenerations.set(
-        leadSessionId,
-        (teamDiscoveryGenerations.get(leadSessionId) ?? 0) + 1,
-      )
+      teamDiscoveries.delete(leadSessionId)
       teamDiscoveryCompletedAt.delete(leadSessionId)
       absentWorkbenchCheckedAt.delete(leadSessionId)
     }
@@ -2304,6 +2669,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     set((state) => {
       const deletedAt = new Date(deletedAtTimestamp).toISOString()
       const workbenchesBySession = { ...state.workbenchesBySession }
+      const workbenchHistoryIndexBySession = { ...state.workbenchHistoryIndexBySession }
       for (const [sessionId, timeline] of Object.entries(workbenchesBySession)) {
         if (!timeline || timeline.teamName !== teamName) continue
         const latest = timeline.snapshots.at(-1)
@@ -2327,7 +2693,10 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
             })),
           },
         }
-        workbenchesBySession[sessionId] = appendWorkbenchSnapshot(timeline, tombstone)
+        const next = appendWorkbenchSnapshot(timeline, tombstone)
+        next.source = timeline.source
+        workbenchHistoryIndexBySession[sessionId] = alignHistory(timeline, next, workbenchHistoryIndexBySession[sessionId])
+        workbenchesBySession[sessionId] = next
       }
 
       const teamScopeSessionIds = Object.entries(state.teamNameBySession)
@@ -2410,6 +2779,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         teamNameBySession,
         activeTeamStartedAtBySession,
         workbenchesBySession,
+        workbenchHistoryIndexBySession,
       }
     })
     const completedTeam = get().activeTeam

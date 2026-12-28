@@ -1,20 +1,42 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { NewTaskModal } from './NewTaskModal'
+import { TaskEditorHost } from './TaskEditorHost'
+import { tasksApi } from '@/api/tasks'
+import { translate, type Locale } from '@/i18n'
 import { useAdapterStore } from '../../stores/adapterStore'
+import { useHahaOAuthStore } from '@/stores/hahaOAuthStore'
+import { useHahaOpenAIOAuthStore } from '@/stores/hahaOpenAIOAuthStore'
+import { useHahaGrokOAuthStore } from '@/stores/hahaGrokOAuthStore'
+import { useHahaDeepSeekOAuthStore } from '@/stores/hahaDeepSeekOAuthStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTaskStore } from '../../stores/taskStore'
 import { invalidateRecentProjectsCache, setCachedRecentProjects } from '../../lib/recentProjectsCache'
 
+beforeEach(() => {
+  // Scheduling uses the mounted model picker with a local provider snapshot.
+  useProviderStore.setState({ hasLoadedProviders: true })
+  const signedOut = { status: { loggedIn: false }, fetchStatus: async () => {} } as const
+  useHahaOAuthStore.setState(signedOut)
+  useHahaOpenAIOAuthStore.setState(signedOut)
+  useHahaGrokOAuthStore.setState(signedOut)
+  useHahaDeepSeekOAuthStore.setState(signedOut)
+})
+
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   invalidateRecentProjectsCache()
   useAdapterStore.setState(useAdapterStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
+  useHahaOAuthStore.setState(useHahaOAuthStore.getInitialState(), true)
+  useHahaOpenAIOAuthStore.setState(useHahaOpenAIOAuthStore.getInitialState(), true)
+  useHahaGrokOAuthStore.setState(useHahaGrokOAuthStore.getInitialState(), true)
+  useHahaDeepSeekOAuthStore.setState(useHahaDeepSeekOAuthStore.getInitialState(), true)
   useSessionStore.setState(useSessionStore.getInitialState(), true)
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useTaskStore.setState(useTaskStore.getInitialState(), true)
@@ -101,7 +123,7 @@ describe('NewTaskModal', () => {
       await Promise.resolve()
     })
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /provider-fast/i }))
+      fireEvent.click(screen.getByRole('option', { name: /provider-fast/i }))
       await Promise.resolve()
     })
     await act(async () => {
@@ -166,14 +188,29 @@ describe('NewTaskModal', () => {
   })
 
   describe('schedule controls', () => {
-    function renderModal() {
-      useSettingsStore.setState({ locale: 'en' })
+    function renderModal(locale: Locale = 'en') {
+      useSettingsStore.setState({ locale })
       useAdapterStore.setState({
         fetchConfig: vi.fn(async () => {}),
         config: {},
       } as Partial<ReturnType<typeof useAdapterStore.getState>>)
       return render(<NewTaskModal open onClose={vi.fn()} />)
     }
+
+    it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('keeps a single prompt label across execution modes in %s', locale => {
+      renderModal(locale)
+      const execution = screen.getByLabelText(translate(locale, 'scheduledChat.execution'))
+      const name = translate(locale, 'scheduledChat.prompt')
+      fireEvent.change(execution, { target: { value: 'session' } })
+      const sessionPrompt = screen.getByRole<HTMLTextAreaElement>('textbox', { name })
+      expect(sessionPrompt.labels).toHaveLength(1)
+      fireEvent.change(sessionPrompt, { target: { value: 'Review changes' } })
+
+      fireEvent.change(execution, { target: { value: 'new-session' } })
+      const newChatPrompt = screen.getByRole<HTMLTextAreaElement>('textbox', { name })
+      expect(newChatPrompt.labels).toHaveLength(1)
+      expect(newChatPrompt).toHaveValue('Review changes')
+    })
 
     it('gives the frequency select a name', () => {
       // All seven native selects in the app shipped without a label or an
@@ -186,7 +223,14 @@ describe('NewTaskModal', () => {
       // One「频率」heading covers both controls, so the time input carries its
       // name on `aria-label` rather than a second visible label.
       renderModal()
-      expect(screen.getByLabelText('Run time')).toHaveValue('09:00')
+      const time = screen.getByLabelText('Run time')
+      expect(time).toHaveValue('09:00')
+      expect(time).toHaveAttribute('type', 'time')
+      fireEvent.change(time, { target: { value: '17:45' } })
+      fireEvent.change(screen.getByLabelText('Frequency'), { target: { value: 'everyNHours' } })
+      expect(screen.queryByLabelText('Run time')).toBeNull()
+      fireEvent.change(screen.getByLabelText('Frequency'), { target: { value: 'weekdays' } })
+      expect(screen.getByLabelText('Run time')).toHaveValue('17:45')
     })
 
     it('announces an invalid custom cron instead of only printing it', () => {
@@ -221,6 +265,31 @@ describe('conversation schedules', () => {
       schedule: { kind: 'cron' as const, expression: '0 9 * * *', timeZone: 'UTC' },
     }
   }
+
+  it.each(['Save changes', 'Pause', 'Resume'])('keeps a reopened task draft after a late %s receipt', async action => {
+    const task = { ...inheritedNewChatTask(), enabled: action !== 'Resume', execution: { kind: 'session' as const, targetSessionId: 'source' } }
+    const saved = { ...task, revision: 2, ...(action === 'Save changes' ? { name: 'First edit' } : { enabled: !task.enabled }) }
+    let finish!: (value: { task: typeof saved }) => void
+    const saving = new Promise<{ task: typeof saved }>(resolve => { finish = resolve })
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [task] })
+    const update = vi.spyOn(tasksApi, 'update').mockReturnValue(saving)
+    useTaskStore.setState({ tasks: [task], editorTaskId: task.id })
+    render(<TaskEditorHost />)
+    const rename = (value: string) => fireEvent.change(screen.getByLabelText(/^Name/), { target: { value } })
+    if (action === 'Save changes') rename('First edit')
+    fireEvent.click(screen.getByRole('button', { name: action }))
+    expect(update).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    await act(async () => { useTaskStore.getState().openTaskEditor(task.id) })
+    rename('New unsaved draft')
+    await act(async () => { finish({ task: saved }) })
+
+    expect(useTaskStore.getState().tasks[0]).toEqual(saved)
+    expect(useTaskStore.getState().editorTaskId).toBe(task.id)
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('New unsaved draft')
+    expect(update).toHaveBeenCalledOnce()
+  })
 
   it.each([true, false])('keeps workspace and model inheritance when renamed from another chat (source loaded: %s)', async sourceLoaded => {
     const task = inheritedNewChatTask()

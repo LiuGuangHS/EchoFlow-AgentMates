@@ -53,7 +53,7 @@ const CONTAINERS: Record<string, Classification> = {
   cliRuntimeOverrides: { kind: 'cleared' },
   deferredCliRuntimeRestarts: { kind: 'cleared' },
   rejectedCliRuntimeConfigs: { kind: 'cleared' },
-  planApprovalTransitions: { kind: 'cleared' },
+  approvalTransitions: { kind: 'cleared' },
   deferredPermissionModes: { kind: 'cleared' },
   deferredRuntimeRestarts: { kind: 'cleared' },
   executingInputUuids: { kind: 'cleared' },
@@ -96,6 +96,10 @@ const CONTAINERS: Record<string, Classification> = {
   interruptedTurnResultMessages: {
     kind: 'not-session-state',
     reason: 'WeakMap keyed by the CLI message object, so entries die with the message.',
+  },
+  rejectedAttachments: {
+    kind: 'not-session-state',
+    reason: 'WeakMap keyed by the pending question input. Replacing the input makes its rejection unreachable even when the session and request IDs repeat.',
   },
   resultInputs: {
     kind: 'not-session-state',

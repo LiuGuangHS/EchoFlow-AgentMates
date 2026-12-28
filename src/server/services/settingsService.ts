@@ -98,6 +98,7 @@ export class SettingsService {
     const user = await this.getUserSettings()
     try {
       const project = await this.getProjectSettings(projectRoot)
+      delete project.outputLimitRetry
       return Object.assign({}, user, project)
     } catch {
       // project root 未指定时，仅返回 user settings
@@ -165,10 +166,10 @@ export class SettingsService {
   // ---------------------------------------------------------------------------
 
   /** 原子写入 JSON 文件 */
-  private async withWriteLock<T>(
+  private async withWriteLock(
     filePath: string,
-    task: () => Promise<T>,
-  ): Promise<T> {
+    task: () => Promise<void>,
+  ): Promise<void> {
     const previousWrite = SettingsService.writeLocks.get(filePath) ?? Promise.resolve()
     const nextWrite = previousWrite
       .catch(() => {})
@@ -221,6 +222,12 @@ export class SettingsService {
 
   /** 更新用户级设置（顶层浅合并，并保留桌面终端的未知子字段） */
   async updateUserSettings(settings: Record<string, unknown>): Promise<void> {
+    if (Object.hasOwn(settings, 'outputLimitRetry')) {
+      const value = settings.outputLimitRetry
+      if (value !== 'auto' && value !== 'on' && value !== 'off') {
+        throw ApiError.badRequest('outputLimitRetry must be auto, on or off')
+      }
+    }
     if (Object.hasOwn(settings, 'leanModeEnabled') && typeof settings.leanModeEnabled !== 'boolean') {
       throw ApiError.badRequest('leanModeEnabled must be a boolean')
     }
@@ -229,6 +236,12 @@ export class SettingsService {
     }
     if (Object.hasOwn(settings, 'agentTeamsEnabled') && typeof settings.agentTeamsEnabled !== 'boolean') {
       throw ApiError.badRequest('agentTeamsEnabled must be a boolean')
+    }
+    if (Object.hasOwn(settings, 'autoCompactPercent')) {
+      const value = settings.autoCompactPercent
+      if (value !== null && !(typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100)) {
+        throw ApiError.badRequest('autoCompactPercent must be null or an integer from 1 to 100')
+      }
     }
     if (Object.hasOwn(settings, 'maxConcurrentSubagents')) {
       const value = settings.maxConcurrentSubagents
@@ -267,8 +280,8 @@ export class SettingsService {
     const filePath = this.getUserSettingsPath()
     await this.withWriteLock(filePath, async () => {
       const current = await this.readJsonFile(filePath)
-      const env = {
-        ...(normalizeJsonObject(current.env) as Record<string, string> | undefined),
+      const env: Record<string, unknown> = {
+        ...normalizeJsonObject(current.env),
         ANTHROPIC_MODEL: models.main,
         ANTHROPIC_DEFAULT_HAIKU_MODEL: models.haiku,
         ANTHROPIC_DEFAULT_SONNET_MODEL: models.sonnet,
@@ -280,7 +293,7 @@ export class SettingsService {
         delete env.ANTHROPIC_DEFAULT_FABLE_MODEL
       }
 
-      const next = {
+      const next: Record<string, unknown> = {
         ...current,
         model: models.main,
         env,

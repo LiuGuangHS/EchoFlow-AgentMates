@@ -67,6 +67,118 @@ async function streamReply(
 }
 
 describe('TelegramStreamDelivery', () => {
+  it('does not retry an old edit after clear during rate limiting', async () => {
+    const fake = createFakeApi({ editFailures: [{ error_code: 429, parameters: { retry_after: 1 } }] })
+    const waiting = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const delivery = new TelegramStreamDelivery(fake.api, {
+      sleep: () => {
+        waiting.resolve()
+        return resume.promise
+      },
+    })
+    const first = streamReply(delivery, '42', ['old answer'])
+    try {
+      await waiting.promise
+      delivery.clear('42')
+      await delivery.append('42', 'new answer')
+      resume.resolve()
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+      expect(fake.editAttempts).toEqual(['old answer'])
+      expect(delivery.getPlaceholderMessageId('42')).toBe(2)
+      await delivery.complete('42')
+      expect(fake.messages.get(2)).toBe('new answer')
+      expect(delivery.hasState('42')).toBe(false)
+    } finally {
+      resume.resolve()
+      delivery.destroy()
+    }
+  })
+
+  it('interrupts the real retry timer and releases all chats on shutdown', async () => {
+    const fake = createFakeApi({ editFailures: [{ error_code: 429, parameters: { retry_after: 2 } }] })
+    const delivery = new TelegramStreamDelivery(fake.api)
+    await delivery.append('99', 'still buffered')
+    const first = streamReply(delivery, '42', ['rate limited'])
+    await Bun.sleep(0)
+    delivery.destroy()
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fake.editAttempts).toEqual(['rate limited'])
+    expect(delivery.hasState('42')).toBe(false)
+    expect(delivery.hasState('99')).toBe(false)
+  }, 750)
+
+  it('only discards empty placeholders, never partial or final answers', async () => {
+    const fake = createFakeApi()
+    const discarded: number[] = []
+    const delivery = new TelegramStreamDelivery(fake.api, {
+      bufferCharThreshold: 1,
+      discardPlaceholder: (_chatId, messageId) => { discarded.push(messageId) },
+    })
+    await delivery.ensurePlaceholder('42', 'thinking')
+    await delivery.complete('42')
+    await delivery.append('42', 'partial')
+    await Bun.sleep(0)
+    delivery.clear('42')
+    await streamReply(delivery, '42', ['final'])
+    expect(discarded).toEqual([1])
+    expect(fake.messages.get(2)).toContain('partial')
+    expect(fake.messages.get(3)).toBe('final')
+  })
+
+  it('never overwrites visible reply text with a late thinking preview', async () => {
+    const fake = createFakeApi()
+    const delivery = createDelivery(fake.api, { bufferCharThreshold: 1 })
+    await delivery.ensurePlaceholder('42', 'thinking')
+    await delivery.updateThinking('42', 'before')
+    await delivery.append('42', 'visible')
+    await Bun.sleep(0)
+    await delivery.updateThinking('42', 'late')
+    await delivery.complete('42')
+    expect(fake.editAttempts).toEqual(['💭 before...', 'visible ▍', 'visible'])
+  })
+
+  it('does not restore an old placeholder after its send resolved just before cancellation', async () => {
+    const fake = createFakeApi()
+    const delivery = createDelivery(fake.api)
+    const opening = delivery.ensurePlaceholder('42', 'old')
+    delivery.clear('42')
+    await expect(opening).rejects.toMatchObject({ name: 'AbortError' })
+    expect(delivery.hasState('42')).toBe(false)
+    await streamReply(delivery, '42', ['replacement'])
+    expect(fake.messages.get(2)).toBe('replacement')
+  })
+
+  it.each(['resolve', 'reject'] as const)('ignores a late final edit (%s) after starting a replacement reply', async (result) => {
+    const fake = createFakeApi()
+    const started = Promise.withResolvers<void>()
+    const pending = Promise.withResolvers<void>()
+    const edit = fake.api.editMessageText
+    fake.api.editMessageText = async (...args) => {
+      if (args[1] !== 1) return edit(...args)
+      started.resolve()
+      return pending.promise
+    }
+    const delivery = createDelivery(fake.api)
+    await delivery.append('42', 'old')
+    const first = delivery.complete('42', { discardOnFailure: true })
+    try {
+      await started.promise
+      delivery.clear('42')
+      await delivery.append('42', 'new')
+      if (result === 'resolve') pending.resolve()
+      else pending.reject(new Error('late rejection'))
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+      expect(delivery.getPlaceholderMessageId('42')).toBe(2)
+      await delivery.complete('42')
+      expect(fake.sendAttempts).toEqual(['▍', '▍'])
+      expect(fake.editAttempts).toEqual(['new'])
+    } finally {
+      pending.resolve()
+      delivery.destroy()
+    }
+  })
+
   it('releases a hung final edit without issuing a duplicate send and starts the next turn cleanly', async () => {
     const fake = createFakeApi()
     const edit = fake.api.editMessageText

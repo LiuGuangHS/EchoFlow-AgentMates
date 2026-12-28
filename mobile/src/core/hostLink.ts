@@ -37,7 +37,7 @@ export class HostLink {
   path: LinkPath = 'cf'
   #peer?: P2PPeer
   #tunnel?: Tunnel
-  #negotiating = false
+  #signalingRequest?: AbortController
   #failures = 0
   #notBefore = 0
   /** 眼下的冷却从哪来：只有「连不上」会被回前台、切网提前结束。 */
@@ -46,6 +46,7 @@ export class HostLink {
   #backgroundTimer?: unknown
   #hiddenAt?: number
   #disposed = false
+  #networkGeneration = 0
   #listeners = new Set<(path: LinkPath) => void>()
   #timers: Timers
   #now: () => number
@@ -76,19 +77,22 @@ export class HostLink {
 
   fetch: FetchAdapter = async (input, init) => {
     if (this.#disposed) throw new ApiError('电脑连接已更换', 0, 'ABORTED')
+    const generation = this.#networkGeneration
+    const read = init.method === 'GET' || init.method === 'HEAD'
     const tunnel = this.#tunnel
-    if (!tunnel || tunnel.closed) {
-      this.#schedule()
-      return this.options.cfFetch(input, init)
+    if (tunnel && !tunnel.closed) {
+      try {
+        return await tunnel.fetch(input, init)
+      } catch (error) {
+        if (!read || this.#disposed || init.signal.aborted || generation !== this.#networkGeneration) throw error
+      }
+    } else this.#schedule()
+    const response = await this.options.cfFetch(input, init)
+    if (read && (this.#disposed || init.signal.aborted || generation !== this.#networkGeneration)) {
+      void response.body?.cancel().catch(() => {})
+      throw new ApiError('电脑连接已更换', 0, 'ABORTED')
     }
-    try {
-      // 直连在收到答复头时就交回；正文路上断了由读正文时报错，不在这里重发。
-      return await tunnel.fetch(input, init)
-    } catch (error) {
-      // 直连在答复头到之前断了：GET 没有副作用，改走 Cloudflare 再试；别的请求不重发。
-      if (this.#disposed || init.signal.aborted || (init.method !== 'GET' && init.method !== 'HEAD')) throw error
-      return this.options.cfFetch(input, init)
-    }
+    return response
   }
 
   socketFactory: SocketFactory = (options) => {
@@ -108,13 +112,21 @@ export class HostLink {
 
   /** 换了网络：旧直连可能已经不通，冷却也作废，马上重新试。 */
   networkChanged() {
-    if (this.path !== 'cf') this.#peer?.close()
+    this.#networkGeneration++
+    this.#resetPeer()
     this.#retryNow()
   }
 
   background() {
+    if (this.#disposed || this.#hiddenAt !== undefined) return
     this.#hiddenAt = this.#now()
-    this.#timers.clear(this.#backgroundTimer)
+    this.#timers.clear(this.#scheduled)
+    this.#scheduled = undefined
+    if (!this.#tunnel) {
+      this.#resetPeer()
+      return
+    }
+    this.#peer?.pause()
     this.#backgroundTimer = this.#timers.set(() => this.#peer?.close(), BACKGROUND_CLOSE_MS)
   }
 
@@ -124,14 +136,21 @@ export class HostLink {
     this.#hiddenAt = undefined
     if (away >= STALE_AFTER_BACKGROUND_MS && this.path !== 'cf') this.#peer?.close()
     if (this.path === 'cf') this.#retryNow()
+    else this.#peer?.resume()
   }
 
   dispose() {
     this.#disposed = true
     this.#timers.clear(this.#scheduled)
     this.#timers.clear(this.#backgroundTimer)
-    this.#peer?.close()
+    this.#resetPeer()
     this.#listeners.clear()
+  }
+
+  #resetPeer() {
+    this.#signalingRequest?.abort()
+    this.#signalingRequest = undefined
+    this.#peer?.close()
   }
 
   #retryNow() {
@@ -148,7 +167,7 @@ export class HostLink {
   }
 
   #schedule(delay = UPGRADE_DELAY_MS) {
-    if (!this.enabled || this.#disposed || this.#peer || this.#negotiating || this.#scheduled !== undefined) return
+    if (!this.enabled || this.#disposed || this.#peer || this.#scheduled !== undefined) return
     if (this.#hiddenAt !== undefined) return
     const wait = Math.max(delay, this.#notBefore - this.#now())
     this.#scheduled = this.#timers.set(() => {
@@ -158,12 +177,13 @@ export class HostLink {
   }
 
   async #upgrade() {
-    if (!this.enabled || this.#disposed || this.#peer || this.#negotiating) return
-    this.#negotiating = true
+    if (!this.enabled || this.#disposed || this.#peer || this.#hiddenAt !== undefined) return
+    const request = new AbortController()
+    this.#signalingRequest = request
     let tunnel: Tunnel | undefined
     const peer: P2PPeer = new P2PPeer({
       rtc: this.options.rtc!,
-      signaling: this.#signaling(),
+      signaling: this.#signaling(request.signal),
       timers: this.#timers,
       onFrame: (text) => tunnel?.receive(text),
       onClose: () => this.#lost(peer),
@@ -180,10 +200,11 @@ export class HostLink {
       this.#failures = 0
       this.#setPath(path)
     } catch (error) {
+      if (this.#signalingRequest !== request) return
+      request.abort()
+      this.#signalingRequest = undefined
       if (this.#peer === peer) this.#peer = undefined
       this.#cooldown(error)
-    } finally {
-      this.#negotiating = false
     }
   }
 
@@ -195,6 +216,8 @@ export class HostLink {
     // 套接字以网络断开收尾：会话按续传经 Cloudflare 接回，不读历史。
     tunnel?.close()
     if (this.path !== 'cf') {
+      this.#signalingRequest?.abort()
+      this.#signalingRequest = undefined
       this.#setPath('cf')
       this.#notBefore = this.#now() + COOLDOWN_MS[0]!
       this.#cooling = 'failure'
@@ -222,12 +245,12 @@ export class HostLink {
   }
 
   /** 信令总走 Cloudflare：直连还没建好，也不该靠它自己来建。 */
-  #signaling(): Signaling {
+  #signaling(signal: AbortSignal): Signaling {
     const api = new ApiClient(this.options.host, this.options.credential, { fetch: this.options.cfFetch })
     return {
-      info: () => api.get('/api/public-access/p2p'),
-      offer: (body) => api.post('/api/public-access/p2p/offer', body),
-      candidates: (body) => api.post('/api/public-access/p2p/candidates', body, { timeoutMs: 6000 }),
+      info: () => api.get('/api/public-access/p2p', { signal }),
+      offer: (body) => api.post('/api/public-access/p2p/offer', body, { signal }),
+      candidates: (body) => api.post('/api/public-access/p2p/candidates', body, { signal, timeoutMs: 6000 }),
     }
   }
 }

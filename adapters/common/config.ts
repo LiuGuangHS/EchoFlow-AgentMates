@@ -9,6 +9,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { getEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot.js'
 import { relocateManagedStoragePath, resolveManagedStoragePath } from '../../src/utils/managedStoragePath.js'
+import { expandHomePath } from './expand-home-path.js'
 
 export type PairedUser = {
   userId: string | number
@@ -516,11 +517,7 @@ function resolveExistingDirectory(value: string | undefined): string | null {
   const trimmed = value?.trim()
   if (!trimmed) return null
 
-  const expanded = trimmed === '~'
-    ? os.homedir()
-    : trimmed.startsWith('~/')
-      ? path.join(os.homedir(), trimmed.slice(2))
-      : trimmed
+  const expanded = expandHomePath(trimmed)
 
   // Relative entries would resolve against the sidecar's cwd ("/" for a packaged
   // app), making the boundary depend on how the app was launched.
@@ -541,10 +538,5 @@ function defaultWhatsAppAuthDir(root = getEchoFlowConfigDir()): string {
 export function resolveWhatsAppAuthPath(value: string, root?: string): string {
   const trimmed = value.trim()
   if (!trimmed) return defaultWhatsAppAuthDir(root)
-  const expanded = trimmed === '~'
-    ? os.homedir()
-    : trimmed.startsWith('~/')
-      ? path.join(os.homedir(), trimmed.slice(2))
-      : trimmed
-  return path.resolve(expanded)
+  return path.resolve(expandHomePath(trimmed))
 }

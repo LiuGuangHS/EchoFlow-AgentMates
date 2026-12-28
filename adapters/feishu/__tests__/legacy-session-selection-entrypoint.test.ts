@@ -28,6 +28,7 @@ let temporaryRoot: string
 let httpOrigin: string
 let sequence = 0
 let newSessionCount = 0
+let pauseRebuild: ((stage: 'notice' | 'create') => Promise<void>) | undefined
 let preflightGate: Promise<void> | undefined
 let preflightStarted: (() => void) | undefined
 const notices: string[] = []
@@ -39,9 +40,8 @@ let dingtalkDelivery: {
   finishedCards: string[]
 } | undefined
 const snapshotIds = new Map<string, string[]>()
-const sentPrompts: Array<{ sessionId: string; content: string }> = []
+const sentPrompts: Array<{ sessionId: string; content: string; leaseAccepted: boolean }> = []
 const activeLeases = new Set<string>()
-const acceptedLeases: string[] = []
 const attachmentLeases: Array<{ platform: Platform; protected: boolean }> = []
 const spies: Array<{ mockRestore(): void }> = []
 const originalFetch = globalThis.fetch
@@ -86,6 +86,7 @@ beforeAll(async () => {
       }
       if (url.pathname === '/api/sessions' && request.method === 'POST') {
         newSessionCount++
+        if (pauseRebuild) await pauseRebuild('create')
         return Response.json({ sessionId: `new-${newSessionCount}` })
       }
       if (url.pathname === '/api/sessions') return Response.json({ sessions: entries(), total: 1 })
@@ -126,10 +127,8 @@ beforeAll(async () => {
       message(socket, raw) {
         const message = JSON.parse(String(raw))
         if (message.type === 'user_message') {
-          sentPrompts.push({ sessionId: socket.data.sessionId, content: message.content })
-          if (typeof message.powerActivityLeaseId === 'string' && activeLeases.delete(message.powerActivityLeaseId)) {
-            acceptedLeases.push(message.powerActivityLeaseId)
-          }
+          const leaseAccepted = typeof message.powerActivityLeaseId === 'string' && activeLeases.delete(message.powerActivityLeaseId)
+          sentPrompts.push({ sessionId: socket.data.sessionId, content: message.content, leaseAccepted })
         }
       },
     },
@@ -177,10 +176,10 @@ beforeAll(async () => {
   // runs in child fixtures; the later test checks both clients' transport wiring.
   let started!: () => void
   const startup = new Promise<void>(resolve => { started = resolve })
-  const botInfo = spyOn(Lark.Client.prototype, 'request').mockImplementation(async () => ({
+  const botInfo = spyOn(Lark.Client.prototype, 'request').mockResolvedValue({
     code: 0, bot: { open_id: 'fixture-bot' },
-  }))
-  const wsStart = spyOn(Lark.WSClient.prototype, 'start').mockImplementation(async function () {
+  })
+  const wsStart = spyOn(Lark.WSClient.prototype, 'start').mockImplementation(async function (this: Lark.WSClient) {
     feishuStartupWsClient = this
     started()
   })
@@ -221,6 +220,7 @@ beforeAll(async () => {
   whatsapp = await import('../../whatsapp/runtime.js')
   spies.push(spyOn(feishu.larkClient.im.message, 'create').mockImplementation(async (request: any) => {
     notices.push(String(request.data.content))
+    if (String(request.data.content).includes('正在自动重建')) await pauseRebuild?.('notice')
     return { code: 0, data: { message_id: `fixture-${++sequence}` } }
   }))
   const attachment = { kind: 'image' as const, name: 'fixture.png', path: path.join(temporaryRoot, 'fixture.png'), buffer: Buffer.from('fixture'), size: 7, mimeType: 'image/png' }
@@ -237,7 +237,10 @@ beforeAll(async () => {
   spies.push(spyOn(StreamingCard.prototype, 'abort').mockImplementation(async () => {}))
   spies.push(spyOn(StreamingCard.prototype, 'finalize').mockImplementation(async () => {}))
   whatsapp.useWhatsAppSocket({
-    sendMessage: async (_chatId: string, message: { text: string }) => { notices.push(message.text) },
+    sendMessage: async (_chatId: string, message: { text: string }) => {
+      notices.push(message.text)
+      if (message.text?.includes('正在自动重建')) await pauseRebuild?.('notice')
+    },
     readMessages: async () => {}, sendPresenceUpdate: async () => {},
   } as any)
 })
@@ -318,11 +321,12 @@ for (const platform of platforms) {
       const chatId = chatFor(platform)
       adapter.clearTransientChatState(chatId)
       adapter.sessionSelectionController.clear(chatId)
-      const before = acceptedLeases.length
-      await send(platform, `leased inbound ${platform}`)
+      const content = `leased inbound ${platform}`
+      const matching = () => sentPrompts.filter(prompt => prompt.content === content)
+      await send(platform, content)
       const deadline = Date.now() + 1000
-      while (acceptedLeases.length === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 1))
-      expect(acceptedLeases.length).toBe(before + 1)
+      while (!matching().length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 1))
+      expect(matching()).toMatchObject([{ leaseAccepted: true, content }])
     })
 
     it.each(['/status', '/stop', '/clear'])('preserves the binding when %s cannot reconnect and retries the command', async (command) => {
@@ -710,8 +714,23 @@ for (const platform of platforms) {
         await adapter.handleServerMessage(chatId, request)
         await send(platform, '1')
         expect(response).toHaveBeenCalledTimes(2)
-        await send(platform, '/new Fixture')
+        // The socket opens before the initial empty snapshot is necessarily handled.
+        // Keep the injected approval behind that snapshot, as it would be on the wire.
+        const snapshot = Promise.withResolvers<void>()
+        const register = adapter.bridge.onServerMessage.bind(adapter.bridge)
+        const listener = spyOn(adapter.bridge, 'onServerMessage').mockImplementationOnce((id, handler) => {
+          register(id, async message => {
+            await handler(message)
+            if (id === chatId && message.type === 'permission_requests_snapshot') snapshot.resolve()
+          })
+        })
+        try {
+          await send(platform, '/new Fixture')
+        } finally {
+          listener.mockRestore()
+        }
         expect(adapter.getRuntimeState(chatId).pendingPermissionCount).toBe(0)
+        await snapshot.promise
         await adapter.handleServerMessage(chatId, request)
         await send(platform, '1')
         expect(response).toHaveBeenCalledTimes(3)
@@ -1088,3 +1107,46 @@ describe('DingTalk reply delivery through the adapter entrypoint', () => {
     })
   }
 })
+
+for (const platform of ['feishu', 'whatsapp'] as const) {
+  it.each(['notice', 'create'])(`${platform} keeps /resume when a stale rebuild is waiting for %s`, async stage => {
+    const adapter = adapterFor(platform)
+    const chatId = chatFor(platform)
+    adapter.clearTransientChatState(chatId)
+    expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    pauseRebuild = async current => {
+      if (current !== stage) return
+      entered.resolve()
+      await release.promise
+    }
+    const creations = newSessionCount
+    const prompts = sentPrompts.length
+    const error = adapter.handleServerMessage(chatId, { type: 'error', message: 'Invalid signature in thinking block' })
+    try {
+      await entered.promise
+      await send(platform, '/sessions Fixture')
+      await send(platform, '/resume 1')
+      expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('history-active')
+      const owner = adapter.bridge.getSessionSignal(chatId)
+      const before = notices.length
+      release.resolve()
+      await error
+      expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('history-active')
+      expect(adapter.bridge.getSessionSignal(chatId)).toBe(owner)
+      expect(adapter.bridge.isSessionOpen(chatId, 'history-active')).toBe(true)
+      expect(adapter.getRuntimeState(chatId).state).toBe('thinking')
+      expect(newSessionCount).toBe(creations + (stage === 'create' ? 1 : 0))
+      expect(notices).toHaveLength(before)
+      expect(sentPrompts).toHaveLength(prompts)
+    } finally {
+      pauseRebuild = undefined
+      release.resolve()
+      await error
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      adapter.sessionStore.delete(chatId)
+    }
+  })
+}

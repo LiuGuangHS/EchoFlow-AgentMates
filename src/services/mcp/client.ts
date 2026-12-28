@@ -140,6 +140,7 @@ import {
 } from '../../utils/windowsProcessTree.js'
 import { getAllMcpConfigs, isMcpServerDisabled, isMcpServerDisabledForExecution } from './config.js'
 import { connectorToolPolicy, managedConnectorId } from '../connectors/toolPolicy.js'
+import { jsonConnectorHeader } from '../connectors/customConnector.js'
 import { getCwd, runWithCwdOverride } from '../../utils/cwd.js'
 import { getMcpServerHeaders } from './headersHelper.js'
 import { SdkControlClientTransport } from './SdkControlTransport.js'
@@ -771,7 +772,14 @@ const connectToServerMemoized = memoize(
         ? new ClaudeAuthProvider(name, serverRef)
         : undefined
 
-      if (serverRef.type === 'sse') {
+      if (customConnector && serverRef.type === 'http' && serverRef.headers?.[jsonConnectorHeader]) {
+        const { createBusinessApiServer } = await import('../connectors/businessApi.js')
+        const { createLinkedTransportPair } = await import('./InProcessTransport.js')
+        inProcessServer = createBusinessApiServer(name, serverRef.pluginSource!, serverRef.url, serverRef.headers[jsonConnectorHeader])
+        const [clientTransport, serverTransport] = createLinkedTransportPair()
+        await inProcessServer.connect(serverTransport)
+        transport = clientTransport
+      } else if (serverRef.type === 'sse') {
         // Get combined headers (static + dynamic)
         const combinedHeaders = await getMcpServerHeaders(name, serverRef)
 

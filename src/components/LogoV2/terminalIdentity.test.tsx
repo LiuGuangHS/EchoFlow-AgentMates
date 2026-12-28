@@ -1,5 +1,9 @@
 import '../../../preload.ts'
 import { expect, test, spyOn, beforeAll, afterAll } from 'bun:test'
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
+import { renderToolResultMessage } from '../../tools/BriefTool/UI.js'
+import { HelpV2 } from '../HelpV2/HelpV2.js'
+import { SlashLoginFlow } from '../SlashLoginFlow.js'
 import { GuestPassesUpsell } from './GuestPassesUpsell.js'
 import { ManagedSettingsSecurityDialog } from '../ManagedSettingsSecurityDialog/ManagedSettingsSecurityDialog.js'
 import { TranscriptSharePrompt } from '../FeedbackSurvey/TranscriptSharePrompt.js'
@@ -60,7 +64,11 @@ afterAll(() => {
 
 const done = () => {}
 function renderPanel(node: React.ReactElement, columns = 125) {
-  const store = createStore(getDefaultAppState())
+  const state = getDefaultAppState()
+  const store = createStore({
+    ...state,
+    settings: { ...state.settings, syntaxHighlightingDisabled: true },
+  })
   const { screen } = renderToScreen(
     <TerminalSizeContext.Provider value={{ columns, rows: 48 }}>
       <TerminalWriteProvider value={done}>
@@ -79,35 +87,68 @@ function check(node: React.ReactElement, text: string, columns = 125) {
 }
 
 test('welcome feed links to the current product changelog', () => {
-  expect(createWhatsNewFeed([]).emptyMessage).toContain('AgentMates')
-  expect(JSON.stringify(createGuestPassesFeed())).toContain('AgentMates')
+  expect(createWhatsNewFeed([]).emptyMessage).toContain(PRODUCT_NAME)
+  expect(JSON.stringify(createGuestPassesFeed())).toContain(PRODUCT_NAME)
 })
 
-test('standard logo', () => check(<LogoV2 />, 'AgentMates'))
-test('compact logo', () => check(<LogoV2 />, 'AgentMates', 55))
-test('condensed logo', () => check(<CondensedLogo />, 'AgentMates'))
-test('bypass confirmation', () => check(<BypassPermissionsModeDialog onAccept={done} />, 'AgentMates'))
-test('browser onboarding', () => check(<ClaudeInChromeOnboarding onDone={done} />, 'AgentMates'))
-test('desktop offer', () => check(<DesktopUpsellStartup onDone={done} />, 'AgentMates'))
-test('repository selection', () => check(<TeleportRepoMismatchDialog targetRepo="a/b" initialPaths={['/project']} onSelectPath={done} onCancel={done} />, 'AgentMates'))
-test('remove workspace', () => check(<RemoveWorkspaceDirectory directoryPath="/project" permissionContext={getDefaultAppState().toolPermissionContext} onCancel={done} onRemove={done} setPermissionContext={done} />, 'AgentMates'))
+test('brief chat labels the reply once and preserves message text', () => {
+  const reply = renderToolResultMessage({ message: 'Claude Opus' }, [], { isBriefOnly: true })
+  const screen = renderPanel(<>{reply}</>, 40)
+  expect(scanPositions(screen, PRODUCT_NAME)).toHaveLength(1)
+  expect(scanPositions(screen, 'Claude Opus')).toHaveLength(1)
+})
+
+test('help identifies the app once', () => {
+  const previous = process.env.ANTHROPIC_API_KEY
+  process.env.ANTHROPIC_API_KEY = 'fixture-key'
+  try {
+    const screen = renderPanel(<HelpV2 commands={[]} onClose={done} />)
+    expect(scanPositions(screen, PRODUCT_NAME)).toHaveLength(1)
+    expect(scanPositions(screen, 'Explore your codebase')).toHaveLength(1)
+  } finally {
+    if (previous === undefined) delete process.env.ANTHROPIC_API_KEY
+    else process.env.ANTHROPIC_API_KEY = previous
+  }
+})
+
+test('login distinguishes the app from subscriptions', () => {
+  const screen = renderPanel(<SlashLoginFlow onDone={done} />)
+  for (const label of [PRODUCT_NAME, 'Claude subscription', 'ChatGPT subscription']) {
+    expect(scanPositions(screen, label)).toHaveLength(1)
+  }
+})
+
+test.each([19, 24, 32])('condensed logo keeps the name and version at %i columns', columns => {
+  const screen = renderPanel(<CondensedLogo />, columns)
+  expect(scanPositions(screen, PRODUCT_NAME)).toHaveLength(1)
+  expect(scanPositions(screen, `v${MACRO.VERSION}`)).toHaveLength(1)
+})
+test('narrow compact logo', () => check(<LogoV2 />, PRODUCT_NAME, 24))
+test('standard logo', () => check(<LogoV2 />, PRODUCT_NAME))
+test('compact logo', () => check(<LogoV2 />, PRODUCT_NAME, 55))
+test('condensed logo', () => check(<CondensedLogo />, PRODUCT_NAME))
+test('bypass confirmation', () => check(<BypassPermissionsModeDialog onAccept={done} />, PRODUCT_NAME))
+test('browser onboarding', () => check(<ClaudeInChromeOnboarding onDone={done} />, PRODUCT_NAME))
+test('desktop offer', () => check(<DesktopUpsellStartup onDone={done} />, PRODUCT_NAME))
+test('repository selection', () => check(<TeleportRepoMismatchDialog targetRepo="a/b" initialPaths={['/project']} onSelectPath={done} onCancel={done} />, PRODUCT_NAME))
+test('remove workspace', () => check(<RemoveWorkspaceDirectory directoryPath="/project" permissionContext={getDefaultAppState().toolPermissionContext} onCancel={done} onRemove={done} setPermissionContext={done} />, PRODUCT_NAME))
 
 test('pass shortcut', () => check(<GuestPassesUpsell />, '/passes'))
-test('transcript consent', () => check(<TranscriptSharePrompt onSelect={done} inputValue="" setInputValue={done} />, 'AgentMates'))
-test('policy prompt', () => check(<ManagedSettingsSecurityDialog settings={{}} onAccept={done} onReject={done} />, 'AgentMates'))
-test('output style', () => check(<OutputStylePicker initialStyle="default" onComplete={done} onCancel={done} isStandaloneCommand />, 'AgentMates'))
-test('workspace admission', () => check(<AddWorkspaceDirectory onAddDirectory={done} onCancel={done} permissionContext={getDefaultAppState().toolPermissionContext} />, 'AgentMates'))
-test('permission explanations', () => check(<PermissionRuleList onExit={done} initialTab="allow" />, 'AgentMates'))
+test('transcript consent', () => check(<TranscriptSharePrompt onSelect={done} inputValue="" setInputValue={done} />, PRODUCT_NAME))
+test('policy prompt', () => check(<ManagedSettingsSecurityDialog settings={{}} onAccept={done} onReject={done} />, PRODUCT_NAME))
+test('output style', () => check(<OutputStylePicker initialStyle="default" onComplete={done} onCancel={done} isStandaloneCommand />, PRODUCT_NAME))
+test('workspace admission', () => check(<AddWorkspaceDirectory onAddDirectory={done} onCancel={done} permissionContext={getDefaultAppState().toolPermissionContext} />, PRODUCT_NAME))
+test('permission explanations', () => check(<PermissionRuleList onExit={done} initialTab="allow" />, PRODUCT_NAME))
 
-test('model selection', () => check(<ModelPicker initial={null} onSelect={done} />, 'AgentMates'))
-test('workspace trust', () => check(<TrustDialog onDone={done} />, 'AgentMates'))
-test('console sign-in', () => check(<ConsoleOAuthFlow onDone={done} />, 'AgentMates'))
-test('screen recording restart', () => check(<ComputerUseApproval request={{ tccState: { accessibility: true, screenRecording: false } }} onDone={done} />, 'AgentMates'))
-test('stats loading', () => check(<Stats onClose={done} />, 'AgentMates'))
+test('model selection', () => check(<ModelPicker initial={null} onSelect={done} />, PRODUCT_NAME))
+test('workspace trust', () => check(<TrustDialog onDone={done} />, PRODUCT_NAME))
+test('console sign-in', () => check(<ConsoleOAuthFlow onDone={done} />, PRODUCT_NAME))
+test('screen recording restart', () => check(<ComputerUseApproval request={{ tccState: { accessibility: true, screenRecording: false } }} onDone={done} />, PRODUCT_NAME))
+test('stats loading', () => check(<Stats onClose={done} />, PRODUCT_NAME))
 test('IDE onboarding', () => {
   const save = spyOn(config, 'saveGlobalConfig').mockImplementation(() => {})
   try {
-    check(<IdeOnboardingDialog onDone={done} installationStatus={{ ideType: 'vscode' }} />, 'AgentMates')
+    check(<IdeOnboardingDialog onDone={done} installationStatus={{ ideType: 'vscode' }} />, PRODUCT_NAME)
   } finally {
     save.mockRestore()
   }
@@ -126,16 +167,17 @@ test.each(['url', 'form'] as const)('identifies the app requesting %s input', mo
         : { mode, message: 'Continue', requestedSchema: { type: 'object' as const, properties: {} } },
     }
     renderPanel(<ElicitationDialog event={event} onResponse={done} />)
-    expect(notify).toHaveBeenCalledWith('AgentMates needs your input', mode === 'url' ? 'elicitation_url_dialog' : 'elicitation_dialog')
+    expect(notify).toHaveBeenCalledWith('EchoFlow AgentMates needs your input', mode === 'url' ? 'elicitation_url_dialog' : 'elicitation_dialog')
   } finally {
     notify.mockRestore()
   }
 })
 
 test.each([
-  ['plan entry', EnterPlanModeTool, 'AgentMates wants to enter plan mode'],
-  ['plan approval', ExitPlanModeV2Tool, 'AgentMates needs your approval for the plan'],
-  ['unnamed tools', { userFacingName: () => '' }, 'AgentMates needs your attention'],
+  ['plan entry', EnterPlanModeTool, 'EchoFlow AgentMates wants to enter plan mode'],
+  ['plan approval', ExitPlanModeV2Tool, 'EchoFlow AgentMates needs your approval for the plan'],
+  ['named tools', { userFacingName: () => 'Read' }, 'EchoFlow AgentMates needs your permission to use Read'],
+  ['unnamed tools', { userFacingName: () => '' }, 'EchoFlow AgentMates needs your attention'],
 ] as const)('identifies the requester for %s', (_, tool, message) => {
   const panel = () => <Text>Permission panel</Text>
   const enter = spyOn(enterPanel, 'EnterPlanModePermissionRequest').mockImplementation(panel)

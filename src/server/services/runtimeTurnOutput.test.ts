@@ -7,17 +7,19 @@ function fixture() {
   const calls: Array<{ blocks?: unknown[]; compactBoundary?: unknown }> = []
   let writeIndex = 0
   const failOnWrite = new Set<number>()
+  const failAfterWrite = new Set<number>()
   const sessions = {
     appendRuntimeMessage: async (_id: string, _owner: unknown, message: { blocks?: unknown[] }) => {
       const index = writeIndex++
       if (failOnWrite.has(index)) throw new Error('injected disk failure')
       calls.push(structuredClone(message))
+      if (failAfterWrite.has(index)) throw new Error('lost write acknowledgement')
     },
   } as unknown as SessionService
   const owner = { snapshot: {}, nativeSessionId: 'native' } as unknown as RuntimeSession
   const frames: unknown[] = []
   const event = (text: string) => ({ kind: 'assistant.delta', text } as never)
-  return { calls, failOnWrite, frames, sessions, owner, event }
+  return { calls, failOnWrite, failAfterWrite, frames, sessions, owner, event }
 }
 
 test('checkpoints oversized text segments without duplicating earlier output', async () => {
@@ -33,6 +35,41 @@ test('checkpoints oversized text segments without duplicating earlier output', a
   expect(f.calls).toHaveLength(2)
   const allText = f.calls.flatMap(call => call.blocks as Array<{ text?: string }>).map(block => block.text ?? '').join('')
   expect(allText).toBe('a'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS) + 'tail')
+})
+
+for (const [scenario, savedCount] of [['first failure', 0], ['middle failure', 1], ['ack lost', 2], ['success', 4]] as const) {
+  test(`native DSH persists a contiguous reply prefix (${scenario})`, async () => {
+    const f = fixture()
+    if (scenario === 'first failure') f.failOnWrite.add(0)
+    if (scenario === 'middle failure') f.failOnWrite.add(1)
+    if (scenario === 'ack lost') f.failAfterWrite.add(1)
+    const output = runtimeTurnOutput(f.sessions, 's1', f.owner, frame => f.frames.push(frame), () => true, 'input', true)
+    const a = 'a'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS)
+    const b = 'b'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS)
+    const c = 'c'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS)
+    // Queue the next checkpoint before the writer reports the failure.
+    for (const text of [a, b, c]) output.consume(f.event(text))
+    await output.drain()
+    output.consume(f.event('tail'))
+    output.consume({ kind: 'turn.completed', reason: 'end_turn', native: { consumed: true, flushed: true } } as never)
+    const result = await output.finish(false)
+    const saved = f.calls.flatMap(call => call.blocks as Array<{ text: string }>).map(block => block.text)
+    expect(saved).toEqual([a, b, c, 'tail'].slice(0, savedCount))
+    const success = scenario === 'success'
+    expect(result).toMatchObject({ saved: success, completed: success, reply: a + b + c + 'tail' })
+    expect(f.frames).toContainEqual({ type: 'content_delta', text: 'tail' })
+  })
+}
+
+test('other text runtimes still persist the tail after a failed checkpoint', async () => {
+  const f = fixture()
+  f.failOnWrite.add(0)
+  const output = runtimeTurnOutput(f.sessions, 's1', f.owner, () => {}, () => true, 'input')
+  output.consume(f.event('a'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS)))
+  output.consume(f.event('tail'))
+  output.consume({ kind: 'turn.completed', reason: 'end_turn', native: {} } as never)
+  expect(await output.finish(false)).toMatchObject({ saved: false, completed: false })
+  expect(f.calls).toMatchObject([{ blocks: [{ type: 'text', text: 'tail' }] }])
 })
 
 test('never replays a partially failed batch, but persists later blocks after a transient failure', async () => {

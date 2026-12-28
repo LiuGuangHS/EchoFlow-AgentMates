@@ -13,6 +13,14 @@ describe('providersApi.authStatus', () => {
     vi.clearAllMocks()
   })
 
+  it('forwards cancellation without forcing a quota refresh', () => {
+    const controller = new AbortController()
+    providersApi.quota('grok-official', false, controller.signal)
+    expect(apiGetMock).toHaveBeenCalledWith('/api/providers/grok-official/quota', { signal: controller.signal })
+    controller.abort()
+    expect(apiGetMock.mock.calls[0]?.[1].signal.aborted).toBe(true)
+  })
+
   it('only requests a forced quota refresh for a manual action', () => {
     providersApi.quota('grok-official')
     providersApi.quota('deepseek-account', true)

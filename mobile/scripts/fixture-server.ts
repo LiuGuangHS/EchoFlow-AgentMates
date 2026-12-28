@@ -95,10 +95,12 @@ type FixtureOptions = {
   hostName?: string
 }
 
-function object(value: unknown): Record<string, unknown> {
+function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {}
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return isObject(value) ? value : {}
 }
 
 function fixturePlan(value: unknown): TaskSchedule | undefined | null {
@@ -142,6 +144,7 @@ export function startFixtureServer({
   const scheduledRuns: TaskRun[] = []
   const scheduledSnapshot = (task: ScheduledTask): ScheduledTask => ({
     ...task,
+    revision: task.revision ?? 1,
     ...(task.schedule?.kind === 'once' && task.enabled !== false ? { nextRunAt: Date.parse(task.schedule.runAt) } : {}),
     scheduleState: task.enabled === false ? (task.scheduleState === 'completed' ? 'completed' : 'paused') : 'active',
   })
@@ -1376,17 +1379,21 @@ export function startFixtureServer({
           return fail('Fixture expects mono PCM16 16 kHz WAV', 400, 'voice/invalid-audio')
         }
       }
+      const path = url.pathname
+      const method = request.method
+      const scheduled = path === '/api/scheduled-tasks' || path.startsWith('/api/scheduled-tasks/')
       let body: Record<string, unknown> = {}
-      if (['POST', 'PUT', 'PATCH'].includes(request.method)) {
+      if (['POST', 'PUT', 'PATCH'].includes(method) || (scheduled && method === 'DELETE')) {
         const raw = await request.text()
         try {
-          body = raw ? object(JSON.parse(raw)) : {}
+          const value: unknown = raw ? JSON.parse(raw) : {}
+          // 空请求兼容旧客户端，非法请求体不能降级为无版本操作。
+          if (scheduled && !isObject(value)) return fail('Expected a task object')
+          body = object(value)
         } catch {
           return fail('Invalid JSON body')
         }
       }
-      const path = url.pathname
-      const method = request.method
       if (path === '/api/desktop-ui/preferences/profile' && method === 'GET')
         return json({ profile: profileFixture(hostName).profile })
       if (path === '/api/activity-stats' && method === 'GET') {
@@ -1648,7 +1655,7 @@ export function startFixtureServer({
           503,
           'PUSH_NOT_CONFIGURED'
         )
-      if (path.startsWith('/api/scheduled-tasks')) {
+      if (scheduled) {
         const [, , , taskId, action] = path.split('/')
         if (taskId === 'notification-capabilities') {
           if (method !== 'GET' || action || url.search) return fail('Notification capabilities are read-only', 405, 'METHOD_NOT_ALLOWED')
@@ -1682,6 +1689,14 @@ export function startFixtureServer({
         }
         if (!taskId && method === 'GET')
           return json({ tasks: [...scheduledTasks.values()].map(scheduledSnapshot) })
+        const runNow = action === 'run' && method === 'POST'
+        const deleting = !action && method === 'DELETE'
+        const { expectedRevision } = body
+        if ((runNow || deleting) && Object.keys(body).some(key => key !== 'expectedRevision'))
+          return fail('Expected an optional positive integer expectedRevision')
+        if (expectedRevision !== undefined &&
+            (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1))
+          return fail('Expected an optional positive integer expectedRevision')
         if (!taskId && method === 'POST') {
           const plan = fixturePlan(body.schedule)
           if (plan === null) return fail('Invalid schedule')
@@ -1725,7 +1740,9 @@ export function startFixtureServer({
               .filter((run) => run.taskId === taskId)
               .reverse(),
           })
-        if (action === 'run' && method === 'POST') {
+        const stale = expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1)
+        if (runNow) {
+          if (stale) return fail('Task was changed; reload before running', 409, 'CONFLICT')
           const session = create(
             crypto.randomUUID(),
             task.name ?? 'Fixture 定时任务',
@@ -1759,7 +1776,7 @@ export function startFixtureServer({
           return json({ ok: true })
         }
         if (!action && method === 'PUT') {
-          if (body.expectedRevision !== undefined && body.expectedRevision !== (task.revision ?? 1)) return fail('Task was changed; reload before updating', 409, 'CONFLICT')
+          if (stale) return fail('Task was changed; reload before updating', 409, 'CONFLICT')
           if (body.schedule !== undefined) {
             const plan = fixturePlan(body.schedule)
             if (!plan) return fail('Invalid schedule')
@@ -1775,7 +1792,8 @@ export function startFixtureServer({
           task.revision = (task.revision ?? 1) + 1
           return json({ task: scheduledSnapshot(task) })
         }
-        if (!action && method === 'DELETE') {
+        if (deleting) {
+          if (stale) return fail('Task was changed; reload before deleting', 409, 'CONFLICT')
           scheduledTasks.delete(task.id)
           return json({ ok: true })
         }

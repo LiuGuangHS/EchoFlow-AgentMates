@@ -2,13 +2,16 @@ import { readRuntimeModes, reportedServiceTier, sameRuntimeModes, supportsClaude
 
 import { getMobileActivityTiming, mobileActivityClock } from './mobileActivityClock.js'
 
-import { getSideChat, isSideChatId } from '../services/sideChatRegistry.js'
+import { getSideChat, isSideChatId, verifySideChatRoots } from '../services/sideChatRegistry.js'
 
 import { runtimeIncomplete, runtimeTurnOutput } from '../services/runtimeTurnOutput.js'
 
 import { cancelRuntimeSuggestion, suggestRuntimePrompt } from '../services/runtimePromptAssist.js'
 
 import { antigravityInstallation } from '../services/antigravityLifecycle.js'
+import { startNativeAgent } from '../services/nativeAgentRuntime.js'
+import { nativeHistory, terminalDelivery, type NativeDelivery } from '../services/nativeDelivery.js'
+import { nativeMessageBytes } from '../runtime/dshNativeDriver.js'
 
 import { startRuntimeFileHistory } from '../services/runtimeFileHistory.js'
 
@@ -18,7 +21,7 @@ import { migrationMaintenance } from '../migrationMaintenance.js'
 
 import type { ServerWebSocket } from 'bun'
 
-import { persistRuntimeConfiguration, startAntigravitySession } from '../services/sessionExecutionBinding.js'
+import { isRuntimeIdentifier, persistRuntimeConfiguration, startAntigravitySession } from '../services/sessionExecutionBinding.js'
 
 import { isAbsolute } from 'node:path'
 
@@ -28,6 +31,9 @@ import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 
+import type { TeamPlanRecord } from '../../shared/teamPlan.js'
+import { findTeamPlanForSession } from '../../utils/swarm/teamPlanStore.js'
+
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
 
 import { isTeamLeadNotice } from '../../utils/swarm/teamLeadNotice.js'
@@ -36,11 +42,12 @@ import { admitSessionUserTurn, emitSessionTurnEvent, runtimeTurnMessage } from '
 
 import type { RuntimeHost } from '../runtime/controlPlane.js'
 
-import { RuntimeConfigurationUnknownError, type RuntimeConfigKey, type RuntimeEvent, type RuntimeSession } from '../runtime/contract.js'
+import { NativeHistoryMismatchError, RuntimeConfigurationUnknownError, type RuntimeConfigKey, type RuntimeEvent, type RuntimeSession } from '../runtime/contract.js'
 
 import type { BrowserSessions } from '../services/browserSessions.js'
 
 import type { AntigravityLocalTools } from '../services/antigravityLocalTools.js'
+import { prepareQuestionImages } from '../services/antigravityTurnTools.js'
 
 import type { BrowserSummary } from '../services/browserUseService.js'
 
@@ -61,6 +68,7 @@ import type {
   ClientMessage,
   PermissionMode,
   ServerMessage,
+  StopTarget,
   TokenUsage,
   TurnTiming,
 } from './events.js'
@@ -72,10 +80,13 @@ import { resolveClaudeCodeRuntimeId, resolveClaudeCodeRuntimePath, type ClaudeCo
 import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../../constants/messages.js'
 
 import * as os from 'node:os'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 
 import {
   ConversationStartupError,
+  ControlRequestOutcomeUnknownError,
   conversationService,
+  type ScheduledTaskProcess,
 } from '../services/conversationService.js'
 
 import { endTeamsForParent, hasActiveTeamWorkForParent, listTeamPlanRuntimeParentIds, noteLeadUserMessage } from '../services/teamPlanRuntime.js'
@@ -88,6 +99,7 @@ import { computerUseApprovalService } from '../services/computerUseApprovalServi
 
 import {
   sessionService,
+  type SessionLaunchInfo,
 } from '../services/sessionService.js'
 
 import { SettingsService } from '../services/settingsService.js'
@@ -287,6 +299,21 @@ type RuntimeOverride = RuntimeModes & {
 
 const strictCollaborationRuntimeSessions = new Set<string>()
 
+export type ScheduledTaskDispatch = {
+  isCurrent(): boolean
+  completed: Promise<Record<string, any> | undefined>
+}
+
+type TurnDelivery = {
+  messageId: string
+  sourceSessionId?: string
+  scheduledTask?: ScheduledTaskMetadata
+  canSend?: () => boolean
+  beforeSend?: () => Promise<boolean>
+  signal?: AbortSignal
+  onDispatch?: (turn: ScheduledTaskDispatch) => void
+}
+
 type ActiveUserTurnState = {
   runtimeHost?: RuntimeHost
   localController?: AbortController
@@ -294,6 +321,7 @@ type ActiveUserTurnState = {
   steer?: (message: RuntimeInputMessage, historyText: string) => Promise<void>
   powerCompletionRecorded?: boolean
   admissionPending?: boolean
+  nativeDispatch?: 'writing' | 'stopped' | 'started'
   messageSent: boolean
   collaborationAck?: 'queued' | 'consumed'
   sendStarted?: boolean
@@ -302,6 +330,13 @@ type ActiveUserTurnState = {
   replacementAfterStop?: boolean
   expectedReplayUuid?: string
   scheduledTask?: ScheduledTaskMetadata
+  scheduledDelivery?: {
+    owner: ScheduledTaskProcess
+    started: boolean
+    consumed: boolean
+    exitFailure?: Record<string, any>
+    finish(message?: Record<string, any>): void
+  }
   expectedLocalCommand?: NonNullable<ReturnType<typeof parseSlashCommand>>
   cancelled?: boolean
 }
@@ -345,6 +380,7 @@ const deferredCliRuntimeRestarts = new Map<string, { runtimeId: ClaudeCodeRuntim
 const rejectedCliRuntimeConfigs = new Map<string, string>()
 
 const ANTIGRAVITY_OPEN_FAILED = 'Antigravity could not open the selected session.'
+const NATIVE_OPEN_FAILED = 'EchoFlow Agent could not open the selected session.'
 
 const deferredPermissionModes = new Map<string, PermissionMode>()
 
@@ -717,6 +753,15 @@ export function assertSessionCanArchive(sessionId: string): void {
   }
 }
 
+export function assertSessionCanDiscardPlaceholder(sessionId: string): void {
+  assertSessionCanArchive(sessionId)
+  if (hasActiveClients(sessionId) || runtimeTransitionPromises.has(sessionId) ||
+      sessionStartupPromises.has(sessionId) || sessionClearInProgress.has(sessionId) ||
+      (conversationService.hasSession(sessionId) && !prewarmedSessions.has(sessionId))) {
+    throw ApiError.conflict('Session is in use')
+  }
+}
+
 export function getSessionChatActivityState(sessionId: string): SessionChatActivityState {
   // An explicit stop wins over permission queues that the CLI has not emitted
   // cancellation events for yet. Otherwise the stopped pet would remain stuck
@@ -935,6 +980,9 @@ export type WebSocketData = {
   localTools?: AntigravityLocalTools
   runtimeHost?: RuntimeHost
   localRuntimeControl?: boolean
+  /** Only authenticated loopback desktop connections may start or control the native worker. */
+  nativeAgentNode?: () => Promise<string | undefined>
+  nativeSelectionFailed?: boolean
   /** Set by the paired-device listener after authentication. */
   remoteDeviceId?: string
   sessionId: string
@@ -977,6 +1025,41 @@ const taskNotificationPersistence = new Map<string, Map<string, Promise<void>>>(
 
 const sessionTranscriptEpochs = new Map<string, number>()
 
+function validNativeUuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value)
+}
+
+async function reportNativeDelivery(ws: SessionConnection, messageUuid: string, beforeDispatch = false) {
+  const { sessionId } = ws.data
+  if (!ws.data.nativeAgentNode || !validNativeUuid(messageUuid) || isSideChatId(sessionId)) {
+    sendError(ws, 'Invalid native delivery request.', 'SESSION_ENGINE_UNAVAILABLE')
+    return
+  }
+  let state: NativeDelivery['state'] = 'unknown'
+  const turn = activeUserTurns.get(sessionId)
+  const pending = turn?.expectedReplayUuid === messageUuid
+  // A line may be visible before its sync completes. The owner publishes the
+  // durable result to the current connections before releasing the turn.
+  if (pending && (turn?.nativeDispatch === 'writing' || turn?.nativeDispatch === 'stopped')) {
+    sendMessage(ws, { type: 'native_delivery', messageUuid, state })
+    return
+  }
+  try {
+    const receipt = await sessionService.getNativeDelivery(sessionId, messageUuid)
+    // The reservation precedes the write. Only report it as unsent once its owner has exited.
+    if (receipt && receipt.state !== 'not_sent') {
+      sendMessage(ws, { type: 'native_delivery', ...receipt })
+      return
+    }
+    if (!pending && (receipt || beforeDispatch) && activeUserTurns.get(sessionId)?.expectedReplayUuid !== messageUuid) {
+      state = 'not_sent'
+    }
+  } catch {
+    // A torn, removed or replaced transcript cannot attest to the absence of a dispatch.
+  }
+  sendMessage(ws, { type: 'native_delivery', messageUuid, state })
+}
+
 export const handleWebSocket = {
   // SDK user-message replay retains original images even when the provider
   // request uses uploaded file references. Ten 5 MiB images plus their envelope
@@ -993,13 +1076,16 @@ export const handleWebSocket = {
         return
       }
 
-      conversationService.attachSdkConnection(sessionId, ws)
+      if (!conversationService.attachSdkConnection(sessionId, ws)) {
+        ws.close(1011, 'SDK channel unavailable')
+        return
+      }
       console.log(`[WS] SDK connected for session: ${sessionId}`)
       return
     }
 
-    if (getSideChat(sessionId)?.purpose === 'theme' && !ws.data.localRuntimeControl) {
-      ws.close(1008, 'Local theme editor required')
+    if (!allowSideChatConnection(ws)) {
+      ws.close(1008, 'Side chat unavailable')
       return
     }
     if (ws.data.clientKind === 'pet') {
@@ -1025,13 +1111,15 @@ export const handleWebSocket = {
     clearBackgroundTaskDisconnectCeiling(sessionId)
 
     addActiveClient(sessionId, ws)
-    if (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) {
-      bindPrewarmMetadataCapture(sessionId)
-    } else {
+    if (isSideChatId(sessionId)) getSideChat(sessionId)?.runtime?.onClientAttached?.()
+    if (!prewarmPendingSessions.has(sessionId) && !prewarmedSessions.has(sessionId)) {
       bindClientSessionOutput(sessionId, ws)
     }
 
-    const msg: ServerMessage = { type: 'connected', sessionId }
+    const msg: ServerMessage = {
+      type: 'connected', sessionId,
+      ...(ws.data.clientKind !== 'pet' && { stopTurnId: currentStopTurnId(sessionId) }),
+    }
     sendMessage(ws, msg)
     // The persisted transcript is authoritative for a custom title, while the
     // SQLite session-list projection can still be catching up after startup.
@@ -1068,6 +1156,10 @@ export const handleWebSocket = {
       return
     }
 
+    if (!allowSideChatConnection(ws)) {
+      ws.close(1008, 'Side chat unavailable')
+      return
+    }
     // Raising the SDK receive budget must not raise the renderer input budget.
     // The public-access gateway applies its own smaller limit before this handler.
     if (Buffer.byteLength(rawMessage) > 16 * 1024 * 1024) {
@@ -1121,9 +1213,34 @@ export const handleWebSocket = {
       }
 
       switch (message.type) {
+        case 'get_native_delivery':
+          void migrationMaintenance.track(reportNativeDelivery(ws, message.messageUuid))
+          break
+
         case 'user_message': {
           const { sessionId, runtimeHost } = ws.data
+          const id = message.nativeMessageUuid
+          if (id !== undefined && (!validNativeUuid(id) || !ws.data.nativeAgentNode ||
+              typeof message.content !== 'string' || message.content.trimStart().startsWith('/') || message.guideId !== undefined ||
+              message.sessionReferences?.length || message.attachments?.length || message.ultracode)) {
+            releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+            sendError(ws, 'Invalid native text message.', 'USER_TURN_FAILED')
+            if (validNativeUuid(id) && ws.data.nativeAgentNode) void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+            sendMessage(ws, { type: 'status', state: 'idle' })
+            break
+          }
+          if (!ws.data.nativeAgentNode && runtimeHost?.driverOf(sessionId) === 'dsh-native') {
+            releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+            sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+            sendMessage(ws, { type: 'status', state: 'idle' })
+            break
+          }
           const running = activeUserTurns.get(sessionId)
+          if (id && running) {
+            releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+            void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+            break
+          }
           const engine = engineOutputs.get(sessionId)
           if (message.guideId !== undefined || (runtimeHost?.hasSession(sessionId) &&
               (running || engine?.blocked || runtimeHost.pendingApprovals(sessionId).length) && message.content.trim() !== '/clear')) {
@@ -1131,7 +1248,7 @@ export const handleWebSocket = {
             void migrationMaintenance.track(handleRuntimeGuide(ws, message, running))
             break
           }
-          const activeTurn: ActiveUserTurnState = { messageSent: false }
+          const activeTurn: ActiveUserTurnState = { messageSent: false, expectedReplayUuid: id }
           const powerLeaseId = message.powerActivityLeaseId
           migrationMaintenance.track(handleUserMessage(ws, message, activeTurn)).catch((err) => {
             const sessionId = ws.data.sessionId
@@ -1164,12 +1281,17 @@ export const handleWebSocket = {
               })
               sendMessage(ws, { type: 'status', state: 'idle' })
             }
-          }).finally(() => releaseAcceptedPowerLease(ws, powerLeaseId))
+          }).finally(() => {
+            releaseAcceptedPowerLease(ws, powerLeaseId)
+            if (id && !activeTurn.messageSent && !activeTurn.nativeDispatch) {
+              void migrationMaintenance.track(reportNativeDelivery(ws, id, true))
+            }
+          })
           break
         }
 
         case 'permission_response':
-          handlePermissionResponse(ws, message)
+          void migrationMaintenance.track(handlePermissionResponse(ws, message))
           break
 
         case 'ask_user_question_activity':
@@ -1181,11 +1303,15 @@ export const handleWebSocket = {
           break
 
         case 'set_permission_mode':
-          void migrationMaintenance.track(handleSetPermissionMode(ws, message))
+          void migrationMaintenance.track(handleSetPermissionMode(ws, message)).catch(() => {
+            sendError(ws, 'Unable to apply the session permission mode.', 'PERMISSION_MODE_INVALID')
+          })
           break
 
         case 'set_runtime_config':
-          void migrationMaintenance.track(handleSetRuntimeConfig(ws, message))
+          void migrationMaintenance.track(handleSetRuntimeConfig(ws, message)).catch(() => {
+            sendError(ws, 'Unable to apply the session runtime settings.', 'RUNTIME_CONFIG_INVALID')
+          })
           break
 
         case 'set_cli_runtime':
@@ -1200,6 +1326,10 @@ export const handleWebSocket = {
           void migrationMaintenance.track(openAntigravitySession(ws, message))
           break
 
+        case 'open_native_agent':
+          void migrationMaintenance.track(openNativeAgent(ws, message))
+          break
+
         case 'prewarm_session':
           void migrationMaintenance.track(handlePrewarmSession(ws))
           break
@@ -1209,6 +1339,7 @@ export const handleWebSocket = {
           void syncCliRuntime(ws)
           sendMessage(ws, {
             type: 'session_state',
+            ...(ws.data.clientKind !== 'pet' && { stopTurnId: currentStopTurnId(ws.data.sessionId) ?? undefined }),
             turnState: hasLiveUserTurnForClient(ws.data.sessionId)
               ? 'running'
               : 'idle',
@@ -1219,7 +1350,12 @@ export const handleWebSocket = {
           break
 
         case 'stop_generation':
-          handleStopGeneration(ws, { reapBackgroundTasks: true })
+          if (!ws.data.nativeAgentNode && ws.data.runtimeHost?.driverOf(ws.data.sessionId) === 'dsh-native') {
+            sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+            break
+          }
+          if (message.target === undefined) handleStopGeneration(ws, { reapBackgroundTasks: true })
+          else void migrationMaintenance.track(handleTargetedStop(ws, message.target))
           break
 
         case 'stop_background_task':
@@ -1358,7 +1494,14 @@ async function prepareRuntimeInput(
   }
 }
 
-const engineOutputs = new Map<string, { host: RuntimeHost; owner: RuntimeSession; finished: Promise<void>; blocked: boolean }>()
+type EngineOutput = {
+  host: RuntimeHost
+  owner: RuntimeSession
+  finished: Promise<void>
+  blocked: boolean
+  stopTurnId?: string
+}
+const engineOutputs = new Map<string, EngineOutput>()
 
 async function publishRuntimeTitle(host: RuntimeHost, sessionId: string, owner: RuntimeSession, title?: string) {
   if (!title || isSideChatId(sessionId) || !isCurrentRuntime(host, sessionId, owner)) return
@@ -1376,7 +1519,7 @@ export async function consumeEngineTurn(
   }
   let visible = false
   const completion = Promise.withResolvers<void>()
-  const entry = { host, owner, finished: completion.promise, blocked: false }
+  const entry: EngineOutput = { host, owner, finished: completion.promise, blocked: false }
   const openTools = new Set<string>()
   const current = () => engineOutputs.get(sessionId) === entry && isCurrentRuntime(host, sessionId, owner)
   const output = runtimeTurnOutput(sessionService, sessionId, owner, message => {
@@ -1392,6 +1535,7 @@ export async function consumeEngineTurn(
   try {
     for await (const event of events) {
       if (!current()) break
+      entry.stopTurnId ??= event.eventId
       if (event.kind === 'tool.started') openTools.add(event.toolCallId)
       if (event.kind === 'tool.completed') openTools.delete(event.toolCallId)
       entry.blocked = openTools.size > 0 || host.pendingApprovals(sessionId).length > 0
@@ -1430,8 +1574,9 @@ async function runBoundRuntimeTurn(
   message: Extract<ClientMessage, { type: 'user_message' }>,
   historyText: string,
   workDir: string,
-  { browserSessions: browsers, localTools }: WebSocketData,
+  ws: SessionConnection,
 ) {
+  const { browserSessions: browsers, localTools } = ws.data
   const owner = host.getSession(sessionId)
   turn.runtimeHost = host
   cancelRuntimeSuggestion(host, sessionId)
@@ -1445,12 +1590,15 @@ async function runBoundRuntimeTurn(
     await background.finished
     if (!canSubmit()) return
   }
-  const controller = localTools ? new AbortController() : undefined
+  const native = host.driverOf(sessionId) === 'dsh-native'
+  const controller = !native && localTools ? new AbortController() : undefined
   turn.localController = controller
-  const { prompt, content } = await prepareRuntimeInput(sessionId, owner, message, historyText, localTools, controller?.signal)
+  const { prompt, content } = native
+    ? { prompt: { text: message.content }, content: undefined }
+    : await prepareRuntimeInput(sessionId, owner, message, historyText, localTools, controller?.signal)
   if (!current()) return
   if (!isCurrentRuntime(host, sessionId, owner)) throw ApiError.conflict('Runtime changed during input preparation')
-  const history = !isSideChatId(sessionId) && sessionService.shouldPersistSession()
+  const history = !native && !isSideChatId(sessionId) && sessionService.shouldPersistSession()
     ? await startRuntimeFileHistory(sessionId, workDir, uuid) : undefined
   const binding = (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding
   const isAgyCompact = binding?.engineId === 'antigravity' && /^\/compact(?:\s+|$)/i.test(message.content.trim())
@@ -1465,27 +1613,60 @@ async function runBoundRuntimeTurn(
   const canWrite = () => ownsTurn() && (isCurrentRuntime(host, sessionId, owner) ||
     Boolean(!turn.cancelled && exitedInstallation && !host.hasSession(sessionId)))
   const output = runtimeTurnOutput(sessionService, sessionId, owner,
-    frame => sendToSession(sessionId, frame), canWrite, uuid)
+    frame => sendToSession(sessionId, frame), canWrite, uuid, native)
   let completed = false
   let reply = ''
+  let outcome: 'completed' | 'cancelled' | 'error' | 'not_sent' | undefined
+  let inputRecorded = false
+  let bridgeChanged = false
+  let settled = false
   try {
     if (!canSubmit()) return
-    const inherited = isAgyCompact ? undefined : await sessionService.appendRuntimeMessage(sessionId, owner, {
-      text: historyText, uuid, content,
-    }, canSubmit)
+    let inherited: string | undefined
+    if (native) {
+      bridgeChanged = owner.isNativeBridgeCurrent?.() === false
+      if (bridgeChanged) return
+      turn.nativeDispatch = 'writing'
+      await sessionService.appendRuntimeMessage(sessionId, owner, {
+        delivery: { messageUuid: uuid, state: 'prepared' },
+      }, canSubmit)
+      if (!canSubmit()) return
+      const markUnsent = await sessionService.appendNativeInput(sessionId, owner, { text: historyText, uuid }, () => {
+        if (!ownsTurn() || sessionClearInProgress.has(sessionId) || !isCurrentRuntime(host, sessionId, owner)) return
+        if (turn.nativeDispatch === 'started' || (turn.cancelled && turn.nativeDispatch !== 'stopped')) return
+        return turn.nativeDispatch
+      })
+      inputRecorded = true
+      // Keep ownership through the unsent receipt, then retire the stale route.
+      bridgeChanged = owner.isNativeBridgeCurrent?.() === false
+      if (bridgeChanged && canSubmit()) turn.nativeDispatch = 'stopped'
+      if (turn.cancelled || bridgeChanged) {
+        await markUnsent()
+        outcome = 'not_sent'
+        settled = true
+        return
+      }
+    } else if (!isAgyCompact) {
+      inherited = await sessionService.appendRuntimeMessage(sessionId, owner, {
+        text: historyText, uuid, content,
+      }, canSubmit)
+    }
     if (!canSubmit()) return
-    const browserTurn = browsers?.begin(sessionId, owner, uuid)
+    const browserTurn = native ? undefined : browsers?.begin(sessionId, owner, uuid)
     const localTurn = controller && localTools?.begin(sessionId, owner, uuid, controller.signal, message.sessionReferences)
     try {
+      // Revoke proof before entering the host, including a synchronous throw.
+      if (native) turn.nativeDispatch = 'started'
       const events = host.send(sessionId, {
         ...prompt,
+        ...(native && { messageUuid: uuid }),
         text: inherited ? withRuntimeHistory(prompt.text, inherited, isSideChatId(sessionId)) : prompt.text,
         ...(history && { beforeTool: history.beforeTool }),
         ...(localTurn && { resolveLocalTool: localTurn.resolveTool }),
       })
       localTurn?.activate()
       const guides = new Map<string, { message: RuntimeInputMessage; content: string | Record<string, unknown>[] }>()
-      turn.steer = async (guide, text) => {
+      if (!native) turn.steer = async (guide, text) => {
         if (!canSubmit() || !turn.steer || host.pendingApprovals(sessionId).length) throw ApiError.conflict('Runtime is busy')
         const input = await prepareRuntimeInput(sessionId, owner, guide, text, localTools, controller?.signal)
         if (!canSubmit() || !turn.steer) throw ApiError.conflict('Runtime changed')
@@ -1498,11 +1679,25 @@ async function runBoundRuntimeTurn(
       if (!isAgyCompact) {
         sendToSession(sessionId, {
           type: 'user_message_replay', content: message.content, messageUuid: uuid,
+          ...(message.attachments?.length && typeof message.attachmentRequestId === 'string' &&
+            /^[\w-]{1,128}$/.test(message.attachmentRequestId) && { attachmentRequestId: message.attachmentRequestId }),
           ...(message.sessionReferences?.length && { sessionReferences: message.sessionReferences }),
         })
       }
       for await (const event of events) {
         if (!ownsTurn()) break
+        if (native && (event.kind === 'diagnostic' || event.kind === 'turn.completed')) {
+          const proof = event.native as { messageUuid?: string; consumed?: boolean; flushed?: boolean } | undefined
+          if (proof?.messageUuid === uuid) {
+            if (event.kind === 'diagnostic' && (event.code === 'dsh.input.accepted' || event.code === 'dsh.input.consumed')) {
+              const state = event.code === 'dsh.input.accepted' ? 'accepted' : 'consumed'
+              await sessionService.appendRuntimeMessage(sessionId, owner, { delivery: { messageUuid: uuid, state } }, canWrite)
+              sendMessage(ws, { type: 'native_delivery', messageUuid: uuid, state })
+            } else if (event.kind === 'turn.completed' && proof.consumed && proof.flushed) {
+              outcome = event.reason === 'end_turn' ? 'completed' : event.reason === 'cancelled' ? 'cancelled' : 'error'
+            }
+          }
+        }
         if (event.kind === 'input.steered') {
           const guide = guides.get(event.messageUuid)
           if (!guide) continue
@@ -1532,6 +1727,11 @@ async function runBoundRuntimeTurn(
     }
     const snapshot = output.hasFileOperations ? await history?.finish() : undefined
     const saved = await output.finish(Boolean(turn.cancelled), isAgyCompact ? undefined : snapshot)
+    if (native) {
+      if (!saved.saved || !outcome || (outcome === 'completed' && !saved.completed)) return
+      await sessionService.appendRuntimeMessage(sessionId, owner, { delivery: { messageUuid: uuid, state: outcome } }, canWrite)
+      settled = true
+    }
     keepFiles = Boolean(saved.saved && snapshot)
     if (current()) await publishRuntimeTitle(host, sessionId, owner, saved.title)
     completed = saved.completed
@@ -1553,10 +1753,29 @@ async function runBoundRuntimeTurn(
       })
       else sendToSession(sessionId, output.error)
     }
+    if ((turn.nativeDispatch === 'writing' || turn.nativeDispatch === 'stopped') && !inputRecorded && ownsTurn() &&
+        !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
+      // A failed input append can leave just the reservation, or an uncertain user row.
+      const receipt = await sessionService.getNativeDelivery(sessionId, uuid).catch(() => undefined)
+      if (receipt?.state === 'not_sent') {
+        outcome = 'not_sent'
+        settled = true
+      } else if (receipt?.state === 'unknown') {
+        inputRecorded = true
+      }
+    }
+    if (turn.nativeDispatch && ownsTurn() && !sessionClearInProgress.has(sessionId)) {
+      sendToSession(sessionId, { type: 'native_delivery', messageUuid: uuid, state: settled && outcome ? outcome : 'unknown' })
+    }
+    if ((bridgeChanged || (inputRecorded && !settled)) && ownsTurn() &&
+        !sessionClearInProgress.has(sessionId) && isCurrentRuntime(host, sessionId, owner)) {
+      await host.closeSession(sessionId, true).catch(() => {})
+      void notifyNativeAgentExit(sessionId)
+    }
     const notifyIdle = ownsTurn() && (!turn.cancelled || sessionStopRequested.has(sessionId))
     releaseUserTurnWithoutResult(sessionId, turn)
     if (notifyIdle) sendToSession(sessionId, { type: 'status', state: 'idle' })
-    if (notifyIdle && completed && !turn.cancelled && !isSideChatId(sessionId)) {
+    if (!native && notifyIdle && completed && !turn.cancelled && !isSideChatId(sessionId)) {
       void suggestAfterRuntimeTurn(host, sessionId, owner).catch(() => {})
     }
   }
@@ -1566,7 +1785,7 @@ async function handleUserMessage(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'user_message' }>,
   activeTurn: ActiveUserTurnState,
-  delivery?: { messageId: string; sourceSessionId?: string; scheduledTask?: ScheduledTaskMetadata; canSend?: () => boolean; beforeSend?: () => Promise<boolean>; signal?: AbortSignal },
+  delivery?: TurnDelivery,
 ) {
   const persistTitleSource = sessionService.shouldPersistSession()
   const { sessionId } = ws.data
@@ -1584,6 +1803,11 @@ async function handleUserMessage(
   }
 
   if (desktopSlashCommand?.commandName === 'clear') {
+    if (isSideChatId(sessionId)) {
+      sendError(ws, 'Close the temporary chat instead of clearing it', 'SIDE_CHAT_CLEAR_UNAVAILABLE')
+      sendMessage(ws, { type: 'status', state: 'idle' })
+      return
+    }
     await handleDesktopClearCommand(ws, message.replyAnchor)
     return
   }
@@ -1591,11 +1815,9 @@ async function handleUserMessage(
   // Keep a stopped-turn fence until the replacement replay proves that later
   // output belongs to this turn, while allowing validated input to start its
   // own activity lifecycle.
+  sessionService.claimPlaceholder(sessionId)
   beginSessionChatActivity(sessionId)
   clearPrewarmState(sessionId)
-
-  // Send thinking status
-  sendMessage(ws, { type: 'status', state: 'thinking', verb: 'Thinking' })
 
   activeTurn.expectedReplayUuid ??= crypto.randomUUID()
   activeTurn.expectedLocalCommand = desktopSlashCommand ?? undefined
@@ -1603,6 +1825,7 @@ async function handleUserMessage(
     sessionStopRequested.has(sessionId) || agentStopRequestedSessions.has(sessionId)
   activeTurn.admissionPending = !collaboration
   activeUserTurns.set(sessionId, activeTurn)
+  sendMessage(ws, { type: 'status', state: 'thinking', verb: 'Thinking' })
   releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
   nonAgentStopRequestedSessions.delete(sessionId)
   clearBackgroundTaskDisconnectCeiling(sessionId)
@@ -1653,8 +1876,41 @@ async function handleUserMessage(
       if (delivery.scheduledTask) emitSessionTurnEvent({ type: 'user-input', sessionId })
     }
     const host = ws.data.runtimeHost
+    if (isSideChatId(sessionId)) {
+      const side = getSideChat(sessionId)
+      if (!side) throw ApiError.conflict('Side chat expired')
+      await verifySideChatRoots(side)
+      if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
+      if (side.runtime && !host?.hasSession(sessionId)) throw ApiError.conflict('Side chat engine unavailable')
+    }
+    const binding = !conversationService.hasSession(sessionId)
+      ? (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding : undefined
+    if (message.nativeMessageUuid || binding?.driverId === 'dsh-native' || host?.driverOf(sessionId) === 'dsh-native') {
+      if (binding?.driverId !== 'dsh-native' || host?.driverOf(sessionId) !== 'dsh-native' || !ws.data.nativeAgentNode) {
+        throw ApiError.conflict('Resume EchoFlow Agent on the desktop before sending a message')
+      }
+      if (delivery || desktopSlashCommand || message.ultracode || message.attachments?.length ||
+          message.sessionReferences?.length || !message.content.trim()) {
+        throw ApiError.conflict('EchoFlow Agent currently accepts plain text only')
+      }
+      if (Buffer.byteLength(JSON.stringify({ type: 'user_message', content: message.content, nativeMessageUuid: message.nativeMessageUuid })) > nativeMessageBytes) {
+        throw ApiError.badRequest('EchoFlow Agent messages must fit in 4 MiB')
+      }
+      const owner = host.getSession(sessionId)
+      if (message.nativeMessageUuid && await sessionService.getNativeDelivery(sessionId, message.nativeMessageUuid)) {
+        if (activeUserTurns.get(sessionId) !== activeTurn) return
+        mobileActivityClock.finish(sessionId)
+        releaseUserTurnWithoutResult(sessionId, activeTurn)
+        sendMessage(ws, { type: 'status', state: 'idle' })
+        return
+      }
+      if (!binding.providerId || !binding.modelId ||
+          binding.accountFingerprint !== await providerService.nativeModelFingerprint(binding.providerId, binding.modelId)) {
+        throw ApiError.conflict('Restore the selected model provider before sending a message')
+      }
+      if (!isCurrentRuntime(host, sessionId, owner)) throw ApiError.conflict('EchoFlow Agent disconnected')
+    }
     if (host?.hasSession(sessionId)) {
-      const binding = (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding
       const isAgyCompact = binding?.engineId === 'antigravity' && desktopSlashCommand?.commandName === 'compact' &&
         /^\/compact(?:\s+|$)/i.test(message.content.trim())
       const commandAllowed = isAgyCompact || !desktopSlashCommand ||
@@ -1669,7 +1925,7 @@ async function handleUserMessage(
       if (!workDir) throw ApiError.conflict('Runtime workspace is unavailable')
       await withRuntimeCheckout(workDir, async () => {
         if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
-        await runBoundRuntimeTurn(host, sessionId, activeTurn, message, content, workDir, ws.data)
+        await runBoundRuntimeTurn(host, sessionId, activeTurn, message, content, workDir, ws)
       })
       return
     }
@@ -1805,14 +2061,36 @@ async function handleUserMessage(
           const request = delivery.scheduledTask
             ? { subtype: 'enqueue_scheduled_task', message_id: delivery.messageId, text: content, scheduled_task: delivery.scheduledTask, start_if_idle: true }
             : { subtype: 'enqueue_session_message', message_id: delivery.messageId, sender_session_id: delivery.sourceSessionId, text: content, start_if_idle: true }
-          const result = await conversationService.requestControl(sessionId, request, 10_000, delivery.signal,
-            () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && (delivery.canSend?.() ?? true), delivery.beforeSend)
+          const canSend = () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && (delivery.canSend?.() ?? true)
+          let result: Record<string, unknown>
+          try {
+            result = await conversationService.requestControl(
+              sessionId, request, 10_000, delivery.signal, canSend, delivery.beforeSend,
+              delivery.scheduledTask ? owner => bindScheduledDelivery(
+                sessionId, activeTurn, owner, removeActiveTurnOutputCallback, delivery.onDispatch,
+              ) : undefined,
+            )
+          } catch (error) {
+            const dispatched = activeTurn.scheduledDelivery
+            if (error instanceof ControlRequestOutcomeUnknownError && dispatched?.consumed) {
+              // A live receipt is stronger evidence than a lost queue acknowledgment.
+              activeTurn.collaborationAck = 'queued'
+              return true
+            }
+            if (!dispatched && delivery.scheduledTask) removeActiveTurnOutputCallback()
+            if (dispatched && !dispatched.started && !(error instanceof ControlRequestOutcomeUnknownError)) {
+              activeTurn.messageSent = false
+              dispatched.finish()
+            }
+            throw error
+          }
           if (result.status !== 'queued' && result.status !== 'consumed') return false
           activeTurn.collaborationAck = result.status
           activeTurn.messageSent = true
-          if (result.status === 'consumed') {
+          if (result.status === 'consumed' && !activeTurn.scheduledDelivery?.started) {
+            if (activeTurn.scheduledDelivery) activeTurn.scheduledDelivery.finish()
+            else removeActiveTurnOutputCallback()
             clearActiveUserTurn(sessionId, activeTurn)
-            removeActiveTurnOutputCallback()
           }
           return true
         })()
@@ -1906,10 +2184,37 @@ export async function submitSessionTurn(
   return { status: turn.collaborationAck }
 }
 
+function bindScheduledDelivery(
+  sessionId: string,
+  turn: ActiveUserTurnState,
+  owner: ScheduledTaskProcess,
+  removeOutput: () => void,
+  onDispatch: TurnDelivery['onDispatch'],
+): void {
+  const { promise, resolve } = Promise.withResolvers<Record<string, any> | undefined>()
+  const onExit = () => {
+    finish(turn.scheduledDelivery?.exitFailure)
+    if (activeUserTurns.get(sessionId) === turn && !turn.cancelled) failSessionChatActivity(sessionId)
+    releaseUserTurnWithoutResult(sessionId, turn)
+  }
+  function finish(message?: Record<string, any>) {
+    owner.drained.removeEventListener('abort', onExit)
+    removeOutput()
+    resolve(message)
+  }
+  turn.messageSent = true
+  turn.scheduledDelivery = { owner, started: false, consumed: false, finish }
+  owner.drained.addEventListener('abort', onExit, { once: true })
+  onDispatch?.({
+    isCurrent: () => activeUserTurns.get(sessionId) === turn && owner.isCurrent(),
+    completed: promise,
+  })
+}
+
 export async function submitScheduledTaskTurn(
   sessionId: string,
   content: string,
-  options: { serverHost: string; serverPort: number; messageId: string; scheduledTask: ScheduledTaskMetadata; canSend?: () => boolean; beforeSend?: () => Promise<boolean>; signal?: AbortSignal },
+  options: TurnDelivery & { serverHost: string; serverPort: number; scheduledTask: ScheduledTaskMetadata },
 ): Promise<{ status: 'queued' | 'consumed' }> {
   if (options.signal?.aborted || (options.canSend && !options.canSend())) throw new Error('Scheduled delivery was cancelled')
   if (getSessionTurnState(sessionId) !== 'idle') throw new Error('Session already has an active turn')
@@ -1917,11 +2222,15 @@ export async function submitScheduledTaskTurn(
   const connection = sessionTurnConnection(sessionId, options, message => {
     if (message.type === 'error') failure = message.message
   })
-  const turn: ActiveUserTurnState = { messageSent: false, expectedReplayUuid: sessionMessageUuid(options.messageId), scheduledTask: options.scheduledTask }
+  const turn: ActiveUserTurnState = {
+    messageSent: false,
+    expectedReplayUuid: sessionMessageUuid(options.messageId),
+    scheduledTask: options.scheduledTask,
+  }
   try {
     await handleUserMessage(connection, { type: 'user_message', content }, turn, options)
   } catch (error) {
-    if (activeUserTurns.get(sessionId) === turn) {
+    if (!turn.messageSent && activeUserTurns.get(sessionId) === turn) {
       releaseUserTurnWithoutResult(sessionId, turn)
       failSessionChatActivity(sessionId)
     }
@@ -1953,7 +2262,8 @@ export function stopSessionTurn(sessionId: string): void {
 }
 
 export function stopScheduledTaskTurn(sessionId: string, messageId: string): void {
-  if (activeUserTurns.get(sessionId)?.expectedReplayUuid !== sessionMessageUuid(messageId)) return
+  const turn = activeUserTurns.get(sessionId)
+  if (!turn?.scheduledTask || turn.expectedReplayUuid !== sessionMessageUuid(messageId) || turn.cancelled) return
   stopSessionTurn(sessionId)
 }
 
@@ -2070,6 +2380,12 @@ function bindSessionTurnObserver(sessionId: string): void {
   const previous = sessionTurnObservers.get(sessionId)
   if (previous) conversationService.removeOutputCallback(sessionId, previous)
   const callback = (message: any) => {
+    // Reuse the session observer during prewarm. Replacing all output callbacks
+    // here or on reconnect can drop a pending control response.
+    if (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) {
+      cacheSessionInitMetadata(sessionId, message)
+      return
+    }
     // The observer is independent of renderer subscriptions, so background
     // sessions keep their task/permission lifecycle when no page is open.
     const cliRunState = trackCliRunState(sessionId, message)
@@ -2163,7 +2479,9 @@ function removePendingInterruptedTurnResult(sessionId: string): void {
   pendingInterruptedTurnResults.set(sessionId, count - 1)
 }
 
-function forceStopSharedRuntimeForAgentCancellation(sessionId: string): void {
+function forceStopSharedRuntimeForAgentCancellation(sessionId: string, keepTeamWorkers = false): void {
+  const scheduled = activeUserTurns.get(sessionId)?.scheduledDelivery
+  if (scheduled && !scheduled.owner.isCurrent()) return
   // A killed runtime cannot emit the foreground turn's interrupted result.
   // Remove that boundary before admitting a replacement (including a local
   // slash command), otherwise its result can be consumed as the dead turn's.
@@ -2172,7 +2490,16 @@ function forceStopSharedRuntimeForAgentCancellation(sessionId: string): void {
   // Losing the CLI cannot confirm every shell descendant stopped: POSIX jobs
   // can create their own process groups, and Windows has no lifetime guard.
   runtimeExitFailedSessions.add(sessionId)
-  conversationService.stopSession(sessionId)
+  // A shell or Agent may report its start after Stop. Its delayed fallback
+  // owns the lead CLI only, even if a new team has since joined the session.
+  const teamAfterStop = nonAgentStopRequestedSessions.has(sessionId) && listTeamPlanRuntimeParentIds().includes(sessionId)
+  if (scheduled) {
+    // Detach the lead synchronously and let the existing TERM/KILL sequence
+    // escalate. Only the captured process's drain can release its execution lease.
+    void conversationService.stopSessionAndWait(sessionId, undefined, { keepTeamWorkers: true })
+      .catch(error => console.error('[WS] Scheduled CLI stop failed', error))
+  } else if (keepTeamWorkers || teamAfterStop) conversationService.stopSession(sessionId, { keepTeamWorkers: true })
+  else conversationService.stopSession(sessionId)
   forgetRuntimeInput(sessionId)
   activeCliRuns.delete(sessionId)
   cliRunsAwaitingBackgroundTasks.delete(sessionId)
@@ -2235,6 +2562,7 @@ function stopRuntimeStartedByCancelledAdmission(
 ): void {
   if (
     activeTurn.cancelled &&
+    !activeTurn.scheduledTask &&
     !activeUserTurns.has(sessionId) &&
     conversationService.hasSession(sessionId)
   ) {
@@ -2249,11 +2577,37 @@ function bindActiveUserTurnCompletion(
 ): () => void {
   const callback = (cliMsg: any) => {
     const isResult = cliMsg?.type === 'result'
+    const stillOwnsTurn = activeUserTurns.get(sessionId) === activeTurn
+    const scheduled = activeTurn.scheduledDelivery
+    if (scheduled) {
+      // A detached provider can publish a synthetic error before its CLI exits.
+      if (!scheduled.owner.isCurrent()) {
+        if (stillOwnsTurn && scheduled.consumed && isResult && !cliMsg.parent_tool_use_id && cliMsg.is_error === true) {
+          scheduled.exitFailure = cliMsg
+        }
+        return
+      }
+      const uuid = activeTurn.expectedReplayUuid!
+      if (inputTurnUuids(cliMsg)?.includes(uuid)) scheduled.started = true
+      if (cliMsg?.type === 'system' && cliMsg.subtype === 'session_message_receipt' &&
+        cliMsg.status === 'consumed' && !cliMsg.duplicate && typeof cliMsg.message_id === 'string' &&
+        sessionMessageUuid(cliMsg.message_id) === uuid && (!cliMsg.source_uuid || cliMsg.source_uuid === uuid)) {
+        scheduled.started = true
+        scheduled.consumed = true
+      }
+      // A newer human turn may already own the slot. Never accept an
+      // unscoped result for a displaced task, even after a prior receipt.
+      if (isResult && (!scheduled.started || cliMsg.parent_tool_use_id || typeof cliMsg.is_error !== 'boolean')) return
+      if (isResult && !stillOwnsTurn) {
+        const input = getResultInput(sessionId, cliMsg)
+        if (input?.consumedTurnUuid !== uuid && !input?.replyUuids.includes(uuid)) return
+      }
+    }
     const runtimeExit = isRuntimeExitResult(sessionId, cliMsg)
     const interruptedResult = !runtimeExit && consumeInterruptedTurnResult(sessionId, cliMsg)
-    const stillOwnsTurn = activeUserTurns.get(sessionId) === activeTurn
     const earlierInput = isResult && belongsToEarlierInput(sessionId, activeTurn, cliMsg)
     if (earlierInput) {
+      if (scheduled) return
       if (stillOwnsTurn) activeTurn.waitingAfterEarlierResult = true
       if (stillOwnsTurn && sessionStopRequested.has(sessionId) && activeTurn.messageSent && !activeTurn.collaborationAck) {
         // A late start can reveal that Stop interrupted the earlier input.
@@ -2271,14 +2625,15 @@ function bindActiveUserTurnCompletion(
       if (!isResult || (stillOwnsTurn && interruptedResult && pendingInterruptedTurnResults.has(sessionId))) return
     } else {
       acknowledgeActiveTurnReplay(sessionId, cliMsg)
-      if (!runtimeExit && (activeTurn.replacementAfterStop || interruptedResult)) return
+      if (!runtimeExit && (activeTurn.replacementAfterStop || (interruptedResult && (!scheduled || stillOwnsTurn)))) return
       if (stillOwnsTurn) mobileActivityClock.progress(sessionId)
       if (!isResult || (!activeTurn.messageSent && !cliMsg.is_error)) return
     }
 
     // Legacy runtimes may complete without publishing any consumed UUIDs.
     if (activeTurn.expectedReplayUuid) retireImReplyReceipt(sessionId, activeTurn.expectedReplayUuid)
-    conversationService.removeOutputCallback(sessionId, callback)
+    if (scheduled) scheduled.finish(scheduled.consumed ? cliMsg : undefined)
+    else conversationService.removeOutputCallback(sessionId, callback)
     if (!stillOwnsTurn) return
     settleSessionChatActivity(sessionId, cliMsg)
     clearActiveUserTurn(sessionId, activeTurn)
@@ -2368,6 +2723,14 @@ async function performDesktopClearCommand(
   replyAnchor?: string | null,
 ) {
   const { sessionId } = ws.data
+  const native = ws.data.runtimeHost?.driverOf(sessionId) === 'dsh-native'
+  if (!ws.data.nativeAgentNode && (native ||
+      (!conversationService.hasSession(sessionId) &&
+        (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'dsh-native'))) {
+    sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+    sendMessage(ws, { type: 'status', state: 'idle' })
+    return
+  }
 
   const workDir = conversationService.getSessionWorkDir(sessionId)
   const permissionMode = conversationService.hasSession(sessionId)
@@ -2407,7 +2770,7 @@ async function performDesktopClearCommand(
     if (runtime) await host?.closeSession(sessionId, true)
     await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
     ws.data.browserSessions?.forget(sessionId)
-    if (runtime) sendToSession(sessionId, { type: 'antigravity_session', state: 'resume', modelId: runtime.modelId })
+    if (runtime) sendToSession(sessionId, { type: native ? 'native_agent_session' : 'antigravity_session', state: 'resume', modelId: runtime.modelId })
   } catch (err) {
     sessionClearInProgress.delete(sessionId)
     resumeAgentFinalizationAfterFailedClear(sessionId, agentTasks)
@@ -2458,6 +2821,7 @@ async function performDesktopClearCommand(
 
 async function handlePrewarmSession(ws: SessionConnection) {
   const { sessionId } = ws.data
+  if (isSideChatId(sessionId)) return
   if (conversationService.hasSession(sessionId) || sessionStartupPromises.has(sessionId)) {
     return
   }
@@ -2472,7 +2836,8 @@ async function handlePrewarmSession(ws: SessionConnection) {
     return
   }
 
-  if (launchInfo?.executionBinding?.driverId === 'antigravity-acp' || runtimeTransitionPromises.has(sessionId)) return
+  if ((launchInfo?.executionBinding && launchInfo.executionBinding.driverId !== 'legacy-echoflow-runtime') ||
+      runtimeTransitionPromises.has(sessionId) || rejectedCliRuntimeConfigs.has(sessionId)) return
   if (launchInfo?.repository) {
     console.log(`[WS] Skipping prewarm for pending repository launch session ${sessionId}`)
     return
@@ -2492,8 +2857,11 @@ async function handlePrewarmSession(ws: SessionConnection) {
       if (hasPendingOrActiveUserTurn(sessionId)) {
         return
       }
-      bindPrewarmMetadataCapture(sessionId)
+      // A buffered init belongs to the same prewarm as a live init.
       markPrewarmed(sessionId)
+      for (const msg of conversationService.getRecentSdkMessages(sessionId)) {
+        cacheSessionInitMetadata(sessionId, msg)
+      }
     })
     .catch((err) => {
       prewarmPendingSessions.delete(sessionId)
@@ -2507,7 +2875,11 @@ async function handlePrewarmSession(ws: SessionConnection) {
 
 const EXIT_PLAN_MODE_TOOL_NAME = 'ExitPlanMode'
 
-const planApprovalTransitions = new Map<string, Set<string>>()
+const approvalTransitions = new Map<string, Set<string>>()
+
+// Pending projections reuse the original input object. A replacement request
+// gets a new input even if its session and request IDs are reused.
+const rejectedAttachments = new WeakMap<object, { sessionId: string; requestId: string; attemptId: string }>()
 
 function imReplyOwner(ws: SessionConnection): string | undefined {
   return ws.data.powerActivityLeaseAuthorized ? ws.data.replyOwner : undefined
@@ -2566,12 +2938,37 @@ function syncPermissionRequests(ws: SessionConnection): void {
   })
 }
 
-async function syncCliRuntime(ws: SessionConnection): Promise<void> {
+export async function notifyNativeAgentExit(sessionId: string) {
+  if (sessionClearInProgress.has(sessionId)) return
+  // An authorization change can close the worker while configuration is queued.
+  while (runtimeTransitionPromises.has(sessionId)) {
+    await runtimeTransitionPromises.get(sessionId)?.catch(() => {})
+  }
+  for (const client of activeSessions.get(sessionId) ?? []) {
+    if (client.data.nativeAgentNode) void syncCliRuntime(client, true)
+  }
+}
+
+async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promise<void> {
   const { sessionId } = ws.data
   try {
     const launchInfo = conversationService.hasSession(sessionId)
       ? null : await sessionService.getSessionLaunchInfo(sessionId)
     if (!activeSessions.get(sessionId)?.has(ws)) return
+    const binding = launchInfo?.executionBinding
+    if (nativeExit && (binding?.driverId !== 'dsh-native' || ws.data.runtimeHost?.hasSession(sessionId) ||
+        sessionClearInProgress.has(sessionId) || ws.data.nativeSelectionFailed)) return
+    if (binding?.driverId === 'dsh-native') {
+      sendMessage(ws, {
+        type: 'native_agent_session', state: ws.data.runtimeHost?.hasSession(sessionId) ? 'active' : 'resume',
+        providerId: binding.providerId, modelId: binding.modelId, workDir: binding.cwd,
+      })
+      return
+    }
+    if (rejectedCliRuntimeConfigs.get(sessionId) === NATIVE_OPEN_FAILED) {
+      sendMessage(ws, { type: 'native_agent_session', state: 'failed', repositoryLaunch: true })
+      return
+    }
     // The send gate belongs to the session, so every window must see the same failure.
     if (rejectedCliRuntimeConfigs.get(sessionId) === ANTIGRAVITY_OPEN_FAILED) {
       sendMessage(ws, { type: 'antigravity_session', state: 'failed', repositoryLaunch: true })
@@ -2595,7 +2992,6 @@ async function syncCliRuntime(ws: SessionConnection): Promise<void> {
       }
     }
     if (!launchInfo || ws.data.clientKind === 'pet') return
-    const binding = launchInfo.executionBinding
     if (binding?.driverId === 'antigravity-acp') {
       const active = ws.data.runtimeHost?.hasSession(sessionId) ? ws.data.runtimeHost.getSession(sessionId) : undefined
       sendMessage(ws, {
@@ -2604,9 +3000,16 @@ async function syncCliRuntime(ws: SessionConnection): Promise<void> {
         ...(ws.data.localRuntimeControl && { workDir: binding.cwd }),
         image: active?.capabilities.prompt.image.state === 'native', snapshot: active?.snapshot,
       })
-    } else if (ws.data.localRuntimeControl && antigravityInstallation(ws.data.runtimeHost).executablePath && !cliRuntimeId && !binding && !launchInfo.transcriptMessageCount &&
+    } else if (ws.data.localRuntimeControl && !cliRuntimeId && !binding && !launchInfo.transcriptMessageCount &&
         !isSideChatId(sessionId) && !activeUserTurns.has(sessionId)) {
-      sendMessage(ws, { type: 'antigravity_session', state: 'available', repositoryLaunch: true })
+      if (antigravityInstallation(ws.data.runtimeHost).executablePath) {
+        sendMessage(ws, { type: 'antigravity_session', state: 'available', repositoryLaunch: true })
+      }
+      if (await ws.data.nativeAgentNode?.() && activeSessions.get(sessionId)?.has(ws) &&
+          !runtimeTransitionPromises.has(sessionId) && !ws.data.runtimeHost?.hasSession(sessionId) &&
+          !activeUserTurns.has(sessionId) && !conversationService.hasSession(sessionId)) {
+        sendMessage(ws, { type: 'native_agent_session', state: 'available', repositoryLaunch: true })
+      }
     }
   } catch {
     // An unreadable transcript must not prevent reconnecting.
@@ -2619,6 +3022,17 @@ function sendApprovalError(ws: SessionConnection, message: Extract<ServerMessage
   for (const client of activeSessions.get(ws.data.sessionId) ?? []) {
     if (client !== ws) sendMessage(client, message)
   }
+}
+
+function recordRejectedAttachment(
+  sessionId: string,
+  message: Extract<ClientMessage, { type: 'permission_response' }>,
+  input?: object,
+): string | undefined {
+  const attemptId = message.attachmentAttemptId
+  if (!attemptId || typeof attemptId !== 'string' || attemptId.length > 128) return
+  if (input) rejectedAttachments.set(input, { sessionId, requestId: message.requestId, attemptId })
+  return attemptId
 }
 
 function finalizePermissionResponse(
@@ -2656,6 +3070,16 @@ function finalizePermissionResponse(
       requestId: message.requestId,
       permissionType: 'tool',
       allowed: message.allowed,
+    })
+  } else if (conversationService.getPendingPermissionToolName(sessionId, message.requestId)) {
+    const input = contentBlocks && conversationService.getPendingPermissionRequests(sessionId)
+      .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
+    const attemptId = contentBlocks && recordRejectedAttachment(sessionId, message, input)
+    sendApprovalError(ws, {
+      type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', permissionType: 'tool',
+      message: 'The approval was not delivered. Reconnect and submit your decision again.',
+      requestId: message.requestId, approvalOutcome: 'rejected',
+      ...(attemptId && { attachmentAttemptId: attemptId }),
     })
   }
   console.log(`[WS] Permission response for ${message.requestId}: ${message.allowed}`)
@@ -2714,14 +3138,29 @@ async function respondRuntimePermission(ws: SessionConnection, message: Extract<
       message.permissionUpdates?.length || message.runtimeOverride || (message.updatedInput && (!form || !message.allowed))) return reject('rejected')
   const answer = message.allowed ? form?.readAnswers(message.updatedInput?.answers) : undefined
   if (form && message.allowed && !answer) return reject('rejected')
+  const publish = form && ws.data.localTools?.questionImages(sessionId)
+  let images
+  if (message.attachments !== undefined && !Array.isArray(message.attachments)) return reject('rejected')
+  if (message.attachments?.length) {
+    if (!form || !answer || !publish || !ws.data.localRuntimeControl) return reject('rejected')
+    try {
+      images = await prepareQuestionImages(form.questions, message.updatedInput?.questionImageIndices, message.attachments)
+    } catch {
+      return reject('rejected')
+    }
+    if (!runtimeHost.pendingApprovals(sessionId).some(item => item.event === event && item.turnId === turnId)) {
+      return reject('uncertain')
+    }
+  }
   try {
     await runtimeHost.respondApproval(sessionId, event.request.requestId, option.id, { runId: event.runId, turnId }, answer)
+    publish?.(images)
   } catch {
     reject('uncertain')
   }
 }
 
-function handlePermissionResponse(
+async function handlePermissionResponse(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'permission_response' }>
 ) {
@@ -2732,12 +3171,12 @@ function handlePermissionResponse(
   }
   const toolName = conversationService.getPendingPermissionToolName(sessionId, message.requestId)
   if (!toolName) return
-  const transitions = planApprovalTransitions.get(sessionId) ?? new Set<string>()
+  const transitions = approvalTransitions.get(sessionId) ?? new Set<string>()
   if (transitions.has(message.requestId)) return
   if (message.allowed && message.runtimeOverride && toolName === EXIT_PLAN_MODE_TOOL_NAME) {
     const submission = { started: false }
     transitions.add(message.requestId)
-    planApprovalTransitions.set(sessionId, transitions)
+    approvalTransitions.set(sessionId, transitions)
     void handlePlanApprovalWithRuntimeOverride(ws, message, submission).catch((err) => {
       console.error(`[WS] Plan approval with runtime override failed for ${sessionId}:`, err)
       const pending = !submission.started && conversationService.getPendingPermissionToolName(sessionId, message.requestId)
@@ -2754,26 +3193,43 @@ function handlePermissionResponse(
     }).finally(() => {
       if (!submission.started || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) {
         transitions.delete(message.requestId)
-        if (transitions.size === 0) planApprovalTransitions.delete(sessionId)
+        if (transitions.size === 0) approvalTransitions.delete(sessionId)
       }
     })
     return
   }
-  try {
-    if (Array.isArray(message.attachments) && message.attachments.length > 0) {
-      void handlePermissionResponseWithAttachments(ws, message).catch((err) => {
-        console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
-        sendApprovalError(ws, {
-          type: 'error',
-          code: 'ATTACHMENT_PROCESSING_FAILED',
-          message: 'Failed to process attached images. The question is still waiting for your answer.',
-          requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected',
-        })
+  let contentBlocks
+  if (Array.isArray(message.attachments) && message.attachments.length > 0) {
+    const questionInput = () => conversationService.getPendingPermissionRequests(sessionId)
+      .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
+    const input = toolName === 'AskUserQuestion' ? questionInput() : undefined
+    const superseded = () => approvalTransitions.get(sessionId)?.has(message.requestId) ||
+      (input && questionInput() !== input)
+    try {
+      conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId)
+      contentBlocks = await conversationService.materializePermissionAttachments(sessionId, message.attachments)
+    } catch (err) {
+      // Another window may have answered while the images were being prepared.
+      if (superseded() || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return
+      const attemptId = recordRejectedAttachment(sessionId, message, input)
+      console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
+      sendApprovalError(ws, {
+        type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED',
+        ...(attemptId && { attachmentAttemptId: attemptId }),
+        message: 'Failed to process attached images. The question is still waiting for your answer.',
+        requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected',
       })
       return
     }
-    finalizePermissionResponse(ws, message)
+    if (superseded()) return
+  }
+  try {
+    finalizePermissionResponse(ws, message, contentBlocks)
   } catch (err) {
+    // The SDK may have consumed the answer. Keep the same lock on replay.
+    const locked = approvalTransitions.get(sessionId) ?? new Set<string>()
+    locked.add(message.requestId)
+    approvalTransitions.set(sessionId, locked)
     console.error(`[WS] Permission response outcome uncertain for ${sessionId}:`, err)
     sendApprovalError(ws, {
       type: 'error', code: 'PERMISSION_RESPONSE_UNCERTAIN',
@@ -2781,19 +3237,6 @@ function handlePermissionResponse(
       requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'uncertain',
     })
   }
-}
-
-async function handlePermissionResponseWithAttachments(
-  ws: SessionConnection,
-  message: Extract<ClientMessage, { type: 'permission_response' }>,
-): Promise<void> {
-  const { sessionId } = ws.data
-  conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId)
-  const contentBlocks = await conversationService.materializePermissionAttachments(
-    sessionId,
-    message.attachments,
-  )
-  finalizePermissionResponse(ws, message, contentBlocks)
 }
 
 function extractSessionModeUpdate(
@@ -2855,6 +3298,12 @@ async function handlePlanApprovalWithRuntimeOverride(
   submission: { started: boolean },
 ): Promise<void> {
   const { sessionId } = ws.data
+  const submitApproval = () => {
+    // Keep the transition locked if a write throws, unlock on a known refusal.
+    submission.started = true
+    submission.started = finalizePermissionResponse(ws, message)
+    return submission.started
+  }
   if (rejectStartedSideChatProviderChange(ws, message.runtimeOverride!.providerId, message.requestId)) return
   const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!)
   if (normalized.ok === false) {
@@ -2897,8 +3346,7 @@ async function handlePlanApprovalWithRuntimeOverride(
     sameRuntimeModes(prevOverride ?? launchInfo, nextOverride)
   ) {
     rejectedRuntimeConfigs.delete(sessionId)
-    submission.started = true
-    finalizePermissionResponse(ws, message)
+    submitApproval()
     return
   }
 
@@ -2937,8 +3385,7 @@ async function handlePlanApprovalWithRuntimeOverride(
       await persistSessionRuntimeConfig(sessionId, appliedOverride)
       broadcastAppliedRuntimeConfig(sessionId)
     })
-    submission.started = true
-    finalizePermissionResponse(ws, message)
+    submitApproval()
     return
   }
 
@@ -2962,8 +3409,7 @@ async function handlePlanApprovalWithRuntimeOverride(
     }
   })
 
-  submission.started = true
-  if (!finalizePermissionResponse(ws, message)) return
+  if (!submitApproval()) return
   handleStopGeneration(ws)
   // Let the CLI write the interrupted result before the restart kills the
   // process. The timeout only bounds a wedged interrupt — the restart's own
@@ -2994,6 +3440,7 @@ function handleComputerUsePermissionResponse(
   message: Extract<ClientMessage, { type: 'computer_use_permission_response' }>
 ) {
   const { sessionId } = ws.data
+  if (!computerUseApprovalService.getPendingRequests(sessionId).some(request => request.requestId === message.requestId)) return
   const ok = computerUseApprovalService.resolveApproval(
     message.requestId,
     message.response,
@@ -3029,7 +3476,13 @@ async function handleSetPermissionMode(
   // Cold sessions must participate in the same transition queue: a following
   // turn or prewarm must not start with stale metadata while this write waits.
   await enqueueRuntimeTransition(sessionId, async () => {
-    if (message.mode === 'plan' && (await sessionService.getSessionLaunchInfo(sessionId))?.agentProfile === 'lean') {
+    const launch = !conversationService.hasSession(sessionId) || message.mode === 'plan'
+      ? await sessionService.getSessionLaunchInfo(sessionId) : null
+    if (launch?.executionBinding?.driverId === 'dsh-native') {
+      sendError(ws, 'This runtime does not support permission changes.', 'PERMISSION_MODE_INVALID')
+      return
+    }
+    if (message.mode === 'plan' && launch?.agentProfile === 'lean') {
       sendMessage(ws, { type: 'error', message: 'Plan mode is unavailable in lean sessions. Choose another permission mode.', code: 'LEAN_CAPABILITY_UNAVAILABLE' })
       return
     }
@@ -3050,7 +3503,7 @@ async function handleSetPermissionMode(
       return
     }
     if (!conversationService.hasSession(sessionId)) {
-      if ((await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'antigravity-acp') {
+      if (launch?.executionBinding?.driverId === 'antigravity-acp') {
         sendMessage(ws, { type: 'antigravity_session', state: 'resume', configStatus: 'failed' })
         return
       }
@@ -3085,6 +3538,7 @@ async function applyPermissionModeToActiveSession(
   deferredPermissionModes.delete(sessionId)
   const currentMode = conversationService.getSessionPermissionMode(sessionId)
   if (currentMode === mode) {
+    sessionService.claimPlaceholder(sessionId)
     sendToSession(sessionId, { type: 'permission_mode_changed', mode })
     return
   }
@@ -3264,7 +3718,7 @@ export function observeRuntimeConfiguration(host: RuntimeHost, sessionId: string
 function handleAntigravityConfig(ws: SessionConnection, change: AntigravityChange) {
   const { sessionId, runtimeHost: host, localRuntimeControl } = ws.data
   return enqueueRuntimeTransition(sessionId, async () => {
-    if (!host?.hasSession(sessionId)) {
+    if (!host?.hasSession(sessionId) || host.driverOf(sessionId) === 'dsh-native') {
       await syncCliRuntime(ws)
       return
     }
@@ -3318,6 +3772,91 @@ function flushAntigravityConfig(host: RuntimeHost, sessionId: string) {
   }))
 }
 
+async function prepareBoundWorkspace(
+  sessionId: string, info: SessionLaunchInfo, repository?: { branch?: string; worktree: boolean },
+) {
+  const startup = sessionStartupPromises.get(sessionId)
+  if (startup) await startup.catch(() => {})
+  if (conversationService.hasSession(sessionId)) {
+    if (!prewarmedSessions.has(sessionId) && !prewarmPendingSessions.has(sessionId)) throw ApiError.conflict('CLI already started')
+    await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+    clearPrewarmState(sessionId)
+  }
+  if (info.executionBinding) {
+    await verifyRuntimeWorkspace(sessionId, info)
+  } else if (info.repository || repository !== undefined) {
+    const workspace = await prepareRuntimeWorkspace(sessionId, info, repository)
+    await sessionService.appendSessionMetadata(sessionId, workspace, info)
+    return workspace.workDir
+  }
+  return info.workDir
+}
+
+async function openNativeAgent(ws: SessionConnection, request: Extract<ClientMessage, { type: 'open_native_agent' }>) {
+  const { sessionId, runtimeHost: host, localRuntimeControl, nativeAgentNode } = ws.data
+  if (!localRuntimeControl || !nativeAgentNode || !host || isSideChatId(sessionId)) {
+    sendError(ws, 'Select EchoFlow Agent on the desktop host.', 'SESSION_ENGINE_UNAVAILABLE')
+    return
+  }
+  const busy = activeUserTurns.has(sessionId)
+  await enqueueRuntimeTransition(sessionId, async () => {
+    let reason: Extract<ServerMessage, { type: 'native_agent_session' }>['reason'] = 'unavailable'
+    let unbound = false
+    try {
+      const executable = await nativeAgentNode()
+      if (!executable) throw ApiError.conflict('Native worker unavailable')
+      reason = 'binding'
+      const info = await sessionService.getSessionLaunchInfo(sessionId)
+      const binding = info?.executionBinding
+      unbound = Boolean(info && !binding && !info.cliRuntimeId && !info.transcriptMessageCount)
+      if (!info || busy || (!unbound && binding?.driverId !== 'dsh-native') ||
+          (binding && (request.repository !== undefined ||
+            (request.providerId !== undefined && request.providerId !== binding.providerId) ||
+            (request.modelId !== undefined && request.modelId !== binding.modelId)))) {
+        throw ApiError.conflict('Session already belongs to another runtime or model')
+      }
+      reason = 'provider'
+      const providerId = binding?.providerId ?? request.providerId
+      const modelId = binding?.modelId ?? request.modelId
+      if (!isRuntimeIdentifier(providerId) || !isRuntimeIdentifier(modelId)) {
+        throw ApiError.badRequest('Select a provider and model')
+      }
+      const fingerprint = await providerService.nativeModelFingerprint(providerId, modelId)
+      if (binding && binding.accountFingerprint !== fingerprint) throw ApiError.conflict('Model authorization changed')
+      reason = 'binding'
+      let workDir = info.workDir
+      let recovered: RuntimeSession['nativeRecovery']
+      if (host.hasSession(sessionId)) {
+        if (!binding || host.driverOf(sessionId) !== 'dsh-native' ||
+            host.getSession(sessionId).nativeSessionId !== binding.nativeSessionId) throw ApiError.conflict('Binding changed')
+      } else {
+        workDir = await prepareBoundWorkspace(sessionId, info, request.repository)
+        reason = 'startup'
+        const session = await startNativeAgent(host, executable, sessionId, workDir, { provider: providerId, model: modelId }, info)
+        if (session.nativeRecovery && !terminalDelivery(info[nativeHistory]?.last?.state ?? 'unknown')) {
+          recovered = session.nativeRecovery
+        }
+      }
+      rejectedCliRuntimeConfigs.delete(sessionId)
+      rejectedRuntimeConfigs.delete(sessionId)
+      ws.data.nativeSelectionFailed = false
+      sendToSession(sessionId, { type: 'native_agent_session', state: 'active', providerId, modelId, workDir })
+      if (recovered) sendToSession(sessionId, {
+        type: 'native_delivery', messageUuid: recovered.messageUuid, state: recovered.outcome, recovered: true,
+      })
+    } catch (error) {
+      if (error instanceof NativeHistoryMismatchError) reason = 'history'
+      // An obsolete window must never redirect its draft to the winning window's model.
+      ws.data.nativeSelectionFailed = true
+      const failed = { type: 'native_agent_session', state: 'failed', reason, repositoryLaunch: true } as const
+      if (unbound && !host.hasSession(sessionId)) {
+        rejectedCliRuntimeConfigs.set(sessionId, NATIVE_OPEN_FAILED)
+        sendToSession(sessionId, failed)
+      } else sendMessage(ws, failed)
+    }
+  })
+}
+
 async function openAntigravitySession(ws: SessionConnection, { modelId, repository }: Extract<ClientMessage, { type: 'open_antigravity' }>) {
   const { sessionId, runtimeHost: host, localRuntimeControl } = ws.data
   const executablePath = antigravityInstallation(host).executablePath
@@ -3328,6 +3867,10 @@ async function openAntigravitySession(ws: SessionConnection, { modelId, reposito
     try {
       const info = await sessionService.getSessionLaunchInfo(sessionId)
       const binding = info?.executionBinding
+      if (binding?.driverId === 'dsh-native') {
+        ws.data.nativeSelectionFailed = true
+        return syncCliRuntime(ws)
+      }
       // Another window may have committed the binding while this selection was queued.
       if (binding?.driverId === 'antigravity-acp' && host.hasSession(sessionId)) {
         const active = host.getSession(sessionId)
@@ -3348,25 +3891,13 @@ async function openAntigravitySession(ws: SessionConnection, { modelId, reposito
       let cwd = info.workDir
       const selected = binding?.modelId ?? modelId
       if (!host.hasSession(sessionId)) {
-        const startup = sessionStartupPromises.get(sessionId)
-        if (startup) await startup.catch(() => {})
-        if (conversationService.hasSession(sessionId)) {
-          if (!prewarmedSessions.has(sessionId) && !prewarmPendingSessions.has(sessionId)) throw ApiError.conflict('CLI already started')
-          await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
-          clearPrewarmState(sessionId)
-        }
-        if (binding) {
-          await verifyRuntimeWorkspace(sessionId, info)
-        } else if (info.repository || repository !== undefined) {
-          const workspace = await prepareRuntimeWorkspace(sessionId, info, repository)
-          await sessionService.appendSessionMetadata(sessionId, workspace, info)
-          cwd = workspace.workDir
-        }
+        cwd = await prepareBoundWorkspace(sessionId, info, repository)
         await startAntigravitySession({ host, browsers: ws.data.browserSessions, tools: ws.data.localTools },
           sessionId, cwd, binding, selected, info.permissionMode, info.additionalDirectories)
       }
       rejectedCliRuntimeConfigs.delete(sessionId)
       rejectedRuntimeConfigs.delete(sessionId)
+      ws.data.nativeSelectionFailed = false
       const active = host.getSession(sessionId)
       for (const client of activeSessions.get(sessionId) ?? []) {
         sendMessage(client, { ...activeAntigravity(active), ...(client.data.localRuntimeControl && { workDir: cwd }) })
@@ -3411,6 +3942,10 @@ async function handleSetCliRuntime(
     const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
     const binding = launchInfo?.executionBinding
     if (binding && binding.driverId !== 'legacy-echoflow-runtime') {
+      if (binding.driverId === 'dsh-native') {
+        ws.data.nativeSelectionFailed = true
+        await syncCliRuntime(ws)
+      }
       sendMessage(ws, {
         type: 'error', code: 'SESSION_ENGINE_UNAVAILABLE',
         message: `This session requires the ${binding.engineId} engine. CLI selection is unavailable.`,
@@ -3418,6 +3953,7 @@ async function handleSetCliRuntime(
       return
     }
 
+    ws.data.nativeSelectionFailed = false
     const pendingSelection = deferredCliRuntimeRestarts.get(sessionId)
     if (pendingSelection?.runtimeId === cliRuntimeId) {
       pendingSelection.requester = ws
@@ -3471,7 +4007,8 @@ async function handleSetRuntimeConfig(
   // A user message arriving in that async admission window must wait for the
   // selected runtime instead of entering the previous provider's CLI process.
   await enqueueRuntimeTransition(sessionId, async () => {
-    if (ws.data.runtimeHost?.hasSession(sessionId)) {
+    if (ws.data.runtimeHost?.hasSession(sessionId) || (!conversationService.hasSession(sessionId) &&
+        (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'dsh-native')) {
       sendMessage(ws, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'This session uses its bound runtime model.' })
       return
     }
@@ -3495,6 +4032,7 @@ async function handleSetRuntimeConfig(
       return
     }
 
+    sessionService.claimPlaceholder(sessionId)
     const nextOverride = normalized.override
     const side = getSideChat(sessionId)
     if (side?.started) {
@@ -3802,17 +4340,53 @@ async function restartSessionWithRuntimeConfig(
   }
 }
 
+function currentStopTurnId(sessionId: string): string | null {
+  return activeUserTurns.get(sessionId)?.expectedReplayUuid ??
+    executingInputUuids.get(sessionId)?.replyUuids.at(-1) ??
+    engineOutputs.get(sessionId)?.stopTurnId ?? null
+}
+
+async function handleTargetedStop(ws: SessionConnection, target: StopTarget): Promise<void> {
+  const { sessionId } = ws.data
+  const reject = () => sendError(ws, 'The stop target changed. Check the current task and try again.', 'STOP_TARGET_CHANGED')
+  if (target?.sessionId !== sessionId || (!target.team && !target.turnId)) return reject()
+  let stopTeam: TeamPlanRecord | undefined
+  if (target.team !== undefined) {
+    const plan = await findTeamPlanForSession(sessionId).catch(() => null)
+    if (!plan || !target.team || plan.sessionId !== sessionId ||
+        plan.incarnationId !== target.team.incarnationId || plan.planId !== target.team.planId ||
+        plan.parentPlanId !== target.team.parentPlanId) return reject()
+    stopTeam = plan
+  }
+  // The lead may have started a replacement while the plan was being read.
+  if (migrationMaintenance.isActive || target.turnId !== currentStopTurnId(sessionId)) return reject()
+  if (target.turnId === null && (hasLiveUserTurnForClient(sessionId) || engineOutputs.has(sessionId))) return reject()
+  sendMessage(ws, { type: 'stop_accepted' })
+  handleStopGeneration(ws, { reapBackgroundTasks: true, stopTeam })
+}
+
 function handleStopGeneration(
   ws: SessionConnection,
-  options: { reapBackgroundTasks?: boolean } = {},
+  options: { reapBackgroundTasks?: boolean; stopTeam?: TeamPlanRecord } = {},
 ) {
   const { sessionId } = ws.data
-  emitSessionTurnEvent({ type: 'stopped', sessionId })
   const stoppedTurn = activeUserTurns.get(sessionId)
+  if (stoppedTurn?.scheduledDelivery && !stoppedTurn.scheduledDelivery.owner.isCurrent()) return
+  emitSessionTurnEvent({ type: 'stopped', sessionId })
+  // A reservation before the socket write owns no CLI work to interrupt.
+  const stopBackground = options.reapBackgroundTasks &&
+    (activeAgentTasks.get(sessionId)?.size || activeNonAgentTasks.get(sessionId)?.size)
+  if (stoppedTurn?.scheduledTask && !stoppedTurn.messageSent && !options.stopTeam && !stopBackground) {
+    stoppedTurn.cancelled = true
+    releaseUserTurnWithoutResult(sessionId, stoppedTurn)
+    mobileActivityClock.finish(sessionId)
+    sendToSession(sessionId, { type: 'status', state: 'idle' })
+    return
+  }
   stoppedTurn?.localController?.abort()
   const interruptedInput = executingInputUuids.get(sessionId)
   ws.data.browserSessions?.end(sessionId, undefined, true)
-  const queuedOrdinaryTurn = stoppedTurn?.messageSent && !stoppedTurn.collaborationAck &&
+  const queuedOrdinaryTurn = stoppedTurn?.messageSent && !stoppedTurn.collaborationAck && !stoppedTurn.scheduledTask &&
     (interruptedInput ? belongsToEarlierInput(sessionId, stoppedTurn) : stoppedTurn.waitingAfterEarlierResult === true)
   const agentTasks = [...(activeAgentTasks.get(sessionId)?.values() ?? [])]
   // A user-issued Stop ends the whole session's work. Background shell tasks
@@ -3864,7 +4438,8 @@ function handleStopGeneration(
   if (stoppedTurn && !stoppedTurn.messageSent) {
     stoppedTurn.cancelled = true
     stoppedTurn.replacementAfterStop = false
-    releaseUserTurnWithoutResult(sessionId, stoppedTurn)
+    if (stoppedTurn.nativeDispatch === 'writing') stoppedTurn.nativeDispatch = 'stopped'
+    if (!stoppedTurn.nativeDispatch) releaseUserTurnWithoutResult(sessionId, stoppedTurn)
   } else if (stoppedTurn) {
     stoppedTurn.cancelled = !queuedOrdinaryTurn
     stoppedTurn.replacementAfterStop = queuedOrdinaryTurn === true
@@ -3879,6 +4454,9 @@ function handleStopGeneration(
     stopTrackedBackgroundTask(sessionId, taskId)
   }
 
+  const interrupt = () => options.stopTeam
+    ? conversationService.sendInterrupt(sessionId, options.stopTeam)
+    : conversationService.sendInterrupt(sessionId)
   if (
     stoppedTurn &&
     conversationService.hasSession(sessionId) &&
@@ -3886,7 +4464,13 @@ function handleStopGeneration(
   ) {
     // First try graceful interrupt via SDK control message
     if (stoppedTurn.messageSent) addPendingInterruptedTurnResult(sessionId)
-    const interruptSent = conversationService.sendInterrupt(sessionId)
+    let interruptSent = false
+    try {
+      interruptSent = interrupt()
+    } catch (error) {
+      if (!stoppedTurn.scheduledDelivery) throw error
+      console.error('[WS] Scheduled interrupt failed, awaiting forced stop', error)
+    }
     if (stoppedTurn.messageSent) {
       if (interruptSent) {
         stoppedTurn.interruptBoundaryPending = true
@@ -3894,10 +4478,10 @@ function handleStopGeneration(
         removePendingInterruptedTurnResult(sessionId)
       }
     }
-  } else if (!stoppedTurn && conversationService.hasSession(sessionId)) {
+  } else if (options.stopTeam || (!stoppedTurn && conversationService.hasSession(sessionId))) {
     // The leader can already be idle while approved process teammates still
     // run or await readiness. Both UI and programmatic Stop revoke those workers.
-    conversationService.sendInterrupt(sessionId)
+    interrupt()
   }
 
   if (
@@ -3906,6 +4490,8 @@ function handleStopGeneration(
   ) {
     // Force-kill if still running after 3 seconds
     setTimeout(() => {
+      if (stoppedTurn?.scheduledDelivery && (!stoppedTurn.scheduledDelivery.owner.isCurrent() ||
+        activeUserTurns.get(sessionId) !== stoppedTurn)) return
       const stoppedForegroundStillCurrent = Boolean(
         stoppedTurn &&
         stoppedTurn.cancelled &&
@@ -3913,6 +4499,7 @@ function handleStopGeneration(
           activeUserTurns.get(sessionId) === stoppedTurn ||
           (
             stoppedTurn.sendStarted === true &&
+            !stoppedTurn.scheduledTask &&
             !stoppedTurn.messageSent &&
             !activeUserTurns.has(sessionId)
           )
@@ -3939,7 +4526,7 @@ function handleStopGeneration(
         conversationService.hasSession(sessionId)
       ) {
         console.log(`[WS] Force-killing CLI subprocess for session: ${sessionId}`)
-        forceStopSharedRuntimeForAgentCancellation(sessionId)
+        forceStopSharedRuntimeForAgentCancellation(sessionId, Boolean(options.stopTeam))
         void emitAuthoritativeStoppedForActiveAgents(sessionId)
       }
     }, 3_000)
@@ -3947,7 +4534,7 @@ function handleStopGeneration(
 
   // A bound turn drains tool results and commits history before releasing admission.
   // Clients can send their next queued message as soon as they see idle.
-  if (!stoppedTurn?.runtimeHost || !stoppedTurn.messageSent) {
+  if (!stoppedTurn?.runtimeHost || (!stoppedTurn.messageSent && !stoppedTurn.nativeDispatch)) {
     sendToSession(sessionId, { type: 'status', state: 'idle' })
   }
 }
@@ -4267,6 +4854,10 @@ function replayAgentStopFailures(
   }
 }
 
+function unrefTimer(timer: number | NodeJS.Timeout) {
+  if (timer !== null && typeof timer === 'object') timer.unref?.()
+}
+
 function scheduleAgentStopFinalizationRetry(
   sessionId: string,
   task: ActiveAgentTaskState,
@@ -4290,9 +4881,7 @@ function scheduleAgentStopFinalizationRetry(
       current.stopFailureMessage = undefined
       void migrationMaintenance.track(emitAuthoritativeAgentStopped(sessionId, current))
     }, delayMs)
-    if (typeof task.finalizationRetryTimer === 'object') {
-      task.finalizationRetryTimer.unref?.()
-    }
+    unrefTimer(task.finalizationRetryTimer)
   }
   scheduleDisconnectedSessionCleanupIfIdle(sessionId)
 }
@@ -4548,7 +5137,7 @@ function emitAuthoritativeNonAgentStopped(
         task.finalizationRetryTimer = undefined
         if (!migrationMaintenance.isActive) void emitAuthoritativeNonAgentStopped(sessionId, task)
       }, delay)
-      if (typeof task.finalizationRetryTimer === 'object') task.finalizationRetryTimer.unref?.()
+      unrefTimer(task.finalizationRetryTimer)
     }
     scheduleDisconnectedSessionCleanupIfIdle(sessionId)
     return false
@@ -4999,7 +5588,7 @@ function cleanupSessionRuntimeState(
   deferredRuntimeRestarts.delete(sessionId)
   deferredPermissionModes.delete(sessionId)
   runtimeTransitionPromises.delete(sessionId)
-  planApprovalTransitions.delete(sessionId)
+  approvalTransitions.delete(sessionId)
   sessionStartupPromises.delete(sessionId)
   lastResolvedStartupWorkDirs.delete(sessionId)
   taskNotificationPersistence.delete(sessionId)
@@ -5035,10 +5624,12 @@ function markPrewarmed(sessionId: string) {
     // CLI-startup window, so a turn racing through startup is protected even if
     // the client has briefly disconnected. The prewarm idle timer is only meant
     // to reclaim truly idle prewarmed sessions — not to interrupt a conversation.
-    if (turnActive || hasClients) {
+    if (turnActive) {
       prewarmedSessions.delete(sessionId)
       return
     }
+    // Disconnect cleanup takes over when the last observing client leaves.
+    if (hasClients) return
     console.log(`[WS] Prewarmed session ${sessionId} idle for ${timeoutMs}ms, stopping CLI subprocess`)
     conversationService.stopSession(sessionId)
     prewarmedSessions.delete(sessionId)
@@ -5049,13 +5640,17 @@ function markPrewarmed(sessionId: string) {
 function cacheSessionInitMetadata(sessionId: string, cliMsg: any) {
   if (cliMsg?.type !== 'system' || cliMsg.subtype !== 'init') return
   if (typeof cliMsg.cwd === 'string' && cliMsg.cwd.trim()) {
+    const unchangedPrewarm = (prewarmPendingSessions.has(sessionId) || prewarmedSessions.has(sessionId)) &&
+      conversationService.getSessionWorkDir(sessionId) === cliMsg.cwd
     conversationService.updateSessionWorkDir(sessionId, cliMsg.cwd)
-    void migrationMaintenance.track((async () => {
-      await sessionService.appendSessionMetadata(sessionId, {
-        workDir: cliMsg.cwd,
-      })
-      await sessionService.deletePlaceholderSessionFiles(sessionId, cliMsg.cwd)
-    })())
+    if (!unchangedPrewarm) {
+      void migrationMaintenance.track((async () => {
+        await sessionService.appendSessionMetadata(sessionId, {
+          workDir: cliMsg.cwd,
+        })
+        await sessionService.deletePlaceholderSessionFiles(sessionId, cliMsg.cwd)
+      })())
+    }
   }
   if (cliMsg.slash_commands && Array.isArray(cliMsg.slash_commands)) {
     updateSessionSlashCommands(sessionId, cliMsg.slash_commands, { notifyClient: false })
@@ -5074,35 +5669,39 @@ function isDuplicateOfLastApiError(
   )
 }
 
-function bindPrewarmMetadataCapture(sessionId: string) {
-  for (const msg of conversationService.getRecentSdkMessages(sessionId)) {
-    cacheSessionInitMetadata(sessionId, msg)
-  }
-  if (!conversationService.hasSession(sessionId)) return
-
-  conversationService.clearOutputCallbacks(sessionId)
-  conversationService.onOutput(sessionId, (cliMsg) => {
-    cacheSessionInitMetadata(sessionId, cliMsg)
-  })
+function allowSideChatConnection(ws: SessionConnection) {
+  if (!isSideChatId(ws.data.sessionId)) return true
+  const side = getSideChat(ws.data.sessionId)
+  return side && !side.closed && (!side.runtime || ws.data.localRuntimeControl)
 }
 
-async function resolveSessionWorkDir(sessionId: string, fallback = os.homedir()): Promise<string> {
-  let workDir = fallback
+async function resolveSessionWorkDir(sessionId: string): Promise<string> {
+  if (isSideChatId(sessionId)) {
+    const side = getSideChat(sessionId)
+    if (!side || side.runtime) throw ApiError.conflict('CLI side chat unavailable')
+    await verifySideChatRoots(side)
+    return side.launchInfo.workDir
+  }
+  let resolved: string | null = null
   try {
-    const resolved = await sessionService.getSessionWorkDir(sessionId)
-    if (resolved) workDir = resolved
-    console.log(
-      `[WS] resolveSessionWorkDir: sessionId=${sessionId}, resolved workDir=${JSON.stringify(
-        resolved,
-      )}, will spawn CLI with workDir=${workDir}`,
-    )
+    resolved = await sessionService.getSessionWorkDir(sessionId)
   } catch (resolveErr) {
     console.warn(
-      `[WS] resolveSessionWorkDir: failed to resolve workDir for ${sessionId}, using fallback=${workDir}: ${
+      `[WS] resolveSessionWorkDir: failed to resolve workDir for ${sessionId}: ${
         resolveErr instanceof Error ? resolveErr.message : String(resolveErr)
       }`,
     )
   }
+  // Android sets HOME to the app root, one level above the projects.
+  if (!resolved && isMobileSidecar()) {
+    throw new ConversationStartupError('Mobile session project is unavailable', 'WORKDIR_INVALID')
+  }
+  const workDir = resolved || os.homedir()
+  console.log(
+    `[WS] resolveSessionWorkDir: sessionId=${sessionId}, resolved workDir=${JSON.stringify(
+      resolved,
+    )}, will spawn CLI with workDir=${workDir}`,
+  )
   return workDir
 }
 
@@ -5132,8 +5731,9 @@ async function ensureCliSessionStarted(
     const workDir = await resolveSessionWorkDir(sessionId)
     lastResolvedStartupWorkDirs.set(sessionId, workDir)
     const runtimeSettings = await getRuntimeSettings(sessionId)
-    const startupSettings = reason === 'prewarm_session' || hasStoppedTurnBoundary(sessionId) || interruptedSessionChats.has(sessionId)
-      ? { ...runtimeSettings, resumeInterruptedTurn: false }
+    const prewarm = reason === 'prewarm_session'
+    const startupSettings = prewarm || hasStoppedTurnBoundary(sessionId) || interruptedSessionChats.has(sessionId)
+      ? { ...runtimeSettings, resumeInterruptedTurn: false, ...(prewarm && { prewarm }) }
       : runtimeSettings
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await sendRepositoryStartupStatus(ws, sessionId, reason)
@@ -5159,6 +5759,7 @@ export async function ensureCliSessionStartedForControl(
   sessionId: string,
   requestUrl: URL,
 ): Promise<void> {
+  sessionService.claimPlaceholder(sessionId)
   while (runtimeTransitionPromises.has(sessionId)) {
     await runtimeTransitionPromises.get(sessionId)
   }
@@ -5549,6 +6150,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
           type: 'permission_request',
           requestId: cliMsg.request_id,
           toolName: cliMsg.request.tool_name || 'Unknown',
+          ...(cliMsg.request.tool_name === 'AskUserQuestion' && { rejectedAttachmentAttemptId: null }),
           toolUseId:
             typeof cliMsg.request.tool_use_id === 'string'
               ? cliMsg.request.tool_use_id
@@ -5891,11 +6493,29 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
 }
 
 function sendMessage(ws: SessionConnection, message: ServerMessage) {
+  if (message.type === 'native_delivery' && !ws.data.nativeAgentNode) return
+  if (message.type === 'native_agent_session') {
+    if (!ws.data.nativeAgentNode) return
+    // A peer's successful selection cannot authorize this window's pending draft.
+    if (ws.data.nativeSelectionFailed && message.state === 'active') message = { ...message, state: 'resume' }
+  }
   let outgoing = ws.data.clientKind === 'pet'
     ? toPetServerMessage(message)
     : message
+  if (outgoing?.type === 'status' && outgoing.state !== 'idle' && ws.data.clientKind !== 'pet') {
+    const stopTurnId = currentStopTurnId(ws.data.sessionId)
+    if (stopTurnId) outgoing = { ...outgoing, stopTurnId }
+  }
   if (outgoing?.type === 'antigravity_session' && outgoing.snapshot?.configuration) {
     outgoing = { ...outgoing, canConfigure: Boolean(ws.data.localRuntimeControl) }
+  }
+  if (outgoing?.type === 'antigravity_session' && outgoing.state === 'active' && ws.data.localRuntimeControl &&
+      ws.data.localTools?.hasLocalSkills(ws.data.sessionId)) {
+    outgoing = { ...outgoing, localSkills: true }
+  }
+  if (outgoing?.type === 'permission_request' && outgoing.toolName === 'AskUserQuestion' &&
+      outgoing.requestId.startsWith('runtime:') && ws.data.localRuntimeControl && ws.data.localTools?.questionImages(ws.data.sessionId)) {
+    outgoing = { ...outgoing, input: { ...(outgoing.input as object), questionImages: true } }
   }
   if (outgoing?.type === 'tool_result' && ws.data.mediaRefs) {
     outgoing = projectLiveToolResult(outgoing, ws.data.sessionId)
@@ -5919,7 +6539,8 @@ function hasPendingOrActiveUserTurn(sessionId: string): boolean {
 
 function hasLiveUserTurnForClient(sessionId: string): boolean {
   const activeTurn = activeUserTurns.get(sessionId)
-  return Boolean(activeTurn && (!activeTurn.cancelled || (activeTurn.runtimeHost && activeTurn.messageSent)))
+  return Boolean(activeTurn && (!activeTurn.cancelled || activeTurn.nativeDispatch ||
+    (activeTurn.runtimeHost && activeTurn.messageSent)))
 }
 
 export function scheduleDisconnectedRuntimeApprovalCleanup(sessionId: string, host: RuntimeHost): void {
@@ -6168,9 +6789,16 @@ function replayPendingPermissionRequests(
 ): string[] {
   const requests = conversationService.getPendingPermissionRequests(sessionId)
   for (const request of requests) {
+    const submitting = approvalTransitions.get(sessionId)?.has(request.requestId)
+    const rejection = rejectedAttachments.get(request.input)
     sendMessage(ws, {
       type: 'permission_request',
       requestId: request.requestId,
+      ...(submitting && { submitting: true }),
+      ...(request.toolName === 'AskUserQuestion' && {
+        rejectedAttachmentAttemptId: !submitting && rejection?.sessionId === sessionId && rejection.requestId === request.requestId
+          ? rejection.attemptId : null,
+      }),
       toolName: request.toolName,
       ...(request.toolUseId ? { toolUseId: request.toolUseId } : {}),
       input: request.input,
@@ -6342,7 +6970,7 @@ function boundTaskNotificationPersistence(
     const timer = setTimeout(() => {
       reject(new Error(`Timed out saving task notification after ${timeoutMs}ms`))
     }, timeoutMs)
-    if (typeof timer === 'object') timer.unref?.()
+    unrefTimer(timer)
 
     persistence.then(
       () => {
@@ -7036,10 +7664,10 @@ async function waitForRuntimeTransitionBeforeUserTurn(
         : undefined
   }
 
-  const rejectedCliRuntime = rejectedCliRuntimeConfigs.get(sessionId)
+  const rejectedCliRuntime = ws.data.nativeSelectionFailed ? NATIVE_OPEN_FAILED : rejectedCliRuntimeConfigs.get(sessionId)
   const rejectedConfig = rejectedRuntimeConfigs.get(sessionId)
   if (rejectedCliRuntime || rejectedConfig) {
-    const message = rejectedCliRuntime
+    const message = rejectedCliRuntime === NATIVE_OPEN_FAILED ? NATIVE_OPEN_FAILED : rejectedCliRuntime
       ? `The message was not sent. ${rejectedCliRuntime} Select a valid CLI runtime, then retry.`
       : `The message was not sent. ${rejectedConfig} Select a valid model and reasoning effort, then retry.`
     sendMessage(ws, { type: 'error', replyAnchor, message, code: 'USER_TURN_FAILED', retryable: true })
@@ -7200,7 +7828,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   legacyQueuedSessionChats.clear()
   interruptedSessionChats.clear()
   runtimeTransitionPromises.clear()
-  planApprovalTransitions.clear()
+  approvalTransitions.clear()
   sessionStartupPromises.clear()
   for (const [sessionId, callback] of sessionTurnObservers) {
     conversationService.removeOutputCallback(sessionId, callback)

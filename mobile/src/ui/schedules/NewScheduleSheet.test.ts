@@ -25,17 +25,17 @@ test('new schedule defaults distinguish native settings from an explicit model s
     mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({ View: 'View', TextInput: 'TextInput', ScrollView: 'ScrollView', Pressable: 'Pressable' }))
     mock.module(${JSON.stringify(import.meta.resolve('react-native-safe-area-context'))}, () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => Object.fromEntries([
-      ...['Button','Chevron','Group','InlineError','PageSheet','Separator','TextButton'].map(name => [name, name]), ['useColors', () => ({})],
+      ...['Button','Chevron','FieldRow','Group','InlineError','PageSheet','Separator','TextButton'].map(name => [name, name]), ['useColors', () => ({})],
     ]))
     mock.module(${JSON.stringify(import.meta.resolve('../Text'))}, () => ({ Text: 'Text' }))
     mock.module(${JSON.stringify(import.meta.resolve('../KeyboardViewport'))}, () => ({ KeyboardViewport: 'KeyboardViewport' }))
-    mock.module(${JSON.stringify(import.meta.resolve('./parts'))}, () => ({ FormRow: 'FormRow' }))
     mock.module(${JSON.stringify(import.meta.resolve('./ProjectPickerSheet'))}, () => ({ ProjectPickerSheet: 'ProjectPickerSheet' }))
     mock.module(${JSON.stringify(import.meta.resolve('./ScheduleFields'))}, () => ({ ScheduleFields: 'ScheduleFields' }))
     mock.module(${JSON.stringify(import.meta.resolve('./ScheduleExecutionFields'))}, () => ({ ScheduleExecutionFields: 'ScheduleExecutionFields' }))
     const { NewScheduleSheet } = require(${JSON.stringify(import.meta.resolve('./NewScheduleSheet'))})
     const requests = []
     const client = {
+      host: { id: 'desk' },
       async get(path) {
         if (path.includes('recent-projects')) return { projects: [{ realPath: '/fixture/project', projectName: 'Fixture project' }] }
         if (path === '/api/models/current') return { model: { id: 'native-fixture' } }

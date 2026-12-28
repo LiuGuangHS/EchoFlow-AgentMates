@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import { Database } from 'bun:sqlite'
 import { createHash } from 'crypto'
 import { promises as mutableFs } from 'fs'
@@ -786,13 +787,13 @@ describe('trace capture service', () => {
     process.env.ECHOFLOW_TRACE_PROVIDER_NAME = 'Sub2API-ChatGPT'
     process.env.ECHOFLOW_TRACE_PROVIDER_FORMAT = 'anthropic'
     try {
-      globalThis.fetch = (async () => new Response(
+      globalThis.fetch = offlineFetch(async () => new Response(
         JSON.stringify({ id: 'msg-direct-trace', content: [{ type: 'text', text: 'ok' }] }),
         {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         },
-      )) as typeof fetch
+      ))
 
       const traceFetch = createDumpPromptsFetch('agent-direct', {
         traceSessionId: 'session-direct-provider',
@@ -844,13 +845,13 @@ describe('trace capture service', () => {
     let wireBytes = 0
     let plainBody = ''
     try {
-      globalThis.fetch = (async (_input, init) => {
+      globalThis.fetch = offlineFetch(async (_input, init) => {
         expect(new Headers(init?.headers).get('content-encoding')).toBe('zstd')
         expect(init?.body).toBeInstanceOf(Uint8Array)
         wireBytes = (init!.body as Uint8Array).byteLength
         plainBody = Buffer.from(await Bun.zstdDecompress(init!.body as Uint8Array)).toString('utf8')
         return Response.json({ id: 'resp_zstd_audit', object: 'response', model: 'gpt-6-astra', status: 'completed', output: [] })
-      }) as typeof fetch
+      })
       const traced = createDumpPromptsFetch('zstd-audit', { traceSessionId: 'session-zstd-audit' })
       const codex = buildOpenAICodexFetch(traced, 'test')
       await (await codex('https://api.anthropic.com/v1/messages', {
@@ -885,13 +886,13 @@ describe('trace capture service', () => {
     const originalTraceEnv = readLegacyProductEnv('TRACE_API_CALLS')
     process.env.ECHOFLOW_TRACE_API_CALLS = '1'
     try {
-      globalThis.fetch = (async () => new Response(
+      globalThis.fetch = offlineFetch(async () => new Response(
         JSON.stringify({ id: 'msg-request-input', content: [{ type: 'text', text: 'ok' }] }),
         {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         },
-      )) as typeof fetch
+      ))
 
       const traceFetch = createDumpPromptsFetch('agent-direct-request-input', {
         traceSessionId: 'session-direct-request-input',
@@ -931,9 +932,9 @@ describe('trace capture service', () => {
     const originalTraceEnv = readLegacyProductEnv('TRACE_API_CALLS')
     process.env.ECHOFLOW_TRACE_API_CALLS = '1'
     try {
-      globalThis.fetch = (async () => {
+      globalThis.fetch = offlineFetch(async () => {
         throw new Error('network down for trace')
-      }) as typeof fetch
+      })
 
       const traceFetch = createDumpPromptsFetch('agent-direct-fail', {
         traceSessionId: 'session-direct-provider-fail',
@@ -974,13 +975,13 @@ describe('trace capture service', () => {
     let seenHeader: string | null = null
     process.env.ECHOFLOW_TRACE_API_CALLS = '1'
     try {
-      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(async (_input: RequestInfo | URL, init?: RequestInit) => {
         seenHeader = new Headers(init?.headers).get('x-claude-code-session-id')
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      })
 
       const traceFetch = createDumpPromptsFetch('agent-proxy', {
         traceSessionId: 'session-local-proxy',
@@ -1009,7 +1010,7 @@ describe('trace capture service', () => {
       // A stream that sends one chunk then goes silent forever, like the
       // wedged upstream in #766. The mock ignores the abort signal, so the
       // trace capture must end the read itself.
-      globalThis.fetch = (async () => {
+      globalThis.fetch = offlineFetch(async () => {
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(new TextEncoder().encode('data: {"type":"message_start"}\n\n'))
@@ -1019,7 +1020,7 @@ describe('trace capture service', () => {
           status: 200,
           headers: { 'Content-Type': 'text/event-stream' },
         })
-      }) as typeof fetch
+      })
 
       const abortController = new AbortController()
       const traceFetch = createDumpPromptsFetch('agent-direct-abort', {
@@ -1069,7 +1070,7 @@ describe('trace capture service', () => {
     const originalTraceEnv = readLegacyProductEnv('TRACE_API_CALLS')
     process.env.ECHOFLOW_TRACE_API_CALLS = '1'
     try {
-      globalThis.fetch = (async () => {
+      globalThis.fetch = offlineFetch(async () => {
         const stream = new ReadableStream<Uint8Array>({
           start() {
             // No chunks at all: headers arrived, body never produces bytes.
@@ -1079,7 +1080,7 @@ describe('trace capture service', () => {
           status: 200,
           headers: { 'Content-Type': 'text/event-stream' },
         })
-      }) as typeof fetch
+      })
 
       const abortController = new AbortController()
       const traceFetch = createDumpPromptsFetch('agent-direct-abort-bare', {
@@ -1117,13 +1118,13 @@ describe('trace capture service', () => {
     const originalTraceEnv = readLegacyProductEnv('TRACE_API_CALLS')
     process.env.ECHOFLOW_TRACE_API_CALLS = '1'
     try {
-      globalThis.fetch = (async () => new Response(
+      globalThis.fetch = offlineFetch(async () => new Response(
         JSON.stringify({ id: 'msg-late-abort', content: [{ type: 'text', text: 'ok' }] }),
         {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         },
-      )) as typeof fetch
+      ))
 
       const abortController = new AbortController()
       const traceFetch = createDumpPromptsFetch('agent-late-abort', {
@@ -1165,14 +1166,14 @@ describe('trace capture service', () => {
     process.env.ECHOFLOW_TRACE_API_CALLS = '1'
     try {
       const abortController = new AbortController()
-      globalThis.fetch = (async () => {
+      globalThis.fetch = offlineFetch(async () => {
         // Mirror undici: reject with an AbortError once the signal aborts
         // before headers arrive (SDK client timeout during prefill).
         abortController.abort()
         const error = new Error('This operation was aborted')
         error.name = 'AbortError'
         throw error
-      }) as typeof fetch
+      })
 
       const traceFetch = createDumpPromptsFetch('agent-fetch-abort', {
         traceSessionId: 'session-fetch-abort',
@@ -1725,7 +1726,7 @@ describe('session trace API', () => {
       `http://localhost:3456/api/traces/session-revision-probe/revision?sinceRevision=${first.revision}`,
     )
     const secondRes = await handleApiRequest(secondReq, new URL(secondReq.url))
-    const second = await secondRes.json() as { revision: number; changed: boolean; reset: boolean }
+    const second = await secondRes.json()
 
     expect(secondRes.status).toBe(200)
     expect(second).toEqual({

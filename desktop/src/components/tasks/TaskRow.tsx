@@ -1,12 +1,17 @@
 import { describeTaskSchedule } from '@/lib/scheduledTask'
 import { Fragment, useCallback, useState, useRef } from 'react'
-import { CirclePause, CirclePlay, Clock, Ellipsis, LoaderCircle, Pencil, Play, ScrollText, Trash2 } from 'lucide-react'
+import { CirclePause, CirclePlay, Clock, Ellipsis, Pencil, Play, ScrollText, Trash2 } from 'lucide-react'
+import { ApiError } from '@/api/client'
+import { connectionSignal } from '@/api/connectionLifetime'
+import { useUIStore } from '@/stores/uiStore'
 import type { CronTask } from '../../types/task'
-import { useTaskStore } from '../../stores/taskStore'
+import { isOneTimeTask, useTaskStore } from '../../stores/taskStore'
 import { useTranslation } from '../../i18n'
 import { TaskRunsPanel } from './TaskRunsPanel'
 import { ConfirmPopover } from '@/components/tasks/ConfirmPopover'
 import { Badge, StatusDot } from '@/components/ui/Badge'
+import { Button } from '@/components/ui/Button'
+import { Spinner } from '@/components/ui/Spinner'
 import { IconButton } from '@/components/ui/IconButton'
 import { useDismissable } from '@/hooks/useDismissable'
 
@@ -16,16 +21,25 @@ type Props = {
   onToggleLogs: () => void
 }
 
-type ConfirmAction = 'run' | 'toggle' | 'delete' | null
+type Confirmation = Pick<CronTask, 'id' | 'revision' | 'enabled'> & {
+  action: 'run' | 'delete' | 'toggle'
+  owner: AbortSignal
+}
 
 export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
-  const { deleteTask, updateTask, runTask } = useTaskStore()
+  const { deleteTask, updateTask, runTask, fetchTasks, rowStates, setRowState } = useTaskStore()
+  const owner = connectionSignal()
+  const addToast = useUIStore(state => state.addToast)
   const t = useTranslation()
   const openTaskEditor = useTaskStore(state => state.openTaskEditor)
   const [showMenu, setShowMenu] = useState(false)
-  const [isRunning, setIsRunning] = useState(false)
-  const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null)
-  const [logsRefreshKey, setLogsRefreshKey] = useState(0)
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
+  const {
+    run: isRunning, delete: isDeleting, toggle: isToggling,
+    unconfirmedRun, logsVersion = 0,
+  } = rowStates.get(task.id) ?? {}
+  // Only launches settling during this visit should start the panel's fast polling.
+  const [initialLogsVersion] = useState(logsVersion)
   const menuRef = useRef<HTMLDivElement>(null)
   const confirmRef = useRef<HTMLDivElement>(null)
 
@@ -35,49 +49,103 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
   // tapping outside left this menu open. Escape now closes them too; neither
   // overlay lives inside a dialog, so no propagation guard is needed.
   const closeMenu = useCallback(() => setShowMenu(false), [])
-  const closeConfirm = useCallback(() => setConfirmAction(null), [])
+  const closeConfirm = useCallback(() => setConfirmation(null), [])
 
   useDismissable({ open: showMenu, refs: [menuRef], onDismiss: closeMenu })
-  useDismissable({ open: confirmAction !== null, refs: [confirmRef], onDismiss: closeConfirm })
+  useDismissable({ open: confirmation !== null, refs: [confirmRef], onDismiss: closeConfirm })
 
-  const handleRunNow = async () => {
-    setConfirmAction(null)
-    setIsRunning(true)
-    if (!showLogs) onToggleLogs() // open logs panel (accordion will close others)
-    try {
-      await runTask(task.id)
-      setLogsRefreshKey((k) => k + 1)
-    } catch (err) {
-      console.error('Failed to run task:', err)
-    } finally {
-      setIsRunning(false)
-    }
+  const openConfirm = (action: Confirmation['action']) => {
+    closeMenu()
+    setConfirmation({ action, owner, id: task.id, revision: task.revision, enabled: task.enabled })
   }
 
   // A finished one-time task has no future run to resume; it is not "disabled".
   const finished = task.scheduleState === 'completed'
+  const oneTime = isOneTimeTask(task)
+  // A claimed one-shot has no next run, even before its terminal revision arrives.
+  const claimed = task.schedule?.kind === 'once' && !!task.lastFiredAt && task.nextRunAt === undefined
+  const canRun = task.enabled && !finished && !claimed
+  // Retire the old confirmation before a refreshed row can act on another task or revision.
+  if (confirmation && (
+    confirmation.owner.aborted ||
+    confirmation.id !== task.id ||
+    confirmation.revision !== task.revision ||
+    confirmation.enabled !== task.enabled ||
+    (confirmation.action === 'run' && !canRun) ||
+    (confirmation.action === 'toggle' && finished)
+  )) {
+    setConfirmation(null)
+  }
 
-  const handleToggle = async () => {
-    setConfirmAction(null)
-    setShowMenu(false)
+  const handleRunNow = async ({ id, revision, owner }: Confirmation) => {
+    let refreshTask = oneTime
     try {
-      await updateTask(task.id, { enabled: !task.enabled })
-    } catch (err) {
-      console.error('Failed to update task:', err)
+      if (!showLogs) onToggleLogs() // open logs panel (accordion will close others)
+      if (revision === undefined) await runTask(id)
+      else await runTask(id, revision)
+    } catch (error) {
+      if (owner.aborted) return
+      const status = error instanceof ApiError ? error.status : undefined
+      const body = error instanceof ApiError ? error.body : null
+      const code = body && typeof body === 'object' && 'error' in body ? body.error : undefined
+      if (status === 409 && code === 'CONFLICT') {
+        refreshTask = true
+        addToast({ type: 'warning', message: t('tasks.toggleConflict') })
+        return
+      }
+      const refused = (status === 400 && code === 'BAD_REQUEST') ||
+        (status === 404 && code === 'NOT_FOUND') ||
+        (status === 503 && (code === 'SCHEDULED_TASK_UNAVAILABLE' || code === 'MIGRATION_IN_PROGRESS'))
+      let message = t('scheduledChat.unavailable')
+      if (status === 409 && code === 'SCHEDULED_SESSION_BUSY') message += ` · ${t('sidebar.sessionRunning')}`
+      else if (status === 409 && code === 'SCHEDULED_TASK_RUNNING') message += ` · ${t('session.activity.task.inProgress')}`
+      else if (!refused) setRowState(id, { unconfirmedRun: { revision } })
+      addToast({ type: 'error', message })
+    } finally {
+      if (!owner.aborted) {
+        setRowState(id, { logsVersion: logsVersion + 1 })
+        if (refreshTask) await fetchTasks()
+      }
     }
   }
 
-  const handleDelete = async () => {
-    setConfirmAction(null)
-    setShowMenu(false)
+  const handleChange = async ({ action, id, revision, enabled, owner }: Confirmation) => {
     try {
-      await deleteTask(task.id)
+      if (action === 'toggle') {
+        await updateTask(id, revision === undefined ? { enabled: !enabled } : { enabled: !enabled, revision })
+      } else if (action === 'delete') {
+        if (revision === undefined) await deleteTask(id)
+        else await deleteTask(id, revision)
+      }
     } catch (err) {
-      console.error('Failed to delete task:', err)
+      if (owner.aborted) return
+      if (err instanceof ApiError && err.status === 409) {
+        addToast({ type: 'warning', message: t('tasks.toggleConflict') })
+        await fetchTasks()
+      } else if (action === 'toggle') {
+        console.error('Failed to update task:', err)
+        addToast({ type: 'error', message: t('tasks.toggleFailed') })
+      } else {
+        addToast({ type: 'error', message: t('tasks.deleteFailed') })
+      }
     }
   }
 
-  const menuItem = 'flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] transition-colors'
+  const handleConfirm = async () => {
+    if (!confirmation || confirmation.owner.aborted) return
+    const { action, id } = confirmation
+    if (action === 'run' && !canRun) return
+    // Read synchronously so even two clicks in the same render batch share the lock.
+    if (useTaskStore.getState().rowStates.get(id)?.[action]) return
+    closeConfirm()
+    setRowState(id, action === 'run' ? { run: true, unconfirmedRun: undefined } : { [action]: true })
+    try {
+      if (action === 'run') await handleRunNow(confirmation)
+      else await handleChange(confirmation)
+    } finally {
+      if (!confirmation.owner.aborted) setRowState(id, { [action]: false })
+    }
+  }
 
   // One meta line rather than three stacked fragments, per the handoff: the
   // row is scanned for its name and its schedule, and the rest reads as a
@@ -123,24 +191,25 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
 
         <div className="flex shrink-0 items-center gap-0.5">
           {/* Run Now */}
-          <div className="relative" ref={confirmAction === 'run' ? confirmRef : undefined}>
+          <div className="relative" ref={confirmation?.action === 'run' ? confirmRef : undefined}>
             <IconButton
               icon={isRunning
-                ? <LoaderCircle size={16} strokeWidth={1.75} aria-hidden="true" className="animate-spin text-[var(--color-info)]" />
+                ? <Spinner className="text-[var(--color-info)]" />
                 : <Play size={16} strokeWidth={1.75} aria-hidden="true" />}
               label={t('tasks.runNow')}
-              showTooltip={task.enabled}
+              showTooltip={canRun}
               size="sm"
               tone="secondary"
-              disabled={isRunning || !task.enabled}
-              onClick={() => setConfirmAction(confirmAction === 'run' ? null : 'run')}
+              aria-busy={isRunning || undefined}
+              disabled={isRunning || !canRun}
+              onClick={() => confirmation?.action === 'run' ? closeConfirm() : openConfirm('run')}
             />
-            {confirmAction === 'run' && (
+            {confirmation?.action === 'run' && (
               <ConfirmPopover
-                message={t('tasks.confirmRun')}
+                message={oneTime ? t('tasks.confirmRunOnce') : t('tasks.confirmRun')}
                 confirmLabel={t('tasks.runNow')}
-                onConfirm={handleRunNow}
-                onCancel={() => setConfirmAction(null)}
+                onConfirm={handleConfirm}
+                onCancel={closeConfirm}
                 cancelLabel={t('common.cancel')}
               />
             )}
@@ -169,67 +238,74 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
               tone="secondary"
               aria-haspopup="menu"
               aria-expanded={showMenu}
-              onClick={() => { setShowMenu(!showMenu); setConfirmAction(null) }}
+              onClick={() => { setShowMenu(!showMenu); closeConfirm() }}
             />
 
-            {showMenu && !confirmAction && (
+            {showMenu && !confirmation && (
               <div className="glass-panel absolute right-0 top-full z-[var(--z-dropdown)] mt-1.5 w-44 rounded-[var(--radius-lg)] p-1">
                 {/* Edit */}
-                <button
-                  onClick={() => { setShowMenu(false); openTaskEditor(task.id) }}
-                  className={`${menuItem} text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]`}
+                <Button
+                  variant="ghost"
+                  size="base"
+                  block
+                  onClick={() => {
+                    setShowMenu(false)
+                    openTaskEditor(task.id)
+                  }}
+                  icon={<Pencil size={14} strokeWidth={1.75} aria-hidden="true" />}
                 >
-                  <Pencil size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
-                  {t('tasks.edit')}
-                </button>
+                  <span className="flex-1 text-left">{t('tasks.edit')}</span>
+                </Button>
 
-                {/* Toggle */}
                 {!finished && (
-                  <button
-                    onClick={() => setConfirmAction('toggle')}
-                    className={`${menuItem} text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]`}
+                  <Button
+                    variant="ghost"
+                    size="base"
+                    block
+                    loading={isToggling}
+                    onClick={() => openConfirm('toggle')}
+                    icon={task.enabled
+                      ? <CirclePause size={14} strokeWidth={1.75} aria-hidden="true" />
+                      : <CirclePlay size={14} strokeWidth={1.75} aria-hidden="true" />}
                   >
-                    {task.enabled
-                      ? <CirclePause size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
-                      : <CirclePlay size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />}
-                    {task.enabled ? t('common.disable') : t('common.enable')}
-                  </button>
+                    <span className="flex-1 text-left">{task.enabled ? t('common.disable') : t('common.enable')}</span>
+                  </Button>
                 )}
 
                 <div className="mx-1 my-1 h-px bg-[var(--color-border)]" />
 
-                {/* Delete — the hover fill was `--color-error-container` at `/18`
-                    alpha, which Safari 15 WebView drops; `-soft` is the opaque
-                    token for exactly this. */}
-                <button
-                  onClick={() => setConfirmAction('delete')}
-                  className={`${menuItem} text-[var(--color-error)] hover:bg-[var(--color-error-soft)]`}
+                <Button
+                  variant="danger-ghost"
+                  size="base"
+                  block
+                  loading={isDeleting}
+                  onClick={() => openConfirm('delete')}
+                  icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
                 >
-                  <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
-                  {t('common.delete')}
-                </button>
+                  <span className="flex-1 text-left">{t('common.delete')}</span>
+                </Button>
               </div>
             )}
 
             {/* Confirm popovers for menu actions */}
-            {confirmAction === 'toggle' && (
+            {confirmation?.action === 'toggle' && (
               <div ref={confirmRef}>
                 <ConfirmPopover
-                  message={task.enabled ? t('tasks.confirmDisable') : t('tasks.confirmEnable')}
-                  confirmLabel={task.enabled ? t('common.disable') : t('common.enable')}
-                  onConfirm={handleToggle}
-                  onCancel={() => { setConfirmAction(null); setShowMenu(false) }}
+                  message={confirmation.enabled ? t('tasks.confirmDisable') : t('tasks.confirmEnable')}
+                  confirmLabel={confirmation.enabled ? t('common.disable') : t('common.enable')}
+                  onConfirm={handleConfirm}
+                  onCancel={closeConfirm}
                   cancelLabel={t('common.cancel')}
                 />
               </div>
             )}
-            {confirmAction === 'delete' && (
+            {confirmation?.action === 'delete' && (
               <div ref={confirmRef}>
                 <ConfirmPopover
                   message={t('tasks.confirmDelete')}
                   confirmLabel={t('common.delete')}
-                  onConfirm={handleDelete}
-                  onCancel={() => { setConfirmAction(null); setShowMenu(false) }}
+                  onConfirm={handleConfirm}
+                  onCancel={closeConfirm}
                   cancelLabel={t('common.cancel')}
                   confirmVariant="danger"
                 />
@@ -239,10 +315,16 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
         </div>
       </div>
 
+      {unconfirmedRun && unconfirmedRun.revision === task.revision && (
+        <p role="status" className="px-4 pb-3 text-xs text-[var(--color-warning)]">
+          {t('tasks.runUnconfirmed')}
+        </p>
+      )}
+
       {/* Runs panel — full-bleed inside the list card, so it reads as a drawer
           under the row rather than a second card floating inside it. */}
       {showLogs && (
-        <TaskRunsPanel taskId={task.id} onClose={onToggleLogs} refreshKey={logsRefreshKey} />
+        <TaskRunsPanel taskId={task.id} onClose={onToggleLogs} refreshKey={logsVersion - initialLogsVersion} />
       )}
 
       {/* Edit modal */}

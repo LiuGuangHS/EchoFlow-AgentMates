@@ -124,6 +124,7 @@ export class SessionTransport {
   #timers: TransportTimers
   #socket?: SocketLike
   #started = false
+  #paused = false
   #disposed = false
   #pairingRequired = false
   #generation = 0
@@ -202,15 +203,25 @@ export class SessionTransport {
     this.#approvals = new ApprovalHandoff(options.client.host.id, options.sessionId)
   }
 
-  start() {
+  start(paused = false) {
     if (this.#started || this.#disposed) return
     this.#started = true
+    this.#paused = paused
     const cached = this.#options.history?.read()
     if (cached) {
       this.historyPage = cached
       this.#publish({ ...this.state, items: normalizeHistory(cached.messages) })
     }
-    this.#connect(false)
+    if (!paused) this.#connect(false)
+  }
+
+  pause() {
+    if (!this.#started || this.#disposed || this.#paused || this.#pairingRequired) return
+    this.#paused = true
+    this.#generation++
+    this.#cleanup()
+    this.#publish({ ...this.state, connected: false })
+    this.#setConnection('offline')
   }
 
   /** 完成真正对齐（读过历史）的次数；续传、换路接回不算。依赖会话内容的周边数据据此重读。 */
@@ -240,7 +251,7 @@ export class SessionTransport {
    * 重新对齐，续传只会补发帧、不读历史。回到前台请用 `resume`。
    */
   reconnect() {
-    if (!this.#started || this.#disposed || this.#pairingRequired) return
+    if (!this.#started || this.#disposed || this.#paused || this.#pairingRequired) return
     this.#endStream()
     if (this.#stream) {
       this.#stream = this.#freshStream()
@@ -254,8 +265,14 @@ export class SessionTransport {
    * 回到前台或网络变化时调用。连接看起来还开着就先探活，不拆掉还能用的连接；
    * 正在建连的不打断；在等退避的立即重试。`hiddenAt` 是切到后台的时刻（同一时钟）。
    */
-  resume(hiddenAt?: number) {
+  resume(hiddenAt?: number, networkChanged = false) {
     if (!this.#started || this.#disposed || this.#pairingRequired) return
+    if (networkChanged && this.#paused) return
+    this.#paused = false
+    if (networkChanged && this.connection !== 'ready') {
+      this.#connect(true)
+      return
+    }
     const action = resumeAction({
       connection: this.connection,
       socketOpen: this.#socket?.readyState === 1,
@@ -274,7 +291,7 @@ export class SessionTransport {
    * 还没就绪时先记下，就绪后若用的还是之前建的连接再换（之后新建的连接本来就走新路）。
    */
   migrate() {
-    if (!this.#started || this.#disposed || this.#pairingRequired || this.#streamsUnsupported) return
+    if (!this.#started || this.#paused || this.#disposed || this.#pairingRequired || this.#streamsUnsupported) return
     if (!this.#beginMigration()) this.#migrateWanted = true
   }
 
@@ -292,6 +309,13 @@ export class SessionTransport {
       this.#replaying()
     )
       return false
+    if (message.type === 'stop_generation') {
+      const { stopTurnId, sessionId, turnActive } = this.state
+      if (message.target) {
+        if (message.target.sessionId !== sessionId || message.target.turnId !== stopTurnId ||
+            (stopTurnId === null && (turnActive || !message.target.team))) return false
+      } else if (stopTurnId !== undefined) return false
+    }
     const pending =
       this.state.permissions.length > 0 ||
       this.state.computerUsePermissions.length > 0 ||
@@ -319,6 +343,8 @@ export class SessionTransport {
     const submission = this.#approvals.submitted(message, encoded.cseq)
     try {
       this.#socket.send(encoded.text)
+      // A later replay could stop a replacement turn or a resumed team with the same plan.
+      if (message.type === 'stop_generation' && encoded.cseq !== undefined) this.#outbox.drop(encoded.cseq)
       if (
         message.type === 'set_runtime_config' ||
         message.type === 'set_antigravity_config' ||
@@ -354,6 +380,7 @@ export class SessionTransport {
             message.sessionReferences
           ),
           status: 'thinking',
+          stopTurnId: this.state.stopTurnId === undefined ? undefined : null,
           turnActive: true,
         })
       }
@@ -431,7 +458,7 @@ export class SessionTransport {
    * 不会出现点了没反应又没有任何提示的情况。
    */
   async loadOlder(pages = 1): Promise<LoadOlderResult> {
-    if (this.#disposed || !this.#historyReady) return 'unavailable'
+    if (this.#disposed || this.#paused || !this.#historyReady) return 'unavailable'
     if (this.#paginationPending) return 'busy'
     let current = this.historyPage
     let cursor: string | null = current?.page?.nextCursor ?? null
@@ -504,6 +531,7 @@ export class SessionTransport {
   }
 
   #connect(reconnecting: boolean) {
+    if (this.#paused || this.#disposed || this.#pairingRequired) return
     this.#generation++
     const generation = this.#generation
     this.#cleanup()
@@ -559,7 +587,10 @@ export class SessionTransport {
       if (!this.#valid(generation) || controller.signal.aborted) return
       if (this.#isUnauthorized(error)) this.#requirePairing()
       else {
-        this.#report(error)
+        // This read precedes the socket and all writes. A successful retry supersedes it.
+        this.#report(error instanceof ApiError && error.status >= 500
+          ? new ApiError('暂时无法读取会话历史，正在重试。', error.status, 'HISTORY_UNAVAILABLE')
+          : error)
         this.#disconnect()
       }
     } finally {
@@ -782,6 +813,10 @@ export class SessionTransport {
   }
 
   #applyEvent(event: ServerEvent) {
+    if (event.type === 'error' && event.code === 'STOP_TARGET_CHANGED') {
+      this.#options.onError(new ApiError('停止目标已变化，请核对当前任务后重试。', 0, event.code))
+      return
+    }
     if (!this.#approvals.observe(event)) return
     const guide = this.#guide
     if (event.type === 'error' && event.guideId) {

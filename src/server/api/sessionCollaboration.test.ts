@@ -3,7 +3,7 @@ import { handleSessionCollaborationApi, handleSessionCollaborationUiApi } from '
 import type { SessionCollaborationService } from '../services/sessionCollaborationService.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
-const request = (body: unknown) => new Request('http://127.0.0.1/api/session-collaboration/send', { method: 'POST', body: JSON.stringify(body) })
+const request = (body: unknown, url: string | URL = 'http://127.0.0.1/api/session-collaboration/send') => new Request(url, { method: 'POST', body: JSON.stringify(body) })
 
 test('UI and tool search pass request cancellation to the query service', async () => {
   const controller = new AbortController()
@@ -72,9 +72,24 @@ test('single and batch tool calls propose work instead of creating before review
   const invalid = await handleSessionCollaborationApi(request({ requestId: 'r3', sessions: [{ prompt: 'work', model: 'old', runtime: { providerId: 'a', modelId: 'shared' } }] }), 'create-batch', 'caller', service)
   expect(invalid.status).toBe(400)
   expect(calls).toHaveLength(2)
+
+  const sessions = [
+    { prompt: 'inherit' },
+    { prompt: 'resolve model', model: 'shared' },
+    { prompt: 'official', model: 'shared', providerId: null },
+    { prompt: 'custom', model: 'shared', providerId: 'a' },
+    { prompt: 'explicit', runtime: { providerId: null, modelId: 'shared' } },
+  ]
+  const input = { requestId: 'r4', sessions }
+  expect((await handleSessionCollaborationApi(request(input), 'create-batch', 'caller', service)).status).toBe(200)
+  // The service compares serialized input when a requestId is retried.
+  expect(JSON.stringify(calls[2]?.[1])).toBe(JSON.stringify(input))
+  const missing = { prompt: 'invalid', runtime: { modelId: 'shared' } }
+  expect((await handleSessionCollaborationApi(request(missing), 'create', 'caller', service)).status).toBe(400)
+  expect(calls).toHaveLength(3)
 })
 
-test('UI model changes validate input and bind the route session', async () => {
+test('UI model changes and batch updates validate runtime and worktree selections for the route session', async () => {
   const calls: unknown[][] = []
   const service = { changeModels: async (...args: unknown[]) => { calls.push(args); return { id: 'change' } } } as unknown as SessionCollaborationService
   const url = new URL('http://localhost/api/session-collaboration/parent/model-changes')
@@ -84,6 +99,33 @@ test('UI model changes validate input and bind the route session', async () => {
   expect(calls).toEqual([['parent', input, { wait: false }]])
   const invalid = await handleSessionCollaborationUiApi(new Request(url, { method: 'POST', body: '{' }), url, service)
   expect(invalid.status).toBe(400)
+  const missing = { ...input, selections: [{ sessionId: 'child', runtime: { modelId: 'shared' } }] }
+  expect((await handleSessionCollaborationUiApi(request(missing, url), url, service)).status).toBe(400)
+  expect(calls).toHaveLength(1)
+
+  const updateUrl = new URL('http://localhost/api/session-collaboration/parent/batches/batch/update')
+  const updates: unknown[][] = []
+  service.updateBatch = async (callerSessionId, id, revision, selections) => {
+    updates.push([callerSessionId, id, revision, selections])
+    return { id, callerSessionId, requestId: 'proposal', revision: revision + 1, state: 'review', sessions: [] }
+  }
+  const runtime = { providerId: null, modelId: 'shared' }
+  const worktreeRevision = 'a'.repeat(64)
+  const selections = [
+    { id: 'keep', runtime },
+    { id: 'clear', runtime, worktreePath: null },
+    { id: 'select', runtime: { providerId: 'b', modelId: 'shared' }, worktreePath: '/work/tree', worktreeRevision },
+  ]
+  const update = (items: unknown[]) => handleSessionCollaborationUiApi(
+    request({ expectedRevision: 2, selections: items }, updateUrl), updateUrl, service,
+  )
+  expect((await update(selections)).status).toBe(200)
+  expect(updates).toStrictEqual([['parent', 'batch', 2, selections]])
+  for (const invalidRuntime of [{ modelId: 'shared' }, { ...runtime, providerId: ' ' }, { ...runtime, extra: true }]) {
+    expect((await update([{ id: 'invalid', runtime: invalidRuntime }])).status).toBe(400)
+  }
+  expect((await update([{ id: 'clear', runtime, worktreePath: null, worktreeRevision }])).status).toBe(400)
+  expect(updates).toHaveLength(1)
 })
 
 test('tool credentials cannot approve or alter pending model selections', async () => {

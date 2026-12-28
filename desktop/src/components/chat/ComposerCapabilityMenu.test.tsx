@@ -327,6 +327,17 @@ it('keeps the root a list of names and leaves descriptions to the categories', (
   expect(screen.getByText('Build slides')).toBeInTheDocument()
 })
 
+it('steps back from a focused child control before closing the tools panel', () => {
+  const { onClose } = renderMenu()
+  fireEvent.keyDown(searchInput(), { key: 'ArrowRight' })
+  const button = within(screen.getByTestId('capability-flyout')).getAllByRole('button')[0]!
+  button.focus()
+  fireEvent.keyDown(button, { key: 'Escape' })
+  expect(screen.queryByTestId('capability-flyout')).not.toBeInTheDocument()
+  expect(searchInput()).toHaveFocus()
+  expect(onClose).not.toHaveBeenCalled()
+})
+
 it('finds project files through the same search and preserves their structured path', async () => {
   vi.mocked(filesystemApi.search).mockResolvedValue({ currentPath: '/work', parentPath: '/', entries: [{ name: 'README.md', path: '/work/README.md', isDirectory: false }] })
   const onSelectFile = vi.fn()
@@ -348,6 +359,24 @@ it('opens categories in place when the window has no room for a side panel', () 
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   expect(rootList()).toBeInTheDocument()
   expect(onClose).not.toHaveBeenCalled()
+})
+
+it.each(['popover', 'sheet'] as const)('leaves candidate keys to the IME in the %s until composition ends', presentation => {
+  const { onAction, onClose } = renderMenu({ presentation })
+  const input = searchInput()
+  fireEvent.keyDown(input, { key: 'ArrowDown' })
+  fireEvent.keyDown(input, { key: 'ArrowDown' })
+  fireEvent.compositionStart(input)
+  const keys = ['Enter', 'Escape', 'ArrowUp', 'ArrowDown']
+  const allowed = keys.map(key => fireEvent.keyDown(input, { key }))
+  expect(onAction).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+  expect(allowed).toEqual([true, true, true, true])
+  fireEvent.compositionEnd(input)
+  fireEvent.keyDown(input, { key: 'Enter' })
+  expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'attachment' })
+  fireEvent.keyDown(input, { key: 'Escape' })
+  expect(onClose).toHaveBeenCalledExactlyOnceWith('escape')
 })
 
 it('drills in place inside the phone sheet and backs up one level per Escape', () => {

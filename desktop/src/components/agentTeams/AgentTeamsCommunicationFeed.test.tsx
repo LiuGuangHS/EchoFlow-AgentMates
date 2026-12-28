@@ -5,6 +5,7 @@ import { FindInPageModal } from '../search/FindInPageModal'
 import { useSettingsStore } from '../../stores/settingsStore'
 import type { TeamMember, TeamWorkbenchMessage, TeamWorkbenchSnapshot } from '../../types/team'
 import { AgentTeamsCommunicationFeed } from './AgentTeamsCommunicationFeed'
+import { AgentTeamsMemberInspector } from './AgentTeamsMemberInspector'
 import { formatWorkbenchMessageTime } from './agentTeamsModel'
 import { REVEAL_PAGE_SIZE } from './useProgressiveReveal'
 
@@ -25,6 +26,17 @@ function message(overrides: Partial<TeamWorkbenchMessage> & { id: string }): Tea
     timestamp: '2026-08-08T07:42:16.666Z',
     ...overrides,
   }
+}
+
+function idleNotice(id: string, fields: Record<string, unknown> = {}): TeamWorkbenchMessage {
+  return message({
+    id,
+    to: 'lead',
+    recipients: ['lead'],
+    kind: 'system',
+    protocolType: 'idle_notification',
+    text: JSON.stringify({ type: 'idle_notification', from: 'builder', ...fields }),
+  })
 }
 
 const MEMBERS: TeamMember[] = [
@@ -170,6 +182,32 @@ describe('AgentTeamsCommunicationFeed', () => {
     }
   })
 
+  it('uses one tab stop and switches categories with arrow keys, Home and End', () => {
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot(longHistory(4))} />)
+    const all = screen.getByRole('radio', { name: 'All', checked: true })
+    all.focus()
+    fireEvent.keyDown(all, { key: 'ArrowLeft' })
+    expect(document.activeElement?.textContent).toBe('SYSTEM')
+    const group = within(screen.getByRole('radiogroup', { name: 'Communication' }))
+    expect(group.getAllByRole('radio')).toHaveLength(5)
+    expect(group.getAllByRole('radio').filter(item => item.tabIndex === 0)).toEqual([document.activeElement])
+    fireEvent.keyDown(document.activeElement!, { key: 'Home' })
+    expect(group.getByRole('radio', { name: 'All', checked: true })).toBe(document.activeElement)
+    fireEvent.keyDown(all, { key: 'End' })
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowLeft' })
+    expect(group.getByRole('radio', { name: 'Reports', checked: true })).toBe(document.activeElement)
+    expect(mountedIds()).toEqual(['m-2', 'm-0'])
+  })
+
+  it('distinguishes an empty category from a team with no messages', () => {
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot(longHistory(2))} />)
+    fireEvent.click(screen.getByTestId('agent-teams-filter-assignment'))
+    expect(screen.queryByText(/Approved tasks are delivered directly/)).toBeNull()
+    expect(screen.getByText('No matches found')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('agent-teams-filter-all'))
+    expect(mountedIds()).toEqual(['m-1', 'm-0'])
+  })
+
   it('narrates assignment and lifecycle protocols in one line without leaking JSON', () => {
     render(<AgentTeamsCommunicationFeed snapshot={snapshot([
       message({
@@ -243,10 +281,10 @@ describe('AgentTeamsCommunicationFeed', () => {
 
     expect(screen.getByTestId('agent-teams-message-long-body').getAttribute('data-collapsed')).toBe('true')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Show more' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Show more', expanded: false }))
     expect(screen.getByTestId('agent-teams-message-long-body').getAttribute('data-collapsed')).toBe('false')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Show less' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Show less', expanded: true }))
     expect(screen.getByTestId('agent-teams-message-long-body').getAttribute('data-collapsed')).toBe('true')
   })
 
@@ -270,6 +308,137 @@ describe('AgentTeamsCommunicationFeed', () => {
     expect(screen.getByTestId('agent-teams-message-i3-repeats').textContent).toBe('×3')
     expect(screen.queryByTestId('agent-teams-message-i2')).toBeNull()
     expect(screen.queryByTestId('agent-teams-message-i1')).toBeNull()
+  })
+
+  it('keeps each failure and partial result, including turns with a result but no idle transition', () => {
+    const failure = { idleReason: 'failed', completedStatus: 'failed', result: 'Saved draft' }
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot([
+      idleNotice('first', { ...failure, failureReason: 'Disk full' }),
+      idleNotice('second', { ...failure, failureReason: 'Access denied' }),
+      idleNotice('third', { ...failure, failureReason: 'Access denied', result: 'Saved patch' }),
+      idleNotice('fourth', { result: 'Checked queue' }),
+      idleNotice('fifth', { result: 'Checked cache' }),
+    ])} />)
+
+    expect(mountedIds()).toEqual(['fifth', 'fourth', 'third', 'second', 'first'])
+    expect(screen.getByTestId('agent-teams-message-first').textContent).toContain('Disk full')
+    expect(screen.getByTestId('agent-teams-message-second').textContent).toContain('Failure reason · Access denied')
+    expect(screen.getByTestId('agent-teams-message-second').textContent).toContain('Result · Saved draft')
+    expect(screen.getByTestId('agent-teams-message-third').textContent).toContain('Saved patch')
+    expect(screen.getByTestId('agent-teams-message-fourth').textContent).toContain('Checked queue')
+    expect(screen.getByTestId('agent-teams-message-fifth').textContent).toContain('Checked cache')
+    expect(document.body.textContent).not.toContain('Went idle')
+    expect(document.body.textContent).not.toContain('idle_notification')
+  })
+
+  it.each(['zh', 'zh-TW', 'jp', 'kr'] as const)('uses short localized notice statuses in %s', (locale) => {
+    useSettingsStore.setState({ locale })
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot([
+      idleNotice('ready', { idleReason: 'available' }),
+      idleNotice('error', { idleReason: 'failed' }),
+      idleNotice('cancel', { idleReason: 'interrupted' }),
+      idleNotice('completed', { completedStatus: 'resolved' }),
+      idleNotice('waiting', { completedStatus: 'blocked' }),
+      idleNotice('output', { idleReason: 'available', result: 'Patch saved' }),
+    ])} />)
+
+    const body = (id: string) => screen.getByTestId(`agent-teams-message-${id}-body`).textContent
+    expect(document.body.textContent).not.toMatch(/available|failed|interrupted|resolved|blocked|agentTeams\.communication|等待新任务/)
+    expect(body('ready')).not.toBe(body('error'))
+    if (locale === 'zh') {
+      expect(body('ready')).toContain('待命，可接收任务')
+      expect(body('error')).toContain('执行失败')
+      expect(body('output')).not.toContain('待命')
+    }
+    expect(body('output')).toContain('builder → lead')
+    expect(body('output')).toContain('Patch saved')
+  })
+
+  it('labels all details together and lists the actual recipients of a multi-recipient notice', () => {
+    useSettingsStore.setState({ locale: 'zh' })
+    const notice = idleNotice('details', {
+      idleReason: 'failed', failureReason: '队列超时', result: '已保存草稿', summary: '回复评审',
+    })
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot([
+      { ...notice, to: '*', recipients: ['lead', 'reviewer'], summary: '回复评审' },
+    ])} />)
+
+    const text = screen.getByTestId('agent-teams-message-details-body').textContent
+    expect(text).toContain('reviewer')
+    expect(text).not.toMatch(/failed|等待新任务/)
+    expect(text?.match(/回复评审/g)).toHaveLength(1)
+    expect(text).toContain('摘要 · 回复评审')
+    expect(text).toContain('失败原因 · 队列超时')
+    expect(text).toContain('执行结果 · 已保存草稿')
+  })
+
+  it('keeps incomplete archive previews separate without printing broken protocol JSON', () => {
+    const clipped = { ...idleNotice('old'), bodyTruncated: true, text: '{"type":"idle_notification","result":"partial…' }
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot([clipped, { ...clipped, id: 'new' }])} />)
+    expect(mountedIds()).toEqual(['new', 'old'])
+    expect(document.body.textContent).not.toContain('idle_notification')
+  })
+
+  it('shows both projected shutdown reasons and the reason in an archived envelope', () => {
+    const request = { kind: 'system', protocolType: 'shutdown_request' } as const
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot([
+      message({ ...request, id: 'archive', text: '{"type":"shutdown_request","reason":"Review complete"}' }),
+      message({ ...request, id: 'one', text: 'Release paused' }),
+      message({ ...request, id: 'two', text: 'Queue drained' }),
+    ])} />)
+
+    expect(mountedIds()).toEqual(['two', 'one', 'archive'])
+    expect(screen.getByTestId('agent-teams-message-archive').textContent).toContain('Review complete')
+    expect(screen.getByTestId('agent-teams-message-one').textContent).toContain('Release paused')
+    expect(screen.getByTestId('agent-teams-message-two').textContent).toContain('Queue drained')
+    expect(document.body.textContent).not.toContain('shutdown_request')
+  })
+
+  it('distinguishes recipients, tasks, completion status and both sources of summaries', () => {
+    const notice = idleNotice('lead', { idleReason: 'available' })
+    const completion = { idleReason: 'available', completedTaskId: '18', completedStatus: 'resolved' }
+    const onFocusTask = vi.fn()
+    render(<AgentTeamsCommunicationFeed onFocusTask={onFocusTask} snapshot={snapshot([
+      notice,
+      { ...notice, id: 'both', recipients: ['lead', 'reviewer'] },
+      { ...notice, id: 'reviewer', recipients: ['lead', 'reviewer'], to: 'reviewer' },
+      { ...notice, id: 'task', recipients: ['lead', 'reviewer'], to: 'reviewer', taskId: '17' },
+      { ...notice, id: 'summary', recipients: ['lead', 'reviewer'], to: 'reviewer', taskId: '17', summary: 'Sent design' },
+      idleNotice('done', completion),
+      idleNotice('next', { ...completion, completedTaskId: '19' }),
+      idleNotice('blocked', { ...completion, completedTaskId: '19', completedStatus: 'blocked' }),
+      idleNotice('update', { ...completion, completedTaskId: '19', completedStatus: 'blocked', summary: 'Needs approval' }),
+    ])} />)
+
+    expect(mountedIds()).toEqual(['update', 'blocked', 'next', 'done', 'summary', 'task', 'reviewer', 'both', 'lead'])
+    expect(screen.getByTestId('agent-teams-message-both').textContent).toContain('reviewer')
+    expect(screen.getByTestId('agent-teams-message-summary').textContent).toContain('Sent design')
+    expect(screen.getByTestId('agent-teams-message-update').textContent).toContain('Needs approval')
+    const done = screen.getByTestId('agent-teams-message-done')
+    expect(done.textContent).toContain('#18')
+    fireEvent.mouseEnter(done)
+    expect(onFocusTask).toHaveBeenCalledWith('18')
+  })
+
+  it('folds only original neighbours even when the system filter hides a report', () => {
+    const idle = (id: string, second: number) => idleNotice(id, {
+      idleReason: 'available',
+      timestamp: new Date(Date.UTC(2026, 7, 8, 7, 42, second)).toISOString(),
+    })
+    render(<AgentTeamsCommunicationFeed snapshot={snapshot([
+      idle('before', 1),
+      message({ id: 'report', to: 'lead', recipients: ['lead'], text: 'Review ready' }),
+      idle('after', 3),
+      idle('latest', 4),
+    ])} />)
+
+    expect(mountedIds()).toEqual(['latest', 'report', 'before'])
+    fireEvent.click(screen.getByTestId('agent-teams-filter-system'))
+    expect(mountedIds()).toEqual(['latest', 'before'])
+    expect(screen.getByTestId('agent-teams-message-latest-repeats').textContent).toBe('×2')
+    expect(screen.getByTestId('agent-teams-filter-system').getAttribute('data-count')).toBe('3')
+    fireEvent.click(screen.getByTestId('agent-teams-filter-all'))
+    expect(mountedIds()).toEqual(['latest', 'report', 'before'])
   })
 
   it('keeps task hover focus and its reset callback', () => {
@@ -352,8 +521,13 @@ describe('AgentTeamsCommunicationFeed', () => {
       render(<AgentTeamsCommunicationFeed snapshot={snapshot(longHistory(200))} />)
       fireEvent.click(screen.getByRole('button', { name: /Show earlier messages/ }))
       expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE * 2)
+      const scroller = screen.getByTestId('agent-teams-message-m-199').closest('.overflow-y-auto')!
+      scroller.scrollTop = 600
+      fireEvent.click(screen.getByRole('radio', { name: 'All' }))
+      expect(scroller.scrollTop).toBe(600)
 
       fireEvent.click(screen.getByTestId('agent-teams-filter-report'))
+      expect(scroller.scrollTop).toBe(0)
       const reports = mountedIds()
       expect(reports).toHaveLength(REVEAL_PAGE_SIZE)
       expect(reports[0]).toBe('m-198')
@@ -418,6 +592,20 @@ describe('AgentTeamsCommunicationFeed', () => {
           )
         })
       }
+
+      it('pauses automatic paging while hidden and resumes at the same page', () => {
+        const history = snapshot(longHistory(100))
+        const view = render(<AgentTeamsCommunicationFeed snapshot={history} />)
+        report(liveObserver(), true)
+        const second = liveObserver()
+        view.rerender(<AgentTeamsCommunicationFeed snapshot={history} active={false} />)
+        expect(second.disconnected).toBe(true)
+        expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE * 2)
+        view.rerender(<AgentTeamsCommunicationFeed snapshot={history} active />)
+        expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE * 2)
+        report(liveObserver(), true)
+        expect(mountedIds()).toHaveLength(100)
+      })
 
       it('mounts the next page as the end of the list nears the viewport, until none is left', () => {
         render(<AgentTeamsCommunicationFeed snapshot={snapshot(longHistory(100))} />)
@@ -500,6 +688,34 @@ describe('AgentTeamsCommunicationFeed', () => {
       expect(activeRange()?.toString().toLowerCase()).toBe('kickoff checklist')
     })
 
+    it('pages to the full result and failure in a filtered history, counting a repeated result once', async () => {
+      const result = { result: 'log entry\n'.repeat(50) + 'Release artifact' }
+      const later = Array.from({ length: REVEAL_PAGE_SIZE }, (_, index) => (
+        idleNotice(`later-${index}`, { result: `Build ${index}` })
+      ))
+      render(<>
+        <AgentTeamsCommunicationFeed snapshot={snapshot([
+          idleNotice('failure', { idleReason: 'failed', failureReason: 'Artifact missing' }),
+          idleNotice('older', result),
+          idleNotice('newer', result),
+          ...later,
+        ])} fill />
+        <FindInPageModal open onClose={() => {}} />
+      </>)
+      fireEvent.click(screen.getByTestId('agent-teams-filter-system'))
+      expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE)
+      expect(screen.queryByTestId('agent-teams-message-newer')).toBeNull()
+
+      fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value: 'artifact' } })
+      await waitFor(() => expect(findCount()).toBe('1 / 2'))
+      expect(activeRow()).toBe('newer')
+      expect(activeRange()?.toString()).toBe('artifact')
+      expect(screen.getByTestId('agent-teams-message-newer-repeats').textContent).toBe('×2')
+      fireEvent.click(screen.getByRole('button', { name: 'Next match' }))
+      expect(activeRow()).toBe('failure')
+      expect(activeRange()?.toString()).toBe('Artifact')
+    })
+
     it('keeps the rest of the page searchable and steps from it into the messages', async () => {
       render(<>
         <AgentTeamsCommunicationFeed snapshot={snapshot(withOldest(REVEAL_PAGE_SIZE + 10, 'Communication plan approved'))} fill />
@@ -542,6 +758,132 @@ describe('AgentTeamsCommunicationFeed', () => {
 
       await waitFor(() => expect(findCount()).toBe('1 / 1'))
       expect(activeRow()).toBe('late')
+    })
+
+    function reader(messages: TeamWorkbenchMessage[], inspecting: boolean, open = true) {
+      const frame = snapshot(messages)
+      return (
+        <>
+          {inspecting && (
+            <AgentTeamsMemberInspector
+              snapshots={[frame]} selectedIndex={0} snapshot={frame}
+              member={MEMBERS[0]!} isLead leadIsStreaming={false}
+              onBack={vi.fn()} onClose={vi.fn()} onOpenExecution={vi.fn()}
+            />
+          )}
+          <div hidden={inspecting}>
+            <AgentTeamsCommunicationFeed snapshot={frame} active={!inspecting} fill />
+          </div>
+          <FindInPageModal open={open} onClose={() => {}} />
+        </>
+      )
+    }
+
+    it('restores the same occurrence after inspecting a member even when a new report pushes it to another page', async () => {
+      const history = withOldest(REVEAL_PAGE_SIZE * 2 - 1, 'zebra and zebra')
+      history[2] = { ...history[2]!, text: 'zebra' }
+      const view = render(reader(history, false))
+      fireEvent.click(screen.getByTestId('agent-teams-filter-report'))
+      const field = screen.getByPlaceholderText('Find')
+      fireEvent.change(field, { target: { value: 'zebra' } })
+      await waitFor(() => expect(findCount()).toBe('1 / 3'))
+      fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
+      expect(findCount()).toBe('3 / 3')
+      expect(activeRow()).toBe('m-0')
+      expect(activeRange()?.startOffset).toBe(10)
+
+      view.rerender(reader(history, true))
+      expect(findCount()).toBe('1 / 3')
+      const updated = [...history, { ...history[2]!, id: 'late' }]
+      view.rerender(reader(updated, true))
+      view.rerender(reader(updated, false))
+      expect(findCount()).toBe('4 / 4')
+      expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE + 1)
+      expect(activeRow()).toBe('m-0')
+      expect(activeRange()?.startOffset).toBe(10)
+      fireEvent.keyDown(field, { key: 'Enter' })
+      expect(findCount()).toBe('1 / 4')
+      expect(activeRow()).toBe('late')
+    })
+
+    it('tracks new matches while reading and falls back when the selected message disappears', async () => {
+      const history = ['older', 'newer', 'late'].map(id => message({ id, text: 'zebra' }))
+      const view = render(reader(history.slice(0, 2), false))
+      const field = screen.getByPlaceholderText('Find')
+      fireEvent.change(field, { target: { value: 'zebra' } })
+      await waitFor(() => expect(findCount()).toBe('1 / 2'))
+      fireEvent.keyDown(field, { key: 'Enter' })
+      view.rerender(reader(history.slice(0, 2), true))
+      view.rerender(reader(history.slice(0, 2), false))
+      expect(findCount()).toBe('2 / 2')
+      expect(activeRow()).toBe('older')
+
+      view.rerender(reader(history, false))
+      expect(findCount()).toBe('3 / 3')
+      expect(activeRow()).toBe('older')
+
+      view.rerender(reader(history, true))
+      view.rerender(reader(history.slice(1), false))
+      expect(findCount()).toBe('1 / 2')
+      expect(activeRow()).toBe('late')
+      view.rerender(reader([], false))
+      expect(findCount()).toBe('0')
+      expect(activeRange()).toBeUndefined()
+    })
+
+    it.each(['close', 'clear', 'replace'])('forgets the hidden feed position on query %s', async (action) => {
+      const history = longHistory(3)
+      const view = render(reader(history, false))
+      const search = (value: string) => fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value } })
+      search('Update')
+      await waitFor(() => expect(findCount()).toBe('1 / 3'))
+      fireEvent.keyDown(screen.getByPlaceholderText('Find'), { key: 'Enter' })
+      expect(findCount()).toBe('2 / 3')
+      view.rerender(reader(history, true))
+      if (action === 'close') {
+        view.rerender(reader(history, true, false))
+        view.rerender(reader(history, true))
+      } else {
+        search(action === 'clear' ? '' : 'Update 0')
+        await waitFor(() => expect(findCount()).toBe(action === 'clear' ? '' : '1 / 1'))
+      }
+      search('Update')
+      await waitFor(() => expect(findCount()).toBe('1 / 2'))
+      view.rerender(reader(history, false))
+      expect(findCount()).toBe('1 / 3')
+      expect(activeRow()).toBe('m-2')
+    })
+
+    it('releases find while hidden, then resumes a filtered search beyond the first page', async () => {
+      const history = snapshot(withOldest(REVEAL_PAGE_SIZE * 2 + 1, 'Release notes '.repeat(30) + 'zebra migration'))
+      const panel = (active: boolean) => (
+        <>
+          <div hidden={!active}>
+            <AgentTeamsCommunicationFeed snapshot={history} active={active} fill />
+          </div>
+          <FindInPageModal open onClose={() => {}} />
+        </>
+      )
+      const view = render(panel(true))
+      fireEvent.click(screen.getByTestId('agent-teams-filter-report'))
+      expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE)
+      fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value: 'zebra migration' } })
+      await waitFor(() => expect(activeRow()).toBe('m-0'))
+      fireEvent.click(screen.getByRole('button', { name: 'Show more' }))
+      const scroller = screen.getByTestId('agent-teams-message-m-0').closest('.overflow-y-auto')!
+      scroller.scrollTop = 512
+
+      view.rerender(panel(false))
+      expect(getConversationFindController()).toBeNull()
+      await waitFor(() => expect(findCount()).toBe('0'))
+      expect(activeRow()).toBeUndefined()
+
+      view.rerender(panel(true))
+      await waitFor(() => expect(activeRow()).toBe('m-0'))
+      expect(screen.getByRole('radio', { name: 'Reports', checked: true })).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Show less', expanded: true })).toBeTruthy()
+      expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE + 1)
+      expect(screen.getByTestId('agent-teams-message-m-0').closest('.overflow-y-auto')?.scrollTop).toBe(512)
     })
 
     it('hands find back to the page once the feed closes', () => {

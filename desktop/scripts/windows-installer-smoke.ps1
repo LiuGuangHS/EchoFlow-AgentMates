@@ -127,13 +127,29 @@ $installerHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
 if ($ExpectedInstallerSha256 -and $ExpectedInstallerSha256 -ne $installerHash) {
   throw 'Candidate installer SHA-256 does not match the release receipt'
 }
-if ($PreviousInstaller -or $PreviousInstallerSha256) {
-  if (-not $ExpectedInstallerSha256 -or -not $PreviousInstaller -or
-      [IO.Path]::GetFileName($PreviousInstaller) -cne "EchoFlow-Code-0.7.7-win-$Arch.exe" -or
-      (Get-FileHash -LiteralPath $PreviousInstaller -Algorithm SHA256).Hash -ne $PreviousInstallerSha256) {
-    throw 'Direct upgrade requires both installer receipt digests and the original v0.7.7 package for this architecture'
+function Resolve-PreviousPackage {
+  param([string]$Path, [string]$Digest, [string]$CandidateDigest, [string]$CandidateVersion, [string]$Architecture)
+  $name = [IO.Path]::GetFileName($Path)
+  $pattern = "^(EchoFlow-AgentMates|EchoFlow-Code)-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-win-$Architecture\.exe$"
+  if ($name -cnotmatch $pattern) { throw 'Previous installer name or architecture mismatch' }
+  $version = $Matches[2]
+  $legacy = $Matches[1] -ceq 'EchoFlow-Code'
+  if ([version]$version -ge [version]$CandidateVersion -or
+      ($legacy -and $version -cne '0.7.7') -or
+      (-not $legacy -and [version]$version -le [version]'0.7.7')) {
+    throw 'Expected an earlier supported desktop version and its original product name'
   }
-  $PreviousInstaller = (Resolve-Path -LiteralPath $PreviousInstaller).Path
+  if ($CandidateDigest -notmatch '^[a-f0-9]{64}$' -or $Digest -notmatch '^[a-f0-9]{64}$' -or
+      $Digest -eq $CandidateDigest -or -not (Test-Path -LiteralPath $Path -PathType Leaf) -or
+      (Get-Item -LiteralPath $Path).Length -eq 0 -or
+      (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Digest) {
+    throw 'Direct upgrade requires distinct verified installer receipt digests'
+  }
+  return [pscustomobject]@{ name = $name; version = $version; legacy = $legacy; sha256 = $Digest.ToLowerInvariant() }
+}
+if ($PreviousInstaller -or $PreviousInstallerSha256) {
+  $previousPackage = Resolve-PreviousPackage $PreviousInstaller $PreviousInstallerSha256 $ExpectedInstallerSha256 $desktopPackage.version $Arch
+  $PreviousInstaller = (Resolve-Path -LiteralPath $PreviousInstaller).ProviderPath
 }
 $signed = $env:ECHOFLOW_WINDOWS_SIGNED -eq 'true'
 if ($signed -and $env:ECHOFLOW_SIGNED_RECOVERY_SHA256 -notmatch '^[a-f0-9]{64}$') {
@@ -154,7 +170,7 @@ if ($PreviousInstaller -and -not (Test-Path -LiteralPath $rootDependencies -Path
   $activeCheck = 'native-helper-regressions'
   Push-Location (Join-Path $PSScriptRoot '..\..')
   try {
-    & bun test ./scripts/pr/windows-installer-process-check.test.ts ./scripts/pr/windows-installer-recovery.test.ts ./scripts/refresh-windows-update-metadata.test.ts
+    & bun test ./scripts/pr/windows-installer-process-check.test.ts ./scripts/pr/windows-installer-recovery.test.ts ./scripts/pr/windows-installer-upgrade.test.ts ./scripts/refresh-windows-update-metadata.test.ts
     if ($LASTEXITCODE -ne 0) { throw 'Native installer helper write or recovery regression failed.' }
   } finally {
     Pop-Location
@@ -694,19 +710,20 @@ function Assert-PreviousVersionProfile {
 
   $saved = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
   $identity = if ($Original) { $previousIdentity } else { $productIdentity }
-  if ($saved.owner -cne $identity.name -or $saved.appId -cne $identity.appId -or
+  if ($saved.owner -isnot [string] -or $saved.owner -cne $identity.name -or
+      $saved.appId -isnot [string] -or $saved.appId -cne $identity.appId -or
       ($saved.schemaVersion -isnot [int] -and $saved.schemaVersion -isnot [long]) -or
-      $saved.schemaVersion -ne 1 -or $saved.previousVersion -cne '0.7.7' -or
-      ($saved.unknown | ConvertTo-Json -Depth 8 -Compress) -cne $unknownJson -or
+      $saved.schemaVersion -ne 1 -or $saved.previousVersion -isnot [string] -or $saved.previousVersion -cne $previousVersion -or
+      (ConvertTo-Json -InputObject $saved.unknown -Depth 8 -Compress) -cne $unknownJson -or
       (Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash -ne $before -or
       (Test-Path -LiteralPath (Join-Path $localAppData $productIdentity.name))) {
-    throw "Direct v0.7.7 upgrade lost or split the original profile on $Stage"
+    throw "Direct v$previousVersion upgrade lost or split the original profile on $Stage"
   }
   if ((Test-Path -LiteralPath (Join-Path $browser 'app.json')) -or
       (Get-FileHash -LiteralPath $browserFile -Algorithm SHA256).Hash -ne $browserHash) {
-    throw "Direct v0.7.7 upgrade altered the retained browser profile on $Stage"
+    throw "Direct v$previousVersion upgrade altered the retained browser profile on $Stage"
   }
-  Write-SmokeDiagnostic "Verified v0.7.7 profile on $Stage (owner $($saved.owner), unknown fields and sentinel SHA-256 $before)"
+  Write-SmokeDiagnostic "Verified v$previousVersion profile on $Stage (owner $($saved.owner), unknown fields and sentinel SHA-256 $before)"
 }
 
 # A hosted runner can crash inside the pinned old NSIS stub before it
@@ -714,14 +731,14 @@ function Assert-PreviousVersionProfile {
 function Install-PreviousFixture {
   $setup = @{
     FilePath = $PreviousInstaller
-    Stage = 'Original v0.7.7 install'
+    Stage = "Original v$($previousPackage.version) install"
     Arguments = @('/S', '/currentuser', "/D=$previousInstallDir")
   }
   try {
     Invoke-CheckedProcess @setup
   } catch {
     $details = $_.Exception.Data
-    if ($details['ExitCode'] -ne -1073741819 -or !$details['ProcessId']) { throw }
+    if (-not $previousPackage.legacy -or $details['ExitCode'] -ne -1073741819 -or !$details['ProcessId']) { throw }
     $legacyId = '07d0e591-9bc6-566f-a3d9-c3e3d8d98e53'
     if ((Test-Path -LiteralPath $previousInstallDir) -or
         (Test-Path -LiteralPath "HKCU:\Software\$legacyId") -or
@@ -731,7 +748,7 @@ function Install-PreviousFixture {
     if ((Get-FileHash -LiteralPath $PreviousInstaller -Algorithm SHA256).Hash -ne $PreviousInstallerSha256 -or
         (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $ExpectedInstallerSha256) { throw }
     Write-SmokeDiagnostic 'Original v0.7.7 installer crashed before setup (0xc0000005). Retrying the empty fixture once with the same packages.'
-    $setup.Stage = 'Original v0.7.7 install retry'
+    $setup.Stage += ' retry'
     Invoke-CheckedProcess @setup
   }
 }
@@ -741,10 +758,17 @@ function Invoke-PreviousVersionUpgrade {
   $localAppData = Join-Path $previousRoot 'Local'
   $userProfile = Join-Path $previousRoot 'Home'
   $appData = Join-Path $previousRoot 'Roaming'
-  $previousIdentity = @{ name = $productIdentity.storageName; appId = 'com.echoflow.code.desktop' }
+  $previousVersion = $previousPackage.version
   $previousInstallDir = Join-Path $testRoot '旧'
-  $previousExe = Join-Path $previousInstallDir "$($productIdentity.storageName).exe"
-  $previousUninstaller = Join-Path $previousInstallDir "Uninstall $($productIdentity.storageName).exe"
+  if ($previousPackage.legacy) {
+    $previousIdentity = @{ name = $productIdentity.storageName; appId = 'com.echoflow.code.desktop' }
+    $previousExe = Join-Path $previousInstallDir "$($productIdentity.storageName).exe"
+    $previousUninstaller = Join-Path $previousInstallDir "Uninstall $($productIdentity.storageName).exe"
+  } else {
+    $previousIdentity = $productIdentity
+    $previousExe = Join-Path $previousInstallDir "$($productIdentity.name).exe"
+    $previousUninstaller = Join-Path $previousInstallDir "Uninstall $($productIdentity.name).exe"
+  }
   $installDir = Join-Path $testRoot "升级\$($productIdentity.name)"
   $appExe = Join-Path $installDir "$($productIdentity.name).exe"
   $uninstaller = Join-Path $installDir "Uninstall $($productIdentity.name).exe"
@@ -756,11 +780,11 @@ function Invoke-PreviousVersionUpgrade {
   $env:USERPROFILE = $userProfile
   $env:HOME = $userProfile
   try {
-    Write-SmokeDiagnostic "Selected v0.7.7 $Arch SHA-256 $PreviousInstallerSha256"
+    Write-SmokeDiagnostic "Selected v$previousVersion $Arch SHA-256 $PreviousInstallerSha256"
     Install-PreviousFixture
     Assert-WindowsInstallerBinary -Path $previousExe -Arch $Arch
     $updater = Join-Path $previousInstallDir 'resources\app-update.yml'
-    if ((Get-Item -LiteralPath $previousExe).VersionInfo.ProductVersion -notin @('0.7.7', '0.7.7.0') -or
+    if ((Get-Item -LiteralPath $previousExe).VersionInfo.ProductVersion -notin @($previousVersion, "$previousVersion.0") -or
         (Get-Item -LiteralPath $updater).Length -eq 0 -or (Get-Item -LiteralPath $previousUninstaller).Length -eq 0) {
       throw 'Original installation version, uninstaller or updater configuration mismatch'
     }
@@ -777,9 +801,9 @@ function Invoke-PreviousVersionUpgrade {
     $marker = Join-Path $profileDir 'app.json'
     $unknown = [ordered]@{ nested = [ordered]@{ retain = $true; values = @(0, $false, '中文', $null) } }
     $unknownJson = $unknown | ConvertTo-Json -Depth 8 -Compress
-    $original = @{ owner = $previousIdentity.name; appId = $previousIdentity.appId; schemaVersion = 1; previousVersion = '0.7.7'; unknown = $unknown }
+    $original = @{ owner = $previousIdentity.name; appId = $previousIdentity.appId; schemaVersion = 1; previousVersion = $previousVersion; unknown = $unknown }
     [IO.File]::WriteAllText($marker, ($original | ConvertTo-Json -Depth 8 -Compress))
-    [IO.File]::WriteAllText($sentinel, '{"version":"0.7.7","unknown":{"retain":true}}')
+    [IO.File]::WriteAllText($sentinel, (@{ version = $previousVersion; unknown = @{ retain = $true } } | ConvertTo-Json -Compress))
     $before = (Get-FileHash -LiteralPath $sentinel -Algorithm SHA256).Hash
     & bun --no-env-file (Join-Path $PSScriptRoot '..\..\scripts\quality-gate\package-smoke\windowsSplit.ts') $previousRoot
     if ($LASTEXITCODE -ne 0) { throw 'Could not seed the two historical Windows databases' }
@@ -800,9 +824,9 @@ function Invoke-PreviousVersionUpgrade {
     }
     Assert-PreviousVersionProfile -Stage 'conflict' -Original
     Remove-Item -LiteralPath $conflictingSettings
-    Invoke-CheckedProcess -FilePath $installer -Stage 'Direct v0.7.7 upgrade' -ObserveOldUninstaller -ExpectedOldUninstaller $previousUninstaller -Arguments @('--updated', '/S', '/currentuser', "/D=$installDir")
+    Invoke-CheckedProcess -FilePath $installer -Stage "Direct v$previousVersion upgrade" -ObserveOldUninstaller -ExpectedOldUninstaller $previousUninstaller -Arguments @('--updated', '/S', '/currentuser', "/D=$installDir")
     if ((Test-Path -LiteralPath $previousExe) -or (Test-Path -LiteralPath $previousUninstaller)) {
-      throw 'Direct upgrade left the original v0.7.7 installation in place'
+      throw "Direct upgrade left the original v$previousVersion installation in place"
     }
     Assert-PreviousVersionProfile -Stage 'upgrade' -Original
     Assert-InstalledPayload
@@ -829,7 +853,8 @@ function Invoke-PreviousVersionUpgrade {
   if (Test-Path -LiteralPath $appExe) { throw 'Uninstall left the upgraded executable in place' }
   Assert-PreviousVersionProfile -Stage 'uninstall'
   $results['previous-version-upgrade'] = [ordered]@{
-    status = 'passed'; reason = 'v0.7.7 direct NSIS upgrade, two candidate launches and uninstall with the original Local profile fixture.'
+    status = 'passed'; reason = "v$previousVersion direct NSIS upgrade, two candidate launches and uninstall with the original Local profile fixture."
+    source = $previousPackage; sentinelSha256 = $before; launches = 2; standardUser = -not (Test-IsProcessElevated)
     evidence = "Source SHA-256 $PreviousInstallerSha256. Verified conflict exit 20, original uninstaller and setup exit 0, Local marker and sentinel retained, Roaming SHA-256 $browserHash. See launch logs and diagnostics.log."
   }
 }
@@ -1024,7 +1049,7 @@ try {
     Invoke-PreviousVersionUpgrade
     $activeCheck = 'packaged-smoke'
   } else {
-    $results['previous-version-upgrade'].reason = 'Original v0.7.7 installer and candidate receipt digests were not supplied.'
+    $results['previous-version-upgrade'].reason = 'Previous installer and candidate receipt digests were not supplied.'
   }
   New-Item -ItemType Directory -Path $appData, $localAppData, $userProfile -Force | Out-Null
   $env:APPDATA = $appData

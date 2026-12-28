@@ -423,7 +423,7 @@
 }
 
 .agent-teams-task {
-  animation: agent-teams-enter 350ms ease-out both;
+  animation: agent-teams-enter 350ms ease-out;
   transition:
     transform 180ms ease,
     box-shadow 180ms ease;
@@ -503,7 +503,6 @@
 
 @keyframes agent-teams-enter {
   from { opacity: 0; transform: translateY(-6px); }
-  to { opacity: 1; transform: none; }
 }
 
 @keyframes agent-teams-drawer-enter {
@@ -1715,11 +1714,15 @@ code, kbd, pre, samp, .font-mono {
    pixels it covers. Tooltips are click-through, so they keep none. Its own box
    is the rectangle: from Electron 44 (Chromium 152) app-region inherits, and a
    list scrolled inside the overlay would otherwise report its hidden rows. */
-body > :not(#root, [role="tooltip"]) {
+/* Base UI portals wrap the positioned popup. Only its visible interactive
+   box owns clicks, not the empty wrapper or a click-through tooltip. */
+body > :not(#root, [role="tooltip"], [data-base-ui-portal]),
+body > [data-base-ui-portal] :is([role="menu"], [role="dialog"]) {
   app-region: no-drag;
   -webkit-app-region: no-drag;
 }
-body > :not(#root, [role="tooltip"]) * {
+body > :not(#root, [role="tooltip"], [data-base-ui-portal]) *,
+body > [data-base-ui-portal] :is([role="menu"], [role="dialog"]) * {
   app-region: initial;
   -webkit-app-region: initial;
 }
@@ -1752,6 +1755,14 @@ body > :not(#root, [role="tooltip"]) * {
   -webkit-backdrop-filter: blur(18px);
   backdrop-filter: blur(18px);
   box-shadow: var(--shadow-dropdown);
+}
+
+/* Keep the lighter drop blur before the shared .glass-panel fallbacks. */
+.composer-drop-overlay {
+  border: 1px dashed var(--color-outline);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  box-shadow: none;
 }
 
 /* The fill above is translucent on the assumption that the blur will scramble
@@ -1970,12 +1981,12 @@ body > :not(#root, [role="tooltip"]) * {
   outline: 2px solid var(--color-border-focus);
 }
 
-.composer-drop-overlay {
-  animation: composer-drop-fade 140ms ease-out, composer-drop-pulse 1.1s ease-in-out infinite;
+.composer-drop-hint {
+  animation: composer-drop-in 140ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .composer-drop-overlay {
+  .composer-drop-hint {
     animation: none;
   }
 }
@@ -2379,7 +2390,6 @@ body.sidebar-resizing * {
   /* Safari 15 WebViews (the Tauri build on macOS 12) have no container units and would drop the
      clamp(), leaving the numeral at body size; the plain value is what they get. */
   font-size: 120px;
-  font-size: clamp(88px, 18cqw, 168px);
   line-height: 0.82;
   letter-spacing: -0.06em;
   font-variant-numeric: tabular-nums;
@@ -2388,8 +2398,13 @@ body.sidebar-resizing * {
 .token-hero-unit {
   font-weight: 500;
   font-size: 40px;
-  font-size: clamp(32px, 6cqw, 56px);
   line-height: 1;
+}
+
+/* Keep fallback sizes in their own rule so CSS optimization retains them. */
+@supports (font-size: 1cqw) {
+  .token-hero-number { font-size: clamp(88px, 18cqw, 168px); }
+  .token-hero-unit { font-size: clamp(32px, 6cqw, 56px); }
 }
 
 .activity-heat-swatch {
@@ -2442,13 +2457,9 @@ body.sidebar-resizing * {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.3; }
 }
-@keyframes composer-drop-fade {
-  from { opacity: 0; transform: scale(0.985); }
-  to { opacity: 1; transform: scale(1); }
-}
-@keyframes composer-drop-pulse {
-  0%, 100% { opacity: 0.96; }
-  50% { opacity: 1; }
+@keyframes composer-drop-in {
+  from { transform: scale(0.985); }
+  to { transform: scale(1); }
 }
 /* Screen entrance from the handoff: 8px rise + 98.5% scale, fading in. */
 @keyframes screen-pop {

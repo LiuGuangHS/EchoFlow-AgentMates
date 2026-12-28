@@ -464,7 +464,8 @@ function checkpointBytesMatch(before: Buffer | null, after: Buffer | null): bool
 }
 
 function checkpointText(content: Buffer | null | undefined, strictText = false): string | null | undefined {
-  if (content === null || content === undefined) return content
+  if (content === null) return null
+  if (content === undefined) return undefined
   const text = content.toString('utf-8')
   if (strictText && (content.includes(0) || !Buffer.from(text, 'utf-8').equals(content))) return undefined
   return text
@@ -919,6 +920,11 @@ function getTranscriptTurnMessages(
   )
 }
 
+// Keep the legacy checkpoint marker alongside API errors projected as assistant messages.
+const TURN_RESPONSE_TYPES = new Set<MessageEntry['type'] | 'error'>([
+  'assistant', 'tool_use', 'tool_result', 'error',
+])
+
 function buildTranscriptTurnContexts(
   activeMessages: MessageEntry[],
 ): TranscriptTurnContext[] {
@@ -935,12 +941,7 @@ function buildTranscriptTurnContexts(
       // Child-agent transcript entries can be physically interleaved after a
       // later root prompt. They belong to the parent tool's turn and must not
       // make that later, still-unanswered prompt look safely rewindable.
-      completed: parentTurnMessages.some((message) =>
-        message.type === 'assistant' ||
-        message.type === 'tool_use' ||
-        message.type === 'tool_result' ||
-        message.type === 'error'
-      ),
+      completed: parentTurnMessages.some((message) => TURN_RESPONSE_TYPES.has(message.type)),
       messages: collectReachableTranscriptMessages(
         parentTurnMessages,
         childMessagesByParentToolUseId,
@@ -2300,6 +2301,9 @@ function mergeRewindCodePreview(
 
 async function assertRewindSupported(sessionId: string) {
   const launch = await sessionService.getSessionLaunchInfo(sessionId)
+  if (launch?.executionBinding?.driverId === 'dsh-native') {
+    throw ApiError.conflict('Rewind is unavailable for this runtime.')
+  }
   if (launch?.executionBinding?.driverId === 'antigravity-acp') {
     throw ApiError.conflict('Antigravity supports file review only. Rewind is unavailable for this session.')
   }

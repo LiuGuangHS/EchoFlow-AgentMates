@@ -1319,7 +1319,7 @@ export async function acquireStorageWriter(binding: StorageBinding): Promise<{ r
     return registered
   }).catch(async error => { await registered?.(); throw error })
   try {
-    if (await present(path.join(splitHistory(binding), 'pending.json'))) throw new Error('Windows profile import is pending')
+    await assertNoPendingWindowsImport(binding)
     // Register before reading readiness: maintenance could finish and release
     // its lock between an earlier journal read and this writer's registration.
     await assertNoSourceHandoff(binding.root)
@@ -2227,6 +2227,11 @@ export async function cancelStorageHandoff(launch: StorageHandoffLaunch): Promis
 }
 
 const splitHistory = (binding: StorageBinding) => path.join(binding.internalDir, 'migration-history', 'windows-split-v1')
+
+// Split imports have a separate receipt, independent of ordinary migration journals.
+export async function assertNoPendingWindowsImport(binding: StorageBinding): Promise<void> {
+  if (await present(path.join(splitHistory(binding), 'pending.json'))) throw new Error('Windows profile import is pending')
+}
 
 /** A populated Windows desktop already owns Local. The two unmarked shared
  * namespaces are historical snapshots, never complete profiles to move or retire. */

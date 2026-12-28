@@ -1,6 +1,7 @@
 import { useEffect, useId, useImperativeHandle, useRef, useState, type MutableRefObject } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
+import { TextArea } from '@/components/ui/TextArea'
 import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
 import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
 import { useComposerDictation } from '@/features/voiceInput/useComposerDictation'
@@ -22,6 +23,7 @@ type Props = {
   selected: boolean
   images: ComposerAttachment[]
   allowImages: boolean
+  inlineImages?: boolean
   composing: MutableRefObject<boolean>
   onChange: (value: string) => void
   onAppend: (images: ComposerAttachment[]) => void
@@ -73,7 +75,7 @@ function QuestionDictation({ text, contextKey, onChange, onSubmit, onActivity, f
 
 export function QuestionAnswerInput({
   text, disabled, active, selected, images, allowImages, composing, onChange, onAppend, onRemove,
-  contextKey, onSubmit, onReading, onActivity,
+  contextKey, onSubmit, onReading, onActivity, inlineImages,
 }: Props) {
   const id = useId()
   const t = useTranslation()
@@ -100,10 +102,11 @@ export function QuestionAnswerInput({
   function addFiles(files: File[]) {
     if (!canAttach) return
     const accepted = files.filter(file => /^image\/(?:jpeg|png|gif|webp)$/i.test(file.type))
+    if (inlineImages && files.length !== accepted.length) failed()
     if (!accepted.length) return
     onActivity()
     onReading(1)
-    void filesToComposerAttachments(accepted).then(append).catch(failed).finally(() => onReading(-1))
+    void filesToComposerAttachments(accepted, inlineImages).then(append).catch(failed).finally(() => onReading(-1))
   }
 
   return <div ref={panelRef} className="mt-2.5"
@@ -126,12 +129,12 @@ export function QuestionAnswerInput({
       {t(selected ? 'settings.providers.notesPlaceholder' : 'question.customResponse')}
     </label>
     {images.length > 0 && <AttachmentGallery attachments={images} variant="composer" onRemove={disabled ? undefined : onRemove} />}
-    <textarea id={id} ref={field} value={text} disabled={disabled} rows={3} wrap="soft"
+    <TextArea id={id} ref={field} value={text} disabled={disabled} rows={3} wrap="soft"
       onChange={event => onChange(event.target.value)}
       onCompositionStart={() => { composing.current = true }}
       onCompositionEnd={() => { composing.current = false }}
       placeholder={t('question.typePlaceholder')}
-      className="max-h-48 min-h-[72px] w-full resize-y rounded-[var(--radius-md)] border border-transparent bg-[var(--color-surface-container)] px-3 py-2.5 text-[13px] leading-relaxed text-[var(--color-text-primary)] transition-colors placeholder:text-[var(--color-text-tertiary)] focus:border-[var(--color-outline)] focus:bg-[var(--color-surface-container-lowest)] focus:outline-none"
+      className="max-h-48 min-h-[72px] resize-y"
     />
     <div className="flex min-w-0 items-center justify-end gap-1">
       {allowImages && <>

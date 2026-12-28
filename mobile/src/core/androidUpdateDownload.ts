@@ -62,6 +62,7 @@ async function stream(
     if (controller.signal.aborted) throw new UpdateError('network')
     if (relay) {
       if (response.redirected || (response.url && response.url !== url)) throw new UpdateError('mismatch')
+      if (response.status === 409 && path !== relayPath) throw new UpdateError('mismatch')
       if (response.status === 404 || response.status === 501) throw new UpdateError('desktop')
     } else if (response.url) {
       const final = new URL(response.url)
@@ -116,9 +117,41 @@ async function manifest(fetch: DownloadFetch, signal: AbortSignal, relay?: Updat
   return value
 }
 
+type Discovery = { controller: AbortController; result: Promise<AndroidUpdate>; readers: number }
+const discoveries = new WeakMap<DownloadFetch, Discovery>()
+
+function publicManifest(fetch: DownloadFetch, signal: AbortSignal) {
+  if (signal.aborted) throw new UpdateError('network')
+  let discovery = discoveries.get(fetch)
+  if (!discovery) {
+    const controller = new AbortController()
+    discovery = { controller, result: manifest(fetch, controller.signal), readers: 0 }
+    discoveries.set(fetch, discovery)
+  }
+  const current = discovery
+  current.readers++
+  return new Promise<AndroidUpdate>((resolve, reject) => {
+    const release = () => {
+      signal.removeEventListener('abort', cancel)
+      if (--current.readers === 0) {
+        discoveries.delete(fetch)
+        current.controller.abort()
+      }
+    }
+    const cancel = () => {
+      release()
+      reject(new UpdateError('network'))
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+    void current.result.then(resolve, reject).finally(() => {
+      if (!signal.aborted) release()
+    })
+  })
+}
+
 export async function checkAndroidUpdate(fetch: DownloadFetch, signal: AbortSignal, relay?: UpdateRelay) {
   try {
-    return { apk: await manifest(fetch, signal), source: 'direct' as const }
+    return { apk: await publicManifest(fetch, signal), source: 'direct' as const }
   } catch (error) {
     if (signal.aborted || !relay || !(error instanceof UpdateError) || error.issue !== 'network') throw error
     return { apk: await manifest(fetch, signal, relay), source: 'relay' as const }

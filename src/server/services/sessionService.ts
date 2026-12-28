@@ -1,9 +1,16 @@
 import { readRuntimeModes, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { LEGACY_TASK_NOTIFICATION_ENTRY_TYPES } from '../../shared/brandCompatibility.js'
-import type { RuntimeUsage } from '../runtime/contract.js'
+import type { RuntimeSession, RuntimeUsage } from '../runtime/contract.js'
+import { NativeHistoryMismatchError } from '../runtime/contract.js'
+import {
+  nativeHistory, nativeHistoryReader, terminalDelivery, validateReceipt,
+  type NativeDelivery, type NativeHistory, type NativeReceipt,
+} from './nativeDelivery.js'
 import { z } from 'zod'
 import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
 import { normalizeAdditionalDirectories, validateProjectAdditionalDirectories } from './projectDirectories.js'
+import { resolveMobileProject } from './mobileProject.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { getSideChat, isSideChatId, sideChatSummary } from './sideChatRegistry.js'
 import { readRuntimeHistory } from './runtimeHistory.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
@@ -24,15 +31,19 @@ import { normalizeTranscriptRole, streamSessionMetadata } from './sessionMetadat
 import {
   applyExecutionMetadata,
   clearedExecutionBinding,
+  ownsNativeBinding,
   readExecutionBinding,
+  runtimeTranscriptVersion,
   updateExecutionBinding,
+  usesRuntimeTranscript,
+  verifyNativeWorkspace,
   type ExecutionMetadata,
   type SessionExecutionBinding,
 } from './sessionExecutionBinding.js'
-import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
+import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
-import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { constants, createReadStream, createWriteStream, lstatSync, unlinkSync, type Stats } from 'node:fs'
+import { createHash, type Hash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
@@ -95,6 +106,7 @@ import type {
 } from './localIndex/types.js'
 import { localIndexCoordinator } from './localIndex/coordinator.js'
 import { readSessionEntriesByLocator } from './localIndex/sessionEntries.js'
+import { SESSION_SUMMARY_PARSER_VERSION } from './localIndex/sessionProjector.js'
 import type {
   IndexedSessionRow,
   IndexedSessionSearchCandidate,
@@ -241,6 +253,8 @@ export type SessionDetail = SessionListItem & {
 }
 
 export type SessionLaunchInfo = RuntimeModes & {
+  [runtimeTranscriptVersion]?: string
+  [nativeHistory]?: NativeHistory
   runtimeTail?: { uuid: string; inherited: boolean }
   cliRuntimeId?: ClaudeCodeRuntimeId
   executionBinding?: SessionExecutionBinding
@@ -717,8 +731,7 @@ function normalizeMessageUsage(usage: RawMessageUsage): MessageUsage | undefined
 }
 
 type SessionListSummaryCacheEntry = {
-  mtimeMs: number
-  size: number
+  signature: string
   summary: SessionListSummary
 }
 
@@ -845,6 +858,9 @@ export function hasMalformedFileHistoryBefore(snapshot: FileHistorySnapshot): bo
   return (snapshot as FileHistorySnapshot & { [malformedFileHistoryBefore]?: true })[malformedFileHistoryBefore] === true
 }
 
+// Only the continuation of a successful user append can attest to a pre-send Stop.
+const stoppedBeforeDispatch = Symbol('stoppedBeforeDispatch')
+
 export class SessionService {
   // Startup and init may use different instances; cleanup must wait for metadata transfer.
   private static readonly metadataMutations = new Map<string, Promise<void>>()
@@ -874,7 +890,9 @@ export class SessionService {
   // Creation or a valid runtime metadata update establishes a session lifetime
   // independently of its transcript. Cleanup can remove that file before the
   // next runtime update supplies memoryLaunchInfo.
-  private readonly knownSessionKeys = new Set<string>()
+  // Only the original content and this writer's prewarm defaults qualify
+  // for cleanup. A null receipt keeps history readable after first use.
+  private readonly knownSessions = new Map<string, { bytes: number; hash: Hash; filePath: string } | SessionLaunchInfo | null>()
   private readonly privateTitles = new Map<string, Set<string>>()
 
   shouldPersistSession(): boolean {
@@ -1312,33 +1330,64 @@ export class SessionService {
       modes.ultracode === launchInfo.ultracode
   }
 
+  private async readIndexedListSummary(filePath: string, projectDir: string, stat: Stats): Promise<SessionListSummary | null> {
+    const gateway = this.localIndexGateway
+    if (!gateway.getSessionSummaryCandidate || this.getUsableIndexMode() !== 'on') return null
+    const epoch = getSharedSessionMutationState(gateway).epoch
+    try {
+      const revision = gateway.getSessionReadRevision?.()
+      const candidate = gateway.getSessionSummaryCandidate(filePath, projectDir, path.basename(filePath, '.jsonl'))
+      if (!candidate) return null
+      const { page, summary } = candidate
+      if (page.source.parserVersion !== SESSION_SUMMARY_PARSER_VERSION ||
+          page.source.size !== stat.size || page.source.mtimeMs !== stat.mtimeMs) return null
+      const result = await readSessionEntriesByLocator({
+        transcriptPath: filePath, projectsRoot: this.getProjectsDir(), expectedProjectDir: projectDir, page,
+      })
+      const entry = result?.entries[0] as RawEntry | undefined
+      if (!entry || epoch !== getSharedSessionMutationState(gateway).epoch ||
+          revision !== gateway.getSessionReadRevision?.() || this.getUsableIndexMode() !== 'on') return null
+      let title: string | null = null
+      if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') title = entry.customTitle
+      if (entry.type === 'ai-title' && entry.aiTitle) title = cleanSessionTitleSource(String(entry.aiTitle))
+      if (entry.type === 'user' && !entry.isMeta && !entry.isSynthetic && entry.message?.role === 'user') {
+        title = extractTranscriptUserTitle(entry.message.content)
+      }
+      return title === summary.title ? summary : null
+    } catch {
+      return null
+    }
+  }
+
   private async getCachedSessionListSummary(
     filePath: string,
     projectDir: string,
     stat: Stats,
     scope: string,
   ): Promise<SessionListSummary> {
+    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
     const cached = this.sessionListSummaryCache.get(filePath)
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    if (cached?.signature === signature) {
       this.sessionListSummaryCache.delete(filePath)
       this.sessionListSummaryCache.set(filePath, cached)
       return this.cloneSessionListSummary(cached.summary)
     }
 
-    const requestKey = `${filePath}:${stat.mtimeMs}:${stat.size}`
+    const generation = this.sessionListCacheGeneration
+    const requestKey = `${generation}:${filePath}:${signature}`
     const inFlight = this.sessionListSummaryRequests.get(requestKey)
     if (inFlight) {
       return this.cloneSessionListSummary(await inFlight)
     }
 
-    const request = this.scanSessionListSummary(filePath, projectDir, stat)
+    const request = this.readIndexedListSummary(filePath, projectDir, stat)
+      .then(summary => summary ?? this.scanSessionListSummary(filePath, projectDir, stat))
     this.sessionListSummaryRequests.set(requestKey, request)
     try {
       const summary = await request
-      if (this.activeSessionListCacheScope === scope) {
+      if (this.activeSessionListCacheScope === scope && this.sessionListCacheGeneration === generation) {
         this.sessionListSummaryCache.set(filePath, {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
+          signature,
           summary: this.cloneSessionListSummary(summary),
         })
         this.enforceSessionListSummaryCacheCapacity()
@@ -1564,7 +1613,7 @@ export class SessionService {
 
   private async getMetadataProjection(filePath: string, projectDir: string): Promise<SessionMetadataProjection> {
     const stat = await fs.stat(filePath, { bigint: true })
-    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
+    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
     const key = `${this.getConfigDir()}\0${filePath}`
     const cached = this.metadataProjectionCache.get(key)
     if (cached?.signature === signature) {
@@ -1596,6 +1645,9 @@ export class SessionService {
       const launch = makeState()
       const summary = makeState()
       let runtimeTail: SessionLaunchInfo['runtimeTail']
+      let hasUnboundHistory = false
+      let nativeReader: ReturnType<typeof nativeHistoryReader> | undefined
+      let invalidHistory = false
       const transcriptMetadata: TranscriptMetadataSnapshot = {}
       const apply = (state: ReturnType<typeof makeState>, entry: RawEntry) => {
         if (!state.createdAt && entry.timestamp) state.createdAt = entry.timestamp
@@ -1637,6 +1689,20 @@ export class SessionService {
         if (completeLine) legacyArchived = reduceLegacyArchive(legacyArchived, entry)
         const record = entry as RawEntry
         apply(launch, record)
+        const binding = launch.rawExecutionBinding as Partial<SessionExecutionBinding> | undefined
+        if (binding?.driverId === 'dsh-native' && binding.nativeSessionId && !invalidHistory) {
+          nativeReader ??= nativeHistoryReader(binding.nativeSessionId)
+          try {
+            nativeReader.consume(entry)
+          } catch (error) {
+            if (!(error instanceof NativeHistoryMismatchError)) throw error
+            invalidHistory = true
+          }
+        }
+        // Even metadata-only user turns belong to the prior writer.
+        if (launch.rawExecutionBinding === undefined && (record.type === 'user' || record.type === 'assistant')) {
+          hasUnboundHistory = true
+        }
         if ((record.type === 'user' || record.type === 'assistant') && record.uuid &&
             !record.isMeta && !record.isSynthetic && !record.isSidechain) {
           runtimeTail = { uuid: record.uuid, inherited: Boolean(record.forkedFrom) }
@@ -1646,6 +1712,7 @@ export class SessionService {
         if (typeof model === 'string' && model.length <= 512) transcriptMetadata.model = model
         if (typeof record.version === 'string' && record.version.length <= 512) transcriptMetadata.version = record.version
       })
+      const driverId = (launch.rawExecutionBinding as { driverId?: unknown } | undefined)?.driverId
       const shared = (state: typeof summary) => ({
         ...(state.additionalDirectories !== undefined ? { additionalDirectories: state.additionalDirectories } : {}),
         agentProfile: state.agentProfile,
@@ -1657,6 +1724,7 @@ export class SessionService {
         ...(state.repository ? { repository: state.repository } : {}),
         ...(state.worktreeSession !== undefined ? { worktreeSession: state.worktreeSession } : {}),
       })
+      const recordedWorkDir = launch.workDir ?? launch.cwd
       const result = {
         summary: {
           legacyArchived: scan.omittedRecords > 0 || scan.nextOffset < scan.scannedBytes ? null : legacyArchived,
@@ -1670,11 +1738,17 @@ export class SessionService {
         },
         launchInfo: {
           filePath, projectDir,
-          workDir: (launch.workDir !== undefined ? launch.workDir : launch.cwd ?? this.desanitizePath(projectDir)) || process.cwd(),
+          // Phone projects need a recorded path. The storage folder name is lossy.
+          workDir: isMobileSidecar()
+            ? recordedWorkDir ?? ''
+            : (recordedWorkDir ?? this.desanitizePath(projectDir)) || process.cwd(),
           customTitle: launch.customTitle,
           transcriptMessageCount: launch.launchCount,
-          ...(runtimeTail && (launch.rawExecutionBinding as { driverId?: string } | undefined)?.driverId === 'antigravity-acp'
-            ? { runtimeTail } : {}),
+          ...(nativeReader && !invalidHistory && !scan.projectedRecords && { [nativeHistory]: nativeReader.finish() }),
+          ...(!hasUnboundHistory && !invalidHistory && !(nativeReader && scan.projectedRecords) &&
+            scan.omittedRecords === 0 && scan.nextOffset === scan.scannedBytes &&
+            { [runtimeTranscriptVersion]: scan.sourceVersion }),
+          ...(runtimeTail && usesRuntimeTranscript(driverId) ? { runtimeTail } : {}),
           ...(launch.cliRuntimeId ? { cliRuntimeId: launch.cliRuntimeId } : {}),
           ...shared(launch),
         },
@@ -1683,7 +1757,7 @@ export class SessionService {
         transcriptMetadata: { ...transcriptMetadata, cwd: launch.cwd },
       }
       this.metadataProjectionCache.delete(key)
-      this.metadataProjectionCache.set(key, { signature: scan.sourceVersion, ...result })
+      this.metadataProjectionCache.set(key, { signature: `${scan.sourceVersion}:${stat.ctimeNs}`, ...result })
       while (this.metadataProjectionCache.size > 32) this.metadataProjectionCache.delete(this.metadataProjectionCache.keys().next().value!)
       return result
     }, 'metadata')
@@ -1704,16 +1778,6 @@ export class SessionService {
     workDir: string | null
     projectPath: string
   }> {
-    const sessionId = path.basename(filePath, '.jsonl')
-    const indexedMeta = this.getIndexedSessionMetaById(sessionId)
-    if (indexedMeta) {
-      return {
-        title: indexedMeta.title,
-        modifiedAt: indexedMeta.modifiedAt,
-        workDir: indexedMeta.workDir,
-        projectPath: indexedMeta.projectPath,
-      }
-    }
     this.syncSharedMutationEpoch()
     const scope = this.getConfigDir()
     this.prepareSessionListCaches(scope)
@@ -1954,8 +2018,9 @@ export class SessionService {
     input: Record<string, unknown> | Record<string, unknown>[],
     signal?: AbortSignal,
     current?: () => boolean,
-  ): Promise<void> {
-    if (!this.shouldPersistSession()) return
+    expectedVersion?: string,
+  ): Promise<string | undefined> {
+    if (!expectedVersion && !this.shouldPersistSession()) return
     const entries = Array.isArray(input) ? input : [input]
     const entry = entries[0]
     if (!entry) return
@@ -1965,16 +2030,24 @@ export class SessionService {
     let handle: fs.FileHandle
     try {
       handle = await fs.open(filePath, constants.O_WRONLY | constants.O_APPEND |
-        (entry.type === 'session-meta' ? constants.O_CREAT : 0))
+        (entry.type === 'session-meta' && !expectedVersion ? constants.O_CREAT : 0))
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && entry.type !== 'user' && entry.type !== 'assistant') return
+      if (!expectedVersion && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.type !== 'user' && entry.type !== 'assistant') return
       throw error
     }
     try {
-      if (!this.shouldPersistSession()) return
+      if (expectedVersion) {
+        const stat = await handle.stat({ bigint: true })
+        if (expectedVersion !== `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}` ||
+            !this.shouldPersistSession()) {
+          throw ApiError.conflict('Runtime transcript changed before append')
+        }
+      } else if (!this.shouldPersistSession()) return
       // Ownership can change while opening the transcript for append.
       if (current && !current()) throw ApiError.conflict('Runtime no longer owns this session')
       await handle.writeFile(line, { encoding: 'utf-8', signal })
+      if (expectedVersion) await handle.sync()
+      return line
     } finally {
       await handle.close()
     }
@@ -3975,13 +4048,19 @@ export class SessionService {
   }
 
   /** Metadata-only reference lookup: no per-result transcript or workspace hydration. */
-  async searchSessionMetadata(query: string, options: { limit?: number; offset?: number; signal?: AbortSignal; deadlineMs?: number } = {}): Promise<{ sessions: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>; total: number; truncated?: boolean }> {
+  async searchSessionMetadata(query: string, options: {
+    limit?: number; offset?: number; signal?: AbortSignal; deadlineMs?: number; allowedIds?: ReadonlySet<string>
+  } = {}): Promise<{
+    sessions: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }>
+    total: number; truncated?: boolean; missingIds?: ReadonlySet<string>
+  }> {
     options.signal?.throwIfAborted()
     this.syncSharedMutationEpoch()
-    const limit = Math.min(100, Math.max(1, options.limit ?? 30))
+    const remaining = options.allowedIds && new Set(options.allowedIds)
+    const limit = Math.min(remaining?.size ?? 100, Math.max(1, options.limit ?? 30))
     const offset = Math.max(0, options.offset ?? 0)
     const epoch = getSharedSessionMutationState(this.localIndexGateway).epoch
-    if (this.getUsableIndexMode() === 'on') {
+    if (!remaining && this.getUsableIndexMode() === 'on') {
       try {
         const result = this.localIndexGateway.searchSessionMetadata?.(query, { limit, offset })
         if (result && epoch === getSharedSessionMutationState(this.localIndexGateway).epoch && this.indexStatusRemainsUsable()) {
@@ -3995,8 +4074,21 @@ export class SessionService {
     this.prepareSessionListCaches(scope)
     const rows: Array<{ id: string; title: string; workDir: string | null; projectPath: string; modifiedAt: string }> = []
     let truncated = false
-    for (const file of await this.discoverSessionFiles(undefined, scope)) {
+    if (remaining && this.getUsableIndexMode() === 'on') {
+      const ids = [...remaining]
+      for (let start = 0; start < ids.length; start += 100) {
+        options.signal?.throwIfAborted()
+        if (options.deadlineMs !== undefined && Date.now() > options.deadlineMs) { truncated = true; break }
+        for (const row of this.getSessionSuggestionMetadata(ids.slice(start, start + 100))) {
+          if (remaining.delete(row.id)) rows.push(row)
+        }
+      }
+    }
+    options.signal?.throwIfAborted()
+    const files = truncated || remaining?.size === 0 ? [] : await this.discoverSessionFiles(undefined, scope)
+    for (const file of files) {
       options.signal?.throwIfAborted()
+      if (remaining && !remaining.has(file.sessionId)) continue
       // The picker shares this process with every other request. Stop walking
       // transcripts once its budget is spent and return the rows already read.
       if (options.deadlineMs !== undefined && Date.now() > options.deadlineMs) { truncated = true; break }
@@ -4005,15 +4097,19 @@ export class SessionService {
         rows.push({ id: file.sessionId, title: summary.title, workDir: summary.workDir, projectPath: file.projectDir, modifiedAt: summary.modifiedAt })
       } catch { /* Match sidebar behavior for unreadable transcripts. */ }
     }
+    options.signal?.throwIfAborted()
     const needle = query.trim().toLowerCase()
     const rank = (row: typeof rows[number]) => {
       if (!needle) return 0
       const names = [row.title.toLowerCase(), row.id.toLowerCase()]
       return names.includes(needle) ? 3 : names.some(value => value.startsWith(needle)) ? 2 : names.some(value => value.includes(needle)) ? 1 : 0
     }
-    const matches = rows.filter(row => [row.title, row.id, row.workDir ?? '', row.projectPath].some(value => value.toLowerCase().includes(needle)))
+    const missingIds = options.allowedIds && new Set(options.allowedIds)
+    if (missingIds) rows.sort((left, right) => Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt) || left.projectPath.localeCompare(right.projectPath))
+    const matches = rows.filter(row => (!missingIds || missingIds.delete(row.id)) &&
+      [row.title, row.id, row.workDir ?? '', row.projectPath].some(value => value.toLowerCase().includes(needle)))
     matches.sort((a, b) => rank(b) - rank(a) || Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt) || a.id.localeCompare(b.id) || a.projectPath.localeCompare(b.projectPath))
-    return { sessions: matches.slice(offset, offset + limit), total: matches.length, ...(truncated ? { truncated } : {}) }
+    return { sessions: matches.slice(offset, offset + limit), total: matches.length, ...(truncated && { truncated }), ...(missingIds && { missingIds }) }
   }
 
   /** List all sessions, optionally filtered by physical project path. */
@@ -4722,7 +4818,7 @@ export class SessionService {
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       const key = this.memorySessionKey(sessionId)
-      if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
+      if (this.memoryLaunchInfo.has(key) || this.knownSessions.has(key)) {
         return { sourceVersion: 'memory', status: 'ready', messages: [], taskNotifications: [], tokenUsage: null, omittedRecords: 0 }
       }
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4774,6 +4870,7 @@ export class SessionService {
 
   async getSessionHistoryPage(sessionId: string, options: {
     cursor?: string; limit?: number; signal?: AbortSignal; full?: boolean; projectContext?: boolean
+    budget?: HistoryPageBudget
     /** Replace tool-result image bytes with references and page by the projected size. */
     mediaRefs?: boolean
   } = {}): Promise<{
@@ -4789,7 +4886,7 @@ export class SessionService {
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       const key = this.memorySessionKey(sessionId)
-      if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
+      if (this.memoryLaunchInfo.has(key) || this.knownSessions.has(key)) {
         return { messages: [], taskNotifications: [], page: { nextCursor: null, hasMore: false, historyComplete: true, sourceVersion: 'memory', scannedBytes: 0, omittedOversizedEntries: 0 } }
       }
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4828,7 +4925,7 @@ export class SessionService {
     const request = (async () => {
       const found = await this.findSessionFile(sessionId)
       if (!found) {
-        if (this.memoryLaunchInfo.has(key) || this.knownSessionKeys.has(key)) {
+        if (this.memoryLaunchInfo.has(key) || this.knownSessions.has(key)) {
           return { messages: [], taskNotifications: [] }
         }
         throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -4873,7 +4970,7 @@ export class SessionService {
       // still asks for turn checkpoints after each live reply; lack of saved
       // evidence is not a missing session, nor proof of an empty history.
       if (this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) ||
-        this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
+        this.knownSessions.has(this.memorySessionKey(sessionId))) {
         return { messages: [], transcriptEvidenceComplete: false }
       }
       throw ApiError.notFound(`Session not found: ${sessionId}`)
@@ -5263,18 +5360,27 @@ export class SessionService {
       timestamp: now,
     }
 
-    if (!persist || !this.shouldPersistSession()) this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
-      filePath, projectDir: sanitized, workDir: absWorkDir, additionalDirectories,
-      repository: preparedWorkspace.repository, transcriptMessageCount: 0,
-      customTitle: null,
-      agentProfile,
-      ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
-        ? { permissionMode } : {}),
-    })
+    const key = this.memorySessionKey(sessionId)
     if (persist && this.shouldPersistSession()) {
-      await fs.writeFile(filePath, JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry) + '\n', 'utf-8')
+      const content = JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry) + '\n'
+      await fs.writeFile(filePath, content, 'utf-8')
+      this.knownSessions.set(key, {
+        bytes: Buffer.byteLength(content),
+        filePath,
+        hash: createHash('sha256').update(content),
+      })
+    } else {
+      const info: SessionLaunchInfo = {
+        filePath, projectDir: sanitized, workDir: absWorkDir, additionalDirectories,
+        repository: preparedWorkspace.repository, transcriptMessageCount: 0,
+        customTitle: null,
+        agentProfile,
+        ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
+          ? { permissionMode } : {}),
+      }
+      this.memoryLaunchInfo.set(key, info)
+      this.knownSessions.set(key, info)
     }
-    this.knownSessionKeys.add(this.memorySessionKey(sessionId))
     this.invalidateSessionListCache()
 
     return { sessionId, workDir: absWorkDir, agentProfile }
@@ -5284,17 +5390,70 @@ export class SessionService {
    * Delete a session's JSONL file.
    */
   async deleteSession(sessionId: string): Promise<void> {
+    return this.withMetadataMutation(sessionId, () => this.deleteSessionUnderLock(sessionId))
+  }
+
+  private async deleteSessionUnderLock(sessionId: string): Promise<void> {
     const found = await this.findSessionFile(sessionId)
     if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
-      !this.knownSessionKeys.has(this.memorySessionKey(sessionId))) {
+      !this.knownSessions.has(this.memorySessionKey(sessionId))) {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
     }
 
     if (found) await fs.unlink(found.filePath)
-    this.knownSessionKeys.delete(this.memorySessionKey(sessionId))
+    this.forgetDeletedSession(sessionId, found?.filePath)
+  }
+
+  claimPlaceholder(sessionId: string): void {
+    const key = this.memorySessionKey(sessionId)
+    if (this.knownSessions.get(key)) this.knownSessions.set(key, null)
+  }
+
+  // A renderer may still see an empty session after another window has written
+  // the first turn or bound a runtime. Check the source under the writer lock.
+  async discardPlaceholder(sessionId: string, assertUnused: () => void): Promise<void> {
+    if (!this.isValidSessionId(sessionId)) throw ApiError.notFound('Session not found')
+    const scope = this.getConfigDir()
+    const key = this.memorySessionKey(sessionId)
+    const claimed = ApiError.conflict('Session is no longer an unused placeholder')
+    await this.withMetadataMutation(sessionId, async () => {
+      const initial = this.knownSessions.get(key)
+      if (!initial) throw claimed
+      const matches = await this.findSessionFilesFromFiles(sessionId, true)
+      const file = matches[0]
+      let version: import('node:fs').BigIntStats | undefined
+      if ('hash' in initial) {
+        if (!file || file.filePath !== initial.filePath || matches.length !== 1 || this.memoryLaunchInfo.has(key)) throw claimed
+        version = await fs.lstat(file.filePath, { bigint: true })
+        if (!version.isFile() || version.size !== BigInt(initial.bytes)) throw claimed
+        const digest = createHash('sha256')
+        for await (const chunk of createReadStream(file.filePath, { end: initial.bytes - 1 })) digest.update(chunk)
+        if (digest.digest('hex') !== initial.hash.copy().digest('hex')) throw claimed
+      } else if (file || this.memoryLaunchInfo.get(key) !== initial) {
+        throw claimed
+      }
+      await withSessionArchiveLock(scope, async () => {
+        if (scope !== this.getConfigDir() || this.pendingTaskNotificationWrites.has(sessionId) ||
+            this.isSessionArchived(sessionId, false)) throw claimed
+        assertUnused()
+        if (this.knownSessions.get(key) !== initial) throw claimed
+        // No async gap between the last activity/version checks and unlink.
+        if (file && version) {
+          const stat = lstatSync(file.filePath, { bigint: true })
+          if (!stat.isFile() || stat.dev !== version.dev || stat.ino !== version.ino ||
+              stat.size !== version.size || stat.mtimeNs !== version.mtimeNs || stat.ctimeNs !== version.ctimeNs) throw claimed
+          unlinkSync(file.filePath)
+        }
+        this.forgetDeletedSession(sessionId, file?.filePath)
+      })
+    })
+  }
+
+  private forgetDeletedSession(sessionId: string, filePath?: string): void {
+    this.knownSessions.delete(this.memorySessionKey(sessionId))
     this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
     this.privateTitles.delete(this.memorySessionKey(sessionId))
-    if (found) this.sessionListSummaryCache.delete(found.filePath)
+    if (filePath) this.sessionListSummaryCache.delete(filePath)
     this.invalidateSessionListCache()
   }
 
@@ -5339,28 +5498,30 @@ export class SessionService {
       throw ApiError.badRequest('title is required')
     }
 
-    const persist = this.shouldPersistSession()
-    const info = await this.getSessionLaunchInfo(sessionId)
-    if (!info) throw ApiError.notFound(`Session not found: ${sessionId}`)
-    if (!persist || !this.shouldPersistSession() || this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
-      this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), { ...info, customTitle: title })
-    }
-    if (!persist || !this.shouldPersistSession()) {
-      this.rememberPrivateTitle(sessionId, title)
-      return
-    }
-    const found = await this.findSessionFile(sessionId)
-    if (!found || !this.canPersistTitle(sessionId, title)) return
+    return this.withMetadataMutation(sessionId, async () => {
+      const persist = this.shouldPersistSession()
+      const info = await this.getSessionLaunchInfo(sessionId)
+      if (!info) throw ApiError.notFound(`Session not found: ${sessionId}`)
+      if (!persist || !this.shouldPersistSession() || this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
+        this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), { ...info, customTitle: title })
+      }
+      if (!persist || !this.shouldPersistSession()) {
+        this.rememberPrivateTitle(sessionId, title)
+        return
+      }
+      const found = await this.findSessionFile(sessionId)
+      if (!found || !this.canPersistTitle(sessionId, title)) return
 
-    const entry = {
-      type: 'custom-title',
-      customTitle: title,
-      timestamp: new Date().toISOString(),
-    }
+      const entry = {
+        type: 'custom-title',
+        customTitle: title,
+        timestamp: new Date().toISOString(),
+      }
 
-    await this.appendJsonlEntry(found.filePath, entry)
-    this.syncIndexedSessionTitle(sessionId, title)
-    this.invalidateSessionListCache()
+      await this.appendJsonlEntry(found.filePath, entry)
+      this.syncIndexedSessionTitle(sessionId, title)
+      this.invalidateSessionListCache()
+    })
   }
 
   /**
@@ -5396,7 +5557,7 @@ export class SessionService {
 
   /**
    * Get the actual working directory for a session.
-   * First checks for stored session-meta entry, then falls back to desanitizePath.
+   * Only desktop sessions can fall back to a decoded storage folder name.
    */
   async getSessionWorkDir(sessionId: string): Promise<string | null> {
     if (isSideChatId(sessionId)) return getSideChat(sessionId)?.launchInfo.workDir ?? null
@@ -5406,7 +5567,14 @@ export class SessionService {
     if (!found) return null
 
     const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
-    return projection.launchInfo.workDir
+    return projection.launchInfo.workDir || null
+  }
+
+  async matchesMobileSessionProject(info: SessionLaunchInfo | null, workDir: string): Promise<boolean> {
+    if (!info?.workDir || info.workDir !== workDir || info.repository || info.worktreeSession ||
+        info.projectDir !== this.sanitizePath(workDir)) return false
+    const directory = await resolveMobileProject(workDir).catch(() => null)
+    return directory === workDir
   }
 
   /**
@@ -5515,10 +5683,12 @@ export class SessionService {
   }
 
   async deleteSessionFile(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found) return
-    await fs.unlink(found.filePath)
-    this.invalidateSessionListCache()
+    return this.withMetadataMutation(sessionId, async () => {
+      const found = await this.findSessionFile(sessionId)
+      if (!found) return
+      await fs.unlink(found.filePath)
+      this.invalidateSessionListCache()
+    })
   }
 
   async clearSessionTranscript(
@@ -5719,10 +5889,40 @@ export class SessionService {
     }
   }
 
+  async getNativeDelivery(sessionId: string, messageUuid: string): Promise<NativeDelivery | undefined> {
+    const info = await this.getSessionLaunchInfo(sessionId)
+    const binding = info?.executionBinding
+    if (!info || binding?.driverId !== 'dsh-native' || !binding.nativeSessionId ||
+        !info[runtimeTranscriptVersion] || !info[nativeHistory]) throw new NativeHistoryMismatchError()
+    const history = info[nativeHistory]
+    if (history.last?.messageUuid === messageUuid) return history.last
+    if (history.prepared === messageUuid || history.unsent === messageUuid) return { messageUuid, state: 'not_sent' }
+    const reader = nativeHistoryReader(binding.nativeSessionId, messageUuid)
+    const scan = await streamSessionMetadata(info.filePath, reader.consume)
+    if (scan.sourceVersion !== info[runtimeTranscriptVersion] || scan.omittedRecords || scan.projectedRecords ||
+        scan.scannedBytes !== scan.nextOffset) throw new NativeHistoryMismatchError()
+    return reader.finish().found
+  }
+
+  async appendNativeInput(
+    sessionId: string,
+    owner: RuntimeSession,
+    input: { text: string; uuid: string },
+    phase: () => 'writing' | 'stopped' | undefined,
+  ) {
+    const messageUuid = input.uuid
+    await this.appendRuntimeMessage(sessionId, owner, input, () => phase() === 'writing')
+    return () => this.appendRuntimeMessage(sessionId, owner, {
+      delivery: { messageUuid, state: 'not_sent' },
+      [stoppedBeforeDispatch]: true,
+    }, () => phase() === 'stopped')
+  }
+
   async appendRuntimeMessage(
     sessionId: string,
-    owner: { nativeSessionId: string; accountFingerprint?: string },
+    owner: Pick<RuntimeSession, 'nativeSessionId' | 'accountFingerprint' | 'modelId'>,
     message: { text: string; uuid: string; content?: Record<string, unknown>[] } |
+      { delivery: NativeReceipt; [stoppedBeforeDispatch]?: true } |
       { blocks: RuntimeTranscriptBlock[]; parentUuid?: string; usage?: RuntimeUsage; fileHistory?: FileHistorySnapshot;
         compactBoundary?: { preTokens?: number; contextUsed?: number; contextSize?: number } },
     current?: () => boolean,
@@ -5730,9 +5930,39 @@ export class SessionService {
     return this.withMetadataMutation(sessionId, async () => {
       const launch = await this.getSessionLaunchInfo(sessionId)
       const binding = launch?.executionBinding
-      if (!launch || binding?.driverId !== 'antigravity-acp' || !owner.accountFingerprint || (current && !current()) ||
+      if (!launch || !binding || !usesRuntimeTranscript(binding.driverId) || !owner.accountFingerprint || (current && !current()) ||
           binding.accountFingerprint !== owner.accountFingerprint || binding.nativeSessionId !== owner.nativeSessionId) {
         throw ApiError.conflict('Runtime no longer owns this session')
+      }
+      const native = binding.driverId === 'dsh-native'
+      const version = launch[runtimeTranscriptVersion]
+      if (native && (!version || !ownsNativeBinding(sessionId, owner, binding) || owner.modelId !== binding.modelId ||
+          launch.runtimeTail?.inherited || isSideChatId(sessionId) || !this.shouldPersistSession())) {
+        throw ApiError.conflict('Native runtime no longer owns this session')
+      }
+      const expectedVersion = native ? version : undefined
+      const history = launch[nativeHistory]
+      if ('delivery' in message) {
+        if (!native || !history || !expectedVersion) throw new NativeHistoryMismatchError()
+        const { messageUuid, state } = message.delivery
+        if (state === 'prepared') {
+          if ((history.tracked && history.last && !terminalDelivery(history.last.state)) ||
+              await this.getNativeDelivery(sessionId, messageUuid)) throw new NativeHistoryMismatchError()
+        } else {
+          if (history.unsent || (state === 'not_sent' && (!message[stoppedBeforeDispatch] || !current ||
+              !history.tracked || launch.runtimeTail?.uuid !== messageUuid))) throw new NativeHistoryMismatchError()
+          validateReceipt(history.last, { messageUuid, state })
+        }
+        await this.appendJsonlEntry(launch.filePath, {
+          type: 'native-delivery', schemaVersion: 1, nativeSessionId: binding.nativeSessionId,
+          messageUuid, state, timestamp: new Date().toISOString(),
+        }, undefined, current, expectedVersion)
+        return
+      }
+      if (native && !('text' in message) && (message.compactBoundary || message.blocks.some(block => block.type !== 'text') ||
+          history?.unsent || (history?.last && terminalDelivery(history.last.state)) ||
+          (message.parentUuid !== undefined && message.parentUuid !== launch.runtimeTail?.uuid))) {
+        throw ApiError.conflict('Native runtime output does not match the active transcript')
       }
       if (isSideChatId(sessionId)) {
         const side = getSideChat(sessionId)
@@ -5747,6 +5977,16 @@ export class SessionService {
       }
       const base = { sessionId, cwd: launch.workDir, timestamp: new Date().toISOString(), isSidechain: false }
       if ('text' in message) {
+        if (native) {
+          if ((history?.prepared && history.prepared !== message.uuid) ||
+              (history?.tracked && history.last && !terminalDelivery(history.last.state))) throw new NativeHistoryMismatchError()
+          await verifyNativeWorkspace(launch.workDir)
+          if (message.content || !message.text.trim()) throw ApiError.conflict('Native runtime requires plain text')
+          if (!message.uuid || (history?.prepared !== message.uuid && launch.transcriptMessageCount &&
+              await this.getSessionMessageCwd(sessionId, message.uuid))) {
+            throw ApiError.conflict('Missing or duplicate native input identity')
+          }
+        }
         await verifyRuntimeWorkspace(sessionId, launch)
         // The first non-inherited user record consumes the seed, even if the
         // process subsequently exits or the turn is interrupted after output.
@@ -5757,7 +5997,7 @@ export class SessionService {
         await this.appendJsonlEntry(launch.filePath, {
           ...base, type: 'user', uuid: message.uuid, parentUuid: tail?.uuid ?? null,
           message: { role: 'user', content: message.content ?? message.text },
-        })
+        }, undefined, current, expectedVersion)
         this.invalidateSessionListCache()
         return seed?.text
       } else if (message.compactBoundary && !message.blocks.length && !message.usage) {
@@ -5818,7 +6058,7 @@ export class SessionService {
           if (!this.shouldPersistSession()) throw ApiError.conflict('File history requires persistence')
           records.push({ ...base, type: 'file-history-snapshot', messageId: message.fileHistory.messageId, snapshot: message.fileHistory })
         }
-        if (records.length) await this.appendJsonlEntry(launch.filePath, records, undefined, current)
+        if (records.length) await this.appendJsonlEntry(launch.filePath, records, undefined, current, expectedVersion)
       }
       this.invalidateSessionListCache()
       return undefined
@@ -5839,13 +6079,20 @@ export class SessionService {
       runtimeModelId?: string
       effortLevel?: string
     },
-    expectedRuntime?: Pick<SessionLaunchInfo, 'workDir' | 'executionBinding' | 'transcriptMessageCount' | 'repository'> & {
+    expectedRuntime?: Pick<SessionLaunchInfo, 'workDir' | 'executionBinding' | 'transcriptMessageCount' | 'repository' | typeof runtimeTranscriptVersion> & {
       currentOwner?: () => boolean
       openingCurrent?: () => boolean
+      nativeOwner?: RuntimeSession
     },
+    source?: 'prewarm',
   ): Promise<void> {
     return this.withMetadataMutation(sessionId, async () => {
       if (expectedRuntime?.openingCurrent && !expectedRuntime.openingCurrent()) throw ApiError.conflict('Runtime installation changed')
+      const requested = metadata.executionBinding
+      const native = requested?.driverId === 'dsh-native'
+      if (native && !ownsNativeBinding(sessionId, expectedRuntime?.nativeOwner, requested)) {
+        throw ApiError.conflict('Native binding requires a verified runtime')
+      }
       if (isSideChatId(sessionId)) {
         const side = getSideChat(sessionId)
         if (expectedRuntime && (!side?.runtime || side.closed ||
@@ -5867,7 +6114,11 @@ export class SessionService {
       }
       const persist = this.shouldPersistSession()
       const storedInfo = await this.getSessionLaunchInfo(sessionId)
-      // Opening ACP can take long enough for another client to clear or move the session.
+      const version = storedInfo?.[runtimeTranscriptVersion]
+      if (native && (!persist || !this.shouldPersistSession() || !version || version !== expectedRuntime?.[runtimeTranscriptVersion])) {
+        throw ApiError.conflict('Native runtime binding requires the original persisted session')
+      }
+      // A clear can replace an empty transcript without changing its message count.
       if (expectedRuntime) {
         if (!storedInfo || storedInfo.workDir !== expectedRuntime.workDir || storedInfo.cliRuntimeId ||
             (expectedRuntime.currentOwner ? !expectedRuntime.currentOwner()
@@ -5876,13 +6127,61 @@ export class SessionService {
             !isDeepStrictEqual(storedInfo.executionBinding, expectedRuntime.executionBinding)) {
           throw ApiError.conflict('Session binding changed during runtime startup')
         }
-        if (expectedRuntime.executionBinding?.nativeSessionId && !expectedRuntime.currentOwner) return
+        if (expectedRuntime.executionBinding?.nativeSessionId && !expectedRuntime.currentOwner) {
+          const recovery = expectedRuntime.nativeOwner?.nativeRecovery
+          if (!native || !recovery || !version) return
+          const last = storedInfo[nativeHistory]?.last
+          const { messageUuid, outcome, missingText } = recovery
+          if (!last || last.messageUuid !== messageUuid || (missingText && outcome !== 'completed')) {
+            throw new NativeHistoryMismatchError()
+          }
+          if (terminalDelivery(last.state)) {
+            if (last.state !== outcome || missingText) throw new NativeHistoryMismatchError()
+            return
+          }
+          // The worker verified the entire input sequence and the saved reply prefix.
+          // Append under the same version check as the binding, before publishing the session.
+          const timestamp = new Date().toISOString()
+          const entries: Record<string, unknown>[] = []
+          if (missingText) {
+            const uuid = crypto.randomUUID()
+            const sessionUsage = expectedRuntime.nativeOwner?.snapshot?.sessionUsage
+            entries.push({
+              type: 'assistant', sessionId, cwd: storedInfo.workDir, timestamp, isSidechain: false,
+              uuid, parentUuid: storedInfo.runtimeTail?.uuid,
+              message: { role: 'assistant', type: 'message', id: uuid, content: [{ type: 'text', text: missingText }] },
+              ...(sessionUsage && { runtimeUsage: runtimeUsageRecord.parse({ nativeSessionId: requested.nativeSessionId, sessionUsage }) }),
+            })
+          }
+          entries.push({
+            type: 'native-delivery', schemaVersion: 1, nativeSessionId: requested.nativeSessionId,
+            messageUuid, state: outcome, recovered: true, timestamp,
+          })
+          await this.appendJsonlEntry(storedInfo.filePath, entries, undefined, expectedRuntime.openingCurrent, version)
+          this.invalidateSessionListCache()
+          return
+        }
       }
       let additionalDirectories = normalizeAdditionalDirectories(metadata.additionalDirectories ?? storedInfo?.additionalDirectories)
       if (storedInfo?.agentProfile === 'lean' && metadata.permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
-      if (storedInfo) this.knownSessionKeys.add(this.memorySessionKey(sessionId))
+      if (storedInfo && !this.knownSessions.has(this.memorySessionKey(sessionId))) {
+        this.knownSessions.set(this.memorySessionKey(sessionId), null)
+      }
       const workDir = normalizeDriveRootPathForPlatform(metadata.workDir)
       const selection = updateExecutionBinding(sessionId, workDir, storedInfo, metadata)
+      const binding = selection.executionBinding
+      if (binding?.driverId === 'dsh-native' &&
+          ((metadata.runtimeProviderId !== undefined && metadata.runtimeProviderId !== binding.providerId) ||
+           (metadata.runtimeModelId !== undefined && metadata.runtimeModelId !== binding.modelId))) {
+        throw ApiError.conflict('Model selection conflicts with the native runtime binding')
+      }
+      const key = this.memorySessionKey(sessionId)
+      const prewarm = source === 'prewarm' && !expectedRuntime && !binding && !metadata.customTitle &&
+        !metadata.repository && storedInfo?.workDir === workDir && !storedInfo.customTitle &&
+        !storedInfo.repository && storedInfo.transcriptMessageCount === 0 &&
+        isDeepStrictEqual(additionalDirectories, storedInfo.additionalDirectories ?? [])
+      if (!prewarm) this.claimPlaceholder(sessionId)
+      const receipt = this.knownSessions.get(key)
       const projectDir = this.sanitizePath(workDir)
       const previousInfo = storedInfo ?? (!persist ? {
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
@@ -5891,7 +6190,7 @@ export class SessionService {
       if (previousInfo && (!persist || !this.shouldPersistSession() || this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)))) {
         const normalizedWorkDir = normalizeDriveRootPathForPlatform(metadata.workDir)
         const projectDir = this.sanitizePath(normalizedWorkDir)
-        this.memoryLaunchInfo.set(this.memorySessionKey(sessionId), {
+        const updated = {
           ...previousInfo,
           ...selection,
           additionalDirectories,
@@ -5905,7 +6204,9 @@ export class SessionService {
           ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
           effortLevel: resolveSessionEffortLevel(metadata, previousInfo.effortLevel),
           ...resolveSessionModes(metadata, previousInfo),
-        })
+        }
+        if (receipt && this.memoryLaunchInfo.get(key) === receipt) this.knownSessions.set(key, updated)
+        this.memoryLaunchInfo.set(key, updated)
       }
       if (!persist || !this.shouldPersistSession()) {
         if (metadata.customTitle) this.rememberPrivateTitle(sessionId, metadata.customTitle)
@@ -5932,9 +6233,9 @@ export class SessionService {
       // A session has one transcript. Startup can still name the directory it was
       // launched from after the CLI has moved into its worktree and written the
       // conversation there; metadata belongs on that file, not on a second copy.
-      // ACP owns no separate CLI transcript. Keep the original snapshot and
+      // Bound runtimes use the product transcript. Keep the original snapshot and
       // unknown metadata in the same file when binding a new checkout.
-      let targetFilePath = storedInfo && (expectedRuntime || selection.executionBinding?.driverId === 'antigravity-acp')
+      let targetFilePath = storedInfo && (expectedRuntime || usesRuntimeTranscript(binding?.driverId))
         ? storedInfo.filePath : requestedFilePath
       for (const match of matches) {
         if (match.filePath === requestedFilePath) continue
@@ -6013,7 +6314,7 @@ export class SessionService {
         throw ApiError.conflict('Runtime changed during configuration')
       }
 
-      await this.appendJsonlEntry(targetFilePath, {
+      const line = await this.appendJsonlEntry(targetFilePath, {
         type: 'session-meta',
         isMeta: true,
         workDir: normalizedWorkDir,
@@ -6033,7 +6334,15 @@ export class SessionService {
           : {}),
         ...readRuntimeModes(metadata),
         timestamp: new Date().toISOString(),
-      })
+      }, undefined, native ? expectedRuntime?.openingCurrent : undefined, native ? version : undefined)
+
+      // Extend the expected bytes only. Reading the file back as a new baseline
+      // could silently adopt a concurrent title, notification or foreign write.
+      if (line && receipt && 'hash' in receipt && receipt.filePath === targetFilePath &&
+          this.knownSessions.get(key) === receipt) {
+        receipt.hash.update(line)
+        receipt.bytes += Buffer.byteLength(line)
+      }
 
       if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
         await this.appendJsonlEntry(targetFilePath, {
@@ -6078,6 +6387,12 @@ export class SessionService {
         if (entries.length === 0) continue
 
         if (this.hasConversationTranscript(entries)) continue
+        // A prewarmed CLI may deliver init after a different runtime has claimed the placeholder.
+        if (entries.some(entry => {
+          if (entry.type !== 'session-meta' || entry.executionBinding === undefined) return false
+          const binding = entry.executionBinding as Partial<SessionExecutionBinding> | null
+          return binding?.schemaVersion !== 1 || binding.driverId !== 'legacy-echoflow-runtime'
+        })) continue
         if (keepFile && isSameFileIdentity(keepFile, await statFileIdentity(filePath))) continue
 
         await fs.rm(filePath, { force: true })
@@ -6399,8 +6714,9 @@ export class SessionService {
       notification,
       notification.timestamp ?? new Date(this.now()).toISOString(),
     )
-    if (!normalized || !this.shouldPersistSession()) return
-    if (this.clearingTaskNotificationSessions.has(sessionId)) return
+    if (!normalized || this.clearingTaskNotificationSessions.has(sessionId)) return
+    this.claimPlaceholder(sessionId)
+    if (!this.shouldPersistSession()) return
 
     const epoch = this.taskNotificationMutationEpochs.get(sessionId) ?? 0
     const controller = new AbortController()

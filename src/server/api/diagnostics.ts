@@ -13,7 +13,11 @@
  */
 
 import { diagnosticsService } from '../services/diagnosticsService.js'
+import { localIndexCoordinator } from '../services/localIndex/coordinator.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
+
+// Standalone proxy logging must not pull in the index and its CLI dependencies.
+diagnosticsService.connectLocalIndex(localIndexCoordinator)
 
 export async function handleDiagnosticsApi(
   req: Request,
@@ -73,7 +77,7 @@ export async function handleDiagnosticsApi(
         sessionId,
         details: body.details,
       })
-      if (!result.ok) throw ApiError.internal(result.error)
+      if (result.ok === false) throw ApiError.internal(result.error)
       return Response.json({ ok: true, eventId: result.event.id })
     }
 

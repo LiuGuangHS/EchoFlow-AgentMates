@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react'
-import { ScrollView, View } from 'react-native'
+import { Alert, Linking, ScrollView, View } from 'react-native'
 import { useFocusEffect } from 'expo-router'
 import Constants from 'expo-constants'
 import { createAndroidUpdater } from '../../../modules/echoflow-android-update'
@@ -7,13 +7,15 @@ import type { AndroidUpdateState } from '../../core/androidUpdate'
 import type { UpdateIssue } from '../../core/androidUpdateDownload'
 import { formatBytes } from '../../core/changesView'
 import { useConnection } from '../../state/AppContext'
+import { watchAndroidUpdates } from '../../state/androidUpdates'
 import { Button, Card, InlineError, ListRow, Mono, NavBar, ScreenView, Separator, useColors } from '../kit'
 import { Text } from '../Text'
 import { type } from '../palette'
-import { versionLabel } from './deliveryModel'
+import { aboutLinks, versionLabel } from './deliveryModel'
 
 const status: Record<AndroidUpdateState['phase'], string> = {
   checking: '正在检查更新…',
+  manual: '本机开发版需要手动更新。登录 GitHub，打开最新成功的构建，在 Artifacts 中下载 ARM64 压缩包，解压后打开 APK 覆盖安装。构建附件保留 7 天。',
   current: '已是最新版本',
   available: '发现新版本',
   downloading: '正在下载更新',
@@ -45,8 +47,7 @@ export function AndroidUpdateScreen() {
   const [updater] = useState(() => createAndroidUpdater(setState))
   useFocusEffect(useCallback(() => {
     if (!updater) return
-    void updater.focus(host && credential !== undefined ? { host, credential } : undefined)
-    return () => updater.blur()
+    return watchAndroidUpdates(updater, host && credential !== undefined ? { host, credential } : undefined)
   }, [host, credential, updater]))
 
   const { apk, phase, bytes, issue, source } = state
@@ -111,8 +112,15 @@ export function AndroidUpdateScreen() {
             {installable && (
               <Button title="安装更新" onPress={() => void updater.install()} />
             )}
-            {!busy && (
-              <Button title="重新检查" variant="secondary" onPress={() => void updater.check()} />
+            {phase === 'manual' ? (
+              <Button
+                title="查看本机版构建"
+                onPress={() => void Linking.openURL(aboutLinks.standalone).catch(() =>
+                  Alert.alert('无法打开 GitHub', '请检查浏览器设置后重试。')
+                )}
+              />
+            ) : !busy && (
+              <Button title="重新检查" variant="secondary" onPress={() => void updater.checkOnce()} />
             )}
           </>
         )}

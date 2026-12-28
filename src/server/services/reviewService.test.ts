@@ -1485,6 +1485,7 @@ describe('ReviewService review safety regressions', () => {
     const service = makeService(repoDir)
     const diff = await service.getFileDiff(SESSION, { source: UNSTAGED, path: 'new.txt' })
     expect(diff.state).toBe('ok')
+    expect(diff.diff).toContain(mode === 0o755 ? 'new file mode 100755' : 'new file mode 100644')
     const result = await service.stageHunk(SESSION, { patch: diff.diff!, snapshot: diff.snapshot, source: UNSTAGED })
     expect(result.state).toBe('ok')
     expect(execFileSync('git', ['show', ':new.txt'], { cwd: repoDir })).toEqual(Buffer.from(content))

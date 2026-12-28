@@ -1,6 +1,7 @@
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { isThemeObject, MAX_THEME_BYTES, ThemeValidationError } from '../services/themeSchema.js'
 import { ThemeService } from '../services/themeService.js'
+import { recoverThemeStudioWorkspaces } from '../services/themeStudioWorkspace.js'
 
 export async function handleThemesApi(req: Request, _url: URL, segments: string[]): Promise<Response> {
   try {
@@ -9,6 +10,7 @@ export async function handleThemesApi(req: Request, _url: URL, segments: string[
     const wrongMethod = new ApiError(405, 'Method not allowed', 'METHOD_NOT_ALLOWED')
     if (!action && segments.length <= 3) {
       if (req.method !== 'GET') throw wrongMethod
+      await recoverThemeStudioWorkspaces()
       return Response.json(await ThemeService.read(), { headers })
     }
     if (segments.length > 3 || (action !== 'save' && action !== 'delete' && action !== 'apply')) {

@@ -1,6 +1,75 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
+test('reconnecting the composer only optimizes again after a new tap', () => {
+  phoneScreen(`
+    mock.module('react-native', () => ({
+      Platform: { OS: 'android' }, Keyboard: { addListener: () => ({ remove() {} }) },
+      Image: 'Image', Pressable: 'Pressable', ScrollView: 'ScrollView', TextInput: 'TextInput', View: 'View',
+    }))
+    mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
+    mock.module('./src/core/useVoiceDictation', () => ({ useVoiceDictation: () => ({ live: false }) }))
+    stub('expo-linear-gradient', 'LinearGradient')
+    stub('./src/ui/chatMaterials', 'pickChatMaterial')
+    stub('./src/ui/chat/ImagePreview', 'ImagePreview')
+    stub('./src/ui/compose/BringSheet', 'BringSheet')
+    stub('./src/ui/compose/VoiceInput', 'VoiceFeedback', 'VoiceRecordingBar', 'VoiceMicrophone')
+    stub('./src/ui/compose/glyphs', 'Glyph')
+    const { ChatComposer } = require('./src/ui/ChatComposer')
+    const { DraftTools } = require('./src/ui/compose/DraftTools')
+    const requests = []
+    const client = {
+      host: { id: 'paired' },
+      post: (path, body, { signal }) => new Promise(resolve => requests.push({ path, signal, resolve })),
+    }
+    const props = {
+      client, sessionId: 'chat', catalogEpoch: 1, runtimeCommands: [], disabled: false,
+      draft: 'original', onDraft: value => { props.draft = value }, references: [], attachments: [],
+      run: { label: 'model', risk: 'normal' },
+    }
+    const composer = screen(ChatComposer)
+    const render = () => composer.render(props)
+    const optimize = () => {
+      find(render(), 'Pressable').props.onPress()
+      const menu = find(render(), 'BringSheet')
+      assert.ok(menu.props.visible)
+      find(menu.props.actions, 'TextButton', '优化草稿').props.onPress()
+      return find(render(), DraftTools).props
+    }
+    const first = optimize()
+    const panel = screen(DraftTools)
+    panel.render(first)
+    await tick()
+    assert.equal(requests[0].path, '/api/sessions/chat/optimize-draft')
+    requests[0].resolve({ text: 'first suggestion' })
+    await tick()
+    const previous = find(panel.render(first), 'Button', '替换输入框中的草稿')
+    props.disabled = true
+    assert.equal(find(render(), DraftTools), undefined)
+    panel.dispose()
+    assert.ok(requests[0].signal.aborted)
+    props.disabled = false
+    props.catalogEpoch++
+    const reopened = find(render(), DraftTools)
+    const next = screen(DraftTools)
+    if (reopened) next.render(reopened.props)
+    await tick()
+    assert.equal(requests.length, 1)
+    previous.props.onPress()
+    assert.equal(props.draft, 'original')
+    const retry = optimize()
+    next.render(retry)
+    await tick()
+    assert.equal(requests.length, 2)
+    requests[1].resolve({ text: 'second suggestion' })
+    await tick()
+    find(next.render(retry), 'Button', '替换输入框中的草稿').props.onPress()
+    assert.equal(props.draft, 'second suggestion')
+    next.dispose()
+    composer.dispose()
+  `)
+})
+
 test('a new draft or session cannot reuse a suggestion from an earlier request', () => {
   phoneScreen(`
     const { DraftTools } = require('./src/ui/compose/DraftTools')
@@ -28,13 +97,14 @@ test('draft optimization uses the computer character and time limits and explain
   phoneScreen(`
     const { DraftTools } = require('./src/ui/compose/DraftTools')
     const { ApiError } = require('./src/core/client')
-    for (const [status, code, hint] of [
+    for (const [status, code, hint, id = 'computer'] of [
       [400, 'BAD_REQUEST', '草稿'], [401, 'PROMPT_OPTIMIZE_AUTH', '模型服务'],
       [401, 'UNAUTHORIZED', '配对'], [409, 'CONFLICT', '稍后'],
       [404, 'NOT_FOUND', '更新电脑端'], [504, 'PROMPT_OPTIMIZE_TIMEOUT', '超时'],
+      [401, 'UNAUTHORIZED', '重新连接本机', '@phone'], [404, 'NOT_FOUND', '本机', '@phone'],
     ]) {
       let options
-      const client = { async post(_, __, request) {
+      const client = { host: { id }, async post(_, __, request) {
         options = request
         throw new ApiError('raw error', status, code)
       } }

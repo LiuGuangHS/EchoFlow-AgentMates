@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { test } from 'bun:test'
 
 /** Isolated process: native modules are mocked before AppContext can load them. */
-function runCase(body: string) {
+function runCase(body: string, platform: 'ios' | 'android' = 'ios', setup = '') {
   const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-credential-recovery-'))
   const script = `
     globalThis.__DEV__ = false
@@ -20,6 +20,8 @@ function runCase(body: string) {
       useContext: context => context.value,
       useState(initial) { const id = cursor++; if (!(id in slots)) slots[id] = typeof initial === 'function' ? initial() : initial; const owner = slots; return [slots[id], next => { owner[id] = typeof next === 'function' ? next(owner[id]) : next }] },
       useMemo(make, deps) { const id = cursor++; if (!slots[id] || !same(slots[id].deps, deps)) slots[id] = { deps, value: make() }; return slots[id].value },
+      useCallback(value, deps) { const id = cursor++; if (!slots[id] || !same(slots[id].deps, deps)) slots[id] = { deps, value }; return slots[id].value },
+      useRef(initial) { const id = cursor++; return slots[id] ??= { current: initial } },
       useEffect(effect, deps) {
         const id = cursor++, owner = slots
         if (!slots[id] || !same(slots[id].deps, deps)) {
@@ -46,7 +48,18 @@ function runCase(body: string) {
     const listeners = new Set()
     const AppState = { currentState: 'active', addEventListener: (_name, listener) => { listeners.add(listener); return { remove: () => listeners.delete(listener) } } }
     const emit = state => { AppState.currentState = state; [...listeners].forEach(listener => listener(state)) }
-    mock.module('react-native', () => ({ Platform: { OS: 'ios' }, AppState }))
+    mock.module('react-native', () => ({
+      Platform: { OS: ${JSON.stringify(platform)} }, AppState,
+      View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl',
+    }))
+    let updates = 0
+    mock.module(${JSON.stringify(import.meta.resolve('./androidUpdates'))}, () => ({
+      startAndroidUpdateChecks() { updates++; return () => { updates-- } },
+    }))
+    let launches = 0
+    const receipt = { instanceId: 'local-id', port: 40111, credential: 'private-launch', workDir: '/project' }
+    const runtime = { available: true, async start() { launches++; return receipt }, async stop() {} }
+    mock.module(${JSON.stringify(import.meta.resolve('../../modules/echoflow-local-runtime'))}, () => ({ localRuntime: runtime }))
     mock.module('expo-notifications', () => ({}))
     mock.module('expo-network', () => ({
       addNetworkStateListener: () => ({ remove() {} }),
@@ -56,27 +69,42 @@ function runCase(body: string) {
     const hostB = { id: 'fixture-b', name: 'Fixture B', url: 'http://127.0.0.1:3456', auth: 'lan' }
     const metadata = new Map([['agentmates.hosts', JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })]])
     const secrets = new Map([['agentmates.host.fixture-a', 'native_fake-a'], ['agentmates.host.fixture-b', 'fake-lan-b']])
+    ${setup}
     const originalMetadata = metadata.get('agentmates.hosts')
+    let expectedMetadata = originalMetadata
     const reads = [], writes = []
     let read = async key => secrets.get(key) ?? null
+    let beforeWrite = async () => {}
     mock.module('@react-native-async-storage/async-storage', () => ({ default: {
       getItem: async key => metadata.get(key) ?? null,
-      setItem: async (key, value) => { writes.push(['metadata-set', key]); metadata.set(key, value) },
-      removeItem: async key => { writes.push(['metadata-remove', key]); metadata.delete(key) },
+      setItem: async (key, value) => { writes.push(['metadata-set', key]); await beforeWrite(key, value); metadata.set(key, value) },
+      removeItem: async key => { writes.push(['metadata-remove', key]); await beforeWrite(key); metadata.delete(key) },
     } }))
     mock.module('expo-secure-store', () => ({
       getItemAsync: async key => { reads.push(key); return read(key) },
       setItemAsync: async (key, value) => { writes.push(['secret-set', key]); secrets.set(key, value) },
       deleteItemAsync: async key => { writes.push(['secret-remove', key]); secrets.delete(key) },
     }))
-    mock.module('expo-crypto', () => ({ getRandomBytes: () => new Uint8Array(16) }))
+    mock.module('expo-crypto', () => ({
+      getRandomBytes: () => new Uint8Array(16),
+      CryptoDigestAlgorithm: { SHA256: 'sha256' },
+      digestStringAsync: async () => 'fixture',
+      AESEncryptionKey: { import: async () => ({}) },
+      AESSealedData: { fromCombined: value => value },
+      aesDecryptAsync: async () => new TextEncoder().encode(JSON.stringify({
+        hostId: hostA.id, url: 'https://new.fixture.invalid', issuedAt: Date.now(),
+      })),
+    }))
     mock.module(${JSON.stringify(import.meta.resolve('../../modules/agentmates-duty'))}, () => ({ default: null }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushRegistrations'))}, () => ({ PushRegistrationCoordinator: class {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./pushProvider'))}, () => ({ PushTokens: class {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./backgroundDuty'))}, () => ({ BackgroundDuty: class { setAppActive() {} retain() {} } }))
     mock.module(${JSON.stringify(import.meta.resolve('./devicePushToken'))}, () => ({ getDevicePushToken() {}, getExpoPushToken() {} }))
-    mock.module(${JSON.stringify(import.meta.resolve('./h5'))}, () => ({ isH5: false, h5Location: () => null }))
-    mock.module(${JSON.stringify(import.meta.resolve('./api'))}, () => ({ createApiClient: (host, credential) => ({ host, credential }) }))
+    mock.module(${JSON.stringify(import.meta.resolve('./h5'))}, () => ({ isH5: false, h5Location: () => null, reconnectH5() {} }))
+    mock.module(${JSON.stringify(import.meta.resolve('./api'))}, () => ({ createApiClient: (host, credential, instanceId) => ({
+      host, credential, instanceId, async verify() { assert.equal(instanceId, receipt.instanceId) },
+      async get() { return { providers: [], activeId: null } },
+    }) }))
     const module = await import(${JSON.stringify(import.meta.resolve('./AppContext'))})
     const flushEffects = async () => { const pending = effects; effects = []; pending.forEach(effect => effect()); await flush() }
     let context
@@ -104,7 +132,7 @@ function runCase(body: string) {
     unmount()
     assert.equal(timers.size, 0, 'unmount cancels retry timers')
     assert.equal(writes.length, 0, 'recovery must not mutate metadata or secrets')
-    assert.equal(metadata.get('agentmates.hosts'), originalMetadata)
+    assert.equal(metadata.get('agentmates.hosts'), expectedMetadata)
   `
   try {
     const path = join(directory, 'recovery.ts')
@@ -118,6 +146,66 @@ function runCase(body: string) {
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+test('native provider publishes address progress and repair only for the verified computer', () => {
+  runCase(`
+    const started = Promise.withResolvers()
+    const gate = Promise.withResolvers()
+    mock.module('expo/fetch', () => ({ fetch: async url => {
+      started.resolve()
+      await gate.promise
+      return { url, status: 200, ok: true, text: async () => '{"authenticated":false}' }
+    } }))
+    const task = context.value.recoverAddress({ hostId: hostA.id, addressProof: 'fixture' }, new AbortController().signal)
+    await Promise.race([started.promise, task])
+    await renderProvider()
+    assert.equal(context.value.addressRecovery.get(hostA.id)?.status, 'checking')
+    assert.equal(context.value.addressRecovery.has(hostB.id), false)
+    gate.resolve()
+    await assert.rejects(task, { status: 401 })
+    await renderProvider()
+    assert.equal(context.value.addressRecovery.get(hostA.id)?.status, 'repair')
+    assert.equal(context.value.registry.hosts[0].url, hostA.url)
+  `)
+})
+
+test('a late address check for a computer cannot change the selected phone or its credential', () => {
+  runCase(`
+    const started = Promise.withResolvers()
+    const response = Promise.withResolvers()
+    mock.module('expo/fetch', () => ({ fetch: async url => {
+      started.resolve()
+      await response.promise
+      return { url, status: 200, ok: true, text: async () => '{"authenticated":false}' }
+    } }))
+    const probe = context.value.recoverAddress({ hostId: hostA.id, addressProof: 'fixture' }, new AbortController().signal)
+    await Promise.race([started.promise, probe])
+    assert.equal(await context.value.startPhone(), true)
+    await renderProvider()
+    selected = context.value.registry.selectedId
+    assert.equal(selected, '@phone')
+    assert.equal(context.value.addressRecovery.get(hostA.id).status, 'checking')
+    response.resolve()
+    await assert.rejects(probe, { status: 401 })
+    await renderProvider()
+    assert.equal(context.value.addressRecovery.get(hostA.id).status, 'repair')
+    assert.equal(context.value.addressRecovery.has('@phone'), false)
+    assert.equal(context.value.registry.selectedId, '@phone')
+    assert.equal((await render()).client.credential, receipt.credential)
+    assert.equal(launches, 1)
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
+  `, 'android')
+})
+
+test('native app startup owns one automatic update watcher on Android only', () => {
+  runCase(`
+    await Bun.sleep(0)
+    assert.equal(updates, 1)
+    providerSlots.forEach(slot => slot?.cleanup?.())
+    assert.equal(updates, 0)
+  `, 'android')
+  runCase('assert.equal(updates, 0)')
+})
 
 test('foreground resume recovers a saved credential after a temporary local read failure', () => {
   runCase(`
@@ -256,4 +344,317 @@ test('a failed reread cannot reuse a previous credential for the same host', () 
     assert.equal(connection.credential, undefined)
     assert.equal(connection.credentialIssue, 'unavailable')
   `)
+})
+
+test('a fresh standalone install opens the verified phone workspace without going through pairing', () => {
+  runCase(`
+    assert.equal(launches, 1)
+    assert.equal(context.value.ready, true)
+    selected = context.value.registry.selectedId
+    assert.equal(selected, '@phone')
+    assert.equal((await render()).client.instanceId, receipt.instanceId)
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.deepEqual(reads, [])
+  `, 'android', "metadata.clear()")
+})
+
+test('pairing from this phone selects the computer and returning reuses the local connection', () => {
+  runCase(`
+    selected = undefined
+    assert.equal((await render()).client.credential, 'private-launch')
+    await context.value.add(hostA, 'native_paired')
+    await renderProvider()
+    const paired = (await render()).client
+    assert.equal(paired.host.id, hostA.id)
+    assert.equal(paired.credential, 'native_paired')
+    assert.equal(paired.instanceId, undefined)
+    assert.equal(metadata.has('agentmates.phone.selected'), false)
+    assert.equal(await context.value.startPhone(), true)
+    await renderProvider()
+    const local = (await render()).client
+    assert.equal(local.host.id, '@phone')
+    assert.equal(local.instanceId, receipt.instanceId)
+    assert.equal(local.credential, 'private-launch')
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.deepEqual(context.value.registry.hosts.map(host => host.id), ['@phone', hostA.id])
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostA], selectedId: hostA.id })
+    assert.deepEqual(writes.splice(0), [
+      ['metadata-set', 'agentmates.phone.selected'],
+      ['secret-set', 'agentmates.host.fixture-a'],
+      ['metadata-set', 'agentmates.hosts'],
+      ['metadata-remove', 'agentmates.phone.selected'],
+      ['metadata-set', 'agentmates.phone.selected'],
+    ])
+  `, 'android', 'metadata.clear(); secrets.clear()')
+})
+
+test('a saved pairing survives failed device selection, restart and retry without another credential write', () => {
+  runCase(`
+    selected = undefined
+    const marker = 'agentmates.phone.selected'
+    beforeWrite = async key => { if (key === marker) throw Error('storage unavailable') }
+    await context.value.add(hostA, 'native_paired')
+    await renderProvider()
+    assert.equal(context.value.error, '')
+    assert.match(context.value.phoneError, /已保存.*切换设备/)
+    assert.deepEqual(context.value.registry.hosts.map(host => host.id), ['@phone', hostA.id])
+    assert.equal((await render()).client.credential, receipt.credential)
+    assert.equal(metadata.get(marker), '1')
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostA], selectedId: hostA.id })
+    assert.equal(metadata.get('agentmates.hosts'), expectedMetadata)
+    assert.equal(await context.value.credential(hostA.id), 'native_paired')
+    const navigation = []
+    mock.module('expo-router', () => ({ router: { push: path => navigation.push(path) } }))
+    mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
+    const stub = (path, ...names) => mock.module('../src/ui/' + path, () => Object.fromEntries(names.map(name => [name, name])))
+    stub('Logo', 'Logo')
+    stub('Text', 'Text')
+    stub('newtask/NewTask', 'NewTask')
+    stub('home/HomeSearch', 'HomeSearch')
+    stub('home/ComputerCard', 'ComputerCard')
+    stub('home/Welcome', 'Welcome')
+    stub('home/LightRows', 'FilterPills', 'FloatingComposer', 'MoreSessions', 'OfflineRow',
+      'ProjectHeader', 'ProjectSessionRow', 'RecentRow', 'SectionTitle')
+    stub('chat/ChatDetails', 'GitSheet')
+    mock.module('../src/ui/kit', () => ({
+      useColors: () => ({}), ScreenView: 'ScreenView', Icon: 'Icon', Button: 'Button', FloatingButton: 'FloatingButton',
+      InlineError: 'InlineError', EmptyState: 'EmptyState', Loading: 'Loading',
+    }))
+    mock.module('../src/state/DashboardContext', () => ({ useDashboard: () => ({
+      fresh: true, snapshot: { hostId: '@phone', sessions: [], activity: [] },
+    }) }))
+    mock.module('../src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
+    mock.module('../src/ui/home/useHomeGit', () => ({ useHomeGit: () => ({ groups: new Map(), refresh() {} }) }))
+    mock.module('../src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
+    const { Dashboard } = require('../src/ui/home/Dashboard')
+    function nodes(node) {
+      if (!node?.props) return []
+      return [node, ...[node.props.children].flat(Infinity).flatMap(nodes)]
+    }
+    slots = []
+    cursor = 0
+    const home = nodes(Dashboard())
+    assert.equal(home.find(node => node.type === 'InlineError').props.text, context.value.phoneError)
+    const switcher = home.find(node => node.props.accessibilityLabel?.includes('切换设备'))
+    assert.equal(switcher.props.disabled, false)
+    switcher.props.onPress()
+    assert.deepEqual(navigation, ['/hosts'])
+    await flushEffects()
+    slots.forEach(slot => slot?.cleanup?.())
+    await assert.rejects(context.value.select(hostA.id), /切换.*重试/)
+    await renderProvider()
+    assert.equal(context.value.registry.selectedId, '@phone')
+    beforeWrite = async () => {}
+    unmount()
+    providerSlots.forEach(slot => slot?.cleanup?.())
+    providerSlots.length = connectionSlots.length = 0
+    await renderProvider()
+    await renderProvider()
+    assert.equal((await render()).client.host.id, '@phone')
+    assert.deepEqual(context.value.registry.hosts.map(host => host.id), ['@phone', hostA.id])
+    await context.value.select(hostA.id)
+    await renderProvider()
+    assert.equal(context.value.phoneError, '')
+    assert.equal(metadata.has(marker), false)
+    assert.equal((await render()).client.credential, 'native_paired')
+    assert.deepEqual(writes.splice(0).filter(([action]) => action.startsWith('secret')), [
+      ['secret-set', 'agentmates.host.fixture-a'],
+    ])
+  `, 'android', 'metadata.clear(); secrets.clear()')
+})
+
+test('a lost reply after clearing the phone marker reconciles the actual selection', () => {
+  runCase(`
+    beforeWrite = async (key, value) => {
+      if (key !== 'agentmates.phone.selected' || value !== undefined) return
+      metadata.delete(key)
+      throw Error('lost reply')
+    }
+    await context.value.add(hostA, 'native_paired')
+    await renderProvider()
+    selected = undefined
+    assert.equal((await render()).client.credential, 'native_paired')
+    assert.equal(context.value.phoneError, '')
+    assert.equal(metadata.has('agentmates.phone.selected'), false)
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostA], selectedId: hostA.id })
+    assert.deepEqual(writes.splice(0).filter(([action]) => action.startsWith('secret')), [
+      ['secret-set', 'agentmates.host.fixture-a'],
+    ])
+  `, 'android', 'metadata.clear(); secrets.clear()')
+})
+
+test('a failed pairing write still rejects and leaves the verified phone selected', () => {
+  runCase(`
+    beforeWrite = async key => { if (key === 'agentmates.hosts') throw Error('cannot save') }
+    await assert.rejects(context.value.add(hostA, 'native_paired'), /cannot save/)
+    await renderProvider()
+    assert.deepEqual(context.value.registry.hosts.map(host => host.id), ['@phone'])
+    assert.equal(context.value.registry.selectedId, '@phone')
+    assert.equal(context.value.phoneError, '')
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.equal(secrets.size, 0)
+    assert.deepEqual(writes.splice(0), [
+      ['metadata-set', 'agentmates.phone.selected'],
+      ['secret-set', 'agentmates.host.fixture-a'],
+      ['metadata-set', 'agentmates.hosts'],
+      ['secret-remove', 'agentmates.host.fixture-a'],
+    ])
+  `, 'android', 'metadata.clear(); secrets.clear()')
+})
+
+test('the registry serializes a blocked pairing before the newer computer selection', () => {
+  runCase(`
+    const gate = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const selections = []
+    beforeWrite = async (key, value) => {
+      if (key !== 'agentmates.hosts') return
+      selections.push(JSON.parse(value).selectedId)
+      if (selections.length === 1) {
+        started.resolve()
+        await gate.promise
+      }
+    }
+    const pairing = context.value.add(hostB, 'paired-b')
+    await started.promise
+    const newer = context.value.select(hostA.id)
+    await flush()
+    assert.deepEqual(selections, [hostB.id])
+    gate.resolve()
+    await Promise.all([pairing, newer])
+    await renderProvider()
+    assert.deepEqual(selections, [hostB.id, hostA.id])
+    assert.deepEqual(context.value.registry.hosts.map(host => host.id), [hostA.id, hostB.id])
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(await context.value.credential(hostB.id), 'paired-b')
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })
+    assert.deepEqual(writes.splice(0), [
+      ['metadata-set', 'agentmates.phone.selected'],
+      ['secret-set', 'agentmates.host.fixture-b'],
+      ['metadata-set', 'agentmates.hosts'],
+      ['metadata-set', 'agentmates.hosts'],
+      ['metadata-remove', 'agentmates.phone.selected'],
+    ])
+  `, 'android', `
+    metadata.set('agentmates.hosts', JSON.stringify({ version: 1, hosts: [hostA], selectedId: hostA.id }))
+    metadata.set('agentmates.phone.selected', '1')
+    secrets.delete('agentmates.host.fixture-b')
+  `)
+})
+
+test.each(['agentmates.hosts', 'agentmates.phone.selected'])('late computer switch at %s cannot replace a newer phone choice', key => {
+  runCase(`
+    const gate = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const marker = 'agentmates.phone.selected'
+    beforeWrite = async (key, value) => {
+      if (key === ${JSON.stringify(key)} && (key !== marker || value === undefined)) {
+        started.resolve()
+        await gate.promise
+      }
+    }
+    const previous = context.value.select(hostB.id)
+    await started.promise
+    const latest = context.value.startPhone()
+    await flush()
+    gate.resolve()
+    await previous
+    assert.equal(await latest, true)
+    await renderProvider()
+    selected = undefined
+    assert.equal((await render()).client.credential, receipt.credential)
+    assert.equal(metadata.get(marker), '1')
+    assert.equal(context.value.phoneError, '')
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostB.id })
+    assert.ok(writes.splice(0).every(([action]) => action.startsWith('metadata')))
+  `, 'android')
+})
+
+test('a delayed phone selection write cannot override a newer computer after restart', () => {
+  runCase(`
+    const gate = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const marker = 'agentmates.phone.selected'
+    beforeWrite = async (key, value) => {
+      if (key !== marker || value !== '1') return
+      started.resolve()
+      await gate.promise
+    }
+    const previous = context.value.startPhone()
+    await started.promise
+    const latest = context.value.select(hostB.id)
+    await flush()
+    gate.resolve()
+    assert.equal(await previous, false)
+    await latest
+    await renderProvider()
+    selected = undefined
+    assert.equal((await render()).client.credential, 'fake-lan-b')
+    assert.equal(metadata.has(marker), false)
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostB.id })
+    assert.deepEqual(writes.splice(0), [
+      ['metadata-set', marker],
+      ['metadata-set', 'agentmates.hosts'],
+      ['metadata-remove', marker],
+    ])
+  `, 'android')
+})
+
+test('standalone startup keeps a failed local selection distinct from a saved remote computer', () => {
+  runCase(`
+    assert.equal(context.value.ready, true)
+    assert.equal(launches, 1)
+    assert.equal(context.value.registry.selectedId, '@phone')
+    assert.match(context.value.phoneError, /启动失败/)
+    selected = undefined
+    assert.equal((await render()).client, null)
+    assert.deepEqual(reads, [])
+    assert.equal(await context.value.startPhone(), false)
+  `, 'android', `
+    metadata.set('agentmates.phone.selected', '1')
+    runtime.start = async () => { launches++; throw Error('boot failed') }
+  `)
+})
+
+test('a bundled app reopens a saved computer and a failed switch leaves it selected', () => {
+  runCase(`
+    assert.equal(launches, 0)
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(await context.value.startPhone(), false)
+    await renderProvider()
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.match(context.value.phoneError, /启动失败/)
+    assert.equal((await render()).client.credential, 'native_fake-a')
+  `, 'android', "runtime.start = async () => { launches++; throw Error('boot failed') }")
+})
+
+test('an ordinary Android install still starts on pairing', () => {
+  runCase(`
+    assert.equal(launches, 0)
+    assert.equal(context.value.registry.selectedId, null)
+    assert.equal(context.value.startPhone, undefined)
+  `, 'android', "metadata.clear(); runtime.available = false")
+})
+
+test('Android selects a verified phone without persisting a port or bearer and switches back to a paired computer', () => {
+  runCase(`
+    await Promise.all([context.value.startPhone(), context.value.startPhone()])
+    await renderProvider()
+    assert.equal(launches, 1)
+    selected = context.value.registry.selectedId
+    assert.equal(selected, '@phone')
+    assert.equal((await render()).client.credential, 'private-launch')
+    assert.equal(connection.client.instanceId, 'local-id')
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.phone.selected']])
+    assert.equal(metadata.get('agentmates.phone.selected'), '1')
+    assert.equal(metadata.get('agentmates.hosts'), originalMetadata)
+    await context.value.select(hostA.id)
+    await renderProvider()
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(metadata.has('agentmates.phone.selected'), false)
+    selected = hostA.id
+    assert.equal((await render()).client.credential, 'native_fake-a')
+    assert.deepEqual(writes.splice(0), [['metadata-set', 'agentmates.hosts'], ['metadata-remove', 'agentmates.phone.selected']])
+  `, 'android')
 })

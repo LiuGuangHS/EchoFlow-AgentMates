@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { feature } from 'bun:bundle'
 import {
   checkGate_CACHED_OR_BLOCKING,
@@ -166,7 +167,7 @@ export function checkBridgeMinVersion(): string | null {
       minVersion: string
     }>('tengu_bridge_min_version', { minVersion: '0.0.0' })
     if (config.minVersion && lt(MACRO.VERSION, config.minVersion)) {
-      return `Your version of Claude Code (${MACRO.VERSION}) is too old for Remote Control.\nVersion ${config.minVersion} or higher is required. Run \`claude update\` to update.`
+      return `Your version of ${PRODUCT_NAME} (${MACRO.VERSION}) is too old for Remote Control.\nVersion ${config.minVersion} or higher is required. Run \`claude update\` to update.`
     }
   }
   return null

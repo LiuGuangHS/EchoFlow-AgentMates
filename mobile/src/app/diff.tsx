@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Pressable, View } from 'react-native'
+import { View } from 'react-native'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
 import { Text } from '../ui/Text'
 import { useConnection } from '../state/AppContext'
+import { ApiError } from '../core/client'
+import { phoneId } from '../core/localRuntime'
 import {
   checkpointDiff,
   listCheckpoints,
@@ -20,9 +22,9 @@ import {
 } from '../core/changesView'
 import {
   BottomBar,
+  Button,
   Callout,
   DiffView,
-  Icon,
   IconButton,
   InlineError,
   Loading,
@@ -32,6 +34,7 @@ import {
 } from '../ui/kit'
 import { ReaderScreen, SubtitleLine } from '../ui/results/parts'
 import { checkpointDiffKey } from '../ui/results/hooks'
+import { checkpointPath } from '../ui/workspace/checkpointFiles'
 import {
   checkpointDiffs,
   checkpointLists,
@@ -45,7 +48,7 @@ type Loaded = { path: string; diff?: string; problem?: string; error?: string }
 
 /**
  * 文件差异。source=turn 时比较检查点（target 为这一轮的用户消息 id），
- * source=workspace 时比较工作区里没提交的改动。左右切换只改 path 参数。
+ * source=workspace 时比较项目当前的改动。左右切换只改 path 参数。
  */
 export default function Diff() {
   const params = useLocalSearchParams<{
@@ -102,7 +105,7 @@ function DiffPage({
   const [files, setFiles] = useState<string[] | null>(() =>
     source === 'turn'
       ? (cachedCheckpoint(hostId, id, target)?.code.filesChanged ?? null)
-      : (workspaceStatuses.get(key)?.changedFiles.map((file) => file.path) ?? null)
+      : (workspaceStatuses.get(key)?.changedFiles?.map((file) => file.path) ?? null)
   )
   const [loaded, setLoaded] = useState<Loaded | null>(() => {
     const cached = cachedCheckpoint(hostId, id, target)
@@ -175,7 +178,10 @@ function DiffPage({
           if (!signal.aborted) setLoaded(next)
         })
         .catch((error) => {
-          if (!signal.aborted) setLoaded({ path, error: errorMessage(error) })
+          if (signal.aborted) return
+          if (hostId === phoneId && source === 'workspace' && error instanceof ApiError && error.status === 404)
+            setLoaded({ path, problem: '暂时无法读取这个文件的项目差异。' })
+          else setLoaded({ path, error: errorMessage(error) })
         })
       return () => controller.abort()
     }, [client, hostId, id, path, root, source, target])
@@ -193,7 +199,9 @@ function DiffPage({
     [current]
   )
   const totals = diffTotals(lines)
-  const { name, dir } = splitPath(path)
+  const { name, dir } = splitPath(
+    hostId === phoneId && source === 'turn' ? checkpointPath(path, cachedCheckpoint(hostId, id, target)) : path
+  )
   const position = files ? files.indexOf(path) : -1
   const previous = files ? stepPath(files, path, -1) : undefined
   const next = files ? stepPath(files, path, 1) : undefined
@@ -212,7 +220,19 @@ function DiffPage({
   if (connectionError) body = <InlineError text={connectionError} style={{ margin: 16 }} />
   else if (!current) body = <Loading />
   else if (current.error) body = <InlineError text={current.error} style={{ margin: 16 }} />
-  else if (current.problem) body = <Callout style={{ margin: 16 }}>{current.problem}</Callout>
+  else if (current.problem)
+    body = (
+      <View style={{ margin: 16, gap: 12 }}>
+        <Callout>{current.problem}</Callout>
+        {hostId === phoneId && source === 'workspace' ? (
+          <Button
+            title="查看各轮改动"
+            variant="secondary"
+            onPress={() => router.push({ pathname: '/changes', params: { id, host: hostId } })}
+          />
+        ) : null}
+      </View>
+    )
   else if (!lines.length)
     body = (
       <Callout tone="info" style={{ margin: 16 }}>
@@ -299,22 +319,14 @@ function StepButton({
   const colors = useColors()
   const disabled = !target
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ disabled }}
+    <IconButton
+      icon={icon}
+      label={label}
       disabled={disabled}
-      hitSlop={4}
       onPress={() => onPress(target)}
-      style={({ pressed }) => ({
-        width: 44,
-        height: 44,
-        alignItems: 'center',
-        justifyContent: 'center',
-        opacity: pressed ? 0.5 : 1,
-      })}
-    >
-      <Icon name={icon} size={22} color={disabled ? colors.chevron : colors.ink} strokeWidth={2.2} />
-    </Pressable>
+      color={disabled ? colors.chevron : colors.ink}
+      strokeWidth={2.2}
+      style={disabled ? { opacity: 1 } : undefined}
+    />
   )
 }

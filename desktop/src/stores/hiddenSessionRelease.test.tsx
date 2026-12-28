@@ -39,6 +39,7 @@ vi.mock('../lib/desktopNotifications', () => ({ notifyDesktop: notifyDesktopMock
 vi.mock('../components/layout/OpenProjectMenu', () => ({ OpenProjectMenu: () => null }))
 vi.mock('../components/layout/WindowControls', () => ({ WindowControls: () => null, showWindowControls: false }))
 
+import { endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
 import { useChatStore } from './chatStore'
 import { installHiddenSessionRelease } from './hiddenSessionRelease'
@@ -238,6 +239,47 @@ describe('releasing sessions that no tab shows (#1485)', () => {
     expect(useChatStore.getState().sessions.busy).toBeUndefined()
     act(() => { vi.advanceTimersByTime(EIGHTEEN_HOURS_MS) })
     expect(socketsFor('busy')).toHaveLength(1)
+  })
+
+  it('releases the finished socket but restores an unsent draft after Keep Running', async () => {
+    const id = 'draft-after-run'
+    useTabStore.setState({ tabs: [sessionTab(id, 'Busy draft')], activeTabId: id })
+    const socket = connect(id)
+    serverSays(socket, cliRun('running'))
+    serverSays(socket, { type: 'status', state: 'thinking' })
+    render(<TabBar />)
+    closeTabKeepingItRunning('Busy draft')
+    const draft = { input: 'next turn', attachments: [{ id: 'file', type: 'file' as const, name: 'notes.txt' }] }
+    act(() => useChatStore.getState().setComposerDraft(id, draft))
+
+    serverSays(socket, TURN_COMPLETE)
+    await settle()
+    expect(isHeld(id)).toBe(true)
+    serverSays(socket, cliRun('idle'))
+    await settle()
+
+    expect(socket.closedByClient).toBe(true)
+    expect(isHeld(id)).toBe(false)
+    act(() => useTabStore.getState().openTab(id, 'Busy draft'))
+    const reopened = connect(id)
+    expect(useChatStore.getState().sessions[id]?.composerDraft).toEqual(draft)
+    expect(reopened.sent).not.toContainEqual(expect.objectContaining({ type: 'user_message' }))
+  })
+
+  it('ignores a queued release after the connection changes', async () => {
+    const id = 'delayed-release'
+    useTabStore.setState({ tabs: [sessionTab(id, 'Delayed')], activeTabId: id })
+    const socket = connect(id)
+    act(() => {
+      useTabStore.getState().closeTab(id)
+      endConnection()
+    })
+    await settle()
+    expect(socket.closedByClient).toBe(false)
+
+    serverSays(socket, cliRun('idle'))
+    await settle()
+    expect(socket.closedByClient).toBe(true)
   })
 
   it('stays for the reply a finished background task triggers and notifies it before releasing', async () => {

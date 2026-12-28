@@ -11,7 +11,7 @@ const groups = [
         pages: [
           ['/start', '快速开始', 'Quick start'],
           ['/start/install', '下载与安装', 'Download and install'],
-          ['/start/models', '选择并连接模型', 'Connect a model'],
+          ['/start/models', '连接与选择模型', 'Connect and choose models'],
           ['/start/first-session', '完成第一条会话', 'First session']
         ],
         next: '/cases'
@@ -68,7 +68,7 @@ const groups = [
         en: 'Sessions and workspace',
         pages: [
           ['/desktop', '桌面功能总览', 'Desktop overview'],
-          ['/desktop/sessions', '会话、权限与审阅', 'Sessions and permissions'],
+          ['/desktop/sessions', '会话、引用与权限', 'Sessions, references and permissions'],
           ['/desktop/workspace', '工作区与差异审阅', 'Workspace and diffs']
         ],
         next: '/desktop/settings'
@@ -96,9 +96,9 @@ const groups = [
         en: 'Task orchestration',
         pages: [
           ['/desktop/agents', '拆分任务与子 Agent', 'Tasks and subagents'],
-          ['/desktop/agent-teams', 'Agent Teams 团队协作', 'Agent Teams'],
+          ['/desktop/agent-teams', 'Agent Teams 协作与恢复', 'Agent Teams and recovery'],
           ['/desktop/dynamic-workflow', '动态工作流', 'Dynamic workflows'],
-          ['/desktop/schedule', '定时任务', 'Scheduled tasks'],
+          ['/desktop/schedule', '定时任务与运行记录', 'Scheduled tasks and run history'],
           ['/internals/agent', '多 Agent 进阶指南', 'Advanced multi-agent guide']
         ],
         next: '/desktop/skills'
@@ -125,12 +125,13 @@ const groups = [
     sections: [
       {
         id: 'phone',
-        zh: '从手机继续',
-        en: 'Continue on your phone',
+        zh: '手机与远程主机',
+        en: 'Phones and remote hosts',
         pages: [
-          ['/mobile', '选择手机接入方式', 'Choose phone access'],
+          ['/mobile', '手机工作台与重连', 'Phone workspace and reconnection'],
           ['/desktop/remote', '浏览器扫码与外出连接', 'Browser pairing and remote access'],
-          ['/desktop/remote-hosts', '远程主机', 'Remote hosts']
+          ['/desktop/remote-hosts', '远程主机与同步恢复', 'Remote hosts and sync recovery'],
+          ['/desktop/standalone', '独立部署与设备管理', 'Standalone server and devices']
         ],
         next: '/im'
       },
@@ -139,8 +140,8 @@ const groups = [
         zh: '聊天软件',
         en: 'Messaging apps',
         pages: [
-          ['/im', '选择聊天平台', 'Choose a messaging app'],
-          ['/im/wechat', '微信', 'WeChat'],
+          ['/im', '选择平台与项目范围', 'Messaging apps and project access'],
+          ['/im/wechat', '微信投递、核对与补发', 'WeChat delivery, review and retry'],
           ['/im/wecom', '企业微信', 'WeCom'],
           ['/im/feishu', '飞书', 'Feishu'],
           ['/im/dingtalk', '钉钉', 'DingTalk'],

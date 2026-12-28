@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import { unlink } from 'fs/promises'
 import { CircularBuffer } from '../CircularBuffer.js'
 import { logForDebugging } from '../debug.js'
@@ -321,7 +322,7 @@ export class TaskOutput {
       logForDebugging(
         `TaskOutput.#readStdoutFromFile: failed to read ${this.path} (${code}): ${err}`,
       )
-      return `<bash output unavailable: output file ${this.path} could not be read (${code}). This usually means another Claude Code process in the same project deleted it during startup cleanup.>`
+      return `<bash output unavailable: output file ${this.path} could not be read (${code}). This usually means another ${PRODUCT_NAME} process in the same project deleted it during startup cleanup.>`
     }
   }
 

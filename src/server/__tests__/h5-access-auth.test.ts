@@ -778,6 +778,29 @@ describe('remote H5 auth and CORS integration', () => {
     }
   })
 
+  test('keeps a project placeholder when its H5 authorization changes during cleanup', async () => {
+    await restartRemoteServer()
+    const token = await enableH5Access({ allowedOrigins: [PHONE_ORIGIN] })
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const original = sessionService.discardPlaceholder.bind(sessionService)
+    const discard = spyOn(sessionService, 'discardPlaceholder').mockImplementationOnce(async (id, assertUnused) => {
+      await new H5AccessService().disable()
+      expect((await new H5AccessService().enable()).token).toBe(token)
+      return original(id, assertUnused)
+    })
+    try {
+      const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/discard-placeholder`, {
+        method: 'POST', headers: { Origin: PHONE_ORIGIN, Authorization: `Bearer ${token}` },
+      })
+      expect(discard).toHaveBeenCalledTimes(1)
+      expect(response.status).toBe(401)
+      expect(await sessionService.findSessionFile(sessionId)).not.toBeNull()
+    } finally {
+      discard.mockRestore()
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  })
+
   test('protects router-equivalent H5 controls while preserving token verification', async () => {
     process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'desktop-local-secret'
     await restartRemoteServer()

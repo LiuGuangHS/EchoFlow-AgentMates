@@ -26,7 +26,7 @@ test('notification capability failures can be retried and configured remote chan
     mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({ View: 'View', FlatList: 'FlatList' }))
     mock.module(${JSON.stringify(import.meta.resolve('../Text'))}, () => ({ Text: 'Text' }))
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => Object.fromEntries([
-      ...['Group', 'InlineError', 'SearchField', 'Segmented', 'Sheet', 'Switch', 'TextButton'].map(name => [name, name]), ['useColors', () => ({})],
+      ...['Group', 'InlineError', 'Input', 'SearchField', 'Segmented', 'Sheet', 'Switch', 'TextButton'].map(name => [name, name]), ['useColors', () => ({})],
     ]))
     mock.module(${JSON.stringify(import.meta.resolve('../RuntimePicker'))}, () => ({ RuntimeSheet: 'RuntimeSheet' }))
     mock.module(${JSON.stringify(import.meta.resolve('../newtask/ChoiceRow'))}, () => ({ ChoiceRow: 'ChoiceRow' }))
@@ -35,7 +35,7 @@ test('notification capability failures can be retried and configured remote chan
     const { ScheduleExecutionFields } = require(${JSON.stringify(import.meta.resolve('./ScheduleExecutionFields'))})
     const { createScheduleInput, newScheduleDraft } = require(${JSON.stringify(import.meta.resolve('../../core/scheduleDraft'))})
     let calls = [], attempts = 0
-    const client = { async get(path) {
+    const client = { host: { id: 'desk' }, async get(path) {
       calls.push(path)
       if (path === '/api/sessions?limit=100') return { sessions: [] }
       if (path === '/api/scheduled-tasks/notification-capabilities') {

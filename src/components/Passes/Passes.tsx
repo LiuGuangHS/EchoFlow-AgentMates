@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import * as React from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import type { CommandResultDisplay } from '../../commands.js';
@@ -6,6 +7,7 @@ import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithK
 import { setClipboard } from '../../ink/termio/osc.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- enter to copy link
 import { Box, Link, Text, useInput } from '../../ink.js';
+import { DialogShortcutHints } from '../design-system/DialogShortcutHints.js'
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import { logEvent } from '../../services/analytics/index.js';
 import { fetchReferralRedemptions, formatCreditAmount, getCachedOrFetchPassesEligibility } from '../../services/api/referral.js';
@@ -110,9 +112,7 @@ export function Passes({
     return <Pane>
         <Box flexDirection="column" gap={1}>
           <Text dimColor>Loading guest pass information…</Text>
-          <Text dimColor italic>
-            {exitState.pending ? <>Press {exitState.keyName} again to exit</> : <>Esc to cancel</>}
-          </Text>
+          <DialogShortcutHints exitState={exitState} escapeAction="cancel" italic />
         </Box>
       </Pane>;
   }
@@ -120,9 +120,7 @@ export function Passes({
     return <Pane>
         <Box flexDirection="column" gap={1}>
           <Text>Guest passes are not currently available.</Text>
-          <Text dimColor italic>
-            {exitState.pending ? <>Press {exitState.keyName} again to exit</> : <>Esc to cancel</>}
-          </Text>
+          <DialogShortcutHints exitState={exitState} escapeAction="cancel" italic />
         </Box>
       </Pane>;
   }
@@ -138,14 +136,14 @@ export function Passes({
       // Grayed out redeemed ticket with slashes
       return <Box key={pass.passNumber} flexDirection="column" marginRight={1}>
           <Text dimColor>{'┌─────────╱'}</Text>
-          <Text dimColor>{` ) CC ${TEARDROP_ASTERISK} ┊╱`}</Text>
+          <Text dimColor>{` ) ◇  ${TEARDROP_ASTERISK} ┊╱`}</Text>
           <Text dimColor>{'└───────╱'}</Text>
         </Box>;
     }
     return <Box key={pass.passNumber} flexDirection="column" marginRight={1}>
         <Text>{'┌──────────┐'}</Text>
         <Text>
-          {' ) CC '}
+          {' ) ◇  '}
           <Text color="claude">{TEARDROP_ASTERISK}</Text>
           {' ┊ ( '}
         </Text>
@@ -166,7 +164,8 @@ export function Passes({
 
         <Box flexDirection="column" marginLeft={2}>
           <Text dimColor>
-            {referrerReward ? `Share a free week of AgentMates with friends. If they love it and subscribe, you'll get ${formatCreditAmount(referrerReward)} of extra usage to keep building. ` : 'Share a free week of AgentMates with friends. '}
+            Share a free week of {PRODUCT_NAME} with friends.{' '}
+            {referrerReward && `If they love it and subscribe, you'll get ${formatCreditAmount(referrerReward)} of extra usage to keep building. `}
             <Link url={referrerReward ? 'https://support.claude.com/en/articles/13456702-claude-code-guest-passes' : 'https://support.claude.com/en/articles/12875061-claude-code-guest-passes'}>
               Terms apply.
             </Link>
@@ -174,9 +173,7 @@ export function Passes({
         </Box>
 
         <Box>
-          <Text dimColor italic>
-            {exitState.pending ? <>Press {exitState.keyName} again to exit</> : <>Enter to copy link · Esc to cancel</>}
-          </Text>
+          <DialogShortcutHints exitState={exitState} enterAction="copy link" escapeAction="cancel" italic />
         </Box>
       </Box>
     </Pane>;

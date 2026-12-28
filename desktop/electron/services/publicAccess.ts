@@ -17,6 +17,7 @@ type Settings = Record<string, unknown> & Omit<DesktopPublicAccessConfiguration,
 }
 type Backend = { request<T>(route: string, method: string, body?: unknown): Promise<T> }
 type Options = {
+  powerMonitor?: Pick<import('node:events').EventEmitter, 'on' | 'off'>
   directory: string
   backend: Backend
   desktopRoot?: string
@@ -30,13 +31,15 @@ const CONTROLLED_ERRORS = ['runtime', 'network', 'configuration', 'proxy', 'toke
 type ControlledError = typeof CONTROLLED_ERRORS[number]
 // Cloudflare normally pushes a dashboard tunnel's routes right after registration.
 const ROUTE_WAIT_MS = 5_000
+const GATEWAY_CHECK_INTERVAL_MS = 30_000
 
 /** Retired private-network consent never silently becomes permission to publish a public tunnel. */
 export function migratePublicAccessSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid public access configuration')
   const value = raw as Record<string, unknown>
   if (value.mode === 'quick' || value.mode === 'named') {
-    const config = { mode: value.mode, customUrl: value.customUrl, localPort: value.localPort, tunnelToken: value.tunnelToken }
+    const config = { mode: value.mode, customUrl: value.customUrl, localPort: value.localPort, tunnelToken: value.tunnelToken,
+      ...(value.requireCustomUrl !== undefined ? { requireCustomUrl: value.requireCustomUrl } : {}) }
     if (!isPublicAccessConfiguration(config)) throw new Error('Invalid public access configuration')
     return {
       ...value, ...config, customUrl: config.customUrl ? normalizePublicAccessOrigin(config.customUrl)! : '',
@@ -94,6 +97,7 @@ export class PublicAccessManager {
   private readonly stoppingTunnels = new Set<CloudflareTunnel>()
   private readonly pendingStops = new Set<() => Promise<void>>()
   private unsubscribe: (() => void) | null = null
+  private stopGatewayChecks?: () => void
   private retry: ReturnType<typeof setTimeout> | null = null
   private retryCount = 0
   private stopping = 0
@@ -114,8 +118,9 @@ export class PublicAccessManager {
   }
 
   getStatus(): PublicAccessStatus {
-    const { mode, customUrl, localPort, migrationRequired, p2pEnabled } = this.settings
+    const { mode, customUrl, requireCustomUrl, localPort, migrationRequired, p2pEnabled } = this.settings
     return { ...this.status, mode, customUrl, localPort, migrationRequired, p2pEnabled, tokenSet: !!this.settings.tunnelToken,
+      ...(requireCustomUrl ? { requireCustomUrl } : {}),
       tunnelId: readCloudflareTunnelToken(this.settings.tunnelToken)?.tunnelId ?? null }
   }
 
@@ -146,6 +151,7 @@ export class PublicAccessManager {
     const customUrl = configuration.customUrl ? normalizePublicAccessOrigin(configuration.customUrl)! : ''
     const tunnelToken = configuration.tunnelToken || this.settings.tunnelToken
     if (this.settings.mode === configuration.mode && this.settings.customUrl === customUrl &&
+      !!this.settings.requireCustomUrl === !!configuration.requireCustomUrl &&
       this.settings.localPort === configuration.localPort && this.settings.tunnelToken === tunnelToken && this.status.error !== 'configuration') return this.getStatus()
     const stopped = this.stop()
     const generation = this.generation
@@ -153,6 +159,7 @@ export class PublicAccessManager {
     if (!this.current(generation)) throw new Error('Public access configuration interrupted')
     if (this.stopUnconfirmed) throw new Error('Remote gateway stop was not confirmed')
     Object.assign(this.settings, { ...configuration, customUrl, tunnelToken, consentVersion: 0, migrationRequired: false })
+    if (!configuration.requireCustomUrl) delete this.settings.requireCustomUrl
     this.persist()
     this.update({ consentVersion: 0, error: null, state: this.isConfigured() ? 'disabled' : 'unconfigured' })
     return this.getStatus()
@@ -216,9 +223,9 @@ export class PublicAccessManager {
   private async waitForRoute(tunnel: CloudflareTunnel, port: number, generation: number, signal: AbortSignal, onWait: () => void) {
     let routes = await tunnel.publishedRoutes(null, { timeoutMs: ROUTE_WAIT_MS, signal })
     while (this.current(generation)) {
-      const origin = routes && publishedGatewayOrigin(routes, port, this.settings.customUrl || undefined)
+      const origin = routes && publishedGatewayOrigin(routes, port, this.settings.customUrl || undefined, this.settings.requireCustomUrl)
       if (origin) { this.update({ error: null }); return origin }
-      this.update({ phase: 'routing', error: routes?.some(route => route.hostname) ? 'route' : null })
+      this.update({ phase: 'routing', error: routes && (this.settings.requireCustomUrl || routes.some(route => route.hostname)) ? 'route' : null })
       onWait()
       const next = await tunnel.publishedRoutes(routes, { signal })
       if (next === routes && this.current(generation)) throw new CloudflareTunnelError('network', 'Cloudflare disconnected while waiting for a route')
@@ -252,20 +259,25 @@ export class PublicAccessManager {
       }
       this.tunnel = tunnel
       this.unsubscribe = tunnel.onExit(() => { if (this.current(generation) && this.wanted) void this.recoverAfterExit() })
-      const publicUrl = tunnel.url ?? await this.waitForRoute(tunnel, port, generation, controller.signal, onRouteWait)
+      const publicUrl = this.settings.mode === 'named'
+        ? await this.waitForRoute(tunnel, port, generation, controller.signal, onRouteWait)
+        : tunnel.url
       if (!publicUrl || !this.current(generation)) return this.getStatus()
       await this.options.backend.request('/origin', 'PUT', { publicUrl })
       if (!this.current(generation)) return this.getStatus()
       this.update({ phase: 'checking' })
       let verified = false
       for (let attempt = 0; attempt < 3 && this.current(generation); attempt++) {
-        const result = await this.options.backend.request<{ ok: boolean }>('/verify', 'POST')
+        verified = await this.verifyGateway()
         if (!this.current(generation)) return this.getStatus()
-        if (result.ok === true) { verified = true; break }
+        if (verified) break
       }
       if (!verified) throw new CloudflareTunnelError(proxyUrl ? 'proxy' : 'network', 'The public hostname does not reach this remote gateway')
+      const monitor = this.options.powerMonitor ?? (process.versions.electron ? (await import('electron')).powerMonitor : undefined)
+      if (!this.current(generation)) return this.getStatus()
       this.update({ publicUrl, state: 'online', phase: null })
       this.retryCount = 0
+      this.watchGateway(generation, monitor)
     } catch (error) {
       if (error instanceof CloudflareTunnelError && error.retryStop) {
         this.pendingStops.add(error.retryStop)
@@ -303,6 +315,47 @@ export class PublicAccessManager {
     return this.getStatus()
   }
 
+  private async verifyGateway() {
+    const result = await this.options.backend.request<{ ok: boolean }>('/verify', 'POST')
+    return result.ok === true
+  }
+
+  private watchGateway(generation: number, monitor: Options['powerMonitor']) {
+    if (!this.current(generation) || !this.tunnel || this.status.state !== 'online') return
+    let timer: ReturnType<typeof setTimeout>
+    let previousFailed = false
+    let checking = false
+    let resumed = false
+    const schedule = () => {
+      timer = setTimeout(check, GATEWAY_CHECK_INTERVAL_MS)
+      timer.unref?.()
+    }
+    const check = async () => {
+      if (!this.current(generation)) return
+      if (checking) {
+        resumed = true
+        return
+      }
+      clearTimeout(timer)
+      checking = true
+      const reachable = await this.verifyGateway().catch(() => false)
+      checking = false
+      if (!this.current(generation)) return
+      if (!reachable && previousFailed) return this.recoverAfterExit()
+      previousFailed = !reachable
+      if (resumed) {
+        resumed = false
+        void check()
+      } else schedule()
+    }
+    schedule()
+    monitor?.on('resume', check)
+    this.stopGatewayChecks = () => {
+      clearTimeout(timer)
+      monitor?.off('resume', check)
+    }
+  }
+
   private canRetry() { return this.wanted && !this.disposed && !this.stopUnconfirmed }
 
   private scheduleRetry() {
@@ -328,6 +381,8 @@ export class PublicAccessManager {
   async stop(options: { restart?: boolean } = {}) {
     this.wanted = false
     const generation = ++this.generation
+    this.stopGatewayChecks?.()
+    this.stopGatewayChecks = undefined
     this.controller?.abort()
     this.controller = null
     this.unsubscribe?.()

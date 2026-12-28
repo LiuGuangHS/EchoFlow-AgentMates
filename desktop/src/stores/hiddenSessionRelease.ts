@@ -1,10 +1,12 @@
 import type { StoreApi } from 'zustand'
+import { connectionSignal } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
 import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
 import { isSideChatSession } from '../lib/sideChatSessions'
 import { useTabStore, type Tab } from './tabStore'
 import { useTeamStore } from './teamStore'
-import type { PerSessionState } from './chatStore'
+import { hasRepositoryLaunchChoice, type PerSessionState } from './chatStore'
+import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
 
 type HiddenSessionChatState = {
   sessions: Record<string, PerSessionState>
@@ -31,6 +33,17 @@ function shownTabs(scope: SessionDisplayScope): Tab[] {
 
 function isShown(sessionId: string, scope: SessionDisplayScope): boolean {
   return shownTabs(scope).some((tab) => tabReferences(tab).includes(sessionId))
+}
+
+export function hasSessionDraft(sessionId: string, session: PerSessionState | undefined): boolean {
+  const draft = session?.composerDraft
+  return Boolean(
+    draft?.input.trim() || draft?.attachments.length || draft?.mentions?.length ||
+    session?.composerPrefill || session?.queuedUserMessages?.length || session?.nativeDelivery?.draft ||
+    session?.pendingRuntimeAttachment || session?.pendingRuntimeGuides?.length ||
+    hasRepositoryLaunchChoice(session?.repositoryLaunchDraft) ||
+    useWorkspaceChatContextStore.getState().referencesBySession[sessionId]?.length
+  )
 }
 
 /** The turn is still running, or it is the user's move (a prompt or question). */
@@ -67,14 +80,14 @@ export function isCliStillWorking(session: PerSessionState): boolean {
  * notification or the waiting list brings them back), a CLI still running
  * background work, and a team lead, whose socket carries every member's
  * approvals and team events. Side chats are shown by their parent's workspace
- * and released with it. A session that still has a tab keeps its transcript.
+ * and released with it. An open tab or an unsent draft keeps the transcript cached.
  */
 export function installHiddenSessionRelease(
   chatStore: Pick<StoreApi<HiddenSessionChatState>, 'getState' | 'subscribe'>,
   { scope = 'open-tabs' }: { scope?: SessionDisplayScope } = {},
 ): () => void {
   let installed = true
-  const scheduled = new Set<string>()
+  const scheduled = new Map<string, AbortSignal>()
 
   const releaseIfDone = (sessionId: string) => {
     const { sessions, disconnectSession } = chatStore.getState()
@@ -88,18 +101,21 @@ export function installHiddenSessionRelease(
       isCliStillWorking(session) ||
       useTeamStore.getState().teamNameBySession[sessionId]
     ) return
-    const stillOpen = isShown(sessionId, 'open-tabs')
-    disconnectSession(sessionId, stillOpen ? { keepTranscript: true } : undefined)
+    const keepTranscript = isShown(sessionId, 'open-tabs') || hasSessionDraft(sessionId, session)
+    disconnectSession(sessionId, keepTranscript ? { keepTranscript: true } : undefined)
   }
 
   const schedule = (sessionId: string | undefined) => {
-    if (!sessionId || scheduled.has(sessionId)) return
-    scheduled.add(sessionId)
+    if (!sessionId) return
+    const owner = connectionSignal()
+    if (scheduled.get(sessionId) === owner) return
+    scheduled.set(sessionId, owner)
     // Decide after the current update: the same task may reopen the tab or send
     // a queued message right after the session first looks done.
     queueMicrotask(() => {
+      if (scheduled.get(sessionId) !== owner) return
       scheduled.delete(sessionId)
-      if (installed) releaseIfDone(sessionId)
+      if (installed && !owner.aborted) releaseIfDone(sessionId)
     })
   }
 

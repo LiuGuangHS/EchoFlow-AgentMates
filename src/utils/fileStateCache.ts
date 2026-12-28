@@ -99,7 +99,7 @@ export class FileStateCache {
  * for large text files, notebooks, and other editable content.
  */
 export function createFileStateCacheWithSizeLimit(
-  maxEntries: number,
+  maxEntries: number = READ_FILE_STATE_CACHE_SIZE,
   maxSizeBytes: number = DEFAULT_MAX_CACHE_SIZE_BYTES,
 ): FileStateCache {
   return new FileStateCache(maxEntries, maxSizeBytes)

@@ -37,7 +37,7 @@ Usage:
 Environment:
   LINUX_ARCH=x64|arm64  Target architecture. Defaults to x64.
   LINUX_TARGETS         Electron Builder Linux targets. Defaults to "AppImage deb".
-  SKIP_INSTALL=1        Skip `bun install` in the repo root and desktop app.
+  SKIP_INSTALL=1        Skip dependency installation in the root, desktop, adapters, and mobile packages.
   REBUILD_NATIVE=1      Run `electron-builder install-app-deps` before packaging.
   SKIP_PACKAGE_SMOKE=1  Skip package-smoke verification after copying artifacts.
   OPEN_OUTPUT=1         Open the canonical artifact output directory after a successful build.
@@ -73,6 +73,9 @@ if [[ "${SKIP_INSTALL:-0}" != "1" ]]; then
 
   echo "[build-linux] Installing desktop dependencies..."
   (cd "${DESKTOP_DIR}" && bun install)
+
+  echo "[build-linux] Installing adapter dependencies..."
+  (cd "${REPO_ROOT}/adapters" && bun install --frozen-lockfile)
 
   # `bun run build` exports the phone app (mobile/) into dist/m as the phone H5.
   echo "[build-linux] Installing mobile dependencies..."
@@ -111,13 +114,15 @@ echo "[build-linux] Packaging Electron app..."
 mkdir -p "${CANONICAL_OUTPUT_DIR}"
 find "${CANONICAL_OUTPUT_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
-if [[ -d "${ELECTRON_OUTPUT_DIR}/linux-unpacked" ]]; then
+if [[ -d "${ELECTRON_OUTPUT_DIR}/linux-${LINUX_ARCH}-unpacked" ]]; then
+  cp -R "${ELECTRON_OUTPUT_DIR}/linux-${LINUX_ARCH}-unpacked" "${CANONICAL_OUTPUT_DIR}/"
+elif [[ -d "${ELECTRON_OUTPUT_DIR}/linux-unpacked" ]]; then
   cp -R "${ELECTRON_OUTPUT_DIR}/linux-unpacked" "${CANONICAL_OUTPUT_DIR}/"
 else
-  echo "[build-linux] Warning: linux-unpacked was not found under ${ELECTRON_OUTPUT_DIR}; package-smoke will only inspect packaged artifacts." >&2
+  echo "[build-linux] Warning: no unpacked directory for ${LINUX_ARCH} under ${ELECTRON_OUTPUT_DIR}; release package smoke requires one." >&2
 fi
 
-find "${ELECTRON_OUTPUT_DIR}" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.blockmap' -o -name 'latest-linux*.yml' \) -exec cp -f {} "${CANONICAL_OUTPUT_DIR}/" \;
+find "${ELECTRON_OUTPUT_DIR}" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.blockmap' -o -name 'latest-linux*.yml' \) -exec cp -f {} "${CANONICAL_OUTPUT_DIR}/" \;
 
 cat > "${CANONICAL_OUTPUT_DIR}/BUILD_INFO.txt" <<EOF
 Target triple: ${TARGET_TRIPLE}

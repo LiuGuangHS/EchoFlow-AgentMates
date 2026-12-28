@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import type { Command } from '../../commands.js'
 import {
   checkCachedPassesEligibility,
@@ -10,9 +11,9 @@ export default {
   get description() {
     const reward = getCachedReferrerReward()
     if (reward) {
-      return 'Share a free week of Claude Code with friends and earn extra usage'
+      return `Share a free week of ${PRODUCT_NAME} with friends and earn extra usage`
     }
-    return 'Share a free week of Claude Code with friends'
+    return `Share a free week of ${PRODUCT_NAME} with friends`
   },
   get isHidden() {
     const { eligible, hasCache } = checkCachedPassesEligibility()

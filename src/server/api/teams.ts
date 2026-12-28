@@ -11,10 +11,10 @@
  * DELETE /api/teams/:name                          — 删除团队
  */
 
-import { teamPlanActionSchema, teamPlanPatchRequestSchema, teamPlanService, teamRuntimeActionSchema } from '../services/teamPlanService.js'
+import { teamPlanActionSchema, teamPlanPatchRequestSchema, teamPlanService, teamRecoverySchema, teamRuntimeActionSchema } from '../services/teamPlanService.js'
 import { TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { teamService } from '../services/teamService.js'
-import { changeTeamMemberRuntime, teamRuntimeView } from '../services/teamPlanRuntime.js'
+import { changeTeamMemberRuntime, recoverInterruptedTeam, teamRuntimeView } from '../services/teamPlanRuntime.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { ensureCliSessionStartedForControl } from '../ws/handler.js'
 
@@ -42,6 +42,11 @@ export async function handleTeamsApi(
           ...(members ? { members } : {}), ...(tasks ? { tasks } : {}),
         })
         return Response.json({ plan })
+      }
+      if (segments[4] === 'recover') {
+        const action = teamRecoverySchema.safeParse(raw)
+        if (!action.success) throw ApiError.badRequest('Invalid team recovery request')
+        return Response.json(await recoverInterruptedTeam(teamName, action.data))
       }
       if (segments[4] === 'pause' || segments[4] === 'resume') {
         const action = teamRuntimeActionSchema.safeParse(raw)
@@ -98,6 +103,11 @@ export async function handleTeamsApi(
     ) {
       const agentId = decodeURIComponent(segments[4])
       const url = new URL(req.url)
+      const identity = {
+        leadSessionId: url.searchParams.get('leadSessionId') || undefined,
+        incarnationId: url.searchParams.get('incarnationId') || undefined,
+        memberSessionId: url.searchParams.get('memberSessionId') || undefined,
+      }
       if (url.searchParams.get('incremental') === 'true') {
         const rawAfterOrdinal = url.searchParams.get('afterOrdinal')
         const parsedAfterOrdinal = rawAfterOrdinal === null
@@ -107,23 +117,22 @@ export async function handleTeamsApi(
           incremental: true,
           olderCursor: url.searchParams.get('olderCursor') || undefined,
           signal: req.signal,
-          leadSessionId: url.searchParams.get('leadSessionId') || undefined,
-          incarnationId: url.searchParams.get('incarnationId') || undefined,
+          ...identity,
           signature: url.searchParams.get('signature') || undefined,
           cursor: url.searchParams.get('cursor') || undefined,
           afterOrdinal: parsedAfterOrdinal !== undefined && Number.isSafeInteger(parsedAfterOrdinal)
             ? parsedAfterOrdinal
             : undefined,
         })
-        return Response.json(page)
+        return Response.json({ ...page, memberSessionId: identity.memberSessionId })
       }
       const page = await teamService.getMemberTranscriptPage(teamName, agentId, {
         signal: req.signal,
-        leadSessionId: url.searchParams.get('leadSessionId') || undefined,
-        incarnationId: url.searchParams.get('incarnationId') || undefined,
+        ...identity,
       })
-      if (page.page) return Response.json(page)
+      if (page.page) return Response.json({ ...page, memberSessionId: identity.memberSessionId })
       return Response.json({
+        memberSessionId: identity.memberSessionId,
         messages: page.messages,
         ownerAgentIds: page.ownerAgentIds,
         taskNotifications: page.taskNotifications,

@@ -1,3 +1,4 @@
+import { phoneId } from '../core/localRuntime'
 import { useCallback, useState } from 'react'
 import { Linking, Platform, ScrollView, View } from 'react-native'
 import { router, useFocusEffect } from 'expo-router'
@@ -71,8 +72,9 @@ export default function Settings() {
   const colors = useColors()
   const { appearance, setAppearance } = useTheme()
   const { preferences, update, error: preferenceError, awakeIssue } = usePreferences()
-  const { registry } = useApp()
+  const { registry, startPhone } = useApp()
   const { host, client } = useConnection()
+  const local = host?.id === phoneId
   const push = usePushRegistration(host?.id)
   const retryPush = useRetryPushRegistration(host?.id)
   const permissions = useSystemPermissions()
@@ -201,19 +203,29 @@ export default function Settings() {
         <LargeTitle title="设置" style={{ paddingTop: 12, paddingBottom: 18 }} />
         <InlineError text={preferenceError} style={{ marginBottom: 8 }} />
 
-        <ProfileEntry />
+        {host ? (
+          <Group style={{ marginBottom: 16 }}>
+            <ListRow
+              title="模型配置"
+              subtitle={host.name}
+              trailing={<Chev />}
+              onPress={() => router.push({ pathname: '/models', params: { host: host.id } })}
+            />
+          </Group>
+        ) : null}
+        {!local ? <ProfileEntry /> : null}
 
         {/* 网页版收不到推送，也没有锁屏、系统权限：这些只在手机 App 里设置。 */}
         {isH5 ? null : (
           <>
-            <DeliveryCard
+            {!local ? <DeliveryCard
               delivery={delivery}
               busy={busy ?? (push?.status === 'loading' ? 'retry' : null)}
               note={testNote || note}
               error={deliveryError}
               onAction={(kind) => void runAction(kind)}
               onGuide={() => void open(aboutLinks.pushSetup)}
-            />
+            /> : null}
             <SectionHeader title="提醒我" />
             <Group>
               {notificationRows.map((item, index) => (
@@ -340,7 +352,7 @@ export default function Settings() {
               <PermissionRow
                 icon="image"
                 title="照片"
-                detail="给电脑发截图和图片"
+                detail={local ? '在任务中添加截图和图片' : '给电脑发截图和图片'}
                 value={permissionLabel(permissions.photos)}
                 onPress={() => void openPermission(openAppSettings)}
               />
@@ -351,7 +363,7 @@ export default function Settings() {
           </>
         )}
 
-        <SectionHeader title="电脑" />
+        <SectionHeader title={startPhone ? '设备' : '电脑'} />
         <Group>
           {host && (
             <>
@@ -359,14 +371,14 @@ export default function Settings() {
                 title={
                   <Text
                     numberOfLines={1}
-                    style={{ fontSize: 16, lineHeight: 21, fontWeight: '600', color: colors.ink }}
+                    style={{ ...type.headline, color: colors.ink }}
                   >
-                    {computerSettingsTitle(host.name)}
+                    {local ? '本机设置' : computerSettingsTitle(host.name)}
                   </Text>
                 }
                 subtitle={
                   <Text numberOfLines={1} style={[type.meta, { color: colors.ink3 }]}>
-                    新任务默认模型、AI 代答、定时任务
+                    {local ? '默认模型、权限、AI 代答、后台活动' : '新任务默认模型、AI 代答、定时任务'}
                   </Text>
                 }
                 minHeight={64}
@@ -381,7 +393,7 @@ export default function Settings() {
                       justifyContent: 'center',
                     }}
                   >
-                    <Icon name="laptop" size={20} color={colors.ink} strokeWidth={1.7} />
+                    <Icon name={local ? 'smartphone' : 'laptop'} size={20} color={colors.ink} strokeWidth={1.7} />
                   </View>
                 }
                 trailing={<Chev />}
@@ -394,8 +406,8 @@ export default function Settings() {
           )}
           {isH5 ? null : (
             <ListRow
-              title="你的电脑"
-              value={<Value text={computersValue(registry.hosts.length)} />}
+              title={startPhone ? '切换设备' : '你的电脑'}
+              value={<Value text={startPhone && host ? host.name : computersValue(registry.hosts.length)} />}
               trailing={<Chev />}
               onPress={() => router.push('/hosts')}
             />
@@ -406,12 +418,12 @@ export default function Settings() {
         <Group>
           <ListRow
             title={
-              <Text style={{ fontSize: 16, lineHeight: 21, fontWeight: '600', color: colors.ink }}>
+              <Text style={{ ...type.headline, color: colors.ink }}>
                 {PRODUCT_NAME}
               </Text>
             }
             subtitle={
-              <Mono style={{ fontSize: 13, lineHeight: 18, color: colors.ink3 }}>
+              <Mono style={{ ...type.meta, color: colors.ink3 }}>
                 {versionLabel(Constants.expoConfig?.version, Constants.nativeBuildVersion)}
               </Mono>
             }
@@ -427,14 +439,19 @@ export default function Settings() {
                   justifyContent: 'center',
                 }}
               >
-                <Logo size={27} />
+                <Logo size={27} label="" />
               </View>
             }
           />
           <Separator />
           {Platform.OS === 'android' && !isH5 && (
             <>
-              <ListRow title="检查应用更新" value={available} chevron onPress={() => router.push('/android-update')} />
+              <ListRow
+                title={startPhone ? '获取本机版更新' : '检查应用更新'}
+                value={available}
+                chevron
+                onPress={() => router.push('/android-update')}
+              />
               <Separator />
             </>
           )}

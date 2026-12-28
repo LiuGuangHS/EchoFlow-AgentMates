@@ -2,6 +2,7 @@ import { useCallback } from 'react'
 import { ScrollView, View, useWindowDimensions } from 'react-native'
 import type { ApiClient } from '../../core/client'
 import { normalizeHistory } from '../../core/chat'
+import { phoneId } from '../../core/localRuntime'
 import {
   loadTaskOutput,
   shellOutputText,
@@ -48,7 +49,7 @@ export function TaskOutputSheet({
         <View style={{ gap: 12 }}>
           <View style={{ alignItems: 'center', gap: 2, paddingTop: 6, paddingBottom: 4 }}>
             <Text style={[type.nav, { color: colors.ink }]}>任务输出</Text>
-            <Text numberOfLines={1} style={{ fontSize: 12, lineHeight: 16, color: colors.ink3 }}>
+            <Text numberOfLines={1} style={{ ...type.caption, color: colors.ink3 }}>
               {taskTitle(task)}
             </Text>
           </View>
@@ -81,21 +82,26 @@ function OutputBody({
   const { taskId, taskType, toolUseId, status, result, summary } = task
   const output = useFocusedResource(
     useCallback(
-      (signal: AbortSignal) => {
-        if (!client) throw new Error('正在连接电脑')
-        return loadTaskOutput(
+      async (signal: AbortSignal) => {
+        if (!client) throw new Error('正在连接设备')
+        const data = await loadTaskOutput(
           client,
           sessionId,
           { taskId, taskType, toolUseId, status, result, summary },
           signal
         )
+        return { client, data }
       },
       [client, sessionId, taskId, taskType, toolUseId, status, result, summary]
     ),
-    status === 'running' ? 3000 : 0
+    client && status === 'running' ? 3000 : 0
   )
-  const value = output.value
-  const text = outputText(value)
+  const value = output.value?.client === client && !output.error ? output.value.data : null
+  let text = outputText(value)
+  if (client?.host.id === phoneId) {
+    if (value?.kind === 'shell' && value.output.state === 'missing') text = '本机任务日志暂未生成或已被清理。'
+    if (value?.kind === 'notice' && !result && !summary) text = '本机暂不提供此类任务的日志读取。'
+  }
   const truncated = value && value.kind !== 'notice' && value.output.truncated
   return (
     <View style={{ gap: 12 }}>
@@ -107,7 +113,7 @@ function OutputBody({
           style={{ maxHeight, borderRadius: 12, backgroundColor: colors.code }}
           contentContainerStyle={{ padding: 12 }}
         >
-          <Mono selectable style={{ fontSize: 12, lineHeight: 18, color: colors.ink }}>
+          <Mono selectable style={{ ...type.code, color: colors.ink }}>
             {text}
           </Mono>
         </ScrollView>
@@ -116,7 +122,7 @@ function OutputBody({
         <Callout tone="info">
           {value.kind === 'shell'
             ? '日志较长，当前显示最后 64 KiB；运行中每 3 秒刷新。'
-            : '输出较长，当前显示电脑返回的片段。'}
+            : '输出较长，当前仅显示部分内容。'}
         </Callout>
       ) : null}
       <Button

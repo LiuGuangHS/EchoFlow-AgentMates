@@ -1,5 +1,76 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, readFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { runContractTests } from './contract-tests'
+import { createSandboxedTestEnvironment } from './test-environment'
+
+test('a passing neighbor cannot cover missing SiHub registration or bound grant checks', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'provider-contract-'))
+  try {
+    for (const [file, required] of [
+      ['src/server/__tests__/echoflowsihub-app-oauth.test.ts', 'dedicated app registration'],
+      ['src/server/services/conversationService.providerCredentials.test.ts', 'a bound SiHub route'],
+    ]) {
+      const path = join(root, file)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, "import { test } from 'bun:test'\ntest('ordinary', () => {})")
+      await expect(runContractTests(root, [file], 'bun')).rejects.toThrow(required)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('chat contracts require fresh results for every file and the first turn', () => {
+  const root = mkdtempSync(join(tmpdir(), 'contract-runner-'))
+  const server = join(root, 'src/server/__tests__')
+  const desktop = join(root, 'desktop')
+  const run = () => {
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', 'scripts/pr/run-chat-contract-tests.ts'], {
+      cwd: root,
+      env: createSandboxedTestEnvironment(join(root, 'home')),
+    })
+    return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString() }
+  }
+  try {
+    cpSync('scripts/pr', join(root, 'scripts/pr'), { recursive: true })
+    mkdirSync(server, { recursive: true })
+    mkdirSync(desktop)
+    const passing = "import { test } from 'bun:test'\ntest('ordinary', () => {})"
+    writeFileSync(join(server, 'websocket-handler.test.ts'), passing)
+    writeFileSync(join(server, 'conversations.test.ts'), passing)
+
+    // Policy jobs install root dependencies only. Supply the desktop reporter's
+    // output while exercising the real runner and both isolated Bun processes.
+    writeFileSync(join(desktop, 'package.json'), JSON.stringify({ scripts: { test: 'bun report.ts' } }))
+    const reporter = join(desktop, 'report.ts')
+    const firstTurn = 'EmptySession &gt; creates a new session with the draft Auto permission mode'
+    const report = (status: string, storeFile = 'src/stores/chatStore.test.ts') => {
+      const xml = `<testsuites tests="4" failures="0">
+        <testsuite name="src/api/websocket.test.ts" tests="1"><testcase name="socket"/></testsuite>
+        <testsuite name="${storeFile}" tests="1"><testcase name="store"/></testsuite>
+        <testsuite name="src/pages/EmptySession.test.tsx" tests="2">
+          <testcase name="ordinary"/><testcase name="${firstTurn}">${status}</testcase>
+        </testsuite></testsuites>`
+      writeFileSync(reporter, `const flag = '--outputFile.junit='
+        const path = process.argv.find(a => a.startsWith(flag))?.slice(flag.length)
+        if (path) await Bun.write(path, ${JSON.stringify(xml)})`)
+    }
+    report('')
+    expect(run().code).toBe(0)
+    report('<skipped/>')
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('draft Auto permission mode') })
+    report('', 'src/stores/unrelated.test.ts')
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Missing contract results for src/stores/chatStore.test.ts') })
+    writeFileSync(reporter, 'process.exit(0)')
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('Missing contract report') })
+    writeFileSync(join(server, 'conversations.test.ts'), passing.replace('test(', 'test.skip('))
+    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining('No passing tests for src/server/__tests__/conversations.test.ts') })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 describe('feature quality contract', () => {
   test('keeps root agent guidance small, high-signal, and layered', () => {
@@ -218,11 +289,12 @@ describe('feature quality contract', () => {
     expect(coverageRunner).toContain('evaluateRootCoverage(')
     expect(coverageRunner).toContain('parseBunStartedTestFileCount')
     expect(coverageRunner).toContain("id: 'root-runtime'")
-    for (const contractRunner of [providerRunner, chatRunner]) {
-      expect(contractRunner).toContain("'--no-env-file'")
-      expect(contractRunner).toContain('createSandboxedTestEnvironment')
-      expect(contractRunner).toContain('rootBunTestFilter')
-    }
+    const contractRunner = readFileSync('scripts/pr/contract-tests.ts', 'utf8')
+    expect(providerRunner).toContain('await runContractTests(')
+    expect(chatRunner).toContain('await runContractTests(')
+    expect(contractRunner).toContain("'--no-env-file'")
+    expect(contractRunner).toContain('createSandboxedTestEnvironment')
+    expect(contractRunner).toContain('rootBunTestFilter')
   })
 
   test('keeps quality gate lanes that boot the real server out of the developer config', () => {

@@ -3,18 +3,24 @@ import { phoneScreen } from '../test/phoneScreen'
 
 test('home shows visible checkouts once, opens revision-bound PR checks and drops old host results', () => {
   phoneScreen(`
-    mock.module('react-native', () => ({ View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl' }))
+    const opened = [], copied = []
+    mock.module('expo-clipboard', () => ({ async setStringAsync(text) { copied.push(text); return true } }))
+    mock.module('react-native', () => ({
+      View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl',
+      Platform: { OS: 'android' }, Linking: { async openURL(url) { opened.push(url) } },
+    }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     mock.module('./src/ui/kit', () => ({
-      ScreenView: 'ScreenView', EmptyState: 'EmptyState', InlineError: 'InlineError', Loading: 'Loading', useColors: () => ({}),
-      Sheet: 'Sheet', TextButton: 'TextButton', Card: 'Card', Mono: 'Mono', Icon: 'Icon', Spinner: 'Spinner', Callout: 'Callout',
+      Button: 'Button', Group: 'Group', ListRow: 'ListRow', ScreenView: 'ScreenView', EmptyState: 'EmptyState', InlineError: 'InlineError', Loading: 'Loading', useColors: () => ({}),
+      Sheet: 'Sheet', FloatingButton: 'FloatingButton', TextButton: 'TextButton', Card: 'Card', Mono: 'Mono', Icon: 'Icon', Spinner: 'Spinner', Callout: 'Callout',
     }))
     stub('./src/ui/Logo', 'Logo')
+    stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
     stub('./src/ui/home/Welcome', 'Welcome')
     stub('./src/ui/home/LightRows', 'RecentRow', 'SectionTitle', 'ProjectHeader', 'ProjectSessionRow',
-      'FilterPills', 'FloatButton', 'FloatingComposer', 'MoreSessions', 'OfflineRow')
+      'FilterPills', 'FloatingComposer', 'MoreSessions', 'OfflineRow')
     mock.module('./src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
     mock.module('./src/ui/home/useHostCardInfo', () => ({ useHostCardInfo: () => ({}) }))
     mock.module('./src/state/h5', () => ({ isH5: false, reconnectH5() {} }))
@@ -31,14 +37,15 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     ]
     let snapshot = { hostId: 'A', activity: [], sessions }
     let fresh = true
-    mock.module('./src/state/AppContext', () => ({ useApp: () => ({ ready: true }), useConnection: () => ({ host: client.host, client }) }))
+    const addressRecovery = new Map([['A', { issuedAt: 1, status: 'checking' }]])
+    mock.module('./src/state/AppContext', () => ({ useApp: () => ({ ready: true, addressRecovery }), useConnection: () => ({ host: client.host, client }) }))
     mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({ snapshot, fresh, refresh() {} }) }))
-    const { default: Home } = require('./src/app/index')
+    const { Dashboard: Home } = require('./src/ui/home/Dashboard')
     const { GitSheet } = require('./src/ui/chat/ChatDetails')
     const page = screen(Home)
     const head = { state: 'ok', branch: 'topic', headSha: 'b'.repeat(40), revision: 'c'.repeat(64), repository: 'org/repo' }
     const show = () => JSON.stringify(page.render())
-    page.render()
+    assert.equal(find(page.render(), 'ComputerCard').props.recovery, 'checking')
     assert.equal(requests.length, 2)
     const reply = async () => {
       for (let i = 0; i < requests.length; i++) {
@@ -53,6 +60,11 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     }
     await reply()
     const first = show()
+    assert.equal(find(page.render(), 'Logo').props.label, '')
+    const title = find(page.render(), 'Text')
+    assert.equal(title.props.children, 'EchoFlow AgentMates')
+    assert.equal(title.props.numberOfLines, 1)
+    assert.equal(title.props.adjustsFontSizeToFit, true)
     assert.match(first, /main-branch/)
     assert.match(first, /工作树/)
     assert.match(first, /tree-branch/)
@@ -69,13 +81,45 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     requests.at(-1).resolve(head)
     await tick()
     assert.ok(requests.at(-1).path.endsWith('?pr=' + head.revision))
-    const late = requests.at(-1)
+    const firstChecks = requests.at(-1)
     const openCount = requests.length
     snapshot = { ...snapshot, sessions: [sessions[1], sessions[0], sessions[3], sessions[2], ...sessions.slice(4)] }
     assert.ok(find(page.render(), GitSheet), 'reordering the same visible sessions keeps the sheet open')
     assert.equal(requests.length, openCount)
-    assert.equal(late.signal.aborted, false)
+    assert.equal(firstChecks.signal.aborted, false)
+    const sheet = screen(GitSheet)
+    const details = () => sheet.render(find(page.render(), GitSheet).props)
+    const url = 'https://ci.example.org/home'
+    firstChecks.resolve({ ...head, pr: { state: 'ok', number: 7, review: 'pending', merge: 'blocked',
+      checks: { passed: 1, failed: 1, pending: 0, unknown: 0 },
+      checkDetails: [{ name: 'phone build', status: 'failed', url }] } })
+    await tick()
+    const log = find(details(), 'Pressable')
+    assert.equal(log?.props.accessibilityRole, 'link')
+    const open = log.props.onPress()
+    requests.at(-1).resolve(head)
+    await open
+    assert.deepEqual(opened, [url])
+    const copy = find(details(), 'Button', '复制修复说明').props.onPress
+    const pending = copy()
+    requests.at(-1).resolve(head)
+    await pending
+    assert.equal(copied.length, 1)
+    assert.ok(copied[0].includes('phone build'))
+    fresh = false
+    const offline = JSON.stringify(details())
+    assert.match(offline, /phone build/)
+    assert.doesNotMatch(offline, /复制修复说明|打开日志|已复制/)
+    await copy()
+    assert.equal(copied.length, 1)
+    fresh = true
+    assert.doesNotMatch(JSON.stringify(details()), /phone build/)
+    requests.at(-1).resolve(head)
+    await tick()
+    const late = requests.at(-1)
+    assert.ok(late.path.includes('?pr='))
     client = host('B')
+    assert.equal(find(page.render(), 'ComputerCard').props.recovery, undefined)
     assert.doesNotMatch(show(), /main-branch|tree-branch/)
     assert.equal(find(page.render(), GitSheet), undefined)
     assert.equal(late.signal.aborted, true)
@@ -91,12 +135,24 @@ test('home shows visible checkouts once, opens revision-bound PR checks and drop
     fresh = false
     page.render()
     assert.ok(requests.slice(count).every(r => r.signal.aborted))
+    const beforePhone = requests.length
+    fresh = true
+    client = host('@phone')
+    snapshot = { ...snapshot, hostId: '@phone' }
+    assert.equal(find(page.render(), GitSheet), undefined)
+    oldClick()
+    await tick()
+    assert.equal(find(page.render(), GitSheet), undefined)
+    assert.equal(requests.length, beforePhone)
+    sheet.dispose()
     page.dispose()
   `)
 })
 
 test('a refreshed checkout without a branch drops the old PR label, even if the sheet closes mid-refresh', () => {
   phoneScreen(`
+    mock.module('expo-clipboard', () => ({}))
+    mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({ fresh: true }) }))
     const { useHomeGit } = require('./src/ui/home/useHomeGit')
     const requests = []
     const client = { get: (path, {signal}) => new Promise(resolve => requests.push({path, signal, resolve})) }
@@ -111,20 +167,38 @@ test('a refreshed checkout without a branch drops the old PR label, even if the 
     page.render()
     requests[1].resolve(head)
     await tick()
-    requests[2].resolve({ ...head, pr: { state: 'ok', number: 13, review: 'approved', merge: 'ready',
-      checks: { passed: 2, failed: 0, pending: 0, unknown: 0 } } })
+    const pr = { state: 'ok', number: 13, review: 'approved', merge: 'ready',
+      checks: { passed: 2, failed: 0, pending: 0, unknown: 0 } }
+    requests[2].resolve({ ...head, pr })
     await tick()
     page.render().sheet.onClose()
     assert.match(branch().label, /PR #13/)
     page.render().open(branch())
     page.render()
-    requests[3].resolve({ ...head, headSha: 'c'.repeat(40), branch: null, revision: 'd'.repeat(64) })
+    requests.at(-1).resolve(head)
+    await tick()
+    const next = { ...head, branch: 'release', revision: 'e'.repeat(64) }
+    requests.at(-1).resolve({ ...next, pr })
+    await tick()
+    page.render().sheet.onClose()
+    assert.equal(branch().label, 'release')
+    page.render().open(branch())
+    page.render()
+    requests.at(-1).resolve(next)
+    await tick()
+    requests.at(-1).resolve({ ...next, pr: { ...pr, number: 14 } })
+    await tick()
+    page.render().sheet.onClose()
+    assert.match(branch().label, /release.*PR #14/)
+    page.render().open(branch())
+    page.render()
+    requests.at(-1).resolve({ ...head, headSha: 'c'.repeat(40), branch: null, revision: 'd'.repeat(64) })
     await tick()
     page.render().sheet.onClose()
     assert.equal(branch().label, 'cccccccc')
     page.render().open(branch())
     page.render()
-    requests[4].resolve({ state: 'not_git_repo' })
+    requests.at(-1).resolve({ state: 'not_git_repo' })
     await tick()
     page.render().sheet.onClose()
     assert.equal(branch(), undefined)

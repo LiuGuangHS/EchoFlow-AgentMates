@@ -1,3 +1,4 @@
+import Anthropic from '@anthropic-ai/sdk'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as os from 'os'
@@ -7,10 +8,12 @@ import {
   GROK_CLI_API_ENDPOINT,
   GROK_CLI_MIN_VERSION,
   GROK_CLI_VERSION,
+  GROK_OAUTH_DUMMY_KEY,
   buildGrokUserAgent,
 } from './fetch.js'
-import { GROK_OAUTH_FILE_ENV_KEY } from './storage.js'
+import { getGrokOAuthTokens, GROK_OAUTH_FILE_ENV_KEY, saveGrokOAuthTokens } from './storage.js'
 import { GROK_OAUTH_TOKEN_ENDPOINT } from './client.js'
+import { clearFreshGrokTokenCache, forceRefreshGrokTokens } from './refresh.js'
 import {
   GROK_MODEL_CATALOG,
   setGrokRuntimeModelCatalog,
@@ -34,6 +37,7 @@ describe('Grok Responses fetch adapter', () => {
   })
 
   afterEach(async () => {
+    clearFreshGrokTokenCache()
     setGrokRuntimeModelCatalog(GROK_MODEL_CATALOG)
     if (original === undefined) delete process.env[GROK_OAUTH_FILE_ENV_KEY]
     else process.env[GROK_OAUTH_FILE_ENV_KEY] = original
@@ -272,6 +276,120 @@ describe('Grok Responses fetch adapter', () => {
     expect(JSON.parse(await fs.readFile(process.env[GROK_OAUTH_FILE_ENV_KEY]!, 'utf8'))).toMatchObject({
       accessToken: 'new-access',
       refreshToken: 'new-refresh',
+    })
+  })
+
+  describe('request authorization', () => {
+    const accountB = {
+      accessToken: 'access-b', refreshToken: 'refresh-b', expiresAt: 4_100_000_000_000,
+    }
+
+    function send(fetchOverride: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) {
+      return buildGrokFetch(fetchOverride as typeof fetch, 'test')('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'grok-4.5', max_tokens: 64, stream: true,
+          messages: [{ role: 'user', content: 'private message for A' }],
+        }),
+      })
+    }
+
+    test('does not send a pending message under a login made during request preparation', async () => {
+      const recipients: string[] = []
+      const pending = send(async (_input, init) => {
+        recipients.push(new Headers(init?.headers).get('Authorization') ?? '')
+        return new Response('unexpected', { status: 403 })
+      })
+      expect(saveGrokOAuthTokens(accountB)).toBe(true)
+      const response = await pending
+      expect(recipients).toEqual([])
+      expect(response.status).toBe(401)
+      expect(response.headers.get('x-should-retry')).toBe('false')
+    })
+
+    for (const switchAt of ['before 401', 'during refresh']) {
+      test(`never sends A's message to B after a switch ${switchAt}`, async () => {
+        const recipients: string[] = []
+        const refreshes: string[] = []
+        const response = await send(async (input, init) => {
+          if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
+            const token = new URLSearchParams(String(init?.body)).get('refresh_token') ?? ''
+            refreshes.push(token)
+            if (switchAt === 'during refresh') expect(saveGrokOAuthTokens(accountB)).toBe(true)
+            return Response.json({ access_token: token === 'refresh' ? 'fresh-a' : 'fresh-b' })
+          }
+          expect(String(init?.body)).toContain('private message for A')
+          recipients.push(new Headers(init?.headers).get('Authorization') ?? '')
+          if (switchAt === 'before 401') expect(saveGrokOAuthTokens(accountB)).toBe(true)
+          return new Response('expired', { status: 401 })
+        })
+        expect(recipients).toEqual(['Bearer access'])
+        expect(refreshes).toEqual(switchAt === 'before 401' ? [] : ['refresh'])
+        expect(getGrokOAuthTokens()).toEqual(accountB)
+        expect(response.status).toBe(401)
+        expect(response.headers.get('x-should-retry')).toBe('false')
+      })
+    }
+
+    test('reuses a rotation completed by another request before this 401 arrives', async () => {
+      let refreshes = 0
+      const recipients: string[] = []
+      const fetchOverride = (async (input, init) => {
+        if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
+          refreshes++
+          return Response.json({ access_token: 'fresh-a', refresh_token: 'rotated-a' })
+        }
+        recipients.push(new Headers(init?.headers).get('Authorization') ?? '')
+        if (recipients.length === 1) {
+          await forceRefreshGrokTokens({ fetchOverride })
+          return new Response('expired', { status: 401 })
+        }
+        return new Response('event: response.completed\ndata: {"response":{"id":"r","status":"completed","output":[]}}\n\n')
+      }) as typeof fetch
+      const response = await send(fetchOverride)
+      await response.text()
+      expect(response.status).toBe(200)
+      expect(recipients).toEqual(['Bearer access', 'Bearer fresh-a'])
+      expect(refreshes).toBe(1)
+    })
+
+    test('does not replay a rate-limited request under a new account', async () => {
+      let calls = 0
+      const response = await send(async () => {
+        calls++
+        expect(saveGrokOAuthTokens(accountB)).toBe(true)
+        return new Response('rate limited', { status: 429 })
+      })
+      expect(response.status).toBe(429)
+      expect(response.headers.get('x-should-retry')).toBe('false')
+      expect(calls).toBe(1)
+    })
+
+    test('does not replay after a disconnect with unknown delivery', async () => {
+      let calls = 0
+      await expect(send(async () => {
+        calls++
+        throw new Error('disconnected after sending')
+      })).rejects.toThrow('disconnected after sending')
+      expect(calls).toBe(1)
+    })
+
+    test('stops the SDK from replaying a disconnected request after a login change', async () => {
+      const recipients: string[] = []
+      const fetchOverride = (async (_input, init) => {
+        recipients.push(new Headers(init?.headers).get('Authorization') ?? '')
+        if (recipients.length > 1) return new Response('unexpected', { status: 403 })
+        expect(saveGrokOAuthTokens(accountB)).toBe(true)
+        throw new Error('disconnected after sending')
+      }) as typeof fetch
+      const client = new Anthropic({
+        apiKey: GROK_OAUTH_DUMMY_KEY, maxRetries: 1, fetch: buildGrokFetch(fetchOverride, 'test'),
+      })
+      const error = await client.messages.create({
+        model: 'grok-4.5', max_tokens: 64, messages: [{ role: 'user', content: 'private message for A' }],
+      }).catch(error => error)
+      expect(recipients).toEqual(['Bearer access'])
+      expect(error.status).toBe(502)
     })
   })
 

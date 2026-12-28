@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { inspect } from 'node:util'
+import { localIndexCoordinator } from '../services/localIndex/coordinator.js'
 import { handleDiagnosticsApi } from '../api/diagnostics.js'
 import { DiagnosticsService, diagnosticsService, getOpenLogDirCommand } from '../services/diagnosticsService.js'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -203,7 +204,7 @@ describe('DiagnosticsService', () => {
     })
 
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.error).toMatch(/symbolic link/i)
+    if (result.ok === false) expect(result.error).toMatch(/symbolic link/i)
     expect((await fs.stat(unrelatedFile)).mode & 0o777).toBe(0o644)
     expect(await fs.readFile(unrelatedFile, 'utf-8')).toBe('unrelated\n')
   })
@@ -247,7 +248,7 @@ describe('DiagnosticsService', () => {
       summary: index < 100 ? 'boom' : 'clean',
     }))
     await fs.mkdir(path.dirname(service.getDiagnosticsPath()), { recursive: true })
-    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(JSON.stringify).join('\n')}\n{broken`)
+    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(event => JSON.stringify(event)).join('\n')}\n{broken`)
 
     const status = await service.getStatus()
     expect(status.eventCount).toBe(600)
@@ -382,7 +383,7 @@ describe('DiagnosticsService', () => {
     const result = await service.recordEvent({ type: 'write_probe', severity: 'error', summary: 'boom' })
 
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.error).not.toContain(tmpDir)
+    if (result.ok === false) expect(result.error).not.toContain(tmpDir)
   })
 
   test('brands exported diagnostics without moving the legacy storage directory', async () => {
@@ -445,6 +446,32 @@ describe('DiagnosticsService', () => {
     expect(archiveText).not.toContain('token=x')
     expect(archiveText).not.toContain('sk-provider-secret')
     expect(archiveText).not.toContain('provider-secret')
+  })
+
+  test('records standalone proxy diagnostics without loading the local index', async () => {
+    const child = Bun.spawn([
+      process.execPath, '--no-env-file', '--no-install', '-e', `
+        await import('../proxy/standaloneProviderProxy.ts')
+        const { diagnosticsService } = await import('./diagnosticsService.ts')
+        const result = await diagnosticsService.recordEvent({ type: 'probe', summary: 'standalone' })
+        if (!result.ok) throw new Error(result.error)
+        const coordinator = require.resolve('./localIndex/coordinator.ts')
+        if (require.cache[coordinator]) throw new Error('Logging loaded the local index')
+      `,
+    ], {
+      cwd: path.resolve(import.meta.dir, '../services'),
+      env: createSandboxedTestEnvironment(path.join(tmpDir, 'standalone'), { NODE_ENV: 'production' }),
+      stdout: 'ignore',
+      stderr: 'pipe',
+    })
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect({ code, stderr: code ? stderr : '' }).toEqual({ code: 0, stderr: '' })
+  })
+
+  test('exports an unavailable index summary without a connected index', async () => {
+    const bundle = await new DiagnosticsService().exportBundle()
+    const archive = await fs.readFile(bundle.path)
+    expect(JSON.parse(readTarEntry(archive, 'local-index-status.json'))).toEqual({ available: false })
   })
 
   test('includes bounded local-index state in the exported bundle', async () => {
@@ -613,7 +640,7 @@ describe('DiagnosticsService', () => {
       summary: `private summary ${index}`,
     }))
     await fs.mkdir(path.dirname(service.getDiagnosticsPath()), { recursive: true })
-    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(JSON.stringify).join('\n')}\n`)
+    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(event => JSON.stringify(event)).join('\n')}\n`)
 
     const bundle = await service.exportBundle()
     const exportedEvents = readTarEntry(await fs.readFile(bundle.path), 'diagnostics.jsonl')
@@ -1087,7 +1114,7 @@ describe('DiagnosticsService', () => {
 
 describe('diagnostics API', () => {
   test('exposes local-index status and a no-path rebuild action', async () => {
-    const statusSpy = spyOn(diagnosticsService, 'getLocalIndexStatus').mockReturnValue({
+    const statusSpy = spyOn(localIndexCoordinator, 'getPublicStatus').mockReturnValue({
       mode: 'on',
       state: 'degraded',
       discovered: 12,
@@ -1098,7 +1125,7 @@ describe('diagnostics API', () => {
       lastUpdatedAt: '2026-07-15T00:00:00.000Z',
       lastErrorCode: 'SQLITE_BUSY',
     })
-    const rebuildSpy = spyOn(diagnosticsService, 'rebuildLocalIndex').mockResolvedValue({
+    const rebuildSpy = spyOn(localIndexCoordinator, 'rebuild').mockResolvedValue({
       mode: 'on',
       state: 'building',
       discovered: 0,
@@ -1123,6 +1150,19 @@ describe('diagnostics API', () => {
         lastErrorCode: 'SQLITE_BUSY',
       })
 
+      expect(statusSpy).toHaveBeenCalledTimes(1)
+      const exportRequest = makeRequest('POST', '/api/diagnostics/export')
+      const response = await handleDiagnosticsApi(exportRequest.req, exportRequest.url, exportRequest.segments)
+      expect(response.status).toBe(200)
+      const { bundle } = await response.json() as { bundle: { path: string } }
+      const archive = await fs.readFile(bundle.path)
+      expect(JSON.parse(readTarEntry(archive, 'local-index-status.json'))).toMatchObject({
+        available: true,
+        state: 'degraded',
+        lastErrorCode: 'SQLITE_BUSY',
+      })
+      expect(rebuildSpy).not.toHaveBeenCalled()
+
       const postRequest = new Request(
         'http://localhost:3456/api/diagnostics/local-index/rebuild',
         {
@@ -1138,6 +1178,7 @@ describe('diagnostics API', () => {
         postUrl.pathname.split('/').filter(Boolean),
       )
       expect(postResponse.status).toBe(200)
+      expect(await postResponse.json()).toMatchObject({ state: 'building' })
       expect(rebuildSpy).toHaveBeenCalledTimes(1)
       expect(rebuildSpy.mock.calls[0]).toEqual([])
     } finally {
@@ -1189,6 +1230,7 @@ describe('diagnostics API', () => {
     expect(clientEventBody.ok).toBe(true)
     expect(clientEventBody.eventId).toBeString()
     const clientEvents = await service.readRecentEvents(10)
+    expect(clientEventBody.eventId).toBe(clientEvents[0].id)
     expect(clientEvents[0].type).toBe('client_unhandled_rejection')
     expect(JSON.stringify(clientEvents[0])).toContain('[REDACTED]')
     expect(JSON.stringify(clientEvents[0])).not.toContain('client-secret')
@@ -1225,6 +1267,10 @@ describe('diagnostics API', () => {
       )
 
       expect(response.status).toBeGreaterThanOrEqual(500)
+      expect(await response.json()).toEqual({
+        error: 'INTERNAL_ERROR',
+        message: 'diagnostic write failed',
+      })
     } finally {
       recordSpy.mockRestore()
     }

@@ -83,6 +83,40 @@ function fixture(fetch: DownloadFetch = async url => url === androidManifestUrl 
 }
 
 describe('Android release selection', () => {
+  test('startup and repeated manual checks share the public manifest without sharing the relay', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<Response>()
+    const calls: string[] = []
+    const phone = fixture(async url => {
+      calls.push(url)
+      if (url === relayUrl) return Response.json(apk)
+      started.resolve()
+      return release.promise
+    })
+    const startup = phone.makeUpdater()
+    const automatic = startup.focus(undefined, true)
+    await started.promise
+    const page = phone.updater.focus(relay)
+    const repeated = phone.updater.checkOnce()
+    await Bun.sleep(0)
+    expect(calls).toEqual([androidManifestUrl])
+    startup.blur()
+    release.reject(new Error('offline'))
+    await Promise.all([automatic, page, repeated])
+    expect(calls).toEqual([androidManifestUrl, relayUrl])
+    expect(phone.state()).toMatchObject({ phase: 'available', apk, source: 'relay' })
+    expect(phone.launches).toEqual([])
+  })
+
+  test('automatic discovery saves a notice without touching a cached APK', async () => {
+    const phone = fixture()
+    phone.seed(name(apk), bytes)
+    await phone.updater.focus(undefined, true)
+    expect(await phone.updater.notice()).toEqual(apk)
+    expect(phone.verified).toEqual([])
+    expect(phone.launches).toEqual([])
+  })
+
   test('a discovered version survives offline restart without an APK and does not retain credentials or unknown metadata', async () => {
     let offline = false
     const f = fixture(async () => {
@@ -144,6 +178,23 @@ describe('Android release selection', () => {
       { size: 0 }, { size: 2 ** 40 }, { version: 'latest' }, { downloadUrl: 'http://other.invalid' },
       { asset: '../test.apk' }, { tag: 'v0.9.6' }, { downloadUrl: apk.downloadUrl + '?token=x' },
     ]) expect(isAndroidUpdate({ ...apk, ...delta })).toBe(false)
+  })
+
+  test('the standalone development package uses manual updates even when paired', async () => {
+    const calls: string[] = []
+    const f = fixture(async url => {
+      calls.push(url)
+      return Response.json(apk)
+    })
+    f.installed.packageName += '.standalone'
+    f.cache.saveNotice?.(apk)
+    expect(await f.updater.notice()).toBeUndefined()
+    await f.updater.focus(relay)
+    await f.updater.download()
+    await f.updater.install()
+    expect(f.state()).toEqual({ phase: 'manual', bytes: 0 })
+    expect(calls).toEqual([])
+    expect(f.launches).toEqual([])
   })
 
   test('refuses old identity and wrong signers, skips installed or newer builds', async () => {
@@ -245,6 +296,40 @@ describe('Android APK delivery', () => {
       expect(calls).toEqual([androidManifestUrl, apk.downloadUrl, relayUrl])
       expect(f.writes).toEqual([])
     }
+  })
+
+  test('a relay APK conflict waits for manual recheck before downloading the replacement', async () => {
+    const calls: string[] = []
+    let latest = apk
+    const phone = fixture(async url => {
+      calls.push(url)
+      if (url === androidManifestUrl) throw new Error('offline')
+      if (url === relayUrl) return Response.json(latest)
+      if (url === relayUrl + '/apk?tag=' + apk.tag + '&sha256=' + apk.sha256) {
+        latest = newer
+        return Response.json({ error: 'ANDROID_UPDATE_CHANGED' }, { status: 409 })
+      }
+      return new Response(bytes.slice(0, newer.size))
+    })
+    phone.seed(name(apk), bytes.slice(0, 3))
+    await phone.updater.focus(relay)
+    await phone.updater.download()
+    expect(phone.state()).toMatchObject({ phase: 'failed', issue: 'mismatch' })
+    expect(phone.files.get(name(apk))?.data).toEqual(bytes.slice(0, 3))
+    const before = calls.length
+    await phone.updater.networkChanged()
+    phone.updater.pause()
+    await phone.updater.resume()
+    await phone.updater.download()
+    expect(calls).toHaveLength(before)
+    expect(phone.writes).toEqual([])
+    await phone.updater.checkOnce()
+    expect(phone.state()).toMatchObject({ phase: 'available', apk: newer, bytes: 0 })
+    expect(phone.writes).toEqual([])
+    await phone.updater.download()
+    expect(phone.state()).toMatchObject({ phase: 'ready', apk: newer })
+    expect(phone.writes).toEqual([0])
+    expect(phone.launches).toEqual([])
   })
 
   test('a restart restores the partial file and a full cache is always reverified', async () => {
@@ -387,6 +472,56 @@ describe('Android APK delivery', () => {
 })
 
 describe('update cancellation and replacement', () => {
+  test.each(['network', 'background'])('a %s interruption closes the old writer before resuming at its exact offset', async change => {
+    const written = Promise.withResolvers<void>()
+    let canceled = 0
+    const phone = fixture(async (url, init) => {
+      if (url === androidManifestUrl) return Response.json(apk)
+      if (new Headers(init.headers).get('Range') === 'bytes=3-') return partial(3)
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(bytes.slice(0, 3)) },
+        pull() { setTimeout(() => written.resolve(), 0) },
+        cancel() { canceled++ },
+      }))
+    })
+    await phone.updater.focus()
+    const download = phone.updater.download()
+    await written.promise
+    if (change === 'background') {
+      phone.updater.pause()
+      await phone.updater.networkChanged()
+      expect(phone.open()).toBe(0)
+      expect(phone.writes).toEqual([0])
+      await phone.updater.resume()
+    } else await phone.updater.networkChanged()
+    await download
+    expect(canceled).toBe(1)
+    expect(phone.open()).toBe(0)
+    expect(phone.writes).toEqual([0, 3])
+    expect(phone.state().phase).toBe('ready')
+    expect(phone.launches).toEqual([])
+  })
+
+  test('foreground resumes a weak-network download only for the same APK and never installs', async () => {
+    for (const target of [apk, newer]) {
+      let latest = apk
+      const phone = fixture(async (url, init) => {
+        if (url === androidManifestUrl) return Response.json(latest)
+        if (new Headers(init.headers).has('Range')) return partial(3)
+        return new Response(bytes.slice(0, 3))
+      })
+      await phone.updater.focus()
+      await phone.updater.download()
+      expect(phone.state()).toMatchObject({ phase: 'available', bytes: 3, issue: 'network' })
+      phone.updater.pause()
+      latest = target
+      await phone.updater.resume()
+      expect(phone.state().phase).toBe(target === apk ? 'ready' : 'available')
+      expect(phone.writes).toEqual(target === apk ? [0, 3] : [0])
+      expect(phone.launches).toEqual([])
+    }
+  })
+
   test('cancel releases a blocked reader immediately, retains a safe prefix and resumes once', async () => {
     let canceled = 0
     let attempts = 0
@@ -412,6 +547,9 @@ describe('update cancellation and replacement', () => {
     await pending
     expect(f.open()).toBe(0)
     expect(f.state().phase).toBe('available')
+    f.updater.pause()
+    await f.updater.resume()
+    expect(f.writes).toEqual([0])
     await Promise.all([f.updater.download(), f.updater.download()])
     expect(f.state().phase).toBe('ready')
     expect(f.writes).toEqual([0, 3])

@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * DingTalk Adapter for EchoFlow AgentMates Desktop.
@@ -8,7 +9,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 
 import path from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
-import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -176,16 +177,30 @@ async function sendText(chatId: string, text: string, options: { requireDelivery
   }
 
   const token = await getAccessToken()
-  for (const chunk of splitMessage(text, 3500)) {
-    const { response, data } = await postDingTalk(sessionWebhook, {
+  const chunks = splitMessage(text, 3500)
+  for (const [index, chunk] of chunks.entries()) {
+    const segment = `[DingTalk] sendText failed: segment ${index + 1}/${chunks.length}`
+    const send = () => postDingTalk(sessionWebhook, {
       msgtype: 'markdown',
       markdown: { title: 'EchoFlow AgentMates', text: chunk },
     }, token)
-    if (!response.ok || data?.errcode) {
-      const message = `[DingTalk] sendText failed: ${response.status} ${data?.errcode ?? ''}`
-      if (options.requireDelivery) throw new Error(message)
-      console.warn(message)
+    let result
+    try {
+      result = await send()
+      const { response, data } = result
+      const rejected = response.ok && typeof data?.errcode === 'number' && data.errcode !== 0
+      if (options.requireDelivery && (rejected || response.status === 429 || response.status === 503)) {
+        result = await send()
+      }
+    } catch (error) {
+      throw new Error(`${segment} unconfirmed`, { cause: error })
     }
+    const { response, data } = result
+    if (response.ok && data?.errcode === 0) continue
+    const message = `${segment} HTTP ${response.status} ${data?.errcode ?? 'unconfirmed'}`
+    if (options.requireDelivery) throw new Error(message)
+    console.warn(message)
+    return
   }
 }
 
@@ -193,7 +208,13 @@ function getAiCardBuffer(chatId: string): MessageBuffer {
   let buffer = aiCardBuffers.get(chatId)
   if (!buffer) {
     buffer = new MessageBuffer(
-      async (text, isComplete) => flushToAiCard(chatId, text, isComplete),
+      async (text, isComplete) => {
+        if (isComplete) {
+          streamingCardText.set(chatId, (streamingCardText.get(chatId) ?? '') + text)
+          return
+        }
+        await flushToAiCard(chatId, text, false)
+      },
       1200,
       200,
     )
@@ -421,6 +442,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       await finishAndResetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText, finalize: () => flushToAiCard(chatId, '', true) }, chatId)
       break
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await sendText(chatId, `❌ ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
       aiCardBuffers.get(chatId)?.reset()
@@ -569,7 +594,7 @@ async function handleRobotMessage(data: DingTalkRobotMessage): Promise<void> {
     await sendText(
       chatId,
       success
-        ? '✅ 配对成功！现在可以开始聊天了。\n\n发送消息即可与 Claude 对话。发送 /help 查看可用命令。'
+        ? '✅ 配对成功！现在可以开始聊天了。\n\n发送消息即可与 AgentMates 对话。发送 /help 查看可用命令。'
         : '🔒 未授权。请先在 EchoFlow AgentMates 桌面端完成钉钉扫码绑定，再生成 IM 配对码后发送给我。',
     )
     return
@@ -628,7 +653,7 @@ async function collectAttachments(
     }
     const local = result.value
     const check = checkAttachmentLimit(local.kind, local.size, local.mimeType)
-    if (!check.ok) {
+    if (check.ok === false) {
       await sendText(chatId, check.hint)
       continue
     }
@@ -700,6 +725,7 @@ async function start(): Promise<void> {
 
   if (adapterMigrationLifecycle.isQuiescing) return
   await client.connect()
+  reportChannelState('online')
   console.log(`[DingTalk] Stream connected. Server: ${config.serverUrl}`)
 
 }

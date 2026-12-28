@@ -68,7 +68,7 @@ export function createRemoteConnectorAdapter(definition: ConnectorDefinition, ro
     async remove(value) {
       validateInstallation(value)
       await bridge.removeCredentials()
-      if (definition.custom && recipe.auth.type !== 'oauth') {
+      if (definition.custom && recipe.transport !== 'json' && recipe.auth.type !== 'oauth') {
         const oauth = dependencies.createBridge({ ...recipe, auth: { type: 'oauth' } })
         await oauth.deactivate(true)
       }

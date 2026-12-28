@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AppState, Image, Pressable, TextInput, View } from 'react-native'
+import { AppState, Image, Pressable, View } from 'react-native'
 import { useFocusEffect } from 'expo-router'
 import {
-  BrowserViewer, browserKey, browserPicture, initialBrowserView, type BrowserFrame, type BrowserTab,
+  BrowserViewer, browserKey, browserPicture, initialBrowserView, type BrowserFrame, type BrowserHold, type BrowserTab,
 } from '../../core/browserUse'
 import type { ApiClient } from '../../core/client'
-import { Button, Callout, Card, Sheet, Spinner, TextButton, useColors } from '../kit'
+import { Button, Callout, Card, Input, Sheet, Spinner, TextButton, useColors } from '../kit'
 import { Text } from '../Text'
 
 const stateNames = { active: '实况', paused: '人工接管中', closed: '已结束' }
@@ -39,9 +39,10 @@ function viewportPoint(x: number, y: number, layout: { width: number; height: nu
   if (u >= 0 && u < 1 && v >= 0 && v < 1) return { x: u, y: v }
 }
 
-function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, onStop }: {
+function BrowserScreen({ client, tab, hold, replay, endedLive, onReplay, onRefresh, onStop }: {
   client: ApiClient
   tab: BrowserTab
+  hold: BrowserHold
   replay: boolean
   endedLive: boolean
   onReplay(replay: boolean): void
@@ -61,14 +62,14 @@ function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, on
   // A new key remounts this screen only when changing owner, tab, mode or retry.
   const [target] = useState(tab)
   useEffect(() => {
-    const subscription = new BrowserViewer(client, target, setView)
+    const subscription = new BrowserViewer(client, target, setView, hold)
     viewer.current = subscription
     void subscription.open(replay)
     return () => {
       viewer.current = null
       subscription.dispose()
     }
-  }, [client, target, replay])
+  }, [client, target, replay, hold])
   const { frames, phase } = view
   const last = frames.length - 1
   const live = phase === 'live'
@@ -77,8 +78,10 @@ function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, on
   const picture = browserPicture(frames, position)
   const paused = current?.state === 'paused'
   const manual = live && paused && view.canControl && (view.canInput || view.pending === 'input')
-  const ready = !!manual && view.canInput && !view.pending && tab.revision <= current.revision &&
-    !!current.image && loaded?.image === current.image
+  const showRejoin = paused && view.canControl && (view.canRejoin || view.pending === 'rejoin')
+  const pictureReady = !view.pending && !!current?.image && loaded?.image === current.image &&
+    tab.revision <= current.revision
+  const ready = !!manual && view.canInput && pictureReady
   const url = navigationUrl(draft)
   useEffect(() => {
     queueMicrotask(() => setDraft(''))
@@ -168,21 +171,28 @@ function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, on
                         onPress={() => void viewer.current?.input(current, { kind: 'key', key })} />
                     ))}
                   </View>
-                  <TextInput value={draft} onChangeText={setDraft} maxLength={8192}
-                    accessibilityLabel="浏览器输入" placeholder="文字或完整网址" placeholderTextColor={colors.ink3}
-                    autoCorrect={false} autoCapitalize="none" autoComplete="off"
-                    style={{ minHeight: 44, paddingHorizontal: 12, borderRadius: 12, color: colors.ink, backgroundColor: colors.fill }} />
+                  <Input value={draft} onChangeText={setDraft} maxLength={8192}
+                    accessibilityLabel="浏览器输入" placeholder="文字或完整网址"
+                    autoCorrect={false} autoCapitalize="none" autoComplete="off" />
                   <View style={{ flexDirection: 'row', justifyContent: 'space-around' }}>
                     <TextButton title="输入文字" disabled={!ready || !draft} onPress={() => enter(false)} />
                     <TextButton title="前往网址" disabled={!ready || !url} onPress={() => enter(true)} />
                   </View>
                 </View>
+              ) : showRejoin ? (
+                <Button
+                  title="重新接管此标签页"
+                  busy={view.pending === 'rejoin'}
+                  disabled={!pictureReady}
+                  onPress={pictureReady ? () => void viewer.current?.control('rejoin', current.revision) : undefined}
+                />
               ) : paused && view.canControl ? (
                 <Callout>等待可操作的画面。也可在电脑上操作，完成后交还给助手。</Callout>
               ) : null}
               {view.canControl ? (
                 <Button
                   title={paused ? '交还给助手' : '接管此标签页'}
+                  variant={showRejoin ? 'secondary' : 'primary'}
                   busy={view.pending === 'takeover' || view.pending === 'resume'}
                   disabled={!!view.pending || tab.revision > current.revision}
                   onPress={() => void viewer.current?.control(paused ? 'resume' : 'takeover', current.revision)}
@@ -194,7 +204,7 @@ function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, on
                   onPress={() => void viewer.current?.control('cancel', current.revision)}
                 />
               ) : null}
-              <Button variant="danger" title="停止整个任务…" onPress={onStop} />
+              {view.canControl ? <Button variant="danger" title="停止整个任务…" onPress={onStop} /> : null}
             </>
           ) : (
             <View style={{ gap: 8 }}>
@@ -223,11 +233,12 @@ function BrowserScreen({ client, tab, replay, endedLive, onReplay, onRefresh, on
   )
 }
 
-export function BrowserSheet({ client, tabs, ready, initialKey, onClose, onStop, onSync }: {
+export function BrowserSheet({ client, tabs, ready, syncEpoch, initialKey, onClose, onStop, onSync }: {
   client?: ApiClient | null
   tabs?: BrowserTab[]
   initialKey?: string
   ready: boolean
+  syncEpoch?: number
   onClose(): void
   onStop(): void
   onSync(): void
@@ -235,9 +246,12 @@ export function BrowserSheet({ client, tabs, ready, initialKey, onClose, onStop,
   const colors = useColors()
   const [focused, setFocused] = useState(false)
   const [active, setActive] = useState(AppState.currentState === 'active')
-  const [selected, setSelected] = useState<{ key: string; client: ApiClient; replay: boolean } | undefined>(() => {
+  // Keep the original operator across screen remounts only while this tab stays selected.
+  const [selected, setSelected] = useState<{
+    key: string; client: ApiClient; replay: boolean; hold: BrowserHold
+  } | undefined>(() => {
     const initial = tabs?.find(tab => browserKey(tab) === initialKey)
-    return initial && client && initialKey ? { key: initialKey, client, replay: initial.state === 'closed' } : undefined
+    return initial && client && initialKey ? { key: initialKey, client, replay: initial.state === 'closed', hold: {} } : undefined
   })
   const [revision, refresh] = useState(0)
   useFocusEffect(useCallback(() => {
@@ -266,8 +280,8 @@ export function BrowserSheet({ client, tabs, ready, initialKey, onClose, onStop,
         <Callout>等待重新连接到当前电脑…</Callout>
       ) : !active || !focused ? null : tab && current ? (
         <BrowserScreen
-          key={JSON.stringify([current.key, replay, revision])}
-          client={client} tab={tab} replay={replay}
+          key={JSON.stringify([current.key, replay, revision, syncEpoch])}
+          client={client} tab={tab} hold={current.hold} replay={replay}
           endedLive={!current.replay && tab.state === 'closed'}
           onReplay={value => setSelected({ ...current, replay: value })}
           onRefresh={() => refresh(n => n + 1)}
@@ -286,7 +300,7 @@ export function BrowserSheet({ client, tabs, ready, initialKey, onClose, onStop,
             <Pressable
               key={browserKey(item)} accessibilityRole="button"
               style={{ minHeight: 54, justifyContent: 'center', gap: 4 }}
-              onPress={() => setSelected({ key: browserKey(item), client, replay: item.state === 'closed' })}
+              onPress={() => setSelected({ key: browserKey(item), client, replay: item.state === 'closed', hold: {} })}
             >
               <Text numberOfLines={1} style={{ color: colors.ink, fontSize: 16, fontWeight: '600' }}>
                 {item.origin || '标签页 ' + (tabs.length - i)}

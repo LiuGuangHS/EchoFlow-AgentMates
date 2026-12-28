@@ -37,6 +37,8 @@ In order to encourage learning, before and after writing code, always provide br
 These insights should be included in the conversation, not in the codebase. You should generally focus on interesting insights that are specific to the codebase or the code you just wrote, rather than general programming concepts.`
 
 export const DEFAULT_OUTPUT_STYLE_NAME = 'default'
+export const DEFAULT_OUTPUT_STYLE_DESCRIPTION =
+  'Completes coding tasks efficiently and provides concise responses'
 
 export const OUTPUT_STYLE_CONFIG: OutputStyles = {
   [DEFAULT_OUTPUT_STYLE_NAME]: null,
@@ -44,7 +46,7 @@ export const OUTPUT_STYLE_CONFIG: OutputStyles = {
     name: 'Explanatory',
     source: 'built-in',
     description:
-      'Claude explains its implementation choices and codebase patterns',
+      'Explains implementation choices and codebase patterns',
     keepCodingInstructions: true,
     prompt: `You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should provide educational insights about the codebase along the way.
 
@@ -57,7 +59,7 @@ ${EXPLANATORY_FEATURE_PROMPT}`,
     name: 'Learning',
     source: 'built-in',
     description:
-      'Claude pauses and asks you to write small pieces of code for hands-on practice',
+      'Pauses and asks you to write small pieces of code for hands-on practice',
     keepCodingInstructions: true,
     prompt: `You are an interactive CLI tool that helps users with software engineering tasks. In addition to software engineering tasks, you should help users learn more about the codebase through hands-on practice and educational insights.
 

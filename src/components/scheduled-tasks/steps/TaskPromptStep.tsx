@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../../utils/productIdentity.generated.js'
 import React, { type ReactNode, useState } from 'react'
 import { Box, Text } from '../../../ink.js'
 import { useKeybinding } from '../../../hooks/useKeybinding.js'
@@ -30,7 +31,7 @@ export function TaskPromptStep(): ReactNode {
       <Box flexDirection="column">
         <Box marginBottom={1}>
           <Text dimColor>
-            Enter the prompt that will be sent to Claude when this task runs.
+            Enter the prompt that will be sent to {PRODUCT_NAME} when this task runs.
           </Text>
         </Box>
         <TextInput

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
 import { Pressable, TextInput, View } from 'react-native'
 import { Text } from '../Text'
+import { radius, type } from '../palette'
 import { DetentSheet } from '../DetentSheet'
 import type { Detent } from '../detents'
-import { Button, Callout, Dot, Icon, Mono, Spinner, useColors, type IconName } from '../kit'
+import { Button, Callout, Dot, Group, Icon, IconButton, Mono, SearchField, Spinner, TextButton, useColors } from '../kit'
+import { MaterialActions, type MaterialProps } from './MaterialActions'
 import { Glyph } from './glyphs'
 import { ConnectorIcon } from '../ConnectorIcon'
 import type { ApiClient } from '../../core/client'
@@ -37,13 +39,6 @@ import {
 } from './bringModel'
 import type { ComputerUse } from '../../core/useComputerUse'
 import { RunToggles } from './RunToggles'
-
-export type MaterialKind = 'photos' | 'camera' | 'file'
-const materials: { kind: MaterialKind; title: string; icon: IconName }[] = [
-  { kind: 'photos', title: '相册', icon: 'image' },
-  { kind: 'camera', title: '拍照', icon: 'camera' },
-  { kind: 'file', title: '文件', icon: 'file' },
-]
 
 function EntryIcon({ group, color }: { group: BringGroup; color: string }) {
   if (group === 'skill') return <Icon name="sparkle" size={16} color={color} />
@@ -80,7 +75,7 @@ function SectionTitle({ title, count }: { title: string; count?: number }) {
   return (
     <Text
       accessibilityRole="header"
-      style={{ paddingTop: 12, paddingBottom: 6, paddingHorizontal: 4, fontSize: 13, lineHeight: 18, fontWeight: '600', color: colors.ink2 }}
+      style={{ paddingTop: 12, paddingBottom: 6, paddingHorizontal: 4, ...type.section, color: colors.ink2 }}
     >
       {title}
       {count !== undefined ? <Mono style={{ fontWeight: '400', color: colors.ink3 }}> · {count}</Mono> : null}
@@ -90,7 +85,7 @@ function SectionTitle({ title, count }: { title: string; count?: number }) {
 
 function Card({ children }: { children: React.ReactNode }) {
   const colors = useColors()
-  return <View style={{ backgroundColor: colors.card, borderRadius: 14 }}>{children}</View>
+  return <View style={{ backgroundColor: colors.card, borderRadius: radius.compactGroup }}>{children}</View>
 }
 
 function Divider({ inset }: { inset: number }) {
@@ -149,13 +144,13 @@ function ResultRow({ hit, selected, onPress, onNotice }: {
           text={item.token}
           ranges={hit.titleRanges}
           mono={mono}
-          style={{ fontSize: 14, lineHeight: 20, fontWeight: '500', color: colors.ink }}
+          style={{ ...type.sub, fontWeight: '500', color: colors.ink }}
         />
         {item.description ? (
           <Highlighted
             text={item.description}
             ranges={hit.descriptionRanges}
-            style={{ fontSize: 13, lineHeight: 18, color: item.tone === 'attn' ? colors.attnInk : colors.ink3 }}
+            style={{ ...type.meta, color: item.tone === 'attn' ? colors.attnInk : colors.ink3 }}
           />
         ) : null}
       </View>
@@ -192,16 +187,15 @@ function ResultList({ hits, selected, onToggle, onNotice }: {
   onToggle(item: BringItem): void
   onNotice(text: string): void
 }) {
-  const colors = useColors()
   return (
-    <View style={{ backgroundColor: colors.card, borderRadius: 14, overflow: 'hidden' }}>
+    <Group style={{ borderRadius: radius.compactGroup }}>
       {hits.map((hit, index) => (
         <View key={hit.item.key}>
           {index > 0 ? <Divider inset={14} /> : null}
           <ResultRow hit={hit} selected={isBringSelected(selected, hit.item)} onPress={() => onToggle(hit.item)} onNotice={onNotice} />
         </View>
       ))}
-    </View>
+    </Group>
   )
 }
 
@@ -323,61 +317,28 @@ function SearchBar({ value, onChange, focused, onFocus, onBlur, onCancel, inputR
   onCancel(): void
   inputRef: React.RefObject<ComponentRef<typeof TextInput> | null>
 }) {
-  const colors = useColors()
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-      <View
-        style={{
-          flex: 1,
-          minWidth: 0,
-          height: 44,
-          borderRadius: 12,
-          backgroundColor: focused ? colors.card : colors.fill,
-          borderWidth: 1.5,
-          borderColor: focused ? colors.run : 'transparent',
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 8,
-          paddingLeft: 12,
-        }}
-      >
-        <Icon name="search" size={18} color={colors.ink3} strokeWidth={2} />
-        <TextInput
-          ref={inputRef}
-          accessibilityLabel="搜索技能、命令、连接器、Agent"
-          value={value}
-          onChangeText={onChange}
-          onFocus={onFocus}
-          onBlur={onBlur}
-          placeholder="搜技能、命令、连接器、Agent"
-          placeholderTextColor={colors.ink3}
-          autoCapitalize="none"
-          autoCorrect={false}
-          returnKeyType="search"
-          style={{ flex: 1, minWidth: 0, fontSize: 16, color: colors.ink, paddingVertical: 8 }}
-        />
-        {value ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="清除搜索"
-            onPress={() => onChange('')}
-            style={{ width: 44, height: 44, marginRight: -4, alignItems: 'center', justifyContent: 'center' }}
-          >
-            <View style={{ width: 18, height: 18, borderRadius: 9, backgroundColor: colors.chevron, alignItems: 'center', justifyContent: 'center' }}>
-              <Icon name="x" size={10} color="#FFFFFF" strokeWidth={3.5} />
-            </View>
-          </Pressable>
-        ) : null}
-      </View>
+      <SearchField
+        variant="outlined"
+        focused={focused}
+        inputRef={inputRef}
+        accessibilityLabel="搜索技能、命令、连接器、Agent"
+        value={value}
+        onChangeText={onChange}
+        onFocus={onFocus}
+        onBlur={onBlur}
+        placeholder="搜技能、命令、连接器、Agent"
+        style={{ flex: 1, minWidth: 0 }}
+      />
       {focused || value ? (
-        <Pressable
-          accessibilityRole="button"
+        <TextButton
+          title="取消"
           accessibilityLabel="取消搜索"
           onPress={onCancel}
-          style={{ height: 44, paddingLeft: 10, paddingRight: 4, justifyContent: 'center' }}
-        >
-          <Text style={{ fontSize: 16, color: colors.ink2 }}>取消</Text>
-        </Pressable>
+          hitSlop={0}
+          style={{ paddingLeft: 10, paddingRight: 4 }}
+        />
       ) : null}
     </View>
   )
@@ -409,9 +370,8 @@ export function BringSheet({
   computer,
   onComputerSelected,
   actions,
-  images = true,
-}: {
-  images?: boolean
+  images,
+}: MaterialProps & {
   actions?: React.ReactNode
   visible: boolean
   onClose(): void
@@ -424,8 +384,6 @@ export function BringSheet({
   error: string
   references: ComposerReference[]
   draft: string
-  picking: MaterialKind | null
-  onPick(kind: MaterialKind): void
   /** 选好了：新的草稿文字和技能引用。 */
   onApply(next: { draft: string; references: ComposerReference[] }): void
   /** 「运行方式」一组：Agent 团队（只对下一条消息生效）和操作电脑。 */
@@ -528,14 +486,7 @@ export function BringSheet({
       title={page !== 'root' ? bringEntryTitle[page] : undefined}
       left={
         page !== 'root' ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="返回"
-            onPress={back}
-            style={{ width: 44, height: 44, marginLeft: -12, alignItems: 'center', justifyContent: 'center' }}
-          >
-            <Icon name="chevron-left" size={22} color={colors.ink} strokeWidth={2.2} />
-          </Pressable>
+          <IconButton icon="chevron-left" label="返回" onPress={back} strokeWidth={2.2} hitSlop={0} style={{ marginLeft: -12 }} />
         ) : undefined
       }
       header={
@@ -600,38 +551,12 @@ export function BringSheet({
           <ResultList hits={listHits} selected={selected} onToggle={toggle} onNotice={setNotice} />
         ) : (
           <Text style={{ paddingVertical: 24, textAlign: 'center', fontSize: 14, color: colors.ink3 }}>
-            {page === 'agent' ? '这台电脑上还没有可用的 Agent' : page === 'workflow' ? '这台电脑上还没有工作流' : '这一类现在没有可用的内容'}
+            {page === 'agent' ? '还没有可用的 Agent' : page === 'workflow' ? '还没有工作流' : '这一类现在没有可用的内容'}
           </Text>
         )
       ) : (
         <View>
-          <View style={{ flexDirection: 'row', gap: 8, paddingTop: 2 }}>
-            {materials.filter(material => images || material.kind === 'file').map((material) => (
-              <Pressable
-                key={material.kind}
-                accessibilityRole="button"
-                accessibilityLabel={`从${material.title}添加`}
-                accessibilityState={{ disabled: !!picking, busy: picking === material.kind }}
-                disabled={!!picking}
-                onPress={() => onPick(material.kind)}
-                style={({ pressed }) => ({
-                  flex: 1,
-                  height: 44,
-                  borderRadius: 12,
-                  backgroundColor: colors.card,
-                  boxShadow: `inset 0 0 0 1px ${colors.hair}`,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 7,
-                  opacity: pressed ? 0.7 : 1,
-                })}
-              >
-                {picking === material.kind ? <Spinner size={18} /> : <Icon name={material.icon} size={18} color={colors.ink2} />}
-                <Text style={{ fontSize: 14, color: colors.ink }}>{material.title}</Text>
-              </Pressable>
-            ))}
-          </View>
+          <MaterialActions images={images} picking={picking} onPick={onPick} />
           {actions}
           {quick.length ? (
             <View>
@@ -710,7 +635,7 @@ export function BringSheet({
             <Text style={{ padding: 8, fontSize: 14, color: colors.err }}>{error}</Text>
           ) : (
             <Text style={{ padding: 16, textAlign: 'center', fontSize: 14, color: colors.ink3 }}>
-              这台电脑上暂时没有可带的技能或命令
+              暂时没有可用的技能或命令
             </Text>
           )}
           {/* 轻量档位不支持团队和操作电脑：和桌面一样整组不显示。 */}

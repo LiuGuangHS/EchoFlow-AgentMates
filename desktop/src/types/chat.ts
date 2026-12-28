@@ -5,13 +5,14 @@ import type { RuntimeSelection } from './runtime'
 import type { TeamMemberActivity, TeamMemberAutoRetry } from './team'
 
 // Source: src/server/ws/events.ts
+export type { StopTarget } from '../../../src/server/ws/events'
 
 // ─── Client → Server ──────────────────────────────────────────────
 
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; guideId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
+  | { type: 'user_message'; content: string; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
   | {
       type: 'permission_response'
       requestId: string
@@ -31,8 +32,9 @@ export type ClientMessage =
   | { type: 'set_permission_mode'; mode: PermissionMode }
   | ({ type: 'set_runtime_config' } & RuntimeSelection)
   | Extract<WireClientMessage, { type: 'set_cli_runtime' }>
+  | Extract<WireClientMessage, { type: 'open_native_agent' | 'get_native_delivery' }>
   | Extract<WireClientMessage, { type: 'open_antigravity' | 'set_antigravity_config' }>
-  | { type: 'stop_generation' }
+  | Extract<WireClientMessage, { type: 'stop_generation' }>
   | { type: 'ask_user_question_activity'; requestId: string }
   | { type: 'stop_background_task'; taskId: string }
   | { type: 'ping' }
@@ -92,12 +94,7 @@ export type UIAttachment = {
 // ─── Server → Client ──────────────────────────────────────────────
 
 export type ServerMessage =
-  | { type: 'connected'; sessionId: string }
-  | {
-      type: 'session_state'
-      turnState: 'running' | 'idle'
-      activeBackgroundTaskIds?: string[]
-    }
+  | Extract<WireServerMessage, { type: 'connected' | 'session_state' | 'stop_accepted' }>
   | {
       type: 'agent_run_event'
       runAgentId: string
@@ -129,13 +126,14 @@ export type ServerMessage =
       computerUseRequestIds?: string[]
       turnActive: boolean
     }
-  | { type: 'user_message_replay'; messageUuid?: string; guideId?: string; content: string; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string } }
+  | { type: 'user_message_replay'; messageUuid?: string; guideId?: string; attachmentRequestId?: string; content: string; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string } }
   | { type: 'message_complete'; usage: TokenUsage; usageScope?: 'turn' | 'unavailable'; timing?: TurnTiming; scheduledTask?: ScheduledTaskTrigger; fastModeStatus?: import('../../../src/shared/runtimeModes').FastModeStatus }
   /** `complete` marks a whole thinking block; without it `text` is a stream fragment. */
   | { type: 'thinking'; text: string; complete?: boolean }
   | {
       type: 'status'
       state: ChatState
+      stopTurnId?: string | null
       verb?: string
       attemptStart?: boolean
       /** Re-sent about once a second while a compaction summary streams; absent on the first `compacting` status. */
@@ -143,6 +141,7 @@ export type ServerMessage =
     }
   | Extract<WireServerMessage, { type: 'runtime_config_applied' }>
   | Extract<WireServerMessage, { type: 'cli_runtime_applied' }>
+  | Extract<WireServerMessage, { type: 'native_agent_session' | 'native_delivery' }>
   | Extract<WireServerMessage, { type: 'antigravity_session' }>
   | Extract<WireServerMessage, { type: 'runtime_turn' }>
   | Extract<WireServerMessage, { type: 'browser_activity' }>

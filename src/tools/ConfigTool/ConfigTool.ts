@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { feature } from 'bun:bundle'
 import { z } from 'zod/v4'
 import {
@@ -66,7 +67,7 @@ export type Output = z.infer<OutputSchema>
 
 export const ConfigTool = buildTool({
   name: CONFIG_TOOL_NAME,
-  searchHint: 'get or set Claude Code settings (theme, model)',
+  searchHint: `get or set ${PRODUCT_NAME} settings (theme, model)`,
   maxResultSizeChars: 100_000,
   async description() {
     return DESCRIPTION

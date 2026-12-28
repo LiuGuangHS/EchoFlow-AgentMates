@@ -16,7 +16,8 @@ test('WeChat retries a voice command reply without its expired context and ignor
   const savedEnv = new Map(Object.keys(env).map(key => [key, process.env[key]]))
   const originalFetch = globalThis.fetch
   const attempts: Array<{ to_user_id: string; context_token?: string; item_list: Array<{ text_item: { text: string } }> }> = []
-  let runtime: typeof import('../../wechat/runtime.js') | undefined
+  type WechatRuntime = typeof import('../../wechat/runtime.js')
+  let runtime: WechatRuntime | undefined
   try {
     Object.assign(process.env, env)
     await writeFile(join(root, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: [user], defaultWorkDir: root } }))
@@ -28,7 +29,8 @@ test('WeChat retries a voice command reply without its expired context and ignor
       return Response.json({ ret: attempts.length === 1 ? -14 : 0 })
     }) as typeof fetch
 
-    runtime = await import(`../../wechat/runtime.ts?fixture=${encodeURIComponent(root)}`)
+    const loaded: WechatRuntime = await import(`../../wechat/runtime.ts?fixture=${encodeURIComponent(root)}`)
+    runtime = loaded
     const message = {
       message_id: 907, from_user_id: user, context_token: 'expired',
       item_list: [{ type: 3, voice_item: { text: '/help' } }],

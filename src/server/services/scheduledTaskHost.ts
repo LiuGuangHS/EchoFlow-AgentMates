@@ -1,9 +1,11 @@
 import { stat } from 'node:fs/promises'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
+import { resolveMobileProject } from './mobileProject.js'
 import { sessionService } from './sessionService.js'
 import { SettingsService } from './settingsService.js'
 import { ProviderService } from './providerService.js'
 import { observeSessionTurns } from './sessionTurnEvents.js'
-import { getCollaborationRuntime, getSessionTurnState, stopScheduledTaskTurn, submitScheduledTaskTurn } from '../ws/handler.js'
+import { getCollaborationRuntime, getSessionTurnState, stopScheduledTaskTurn, submitScheduledTaskTurn, type ScheduledTaskDispatch } from '../ws/handler.js'
 import { resolveSessionRuntime, validateSessionRuntime } from './sessionModelCatalog.js'
 import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskInput, type ScheduledSessionTaskResult } from './scheduledTaskExecution.js'
 import { formatScheduledTaskPrompt } from '../../utils/scheduledTaskMessage.js'
@@ -25,6 +27,9 @@ async function resolveTarget(input: ScheduledSessionTaskInput): Promise<string> 
     if (!await sessionService.getSessionSummary(id)) throw new Error('Scheduled task target session no longer exists')
     const workDir = await sessionService.getSessionWorkDir(id)
     if (!workDir || !(await stat(workDir)).isDirectory()) throw new Error('Scheduled task workspace is unavailable')
+    if (isMobileSidecar() && !await sessionService.matchesMobileSessionProject(
+      await sessionService.getSessionLaunchInfo(id), workDir,
+    )) throw new Error('Scheduled task workspace is unavailable')
     await validateSessionRuntime(await getCollaborationRuntime(id))
     return id
   }
@@ -34,11 +39,13 @@ async function resolveTarget(input: ScheduledSessionTaskInput): Promise<string> 
   if (source && !sourceInfo) throw new Error('Scheduled task source session no longer exists')
   const workDir = task.folderPath || sourceInfo?.workDir
   if (!workDir || !(await stat(workDir)).isDirectory()) throw new Error('Scheduled task workspace is unavailable')
+  if (isMobileSidecar()) await resolveMobileProject(workDir)
   // An omitted provider follows the desktop default; explicit null means Claude
   // official. Keep those distinct, including when multiple providers share a model.
   const providerId = source || task.providerId !== undefined
     ? task.providerId
     : (await new ProviderService().listProviders()).activeId
+  if (isMobileSidecar() && !providerId) throw new Error('请在本机设置中配置模型后再运行任务')
   // A task with no explicit selection follows the same desktop defaults as a
   // normal new chat. In native settings/env mode there is no catalogued OAuth
   // identity to validate or persist. Explicit null still means Claude OAuth.
@@ -93,6 +100,7 @@ export async function executeScheduledSessionTask(
   }
   const target = sessionId
   const notification = registerScheduledTaskNotificationRun(input.runId, target)
+  let dispatch: ScheduledTaskDispatch | undefined
   let consumed = false
   let settled = false
   let dispose = () => {}
@@ -106,23 +114,30 @@ export async function executeScheduledSessionTask(
       resolve({ ...result, sessionId: target, notificationDecision: notification.decision() })
     }
   })
+  const finishResult = (message: Record<string, any>) => {
+    const output = String(message.result ?? message.errors?.join('\n') ?? '')
+    const failed = message.is_error || (message.subtype && message.subtype !== 'success')
+    finish({ status: failed ? 'failed' : 'completed', output, ...(failed ? { error: output || 'Scheduled task failed' } : {}) })
+  }
   const abort = () => {
     if (settled) return
     finish({ status: 'timeout', error: 'Scheduled task execution was interrupted or timed out' })
-    stopScheduledTaskTurn(target, input.occurrenceId)
+    if (!dispatch || dispatch.isCurrent()) stopScheduledTaskTurn(target, input.occurrenceId)
   }
   dispose = observeSessionTurns(event => {
     if (event.sessionId !== target) return
-    if (event.type === 'stopped') { finish({ status: 'failed', error: 'Scheduled task was stopped by the user' }); return }
-    if (event.type !== 'output') return
+    if (event.type === 'stopped' && (!dispatch || dispatch.isCurrent())) {
+      finish({ status: 'failed', error: 'Scheduled task was stopped by the user' })
+      return
+    }
+    // Once bound, only the original CLI's turn callback can attribute a result.
+    if (dispatch || event.type !== 'output') return
     const message = event.message
     if (message.type === 'system' && message.subtype === 'session_message_receipt' && message.message_id === input.occurrenceId && message.status === 'consumed') {
       consumed = true
     }
     if (consumed && message.type === 'result' && !message.parent_tool_use_id && typeof message.is_error === 'boolean') {
-      const output = String(message.result ?? message.errors?.join('\n') ?? '')
-      const failed = message.is_error || (message.subtype && message.subtype !== 'success')
-      finish({ status: failed ? 'failed' : 'completed', output, ...(failed ? { error: output || 'Scheduled task failed' } : {}) })
+      finishResult(message)
     }
   })
   input.signal.addEventListener('abort', abort, { once: true })
@@ -133,15 +148,26 @@ export async function executeScheduledSessionTask(
       scheduledTask: { taskId: input.task.id, runId: input.runId, scheduledFor: input.scheduledFor, taskName: input.task.name || input.task.prompt.slice(0, 80) },
       canSend: () => !input.signal.aborted && !settled,
       beforeSend: input.canSend,
+      onDispatch: turn => { dispatch = turn },
     })
-    if (ack.status === 'consumed' && !consumed) {
+    // Stop fixes the reported outcome immediately. The scheduler must still own
+    // the target lease until the original turn settles or its writer drains.
+    const message = await dispatch?.completed
+    if (message) {
+      finishResult(message)
+    } else if (ack.status === 'consumed' && (dispatch || !consumed)) {
       // A previous process already accepted this occurrence. Never replay an
       // uncertain external action merely because its final result is missing.
       finish({ status: 'failed', error: 'This task was already delivered; inspect the linked session for its result' })
+    } else if (dispatch) {
+      finish({ status: 'failed', error: 'Scheduled task ended without a confirmed result' })
     }
     return await completion
   } catch (error) {
+    const stop = !settled && dispatch?.isCurrent()
     finish({ status: 'failed', error: error instanceof Error ? error.message : String(error) })
+    if (stop) stopScheduledTaskTurn(target, input.occurrenceId)
+    await dispatch?.completed
     return await completion
   } finally {
     dispose()

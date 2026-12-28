@@ -19,7 +19,10 @@ import {
   type TabType,
 } from '../stores/tabStore'
 import { useSessionStore } from '../stores/sessionStore'
-import { hasRepositoryLaunchChoice, useChatStore } from '../stores/chatStore'
+import { hasRepositoryLaunchChoice, isNativeLaunchProjectReady, nativeAgentSelection, useChatStore, usesNativeAgent } from '../stores/chatStore'
+import { useProviderStore } from '@/stores/providerStore'
+import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 import { useSessionCliRuntimeStore } from '@/stores/sessionCliRuntimeStore'
 import { CliRuntimeSelector } from '@/components/controls/CliRuntimeSelector'
 import { mapTodosToTasks, useCLITaskStore } from '../stores/cliTaskStore'
@@ -357,6 +360,14 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const connectToSession = useChatStore((s) => s.connectToSession)
   const stopBackgroundTask = useChatStore((s) => s.stopBackgroundTask)
   const sessionState = useChatStore((s) => activeTabId ? s.sessions[activeTabId] : undefined)
+  const nativeSession = usesNativeAgent(sessionState)
+  const native = sessionState?.nativeAgent
+  const providers = useProviderStore(s => s.providers)
+  const activeProviderId = useProviderStore(s => s.activeId)
+  const activeProviderName = useSettingsStore(s => s.activeProviderName)
+  const currentModelId = useSettingsStore(s => s.currentModel?.id)
+  const selectedModel = useSessionRuntimeStore(s => activeTabId ? s.selections[activeTabId] : undefined)
+  const openNativeAgent = useChatStore(s => s.openNativeAgent)
   const setSessionCliRuntime = useChatStore((s) => s.setSessionCliRuntime)
   const openAntigravity = useChatStore((s) => s.openAntigravity)
   const setAntigravityConfig = useChatStore(s => s.setAntigravityConfig)
@@ -542,7 +553,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   useEffect(() => {
     if (!activeTabId) return
 
-    if (sessionState?.antigravity?.state === 'active') return
+    if (nativeSession || sessionState?.antigravity?.state === 'active') return
     const shouldPollTasks =
       chatState !== 'idle' ||
       (trackedTaskSessionId === activeTabId && hasIncompleteTasks)
@@ -563,6 +574,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     hasIncompleteTasks,
     fetchSessionTasks,
     sessionState?.antigravity?.state,
+    nativeSession,
   ])
 
   const t = useTranslation()
@@ -762,9 +774,17 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   if (!activeTabId) return null
 
   const engine = sessionState?.antigravity
+  const nativeProjectReady = isEmpty && isNativeLaunchProjectReady(sessionState, session)
+  const nativeAvailable = native?.state === 'available' && isDesktopRuntime() && nativeProjectReady &&
+    (!engine || engine.state === 'available') &&
+    (native.repositoryLaunch || !hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))
+  const canOpenNative = native && isDesktopRuntime() && !sessionState?.awaitingReconnectSync &&
+    chatState === 'idle' && (native.resume || native.state === 'resume' ||
+      (nativeProjectReady && nativeAgentSelection(selectedModel, providers, activeProviderId, activeProviderName, currentModelId)))
   const hideEngineLaunch = (engine?.state === 'available' && !isEmpty) ||
-    ((engine?.state === 'available' || engine?.state === 'failed') && !engine.repositoryLaunch &&
-      hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))
+    ((engine?.state === 'available' || engine?.state === 'failed') &&
+      (sessionState?.isSwitchingProject || isPreparingTurn ||
+        (!engine.repositoryLaunch && hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))))
   const runtimeSelector = (
     <CliRuntimeSelector
       key={activeTabId}
@@ -772,6 +792,9 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
       requestedRuntime={cliRuntimeRequested}
       status={cliRuntimeStatus}
       hasInstalledRuntime={hasInstalledCliRuntime}
+      nativeAgent={nativeSession || nativeAvailable ? native : undefined}
+      nativeProviderName={providers.find(provider => provider.id === native?.providerId)?.name}
+      onOpenNativeAgent={canOpenNative ? () => openNativeAgent(activeTabId) : undefined}
       antigravity={hideEngineLaunch ? undefined : engine}
       configuration={sessionState?.runtimeSnapshot?.configuration}
       onConfig={(key, value) => setAntigravityConfig(activeTabId, key, value)}
@@ -951,7 +974,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               dock="side"
               cwd={getSessionTerminalCwd(session) ?? ''}
               reviewUnavailableReason={workspaceIsGitRepo === false ? t('workspace.launcher.reviewNeedsGit') : null}
-              sideChatAvailable={!isEmpty && !isLean}
+              sideChatAvailable={!isEmpty && !isLean && !nativeSession}
               visible={active}
             />
           </aside>
@@ -962,7 +985,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             Mobile has no session header, so its side-chat entry lives here. A
             blank session has nothing for a side chat to fork, so it gets none.
           */}
-          {isMobileLayout && !isEmpty && !isLean && (
+          {isMobileLayout && !isEmpty && !isLean && !nativeSession && (
             <div className="flex justify-end px-4 py-2">
               <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                 pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />
@@ -1005,7 +1028,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   metadata={headerMetadata}
                   actions={<>
                     {activeTabId && <TrajectoryViewSwitch sessionId={activeTabId} />}
-                    {!isLean && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
+                    {!isLean && !nativeSession && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                       pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />}
                   </>}
                 >
@@ -1096,7 +1119,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             />
           ) : null}
 
-          {active && activeTabId && (
+          {active && activeTabId && !nativeSession && (
             <div
               data-testid="session-decision-dock"
               className={`${showTrajectory ? 'hidden' : ''} min-h-0 shrink-0 ${isMobileLayout ? 'px-3' : showRightPanel ? 'px-4' : 'px-6'}`}
@@ -1117,7 +1140,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             a waiting card marks 对话.
           */}
           <div className={showTrajectory ? 'hidden' : 'contents'} data-testid="session-composer-slot">
-            {isEmpty && engine && isSessionTabState(activeTabId, activeTabType) && (
+            {isEmpty && (engine || native || isDesktopRuntime()) && isSessionTabState(activeTabId, activeTabType) && (
               <div className="mb-2 flex justify-center px-4">{runtimeSelector}</div>
             )}
             <ChatInput

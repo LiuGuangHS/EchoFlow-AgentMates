@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import React, { useMemo, useState } from 'react'
 import { Box, Link, Text } from '../ink.js'
 import { useKeybinding } from '../keybindings/useKeybinding.js'
@@ -33,8 +34,8 @@ function PlatformSetupFlow({
     <Box flexDirection="column" gap={1} marginTop={1}>
       <Text bold>Using 3rd-party platforms</Text>
       <Text>
-        Claude Code supports Amazon Bedrock, Microsoft Foundry, and Vertex AI.
-        Set the required environment variables, then restart Claude Code.
+        {PRODUCT_NAME} supports Amazon Bedrock, Microsoft Foundry, and Vertex AI.
+        Set the required environment variables, then restart the CLI.
       </Text>
       <Text>
         If you are part of an enterprise organization, contact your
@@ -143,7 +144,7 @@ export function SlashLoginFlow({
     <Box flexDirection="column" gap={1} marginTop={1}>
       <Text bold>
         {startingMessage ??
-          'Claude Code can be used with your Claude subscription, Anthropic Console billing, or your ChatGPT subscription.'}
+          `${PRODUCT_NAME} can be used with your Claude subscription, Anthropic Console billing, or your ChatGPT subscription.`}
       </Text>
       <Text>Select login method:</Text>
       <Box>

@@ -1,9 +1,14 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
+import { nativeHistory } from './nativeDelivery.js'
 import { prepareRuntimeBinding } from './sessionExecutionBinding.js'
+import { runtimeTurnOutput, RUNTIME_TEXT_CHECKPOINT_CHARS } from './runtimeTurnOutput.js'
+import { createRuntimeHost } from '../runtime/controlPlane.js'
+import { createFakeMinimalDriver } from '../runtime/__fixtures__/fakeDrivers.js'
+import { createEventStamper } from '../runtime/eventStamp.js'
 import type { RuntimeSession } from '../runtime/contract.js'
 import { registerSideChat, closeSideChatsForParent } from './sideChatRegistry.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
@@ -63,6 +68,404 @@ function externalBinding(cwd: string) {
     installationId: 'system-agy', cwd, nativeSessionId: 'external-session',
   } as const
 }
+
+const account = 'a'.repeat(64)
+const model = { provider: 'fixture-provider', model: 'fixture-model' }
+
+async function nativeFixture(workspace = directory) {
+  const { sessionId: id, workDir: cwd } = await service.createSession(workspace)
+  const installation = {
+    engineId: 'echoflow-agent', driverId: 'dsh-native', installationId: `native:${id}`,
+    executablePath: Bun.which('node')!, location: { kind: 'local' }, distribution: 'system', version: null,
+  } as const
+  const input = { sessionId: id, cwd, model }
+  const owner = {
+    nativeSessionId: 'native-thread', accountFingerprint: account, modelId: model.model,
+    snapshot: { runId: 'run', seq: 1, sessionUsage: { inputTokens: 9, outputTokens: 7 } },
+  } as RuntimeSession
+  const file = (await service.getSessionLaunchInfo(id))!.filePath
+  return { id, cwd, file, installation, input, owner }
+}
+
+test.each(['dsh-acp', 'dsh-host'] as const)('cold readers keep the independent %s binding distinct from the built-in agent', async driverId => {
+  const file = await seedLegacySelection()
+  const executionBinding = {
+    schemaVersion: 1, engineId: 'dsh', driverId, installationId: 'independent',
+    cwd: directory, nativeSessionId: 'external-session', extension: { keep: true },
+  } as const
+  const original = await readFile(file, 'utf8') +
+    JSON.stringify({ type: 'session-meta', workDir: directory, executionBinding }) + '\n'
+  await writeFile(file, original)
+  const info = await new SessionService().getSessionLaunchInfo(sessionId)
+  expect(info?.executionBinding).toEqual(executionBinding)
+  expect(info?.cliRuntimeId).toBeUndefined()
+  expect(await readFile(file, 'utf8')).toBe(original)
+})
+
+test('native text turns share a single parent chain and retain the verified route and usage across a cold resume', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const first = (await service.getSessionLaunchInfo(id))!
+  expect(first.executionBinding).toMatchObject({
+    driverId: 'dsh-native', engineId: 'echoflow-agent', installationId: installation.installationId,
+    providerId: model.provider, modelId: model.model, nativeSessionId: owner.nativeSessionId,
+    accountFingerprint: account, installationFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+  })
+  expect(first).toMatchObject({ runtimeProviderId: model.provider, runtimeModelId: model.model })
+  const answer = 'a'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS)
+  const stamp = createEventStamper({ sessionId: id, runId: 'run' })
+  await service.appendRuntimeMessage(id, owner, { text: 'same question', uuid: 'first' })
+  const output = runtimeTurnOutput(service, id, owner, () => {}, () => true, 'first')
+  output.consume(stamp({ kind: 'assistant.delta', text: answer }))
+  output.consume(stamp({ kind: 'assistant.delta', text: ' tail' }))
+  output.consume(stamp({ kind: 'turn.completed', reason: 'end_turn', sessionUsage: owner.snapshot!.sessionUsage, native: null }))
+  expect((await output.finish(false)).saved).toBe(true)
+
+  const cold = new SessionService()
+  const before = await readFile(file, 'utf8')
+  const resume = await prepareRuntimeBinding(cold, installation, { ...input, nativeSessionId: owner.nativeSessionId }, account)
+  const resumed = { ...owner }
+  await resume!(resumed)
+  expect(await readFile(file, 'utf8')).toBe(before)
+  expect((await cold.getInspectionTranscriptSnapshot(id))?.runtimeUsage?.sessionUsage).toEqual(owner.snapshot!.sessionUsage)
+  await expect(cold.appendRuntimeMessage(id, resumed, { text: 'same question', uuid: 'first' })).rejects.toThrow()
+  await cold.appendRuntimeMessage(id, resumed, { text: 'same question', uuid: 'second' })
+  await expect(cold.appendRuntimeMessage(id, resumed, {
+    blocks: [{ type: 'text', text: 'old response', uuid: 'late' }], parentUuid: 'first',
+  })).rejects.toThrow()
+  await cold.appendRuntimeMessage(id, resumed, { blocks: [{ type: 'text', text: 'done', uuid: 'final' }] })
+  const rows = (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(row => row.message)
+  expect(rows.map(row => row.type)).toEqual(['user', 'assistant', 'assistant', 'user', 'assistant'])
+  expect(rows.map(row => row.parentUuid)).toEqual([null, ...rows.slice(0, -1).map(row => row.uuid)])
+  expect(rows.slice(1, 3).map(row => row.message.content[0].text).join('')).toBe(answer + ' tail')
+  const restart = new SessionService()
+  expect((await restart.getSessionMessages(id)).map(row => row.id)).toEqual(rows.map(row => row.uuid))
+  expect((await restart.getSessionLaunchInfo(id))?.runtimeTail).toEqual({ uuid: 'final', inherited: false })
+})
+
+test('only a stopped, reserved input can be excluded from cold recovery, without changing the message chain', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const empty = (await service.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint
+  const messageUuid = crypto.randomUUID()
+  const stopped = { delivery: { messageUuid, state: 'not_sent' as const } }
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'prepared' } })
+  let phase: 'writing' | 'stopped' | undefined = 'writing'
+  const stop = await service.appendNativeInput(id, owner, { text: 'stopped', uuid: messageUuid }, () => phase)
+  const before = await readFile(file, 'utf8')
+  const cold = new SessionService()
+  expect(await cold.getNativeDelivery(id, messageUuid)).toEqual({ messageUuid, state: 'unknown' })
+  expect((await cold.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint.last?.messageUuid).toBe(messageUuid)
+  await expect(service.appendRuntimeMessage(id, owner, stopped, () => false)).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, stopped)).rejects.toThrow()
+  await expect(cold.appendRuntimeMessage(id, owner, stopped, () => true)).rejects.toThrow()
+  await expect(cold.appendNativeInput(id, owner, { text: 'stopped', uuid: messageUuid }, () => 'writing')).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, stopped, () => true)).rejects.toThrow()
+  await expect(stop()).rejects.toThrow()
+  expect(await readFile(file, 'utf8')).toBe(before)
+  phase = 'stopped'
+  await stop()
+  const restart = new SessionService()
+  expect((await restart.getSessionLaunchInfo(id))![nativeHistory]!.checkpoint).toEqual(empty)
+  expect(await restart.getNativeDelivery(id, messageUuid)).toEqual({ messageUuid, state: 'not_sent' })
+  expect((await restart.getSessionMessages(id)).map(row => row.id)).toEqual([messageUuid])
+  await expect(stop()).rejects.toThrow()
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid: 'next', state: 'prepared' } })
+  phase = 'writing'
+  const stopNext = await service.appendNativeInput(id, owner, { text: 'next', uuid: 'next' }, () => phase)
+  phase = undefined // host.send started, even if the first acknowledgement was lost
+  await expect(stopNext()).rejects.toThrow()
+  expect((await restart.getNativeDelivery(id, 'next'))?.state).toBe('unknown')
+  await service.appendRuntimeMessage(id, owner, { delivery: { messageUuid: 'next', state: 'accepted' } })
+  phase = 'stopped'
+  await expect(stop()).rejects.toThrow()
+  await expect(stopNext()).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, {
+    delivery: { messageUuid: 'next', state: 'not_sent' },
+  }, () => true)).rejects.toThrow()
+})
+
+test('a delayed pre-send Stop cannot write across clear and rebind even with the same UUID', async () => {
+  const { id, cwd, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const uuid = crypto.randomUUID()
+  const reserve = { delivery: { messageUuid: uuid, state: 'prepared' as const } }
+  await service.appendRuntimeMessage(id, owner, reserve)
+  let stopped = false
+  const lateStop = await service.appendNativeInput(id, owner, { text: 'before', uuid }, () => stopped ? 'stopped' : 'writing')
+  stopped = true
+  await service.clearSessionTranscript(id, cwd)
+  const reopen = await prepareRuntimeBinding(service, installation, input, account)
+  const replacement = { ...owner, nativeSessionId: 'new-thread' }
+  await reopen!(replacement)
+  await service.appendRuntimeMessage(id, replacement, reserve)
+  await service.appendRuntimeMessage(id, replacement, { text: 'after', uuid })
+  const before = await readFile(file, 'utf8')
+  await expect(lateStop()).rejects.toThrow()
+  expect(await readFile(file, 'utf8')).toBe(before)
+  expect((await service.getNativeDelivery(id, uuid))?.state).toBe('unknown')
+})
+
+test('native receipts reject out-of-order writes and preserve unreadable or future history', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const messageUuid = crypto.randomUUID()
+  const reserve = { messageUuid, state: 'prepared' as const }
+  await service.appendRuntimeMessage(id, owner, { delivery: reserve })
+  await expect(service.appendRuntimeMessage(id, owner, { text: 'wrong', uuid: 'other' })).rejects.toThrow()
+  await service.appendRuntimeMessage(id, owner, { text: 'question', uuid: messageUuid })
+  const before = await readFile(file, 'utf8')
+  for (const delivery of [reserve, { messageUuid, state: 'consumed' as const },
+    { messageUuid: 'other', state: 'accepted' as const }]) {
+    await expect(service.appendRuntimeMessage(id, owner, { delivery })).rejects.toThrow()
+  }
+  expect(await readFile(file, 'utf8')).toBe(before)
+  const record = { type: 'native-delivery', nativeSessionId: owner.nativeSessionId, messageUuid, schemaVersion: 1, state: 'accepted' }
+  for (const suffix of ['{"type":', ...[{ schemaVersion: 2 }, { state: 'consumed' }, { state: 'future' },
+    { nativeSessionId: 'other' }].map(patch => JSON.stringify({ ...record, ...patch }) + '\n')]) {
+    await writeFile(file, before + suffix)
+    const cold = new SessionService()
+    await expect(cold.getNativeDelivery(id, messageUuid)).rejects.toThrow()
+    await expect(cold.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'accepted' } })).rejects.toThrow()
+    expect(await readFile(file, 'utf8')).toBe(before + suffix)
+  }
+  const extended = before + JSON.stringify({ ...record, extension: 'keep' }) + '\n'
+  await writeFile(file, extended)
+  const cold = new SessionService()
+  await cold.appendRuntimeMessage(id, owner, { delivery: { messageUuid, state: 'consumed' } })
+  expect((await readFile(file, 'utf8')).startsWith(extended)).toBe(true)
+  expect(await cold.getNativeDelivery(id, messageUuid)).toEqual({ messageUuid, state: 'consumed' })
+})
+
+test('native startup rejects missing or mismatched installation, provider, account and actual model before binding', async () => {
+  const { id, file, installation, input, owner } = await nativeFixture()
+  const before = await readFile(file, 'utf8')
+  for (const expected of [undefined, '', 'A'.repeat(64), 'bad']) {
+    await expect(prepareRuntimeBinding(service, installation, input, expected)).rejects.toThrow()
+  }
+  for (const invalid of [undefined, { ...model, provider: '' }, { ...model, model: ' ' }]) {
+    await expect(prepareRuntimeBinding(service, installation, { ...input, model: invalid }, account)).rejects.toThrow()
+  }
+  await expect(prepareRuntimeBinding(service, { ...installation, engineId: 'dsh' }, input, account)).rejects.toThrow()
+  await expect(prepareRuntimeBinding(service, { ...installation, executablePath: 'node' }, input, account)).rejects.toThrow()
+  await expect(prepareRuntimeBinding(service, {
+    ...installation, location: { kind: 'wsl', distro: 'fixture' },
+  }, input, account)).rejects.toThrow()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  expect(commit).toBeFunction()
+  for (const patch of [{ nativeSessionId: '' }, { modelId: undefined }, { modelId: 'different' },
+    { accountFingerprint: undefined }, { accountFingerprint: 'b'.repeat(64) }]) {
+    await expect(commit!({ ...owner, ...patch })).rejects.toThrow()
+  }
+  await expect(commit!(owner, () => false)).rejects.toThrow()
+  expect((await service.getSessionLaunchInfo(id))?.executionBinding).toBeUndefined()
+  expect(await readFile(file, 'utf8')).toBe(before)
+})
+
+test('native recovery fences route drift, changed installation, stale writers and late CLI metadata', async () => {
+  const { id, cwd, file, installation, input, owner } = await nativeFixture()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const before = await readFile(file, 'utf8')
+  const cold = new SessionService()
+  const request = { ...input, nativeSessionId: owner.nativeSessionId }
+  const binding = (await cold.getSessionLaunchInfo(id))!.executionBinding!
+  await expect(cold.appendRuntimeMessage(id, { ...owner }, { text: 'unverified', uuid: 'copied' })).rejects.toThrow()
+  for (const other of [{ ...model, provider: 'other' }, { ...model, model: 'other' }]) {
+    await expect(prepareRuntimeBinding(cold, installation, { ...request, model: other }, account)).rejects.toThrow()
+  }
+  for (const patch of [{ installationId: 'other' }, { executablePath: process.execPath }]) {
+    await expect(prepareRuntimeBinding(cold, { ...installation, ...patch }, request, account)).rejects.toThrow()
+  }
+  await expect(prepareRuntimeBinding(cold, installation, request, 'b'.repeat(64))).rejects.toThrow()
+  await expect(prepareRuntimeBinding(cold, installation, input, account)).rejects.toThrow()
+  const resume = await prepareRuntimeBinding(cold, installation, request, account)
+  await expect(resume!({ ...owner, nativeSessionId: 'other' })).rejects.toThrow()
+  for (const patch of [{ nativeSessionId: 'other' }, { accountFingerprint: 'b'.repeat(64) }, { modelId: 'other' }]) {
+    await expect(cold.appendRuntimeMessage(id, { ...owner, ...patch }, { text: 'wrong', uuid: 'wrong' })).rejects.toThrow()
+  }
+  await expect(cold.appendRuntimeMessage(id, owner, { text: 'late', uuid: 'late' }, () => false)).rejects.toThrow()
+  for (const patch of [{ cliRuntimeId: 'installed' as const }, { runtimeProviderId: 'other' }, { runtimeModelId: 'other' },
+    { executionBinding: { ...binding, providerId: 'other' } }, { executionBinding: { ...binding, modelId: 'other' } }]) {
+    await expect(cold.appendSessionMetadata(id, { workDir: cwd, ...patch })).rejects.toThrow()
+  }
+  expect(await cold.deletePlaceholderSessionFiles(id, join(cwd, 'worktree'))).toBe(0)
+  expect(await readFile(file, 'utf8')).toBe(before)
+})
+
+test('native binding cannot claim old history, CLI pins or damaged records, or bypass verification with a metadata patch', async () => {
+  const { file, installation, input, owner } = await nativeFixture()
+  const { sessionId: id, cwd } = input
+  const executionBinding = {
+    schemaVersion: 1, driverId: 'dsh-native', engineId: 'echoflow-agent', installationId: installation.installationId,
+    cwd, providerId: model.provider, modelId: model.model, nativeSessionId: owner.nativeSessionId,
+    accountFingerprint: account, installationFingerprint: 'c'.repeat(64),
+  } as const
+  await expect(service.appendSessionMetadata(id, { workDir: cwd, executionBinding })).rejects.toThrow()
+  const launch = (await service.getSessionLaunchInfo(id))!
+  await expect(service.appendSessionMetadata(id, { workDir: cwd, executionBinding }, launch)).rejects.toThrow()
+  const original = await readFile(file, 'utf8')
+  for (const suffix of [
+    '{"type":"user","message":{"role":"user","content":"legacy"}}\n',
+    '{"type":"user","isMeta":true,"message":{"role":"user","content":"system input"}}\n',
+    '{"type":"session-meta","cliRuntimeId":"installed"}\n', '{"type":"session-meta","cliRuntimeId":"bundled"}\n',
+    '{"type":"user","message":',
+  ]) {
+    await writeFile(file, original + suffix)
+    await expect(prepareRuntimeBinding(new SessionService(), installation, input, account)).rejects.toThrow()
+    expect(await readFile(file, 'utf8')).toBe(original + suffix)
+  }
+  for (const patch of [{ schemaVersion: 2 }, { engineId: 'dsh' }, { modelId: undefined }, { providerId: undefined },
+    { accountFingerprint: undefined }, { installationFingerprint: undefined }]) {
+    const raw = original + JSON.stringify({ type: 'session-meta', executionBinding: { ...executionBinding, ...patch } }) + '\n'
+    await writeFile(file, raw)
+    const cold = new SessionService()
+    await expect(cold.getSessionLaunchInfo(id)).rejects.toThrow(/binding/i)
+    await expect(cold.clearSessionTranscript(id)).rejects.toThrow(/binding/i)
+    expect(await readFile(file, 'utf8')).toBe(raw)
+  }
+})
+
+test('native startup requires persistent product history and never materializes a private session', async () => {
+  await writeFile(join(directory, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
+  resetSettingsCache()
+  const { installation, input, file } = await nativeFixture()
+  await expect(prepareRuntimeBinding(service, installation, input, account)).rejects.toThrow()
+  await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+test('native startup detects directory replacement during open and before the next input', async () => {
+  const workspace = join(directory, 'workspace')
+  const moved = join(directory, 'moved')
+  await mkdir(workspace)
+  const { id, file, installation, input, owner } = await nativeFixture(workspace)
+  const pending = await prepareRuntimeBinding(service, installation, input, account)
+  await rename(workspace, moved)
+  await symlink(moved, workspace, 'junction')
+  await expect(pending!(owner)).rejects.toThrow()
+  await rm(workspace)
+  await rename(moved, workspace)
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const before = await readFile(file, 'utf8')
+  await rename(workspace, moved)
+  await symlink(moved, workspace, 'junction')
+  await expect(service.appendRuntimeMessage(id, owner, { text: 'replaced', uuid: 'late' })).rejects.toThrow()
+  await expect(prepareRuntimeBinding(service, installation, {
+    ...input, nativeSessionId: owner.nativeSessionId,
+  }, account)).rejects.toThrow()
+  expect(await readFile(file, 'utf8')).toBe(before)
+})
+
+test.each(['race', 'delete', 'write failure', 'replacement'] as const)('the host closes a losing native handle before dispatch on %s', async scenario => {
+  const { id, cwd, file, installation, input, owner } = await nativeFixture()
+  const driver = createFakeMinimalDriver()
+  const closed: string[] = []
+  const sent: string[] = []
+  const opened = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  function window(sessions: SessionService, name: string) {
+    const host = createRuntimeHost({
+      prepareSession: (install, request) => prepareRuntimeBinding(sessions, install, request, account),
+    })
+    host.registerDriver({
+      ...driver, engineId: installation.engineId, driverId: installation.driverId,
+      async start(context) {
+        const connection = await driver.start(context)
+        return {
+          ...connection,
+          async openSession(request) {
+            const session = await connection.openSession(request)
+            if (name === 'late') {
+              opened.resolve()
+              await release.promise
+            }
+            return {
+              ...session, ...owner, nativeSessionId: name,
+              send(turn) { sent.push(name); return session.send(turn) },
+              async close() { closed.push(name); await session.close() },
+            }
+          },
+        }
+      },
+    })
+    async function send() {
+      await host.connect({ installation, cwd })
+      const runtime = await host.openSession({ ...input, installationId: installation.installationId })
+      await sessions.appendRuntimeMessage(id, runtime, { text: 'hello', uuid: name })
+      for await (const _event of host.send(id, { text: 'hello', messageUuid: name })) { /* drain */ }
+    }
+    return { host, send }
+  }
+  const late = window(service, 'late')
+  const other = new SessionService()
+  const winner = window(other, 'winner')
+  const append = spyOn(service as any, 'appendJsonlEntry')
+  try {
+    const pending = late.send()
+    await Promise.race([opened.promise, pending])
+    if (scenario === 'race') {
+      await winner.send()
+    } else if (scenario === 'delete') {
+      await other.deleteSession(id)
+    } else if (scenario === 'replacement') {
+      const original = await readFile(file)
+      await rename(file, file + '.original')
+      await writeFile(file, original)
+    } else {
+      append.mockRejectedValueOnce(new Error('fixture disk failure'))
+    }
+    release.resolve()
+    await expect(pending).rejects.toThrow()
+    expect(late.host.hasSession(id)).toBe(false)
+    expect(closed).toEqual(['late'])
+    expect(sent).toEqual(scenario === 'race' ? ['winner'] : [])
+    if (scenario === 'delete') await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
+    else {
+      const saved = (await other.getSessionLaunchInfo(id))!
+      expect(saved.executionBinding?.nativeSessionId).toBe(scenario === 'race' ? 'winner' : undefined)
+      expect(saved.transcriptMessageCount).toBe(scenario === 'race' ? 1 : 0)
+    }
+  } finally {
+    release.resolve()
+    append.mockRestore()
+    await Promise.all([late.host.close(), winner.host.close()])
+  }
+})
+
+test('clearing drops only the native conversation and invalidates both pending opens and late output', async () => {
+  const { id, cwd, file, installation, input, owner } = await nativeFixture()
+  const stale = await prepareRuntimeBinding(service, installation, input, account)
+  await new SessionService().clearSessionTranscript(id, cwd)
+  await expect(stale!(owner)).rejects.toThrow()
+  const commit = await prepareRuntimeBinding(service, installation, input, account)
+  await commit!(owner)
+  const binding = (await service.getSessionLaunchInfo(id))!.executionBinding!
+  const { nativeSessionId, ...remaining } = binding
+  const extension = { keep: 42 }
+  await writeFile(file, await readFile(file, 'utf8') + JSON.stringify({
+    type: 'session-meta', executionBinding: { ...binding, extension }, extra: extension,
+  }) + '\n')
+  await service.appendRuntimeMessage(id, owner, { text: 'first', uuid: 'before-clear' })
+  const resume = await prepareRuntimeBinding(service, installation, { ...input, nativeSessionId: nativeSessionId! }, account)
+  await service.clearSessionTranscript(id, cwd)
+  await expect(resume!(owner)).rejects.toThrow()
+  await expect(service.appendRuntimeMessage(id, owner, { blocks: [{ type: 'text', text: 'late', uuid: 'late' }] })).rejects.toThrow()
+  const cold = new SessionService()
+  const cleared = (await cold.getSessionLaunchInfo(id))!
+  expect(cleared.executionBinding).toEqual({ ...remaining, extension })
+  expect(cleared.runtimeTail).toBeUndefined()
+  expect(JSON.parse((await readFile(file, 'utf8')).trim().split('\n').at(-1)!).extra).toEqual(extension)
+  const reopen = await prepareRuntimeBinding(cold, installation, input, account)
+  const next = { ...owner, nativeSessionId: 'new-thread' }
+  await reopen!(next)
+  await cold.appendRuntimeMessage(id, next, { text: 'new', uuid: 'new' })
+  expect((await cold.getSessionMessages(id)).map(row => row.id)).toEqual(['new'])
+})
 
 test('a bound session retains its engine across restart and drops the native conversation on clear', async () => {
   const created = await service.createSession(directory)

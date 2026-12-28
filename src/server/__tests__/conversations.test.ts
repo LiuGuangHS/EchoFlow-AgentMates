@@ -3166,6 +3166,23 @@ describe('WebSocket Chat Integration', () => {
       const { sessionId } = await createRes.json() as { sessionId: string }
       const sdkAttached = withResolvers<void>()
       const inspectionStarted = withResolvers<void>()
+      // Complete prewarm while the SDK has answered but the inspection still owns
+      // its listener. This is the same ordering as a reconnect before the reply.
+      const contextReply = withResolvers<() => void>()
+      const originalStart = conversationService.startSession.bind(conversationService)
+      const originalPayload = conversationService.handleSdkPayload.bind(conversationService)
+      const startSpy = spyOn(conversationService, 'startSession').mockImplementation(async (...args) => {
+        await originalStart(...args)
+        if (args[0] === sessionId) setImmediate(await contextReply.promise)
+      })
+      const payloadSpy = spyOn(conversationService, 'handleSdkPayload').mockImplementation((...args) => {
+        const message = args[0] === sessionId ? JSON.parse(args[1]) : null
+        if (message?.type === 'control_response' && message.response?.response?.gridRows) {
+          contextReply.resolve(() => originalPayload(...args))
+        } else {
+          originalPayload(...args)
+        }
+      })
       const originalAttach = conversationService.attachSdkConnection.bind(conversationService)
       const originalRequestControl = conversationService.requestControl.bind(conversationService)
       let releaseSdkConnection: (() => void) | undefined
@@ -3232,6 +3249,9 @@ describe('WebSocket Chat Integration', () => {
         expect(elapsedMs).toBeLessThan(2_000)
       } finally {
         inspectionAbort.abort()
+        contextReply.resolve(() => {})
+        startSpy.mockRestore()
+        payloadSpy.mockRestore()
         attachSpy.mockRestore()
         controlSpy.mockRestore()
         ws.close()
@@ -3558,6 +3578,46 @@ describe('WebSocket Chat Integration', () => {
     expect(error?.message).toContain('configuredProviders:')
   })
 
+  it('discards an untouched web prewarm only after the last client leaves', async () => {
+    const { getActiveSessionIds, getSlashCommands } = await import('../ws/handler.js')
+    const { sessionId, workDir } = await sessionService.createSession(process.cwd())
+    const url = `${baseUrl}/api/sessions/${sessionId}`
+    const discard = () => fetch(`${url}/discard-placeholder`, { method: 'POST' })
+    const first = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+    const second = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+    // The fixture omits cwd. Exercise the real CLI's same-directory init too.
+    const originalPayload = conversationService.handleSdkPayload.bind(conversationService)
+    const payload = spyOn(conversationService, 'handleSdkPayload').mockImplementation((id, raw, options) => {
+      if (id === sessionId) {
+        const message = JSON.parse(raw)
+        if (message.type === 'system' && message.subtype === 'init') {
+          return originalPayload(id, JSON.stringify({ ...message, cwd: workDir }), options)
+        }
+      }
+      return originalPayload(id, raw, options)
+    })
+    try {
+      await waitUntil(() => first.readyState === WebSocket.OPEN && second.readyState === WebSocket.OPEN, 'both clients')
+      first.send(JSON.stringify({ type: 'prewarm_session' }))
+      await waitUntil(() => getSlashCommands(sessionId).some(command => command.name === 'help'), 'mock SDK prewarm')
+      first.close()
+      await waitUntil(() => first.readyState === WebSocket.CLOSED, 'first disconnect')
+      expect((await discard()).status).toBe(409)
+      expect(conversationService.hasSession(sessionId)).toBe(true)
+      second.close()
+      await waitUntil(() => !getActiveSessionIds().includes(sessionId), 'last disconnect')
+      expect((await discard()).status).toBe(200)
+      expect(await sessionService.getSessionLaunchInfo(sessionId)).toBeNull()
+      expect(conversationService.hasSession(sessionId)).toBe(false)
+    } finally {
+      payload.mockRestore()
+      first.close()
+      second.close()
+      conversationService.stopSession(sessionId)
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  }, 20_000)
+
   it('should prewarm the CLI before the first user turn and reuse that process', async () => {
     const createRes = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',
@@ -3667,6 +3727,7 @@ describe('WebSocket Chat Integration', () => {
       expect(startCalls).toHaveLength(1)
       expect(startCalls[0]!.sessionId).toBe(sessionId)
       expect(startCalls[0]!.options?.resumeInterruptedTurn).toBe(false)
+      await expect(sessionService.discardPlaceholder(sessionId, () => {})).rejects.toMatchObject({ statusCode: 409 })
       expect(messages.some((msg) => msg.type === 'content_delta')).toBe(true)
       expect(messages.some((msg) => msg.type === 'message_complete')).toBe(true)
       expect(messages.some((msg) => msg.type === 'error')).toBe(false)

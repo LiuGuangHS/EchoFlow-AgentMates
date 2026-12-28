@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { SessionCollaborationService, type CollaborationMessage } from './sessionCollaborationService.js'
 import { handleSessionCollaborationEvent, configureSessionCollaborationHost, getSessionCollaborationService, hasSessionCollaborationPowerActivity } from './sessionCollaborationHost.js'
-import { sessionService } from './sessionService.js'
+import { SessionService, sessionService } from './sessionService.js'
+import type { LocalIndexGateway } from './localIndex/sessionIndex.js'
 import { admitSessionUserTurn, emitSessionTurnEvent } from './sessionTurnEvents.js'
 import { SearchService } from './searchService.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { handleSessionCollaborationApi } from '../api/sessionCollaboration.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import { ensureEchoFlowConfigRoot, getEchoFlowInternalDir, resolveStorageBinding } from '../../utils/echoFlowConfigRoot.js'
 import { completeStorageMigration, executeStorageMigration } from '../../services/storageMigration.js'
@@ -317,11 +319,11 @@ test('user input reopens the inbox only after the shared admission commits to a 
   })
   await service.onStopped('target')
   await service.send('sender', 'target', 'Previously queued message', 'pending')
-  await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId: 'target' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId: 'target' })).toBe(false)
   expect(delivered).toHaveLength(0)
   expect((await service.status()).messages[0]?.error).toBeUndefined()
   ready = true
-  await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId: 'target' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId: 'target' })).toBe(false)
   expect(delivered.map(message => message.id)).toEqual(['pending'])
 })
 
@@ -445,10 +447,13 @@ test('only an explicit successful root result persists completion, and a stop fe
   expect((await service.listCompletionStates())[0]).toEqual({ id: 'main', state: 'running' })
   await output('main', { type: 'result', is_error: false, result: 'Done', uuid: 'root-result' })
   expect((await service.listCompletionStates())[0]).toEqual({ id: 'main', state: 'completed', completedAt: '2026-10-24T01:00:00.000Z' })
-  await handleSessionCollaborationEvent(service, { type: 'stopped', sessionId: 'stopped' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'stopped', sessionId: 'stopped' })).toBe(false)
   await output('stopped', { type: 'result', is_error: false, result: 'Partial', uuid: 'late-result' })
-  await output('failed', { type: 'result', is_error: true, uuid: 'failed-result' })
+  expect(await output('failed', { type: 'result', is_error: true, uuid: 'failed-result' })).toBe(true)
   expect((await service.listCompletionStates()).filter(row => row.completedAt)).toHaveLength(1)
+  expect((await service.listCompletionStates()).find(row => row.id === 'failed')).toEqual({ id: 'failed', state: 'failed' })
+  expect(await handleSessionCollaborationEvent(service, { type: 'deleted', sessionId: 'failed' })).toBe(false)
+  expect((await service.listCompletionStates()).find(row => row.id === 'failed')).toEqual({ id: 'failed', state: 'stopped' })
 })
 
 test('host rejects unavailable source workspace explicitly instead of silently choosing another directory', async () => {
@@ -608,6 +613,103 @@ test('manual admission waits for already emitted Stop events before reserving it
 })
 
 
+test('ListSessions pages within the caller references even beyond the first hundred global matches', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
+  const project = join(directory, 'projects', 'fixture')
+  const history = spyOn(sessionService, 'getSessionHistoryPage')
+  try {
+    await mkdir(project, { recursive: true })
+    const visible = ['review-a', 'review-b']
+    const ids = [...visible, ...Array.from({ length: 101 }, (_, index) => 'review-hidden-' + index)]
+    for (const id of ids) {
+      await writeFile(join(project, id + '.jsonl'), JSON.stringify({ type: 'custom-title', customTitle: id, sessionId: id }) + '\n')
+    }
+    history.mockResolvedValue({ messages: [{ type: 'user', sessionReferences: visible.map(sessionId => ({ sessionId })) }] } as never)
+    const service = await getSessionCollaborationService()
+    const list = async (offset: number) => {
+      const request = new Request('http://127.0.0.1/api/session-collaboration/list', {
+        method: 'POST', body: JSON.stringify({ limit: 1, offset, query: 'review', callerSessionId: 'review-hidden' }),
+      })
+      const response = await handleSessionCollaborationApi(request, 'list', 'root', service)
+      expect(response.status).toBe(200)
+      return await response.json() as { sessions: Array<{ id: string }>; total: number; hasMore: boolean }
+    }
+    const first = await list(0)
+    const second = await list(1)
+    expect(first).toMatchObject({ total: 2, hasMore: true })
+    expect(second).toMatchObject({ total: 2, hasMore: false })
+    expect([...first.sessions, ...second.sessions].map(row => row.id).sort()).toEqual(visible)
+    expect(await list(2)).toMatchObject({ sessions: [], total: 2, hasMore: false })
+    history.mockResolvedValue({ messages: [] } as never)
+    expect(await list(0)).toMatchObject({ sessions: [], total: 0, hasMore: false })
+  } finally {
+    dispose()
+    history.mockRestore()
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})
+
+test('scoped metadata batches only permitted ids, ranks across batches and stops on cancellation or timeout', async () => {
+  const allowedIds = new Set(Array.from({ length: 102 }, (_, index) => 'ref-' + index))
+  const batches: string[][] = []
+  const controller = new AbortController()
+  let cancel = false
+  const service = new SessionService({
+    getMode: () => 'on',
+    getPublicStatus: () => ({ state: 'building' }),
+    getSessionSuggestionMetadata(ids: string[]) {
+      batches.push(ids)
+      if (cancel) controller.abort(new Error('Lookup cancelled'))
+      return [...ids, ids[0], 'unrelated'].map(id => ({
+        id, title: id === 'ref-101' ? 'Review' : 'Review notes', workDir: '/fixture', projectPath: 'fixture', modifiedAt: '2026-01-01',
+      }))
+    },
+  } as unknown as LocalIndexGateway)
+  const page = await service.searchSessionMetadata('review', { allowedIds, limit: allowedIds.size })
+  expect(batches.map(batch => batch.length)).toEqual([100, 2])
+  expect(batches.flat()).toEqual([...allowedIds])
+  expect(page.sessions[0]?.id).toBe('ref-101')
+  expect(page.total).toBe(allowedIds.size)
+  expect(new Set(page.sessions.map(row => row.id))).toEqual(allowedIds)
+  expect(await service.searchSessionMetadata('', { allowedIds, deadlineMs: 0 })).toMatchObject({ truncated: true, sessions: [] })
+  expect(batches).toHaveLength(2)
+  cancel = true
+  await expect(service.searchSessionMetadata('', { allowedIds: new Set(['ref-1']), signal: controller.signal }))
+    .rejects.toThrow('Lookup cancelled')
+})
+
+test('ListSessions does not restore an obsolete collaboration title when newer metadata fails the query', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const stateDirectory = join(getEchoFlowInternalDir(directory), 'session-collaboration')
+  const project = join(directory, 'projects', 'fixture')
+  const history = spyOn(sessionService, 'getSessionHistoryPage').mockResolvedValue({ messages: [] } as never)
+  try {
+    await mkdir(stateDirectory, { recursive: true })
+    await mkdir(project, { recursive: true })
+    await writeFile(join(stateDirectory, 'state.json'), JSON.stringify({ version: 1, revision: 1, members: {
+      root: { sessionId: 'root', rootSessionId: 'root', parentSessionId: null, state: 'idle', stopped: false, title: 'Old title' },
+    }, messages: [] }))
+    await writeFile(join(project, 'root.jsonl'), JSON.stringify({ type: 'custom-title', customTitle: 'New title', sessionId: 'root' }) + '\n')
+    const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
+    try {
+      const service = await getSessionCollaborationService()
+      const scope = { callerSessionId: 'root' }
+      expect(await service.list({ query: 'new' }, scope)).toMatchObject({ sessions: [{ title: 'New title' }], total: 1 })
+      expect(await service.list({ query: 'old' }, scope)).toEqual({ sessions: [], total: 0, hasMore: false })
+    } finally {
+      dispose()
+    }
+  } finally {
+    history.mockRestore()
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})
+
 test('a full metadata page skips transcript search and returns immediately from the bounded index', async () => {
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = directory
@@ -744,6 +846,9 @@ for (const savedMode of ['plan', undefined]) {
       expect(metadata).toHaveBeenCalledWith('child', expect.objectContaining({
         permissionMode: savedMode ?? 'default', runtimeProviderId: 'replacement', runtimeModelId: 'shared-model',
       }))
+      spyOn(repository, 'getRepositoryContext').mockResolvedValue({ state: 'ok' } as never)
+      await service.create('source', { prompt: 'New checkout', requestId: 'isolated', runtime: replacement })
+      expect(create).toHaveBeenLastCalledWith(directory, { worktree: true }, savedMode ?? 'default')
     } finally {
       dispose(); handler.__resetWebSocketHandlerStateForTests(); mock.restore()
       if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR

@@ -1,4 +1,6 @@
-import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, markOutputBudgetSource } from './outputBudget.js'
+import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, isLocalProtocolProxy, markOutputBudgetSource, markOutputRetry, usesDefaultOutputBudget } from './outputBudget.js'
+import { getSettingsForSource } from '../../utils/settings/settings.js'
+import { resolveOpenAIRequestIdentity } from '../openaiAuth/requestIdentity.js'
 
 import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
 
@@ -83,6 +85,7 @@ import { getOrCreateUserID } from "../../utils/config.js";
 
 import {
   CAPPED_DEFAULT_MAX_TOKENS,
+  ESCALATED_MAX_TOKENS,
   getModelMaxOutputTokens,
   getSonnet1mExpTreatmentEnabled,
 } from "../../utils/context.js";
@@ -390,7 +393,12 @@ import { recordPromptSnapshot } from "./promptSnapshot.js";
 
 import { withStreamRetry } from "./streamRetry.js";
 
-import { readProviderEnv, withRequestProviderRoute } from "../../utils/model/providerEnvScope.js";
+import {
+  getProviderRouteForModel,
+  getRequestProviderRoute,
+  readProviderEnv,
+  withRequestProviderRoute,
+} from "../../utils/model/providerEnvScope.js";
 
 import {
   type ApiAttemptBudget,
@@ -665,7 +673,44 @@ export function configureTaskBudgetParams(
   }
 }
 
-export function getAPIMetadata() {
+type APIRequestIdentity = {
+  sessionId: string
+  localProxy: boolean
+  headers: Record<string, string>
+}
+
+export function getAPIRequestIdentity(
+  model: string,
+  conversation?: { agentId?: string },
+): APIRequestIdentity {
+  const root = getSessionId()
+  const route = getRequestProviderRoute() ?? getProviderRouteForModel(model)
+  const baseUrl = route ? route.env.ANTHROPIC_BASE_URL : process.env.ANTHROPIC_BASE_URL
+  if (!baseUrl || (!route && (getAPIProvider() !== 'firstParty' || isFirstPartyAnthropicBaseUrl()))) {
+    return { sessionId: root, headers: {}, localProxy: false }
+  }
+
+  const localProxy = isLocalProtocolProxy(baseUrl)
+  let sessionId: string
+  if (conversation) {
+    const scope = JSON.stringify([
+      'messages',
+      route?.providerId ?? baseUrl,
+      normalizeModelStringForAPI(model),
+      conversation.agentId ?? null,
+    ])
+    sessionId = resolveOpenAIRequestIdentity(root, scope)?.threadId ?? randomUUID()
+  } else {
+    sessionId = randomUUID()
+  }
+  return {
+    sessionId,
+    localProxy,
+    headers: localProxy ? {} : { 'X-Claude-Code-Session-Id': sessionId },
+  }
+}
+
+export function getAPIMetadata(identity?: APIRequestIdentity) {
   // https://docs.google.com/document/d/1dURO9ycXXQCBS0V4Vhl4poDBRgkelFc5t2BNPoEgH5Q/edit?tab=t.0#heading=h.5g7nec5b09w5
   let extra: JsonObject = {};
   const extraStr = process.env.CLAUDE_CODE_EXTRA_METADATA;
@@ -682,12 +727,13 @@ export function getAPIMetadata() {
   }
 
   return {
+    ...(identity?.localProxy && { session_id: identity.sessionId }),
     user_id: jsonStringify({
       ...extra,
       device_id: getOrCreateUserID(),
       // Only include OAuth account UUID when actively using OAuth authentication
       account_uuid: getOauthAccountUuid(),
-      session_id: getSessionId(),
+      session_id: identity?.sessionId ?? getSessionId(),
     }),
   };
 }
@@ -704,6 +750,7 @@ export async function verifyApiKey(
   try {
     // WARNING: if you change this to use a non-Haiku model, this request will fail in 1P unless it uses getCLISyspromptPrefix.
     const model = getSmallFastModel();
+    const identity = getAPIRequestIdentity(model)
     const betas = getModelBetas(model);
     return await returnValue(
       withRetry(
@@ -723,9 +770,9 @@ export async function verifyApiKey(
             messages,
             temperature: 1,
             ...(betas.length > 0 && { betas }),
-            metadata: getAPIMetadata(),
+            metadata: getAPIMetadata(identity),
             ...getExtraBodyParams(),
-          });
+          }, { headers: identity.headers });
           return true;
         },
         { maxRetries: 2, model, thinkingConfig: { type: "disabled" } }, // Use fewer retries for API key verification
@@ -875,6 +922,10 @@ export type Options = {
   apiAttemptBudget?: ApiAttemptBudget;
 };
 
+function isMainConversation(source: QuerySource): boolean {
+  return source.startsWith('repl_main_thread') || source === 'sdk'
+}
+
 export async function queryModelWithoutStreaming({
   messages,
   systemPrompt,
@@ -890,26 +941,11 @@ export async function queryModelWithoutStreaming({
   signal: AbortSignal;
   options: Options;
 }): Promise<AssistantMessage> {
-  using ownedOpenAITurnState = options.openAITurnState ? undefined : new OpenAICodexTurnState(signal);
-  options = { ...options, openAITurnState: options.openAITurnState ?? ownedOpenAITurnState };
   // Store the assistant message but continue consuming the generator to ensure
   // logAPISuccessAndDuration gets called (which happens after all yields)
   let assistantMessage: AssistantMessage | undefined;
-  for await (const message of withStreamingVCR(messages, async function* () {
-    yield* withStreamRetry(
-      () =>
-        withRequestProviderRoute(options.model, queryModel(
-          messages,
-          systemPrompt,
-          thinkingConfig,
-          tools,
-          signal,
-          options,
-        )),
-      options.model,
-      messages,
-      { signal, apiAttemptBudget: options.apiAttemptBudget },
-    );
+  for await (const message of queryModelWithStreaming({
+    messages, systemPrompt, thinkingConfig, tools, signal, options,
   })) {
     if (message.type === "assistant") {
       assistantMessage = message;
@@ -946,6 +982,12 @@ export async function* queryModelWithStreaming({
 > {
   using ownedOpenAITurnState = options.openAITurnState ? undefined : new OpenAICodexTurnState(signal);
   options = { ...options, openAITurnState: options.openAITurnState ?? ownedOpenAITurnState };
+  const isMainQuery = isMainConversation(options.querySource)
+  const agentId = options.agentId ?? getAgentContext()?.agentId
+  const identity = getAPIRequestIdentity(
+    options.model,
+    isMainQuery || agentId ? { agentId } : undefined,
+  )
   return yield* withStreamingVCR(messages, async function* () {
     yield* withStreamRetry(
       () =>
@@ -956,6 +998,7 @@ export async function* queryModelWithStreaming({
           tools,
           signal,
           options,
+          identity,
         )),
       options.model,
       messages,
@@ -984,6 +1027,7 @@ export async function* executeNonStreamingRequest(
     model: string;
     fetchOverride?: Options["fetchOverride"];
     source: string;
+    sessionHeaders?: Record<string, string>
     openAITurnState?: OpenAICodexTurnState;
     agentId?: AgentId;
   },
@@ -999,7 +1043,7 @@ export async function* executeNonStreamingRequest(
   },
   paramsFromContext: (context: RetryContext) => BetaMessageStreamParams,
   onAttempt: (attempt: number, start: number, maxOutputTokens: number) => void,
-  captureRequest: (params: BetaMessageStreamParams) => void,
+  captureRequest: (params: BetaMessageStreamParams, tokens: number) => void,
   /**
    * Request ID of the failed streaming attempt this fallback is recovering
    * from. Emitted in tengu_nonstreaming_fallback_error for funnel correlation.
@@ -1020,13 +1064,12 @@ export async function* executeNonStreamingRequest(
     async (anthropic, attempt, context) => {
       const start = Date.now();
       const retryParams = paramsFromContext(context);
-      captureRequest(retryParams);
-      onAttempt(attempt, start, retryParams.max_tokens);
-
       const adjustedParams = adjustParamsForNonStreaming(
         retryParams,
         MAX_NON_STREAMING_TOKENS,
       );
+      captureRequest(retryParams, adjustedParams.max_tokens)
+      onAttempt(attempt, start, adjustedParams.max_tokens)
 
       try {
         // biome-ignore lint/plugin: non-streaming API call
@@ -1038,7 +1081,7 @@ export async function* executeNonStreamingRequest(
           {
             signal: retryOptions.signal,
             timeout: fallbackTimeoutMs,
-            headers: getOutputBudgetHeaders(retryParams),
+            headers: { ...getOutputBudgetHeaders(retryParams), ...clientOptions.sessionHeaders },
           },
         );
       } catch (err) {
@@ -1179,6 +1222,7 @@ async function* queryModel(
   tools: Tools,
   signal: AbortSignal,
   options: Options,
+  identity: APIRequestIdentity,
 ): AsyncGenerator<
   StreamEvent | AssistantMessage | SystemAPIErrorMessage | SystemStreamingFallbackMessage,
   void
@@ -1269,7 +1313,7 @@ async function* queryModel(
       : options.model;
 
   queryCheckpoint("query_tool_schema_build_start");
-  const isMainQuery = options.querySource.startsWith("repl_main_thread") || options.querySource === "sdk";
+  const isMainQuery = isMainConversation(options.querySource)
   const isAgenticQuery =
     isMainQuery ||
     options.querySource.startsWith("agent:") ||
@@ -1772,6 +1816,8 @@ async function* queryModel(
   // were dynamically added, so we can log and send it to telemetry.
   let lastRequestBetas: string[] | undefined;
 
+  const retryMode = getSettingsForSource('userSettings')?.outputLimitRetry ?? 'auto'
+  const capEnabled = isMaxTokensCapEnabled(retryMode)
   const paramsFromContext = (retryContext: RetryContext) => {
     const betasParams = [...betas];
 
@@ -1797,7 +1843,7 @@ async function* queryModel(
     const maxOutputTokens =
       retryContext?.maxTokensOverride ||
       options.maxOutputTokensOverride ||
-      getMaxOutputTokensForModel(options.model)
+      getMaxOutputTokensForModel(options.model, capEnabled)
     // CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING only selects a manual budget, so it
     // cannot apply to models that reject budget_tokens.
     const usesAdaptiveThinking =
@@ -2005,7 +2051,7 @@ async function* queryModel(
       tools: allTools,
       tool_choice: options.toolChoice,
       ...(betasParams.length > 0 && { betas: betasParams }),
-      metadata: getAPIMetadata(),
+      metadata: getAPIMetadata(identity),
       max_tokens: maxOutputTokens,
       thinking,
       ...(temperature !== undefined && { temperature }),
@@ -2080,10 +2126,61 @@ async function* queryModel(
   let didFallBackToNonStreaming = false;
   let fallbackMessage: AssistantMessage | undefined;
   let maxOutputTokens = 0;
+  let retryBudget: number | false | undefined
   let responseHeaders: globalThis.Headers | undefined = undefined;
   let research: unknown = undefined;
   let isFastModeRequest = isFastMode; // Keep separate state as it may change if falling back
   let isAdvisorInProgress = false;
+
+  function captureRequest(params: BetaMessageStreamParams, tokens: number) {
+    captureAPIRequest(params, options.querySource)
+    maxOutputTokens = tokens
+    const ceiling = Math.min(ESCALATED_MAX_TOKENS, getModelMaxOutputTokens(options.model).upperLimit)
+    retryBudget = !usesDefaultOutputBudget(params) || retryMode === 'off'
+      ? false
+      : capEnabled && tokens === CAPPED_DEFAULT_MAX_TOKENS && ceiling > tokens
+        ? ceiling
+        : retryMode === 'auto' ? undefined : false
+  }
+
+  function onFallbackAttempt(attempt: number, startTime: number) {
+    start = startTime
+    ttftMs = null
+    attemptNumber = attempt
+  }
+
+  function* deliverFallback(result: BetaMessage): Generator<AssistantMessage> {
+    const reason = result.stop_reason
+    const limited = reason === 'max_tokens' || reason === 'model_context_window_exceeded'
+    const content = limited ? result.content.filter(block => block.type !== 'tool_use') : result.content
+    const message: AssistantMessage = {
+      message: {
+        ...result,
+        usage: normalizeUsage(result.usage),
+        content: normalizeContentFromAPI(content, tools, options.agentId),
+      },
+      requestId: 'local:' + randomUUID(),
+      durationMs: Math.max(0, Date.now() - start),
+      type: 'assistant',
+      uuid: randomUUID(),
+      timestamp: new Date().toISOString(),
+      ...(process.env.USER_TYPE === 'ant' && research !== undefined && { research }),
+      ...(advisorModel && { advisorModel }),
+    }
+    fallbackMessage = message
+    if (!limited || content.length) {
+      newMessages.push(message)
+      yield message
+    }
+    if (limited && !signal.aborted) {
+      const truncatedToolUse = content.length !== result.content.length
+      const canResume = reason === 'max_tokens' && !truncatedToolUse &&
+        !content.some(block => block.type === 'server_tool_use')
+      yield markOutputRetry(createOutputLimitErrorMessage({
+        stopReason: reason, maxOutputTokens, truncatedToolUse,
+      }), canResume ? retryBudget : false)
+    }
+  }
 
   const preservePartialText = () => {
     if (!partialMessage || stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") return;
@@ -2132,9 +2229,7 @@ async function* queryModel(
         queryCheckpoint("query_client_creation_end");
 
         const params = paramsFromContext(context);
-        captureAPIRequest(params, options.querySource); // Capture for bug reports
-
-        maxOutputTokens = params.max_tokens;
+        captureRequest(params, params.max_tokens)
 
         // Fire immediately before the fetch is dispatched. .withResponse() below
         // awaits until response headers arrive, so this MUST be before the await
@@ -2163,6 +2258,7 @@ async function* queryModel(
               signal,
               headers: {
                 ...getOutputBudgetHeaders(params),
+                ...identity.headers,
                 ...(clientRequestId ? { [CLIENT_REQUEST_ID_HEADER]: clientRequestId } : {}),
               },
             },
@@ -2416,6 +2512,31 @@ async function* queryModel(
       }, STREAM_MAX_DURATION_MS);
     }
 
+    // Only an SDK read can report a transport EOF. Errors from processing
+    // events or the consumer must keep their own meaning.
+    let sdkEof: Error | undefined;
+    async function* readEvents(events: Stream<BetaRawMessageStreamEvent>) {
+      try {
+        yield* events;
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          !(error instanceof APIError) &&
+          error.message === "Unexpected EOF" &&
+          isRetryableStreamTransportError(error) &&
+          !signal.aborted &&
+          !streamIdleAborted &&
+          !stopReasonIsTerminal &&
+          !streamWatchdogState.snapshot().messageStopReceived
+        ) {
+          sdkEof = error;
+          return;
+        }
+        throw error;
+      }
+    }
+
+    let interruptedStream: StreamEndedEarlyError | undefined;
     startSessionActivity("api_call");
     try {
       // stream in and accumulate state
@@ -2425,7 +2546,7 @@ async function* queryModel(
       let totalStallTime = 0;
       let stallCount = 0;
 
-      for await (const part of stream) {
+      for await (const part of readEvents(stream)) {
         const receivedFirstContentDelta = streamWatchdogState.recordEvent(part);
         resetStreamIdleTimer();
         const now = Date.now();
@@ -2811,26 +2932,23 @@ async function* queryModel(
               logEvent("tengu_max_tokens_reached", {
                 max_tokens: maxOutputTokens,
               });
-              yield createOutputLimitErrorMessage({
+              yield markOutputRetry(createOutputLimitErrorMessage({
                 stopReason,
                 maxOutputTokens,
                 truncatedToolUse: outputLimitCommit?.truncatedToolUse ?? false,
-              });
+              }), retryBudget)
             }
 
             if (isNewStopReason && stopReason === "model_context_window_exceeded") {
               logEvent("tengu_context_window_exceeded", {
                 max_tokens: maxOutputTokens,
                 output_tokens: usage.output_tokens,
-              });
-              // Reuse the max_output_tokens recovery path — from the model's
-              // perspective, both mean "response was cut off, continue from
-              // where you left off."
-              yield createOutputLimitErrorMessage({
+              })
+              yield markOutputRetry(createOutputLimitErrorMessage({
                 stopReason,
                 maxOutputTokens,
                 truncatedToolUse: outputLimitCommit?.truncatedToolUse ?? false,
-              });
+              }), false)
             }
             break;
           }
@@ -2920,6 +3038,16 @@ async function* queryModel(
           yield committedMessage;
         }
         throw new APIUserAbortError();
+      }
+
+      if (sdkEof) {
+        // Use the original transport error for every replay decision.
+        interruptedStream = new StreamEndedEarlyError(
+          partialMessage ? "incomplete" : "no_events",
+          streamEndEvidence(),
+          sdkEof,
+        );
+        throw sdkEof;
       }
 
       // Detect when the stream completed without producing any assistant messages.
@@ -3122,7 +3250,7 @@ async function* queryModel(
         for (const committedMessage of assistantCommitBuffer.flushWithoutToolUse()) {
           yield committedMessage;
         }
-        throw streamingError;
+        throw interruptedStream ?? streamingError;
       }
 
       // Instrumentation: if the watchdog had already fired and the for-await
@@ -3209,6 +3337,7 @@ async function* queryModel(
           streamingError,
           assistantCommitBuffer.flushWithoutToolUse(),
           retryKind,
+          interruptedStream,
         );
       }
 
@@ -3295,7 +3424,13 @@ async function* queryModel(
           : "other") as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       });
       const result = yield* executeNonStreamingRequest(
-        { model: options.model, source: options.querySource, openAITurnState: options.openAITurnState, agentId: options.agentId },
+        {
+          model: options.model,
+          source: options.querySource,
+          openAITurnState: options.openAITurnState,
+          agentId: options.agentId,
+          sessionHeaders: identity.headers,
+        },
         {
           model: options.model,
           fallbackModel: options.fallbackModel,
@@ -3307,42 +3442,11 @@ async function* queryModel(
           apiAttemptBudget: options.apiAttemptBudget,
         },
         paramsFromContext,
-        (attempt, startTime, tokens) => {
-          start = startTime;
-          ttftMs = null;
-          attemptNumber = attempt;
-          maxOutputTokens = tokens;
-        },
-        (params) => captureAPIRequest(params, options.querySource),
+        onFallbackAttempt,
+        captureRequest,
         streamRequestId,
       );
-
-      const m: AssistantMessage = {
-        message: {
-          ...result,
-          usage: normalizeUsage(result.usage),
-          content: normalizeContentFromAPI(
-            result.content,
-            tools,
-            options.agentId,
-          ),
-        },
-        requestId: "local:" + randomUUID(),
-        durationMs: Math.max(0, Date.now() - start),
-        type: "assistant",
-        uuid: randomUUID(),
-        timestamp: new Date().toISOString(),
-        ...(process.env.USER_TYPE === "ant" &&
-          research !== undefined && {
-            research,
-          }),
-        ...(advisorModel && {
-          advisorModel,
-        }),
-      };
-      newMessages.push(m);
-      fallbackMessage = m;
-      yield m;
+      yield* deliverFallback(result)
     } finally {
       clearStreamIdleTimers();
     }
@@ -3409,7 +3513,13 @@ async function* queryModel(
       try {
         // Fall back to non-streaming mode
         const result = yield* executeNonStreamingRequest(
-          { model: options.model, source: options.querySource, openAITurnState: options.openAITurnState, agentId: options.agentId },
+          {
+            model: options.model,
+            source: options.querySource,
+            openAITurnState: options.openAITurnState,
+            agentId: options.agentId,
+            sessionHeaders: identity.headers,
+          },
           {
             model: options.model,
             fallbackModel: options.fallbackModel,
@@ -3418,38 +3528,11 @@ async function* queryModel(
             signal,
           },
           paramsFromContext,
-          (attempt, startTime, tokens) => {
-            start = startTime;
-            ttftMs = null;
-            attemptNumber = attempt;
-            maxOutputTokens = tokens;
-          },
-          (params) => captureAPIRequest(params, options.querySource),
+          onFallbackAttempt,
+          captureRequest,
           failedRequestId,
         );
-
-        const m: AssistantMessage = {
-          message: {
-            ...result,
-            usage: normalizeUsage(result.usage),
-            content: normalizeContentFromAPI(
-              result.content,
-              tools,
-              options.agentId,
-            ),
-          },
-          requestId: "local:" + randomUUID(),
-          durationMs: Math.max(0, Date.now() - start),
-          type: "assistant",
-          uuid: randomUUID(),
-          timestamp: new Date().toISOString(),
-          ...(process.env.USER_TYPE === "ant" &&
-            research !== undefined && { research }),
-          ...(advisorModel && { advisorModel }),
-        };
-        newMessages.push(m);
-        fallbackMessage = m;
-        yield m;
+        yield* deliverFallback(result)
 
         // Continue to success logging below
       } catch (fallbackError) {
@@ -4129,12 +4212,13 @@ export function adjustParamsForNonStreaming<
   };
 }
 
-function isMaxTokensCapEnabled(): boolean {
+function isMaxTokensCapEnabled(mode = getSettingsForSource('userSettings')?.outputLimitRetry ?? 'auto'): boolean {
+  if (mode !== 'auto') return mode === 'on'
   // 3P default: false (not validated on Bedrock/Vertex)
   return getFeatureValue_CACHED_MAY_BE_STALE("tengu_otk_slot_v1", false);
 }
 
-export function getMaxOutputTokensForModel(model: string): number {
+export function getMaxOutputTokensForModel(model: string, capEnabled = isMaxTokensCapEnabled()): number {
   const maxOutputTokens = getModelMaxOutputTokens(model);
   const providerBudget = getConfiguredProviderOutputBudget(undefined, model)
   const globalBudget = Number(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS)
@@ -4151,7 +4235,7 @@ export function getMaxOutputTokensForModel(model: string): number {
   // max_output_tokens_escalate). Math.min keeps models with lower native
   // defaults (e.g. claude-3-opus at 4k) at their native value. Applied
   // before the env-var override so CLAUDE_CODE_MAX_OUTPUT_TOKENS still wins.
-  const defaultTokens = isMaxTokensCapEnabled()
+  const defaultTokens = capEnabled
     ? Math.min(maxOutputTokens.default, CAPPED_DEFAULT_MAX_TOKENS)
     : maxOutputTokens.default;
 

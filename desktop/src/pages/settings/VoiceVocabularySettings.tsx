@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { Menu } from '@base-ui/react/menu'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Ellipsis, History, Pencil, Plus, Trash2 } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import type { VoiceCatalog, VoiceVocabularyEntry, VoiceVocabularySuggestion } from '@/api/voice'
@@ -11,7 +12,6 @@ import { Input } from '@/components/ui/Input'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { SearchField } from '@/components/ui/SearchField'
 import { DATE_LOCALES } from '@/features/tokenUsage/heatmapModel'
-import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '@/i18n'
 import type { TranslationKey } from '@/i18n/locales/en'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -66,6 +66,20 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
   const [actionFailed, setActionFailed] = useState(false)
   const [bulkOpen, setBulkOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const addRef = useRef<HTMLButtonElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const rowTriggers = useRef<(HTMLButtonElement | null)[]>([])
+  const [focusIndex, setFocusIndex] = useState<number | null>(null)
+
+  useLayoutEffect(() => {
+    if (focusIndex === null) return
+    setFocusIndex(null)
+    // A deletion can finish after the user has already moved elsewhere.
+    if (document.activeElement !== document.body) return
+    const triggers = rowTriggers.current
+    const target = triggers[focusIndex] ?? triggers[focusIndex - 1] ?? searchRef.current ?? addRef.current
+    target?.focus()
+  }, [focusIndex])
 
   useEffect(() => {
     // Correction keeps adding suggestions in the background; re-read on entry.
@@ -156,6 +170,7 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
         {t('voice.settings.vocabulary.bulkPaste')}
       </Button>
       <Button
+        ref={addRef}
         variant="primary"
         size="sm"
         icon={<Plus size={13} strokeWidth={1.75} aria-hidden="true" />}
@@ -167,7 +182,7 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
     </>
   )
 
-  const draftRow = (key: string) => draft ? (
+  const draftRow = (key: string, index: number | null = null) => draft ? (
     <VocabularyDraftRow
       key={key}
       draft={draft}
@@ -175,7 +190,11 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
       errorKey={draftError}
       onChange={setDraft}
       onSave={() => { void saveDraft() }}
-      onCancel={() => { setDraft(null); setDraftError(null) }}
+      onCancel={() => {
+        setFocusIndex(index)
+        setDraft(null)
+        setDraftError(null)
+      }}
     />
   ) : null
 
@@ -207,6 +226,7 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
           {terms.length > 0 ? (
             <div className="px-4 py-2.5">
               <SearchField
+                ref={searchRef}
                 size="sm"
                 value={query}
                 onChange={setQuery}
@@ -224,16 +244,20 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
             </div>
             <ul aria-label={t('voice.settings.vocabulary.title')}>
               {draft?.from === null ? draftRow('new') : null}
-              {visible.map(entry => draft?.from === entry.term ? draftRow(entry.term) : (
+              {visible.map((entry, index) => draft?.from === entry.term ? draftRow(entry.term, index) : (
                 <VocabularyRow
                   key={entry.term}
                   entry={entry}
+                  triggerRef={button => { rowTriggers.current[index] = button }}
                   busy={busy === `remove:${entry.term}`}
                   onEdit={() => {
                     setDraft({ from: entry.term, term: entry.term, aliases: entry.aliases.join(', ') })
                     setDraftError(null)
                   }}
-                  onRemove={() => { void act(`remove:${entry.term}`, () => remove(entry.term)) }}
+                  onRemove={async () => {
+                    await act(`remove:${entry.term}`, () => remove(entry.term))
+                    setFocusIndex(index)
+                  }}
                 />
               ))}
             </ul>
@@ -318,77 +342,72 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
   )
 }
 
-function VocabularyRow({ entry, busy, onEdit, onRemove }: {
+function VocabularyRow({ entry, triggerRef, busy, onEdit, onRemove }: {
   entry: VoiceVocabularyEntry
+  triggerRef: (button: HTMLButtonElement | null) => void
   busy: boolean
   onEdit: () => void
   onRemove: () => void
 }) {
+  const t = useTranslation()
+  const label = t('voice.settings.vocabulary.rowActions', { term: entry.term })
+  const editRef = useRef<HTMLElement>(null)
+  const returnToTrigger = useRef(false)
+  const item = 'flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] px-2.5 py-1.5 text-left text-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] forced-colors:data-[highlighted]:underline'
+
   return (
     <li data-testid="voice-vocabulary-row" className={`${GRID} border-t border-[var(--color-border)] py-2.5`}>
       <span className="min-w-0 break-words font-mono text-[13px] text-[var(--color-text-primary)]">{entry.term}</span>
       <span className="min-w-0 break-words text-xs text-[var(--color-text-secondary)]">
         {entry.aliases.length > 0 ? entry.aliases.join('、') : <span className="text-[var(--color-text-tertiary)]">—</span>}
       </span>
-      <VocabularyRowMenu term={entry.term} busy={busy} onEdit={onEdit} onRemove={onRemove} />
+      <Menu.Root
+        modal={false}
+        onOpenChange={(open, { reason }) => {
+          returnToTrigger.current = !open && (reason === 'escape-key' || reason === 'trigger-press')
+        }}
+      >
+        <Menu.Trigger disabled={busy} render={
+          <IconButton
+            ref={triggerRef}
+            icon={<Ellipsis size={15} strokeWidth={1.75} aria-hidden="true" />}
+            label={label}
+            size="xs"
+            tone="muted"
+            loading={busy}
+            className="justify-self-end"
+          />
+        } />
+        <Menu.Portal>
+          <Menu.Positioner positionMethod="fixed" align="end" sideOffset={4} className="z-[var(--z-dropdown)]">
+            <Menu.Popup
+              aria-label={label}
+              finalFocus={() => returnToTrigger.current}
+              className="glass-panel max-h-[var(--available-height)] w-32 overflow-y-auto rounded-[var(--radius-lg)] p-1"
+              onFocus={event => {
+                if (event.target === event.currentTarget) editRef.current?.focus({ preventScroll: true })
+              }}
+            >
+              <Menu.Item
+                ref={editRef}
+                className={`${item} text-[var(--color-text-primary)] data-[highlighted]:bg-[var(--color-surface-hover)]`}
+                onClick={onEdit}
+              >
+                <Pencil size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
+                {t('voice.settings.vocabulary.edit')}
+              </Menu.Item>
+              <Menu.Item
+                className={`${item} text-[var(--color-error)] data-[highlighted]:bg-[var(--color-error-soft)]`}
+                onClick={onRemove}
+              >
+                <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                {t('common.delete')}
+              </Menu.Item>
+            </Menu.Popup>
+          </Menu.Positioner>
+        </Menu.Portal>
+      </Menu.Root>
     </li>
-  )
-}
-
-function VocabularyRowMenu({ term, busy, onEdit, onRemove }: {
-  term: string
-  busy: boolean
-  onEdit: () => void
-  onRemove: () => void
-}) {
-  const t = useTranslation()
-  const [open, setOpen] = useState(false)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  useDismissable({ open, refs: [menuRef], triggerRef, onDismiss: () => setOpen(false) })
-
-  const item = 'flex w-full items-center gap-2 rounded-[var(--radius-md)] px-2.5 py-1.5 text-left text-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]'
-  return (
-    <div className="relative flex justify-end">
-      <IconButton
-        ref={triggerRef}
-        icon={<Ellipsis size={15} strokeWidth={1.75} aria-hidden="true" />}
-        label={t('voice.settings.vocabulary.rowActions', { term })}
-        size="xs"
-        tone="muted"
-        loading={busy}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen(current => !current)}
-      />
-      {open ? (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label={t('voice.settings.vocabulary.rowActions', { term })}
-          className="glass-panel absolute right-0 top-full z-[var(--z-dropdown)] mt-1 w-32 rounded-[var(--radius-lg)] p-1"
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className={`${item} text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]`}
-            onClick={() => { setOpen(false); onEdit() }}
-          >
-            <Pencil size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
-            {t('voice.settings.vocabulary.edit')}
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={`${item} text-[var(--color-error)] hover:bg-[var(--color-error-soft)]`}
-            onClick={() => { setOpen(false); onRemove() }}
-          >
-            <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
-            {t('common.delete')}
-          </button>
-        </div>
-      ) : null}
-    </div>
   )
 }
 

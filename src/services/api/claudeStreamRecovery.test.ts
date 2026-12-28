@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { afterAll, beforeAll, expect, mock, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -128,7 +128,11 @@ function chatText(content: string) {
   return { id: 'chatcmpl-recovery', model: 'fixture-model', choices: [{ index: 0, delta: { content }, finish_reason: null }] }
 }
 
-async function run(queued: Array<() => Response>, env: Record<string, string | undefined> = {}) {
+async function run(
+  queued: Array<() => Response>,
+  env: Record<string, string | undefined> = {},
+  fetchOverride?: () => Promise<Response>,
+) {
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete process.env[key]
@@ -144,7 +148,7 @@ async function run(queued: Array<() => Response>, env: Record<string, string | u
       messages: [createUserMessage({ content: 'fixture' })],
       systemPrompt: asSystemPrompt([]), thinkingConfig: { type: 'disabled' }, tools: [],
       signal: new AbortController().signal,
-      options: { model: 'fixture-model', querySource: 'insights', agents: [], isNonInteractiveSession: true,
+      options: { model: 'fixture-model', fetchOverride, querySource: 'insights', agents: [], isNonInteractiveSession: true,
         hasAppendSystemPrompt: false, mcpTools: [], enablePromptCaching: false,
         getToolPermissionContext: async () => getEmptyToolPermissionContext() },
     })) {
@@ -319,6 +323,78 @@ test('retries are bounded, then the original error surfaces with the last attemp
   expect(errors).toHaveLength(1)
   expect(contentOf(errors)).toContain('ended without finish_reason')
 }, 15_000)
+
+// Fail the SDK's response body after the SSE bytes were read. Throwing from
+// fetch itself would exercise stream creation instead of consumption.
+function interruptedStream(events: Array<Record<string, unknown>>, error: Error) {
+  return mock(async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(encoder.encode(sse(events))) },
+    pull(controller) { controller.error(error) },
+  }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } }))
+}
+
+test('an Unexpected EOF reset keeps the last attempt once and reports the interrupted stream', async () => {
+  const reset = Object.assign(new TypeError('Unexpected EOF'), { code: 'ECONNRESET' })
+  const fetch = interruptedStream([
+    messageStart, ...textBlock('kept'), ...textBlock('partial', 1).slice(0, 2),
+  ], reset)
+  const { out, replies, errors } = await run([], {}, fetch)
+
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expectRetriedOnce(out)
+  expect(out.find(message => message.subtype === 'api_error')?.cause).toBe(reset)
+  expect(replies.map(message => message.message.content)).toEqual([
+    [{ type: 'text', text: 'kept' }],
+    [{ type: 'text', text: 'partial' }],
+  ])
+  expect(errors).toHaveLength(1)
+  expect(errors[0]?.businessErrorCode).toBe('upstream_stream_interrupted')
+  expect(contentOf(errors)).toContain('Unexpected EOF')
+  expect(contentOf(errors)).toContain('The upstream model provider closed the stream')
+  expect(JSON.parse(errors[0]!.errorDetails!)).toMatchObject({
+    reason: 'incomplete', retries: 1, eventCount: 6, openBlockCount: 1,
+  })
+}, 15_000)
+
+test('an Unexpected EOF reset after server-side tool work is reported without replay', async () => {
+  const fetch = interruptedStream(
+    [messageStart, ...textBlock('visible'), ...toolBlock('srvtoolu_1', 1, 'server_tool_use').slice(0, 2)],
+    Object.assign(new TypeError('Unexpected EOF'), { code: 'ECONNRESET' }),
+  )
+  const { errors, replies } = await run([], { CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '0' }, fetch)
+
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(replies.map(message => message.message.content)).toEqual([[{ type: 'text', text: 'visible' }]])
+  expect(errors).toHaveLength(1)
+  expect(errors[0]?.businessErrorCode).toBe('upstream_stream_interrupted')
+  expect(contentOf(errors)).toContain('Unexpected EOF')
+})
+
+test('an Unexpected EOF while opening a request is not an interrupted reply', async () => {
+  const fetch = mock(async () => {
+    throw Object.assign(new TypeError('Unexpected EOF'), { code: 'ECONNRESET' })
+  })
+  const { errors } = await run([], { CLAUDE_CODE_MAX_RETRIES: '0' }, fetch)
+
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(errors).toHaveLength(1)
+  expect(errors[0]?.businessErrorCode).not.toBe('upstream_stream_interrupted')
+})
+
+test('Unexpected EOF text alone or in an API rejection is not a transport reset', async () => {
+  const fetch = interruptedStream([messageStart], new TypeError('Unexpected EOF'))
+  const plain = await run([], {}, fetch)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  const rejected = await run([
+    anthropicStream([messageStart, errorEvent('invalid_request_error', 'Unexpected EOF')]),
+  ])
+  expect(requests).toHaveLength(1)
+  for (const { errors } of [plain, rejected]) {
+    expect(errors).toHaveLength(1)
+    expect(contentOf(errors)).toContain('Unexpected EOF')
+    expect(errors[0]?.businessErrorCode).not.toBe('upstream_stream_interrupted')
+  }
+})
 
 test('a clean EOF that persists through every retry names the upstream and the retries spent', async () => {
   const cutMidText = anthropicStream([messageStart, ...textBlock('cut-attempt').slice(0, 2)])

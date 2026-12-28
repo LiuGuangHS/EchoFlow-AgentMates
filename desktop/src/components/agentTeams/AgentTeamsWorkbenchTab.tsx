@@ -28,7 +28,7 @@ export function AgentTeamsWorkbenchTab({
   // was never fetched) leaves the store empty, so pull the timeline here too.
   useEffect(() => {
     if (hasTimeline) return
-    void fetchTeamForSession(leadSessionId)
+    void fetchTeamForSession(leadSessionId, { force: true, explicit: true })
   }, [fetchTeamForSession, hasTimeline, leadSessionId])
 
   return (

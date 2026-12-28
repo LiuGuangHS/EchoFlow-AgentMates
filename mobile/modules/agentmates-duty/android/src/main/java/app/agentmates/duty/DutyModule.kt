@@ -2,6 +2,7 @@ package app.agentmates.duty
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
@@ -12,11 +13,32 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class DutyModule : Module() {
+  private var observed: SharedPreferences? = null
+  private val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+    if (key != null && key.startsWith(DutyStore.ADDRESS_PREFIX) && prefs.contains(key)) {
+      sendEvent("onAddressChange")
+    }
+  }
+
+  private fun stopObserving() {
+    observed?.unregisterOnSharedPreferenceChangeListener(listener)
+    observed = null
+  }
+
   private val context: Context
     get() = appContext.reactContext?.applicationContext ?: throw Exceptions.ReactContextLost()
 
   override fun definition() = ModuleDefinition {
     Name("AgentMatesDuty")
+    Events("onAddressChange")
+    OnStartObserving("onAddressChange") {
+      observed = DutyStore.preferences(context).also { it.registerOnSharedPreferenceChangeListener(listener) }
+    }
+    OnStopObserving("onAddressChange") { stopObserving() }
+    OnDestroy { stopObserving() }
+
+    Function("pendingAddresses") { DutyStore.pendingAddresses(context) }
+    Function("confirmAddress") { id: String, proof: String -> DutyStore.confirmAddress(context, id, proof) }
 
     Function("setHost") { json: String ->
       val host = DutyStore.host(JSONObject(json)) ?: throw IllegalArgumentException("Invalid duty host")

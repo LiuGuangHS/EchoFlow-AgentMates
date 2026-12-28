@@ -1,7 +1,9 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import React from 'react';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { Box, Text } from '../../ink.js';
+import { DialogShortcutHints } from '../design-system/DialogShortcutHints.js'
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import type { SettingsJson } from '../../utils/settings/types.js';
 import { Select } from '../CustomSelect/index.js';
@@ -96,7 +98,7 @@ export function ManagedSettingsSecurityDialog(t0) {
       label: "Yes, I trust these settings",
       value: "accept"
     }, {
-      label: "No, exit AgentMates",
+      label: `No, exit ${PRODUCT_NAME}`,
       value: "exit"
     }];
     $[11] = t15;
@@ -113,7 +115,7 @@ export function ManagedSettingsSecurityDialog(t0) {
   }
   let t17;
   if ($[14] !== exitState.keyName || $[15] !== exitState.pending) {
-    t17 = <Text dimColor={true}>{exitState.pending ? <>Press {exitState.keyName} again to exit</> : <>Enter to confirm · Esc to exit</>}</Text>;
+    t17 = <DialogShortcutHints exitState={exitState} enterAction="confirm" escapeAction="exit" />;
     $[14] = exitState.keyName;
     $[15] = exitState.pending;
     $[16] = t17;

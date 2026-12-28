@@ -64,7 +64,9 @@ export function findCloudflareTunnelToken(text: string): CloudflareTunnelTokenIn
 export function isPublicAccessConfiguration(value: unknown): value is DesktopPublicAccessConfiguration {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const config = value as Record<string, unknown>
-  if (Object.keys(config).some(key => !['mode', 'customUrl', 'localPort', 'tunnelToken'].includes(key))) return false
+  if (Object.keys(config).some(key => !['mode', 'customUrl', 'requireCustomUrl', 'localPort', 'tunnelToken'].includes(key))) return false
+  if (config.requireCustomUrl !== undefined && typeof config.requireCustomUrl !== 'boolean') return false
+  if (config.requireCustomUrl && (config.mode !== 'named' || !config.customUrl)) return false
   if (!['quick', 'named'].includes(String(config.mode)) || !isLocalPort(config.localPort) || !isCloudflareTunnelToken(config.tunnelToken)) return false
   return typeof config.customUrl === 'string' && (config.mode === 'quick'
     ? config.customUrl === ''

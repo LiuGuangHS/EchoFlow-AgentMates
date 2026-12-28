@@ -48,6 +48,34 @@ test('following the native desktop runtime omits an explicit OAuth provider sele
   expect(input).not.toHaveProperty('model')
 })
 
+test('本机新会话绑定已配置的模型，默认项目省略路径，权限和通知不带入电脑设置', () => {
+  const draft = newScheduleDraft('UTC', now)
+  const local: ScheduleCreateOptions = {
+    ...options, local: true, folderPath: '', followDefaultRuntime: true, useWorktree: true,
+    notificationPolicy: 'all', channels: ['desktop', 'feishu'],
+  }
+  const input = createScheduleInput(local, draft, now)
+  expect(input).toEqual({
+    name: '检查构建', prompt: options.prompt, enabled: true,
+    schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+    execution: { kind: 'new-session' }, providerId: 'fixture', model: 'fast', notificationPolicy: 'none',
+  })
+  expect(createScheduleInput({ ...local, folderPath: '/private/project/笔记' }, draft, now))
+    .toEqual({ ...input, folderPath: '/private/project/笔记' })
+  for (const runtime of [undefined, { providerId: null, modelId: 'fallback' }, { providerId: 'p', modelId: '' }])
+    expect(() => createScheduleInput({ ...local, runtime }, draft, now)).toThrow('配置')
+})
+
+test('本机已有会话仅指定会话，忽略新会话的目录、模型和通知渠道', () => {
+  const execution = { kind: 'session' as const, targetSessionId: 'existing' }
+  const draft = applySchedulePreset(newScheduleDraft('UTC', now), 'halfHour', now)
+  const input = createScheduleInput({ ...options, local: true, execution, notificationPolicy: 'all' }, draft, now)
+  expect(input).toEqual({
+    name: '检查构建', prompt: options.prompt, enabled: true, execution, notificationPolicy: 'none',
+    schedule: { kind: 'once', runAt: '2035-10-26T18:30:00.000Z', timeZone: 'UTC' },
+  })
+})
+
 test.each([
   ['*/15 * * * *', 'everyNMinutes'], ['30 */4 * * *', 'everyNHours'],
   ['5 9 * * *', 'daily'], ['0 8 * * 1-5', 'weekdays'],

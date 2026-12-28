@@ -50,6 +50,7 @@ export async function handleOptimizeDraft(req: Request, sessionId: string | unde
   const { text, ...selection } = parsed.data as z.infer<typeof newDraft>
   const launch = sessionId ? await sessionService.getSessionLaunchInfo(sessionId) : undefined
   if (sessionId && !launch) throw ApiError.notFound('Session not found')
+  if (launch?.executionBinding?.driverId === 'dsh-native') throw ApiError.conflict('Draft optimization is unavailable for this runtime')
   signal.throwIfAborted()
   let result: string
   if (launch?.executionBinding?.driverId === 'antigravity-acp' || selection.providerId === 'antigravity-acp') {

@@ -1,3 +1,4 @@
+import { endConnection } from '../api/connectionLifetime'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentTaskNotification, ServerMessage, UIMessage } from '../types/chat'
 import type { MessageEntry, SessionListItem } from '../types/session'
@@ -91,7 +92,7 @@ const {
   providerStoreSnapshot: { providers: [] as SavedProvider[], activeId: null as string | null, hasLoadedProviders: false },
 }))
 
-vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ refresh: refreshTeamPlanMock }) } }))
+vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ bySession: {}, refresh: refreshTeamPlanMock }) } }))
 
 vi.mock('./providerStore', () => ({
   useProviderStore: { getState: () => providerStoreSnapshot },
@@ -194,6 +195,7 @@ import { sessionsApi } from '../api/sessions'
 import { ApiResponseParseError } from '../api/client'
 import { t } from '../i18n'
 import { useSettingsStore } from './settingsStore'
+import { useUIStore } from './uiStore'
 import { runsForOwner, runsForSession, useWorkflowStore } from './workflowStore'
 import {
   mapHistoryMessagesToUiMessages,
@@ -236,6 +238,331 @@ function makeSession(overrides: Partial<PerSessionState> = {}): PerSessionState 
     ...overrides,
   }
 }
+
+describe('native main chat', () => {
+  const id = TEST_SESSION_ID
+  const selection = { providerId: 'saved', modelId: 'local-model' }
+  const provider: SavedProvider = {
+    id: 'saved', name: 'Loopback', presetId: 'custom', apiFormat: 'openai_chat',
+    apiKey: 'fake-key', baseUrl: 'http://127.0.0.1:1',
+    models: { main: 'local-model', sonnet: '', haiku: '', opus: '' },
+  }
+  const chat = () => useChatStore.getState()
+  const session = () => chat().sessions[id]!
+  let receive: (message: ServerMessage) => void
+
+  beforeEach(() => {
+    vi.stubGlobal('desktopHost', { isDesktop: true })
+    sessionStoreSnapshot.sessions = [{
+      id, title: 'New Session', createdAt: '', modifiedAt: '', messageCount: 0,
+      workDir: '/repo', projectPath: '/repo', workDirExists: true,
+    }]
+    providerStoreSnapshot.providers = [provider]
+    useSessionRuntimeStore.getState().setSelection(id, selection)
+    useChatStore.setState({ sessions: {} })
+    sendMock.mockClear()
+    chat().connectToSession(id)
+    connectionStateHandlers.get(id)!('connected')
+    receive = vi.mocked(wsManager.onMessage).mock.lastCall![1]
+  })
+
+  afterEach(() => {
+    chat().disconnectSession(id)
+    providerStoreSnapshot.providers = []
+    sessionStoreSnapshot.sessions = []
+    useSessionRuntimeStore.getState().clearSelection(id)
+    useSessionCliRuntimeStore.setState(useSessionCliRuntimeStore.getInitialState(), true)
+    connectionStateHandlers.delete(id)
+    sendMock.mockClear()
+    vi.unstubAllGlobals()
+  })
+
+  it('defers desktop bootstrap until a legacy send when the server advertises no engine', () => {
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    chat().sendMessage(id, 'legacy')
+    expect(sendMock.mock.calls).toEqual([
+      [id, { type: 'set_runtime_config', ...selection }],
+      [id, { type: 'user_message', content: 'legacy' }],
+    ])
+  })
+
+  it('only opens the native agent for the confirmed project, even when the branch is automatic', () => {
+    receive({ type: 'native_agent_session', state: 'available', repositoryLaunch: true })
+    const draft = { workDir: '/repo', branch: 'main', branchAutomatic: true, useWorktree: false }
+    chat().setRepositoryLaunchDraft(id, { ...draft, workDir: '/other' })
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().nativeAgent?.state).toBe('available')
+
+    chat().setRepositoryLaunchDraft(id, draft)
+    const rows = sessionStoreSnapshot.sessions
+    sessionStoreSnapshot.sessions = []
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    sessionStoreSnapshot.sessions = rows
+
+    chat().setSwitchingProject(id, true)
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().nativeAgent?.state).toBe('available')
+
+    chat().setSwitchingProject(id, false)
+    chat().openNativeAgent(id)
+    expect(sendMock.mock.calls).toEqual([[id, { type: 'open_native_agent', ...selection }]])
+  })
+
+  it('keeps native launch blocked when reconnecting during a first-turn branch read', () => {
+    chat().setPreparingTurn(id, true)
+    chat().disconnectSession(id, { keepTranscript: true })
+    chat().connectToSession(id)
+    connectionStateHandlers.get(id)!('connected')
+    const reconnected = vi.mocked(wsManager.onMessage).mock.lastCall![1]
+    reconnected({ type: 'native_agent_session', state: 'available' })
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    chat().setPreparingTurn(id, false)
+    chat().openNativeAgent(id)
+    expect(sendMock.mock.calls).toEqual([[id, { type: 'open_native_agent', ...selection }]])
+  })
+
+  it.each(['available', 'failed'] as const)('holds Antigravity launch (%s) through project selection and first-turn preparation', state => {
+    receive({ type: 'antigravity_session', state, repositoryLaunch: true })
+    chat().setSwitchingProject(id, true)
+    chat().openAntigravity(id, 'large')
+    expect(sendMock).not.toHaveBeenCalled()
+    chat().setSwitchingProject(id, false)
+
+    chat().setPreparingTurn(id, true)
+    chat().openAntigravity(id, 'large')
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().antigravity?.state).toBe(state)
+    chat().setPreparingTurn(id, false)
+    chat().openAntigravity(id, 'large')
+    expect(sendMock.mock.calls).toEqual([[id, { type: 'open_antigravity', modelId: 'large' }]])
+  })
+
+  it('opens only an advertised empty session with a saved API key, then waits for active', () => {
+    receive({ type: 'native_agent_session', state: 'available' })
+    receive({ type: 'antigravity_session', state: 'available' })
+    const draft = { workDir: '/repo', branch: 'topic', useWorktree: true }
+    chat().setRepositoryLaunchDraft(id, draft)
+    chat().openNativeAgent(id)
+    expect(sendMock).not.toHaveBeenCalled()
+    receive({ type: 'native_agent_session', state: 'available', repositoryLaunch: true })
+    for (const invalid of [
+      { ...provider, apiKey: '' },
+      { ...provider, runtimeKind: 'openai_oauth' as const },
+      { ...provider, credentialSource: { kind: 'echoflow-token' as const, tokenId: 'id', endpoint: 'main' as const } },
+    ]) {
+      providerStoreSnapshot.providers = [invalid]
+      chat().openNativeAgent(id)
+    }
+    expect(sendMock).not.toHaveBeenCalled()
+    providerStoreSnapshot.providers = [provider]
+    chat().setSessionRuntime(id, selection)
+    chat().openNativeAgent(id)
+    chat().openNativeAgent(id)
+    chat().openAntigravity(id)
+    chat().setSessionCliRuntime(id, 'installed')
+    chat().sendMessage(id, 'too early')
+    receive({ type: 'native_agent_session', state: 'available' })
+    expect(session().nativeAgent?.state).toBe('pending')
+    expect(session().messages).toEqual([])
+    expect(sendMock.mock.calls).toEqual([[id, {
+      type: 'open_native_agent', ...selection, repository: { branch: 'topic', worktree: true },
+    }]])
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    expect(session().repositoryLaunchDraft).toBeNull()
+    receive({ type: 'antigravity_session', state: 'active' })
+    receive({ type: 'runtime_config_applied', providerId: null, modelId: 'late' })
+    chat().setSessionRuntime(id, selection)
+    chat().setSessionPermissionMode(id, 'plan')
+    chat().sendMessage(id, 'image', [{ type: 'image', data: 'x' }])
+    chat().sendMessage(id, 'reference', [], { sessionReferences: [{ sessionId: 'other' }] })
+    chat().sendMessage(id, '/clear')
+    expect(session().antigravity).toBeUndefined()
+    expect(useSessionRuntimeStore.getState().selections[id]).toEqual(selection)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    chat().sendMessage(id, 'first')
+    chat().sendMessage(id, 'second')
+    expect(sendMock).toHaveBeenCalledTimes(2)
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    expect(messageUuid).toMatch(/^[0-9a-f-]{36}$/)
+    expect(sendMock).toHaveBeenLastCalledWith(id, { type: 'user_message', content: 'first', nativeMessageUuid: messageUuid })
+    receive({ type: 'user_message_replay', content: 'first', messageUuid })
+    receive({ type: 'content_start', blockType: 'text', messageUuid: 'reply-1' })
+    receive({ type: 'content_delta', text: 'reply' })
+    expect(session().chatState).toBe('streaming')
+    receive({ type: 'message_complete', usage: { input_tokens: 2, output_tokens: 1 } })
+    expect(session().chatState).toBe('idle')
+    expect(session().tokenUsage).toEqual({ input_tokens: 2, output_tokens: 1 })
+    expect(session().messages.map(row => row.type)).toEqual(['user_text', 'assistant_text'])
+    expect(session().messages[1]).toMatchObject({ content: 'reply' })
+  })
+
+  it('requires confirmation when an Antigravity request loses to another window’s native binding', () => {
+    receive({ type: 'antigravity_session', state: 'available' })
+    chat().openAntigravity(id)
+    expect(session().antigravity?.state).toBe('pending')
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    receive({ type: 'native_agent_session', state: 'resume', ...selection })
+    expect(session().antigravity).toBeUndefined()
+    expect(session().nativeAgent?.state).toBe('resume')
+    expect(chat().sendMessage(id, 'draft for ACP')).toBe(false)
+    chat().openNativeAgent(id)
+    expect(sendMock).toHaveBeenLastCalledWith(id, { type: 'open_native_agent' })
+  })
+
+  it('queries the original id after a lost receipt and reconnect, and only restores a definite non-write', () => {
+    vi.useFakeTimers()
+    try {
+      receive({ type: 'native_agent_session', state: 'active', ...selection })
+      chat().sendMessage(id, 'first')
+      const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+      const query = { type: 'get_native_delivery', messageUuid }
+      vi.advanceTimersByTime(5000)
+      expect(sendMock).toHaveBeenLastCalledWith(id, query)
+      receive({ type: 'native_delivery', state: 'unknown', messageUuid })
+      expect(session().composerDraft).toBeNull()
+      connectionStateHandlers.get(id)!('reconnecting')
+      connectionStateHandlers.get(id)!('connected')
+      expect(sendMock.mock.calls.map(call => call[1].type)).toEqual(['user_message', query.type, query.type])
+      receive({ type: 'native_delivery', state: 'not_sent', messageUuid: 'foreign' })
+      expect(session().messages).toHaveLength(1)
+      receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+      expect(session().composerDraft?.input).toBe('first')
+      expect(session().messages).toEqual([])
+      expect(session().chatState).toBe('idle')
+      vi.advanceTimersByTime(60000)
+      expect(sendMock).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps newer drafts, assigns a fresh id and rejects stale receipts and duplicate replays', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'same')
+    const first = sendMock.mock.lastCall![1].nativeMessageUuid
+    chat().setComposerDraft(id, { input: 'new', attachments: [] })
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid: first })
+    expect(session().composerDraft?.input).toBe('new')
+    chat().sendMessage(id, 'same')
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    expect(messageUuid).not.toBe(first)
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid: first })
+    receive({ type: 'native_delivery', state: 'accepted', messageUuid })
+    receive({ type: 'native_delivery', state: 'consumed', messageUuid })
+    receive({ type: 'native_delivery', state: 'unknown', messageUuid })
+    expect(session().nativeDelivery?.state).toBe('unknown')
+    receive({ type: 'user_message_replay', messageUuid, content: 'same' })
+    receive({ type: 'content_start', blockType: 'text', messageUuid: 'answer' })
+    receive({ type: 'content_delta', text: 'reply' })
+    receive({ type: 'user_message_replay', messageUuid, content: 'same' })
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+    receive({ type: 'message_complete', usage: { input_tokens: 2, output_tokens: 1 } })
+    receive({ type: 'native_delivery', state: 'completed', messageUuid })
+    expect(session().messages.map(row => row.type)).toEqual(['user_text', 'assistant_text'])
+    expect(session().messages[0]).toMatchObject({ transcriptMessageId: messageUuid })
+    expect(session().composerDraft?.input).toBe('new')
+  })
+
+  it.each([true, false])('reconciles durable output once with a local send = %s', async local => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    if (local) chat().sendMessage(id, 'question')
+    const messageUuid = local ? sendMock.mock.lastCall![1].nativeMessageUuid : 'cold'
+    const history = vi.mocked(sessionsApi.getFullHistory)
+    history.mockClear().mockResolvedValueOnce({ messages: [
+      { id: messageUuid, type: 'user', timestamp: '2026-04-06T00:00:00Z', content: 'question' },
+      { id: 'answer', type: 'assistant', timestamp: '2026-04-06T00:00:01Z', content: 'answer' },
+    ] })
+    const receipt = { type: 'native_delivery', messageUuid, state: 'completed', recovered: !local } as const
+    receive(receipt)
+    receive(receipt)
+    await vi.waitFor(() => expect(session().messages.map(row => row.type)).toEqual(['user_text', 'assistant_text']))
+    receive({ type: 'user_message_replay', content: 'question', messageUuid })
+    expect(session().messages).toHaveLength(2)
+    expect(history).toHaveBeenCalledTimes(1)
+    history.mockClear()
+  })
+
+  it('drops a pending query and late draft restoration across a connection identity change', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'private')
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    endConnection()
+    connectionStateHandlers.get(id)!('reconnecting')
+    connectionStateHandlers.get(id)!('connected')
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+    expect(session().composerDraft).toBeNull()
+    expect(sendMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['error', 'cancelled'] as const)('keeps %s terminal without restoring or resending', state => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'question')
+    const messageUuid = sendMock.mock.lastCall![1].nativeMessageUuid
+    receive({ type: 'native_delivery', state, messageUuid })
+    receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
+    expect(session().chatState).toBe('idle')
+    expect(session().composerDraft).toBeNull()
+    expect(session().nativeDelivery?.state).toBe(state)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('accepts a legacy server-generated replay id without adding an extra question', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'legacy')
+    receive({ type: 'user_message_replay', messageUuid: 'old-server', content: 'legacy' })
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(session().messages).toHaveLength(1)
+    expect(session().messages[0]).toMatchObject({ transcriptMessageId: 'old-server' })
+  })
+
+  it('rejects an oversized native turn before writing to the socket or optimistic history', () => {
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    expect(chat().sendMessage(id, 'x'.repeat(4 * 1024 * 1024 - 50))).toBe(false)
+    expect(chat().sendMessage(id, '🌏'.repeat(1024 * 1024))).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(session().messages).toEqual([])
+    expect(session().chatState).toBe('idle')
+  })
+
+  it('keeps failed launches and reconnects fenced until a new receipt, without replaying', () => {
+    const draft = { input: 'keep me', attachments: [{ id: 'a', type: 'file' as const, name: 'a', path: '/repo/a' }] }
+    chat().setComposerDraft(id, draft)
+    receive({ type: 'native_agent_session', state: 'available' })
+    chat().openNativeAgent(id)
+    receive({ type: 'native_agent_session', state: 'failed', reason: 'provider' })
+    chat().sendMessage(id, 'no fallback')
+    expect(session().composerDraft).toEqual(draft)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    chat().openNativeAgent(id)
+    connectionStateHandlers.get(id)!('reconnecting')
+    connectionStateHandlers.get(id)!('connected')
+    chat().sendMessage(id, 'no replay')
+    receive({ type: 'session_state', turnState: 'idle' })
+    receive({ type: 'native_agent_session', state: 'resume', ...selection })
+    chat().sendMessage(id, 'wait')
+    expect(sendMock).toHaveBeenCalledTimes(2)
+    chat().openNativeAgent(id)
+    expect(sendMock).toHaveBeenLastCalledWith(id, { type: 'open_native_agent' })
+    receive({ type: 'native_agent_session', state: 'active', ...selection })
+    chat().sendMessage(id, 'continue')
+    chat().stopGeneration(id)
+    chat().stopGeneration(id)
+    expect(sendMock.mock.calls.slice(3)).toEqual([
+      [id, { type: 'user_message', content: 'continue', nativeMessageUuid: expect.any(String) }], [id, { type: 'stop_generation' }],
+    ])
+    expect(session().chatState).not.toBe('idle')
+    receive({ type: 'status', state: 'idle' })
+    chat().sendMessage(id, 'another')
+    receive({ type: 'error', code: 'NATIVE_FAILED', message: 'model failed' })
+    expect(session().chatState).toBe('idle')
+    expect(session().messages.at(-1)).toMatchObject({ type: 'error', message: 'model failed' })
+  })
+})
 
 describe('chatStore session CLI runtime', () => {
   let receive: (message: ServerMessage) => void
@@ -314,6 +641,82 @@ describe('chatStore session CLI runtime', () => {
     expect(state().messages.filter(message => message.type === 'user_text')).toMatchObject([{ transcriptMessageId: 'request' }])
     receive({ type: 'connected', sessionId: TEST_SESSION_ID })
     expect(state().browserActivities).toBeUndefined()
+  })
+
+  it('discards failed streams, child events and waits before counting one timed completion', () => {
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const start = () => receive({ type: 'status', state: 'thinking', attemptStart: true })
+    const finish = () => receive({
+      type: 'message_complete', usage: { input_tokens: 10, output_tokens: 80 },
+      timing: { duration_ms: 60000, duration_api_ms: 3000, decode_ms: 2000, ttft_ms: 900 },
+    })
+    start()
+    receive({ type: 'content_delta', text: 'failed' })
+    expect(state().liveGeneration?.firstAt).toBeDefined()
+    receive({ type: 'streaming_fallback', cause: 'stream_retry' })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'thinking', text: 'partial' })
+    receive({ type: 'api_retry', attempt: 1, maxRetries: 3, retryDelayMs: 5000, errorStatus: 429 })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'tool_use_complete', toolName: 'Read', toolUseId: 'tool', input: {} })
+    expect(state().liveGeneration).toBeUndefined()
+    receive({ type: 'agent_run_event', runAgentId: 'child', streamId: 'child-stream', targetAgentId: 'child',
+      event: { type: 'content_delta', text: 'child only' } })
+    expect(state().liveGeneration).toBeUndefined()
+    receive({ type: 'tool_result', toolUseId: 'tool', content: 'ok', isError: false })
+    expect(state().lastGeneration).toBeUndefined()
+    start()
+    receive({ type: 'content_start', blockType: 'text' })
+    receive({ type: 'content_delta', text: 'success' })
+    finish()
+    finish()
+    expect(state().lastGeneration).toEqual({ count: 1, waitMs: 900, tokensPerSecond: 40 })
+    expect(state().liveGeneration).toBeUndefined()
+    start()
+    receive({ type: 'error', message: 'failed', code: 'CLI_ERROR' })
+    finish()
+    start()
+    useChatStore.getState().stopGeneration(TEST_SESSION_ID)
+    finish()
+    expect(state().lastGeneration?.count).toBe(1)
+    expect(state().liveGeneration).toBeUndefined()
+  })
+
+  it('pairs Antigravity completion with the same run output delta and skips missing baselines', () => {
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const snapshot = { runId: 'agy', seq: 1, sessionUsage: { inputTokens: 123, outputTokens: 400 } }
+    receive({ type: 'antigravity_session', state: 'active', snapshot })
+    const turn = (seq: number, outputTokens?: number, reason = 'end_turn') => {
+      receive({ type: 'status', state: 'thinking' })
+      receive({ type: 'content_start', blockType: 'text' })
+      receive({ type: 'content_delta', text: 'answer' })
+      const runtime = {
+        sessionId: TEST_SESSION_ID, runId: 'agy', turnId: String(seq), eventId: String(seq), at: 500,
+        origin: 'user' as const, source: 'engine' as const, kind: 'turn.completed' as const, seq, reason,
+        sessionUsage: outputTokens === undefined ? undefined : { inputTokens: 500, outputTokens },
+      }
+      receive({ type: 'runtime_turn', runtime })
+      receive({ type: 'runtime_turn', runtime })
+      receive({ type: 'message_complete', usageScope: 'unavailable', usage: { input_tokens: 0, output_tokens: 0 },
+        timing: { duration_ms: 30000, duration_api_ms: 4000, ttft_ms: 300, decode_ms: 2000 } })
+    }
+    turn(2, 500)
+    expect(state().lastGeneration).toEqual({ count: 1, waitMs: 300, tokensPerSecond: 50 })
+    turn(3, 530, 'cancelled')
+    turn(4, 540, 'error')
+    turn(5, 580)
+    expect(state().lastGeneration).toEqual({ count: 2, waitMs: 300, tokensPerSecond: 20 })
+    turn(6)
+    expect(state().lastGeneration).toMatchObject({ estimated: true, tokensPerSecond: 0.75 })
+    turn(7, 900)
+    expect(state().lastGeneration?.tokensPerSecond).toBeNull()
+    turn(8, 5)
+    expect(state().lastGeneration?.tokensPerSecond).toBeNull()
+    receive({ type: 'antigravity_session', state: 'active', snapshot: { runId: 'replacement', seq: 0 } })
+    turn(9, 999)
+    expect(state().lastGeneration).toBeUndefined()
   })
 
   it('replaces ACP catalogs and session totals only for newer events of the bound session and run', () => {
@@ -409,6 +812,71 @@ describe('chatStore session CLI runtime', () => {
       { content: 'First', transcriptMessageId: 'first' }, { content: 'Second', transcriptMessageId: 'second' },
     ])
     expect(state().streamingMessageUuid).toBeUndefined()
+  })
+
+  it('keeps unacknowledged ACP attachments for review without resending at completion', () => {
+    const store = useChatStore.getState()
+    const state = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    receive({ type: 'antigravity_session', state: 'active', image: true })
+    const attachments = [{ type: 'image' as const, path: '/photo.png' }]
+    vi.mocked(wsManager.isConnected).mockReturnValueOnce(false)
+    expect(store.sendMessage(TEST_SESSION_ID, 'look', attachments)).toBe(false)
+    expect(state().messages).toEqual([])
+    store.sendMessage(TEST_SESSION_ID, 'look', attachments)
+    const attachmentRequestId = sendMock.mock.calls.at(-1)![1].attachmentRequestId
+    expect(attachmentRequestId).toBeTruthy()
+    receive({ type: 'user_message_replay', content: 'look', messageUuid: 'other', attachmentRequestId: 'other-window' })
+    expect(state().pendingRuntimeAttachment?.id).toBe(attachmentRequestId)
+    receive({ type: 'user_message_replay', content: 'look', messageUuid: 'normal', attachmentRequestId })
+    const id = store.queueUserMessage(TEST_SESSION_ID, { content: '', displayContent: '', attachments })
+    sendMock.mockImplementationOnce(() => { throw new Error('closed') })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(false)
+    expect(state().queuedUserMessages).toMatchObject([{ id, attachments }])
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    connectionStateHandlers.get(TEST_SESSION_ID)!('reconnecting')
+    connectionStateHandlers.get(TEST_SESSION_ID)!('connected')
+    sendMock.mockClear()
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(state().queuedUserMessages).toMatchObject([{ id, attachments, delivery: 'uncertain' }])
+    expect(state().messages.some(item => item.id === id)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalledWith(TEST_SESSION_ID, expect.objectContaining({ type: 'user_message' }))
+    receive({ type: 'user_message_replay', content: '', guideId: id, messageUuid: 'received' })
+    expect(state().queuedUserMessages).toEqual([])
+    expect(state().messages.at(-1)).toMatchObject({ transcriptMessageId: 'received', attachments })
+  })
+
+  it('retains rejected files and rechecks image support before a manual retry', () => {
+    const store = useChatStore.getState()
+    const attachments = [{ type: 'image' as const, path: '/photo.png' }]
+    receive({ type: 'antigravity_session', state: 'active', image: true })
+    store.sendMessage(TEST_SESSION_ID, 'photo', attachments)
+    receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'Upload failed' })
+    const queue = () => useChatStore.getState().sessions[TEST_SESSION_ID]!.queuedUserMessages!
+    expect(queue()).toMatchObject([{ attachments, delivery: 'uncertain' }])
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]!.messages.map(item => item.type)).toEqual(['error'])
+    receive({ type: 'antigravity_session', state: 'active', image: false })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, queue()[0]!.id)).toBe(false)
+    expect(queue()).toHaveLength(1)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('never drains a refused ACP guide automatically and uses a fresh id on manual retry', () => {
+    const store = useChatStore.getState()
+    receive({ type: 'antigravity_session', state: 'active' })
+    receive({ type: 'status', state: 'thinking' })
+    const guide = { content: 'inspect', displayContent: 'inspect', attachments: [{ type: 'file' as const, path: '/report.txt' }] }
+    const id = store.queueUserMessage(TEST_SESSION_ID, guide)
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    receive({ type: 'error', code: 'RUNTIME_GUIDE_UNSUPPORTED', guideId: id, message: 'unsupported' })
+    receive({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    receive({ type: 'status', state: 'thinking' })
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    const retry = sendMock.mock.calls.at(-1)![1]
+    expect(retry).toMatchObject({ content: guide.content, attachments: guide.attachments, guideId: expect.any(String) })
+    expect(retry.guideId).not.toBe(id)
+    receive({ type: 'error', code: 'RUNTIME_BUSY', guideId: id, message: 'late' })
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.queuedUserMessages).toEqual([])
   })
 
   it('restores only the refused guide without ending the active ACP turn or clearing its approval', () => {
@@ -5819,6 +6287,137 @@ describe('chatStore history mapping', () => {
     vi.useRealTimers()
   })
 
+  it('waits for the targeted stop result and preserves the new turn and approvals on refusal', () => {
+    const store = useChatStore.getState()
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const team = { planId: 'addition', incarnationId: 'run-A', parentPlanId: 'parent-A' }
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    try {
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'thinking', stopTurnId: 'turn-A' })
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'permission_request', requestId: 'tool', toolName: 'Read', input: {} })
+      const approvals = store.getSession(TEST_SESSION_ID).messages
+      expect(store.stopGeneration(TEST_SESSION_ID, { team })).toBe(true)
+      expect(store.stopGeneration(TEST_SESSION_ID)).toBe(false)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(TEST_SESSION_ID, {
+        type: 'stop_generation', target: { sessionId: TEST_SESSION_ID, turnId: 'turn-A', team },
+      })
+      expect(store.getSession(TEST_SESSION_ID).pendingPermission?.requestId).toBe('tool')
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'status', state: 'thinking', stopTurnId: 'turn-B' })
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'error', code: 'STOP_TARGET_CHANGED', message: 'Changed' })
+      expect(store.getSession(TEST_SESSION_ID)).toMatchObject({
+        chatState: 'thinking', pendingPermission: { requestId: 'tool' }, messages: approvals,
+      })
+      expect(toast).toHaveBeenCalledWith({ type: 'error', message: t('chat.stopTargetChanged') })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(store.stopGeneration(TEST_SESSION_ID)).toBe(true)
+      expect(sendMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, {
+        type: 'stop_generation', target: { sessionId: TEST_SESSION_ID, turnId: 'turn-B' },
+      })
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'stop_accepted' })
+      expect(store.getSession(TEST_SESSION_ID)).toMatchObject({ chatState: 'idle', pendingPermission: null })
+    } finally {
+      toast.mockRestore()
+    }
+  })
+
+  it('drops a pending stop on disconnect and uses the replacement snapshot only on a new click', () => {
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const connection = connectionStateHandlers.get(TEST_SESSION_ID)!
+    try {
+      connection('connected')
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'connected', sessionId: TEST_SESSION_ID, stopTurnId: 'A' })
+      expect(store.stopGeneration(TEST_SESSION_ID)).toBe(true)
+      expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, {
+        type: 'stop_generation', target: { sessionId: TEST_SESSION_ID, turnId: 'A' },
+      })
+      sendMock.mockClear()
+      connection('reconnecting')
+      connection('connected')
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'session_state', turnState: 'running', stopTurnId: 'B' })
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'stop_accepted' })
+      expect(store.getSession(TEST_SESSION_ID).chatState).toBe('thinking')
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(store.stopGeneration(TEST_SESSION_ID)).toBe(true)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(TEST_SESSION_ID, {
+        type: 'stop_generation', target: { sessionId: TEST_SESSION_ID, turnId: 'B' },
+      })
+    } finally {
+      store.disconnectSession(TEST_SESSION_ID)
+    }
+  })
+
+  it('preserves pending approvals until a fresh stop after the reconnect session state', () => {
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const connection = connectionStateHandlers.get(TEST_SESSION_ID)!
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    try {
+      connection('connected')
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'permission_request', requestId: 'tool', toolName: 'Read', input: {} })
+      store.handleServerMessage(TEST_SESSION_ID, {
+        type: 'computer_use_permission_request', requestId: 'computer',
+        request: { requestId: 'computer', reason: 'Check', apps: [], requestedFlags: {}, screenshotFiltering: 'none' },
+      })
+      connection('reconnecting')
+      connection('connected')
+      store.handleServerMessage(TEST_SESSION_ID, {
+        type: 'permission_requests_snapshot', toolRequestIds: ['tool'], computerUseRequestIds: ['computer'], turnActive: true,
+      })
+      const pending = store.getSession(TEST_SESSION_ID)
+      expect(pending).toMatchObject({
+        connectionState: 'connected', awaitingReconnectSync: true, chatState: 'permission_pending',
+        pendingPermission: { requestId: 'tool' }, pendingComputerUsePermission: { requestId: 'computer' },
+      })
+      updateTabStatusMock.mockClear()
+      expect(store.stopGeneration(TEST_SESSION_ID)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(store.getSession(TEST_SESSION_ID)).toBe(pending)
+      expect(updateTabStatusMock).not.toHaveBeenCalled()
+      expect(toast).toHaveBeenCalledExactlyOnceWith({ type: 'error', message: t('chat.stopUnavailable') })
+
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'session_state', turnState: 'running' })
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(store.stopGeneration(TEST_SESSION_ID)).toBe(true)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(TEST_SESSION_ID, { type: 'stop_generation' })
+      expect(store.getSession(TEST_SESSION_ID)).toMatchObject({
+        chatState: 'idle', pendingPermission: null, pendingComputerUsePermission: null,
+      })
+    } finally {
+      toast.mockRestore()
+      store.disconnectSession(TEST_SESSION_ID)
+    }
+  })
+
+  it('keeps live output and the background task retryable if the socket fails during stop', () => {
+    vi.useFakeTimers()
+    const store = useChatStore.getState()
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    try {
+      const session = makeSession({
+        streamingText: 'partial ',
+        backgroundAgentTasks: {
+          shell: { taskId: 'shell', taskType: 'local_bash', status: 'running', startedAt: 1, updatedAt: 1 },
+        },
+      })
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: session } })
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'content_delta', text: 'answer' })
+      sendMock.mockImplementation(() => { throw new Error('Socket closed') })
+      expect(store.stopGeneration(TEST_SESSION_ID)).toBe(false)
+      expect(store.stopBackgroundTask(TEST_SESSION_ID, 'shell')).toBe(false)
+      expect(toast).toHaveBeenCalledTimes(2)
+      vi.advanceTimersByTime(100)
+      expect(store.getSession(TEST_SESSION_ID)).toMatchObject({
+        chatState: 'streaming', streamingText: 'partial answer', messages: [],
+      })
+      expect(store.getSession(TEST_SESSION_ID).stoppingBackgroundTaskIds?.shell).toBeUndefined()
+    } finally {
+      sendMock.mockReset()
+      toast.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
   it('marks pending tool input as stopped when generation is stopped', () => {
     vi.useFakeTimers()
 
@@ -10511,13 +11110,210 @@ describe('chatStore history mapping', () => {
       requestId: 'cu-send-failed', reason: 'fixture', apps: [], requestedFlags: {}, screenshotFiltering: 'native',
     } })
     sendMock.mockImplementationOnce(() => { throw new Error('socket closed before sending') })
-    expect(() => store.respondToPermission(TEST_SESSION_ID, 'tool-send-failed', true)).toThrow('socket closed before sending')
+    expect(store.respondToPermission(TEST_SESSION_ID, 'tool-send-failed', true)).toBe(false)
     sendMock.mockImplementationOnce(() => { throw new Error('socket closed before sending') })
-    expect(() => store.respondToComputerUsePermission(TEST_SESSION_ID, 'cu-send-failed', { granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false } })).toThrow('socket closed before sending')
+    expect(store.respondToComputerUsePermission(TEST_SESSION_ID, 'cu-send-failed', { granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false } })).toBeUndefined()
     const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(session.pendingPermission?.approvalError).toBe('permission.notSent')
+    expect(session.pendingComputerUsePermission?.approvalError).toBe('permission.notSent')
     expect(session.pendingPermissions?.['tool-send-failed']?.submitting).toBeFalsy()
     expect(session.pendingComputerUsePermissions?.['cu-send-failed']?.submitting).toBeFalsy()
     expect(session.chatState).toBe('permission_pending')
+  })
+
+  it('shows an unknown Computer Use outcome on replay until rejection or an empty snapshot', () => {
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const connection = connectionStateHandlers.get(TEST_SESSION_ID)!
+    const receive = (frame: ServerMessage) => store.handleServerMessage(TEST_SESSION_ID, frame)
+    const request: ServerMessage = { type: 'computer_use_permission_request', requestId: 'cu', request: {
+      requestId: 'cu', reason: 'fixture', apps: [], requestedFlags: {}, screenshotFiltering: 'native',
+    } }
+    const snapshot = (ids: string[]) => receive({
+      type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: ids, turnActive: true,
+    })
+    const answer = () => store.respondToComputerUsePermission(TEST_SESSION_ID, 'cu', {
+      granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+    })
+    const pending = () => store.getSession(TEST_SESSION_ID)?.pendingComputerUsePermission
+    const responses = () => sendMock.mock.calls.filter(([, frame]) => frame.type === 'computer_use_permission_response')
+    try {
+      connection('connected')
+      snapshot([])
+      receive(request)
+      answer()
+      connection('reconnecting')
+      connection('connected')
+      receive(request)
+      snapshot(['cu'])
+      receive({ type: 'session_state', turnState: 'running', activeBackgroundTaskIds: [] })
+      expect(pending()).toMatchObject({ submitting: true, approvalError: 'permission.outcomeUnknown' })
+      answer()
+      expect(responses()).toHaveLength(1)
+
+      receive({ type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'retry', requestId: 'cu',
+        permissionType: 'computer_use', approvalOutcome: 'rejected' })
+      expect(pending()?.submitting).toBe(false)
+      expect(pending()?.approvalError).toBeUndefined()
+      answer()
+      expect(responses()).toHaveLength(2)
+      snapshot([])
+      expect(pending()).toBeNull()
+    } finally {
+      store.disconnectSession(TEST_SESSION_ID)
+    }
+  })
+
+  it('unlocks only the rejected image attempt after reconnect and waits for a manual retry', () => {
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const connection = connectionStateHandlers.get(TEST_SESSION_ID)!
+    const receive = (frame: ServerMessage) => store.handleServerMessage(TEST_SESSION_ID, frame)
+    const request = { type: 'permission_request', requestId: 'q', toolName: 'AskUserQuestion', toolUseId: 'tool', input: {} } as const
+    const snapshot: ServerMessage = { type: 'permission_requests_snapshot', toolRequestIds: ['q'], computerUseRequestIds: [], turnActive: true }
+    const answer = () => store.respondToPermission(TEST_SESSION_ID, 'q', true, {
+      updatedInput: { answers: { Which: 'blue' } },
+      attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }],
+    })
+    const responses = () => sendMock.mock.calls.filter(([, frame]) => frame.type === 'permission_response').map(([, frame]) => frame)
+    const pending = () => store.getSession(TEST_SESSION_ID)?.pendingPermission
+    try {
+      connection('connected')
+      receive({ ...snapshot, toolRequestIds: [] })
+      receive({ ...request, rejectedAttachmentAttemptId: null })
+      expect(answer()).toBe(true)
+      const first = responses()[0].attachmentAttemptId
+      expect(first).toEqual(expect.any(String))
+      connection('reconnecting')
+      connection('connected')
+      receive(request)
+      receive({ ...request, rejectedAttachmentAttemptId: 'another-window' })
+      expect(pending()?.submitting).toBe(true)
+      receive({ ...request, rejectedAttachmentAttemptId: first })
+      receive(snapshot)
+      receive({ type: 'session_state', turnState: 'running', activeBackgroundTaskIds: [] })
+      expect(pending()).toMatchObject({ submitting: false, approvalError: 'permission.attachmentFailed' })
+      expect(responses()).toHaveLength(1)
+      expect(answer()).toBe(true)
+      const retry = responses()[1].attachmentAttemptId
+      expect(retry).not.toBe(first)
+      receive({ ...request, rejectedAttachmentAttemptId: first })
+      receive({ type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED', message: 'late', requestId: 'q',
+        permissionType: 'tool', approvalOutcome: 'rejected', attachmentAttemptId: first })
+      expect(pending()?.submitting).toBe(true)
+      receive({ type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', message: 'late SDK drop', requestId: 'q',
+        permissionType: 'tool', approvalOutcome: 'rejected', attachmentAttemptId: first })
+      expect(pending()?.submitting).toBe(true)
+      receive({ ...request, submitting: true, rejectedAttachmentAttemptId: retry })
+      receive({ ...request, rejectedAttachmentAttemptId: retry })
+      receive({ type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED', message: 'legacy window', requestId: 'q',
+        permissionType: 'tool', approvalOutcome: 'rejected' })
+      expect(answer()).toBe(false)
+      expect(responses()).toHaveLength(2)
+    } finally {
+      store.disconnectSession(TEST_SESSION_ID)
+    }
+  })
+
+  it.each(['idle', 'running'] as const)('holds a sent answer through reconnect and preserves a second request on %s', turnState => {
+    const store = useChatStore.getState()
+    store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
+    const connection = connectionStateHandlers.get(TEST_SESSION_ID)!
+    const receive = (frame: ServerMessage) => store.handleServerMessage(TEST_SESSION_ID, frame)
+    const request = { type: 'permission_request', requestId: 'A', toolName: 'Read', input: {} } as const
+    const snapshot: ServerMessage = { type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: ['A', 'B'], computerUseRequestIds: [] }
+    const answer = (id: string) => store.respondToPermission(TEST_SESSION_ID, id, false)
+    try {
+      connection('connected')
+      receive({ ...snapshot, toolRequestIds: [] })
+      receive(request)
+      receive({ ...request, requestId: 'B' })
+      expect(answer('A')).toBe(true)
+      connection('reconnecting')
+      expect(answer('B')).toBe(false)
+      connection('connected')
+      receive(request)
+      expect(answer('B')).toBe(false)
+      receive({ ...snapshot, toolRequestIds: [null] } as unknown as ServerMessage)
+      expect(answer('B')).toBe(false)
+      receive(snapshot)
+      receive({ type: 'session_state', turnState, activeBackgroundTaskIds: [] })
+      expect(store.getSession(TEST_SESSION_ID)).toMatchObject({
+        chatState: 'permission_pending', pendingPermission: { requestId: 'B' },
+      })
+      expect(answer('A')).toBe(false)
+      receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'A', allowed: false })
+      expect(answer('A')).toBe(false)
+      expect(answer('B')).toBe(true)
+      expect(sendMock.mock.calls.filter(([, frame]) => frame.type === 'permission_response')
+        .map(([, frame]) => frame.requestId)).toEqual(['A', 'B'])
+    } finally {
+      store.disconnectSession(TEST_SESSION_ID)
+    }
+  })
+
+  it('restores an uncertain answer on a new renderer without unlocking the same ID in another session or category', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession(), other: makeSession() } })
+    const store = useChatStore.getState()
+    const request = { type: 'permission_request', requestId: 'same', toolName: 'Read', input: {} } as const
+    store.handleServerMessage(TEST_SESSION_ID, { ...request, submitting: true })
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'computer_use_permission_request', requestId: 'same', request: {
+      requestId: 'same', reason: 'fixture', apps: [], requestedFlags: {}, screenshotFiltering: 'native',
+    } })
+    store.handleServerMessage('other', request)
+    expect(store.respondToPermission('other', 'same', true)).toBe(true)
+    store.respondToComputerUsePermission(TEST_SESSION_ID, 'same', {
+      granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+    })
+    const rejection = { type: 'error', message: 'retry', code: 'REJECTED', requestId: 'same', approvalOutcome: 'rejected' } as const
+    store.handleServerMessage('other', { ...rejection, permissionType: 'tool' })
+    store.handleServerMessage(TEST_SESSION_ID, { ...rejection, permissionType: 'computer_use' })
+    store.handleServerMessage(TEST_SESSION_ID, request)
+    expect(store.getSession(TEST_SESSION_ID)?.pendingComputerUsePermission?.submitting).toBe(false)
+    expect(store.getSession(TEST_SESSION_ID)?.pendingPermission?.approvalError).toBe('permission.outcomeUnknown')
+    expect(store.respondToPermission(TEST_SESSION_ID, 'same', true)).toBe(false)
+    expect(store.respondToPermission('other', 'same', true)).toBe(true)
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: false } as ServerMessage)
+    expect(store.getSession(TEST_SESSION_ID)?.pendingPermission).toBeNull()
+    expect(store.getSession(TEST_SESSION_ID)?.pendingComputerUsePermission?.requestId).toBe('same')
+  })
+
+  it('keeps an in-flight decision locked through an unrelated error until an authoritative empty snapshot', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const store = useChatStore.getState()
+    const request = { type: 'permission_request', requestId: 'A', toolName: 'Read', input: {} } as const
+    store.handleServerMessage(TEST_SESSION_ID, request)
+    expect(store.respondToPermission(TEST_SESSION_ID, 'A', true)).toBe(true)
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'error', code: 'OTHER_FAILURE', message: 'unrelated' })
+    store.handleServerMessage(TEST_SESSION_ID, request)
+    expect(store.respondToPermission(TEST_SESSION_ID, 'A', true)).toBe(false)
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false,
+    })
+    expect(store.getSession(TEST_SESSION_ID).pendingPermission).toBeNull()
+    expect(store.getSession(TEST_SESSION_ID).chatState).toBe('idle')
+  })
+
+  it('preserves a legacy single approval and its submission lock after an API error', () => {
+    const pending = { requestId: 'legacy', toolName: 'Read', input: {}, submitting: true }
+    useChatStore.setState({ sessions: {
+      [TEST_SESSION_ID]: { ...makeSession(), pendingPermission: pending, pendingPermissions: undefined },
+    } })
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'error', code: 'API_ERROR', message: 'unrelated' })
+    expect(store.getSession(TEST_SESSION_ID).pendingPermissions).toEqual({ legacy: pending })
+    expect(store.respondToPermission(TEST_SESSION_ID, 'legacy', true)).toBe(false)
+  })
+
+  it('locks another window on an uncertain answer even when it did not submit', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const store = useChatStore.getState()
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'permission_request', requestId: 'same', toolName: 'Read', input: {} })
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'error', message: 'unknown', code: 'PERMISSION_RESPONSE_UNCERTAIN',
+      requestId: 'same', permissionType: 'tool', approvalOutcome: 'uncertain',
+    })
+    expect(store.respondToPermission(TEST_SESSION_ID, 'same', true)).toBe(false)
   })
 
   it('associates rejection by both request id and permission category and preserves the send lock across replay', () => {

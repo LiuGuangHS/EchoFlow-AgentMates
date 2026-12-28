@@ -3,6 +3,7 @@ import { useCallback, useMemo, useState } from 'react'
 import { RefreshControl, ScrollView, View } from 'react-native'
 import { router } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
+import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask } from '../../core/operations'
 import { latestByTask, type RunSummary } from '../../core/schedulesView'
 import { useFocusedResource } from '../../core/useFocusedResource'
@@ -28,13 +29,14 @@ import { usePendingSwitches } from './usePendingSwitches'
 export const schedulePath = (id: string) => `/api/scheduled-tasks/${encodeURIComponent(id)}`
 
 /** 定时任务列表（Schedules 稿）：每 5 秒刷新，开关即时生效，点行看详情。 */
-export function ScheduleList({ hostId }: { hostId: string }) {
+export function ScheduleList({ hostId, phoneProject }: { hostId: string; phoneProject?: string }) {
   const colors = useColors()
+  const local = hostId === phoneId
   const { host, client, error: connectionError } = useConnection(hostId)
   const resource = useFocusedResource(
     useCallback(
       async (signal: AbortSignal) => {
-        if (!client) throw new Error('正在连接电脑')
+        if (!client) throw new Error(local ? '正在连接本机' : '正在连接电脑')
         const [tasks, runs] = await Promise.all([
           client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', { signal }),
           client.get<{ runs: RunSummary[] }>(
@@ -44,7 +46,7 @@ export function ScheduleList({ hostId }: { hostId: string }) {
         ])
         return { tasks: tasks.tasks, runs: runs.runs }
       },
-      [client]
+      [client, local]
     ),
     5000
   )
@@ -79,7 +81,7 @@ export function ScheduleList({ hostId }: { hostId: string }) {
     <ScreenView>
       <NavBar
         right={
-          <IconButton icon="plus" label="新建定时任务" strokeWidth={2} onPress={openCreate} />
+          <IconButton icon="plus" label="新建定时任务" strokeWidth={2} disabled={!client} onPress={openCreate} />
         }
       />
       <ScrollView
@@ -97,7 +99,9 @@ export function ScheduleList({ hostId }: { hostId: string }) {
       >
         <LargeTitle
           title="定时任务"
-          subtitle={`${host?.name ?? '电脑'} 开着、${PRODUCT_NAME} 在运行时，按计划指定的时区执行`}
+          subtitle={local
+            ? '请保持应用在前台。切到后台后，任务可能延迟或暂停。重新打开应用时会检查已到期任务。'
+            : `${host?.name ?? '电脑'} 开着、${PRODUCT_NAME} 在运行时，按计划指定的时区执行`}
           style={{ paddingBottom: 16 }}
         />
         <InlineError text={connectionError || resource.error} style={{ marginBottom: 12 }} />
@@ -111,6 +115,7 @@ export function ScheduleList({ hostId }: { hostId: string }) {
                   {index > 0 && <Separator />}
                   <ScheduleRow
                     task={task}
+                    phoneProject={phoneProject}
                     run={runs.get(task.id)}
                     enabled={switches.value(task.id, task.enabled !== false)}
                     now={new Date(now)}
@@ -126,13 +131,13 @@ export function ScheduleList({ hostId }: { hostId: string }) {
                 </View>
               ))}
             </Group>
-            <Footnote style={{ paddingTop: 10 }}>点开任务可修改执行计划。执行内容可在电脑上继续编辑。</Footnote>
+            <Footnote style={{ paddingTop: 10 }}>{local ? '点开任务可修改执行时间、立即运行或查看结果。' : '点开任务可修改执行计划。执行内容可在电脑上继续编辑。'}</Footnote>
           </>
         ) : tasks ? (
           <EmptyState
             icon="clock"
             title="还没有定时任务"
-            detail="选一个时间，到点后由这台电脑执行。"
+            detail={local ? '选择执行时间，在此手机上新建会话或继续已有会话。' : '选一个时间，到点后由这台电脑执行。'}
             action={
               <View style={{ alignItems: 'center' }}>
                 <Button title="新建" icon="plus" onPress={openCreate} disabled={!client} />
@@ -144,6 +149,7 @@ export function ScheduleList({ hostId }: { hostId: string }) {
       <NewScheduleSheet
         visible={creating}
         client={client}
+        phoneProject={phoneProject}
         onClose={() => setCreating(false)}
         onCreated={() => {
           setCreating(false)

@@ -67,6 +67,24 @@ describe('buildOpenWithMenuItemsForHref', () => {
     expect(useUIStore.getState().toasts).toEqual([])
   })
 
+  it.each(['C:/work/setup.exe', 'file:///work/output.parquet', '/work/output.parquet'])(
+    'reports an unsupported file without resolving any targets for %s',
+    async href => {
+      expect(await buildOpenWithMenuItemsForHref(href, { sessionId: 's1', t })).toEqual([])
+      expect(getTargetsForPath).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toMatchObject([{ type: 'error', message: 'workspace.document.unsupported' }])
+    },
+  )
+
+  it.each(['#section', 'mailto:reader@example.com', 'javascript:unsafe.md'])(
+    'does not treat %s as an unsupported file or offer an action',
+    async href => {
+      expect(await buildOpenWithMenuItemsForHref(href, { sessionId: 's1', t })).toEqual([])
+      expect(getTargetsForPath).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toEqual([])
+    },
+  )
+
   it('does not consult the server for a URL reference', async () => {
     const items = await buildOpenWithMenuItemsForHref('https://example.com', {
       sessionId: 's1',

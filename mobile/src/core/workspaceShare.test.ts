@@ -69,3 +69,23 @@ test('switching files during the system availability check cancels later native 
   })
   expect(effects).toEqual(['file B', '/cache/B'])
 })
+
+test('a pending cache write cannot share an incomplete file or open a sheet after blur', async () => {
+  const requests = new FocusedRequests()
+  requests.focus()
+  const write = deferred<string>()
+  const shared: string[] = []
+  const completion = shareFocusedWorkspaceFile(requests.begin()!, {
+    download: async () => 'file',
+    available: async () => true,
+    write: () => write.promise,
+    share: async (uri) => { shared.push(uri) },
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(shared).toEqual([])
+  requests.blur()
+  write.resolve('/cache/file')
+  await completion
+  expect(shared).toEqual([])
+})

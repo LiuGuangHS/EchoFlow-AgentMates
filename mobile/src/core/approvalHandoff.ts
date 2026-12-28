@@ -4,7 +4,7 @@ import type { ClientMessage, ServerEvent } from './types'
 
 type Kind = 'tool' | 'computer_use'
 export type ApprovalSubmission = { kind: Kind; requestId: string; sender: symbol; cseq?: number }
-type Decision = 'uncertain' | ApprovalSubmission
+type Decision = 'uncertain' | 'submitting' | ApprovalSubmission
 type Attempt = { generation: number; decision?: Decision }
 const category = () => ({ requests: new Map<string, Attempt>(), settled: new Set<string>() })
 type Session = Record<Kind, ReturnType<typeof category>> & { pages: number }
@@ -87,7 +87,7 @@ export class ApprovalHandoff {
   awaitingToolResult(state: ChatState, cack: number) {
     return state.permissions.some(request => {
       const decision = this.#session.tool.requests.get(request.requestId)?.decision
-      return decision === 'uncertain' || (typeof decision === 'object' && decision.sender === this.#sender &&
+      return decision === 'uncertain' || decision === 'submitting' || (typeof decision === 'object' && decision.sender === this.#sender &&
         decision.cseq !== undefined && decision.cseq <= cack)
     })
   }
@@ -98,6 +98,7 @@ export class ApprovalHandoff {
     const kind = message.type === 'computer_use_permission_response' ? 'computer_use' : 'tool'
     if (this.#session[kind].settled.has(message.requestId)) return false
     const decision = this.#session[kind].requests.get(message.requestId)?.decision
+    if (kind === 'tool' && state.permissions.some(item => item.requestId === message.requestId && item.submitting)) return false
     if (message.type === 'ask_user_question_activity') {
       return !decision && state.permissions.some(request =>
         request.requestId === message.requestId && request.toolName === 'AskUserQuestion')
@@ -121,6 +122,10 @@ export class ApprovalHandoff {
         const kind = event.type === 'permission_request' ? 'tool' : 'computer_use'
         if (this.#session[kind].settled.has(event.requestId)) return false
         this.#remember(kind, event.requestId)
+        if (event.type === 'permission_request' && event.submitting &&
+            !this.#session.tool.requests.get(event.requestId)?.decision) {
+          this.#record('tool', event.requestId, 'submitting')
+        }
         break
       }
       case 'permission_resolved':
@@ -143,7 +148,7 @@ export class ApprovalHandoff {
         if (attempt.decision === 'uncertain') return false
         if (event.code === 'RUNTIME_APPROVAL_SYNC_REQUIRED') {
           // Runtime errors go only to the submitting socket.
-          if (attempt.decision?.sender !== this.#sender) return false
+          if (attempt.decision !== 'submitting' && attempt.decision?.sender !== this.#sender) return false
         } else {
           // Count broadcasts even before our first submission. Another device
           // may have tried first and a second page can still be behind.

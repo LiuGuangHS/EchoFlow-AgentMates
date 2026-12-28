@@ -1,4 +1,4 @@
-import type { SlashCommandOption } from '@/types/slashCommand'
+import type { SlashCommandOption } from '../types/slashCommand'
 
 // The runtime enforces the capability boundary and decides what a lean session
 // may run. A lean session's own command list has already passed that rule: the

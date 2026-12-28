@@ -8,6 +8,10 @@
 
 import * as fs from 'fs/promises'
 import * as path from 'path'
+import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { isLoopbackHost } from '../h5AccessPolicy.js'
+import { isVertexEndpointUrl } from '../proxy/geminiEndpoint.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { buildOpenaiEndpoint } from '../proxy/openaiEndpoint.js'
@@ -30,6 +34,7 @@ import {
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { ECHOFLOWSIHUB_OAUTH, echoFlowSiHubOAuthService } from './echoFlowSiHubOAuthService.js'
+import { echoFlowAccountService } from './echoflowApiService.js'
 import { ECHOFLOW_MAIN_FREE_BASE_URL, echoFlowMainFreeService } from './echoFlowMainFreeService.js'
 import {
   GROK_MODEL_CATALOG_ENV_KEY,
@@ -45,7 +50,7 @@ import {
   CLAUDE_OFFICIAL_DEFAULT_MODELS,
 } from './claudeOfficialRuntime.js'
 import { SettingsService } from './settingsService.js'
-import { shouldForceProxyForRedaction } from '../../services/localRedactionGuard.js'
+import { readLocalRedactionState, shouldForceProxyForRedaction } from '../../services/localRedactionGuard.js'
 import {
   fetchMagpieModels,
   isMagpieProvider,
@@ -85,6 +90,7 @@ import { resolveModelReasoningProfile } from '../../shared/modelReasoning.js'
 import { applyUpstreamHeaders, resolveUpstreamHeaders } from '../proxy/upstreamHeaders.js'
 import {
   getNetworkProxyFetchOptions,
+  getNetworkProxyUrl,
   loadNetworkSettings,
   type NetworkSettings,
 
@@ -122,15 +128,15 @@ import {
   isBuiltInProviderId,
   supportsEnvironmentAuth,
 } from '../types/provider.js'
-import { LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
+import { LEGACY_PERSISTED_TAGS, readEnvWithLegacy } from '../../shared/brandCompatibility.js'
 
 type ProviderAuthStatus = {
   hasAuth: boolean
-  source: 'agentmates-provider' | typeof LEGACY_PERSISTED_TAGS.providerSource | 'claude-oauth' | 'openai-oauth' | 'grok-oauth' | 'deepseek-oauth' | 'echoflowsihub-app-oauth' | 'original-settings' | 'env' | 'none'
+  source: 'agentmates-provider' | typeof LEGACY_PERSISTED_TAGS.providerSource | 'claude-oauth' | 'openai-oauth' | 'grok-oauth' | 'deepseek-oauth' | 'echoflowsihub-app-oauth' | 'echoflow-main-free' | 'original-settings' | 'env' | 'none'
   activeProvider?: string
 }
 
-type ProxyProvider = {
+export type ProxyProvider = {
   echoflowsihub?: EchoFlowSiHubSource
   echoflowMainFree?: EchoFlowMainFreeSource
   id: string
@@ -159,18 +165,42 @@ export type ProviderProcessBinding = {
   prepareKeyRefresh: () => Promise<(() => void) | undefined>
   onRevoke?: () => void
 }
-const processProxies = new Map<string, { config: ProxyProvider; binding: ProviderProcessBinding }>()
-const pendingProviderReads = new Set<{ id: string; revoked: boolean }>()
+type ProcessBinding = Pick<ProviderProcessBinding, 'controller' | 'onRevoke'> & { nativeModelId?: string }
+// Native grants share revocation with CLI bindings, but a symbol can never
+// be resolved by the desktop's /proxy/providers/:id HTTP endpoint.
+const processProxies = new Map<string | symbol, { config: ProxyProvider; binding: ProcessBinding }>()
+const pendingProviderReads = new Set<{ id: string; revoked: boolean; siHubRevoked?: boolean; nativeModelId?: string }>()
 
-function revokeProcessProxies(providerId: string) {
+type EchoFlowProviderChange = 'authorize' | 'sync' | 'select'
+
+function revokeProcessBinding(binding: ProcessBinding) {
+  binding.controller.abort()
+  binding.onRevoke?.()
+}
+
+function registerProcessProxy(reference: string | symbol, config: ProxyProvider, binding: ProcessBinding) {
+  processProxies.set(reference, { config, binding })
+  binding.controller.signal.addEventListener('abort', () => processProxies.delete(reference), { once: true })
+}
+
+function revokeProcessProxies(providerId: string, nativeChanged?: (modelId: string) => boolean) {
+  const revoked = (modelId?: string) => !nativeChanged || (modelId !== undefined && nativeChanged(modelId))
   for (const read of pendingProviderReads) {
-    if (read.id === providerId) read.revoked = true
+    if (read.id === providerId && revoked(read.nativeModelId)) read.revoked = true
   }
   for (const { config, binding } of processProxies.values()) {
-    if (config.id !== providerId) continue
-    binding.controller.abort()
-    binding.onRevoke?.()
+    if (config.id !== providerId || !revoked(binding.nativeModelId)) continue
+    revokeProcessBinding(binding)
   }
+}
+
+// Only Electron's SystemProxyBridge advertises this exact listen(0) origin
+// through the dedicated variable. A loopback HTTP(S)_PROXY is an ordinary proxy.
+function nativeSystemBridgePort(network: NetworkSettings, proxyUrl: string | null): number | undefined {
+  if (network.proxy.mode !== 'system' || !proxyUrl ||
+      proxyUrl !== readEnvWithLegacy(process.env, 'SYSTEM_PROXY_URL') || !URL.canParse(proxyUrl)) return
+  const port = Number(new URL(proxyUrl).port)
+  return port >= 1024 && proxyUrl === `http://127.0.0.1:${port}` ? port : undefined
 }
 
 const DEFAULT_INDEX: ProvidersIndex = {
@@ -442,11 +472,23 @@ export class ProviderService {
     return normalized
   }
 
-  async configureEchoFlowSiHub(source: EchoFlowSiHubSource, main: string, signal: AbortSignal, explicit = false): Promise<void> {
+  revokeEchoFlowSiHubBindings() {
+    for (const read of pendingProviderReads) read.siHubRevoked = true
+    for (const { config, binding } of processProxies.values()) {
+      if (config.echoflowsihub) revokeProcessBinding(binding)
+    }
+  }
+
+  async configureEchoFlowSiHub(
+    source: EchoFlowSiHubSource,
+    main: string,
+    signal: AbortSignal,
+    change: EchoFlowProviderChange = 'authorize',
+  ): Promise<void> {
     const index = await this.readIndex()
     const existing = index.providers.find(provider =>
       provider.credentialSource?.kind === source.kind && provider.credentialSource.subject === source.subject)
-    if (!explicit && existing && resolveEchoFlowSiHubFormat(source, existing.models.main)) main = existing.models.main
+    if (change === 'authorize' && existing && resolveEchoFlowSiHubFormat(source, existing.models.main)) main = existing.models.main
     const apiFormat = resolveEchoFlowSiHubFormat(source, main)
     if (!apiFormat) throw ApiError.badRequest('Unknown EchoFlow SiHub model')
     const provider: SavedProvider = {
@@ -462,25 +504,28 @@ export class ProviderService {
       models: { main, sonnet: main, opus: main, haiku: main },
       credentialSource: { ...existing?.credentialSource, ...source },
     }
-    await this.saveEchoFlowProvider(index, existing, provider, signal)
+    await this.saveEchoFlowProvider(index, existing, provider, signal, change)
   }
 
   async configureEchoFlowMainFree(
     source: EchoFlowMainFreeSource,
     main: string,
     signal: AbortSignal,
-    displayName: string,
+    displayName: string | undefined,
+    change: 'sync' | 'select' = 'select',
   ): Promise<string> {
     const index = await this.readIndex()
     const existing = index.providers.find(provider =>
       provider.credentialSource?.kind === source.kind &&
       provider.credentialSource.tokenId === source.tokenId &&
       provider.credentialSource.accountId === source.accountId)
-    if (existing && !main) main = existing.models.main
+    if (existing && (!main || (change === 'sync' && source.freeModels.includes(existing.models.main)))) {
+      main = existing.models.main
+    }
     const provider: SavedProvider = {
       ...existing,
       id: existing?.id ?? crypto.randomUUID(),
-      name: displayName,
+      name: displayName ?? existing?.name ?? 'EchoFlow SiHub 福利模型',
       presetId: 'echoflowai',
       baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
       apiKey: '',
@@ -488,9 +533,9 @@ export class ProviderService {
       apiFormat: 'openai_chat',
       runtimeKind: 'anthropic_compatible',
       models: { main, sonnet: main, opus: main, haiku: main },
-      credentialSource: source,
+      credentialSource: { ...existing?.credentialSource, ...source },
     }
-    await this.saveEchoFlowProvider(index, existing, provider, signal)
+    await this.saveEchoFlowProvider(index, existing, provider, signal, change)
     return provider.id
   }
 
@@ -501,6 +546,14 @@ export class ProviderService {
     apiKey: string,
   ): Promise<void> {
     const index = await this.readIndex()
+    if (endpoint === 'main') {
+      for (const provider of index.providers) {
+        const source = provider.credentialSource
+        if (source?.kind === 'echoflow-main-free' && source.tokenId === tokenId && source.accountId === accountId) {
+          revokeProcessProxies(provider.id)
+        }
+      }
+    }
     const linked = index.providers.filter(provider => {
       const source = provider.credentialSource
       return source?.kind === 'echoflow-token' && source.personal !== true &&
@@ -539,14 +592,21 @@ export class ProviderService {
     return provider.id
   }
 
-  private async saveEchoFlowProvider(index: ProvidersIndex, existing: SavedProvider | undefined, provider: SavedProvider, signal: AbortSignal) {
+  private async saveEchoFlowProvider(
+    index: ProvidersIndex,
+    existing: SavedProvider | undefined,
+    provider: SavedProvider,
+    signal: AbortSignal,
+    change: EchoFlowProviderChange = 'select',
+  ) {
+    signal.throwIfAborted()
+    if (change === 'sync' && isDeepStrictEqual(existing, provider)) return
     if (existing) {
       index.providers[index.providers.indexOf(existing)] = provider
     } else {
       index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
       index.providers.push(provider)
     }
-    signal.throwIfAborted()
     const active = existing && index.activeId === existing.id
     const previous = active && existing.models.main !== provider.models.main ? await this.readSettings() : undefined
     if (active) {
@@ -555,7 +615,8 @@ export class ProviderService {
     try {
       await this.writeIndex(index, signal)
       // A new authorization supersedes the previous grant even for the same subject.
-      if (existing) revokeProcessProxies(existing.id)
+      if (change === 'authorize') this.revokeEchoFlowSiHubBindings()
+      else if (existing) revokeProcessProxies(existing.id)
     } catch (error) {
       if (active) {
         await this.syncToSettings(existing, previous ? { model: previous.model, modelContext: previous.modelContext } : undefined)
@@ -675,6 +736,10 @@ export class ProviderService {
         (existing.credentialSource?.kind === 'echoflow-token' && updated.credentialSource?.kind === 'echoflow-token' &&
           (existing.credentialSource.tokenId !== updated.credentialSource.tokenId || existing.credentialSource.endpoint !== updated.credentialSource.endpoint))) {
       revokeProcessProxies(id)
+    } else {
+      // A native grant cannot refresh credentials or switch endpoints between turns.
+      revokeProcessProxies(id, modelId =>
+        this.nativeModelScope(existing, modelId)?.identity !== this.nativeModelScope(updated, modelId)?.identity)
     }
 
     if (index.activeId === id) {
@@ -899,11 +964,13 @@ export class ProviderService {
   }
 
   async resolveProcessProvider(id: string, capture?: { binding?: ProviderProcessBinding }) {
-    const read = { id, revoked: false }
+    const read = { id, revoked: false, siHubRevoked: false }
     pendingProviderReads.add(read)
     try {
       const provider = await this.getProvider(id)
-      if (read.revoked) throw ApiError.conflict('Provider binding expired. Reopen the session.')
+      if (read.revoked || (read.siHubRevoked && provider.credentialSource?.kind === 'echoflowsihub-app-oauth')) {
+        throw ApiError.conflict('Provider binding expired. Reopen the session.')
+      }
       return { provider, env: this.buildProviderRuntimeEnv(provider, capture) }
     } finally {
       pendingProviderReads.delete(read)
@@ -933,11 +1000,97 @@ export class ProviderService {
       const key = resolveProviderApiKey(current, getPresetDefaultEnv(current.presetId))
       return () => { config.apiKey = key }
     }
-    capture.binding = { controller, proxy: config.proxy, prepareKeyRefresh }
-    processProxies.set(reference, { config, binding: capture.binding })
-    controller.signal.addEventListener('abort', () => processProxies.delete(reference), { once: true })
+    const binding: ProviderProcessBinding = { controller, proxy: config.proxy, prepareKeyRefresh }
+    if (config.echoflowMainFree) {
+      const credential = echoFlowAccountService.accountCredentialSignal('main')
+      credential.addEventListener('abort', () => revokeProcessBinding(binding), { once: true, signal: controller.signal })
+    }
+    capture.binding = binding
+    registerProcessProxy(reference, config, binding)
     env.ANTHROPIC_BASE_URL = origin + '/proxy/providers/' + reference
     return env
+  }
+
+  private nativeModelScope(provider: SavedProvider, modelId: string) {
+    if (provider.runtimeKind !== 'anthropic_compatible' || provider.credentialSource !== undefined ||
+        isBuiltInProviderId(provider.presetId) || provider.presetId === 'official' ||
+        provider.presetId === 'echoflowsihub' || isMagpieProvider(provider)) return null
+    const model = normalizeModelStringForAPI(modelId)
+    if (!model.trim() || !Object.values(provider.models).some(id => normalizeModelStringForAPI(id) === model)) return null
+    const config = this.toProxyConfig(provider)
+    if (!config || config.authStrategy === 'dual_dummy' || !URL.canParse(config.baseUrl)) return null
+    const rule = resolveModelApiRule(config.modelApiFormats, model)
+    const format = rule?.apiFormat ?? config.apiFormat
+    const target = new URL(resolveModelApiBaseUrl(config.baseUrl, rule))
+    if (!ApiFormatSchema.safeParse(format).success || supportsEnvironmentAuth(format) ||
+        (format === 'gemini' && isVertexEndpointUrl(target.href)) ||
+        !['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.hash ||
+        (format === 'anthropic' && target.search) ||
+        (!provider.apiKey.trim() && !isLoopbackHost(target.hostname))) return null
+
+    // The selected model must still be authorized. Display fields, other model
+    // slots and image-generation credentials have no part in a text grant.
+    const identity = JSON.stringify({
+      id: provider.id, presetId: provider.presetId, modelId, format, endpoint: target.href,
+      principal: provider.apiKey.trim() ? 'api_key' : 'local', key: config.apiKey,
+      authStrategy: config.authStrategy, upstreamHeaders: config.upstreamHeaders,
+      requestCompatibility: format === 'anthropic' ? undefined : config.requestCompatibility,
+      proxy: config.proxy?.mode === 'follow_global' ? undefined : config.proxy,
+    })
+    return { config, identity }
+  }
+
+  private async resolveNativeModel(providerId: string, modelId: string) {
+    if (!providerId || isBuiltInProviderId(providerId) || isProcessProxyReference(providerId)) {
+      throw ApiError.badRequest('Native sessions require an API key or a loopback endpoint')
+    }
+    const scope = this.nativeModelScope(await this.getProvider(providerId), modelId)
+    if (!scope) throw ApiError.badRequest('Unsupported native provider or model')
+    const { config, identity } = scope
+    // Validate redaction before the general settings reader can recover a damaged file.
+    readLocalRedactionState()
+    const network = resolveProviderNetworkSettings(await loadNetworkSettings(), config.proxy)
+    const proxyUrl = getNetworkProxyUrl(network)
+    const bridgePort = nativeSystemBridgePort(network, proxyUrl)
+    // Persist the bridge identity across launches. Keep the original serialized
+    // fields and order for every other route so existing grants still match.
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      identity, network,
+      proxyUrl: bridgePort === undefined ? proxyUrl : { kind: 'desktop-system-bridge' },
+      noProxy: proxyUrl ? process.env.no_proxy || process.env.NO_PROXY || '' : '',
+    })).digest('hex')
+    // Recheck the exact desktop origin synchronously across the input fsync.
+    const isBridgeCurrent = () => bridgePort === undefined || nativeSystemBridgePort(network, proxyUrl) === bridgePort
+    return { config, fingerprint, network, bridgePort, isBridgeCurrent }
+  }
+
+  async nativeModelFingerprint(providerId: string, modelId: string): Promise<string> {
+    return (await this.resolveNativeModel(providerId, modelId)).fingerprint
+  }
+
+  async openNativeModelRoute(providerId: string, modelId: string) {
+    const { serveNativeModelRoute } = await import('../proxy/nativeModelRoute.js')
+    const read = { id: providerId, revoked: false, nativeModelId: modelId }
+    pendingProviderReads.add(read)
+    try {
+      const { config, fingerprint, network, bridgePort, isBridgeCurrent } = await this.resolveNativeModel(providerId, modelId)
+      if (read.revoked) throw ApiError.conflict('Provider binding expired. Reopen the session.')
+      const controller = new AbortController()
+      const signal = controller.signal
+      const close = () => controller.abort()
+      const validate = async () => {
+        signal.throwIfAborted()
+        // A live route must still use the exact bridge it opened with, even on retries.
+        const current = await this.resolveNativeModel(providerId, modelId).catch(() => null)
+        if (!current || current.fingerprint !== fingerprint || current.bridgePort !== bridgePort) close()
+        signal.throwIfAborted()
+      }
+      const route = serveNativeModelRoute({ config, modelId, network, validate, signal })
+      registerProcessProxy(Symbol(), config, { controller, nativeModelId: modelId })
+      return { ...route, fingerprint, signal, close, isBridgeCurrent }
+    } finally {
+      pendingProviderReads.delete(read)
+    }
   }
 
   private async syncToSettings(provider: SavedProvider, selection?: { model: unknown; modelContext: unknown }): Promise<void> {

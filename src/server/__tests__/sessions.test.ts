@@ -63,36 +63,6 @@ async function cleanupTmpDir(): Promise<void> {
   delete process.env.CLAUDE_CONFIG_DIR
 }
 
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-  })
-}
-
-async function createCleanGitRepo(baseDir: string): Promise<string> {
-  const workDir = path.join(
-    baseDir,
-    `repo-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-  )
-
-  await fs.mkdir(workDir, { recursive: true })
-  git(workDir, 'init')
-  git(workDir, 'config', 'user.email', 'sessions-api@example.com')
-  git(workDir, 'config', 'user.name', 'Sessions API')
-  git(workDir, 'checkout', '-b', 'main')
-  await fs.writeFile(path.join(workDir, 'README.md'), 'main\n')
-  git(workDir, 'add', 'README.md')
-  git(workDir, 'commit', '-m', 'initial')
-  git(workDir, 'checkout', '-b', 'feature/rail')
-  await fs.writeFile(path.join(workDir, 'feature.txt'), 'feature\n')
-  git(workDir, 'add', 'feature.txt')
-  git(workDir, 'commit', '-m', 'feature')
-  git(workDir, 'checkout', 'main')
-
-  return workDir
-}
-
 /** Write a JSONL session file with given entries. */
 async function writeSessionFile(
   projectDir: string,
@@ -193,12 +163,7 @@ async function createWorkspaceApiGitRepo(baseDir: string): Promise<string> {
 }
 
 async function createCleanGitRepo(baseDir: string): Promise<string> {
-  const workDir = path.join(
-    baseDir,
-    `repo-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-  )
-
-  await fs.mkdir(workDir, { recursive: true })
+  const workDir = await fs.mkdtemp(path.join(baseDir, 'repo-'))
   git(workDir, 'init')
   git(workDir, 'config', 'user.email', 'sessions-api@example.com')
   git(workDir, 'config', 'user.name', 'Sessions API')
@@ -3644,6 +3609,229 @@ describe('SessionService', () => {
   // deleteSession
   // --------------------------------------------------------------------------
 
+  async function discardPlaceholder(id: string, retireSession?: (id: string) => Promise<void>) {
+    const { handleSessionsApi } = await import('../api/sessions.js')
+    const url = new URL(`http://localhost/api/sessions/${id}/discard-placeholder`)
+    return handleSessionsApi(new Request(url, { method: 'POST' }), url, url.pathname.split('/').filter(Boolean), { retireSession })
+  }
+
+  it('discards an unused project placeholder and retires its session', async () => {
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const retired: string[] = []
+    try {
+      const response = await discardPlaceholder(sessionId, async id => { retired.push(id) })
+      expect(response.status).toBe(200)
+      expect(await sessionService.getSessionLaunchInfo(sessionId)).toBeNull()
+      expect(retired).toEqual([sessionId])
+    } finally {
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  })
+
+  for (const changed of [false, true]) {
+    it(`checks the original memory-only project placeholder before cleanup, updated=${changed}`, async () => {
+      await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
+      resetSettingsCache()
+      const { sessionId } = await sessionService.createSession(tmpDir)
+      try {
+        expect(await sessionService.findSessionFile(sessionId)).toBeNull()
+        if (changed) await sessionService.renameSession(sessionId, 'My private draft')
+        expect((await discardPlaceholder(sessionId)).status).toBe(changed ? 409 : 200)
+        const info = await sessionService.getSessionLaunchInfo(sessionId)
+        if (changed) expect(info?.customTitle).toBe('My private draft')
+        else expect(info).toBeNull()
+      } finally {
+        conversationService.unmarkSessionDeleted(sessionId)
+      }
+    })
+  }
+
+  for (const memory of [false, true]) {
+    for (const change of ['none', 'rename', 'explicit model', 'task notification'] as const) {
+      it(`checks prewarm ownership after ${change}, memory=${memory}`, async () => {
+        if (memory) {
+          await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
+          resetSettingsCache()
+        }
+        const { sessionId, workDir } = await sessionService.createSession(tmpDir)
+        try {
+          const metadata = { workDir, runtimeModelId: 'mock-default', runtimeProviderId: null }
+          if (change === 'rename') await sessionService.renameSession(sessionId, 'Keep my project')
+          await sessionService.appendSessionMetadata(sessionId, metadata, undefined, 'prewarm')
+          if (change === 'explicit model') await sessionService.appendSessionMetadata(sessionId, metadata)
+          if (change === 'task notification') {
+            await sessionService.appendSessionTaskNotification(sessionId, {
+              taskId: 'task', toolUseId: 'tool', status: 'completed',
+            })
+          }
+          expect((await discardPlaceholder(sessionId)).status).toBe(change === 'none' ? 200 : 409)
+          const info = await sessionService.getSessionLaunchInfo(sessionId)
+          if (change === 'none') expect(info).toBeNull()
+          else expect(info?.runtimeModelId).toBe('mock-default')
+          if (change === 'rename') expect(info?.customTitle).toBe('Keep my project')
+        } finally {
+          conversationService.unmarkSessionDeleted(sessionId)
+        }
+      })
+    }
+  }
+
+  it('rechecks an input claim that leaves the prewarmed transcript unchanged', async () => {
+    const { sessionId, workDir } = await sessionService.createSession(tmpDir)
+    await sessionService.appendSessionMetadata(sessionId, { workDir, runtimeModelId: 'mock' }, undefined, 'prewarm')
+    await expect(sessionService.discardPlaceholder(sessionId, () => {
+      sessionService.claimPlaceholder(sessionId)
+    })).rejects.toMatchObject({ statusCode: 409 })
+    expect(await sessionService.getSessionLaunchInfo(sessionId)).toMatchObject({ runtimeModelId: 'mock' })
+  })
+
+  it('does not adopt unrelated transcript bytes when prewarm appends its defaults', async () => {
+    const { sessionId, workDir } = await sessionService.createSession(tmpDir)
+    const { filePath } = (await sessionService.findSessionFile(sessionId))!
+    const extra = JSON.stringify({ type: 'extension', value: 'keep' }) + '\n'
+    await fs.appendFile(filePath, extra)
+    await sessionService.appendSessionMetadata(sessionId, { workDir, runtimeModelId: 'mock' }, undefined, 'prewarm')
+    expect((await discardPlaceholder(sessionId)).status).toBe(409)
+    expect(await fs.readFile(filePath, 'utf8')).toContain(extra)
+  })
+
+  it('requires local creation evidence to discard a project placeholder after restart', async () => {
+    const { sessionId } = await service.createSession(tmpDir)
+    const response = await discardPlaceholder(sessionId)
+    expect(response.status).toBe(409)
+    expect(await service.findSessionFile(sessionId)).not.toBeNull()
+  })
+
+  it('keeps a project placeholder if its content changes under the final check', async () => {
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const { filePath } = (await sessionService.findSessionFile(sessionId))!
+    const { appendFileSync } = await import('node:fs')
+    await expect(sessionService.discardPlaceholder(sessionId, () => {
+      appendFileSync(filePath, JSON.stringify(makeUserEntry('new turn')) + '\n')
+    })).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(filePath, 'utf8')).toContain('new turn')
+  })
+
+  it('cancels a pending project placeholder cleanup when the client disconnects', async () => {
+    const { handleSessionsApi } = await import('../api/sessions.js')
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const url = new URL(`http://localhost/api/sessions/${sessionId}/discard-placeholder`)
+    const request = new Request(url, { method: 'POST', signal: AbortSignal.abort() })
+    expect((await handleSessionsApi(request, url, url.pathname.split('/').filter(Boolean), {})).status).toBe(499)
+    expect(await sessionService.findSessionFile(sessionId)).not.toBeNull()
+  })
+
+  it('keeps the project placeholder if a rename was accepted first', async () => {
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const lookup = sessionService.getSessionLaunchInfo.bind(sessionService)
+    let started!: () => void
+    let release!: () => void
+    const entered = new Promise<void>(resolve => { started = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const delayed = spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(async id => {
+      const info = await lookup(id)
+      started()
+      await gate
+      return info
+    })
+    try {
+      const rename = sessionService.renameSession(sessionId, 'Keep my draft')
+      await entered
+      const discard = discardPlaceholder(sessionId)
+      release()
+      await rename
+      expect((await discard).status).toBe(409)
+      expect((await lookup(sessionId))?.customTitle).toBe('Keep my draft')
+    } finally {
+      release()
+      delayed.mockRestore()
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  })
+
+  it('rejects a rename queued after a project placeholder was discarded', async () => {
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const [discard, rename] = await Promise.allSettled([
+      sessionService.discardPlaceholder(sessionId, () => {}),
+      sessionService.renameSession(sessionId, 'Too late'),
+    ])
+    expect(discard.status).toBe('fulfilled')
+    expect(rename).toMatchObject({ status: 'rejected', reason: { statusCode: 404 } })
+    expect(await sessionService.findSessionFile(sessionId)).toBeNull()
+  })
+
+  it('preserves a project placeholder after revocation while waiting for the write lock', async () => {
+    const { handleSessionsApi } = await import('../api/sessions.js')
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const controller = new AbortController()
+    const url = new URL(`http://localhost/api/sessions/${sessionId}/discard-placeholder`)
+    try {
+      const result = handleSessionsApi(new Request(url, { method: 'POST' }), url, url.pathname.split('/').filter(Boolean), {
+        deviceSignal: controller.signal,
+      })
+      controller.abort()
+      expect((await result).status).toBe(401)
+      expect(await sessionService.findSessionFile(sessionId)).not.toBeNull()
+    } finally {
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  })
+
+  for (const change of ['message', 'binding', 'startup', 'archive', 'checkpoint', 'incomplete record', 'directory change', 'clear', 'completed backup', 'title'] as const) {
+    it(`keeps a project placeholder claimed by a concurrent ${change} before any deletion side effects`, async () => {
+      const { sessionId, workDir } = await sessionService.createSession(tmpDir)
+      const { filePath } = (await sessionService.findSessionFile(sessionId))!
+      const mark = spyOn(conversationService, 'markSessionDeleted')
+      const retired: string[] = []
+      let finishStartup: (() => void) | undefined
+      try {
+        if (change === 'message') {
+          await fs.appendFile(filePath, JSON.stringify(makeUserEntry('another window')) + '\n')
+        } else if (change === 'binding') {
+          await service.appendSessionMetadata(sessionId, {
+            workDir,
+            executionBinding: {
+              schemaVersion: 1, engineId: 'antigravity', driverId: 'antigravity-acp',
+              installationId: 'system-agy', nativeSessionId: 'external-session', cwd: workDir,
+            },
+          })
+        } else if (change === 'startup') {
+          const { __registerPendingSessionStartupForTests } = await import('../ws/handler.js')
+          __registerPendingSessionStartupForTests(sessionId, new Promise(resolve => { finishStartup = resolve }))
+        } else if (change === 'archive') {
+          await sessionService.setSessionArchived(sessionId, true)
+        } else if (change === 'checkpoint') {
+          const snapshot = makeFileHistorySnapshotEntry('checkpoint', { 'file.ts': { backupFileName: 'before', version: 1 } })
+          await fs.appendFile(filePath, JSON.stringify(snapshot) + '\n')
+        } else if (change === 'directory change') {
+          await fs.appendFile(filePath, JSON.stringify({ type: 'session-meta', workDir: path.dirname(workDir) }) + '\n')
+        } else if (change === 'clear') {
+          await sessionService.clearSessionTranscript(sessionId)
+        } else if (change === 'completed backup') {
+          const lines = (await fs.readFile(filePath, 'utf8')).split('\n')
+          const snapshot = JSON.parse(lines[0]!)
+          snapshot.snapshot.completedFileBackups = { 'file.ts': { backupFileName: 'after', version: 2 } }
+          lines[0] = JSON.stringify(snapshot)
+          await fs.writeFile(filePath, lines.join('\n'))
+        } else if (change === 'title') {
+          await sessionService.renameSession(sessionId, 'Keep my draft')
+        } else {
+          await fs.appendFile(filePath, '{"type":"user",')
+        }
+        const before = await fs.readFile(filePath, 'utf8')
+        const response = await discardPlaceholder(sessionId, async id => { retired.push(id) })
+        expect(response.status).toBe(409)
+        expect(mark).not.toHaveBeenCalled()
+        expect(retired).toEqual([])
+        expect(await fs.readFile(filePath, 'utf8')).toBe(before)
+      } finally {
+        finishStartup?.()
+        mark.mockRestore()
+        conversationService.unmarkSessionDeleted(sessionId)
+      }
+    })
+  }
+
   it('should delete an existing session', async () => {
     const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     const filePath = await writeSessionFile('-tmp-project', sessionId, [makeSnapshotEntry()])
@@ -4426,6 +4614,61 @@ describe('Sessions API', () => {
     expect(body.usage?.totalOutputTokens).toBe(250)
     expect(body.usage?.totalCacheReadInputTokens).toBe(1_000)
     expect(body.usage?.totalCacheCreationInputTokens).toBe(20)
+  })
+
+  it('returns empty history pages before the first write and reads the first appended message', async () => {
+    const sessionId = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-first-message', sessionId, [])
+    await fs.truncate(file)
+    const endpoint = `${baseUrl}/api/sessions/${sessionId}/messages`
+    for (const mode of ['page', 'full']) {
+      const response = await fetch(`${endpoint}?mode=${mode}`, { signal: AbortSignal.timeout(3000) })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({
+        messages: [],
+        page: { historyComplete: true, hasMore: false, contextScanBytes: 0 },
+      })
+    }
+    await fs.appendFile(file, JSON.stringify(makeUserEntry('first message', crypto.randomUUID())) + '\n')
+    const response = await fetch(endpoint)
+    expect(response.status).toBe(200)
+    expect((await response.json() as { messages: unknown[] }).messages).toHaveLength(1)
+  })
+
+  it.each([
+    ['claude-fable-5-2', 'standard', 48.2],
+    ['us.anthropic.claude-fable-5-2-v1:0', 'fast', 96.4],
+  ] as const)('prices Fable 5.2 transcript usage for %s in %s mode', async (model, speed, totalCostUSD) => {
+    const workDir = await fs.mkdtemp(path.join(tmpDir, 'api-session-fable-52-'))
+    const sessionId = '11111111-2222-3333-4444-555555555556'
+    const projectDir = '-tmp-api-session-fable-52'
+    const usage = {
+      speed,
+      input_tokens: 1_000_000,
+      output_tokens: 1_000_000,
+      cache_read_input_tokens: 1_000_000,
+    }
+    const assistant = makeAssistantEntry('fable reply', crypto.randomUUID(), usage)
+    assistant.message = {
+      ...(assistant.message as Record<string, unknown>),
+      model,
+    }
+    await writeSessionFile(projectDir, sessionId, [
+      makeSessionMetaEntry(workDir),
+      makeUserEntry('price fable', crypto.randomUUID()),
+      assistant,
+    ])
+
+    const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=0`)
+    expect(response.status).toBe(200)
+    const body = await response.json() as { usage?: unknown }
+    expect(body.usage).toMatchObject({
+      totalCostUSD,
+      hasUnknownModelCost: false,
+      totalInputTokens: 1_000_000,
+      totalOutputTokens: 1_000_000,
+      totalCacheReadInputTokens: 1_000_000,
+    })
   })
 
   it('counts the final usage of a reply whose first content-block line carried zero output', async () => {

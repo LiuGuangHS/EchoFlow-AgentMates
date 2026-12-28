@@ -3,7 +3,7 @@ import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate } from '@/lib/schedu
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { Clock, Info, TriangleAlert } from 'lucide-react'
 import { useTaskStore } from '../../stores/taskStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -12,7 +12,7 @@ import { Modal } from '@/components/ui/Modal'
 import { Badge } from '@/components/ui/Badge'
 import { Card } from '@/components/ui/Card'
 import { Checkbox } from '@/components/ui/Checkbox'
-import { FIELD_BASE_CLASSES, FIELD_SIZE_CLASSES, Input, fieldStateClasses } from '@/components/ui/Input'
+import { Input } from '@/components/ui/Input'
 import { SelectField } from '@/components/ui/SelectField'
 import { Button } from '@/components/ui/Button'
 import { PromptEditor } from './PromptEditor'
@@ -37,6 +37,12 @@ const MINUTE_OFFSETS = [0, 15, 30, 45]
 export function NewTaskModal({ open, onClose, editTask }: Props) {
   const t = useTranslation()
   const { createTask, updateTask } = useTaskStore()
+  // A save can outlive this dialog and the next editor can have the same task ID.
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const sessions = useSessionStore((s) => s.sessions)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const activeSession = sessions.find((s) => s.id === activeSessionId)
@@ -188,7 +194,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
       } else {
         await createTask({ ...payload, cron: cronValue, enabled: true, recurring: frequency !== 'once' })
       }
-      onClose()
+      if (mounted.current) onClose()
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -219,9 +225,14 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
             {editTask ? <Button variant="secondary" size="base" disabled={isSubmitting} onClick={async () => {
               setIsSubmitting(true)
               setSubmitError(null)
-              try { await updateTask(editTask.id, { enabled: editTask.enabled === false, ...(editTask.revision === undefined ? {} : { revision: editTask.revision }) }); onClose() }
-              catch (error) { setSubmitError(error instanceof Error ? error.message : String(error)) }
-              finally { setIsSubmitting(false) }
+              try {
+                await updateTask(editTask.id, { enabled: editTask.enabled === false, ...(editTask.revision === undefined ? {} : { revision: editTask.revision }) })
+                if (mounted.current) onClose()
+              } catch (error) {
+                setSubmitError(error instanceof Error ? error.message : String(error))
+              } finally {
+                setIsSubmitting(false)
+              }
             }}>{editTask.enabled === false ? t('scheduledChat.resume') : t('scheduledChat.pause')}</Button> : null}
             <Button variant="secondary" size="base" onClick={onClose}>{t('common.cancel')}</Button>
             <Button size="base" onClick={handleSubmit} disabled={!canSubmit} loading={isSubmitting}>
@@ -274,6 +285,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           <p className="text-[12px] text-[var(--color-text-secondary)]">{t('scheduledChat.inherited')}</p>
           <TextArea label={t('scheduledChat.prompt')} placeholder={t('newTask.promptPlaceholder')} value={prompt} onChange={event => setPrompt(event.target.value)} />
         </> : <PromptEditor
+          label={t('scheduledChat.prompt')}
           value={prompt}
           onChange={setPrompt}
           placeholder={t('newTask.promptPlaceholder')}
@@ -310,14 +322,13 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
               would break that pairing. Same treatment `SelectField` gives its
               own `labelHidden` fields. */}
           {showTime && (
-            <input
+            <Input
               type="time"
               aria-label={t('newTask.time')}
               value={time}
               onChange={(e) => setTime(e.target.value)}
-              // The shared field classes, so this sits flush with the
-              // `SelectField` beside it in height, corner and focus ring.
-              className={`${FIELD_BASE_CLASSES} ${FIELD_SIZE_CLASSES.lg} ${fieldStateClasses(false)} w-40 font-mono tabular-nums`}
+              containerClassName="w-40"
+              className="font-mono tabular-nums"
             />
           )}
         </div>

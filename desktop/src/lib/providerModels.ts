@@ -1,7 +1,15 @@
 // desktop/src/lib/providerModels.ts
 
+import type { EchoFlowSiHubStatus } from '@/api/echoflow'
 import type { TranslationKey } from '../i18n'
-import type { ProviderModelInfo, ProviderModelsErrorCode } from '../types/provider'
+import type { CredentialSource, ProviderModelInfo, ProviderModelsErrorCode } from '../types/provider'
+
+export function needsSiHubLogin(source: CredentialSource | undefined, account: EchoFlowSiHubStatus | null | undefined) {
+  return source?.kind === 'echoflowsihub-app-oauth' && (
+    account?.loggedIn !== true || !account.subject || !account.bindingId ||
+    account.subject !== source.subject || account.bindingId !== source.bindingId
+  )
+}
 
 export type ProviderModelGroup = {
   /** `ownedBy` when the provider reports one, otherwise the caller's fallback. */

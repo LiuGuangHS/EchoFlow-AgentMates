@@ -1,4 +1,5 @@
 import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
+import { QuotaPanel } from '@/components/settings/QuotaPanel'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
 import { useCallback, useEffect, useState } from 'react'
 import { installCompletionFeedback } from '@/lib/completionSound'
@@ -53,6 +54,8 @@ export function AppShell() {
   const fetchSettings = useSettingsStore((s) => s.fetchAll)
   const sidebarOpen = useUIStore((s) => s.sidebarOpen)
   const [ready, setReady] = useState(false)
+  const [quotaOpen, setQuotaOpen] = useState(false)
+  const closeQuota = useCallback(() => setQuotaOpen(false), [])
   const [nativeNavigationReady, setNativeNavigationReady] = useState(false)
   useScheduledTasksSync(ready)
   const [startupError, setStartupError] = useState<string | null>(null)
@@ -197,6 +200,7 @@ export function AppShell() {
         case 'about': destination = 'about'; break
         case 'settings': destination = 'general'; break
         case 'mobile-connection': destination = 'h5Access'; break
+        case 'quota': setQuotaOpen(true); return
         default: return
       }
       useUIStore.getState().setPendingSettingsTab(destination)
@@ -310,6 +314,7 @@ export function AppShell() {
         </div>
       )}
       <ToastContainer />
+      {quotaOpen && <QuotaPanel close={closeQuota} />}
       <UpdateChecker />
       <TaskEditorHost />
     </div>

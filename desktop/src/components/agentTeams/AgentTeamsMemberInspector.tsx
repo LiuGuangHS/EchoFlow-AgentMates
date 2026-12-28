@@ -5,11 +5,13 @@ import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import { AgentTeamsRevealMore } from '@/components/agentTeams/AgentTeamsRevealMore'
 import { MEMBER_AVATARS, memberAccentColor } from '@/components/agentTeams/agentTeamsAvatars'
 import {
+  currentTaskForMember,
   formatWorkbenchMessageTime,
   getMemberAvatarKey,
   getMemberWorkState,
-  getWorkbenchTaskState,
+  getWorkbenchTaskInfo,
   memberHitContextLimit,
+  memberWaitingDependency,
   parseWorkbenchMessageBody,
   resolveMemberModel,
   resolveTeamMemberIdentity,
@@ -18,6 +20,7 @@ import {
   type MemberWorkState,
   type StalledTaskOwnerState,
   type WorkbenchMessageBody,
+  type WorkbenchTaskInfo,
   type WorkbenchTaskState,
 } from '@/components/agentTeams/agentTeamsModel'
 import { useProgressiveReveal } from '@/components/agentTeams/useProgressiveReveal'
@@ -26,6 +29,7 @@ import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation, type TranslationKey } from '@/i18n'
+import { isTouchH5Document } from '@/lib/touchH5'
 import type {
   TeamMember,
   TeamMemberAutoRetry,
@@ -53,9 +57,7 @@ export type AgentTeamsMemberInspectorProps = {
 
 type TranslationFn = ReturnType<typeof useTranslation>
 
-type TaskHistoryEntry = {
-  task: TeamWorkbenchTask
-  state: WorkbenchTaskState
+type TaskHistoryEntry = WorkbenchTaskInfo & {
   startedAt: number | null
   durationMs: number | null
 }
@@ -124,7 +126,7 @@ function deriveTaskHistory(
   selectedIndex: number,
   snapshot: TeamWorkbenchSnapshot,
   member: TeamMember,
-): TaskHistoryEntry[] {
+) {
   type MutableTaskHistory = {
     task: TeamWorkbenchTask
     startedAt: number | null
@@ -153,7 +155,7 @@ function deriveTaskHistory(
   const tasksById = new Map(snapshot.tasks.map(task => [task.id, task]))
   const selectedTime = timestampMs(snapshot.generatedAt)
 
-  return Array.from(history.values())
+  const taskHistory = Array.from(history.values())
     // A reassignment must not leave the former owner's last frame in the
     // upcoming/running queue. Replay still shows it before the hand-off, and
     // the communication history retains the assignment messages.
@@ -171,8 +173,7 @@ function deriveTaskHistory(
         ? Math.max(0, durationEnd - entry.startedAt)
         : null
       return {
-        task,
-        state: getWorkbenchTaskState(task, tasksById),
+        ...getWorkbenchTaskInfo(task, tasksById),
         startedAt: entry.startedAt,
         durationMs,
       }
@@ -184,6 +185,7 @@ function deriveTaskHistory(
       const rightTime = right.startedAt ?? Number.MAX_SAFE_INTEGER
       return leftTime - rightTime || left.task.id.localeCompare(right.task.id, undefined, { numeric: true })
     })
+  return { taskHistory, runningTask: currentTaskForMember(frames, frames.length - 1, member) }
 }
 
 function formatDuration(durationMs: number): string {
@@ -354,6 +356,7 @@ export function AgentTeamsMemberInspector({
 }: AgentTeamsMemberInspectorProps) {
   const t = useTranslation()
   const headingId = useId()
+  const touchH5 = isTouchH5Document()
   const name = memberName(member)
   const memberIndex = Math.max(0, snapshot.team.members.findIndex(candidate => (
     memberMatchesIdentity(candidate, member.agentId)
@@ -365,7 +368,7 @@ export function AgentTeamsMemberInspector({
     : getMemberWorkState(member, { isLead, leadIsStreaming })
   const leadMember = snapshot.team.members.find(candidate => candidate.agentId === snapshot.team.leadAgentId)
   const model = resolveMemberModel(member, isLead ? undefined : leadMember?.model)
-  const taskHistory = useMemo(
+  const { taskHistory, runningTask } = useMemo(
     () => deriveTaskHistory(snapshots, selectedIndex, snapshot, member),
     [member, selectedIndex, snapshot, snapshots],
   )
@@ -387,11 +390,7 @@ export function AgentTeamsMemberInspector({
     anchorRef: reveal.scrollRootRef,
   })
   const completedTasks = taskHistory.filter(entry => entry.state === 'completed').length
-  const runningTask = taskHistory.find(entry => entry.state === 'running')?.task
-  const blockedTask = taskHistory.find(entry => entry.state === 'blocked')?.task
-  const waitingDependency = blockedTask?.blockedBy.find(dependencyId => (
-    snapshot.tasks.find(task => task.id === dependencyId)?.status !== 'completed'
-  ))
+  const waitingDependency = memberWaitingDependency(taskHistory)
   const currentStatusLabel = isLead
     ? leadStatusLabel(snapshot, t)
     : workState === 'working' && runningTask
@@ -438,6 +437,7 @@ export function AgentTeamsMemberInspector({
           <Button
             variant="secondary"
             size="sm"
+            className={touchH5 ? 'min-h-11 min-w-11' : undefined}
             icon={<ChevronLeft aria-hidden="true" />}
             onClick={onBack}
           >
@@ -446,7 +446,7 @@ export function AgentTeamsMemberInspector({
           <IconButton
             icon={<ChevronRight aria-hidden="true" />}
             label={t('agentTeams.communication.close')}
-            size="sm"
+            size={touchH5 ? '2xl' : 'sm'}
             tone="muted"
             bordered
             onClick={onClose}
@@ -582,11 +582,8 @@ export function AgentTeamsMemberInspector({
                     <ol className="mt-0.5">
                       {entries.map(entry => {
                         const stalled = stalledTaskOwnerState(entry.task, snapshot)
-                        const openDependencies = entry.state === 'blocked'
-                          ? entry.task.blockedBy.filter(id => snapshot.tasks.find(task => task.id === id)?.status !== 'completed')
-                          : []
-                        const aside = openDependencies.length > 0
-                          ? `${t('agentTeams.task.dependsOn')} ${openDependencies.map(id => `#${id}`).join(' ')}`
+                        const aside = entry.state === 'blocked'
+                          ? `${t('agentTeams.task.dependsOn')} ${entry.dependencyIds.map(id => `#${id}`).join(' ')}`
                           : formatTaskSpan(entry)
                         return (
                           <li

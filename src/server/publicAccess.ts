@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
 import { getEchoFlowInternalDir } from '../utils/echoFlowConfigRoot.js'
 import path from 'node:path'
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun'
 import { isLocalAccessAuthorized } from './localAccessAuth.js'
 import { isRemoteHostRoute } from './api/remoteHost.js'
+import { SYNC_APPLY_PATH, SYNC_ATTEMPT_HEADER, SYNC_NOT_EXECUTED_HEADER } from './publicAccessSync.js'
 import { isMobileUpdateRoute } from './api/mobileUpdate.js'
 import { browserWorkspacePath } from './api/sessionWorkspaceBrowser.js'
 import { setResponseHeaders } from './middleware/responseHeaders.js'
@@ -44,6 +45,8 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
   const parts = url.pathname.split('/').filter(Boolean)
   if (parts[0] === 'ws') return parts.length === 2 && /^[\w-]{1,64}$/.test(parts[1]!)
   if (parts[0] !== 'api') return false
+  if (parts[1] === 'browser-use') return url.pathname === '/api/browser-use' && !url.search &&
+    (method === 'GET' || method === 'PUT')
   if (parts[1] === 'remote-host') return isRemoteHostRoute(url, method)
   if (parts[1] === 'mobile-update') return isMobileUpdateRoute(url, method)
   if (parts[1] === 'themes') {
@@ -157,6 +160,7 @@ type Dependencies = {
   now?: () => number
   resolveProxy?: () => Promise<{ proxyUrl: string | null }>
   verifyGateway?: (origin: string, gatewayId: string) => Promise<boolean>
+  mobilePush?: () => import('./services/mobilePushService.js').MobilePushService
 }
 
 /** The listener, not attacker-controlled headers, establishes the remote trust boundary. */
@@ -164,7 +168,9 @@ export class PublicAccessServer {
   private server: Server<RemoteData> | null = null
   private publicUrl: string | null = null
   private gatewayId: string | null = null
+  private originGeneration = 0
   private stored: Stored = { version: 1, devices: [] }
+  private pendingRevocations: Array<Omit<Device, 'tokenHash'> & { revocationPending: true }> = []
   private loaded = false
   private pairing: { hash: string, expiresAt: number } | null = null
   private pending = new Map<string, Pending>()
@@ -194,8 +200,14 @@ export class PublicAccessServer {
   private persist() {
     mkdirSync(path.dirname(this.storePath), { recursive: true, mode: 0o700 })
     const temporary = `${this.storePath}.${secret()}.tmp`
-    writeFileSync(temporary, JSON.stringify(this.stored), { mode: 0o600 })
-    renameSync(temporary, this.storePath)
+    try {
+      writeFileSync(temporary, JSON.stringify(this.stored), { mode: 0o600, flag: 'wx' })
+      renameSync(temporary, this.storePath)
+      this.pendingRevocations = []
+    } catch (error) {
+      try { unlinkSync(temporary) } catch {}
+      throw error
+    }
   }
 
   status() {
@@ -206,13 +218,21 @@ export class PublicAccessServer {
       publicUrl: this.publicUrl,
       gatewayId: this.gatewayId,
       pending: [...this.pending.values()].filter(p => p.status === 'pending').map(({ id, name }) => ({ id, name })),
-      devices: this.stored.devices.map(({ id, name, createdAt, expiresAt }) => ({ id, name, createdAt, expiresAt })),
+      devices: [
+        ...this.stored.devices.map(({ id, name, createdAt, expiresAt }) => {
+          const signal = this.deviceRequests.get(id)?.signal
+          return { id, name, createdAt, expiresAt,
+            ...(signal && this.deps.browserSessions?.settingsGrant(signal) && { browserSettings: true }) }
+        }),
+        ...this.pendingRevocations,
+      ],
     }
   }
 
   private prune() {
     for (const [key, rate] of this.rates) if (this.now() - rate.start >= 60_000) this.rates.delete(key)
     for (const [id, p] of this.pending) if (p.expiresAt <= this.now()) this.pending.delete(id)
+    this.pendingRevocations = this.pendingRevocations.filter(device => device.expiresAt > this.now())
     const before = this.stored.devices
     this.stored.devices = before.filter(d => d.expiresAt > this.now())
     for (const device of before) if (!this.stored.devices.includes(device)) this.terminateDevice(device.id)
@@ -297,7 +317,17 @@ export class PublicAccessServer {
       for (const ws of this.sockets) this.closeTerminal(ws, 1008, 'Remote origin changed')
       this.terminateAllStreams()
     }
+    if (this.publicUrl !== url.origin) this.originGeneration++
     this.publicUrl = url.origin
+  }
+
+  private async notifyAddress(url: string, generation: number) {
+    const push = this.deps.mobilePush ?? (await import('./services/mobilePushRuntime.js')).getMobilePushService
+    if (generation !== this.originGeneration) return
+    await push().notifyHostAddress(url, id => {
+      if (generation !== this.originGeneration || !this.server) return
+      return this.stored.devices.find(device => device.id === id && device.expiresAt > this.now())?.tokenHash
+    })
   }
 
   /**
@@ -360,6 +390,7 @@ export class PublicAccessServer {
   disable(options: { restart?: boolean } = {}) {
     const listener = this.server
     this.server = null
+    this.originGeneration++
     this.publicUrl = null
     this.gatewayId = null
     this.pairing = null
@@ -424,7 +455,11 @@ export class PublicAccessServer {
       if (route === 'origin' && request.method === 'PUT') { this.setOrigin(input.publicUrl); return json(this.status()) }
       if (route === 'verify' && request.method === 'POST') {
         if (!this.server || !this.publicUrl || !this.gatewayId || !this.deps.verifyGateway) return json({ ok: false })
-        return json({ ok: await this.deps.verifyGateway(this.publicUrl, this.gatewayId) })
+        const generation = this.originGeneration
+        const url = this.publicUrl
+        const ok = await this.deps.verifyGateway(url, this.gatewayId) && generation === this.originGeneration
+        if (ok) void this.notifyAddress(url, generation).catch(() => {})
+        return json({ ok })
       }
       if (route === 'disable' && request.method === 'POST') return json(this.disable({ restart: input.reason === 'restart' }))
       if (route === 'pairing' && request.method === 'POST') {
@@ -434,11 +469,29 @@ export class PublicAccessServer {
         return json({ secret: token, expiresAt: this.pairing.expiresAt })
       }
       const id = typeof input.id === 'string' ? input.id : ''
+      if (route === 'browser-settings' && request.method === 'PUT') {
+        if (!this.deps.browserSessions || !this.authorizedDevice(id) || typeof input.enabled !== 'boolean' ||
+            typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) ||
+            Object.keys(input).some(key => !['id', 'enabled', 'revision'].includes(key))) {
+          return json({ error: 'Browser settings grant denied' }, 403)
+        }
+        if (!this.deps.browserSessions.allowSettings(this.deviceSignal(id), input.enabled, input.revision)) {
+          return json({ error: 'Browser settings changed' }, 409)
+        }
+        return json(this.status())
+      }
       if (route === 'revoke' && request.method === 'POST') {
-        this.stored.devices = this.stored.devices.filter(d => d.id !== id)
-        this.persist()
-        if (id) this.terminateDevice(id)
-        this.prune()
+        const device = this.stored.devices.find(item => item.id === id)
+        if (device) {
+          const { name, createdAt, expiresAt } = device
+          this.pendingRevocations.push({ id, name, createdAt, expiresAt, revocationPending: true })
+          this.stored.devices = this.stored.devices.filter(item => item.id !== id)
+          this.terminateDevice(id)
+          this.prune()
+        }
+        try { this.persist() } catch {
+          return json({ error: 'Revocation not saved. Check the device store and retry before restarting.' }, 503)
+        }
         return json(this.status())
       }
       if (['approve', 'reject'].includes(route) && request.method === 'POST') {
@@ -525,7 +578,16 @@ export class PublicAccessServer {
           try { patch = await request.clone().json() } catch { return json({ error: 'Invalid JSON body' }, 400) }
           if (!remoteComputerUseConsentPatch(patch)) return json({ error: 'Only global Computer Use consent can be changed remotely' }, 403)
         }
-        if (!this.rate(`api:${device.id}`, 1200)) return json({ error: 'Too many requests' }, 429)
+        if (!this.rate(`api:${device.id}`, 1200)) {
+          const response = json({ error: 'Too many requests' }, 429)
+          if (url.pathname === SYNC_APPLY_PATH && request.method === 'POST' && request.headers.has('Authorization')) {
+            const attempt = request.headers.get(SYNC_ATTEMPT_HEADER)
+            if (attempt && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(attempt)) {
+              response.headers.set(SYNC_NOT_EXECUTED_HEADER, attempt)
+            }
+          }
+          return response
+        }
         if (url.pathname.startsWith('/ws/')) {
           const upgraded = server.upgrade(request, { data: { sessionId: url.pathname.split('/').pop()!, connectedAt: this.now(), channel: 'client', clientKind: 'full', sdkToken: null, serverPort: this.deps.serverPort(), serverHost: '127.0.0.1', remoteDeviceId: device.id, mediaRefs: url.searchParams.get('media') === 'ref', resume: parseResumeRequest(url.searchParams) } })
           return upgraded ? undefined : json({ error: 'Upgrade failed' }, 400)
@@ -534,7 +596,20 @@ export class PublicAccessServer {
         if (route.endsWith('/optimize-draft') || route === 'api/sessions/prompt-history') {
           context.deviceSignal = this.deviceSignal(device.id)
         }
-        if (this.deps.browserSessions && browserWorkspacePath.test(url.pathname)) {
+        if (route.endsWith('/discard-placeholder')) {
+          const signal = this.deviceSignal(device.id)
+          context.isDeviceCurrent = () => !signal.aborted && this.authorizedDevice(device.id)
+        }
+        if (url.pathname === '/api/browser-use') {
+          const sessions = this.deps.browserSessions
+          const signal = this.deviceSignal(device.id)
+          const grant = sessions?.settingsGrant(signal)
+          if (!sessions || !grant) return json({ error: 'Browser settings grant required' }, 403)
+          context.browserAccess = {
+            sessions, local: false, signal,
+            settingsAllowed: () => this.authorizedDevice(device.id) && sessions.settingsGrant(signal) === grant,
+          }
+        } else if (this.deps.browserSessions && browserWorkspacePath.test(url.pathname)) {
           context.browserAccess = {
             sessions: this.deps.browserSessions, local: false, signal: this.deviceSignal(device.id),
           }

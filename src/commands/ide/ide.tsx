@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import chalk from 'chalk';
 import * as path from 'path';
@@ -150,7 +151,7 @@ function IDEScreen(t0) {
   }
   let t7;
   if ($[24] !== availableIDEs) {
-    t7 = availableIDEs.length !== 0 && availableIDEs.some(_temp2) && <Box marginTop={1}><Text color="warning">Note: Only one Claude Code instance can be connected to VS Code at a time.</Text></Box>;
+    t7 = availableIDEs.length !== 0 && availableIDEs.some(_temp2) && <Box marginTop={1}><Text color="warning">Note: Only one {PRODUCT_NAME} instance can be connected to VS Code at a time.</Text></Box>;
     $[24] = availableIDEs;
     $[25] = t7;
   } else {

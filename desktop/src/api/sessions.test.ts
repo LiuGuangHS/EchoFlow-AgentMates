@@ -30,6 +30,15 @@ describe('sessionsApi', () => {
     ])
   })
 
+  it.each([401, 403, 404, 405, 409])('never falls back to an explicit delete on a %i placeholder response', async status => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}, { status }))
+    await expect(sessionsApi.discardPlaceholder('placeholder')).rejects.toMatchObject({ status })
+    const sessions = request.mock.calls.filter(([url]) => String(url).includes('/api/sessions/'))
+    expect(sessions.map(([url, init]) => [init?.method, url])).toEqual([
+      ['POST', 'http://127.0.0.1:3456/api/sessions/placeholder/discard-placeholder'],
+    ])
+  })
+
   it('queries archived sessions separately and changes archive state without deleting history', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', {
       headers: { 'Content-Type': 'application/json' },
@@ -426,9 +435,26 @@ describe('full session history assembly', () => {
     expect(result.page).toMatchObject({ nextCursor: null, hasMore: false, historyComplete: true, scannedBytes: 30 })
     expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
       'http://127.0.0.1:3456/api/sessions/fixture/messages?mode=full',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle',
-      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=middle&batch=1',
+      'http://127.0.0.1:3456/api/sessions/fixture/messages?cursor=oldest&batch=1',
     ])
+  })
+
+  it('discards a late response after changing hosts and retries from the newest page', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(page('new', 'opaque+/=')))
+      .mockImplementationOnce(async () => {
+        setBaseUrl('http://127.0.0.1:3457')
+        setBaseUrl('http://127.0.0.1:3456')
+        return response(page('stale', null))
+      })
+      .mockResolvedValueOnce(response(page('fresh', null, { historyComplete: true })))
+    await expect(sessionsApi.getFullHistory('fixture', { signal: new AbortController().signal }))
+      .rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchMock.mock.calls[1]?.[0]).toContain('cursor=opaque%2B%2F%3D&batch=1')
+    expect(fetchMock.mock.calls[1]?.[1]?.signal?.aborted).toBe(true)
+    expect((await sessionsApi.getFullHistory('fixture')).messages.map(row => row.id)).toEqual(['fresh'])
+    expect(fetchMock.mock.calls[2]?.[0]).toContain('messages?mode=full')
   })
 
   it('keeps the single-request fast path', async () => {
@@ -436,6 +462,47 @@ describe('full session history assembly', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(response(original))
     expect(await sessionsApi.getFullHistory('fixture')).toEqual(original)
     expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('does not treat a missing continuation cursor as a complete export', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(page('new', 'older')))
+      .mockResolvedValueOnce(response(page('old', null, { hasMore: true })))
+    await expect(sessionsApi.getFullHistory('fixture')).rejects.toThrow('cursor did not advance')
+  })
+
+  it('times out one reader independently and restarts it without reusing a partial transcript', async () => {
+    vi.useFakeTimers()
+    try {
+      let starts = 0
+      const requests: string[] = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const target = new URL(String(url))
+        if (target.pathname === '/api/diagnostics/events') return new Response(null, { status: 204 })
+        requests.push(target.search)
+        if (target.searchParams.has('mode')) {
+          starts++
+          return response(page('new-' + starts, starts === 1 ? 'stalled' : 'older'))
+        }
+        if (target.searchParams.get('cursor') === 'stalled') {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+          })
+        }
+        return response(page('old', null))
+      })
+      const first = sessionsApi.getFullHistory('fixture', { timeout: 1000 }).catch(error => error)
+      const second = await sessionsApi.getFullHistory('fixture')
+      expect(second.messages.map(row => row.id)).toEqual(['old', 'new-2'])
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(await first).toMatchObject({ message: 'Request timed out after 1s' })
+      const retry = await sessionsApi.getFullHistory('fixture')
+      expect(retry.messages.map(row => row.id)).toEqual(['old', 'new-3'])
+      expect(requests.slice(-2)).toEqual(['?mode=full', '?cursor=older&batch=1'])
+      expect(requests).toHaveLength(6)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each([

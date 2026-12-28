@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
@@ -58,9 +58,13 @@ async function renderSection(current: VoiceVocabulary, correctionEnabled = true)
 
 const rows = () => screen.queryAllByTestId('voice-vocabulary-row')
 const title = () => screen.getByRole('heading', { level: 3 })
+const rowActions = (term: string) => screen.getByRole('button', { name: `Actions for ${term}` })
 
 beforeEach(() => {
   vi.clearAllMocks()
+  api.removeVocabulary.mockReset()
+  // Base UI dispatches a PointerEvent for keyboard activation, which jsdom lacks.
+  if (!window.PointerEvent) vi.stubGlobal('PointerEvent', MouseEvent)
   useSettingsStore.setState({ locale: 'en' })
   useVoiceVocabularyStore.setState({ vocabulary: null, loading: false, error: null })
   useProviderStore.setState({ providers: [], hasLoadedProviders: true, isLoading: false })
@@ -68,6 +72,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
 })
@@ -151,10 +156,61 @@ describe('VoiceVocabularySettings', () => {
     expect(api.addVocabulary).not.toHaveBeenCalled()
   })
 
+  it('navigates the row menu by keyboard and returns to its trigger on Escape', async () => {
+    await renderSection(vocabulary({ terms: [entry('JSVMP'), entry('Codex')] }))
+    const trigger = rowActions('Codex')
+    trigger.focus()
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+    const menu = screen.getByRole('menu', { name: 'Actions for Codex' })
+    expect(menu).toHaveClass('glass-panel')
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    const edit = within(menu).getByRole('menuitem', { name: 'Edit' })
+    const remove = within(menu).getByRole('menuitem', { name: 'Delete' })
+    await waitFor(() => expect(edit).toHaveFocus())
+    fireEvent.keyDown(edit, { key: 'ArrowDown' })
+    await waitFor(() => expect(remove).toHaveFocus())
+    fireEvent.keyDown(remove, { key: 'Escape' })
+    await waitFor(() => expect(trigger).toHaveFocus())
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.queryByTestId('voice-vocabulary-draft')).toBeNull()
+    expect(api.removeVocabulary).not.toHaveBeenCalled()
+  })
+
+  it('dismisses the menu on an outside press and leaves focus in search', async () => {
+    await renderSection(vocabulary({ terms: [entry('JSVMP')] }))
+    fireEvent.click(rowActions('JSVMP'))
+    const edit = screen.getByRole('menuitem', { name: 'Edit' })
+    await waitFor(() => expect(edit).toHaveFocus())
+    const search = screen.getByRole('searchbox')
+    fireEvent.pointerDown(search)
+    act(() => search.focus())
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    expect(search).toHaveFocus()
+  })
+
+  it.each(['Cancel', 'Escape'])('returns to the original word after editing and pressing %s', async cancel => {
+    await renderSection(vocabulary({ terms: [entry('JSVMP'), entry('Codex')] }))
+    fireEvent.keyDown(rowActions('Codex'), { key: 'ArrowDown' })
+    const edit = screen.getByRole('menuitem', { name: 'Edit' })
+    await waitFor(() => expect(edit).toHaveFocus())
+    fireEvent.keyDown(edit, { key: 'Enter' })
+    const word = screen.getByLabelText('Word')
+    expect(screen.queryByRole('menu')).toBeNull()
+    await waitFor(() => expect(word).toHaveFocus())
+    fireEvent.change(word, { target: { value: 'Changed' } })
+    if (cancel === 'Escape') fireEvent.keyDown(word, { key: 'Escape' })
+    else fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    await waitFor(() => expect(rowActions('Codex')).toHaveFocus())
+    expect(screen.queryByTestId('voice-vocabulary-draft')).toBeNull()
+    expect(api.updateVocabulary).not.toHaveBeenCalled()
+  })
+
   it('edits a word from its row menu and explains a clash with another word', async () => {
     await renderSection(vocabulary({ terms: [entry('JSVMP', ['GSVMP']), entry('Codex')] }))
 
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for JSVMP' }))
+    fireEvent.click(rowActions('JSVMP'))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
     expect(screen.getByLabelText('Word')).toHaveValue('JSVMP')
     expect(screen.getByLabelText('Often heard as (optional, separate with commas)')).toHaveValue('GSVMP')
@@ -173,15 +229,58 @@ describe('VoiceVocabularySettings', () => {
     await waitFor(() => expect(screen.queryByTestId('voice-vocabulary-draft')).toBeNull())
   })
 
-  it('deletes a word from its row menu', async () => {
-    await renderSection(vocabulary({ terms: [entry('JSVMP'), entry('Codex')] }))
-    api.removeVocabulary.mockResolvedValue({ vocabulary: vocabulary({ terms: [entry('Codex')] }) })
+  it.each([
+    { terms: ['A', 'B', 'C'], query: '', target: 'Actions for C' },
+    { terms: ['A', 'B'], query: '', target: 'Actions for A' },
+    { terms: ['A', 'B'], query: 'B', target: 'Search vocabulary' },
+    { terms: ['B'], query: '', target: 'Add' },
+  ])('deletes once and focuses $target', async ({ terms, query, target }) => {
+    const entries = terms.map(term => entry(term))
+    await renderSection(vocabulary({ terms: entries }))
+    if (query) fireEvent.change(screen.getByRole('searchbox'), { target: { value: query } })
+    api.removeVocabulary.mockResolvedValueOnce({ vocabulary: vocabulary({ terms: entries.filter(item => item.term !== 'B') }) })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for JSVMP' }))
+    fireEvent.keyDown(rowActions('B'), { key: 'ArrowUp' })
+    const remove = screen.getByRole('menuitem', { name: 'Delete' })
+    await waitFor(() => expect(remove).toHaveFocus())
+    fireEvent.keyDown(remove, { key: 'Enter' })
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Actions for B' })).toBeNull())
+    expect(api.removeVocabulary).toHaveBeenCalledExactlyOnceWith('B')
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.getByRole(query ? 'searchbox' : 'button', { name: target })).toHaveFocus()
+  })
+
+  it('keeps the original trigger available for retry after a failed delete', async () => {
+    await renderSection(vocabulary({ terms: [entry('JSVMP')] }))
+    api.removeVocabulary.mockRejectedValueOnce(new Error('offline'))
+    fireEvent.click(rowActions('JSVMP'))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not save the vocabulary')
+    expect(rowActions('JSVMP')).toBeEnabled()
+    expect(rowActions('JSVMP')).toHaveFocus()
+  })
 
-    await waitFor(() => expect(api.removeVocabulary).toHaveBeenCalledWith('JSVMP'))
-    await waitFor(() => expect(rows()).toHaveLength(1))
+  it.each(['search', 'cancel an edit'])('preserves focus when users %s during a pending delete', async action => {
+    await renderSection(vocabulary({ terms: [entry('JSVMP'), entry('Codex')] }))
+    let finish!: (result: { vocabulary: VoiceVocabulary }) => void
+    api.removeVocabulary.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const trigger = rowActions('JSVMP')
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    expect(trigger).toBeDisabled()
+    if (action === 'search') {
+      act(() => screen.getByRole('searchbox').focus())
+    } else {
+      fireEvent.click(rowActions('Codex'))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
+      fireEvent.keyDown(screen.getByLabelText('Word'), { key: 'Escape' })
+    }
+    const target = action === 'search' ? screen.getByRole('searchbox') : rowActions('Codex')
+    expect(target).toHaveFocus()
+    await act(async () => finish({ vocabulary: vocabulary({ terms: [entry('Codex')] }) }))
+    expect(rows()).toHaveLength(1)
+    expect(target).toHaveFocus()
   })
 
   it('suggests words AI correction keeps fixing, adding them with what they were heard as', async () => {

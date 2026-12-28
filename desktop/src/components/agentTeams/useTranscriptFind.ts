@@ -42,12 +42,14 @@ function findSurfaces(anchor: HTMLElement | null) {
  * mounts the pages up to that row before highlighting inside it.
  */
 export function useTranscriptFind<Row>({
+  enabled = true,
   rows,
   rowKey,
   rowText,
   revealThrough,
   anchorRef,
 }: {
+  enabled?: boolean
   rows: Row[]
   rowKey: (row: Row) => string
   /** What the row shows, in on-screen order, so occurrence N is the Nth one painted. */
@@ -59,11 +61,14 @@ export function useTranscriptFind<Row>({
   const latestRef = useRef({ rows, rowKey, rowText, revealThrough })
   latestRef.current = { rows, rowKey, rowText, revealThrough }
   const matchesRef = useRef<TranscriptFindMatch[]>([])
+  const positionRef = useRef<{ session: symbol; match: TranscriptFindMatch } | null>(null)
   const controllerRef = useRef<ConversationFindController | null>(null)
   const [active, setActive] = useState<{ match: TranscriptFindMatch; query: string } | null>(null)
 
   useEffect(() => {
-    const show = (match: TranscriptFindMatch | undefined, query: string) => {
+    if (!enabled) return
+    const show = (match: TranscriptFindMatch | undefined, query: string, session: symbol) => {
+      positionRef.current = match ? { session, match } : null
       if (!match) {
         setActive(null)
         clearFindHighlights()
@@ -73,35 +78,47 @@ export function useTranscriptFind<Row>({
       setActive({ match, query })
     }
     let lastQuery = ''
-    const controller: ConversationFindController = {
-      search(query, preferredIndex = 0) {
-        lastQuery = query
-        const { rows: currentRows, rowKey: keyOf, rowText: textOf } = latestRef.current
-        const { scope } = findSurfaces(anchorRef.current)
-        const pageCount = collectFindRanges(query, [scope], TRANSCRIPT_SELECTOR).length
-        const matches: TranscriptFindMatch[] = Array.from(
-          { length: pageCount },
-          (_, index) => ({ kind: 'page', index }),
-        )
-        const needle = query.toLowerCase()
-        for (let rowIndex = 0; rowIndex < currentRows.length && matches.length < MAX_FIND_MATCHES; rowIndex++) {
-          const row = currentRows[rowIndex]!
-          const text = textOf(row).toLowerCase()
-          let occurrence = 0
-          let offset = text.indexOf(needle)
-          while (offset !== -1 && matches.length < MAX_FIND_MATCHES) {
-            matches.push({ kind: 'row', rowIndex, rowKey: keyOf(row), occurrence })
-            occurrence += 1
-            offset = text.indexOf(needle, offset + needle.length)
-          }
+    function searchWithPosition(query: string, preferredIndex: number, session: symbol) {
+      lastQuery = query
+      const { rows: currentRows, rowKey: keyOf, rowText: textOf } = latestRef.current
+      const { scope } = findSurfaces(anchorRef.current)
+      const pageCount = collectFindRanges(query, [scope], TRANSCRIPT_SELECTOR).length
+      const matches: TranscriptFindMatch[] = Array.from(
+        { length: pageCount },
+        (_, index) => ({ kind: 'page', index }),
+      )
+      const needle = query.toLowerCase()
+      for (let rowIndex = 0; rowIndex < currentRows.length && matches.length < MAX_FIND_MATCHES; rowIndex++) {
+        const row = currentRows[rowIndex]!
+        const text = textOf(row).toLowerCase()
+        let occurrence = 0
+        let offset = text.indexOf(needle)
+        while (offset !== -1 && matches.length < MAX_FIND_MATCHES) {
+          matches.push({ kind: 'row', rowIndex, rowKey: keyOf(row), occurrence })
+          occurrence += 1
+          offset = text.indexOf(needle, offset + needle.length)
         }
-        matchesRef.current = matches
-        show(matches[Math.min(preferredIndex, matches.length - 1)], query)
-        return matches.length
+      }
+      matchesRef.current = matches
+      // New messages can move the selected occurrence to another page.
+      const previous = positionRef.current?.session === session ? positionRef.current.match : null
+      const restored = previous?.kind === 'row'
+        ? matches.findIndex(match => (
+          match.kind === 'row' && match.rowKey === previous.rowKey && match.occurrence === previous.occurrence
+        ))
+        : -1
+      const index = restored >= 0 ? restored : Math.min(preferredIndex, Math.max(0, matches.length - 1))
+      show(matches[index], query, session)
+      return { count: matches.length, index }
+    }
+    const controller: ConversationFindController = {
+      searchWithPosition,
+      search(query, preferredIndex = 0) {
+        return searchWithPosition(query, preferredIndex, Symbol()).count
       },
       navigate(index) {
         const match = matchesRef.current[index]
-        if (match) show(match, lastQuery)
+        if (match && positionRef.current) show(match, lastQuery, positionRef.current.session)
       },
       clear() {
         matchesRef.current = []
@@ -113,9 +130,10 @@ export function useTranscriptFind<Row>({
     const unregister = registerConversationFindController(controller)
     return () => {
       controllerRef.current = null
+      if (matchesRef.current.length) controller.clear()
       unregister()
     }
-  }, [anchorRef])
+  }, [anchorRef, enabled])
 
   // A changed list re-runs an open search, the way the chat transcript does.
   const notifiedRowsRef = useRef(rows)

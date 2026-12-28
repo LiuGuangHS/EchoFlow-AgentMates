@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import figures from 'figures';
 import { join } from 'path';
@@ -222,7 +223,7 @@ export function Doctor(t0) {
   let t7;
   if ($[11] !== onDone) {
     t7 = () => {
-      onDone("AgentMates diagnostics dismissed", {
+      onDone(`${PRODUCT_NAME} diagnostics dismissed`, {
         display: "system"
       });
     };

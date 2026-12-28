@@ -15,7 +15,7 @@ const server = Bun.serve({
     key: Bun.file(process.env.FEISHU_FIXTURE_KEY ?? new URL('./loopback-key.fixture', import.meta.url)),
     cert: Bun.file(process.env.FEISHU_FIXTURE_CERT ?? new URL('./loopback-cert.fixture', import.meta.url)),
   },
-  async fetch(request, currentServer) {
+  async fetch(request, currentServer): Promise<Response | undefined> {
     const path = new URL(request.url).pathname
     if (path === '/events') {
       if (currentServer.upgrade(request)) return

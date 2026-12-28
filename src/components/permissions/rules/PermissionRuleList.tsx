@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import chalk from 'chalk';
 import figures from 'figures';
@@ -12,6 +13,7 @@ import { useExitOnCtrlCDWithKeybindings } from '../../../hooks/useExitOnCtrlCDWi
 import { useSearchInput } from '../../../hooks/useSearchInput.js';
 import type { KeyboardEvent } from '../../../ink/events/keyboard-event.js';
 import { Box, Text, useTerminalFocus } from '../../../ink.js';
+import { DialogShortcutHints } from '../../design-system/DialogShortcutHints.js'
 import { useKeybinding } from '../../../keybindings/useKeybinding.js';
 import { type AutoModeDenial, getAutoModeDenials } from '../../../utils/autoModeDenials.js';
 import type { PermissionBehavior, PermissionRule, PermissionRuleValue } from '../../../utils/permissions/PermissionRule.js';
@@ -135,7 +137,7 @@ function RuleDetails(t0) {
   const ruleDescription = t6;
   let t7;
   if ($[13] !== exitState.keyName || $[14] !== exitState.pending) {
-    t7 = <Box marginLeft={3}>{exitState.pending ? <Text dimColor={true}>Press {exitState.keyName} again to exit</Text> : <Text dimColor={true}>Esc to cancel</Text>}</Box>;
+    t7 = <Box marginLeft={3}><DialogShortcutHints exitState={exitState} escapeAction="cancel" /></Box>;
     $[13] = exitState.keyName;
     $[14] = exitState.pending;
     $[15] = t7;
@@ -388,9 +390,9 @@ function PermissionRulesTab(t0) {
     let t8;
     if ($[10] === Symbol.for("react.memo_cache_sentinel")) {
       t8 = {
-        allow: "AgentMates won't ask before using allowed tools.",
-        ask: "AgentMates will always ask for confirmation before using these tools.",
-        deny: "AgentMates will always reject requests to use denied tools."
+        allow: `${PRODUCT_NAME} won't ask before using allowed tools.`,
+        ask: `${PRODUCT_NAME} will always ask for confirmation before using these tools.`,
+        deny: `${PRODUCT_NAME} will always reject requests to use denied tools.`
       };
       $[10] = t8;
     } else {
@@ -1098,7 +1100,7 @@ export function PermissionRuleList(t0) {
   }
   let t28;
   if ($[89] === Symbol.for("react.memo_cache_sentinel")) {
-    t28 = <Text>AgentMates can read files in the workspace, and make edits when auto-accept edits is on.</Text>;
+    t28 = <Text>{PRODUCT_NAME} can read files in the workspace, and make edits when auto-accept edits is on.</Text>;
     $[89] = t28;
   } else {
     t28 = $[89];

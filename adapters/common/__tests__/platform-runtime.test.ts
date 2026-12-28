@@ -23,7 +23,10 @@ const spies: Array<{ mockRestore(): void }> = []
 let root: string
 let lifecycle: AdapterMigrationLifecycle
 let savedEnv: Map<string, string | undefined>
-let savedSignals: Map<(typeof signalNames)[number], Set<NodeJS.SignalsListener>>
+function captureSignals() {
+  return new Map(signalNames.map(signal => [signal, new Set(process.listeners(signal))]))
+}
+let savedSignals: ReturnType<typeof captureSignals>
 let originalFetch: typeof fetch
 let slackSocket: Bun.Server<undefined> | undefined
 let slackRequests: string[]
@@ -43,7 +46,7 @@ beforeEach(async () => {
     spyOn(adapterMigrationLifecycle, 'registerShutdown').mockImplementation(lifecycle.registerShutdown.bind(lifecycle)),
     spyOn(adapterMigrationLifecycle, 'track').mockImplementation(lifecycle.track.bind(lifecycle)),
   )
-  savedSignals = new Map(signalNames.map(signal => [signal, new Set(process.listeners(signal))]))
+  savedSignals = captureSignals()
   slackRequests = []
   slackReplies = []
   originalFetch = globalThis.fetch
@@ -173,7 +176,7 @@ test('QQ answers commands and rejected prompts using their message targets and s
     spies.push(spyOn(this.messageApi, 'sendC2CStreamMessage').mockImplementation(async (_creds, _user, frame) => {
       if (confirmed) throw new Error('fixture transport rejected the remaining frames')
       confirmed = frame.content_raw
-      return { id: 'fixture-stream' }
+      return { id: 'fixture-stream', timestamp: 0 }
     }))
     return createStream.call(this, options)
   }))

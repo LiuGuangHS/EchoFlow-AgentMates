@@ -386,6 +386,7 @@ export function TeamMemberRunPage({
   title: string
 }) {
   const t = useTranslation()
+  const writeAccess = useTeamStore((state) => state.getMemberWriteAccess(tabId))
   const member = useTeamStore((state) => state.getMemberBySessionId(tabId))
   const memberSnapshot = useTeamStore((state) => state.memberSnapshotBySession[tabId])
   const timelineSnapshots = useTeamStore(
@@ -422,13 +423,13 @@ export function TeamMemberRunPage({
   const [loading, setLoading] = useState(!hasConversationSnapshot)
 
   useEffect(() => {
-    if (!member) return
+    if (!member || writeAccess !== 'current') return
     const memberTeam = snapshot?.team ?? useTeamStore.getState().getTeamByMemberSessionId(tabId)
     const streamScopeId = teamStreamScopeId(memberTeam ?? undefined)
-    const unregisterLogicalOwners = registerAgentRunSession(leadSessionId, runSessionId, [
-      member.agentId,
-      member.name,
-    ], {
+    // Logical aliases are shared across CLI executions. Only legacy in-process
+    // members rely on them. A CLI joins its verified session or fragment below.
+    const logicalOwners = member.sessionId ? [] : [member.agentId, member.name]
+    const unregisterLogicalOwners = registerAgentRunSession(leadSessionId, runSessionId, logicalOwners, {
       ownerScopeId: memberTeam ? teamIdentityKey(memberTeam) : undefined,
       ...(streamScopeId ? { streamScopeId } : {}),
       streamEventIdPrefix: 'runAgentId',
@@ -472,6 +473,7 @@ export function TeamMemberRunPage({
     runSessionId,
     snapshot?.team,
     tabId,
+    writeAccess,
   ])
 
   const workflowOwnerAliases = useMemo(() => member
@@ -491,11 +493,13 @@ export function TeamMemberRunPage({
     )
   }, [memberWorkflowIncludesRoot, memberWorkflowSourceSessionId, runSessionId, workflowOwnerAliases])
 
+  const pendingRead = useRef<Promise<void> | null>(null)
   const refresh = useCallback(async (initial = false) => {
     setLoading(true)
-    if (initial) await ensureMemberSession(tabId)
-    else await refreshMemberSession(tabId)
-    setLoading(false)
+    const request = initial ? ensureMemberSession(tabId) : refreshMemberSession(tabId)
+    pendingRead.current = request
+    await request
+    if (pendingRead.current === request) setLoading(false)
   }, [ensureMemberSession, refreshMemberSession, tabId])
 
   useEffect(() => {
@@ -504,7 +508,7 @@ export function TeamMemberRunPage({
       startMemberPolling(tabId)
     }
     return () => stopMemberPolling()
-  }, [member?.agentId, member?.status, refresh, startMemberPolling, stopMemberPolling, tabId])
+  }, [member?.agentId, member?.sessionId, member?.status, refresh, startMemberPolling, stopMemberPolling, tabId])
 
   const status: SubagentRunStatus = snapshot?.deletedAt || member?.status === 'completed'
     ? 'completed'
@@ -514,7 +518,6 @@ export function TeamMemberRunPage({
         ? 'running'
         : 'unknown'
   const teamName = snapshot?.team.name ?? useTeamStore.getState().getTeamByMemberSessionId(tabId)?.name
-  const canSendMessage = Boolean(member && !snapshot?.deletedAt && member.status !== 'completed')
   // The member's own `TaskUpdate` calls are the only record of the order it
   // actually worked in. Task ids record the order the tasks were written down,
   // which for a teammate that plans its work up front is close to the reverse.
@@ -581,8 +584,20 @@ export function TeamMemberRunPage({
       loadingLabel={t('agentTeams.memberTranscriptLoading')}
       error={member ? null : t('agentTeams.loading')}
       ready={Boolean(member) && (hasConversationSnapshot || !loading)}
-      canSendMessage={canSendMessage}
-      readOnlyLabel={t('teams.archivedMemberReadOnly')}
+      canSendMessage={writeAccess === 'current'}
+      readOnlyLabel={writeAccess === 'changed' ? (
+        <span className="flex flex-wrap items-center justify-center gap-2 text-sm text-[var(--color-text-secondary)]">
+          <span role="status">{t('subagentRun.memberExecutionChanged')}</span>
+          <Button
+            variant="secondary"
+            size="base"
+            className="min-h-11"
+            onClick={() => useTeamStore.getState().openCurrentMemberExecution(tabId)}
+          >
+            {t('subagentRun.openCurrentExecution')}
+          </Button>
+        </span>
+      ) : t('teams.archivedMemberReadOnly')}
       conversationTestId="team-member-conversation"
       readOnlyTestId="team-member-readonly-note"
     />
@@ -648,7 +663,7 @@ function AgentSessionView({
   error: string | null
   ready: boolean
   canSendMessage: boolean
-  readOnlyLabel: string
+  readOnlyLabel: ReactNode
   conversationTestId: string
   readOnlyTestId: string
 }) {

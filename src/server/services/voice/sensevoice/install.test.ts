@@ -2,9 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { VoiceDownloadError } from '../download/index.js'
+import { assetFor } from '../download/httpFixture.testUtil.js'
+import { partPathFor, VoiceDownloadError } from '../download/index.js'
+import * as sherpa from '../sherpa/install.js'
+import { modelLayout } from '../sherpa/layout.js'
 import { makeTarball } from './__fixtures__/fakeAssets.js'
-import { extractWithSystemTar, removeInstall } from './install.js'
+import type { InstallItem } from './assets.js'
+import { bytesOnDisk, extractWithSystemTar, installAll, isInstalled, removeInstall } from './install.js'
 import { senseVoiceLayout, type SenseVoiceLayout } from './layout.js'
 
 let dir: string
@@ -55,6 +59,45 @@ describe('extractWithSystemTar', () => {
     await expect(extractWithSystemTar({ cwd: dir, archive: 'x.tgz', into: '.', signal: controller.signal }))
       .rejects.toThrow('cancelled')
   })
+})
+
+it('resumes a legacy download and shares the verified model across both installers', async () => {
+  const model = Buffer.from('model-data')
+  const target = 'model.int8.onnx'
+  const item: InstallItem = {
+    step: 'model', kind: 'file', target,
+    asset: assetFor(model, ['https://fixture.invalid/model'], target),
+  }
+  const file = join(layout.models, target)
+  await mkdir(layout.models, { recursive: true })
+  await writeFile(partPathFor(file), model.subarray(0, 4))
+  const current = modelLayout(dir, 'sensevoice')
+  expect(await bytesOnDisk(layout, [item])).toBe(4)
+  expect(await sherpa.bytesOnDisk(current, [item])).toBe(4)
+
+  const requests: Array<string | null> = []
+  const signal = new AbortController().signal
+  await sherpa.installAll({
+    layout: current, items: [item],
+    download: {
+      maxRetries: 0,
+      fetch: async (_url, init) => {
+        requests.push(new Headers(init?.headers).get('range'))
+        return new Response(model.subarray(4), { status: 206, headers: { 'Content-Range': 'bytes 4-9/10' } })
+      },
+    },
+  }, signal, () => {})
+  expect(requests).toEqual(['bytes=4-'])
+  expect(await readFile(file)).toEqual(model)
+  expect(await isInstalled(layout, [item])).toBe(true)
+
+  // A crash can leave the complete model on disk before verified.json is committed.
+  await rm(layout.manifest)
+  await installAll({
+    layout, items: [item],
+    download: { fetch: async () => { throw new Error('unexpected download') } },
+  }, signal, () => {})
+  expect(await sherpa.isInstalled(current, [item])).toBe(true)
 })
 
 describe('removeInstall', () => {

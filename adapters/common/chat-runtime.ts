@@ -30,6 +30,7 @@ import type { AdapterHttpClient } from './http-client.js'
 import { MessageBuffer } from './message-buffer.js'
 import type { MessageDedup } from './message-dedup.js'
 import { isAllowedUser, tryPair, type ImPlatform } from './pairing.js'
+import { ECHOFLOW_PRODUCT_NAME } from './brand.js'
 import {
   formatPermissionInstructions,
   parsePermissionCommand,
@@ -39,10 +40,32 @@ import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRest
 import { SessionSelectionController } from './session-selection.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from './permission-sync.js'
 import type { SessionStore } from './session-store.js'
-import type { AttachmentRef, ServerMessage, WsBridge } from './ws-bridge.js'
+import { isRuntimeGuideRejection, type AttachmentRef, type ServerMessage, type WsBridge } from './ws-bridge.js'
 import { ImageBlockWatcher } from './attachment/image-block-watcher.js'
 import { loadSafeOutboundImage } from './attachment/outbound-image.js'
 import type { PendingUpload } from './attachment/attachment-types.js'
+
+// A rebuild crosses three bindings: the failed socket, the gap after reset,
+// and the newly connected socket. A /resume can take ownership at any await.
+export class SessionRebuild {
+  private owner: AbortSignal | undefined
+  private sessionId: string | null
+
+  constructor(private bridge: WsBridge, private store: SessionStore, private chatId: string) {
+    this.owner = bridge.getSessionSignal(chatId)
+    this.sessionId = store.get(chatId)?.sessionId ?? null
+  }
+
+  expectBinding(sessionId: string | null): void {
+    this.sessionId = sessionId
+    this.owner = this.bridge.getSessionSignal(this.chatId)
+  }
+
+  isCurrent(): boolean {
+    return !this.owner?.aborted && this.bridge.getSessionSignal(this.chatId) === this.owner &&
+      (this.store.get(this.chatId)?.sessionId ?? null) === this.sessionId
+  }
+}
 
 export type ChatRuntimeState = {
   state: 'idle' | 'thinking' | 'streaming' | 'tool_executing' | 'permission_pending'
@@ -248,8 +271,8 @@ export class ImChatRuntime {
     await this.notifySafely(
       chatId,
       paired
-        ? '配对成功！现在可以开始聊天了。\n\n发送消息即可与 Claude 对话，发送 /help 查看可用命令。'
-        : '未授权。请在 Claude Code 桌面端生成配对码后发送给我。',
+        ? `配对成功！现在可以开始聊天了。\n\n发送消息即可与 ${ECHOFLOW_PRODUCT_NAME} 对话，发送 /help 查看可用命令。`
+        : `未授权。请在 ${ECHOFLOW_PRODUCT_NAME} 桌面端生成配对码后发送给我。`,
     )
   }
 
@@ -406,13 +429,16 @@ export class ImChatRuntime {
       if (!anchors?.size) this.committedAnchors.delete(chatId)
       return
     }
+    const rebuild = msg.type === 'error' && typeof msg.message === 'string' && /Invalid.*signature.*thinking/i.test(msg.message)
+      ? new SessionRebuild(this.bridge, this.sessionStore, chatId) : undefined
     // A legacy reconnect can replay permissions or output without any turn identity.
     if (active?.awaitingSnapshot || (msg.type === 'permission_requests_snapshot' && msg.turnActive === false)) {
       await this.finishReplyTurn(chatId)
+      if (rebuild && !rebuild.isCurrent()) return
     }
     // Rejecting another input during startup must not tear down the live response.
     if (msg.type === 'error' && msg.replyAnchor !== undefined) {
-      await replyAnchor.run(msg.replyAnchor, () => this.handleServerError(chatId, msg))
+      await replyAnchor.run(msg.replyAnchor, () => this.handleServerError(chatId, msg, rebuild))
       return
     }
     const anchor = this.activeTurns.get(chatId)?.anchor
@@ -420,7 +446,7 @@ export class ImChatRuntime {
       this.activeTurns.delete(chatId)
       this.imageWatchers.delete(chatId)
     }
-    await replyAnchor.run(anchor, () => this.routeServerMessage(chatId, msg))
+    await replyAnchor.run(anchor, () => this.routeServerMessage(chatId, msg, rebuild))
   }
 
   private async finishReplyTurn(chatId: string): Promise<void> {
@@ -430,7 +456,7 @@ export class ImChatRuntime {
     await replyAnchor.run(anchor, () => this.finishResponse(chatId))
   }
 
-  private async routeServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+  private async routeServerMessage(chatId: string, msg: ServerMessage, rebuild?: SessionRebuild): Promise<void> {
     const runtime = this.getRuntimeState(chatId)
     const settled: string[] = []
     if (syncImPermissionState(chatId, msg, runtime, this.pendingPermissions, {
@@ -534,13 +560,17 @@ export class ImChatRuntime {
         break
 
       case 'error': {
+        if (isRuntimeGuideRejection(msg)) {
+          await this.port.sendNotice(chatId, `错误: ${msg.message}`)
+          break
+        }
         runtime.state = 'idle'
         runtime.verb = undefined
         this.port.setBusy?.(chatId, false)
         this.buffers.get(chatId)?.reset()
         this.buffers.delete(chatId)
         await this.finishResponse(chatId, { discardBuffer: true })
-        await this.handleServerError(chatId, msg)
+        await this.handleServerError(chatId, msg, rebuild)
         break
       }
 
@@ -553,19 +583,22 @@ export class ImChatRuntime {
     }
   }
 
-  private async handleServerError(chatId: string, msg: ServerMessage): Promise<void> {
+  private async handleServerError(chatId: string, msg: ServerMessage, rebuild?: SessionRebuild): Promise<void> {
     // A session created under a different provider carries thinking blocks the
     // current one cannot verify. Rebuilding is the only recovery, and doing it
     // silently is better than telling the user to run /new themselves.
-    if (typeof msg.message === 'string' && /Invalid.*signature.*thinking/i.test(msg.message)) {
+    if (rebuild) {
+      if (!rebuild.isCurrent()) return
       const stored = this.sessionStore.get(chatId)
       const workDir = stored?.workDir || this.defaultWorkDir
       if (workDir) {
         await this.port.sendNotice(chatId, '会话上下文已失效，正在自动重建...')
+        if (!rebuild.isCurrent()) return
         this.clearTransientChatState(chatId)
         this.bridge.resetSession(chatId)
         this.sessionStore.delete(chatId)
-        const ok = await this.createSessionForChat(chatId, workDir)
+        const ok = await this.createSessionForChat(chatId, workDir, rebuild)
+        if (!rebuild.isCurrent()) return
         await this.port.sendNotice(
           chatId,
           ok ? '已重建会话，请重新发送消息。' : '重建会话失败，请发送 /new 手动新建。',
@@ -629,23 +662,28 @@ export class ImChatRuntime {
     return false
   }
 
-  private async createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+  private async createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<boolean> {
     try {
       // Always tear the old socket down first: connectSession() short-circuits
       // on an OPEN connection, which would leave messages on the stale session.
       this.bridge.resetSession(chatId)
       this.clearTransientChatState(chatId)
+      rebuild?.expectBinding(null)
       const sessionId = await this.httpClient.createSession(workDir)
+      if (rebuild && !rebuild.isCurrent()) return false
       this.sessionStore.set(chatId, sessionId, workDir)
       this.bridge.connectSession(chatId, sessionId)
       this.bridge.onServerMessage(chatId, (msg) => this.handleServerMessage(chatId, msg))
+      rebuild?.expectBinding(sessionId)
       const opened = await this.bridge.waitForOpen(chatId)
+      if (rebuild && !rebuild.isCurrent()) return false
       if (!opened) {
         await this.port.sendNotice(chatId, '连接服务器超时，请重试。')
         return false
       }
       return true
     } catch (err) {
+      if (rebuild && !rebuild.isCurrent()) return false
       await this.port.sendNotice(
         chatId,
         `无法创建会话: ${err instanceof Error ? err.message : String(err)}`,

@@ -1067,6 +1067,23 @@ describe('ContextUsageIndicator presentation', () => {
 })
 
 describe('ContextUsageIndicator session usage', () => {
+  it.each([true, false])('shows the latest timed turn alongside ACP totals (compact=%s)', async compact => {
+    const panel = (tokensPerSecond: number | null) => (
+      <ContextUsageIndicator sessionId="agy" chatState="idle" messageCount={2} compact={compact}
+        runtimeUsage={{ contextSize: 100, contextUsed: 30, sessionUsage: { inputTokens: 350, outputTokens: 200 } }}
+        lastGeneration={{ waitMs: 1200, count: 3, tokensPerSecond }} />
+    )
+    const view = render(panel(20))
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('turn-speed')).toHaveTextContent('20 tok/s')
+    expect(screen.getByTestId('turn-wait')).toHaveTextContent('1.2s')
+    expect(screen.getByTestId('measured-turns')).toHaveTextContent('3')
+    expect(screen.getByText('200')).toBeVisible()
+    view.rerender(panel(null))
+    expect(screen.getByTestId('turn-speed')).toHaveTextContent('--')
+    expect(sessionsApiMock.getSessionUsage).not.toHaveBeenCalled()
+  })
+
   it('uses ACP context and totals with their reported currency, without treating them as CLI usage', async () => {
     render(<ContextUsageIndicator sessionId="agy-context" chatState="idle" messageCount={2} fallbackModelLabel="AGY"
       runtimeUsage={{ contextSize: 200, contextUsed: 82, cost: { amount: 0.005, currency: 'JPY' },

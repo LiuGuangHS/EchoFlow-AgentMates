@@ -3,6 +3,7 @@ import { configureSessionCollaborationHost, getSessionCollaborationService } fro
 import { authenticateCollaborationCaller, collaborationToolAction } from './sessionCollaborationAuth.js'
 import { handleSessionCollaborationApi } from './api/sessionCollaboration.js'
 import { handleScheduledTaskToolsApi } from './api/scheduledTaskTools.js'
+import { handleHealthCheck } from './api/status.js'
 /**
  * EchoFlow AgentMates Desktop App — HTTP + WebSocket Server
  *
@@ -14,6 +15,7 @@ import { handleApiRequest } from './router.js'
 import { releaseRuntimeAssistant } from './services/runtimePromptAssist.js'
 import { antigravityInstallation, listenAntigravityRuntime } from './services/antigravityLifecycle.js'
 import { createRemoteHostApi } from './api/remoteHost.js'
+import type { StandaloneIm } from './services/standaloneIm.js'
 import { isMobileUpdateRoute } from './api/mobileUpdate.js'
 import { ThemeService } from './services/themeService.js'
 import { BrowserSessions } from './services/browserSessions.js'
@@ -23,9 +25,10 @@ import { closeSideChat, getSideChat, isSideChatId, runtimeSideChatsForParent } f
 import type { BrowserOptions } from './services/browserUseService.js'
 import { startBrowserHostChannel } from './services/browserHostChannel.js'
 import { browserWorkspacePath } from './api/sessionWorkspaceBrowser.js'
-import { consumeEngineTurn, handleWebSocket, observeRuntimeConfiguration, revokeSessionAdmissionsForMigration, drainSessionWritesForMigration, runtimePermissionMessage, runtimeRequestId, scheduleDisconnectedRuntimeApprovalCleanup, sendBrowserActivities, sendThemePreview, sendToSession, type SessionConnection, type WebSocketData } from './ws/handler.js'
+import { consumeEngineTurn, handleWebSocket, notifyNativeAgentExit, observeRuntimeConfiguration, revokeSessionAdmissionsForMigration, drainSessionWritesForMigration, runtimePermissionMessage, runtimeRequestId, scheduleDisconnectedRuntimeApprovalCleanup, sendBrowserActivities, sendThemePreview, sendToSession, type SessionConnection, type WebSocketData } from './ws/handler.js'
 import { createRuntimeHost, type RuntimeHost } from './runtime/controlPlane.js'
 import { createAntigravityDriver } from './runtime/dshDriver.js'
+import { registerNativeAgent } from './services/nativeAgentRuntime.js'
 import { emitRuntimeTurnEvent } from './services/sessionTurnEvents.js'
 import { createResumableSocketHandler, parseResumeRequest } from './ws/resumableStreams.js'
 import { P2PBroker, p2pStateDiagnostic } from './p2p/broker.js'
@@ -67,6 +70,7 @@ import {
   classifyH5Request,
   resolveTrustedRendererOrigin,
   isH5AccessControlPath,
+  isLoopbackHost,
   isLocalCredentialOnlyPath,
   requiresLocalAccessCredential,
   shouldBlockDisabledH5Access,
@@ -76,6 +80,7 @@ import {
 import { H5AccessService } from './services/h5AccessService.js'
 import { refreshDisconnectGraceMs } from './ws/disconnectGraceConfig.js'
 import {
+  createMobileRuntimeAccess,
   hasConfiguredLocalAccessToken,
   hasConfiguredPetAccessToken,
   isLocalAccessAuthorized,
@@ -165,6 +170,7 @@ export async function startBackgroundIndexesInPriorityOrder(
 
 const publicAccessServers = new Set<PublicAccessServer>()
 const h5ShutdownHandlers = new Set<() => void>()
+const standaloneChannels = new Set<StandaloneIm>()
 const runtimeHosts = new Map<RuntimeHost, { browsers: BrowserSessions; tools: AntigravityLocalTools }>()
 const runtimeControls = new WeakMap<RuntimeHost, () => void>()
 
@@ -275,7 +281,9 @@ function originFromUrl(value: string | null): string | null {
   }
 }
 
-export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOptions['drivers']) {
+export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOptions['drivers'], standaloneIm?: StandaloneIm) {
+  const mobile = createMobileRuntimeAccess(host)
+  if (mobile && standaloneIm) throw new Error('Mobile runtime cannot host standalone messaging')
   // Everything before this point is module loading. When a host reports that
   // the sidecar "never started listening", this line splits that time from
   // the work below that still runs before Bun.serve binds (#1746).
@@ -329,6 +337,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     },
   })
   let runtimeHost: RuntimeHost
+  let nativeAgentNode: WebSocketData['nativeAgentNode']
   const closeRuntimeChildren = async (id: string) => {
     await Promise.all(runtimeSideChatsForParent(id).map(closeSideChat))
   }
@@ -352,7 +361,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   // Phone ↔ desktop direct connections, signaled through the gateway and
   // carried by the desktop's WebRTC endpoint (see p2p/broker.ts).
   let p2pBroker: P2PBroker | undefined
-  const remoteHostApi = createRemoteHostApi()
+  if (standaloneIm) standaloneChannels.add(standaloneIm)
+  const remoteHostApi = createRemoteHostApi({ standaloneIm })
   const publicAccess = new PublicAccessServer({
     browserSessions,
     resolveProxy: resolveRemoteAccessProxy,
@@ -422,8 +432,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
       if (!isRevokedH5Socket(ws) && ws.data.channel !== 'p2p') sessionSockets.drain(ws)
     },
   }
-  publicAccessServers.add(publicAccess)
-  if (!migrationMaintenance.isActive) getMobilePushService().start(
+  if (!mobile) publicAccessServers.add(publicAccess)
+  if (!mobile && !migrationMaintenance.isActive) getMobilePushService().start(
     id => [...publicAccessServers].some(remote => remote.isDeviceActive(id)),
     id => [...publicAccessServers].some(remote => remote.isDevicePaired(id)),
   )
@@ -442,7 +452,14 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
       idleTimeout: HTTP_CONNECTION_IDLE_TIMEOUT_SECONDS,
 
       async fetch(req, server) {
-        const pathname = new URL(req.url).pathname
+        const url = new URL(req.url)
+        const { pathname } = url
+        // Gate even the routes normally handled before authentication, including
+        // migration control, public access, health probes and collaboration.
+        if (mobile) {
+          const rejection = mobile.reject(req, url, server.requestIP(req)?.address, serverPort)
+          if (rejection) return rejection
+        }
         if (isMigrationRuntimePath(pathname)) {
           return handleMigrationRuntimeRequest(req, server.requestIP(req)?.address ?? null, {
             preview: migrationRuntimePreview,
@@ -466,7 +483,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
         if (migrationMaintenance.isActive && pathname !== '/health' &&
           (migrationMaintenance.isValidation || !pathname.startsWith('/sdk/'))) return migrationUnavailableResponse()
         return migrationMaintenance.track((async () => {
-        const url = new URL(req.url)
+        if (mobile && pathname === '/api/status') return handleHealthCheck(mobile.instanceId)
         if (url.pathname === '/api/public-access/p2p/endpoint') {
           // The desktop's own WebRTC endpoint (a hidden Electron window): loopback
           // and its own per-launch token only. The public gateway never serves it.
@@ -509,13 +526,13 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
         }
         const origin = req.headers.get('Origin')
         const clientAddress = server.requestIP(req)?.address ?? null
-        const localTokenOverride = url.searchParams.get('localToken') ?? url.searchParams.get('token')
+        const localTokenOverride = mobile ? null : url.searchParams.get('localToken') ?? url.searchParams.get('token')
         // Browser WebSockets cannot set Authorization headers. Keep the pet
         // query-token exception scoped to /ws; REST pet access remains bearer-only.
         const petTokenOverride = url.pathname.startsWith('/ws/')
           ? url.searchParams.get('token')
           : null
-        const petAccessAuthorized = isPetAccessAuthorized(req, petTokenOverride)
+        const petAccessAuthorized = !mobile && isPetAccessAuthorized(req, petTokenOverride)
         if (petAccessAuthorized && !isPetHttpRequestAllowed(req, url)) {
           return Response.json(
             {
@@ -559,7 +576,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
           ),
         }
         const h5AuthorizationIdentity = h5Revocations.identity
-        const h5Settings = await h5AccessService.getSettings()
+        const h5Settings = mobile ? { enabled: false, publicBaseUrl: null } : await h5AccessService.getSettings()
         const h5PublicOrigin = originFromUrl(h5Settings.publicBaseUrl)
         const cors = await resolveCors(origin, url.origin, {
           h5Enabled: h5Settings.enabled,
@@ -625,7 +642,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
           if (!sessionId || !/^[0-9a-zA-Z_-]{1,64}$/.test(sessionId)) {
             return new Response('Invalid session ID', { status: 400 })
           }
-          const powerActivityLeaseAuthorized = !petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride)
+          const powerActivityLeaseAuthorized = !mobile && !petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride)
           const replyOwner = powerActivityLeaseAuthorized ? req.headers.get('x-echoflow-reply-owner') : null
           const upgraded = server.upgrade(req, {
             data: {
@@ -636,6 +653,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
               ...(h5Authorization ? { h5Authorization } : {}),
               powerActivityLeaseAuthorized,
               localRuntimeControl: powerActivityLeaseAuthorized && !h5Authorization,
+              ...(powerActivityLeaseAuthorized && !h5Authorization && clientAddress && isLoopbackHost(clientAddress) &&
+                { nativeAgentNode }),
               ...(replyOwner && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(replyOwner) ? { replyOwner } : {}),
               sdkToken: null,
               serverPort,
@@ -651,6 +670,9 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
 
         // Internal SDK WebSocket used by the spawned Claude CLI.
         if (url.pathname.startsWith('/sdk/')) {
+          if (mobile && !h5RequestContext.internalSdkAuthorized) {
+            return Response.json({ error: 'Unauthorized' }, { status: 401 })
+          }
           if (classifyH5Request(req, url, h5RequestContext) !== 'internal-sdk') {
             return h5AccessControlRejectedResponse()
           }
@@ -660,7 +682,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
           }
 
           if (forceAuth) {
-            const authError = await requireAuth(req, url.searchParams.get('token'))
+            const authError = mobile ? await requireAuth(req) : await requireAuth(req, sdkToken)
             if (authError) {
               return withCors(authError, cors)
             }
@@ -769,29 +791,38 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
             return corsRejectedResponse(cors)
           }
 
-          // Enforce authentication when required
-          if (!petAccessAuthorized && authRequired) {
-            const authError = await requireH5Token(req)
-            if (authError) {
-              return withCors(authError, cors)
+          // Keep the authorization identity across asynchronous request handling.
+          let deviceSignal: AbortSignal | undefined
+          if (!petAccessAuthorized && (authRequired || forceAuth)) {
+            const auth = await (authRequired ? validateH5RequestAuth : validateRequestAuth)(req)
+            if (!auth.valid) {
+              return withCors(Response.json({ error: 'Unauthorized', message: auth.error }, { status: 401 }), cors)
             }
-          } else if (!petAccessAuthorized && forceAuth) {
-            const authError = await requireAuth(req)
-            if (authError) {
-              return withCors(authError, cors)
+            if (auth.source === 'h5') {
+              if (!h5Revocations.isCurrent(h5AuthorizationIdentity)) {
+                return withCors(Response.json({ error: 'Unauthorized', message: 'H5 access revoked' }, { status: 401 }), cors)
+              }
+              deviceSignal = h5Requests.signal
             }
           }
 
           try {
             const requestKind = classifyH5Request(req, url, h5RequestContext)
             const context: import('./remoteBrowserPolicy.js').ApiRequestContext = {
-              remoteBrowser: requestKind === 'h5-browser',
+              // Apply the existing phone projection to keep saved API keys out of responses.
+              remoteBrowser: requestKind === 'h5-browser' || (!!mobile && (
+                pathname.startsWith('/api/providers') || pathname === '/api/settings/user' ||
+                pathname === '/api/sessions/prompt-history'
+              )),
               localTrustedRequest: requestKind === 'local-trusted',
+              deviceSignal,
               retireSession,
             }
             if (!petAccessAuthorized && isLocalAccessAuthorized(req, localTokenOverride)) {
-              context.localRuntime = { host: runtimeHost, browsers: browserSessions, tools: localTools }
-              context.remoteHostApi = remoteHostApi
+              if (!mobile) {
+                context.localRuntime = { host: runtimeHost, browsers: browserSessions, tools: localTools }
+                context.remoteHostApi = remoteHostApi
+              }
               context.promptAssist = { host: runtimeHost, signal: browserSessions.signal }
             } else if (!petAccessAuthorized && authRequired && h5Revocations.isCurrent(h5AuthorizationIdentity)) {
               context.promptAssist = { host: runtimeHost, signal: h5Requests.signal }
@@ -875,11 +906,14 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
 
       websocket: mainSockets,
     })
-    const disposeCollaboration = configureSessionCollaborationHost(localConnectHost, server.port)
+    const disposeCollaboration = mobile ? undefined : configureSessionCollaborationHost(localConnectHost, server.port)
     const disposeScheduledTaskHost = configureScheduledTaskHost(localConnectHost, server.port)
     browserSessions.protectPort(server.port)
-    const browserChannel = startBrowserHostChannel()
-    browserSessions.signal.addEventListener('abort', browserChannel.dispose, { once: true })
+    if (!mobile) {
+      const browserChannel = startBrowserHostChannel()
+      browserSessions.signal.addEventListener('abort', browserChannel.dispose, { once: true })
+    }
+    const providers = new ProviderService()
     runtimeHost = createRuntimeHost({
       async onSessionReleased(id, session) {
         const side = getSideChat(id)
@@ -899,8 +933,12 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
           await releaseWorkspace?.()
         }
       },
-      prepareSession: (installation, request) => prepareRuntimeBinding(sessionService, installation, request,
-        antigravityInstallation(runtimeHost).accountFingerprint),
+      async prepareSession(installation, request) {
+        const expected = installation.driverId === 'dsh-native'
+          ? request.model && await providers.nativeModelFingerprint(request.model.provider, request.model.model)
+          : antigravityInstallation(runtimeHost).accountFingerprint
+        return prepareRuntimeBinding(sessionService, installation, request, expected)
+      },
       onApprovalRetired(sessionId, turnId, requestId) {
         sendToSession(sessionId, { type: 'permission_resolved', requestId: runtimeRequestId(turnId, requestId), permissionType: 'tool' })
       },
@@ -916,18 +954,29 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
         if (event.kind === 'approval.requested') scheduleDisconnectedRuntimeApprovalCleanup(event.sessionId, runtimeHost)
       },
     })
-    runtimeHost.registerDriver(createAntigravityDriver({ acpFlag: () => antigravityInstallation(runtimeHost).acpFlag }))
-    runtimeControls.set(runtimeHost, listenAntigravityRuntime(runtimeHost, id => {
-      if (!runtimeHost.hasSession(id) && !isSideChatId(id)) {
-        sendToSession(id, { type: 'antigravity_session', state: 'resume' })
+    if (!mobile) {
+      let probe: Promise<string | undefined> | undefined
+      nativeAgentNode = () => {
+        probe ??= registerNativeAgent(runtimeHost, providers, notifyNativeAgentExit).catch(() => undefined)
+        return probe
       }
-    }))
+      runtimeHost.registerDriver(createAntigravityDriver({ acpFlag: () => antigravityInstallation(runtimeHost).acpFlag }))
+      runtimeControls.set(runtimeHost, listenAntigravityRuntime(runtimeHost, id => {
+        if (!runtimeHost.hasSession(id) && !isSideChatId(id)) {
+          sendToSession(id, { type: 'antigravity_session', state: 'resume' })
+        }
+      }))
+    }
     const stop = server.stop.bind(server)
     server.stop = async (closeActiveConnections?: boolean) => {
       const closing = closeRuntimeHost(runtimeHost)
       disposeH5Connections()
       apiPerformanceMonitor.stop()
-      disposeCollaboration()
+      disposeCollaboration?.()
+      if (mobile) {
+        teamWatcher.stop()
+        cronScheduler.stop()
+      }
       disposeScheduledTaskHost()
       publicAccess.disable()
       broker.closeAll()
@@ -936,7 +985,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     }
     serverPort = server.port
     ProviderService.setServerPort(serverPort)
-    apiPerformanceMonitor.start()
+    if (!mobile) apiPerformanceMonitor.start()
     runtimeHosts.set(runtimeHost, { browsers: browserSessions, tools: localTools })
   } catch (error) {
     void localTools.close()
@@ -953,15 +1002,18 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   // Bun.serve is already accepting requests. Both projections remain
   // background work; session-list metadata gets priority on a cold start so
   // full-text backfill cannot make the sidebar slower on low-memory machines.
-  if (!migrationMaintenance.isActive) beginBackgroundIndexStartup()
+  if (!mobile && !migrationMaintenance.isActive) beginBackgroundIndexStartup()
 
   // Start watching ~/.claude/teams/ for real-time WebSocket push
   if (!migrationMaintenance.isActive) teamWatcher.start()
 
   // Start the cron scheduler to execute scheduled tasks
-  if (!migrationMaintenance.isActive) cronScheduler.start()
+  if (!migrationMaintenance.isActive) {
+    if (mobile) void cronScheduler.resumeMobileTasks().catch(error => console.error('[CronScheduler] Mobile schedules unavailable:', error))
+    else cronScheduler.start()
+  }
 
-  if (!migrationMaintenance.isActive) void ensureDesktopCliLauncherInstalled().catch((error) => {
+  if (!mobile && !migrationMaintenance.isActive) void ensureDesktopCliLauncherInstalled().catch((error) => {
     console.error(
         '[desktop-cli-launcher] failed to install bundled launcher:',
         error instanceof Error ? error.message : error,
@@ -1025,6 +1077,8 @@ export async function stopServerRuntimeForShutdown(
   options: { waitForCli?: boolean } = {},
 ): Promise<void> {
   for (const dispose of [...h5ShutdownHandlers]) dispose()
+  await Promise.all([...standaloneChannels].map(channels => channels.close()))
+  standaloneChannels.clear()
   await Promise.all([stopMobilePushServices(), ...[...runtimeHosts.keys()].map(closeRuntimeHost)])
   for (const remote of publicAccessServers) remote.disable()
   publicAccessServers.clear()

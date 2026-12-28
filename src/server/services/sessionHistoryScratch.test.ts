@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process'
 // Separate processes keep the storage binding, SQLite hooks and context LRU private.
 const fixture = `
 import assert from 'node:assert/strict'
+import { mock } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { existsSync, mkdirSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -17,10 +18,12 @@ import { createSearchContentProjector } from './src/server/services/localIndex/s
 import { openSearchContentDatabase } from './src/server/services/localIndex/searchContentDatabase.ts'
 import { createSearchContentIndex } from './src/server/services/localIndex/searchContentIndex.ts'
 
+const mobile = process.env.SCRATCH_OWNER.startsWith('mobile-')
+if (mobile) mock.module('./src/utils/desktopBundledCli.ts', () => ({ isMobileSidecar: () => true }))
 const binding = resolveStorageBinding()
 bindStorageRoot(binding)
 const scratchRoot = join(binding.internalDir, 'tmp')
-const owner = process.env.SCRATCH_OWNER
+const owner = process.env.SCRATCH_OWNER.replace(/^mobile-/, '')
 const failure = process.env.SCRATCH_FAILURE
 const filePath = join(binding.root, 'source.jsonl')
 mkdirSync(binding.root, { recursive: true })
@@ -36,7 +39,8 @@ const exec = Database.prototype.exec
 Database.prototype.exec = function(sql, ...args) {
   if (sql.includes('CREATE TABLE') && /parents|usage_keys|documents \\(seq/.test(sql)) {
     const main = this.query('PRAGMA database_list').all().find(row => row.name === 'main')
-    directories.push(dirname(main.file))
+    if (mobile) assert.equal(main.file, '', 'Android history scratch must not open a filesystem path')
+    else directories.push(dirname(main.file))
     if (failure === 'init') throw new Error('injected initialization failure')
     const result = exec.call(this, sql, ...args)
     configurations++
@@ -72,6 +76,14 @@ try {
   }
 } catch (caught) { error = caught }
 finally { db?.close() }
+if (mobile) {
+  assert.equal(error, undefined)
+  assert.equal(configurations, 1)
+  assert.equal(existsSync(scratchRoot), false)
+  if (owner === 'context') assert.equal(result.contexts.get(0).hidden, false)
+  else assert.equal(result.status, 'ready')
+  process.exit(0)
+}
 if (failure !== 'link') {
   assert.equal(directories.length, 1, 'operation should open one scratch SQLite')
   assert.equal(dirname(directories[0]), scratchRoot, 'scratch SQLite must live in bound R/I/tmp')
@@ -100,8 +112,8 @@ if (failure === 'none') {
 }
 `
 
-for (const owner of ['context', 'recovery', 'search']) {
-  for (const failure of ['none', 'init', 'scan', 'link']) {
+for (const owner of ['context', 'recovery', 'search', 'mobile-context', 'mobile-recovery']) {
+  for (const failure of owner.startsWith('mobile-') ? ['none'] : ['none', 'init', 'scan', 'link']) {
     test(`${owner} scratch uses private bound storage and cleans up (${failure})`, async () => {
       const directory = await mkdtemp(join(tmpdir(), 'product-scratch-test-'))
       const root = join(directory, 'product')
@@ -123,7 +135,7 @@ for (const owner of ['context', 'recovery', 'search']) {
         })
         expect(result.stderr).toBe('')
         expect(result.status).toBe(0)
-        if (failure === 'none') {
+        if (failure === 'none' && !owner.startsWith('mobile-')) {
           // The context cache survives the call but must disappear on normal exit.
           const { readdir } = await import('node:fs/promises')
           const { getEchoFlowInternalDir } = await import('../../utils/echoFlowConfigRoot.js')

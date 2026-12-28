@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'vitest'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -99,10 +99,10 @@ type RunResult = { code: number | null, signal: NodeJS.Signals | null, stdout: s
 function runChild(
   args: string[],
   env: NodeJS.ProcessEnv,
-  { closeStdin = false }: { closeStdin?: boolean } = {},
+  { closeStdin = false, cwd }: { closeStdin?: boolean, cwd?: string } = {},
 ): Promise<RunResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(process.execPath, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8')
@@ -122,6 +122,59 @@ function runChild(
     if (closeStdin) child.stdin.end()
   })
 }
+
+describe('installed egress-guard policy', () => {
+  test.each(['linked', 'physical', 'preserved symlink'])('loads only the harness policy from a %s package', async layout => {
+    const { home, workspace, env } = makeSandbox()
+    const root = join(home, '安装目录 #1')
+    const bundle = join(root, 'bundles', 'egress-guard')
+    const installed = join(root, 'node_modules', '@echoflow', 'egress-guard')
+    cpSync(join(harnessRoot, 'bundles', 'egress-guard'), bundle, { recursive: true })
+    mkdirSync(dirname(installed), { recursive: true })
+    if (layout === 'physical') cpSync(bundle, installed, { recursive: true })
+    else if (process.platform === 'win32') symlinkSync(bundle, installed, 'junction')
+    else symlinkSync('../../bundles/egress-guard', installed, 'dir')
+
+    const policy = join(root, 'egress-blocklist.json')
+    const expected = { ...blocklist, hosts: [...blocklist.hosts, 'installed.invalid'] }
+    writeFileSync(policy, JSON.stringify(expected))
+    for (const dir of [workspace, home, join(root, 'node_modules')]) {
+      writeFileSync(join(dir, 'egress-blocklist.json'), JSON.stringify(blocklist))
+    }
+
+    const probe = join(root, 'probe.mjs')
+    writeFileSync(probe, [
+      "import { apply } from '@echoflow/egress-guard'",
+      "import { readBlocklist } from '@echoflow/egress-guard/verify'",
+      'apply({ on() {} })',
+      'process.stdout.write(JSON.stringify(readBlocklist()))',
+    ].join('\n'))
+    const args = layout === 'preserved symlink' ? ['--preserve-symlinks', probe] : [probe]
+    const run = () => runChild(args, env, { cwd: workspace })
+    const loaded = await run()
+    expect(loaded.code, loaded.stderr).toBe(0)
+    expect(JSON.parse(loaded.stdout)).toEqual(expected)
+
+    writeFileSync(policy, '{')
+    const malformed = await run()
+    expect(malformed.code).toBe(1)
+    expect(malformed.stderr).toContain('SyntaxError')
+
+    rmSync(policy)
+    const missing = await run()
+    expect(missing.code).toBe(1)
+    expect(missing.stderr).toContain('ENOENT')
+    expect(missing.stderr).toContain('egress-blocklist.json')
+
+    // Creating a file symlink on Windows can require elevated privileges.
+    if (process.platform !== 'win32') {
+      symlinkSync(join(workspace, 'egress-blocklist.json'), policy)
+      const redirected = await run()
+      expect(redirected.code).toBe(1)
+      expect(redirected.stderr).toContain('regular file')
+    }
+  }, TEST_TIMEOUT)
+})
 
 describe('verifyEffectiveConfig rejects every unguarded shape', () => {
   test('reports an enabled blocklisted plugin', () => {

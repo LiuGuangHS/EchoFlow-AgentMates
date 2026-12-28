@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanIdentity, type TeamPlanMember, type TeamPlanPatch, type TeamPlanRecord, type TeamPlanRequest, type TeamPlanRuntime } from '../../shared/teamPlan.js'
-import { replaceLockedFile } from '../lockfile.js'
+import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanMember, type TeamPlanPatch, type TeamPlanRecord, type TeamPlanRequest, type TeamPlanRuntime } from '../../shared/teamPlan.js'
+import { lock, replaceLockedFile, withLease } from '../lockfile.js'
 import { getTeamsDir } from '../envUtils.js'
-import { assertTaskListLifecycleActive, getCanonicalTeamTaskListId, withTaskListLifecycleLock } from '../tasks.js'
+import { assertTaskListLifecycleActive, getCanonicalTeamTaskListId, readTaskListLifecycleState, withTaskListLifecycleLock, type TaskListTerminalIdentity } from '../tasks.js'
 import { getTeamDir, readTeamFileAsync } from './teamHelpers.js'
 
 export class TeamPlanError extends Error {
@@ -16,6 +16,7 @@ type TeamPlanMutationRequest = {
   requestId: string
   operation: Exclude<TeamPlanRequest['operation'], 'approve'>
   feedback?: string
+  cleanupStage?: TeamPlanRequest['cleanupStage']
 }
 export type TeamPlanMutationReceipt = { plan: TeamPlanRecord; committed: boolean }
 function locked<T>(name: string, run: () => Promise<T>) {
@@ -26,10 +27,14 @@ function locked<T>(name: string, run: () => Promise<T>) {
   })
 }
 
+function teamIncarnation(team: TaskListTerminalIdentity): string {
+  return createHash('sha256').update(JSON.stringify([team.teamName, team.leadSessionId ?? '', team.createdAt])).digest('hex')
+}
+
 async function incarnation(teamName: string, sessionId: string): Promise<string> {
   const team = await readTeamFileAsync(teamName)
   if (!team || team.leadSessionId !== sessionId) throw new TeamPlanError('Team does not belong to this session', 404)
-  return createHash('sha256').update(JSON.stringify([team.name, team.leadSessionId ?? '', team.createdAt])).digest('hex')
+  return teamIncarnation({ teamName: team.name, leadSessionId: team.leadSessionId, createdAt: team.createdAt })
 }
 
 /** Legacy teams without plan.json remain legacy; never infer an approval from config.json. */
@@ -107,6 +112,15 @@ function findRequest(plan: TeamPlanRecord, requestId: string, requestFingerprint
   return existing
 }
 
+export function verifyPendingEndReceipt(plan: TeamPlanRecord, action: TeamPlanAction): void {
+  const requestId = normalizeRequestId(action.requestId)
+  const receipts = plan.requestHistory?.filter(item => item.requestId === requestId || item.operation === 'end')
+  if (!receipts?.length) return
+  const receipt = findRequest(plan, requestId, actionFingerprint(action, 'end', action.feedback))
+  if (receipts.length !== 1 || receipt?.operation !== 'end' ||
+      receipt.revision !== plan.revision || receipt.state !== 'interrupted') requestConflict(requestId)
+}
+
 function appendRequest(plan: TeamPlanRecord, request: TeamPlanRequest): TeamPlanRequest[] {
   return [...(plan.requestHistory ?? []).filter(existing => existing.requestId !== request.requestId), request]
     .slice(-MAX_REQUEST_HISTORY)
@@ -162,21 +176,78 @@ async function requireCurrent(teamName: string, identity: TeamPlanIdentity): Pro
 }
 
 export async function mutateTeamPlanWithReceipt(teamName: string, identity: TeamPlanIdentity, update: (plan: TeamPlanRecord) => Promise<TeamPlanRecord> | TeamPlanRecord, request?: TeamPlanMutationRequest): Promise<TeamPlanMutationReceipt> {
-  return locked(teamName, async () => {
+  const listId = getCanonicalTeamTaskListId(teamName)
+  return withTaskListLifecycleLock(listId, async () => {
     const plan = await requireCurrent(teamName, identity)
     const normalizedRequest = request ? { ...request, requestId: normalizeRequestId(request.requestId) } : undefined
     const requestFingerprint = normalizedRequest ? actionFingerprint(identity, normalizedRequest.operation, normalizedRequest.feedback) : undefined
-    if (normalizedRequest && requestFingerprint && findRequest(plan, normalizedRequest.requestId, requestFingerprint)) return { plan, committed: false }
+    const existing = normalizedRequest && requestFingerprint ? findRequest(plan, normalizedRequest.requestId, requestFingerprint) : undefined
+    if (existing?.cleanupStage === 'pending' && request?.cleanupStage) {
+      // Physical removal can fail after the terminal DAG was committed.
+      // Only the original request may finish that generation's cleanup.
+      const lifecycle = await readTaskListLifecycleState(listId)
+      if (lifecycle.activeIdentity && teamIncarnation(lifecycle.activeIdentity) !== plan.incarnationId) {
+        throw new TeamPlanError('Team cleanup identity changed')
+      }
+      if (lifecycle.deleted && !lifecycle.terminals.some(receipt =>
+        receipt.generation === lifecycle.generation && teamIncarnation(receipt.identity) === plan.incarnationId
+      )) throw new TeamPlanError('Team cleanup identity changed')
+      return { plan, committed: false }
+    }
+    await assertTaskListLifecycleActive(listId)
+    if (existing) return { plan, committed: false }
     if (plan.revision !== identity.expectedRevision) throw new TeamPlanError('Plan changed; refresh before continuing')
     const next = await update(structuredClone(plan))
     next.revision = plan.revision + 1
     next.updatedAt = Date.now()
     validateTeamPlanGraph(next)
     if (normalizedRequest && requestFingerprint) {
-      next.requestHistory = appendRequest(next, requestResult(next, normalizedRequest.requestId, requestFingerprint, normalizedRequest.operation, next.updatedAt))
+      const receipt = requestResult(next, normalizedRequest.requestId, requestFingerprint, normalizedRequest.operation, next.updatedAt)
+      if (normalizedRequest.cleanupStage) receipt.cleanupStage = normalizedRequest.cleanupStage
+      next.requestHistory = appendRequest(next, receipt)
     }
     await writePlan(next)
     return { plan: next, committed: true }
+  })
+}
+
+// Draining workers needs the lifecycle lock itself. Serialize cleanup requests
+// separately, outside the team directory that a successful end removes.
+export function withTeamPlanCleanupLock<T>(teamName: string, run: () => Promise<T>): Promise<T> {
+  return withLease(onCompromised => lock(`${getTeamDir(teamName)}.plan-cleanup`, {
+    realpath: false, retries: { retries: 30, minTimeout: 5, maxTimeout: 100 }, onCompromised,
+  }), run)
+}
+
+export function updateTeamPlanCleanup(plan: TeamPlanRecord, requestId: string, stage: 'pending' | 'done' | 'removed'): Promise<TeamPlanRecord> {
+  const listId = getCanonicalTeamTaskListId(plan.teamName)
+  return withTaskListLifecycleLock(listId, async () => {
+    // Successful removal normally takes plan.json with it. Only finish the
+    // response in that case, never recreate the directory or notify a new team.
+    const removed = stage === 'removed' && !await readTeamPlan(plan.teamName)
+    if (removed && await readTeamFileAsync(plan.teamName)) throw new TeamPlanError('Team changed during cleanup')
+    const current = removed ? plan : await requireCurrent(plan.teamName, { ...plan, expectedRevision: plan.revision })
+    const receipt = current.requestHistory?.find(item => item.requestId === requestId.trim())
+    if (current.revision !== plan.revision) throw new TeamPlanError('Team changed during cleanup')
+    if (current.state === 'interrupted' && current.pendingEnd && stage === 'removed') {
+      const pending = current.pendingEnd as TeamPlanAction
+      if (pending.requestId !== requestId) throw new TeamPlanError('Team changed during cleanup')
+      current.state = 'cancelled'
+      current.feedback = pending.feedback
+      delete current.pendingEnd
+    } else {
+      if (current.state !== 'cancelled' || receipt?.revision !== plan.revision ||
+        receipt.cleanupStage !== (stage === 'pending' ? 'stopping' : 'pending')) {
+        throw new TeamPlanError('Team changed during cleanup')
+      }
+      if (stage === 'pending') receipt.cleanupStage = stage
+      else delete receipt.cleanupStage
+    }
+    if (!removed) {
+      await assertTaskListLifecycleActive(listId)
+      await writePlan(current)
+    }
+    return current
   })
 }
 

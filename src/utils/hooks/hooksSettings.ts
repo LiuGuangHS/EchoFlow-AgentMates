@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import { resolve } from 'path'
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
 import { getSessionId } from '../../bootstrap/state.js'
@@ -183,7 +184,7 @@ export function hookSourceDescriptionDisplayString(source: HookSource): string {
     case 'sessionHook':
       return 'Session hooks (in-memory, temporary)'
     case 'builtinHook':
-      return 'Built-in hooks (registered internally by Claude Code)'
+      return `Built-in hooks (registered internally by ${PRODUCT_NAME})`
     default:
       return source as string
   }

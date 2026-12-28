@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { branchMock, createMock, deleteMock, batchDeleteMock, listMock, projectHistoryMock, archiveMock, summaryMock, invalidateRecentProjectsCacheMock } = vi.hoisted(() => ({
+const { branchMock, createMock, deleteMock, discardMock, historyMock, batchDeleteMock, listMock, projectHistoryMock, archiveMock, summaryMock, invalidateRecentProjectsCacheMock } = vi.hoisted(() => ({
   branchMock: vi.fn(),
   createMock: vi.fn(),
   deleteMock: vi.fn(),
+  discardMock: vi.fn(),
+  historyMock: vi.fn(),
   batchDeleteMock: vi.fn(),
   listMock: vi.fn(),
   projectHistoryMock: vi.fn(),
@@ -19,6 +21,8 @@ vi.mock('../api/sessions', () => ({
     list: listMock,
     listProjectHistory: projectHistoryMock,
     delete: deleteMock,
+    discardPlaceholder: discardMock,
+    getHistoryPage: historyMock,
     batchDelete: batchDeleteMock,
     rename: vi.fn(),
     setArchived: archiveMock,
@@ -35,6 +39,8 @@ import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
 import { ApiError } from '../api/client'
+import { endConnection } from '../api/connectionLifetime'
+import { wsManager } from '../api/websocket'
 
 const initialState = useSessionStore.getState()
 
@@ -87,6 +93,8 @@ describe('sessionStore', () => {
     branchMock.mockReset()
     createMock.mockReset()
     deleteMock.mockReset()
+    discardMock.mockReset()
+    historyMock.mockReset()
     batchDeleteMock.mockReset()
     listMock.mockReset()
     projectHistoryMock.mockReset()
@@ -285,6 +293,92 @@ describe('sessionStore', () => {
 
     expect(useSessionStore.getState().sessions.map((session) => session.id))
       .toEqual([existing.id])
+  })
+
+  it.each(['single', 'batch', 'placeholder'] as const)('ignores a late %s delete after a host change', async mode => {
+    const item = makeSession('other-host-' + mode, '2026-05-07T00:00:00.000Z')
+    const response = createDeferred<{ ok: true; successes: string[]; failures: [] }>()
+    deleteMock.mockReturnValue(response.promise)
+    batchDeleteMock.mockReturnValue(response.promise)
+    discardMock.mockReturnValue(response.promise)
+    const store = useSessionStore.getState()
+    const deleting = mode === 'batch' ? store.deleteSessions([item.id])
+      : store.deleteSession(item.id, mode === 'placeholder' ? mode : undefined)
+    endConnection()
+    useSessionStore.setState({ activeSessionId: item.id, sessions: [item] })
+    response.resolve({ ok: true, successes: [item.id], failures: [] })
+    await expect(deleting).rejects.toMatchObject({ name: 'AbortError' })
+    expect(useSessionStore.getState().activeSessionId).toBe(item.id)
+    expect(useSessionStore.getState().sessions).toEqual([item])
+    expect(historyMock).not.toHaveBeenCalled()
+  })
+
+  it('retains an unlisted memory session after reopening, closing and refreshing again', async () => {
+    const id = 'memory-draft'
+    createMock.mockResolvedValue({ sessionId: id, workDir: '/project' })
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    await useSessionStore.getState().createSession('/project')
+    await delay(0)
+    const row = useSessionStore.getState().sessions.find(session => session.id === id)!
+    useSessionStore.getState().openHistoricalSession(row)
+    useTabStore.getState().closeTab(id)
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map(session => session.id)).toContain(id)
+  })
+
+  it('waits for the old socket and cancels placeholder cleanup on a reconnect', async () => {
+    const pendingClose = createDeferred<boolean>()
+    const signal = vi.spyOn(wsManager, 'getDisconnectSignal').mockReturnValueOnce(pendingClose.promise)
+    try {
+      const closing = useSessionStore.getState().deleteSession('socket-1', 'placeholder')
+      expect(discardMock).not.toHaveBeenCalled()
+      signal.mockReturnValue(false)
+      pendingClose.resolve(true)
+      await expect(closing).rejects.toMatchObject({ name: 'AbortError' })
+      expect(discardMock).not.toHaveBeenCalled()
+      expect(historyMock).not.toHaveBeenCalled()
+      signal.mockReturnValue(true)
+      await useSessionStore.getState().deleteSession('socket-2', 'placeholder')
+      expect(discardMock.mock.calls).toEqual([['socket-2']])
+    } finally {
+      signal.mockRestore()
+    }
+  })
+
+  it('does not query a replacement host after losing a placeholder response', async () => {
+    const id = 'previous-host'
+    createMock.mockResolvedValue({ sessionId: id, workDir: '/project' })
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    await useSessionStore.getState().createSession('/project')
+    discardMock.mockImplementationOnce(async () => {
+      endConnection()
+      throw new Error('disconnected')
+    })
+    await expect(useSessionStore.getState().deleteSession(id, 'placeholder')).rejects.toMatchObject({ name: 'AbortError' })
+    expect(historyMock).not.toHaveBeenCalled()
+    expect(summaryMock).not.toHaveBeenCalled()
+  })
+
+  it.each(['gone', 'present', 'offline'] as const)('reconciles a lost placeholder response when the session is %s', async result => {
+    const id = 'lost-placeholder-' + result
+    const item = makeSession(id, '2026-05-07T00:00:00.000Z')
+    createMock.mockResolvedValue({ sessionId: id, workDir: item.workDir })
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    await useSessionStore.getState().createSession(item.workDir)
+    await delay(0)
+    const lost = new Error('connection lost')
+    discardMock.mockRejectedValue(lost)
+    if (result === 'gone') historyMock.mockRejectedValue(new ApiError(404, { error: 'NOT_FOUND' }))
+    if (result === 'present') historyMock.mockResolvedValue({ messages: [], page: { sourceVersion: 'memory' } })
+    if (result === 'offline') historyMock.mockRejectedValue(new Error('offline'))
+
+    await expect(useSessionStore.getState().deleteSession(id, 'placeholder')).rejects.toBe(lost)
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map(row => row.id)).toEqual(result === 'gone' ? [] : [id])
+    expect(historyMock).toHaveBeenCalledWith(id, undefined, { signal: expect.anything() })
+    expect(summaryMock).not.toHaveBeenCalled()
+    expect(discardMock).toHaveBeenCalledOnce()
+    expect(deleteMock).not.toHaveBeenCalled()
   })
 
   it('keeps an optimistic local title when a background refresh still returns a placeholder', async () => {

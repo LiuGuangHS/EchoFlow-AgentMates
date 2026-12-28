@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Pressable, View } from 'react-native'
 import { Text } from '../Text'
+import { type } from '../palette'
 import { StatusGlyph, Spinner, useColors, type StatusKind } from '../kit'
 import { relativeLabel, type DashboardRow } from '../../core/dashboard'
 import {
@@ -52,7 +53,7 @@ export function RunningRow({
           <View style={{ alignItems: 'flex-end', gap: 3 }}>
             {activity?.startedAt ? <Elapsed since={activity.startedAt} /> : null}
             {background ? (
-              <Text style={{ fontSize: 12, lineHeight: 18, color: colors.ink3 }}>
+              <Text style={{ ...type.caption, color: colors.ink3 }}>
                 后台 {background}
               </Text>
             ) : null}
@@ -96,16 +97,18 @@ export function SettledRow({ row, onPress }: { row: DashboardRow; onPress?(): vo
 /** 搜索结果：所有状态共用一行，标题和项目名里的关键词高亮；不是实时视图，所以不转圈不呼吸。 */
 export function SearchRow({
   row,
+  phoneProject,
   query,
   onPress,
 }: {
   row: DashboardRow
+  phoneProject?: string
   query: string
   onPress(): void
 }) {
   const colors = useColors()
   const state = row.activity?.activityState
-  const project = projectOf(row.session)?.name
+  const project = projectOf(row.session, phoneProject)?.name
   const projectNode = project ? <Highlight text={project} query={query} /> : null
   let glyph: ReactNode
   let subtitle: ReactNode

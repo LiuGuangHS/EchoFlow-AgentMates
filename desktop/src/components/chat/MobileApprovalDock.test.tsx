@@ -13,6 +13,8 @@ vi.mock('../../api/websocket', () => ({
   },
 }))
 
+import { wsManager } from '../../api/websocket'
+import { t } from '../../i18n'
 import { useChatStore, type PendingPermission } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
@@ -54,9 +56,11 @@ const plan: PendingPermission = {
   description: 'Exit plan mode?',
 }
 
-function seed(pending: PendingPermission[]) {
+const sendPermission = useChatStore.getInitialState().respondToPermission
+
+function seed(pending: PendingPermission[], respond: typeof sendPermission = respondToPermission) {
   useChatStore.setState({
-    respondToPermission,
+    respondToPermission: respond,
     sessions: {
       [SESSION]: {
         messages: [],
@@ -72,8 +76,20 @@ function seed(pending: PendingPermission[]) {
 describe('MobileApprovalDock', () => {
   beforeEach(() => {
     respondToPermission.mockReset()
+    vi.mocked(wsManager.send).mockClear()
+    useChatStore.setState({ askUserQuestionDrafts: {} })
     useSettingsStore.setState({ locale: 'en' })
     useTabStore.setState({ activeTabId: SESSION, tabs: [] })
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    return () => document.documentElement.removeAttribute('data-touch-h5')
+  })
+
+  it('shows a failed send on the active tool in both approval surfaces', () => {
+    seed([{ ...bash, approvalError: 'permission.notSent' }])
+    const view = render(<MobileApprovalDock sessionId={SESSION} />)
+    expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
+    view.rerender(<PermissionDialog sessionId={SESSION} {...bash} />)
+    expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
   })
 
   it('uses the engine’s approval scope and hides persistent approval when unavailable', () => {
@@ -91,7 +107,9 @@ describe('MobileApprovalDock', () => {
   it('disables every decision path while the tool request is submitting', () => {
     seed([{ ...bash, submitting: true }])
     render(<MobileApprovalDock sessionId={SESSION} />)
-    for (const name of ['Allow', 'Deny', 'Allow for session']) expect(screen.getByRole('button', { name })).toBeDisabled()
+    for (const name of ['Allow', 'Deny', 'Allow for session', 'Deny and tell Claude why']) {
+      expect(screen.getByRole('button', { name })).toBeDisabled()
+    }
     fireEvent.click(screen.getByRole('button', { name: 'View details' }))
     expect(within(screen.getByTestId('mobile-approval-sheet')).getByRole('button', { name: /^Allow: / })).toBeDisabled()
   })
@@ -120,6 +138,9 @@ describe('MobileApprovalDock', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Deny and tell Claude why' }))
     const field = screen.getByLabelText('Reason for denying')
+    expect(field).toHaveFocus()
+    fireEvent.change(field, { target: { value: '   ' } })
+    expect(screen.getByRole('button', { name: 'Deny with this reason' })).toBeDisabled()
     fireEvent.change(field, { target: { value: 'Run the tests first' } })
     fireEvent.click(screen.getByRole('button', { name: 'Deny with this reason' }))
 
@@ -137,6 +158,73 @@ describe('MobileApprovalDock', () => {
     rerender(<MobileApprovalDock sessionId={SESSION} />)
     expect(screen.getByTestId('mobile-approval-dock')).toHaveTextContent('/repo/src/LoginForm.tsx')
     expect(screen.getByTestId('mobile-approval-dock')).not.toHaveTextContent('of 2')
+  })
+
+  it.each([
+    { first: question, next: bash },
+    { first: bash, next: question },
+  ])('lets $next.toolName through while $first.toolName awaits confirmation, then returns to it', ({ first, next }) => {
+    seed([first], sendPermission)
+    const store = useChatStore.getState()
+    const approve = (request: PendingPermission) => {
+      if (request.toolName === 'AskUserQuestion') {
+        fireEvent.click(screen.getByRole('button', { name: 'Answer' }))
+        fireEvent.click(screen.getByRole('button', { name: 'Stable' }))
+        fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Allow' }))
+      }
+    }
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    approve(first)
+    act(() => {
+      store.handleServerMessage(SESSION, { type: 'permission_request', ...first, submitting: true })
+      store.handleServerMessage(SESSION, { type: 'permission_request', ...next })
+    })
+
+    const dock = screen.getByTestId('mobile-approval-dock')
+    expect(dock).toHaveTextContent('2 of 2')
+    expect(screen.queryByTestId('mobile-approval-sheet')).not.toBeInTheDocument()
+    approve(next)
+    expect(dock).toHaveTextContent('1 of 2')
+    act(() => store.handleServerMessage(SESSION, {
+      type: 'permission_resolved', requestId: next.requestId, permissionType: 'tool', allowed: true,
+    }))
+    expect(dock).not.toHaveTextContent('of 2')
+    expect(within(dock).getByRole('alert')).toHaveTextContent(t('permission.outcomeUnknown'))
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    const sheet = within(screen.getByTestId('mobile-approval-sheet'))
+    if (first === question) {
+      expect(sheet.getByRole('button', { name: 'Stable' })).toHaveAttribute('aria-pressed', 'true')
+      expect(sheet.getByRole('button', { name: 'Submit' })).toBeDisabled()
+    } else {
+      expect(sheet.getByRole('button', { name: /^Allow: / })).toBeDisabled()
+    }
+    const frames = vi.mocked(wsManager.send).mock.calls.flatMap(([, message]) =>
+      message.type === 'permission_response' ? [message.requestId] : [])
+    expect(frames).toEqual([first.requestId, next.requestId])
+  })
+
+  it('keeps a retryable tool ahead of later requests even with a same-ID Computer Use submission', () => {
+    seed([{ ...plan, submitting: true }, { ...bash, approvalError: 'permission.notSent' }, edit], sendPermission)
+    const store = useChatStore.getState()
+    store.handleServerMessage(SESSION, {
+      type: 'computer_use_permission_request', requestId: bash.requestId,
+      request: { requestId: bash.requestId, reason: 'fixture', apps: [], requestedFlags: {}, screenshotFiltering: 'native' },
+    })
+    store.respondToComputerUsePermission(SESSION, bash.requestId, {
+      granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+    })
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    expect(screen.getByTestId('mobile-approval-dock')).toHaveTextContent('2 of 3')
+    expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
+    fireEvent.click(screen.getByRole('button', { name: 'Allow' }))
+    expect(vi.mocked(wsManager.send).mock.calls.map(([, frame]) => frame.type))
+      .toEqual(['computer_use_permission_response', 'permission_response'])
+    expect(wsManager.send).toHaveBeenLastCalledWith(SESSION, {
+      type: 'permission_response', requestId: bash.requestId, allowed: true,
+    })
+    expect(useChatStore.getState().sessions[SESSION]?.pendingComputerUsePermission?.submitting).toBe(true)
   })
 
   it('opens the full card in a sheet to read an edit before allowing it', () => {

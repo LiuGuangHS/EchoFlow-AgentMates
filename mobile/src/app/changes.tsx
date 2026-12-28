@@ -4,6 +4,7 @@ import { markSessionStale } from '../core/sessionStale'
 import { router, useLocalSearchParams } from 'expo-router'
 import { Text } from '../ui/Text'
 import { useConnection } from '../state/AppContext'
+import { phoneId } from '../core/localRuntime'
 import {
   listCheckpoints,
   rewind,
@@ -26,6 +27,7 @@ import {
   Footnote,
   Group,
   Icon,
+  IconButton,
   InlineError,
   Loading,
   NavBar,
@@ -38,6 +40,7 @@ import { FileChangeRow } from '../ui/results/parts'
 import { RewindSheet, TurnSheet } from '../ui/results/sheets'
 import { useCheckpointFileSummaries, useTurnPrompt } from '../ui/results/hooks'
 import { checkpointLists, sessionKey } from '../ui/results/resultsCache'
+import { checkpointPath } from '../ui/workspace/checkpointFiles'
 import { PRODUCT_NAME } from '../config/productIdentity.generated'
 
 export default function Changes() {
@@ -77,21 +80,21 @@ function TurnCard({
     >
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 8 }}>
-          <Text style={{ fontSize: 16, lineHeight: 21, fontWeight: '600', color: colors.ink }}>
+          <Text style={{ ...type.headline, color: colors.ink }}>
             第 {turnNumber(checkpoint)} 轮
           </Text>
           {time ? <Text style={{ fontSize: 13, color: colors.ink3 }}>{time}</Text> : null}
         </View>
         {prompt ? (
           <View style={{ flexDirection: 'row' }}>
-            <Text style={{ fontSize: 14, lineHeight: 18, color: colors.ink2 }}>「</Text>
+            <Text style={{ ...type.sub, color: colors.ink2 }}>「</Text>
             <Text
               numberOfLines={1}
-              style={{ flexShrink: 1, fontSize: 14, lineHeight: 18, color: colors.ink2 }}
+              style={{ flexShrink: 1, ...type.sub, color: colors.ink2 }}
             >
               {prompt}
             </Text>
-            <Text style={{ fontSize: 14, lineHeight: 18, color: colors.ink2 }}>」</Text>
+            <Text style={{ ...type.sub, color: colors.ink2 }}>」</Text>
           </View>
         ) : null}
       </View>
@@ -103,6 +106,7 @@ function TurnCard({
 
 function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
   const colors = useColors()
+  const local = hostId === phoneId
   const { client, error: connectionError } = useConnection(hostId)
   const key = sessionKey(hostId, id)
   const resource = useFocusedResource(
@@ -193,7 +197,7 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
         <EmptyState
           icon="rotate-ccw"
           title="还没有改动记录"
-          detail="电脑会在会话运行后记录可用的文件检查点。"
+          detail="会话运行后，可用的文件检查点会显示在这里。"
           action={
             <Button title="刷新" variant="secondary" onPress={() => void resource.refresh()} />
           }
@@ -235,7 +239,7 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
                     <View key={path}>
                       {index ? <Separator inset={48} /> : null}
                       <FileChangeRow
-                        path={path}
+                        path={local ? checkpointPath(path, checkpoint) : path}
                         status={file?.badge}
                         added={file?.added}
                         removed={file?.removed}
@@ -245,44 +249,52 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
                   )
                 })}
               </Group>
-              <Footnote style={{ paddingTop: 10 }}>
-                {'这是 ' + PRODUCT_NAME + ' 在这一轮开始前存下的检查点。想看工作区里所有没提交的改动，去「'}
-                <Text
-                  accessibilityRole="link"
-                  onPress={openWorkspace}
-                  style={{ color: colors.ink2, textDecorationLine: 'underline' }}
-                >
-                  项目文件
-                </Text>
-                」。
-              </Footnote>
+              {!local && (
+                <Footnote style={{ paddingTop: 10 }}>
+                  {'这是 ' + PRODUCT_NAME + ' 在这一轮开始前存下的检查点。想看工作区里所有没提交的改动，去「'}
+                  <Text
+                    accessibilityRole="link"
+                    onPress={openWorkspace}
+                    style={{ color: colors.ink2, textDecorationLine: 'underline' }}
+                  >
+                    项目文件
+                  </Text>
+                  」。
+                </Footnote>
+              )}
             </>
           ) : (
             <EmptyState
               icon="file"
               title="这一轮没有可比较的文件"
-              detail={translateReason(checkpoint.code.reason) ?? '仍可选择只回退对话。'}
+              detail={translateReason(checkpoint.code.reason) ?? (local ? undefined : '仍可选择只回退对话。')}
             />
           )}
         </ScrollView>
-        <BottomBar>
-          <Button
-            title="回退到这一轮之前…"
-            variant="danger"
-            size="lg"
-            icon="rotate-ccw"
-            busy={resource.busy && !preview}
-            disabled={!client}
-            onPress={beginRewind}
-          />
-        </BottomBar>
+        {!local && (
+          <BottomBar>
+            <Button
+              title="回退到这一轮之前…"
+              variant="danger"
+              size="lg"
+              icon="rotate-ccw"
+              busy={resource.busy && !preview}
+              disabled={!client}
+              onPress={beginRewind}
+            />
+          </BottomBar>
+        )}
       </>
     )
   }
 
   return (
     <ScreenView>
-      <NavBar title="改动与回退" />
+      <NavBar
+        title={local ? '改动记录' : '改动与回退'}
+        subtitle={local ? '在此手机上查看每轮文件改动' : undefined}
+        right={local ? <IconButton icon="folder" label="项目文件" onPress={openWorkspace} /> : undefined}
+      />
       {body}
       <TurnSheet
         visible={picking}
@@ -294,15 +306,17 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
           setPicking(false)
         }}
       />
-      <RewindSheet
-        preview={preview}
-        mode={mode}
-        onMode={setMode}
-        busy={resource.busy}
-        error={preview ? resource.error : undefined}
-        onCancel={cancelRewind}
-        onConfirm={apply}
-      />
+      {!local && (
+        <RewindSheet
+          preview={preview}
+          mode={mode}
+          onMode={setMode}
+          busy={resource.busy}
+          error={preview ? resource.error : undefined}
+          onCancel={cancelRewind}
+          onConfirm={apply}
+        />
+      )}
     </ScreenView>
   )
 }

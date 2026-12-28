@@ -6,6 +6,8 @@ import '@testing-library/jest-dom'
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { endConnection } from '@/api/connectionLifetime'
+import { useUIStore } from '../../stores/uiStore'
 import { useTabStore, type Tab } from '../../stores/tabStore'
 
 import { useSessionStore } from '../../stores/sessionStore'
@@ -377,6 +379,29 @@ describe('MobileShell', () => {
     fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
 
     await waitFor(() => expect(renameSession).toHaveBeenCalledWith('s-login', 'Login copy in five languages'))
+  })
+
+  it.each(['late success', 'late failure', 'abort'])('ignores a mobile deletion %s without closing or retrying', async outcome => {
+    seed({ tabs: [{ sessionId: 's-login', title: 'Fix login i18n', type: 'session', status: 'idle' }] })
+    const before = useUIStore.getState().toasts
+    deleteSession.mockImplementationOnce(async () => {
+      if (outcome === 'abort') throw new DOMException('Expired', 'AbortError')
+      endConnection()
+      if (outcome === 'late failure') throw new Error('Unavailable')
+      return undefined
+    })
+    renderShell()
+    const row = (await screen.findByText('Fix login i18n')).closest('button')!
+    fireEvent.contextMenu(row)
+    fireEvent.click(within(screen.getByTestId('mobile-session-actions')).getByRole('menuitem', { name: 'common.delete' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'common.delete' }))
+    })
+
+    expect(deleteSession.mock.calls).toEqual([['s-login']])
+    expect(disconnectSession).not.toHaveBeenCalled()
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['s-login'])
+    expect(useUIStore.getState().toasts).toEqual(before)
   })
 
   it('deletes a session after confirming, and lets go of its socket and tab', async () => {

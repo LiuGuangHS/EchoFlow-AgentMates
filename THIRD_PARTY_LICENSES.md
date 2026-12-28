@@ -70,9 +70,10 @@ of the derived portions. This file records provenance; it is not that review.
 ## DeepSeek Harness (dsh)
 
 - Project: DeepSeek Harness (https://github.com/deepseek-ai/deepseek-harness), consumed as npm packages under the `@deepseek-ai` scope
-- Included as: the execution runtime behind `harness/` — the ACP server that drives EchoFlow's agent sessions
-- Version: 0.2.1-rc.2 (pinned exactly; dsh is a developer preview and its npm `latest` tag points at an older release)
-- License: MIT
+- The native text worker, ACP server and Host entry under `harness/` use DeepSeek Harness.
+- The manifest and npm lock pin the DSH packages to `0.2.1-rc.5`.
+- MIT License. Copyright (c) 2026 DeepSeek.
+- `@deepseek-ai/dsh-hmr` carries its own MIT notice. Copyright (c) 2021-present Shigma.
 - Scope of use: unmodified npm dependency. No dsh source is vendored, copied, or modified in this repository; EchoFlow's own profile, bundles, and seam client live separately under `harness/`.
 - Not included: the on-demand `@deepseek-ai/dsh-subagent-claude-code` bundle, which carries Anthropic-originated platform payloads, is not part of this project's dependency graph.
 
@@ -115,6 +116,38 @@ of the derived portions. This file records provenance; it is not that review.
 MIT License
 
 Copyright (c) 2025 liaohch3
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Base UI
+
+The desktop project and workspace menus, reasoning effort controls, tooltips
+and dropdown triggers use
+[`@base-ui/react` 1.10.0](https://www.npmjs.com/package/@base-ui/react/v/1.10.0)
+for menu navigation, popup positioning, focus management, trigger composition
+and slider input.
+
+```
+MIT License
+
+Copyright (c) 2019 Material-UI SAS
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

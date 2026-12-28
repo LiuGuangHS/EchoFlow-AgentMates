@@ -5,7 +5,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleApiRequest } from '../router.js'
 import { setExpertMarketClientForTests, type ExpertMarketClient } from '../api/expertMarket.js'
-import { MainStationContentError } from '../services/mainStationContent/contentClient.js'
+import { MainStationContentClient, MainStationContentError } from '../services/mainStationContent/contentClient.js'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import { buildSimpleArchive } from '../services/expertMarket/testTarBuilder.js'
 
 let configDir: string
@@ -161,17 +162,56 @@ describe('expert-market API', () => {
     expect((await callApi('/api/expert-market/catalog', 'GET', undefined, true)).status).toBe(200)
   })
 
+  test('retries a protected image once with the main-station content key after a 401', async () => {
+    setExpertMarketClientForTests(new MainStationContentClient(async () => 'sk-market-test'))
+    const requests: Array<{ url: string; auth: string | null; redirect?: RequestRedirect }> = []
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      requests.push({ url: String(input), auth: new Headers(init?.headers).get('authorization'), redirect: init?.redirect })
+      if (requests.length === 1) return new Response(null, { status: 401 })
+      return new Response('icon', { headers: { 'content-type': 'image/png' } })
+    })
+
+    const url = 'https://api.echoflowai.cc/api/desktop-content/assets/12/content?v=abc'
+    const response = await callApi(`/api/expert-market/asset?url=${encodeURIComponent(url)}`)
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('icon')
+    expect(requests).toEqual([
+      { url, auth: null, redirect: 'error' },
+      { url, auth: 'Bearer sk-market-test', redirect: 'error' },
+    ])
+  })
+
+  test('accepts the origin from the public asset resolver and skips retries without a key', async () => {
+    const client = new MainStationContentClient(async () => null, 'https://station.test')
+    setExpertMarketClientForTests(baseClient({
+      assetUrl: client.assetUrl.bind(client),
+      getBearerKey: client.getBearerKey.bind(client),
+    }))
+    const auth: Array<string | null> = []
+    globalThis.fetch = offlineFetch(async (_input, init) => {
+      auth.push(new Headers(init?.headers).get('authorization'))
+      return new Response(null, { status: 401 })
+    })
+
+    const url = 'https://station.test/api/desktop-content/assets/12/content'
+    const response = await callApi(`/api/expert-market/asset?url=${encodeURIComponent(url)}`)
+    expect(response.status).toBe(502)
+    expect(await response.json()).toMatchObject({ error: 'EXPERT_UPSTREAM_UNAVAILABLE' })
+    expect(auth).toEqual([null])
+  })
+
   test('asset proxy rejects SSRF targets and serves whitelisted images with cache headers', async () => {
     let receivedAuth: string | null = null
-    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(async (_url, init) => {
       receivedAuth = new Headers(init?.headers).get('authorization')
       return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'content-type': 'image/png' } })
-    }) as typeof fetch
+    })
 
     setExpertMarketClientForTests(baseClient())
     const badTargets = [
       'http://api.echoflowai.cc/api/desktop-content/assets/1/content',
       'https://evil.example.com/api/desktop-content/assets/1/content',
+      'https://expapi.echoflowai.cc/api/desktop-content/assets/1/content',
       'https://api.echoflowai.cc@evil.example.com/api/desktop-content/assets/1/content',
       'https://api.echoflowai.cc/api/desktop-content/assets/1/other',
       'https://api.echoflowai.cc/api/desktop-content/assets/abc/content',
@@ -190,7 +230,7 @@ describe('expert-market API', () => {
     expect(receivedAuth).toBeNull()
 
     // Non-image content type rejected
-    globalThis.fetch = (async () => new Response('<html>', { headers: { 'content-type': 'text/html' } })) as typeof fetch
+    globalThis.fetch = offlineFetch(async () => new Response('<html>', { headers: { 'content-type': 'text/html' } }))
     const htmlRes = await callApi(`/api/expert-market/asset?url=${encodeURIComponent('https://api.echoflowai.cc/api/desktop-content/assets/123/content')}`)
     expect(htmlRes.status).toBe(415)
   })

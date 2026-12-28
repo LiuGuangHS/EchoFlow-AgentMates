@@ -3,6 +3,7 @@ import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEve
 import { setupTerminal, shouldOfferTerminalSetup } from '../commands/terminalSetup/terminalSetup.js';
 import { useExitOnCtrlCDWithKeybindings } from '../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { Box, Link, Newline, Text, useTheme } from '../ink.js';
+import { DialogShortcutHints } from './design-system/DialogShortcutHints.js'
 import { useKeybindings } from '../keybindings/useKeybinding.js';
 import { normalizeApiKeyForConfig } from '../utils/authPortable.js';
 import { getCustomApiKeyStatus } from '../utils/config.js';
@@ -68,9 +69,9 @@ export function Onboarding({
          */}
         <OrderedList>
           <OrderedList.Item>
-            <Text>Claude can make mistakes</Text>
+            <Text>AI can make mistakes</Text>
             <Text dimColor wrap="wrap">
-              You should always review Claude&apos;s responses, especially when
+              You should always review the responses, especially when
               <Newline />
               running code.
               <Newline />
@@ -107,7 +108,7 @@ export function Onboarding({
   }
 
   const terminalSetupStep = <Box flexDirection="column" gap={1} paddingLeft={1}>
-          <Text bold>Use AgentMates&apos; terminal setup?</Text>
+          <Text bold>Use the recommended terminal setup?</Text>
           <Box flexDirection="column" width={70} gap={1}>
             <Text>
               For the optimal coding experience, enable the recommended settings
@@ -129,9 +130,7 @@ export function Onboarding({
               goToNextStep();
             }
           }} onCancel={() => goToNextStep()} />
-            <Text dimColor>
-              {exitState.pending ? <>Press {exitState.keyName} again to exit</> : <>Enter to confirm · Esc to skip</>}
-            </Text>
+            <DialogShortcutHints exitState={exitState} enterAction="confirm" escapeAction="skip" />
           </Box>
         </Box>
   const stepComponents: Record<StepId, React.ReactNode> = {

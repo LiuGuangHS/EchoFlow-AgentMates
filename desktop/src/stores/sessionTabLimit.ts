@@ -1,9 +1,11 @@
+import { connectionSignal } from '../api/connectionLifetime'
 import { useChatStore } from './chatStore'
-import { hasForegroundWork, isCliStillWorking } from './hiddenSessionRelease'
-import { closeTabsWithPolicy, getRunningSessionIds, isSessionTab } from './tabClose'
+import { hasForegroundWork, hasSessionDraft, isCliStillWorking } from './hiddenSessionRelease'
+import {
+  closeTabsWithPolicy, getRunningSessionIds, hasDeferredRuntimeChoice, hasSessionDependents, isSessionTab,
+} from './tabClose'
 import { useTabBehaviorStore } from './tabBehaviorStore'
 import { getTabLastViewed, useTabStore, type Tab } from './tabStore'
-import { useTeamStore } from './teamStore'
 
 /**
  * A chat tab the limit must not take away: the person is in the middle of
@@ -12,21 +14,9 @@ import { useTeamStore } from './teamStore'
 export function isProtectedSessionTab(tab: Tab, tabs: Tab[]): boolean {
   const sessionId = tab.sessionId
   const session = useChatStore.getState().sessions[sessionId]
-  if (session) {
-    const draft = session.composerDraft
-    if (
-      hasForegroundWork(session) ||
-      isCliStillWorking(session) ||
-      getRunningSessionIds([tab]).length > 0 ||
-      (draft && (draft.input.trim() !== '' || draft.attachments.length > 0 || (draft.mentions?.length ?? 0) > 0))
-    ) return true
-  }
-  if (useTeamStore.getState().teamNameBySession[sessionId]) return true
-  return tabs.some((other) => other !== tab && (
-    other.sourceSessionId === sessionId ||
-    other.teamLeadSessionId === sessionId ||
-    other.workbenchSessionId === sessionId
-  ))
+  if (session && (session.isSwitchingProject || hasForegroundWork(session) || isCliStillWorking(session))) return true
+  if (hasDeferredRuntimeChoice(sessionId, session)) return true
+  return hasSessionDraft(sessionId, session) || hasSessionDependents(sessionId, tabs) || getRunningSessionIds([tab]).length > 0
 }
 
 /**
@@ -37,7 +27,7 @@ export function isProtectedSessionTab(tab: Tab, tabs: Tab[]): boolean {
  */
 export function installSessionTabLimit(): () => void {
   let installed = true
-  let scheduled = false
+  let scheduledFor: AbortSignal | undefined
 
   const enforce = () => {
     const limit = useTabBehaviorStore.getState().behavior.sessionTabLimit
@@ -57,12 +47,14 @@ export function installSessionTabLimit(): () => void {
   }
 
   const schedule = () => {
-    if (scheduled) return
-    scheduled = true
+    const owner = connectionSignal()
+    if (scheduledFor === owner) return
+    scheduledFor = owner
     // Decide after the update that triggered it has settled.
     queueMicrotask(() => {
-      scheduled = false
-      if (installed) enforce()
+      if (!installed || owner.aborted) return
+      scheduledFor = undefined
+      enforce()
     })
   }
 

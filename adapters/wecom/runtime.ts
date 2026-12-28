@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * 企业微信 (Enterprise WeChat / WeCom) Adapter for EchoFlow AgentMates Desktop
@@ -160,7 +161,7 @@ const port: ChatPort = {
   },
   async sendImage(chatId, image: OutboundImage) {
     const check = checkAttachmentLimit('image', image.buffer.length, image.mime)
-    if (!check.ok) {
+    if (check.ok === false) {
       console.warn('[WeCom] Outbound image rejected:', check.hint)
       return
     }
@@ -209,7 +210,7 @@ async function collectAttachments(
     }
     const local = result.value
     const check = checkAttachmentLimit(local.kind, local.size, local.mimeType)
-    if (!check.ok) {
+    if (check.ok === false) {
       await port.sendNotice(chatId, check.hint)
       continue
     }
@@ -246,6 +247,8 @@ client.on('message', (frame) => {
   })
 })
 
+client.on('authenticated', () => reportChannelState('online'))
+client.on('disconnected', () => reportChannelState('reconnecting'))
 client.on('authenticated', () => console.log('[WeCom] Authenticated, bot is running!'))
 client.on('disconnected', (reason: string) => console.warn(`[WeCom] Disconnected: ${reason}`))
 client.on('reconnecting', (attempt: number) => console.log(`[WeCom] Reconnecting (attempt ${attempt})`))

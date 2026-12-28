@@ -56,7 +56,7 @@ class FakeSocket implements SocketLike {
   onmessage: SocketLike['onmessage'] = null
   onclose: SocketLike['onclose'] = null
   onerror: SocketLike['onerror'] = null
-  sent: (ClientMessage | Record<string, unknown>)[] = []
+  sent: ((ClientMessage & { cseq?: number }) | Record<string, unknown>)[] = []
   closed = false
   send(data: string) {
     if (this.readyState !== 1) throw new Error('Socket closed')
@@ -272,6 +272,53 @@ describe('approval handoff', () => {
     type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'retry',
     requestId: 'same', permissionType: 'tool', approvalOutcome: 'rejected',
   } as const
+
+  test.each([undefined, false, true])('cold start honours the owner submitting flag (%s) for notifications and in-app decisions', async submitting => {
+    const h = harness(undefined, undefined, undefined, { hostId: 'cold-' + submitting })
+    try {
+      const socket = await h.ready()
+      socket.receive({ ...toolRequest, submitting })
+      const notify = () => notificationPermissionResponse(h.transport.state, 'allow', toolRequest.requestId)
+      if (submitting) {
+        expect(notify()).toBeNull()
+        expect(h.transport.send(allow)).toBe(false)
+        socket.receive(toolRequest)
+        expect(notify()).toBeNull()
+        expect(h.transport.send({ ...allow, allowed: false })).toBe(false)
+        expect(socket.sent.filter(item => item.type === 'permission_response')).toEqual([])
+        socket.receive(rejected)
+      }
+      expect(notify()).toEqual(allow)
+      expect(h.transport.send(allow)).toBe(true)
+      expect(h.transport.send(allow)).toBe(false)
+      socket.receive({ type: 'permission_resolved', requestId: 'same', permissionType: 'tool' })
+      socket.receive(toolRequest)
+      expect(notify()).toBeNull()
+      expect(h.transport.send(allow)).toBe(false)
+      expect(socket.sent.filter(item => item.type === 'permission_response')).toEqual([allow])
+    } finally { h.transport.dispose() }
+  })
+
+  test('a pending question restored on another page blocks activity and answers until the owner rejects it', async () => {
+    const first = harness()
+    const second = harness()
+    try {
+      const a = await first.ready()
+      const b = await second.ready()
+      const question = { ...toolRequest, toolName: 'AskUserQuestion' }
+      a.receive({ ...question, submitting: true })
+      b.receive(question)
+      expect(second.transport.send({ type: 'ask_user_question_activity', requestId: 'same' })).toBe(false)
+      expect(second.transport.send(allow)).toBe(false)
+      a.receive(rejected)
+      b.receive(rejected)
+      expect(second.transport.send(allow)).toBe(true)
+      b.receive(emptyApprovals)
+    } finally {
+      first.transport.dispose()
+      second.transport.dispose()
+    }
+  })
 
   test('a delayed opening snapshot cannot settle a later submission from another page', async () => {
     const pendingHistory = deferred<HistoryPage>()
@@ -1779,6 +1826,37 @@ describe('incremental sync from the tail', () => {
 })
 
 describe('returning to the foreground', () => {
+  test('a network switch replaces a stalled connection and rejects its late callbacks', async () => {
+    const host = harness()
+    await flush()
+    const stale = host.sockets[0]!
+    const lateClose = stale.onclose
+    host.transport.resume(undefined, true)
+    await host.ready()
+    lateClose?.({ code: 1008 })
+    expect(stale.closed).toBe(true)
+    expect(host.sockets).toHaveLength(2)
+    expect(host.transport.connection).toBe('ready')
+    host.transport.dispose()
+  })
+
+  test('pausing cancels backoff and ignores a late socket until the foreground resumes', async () => {
+    const host = harness()
+    const first = await host.ready()
+    const late = first.onclose
+    first.drop()
+    host.transport.pause()
+    late?.({ code: 1008 })
+    host.timers.advance(90_000)
+    expect(host.transport.connection).toBe('offline')
+    expect(host.timers.jobs.size).toBe(0)
+    expect(host.sockets).toHaveLength(1)
+    host.transport.resume()
+    await host.ready()
+    expect(host.sockets).toHaveLength(2)
+    host.transport.dispose()
+  })
+
   test('a socket that answers the probe is kept, with no new socket and no history read', async () => {
     const h = harness()
     const socket = await h.ready()
@@ -2010,6 +2088,79 @@ describe('resumable streams', () => {
     expect(h.transport.connection).toBe('ready')
     return { socket, next }
   }
+
+  test('a targeted stop stays on its original turn and is never replayed over a replacement', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    await flush()
+    const socket = h.sockets[0]!
+    socket.open()
+    socket.attach({ resumed: false, next: 1, last: 0 })
+    socket.frame(1, { type: 'connected', sessionId: 'session', stopTurnId: null })
+    socket.frame(2, emptyApprovals)
+    socket.frame(3, { type: 'session_state', turnState: 'running', stopTurnId: 'first' })
+    await flush()
+    const target = { sessionId: 'session', turnId: 'first' }
+    expect(h.transport.state.stopTurnId).toBe('first')
+    expect(h.transport.send({ type: 'stop_generation', target })).toBe(true)
+    expect(socket.sent.at(-1)).toEqual({ cseq: 1, type: 'stop_generation', target })
+
+    h.transport.pause()
+    h.transport.resume()
+    const resumed = h.sockets.at(-1)!
+    resumed.open()
+    resumed.attach({ resumed: true, next: 4, last: 5, cack: 0 })
+    resumed.frame(4, { type: 'status', state: 'thinking', stopTurnId: 'second' })
+    resumed.frame(5, toolRequest)
+    await flush()
+    expect(h.transport.connection).toBe('ready')
+    expect(resumed.sent.some(frame => frame.type === 'stop_generation')).toBe(false)
+    expect(h.transport.send({ type: 'stop_generation', target })).toBe(false)
+    resumed.frame(6, { type: 'error', code: 'STOP_TARGET_CHANGED', message: 'changed' })
+    expect(h.errors.at(-1)).toMatchObject({ code: 'STOP_TARGET_CHANGED' })
+    expect(h.transport.state).toMatchObject({ turnActive: true, stopTurnId: 'second', permissions: [toolRequest] })
+    resumed.frame(7, { type: 'stop_accepted' })
+    expect(h.transport.state.turnActive).toBe(true)
+    resumed.frame(8, { type: 'status', state: 'idle' })
+    expect(h.transport.state.stopTurnId).toBeNull()
+    expect(h.transport.send({ type: 'stop_generation' })).toBe(false)
+    const team = { planId: 'plan', incarnationId: 'team', parentPlanId: 'original' }
+    const idle = { sessionId: 'session', turnId: null, team }
+    expect(h.transport.send({ type: 'stop_generation', target: idle })).toBe(true)
+    expect(resumed.sent.at(-1)).toEqual({ cseq: 2, type: 'stop_generation', target: idle })
+    h.transport.dispose()
+  })
+
+  test('legacy sockets accept ordinary stops but never a target they would ignore', async () => {
+    const h = harness()
+    const socket = await h.ready()
+    const target = { sessionId: 'session', turnId: 'old' }
+    expect(h.transport.send({ type: 'stop_generation', target })).toBe(false)
+    expect(h.transport.send({ type: 'stop_generation' })).toBe(true)
+    expect(socket.sent.at(-1)).toEqual({ type: 'stop_generation' })
+    h.transport.dispose()
+  })
+
+  test('background detaches without ending a synced stream and resumes from its last frame', async () => {
+    const host = harness(undefined, undefined, undefined, { streams: true })
+    const { socket, next } = await readyStream(host)
+    const reads = host.historyCalls()
+    const initialFrames = [...socket.sent]
+    host.transport.pause()
+    host.transport.pause()
+    host.timers.advance(60_000)
+    expect(socket.closed).toBe(true)
+    expect(socket.sent).toEqual(initialFrames)
+    expect(host.sockets).toHaveLength(1)
+    host.transport.resume()
+    const resumed = host.sockets[1]!
+    expect(streamParams(resumed).get('ack')).toBe(String(next - 1))
+    resumed.open()
+    resumed.attach({ resumed: true, next, last: next - 1 })
+    await flush()
+    expect(host.transport.connection).toBe('ready')
+    expect(host.historyCalls()).toBe(reads)
+    host.transport.dispose()
+  })
 
   test('a guide only belongs to its original turn, so a lost receipt never injects it into a later turn', async () => {
     const h = harness(undefined, undefined, undefined, { streams: true })

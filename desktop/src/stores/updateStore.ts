@@ -1,3 +1,4 @@
+import { gt, valid } from 'semver'
 import { create } from 'zustand'
 import { getDesktopHost } from '../lib/desktopHost'
 import type { DesktopHost, DesktopUpdate } from '../lib/desktopHost'
@@ -192,26 +193,14 @@ function installAutomaticCheckScheduling(runCheck: () => void) {
 }
 
 function parseAppVersion(version: string | null | undefined) {
-  const match = version?.trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/)
-  if (!match) return null
-  return match.slice(1).map(Number) as [number, number, number]
-}
-
-function compareAppVersions(left: string | null | undefined, right: string | null | undefined) {
-  const leftParts = parseAppVersion(left)
-  const rightParts = parseAppVersion(right)
-  if (!leftParts || !rightParts) return null
-
-  for (let index = 0; index < leftParts.length; index += 1) {
-    const delta = leftParts[index]! - rightParts[index]!
-    if (delta !== 0) return delta
-  }
-  return 0
+  return version ? valid(version.trim().replace(/^V/, 'v')) : null
 }
 
 function isUpdateNewerThanCurrent(updateVersion: string, currentVersion: string | null) {
-  const comparison = compareAppVersions(updateVersion, currentVersion)
-  return comparison === null || comparison > 0
+  const offered = parseAppVersion(updateVersion)
+  const installed = parseAppVersion(currentVersion)
+  // Defer to the host when either version cannot be compared.
+  return offered === null || installed === null || gt(offered, installed)
 }
 
 async function getCurrentAppVersion(host: DesktopHost) {

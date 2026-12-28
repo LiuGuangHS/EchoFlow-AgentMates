@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronDown, ChevronUp, Search, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, X } from 'lucide-react'
 import {
   getConversationFindController,
   getConversationFindRevision,
@@ -14,6 +14,7 @@ import {
   FIND_RESULTS_HIGHLIGHT,
   paintFindHighlights,
 } from './findHighlights'
+import { SearchField } from '@/components/ui/SearchField'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '../../i18n'
 
@@ -47,6 +48,7 @@ export function FindInPageModal({ open, onClose }: Props) {
   const rangesRef = useRef<Range[]>([])
   const conversationControllerRef = useRef<ConversationFindController | null>(null)
   const lastSearchQueryRef = useRef('')
+  const searchSessionRef = useRef(Symbol())
   const activeIndexRef = useRef(0)
   activeIndexRef.current = activeIndex
   const conversationRevision = useSyncExternalStore(
@@ -129,6 +131,8 @@ export function FindInPageModal({ open, onClose }: Props) {
       lastSearchQueryRef.current = ''
       return
     }
+    // The same query can outlive a controller while its panel is hidden.
+    if (lastSearchQueryRef.current !== q) searchSessionRef.current = Symbol()
     // A visible workspace/activity/settings surface takes precedence over the
     // chat behind it. When no non-chat content matches, use the conversation
     // index so virtualized messages remain searchable.
@@ -157,8 +161,9 @@ export function FindInPageModal({ open, onClose }: Props) {
       clearFindHighlights()
       rangesRef.current = []
       conversationControllerRef.current = conversationController
-      const matchCount = conversationController.search(q, preferredIndex)
-      const nextActiveIndex = matchCount > 0 ? Math.min(preferredIndex, matchCount - 1) : 0
+      const result = conversationController.searchWithPosition?.(q, preferredIndex, searchSessionRef.current)
+      const matchCount = result?.count ?? conversationController.search(q, preferredIndex)
+      const nextActiveIndex = result?.index ?? (matchCount > 0 ? Math.min(preferredIndex, matchCount - 1) : 0)
       setCount(matchCount)
       setActiveIndex(nextActiveIndex)
       lastSearchQueryRef.current = q
@@ -217,15 +222,17 @@ export function FindInPageModal({ open, onClose }: Props) {
         role="dialog"
         aria-label={t('search.findInPage.title')}
       >
-        <Search size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
-        <input
+        <SearchField
           ref={inputRef}
-          type="text"
+          size="sm"
+          containerClassName="w-56 min-w-0"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={onKeyDown}
+          onChange={setQuery}
+          clearable={false}
+          clearLabel={t('common.clearSearch')}
           placeholder={t('search.findInPage.placeholder')}
-          className="w-52 bg-transparent text-[13px] text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
+          label={t('search.findInPage.placeholder')}
+          onKeyDown={onKeyDown}
         />
         <span className="min-w-[48px] shrink-0 px-1 text-center font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
           {count > 0 ? `${activeIndex + 1} / ${count}` : (debouncedQuery.trim() ? '0' : '')}

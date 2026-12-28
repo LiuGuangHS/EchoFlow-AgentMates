@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { isInBundledMode } from '../../../../utils/bundledMode.js'
+import { isBundledWorkerHost } from '../../../../utils/bundledMode.js'
 import { VoiceServiceError } from '../errors.js'
 import type { VoiceTranscript } from '../types.js'
 import {
@@ -53,13 +53,7 @@ interface RunningWorker {
 const READY_LIMIT_BYTES = 4096
 const RESPONSE_LIMIT_BYTES = 128 * 1024
 
-/**
- * True inside a `bun build --compile` executable, whose modules live in a virtual
- * file system (`/$bunfs/...` on POSIX, `B:/~BUN/...` on Windows).
- */
-export function isBundledWorkerHost(moduleUrl: string = import.meta.url, bundledMode: boolean = isInBundledMode()): boolean {
-  return bundledMode || moduleUrl.startsWith('file:///$bunfs/') || /^file:\/\/\/[A-Za-z]:\/~BUN\//.test(moduleUrl)
-}
+export { isBundledWorkerHost }
 
 /**
  * Launch command for the worker. A compiled desktop binary re-runs itself with

@@ -289,15 +289,9 @@ describe('WorkspaceService', () => {
     await fs.writeFile(path.join(repoDir, 'moved-out.txt'), 'sub original\nsub changed\n')
     git(repoDir, 'mv', 'incoming.txt', 'subdir/incoming.txt')
     const diffStatCalls: string[][] = []
-    const service = new WorkspaceService(async () => workDir) as WorkspaceService & {
-      runGit: (workDir: string, args: string[]) => Promise<{
-        stdout: string
-        stderr: string
-        code: number
-      }>
-    }
-    const realRunGit = service.runGit.bind(service)
-    service.runGit = async (cwd, args) => {
+    const service = new WorkspaceService(async () => workDir)
+    const realRunGit = service['runGit'].bind(service)
+    service['runGit'] = async (cwd, args) => {
       if (args[0] === 'diff' && args.includes('--numstat')) diffStatCalls.push(args)
       return realRunGit(cwd, args)
     }
@@ -745,15 +739,9 @@ describe('WorkspaceService', () => {
 
   it('returns explicit error state when git status fails instead of ok-empty', async () => {
     const repoDir = await createGitWorkspace()
-    const service = new WorkspaceService(async () => repoDir) as WorkspaceService & {
-      runGit: (workDir: string, args: string[]) => Promise<{
-        stdout: string
-        stderr: string
-        code: number
-      }>
-    }
+    const service = new WorkspaceService(async () => repoDir)
 
-    service.runGit = async (workDir, args) => {
+    service['runGit'] = async (workDir, args) => {
       if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
         return { stdout: `${workDir}\n`, stderr: '', code: 0 }
       }
@@ -783,15 +771,9 @@ describe('WorkspaceService', () => {
     await fs.writeFile(path.join(repoDir, 'a.txt'), 'a\n')
     await fs.writeFile(path.join(repoDir, 'b.txt'), 'b\n')
     const diffStatCalls: string[][] = []
-    const service = new WorkspaceService(async () => repoDir) as WorkspaceService & {
-      runGit: (workDir: string, args: string[]) => Promise<{
-        stdout: string
-        stderr: string
-        code: number
-      }>
-    }
+    const service = new WorkspaceService(async () => repoDir)
 
-    service.runGit = async (_workDir, args) => {
+    service['runGit'] = async (_workDir, args) => {
       if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
         return { stdout: `${repoDir}\n`, stderr: '', code: 0 }
       }
@@ -944,10 +926,11 @@ describe('WorkspaceService document previews', () => {
     const afterTouch = (await service.readFile('session-1', 'draft.docx')).version
     expect(afterTouch).not.toBe(first)
 
-    await fs.writeFile(target, 'three')
+    await fs.writeFile(target, '新版')
     await fs.utimes(target, 1_700_000_100, 1_700_000_100)
-    const afterResize = (await service.readFile('session-1', 'draft.docx')).version
-    expect(afterResize).not.toBe(afterTouch)
+    const resized = await service.readFile('session-1', 'draft.docx')
+    expect(resized.version).not.toBe(afterTouch)
+    expect(resized.size).toBe(Buffer.byteLength('新版'))
   })
 
   describe('resolveRawFile', () => {

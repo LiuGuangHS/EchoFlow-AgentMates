@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Check, Palette } from 'lucide-react'
 import { resolveThemeColors, themePalettes, type SavedTheme, type ThemeManifest } from '@/api/themes'
 import {
@@ -12,6 +12,8 @@ import { SelectField } from '@/components/ui/SelectField'
 import { SideChatSurface } from '@/components/sideChat/SideChatSurface'
 import { downloadTheme } from '@/features/theme/themePack'
 import { useTranslation, type TranslationKey } from '@/i18n'
+import { getDesktopHost } from '@/lib/desktopHost'
+import { subscribeConnection } from '@/api/connectionLifetime'
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { draftFailure, useThemeStore } from '@/stores/themeStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -169,15 +171,12 @@ function ThemeEditor({ draft }: { draft: ThemeManifest }) {
   )
 }
 
-function ThemeLibrary() {
+function ThemeLibrary({ openStudio }: { openStudio: () => void }) {
   const t = useTranslation()
   const { snapshot, start, edit, apply, remove, refresh, error, loading, saving } = useThemeStore()
   const base = useUIStore(state => state.theme)
   const [pending, setPending] = useState<{ entry: SavedTheme; revision: number }>()
   const [exportFailed, setExportFailed] = useState(false)
-  const [studioChatId, setStudioChatId] = useState<string>()
-  const [studioBusy, setStudioBusy] = useState(false)
-  const [studioError, setStudioError] = useState(false)
   const issue = exportFailed ? 'unavailable' : error
   return (
     <SettingsGroup>
@@ -185,22 +184,7 @@ function ThemeLibrary() {
         <Button disabled={!snapshot || saving} onClick={() => start(base, t(themeKey('new')))}>
           {t(themeKey('new'))}
         </Button>
-        <Button
-          variant="secondary"
-          disabled={saving || studioBusy}
-          onClick={async () => {
-            setStudioError(false)
-            setStudioBusy(true)
-            try {
-              const id = await useSideChatStore.getState().open('theme-studio')
-              setStudioChatId(id)
-            } catch {
-              setStudioError(true)
-            } finally {
-              setStudioBusy(false)
-            }
-          }}
-        >
+        <Button variant="secondary" disabled={!snapshot || saving} onClick={openStudio}>
           <Palette size={14} aria-hidden="true" />
           {t(themeKey('studio'))}
         </Button>
@@ -211,7 +195,6 @@ function ThemeLibrary() {
           </Button>
         )}
         {loading && !snapshot && <span role="status">{t('common.loading')}</span>}
-        {studioError && <span role="alert" className="text-sm text-[var(--color-on-error-container)]">{t(themeKey('studioError'))}</span>}
         {issue && (
           <>
             <span role="alert" className="text-sm text-[var(--color-on-error-container)]">{t(themeKey(issue))}</span>
@@ -282,41 +265,92 @@ function ThemeLibrary() {
           }}
         />
       )}
-      <Modal
-        open={!!studioChatId}
-        onClose={() => {
-          const closing = studioChatId
-          setStudioChatId(undefined)
-          if (closing) void useSideChatStore.getState().close(closing)
-        }}
-        title={t(themeKey('studio'))}
-        width={860}
-        typography="interface"
-      >
-        {studioChatId && (
+    </SettingsGroup>
+  )
+}
+
+function ThemePage({ embedded }: { embedded: boolean }) {
+  const t = useTranslation()
+  const { draft, leaveSettings, snapshot } = useThemeStore()
+  const [studioChatId, setStudioChatId] = useState<string>()
+  const [studioOpen, setStudioOpen] = useState(false)
+  const [studioError, setStudioError] = useState(false)
+  const [windowError, setWindowError] = useState(false)
+  const studio = useRef<AbortController>()
+  const launcher = embedded && getDesktopHost().themeWindow
+
+  useEffect(() => {
+    const dispose = () => studio.current?.abort()
+    const unsubscribe = subscribeConnection(dispose)
+    window.addEventListener('pagehide', dispose)
+    return () => {
+      window.removeEventListener('pagehide', dispose)
+      unsubscribe()
+      dispose()
+      leaveSettings()
+    }
+  }, [leaveSettings])
+
+  async function openStudio() {
+    if (studio.current) return
+    const controller = new AbortController()
+    studio.current = controller
+    const signal = controller.signal
+    setStudioOpen(true)
+    setStudioError(false)
+    const close = () => {
+      studio.current = undefined
+      setStudioOpen(false)
+      setStudioChatId(undefined)
+    }
+    signal.addEventListener('abort', close, { once: true })
+    try {
+      const id = await useSideChatStore.getState().open('theme-studio', { studioSignal: signal })
+      const release = () => {
+        void useSideChatStore.getState().close(id).catch(() => setStudioError(true))
+      }
+      if (signal.aborted) release()
+      else {
+        signal.addEventListener('abort', release, { once: true })
+        setStudioChatId(id)
+      }
+    } catch {
+      if (!signal.aborted) {
+        controller.abort()
+        setStudioError(true)
+      }
+    }
+  }
+
+  const title = t(themeKey('title'))
+  const action = launcher && (
+    <Button variant="ghost" size="sm" disabled={!snapshot} onClick={async () => {
+      setWindowError(false)
+      try { await launcher.open() } catch { setWindowError(true) }
+    }}>{t('trace.openWindow')}</Button>
+  )
+  const content = (
+    <>
+      {windowError && <p role="alert">{t(themeKey('unavailable'))}</p>}
+      {studioError && <p role="alert">{t(themeKey('studioError'))}</p>}
+      {draft ? <ThemeEditor draft={draft} /> : <ThemeLibrary openStudio={openStudio} />}
+      <Modal open={studioOpen} onClose={() => studio.current?.abort()} title={t(themeKey('studio'))} width={860} typography="interface">
+        {studioChatId ? (
           <div className="flex h-[70vh] min-h-0 flex-col gap-3">
             <p className="text-sm text-[var(--color-text-secondary)]">{t(themeKey('studioPrompt'))}</p>
             <div className="min-h-0 flex-1 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]">
               <SideChatSurface parentSessionId="theme-studio" sideChatId={studioChatId} />
             </div>
           </div>
-        )}
+        ) : <p role="status">{t('common.loading')}</p>}
       </Modal>
-    </SettingsGroup>
+    </>
   )
+  if (embedded) return <SettingsSection title={title} action={action}>{content}</SettingsSection>
+  return <><SettingsPageHeader title={title} />{content}</>
 }
 
 export function ThemeSettings({ embedded = false }: { embedded?: boolean }) {
-  const t = useTranslation()
-  const { draft, hostId, connectionId, leaveSettings } = useThemeStore()
-  useEffect(() => leaveSettings, [leaveSettings])
-  const title = t(themeKey('title'))
-  const content = draft ? <ThemeEditor draft={draft} /> : <ThemeLibrary key={JSON.stringify([hostId, connectionId])} />
-  if (embedded) return <SettingsSection title={title}>{content}</SettingsSection>
-  return (
-    <>
-      <SettingsPageHeader title={title} />
-      {content}
-    </>
-  )
+  const { hostId, connectionId } = useThemeStore()
+  return <ThemePage key={JSON.stringify([hostId, connectionId])} embedded={embedded} />
 }

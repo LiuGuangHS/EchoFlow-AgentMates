@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { getConfiguredWorkDir, loadConfig, resolveAllowedProjectRoots } from '../config.js'
+import { getConfiguredWorkDir, loadConfig, resolveAllowedProjectRoots, resolveWhatsAppAuthPath } from '../config.js'
+import { AdapterHttpClient } from '../http-client.js'
 
 describe('adapter config defaults', () => {
   const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -155,6 +156,31 @@ describe('resolveAllowedProjectRoots', () => {
       fs.rmSync(configDir, { recursive: true, force: true })
     }
   }
+
+  it('expands home in project roots and queries without bypassing scope', async () => {
+    withConfig({}, configDir => {
+      const config = loadConfig()
+      config.feishu.allowedProjectRoots = [configDir, ' ~/./ ']
+      expect(resolveAllowedProjectRoots(config, config.feishu)).toEqual([fs.realpathSync(configDir), home])
+    })
+
+    const client = new AdapterHttpClient('ws://scope.invalid', { allowedProjectRoots: ['~'] })
+    expect((await client.matchProjectWithScope(' ~/./ ')).project?.realPath).toBe(home)
+    expect(await client.matchProjectWithScope('./relative')).toEqual({ issue: 'invalid_path' })
+    const restricted = new AdapterHttpClient('ws://scope.invalid', { allowedProjectRoots: [] })
+    expect(await restricted.matchProjectWithScope('~')).toEqual({ issue: 'no_allowed_roots' })
+  })
+
+  it('keeps WhatsApp auth defaults and resolves only bare tilde or tilde slash as home', () => {
+    withConfig({}, root => {
+      expect(resolveWhatsAppAuthPath('  ', root)).toBe(path.join(root, 'whatsapp-auth', 'default'))
+      expect(resolveWhatsAppAuthPath(' ~ ', root)).toBe(path.resolve(os.homedir()))
+      expect(resolveWhatsAppAuthPath(' ~/dir/../auth ', root)).toBe(path.resolve(os.homedir(), 'auth'))
+      for (const value of ['relative', '~other/auth', '~\\auth']) {
+        expect(resolveWhatsAppAuthPath(value, root)).toBe(path.resolve(value))
+      }
+    })
+  })
 
   // The #1191 regression: `defaultProjectDir` is the default work dir for NEW
   // sessions, not the boundary. Deriving the only allowed root from it hid every

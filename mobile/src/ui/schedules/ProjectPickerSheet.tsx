@@ -15,9 +15,11 @@ import {
   Sheet,
   useColors,
 } from '../kit'
+import { type } from '../palette'
 
-/** 新会话必须明确项目：最近项目或手动输入电脑路径。 */
+/** 本机只选择默认项目和最近项目，电脑也可手动输入路径。 */
 export function ProjectPickerSheet({
+  local,
   visible,
   value,
   projects,
@@ -26,6 +28,7 @@ export function ProjectPickerSheet({
   onPick,
   onClose,
 }: {
+  local: boolean
   visible: boolean
   value: string | null
   projects: RecentProject[]
@@ -46,16 +49,19 @@ export function ProjectPickerSheet({
   return (
     <Sheet visible={visible} onClose={onClose} title="选择项目">
       <Group>
+        {local && (
+          <ListRow title="默认项目" trailing={check(value === null)} onPress={() => onPick(null)} />
+        )}
         {projects.map((project, index) => (
           <View key={project.realPath}>
-            {index > 0 ? <Separator /> : null}
+            {local || index > 0 ? <Separator /> : null}
             <ListRow
               title={project.projectName}
-              subtitle={
-                <Mono numberOfLines={1} style={{ fontSize: 12, lineHeight: 16, color: colors.ink3 }}>
+              subtitle={local ? undefined : (
+                <Mono numberOfLines={1} style={{ ...type.caption, color: colors.ink3 }}>
                   {project.realPath}
                 </Mono>
-              }
+              )}
               trailing={check(value === project.realPath)}
               accessibilityLabel={project.projectName}
               onPress={() => onPick(project.realPath)}
@@ -65,24 +71,28 @@ export function ProjectPickerSheet({
       </Group>
       {loading && <Loading />}
       <InlineError text={error} />
-      <SectionHeader title="手动输入路径" style={{ paddingTop: 10, paddingBottom: 0 }} />
-      <Group>
-        <FieldRow
-          label="路径"
-          mono
-          value={manual}
-          onChangeText={setManual}
-          placeholder="/Users/you/project"
-          returnKeyType="done"
-          onSubmitEditing={applyManual}
-        />
-      </Group>
-      <Button
-        title="使用这个路径"
-        variant="secondary"
-        disabled={!manual.trim()}
-        onPress={applyManual}
-      />
+      {!local && (
+        <>
+          <SectionHeader title="手动输入路径" style={{ paddingTop: 10, paddingBottom: 0 }} />
+          <Group>
+            <FieldRow
+              label="路径"
+              mono
+              value={manual}
+              onChangeText={setManual}
+              placeholder="/Users/you/project"
+              returnKeyType="done"
+              onSubmitEditing={applyManual}
+            />
+          </Group>
+          <Button
+            title="使用这个路径"
+            variant="secondary"
+            disabled={!manual.trim()}
+            onPress={applyManual}
+          />
+        </>
+      )}
     </Sheet>
   )
 }

@@ -40,10 +40,11 @@ export function installTeamPlanGalleryFixture() {
   let plan = createTeamPlanGalleryFixture()
   const oldApi = { ...teamPlansApi }
   const oldStop = useChatStore.getState().stopGeneration
-  useChatStore.setState({ stopGeneration: sessionId => {
-    if (sessionId !== TEAM_PLAN_GALLERY_SESSION) return oldStop(sessionId)
+  useChatStore.setState({ stopGeneration: (sessionId, options) => {
+    if (sessionId !== TEAM_PLAN_GALLERY_SESSION) return oldStop(sessionId, options)
     plan = { ...plan, revision: plan.revision + 1, state: 'interrupted' }
     void useTeamPlanStore.getState().refresh(TEAM_PLAN_GALLERY_SESSION)
+    return true
   } })
   const providerState = useProviderStore.getState()
   const oldClaudeFetch = useHahaOAuthStore.getState().fetchStatus

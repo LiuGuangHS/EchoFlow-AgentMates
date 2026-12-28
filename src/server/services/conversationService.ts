@@ -1,6 +1,7 @@
 import { readRuntimeModes, supportsClaudeFast, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { sanitizeRetryDiagnosticText } from '../../services/api/errorUtils.js'
 import { closeSideChatsForParent, getSideChat, isSideChatId, SIDE_CHAT_BOUNDARY } from './sideChatRegistry.js'
+import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
 import type { BrowserSessions } from './browserSessions.js'
 import { powerActivityClock } from './powerActivityClock.js'
@@ -57,6 +58,7 @@ import {
 } from './repositoryLaunchService.js'
 import {
   buildClaudeCliArgs,
+  isMobileSidecar,
   resolveClaudeCliLauncher,
 } from '../../utils/desktopBundledCli.js'
 import {
@@ -193,6 +195,12 @@ type AttachmentRef = {
 
 type UserContentBlock = Record<string, unknown>
 
+export type ScheduledTaskProcess = {
+  isCurrent(): boolean
+  /** Aborted only after this particular CLI exits and both output streams drain. */
+  drained: AbortSignal
+}
+
 type SendMessageOptions = {
   browserSessions?: BrowserSessions
   ultracode?: boolean
@@ -309,6 +317,9 @@ function networkRoutingFingerprint(
 
 type ResolvedCliRuntime = { cliRuntimeId?: ClaudeCodeRuntimeId; command: string[] }
 
+// Bun reports a dropped frame as 0 and buffered backpressure as -1.
+type SdkSocket = { send(data: string): number | void }
+
 type SessionProcess = {
   browser?: { sessions: BrowserSessions; lifetime: AbortController }
   lean?: boolean
@@ -330,7 +341,7 @@ type SessionProcess = {
   networkDerivedStreamMaxDuration: boolean
   networkDerivedToolInputDuration: boolean
   sdkToken: string
-  sdkSocket: { send(data: string): void } | null
+  sdkSocket: SdkSocket | null
   sdkAttached: Promise<void>
   resolveSdkAttached: (() => void) | null
   pendingOutbound: string[]
@@ -339,6 +350,7 @@ type SessionProcess = {
   stdoutLines: string[]
   stderrLines: string[]
   outputDrain: Promise<void>
+  scheduledTaskLifetime?: AbortController
   /**
    * UUID 的 SDK 消息一旦处理过就记在这里，用于挡掉 CLI 重连时的整轮重放。
    * 详见 handleSdkPayload 里的说明。插入顺序即淘汰顺序（Set 保序）。
@@ -374,6 +386,8 @@ export type PendingPermissionRequest = {
 }
 
 export type TeamWorkerStart = {
+  planId?: string
+  canSpawn?: () => boolean
   parentSessionId: string
   teamName: string
   memberId: string
@@ -393,9 +407,15 @@ export type TeamWorkerStart = {
  * processes, so the lead's process lifecycle must not decide their fate on its
  * own: a lead restart keeps them, and Stop lets the runtime pause them first.
  */
+export type TeamInterrupt = {
+  plan?: TeamPlanRecord
+  cancelStartup: (plan: TeamPlanRecord) => void
+  stopWorker: (sessionId: string, memberId: string, planId?: string) => Promise<void>
+}
+
 export type TeamRuntimeListener = {
   /** Synchronously before Stop kills a lead's workers; true when it paused a running team. */
-  leadInterrupted?: (parentSessionId: string) => boolean | void
+  leadInterrupted?: (parentSessionId: string, interrupt?: TeamInterrupt) => boolean | void
   /** After any CLI session finished starting. */
   sessionStarted?: (sessionId: string, info: { isTeamWorker: boolean }) => void
 }
@@ -410,6 +430,14 @@ export type SessionStartOptions = RuntimeModes & {
   cliRuntimeId?: ClaudeCodeRuntimeId
   persistCliRuntimeId?: boolean
   resumeInterruptedTurn?: boolean
+  prewarm?: boolean
+}
+
+export class ProcessExitUnconfirmedError extends Error {
+  constructor(readonly sessionId: string) {
+    super(`CLI process did not confirm exit for session: ${sessionId}`)
+    this.name = 'ProcessExitUnconfirmedError'
+  }
 }
 
 export class ConversationStartupError extends Error {
@@ -779,6 +807,10 @@ export class ConversationService {
         'SESSION_ENGINE_UNAVAILABLE',
       )
     }
+    const mobile = isMobileSidecar()
+    if (mobile && !await sessionService.matchesMobileSessionProject(launchInfo ?? parentLaunchInfo, workDir)) {
+      throw new ConversationStartupError('Mobile session project is unavailable', 'WORKDIR_INVALID')
+    }
     resolvedRuntime ??= parentSessionId ? this.sessions.get(parentSessionId)?.cliRuntime : undefined
     if (!resolvedRuntime) {
       const selected = resolveClaudeCodeRuntimeId(options?.cliRuntimeId ?? launchInfo?.cliRuntimeId ?? parentLaunchInfo?.cliRuntimeId)
@@ -816,7 +848,11 @@ export class ConversationService {
       )
     }
 
-    if (shouldReplacePlaceholder) {
+    // A web prewarm has no turn to reset. Keep the original snapshot and
+    // any records added since the launch projection was read.
+    const prewarm = options?.prewarm && shouldReplacePlaceholder && !launchInfo.repository
+    if (!prewarm) sessionService.claimPlaceholder(sessionId)
+    if (shouldReplacePlaceholder && !prewarm) {
       // A collaboration session is named before its first turn starts. Replacing
       // that empty launch placeholder must not erase the only title copy before
       // the CLI creates the real worktree transcript. User-initiated /clear does
@@ -874,10 +910,9 @@ export class ConversationService {
       )
     }
 
-    // `--resume` finds the conversation only from the folder that holds it.
-    // After EnterWorktree that is not where the CLI works; the resumed CLI
-    // re-enters the worktree itself from the transcript's worktree state.
-    const cliCwd = shouldResume && !side && !options?.teamWorker
+    // Phone sessions must start in the verified project. After EnterWorktree
+    // a desktop CLI starts where its transcript lives and re-enters the worktree.
+    const cliCwd = shouldResume && !mobile && !side && !options?.teamWorker
       ? await sessionService.resolveResumeLaunchDir(sessionId, launchWorkDir)
       : launchWorkDir
 
@@ -929,6 +964,9 @@ export class ConversationService {
       providerCapture.binding?.controller.signal.throwIfAborted()
       if (this.revokedProviderSessions.get(sessionId) !== revoked) {
         throw new ConversationStartupError('Provider changed during startup.', 'CLI_START_FAILED')
+      }
+      if (options?.teamWorker?.canSpawn && !options.teamWorker.canSpawn()) {
+        throw new ConversationStartupError('Team launch cancelled.', 'CLI_START_FAILED')
       }
       if (revoked) delete childEnv.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
       migrationMaintenance.assertAvailable()
@@ -1135,7 +1173,7 @@ export class ConversationService {
       await sessionService.appendSessionMetadata(sessionId, {
         workDir: metadataWorkDir,
         additionalDirectories,
-        customTitle: launchInfo?.customTitle ?? null,
+        customTitle: prewarm ? null : launchInfo?.customTitle ?? null,
         repository: launchRepository,
         permissionMode: options?.permissionMode || launchInfo?.permissionMode,
         ...(options?.providerId !== undefined
@@ -1147,7 +1185,7 @@ export class ConversationService {
         ...(options?.persistCliRuntimeId && options.cliRuntimeId
           ? { cliRuntimeId: resolvedRuntime.cliRuntimeId }
           : {}),
-      })
+      }, undefined, prewarm ? 'prewarm' : undefined)
       // Startup resumes once the SDK socket attaches, usually before init, so
       // init can move the session while this write is in flight. If it lands
       // after init's own write, restore init's cwd and drop the placeholder.
@@ -1209,6 +1247,7 @@ export class ConversationService {
   ): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (!session || migrationMaintenance.isActive) return false
+    sessionService.claimPlaceholder(sessionId)
     const userContent = await this.buildUserContent(content, sessionId, attachments)
     // A migration or process replacement can start while attachments are written.
     if (migrationMaintenance.isActive || this.sessions.get(sessionId) !== session) return false
@@ -1424,9 +1463,14 @@ export class ConversationService {
     session.permissionResponseRequestIds ??= new Set()
     session.permissionResponseRequestIds.add(requestId)
     this.clearAutoAnswerWait(pendingRequest)
-    const sent = this.sendSdkMessage(sessionId, payload)
-    if (sent && session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
-    return sent
+    // A thrown send has unknown consumption and keeps the claim. Only a
+    // definitive refusal can leave this approval available for another answer.
+    if (!this.sendSdkMessage(sessionId, payload)) {
+      session.permissionResponseRequestIds.delete(requestId)
+      return false
+    }
+    if (session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
+    return true
   }
 
   async materializePermissionAttachments(
@@ -1609,7 +1653,24 @@ export class ConversationService {
     return sent
   }
 
-  sendInterrupt(sessionId: string): boolean {
+  sendInterrupt(sessionId: string, plan?: TeamPlanRecord): boolean {
+    if (plan && plan.sessionId !== sessionId) return false
+    const exits = new Map<string, Promise<void>>()
+    // A legacy Stop has no explicit target. Capture only the approvals that
+    // already own a launch here, before the previous stop finishes draining.
+    const startups = new Set<TeamPlanRecord>()
+    if (plan?.state === 'launching') startups.add(plan)
+    const interrupt: TeamInterrupt = {
+      plan,
+      cancelStartup: current => { if (!plan) startups.add(current) },
+      stopWorker: (id, memberId, planId) => {
+        const exit = exits.get(id) ?? this.stopSessionAndWait(id, undefined, {
+          requireExit: true, keepTeamWorkers: true, worker: { parentSessionId: sessionId, memberId, planId },
+        })
+        exits.set(id, exit)
+        return exit
+      },
+    }
     // Stop ends all team activity immediately, but an approved team that is
     // already working is paused rather than destroyed: the runtime marks its
     // members as user-stopped before their processes die, and a later message
@@ -1617,17 +1678,27 @@ export class ConversationService {
     let pausedTeam = false
     for (const listener of this.teamRuntimeListeners) {
       try {
-        if (listener.leadInterrupted?.(sessionId) === true) pausedTeam = true
+        if (listener.leadInterrupted?.(sessionId, interrupt) === true) pausedTeam = true
       } catch (error) {
         console.error('[ConversationService] Team runtime interrupt hook failed', error)
       }
     }
-    for (const [childId, child] of this.sessions) {
-      if (child.teamWorker?.parentSessionId === sessionId) this.stopSession(childId)
+    if (!plan) {
+      for (const [childId, child] of this.sessions) {
+        if (child.teamWorker?.parentSessionId === sessionId) interrupt.stopWorker(childId, child.teamWorker.memberId, child.teamWorker.planId)
+      }
     }
+    const draining = Promise.allSettled(exits.values())
     const stop = (this.teamStopOperations.get(sessionId) ?? Promise.resolve()).then(async () => {
-      const runtime = await import('./teamPlanRuntime.js')
-      await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true })
+      const results = await draining
+      if (startups.size) {
+        const runtime = await import('./teamPlanRuntime.js')
+        for (const plan of startups) {
+          await runtime.stopTeamPlanRuntimesForParent(sessionId, { pauseReleased: true, plan })
+        }
+      }
+      const failed = results.find(result => result.status === 'rejected')
+      if (failed) throw failed.reason
     }).catch(error => {
       console.error('[ConversationService] Failed to revoke interrupted team launch', error)
     }).finally(() => {
@@ -1732,6 +1803,7 @@ export class ConversationService {
     signal?: AbortSignal,
     canSend?: () => boolean,
     beforeSend?: () => Promise<boolean>,
+    onScheduledDispatch?: (owner: ScheduledTaskProcess) => void,
   ): Promise<Record<string, unknown>> {
     if (signal?.aborted) {
       return Promise.reject(controlRequestAbortReason(signal))
@@ -1851,8 +1923,34 @@ export class ConversationService {
           finish(() => reject(new Error('CLI session is not running')))
           return
         }
+        // Pin the writer after the last admission check. A throwing socket can
+        // still have delivered the frame, and a replacement may reuse sessionId.
+        if (delivery === 'enqueue_scheduled_task' && onScheduledDispatch) {
+          if (session.proc.exitCode != null || session.scheduledTaskLifetime?.signal.aborted) {
+            finish(() => reject(new Error('CLI session is not running')))
+            return
+          }
+          if (!session.scheduledTaskLifetime) {
+            const lifetime = new AbortController()
+            session.scheduledTaskLifetime = lifetime
+            void Promise.all([session.proc.exited, session.outputDrain]).then(
+              () => lifetime.abort(),
+              error => console.error('[ConversationService] Scheduled CLI exit unconfirmed', error),
+            )
+          }
+          const isCurrent = () => this.sessions.get(sessionId) === session && session.proc.exitCode == null
+          onScheduledDispatch({ isCurrent, drained: session.scheduledTaskLifetime.signal })
+          // The synchronous observer may revoke admission or replace this CLI.
+          if (settled || (canSend && !canSend()) || !isCurrent() || !session.sdkSocket) {
+            finish(() => reject(new Error('CLI session is not running')))
+            return
+          }
+        }
         sentToRuntime = true
-        this.sendSdkMessage(sessionId, { type: 'control_request', request_id: requestId, request })
+        const accepted = this.sendSdkMessage(sessionId, { type: 'control_request', request_id: requestId, request })
+        if (delivery === 'enqueue_scheduled_task' && !accepted) {
+          finish(() => reject(new Error('Scheduled task control frame was not accepted')))
+        }
       } catch (error) {
         interrupted(error instanceof Error ? error : new Error(String(error)))
       }
@@ -1910,27 +2008,31 @@ export class ConversationService {
 
   attachSdkConnection(
     sessionId: string,
-    socket: { send(data: string): void },
+    socket: SdkSocket,
   ): boolean {
     const session = this.sessions.get(sessionId)
     if (!session) return false
 
     if (session.sdkSocket !== socket) session.promptControl?.interrupt(new Error('CLI control channel changed'))
     session.sdkSocket = socket
-    session.resolveSdkAttached?.()
-    session.resolveSdkAttached = null
     while (session.pendingOutbound.length > 0) {
       const line = session.pendingOutbound.shift()
-      if (line) {
-        socket.send(line)
+      if (line && socket.send(line) === 0) {
+        // The SDK did not accept this frame. Preserve ordering for the same
+        // process on reattach. Never requeue an ambiguous thrown write.
+        session.pendingOutbound.unshift(line)
+        this.detachSdkConnection(sessionId, socket)
+        return false
       }
     }
+    session.resolveSdkAttached?.()
+    session.resolveSdkAttached = null
     return true
   }
 
   detachSdkConnection(
     sessionId: string,
-    socket: { send(data: string): void },
+    socket: SdkSocket,
   ): void {
     const session = this.sessions.get(sessionId)
     if (session?.sdkSocket === socket) {
@@ -2335,6 +2437,13 @@ export class ConversationService {
     const session = this.sessions.get(sessionId)
     if (!session) return
 
+    if (session.teamWorker?.planId) {
+      // A synchronous lead close can precede endTeamsForParent. Keep the
+      // managed worker reachable until its exit can actually be verified.
+      void this.stopSessionAndWait(sessionId, undefined, { keepTeamWorkers: true, requireExit: true })
+        .catch(error => console.error('[ConversationService] Worker exit unconfirmed', error))
+      return
+    }
     session.providerBinding?.controller.abort()
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
@@ -2345,7 +2454,11 @@ export class ConversationService {
   async stopSessionAndWait(
     sessionId: string,
     timeoutMs = DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-    options?: { keepTeamWorkers?: boolean; requireExit?: boolean },
+    options?: {
+      keepTeamWorkers?: boolean
+      requireExit?: boolean
+      worker?: Pick<TeamWorkerStart, 'parentSessionId' | 'memberId' | 'planId'>
+    },
   ): Promise<void> {
     if (!options?.keepTeamWorkers) {
       for (const [childId, child] of this.sessions) {
@@ -2353,14 +2466,30 @@ export class ConversationService {
       }
     }
     const session = this.sessions.get(sessionId)
-    if (!session) return
+    if (!session) {
+      const retired = options?.worker && this.revokedProviderSessions.get(sessionId)
+      if (retired && !await waitForMigrationExit(retired.drained, timeoutMs)) {
+        throw new ProcessExitUnconfirmedError(sessionId)
+      }
+      return
+    }
+    const expected = options?.worker
+    if (expected && (session.teamWorker?.parentSessionId !== expected.parentSessionId ||
+        session.teamWorker.memberId !== expected.memberId || session.teamWorker.planId !== expected.planId)) {
+      throw new Error('Team worker changed')
+    }
 
     session.providerBinding?.controller.abort()
     this.cancelPendingControlRequests(session)
     this.clearSessionAutoAnswerWaits(session)
+    // Keep the process for exit verification without reporting a deliberate
+    // worker shutdown as a new model failure to the supervisor.
+    if (session.teamWorker && options?.requireExit) session.outputCallbacks = []
     if (!options?.requireExit) this.sessions.delete(sessionId)
     await this.stopProcessAndWait(sessionId, session, timeoutMs, options?.requireExit)
-    if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
+    const current = this.sessions.get(sessionId)
+    if (expected && current && current !== session) throw new Error('Team worker changed')
+    if (current === session) this.sessions.delete(sessionId)
   }
 
   stopAllSessions(): void {
@@ -2404,7 +2533,7 @@ export class ConversationService {
         session.proc.exited.then(() => true, () => !requireExit),
         new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500)),
       ])
-      if (requireExit && !killed) throw new Error(`CLI process did not confirm exit for session: ${sessionId}`)
+      if (requireExit && !killed) throw new ProcessExitUnconfirmedError(sessionId)
     }
     await this.waitForProcessOutputDrain(session, timeoutMs)
   }
@@ -2573,11 +2702,8 @@ export class ConversationService {
     if (!session) return false
 
     const line = JSON.stringify(payload) + '\n'
-    if (session.sdkSocket) {
-      session.sdkSocket.send(line)
-    } else {
-      session.pendingOutbound.push(line)
-    }
+    if (session.sdkSocket) return session.sdkSocket.send(line) !== 0
+    session.pendingOutbound.push(line)
     return true
   }
 

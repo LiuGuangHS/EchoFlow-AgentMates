@@ -305,17 +305,36 @@ const runners: Record<string, (ctx: ScenarioContext) => Promise<void>> = {
         input: { file_path: join(ctx.workRoot, 'interrupted.txt'), content: 'x' },
       })
       socket.send({ type: 'user_message', content: prompt })
-      await socket.waitFor((message) => message.type === 'permission_request', DEFAULT_STEP_TIMEOUT_MS, 'permission_request')
+      const pending = await socket.waitFor((message) => message.type === 'permission_request', DEFAULT_STEP_TIMEOUT_MS, 'permission_request')
 
+      const stopped = socket.messages.length
       socket.send({ type: 'stop_generation' })
       socket.send({ type: 'sync_state' })
       const state = await socket.waitFor(
         (message) => message.type === 'session_state',
         DEFAULT_STEP_TIMEOUT_MS,
         'session_state after stop_generation',
+        stopped,
       )
       if (state.turnState !== 'idle' && state.turnState !== 'running') {
         throw new Error(`sync_state returned an unknown turn state: ${JSON.stringify(state)}`)
+      }
+      await socket.waitFor(
+        (message) => message.type === 'permission_resolved' && message.requestId === pending.requestId,
+        DEFAULT_STEP_TIMEOUT_MS,
+        'cancellation of the interrupted tool',
+        stopped,
+      )
+      const afterCancel = socket.messages.length
+      socket.send({ type: 'sync_state' })
+      const snapshot = await socket.waitFor(
+        (message) => message.type === 'permission_requests_snapshot',
+        DEFAULT_STEP_TIMEOUT_MS,
+        'pending permissions after cancellation',
+        afterCancel,
+      )
+      if (!Array.isArray(snapshot.toolRequestIds) || snapshot.toolRequestIds.includes(pending.requestId)) {
+        throw new Error('The interrupted tool is still awaiting approval')
       }
     } finally {
       socket.close()

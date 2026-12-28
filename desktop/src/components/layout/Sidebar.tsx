@@ -1,9 +1,10 @@
+import { LoadingState } from '@/components/ui/LoadingState'
 import { Copy, Download } from 'lucide-react'
 import { runSessionMarkdown } from '@/lib/sessionMarkdown'
 import { useSessionPins } from './useSessionPins'
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { forwardRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
-import { Archive, Bell, CalendarClock, Check, ChevronRight, Clock, Ellipsis, Folder, FolderOpen, FolderPlus, GitBranch, ListChecks, Pencil, Pin, PinOff, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
+import { Archive, Bell, CalendarClock, Check, Clock, Ellipsis, Folder, FolderOpen, FolderPlus, GitBranch, ListChecks, Pencil, Pin, PinOff, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
@@ -15,17 +16,20 @@ import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { IconButton } from '@/components/ui/IconButton'
-import { Spinner } from '@/components/ui/Spinner'
+import { SessionRunningMark } from '@/components/layout/SessionRunningMark'
 import { useDismissable } from '@/hooks/useDismissable'
 import { GlobalSearchModal } from '../search/GlobalSearchModal'
 import { FindInPageModal } from '../search/FindInPageModal'
 import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEditorModal'
 import { SidebarTaskList } from './SidebarTaskList'
+import { SidebarGitStatus } from '@/components/workbench/GitReviewStatus'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
 import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
 import { SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
 import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { isSessionDeleteAbort } from '@/stores/tabClose'
 import {
   buildSidebarTaskGroups,
   getSessionProjectKey,
@@ -198,7 +202,7 @@ export function Sidebar({
   const [projectHeaderSubmenu, setProjectHeaderSubmenu] = useState<{ type: 'organize' | 'sort'; x: number; y: number } | null>(null)
   const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null)
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
-  const [isBatchDeleting, setIsBatchDeleting] = useState(false)
+  const [isDeleting, setIsDeleting] = useState(false)
   const [isBatchArchiving, setIsBatchArchiving] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
@@ -883,6 +887,12 @@ export function Sidebar({
     }
   }, [addToast, t])
 
+  useEffect(() => subscribeConnection(() => {
+    setPendingDeleteSessionId(null)
+    setPendingBatchDeleteSessionIds(null)
+    setIsDeleting(false)
+  }), [])
+
   const handleDelete = useCallback((id: string) => {
     setContextMenu(null)
     setPendingDeleteSessionId(id)
@@ -914,14 +924,26 @@ export function Sidebar({
   }, [addToast, restoreArchivedSessions, sessions, setSessionArchived, t])
 
   const confirmDelete = useCallback(async () => {
-    if (!pendingDeleteSessionId) return
-    await deleteSession(pendingDeleteSessionId)
+    if (!pendingDeleteSessionId || isDeleting) return
+    const owner = connectionSignal()
+    setIsDeleting(true)
+    try {
+      await deleteSession(pendingDeleteSessionId)
+    } catch (error) {
+      if (owner.aborted) return
+      if (isSessionDeleteAbort(error)) setPendingDeleteSessionId(null)
+      else addToast({ type: 'error', message: t('mobile.session.deleteFailed') })
+      return
+    } finally {
+      if (!owner.aborted) setIsDeleting(false)
+    }
+    if (owner.aborted) return
     forgetPins([pendingDeleteSessionId])
     disconnectSession(pendingDeleteSessionId)
     releaseWorkspaceSession(pendingDeleteSessionId)
     closeTab(pendingDeleteSessionId)
     setPendingDeleteSessionId(null)
-  }, [closeTab, deleteSession, disconnectSession, forgetPins, pendingDeleteSessionId])
+  }, [addToast, closeTab, deleteSession, disconnectSession, forgetPins, isDeleting, pendingDeleteSessionId, t])
 
   const handleBatchSessionClick = useCallback((event: React.MouseEvent, id: string) => {
     if (event.shiftKey && lastSelectedSessionId) {
@@ -997,11 +1019,13 @@ export function Sidebar({
 
   const confirmBatchDelete = useCallback(async () => {
     const ids = pendingBatchDeleteSessionIds ?? []
-    if (ids.length === 0) return
+    if (ids.length === 0 || isDeleting) return
 
-    setIsBatchDeleting(true)
+    const owner = connectionSignal()
+    setIsDeleting(true)
     try {
       const result = await deleteSessions(ids)
+      if (owner.aborted) return
       forgetPins(result.successes)
       for (const sessionId of result.successes) {
         disconnectSession(sessionId)
@@ -1023,14 +1047,19 @@ export function Sidebar({
       }
       setPendingBatchDeleteSessionIds(null)
     } catch (error) {
+      if (owner.aborted) return
+      if (isSessionDeleteAbort(error)) {
+        setPendingBatchDeleteSessionIds(null)
+        return
+      }
       addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('sidebar.batchDeleteFailed', { count: ids.length }),
       })
     } finally {
-      setIsBatchDeleting(false)
+      if (!owner.aborted) setIsDeleting(false)
     }
-  }, [addToast, closeTab, deleteSessions, disconnectSession, forgetPins, handleExitBatchMode, pendingBatchDeleteSessionIds, t])
+  }, [addToast, closeTab, deleteSessions, disconnectSession, forgetPins, handleExitBatchMode, isDeleting, pendingBatchDeleteSessionIds, t])
 
   const toggleGroupSelection = useCallback((ids: string[]) => {
     const allSelected = ids.every((id) => selectedSessionIds.has(id))
@@ -1267,8 +1296,8 @@ export function Sidebar({
                   <span className="min-w-0 flex-1 text-[12px] font-medium tabular-nums text-[var(--color-text-primary)]">
                     {t('sidebar.batchSelectedCount', { count: selectedCount })}
                   </span>
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost" size="sm" className="shrink-0"
                     onClick={() => {
                       if (filteredSessionIds.every((id) => selectedSessionIds.has(id))) {
                         deselectSessions(filteredSessionIds)
@@ -1277,12 +1306,11 @@ export function Sidebar({
                       }
                     }}
                     disabled={filteredSessionIds.length === 0}
-                    className="h-6 flex-shrink-0 rounded-[var(--radius-sm)] px-1.5 text-[11px] font-medium text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
                   >
                     {filteredSessionIds.length > 0 && filteredSessionIds.every((id) => selectedSessionIds.has(id))
                       ? t('sidebar.batchDeselectAll')
                       : t('sidebar.batchSelectAll')}
-                  </button>
+                  </Button>
                   <IconButton
                     icon={<X size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                     label={t('sidebar.batchExit')}
@@ -1343,9 +1371,7 @@ export function Sidebar({
                 />
               )}
               {archiveView ? null : showInitialLoading ? (
-                <div className="px-2 py-4 text-center text-[12px] text-[var(--color-text-tertiary)]">
-                  {t('common.loading')}
-                </div>
+                <LoadingState variant="inline" size="sm" className="w-full justify-center px-2 py-4" label={t('common.loading')} />
               ) : filteredSessions.length === 0 && (isTaskView || visibleProjectGroups.length === 0) && (
                 <div className="px-2 py-2">
                   <EmptyState variant="inline" title={t('sidebar.noSessions')} />
@@ -1454,20 +1480,17 @@ export function Sidebar({
                       </button>
                       <div className="flex flex-shrink-0 items-center gap-1">
                         {isBatchMode && !archiveOnly && (
-                          <button
-                            type="button"
+                          <Button
+                            variant="ghost" size="sm"
                             onClick={() => toggleGroupSelection(groupIds)}
-                            className={`h-6 rounded-[var(--radius-sm)] px-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
-                              groupSelectedCount > 0
-                                ? 'text-[var(--color-text-primary)]'
-                                : 'text-[var(--color-text-tertiary)] hover:text-[var(--color-text-secondary)]'
-                            }`}
                             aria-label={t('sidebar.batchSelectGroup', { group: project.title })}
                           >
-                            {groupSelectedCount === groupIds.length
-                              ? t('sidebar.batchDeselectAll')
-                              : t('sidebar.batchSelectAll')}
-                          </button>
+                            <span className={groupSelectedCount > 0 ? 'text-[var(--color-text-primary)]' : undefined}>
+                              {groupSelectedCount === groupIds.length
+                                ? t('sidebar.batchDeselectAll')
+                                : t('sidebar.batchSelectAll')}
+                            </span>
+                          </Button>
                         )}
                         {!isBatchMode && (
                           // Revealed on row hover, in place of the session
@@ -1503,6 +1526,9 @@ export function Sidebar({
                     </div>
                     {!projectCollapsed && (
                       <div className="mt-px">
+                        {sidebarOpen && !isBatchMode && activeTabId && project.sessions.some(row => row.id === activeTabId) && (
+                          <SidebarGitStatus key={activeTabId} sessionId={activeTabId} />
+                        )}
                         <ProjectSessionList
                           projectKey={project.key}
                           outerScrollRef={sessionScrollAreaRef}
@@ -1858,6 +1884,7 @@ export function Sidebar({
         open={pendingDeleteSessionId !== null}
         onClose={() => setPendingDeleteSessionId(null)}
         onConfirm={confirmDelete}
+        loading={isDeleting}
         title={t('common.delete')}
         body={pendingDeleteSessionId ? t('sidebar.confirmDelete') : ''}
         confirmLabel={t('common.delete')}
@@ -1867,7 +1894,7 @@ export function Sidebar({
       <ConfirmDialog
         open={pendingBatchDeleteSessionIds !== null}
         onClose={() => {
-          if (!isBatchDeleting) setPendingBatchDeleteSessionIds(null)
+          if (!isDeleting) setPendingBatchDeleteSessionIds(null)
         }}
         onConfirm={confirmBatchDelete}
         title={t('common.delete')}
@@ -1898,7 +1925,7 @@ export function Sidebar({
         confirmLabel={t('common.delete')}
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"
-        loading={isBatchDeleting}
+        loading={isDeleting}
       />
 
       <GlobalSearchModal open={activeModal === 'globalSearch'} onClose={closeModal} projects={visibleProjectGroups} onProject={showProject} />
@@ -2058,12 +2085,12 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   if (type === 'create') {
     return (
       <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
-        <HeaderMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
+        <SidebarMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
           {t('sidebar.newBlankSession')}
-        </HeaderMenuItem>
-        <HeaderMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onUseExistingFolder}>
+        </SidebarMenuItem>
+        <SidebarMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onUseExistingFolder}>
           {t('sidebar.useExistingFolder')}
-        </HeaderMenuItem>
+        </SidebarMenuItem>
       </div>
     )
   }
@@ -2071,15 +2098,15 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   if (type === 'organize') {
     return (
       <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
-        <HeaderMenuItem icon={<Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'project'} onClick={() => onSetOrganization('project')}>
+        <SidebarMenuItem icon={<Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'project'} onClick={() => onSetOrganization('project')}>
           {t('sidebar.organizeByProject')}
-        </HeaderMenuItem>
-        <HeaderMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'recentProject'} onClick={() => onSetOrganization('recentProject')}>
+        </SidebarMenuItem>
+        <SidebarMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'recentProject'} onClick={() => onSetOrganization('recentProject')}>
           {t('sidebar.organizeByRecentProject')}
-        </HeaderMenuItem>
-        <HeaderMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'time'} onClick={() => onSetOrganization('time')}>
+        </SidebarMenuItem>
+        <SidebarMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'time'} onClick={() => onSetOrganization('time')}>
           {t('sidebar.organizeByTime')}
-        </HeaderMenuItem>
+        </SidebarMenuItem>
       </div>
     )
   }
@@ -2087,83 +2114,48 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   if (type === 'sort') {
     return (
       <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
-        <HeaderMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'createdAt'} onClick={() => onSetSortBy('createdAt')}>
+        <SidebarMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'createdAt'} onClick={() => onSetSortBy('createdAt')}>
           {t('sidebar.sortByCreatedAt')}
-        </HeaderMenuItem>
-        <HeaderMenuItem icon={<RefreshCw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'updatedAt'} onClick={() => onSetSortBy('updatedAt')}>
+        </SidebarMenuItem>
+        <SidebarMenuItem icon={<RefreshCw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'updatedAt'} onClick={() => onSetSortBy('updatedAt')}>
           {t('sidebar.sortByUpdatedAt')}
-        </HeaderMenuItem>
+        </SidebarMenuItem>
       </div>
     )
   }
 
   return (
     <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
-      <HeaderMenuItem
+      <SidebarMenuItem
         icon={<Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-        trailing
+        submenu
         onMouseEnter={(event) => onOpenSubmenu(event, 'organize')}
         onClick={(event) => onOpenSubmenu(event, 'organize')}
       >
         {t('sidebar.organizeSidebar')}
-      </HeaderMenuItem>
-      <HeaderMenuItem
+      </SidebarMenuItem>
+      <SidebarMenuItem
         icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-        trailing
+        submenu
         onMouseEnter={(event) => onOpenSubmenu(event, 'sort')}
         onClick={(event) => onOpenSubmenu(event, 'sort')}
       >
         {t('sidebar.sortCondition')}
-      </HeaderMenuItem>
+      </SidebarMenuItem>
       {hiddenProjectCount > 0 && (
-        <HeaderMenuItem
+        <SidebarMenuItem
           icon={<RotateCcw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
           onClick={onRestoreHiddenProjects}
         >
           {t('sidebar.restoreHiddenProjects', { count: hiddenProjectCount })}
-        </HeaderMenuItem>
+        </SidebarMenuItem>
       )}
-      <HeaderMenuItem icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onOpenArchives}>
+      <SidebarMenuItem icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onOpenArchives}>
         {t('sidebar.archivedSessions')}
-      </HeaderMenuItem>
+      </SidebarMenuItem>
     </div>
   )
 })
-
-function HeaderMenuItem({
-  icon,
-  children,
-  onClick,
-  onMouseEnter,
-  checked = false,
-  trailing = false,
-}: {
-  icon: React.ReactNode
-  children: React.ReactNode
-  onClick: (event: React.MouseEvent<HTMLButtonElement>) => void
-  onMouseEnter?: (event: React.MouseEvent<HTMLButtonElement>) => void
-  checked?: boolean
-  trailing?: boolean
-}) {
-  return (
-    <button
-      type="button"
-      role="menuitem"
-      onClick={onClick}
-      onMouseEnter={onMouseEnter}
-      className={`flex h-8 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] text-[var(--color-text-primary)] transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)] ${checked ? 'bg-[var(--color-surface-hover)]' : ''}`}
-    >
-      <span className="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--color-text-tertiary)]">
-        {icon}
-      </span>
-      <span className="min-w-0 flex-1 truncate">{children}</span>
-      {checked && <Check size={14} strokeWidth={2} className="shrink-0 text-[var(--color-brand)]" aria-hidden="true" />}
-      {trailing && !checked && (
-        <ChevronRight size={14} strokeWidth={ICON_STROKE} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
-      )}
-    </button>
-  )
-}
 
 function groupByProject(
   sessions: SessionListItem[],
@@ -2376,14 +2368,7 @@ function SessionRowMeta({
       ) : (
         <>
           {isRunning && (
-            <span
-              className="inline-flex h-4 w-4 flex-shrink-0 items-center justify-center text-[var(--color-info)]"
-              aria-label={t('sidebar.sessionRunning')}
-              title={t('sidebar.sessionRunning')}
-            >
-              {/* The wrapper already carries the name, so the spinner stays silent. */}
-              <Spinner size={12} />
-            </span>
+            <SessionRunningMark label={t('sidebar.sessionRunning')} />
           )}
           {/* Only a session that really runs in its own worktree gets the
               branch glyph; an ordinary session in its project needs no badge. */}

@@ -4,6 +4,9 @@ import { ProviderService } from './services/providerService.js'
 import { SettingsService } from './services/settingsService.js'
 import { conversationService } from './services/conversationService.js'
 import type { SavedProvider } from './types/provider.js'
+import { isPublicBusinessPathAllowed } from './publicAccess.js'
+import { ApiClient } from '../../mobile/src/core/client.js'
+import { loadRuntimeDirectory, loadRuntimeModels } from '../../mobile/src/core/runtimeCatalog.js'
 
 const provider: SavedProvider = {
   id: 'fixture-provider', presetId: 'custom', name: 'Fixture', apiKey: 'fake-existing-key',
@@ -36,6 +39,104 @@ beforeEach(() => {
 afterEach(() => mock.restore())
 
 describe('remote browser API routing', () => {
+  test('paired model choices follow the account catalog, logout and reauthorization without activation', async () => {
+    const account: SavedProvider = {
+      ...provider, id: 'account', presetId: 'echoflowsihub', apiKey: '',
+      proxy: { mode: 'manual', url: 'http://private-proxy.invalid' },
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth', subject: 'private-subject', bindingId: 'private-binding',
+        models: [
+          { id: 'fixture-model', protocol: 'anthropic_messages' },
+          { id: 'gpt-5', protocol: 'openai_responses' },
+        ],
+      },
+    }
+    const free: SavedProvider = {
+      ...provider, id: 'free', presetId: 'echoflowai', apiKey: '', apiFormat: 'openai_chat',
+      credentialSource: {
+        kind: 'echoflow-main-free', tokenId: 'private-token', tokenName: 'private-name', accountId: 'private-account',
+        freeModels: ['fixture-model', 'free-extra', 'fixture-model'], chatFreeModels: ['fixture-model'],
+      },
+    }
+    const providers = [provider, account, free]
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      activeId: free.id, providers, providerOrder: providers.map(item => item.id),
+    })
+    spyOn(ProviderService.prototype, 'getOfficialProviderModels').mockResolvedValue(provider.models)
+    let signedIn = true
+    const auth = spyOn(ProviderService.prototype, 'checkAuthStatus').mockImplementation(async id => ({
+      hasAuth: id === provider.id || (signedIn && (id === account.id || id === free.id)), source: 'none',
+    }))
+    const reads: string[] = []
+    const responses: string[] = []
+    const client = new ApiClient({ id: 'paired', auth: 'remote', name: 'Desk', url: 'https://fixture.invalid' }, 'fake-device', {
+      fetch: async (input, init) => {
+        const url = new URL(input)
+        reads.push(init.method)
+        expect(isPublicBusinessPathAllowed(url, init.method)).toBe(true)
+        const response = await request(url.pathname + url.search, init.method)
+        responses.push(await response.clone().text())
+        return response
+      },
+    })
+    const signal = new AbortController().signal
+    const load = () => loadRuntimeDirectory(client, signal)
+    const initial = await load()
+    expect(initial.activeId).toBe(free.id)
+    expect((await loadRuntimeModels(client, initial, free.id, signal)).map(model => model.id)).toEqual(['fixture-model', 'free-extra'])
+    const inactive = await loadRuntimeModels(client, initial, account.id, signal)
+    expect(inactive.map(model => model.id)).toEqual(['fixture-model', 'gpt-5'])
+    expect(inactive[1]?.supportedReasoningEfforts).toContain('high')
+    signedIn = false
+    const loggedOut = await load()
+    for (const saved of [account, free]) {
+      expect(auth).toHaveBeenCalledWith(saved.id)
+      expect(loggedOut.sources.find(source => source.id === saved.id)?.auth).toBe('missing')
+      expect(await loadRuntimeModels(client, loggedOut, saved.id, signal)).toEqual([])
+      const catalog = await request('/api/models/catalog?provider=' + saved.id)
+      expect(await catalog.json()).toEqual({ hasAuth: false, models: [] })
+    }
+    expect(loggedOut.defaults.models).toEqual([])
+    signedIn = true
+    if (account.credentialSource?.kind !== 'echoflowsihub-app-oauth') throw new Error('Missing fixture catalog')
+    account.credentialSource.models = [{ id: 'replacement', protocol: 'anthropic_messages' }]
+    const restored = await load()
+    expect((await loadRuntimeModels(client, restored, account.id, signal)).map(model => model.id)).toEqual(['replacement'])
+    auth.mockRejectedValueOnce(new Error('private-auth-failure'))
+    const unavailable = await request('/api/models/catalog?provider=account')
+    expect(await unavailable.json()).toEqual({ hasAuth: null, models: [] })
+    expect(new Set(reads)).toEqual(new Set(['GET']))
+    expect(responses.join('')).not.toMatch(/private-|fake-|credentialSource|bindingId|accountId|tokenName|protocol":"(?:anthropic_messages|openai_responses)/)
+    expect(ProviderService.prototype.activateProvider).not.toHaveBeenCalled()
+  })
+
+  test('the saved catalog only accepts a single read of a known account provider', async () => {
+    const saved: SavedProvider = {
+      ...provider, id: 'account', presetId: 'echoflowai', apiKey: '',
+      credentialSource: {
+        kind: 'echoflow-main-free', tokenId: 'private-token', tokenName: 'private-name', freeModels: ['allowed'],
+      },
+    }
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      activeId: provider.id, providers: [provider, saved], providerOrder: [provider.id, saved.id],
+    })
+    const auth = spyOn(ProviderService.prototype, 'checkAuthStatus').mockResolvedValue({ hasAuth: true, source: 'none' })
+    for (const path of [
+      '/api/models/catalog?provider=unknown',
+      '/api/models/catalog?provider=fixture-provider',
+      '/api/models/catalog?provider=account&refresh=true',
+      '/api/models/catalog?provider=account&provider=unknown',
+      '/api/models/catalog/extra?provider=account',
+    ]) expect((await request(path)).status).toBe(404)
+    expect((await request('/api/models/catalog?provider=account', 'POST')).status).toBe(405)
+    expect((await request('/api/echoflowsihub-app-oauth')).status).toBe(403)
+    expect(auth).not.toHaveBeenCalled()
+    const catalog = await (await request('/api/models/catalog?provider=account')).json()
+    expect(catalog).toMatchObject({ hasAuth: true, models: [{ id: 'allowed' }] })
+    expect(catalog.models).toHaveLength(1)
+    expect(Object.keys(catalog).sort()).toEqual(['hasAuth', 'models'])
+  })
+
   test('projects provider list, get, and create responses while local desktop retains full records', async () => {
     for (const pathname of ['/api/providers', `/api/providers/${provider.id}`]) {
       const response = await request(pathname)

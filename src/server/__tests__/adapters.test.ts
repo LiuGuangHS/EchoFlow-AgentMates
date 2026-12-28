@@ -5,10 +5,20 @@ import * as path from 'node:path'
 import { handleAdaptersApi, cleanupStaleWhatsAppLoginDirectories } from '../api/adapters.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import * as whatsappProtocol from '../../../adapters/whatsapp/protocol.js'
+import { resetFeishuRegistrationsForTest } from '../../../adapters/feishu/registration.js'
+import { resetWecomQrLoginsForTest } from '../../../adapters/wecom/qr-auth.js'
+import { resetQqQrLoginsForTest, setQqQrConnector, type StartQrConnect } from '../../../adapters/qq/qr-auth.js'
 import { adapterService } from '../services/adapterService.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
+
+it('does not report WeChat as connected when there is no desktop owner', async () => {
+  const { req, url, segments } = makeRequest('GET', '/api/adapters/wechat/status')
+  const response = await handleAdaptersApi(req, url, segments)
+  expect(response.headers.get('cache-control')).toBe('no-store')
+  expect(await response.json()).toEqual({ state: 'unavailable' })
+})
 
 async function setup() {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-adapters-test-'))
@@ -149,6 +159,79 @@ describe('Adapters API', () => {
     expect(raw.dingtalk.clientSecret).toBe('dingtalk-client-secret')
     expect(raw.dingtalk.allowedUsers).toEqual(['ding-user'])
     expect(raw.dingtalk.permissionCardTemplateId).toBe('permission-template')
+  })
+
+  it('revokes a WeChat QR start before the session key reaches the client', async () => {
+    const delayed = Promise.withResolvers<Response>()
+    const vendor = spyOn(globalThis, 'fetch').mockReturnValueOnce(delayed.promise)
+    const start = makeRequest('POST', '/api/adapters/wechat/login/start')
+    const unbind = makeRequest('POST', '/api/adapters/wechat/unbind')
+    const pending = handleAdaptersApi(start.req, start.url, start.segments)
+    try {
+      expect(vendor).toHaveBeenCalledTimes(1)
+      expect((await handleAdaptersApi(unbind.req, unbind.url, unbind.segments)).status).toBe(200)
+      delayed.resolve(Response.json({ qrcode: 'fixture', qrcode_img_content: 'obsolete' }))
+      const response = await pending
+      expect(response.status).toBe(499)
+      expect(await response.text()).not.toContain('obsolete')
+      expect(vendor.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+    } finally {
+      delayed.resolve(Response.json({}))
+      await pending
+      vendor.mockRestore()
+    }
+  })
+
+  it('revokes an outstanding WeChat poll on unbind and keeps the next gateway binding', async () => {
+    const code = { qrcode: 'fixture', qrcode_img_content: 'fixture-url' }
+    const pending = Promise.withResolvers<Response>()
+    const polling = Promise.withResolvers<AbortSignal | null | undefined>()
+    const vendor = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected QR request'))
+      .mockResolvedValueOnce(Response.json(code))
+      .mockImplementationOnce((async (_input, init) => {
+        polling.resolve(init?.signal)
+        return pending.promise
+      }) as typeof fetch)
+      .mockResolvedValueOnce(Response.json(code))
+      .mockResolvedValueOnce(Response.json({ status: 'scaned_but_redirect', redirect_host: 'gateway.fixture.invalid' }))
+      .mockRejectedValueOnce(new Error('temporary outage'))
+      .mockResolvedValueOnce(Response.json({ status: 'scaned' }))
+      .mockResolvedValueOnce(Response.json({ status: 'confirmed', ilink_bot_id: 'new', bot_token: 'fixture-token' }))
+    async function post(action: string, sessionKey?: string) {
+      const { req, url, segments } = makeRequest('POST', '/api/adapters/wechat/' + action, { sessionKey })
+      const response = await handleAdaptersApi(req, url, segments)
+      expect(response.status).toBe(200)
+      return await response.json() as { sessionKey?: string; status?: string }
+    }
+    let late: ReturnType<typeof post> | undefined
+    try {
+      await writeRawConfig({ wechat: { defaultWorkDir: 'keep' }, other: { keep: true } })
+      const old = await post('login/start')
+      late = post('login/poll', old.sessionKey)
+      const signal = await polling.promise
+      const concurrent = await post('login/poll', old.sessionKey)
+      expect(concurrent).toMatchObject({ connected: false, status: 'wait' })
+      expect(vendor).toHaveBeenCalledTimes(2)
+      await post('unbind')
+      const next = await post('login/start')
+      const poll = () => post('login/poll', next.sessionKey)
+      expect((await poll()).status).toBe('scaned_but_redirect')
+      expect((await poll()).status).toBe('wait')
+      expect((await poll()).status).toBe('scaned')
+      expect(await poll()).toMatchObject({
+        wechat: { accountId: 'new', botToken: '****oken', baseUrl: 'https://gateway.fixture.invalid', defaultWorkDir: 'keep' },
+      })
+      expect(new URL(String(vendor.mock.calls.at(-1)?.[0])).hostname).toBe('gateway.fixture.invalid')
+      pending.resolve(Response.json({ status: 'confirmed', ilink_bot_id: 'old', bot_token: 'fixture-old' }))
+      expect(await late).toMatchObject({ connected: false, status: 'not_started' })
+      expect(signal?.aborted).toBe(true)
+      expect((await post('login/poll', old.sessionKey)).status).toBe('not_started')
+      expect(await adapterService.getRawConfig()).toMatchObject({ wechat: { accountId: 'new' }, other: { keep: true } })
+    } finally {
+      pending.resolve(Response.json({ status: 'expired' }))
+      await late?.catch(() => {})
+      vendor.mockRestore()
+    }
   })
 
   it('clears WeChat credentials on unbind', async () => {
@@ -320,6 +403,152 @@ describe('Adapters API', () => {
       expect((await handleAdaptersApi(req, url, segments)).status).toBe(400)
       expect(start).not.toHaveBeenCalled()
     } finally { start.mockRestore() }
+  })
+
+  describe('WhatsApp staging lifetime', () => {
+    const root = () => path.join(tmpDir, 'whatsapp-auth')
+    const target = () => path.join(root(), 'default')
+    const stages = new Map<string, string>()
+
+    function post(action: string, sessionKey?: string) {
+      const { req, url, segments } = makeRequest('POST', '/api/adapters/whatsapp/' + action, { sessionKey })
+      return handleAdaptersApi(req, url, segments)
+    }
+
+    function success(sessionKey: string) {
+      return { connected: true as const, accountJid: sessionKey, authDir: stages.get(sessionKey)!, message: 'ok' }
+    }
+
+    async function startFixture({ authDir }: { authDir: string }) {
+      const sessionKey = 'fixture-' + stages.size
+      stages.set(sessionKey, authDir)
+      await fs.mkdir(authDir, { recursive: true })
+      await fs.writeFile(path.join(authDir, 'creds.json'), sessionKey)
+      return { sessionKey, message: 'waiting' }
+    }
+
+    beforeEach(async () => {
+      stages.clear()
+      await writeRawConfig({ whatsapp: { authDir: target(), defaultWorkDir: 'keep' }, other: { keep: true } })
+      spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementation(startFixture)
+      spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockImplementation(async ({ sessionKey }) => success(sessionKey))
+    })
+
+    afterEach(() => {
+      spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockRestore()
+      spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockRestore()
+    })
+
+    it('expires a delayed success after unbind and preserves the next login', async () => {
+      const polling = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockImplementationOnce(async ({ sessionKey }) => {
+        polling.resolve()
+        await release.promise
+        return success(sessionKey)
+      })
+      expect((await post('login/start')).status).toBe(200)
+      const old = post('login/poll', 'fixture-0')
+      await polling.promise
+      try {
+        expect((await post('unbind')).status).toBe(200)
+        expect((await post('login/start')).status).toBe(200)
+        expect((await post('login/poll', 'fixture-1')).status).toBe(200)
+      } finally {
+        release.resolve()
+        await old
+      }
+      expect(await (await old).json()).toMatchObject({ connected: false, status: 'expired' })
+      expect(await adapterService.getRawConfig()).toMatchObject({
+        whatsapp: { accountJid: 'fixture-1', defaultWorkDir: 'keep' }, other: { keep: true },
+      })
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-1')
+      expect(await fs.readdir(root())).toEqual(['default'])
+    })
+
+    it('keeps the staging directory while the first poll finishes', async () => {
+      const polling = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const poll = spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr')
+        .mockImplementationOnce(async ({ sessionKey }) => {
+          polling.resolve()
+          await release.promise
+          return success(sessionKey)
+        })
+        .mockResolvedValueOnce({ connected: false, status: 'expired', message: 'consumed' })
+      await post('login/start')
+      const first = post('login/poll', 'fixture-0')
+      await polling.promise
+      try {
+        const other = await post('login/poll', 'fixture-0')
+        expect(await other.json()).toMatchObject({ connected: false, status: 'waiting' })
+        expect(poll).toHaveBeenCalledTimes(1)
+      } finally {
+        release.resolve()
+        await first
+      }
+      expect((await first).status).toBe(200)
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-0')
+    })
+
+    it('revokes a start before its QR is ready even when unbind fails', async () => {
+      const starting = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementationOnce(async options => {
+        const result = await startFixture(options)
+        starting.resolve()
+        await release.promise
+        return result
+      })
+      const save = spyOn(adapterService, 'updateConfig').mockRejectedValueOnce(new Error('fixture failure'))
+      const old = post('login/start')
+      await starting.promise
+      try {
+        expect((await post('unbind')).status).toBe(500)
+      } finally {
+        save.mockRestore()
+        release.resolve()
+        await old
+      }
+      expect((await old).status).toBe(400)
+      expect(await (await post('login/poll', 'fixture-0')).json()).toMatchObject({ status: 'expired' })
+      expect(await fs.readdir(root())).toEqual([])
+      expect((await post('login/start')).status).toBe(200)
+      expect((await post('login/poll', 'fixture-1')).status).toBe(200)
+      expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe('fixture-1')
+    })
+
+    it('finishes activation before unbinding and admits a new login after cleanup', async () => {
+      // Unbind switches the target from a custom managed directory to the default.
+      await writeRawConfig({ whatsapp: { authDir: path.join(root(), 'previous') } })
+      const saving = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const update = adapterService.updateConfig.bind(adapterService)
+      const save = spyOn(adapterService, 'updateConfig').mockImplementationOnce(async patch => {
+        saving.resolve()
+        await release.promise
+        await update(patch)
+      })
+      try {
+        await post('login/start')
+        const activation = post('login/poll', 'fixture-0')
+        await saving.promise
+        const unbind = post('unbind')
+        const next = post('login/start')
+        release.resolve()
+        expect((await activation).status).toBe(200)
+        expect((await unbind).status).toBe(200)
+        expect((await next).status).toBe(200)
+        expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBeUndefined()
+        expect(await fs.readdir(root())).toEqual([path.basename(stages.get('fixture-1')!)])
+        const bound = await post('login/poll', 'fixture-1')
+        expect(bound.status).toBe(200)
+        expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-1')
+      } finally {
+        release.resolve()
+        save.mockRestore()
+      }
+    })
   })
 
   it('rolls back activation at the explicit WhatsApp target if config persistence fails', async () => {
@@ -698,6 +927,181 @@ describe('Adapters API — WeCom / QQ / Slack', () => {
   it('rejects an unknown sub-route on a platform namespace', async () => {
     const req = makeRequest('POST', '/api/adapters/slack/nonsense')
     expect((await handleAdaptersApi(req.req, req.url, req.segments)).status).toBe(404)
+  })
+})
+
+describe('Adapters API — QR binding lifetime', () => {
+  beforeEach(setup)
+  afterEach(async () => {
+    resetFeishuRegistrationsForTest()
+    resetWecomQrLoginsForTest()
+    resetQqQrLoginsForTest()
+    setQqQrConnector(null)
+    await teardown()
+  })
+
+  async function post(endpoint: string, sessionKey?: string) {
+    const { req, url, segments } = makeRequest('POST', '/api/adapters/' + endpoint, { sessionKey })
+    const response = await handleAdaptersApi(req, url, segments)
+    expect(response.status).toBe(200)
+    return await response.json() as Record<string, unknown> & { sessionKey?: string; status?: string }
+  }
+
+  async function startQqLogin() {
+    const ready = Promise.withResolvers<Parameters<StartQrConnect>[0]>()
+    setQqQrConnector(callbacks => {
+      callbacks.onQrDisplayed?.('https://qq.example/initial')
+      ready.resolve(callbacks)
+      return () => {}
+    })
+    const { sessionKey } = await post('qq/login/start')
+    return { connector: await ready.promise, poll: () => post('qq/login/poll', sessionKey) }
+  }
+
+  it('redraws a rotated QQ code once and keeps the prior binding on failure', async () => {
+    const previous = { qq: { appId: 'old', appSecret: 'old-secret' } }
+    await writeRawConfig(previous)
+    const { connector, poll } = await startQqLogin()
+    connector.onQrDisplayed?.('https://qq.example/rotated')
+    expect(await poll()).toMatchObject({
+      connected: false,
+      status: 'waiting',
+      verificationUrl: 'https://qq.example/rotated',
+      qrDataUrl: expect.stringMatching(/^data:image\/png;base64,/),
+    })
+    expect(await poll()).toEqual({ connected: false, status: 'waiting', message: expect.any(String) })
+    connector.onFailure(new Error('fixture failure'))
+    expect(await poll()).toEqual({ connected: false, status: 'failed', message: 'fixture failure' })
+    expect(await adapterService.getRawConfig()).toEqual(previous)
+  })
+
+  it('returns masked QQ settings and clears old pairings only after a successful scan', async () => {
+    await writeRawConfig({
+      qq: { appId: 'old', appSecret: 'old-secret', allowedUsers: ['old-id'], pairedUsers: [{ userId: 'old-id' }] },
+    })
+    const { connector, poll } = await startQqLogin()
+    connector.onSuccess([{ appId: 'new', appSecret: 'fixture-secret' }])
+    expect(await poll()).toEqual({
+      qq: { appId: 'new', appSecret: '****cret', allowedUsers: [], pairedUsers: [] },
+    })
+    expect((await adapterService.getRawConfig()).qq?.appSecret).toBe('fixture-secret')
+    expect(await poll()).toMatchObject({ connected: false, status: 'not_started' })
+  })
+
+  const feishuCode = { device_code: 'fixture', verification_uri_complete: 'https://open.feishu.cn/page/launcher' }
+  const wecomCode = { data: { scode: 'fixture', auth_url: 'https://work.weixin.qq.com/ai/qc/confirm' } }
+  const feishuSuccess = { client_id: 'new-app', client_secret: 'fixture-secret' }
+  const wecomSuccess = { data: { status: 'success', bot_info: { botid: 'new-bot', secret: 'fixture-secret' } } }
+  const switchToLark = { user_info: { tenant_brand: 'lark' } }
+
+  function mockVendor(...responses: object[]) {
+    const vendor = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected QR request'))
+    for (const response of responses) vendor.mockResolvedValueOnce(Response.json(response))
+    return vendor
+  }
+
+  it.each(['feishu', 'lark', 'wecom'] as const)('unbind wins over an outstanding %s poll', async (scenario) => {
+    const wecom = scenario === 'wecom'
+    const platform = wecom ? 'wecom' : 'feishu'
+    const route = wecom ? 'wecom/login' : 'feishu/registration'
+    const previous = wecom ? { botId: 'old-bot', secret: 'old-secret' } : { appId: 'old-app', appSecret: 'old-secret' }
+    await writeRawConfig({ [platform]: { ...previous, defaultWorkDir: 'keep' }, other: { keep: true } })
+
+    const polling = Promise.withResolvers<AbortSignal | null | undefined>()
+    const delayed = Promise.withResolvers<Response>()
+    const vendor = mockVendor(wecom ? wecomCode : feishuCode)
+    if (scenario === 'lark') vendor.mockResolvedValueOnce(Response.json(switchToLark))
+    vendor.mockImplementationOnce((async (_input, init) => {
+      polling.resolve(init?.signal)
+      return delayed.promise
+    }) as typeof fetch)
+    const save = spyOn(adapterService, 'updateConfig')
+    let poll: ReturnType<typeof post> | undefined
+    try {
+      const { sessionKey } = await post(route + (wecom ? '/start' : '/begin'))
+      poll = post(route + '/poll', sessionKey)
+      const signal = await Promise.race([
+        polling.promise,
+        poll.then(() => { throw new Error('QR poll returned before the vendor request') }),
+      ])
+      // Desktop Feishu cancels its known key first. Direct API and WeCom unbind carry no key.
+      if (scenario === 'lark') expect(await post(route + '/cancel', sessionKey)).toMatchObject({ status: 'cancelled' })
+      await post(platform + '/unbind')
+      delayed.resolve(Response.json(wecom ? wecomSuccess : feishuSuccess))
+      expect(await poll).toMatchObject({ status: 'not_started' })
+      expect(signal?.aborted).toBe(true)
+      expect(await post(route + '/poll', sessionKey)).toMatchObject({ status: 'not_started' })
+      expect(save).toHaveBeenCalledTimes(1)
+      const raw = JSON.parse(await fs.readFile(path.join(tmpDir, 'adapters.json'), 'utf8'))
+      expect(raw).toEqual({
+        [platform]: { defaultWorkDir: 'keep', pairedUsers: [], allowedUsers: [] },
+        other: { keep: true },
+      })
+    } finally {
+      delayed.resolve(Response.json({}))
+      await poll?.catch(() => {})
+      save.mockRestore()
+      vendor.mockRestore()
+    }
+  })
+
+  it('persists a Lark success once and keeps it bound after a late cancel', async () => {
+    await writeRawConfig({
+      feishu: { appId: 'old', appSecret: 'old-secret', allowedUsers: ['old-id'], streamingCard: true },
+    })
+    const vendor = mockVendor(feishuCode, switchToLark, feishuSuccess)
+    try {
+      const { sessionKey } = await post('feishu/registration/begin')
+      expect(await post('feishu/registration/poll', sessionKey)).toEqual({
+        status: 'success',
+        config: {
+          feishu: {
+            appId: 'new-app', appSecret: '****cret', domain: 'lark', streamingCard: true,
+            encryptKey: '', verificationToken: '', pairedUsers: [], allowedUsers: [],
+          },
+        },
+      })
+      await post('feishu/registration/cancel', sessionKey)
+      expect(await post('feishu/registration/poll', sessionKey)).toMatchObject({ status: 'not_started' })
+      expect((await adapterService.getRawConfig()).feishu?.appSecret).toBe('fixture-secret')
+      expect(vendor).toHaveBeenCalledTimes(3)
+    } finally {
+      vendor.mockRestore()
+    }
+  })
+
+  it('keeps the other platform active and commits one masked result for concurrent polls', async () => {
+    const delayed = Promise.withResolvers<Response>()
+    const vendor = mockVendor(feishuCode, feishuCode, wecomCode)
+    const save = spyOn(adapterService, 'updateConfig')
+    const polls: Array<ReturnType<typeof post>> = []
+    try {
+      const first = await post('feishu/registration/begin')
+      const second = await post('feishu/registration/begin')
+      const wecom = await post('wecom/login/start')
+      await post('feishu/unbind')
+      for (const { sessionKey } of [first, second]) {
+        expect(await post('feishu/registration/poll', sessionKey)).toMatchObject({ status: 'not_started' })
+      }
+      vendor.mockReturnValueOnce(delayed.promise)
+      const poll = () => post('wecom/login/poll', wecom.sessionKey)
+      polls.push(poll(), poll())
+      expect(await Promise.race(polls)).toMatchObject({ connected: false, status: 'waiting' })
+      delayed.resolve(Response.json(wecomSuccess))
+      const replies = await Promise.all(polls)
+      expect(replies.filter(reply => !reply.status)).toEqual([
+        expect.objectContaining({ wecom: { botId: 'new-bot', secret: '****cret', pairedUsers: [] } }),
+      ])
+      await post('wecom/login/cancel', wecom.sessionKey)
+      expect((await adapterService.getRawConfig()).wecom?.botId).toBe('new-bot')
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(vendor).toHaveBeenCalledTimes(4)
+    } finally {
+      delayed.resolve(Response.json({}))
+      await Promise.allSettled(polls)
+      save.mockRestore()
+      vendor.mockRestore()
+    }
   })
 })
 

@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { readFile } from 'fs/promises'
 import { z } from 'zod/v4'
 import { buildTool, type ToolDef } from '../../Tool.js'
@@ -169,7 +170,7 @@ export const WorkflowTool = buildTool({
     return {
       behavior: 'ask',
       message:
-        'Claude wants to run a dynamic workflow, which can spawn many subagents and use a large number of tokens.',
+        `${PRODUCT_NAME} wants to run a dynamic workflow, which can spawn many subagents and use a large number of tokens.`,
       ...(ruleContent
         ? {
             suggestions: [

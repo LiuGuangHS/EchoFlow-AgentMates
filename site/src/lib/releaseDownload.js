@@ -10,6 +10,7 @@
  */
 
 import { detectDesktopPlatform } from './platform.js'
+import { isAndroidDownload } from './androidRelease.js'
 
 export const DOWNLOAD_MANIFEST_PATH = '/download/manifest.json'
 export const DOWNLOAD_PAGE_PATH = '/download'
@@ -28,11 +29,12 @@ const GITHUB_PAGES_ORIGIN = `https://${GITHUB_OWNER.toLowerCase()}.github.io/${G
 export const DOWNLOAD_MANIFEST_FALLBACK_URL = `${GITHUB_PAGES_ORIGIN}${DOWNLOAD_MANIFEST_PATH}`
 
 export const DEFAULT_PLATFORM = 'win'
-const PLATFORM_LABELS = { mac: 'macOS', win: 'Windows', linux: 'Linux' }
+const PLATFORM_LABELS = { mac: 'macOS', win: 'Windows', linux: 'Linux', android: 'Android' }
 export const PLATFORM_ARCHES = /** @type {const} */ ({
   mac: ['arm64', 'x64'],
   win: ['x64', 'arm64'],
   linux: ['x86_64', 'arm64'],
+  android: [],
 })
 const PLATFORM_ALIASES = {
   mac: 'mac',
@@ -40,6 +42,7 @@ const PLATFORM_ALIASES = {
   win: 'win',
   windows: 'win',
   linux: 'linux',
+  android: 'android',
 }
 const SAFE_PATH_SEGMENT = /^v?[0-9A-Za-z][0-9A-Za-z._-]*$/
 
@@ -80,15 +83,23 @@ export function pickPlatformArch(userAgent = '') {
   return selectionForPlatform(null, { userAgent })
 }
 
+export function detectDownloadPlatform(browser = globalThis.navigator) {
+  const platform = browser?.userAgentData?.platform || browser?.platform
+  if (/Android/i.test(platform) || /Android/i.test(browser?.userAgent)) return 'android'
+  return normalizeDownloadPlatform(detectDesktopPlatform(browser))
+}
+
 /** 只在当前系统使用检测到的 ARM64。跨系统时取目标平台的默认架构，Mac 默认 Apple Silicon。 */
 export function selectionForPlatform(requested, browser = globalThis.navigator) {
-  const detected = normalizeDownloadPlatform(detectDesktopPlatform(browser))
+  const detected = detectDownloadPlatform(browser)
   const platform = normalizeDownloadPlatform(requested) ?? detected ?? DEFAULT_PLATFORM
+  if (platform === 'android') return { platform, arch: null }
   const arm64 = platform === detected && /arm64|aarch64/i.test(browser.userAgent)
   return { platform, arch: arm64 ? 'arm64' : PLATFORM_ARCHES[platform][0] }
 }
 
 function assetFileName(manifest, platform, arch) {
+  if (platform === 'android') return isAndroidDownload(manifest?.android) ? manifest.android.asset : null
   const key = `${platform}-${arch}`
   const value = manifest?.assets?.[key]
   return typeof value === 'string' && value.trim() ? value.trim() : null
@@ -104,6 +115,7 @@ function proxyDownloadUrls(directUrl) {
 
 /** 返回待并发探测的代理；GitHub 直链由调用方作为最终兜底。 */
 export function buildDownloadCandidates(manifest, platform, arch) {
+  if (platform === 'android') return []
   const fileName = assetFileName(manifest, platform, arch)
   const tag = manifest?.tag
   if (!fileName || !tag) return []
@@ -117,6 +129,7 @@ export function resolveDownloadTarget(manifest, platform, arch) {
   if (!fileName || !tag) return null
 
   const directUrl = directDownloadUrl(tag, fileName)
+  if (platform === 'android') return { fileName, url: directUrl, fallbackUrl: directUrl }
   return { fileName, url: proxyDownloadUrls(directUrl)[0] ?? directUrl, fallbackUrl: directUrl }
 }
 

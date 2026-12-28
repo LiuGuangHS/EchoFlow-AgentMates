@@ -1,6 +1,7 @@
 import { ContentRouter } from './ContentRouter'
 import { useSessionPins } from './useSessionPins'
 import { endConnection } from '@/api/connectionLifetime'
+import { reviewApi } from '@/api/review'
 vi.mock('../../pages/ActiveSession', () => ({ ActiveSession: () => null }))
 vi.mock('../../pages/Settings', () => ({ Settings: () => null }))
 vi.mock('../../pages/ScheduledTasks', () => ({ ScheduledTasks: () => null }))
@@ -540,6 +541,30 @@ describe('Sidebar', () => {
     window.localStorage.removeItem(PROJECT_COLLAPSED_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_ORGANIZATION_STORAGE_KEY)
     window.localStorage.removeItem(PROJECT_SORT_STORAGE_KEY)
+  })
+
+  it('offers Git status only for the active session project and cancels when collapsed', async () => {
+    const query = vi.spyOn(reviewApi, 'getGitStatus').mockImplementation(() => new Promise(() => {}))
+    try {
+      useSessionStore.setState({ sessions: [
+        makeSession('alpha-1', 'First', '/workspace/alpha', '2026-01-01'),
+        makeSession('beta-1', 'Second', '/workspace/beta', '2026-01-02'),
+      ] })
+      useTabStore.setState({ activeTabId: 'alpha-1' })
+      render(<Sidebar />)
+      const group = within(screen.getByTestId('sidebar-project-group-workspace-alpha'))
+      const button = group.getByRole('button', { name: 'workspace.review.git.query' })
+      expect(screen.getAllByRole('button', { name: 'workspace.review.git.query' })).toHaveLength(1)
+      expect(query).not.toHaveBeenCalled()
+      button.focus()
+      expect(button).toHaveFocus()
+      fireEvent.click(button)
+      expect(query.mock.calls[0]?.[0]).toBe('alpha-1')
+      fireEvent.click(group.getByRole('button', { expanded: true }))
+      await waitFor(() => expect(query.mock.calls[0]?.[2]?.signal?.aborted).toBe(true))
+    } finally {
+      query.mockRestore()
+    }
   })
 
   it('keeps an archive-only project as a quiet row and browses its archive in place of the list', async () => {
@@ -1284,6 +1309,12 @@ describe('Sidebar', () => {
 
     expect(screen.getByTestId('sidebar-project-session-list-workspace-alpha')).toHaveClass('max-h-[420px]', 'overflow-y-auto')
     expect(screen.getByRole('button', { name: 'Collapse display' })).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: /Alpha 14/ })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse display' }))
+
+    expect(screen.getByRole('button', { name: 'Expand display' })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', { name: /Alpha 14/ })).not.toBeInTheDocument()
   })
 
   it('offers automatic history expansion when the preview contains exactly six rows', async () => {
@@ -2516,6 +2547,57 @@ describe('Sidebar', () => {
 
     expect(useTabStore.getState().tabs).toEqual([])
     expect(useTabStore.getState().activeTabId).toBeNull()
+  })
+
+  describe.each(['single', 'batch'])('%s session deletion', mode => {
+    it.each(['late success', 'late failure', 'abort', 'failure'])('handles %s without replaying or closing the current tab', async outcome => {
+      const pending = createDeferred<unknown>()
+      const remove = mode === 'batch' ? deleteSessions : deleteSession
+      remove.mockReturnValueOnce(pending.promise)
+      const row = makeSession('shared', 'Shared session', '/workspace/project', new Date().toISOString())
+      useSessionStore.setState({ sessions: [row] })
+      useTabStore.setState({
+        tabs: [{ sessionId: row.id, type: 'session', title: row.title, status: 'idle' }],
+        activeTabId: row.id,
+      })
+      render(<Sidebar />)
+      if (mode === 'batch') {
+        fireEvent.click(screen.getByRole('button', { name: 'Batch manage' }))
+        fireEvent.click(screen.getByRole('button', { name: /Shared session/ }))
+        fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }))
+      } else {
+        fireEvent.contextMenu(screen.getByRole('button', { name: /Shared session/ }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      }
+      const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' })
+      fireEvent.click(confirm)
+      expect(confirm).toBeDisabled()
+
+      const switched = outcome === 'late success' || outcome === 'late failure'
+      if (switched) {
+        act(() => {
+          endConnection()
+          useSessionStore.setState({ isBatchMode: true, selectedSessionIds: new Set(['current']) })
+        })
+      }
+      await act(async () => {
+        if (outcome === 'late success') pending.resolve(mode === 'batch' ? { successes: [row.id], failures: [] } : undefined)
+        else if (outcome === 'abort') pending.reject(new DOMException('Expired', 'AbortError'))
+        else pending.reject(new Error('Unavailable'))
+      })
+
+      expect(remove).toHaveBeenCalledOnce()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBe(row.id)
+      if (switched) expect(useSessionStore.getState().selectedSessionIds).toEqual(new Set(['current']))
+      if (outcome === 'failure') {
+        expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }))
+        expect(confirm).toBeEnabled()
+      } else {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+        expect(addToast).not.toHaveBeenCalled()
+      }
+    })
   })
 
   it('selects and deletes multiple sessions from batch mode', async () => {

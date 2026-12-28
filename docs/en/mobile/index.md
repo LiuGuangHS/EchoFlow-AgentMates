@@ -1,15 +1,15 @@
 ---
 title: Mobile App
 nav_title: Mobile
-description: Connect to your computer with the unified Expo and React Native app, continue sessions, handle approvals, and understand H5 support limits.
+description: Connect to a computer, resume sessions, and handle approvals in the native mobile workspace. Configure a model and run tasks on the phone with the Android ARM64 standalone development build.
 order: 0
 ---
 
 # Mobile App
 
-EchoFlow has one iOS / Android app mainline, built with Expo and React Native. It connects to a running EchoFlow Desktop or local service. Your phone displays sessions, handles approvals and questions, submits tasks, and shows results; model execution, project files, and the desktop runtime remain on your computer.
+Connect the EchoFlow app for iOS or Android to a computer to resume sessions and handle approvals from your phone. Projects stay on the selected computer, which runs the tasks. The Android ARM64 standalone version in development also offers **此手机** (This phone) for projects and tasks that run on the phone.
 
-The H5 browser entry shares the same UI and session protocol and is useful for temporary access. Remote browser access still requires a restricted entry configured on the computer and browser pairing. H5 is not a second app: it has no native scanner, push notifications, SecureStore, or OS-level background activities, but it can display and control tasks running on the computer.
+For temporary access, open the computer’s H5 site in your phone browser to manage that computer’s tasks in the same mobile interface. Remote access requires a restricted entry on the computer and browser pairing. Native QR scanning, push notifications, secure storage, and OS-level background activities require the app.
 
 ## Choose an access method
 
@@ -21,19 +21,63 @@ The H5 browser entry shares the same UI and session protocol and is useful for t
 
 See [desktop remote access](../desktop/remote.md) for enabling connections on the computer, browser pairing, and the remote entry. See [IM integrations](../im/index.md) for platform credentials, pairing codes, and access boundaries. This page covers user operations and support limits; development, Expo configuration, platform differences, and build commands belong in `mobile/README.md` at the repository root.
 
+## Work on this phone
+
+The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer. The native app currently uses Chinese.
+
+:::info
+The standalone development build uses a test signature. Verification on a physical Android device is pending. Open **设置 → 关于 → 获取本机版更新** or go to [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). Sign in to GitHub, download the ARM64 archive under Artifacts, then extract and open the APK to update the app. Artifacts expire after seven days. The public release and the standalone build store data separately and cannot update each other.
+:::
+
+### Configure a model and start a conversation
+
+:::steps
+1. A fresh install defaults to **此手机** (This phone). The app remembers your last device. Check that the top left of the home screen shows **此手机**.
+2. At the top right, open **设置 → 模型配置** (Settings → Model configuration). If the phone has no saved providers, the **添加服务商** (Add provider) form opens directly. Select OpenAI Chat, Responses, or Anthropic. Enter the service URL, model ID, and API key, then tap **保存并使用** (Save and use).
+3. Return home. The **本机设置** (Phone settings) card shows the runtime status and default model. Tap it to adjust reasoning effort, permissions and automatic answers, or check background activity. Type your first task directly in the composer. For subsequent tasks, tap **想在本机做什么** at the bottom.
+4. Enter a name in **本机项目** (Local project), select a recent project under **最近项目**, or leave the name blank for the default project. Use up to 64 characters and avoid a leading dot or path separators.
+5. Enter your task and tap Send. If model credentials are missing, the app opens **模型配置**. Save your settings, return to the draft, review it, and tap Send again. If an edit requires approval, review the target and proposed changes before deciding.
+:::
+
+In an empty new task, tap **相册** (Photos), **拍照** (Camera), or **文件** (Files) to add material. Tap **+** to reference a session or choose skills, agents, workflows, and commands available in the project. After typing, tap **+ → 优化草稿** (Optimize draft) to preview a suggestion before replacing your draft. In-app voice transcription requires a connected computer with a configured speech model.
+
+Use **添加服务商** (Add provider) or **编辑服务商** (Edit provider) to manage local providers. Give providers distinct names under **服务商名** or leave it blank to use the model ID. Tap **保存名称** to rename a provider. Leave the key blank to keep the saved key when the service URL and protocol match the saved configuration. Enter the key again if you change either one. To switch to an existing provider or model, select it and tap **保存** (Save) to set the default for new tasks. To delete the current default provider, save a different default first, then edit the original provider and confirm deletion.
+
+Local projects, model settings, and sessions live in private app storage. Export files you need before uninstalling. Online models require a network connection and receive the conversation and relevant file contents.
+
+### Resume sessions, view files, and switch devices
+
+| Action | Where to go |
+| --- | --- |
+| Resume a session | Once you have tasks, the home screen shows **最近** (Recent) and **项目** (Projects). Tap a task to resume it or use the magnifying glass in the top bar to search for a task or project. |
+| Start a task | Tap **想在本机做什么** (This phone) or **想让电脑做什么** (Computer) at the bottom of the home screen. To use a specific project, tap the new task button on its row. |
+| Browse phone files | Under **项目** (Projects), tap a folder to open files or a project name with an arrow to expand its sessions. You can also open **… → 文件** (Files) in a chat. Select **更改** (Changes) in the chat menu to review files and diffs. |
+| Save a copy | In a local file preview, tap **另存为** (Save as), select an Android folder and grant write access. Duplicate names get a numeric suffix. You can also share the file with another app. Each export supports up to 20 MiB. |
+| Review team activity | Open the activity panel in a chat for team tasks and messages. Tap a member to read their output. Archived records remain available after a team finishes. |
+| Schedule a task | Open **本机设置 → 定时任务** (Phone settings → Scheduled tasks) and choose a time. A new session uses the default or a recent project, the model selected when scheduling and the default permission mode at execution. An existing session retains its project, model and permissions. Open the task to change the time, pause it, run it now, review results or delete it. |
+| View project files | Tap **…** at the top right of a session. In **会话操作** (Session actions), choose **文件** (Files) for **所有文件** (All files) or **更改** (Changes) for **已修改** (Modified) files from the latest checkpoint. Open a read-only preview and use **存储或分享文件** (Save or share file) where available. |
+| Switch devices | Tap the device name on the home screen to open **切换设备** (Switch device). Choose **此手机**, a paired computer, or **添加电脑** (Add computer). Tap **返回本机** (Return to this phone) in the top bar to switch back. Tasks stay on the device where they started. |
+| Manage alerts and permissions | Open **设置** (Settings) at the top right of the home screen for **提醒我** (Reminders), **系统权限** (System permissions), and **设备** (Devices). |
+
+If startup fails, tap **在本机使用** (Use this phone) on the welcome screen to retry, or scan a code to connect to a computer. Keep the app in the foreground for local tasks. Android can suspend background processes. The local runtime checks for overdue tasks when it restarts. If Android stops the app or the connection drops, check the original device’s session, run history and files before retrying.
+
+Local tasks use app-managed projects and API keys. When connected to a computer, you can select a provider and model configured on that computer for new tasks. Importing system files into a local project, sustained background execution, offline model inference, and standalone iOS execution still need development or verification.
+
 ## Distribution and availability
 
 | How to open EchoFlow AgentMates on your phone | Availability | How to get started |
 |---|---|---|
-| Android app | Check the EchoFlow release page for availability | Use artifacts actually listed in [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest); upstream APKs are not an EchoFlow distribution channel |
+| Android release | Scan a QR code to pair with a computer. Tasks run on the computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the APK from [EchoFlow Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/latest). For updates, open Settings → About → Check for app updates and confirm installation in Android. |
 | iPhone / iPad app | No EchoFlow distribution channel verified | This page does not link the upstream TestFlight group; use the phone browser instead |
 | Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
 
-Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible. The interface is currently Chinese only.
+If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
+
+Use the corresponding EchoFlow release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement is not an EchoFlow minimum-version commitment and does not establish whether v0.7.4 is compatible.
 
 ## Capabilities and boundaries
 
-The following describes the implementation at tag v0.7.7, not completed builds or device acceptance on every platform.
+The table covers computer connections and H5 at tag v0.7.7. The section above describes the Android standalone development build.
 
 | Capability | Current scope |
 | --- | --- |
@@ -45,16 +89,65 @@ The following describes the implementation at tag v0.7.7, not completed builds o
 | H5 | Hosted at `/m/`. After successful LAN H5 verification, when the browser allows local storage, the server address and token are saved in that browser's localStorage. The token is used only for the same server and can be reused after a refresh or reopening. When storage is restricted or a write fails, the verified current connection still works, but a refresh or reopening may require reconnecting. Remote browser pairing uses a device Cookie, separate from native app Bearer credentials. |
 | iOS / Android | Source and configuration share one Expo build chain. Release, signing, device notification, and background activity status require evidence for the specific version and platform. |
 
-The mobile app is not a local execution engine. API keys, providers, MCP, plugins, project files, and high-risk system settings remain primarily managed on the desktop. Mobile approval actions must be validated against the current computer, session, and request ID.
+When connected to a computer, that computer runs its tasks and manages its credentials, project files, MCP, plugins, and system permissions. The standalone Android build uses the phone's own projects and model settings for local work. Approvals are checked against the execution device, session, and request ID.
+
+### Choose a computer's model and recover a draft
+
+Open **模型配置** (Model configuration) to see the computer's providers. Compatible computers list authorized SiHub and free models even when the provider is not the default. Viewing the list does not change the computer's defaults. If access expires, sign in again on the computer, then tap **重新读取** (Reload). Older computers may only show configured models.
+
+If the selected provider's catalog fails to load, **Reload** retries that provider without switching back to the computer's default. If the connection drops during draft optimization, tap **优化草稿** (Optimize draft) again to request a new suggestion.
+
+If the server temporarily cannot read history before the first message goes out, the app waits for one automatic reconnect. Editing the draft, leaving the page, or changing networks cancels automatic sending.
+
+If the first message fails, open the session on the original device and check the composer. Reopening the chat or reconnecting does not automatically send the old draft. If you are unsure whether the computer received it, check the session history before editing and sending it manually. Attachments and references are kept only while the app is running. Keep the original files.
+
+If pairing was saved but switching failed, tap the device name on the home screen and select the computer again under **切换设备** (Switch device). No new scan is needed.
+
+### Check a manual run
+
+If you lose the connection after tapping **现在跑一次** (Run now), open the task details and check **最近运行** (Recent runs). Wait for an updated list, check whether the task started, then tap **我已核对** (Checked). Only tap **Run now** again if you want another run. Running a one-time task early cancels its original scheduled run.
+
+### Regain control of a browser tab
+
+If the connection drops while you control the computer's browser from your phone, keep that tab selected. After reconnecting, check the latest picture to see whether your last action took effect. If you still have permission, tap **重新接管此标签页** (Regain control) and wait for the next picture before continuing. The phone never replays clicks or typing from before the interruption. Tap **交还给助手** (Return control) when finished.
+
+### Check team progress and finish cleanup
+
+With remote pairing, check team progress on the phone and pause or resume members on the computer. If cleanup stops while ending a team, reopen the original session and tap **重试结束团队** (Retry ending team). Do not create a replacement team with the same name.
+
+## Inspect Git and failed checks on your phone
+
+First switch to the computer running the project. The 此手机 (This phone) workspace shows the local project directory but does not support Git, PR, or CI queries. On development builds with check details and log actions, tap a project's branch or worktree on the home screen. From a chat, open the session menu and tap the directory and branch row at the top. The phone interface uses Chinese labels.
+
+:::steps
+1. In **Git**, verify the repository, branch, commit and PR. Opening details requests PR and CI results. Tap **刷新** (Refresh) to check again. If GitHub CLI is missing or signed out, check the computer running the task.
+2. Find a check with an eligible HTTPS link. In the native app, tap **打开日志** (Open log). In H5, tap **查看日志** (View log) first. After the branch and commit are verified, choose **打开日志** (Open log) or **复制链接** (Copy link). If opening fails, retry or long-press to copy the link.
+3. For an open PR with failed check details, tap **复制修复说明** (Copy fix instructions). The text includes the repository, PR, branch, commit, failed checks and available log links. If copying fails, long-press to select the text. To ask the assistant for help, paste it into the intended chat, review it and send it yourself.
+:::
+
+Copying writes only to the clipboard. It sends no message, runs no command and makes no repository changes. Recheck the commit after switching computers, sessions or branches. Older hosts may only show the branch. When offline or without an available session, you can read existing information. Checks without log links still show their names and status.
 
 ## Connection and security
 
-Start EchoFlow Desktop or the local service on your computer, then follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or the remote connection and generate a QR code or pairing link. After scanning or pasting connection information into the native app, confirm the host and complete verification; remote pairing requires approving the device on the computer.
+:::steps
+1. Start EchoFlow Desktop or the local service on your computer. Follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or remote access and generate a QR code or pairing link.
+2. Tap **扫码连接** (Scan to connect) on the app’s welcome screen, or tap the device name in the standalone app’s top bar and choose **添加电脑** (Add computer). Scan the code or paste the pairing link, then check the host.
+3. For a LAN connection, tap **连接** (Connect). For remote pairing, tap **请求电脑授权** (Request approval) and approve the device on the computer. After verification, the app takes you straight to the native workspace for that computer.
+:::
 
 `127.0.0.1` and `localhost` in a QR code refer to the phone itself and usually cannot reach your computer from a physical phone. Use the computer's LAN address, VPN address, or HTTPS domain. Do not expose the desktop's primary service port directly to the Internet.
 
 If your phone is lost or credentials may have leaked, revoke the paired device and rotate the relevant credentials on the computer. In v0.7.7, disabling LAN H5 or regenerating its token revokes existing connections and rejects later resume of detached streams. Re-enabling LAN H5 reuses the original token; regenerate it when rotation is needed. For immediate isolation, turn off LAN H5 and the remote entry. A network interruption or sleeping computer does not mean a task completed; check the session state after reconnecting.
 
+### Changing networks or host addresses
+
+When switching networks or returning to the foreground, let the app reconnect and check the session status. For remote access, a native app that supports address notices verifies the new address pushed by a paired computer. Wait while its home screen card says **正在验证新地址** (Verifying new address).
+
+- If the notice expired or the address could not update, check that the computer is online and the phone has network access. Scan the new QR code if the connection still fails.
+- If pairing at the new address fails, expires or is revoked, scan again and approve on the computer. Browser clients also need to pair again on a new domain.
+
+When the Android background service receives an address notice through the old connection, open the app to verify the new address. Notices expire quickly. If the old address stopped working before the notice arrived, scan the new QR code instead.
+
 ## Support status
 
-Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Available downloads and installable versions depend on actual EchoFlow release artifacts; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.
+Code present in the repository, passing offline tests, simulator or device verification, and a store release are different levels of evidence. Public downloads and installable release versions depend on actual EchoFlow release artifacts; an unpublished build configuration is not an installation promise. Native builds, notifications, background activities, camera access, and microphone permissions need separate verification on the relevant platform and version.

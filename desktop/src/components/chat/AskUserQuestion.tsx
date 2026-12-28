@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
+  approvalConnectionReady,
   listPendingPermissions,
   useChatStore,
   type AskUserQuestionDraft,
@@ -148,8 +149,8 @@ function QuestionCard({
   // transcript, and they are what tells a live question from an expired one.
   const sessionChatState = useChatStore((s) =>
     targetSessionId ? s.sessions[targetSessionId]?.chatState : undefined)
-  const sessionConnectionState = useChatStore((s) =>
-    targetSessionId ? s.sessions[targetSessionId]?.connectionState : undefined)
+  const canSendAsMessage = useChatStore((s) => Boolean(targetSessionId && requestSessionId &&
+    approvalConnectionReady(s.sessions[targetSessionId]) && approvalConnectionReady(s.sessions[requestSessionId])))
   const t = useTranslation()
   const questions = useMemo(() => parseInput(input), [input])
   const inputObject = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
@@ -200,8 +201,9 @@ function QuestionCard({
       activitySentForRequest.current === pendingRequest.requestId) return
     if (!attachments.length && !Object.values(selections).some((labels) => labels.length > 0) &&
       !Object.values(freeTexts).some((value) => value.trim())) return
-    activitySentForRequest.current = pendingRequest.requestId
-    useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)
+    if (useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)) {
+      activitySentForRequest.current = pendingRequest.requestId
+    }
   }, [attachments.length, freeTexts, hasSubmitted, pendingRequest, requestSessionId, selections])
 
   const resultAnswers = useMemo(() => {
@@ -280,6 +282,8 @@ function QuestionCard({
   const activeQuestion = questions[safeActiveTab]
 
   const submitting = pendingRequest?.submitting === true
+  const runtimeForm = pendingRequest?.requestId.startsWith('runtime:') === true
+  const supportsImages = !runtimeForm || (isRecord(pendingRequest?.input) && pendingRequest.input.questionImages === true)
   const busy = submitting || reading > 0
   const submitted = hasTerminalResult || (!pendingRequest && (hasSubmitted || hasRequestedChat)) || hasSentAsMessage
   const terminalWithoutAnswers = submitted && !hasStructuredAnswers && resultText.length > 0
@@ -294,10 +298,6 @@ function QuestionCard({
     sessionChatState === 'tool_executing' ||
     sessionChatState === 'compacting' ||
     sessionChatState === 'permission_pending'
-  // Delivering an expired answer means sending a message, which needs a connected
-  // session. While reconnecting, the permission snapshot may not have arrived yet,
-  // so stay neutral rather than declaring the question dead.
-  const canSendAsMessage = Boolean(targetSessionId) && sessionConnectionState === 'connected'
   /**
    * The question outlived its live permission request: whoever was waiting for it
    * is gone (renderer was away, CLI reclaimed, turn interrupted) or the user has
@@ -316,13 +316,14 @@ function QuestionCard({
     if (!targetSessionId || lifetime.aborted) return false
     const store = useChatStore.getState()
     const session = store.sessions[targetSessionId]
-    if (session?.connectionState !== 'connected' ||
-      listPendingPermissions(store.sessions[requestSessionId ?? targetSessionId]).some(item => item.toolUseId === toolUseId)) return false
+    const owner = store.sessions[requestSessionId ?? targetSessionId]
+    if (!session || !approvalConnectionReady(session) || !approvalConnectionReady(owner) ||
+      listPendingPermissions(owner).some(item => item.toolUseId === toolUseId)) return false
     if (!checkUserMessageBudget(userMessageFrame(content, upload.attachments))) return false
     if (session.chatState !== 'idle') {
       store.queueUserMessage(targetSessionId, { content, displayContent, ...upload })
     } else {
-      store.sendMessage(targetSessionId, content, upload.attachments, { displayContent })
+      return store.sendMessage(targetSessionId, content, upload.attachments, { displayContent }) !== false
     }
     return true
   }
@@ -335,8 +336,9 @@ function QuestionCard({
   const markUserActivity = () => {
     if (!requestSessionId || !pendingRequest || submitted ||
       activitySentForRequest.current === pendingRequest.requestId) return
-    activitySentForRequest.current = pendingRequest.requestId
-    useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)
+    if (useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)) {
+      activitySentForRequest.current = pendingRequest.requestId
+    }
   }
 
   const handleSelect = (qIndex: number, label: string) => {
@@ -407,6 +409,10 @@ function QuestionCard({
     const answers = Object.fromEntries(rows.map(({ question, answer }) => [question, answer]))
     const annotations = Object.fromEntries(rows.filter(row => row.notes).map(({ question, notes }) => [question, { notes }]))
     const updatedInput = { ...inputObject, answers } as Record<string, unknown>
+    if (runtimeForm && attachments.length) {
+      if (!supportsImages || !checkUserMessageBudget(userMessageFrame(JSON.stringify(answers), attachments))) return
+      updatedInput.questionImageIndices = rows.flatMap((row, index) => row.attachments.map(() => index))
+    }
     delete updatedInput.annotations
     if (Object.keys(annotations).length) updatedInput.annotations = annotations
     if (isRecord(inputObject.metadata)) {
@@ -438,6 +444,10 @@ function QuestionCard({
       return
     }
     if (!requestSessionId || !pendingRequest) return
+    if (runtimeForm) {
+      if (respondToPermission(requestSessionId, pendingRequest.requestId, false)) setHasRequestedChat(true)
+      return
+    }
     if (!respondToPermission(requestSessionId, pendingRequest.requestId, false, { denyMessage: text, ...upload })) return
     setHasSubmitted(false)
     setHasRequestedChat(true)
@@ -603,15 +613,19 @@ function QuestionCard({
             </div>
           )}
 
+          {!supportsImages && <p role="status" className="mt-2 text-xs text-[var(--color-text-secondary)]">
+            {t('chat.antigravity.questionImagesUnavailable')}
+          </p>}
           <QuestionAnswerInput
-            contextKey={JSON.stringify([targetSessionId, toolUseId, safeActiveTab, pendingRequest?.requestId])}
+            contextKey={JSON.stringify([targetSessionId, toolUseId, safeActiveTab, pendingRequest?.requestId, activeQuestion])}
             active={activeTabId === targetSessionId && (!!pendingRequest || expired)}
             text={freeTexts[safeActiveTab] ?? ''}
             selected={!!selections[safeActiveTab]?.length}
             images={images[safeActiveTab] ?? []}
             composing={composingRef}
             disabled={submitting}
-            allowImages={!memberLeadSessionId || !expired}
+            allowImages={supportsImages && (!memberLeadSessionId || !expired)}
+            inlineImages={runtimeForm}
             onChange={value => handleFreeTextChange(safeActiveTab, value)}
             onActivity={markUserActivity}
             onSubmit={handleSubmit}
@@ -662,6 +676,9 @@ function QuestionCard({
         </div>
       )}
 
+      {!submitted && pendingRequest?.approvalError && (
+        <p role="alert" className="px-3.5 pt-2 text-sm text-[var(--color-error)]">{t(pendingRequest.approvalError)}</p>
+      )}
       {/* Action bar. Wraps rather than overflows: the buttons plus a translated
           label (kr/jp run long) can outgrow a narrow side-by-side pane. Next is
           pushed to the end of the row and wraps alone onto a second line when
@@ -673,7 +690,7 @@ function QuestionCard({
             size="base"
             // `expired` is the one state where a button may work without a live
             // request: it sends the answers as a message instead of answering.
-            disabled={busy || !allAnswered || (!expired && !pendingRequest)}
+            disabled={busy || !allAnswered || (!expired && !pendingRequest) || (!supportsImages && attachments.length > 0)}
             onClick={handleSubmit}
           >
             {t(expired ? 'question.sendAsMessage' : 'question.submit')}
@@ -684,10 +701,10 @@ function QuestionCard({
             size="base"
             disabled={busy || (!expired && !pendingRequest)}
             onClick={handleChatAboutThis}
-            title={t('question.chatAboutThisHint')}
+            title={t(runtimeForm ? 'common.cancel' : 'question.chatAboutThisHint')}
             icon={<MessagesSquare aria-hidden="true" size={14} strokeWidth={1.75} />}
           >
-            {t('question.chatAboutThis')}
+            {t(runtimeForm ? 'common.cancel' : 'question.chatAboutThis')}
           </Button>
           {/* Only on multi-question input, and never on the last one. Pushed to
               the end of the row so it stays out of the way of Submit, which is

@@ -21,6 +21,7 @@ type TranscriptMessage = {
 }
 
 type TranscriptResponse = {
+  memberSessionId?: string
   page?: NonNullable<SessionHistoryPage['page']> & { tailCursor?: string; tailComplete?: boolean }
   messages: TranscriptMessage[]
   /** Terminal notifications from this cursor page; merge by toolUseId. */
@@ -36,6 +37,7 @@ type TranscriptResponse = {
 }
 
 type TranscriptOptions = {
+  memberSessionId?: string
   olderCursor?: string
   signature?: string
   cursor?: string
@@ -113,6 +115,7 @@ export const teamsApi = {
       if (options.olderCursor) params.set('olderCursor', options.olderCursor)
       if (options.leadSessionId) params.set('leadSessionId', options.leadSessionId)
       if (options.incarnationId) params.set('incarnationId', options.incarnationId)
+      if (options.memberSessionId) params.set('memberSessionId', options.memberSessionId)
       if (options.signature) params.set('signature', options.signature)
       if (options.cursor) params.set('cursor', options.cursor)
       if (options.afterOrdinal !== undefined) {

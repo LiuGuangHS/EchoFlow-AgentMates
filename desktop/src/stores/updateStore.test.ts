@@ -118,6 +118,64 @@ describe('updateStore', () => {
     expect(useUpdateStore.getState().shouldPrompt).toBe(false)
   })
 
+  it.each([
+    ['1.2.0-rc.1', '1.2.0', true],
+    [' V1.2.0-rc.2 ', 'v1.2.0-rc.10', true],
+    ['1.2.0-rc.10', '1.2.0-rc.2', false],
+    ['1.2.0', '1.2.0-rc.1', false],
+    ['v1.2.0+build.1', ' V1.2.0+build.2 ', false],
+    ['1.2.0', '1.1.9', false],
+    ['unknown', '1.2.0', true],
+    ['1.2.0', '1.1.9-invalid.01', true],
+  ] as const)('checks installed %s against offered %s (available: %s)', async (installed, offered, available) => {
+    window.desktopHost = {
+      ...window.desktopHost!,
+      app: { ...browserHost.app, getVersion: async () => installed },
+    }
+    const update = { version: offered, download: vi.fn(), close: vi.fn() }
+    check.mockResolvedValue(update)
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+
+    const result = await useUpdateStore.getState().checkForUpdates({ autoDownload: false })
+
+    expect(result).toBe(available ? update : null)
+    expect(useUpdateStore.getState().status).toBe(available ? 'available' : 'up-to-date')
+    expect(useUpdateStore.getState().availableVersion).toBe(available ? offered : null)
+    expect(update.close).toHaveBeenCalledTimes(available ? 0 : 1)
+    expect(update.download).not.toHaveBeenCalled()
+  })
+
+  it('keeps a dismissed prerelease quiet and offers the final release of the same version', async () => {
+    window.desktopHost = {
+      ...window.desktopHost!,
+      app: { ...browserHost.app, getVersion: async () => '1.2.0-beta.1' },
+    }
+    const candidate = 'V1.2.0-rc.1+build.7'
+    const download = vi.fn().mockResolvedValue(undefined)
+    check
+      .mockResolvedValueOnce({ version: candidate, download, close: vi.fn() })
+      .mockResolvedValueOnce({ version: candidate, download, close: vi.fn() })
+      .mockResolvedValueOnce({ version: '1.2.0', download, close: vi.fn() })
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+
+    await useUpdateStore.getState().checkForUpdates()
+    expect(useUpdateStore.getState().shouldPrompt).toBe(true)
+    useUpdateStore.getState().dismissPrompt()
+    expect(window.localStorage.getItem('agentmates-dismissed-update-version')).toBe(candidate)
+
+    await useUpdateStore.getState().checkForUpdates({ silent: true })
+    expect(useUpdateStore.getState().shouldPrompt).toBe(false)
+    expect(download).toHaveBeenCalledTimes(1)
+
+    await useUpdateStore.getState().checkForUpdates({ silent: true })
+    await Promise.resolve()
+    expect(useUpdateStore.getState().availableVersion).toBe('1.2.0')
+    expect(useUpdateStore.getState().shouldPrompt).toBe(true)
+    expect(download).toHaveBeenCalledTimes(2)
+  })
+
   it('checks, installs, and relaunches through an injected desktop host', async () => {
     Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
     const download = vi.fn(async (onEvent?: (event: unknown) => void) => {

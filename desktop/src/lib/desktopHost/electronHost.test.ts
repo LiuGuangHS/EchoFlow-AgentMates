@@ -5,6 +5,20 @@ import { createElectronHost } from './electronHost'
 import { PUBLIC_ACCESS_CONSENT_VERSION, type WorkspaceBrowserMenuOptions } from './types'
 
 describe('electron desktop host', () => {
+  it('keeps single-channel reconnect separate from full restart even when the IPC handler is missing', async () => {
+    const invoke = vi.fn().mockRejectedValueOnce(new Error('No handler')).mockResolvedValue(undefined)
+    const { adapters } = createElectronHost({ invoke, subscribe: vi.fn() })
+    await expect(adapters.reconnectSidecar!('wechat')).rejects.toThrow('No handler')
+    await expect(adapters.reconnectSidecar!('all' as never)).rejects.toThrow('Invalid Electron IPC payload')
+    await adapters.reconnectSidecar!('telegram')
+    await adapters.restartSidecar()
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar, 'wechat'],
+      [ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar, 'telegram'],
+      [ELECTRON_IPC_CHANNELS.adaptersRestartSidecar, undefined],
+    ])
+  })
+
   it('exposes launch controls to supported desktop windows and validates preferences and badge counts before IPC', async () => {
     const settings = { enabled: true, hidden: false }
     const invoke = vi.fn().mockResolvedValue(settings)

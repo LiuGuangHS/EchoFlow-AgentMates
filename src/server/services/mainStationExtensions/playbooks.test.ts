@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { offlineFetch } from '../../__tests__/helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -26,7 +27,7 @@ afterEach(async () => {
 describe('playbooks and home scenes service', () => {
   test('passes expertSlug query and normalizes playbook items', async () => {
     const urls: string[] = []
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       urls.push(String(input))
       return Response.json({
         success: true,
@@ -42,7 +43,7 @@ describe('playbooks and home scenes service', () => {
           }],
         },
       })
-    }) as typeof fetch
+    }))
     const client = new MainStationContentClient(async () => 'sk-test', 'https://station.test')
     const result = await listPlaybooks(client, 'Designer')
     expect(urls[0]).toContain('/api/desktop-content/playbooks?expert_slug=designer')
@@ -51,7 +52,7 @@ describe('playbooks and home scenes service', () => {
 
   test('prepare downloads HTML without Authorization, writes 0600 in internal cache, and embeds path', async () => {
     const seen: Array<{ url: string; auth: string | null }> = []
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       seen.push({ url, auth: new Headers(init?.headers).get('authorization') })
       if (url.endsWith('/playbooks/42/artifact-url')) {
@@ -64,7 +65,7 @@ describe('playbooks and home scenes service', () => {
         success: true,
         data: { items: [{ id: 42, slug: 'landing-case', title_zh: '案例', init_prompt: '制作同款页面', current_revision: { artifact_type: 'html' } }] },
       })
-    }) as typeof fetch
+    }))
     const client = new MainStationContentClient(async () => 'sk-test', 'https://station.test')
     const result = await preparePlaybook(client, '42')
     const cdn = seen.find(item => item.url.startsWith('https://cdn.example.com/'))
@@ -81,13 +82,13 @@ describe('playbooks and home scenes service', () => {
   })
 
   test('rejects non-html artifact_type and path traversal ids', async () => {
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.includes('artifact-url')) {
         return Response.json({ success: true, data: { url: 'https://cdn.example.com/a.zip', artifact_type: 'zip' } })
       }
       return Response.json({ success: true, data: { items: [{ id: 5, slug: 'zip-case' }] } })
-    }) as typeof fetch
+    }))
     const client = new MainStationContentClient(async () => 'sk-test', 'https://station.test')
     expect(await preparePlaybook(client, '5').catch(e => e)).toMatchObject({ code: 'PLAYBOOK_UNSUPPORTED_ARTIFACT', status: 400 })
     expect(await preparePlaybook(client, '../../etc/passwd').catch(e => e)).toMatchObject({ code: 'PLAYBOOK_INVALID_ID', status: 400 })
@@ -95,13 +96,13 @@ describe('playbooks and home scenes service', () => {
   })
 
   test('rejects non-public artifact URLs before downloading', async () => {
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.includes('artifact-url')) {
         return Response.json({ success: true, data: { url: 'http://127.0.0.1:8080/secret.html', artifact_type: 'html' } })
       }
       return Response.json({ success: true, data: { items: [{ id: 11, slug: 'private' }] } })
-    }) as typeof fetch
+    }))
     const client = new MainStationContentClient(async () => 'sk-test', 'https://station.test')
     expect(await preparePlaybook(client, '11').catch(e => e)).toMatchObject({ code: 'PLAYBOOK_ARTIFACT_UNAVAILABLE', status: 502 })
   })
@@ -115,7 +116,7 @@ describe('playbooks and home scenes service', () => {
       },
     })
     let cdnFetched = false
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.includes('artifact-url')) {
         return Response.json({ success: true, data: { url: 'https://cdn.example.com/big.html', artifact_type: 'html' } })
@@ -125,13 +126,13 @@ describe('playbooks and home scenes service', () => {
         return new Response(bigBody, { headers: { 'content-type': 'text/html' } })
       }
       return Response.json({ success: true, data: { items: [{ id: 9, slug: 'big' }] } })
-    }) as typeof fetch
+    }))
     const client = new MainStationContentClient(async () => 'sk-test', 'https://station.test')
     const tooBig = await preparePlaybook(client, '9').catch(e => e)
     expect(cdnFetched).toBe(true)
     expect(tooBig).toMatchObject({ code: 'invalid_response', status: 413 })
 
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request) => {
       const url = String(input)
       if (url.includes('artifact-url')) {
         return Response.json({ success: true, data: { url: 'https://cdn.example.com/file', artifact_type: 'html' } })
@@ -140,7 +141,7 @@ describe('playbooks and home scenes service', () => {
         return new Response('plain text', { headers: { 'content-type': 'text/plain' } })
       }
       return Response.json({ success: true, data: { items: [{ id: 10, slug: 'text' }] } })
-    }) as typeof fetch
+    }))
     const client2 = new MainStationContentClient(async () => 'sk-test', 'https://station.test')
     expect(await preparePlaybook(client2, '10').catch(e => e)).toMatchObject({ code: 'PLAYBOOK_INVALID_ARTIFACT' })
     expect(PLAYBOOK_MAX_BYTES).toBe(8 * 1024 * 1024)

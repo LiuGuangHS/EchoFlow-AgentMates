@@ -37,7 +37,7 @@ describe('selectableProviderPresets', () => {
 })
 
 describe('bundled provider presets', () => {
-  it('contains only approved official, local, EchoFlow, and custom entries', () => {
+  it('offers the exact built-in provider list in order', () => {
     const bundledIds = BUNDLED_PROVIDER_PRESETS.map((preset) => preset.id)
     const selectableIds = selectableProviderPresets(BUNDLED_PROVIDER_PRESETS)
       .map((preset) => preset.id)
@@ -50,6 +50,7 @@ describe('bundled provider presets', () => {
       'kimi',
       'minimax',
       'opencode-go',
+      'openrouter',
       'lmstudio',
       'ollama',
       'custom',
@@ -66,8 +67,9 @@ describe('bundled provider presets', () => {
     }
     for (const preset of BUNDLED_PROVIDER_PRESETS) {
       expect(preset.deprecated).not.toBe(true)
+      if (preset.id !== 'openrouter') expect(JSON.stringify(preset)).not.toMatch(/openrouter/i)
       expect(`${preset.websiteUrl} ${preset.apiKeyUrl ?? ''} ${preset.promoText ?? ''}`).not.toMatch(
-        /teamorouter|jiekou|shengsuanyun|xuanshuapi|fennoai|qiniuai|atlas|aruhub|modelflare|apismart|openrouter|magpie|[?&](?:ref|referral|invite|code|aff|source|utm_[^=]+)=/i,
+        /teamorouter|jiekou|shengsuanyun|xuanshuapi|fennoai|qiniuai|atlas|aruhub|modelflare|apismart|magpie|[?&](?:ref|referral|invite|code|aff|source|utm_[^=]+)=/i,
       )
     }
   })

@@ -77,6 +77,12 @@ describe('resolveModelCosts', () => {
     expect(resolveModelCosts('claude-opus-4-8')?.inputTokens).toBe(5)
     expect(resolveModelCosts('claude-opus-4-1')?.inputTokens).toBe(15)
     expect(resolveModelCosts('claude-fable-5')?.outputTokens).toBe(50)
+    expect(resolveModelCosts('claude-fable-5-2')).toMatchObject({
+      inputTokens: 8,
+      outputTokens: 40,
+      promptCacheWriteTokens: 10,
+      promptCacheReadTokens: 0.2,
+    })
     expect(resolveModelCosts('claude-haiku-4-5')?.outputTokens).toBe(5)
   })
 
@@ -241,6 +247,35 @@ describe('estimateCostUSD', () => {
     expect(estimateCostUSD('claude-opus-5-5', million, 'fast')).toBeCloseTo(48, 10)
     expect(estimateCostUSD('claude-opus-5-5', million, 'standard')).toBeCloseTo(24, 10)
     expect(estimateCostUSD('claude-opus-4-8', million, 'fast')).toBeCloseTo(60, 10)
+  })
+
+  it('prices Fable 5.2 fast mode without changing standard estimates', () => {
+    const million = tokens({
+      inputTokens: ONE_MILLION,
+      outputTokens: ONE_MILLION,
+      cacheReadInputTokens: ONE_MILLION,
+    })
+    expect(resolveModelCosts('claude-fable-5-2', 'fast')).toMatchObject({
+      inputTokens: 16,
+      outputTokens: 80,
+      promptCacheReadTokens: 0.4,
+    })
+    expect(estimateCostUSD('claude-fable-5-2', million)).toBeCloseTo(48.2, 10)
+    expect(estimateCostUSD('claude-fable-5-2', million, 'fast')).toBeCloseTo(96.4, 10)
+    for (const model of [
+      'anthropic/claude-fable-5.2',
+      'global.anthropic.claude-fable-5-2-v1:0',
+      'us.anthropic.claude-fable-5-2-v1:0',
+      'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-fable-5-2-v1:0',
+      'claude-fable-5-2@20261211',
+      'claude-fable-5-2[1m]',
+      'claude-fable-5-2-20261211',
+    ]) {
+      expect(estimateCostUSD(model, million, 'fast')).toBeCloseTo(96.4, 10)
+    }
+    expect(resolveModelCosts('claude-fable-5-20260701')).toEqual(resolveModelCosts('claude-fable-5'))
+    expect(resolveModelCosts('other-vendor-fable-5-2')).toBeNull()
+    expect(resolveModelCosts('notanthropic.claude-fable-5-2')).toBeNull()
   })
 
   it('prices cache reads at a tenth of input, which is why token totals overstate spend', () => {

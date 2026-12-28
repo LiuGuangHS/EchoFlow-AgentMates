@@ -51,6 +51,7 @@ export function MobileComposerSheet({
   const t = useTranslation()
   return (
     <MobileBottomSheet
+      id={menuId}
       open={open}
       onClose={onClose}
       title={t('chat.mobileSheet.title')}

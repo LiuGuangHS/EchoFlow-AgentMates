@@ -174,6 +174,22 @@ function harness(fetch: FetchAdapter) {
 }
 
 describe('chat connection recovery with production transport callbacks', () => {
+  test('a temporary history server failure clears after the first successful sync', async () => {
+    let attempts = 0
+    const h = harness(async url => {
+      if (url.endsWith('/summary')) return response(summary)
+      return attempts++ === 0 ? response({ error: 'INTERNAL_ERROR', message: 'An unexpected error occurred' }, 500) : response(history)
+    })
+    await flush()
+    expect(h.channel.connection).toBe('reconnecting')
+    expect(h.feedback.businessError).toBe('')
+    expect(h.feedback.connectionError).toContain('历史')
+    h.timers.advance(500)
+    await h.ready()
+    expect(h.feedback.connectionError).toBe('')
+    expect(h.feedback.businessError).toBe('')
+  })
+
   test('offline summary/history failures clear only after synchronized reconnect and successful summary retry', async () => {
     let offline = true
     let summaries = 0

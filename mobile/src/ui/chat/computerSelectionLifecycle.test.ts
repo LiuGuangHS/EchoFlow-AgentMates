@@ -6,13 +6,13 @@ function runChat(scenario: string, platform = 'ios') {
     import { mock } from 'bun:test'
     import assert from 'node:assert/strict'
     const React = require(${JSON.stringify(import.meta.resolve('react'))})
-    const drafts = new Map(), sends = []
+    const drafts = new Map(), sends = [], copied = [], opened = []
     const host = { id: 'fixture', name: 'Fixture', auth: 'lan' }
     let client = null, items = [], channel
     const route = { id: 'computer-lifecycle', host: 'fixture' }
     const listeners = new Map(), resumes = []
     let network
-    let effects = [], mountedEffects = [], connections = 0
+    let effects = [], mountedEffects = [], connections = 0, initialConnection = 'ready'
     globalThis.requestAnimationFrame = () => 0
     globalThis.cancelAnimationFrame = () => {}
     let cursor = 0, slots = [], running = false, accepted = false
@@ -26,16 +26,25 @@ function runChat(scenario: string, platform = 'ios') {
         return [value && Array.isArray(value.items) ? { ...value, items, turnActive: running } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial === null ? native : initial }; return slots[id] },
-      useMemo: fn => fn(), useCallback: fn => fn, useEffect: (run, deps) => effects.push({ run, deps }), useEffectEvent: fn => fn,
+      useMemo(fn, deps) {
+        const index = cursor++
+        if (!slots[index] || !deps.every((dep, position) => Object.is(dep, slots[index].deps[position]))) {
+          slots[index] = { deps, value: fn() }
+        }
+        return slots[index].value
+      },
+      useCallback: fn => fn, useEffect: (run, deps) => effects.push({ run, deps }), useEffectEvent: fn => fn,
+      useLayoutEffect: (run, deps) => effects.push({ run, deps }),
     }))
-    mock.module('react-native', () => ({ Image: 'Image', TextInput: 'TextInput', View: 'View', FlatList: 'FlatList', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: ${JSON.stringify(platform)} }, AppState: {
+    mock.module('react-native', () => ({ Linking: { async openURL(url) { opened.push(url) } },
+      Image: 'Image', TextInput: 'TextInput', View: 'View', FlatList: 'FlatList', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: ${JSON.stringify(platform)} }, AppState: {
       currentState: 'active',
       addEventListener(name, handler) { listeners.set(name, handler); return { remove() { listeners.delete(name) } } },
     } }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 44, bottom: 34 }) }))
     let focuses = []
     mock.module('expo-router', () => ({ router: {}, useFocusEffect: fn => focuses.push(fn), useLocalSearchParams: () => route }))
-    mock.module('expo-clipboard', () => ({}))
+    mock.module('expo-clipboard', () => ({ async setStringAsync(text) { copied.push(text); return true } }))
     mock.module('expo-crypto', () => ({ getRandomValues: array => array }))
     mock.module('expo-network', () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: handler => { network = handler; return () => { network = null } } }))
@@ -51,7 +60,8 @@ function runChat(scenario: string, platform = 'ios') {
           const event = chat.parseServerEvent(frame)
           if (event) this.options.onState(this.state = chat.chatReducer(this.state, event))
         }
-        start() { connections++; this.options.onConnection('ready') }
+        start() { connections++; this.options.onConnection(initialConnection) }
+        pause() { this.pauses = (this.pauses ?? 0) + 1 }
         resume(time) { resumes.push(time) }
         send(message) { return native.send(message) }
         dispose() {}
@@ -61,7 +71,7 @@ function runChat(scenario: string, platform = 'ios') {
     mock.module(${JSON.stringify(import.meta.resolve('../../core/useComputerUse'))}, () => ({ useComputerUse: () => ({ enabled: true }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/sessionActivity'))}, () => ({ teamMembersAllStopped: () => false, useSessionActivity: () => ({ runningCount: 0 }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => ({
-      ...Object.fromEntries(['ActionMenu', 'Button', 'Callout', 'Card', 'CodeBlock', 'DiffView', 'FloatingButton', 'InlineError', 'Mono', 'NavBar', 'ScreenView', 'Spinner', 'Toast', 'Sheet', 'TextButton', 'Icon'].map(name => [name, name])),
+      ...Object.fromEntries(['ActionMenu', 'Button', 'Callout', 'Card', 'CodeBlock', 'DiffView', 'FloatingButton', 'InlineError', 'Input', 'Mono', 'NavBar', 'ScreenView', 'Spinner', 'Toast', 'Sheet', 'TextButton', 'Icon'].map(name => [name, name])),
       goBack() {}, useColors: () => ({}),
     }))
     mock.module(${JSON.stringify(import.meta.resolve('../Text'))}, () => ({ Text: 'Text' }))
@@ -86,10 +96,14 @@ function runChat(scenario: string, platform = 'ios') {
     ]
     for (const [path, names] of views) mock.module(path, () => Object.fromEntries(names.map(name => [name, name])))
     mock.module(${JSON.stringify(import.meta.resolve('../activity/useNow'))}, () => ({ useNow: () => 1 }))
-    mock.module(${JSON.stringify(import.meta.resolve('../team/useTeamPlan'))}, () => ({ useTeamPlan: () => ({ plan: null, pending: null, error: '' }) }))
+    const team = { plan: null, pending: null, error: '' }
+    mock.module(${JSON.stringify(import.meta.resolve('../team/useTeamPlan'))}, () => ({ useTeamPlan: () => team }))
     mock.module(${JSON.stringify(import.meta.resolve('./ContextSheet'))}, () => ({ ContextMenuHeader: 'ContextMenuHeader', ContextSheet: 'ContextSheet', useContextInspection: () => ({}) }))
     const { default: Chat } = require(${JSON.stringify(import.meta.resolve('../../app/chat/[id]'))})
     const chat = require(${JSON.stringify(import.meta.resolve('../../core/chat'))})
+    const { putPendingTask, peekPendingTask } = require(${JSON.stringify(import.meta.resolve('../../core/pendingTask'))})
+    const { buildComposerMessage } = require(${JSON.stringify(import.meta.resolve('../../core/chatComposer'))})
+    const { ApiError } = require(${JSON.stringify(import.meta.resolve('../../core/client'))})
     const { computerUseReference } = require(${JSON.stringify(import.meta.resolve('../../core/computerUse'))})
     function find(node, type) {
       if (!node || typeof node !== 'object') return
@@ -99,8 +113,8 @@ function runChat(scenario: string, platform = 'ios') {
     function render() { cursor = 0; effects = []; focuses = []; const page = Chat(); return page.type(page.props) }
     function view(name) { return find(render(), name).props }
     function composer() { return view('ChatComposer') }
-    async function flushEffects() {
-      render()
+    async function flushEffects(renderPage = render) {
+      renderPage()
       mountedEffects = effects.map(({ run, deps }, index) => {
         const previous = mountedEffects[index]
         if (deps && previous && deps.every((value, i) => Object.is(value, previous.deps[i]))) return previous
@@ -108,6 +122,16 @@ function runChat(scenario: string, platform = 'ios') {
         return { deps, cleanup: run() }
       })
       await Bun.sleep(0)
+    }
+    function leaveChat() {
+      for (const release of focuses.map(focus => focus())) release?.()
+      for (const effect of mountedEffects) effect.cleanup?.()
+      mountedEffects = []
+      slots = []
+    }
+    async function enterChat() {
+      await flushEffects()
+      await flushEffects()
     }
     ${scenario}
     for (const effect of mountedEffects) effect.cleanup?.()
@@ -121,6 +145,274 @@ function runChat(scenario: string, platform = 'ios') {
     throw new Error(String((error as { stderr?: Buffer }).stderr || error))
   }
 }
+
+const firstTask = `
+  client = { host, async get() { return { id: route.id } } }
+  const attachment = { type: 'file', id: 'old', name: 'old.txt', data: 'YQ==', bytes: 1 }
+  const reference = { kind: 'session', hostId: host.id, id: 'other', name: 'other', displayName: 'Other', description: '', modelText: '' }
+  const task = {
+    content: buildComposerMessage('old-draft', [attachment], true).content,
+    displayText: 'old-draft', attachments: [attachment], references: [reference],
+  }
+  const desired = { providerId: 'p', modelId: 'chosen' }
+  const key = host.id + ':' + route.id
+`
+
+test('a failed first send restores only the corrected draft and sends it once on explicit confirmation', () => {
+  runChat(firstTask + `
+    putPendingTask(host.id, route.id, task)
+    await enterChat()
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0].content, task.content)
+    const replacement = { ...attachment, id: 'new', name: 'new.txt', data: 'Yg==' }
+    const box = composer()
+    box.onDraft('corrected-draft')
+    box.onAttachments([replacement])
+    box.onReferences([{ ...reference, id: 'new-source' }])
+    box.onTeam(false)
+    await flushEffects()
+    leaveChat()
+    accepted = true
+    await enterChat()
+    assert.equal(sends.length, 1, 'reopening must not retry the old task')
+    const restored = composer()
+    assert.equal(restored.draft, 'corrected-draft')
+    assert.deepEqual(restored.attachments, [replacement])
+    assert.equal(restored.references[0].id, 'new-source')
+    assert.equal(restored.team, false)
+    assert.equal(restored.onSend(), true)
+    assert.equal(restored.onSend(), false)
+    assert.deepEqual(sends[1], buildComposerMessage('corrected-draft', [replacement], false, [{ sessionId: 'new-source' }]))
+    leaveChat()
+    await enterChat()
+    assert.equal(sends.length, 2)
+    assert.equal(composer().draft, '')
+    assert.deepEqual(composer().attachments, [])
+    assert.deepEqual(composer().references, [])
+    assert.equal(composer().team, false)
+    assert.equal(drafts.has(key), false)
+  `)
+})
+
+test('clearing every part of a failed first draft immediately before leaving stays cleared across devices', () => {
+  runChat(firstTask + `
+    putPendingTask(host.id, route.id, task)
+    putPendingTask('second', route.id, { content: 'another computer', attachments: [] })
+    await enterChat()
+    const box = composer()
+    box.onDraft('')
+    box.onReferences([])
+    box.onAttachments([])
+    box.onTeam(false)
+    leaveChat()
+    host.id = route.host = 'second'
+    accepted = true
+    await enterChat()
+    assert.deepEqual(sends[1], { type: 'user_message', content: 'another computer' })
+    leaveChat()
+    host.id = route.host = 'fixture'
+    await enterChat()
+    assert.equal(sends.length, 2)
+    assert.equal(composer().draft, '')
+    assert.deepEqual(composer().attachments, [])
+    assert.deepEqual(composer().references, [])
+    assert.equal(composer().team, false)
+    assert.equal(drafts.has(key), false)
+  `)
+})
+
+test.each(['draft', 'attachments', 'references', 'team'])('editing first task %s cancels automatic delivery before a late summary', field => {
+  runChat(firstTask + `
+    const summary = Promise.withResolvers()
+    client.get = () => summary.promise
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    const box = composer()
+    const field = ${JSON.stringify(field)}
+    if (field === 'draft') box.onDraft('new')
+    if (field === 'attachments') box.onAttachments([])
+    if (field === 'references') box.onReferences([])
+    if (field === 'team') box.onTeam(false)
+    summary.resolve({ id: route.id })
+    await enterChat()
+    assert.deepEqual(sends, [])
+    leaveChat()
+    await enterChat()
+    assert.deepEqual(sends, [])
+    assert.equal(composer().draft, field === 'draft' ? 'new' : 'old-draft')
+    assert.deepEqual(composer().attachments, field === 'attachments' ? [] : [attachment])
+    assert.deepEqual(composer().references, field === 'references' ? [] : [reference])
+    assert.equal(composer().team, field !== 'team')
+  `)
+})
+
+test.each(['offline', 'summary', 'timeout', 'blur', 'client', 'network', 'background'])('first task remains editable after %s and late configuration or reconnect', failure => {
+  runChat(firstTask + `
+    const failure = ${JSON.stringify(failure)}
+    if (failure === 'summary') client.get = async () => { throw Error('offline summary') }
+    putPendingTask(host.id, route.id, { ...task, runtime: desired })
+    accepted = true
+    await flushEffects()
+    const old = channel
+    if (failure === 'offline') old.options.onConnection('reconnecting')
+    if (failure === 'summary') client.get = async () => ({ id: route.id })
+    await flushEffects()
+    const attempts = ['offline', 'summary'].includes(failure) ? [] : [{ type: 'set_runtime_config', ...desired }]
+    assert.deepEqual(sends, attempts)
+    if (failure === 'timeout') old.options.onError(Object.assign(Error('timeout'), { code: 'CONFIG_TIMEOUT' }))
+    if (failure === 'blur') focuses.map(focus => focus()).forEach(release => release?.())
+    if (failure === 'network') network()
+    if (failure === 'background') listeners.get('change')('background')
+    if (failure === 'client') {
+      client = { ...client }
+      await flushEffects()
+    }
+    old.options.onState({ ...old.state, configPending: false, runtime: desired })
+    old.options.onConnection('ready')
+    await enterChat()
+    assert.deepEqual(sends, attempts)
+    listeners.get('change')('background')
+    network()
+    listeners.get('change')('active')
+    network()
+    await enterChat()
+    assert.deepEqual(sends, attempts)
+    leaveChat()
+    await enterChat()
+    assert.deepEqual(sends, attempts)
+    assert.equal(composer().draft, task.displayText)
+    assert.deepEqual(composer().attachments, task.attachments)
+    assert.deepEqual(composer().references, task.references)
+    assert.equal(composer().team, true)
+  `)
+})
+
+test.each(['ready', 'edited', 'network', 'second failure', 'summary failure', 'left'])('first read-only history failure followed by %s', outcome => {
+  runChat(firstTask + `
+    const outcome = ${JSON.stringify(outcome)}
+    let rejectSummary
+    initialConnection = 'connecting'
+    if (outcome === 'summary failure') client.get = () => new Promise((resolve, reject) => { rejectSummary = reject })
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    const historyFailure = () => {
+      channel.options.onError(new ApiError('history unavailable', 500, 'HISTORY_UNAVAILABLE'))
+      channel.failures = (channel.failures ?? 0) + 1
+      channel.options.onConnection('reconnecting')
+      channel.options.onConnection('reconnecting')
+    }
+    historyFailure()
+    await flushEffects()
+    assert.deepEqual(sends, [])
+    if (outcome === 'edited') composer().onDraft('revised')
+    if (outcome === 'network') network()
+    if (outcome === 'second failure') historyFailure()
+    if (outcome === 'summary failure') {
+      rejectSummary(new Error('summary failed'))
+      await Bun.sleep(0)
+      client.get = async () => ({ id: route.id })
+    }
+    if (outcome === 'left') {
+      leaveChat()
+      initialConnection = 'ready'
+      await enterChat()
+    }
+    channel.options.onConnection('syncing')
+    channel.options.onConnection('ready')
+    await enterChat()
+    const expected = outcome === 'ready' ? [buildComposerMessage('old-draft', [attachment], true, [{ sessionId: reference.id }])] : []
+    assert.deepEqual(sends, expected)
+    assert.equal(composer().draft, outcome === 'ready' ? '' : outcome === 'edited' ? 'revised' : 'old-draft')
+    channel.options.onConnection('reconnecting')
+    channel.options.onConnection('ready')
+    await enterChat()
+    assert.deepEqual(sends, expected)
+  `)
+})
+
+test.each(['uncertain', 'confirmed', 'late', 'edited', 'cleared'])('first delivery (%s) never replays or overwrites a later draft', outcome => {
+  runChat(firstTask + `
+    const outcome = ${JSON.stringify(outcome)}
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    function publish(state) {
+      channel.state = state
+      items = state.items
+      channel.options.onState(state)
+    }
+    channel.send = message => {
+      const sent = native.send(message)
+      publish(chat.appendPendingUserMessage(channel.state, message.content, message.attachments, message.sessionReferences))
+      return sent
+    }
+    await flushEffects()
+    assert.equal(sends.length, 1)
+    assert.equal(composer().draft, '')
+    if (outcome === 'edited' || outcome === 'cleared') composer().onDraft('next')
+    if (outcome === 'cleared') composer().onDraft('')
+    function confirm() {
+      publish(chat.chatReducer(channel.state, {
+        type: 'user_message_replay', content: task.content, sessionReferences: [{ sessionId: reference.id }],
+      }))
+      assert.equal(items[0].delivery, 'confirmed')
+    }
+    if (outcome === 'confirmed') confirm()
+    publish(chat.chatReducer(channel.state, { type: 'status', state: 'idle' }))
+    await flushEffects()
+    if (outcome === 'late') {
+      assert.equal(composer().draft, task.displayText)
+      confirm()
+      await flushEffects()
+    }
+    const expected = outcome === 'uncertain' ? 'old-draft' : outcome === 'edited' ? 'next' : ''
+    assert.equal(composer().draft, expected)
+    leaveChat()
+    await enterChat()
+    assert.equal(composer().draft, expected)
+    assert.deepEqual(composer().attachments, outcome === 'uncertain' ? [attachment] : [])
+    assert.deepEqual(composer().references, outcome === 'uncertain' ? [reference] : [])
+    assert.equal(composer().team, outcome === 'uncertain')
+    assert.equal(sends.length, 1)
+  `)
+})
+
+test('a successful initial configuration delivers once and immediate departure cannot restore the submitted draft', () => {
+  runChat(firstTask + `
+    putPendingTask(host.id, route.id, { ...task, runtime: desired })
+    accepted = true
+    await enterChat()
+    assert.deepEqual(sends, [{ type: 'set_runtime_config', ...desired }])
+    channel.options.onState({ ...channel.state, configPending: false, runtime: desired })
+    await flushEffects()
+    assert.deepEqual(sends[1], buildComposerMessage('old-draft', [attachment], true, [{ sessionId: reference.id }]))
+    assert.equal(peekPendingTask(host.id, route.id), undefined)
+    leaveChat()
+    await enterChat()
+    assert.equal(sends.length, 2)
+    assert.equal(composer().draft, '')
+    assert.deepEqual(composer().references, [])
+    assert.deepEqual(composer().attachments, [])
+    assert.equal(composer().team, false)
+  `)
+})
+
+test('initial effect cleanup and setup on the same chat still deliver the new task exactly once', () => {
+  runChat(firstTask + `
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    const cleanups = focuses.map(focus => focus())
+    mountedEffects.forEach(effect => effect.cleanup?.())
+    cleanups.forEach(release => release?.())
+    mountedEffects = []
+    await enterChat()
+    assert.deepEqual(sends, [buildComposerMessage('old-draft', [attachment], true, [{ sessionId: reference.id }])])
+    assert.equal(composer().draft, '')
+  `)
+})
 
 test('the real chat page preserves failed selections, consumes sent or queued selections and restores withdrawn ones', () => {
   runChat(`
@@ -180,6 +472,8 @@ test('chat resumes once on real unlock, ignores background network and transient
     change('inactive')
     change('active')
     change('background')
+    change('background')
+    assert.equal(channel.pauses, 1)
     network()
     change('inactive')
     network()
@@ -294,6 +588,93 @@ test('session references stay separate from prompts through enqueue and withdraw
   `)
 })
 
+test('chat Git opens the selected log and copies a repair note without touching a pending composer or sending', () => {
+  runChat(runtimeScenario + `
+    const { GitSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})
+    const head = { state: 'ok', branch: 'feature/chat', headSha: 'a'.repeat(40), revision: 'b'.repeat(64), repository: 'org/repo' }
+    const url = 'https://ci.example.org/chat'
+    client.get = async path => path.includes('?pr=') ? { ...head, pr: {
+      state: 'ok', number: 42, review: 'approved', merge: 'blocked',
+      checks: { passed: 0, failed: 1, pending: 0, unknown: 0 },
+      checkDetails: [{ name: 'chat tests', status: 'failed', url }],
+    } } : head
+    composer().onDraft('keep my draft')
+    find(view('ActionMenu').header, 'Pressable').props.onPress()
+    await flushEffects()
+    const details = () => GitSheet(view(GitSheet))
+    await flushEffects(details)
+    const link = find(details(), 'Pressable')
+    assert.equal(link?.props.accessibilityRole, 'link')
+    await link.props.onPress()
+    assert.deepEqual(opened, [url])
+    const copy = find(details(), 'Button')
+    assert.equal(copy.props.title, '复制修复说明')
+    await copy.props.onPress()
+    assert.equal(copied.length, 1)
+    for (const field of ['chat tests', head.branch, head.headSha]) assert.ok(copied[0].includes(field))
+    assert.equal(composer().draft, 'keep my draft')
+    assert.deepEqual(sends, [])
+  `)
+})
+
+test('chat on this phone never queries or offers a computer Git checkout', () => {
+  runChat(`
+    host.id = route.host = '@phone'
+    const requests = []
+    client = { host, async get(path) { requests.push(path); return { id: route.id } } }
+    await flushEffects()
+    await flushEffects()
+    assert.ok(composer().catalogEpoch > 0)
+    assert.equal(requests.some(path => path.endsWith('/workspace/git')), false)
+    assert.doesNotMatch(JSON.stringify(view('ActionMenu').header), /查看 Git/)
+  `, 'android')
+})
+
+test('chat reconnects open workbench panels on stream resume and drops the previous host capabilities', () => {
+  runChat(runtimeScenario + `
+    const { GitSheet, WorkflowSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})
+    const requests = []
+    client.get = async (path, options) => {
+      if (!path.endsWith('/workspace/git')) return { id: route.id }
+      return new Promise(resolve => requests.push({ signal: options.signal, resolve }))
+    }
+    const browser = () => view('ActionMenu').items.find(item => item.key === 'browser')
+    assert.equal(browser(), undefined)
+    assert.equal(composer().onBrowser, undefined)
+    channel.receive({ type: 'browser_activity', sessionId: route.id, activities: [] })
+    assert.ok(browser())
+    const epoch = composer().catalogEpoch
+    find(view('ActionMenu').header, 'Pressable').props.onPress()
+    await flushEffects()
+    assert.equal(view(GitSheet).client, client)
+    const late = requests.at(-1)
+    channel.options.onConnection('offline')
+    await flushEffects()
+    assert.ok(late.signal.aborted)
+    assert.equal(view(GitSheet).client, null)
+    assert.equal(browser(), undefined)
+    channel.options.onConnection('ready')
+    await flushEffects()
+    assert.ok(composer().catalogEpoch > epoch)
+    assert.notEqual(requests.at(-1), late)
+    assert.equal(view(GitSheet).client, client)
+    view(GitSheet).onClose()
+    view('ActionMenu').items.find(item => item.key === 'workflows').onPress()
+    const before = view(WorkflowSheet).syncEpoch
+    channel.options.onConnection('offline')
+    assert.equal(view(WorkflowSheet).client, null)
+    channel.options.onConnection('ready')
+    assert.ok(view(WorkflowSheet).syncEpoch > before)
+    client = { ...client }
+    assert.equal(view(WorkflowSheet).client, null)
+    assert.equal(composer().onBrowser, undefined)
+    late.resolve({ state: 'not_git_repo' })
+    await flushEffects()
+    assert.equal(browser(), undefined)
+    assert.equal(sends.length, 0)
+  `)
+})
+
 test('chat connects native snapshot, command removal, title, actual context and both detail sheets', () => {
   runChat(runtimeScenario + `
     const { WorkflowSheet, GitSheet } = require(${JSON.stringify(import.meta.resolve('./ChatDetails'))})
@@ -335,6 +716,73 @@ test('chat connects native snapshot, command removal, title, actual context and 
     row('m').browserActions[0].props.onPress()
     assert.deepEqual(JSON.parse(view(BrowserSheet).initialKey), ['local', route.id, 'b', 'turn', 'm', 't', 'builtin'])
     assert.equal(sends.length, 0)
+  `, 'android')
+})
+
+test('chat invalidates member replies and stop confirmations on stream resume, even before the next render', () => {
+  runChat(`
+    const { ApiClient } = require(${JSON.stringify(import.meta.resolve('../../core/client'))})
+    const { captureSessionSender, memberQuestion, registerSessionSender, sessionDecisions } = require(${JSON.stringify(import.meta.resolve('../../core/sessionSender'))})
+    host.url = 'http://127.0.0.1:3457'
+    const connect = () => new ApiClient(host, 'fixture', { fetch: async () => Response.json({ id: route.id }) })
+    client = connect()
+    accepted = true
+    team.plan = { state: 'running', incarnationId: 'live' }
+    team.control = { members: [{ sessionId: 'worker', state: 'waiting_approval', requestIds: ['ask'] }] }
+    await enterChat()
+    channel.receive({ type: 'permission_request', requestId: 'ask', toolName: 'AskUserQuestion', input: {} })
+    await flushEffects()
+    const ask = () => memberQuestion(sessionDecisions(host.id, route.id), 'live', 'worker')
+    const child = connect()
+    const capture = () => captureSessionSender(child, route.id)
+    const stop = { type: 'stop_background_task', taskId: 'task' }
+    const activity = { type: 'ask_user_question_activity', requestId: 'ask' }
+    const previous = ask()
+    const confirm = capture()
+    assert.ok(previous.ready)
+    channel.options.onConnection('resuming')
+    channel.options.onConnection('ready')
+    assert.equal(previous.send(activity), false)
+    assert.equal(confirm(stop), false)
+    await flushEffects()
+    assert.ok(sessionDecisions(host.id, route.id).owns(child))
+    assert.equal(confirm(stop), false)
+    assert.equal(previous.send(activity), false)
+    assert.deepEqual(sends, [])
+    assert.ok(ask().send(activity))
+    assert.ok(capture()(stop))
+    const revoked = capture()
+    const successor = registerSessionSender(host.id, route.id, () => true, undefined, child)
+    const latest = capture()
+    channel.options.onConnection('resuming')
+    channel.options.onConnection('ready')
+    await flushEffects()
+    assert.ok(latest(stop), 'a reconnecting older chat must not take over a newer registration')
+    successor()
+    client = null
+    await flushEffects()
+    assert.equal(revoked(stop), false)
+    assert.equal(ask(), undefined)
+    assert.deepEqual(sends, [activity, stop])
+  `, 'android')
+})
+
+test('a restored pending tool decision waits for the owner before the Android card can answer', () => {
+  runChat(runtimeScenario + `
+    const requestId = 'restored'
+    const card = () => find(render(), 'Approval')?.props
+    const response = { type: 'permission_response', requestId, allowed: true }
+    channel.receive({ type: 'permission_request', requestId, toolName: 'Read', input: {}, submitting: true })
+    assert.equal(card().ready, false)
+    assert.equal(card().send(response), false)
+    assert.deepEqual(sends, [])
+    channel.receive({ type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'retry', requestId,
+      permissionType: 'tool', approvalOutcome: 'rejected' })
+    assert.equal(card().ready, true)
+    assert.equal(card().send(response), true)
+    channel.receive({ type: 'permission_resolved', requestId, permissionType: 'tool' })
+    assert.equal(card(), undefined)
+    assert.deepEqual(sends, [response])
   `, 'android')
 })
 

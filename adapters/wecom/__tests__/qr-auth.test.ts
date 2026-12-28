@@ -7,14 +7,15 @@ import {
   startWecomQrLogin,
 } from '../qr-auth.js'
 
-type Call = { url: URL }
+type Call = { url: URL; signal?: AbortSignal | null }
 
-function fakeFetch(bodies: Array<Record<string, unknown>>, calls: Call[] = []) {
+function fakeFetch(bodies: Array<Record<string, unknown> | Promise<Response>>, calls: Call[] = []) {
   let index = 0
-  const impl = (async (input: string | URL | Request) => {
-    calls.push({ url: new URL(String(input)) })
+  const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: new URL(String(input)), signal: init?.signal })
     const body = bodies[Math.min(index, bodies.length - 1)]
     index += 1
+    if (body instanceof Promise) return body
     return new Response(JSON.stringify(body), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -39,7 +40,9 @@ describe('startWecomQrLogin', () => {
 
     expect(calls[0]!.url.pathname).toBe('/ai/qc/generate')
     expect(calls[0]!.url.searchParams.get('source')).toBe(LEGACY_IM_OAUTH_SOURCES.default)
-    expect(['1', '2', '3']).toContain(calls[0]!.url.searchParams.get('plat'))
+    const platform = calls[0].url.searchParams.get('plat')
+    if (platform === null) throw new Error('Missing WeCom plat parameter')
+    expect(['1', '2', '3']).toContain(platform)
     expect(started.verificationUrl).toBe(GENERATED.data.auth_url)
     expect(started.expiresAt).toBeGreaterThan(Date.now())
   })
@@ -51,6 +54,15 @@ describe('startWecomQrLogin', () => {
     await startWecomQrLogin({ fetchImpl: impl, sessionKey: 'k1' })
 
     expect(calls).toHaveLength(1)
+  })
+
+  it('shares a pending request for the same key unless a rescan is forced', async () => {
+    const { impl, calls } = fakeFetch([GENERATED])
+    const start = () => startWecomQrLogin({ sessionKey: 'same', fetchImpl: impl })
+    const [first, second] = await Promise.all([start(), start()])
+    expect(second).toEqual(first)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.signal?.aborted).toBe(false)
   })
 
   it('forces a new code when the caller asks to rebind', async () => {
@@ -98,6 +110,53 @@ describe('pollWecomQrLogin', () => {
       botId: 'bot-1',
       secret: 'secret-1',
     })
+  })
+
+  it('retires a pending start on cancel and leaves the replacement available', async () => {
+    const sessionKey = 'rescan'
+    const pending = Promise.withResolvers<Response>()
+    const first = startWecomQrLogin({ sessionKey, fetchImpl: fakeFetch([pending.promise]).impl })
+    cancelWecomQrLogin(sessionKey)
+    const { impl, calls } = fakeFetch([
+      { data: { ...GENERATED.data, scode: 'replacement' } },
+      { data: { status: 'scanned' } },
+    ])
+    const next = startWecomQrLogin({ sessionKey, fetchImpl: impl })
+    const cancelled = first.catch(error => error)
+    let released = false
+    pending.resolve(new Response(new ReadableStream({ cancel() { released = true } })))
+    expect(await cancelled).toMatchObject({ name: 'AbortError' })
+    await next
+    expect(await pollWecomQrLogin({ sessionKey, fetchImpl: impl })).toMatchObject({ status: 'waiting' })
+    expect(released).toBe(true)
+    expect(calls[1]!.url.searchParams.get('scode')).toBe('replacement')
+  })
+
+  it('ignores a stale terminal response during the next poll on a forced rescan', async () => {
+    const { sessionKey } = await started([])
+    const late = Promise.withResolvers<Response>()
+    const previous = pollWecomQrLogin({ sessionKey, fetchImpl: fakeFetch([late.promise]).impl })
+    const { impl } = fakeFetch([GENERATED])
+    await startWecomQrLogin({ sessionKey, force: true, fetchImpl: impl })
+
+    const pending = Promise.withResolvers<Response>()
+    const current = pollWecomQrLogin({ sessionKey, fetchImpl: fakeFetch([pending.promise]).impl })
+    late.resolve(Response.json({ data: { status: 'expired' } }))
+    expect(await previous).toMatchObject({ connected: false, status: 'not_started' })
+    pending.resolve(Response.json({ data: { status: 'success', bot_info: { botid: 'new', secret: 'fixture' } } }))
+    expect(await current).toMatchObject({ connected: true, botId: 'new' })
+  })
+
+  it('issues a single poll for simultaneous callers and releases it without aborting success', async () => {
+    const { sessionKey } = await started([])
+    const { impl, calls } = fakeFetch([{ data: { status: 'success', bot_info: { botid: 'new', secret: 'fixture' } } }])
+    const poll = () => pollWecomQrLogin({ sessionKey, fetchImpl: impl })
+    const results = await Promise.all([poll(), poll()])
+    expect(results).toMatchObject([{ connected: true, botId: 'new' }, { connected: false, status: 'waiting' }])
+    cancelWecomQrLogin(sessionKey)
+    expect(await poll()).toMatchObject({ connected: false, status: 'not_started' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.signal?.aborted).toBe(false)
   })
 
   it('treats a success with missing credentials as a failure', async () => {

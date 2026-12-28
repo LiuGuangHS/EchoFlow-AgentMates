@@ -68,6 +68,16 @@ describe('useDismissable', () => {
     expect(onDismiss).toHaveBeenCalledWith('outside')
   })
 
+  it('leaves Escape to the input method during capture', () => {
+    const onDismiss = vi.fn()
+    render(<Harness onDismiss={onDismiss} stopEscapePropagation />)
+    expect(fireEvent.keyDown(document, { key: 'Escape', isComposing: true })).toBe(true)
+    expect(fireEvent.keyDown(document, { key: 'Escape', keyCode: 229 })).toBe(true)
+    expect(onDismiss).not.toHaveBeenCalled()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onDismiss).toHaveBeenCalledExactlyOnceWith('escape')
+  })
+
   it('dismisses on Escape', () => {
     const onDismiss = vi.fn()
     render(<Harness onDismiss={onDismiss} />)

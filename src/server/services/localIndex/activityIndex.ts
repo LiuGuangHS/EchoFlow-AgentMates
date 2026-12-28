@@ -19,7 +19,7 @@ import type {
 import type { SourceFingerprint } from './sourceFingerprint.js'
 import type { ActivityUsageClaim, TranscriptActivityProjection } from './types.js'
 
-export const ACTIVITY_CLAIMS_PARSER_VERSION = 15
+export const ACTIVITY_CLAIMS_PARSER_VERSION = 16
 
 export type ActivitySourceRecord = {
   path: string

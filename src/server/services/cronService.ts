@@ -6,6 +6,8 @@
  */
 
 import * as fs from 'fs/promises'
+import { replaceLockedFile } from '../../utils/lockfile.js'
+import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
 import * as path from 'path'
 import { getEchoFlowConfigDir } from './echoFlowConfigRoot.js'
 import * as crypto from 'crypto'
@@ -60,30 +62,6 @@ export type CreateCronTaskInput = Omit<CronTask, 'id' | 'createdAt' | 'cron'> & 
 
 const TASKS_FILE_WRITE_ATTEMPTS = 2
 
-/**
- * 每个任务文件一条互斥队列（模块级，跨实例共享）。
- * 调度器会在同一分钟并发启动多个任务（各自调用 updateLastFired），
- * API 的增删改也可能与调度器写入交错；无互斥时后完成的写回会覆盖
- * 先完成的修改（执行时间丢失、创建不落盘、已删除任务复活）。
- * 注意 API 层（scheduled-tasks.ts）与调度器（cronScheduler.ts）持有
- * 不同的 CronService 实例，因此队列必须按文件路径共享而非挂在实例上。
- */
-const mutationQueues = new Map<string, Promise<unknown>>()
-
-/** 在指定文件的互斥队列中执行变更操作，保留其原始结果/错误。 */
-function runExclusive<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
-  const previous = mutationQueues.get(filePath) ?? Promise.resolve()
-  const result = previous.then(operation)
-  mutationQueues.set(
-    filePath,
-    result.then(
-      () => undefined,
-      () => undefined,
-    ),
-  )
-  return result
-}
-
 export class CronService {
   /** 任务文件路径 */
   private getTasksFilePath(): string {
@@ -111,8 +89,8 @@ export class CronService {
     }
 
     this.validateTask(task)
-    return runExclusive(this.getTasksFilePath(), async () => {
-      const data = await this.readTasksFile()
+    return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const data = await this.readTasksFile(file)
       const creationKey = options?.requestId ? `${options.sourceSessionId ?? task.sourceSessionId ?? ''}:${options.requestId}` : undefined
       const input = JSON.stringify(task)
       const previous = creationKey ? data.creations?.[creationKey] : undefined
@@ -135,67 +113,104 @@ export class CronService {
       }
       data.tasks.push(newTask)
       if (creationKey) (data.creations ??= {})[creationKey] = { input, taskId: newTask.id }
-      await this.writeTasksFile(data)
+      await this.writeTasksFile(file, data)
       return this.snapshot(newTask)
     })
   }
 
   /** 更新已有任务 */
-  async updateTask(id: string, updates: Partial<CronTask>, options?: { expectedRevision?: number }): Promise<CronTask> {
-    return runExclusive(this.getTasksFilePath(), async () => {
-      const data = await this.readTasksFile()
+  async updateTask(id: string, updates: Partial<CronTask>, options?: { expectedRevision?: number; expectedSchedule?: CronTask }): Promise<CronTask> {
+    return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const data = await this.readTasksFile(file)
       const index = data.tasks.findIndex((t) => t.id === id)
       if (index === -1) {
         throw ApiError.notFound(`Task not found: ${id}`)
       }
 
       if (options?.expectedRevision !== undefined && options.expectedRevision !== (data.tasks[index].revision ?? 1)) throw ApiError.conflict('Task was changed; reload before updating')
-      this.validateTask({ ...data.tasks[index], ...updates })
+      // A rename may race completion. Only retire the schedule that actually ran.
+      const expected = options?.expectedSchedule
+      const current = data.tasks[index]
+      if (expected && (current.enabled === false || current.createdAt !== expected.createdAt ||
+        current.scheduleAnchorAt !== expected.scheduleAnchorAt || current.cron !== expected.cron ||
+        !!current.recurring !== !!expected.recurring || JSON.stringify(current.schedule) !== JSON.stringify(expected.schedule))) {
+        throw ApiError.conflict('Task schedule changed before completion')
+      }
+      this.validateTask({ ...current, ...updates })
       const onceSchedule = updates.schedule ?? data.tasks[index].schedule
       if ((updates.schedule || updates.enabled === true) && onceSchedule?.kind === 'once' && Date.parse(onceSchedule.runAt) <= Date.now()) throw ApiError.badRequest('One-time task must be scheduled in the future')
       // 不允许修改 id 和 createdAt
       const { id: _id, createdAt: _ca, revision: _revision, nextRunAt: _next, scheduleState: _state, ...safeUpdates } = updates
+      // A legacy cron edit has no schedule object to advance its one-shot anchor.
+      const rearmLegacy = !current.execution && !current.schedule && !(safeUpdates.recurring ?? current.recurring)
+        && (current.recurring || (safeUpdates.cron !== undefined && safeUpdates.cron !== current.cron))
+      const rearm = safeUpdates.schedule || rearmLegacy || (safeUpdates.enabled === true && current.enabled === false)
       data.tasks[index] = {
         ...data.tasks[index],
         ...safeUpdates,
         ...((safeUpdates.execution ?? data.tasks[index].execution) ? {} : { permissionMode: 'bypassPermissions' }),
         ...(safeUpdates.schedule ? { cron: safeUpdates.schedule.kind === 'cron' ? safeUpdates.schedule.expression : '', recurring: safeUpdates.schedule.kind === 'cron' } : {}),
-        ...(safeUpdates.schedule || (safeUpdates.enabled === true && data.tasks[index].enabled === false) ? { completedAt: undefined, scheduleAnchorAt: Math.max(Date.now(), data.tasks[index].lastFiredAt ? Date.parse(data.tasks[index].lastFiredAt) + 1 : 0) } : {}),
+        ...(rearm ? { completedAt: undefined, scheduleAnchorAt: Math.max(Date.now(), current.lastFiredAt ? Date.parse(current.lastFiredAt) + 1 : 0) } : {}),
         revision: (data.tasks[index].revision ?? 1) + 1,
       }
-      await this.writeTasksFile(data)
+      await this.writeTasksFile(file, data)
       return this.snapshot(data.tasks[index])
     })
   }
 
   /** 删除任务 */
   async deleteTask(id: string, options?: { expectedRevision?: number }): Promise<void> {
-    return runExclusive(this.getTasksFilePath(), async () => {
-      const data = await this.readTasksFile()
+    return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const data = await this.readTasksFile(file)
       const index = data.tasks.findIndex((t) => t.id === id)
       if (index === -1) {
         throw ApiError.notFound(`Task not found: ${id}`)
       }
       if (options?.expectedRevision !== undefined && options.expectedRevision !== (data.tasks[index].revision ?? 1)) throw ApiError.conflict('Task was changed; reload before deleting')
       data.tasks.splice(index, 1)
-      await this.writeTasksFile(data)
+      await this.writeTasksFile(file, data)
     })
   }
 
   /** 更新任务的最后执行时间 */
   async updateLastFired(taskId: string, timestamp: string, options?: { expectedRevision?: number }): Promise<void> {
-    return runExclusive(this.getTasksFilePath(), async () => {
-      const data = await this.readTasksFile()
-      const index = data.tasks.findIndex((t) => t.id === taskId)
-      if (index === -1) {
-        return // Task may have been deleted; silently ignore
-      }
-      const task = data.tasks[index]
-      if (options?.expectedRevision !== undefined && options.expectedRevision !== (task.revision ?? 1)) return
+    await this.recordLastFired(taskId, timestamp, options?.expectedRevision)
+  }
+
+  // Unlike recovery, launches need a positive decision from the task-file mutation queue.
+  admitManualRun(task: CronTask, timestamp: string): Promise<boolean> {
+    return this.recordLastFired(task.id, timestamp, task.revision ?? 1)
+  }
+
+  admitScheduledRun(task: CronTask, timestamp: string): Promise<boolean> {
+    return this.recordLastFired(task.id, timestamp, task.revision ?? 1, task)
+  }
+
+  private recordLastFired(taskId: string, timestamp: string, expectedRevision?: number, scheduled?: CronTask): Promise<boolean> {
+    return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const data = await this.readTasksFile(file)
+      const task = data.tasks.find(t => t.id === taskId)
+      if (!task || (expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1))) return false
+      // Another scheduler can advance the same revision during asynchronous preparation.
+      if (scheduled && (task.enabled === false || task.lastFiredAt !== scheduled.lastFiredAt)) return false
       // Recovery may race a later occurrence; an older receipt must not rewind it.
-      if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(timestamp)) return
+      if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(timestamp)) return true
       task.lastFiredAt = timestamp
-      await this.writeTasksFile(data)
+      await this.writeTasksFile(file, data)
+      return true
+    })
+  }
+
+  // Only the execution owner can undo its own pre-spawn admission. This is
+  // bookkeeping, so it must not invalidate the user's confirmed task revision.
+  async releaseUnstartedRun(task: CronTask, startedAt: string): Promise<void> {
+    await withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const data = await this.readTasksFile(file)
+      const current = data.tasks.find(item => item.id === task.id)
+      if (!current || current.createdAt !== task.createdAt || current.lastFiredAt !== startedAt ||
+          (current.revision ?? 1) !== (task.revision ?? 1)) return
+      current.lastFiredAt = task.lastFiredAt
+      await this.writeTasksFile(file, data)
     })
   }
 
@@ -233,9 +248,9 @@ export class CronService {
    * 时返回空列表；带 UTF-8 BOM 的文件（PowerShell 5.x 默认写入）照常解析。
    * 有实际内容却无法解析时仍然抛错：此时文件可能还能人工恢复，绝不能让后续写入悄悄覆盖它。
    */
-  private async readTasksFile(): Promise<TasksFile> {
+  private async readTasksFile(file = this.getTasksFilePath()): Promise<TasksFile> {
     try {
-      const raw = await fs.readFile(this.getTasksFilePath(), 'utf-8')
+      const raw = await fs.readFile(file, 'utf-8')
       if (isBlankFileContent(raw)) {
         return { tasks: [] }
       }
@@ -257,23 +272,16 @@ export class CronService {
   }
 
   /** 原子写入任务 JSON 文件 */
-  private async writeTasksFile(data: TasksFile): Promise<void> {
-    const filePath = this.getTasksFilePath()
-    const dir = path.dirname(filePath)
+  private async writeTasksFile(file: string, data: TasksFile): Promise<void> {
     const contents = JSON.stringify({ ...data, schemaVersion: 1 }, null, 2) + '\n'
     let lastError: Error | undefined
 
     for (let attempt = 0; attempt < TASKS_FILE_WRITE_ATTEMPTS; attempt++) {
-      const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}`
-
       try {
-        await fs.mkdir(dir, { recursive: true })
-        await fs.writeFile(tmpFile, contents, 'utf-8')
-        await fs.rename(tmpFile, filePath)
+        await replaceLockedFile(file, contents)
         return
       } catch (err) {
         lastError = err as Error
-        await fs.unlink(tmpFile).catch(() => {})
 
         // EPERM: Windows 上与其他进程同时 rename 到同一目标可能瞬时失败，
         // 与 ENOENT 一样属于可重试的瞬时错误。

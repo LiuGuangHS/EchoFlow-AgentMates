@@ -1,11 +1,12 @@
 import { ApiError } from '../middleware/errorHandler.js'
 import * as fs from 'node:fs/promises'
-import { constants as fsConstants, watch, type FSWatcher } from 'node:fs'
+import { constants as fsConstants, watch, type FSWatcher, type Stats } from 'node:fs'
 import { execFile as execFileCallback } from 'node:child_process'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from 'diff'
 import type { MessageEntry } from './sessionService.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { readBackupFileSafely, resolveBackupPath, type FileHistorySnapshot } from '../../utils/fileHistory.js'
 import {
   isHistoryText, MAX_FILE_BYTES, pinDirectory, readRuntimeFile, runtimeHistoryScope,
@@ -228,7 +229,7 @@ type WorkspacePathResolution = {
 type WorkspaceStatResult =
   | {
       kind: 'ok'
-      stat: Awaited<ReturnType<typeof fs.stat>>
+      stat: Stats
     }
   | {
       kind: 'missing'
@@ -241,7 +242,7 @@ type WorkspaceStatResult =
 type GitCommandResult = {
   stdout: string
   stderr: string
-  code: number
+  code: number | string
 }
 
 type DiffStatsResult =
@@ -1090,7 +1091,7 @@ export class WorkspaceService {
     try {
       messages = await this.resolveSessionMessages(sessionId)
     } catch (error) {
-      if (error instanceof ApiError && error.statusCode === 413) throw error
+      if (isMobileSidecar() || (error instanceof ApiError && error.statusCode === 413)) throw error
       return []
     }
 
@@ -1152,7 +1153,7 @@ export class WorkspaceService {
     try {
       snapshots = await this.resolveSessionFileHistorySnapshots(sessionId)
     } catch (error) {
-      if (error instanceof ApiError && error.statusCode === 413) throw error
+      if (isMobileSidecar() || (error instanceof ApiError && error.statusCode === 413)) throw error
       return changes
     }
     if (!snapshots.length) return changes
@@ -1735,7 +1736,10 @@ export class WorkspaceService {
 
     if (rootResult.code !== 0) {
       const stderr = rootResult.stderr.trim()
-      if (stderr.includes('not a git repository')) {
+      // The phone can use session history when its runtime ships without git.
+      const missingMobileGit = rootResult.code === 'ENOENT' && isMobileSidecar() &&
+        !Bun.which('git', { PATH: process.env.PATH })
+      if (missingMobileGit || stderr.includes('not a git repository')) {
         return { kind: 'not_git_repo' }
       }
       return {
@@ -2042,7 +2046,7 @@ export class WorkspaceService {
         code: 0,
       }
     } catch (error) {
-      const err = error as NodeJS.ErrnoException & {
+      const err = error as {
         stdout?: string | Buffer
         stderr?: string | Buffer
         code?: number | string
@@ -2061,7 +2065,7 @@ export class WorkspaceService {
             : Buffer.isBuffer(err.stderr)
               ? err.stderr.toString('utf8')
               : '',
-        code: typeof err.code === 'number' ? err.code : 1,
+        code: err.code ?? 1,
       }
     }
   }

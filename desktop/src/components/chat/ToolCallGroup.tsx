@@ -5,9 +5,9 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CirclePause,
   CircleStop,
   CircleX,
-  LoaderCircle,
   Settings,
 } from 'lucide-react'
 import { ToolCallBlock, formatDuration, type ToolCallChrome } from './ToolCallBlock'
@@ -24,6 +24,7 @@ import { isImageGenerationToolName } from './imageGenerationTools'
 import { useAgentRunActivity } from './useAgentRunActivity'
 import { toolVerb } from './toolCallPresentation'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
+import { Spinner } from '@/components/ui/Spinner'
 import { Badge, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
@@ -230,8 +231,9 @@ function ToolCallGroupContent({
   revealToolUseId,
   activityPresentation = 'inline',
 }: ContentProps) {
-  const awaitingToolUseIds = useAwaitingToolUseIds(sessionId)
   const toolCalls = activityStepToolCalls(steps)
+  const allAgents = toolCalls.length > 0 && toolCalls.every((toolCall) => toolCall.toolName === 'Agent')
+  const awaitingToolUseIds = useAwaitingToolUseIds(sessionId, allAgents)
   const hasImageGeneration = toolCalls.some((toolCall) => isImageGenerationToolName(toolCall.toolName))
   const hasNonImageSteps = steps.some(
     (step) => step.kind === 'thinking' || !isImageGenerationToolName(step.toolCall.toolName),
@@ -309,11 +311,10 @@ function ToolCallGroupContent({
     )
   }
 
-  const allAgents = toolCalls.length > 0 && toolCalls.every((toolCall) => toolCall.toolName === 'Agent')
-
   if (allAgents) {
     return (
       <AgentToolGroup
+        awaitingToolUseIds={awaitingToolUseIds}
         sessionId={sessionId}
         onOpenAgentRun={onOpenAgentRun}
         resolveAgentActivityTarget={resolveAgentActivityTarget}
@@ -357,13 +358,17 @@ const NO_AWAITING_TOOL_USE_IDS: ReadonlySet<string> = new Set()
  * run can mark them amber. Selected as a joined string so a group re-renders
  * only when that set actually changes, not on every streamed token.
  */
-function useAwaitingToolUseIds(sessionId?: string | null): ReadonlySet<string> {
+function useAwaitingToolUseIds(sessionId: string | null | undefined, forAgents: boolean): ReadonlySet<string> {
   const key = useChatStore((state) => {
     if (!sessionId) return ''
     const session = state.sessions[sessionId]
     if (!session) return ''
     return listPendingPermissions(session)
-      .map((permission) => permission.toolUseId ?? '')
+      .map((permission) => {
+        if (!forAgents) return permission.toolUseId
+        // A child tool ID alone does not identify its parent agent.
+        return permission.parentToolUseId ?? (permission.toolName === 'Agent' ? permission.toolUseId : undefined)
+      })
       .filter(Boolean)
       .sort()
       .join('\n')
@@ -496,6 +501,7 @@ function MemoryToolActivityGroup({
 }
 
 function AgentToolGroup({
+  awaitingToolUseIds,
   sessionId,
   onOpenAgentRun,
   resolveAgentActivityTarget,
@@ -505,27 +511,31 @@ function AgentToolGroup({
   agentTaskNotifications,
   agentTaskStatuses,
   showOpenRun = true,
-}: Props) {
+}: Props & { awaitingToolUseIds: ReadonlySet<string> }) {
   const { expanded, toggleExpanded } = useExpandableCardState()
   const t = useTranslation()
-  const statuses = toolCalls.map((toolCall) =>
-    getAgentStatus({
-      hasResult: resultMap.has(toolCall.toolUseId),
-      isError: !!resultMap.get(toolCall.toolUseId)?.isError,
-      isLaunchResult: isAgentLaunchResult(resultMap.get(toolCall.toolUseId)?.content),
-      childCount: (childToolCallsByParent.get(toolCall.toolUseId) ?? []).length,
-      taskStatus: agentTaskNotifications[toolCall.toolUseId]?.status ?? agentTaskStatuses?.[toolCall.toolUseId],
-    }),
-  )
-  const groupStatus: AgentStatus = statuses.some((status) => status === 'running' || status === 'starting')
-    ? 'running'
-    : statuses.some((status) => status === 'failed')
-      ? 'failed'
-      : statuses.every((status) => status === 'done')
-        ? 'done'
-        : statuses.some((status) => status === 'stopped')
-          ? 'stopped'
-          : 'starting'
+  const counts = { waiting: 0, failed: 0, running: 0, stopped: 0, done: 0 }
+  const agents = toolCalls.map(toolCall => {
+    const id = toolCall.toolUseId
+    const result = resultMap.get(id)
+    const isLaunchResult = isAgentLaunchResult(result?.content)
+    const agentTaskNotification = agentTaskNotifications[id]
+    const status = getAgentStatus({
+      result,
+      isLaunchResult,
+      stopped: toolCall.status === 'stopped',
+      awaiting: awaitingToolUseIds.has(id),
+      childCount: childToolCallsByParent.get(id)?.length ?? 0,
+      taskStatus: agentTaskNotification?.status ?? agentTaskStatuses?.[id],
+    })
+    counts[status === 'starting' ? 'running' : status]++
+    return { toolCall, status, isLaunchResult, agentTaskNotification }
+  })
+  const states = AGENT_STATUS_PRIORITY.filter(status => counts[status] > 0)
+  const groupStatus = states[0]!
+  const label = states.length === 1
+    ? getAgentStatusLabel(groupStatus, t)
+    : states.map(status => t(`agentStatus.${status}Count`, { count: counts[status] })).join(' · ')
 
   return (
     <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
@@ -540,7 +550,7 @@ function AgentToolGroup({
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
           {toolCalls.length === 1 ? t('toolGroup.agentOne') : t('toolGroup.agentMany', { count: toolCalls.length })}
         </span>
-        <AgentStatusBadge status={groupStatus} t={t} />
+        <AgentStatusBadge status={groupStatus} label={label} />
         <ChevronRight
           size={14}
           strokeWidth={1.75}
@@ -551,17 +561,15 @@ function AgentToolGroup({
 
       {expanded && (
         <div className="divide-y divide-[var(--color-border)] border-t border-[var(--color-border)]">
-          {toolCalls.map((toolCall) => (
+          {agents.map(agent => (
             <AgentCallCard
-              key={toolCall.id}
+              key={agent.toolCall.id}
+              {...agent}
               sessionId={sessionId}
               onOpenAgentRun={onOpenAgentRun}
               resolveAgentActivityTarget={resolveAgentActivityTarget}
-              toolCall={toolCall}
               resultMap={resultMap}
               childToolCallsByParent={childToolCallsByParent}
-              agentTaskNotification={agentTaskNotifications[toolCall.toolUseId]}
-              agentTaskStatus={agentTaskStatuses?.[toolCall.toolUseId]}
               showOpenRun={showOpenRun}
             />
           ))}
@@ -571,27 +579,17 @@ function AgentToolGroup({
   )
 }
 
-/**
- * The run's state as one pill: in progress is info blue, done green, failed
- * red. Stopped and not-yet-started stay neutral — neither needs the reader.
- */
 function AgentStatusBadge({
   status,
-  t,
+  label,
 }: {
   status: AgentStatus
-  t: (key: TranslationKey, params?: Record<string, string | number>) => string
+  label: string
 }) {
-  const icon = status === 'running' || status === 'starting'
-    ? <LoaderCircle size={11} strokeWidth={2} className="animate-spin" aria-hidden="true" />
-    : status === 'done'
-      ? <Check size={11} strokeWidth={2} aria-hidden="true" />
-      : status === 'failed'
-        ? <CircleX size={11} strokeWidth={2} aria-hidden="true" />
-        : <CircleStop size={11} strokeWidth={2} aria-hidden="true" />
+  const icon = agentStatusIcon(status, 11)
   return (
-    <Badge tone={getAgentStatusTone(status)} icon={icon} data-agent-status={status}>
-      {getAgentStatusLabel(status, t)}
+    <Badge tone={getAgentStatusTone(status)} icon={icon} data-agent-status={status} wrap className="max-w-[75%]">
+      <span className="min-w-0 [word-break:normal] [overflow-wrap:anywhere]">{label}</span>
     </Badge>
   )
 }
@@ -604,7 +602,8 @@ function AgentCallCard({
   resultMap,
   childToolCallsByParent,
   agentTaskNotification,
-  agentTaskStatus,
+  status: agentStatus,
+  isLaunchResult,
   showOpenRun = true,
 }: {
   sessionId?: string | null
@@ -614,7 +613,8 @@ function AgentCallCard({
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
   agentTaskNotification?: AgentTaskNotification
-  agentTaskStatus?: BackgroundAgentTask['status']
+  status: AgentStatus
+  isLaunchResult: boolean
   showOpenRun?: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -625,8 +625,6 @@ function AgentCallCard({
     : {}
   const result = resultMap.get(toolCall.toolUseId)
   const childToolCalls = childToolCallsByParent.get(toolCall.toolUseId) ?? []
-  const isLaunchResult = isAgentLaunchResult(result?.content)
-  const recentToolCalls = childToolCalls.slice(-2)
   // The timeline no longer carries child tool messages, so a card that has none
   // reads the run from its own endpoint the moment it is expanded. Live cards
   // still stream children in, and those stay the source of truth.
@@ -647,30 +645,22 @@ function AgentCallCard({
   const showActivityLoading =
     expanded && childToolCalls.length === 0 && activityTarget !== null &&
     lazyActivity === null && activityState.status !== 'error'
-  const status = getAgentStatus({
-    hasResult: !!result,
-    isError: !!result?.isError,
-    isLaunchResult,
-    childCount: childToolCalls.length || (lazyActivity?.toolCalls.length ?? 0),
-    taskStatus: agentTaskNotification?.status ?? agentTaskStatus,
-  })
+  const status = agentStatus === 'starting' && lazyActivity?.toolCalls.length ? 'running' : agentStatus
   const statusLabel = getAgentStatusLabel(status, t)
   const taskSummary = agentTaskNotification?.summary?.trim() || ''
   const taskResult = agentTaskNotification?.result?.trim() || ''
-  const errorText =
-    status === 'failed'
-      ? taskSummary || (result?.isError ? getAgentErrorSummary(result.content) : '')
-      : result?.isError
-        ? getAgentErrorSummary(result.content)
-        : ''
+  const errorText = status === 'failed'
+    ? taskSummary || (result?.isError ? getAgentErrorSummary(result.content) : '') || taskResult
+    : ''
   const fullOutputText =
     result && !result.isError && !isLaunchResult && !isAgentLifecycleResult(result.content)
       ? extractAgentDisplayText(result.content).trim()
       : ''
-  const terminalTaskReport = status === 'done' || status === 'stopped' ? taskResult : ''
-  const terminalTaskSummary = status === 'done' || status === 'stopped' ? taskSummary : ''
-  const previewText = terminalTaskReport || fullOutputText || terminalTaskSummary
+  const previewText = status === 'done' || status === 'stopped'
+    ? taskResult || fullOutputText || taskSummary
+    : ''
   const outputSummary = previewText ? getAgentOutputSummary(previewText) : ''
+  const recentToolCalls = status === 'running' || status === 'done' ? childToolCalls.slice(-2) : []
   const description = typeof input.description === 'string' ? input.description : ''
   const openRunTitle = description.trim() || 'Agent'
   const canOpenRun = showOpenRun && !!sessionId && !!toolCall.toolUseId
@@ -685,11 +675,10 @@ function AgentCallCard({
     typeof toolUseCount === 'number' ? t('agentStatus.toolUses', { count: toolUseCount }) : '',
     typeof elapsedMs === 'number' ? formatDuration(elapsedMs) : '',
   ].filter(Boolean).join(' · ')
-  const AvatarIcon = status === 'running' || status === 'starting' ? LoaderCircle : Bot
 
   return (
     <div data-agent-call-layout="row" data-agent-status={status}>
-      <div className="flex items-center gap-3 px-3 py-2.5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5">
         {/* The avatar carries the row's state — blue while it works, green when
             done, red on failure — so a group of five does not stack five pills
             under the header's own. Its name is the state, for screen readers. */}
@@ -698,19 +687,14 @@ function AgentCallCard({
           aria-label={statusLabel}
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] ${AGENT_AVATAR_TONE[status]}`}
         >
-          <AvatarIcon
-            size={16}
-            strokeWidth={1.75}
-            aria-hidden="true"
-            className={status === 'running' || status === 'starting' ? 'animate-spin' : undefined}
-          />
+          {agentStatusIcon(status, 16)}
         </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-baseline gap-2">
-            <span className="min-w-0 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
+        <div className="min-w-0 flex-[1_1_12rem]">
+          <div className="flex flex-wrap items-baseline gap-x-2 [overflow-wrap:anywhere]">
+            <span className="min-w-0 text-[13px] font-medium text-[var(--color-text-primary)]">
               {description || t('agentStatus.resultTitle')}
             </span>
-            <span className="shrink-0 font-mono text-[11px] text-[var(--color-text-tertiary)]">{subagentType}</span>
+            <span className="min-w-0 font-mono text-[11px] text-[var(--color-text-tertiary)]">{subagentType}</span>
           </div>
           {!expanded && outputSummary && (
             <div className="mt-0.5 truncate text-[12px] text-[var(--color-text-tertiary)]" title={outputSummary}>
@@ -729,68 +713,75 @@ function AgentCallCard({
               ))}
             </div>
           )}
-          {!expanded && !outputSummary && !recentToolCalls.length && errorText && (
+          {!expanded && status === 'failed' && (
             <div className="mt-0.5 truncate text-[12px] text-[var(--color-error)]">
-              {errorText}
+              {errorText || statusLabel}
+            </div>
+          )}
+          {!expanded && (status === 'waiting' || (status === 'stopped' && !outputSummary)) && (
+            <div className="mt-0.5 text-[12px] text-[var(--color-text-secondary)]">
+              {statusLabel}
             </div>
           )}
         </div>
-        {stats ? (
-          <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)] sm:inline">
-            {stats}
-          </span>
-        ) : null}
-        {outputSummary && (
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={(event) => {
-              event.stopPropagation()
-              setPreviewOpen(true)
-            }}
-            className="shrink-0"
-          >
-            {t('agentStatus.viewResult')}
-          </Button>
-        )}
-        {canOpenRun && (
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-label={t('toolGroup.openRunNamed', { title: openRunTitle })}
-            onClick={(event) => {
-              event.stopPropagation()
-              if (onOpenAgentRun) {
-                onOpenAgentRun({
-                  sessionId,
-                  toolUseId: toolCall.toolUseId,
-                  title: openRunTitle,
-                })
-                return
-              }
-              useTabStore.getState().openSubagentTab(sessionId, toolCall.toolUseId, openRunTitle)
-            }}
-            className="shrink-0"
-          >
-            {t('toolGroup.openRun')}
-          </Button>
-        )}
-        <IconButton
-          size="sm"
-          tone="muted"
-          onClick={() => setExpanded((value) => !value)}
-          label={t(expanded ? 'toolGroup.collapseAgent' : 'toolGroup.expandAgent')}
-          showTooltip={false}
-          aria-expanded={expanded}
-          icon={(
-            <ChevronDown
-              size={14}
-              strokeWidth={1.75}
-              aria-hidden="true"
-              className={`transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
-            />
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1">
+          {stats ? (
+            <span className="min-w-0 flex-[1_1_6rem] font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
+              {stats}
+            </span>
+          ) : null}
+          {outputSummary && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={(event) => {
+                event.stopPropagation()
+                setPreviewOpen(true)
+              }}
+              className="shrink-0"
+            >
+              {t('agentStatus.viewResult')}
+            </Button>
           )}
-        />
+          {canOpenRun && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={t('toolGroup.openRunNamed', { title: openRunTitle })}
+              onClick={(event) => {
+                event.stopPropagation()
+                if (onOpenAgentRun) {
+                  onOpenAgentRun({
+                    sessionId,
+                    toolUseId: toolCall.toolUseId,
+                    title: openRunTitle,
+                  })
+                  return
+                }
+                useTabStore.getState().openSubagentTab(sessionId, toolCall.toolUseId, openRunTitle)
+              }}
+              className="shrink-0"
+            >
+              {t('toolGroup.openRun')}
+            </Button>
+          )}
+          <IconButton
+            size="sm"
+            tone="muted"
+            onClick={() => setExpanded((value) => !value)}
+            label={t(expanded ? 'toolGroup.collapseAgent' : 'toolGroup.expandAgent')}
+            showTooltip={false}
+            aria-expanded={expanded}
+            icon={(
+              <ChevronDown
+                size={14}
+                strokeWidth={1.75}
+                aria-hidden="true"
+                className={`transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
+              />
+            )}
+          />
+        </div>
       </div>
 
       {expanded && (
@@ -876,6 +867,7 @@ function AgentCallCard({
 }
 
 const AGENT_AVATAR_TONE: Record<AgentStatus, string> = {
+  waiting: 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]',
   starting: 'bg-[var(--color-info-container)] text-[var(--color-on-info-container)]',
   running: 'bg-[var(--color-info-container)] text-[var(--color-on-info-container)]',
   done: 'bg-[var(--color-success-container)] text-[var(--color-on-success-container)]',
@@ -1049,29 +1041,40 @@ function extractLineHint(text: string): string | undefined {
   return match?.[1] ? `${match[1]} lines` : undefined
 }
 
-type AgentStatus = 'starting' | 'running' | 'done' | 'failed' | 'stopped'
+const AGENT_STATUS_PRIORITY = ['waiting', 'failed', 'running', 'stopped', 'done'] as const
+type AgentStatus = 'starting' | typeof AGENT_STATUS_PRIORITY[number]
 type AgentTaskStatus = AgentTaskNotification['status'] | BackgroundAgentTask['status']
 
+function agentStatusIcon(status: AgentStatus, size: number) {
+  if (status === 'running' || status === 'starting') return <Spinner size={size} />
+  const Icon = { waiting: CirclePause, failed: CircleX, stopped: CircleStop, done: Check }[status]
+  return <Icon size={size} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+}
+
 function getAgentStatus({
-  hasResult,
-  isError,
+  result,
   isLaunchResult,
+  stopped,
+  awaiting,
   childCount,
   taskStatus,
 }: {
-  hasResult: boolean
-  isError: boolean
+  result?: ToolResult
   isLaunchResult: boolean
+  stopped: boolean
+  awaiting: boolean
   childCount: number
   taskStatus?: AgentTaskStatus
 }): AgentStatus {
   if (taskStatus === 'failed') return 'failed'
   if (taskStatus === 'stopped') return 'stopped'
   if (taskStatus === 'completed') return 'done'
-  if (taskStatus === 'running') return 'running'
-  if (hasResult && isError && !isLaunchResult) return 'failed'
-  if (hasResult && !isLaunchResult) return 'done'
-  if (childCount > 0 || isLaunchResult) return 'running'
+  if (taskStatus !== 'running') {
+    if (result && !isLaunchResult) return result.isError ? 'failed' : 'done'
+    if (!result && stopped) return 'stopped'
+  }
+  if (awaiting) return 'waiting'
+  if (taskStatus === 'running' || childCount > 0 || isLaunchResult) return 'running'
   return 'starting'
 }
 
@@ -1080,6 +1083,8 @@ function getAgentStatusLabel(
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
 ): string {
   switch (status) {
+    case 'waiting':
+      return t('permission.awaitingApproval')
     case 'failed':
       return t('agentStatus.failed')
     case 'stopped':
@@ -1096,6 +1101,8 @@ function getAgentStatusLabel(
 
 function getAgentStatusTone(status: AgentStatus): Tone {
   switch (status) {
+    case 'waiting':
+      return 'warning'
     case 'failed':
       return 'danger'
     case 'done':
@@ -1122,7 +1129,9 @@ function formatRecentToolUseSummary(
     ? toolCall.input as Record<string, unknown>
     : {}
   const result = resultMap.get(toolCall.toolUseId)
-  const state = t(result?.isError ? 'agentStatus.failed' : result ? 'agentStatus.done' : 'agentStatus.running')
+  const state = result
+    ? t(result.isError ? 'agentStatus.failed' : 'agentStatus.done')
+    : t(toolCall.status === 'stopped' ? 'agentStatus.stopped' : 'agentStatus.running')
   const str = (value: unknown) => (typeof value === 'string' ? value : '')
 
   let target = ''

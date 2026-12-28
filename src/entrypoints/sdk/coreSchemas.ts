@@ -11,6 +11,9 @@ import { scheduledTaskMetadataSchema } from '../../utils/scheduledTaskMessage.js
 import { z } from 'zod/v4'
 import { HooksSchema } from '../../schemas/hooks.js'
 import { lazySchema } from '../../utils/lazySchema.js'
+import { EXIT_REASONS, HOOK_EVENTS } from './coreTypes.js'
+
+export { EXIT_REASONS, HOOK_EVENTS }
 
 // ============================================================================
 // Usage & Model Types
@@ -353,36 +356,6 @@ export const PermissionModeSchema = lazySchema(() =>
 // ============================================================================
 // Hook Types
 // ============================================================================
-
-export const HOOK_EVENTS = [
-  'PreToolUse',
-  'PostToolUse',
-  'PostToolUseFailure',
-  'Notification',
-  'UserPromptSubmit',
-  'SessionStart',
-  'SessionEnd',
-  'Stop',
-  'StopFailure',
-  'SubagentStart',
-  'SubagentStop',
-  'PreCompact',
-  'PostCompact',
-  'PermissionRequest',
-  'PermissionDenied',
-  'Setup',
-  'TeammateIdle',
-  'TaskCreated',
-  'TaskCompleted',
-  'Elicitation',
-  'ElicitationResult',
-  'ConfigChange',
-  'WorktreeCreate',
-  'WorktreeRemove',
-  'InstructionsLoaded',
-  'CwdChanged',
-  'FileChanged',
-] as const
 
 export const HookEventSchema = lazySchema(() => z.enum(HOOK_EVENTS))
 
@@ -745,15 +718,6 @@ export const FileChangedHookInputSchema = lazySchema(() =>
     }),
   ),
 )
-
-export const EXIT_REASONS = [
-  'clear',
-  'resume',
-  'logout',
-  'prompt_input_exit',
-  'other',
-  'bypass_permissions_disabled',
-] as const
 
 export const ExitReasonSchema = lazySchema(() => z.enum(EXIT_REASONS))
 

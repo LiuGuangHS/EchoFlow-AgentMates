@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { ProjectPicker, formatProjectPicker } from '../common/project-selection-router.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
@@ -7,18 +8,17 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
  * 启动：TELEGRAM_BOT_TOKEN=xxx bun run telegram/index.ts
  */
 
+import { AbortController as GrammyController, type AbortSignal as GrammySignal } from 'abort-controller'
 import { Bot, InlineKeyboard, type Context } from 'grammy'
 import * as path from 'node:path'
-import { WsBridge, type ServerMessage } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
   formatImStatus,
   formatPermissionRequest,
 } from '../common/format.js'
-import {
-  buildTelegramThinkingUpdate,
-} from './format.js'
+import { withDeadline } from '../common/transport.js'
 import { TelegramStreamDelivery } from './stream-delivery.js'
 import {
   formatPermissionInstructions,
@@ -50,12 +50,38 @@ if (!config.telegram.botToken) {
   process.exit(1)
 }
 
+// grammY's Node client uses abort-controller, while transport deadlines use native signals.
+async function withGrammySignal<T>(
+  signal: AbortSignal | undefined,
+  request: (signal: GrammySignal) => Promise<T>,
+): Promise<T> {
+  signal?.throwIfAborted()
+  const controller = new GrammyController()
+  const abort = () => controller.abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  try {
+    return await request(controller.signal)
+  } finally {
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
 export const bot = new Bot(config.telegram.botToken)
 bot.use((_ctx, next) => adapterMigrationLifecycle.isQuiescing ? Promise.resolve() : adapterMigrationLifecycle.track(next()))
-const bridge = new WsBridge(config.serverUrl, 'tg')
+const bridge = new WsBridge(config.serverUrl, 'tg', undefined, { onDisconnect: discardReply })
 const streamDelivery = new TelegramStreamDelivery({
-  sendMessage: (chatId, text, options, signal) => bot.api.sendMessage(chatId, text, options, signal),
-  editMessageText: (chatId, messageId, text, options, signal) => bot.api.editMessageText(chatId, messageId, text, options, signal),
+  sendMessage: (chatId, text, options, signal) =>
+    withGrammySignal(signal, sdkSignal => bot.api.sendMessage(chatId, text, options, sdkSignal)),
+  editMessageText: (chatId, messageId, text, options, signal) =>
+    withGrammySignal(signal, sdkSignal => bot.api.editMessageText(chatId, messageId, text, options, sdkSignal)),
+}, {
+  discardPlaceholder: (chatId, messageId) => {
+    void adapterMigrationLifecycle.track(withDeadline(
+      'Telegram placeholder cleanup',
+      signal => withGrammySignal(signal, sdkSignal => bot.api.deleteMessage(chatId, messageId, sdkSignal)),
+      { timeoutMs: 5_000 },
+    ).catch(() => {}))
+  },
 })
 const dedup = new MessageDedup()
 const sessionStore = new SessionStore()
@@ -69,7 +95,6 @@ bot.use((ctx, next) => {
 const attachmentStore = new AttachmentStore()
 const media = new TelegramMediaService(bot, attachmentStore)
 
-const accumulatedThinkingText = new Map<string, string>()
 // Track chats waiting for project selection
 const pendingProjectSelection = new ProjectPicker(httpClient)
 const runtimeStates = new Map<string, ChatRuntimeState>()
@@ -90,12 +115,15 @@ function getTgWatcher(chatId: string): ImageBlockWatcher {
 
 type ChatRuntimeState = {
   state: 'idle' | 'thinking' | 'streaming' | 'tool_executing' | 'permission_pending'
+  stopping?: boolean
   verb?: string
   model?: string
   pendingPermissionCount: number
 }
 
-const isChatBusy = (chatId: string) => getRuntimeState(chatId).state !== 'idle' || Boolean(pendingPermissions.get(chatId)?.size)
+const isChatBusy = (chatId: string) => getRuntimeState(chatId).state !== 'idle'
+  || Boolean(pendingPermissions.get(chatId)?.size)
+  || streamDelivery.isCompleting(chatId)
 const commandController = createTelegramRuntimeCommandController({
   botApi: bot.api, httpClient, defaultWorkDir, bridge, sessionStore,
   ensureExistingSession, clearTransientChatState,
@@ -107,7 +135,7 @@ const commandController = createTelegramRuntimeCommandController({
   isAllowedUser: (userId) => isAllowedUser('telegram', userId),
   handleServerMessage: (chatId, msg) => handleServerMessage(chatId, msg as ServerMessage),
   setRuntimeModel: (chatId, modelId) => { getRuntimeState(chatId).model = modelId },
-  setRuntimeBusy: (chatId) => { getRuntimeState(chatId).state = 'thinking' },
+  setRuntimeBusy: markReplyStarted,
 })
 const sessionSelection = new SessionSelectionController({
   httpClient, bridge, sessionStore,
@@ -132,17 +160,27 @@ function getRuntimeState(chatId: string): ChatRuntimeState {
   return state
 }
 
-function clearTransientChatState(chatId: string): void {
-  streamDelivery.clear(chatId)
-  accumulatedThinkingText.delete(chatId)
+function markReplyStarted(chatId: string): void {
   const runtime = getRuntimeState(chatId)
+  runtime.stopping = false
+  runtime.state = 'thinking'
+}
+
+function discardReply(chatId: string): void {
+  streamDelivery.clear(chatId)
+  tgImageWatchers.delete(chatId)
+}
+
+function clearTransientChatState(chatId: string): void {
+  discardReply(chatId)
+  const runtime = getRuntimeState(chatId)
+  runtime.stopping = false
   runtime.state = 'idle'
   runtime.verb = undefined
   runtime.pendingPermissionCount = 0
   pendingPermissions.delete(chatId)
   promptedPermissions.delete(chatId)
   submittingPermissions.delete(chatId)
-  tgImageWatchers.delete(chatId)
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<void> {
@@ -309,39 +347,44 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       settled.push(id)
     },
   })) {
+    if (msg.type === 'permission_requests_snapshot' && msg.turnActive === false) runtime.stopping = false
     if (msg.type === 'error') await bot.api.sendMessage(numericChatId, msg.message)
     for (const id of settled) await bot.api.sendMessage(numericChatId, `权限请求 ${id} 已不再等待确认。`)
     return
   }
   switch (msg.type) {
-    case 'connected':
+    case 'input_turn_start':
+      runtime.stopping = false
       break
 
     case 'status':
       runtime.state = msg.state
       runtime.verb = typeof msg.verb === 'string' ? msg.verb : undefined
-      if (msg.state === 'thinking' && !streamDelivery.hasState(chatId)) {
+      if (msg.state === 'idle') {
+        runtime.stopping = false
+        discardReply(chatId)
+      } else if (msg.state === 'thinking' && !runtime.stopping && !streamDelivery.hasState(chatId)) {
         await streamDelivery.ensurePlaceholder(chatId, '💭 思考中...')
-        accumulatedThinkingText.set(chatId, '')
       }
       break
 
     case 'content_start':
+      if (runtime.stopping) break
       if (msg.blockType === 'text') {
-        accumulatedThinkingText.delete(chatId)
         await streamDelivery.handleEvent(chatId, { type: 'content_start', blockType: msg.blockType })
       } else if (msg.blockType === 'tool_use') {
         // Finalize current text placeholder before tool calls,
         // so text after tools gets a fresh message
-        await streamDelivery.complete(chatId)
+        await streamDelivery.complete(chatId, { discardOnFailure: true })
       }
       break
 
     case 'content_delta':
-      if (msg.text) {
-        accumulatedThinkingText.delete(chatId)
+      if (msg.text && !runtime.stopping) {
+        const watcher = getTgWatcher(chatId)
         await streamDelivery.handleEvent(chatId, { type: 'content_delta', text: msg.text })
-        const newUploads = getTgWatcher(chatId).feed(msg.text)
+        if (tgImageWatchers.get(chatId) !== watcher) break
+        const newUploads = watcher.feed(msg.text)
         for (const pending of newUploads) {
           void dispatchOutboundMedia(chatId, pending)
         }
@@ -349,20 +392,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'thinking':
-      if (streamDelivery.getPlaceholderMessageId(chatId) !== undefined) {
-        const update = buildTelegramThinkingUpdate(
-          accumulatedThinkingText.get(chatId) ?? '',
-          msg.text,
-        )
-        accumulatedThinkingText.set(chatId, update.fullText)
-        try {
-          await bot.api.editMessageText(
-            numericChatId,
-            streamDelivery.getPlaceholderMessageId(chatId)!,
-            update.messageText,
-          )
-        } catch { /* ignore */ }
-      }
+      if (!runtime.stopping) await streamDelivery.updateThinking(chatId, msg.text)
       break
 
     case 'tool_use_complete':
@@ -403,14 +433,20 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     case 'message_complete':
       runtime.state = 'idle'
       runtime.verb = undefined
-      await streamDelivery.handleEvent(chatId, { type: 'message_complete' })
-      accumulatedThinkingText.delete(chatId)
+      runtime.stopping = false
+      tgImageWatchers.delete(chatId)
+      await streamDelivery.complete(chatId, { discardOnFailure: true })
       break
 
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await bot.api.sendMessage(numericChatId, `❌ ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
-      accumulatedThinkingText.delete(chatId)
+      runtime.stopping = false
+      discardReply(chatId)
       // Auto-recover from stale thinking block signatures by creating a fresh session.
       // This happens when the API key or provider changed since the session was created.
       if (msg.message && /Invalid.*signature.*thinking/i.test(msg.message)) {
@@ -418,6 +454,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         const workDir = stored?.workDir || defaultWorkDir
         if (workDir) {
           await bot.api.sendMessage(numericChatId, '⚠️ 会话上下文已失效，正在自动重建...')
+          if (runtimeStates.get(chatId) !== runtime || (stored && bridge.getSessionId(chatId) !== stored.sessionId)) return
           clearTransientChatState(chatId)
           bridge.resetSession(chatId)
           sessionStore.delete(chatId)
@@ -464,15 +501,11 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 
   bridge.resetSession(chatId)
   sessionStore.delete(chatId)
-  streamDelivery.clear(chatId)
+  clearTransientChatState(chatId)
   pendingProjectSelection.delete(chatId)
   sessionSelection.clear(chatId)
   commandController.clearPendingSelections(chatId)
-  pendingPermissions.delete(chatId)
-  promptedPermissions.delete(chatId)
-  submittingPermissions.delete(chatId)
   runtimeStates.delete(chatId)
-  tgImageWatchers.delete(chatId)
 
   const workDir = project?.realPath ?? defaultWorkDir
   if (!workDir) return showProjectPicker(chatId)
@@ -495,6 +528,10 @@ registerAuthorizedTelegramCommand(bot, 'stop', isAuthorizedTelegramUser, (ctx) =
       return
     }
     const sent = bridge.sendStopGeneration(chatId)
+    if (sent) {
+      getRuntimeState(chatId).stopping = true
+      discardReply(chatId)
+    }
     await ctx.reply(sent ? '⏹ 已发送停止信号。' : '停止信号发送失败，请检查连接后重试。')
   })())
 })
@@ -548,7 +585,7 @@ async function routeUserMessage(
     const displayName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ')
     const success = tryPair(text.trim(), { userId, displayName }, 'telegram')
     if (success) {
-      await ctx.reply('✅ 配对成功！现在可以开始聊天了。\n\n发送消息即可与 Claude 对话。')
+      await ctx.reply('✅ 配对成功！现在可以开始聊天了。\n\n发送消息即可与 AgentMates 对话。')
     } else {
       await ctx.reply('🔒 未授权。请在 EchoFlow AgentMates 桌面端生成配对码后发送给我。')
     }
@@ -589,7 +626,7 @@ async function routeUserMessage(
     if (!sent) {
       await bot.api.sendMessage(Number(chatId), '⚠️ 消息发送失败，连接可能已断开。请发送 /new 重新开始。')
     } else {
-      getRuntimeState(chatId).state = 'thinking'
+      markReplyStarted(chatId)
     }
   })
 }
@@ -703,6 +740,7 @@ bot.on('callback_query:data', async (ctx) => {
 
 export function stopTelegramAdapter(): void {
   streamDelivery.destroy()
+  tgImageWatchers.clear()
   if (bot.isRunning()) void bot.stop()
   bridge.destroy()
   dedup.destroy()
@@ -716,10 +754,14 @@ export function startTelegramAdapter(): void {
     console.warn('[Telegram] AttachmentStore.gc failed:', err instanceof Error ? err.message : err)
   })
   void syncTelegramBotCommands(bot.api).then(() => console.log('[Telegram] Command menu synced')).catch((err) => console.warn('[Telegram] Command menu sync failed:', err instanceof Error ? err.message : err))
-  void bot.start({ onStart: () => console.log('[Telegram] Bot is running!') })
+  void bot.start({ onStart: () => {
+    reportChannelState('online')
+    console.log('[Telegram] Bot is running!')
+  } })
   registerAdapterShutdown(async () => {
     console.log('[Telegram] Shutting down...')
     streamDelivery.destroy()
+    tgImageWatchers.clear()
     if (bot.isRunning()) await bot.stop()
     bridge.destroy()
     dedup.destroy()

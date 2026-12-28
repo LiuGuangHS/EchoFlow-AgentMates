@@ -2,8 +2,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanRecord, type TeamPlanMember, type TeamPlanTask } from '../../shared/teamPlan.js'
-import { conversationService } from './conversationService.js'
+import { isDeepStrictEqual } from 'node:util'
+import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanAction, type TeamPlanRecord, type TeamPlanMember, type TeamPlanTask } from '../../shared/teamPlan.js'
+import { conversationService, ProcessExitUnconfirmedError, type TeamInterrupt } from './conversationService.js'
 import type { TeamPlanLeaderNotice, TeamRuntimeAction } from './teamPlanService.js'
 import { heldState, memberControl, receiptKey, runtimeControl, type MemberEntry, type RuntimeControl } from './teamRuntimeControl.js'
 import { teamLaunchFailedNotice, teamLaunchedNotice, teamPlanNotice, teamStoppedNotice } from '../../utils/swarm/teamLeadNotice.js'
@@ -57,6 +58,7 @@ type WorkerRuntime = {
   autoContinueTimer?: ReturnType<typeof setTimeout>
   powerOperations?: number
   powerTurnPending?: boolean
+  unstartedMail?: Set<string>
   restartHistory: number[]
   /** Automatic restarts stopped after a crash loop; only an explicit message retries. */
   restartsExhausted: boolean
@@ -86,6 +88,8 @@ type WorkerRuntime = {
   commandTurnPending?: boolean
   /** Accepted by this member's SDK, awaiting the locked mailbox update. */
   pendingAcknowledgement?: { deliveryId?: string; keys: Set<string> }
+  /** Only this process knows which unknown hold came solely from an exit timeout. */
+  pendingPauseExit?: boolean
   frozen?: boolean
   changePending?: boolean
   uncertainDelivery?: boolean
@@ -104,6 +108,7 @@ type TeamLaunch = {
   timer?: ReturnType<typeof setInterval>
   supervising: boolean
   stopped: boolean
+  stopping?: Promise<void>
   /** Set by the user's Stop: hold automatic work until the lead or the user acts again. */
   pausedAt?: number
   /**
@@ -118,6 +123,8 @@ type TeamLaunch = {
 }
 
 const launches = new Map<string, TeamLaunch>()
+// Only covers the wait for the preceding stop and the durable approval read.
+const admitting = new Map<string, { plan: TeamPlanRecord; cancelled: boolean }>()
 const stoppingOperations = new Set<Promise<void>>()
 
 /** Keep async handoffs owned after a retry timer fires and before a roster write. */
@@ -353,9 +360,13 @@ async function notifyLead(launch: TeamLaunch, worker: WorkerRuntime, options: { 
     ...(options.result ? { result: capText(options.result, RESULT_TEXT_LIMIT) } : {}),
     ...(options.failureReason ? { failureReason: options.failureReason } : {}),
   })
+  await writeLeadMessage(launch, worker, JSON.stringify(notification))
+}
+
+async function writeLeadMessage(launch: TeamLaunch, worker: WorkerRuntime, text: string): Promise<void> {
   const write = () => {
     if (launch.pausedAt || worker.frozen || !ownsWorker(launch, worker)) return
-    return writeToMailbox(TEAM_LEAD_NAME, { from: worker.member.name, timestamp: new Date().toISOString(), text: JSON.stringify(notification) }, launch.plan.teamName)
+    return writeToMailbox(TEAM_LEAD_NAME, { from: worker.member.name, timestamp: new Date().toISOString(), text }, launch.plan.teamName)
   }
   // A lost failure notice is exactly how a member silently drops out of a long
   // run, so a contended mailbox gets one more attempt.
@@ -389,6 +400,8 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
       effort: member.runtime.effortLevel,
       permissionMode: launch.permissionMode,
       teamWorker: {
+        planId: launch.plan.planId,
+        canSpawn: () => !launch.stopped && launches.get(launch.plan.planId) === launch,
         parentSessionId: launch.parentId, teamName: launch.plan.teamName, memberId: member.id, name: member.name,
         systemPrompt: snapshot.systemPrompt, tools,
         agentDefinition: { ...snapshot, initialPrompt: undefined, effort: member.runtime.effortLevel },
@@ -397,15 +410,33 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
     })
     await conversationService.requestControl(worker.sessionId, { subtype: 'set_model', model: member.runtime.modelId }, 30_000)
   } catch (error) {
-    await conversationService.stopSessionAndWait(worker.sessionId)
+    if (resume) await stopRestartingWorker(launch, worker)
+    else await stopWorkerProcess(launch, worker)
     throw error
   }
+  worker.unstartedMail = undefined
   conversationService.onOutput(worker.sessionId, message => {
+    if (message?.type === 'system' && message.subtype === 'input_turn_start' && !message.parent_tool_use_id &&
+        Array.isArray(message.message_uuids) && message.message_uuids.every((id: unknown) => typeof id === 'string')) {
+      worker.unstartedMail ??= new Set()
+      for (const id of message.message_uuids) worker.unstartedMail.delete(id)
+    } else if (message?.type === 'user' && message.isReplay === true && !message.parent_tool_use_id) {
+      worker.unstartedMail?.delete(message.uuid)
+    }
     if ((message?.type === 'control_request' && message.request?.subtype === 'can_use_tool') ||
         message?.type === 'control_cancel_request' || message?.type === 'control_response' || message?.type === 'result') {
       rememberApprovals(launch, worker)
     }
     if (message?.type !== 'result' || message.parent_tool_use_id) return
+    if (worker.unstartedMail?.size && conversationService.hasSession(worker.sessionId) &&
+        !launch.stopped && !launch.pausedAt && !worker.frozen && !worker.stoppedByUser) {
+      const summary = typeof message.result === 'string' ? capText(message.result, RESULT_TEXT_LIMIT) : ''
+      const status = message.is_error ? 'Previous turn failed' : 'Previous turn completed'
+      void migrationMaintenance.track(trackWorkerPowerOperation(worker, () =>
+        writeLeadMessage(launch, worker, `${status}; more instructions are queued.\n${summary}`)
+      )).catch(error => console.error(`[TeamPlanRuntime] cannot report ${member.name}'s progress`, error))
+      return
+    }
     const completed = worker.powerTurnPending && message.is_error === false && (!message.subtype || message.subtype === 'success')
     worker.powerTurnPending = false
     void migrationMaintenance.track(trackWorkerPowerOperation(worker, async () => {
@@ -413,6 +444,16 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
       if (completed && !launch.stopped && !launch.pausedAt && !worker.stoppedByUser) powerActivityClock.completed()
     })).catch(error => console.error(`[TeamPlanRuntime] cannot record ${member.name}'s turn`, error))
   })
+}
+
+class RestartExitUnconfirmed extends Error {}
+
+async function stopRestartingWorker(launch: TeamLaunch, worker: WorkerRuntime): Promise<void> {
+  try {
+    await stopWorkerProcess(launch, worker)
+  } catch (error) {
+    throw new RestartExitUnconfirmed(error instanceof Error ? error.message : String(error), { cause: error })
+  }
 }
 
 /**
@@ -459,7 +500,7 @@ async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 
       // The team was ended, or the user pressed Stop while this process was
       // starting and Stop's kill pass could not see it yet.
       if (!ownsWorker(launch, worker) || worker.stoppedByUser || (worker.frozen && reason !== 'resume')) {
-        await conversationService.stopSessionAndWait(worker.sessionId)
+        await stopRestartingWorker(launch, worker)
         if (!launch.stopped) await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false, terminated: true, restarting: false }))
         return false
       }
@@ -469,11 +510,13 @@ async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       console.error(`[TeamPlanRuntime] cannot restart ${worker.member.name}:`, message)
-      // No worker instruction has been sent. This is the only restart failure
-      // that can be selected for a retry without guessing SDK acceptance.
+      // An unconfirmed stop still owns a process. TeamDelete relies on terminated,
+      // and start_failed would authorize a fresh start once the session disappears.
+      const unconfirmed = error instanceof RestartExitUnconfirmed
       worker.frozen = true
       await updateWorkerEntry(launch, worker, entry => ({
-        ...entry, isActive: false, terminated: true, restarting: false, hold: 'start_failed',
+        ...entry, isActive: unconfirmed, terminated: !unconfirmed, restarting: false,
+        hold: unconfirmed ? 'unknown' : 'start_failed',
         lastError: firstLine(`Restart failed: ${message}`),
       }))
       return false
@@ -589,7 +632,7 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
     // the team instead of waiting on a member that can never reply.
     worker.shutdownRequestedAt = undefined
     cancelAutoContinue(worker)
-    await conversationService.stopSessionAndWait(worker.sessionId)
+    await stopWorkerProcess(launch, worker)
     await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false, terminated: true, lastError: reason }))
     await notifyFailure(launch, worker, `${worker.member.name} could not answer the shutdown request (${reason}), so the team runtime stopped it. Its conversation is kept.`)
     return
@@ -712,6 +755,7 @@ async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, message
   try {
     accepted = await conversationService.sendMessage(worker.sessionId, text, undefined, {
       messageUuid: id,
+      onCommitted: () => worker.unstartedMail?.add(id),
       canSend: () => {
         const team = readTeamFile(launch.plan.teamName)
         const member = team?.members.find(candidate => candidate.sessionId === worker.sessionId)
@@ -905,6 +949,24 @@ function hasPausedLaunchResumeMessage(launch: TeamLaunch, messages: TeammateMess
   })
 }
 
+async function reconcilePauseExit(launch: TeamLaunch, worker: WorkerRuntime): Promise<void> {
+  if (controlOperations.has(launch.plan.incarnationId) || conversationService.hasSession(worker.sessionId)) return
+  // No live process to signal. The strict worker check also covers a detached
+  // provider process whose output and exit may still be draining.
+  try {
+    await stopWorkerProcess(launch, worker, 0)
+  } catch {
+    return
+  }
+  const updated = await updateWorkerEntry(launch, worker, entry => {
+    if (!worker.pendingPauseExit || !worker.frozen || controlOperations.has(launch.plan.incarnationId) ||
+        conversationService.hasSession(worker.sessionId)) throw new TeamPlanError('Pause changed during exit confirmation')
+    if (entry.hold !== 'unknown' || entry.mailDelivery || entry.approvalIds?.length || worker.uncertainDelivery) return entry
+    return { ...entry, hold: 'paused', isActive: false, terminated: true }
+  })
+  if (updated) worker.pendingPauseExit = false
+}
+
 async function superviseLaunch(launch: TeamLaunch): Promise<void> {
   if (migrationMaintenance.isActive) return
   const team = readTeamFile(launch.plan.teamName)
@@ -920,6 +982,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     if (!worker.released || launch.stopped || worker.starting) continue
     // The SDK already accepted this batch. Recover its receipt before looking for more work.
     if (worker.pendingAcknowledgement && !await trackWorkerPowerOperation(worker, () => acknowledgeWorkerMail(launch, worker))) continue
+    if (worker.pendingPauseExit) await reconcilePauseExit(launch, worker)
     if (worker.frozen || worker.changePending || worker.uncertainDelivery) continue
     // A worker can be stopped without a result (its lead's session was closed
     // or reaped); keep the roster honest so the UI shows it as stopped.
@@ -994,6 +1057,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
       void migrationMaintenance.track(restartWorker(launch, worker, fromUser ? 'user' : 'message'))
       continue
     }
+    if (entry.isActive && !worker.unstartedMail && !messages.some(message => isShutdownRequest(message.text))) continue
     await deliverToWorker(launch, worker, messages)
   }
 }
@@ -1016,11 +1080,43 @@ async function sendTeamSnapshot(parentId: string, teamName: string, createdAt: n
   await conversationService.requestControl(parentId, { subtype: 'team_runtime_snapshot', team_name: teamName, created_at: createdAt })
 }
 
+function sameApproval(plan: TeamPlanRecord, target: TeamPlanRecord): boolean {
+  return plan.sessionId === target.sessionId && plan.teamName === target.teamName &&
+    plan.incarnationId === target.incarnationId && plan.planId === target.planId &&
+    plan.parentPlanId === target.parentPlanId &&
+    plan.approvedSnapshot?.requestId === target.approvedSnapshot?.requestId &&
+    plan.approvedSnapshot?.revision === target.approvedSnapshot?.revision
+}
+
 /** The user's Stop: every member stops now, nothing is lost, the next instruction resumes. */
-function pauseLaunchesForLead(parentSessionId: string): boolean {
+function pauseLaunchesForLead(parentSessionId: string, interrupt?: TeamInterrupt): boolean {
   let paused = false
+  const target = interrupt?.plan
+  for (const admission of admitting.values()) {
+    const { plan } = admission
+    if (plan.sessionId !== parentSessionId || (target && !sameApproval(plan, target))) continue
+    admission.cancelled = true
+    interrupt?.cancelStartup(plan)
+  }
+  // An incremental plan also owns its already running ancestors, never a later addition.
+  const ancestors = new Set<string>()
+  let parent = target?.parentPlanId
+  while (parent && !ancestors.has(parent)) {
+    ancestors.add(parent)
+    parent = launches.get(parent)?.plan.parentPlanId
+  }
   for (const launch of launches.values()) {
-    if (launch.parentId !== parentSessionId || launch.stopped || !launch.running) continue
+    if (launch.parentId !== parentSessionId || launch.stopped) continue
+    if (!launch.running) {
+      if (!target || sameApproval(launch.plan, target)) {
+        launch.stopped = true
+        interrupt?.cancelStartup(launch.plan)
+      }
+      continue
+    }
+    if (target && !sameApproval(launch.plan, target) &&
+        !(launch.plan.incarnationId === target.incarnationId && launch.plan.teamName === target.teamName &&
+          ancestors.has(launch.plan.planId))) continue
     paused = true
     launch.pausedAt = Date.now()
     powerActivityClock.changed()
@@ -1033,10 +1129,17 @@ function pauseLaunchesForLead(parentSessionId: string): boolean {
     // No notice goes to the lead's mailbox: delivering it would start a lead
     // turn right after the user stopped everything. The user's next message
     // carries it instead (noteLeadUserMessage).
-    void migrationMaintenance.track(mutateTeamFileAsync(launch.plan.teamName, team => {
-      if (!ownsTeam(launch, team)) return
-      const sessions = new Set([...launch.workers.values()].map(worker => worker.sessionId))
-      return { ...team, members: team.members.map(entry => entry.sessionId && sessions.has(entry.sessionId) ? { ...entry, isActive: false, terminated: true } : entry) }
+    const workers = [...launch.workers.values()]
+    const exits = workers.map(worker => interrupt?.stopWorker(worker.sessionId, worker.member.id, launch.plan.planId))
+    void migrationMaintenance.track(Promise.allSettled(exits).then(results => {
+      const sessions = new Set(workers.filter((worker, index) =>
+        results[index]?.status === 'fulfilled' && worker.stoppedByUser).map(worker => worker.sessionId))
+      return mutateTeamFileAsync(launch.plan.teamName, team => {
+        if (!ownsTeam(launch, team) || !launch.pausedAt) return
+        return { ...team, members: team.members.map(entry =>
+          entry.sessionId && sessions.has(entry.sessionId) && (!interrupt || !conversationService.hasSession(entry.sessionId))
+            ? { ...entry, isActive: false, terminated: true } : entry) }
+      })
     })).catch(error => console.error('[TeamPlanRuntime] cannot record the paused team', error))
   }
   return paused
@@ -1215,7 +1318,7 @@ async function resumeSelectedWorker({ launch, worker, previousHold, change }: Se
     worker.restartsExhausted = false
     launch.pausedAt = undefined
   } catch (error) {
-    if (started) await conversationService.stopSessionAndWait(worker.sessionId)
+    if (started) await stopWorkerProcess(launch, worker)
     await updateWorkerEntry(launch, worker, entry => ({
       ...entry, hold: 'unknown', isActive: false, terminated: true,
       lastError: firstLine(String(error)), finishedAt: Date.now(),
@@ -1289,12 +1392,18 @@ async function applyTeamControl(plan: TeamPlanRecord, kind: 'pause' | 'resume', 
   })
   // Do not hold the lifecycle lock while waiting for another process.
   const operations: Promise<unknown>[] = []
+  const failedStops = new Map<string, unknown>()
   if (kind === 'pause') {
     if (conversationService.hasSession(plan.sessionId)) {
       operations.push(conversationService.requestControl(plan.sessionId, { subtype: 'team_plan_pause' }, 10_000,
         undefined, () => workers.every(({ launch, worker }) => ownsWorker(launch, worker))))
     }
-    for (const { worker } of targets) operations.push(conversationService.stopSessionAndWait(worker.sessionId))
+    for (const { launch, worker } of targets) {
+      operations.push(stopWorkerProcess(launch, worker).catch(error => {
+        failedStops.set(worker.sessionId, error)
+        throw error
+      }))
+    }
   } else {
     for (const target of selected.values()) operations.push(resumeSelectedWorker(target))
   }
@@ -1307,7 +1416,16 @@ async function applyTeamControl(plan: TeamPlanRecord, kind: 'pause' | 'resume', 
       }
       const members = current.members.map(raw => {
         if (kind !== 'pause' || !raw.sessionId || !sessions.has(raw.sessionId)) return raw
-        if (conversationService.hasSession(raw.sessionId)) return { ...raw, hold: 'unknown' }
+        if (failedStops.has(raw.sessionId) || conversationService.hasSession(raw.sessionId)) {
+          const error = failedStops.get(raw.sessionId)
+          const entry = memberControl(raw)
+          const target = targets.find(({ worker }) => matchesWorker(worker, entry))
+          if (target && entry.hold === 'paused' && !entry.mailDelivery && !entry.approvalIds?.length &&
+              error instanceof ProcessExitUnconfirmedError && error.sessionId === raw.sessionId) {
+            target.worker.pendingPauseExit = true
+          }
+          return { ...raw, hold: 'unknown' }
+        }
         return { ...raw, isActive: false, terminated: true }
       })
       const held = members.some(member => {
@@ -1322,6 +1440,119 @@ async function applyTeamControl(plan: TeamPlanRecord, kind: 'pause' | 'resume', 
   powerActivityClock.changed()
 }
 
+async function interruptedMembers(plan: TeamPlanRecord, team: TeamFile) {
+  if (controlledWorkers(plan).length) throw new TeamPlanError('Team members are still active')
+  const plans = [plan, ...await archivedRunningPlans(plan)]
+  if (plan.parentPlanId && !plans.some(item => item.planId === plan.parentPlanId)) {
+    throw new TeamPlanError('Parent team plan is missing')
+  }
+  const sessions = new Set<string>()
+  const members = team.members.filter(entry => entry.agentId !== team.leadAgentId)
+  const byName = new Map(members.map(entry => [entry.name, entry]))
+  if (byName.size !== members.length) throw new TeamPlanError('Team roster changed')
+  for (const entry of members) {
+    if (!isValidTeamMemberName(entry.name) || !entry.sessionId || entry.sessionId === plan.sessionId || sessions.has(entry.sessionId) ||
+        conversationService.hasSession(entry.sessionId)) throw new TeamPlanError('Team member session is ambiguous or active')
+    sessions.add(entry.sessionId)
+    memberControl(entry)
+  }
+  const memberIds = new Map<string, string>()
+  for (const item of plans) {
+    const approved = item.approvedSnapshot?.members
+    if (!approved?.length) throw new TeamPlanError('Missing approved team plan')
+    for (const member of approved) {
+      const expected = item.launch?.memberIds?.[member.id]
+      const entry = byName.get(member.name)
+      if (!entry?.sessionId || entry.backendType !== 'process' ||
+          (expected !== undefined && entry.sessionId !== expected) ||
+          (entry.planMemberId !== member.id && (entry.planMemberId !== undefined || !expected))) {
+        throw new TeamPlanError('Approved member is missing or changed')
+      }
+      byName.delete(member.name)
+      if (item === plan) memberIds.set(member.id, entry.sessionId)
+    }
+  }
+  if (byName.size) throw new TeamPlanError('Unexpected team member')
+  return Object.fromEntries(memberIds)
+}
+
+async function recoverPausedPlan(teamName: string, action: TeamPlanAction) {
+  const original = await readTeamPlan(teamName)
+  if (!original || original.teamName !== teamName || original.planId !== action.planId ||
+      original.sessionId !== action.sessionId || original.incarnationId !== action.incarnationId ||
+      original.pendingEnd !== undefined) throw new TeamPlanError('Team identity changed or cleanup is pending')
+  const fingerprint = createHash('sha256').update(JSON.stringify(['recover', action])).digest('hex')
+  const prior = runtimeControl(requireTeamOwner(original))
+  const replay = prior?.requestId === action.requestId && prior.fingerprint === fingerprint
+  if (prior?.requestId === action.requestId && !replay) throw new TeamPlanError('Team control request changed')
+  let plan = original
+  if (original.state === 'interrupted') {
+    plan = await mutateTeamPlan(teamName, action, async current => {
+      const team = requireTeamOwner(current)
+      const memberIds = await interruptedMembers(current, team)
+      const previous = runtimeControl(team)
+      const tasks = await listTasks(getCanonicalTeamTaskListId(teamName))
+      const repaired = new Set<string>()
+      for (const entry of team.members) {
+        if (entry.agentId === team.leadAgentId) continue
+        const delivery = memberControl(entry).mailDelivery
+        const receipt = await reconcileMailbox(teamName, entry.name, delivery)
+        if (receipt.uncertain || !receipt.keys.size) continue
+        if (!await markMessagesAsReadByPredicate(entry.name, message => receipt.keys.has(receiptKey(message)), teamName)) {
+          throw new TeamPlanError('Could not confirm member mail receipts')
+        }
+        repaired.add(entry.name)
+      }
+      await mutateTeamFileAsync(teamName, latest => {
+        if (incarnationOf(latest) !== current.incarnationId || latest.leadAgentId !== team.leadAgentId ||
+            !isDeepStrictEqual(latest.members, team.members) || !isDeepStrictEqual(runtimeControl(latest), previous)) {
+          throw new TeamPlanError('Team changed during recovery')
+        }
+        const members = latest.members.map(raw => {
+          if (raw.agentId === latest.leadAgentId) return raw
+          const entry = memberControl(raw)
+          if (repaired.has(entry.name)) {
+            if (entry.mailDelivery?.brief) delete entry.awaitingDependencies
+            delete entry.mailDelivery
+          }
+          const state = heldState(entry)
+          const hold = state === 'resuming' ? 'unknown' : state ?? (finishedAllTasks(entry.name, tasks) ? 'completed' : 'paused')
+          return { ...entry, hold, isActive: false, terminated: true }
+        })
+        const control: RuntimeControl = {
+          ...previous, version: 1, revision: replay && previous ? previous.revision : (previous?.revision ?? 0) + 1,
+          state: 'paused', requestId: action.requestId, fingerprint,
+        }
+        return { ...latest, members, runtimeControl: control }
+      })
+      return { ...current, state: 'running', launch: { ...current.launch, status: 'running', error: undefined, memberIds } }
+    })
+  } else if (!replay || original.state !== 'running' || original.revision !== action.expectedRevision + 1) {
+    throw new TeamPlanError('Only an interrupted team can be recovered')
+  }
+  if (!await rehydrateTeamPlanRuntimesForSession(plan.sessionId, plan.planId) || !isTeamPlanRuntimeActive(plan.planId)) {
+    throw new TeamPlanError('Team supervisor could not be restored')
+  }
+  return { plan, control: teamRuntimeView(plan) }
+}
+
+async function withTeamControl<Result>(incarnationId: string, apply: () => Promise<Result>) {
+  if (controlOperations.has(incarnationId)) throw new TeamPlanError('Team control is already in progress')
+  const operation = apply()
+  controlOperations.set(incarnationId, operation)
+  powerActivityClock.changed()
+  try { return await migrationMaintenance.track(operation) }
+  finally {
+    controlOperations.delete(incarnationId)
+    powerActivityClock.changed()
+  }
+}
+
+export async function recoverInterruptedTeam(teamName: string, action: TeamPlanAction) {
+  migrationMaintenance.assertAvailable()
+  return withTeamControl(action.incarnationId, () => recoverPausedPlan(teamName, action))
+}
+
 export async function controlTeamRuntime(teamName: string, kind: 'pause' | 'resume', action: TeamRuntimeAction) {
   migrationMaintenance.assertAvailable()
   const plan = await readTeamPlan(teamName)
@@ -1334,18 +1565,10 @@ export async function controlTeamRuntime(teamName: string, kind: 'pause' | 'resu
     plan.revision !== action.expectedRevision || (current?.revision ?? 0) !== action.controlRevision) {
     throw new TeamPlanError('Team control changed, refresh before continuing')
   }
-  if (controlOperations.has(plan.incarnationId)) throw new TeamPlanError('Team control is already in progress')
-  const operation = (async () => {
+  await withTeamControl(plan.incarnationId, async () => {
     await rehydrateTeamPlanRuntimesForSession(plan.sessionId)
     if (!replay) await applyTeamControl(plan, kind, action, fingerprint)
-  })()
-  controlOperations.set(plan.incarnationId, operation)
-  powerActivityClock.changed()
-  try { await migrationMaintenance.track(operation) }
-  finally {
-    controlOperations.delete(plan.incarnationId)
-    powerActivityClock.changed()
-  }
+  })
   const latest = await readTeamPlan(teamName)
   if (!latest || latest.incarnationId !== plan.incarnationId || latest.planId !== plan.planId) throw new TeamPlanError('Team identity changed')
   return { plan: latest, control: teamRuntimeView(latest) }
@@ -1429,7 +1652,7 @@ async function applyMemberChange(launch: TeamLaunch, worker: WorkerRuntime, agen
     }
   }
   if (running && !inPlace) {
-    await conversationService.stopSessionAndWait(worker.sessionId)
+    await stopWorkerProcess(launch, worker)
     if (!editable() || !await restartWorker(launch, worker, 'change', { ...worker.member, ...resolved })) {
       const failure = readTeamFile(teamName)?.members.find(item => item.sessionId === worker.sessionId)?.lastError
       throw new TeamPlanError(`${name} could not start on ${resolved.providerName}${typeof failure === 'string' ? ` (${failure})` : ''}; it keeps its previous model`)
@@ -1455,27 +1678,43 @@ async function applyMemberChange(launch: TeamLaunch, worker: WorkerRuntime, agen
   return { agentId, name, model: resolved.runtime.modelId, providerId, providerName: resolved.providerName }
 }
 
-export function stopTeamPlanRuntime(planId: string): Promise<void> {
-  if (!launches.has(planId)) return Promise.resolve()
-  const operation = stopTeamPlanRuntimeOnce(planId)
+function stopWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, timeoutMs?: number): Promise<void> {
+  return conversationService.stopSessionAndWait(worker.sessionId, timeoutMs, {
+    requireExit: true, keepTeamWorkers: true,
+    worker: { parentSessionId: launch.parentId, planId: launch.plan.planId, memberId: worker.member.id },
+  })
+}
+
+export function stopTeamPlanRuntime(planId: string, expected?: TeamPlanRecord): Promise<void> {
+  const launch = launches.get(planId)
+  if (!launch) return Promise.resolve()
+  if (expected && !sameApproval(launch.plan, expected)) {
+    return Promise.reject(new TeamPlanError('Team launch changed during shutdown'))
+  }
+  if (launch.stopping) return launch.stopping
+  const operation = stopTeamPlanRuntimeOnce(launch)
+  launch.stopping = operation
   stoppingOperations.add(operation)
   void operation.finally(() => {
+    launch.stopping = undefined
     stoppingOperations.delete(operation)
     powerActivityClock.changed()
   }).catch(() => {})
   return operation
 }
 
-async function stopTeamPlanRuntimeOnce(planId: string): Promise<void> {
-  const launch = launches.get(planId)
-  if (!launch) return
+async function stopTeamPlanRuntimeOnce(launch: TeamLaunch): Promise<void> {
   launch.stopped = true
   powerActivityClock.changed()
   if (launch.timer) clearInterval(launch.timer)
   for (const worker of launch.workers.values()) cancelAutoContinue(worker)
-  launches.delete(planId)
-  await Promise.allSettled(launch.children.map(id => conversationService.stopSessionAndWait(id)))
+  // Keep ownership on failure so a repeated end must check the same processes.
+  const exits = await Promise.allSettled([...launch.workers.values()].map(worker => stopWorkerProcess(launch, worker)))
+  const failed = exits.find(result => result.status === 'rejected')
+  if (failed) throw failed.reason
   const plan = launch.plan
+  if (launches.get(plan.planId) !== launch) throw new TeamPlanError('Team launch changed during shutdown')
+  launches.delete(plan.planId)
   const listId = getCanonicalTeamTaskListId(plan.teamName)
   await withTaskListLifecycleLock(listId, async () => {
     const team = readTeamFile(plan.teamName)
@@ -1512,9 +1751,19 @@ export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ mem
   const approved = plan.approvedSnapshot
   if (!approved || approved.revision !== plan.revision - 1 || plan.state !== 'launching') throw new Error('Team plan is not approved for launch')
   ensureRuntimeHooks()
-  await conversationService.waitForTeamWorkersStopped(plan.sessionId)
-  const durable = await readTeamPlan(plan.teamName)
-  if (!durable || durable.planId !== plan.planId || durable.incarnationId !== plan.incarnationId || durable.state !== 'launching' || durable.revision !== plan.revision || durable.approvedSnapshot?.requestId !== approved.requestId) throw new Error('Team launch authorization has been revoked')
+  if (admitting.has(plan.planId)) throw new Error('Team plan already has a launch in progress')
+  const admission = { plan, cancelled: false }
+  admitting.set(plan.planId, admission)
+  try {
+    await conversationService.waitForTeamWorkersStopped(plan.sessionId)
+    const durable = await readTeamPlan(plan.teamName)
+    if (admission.cancelled || !durable || !sameApproval(durable, plan) ||
+        durable.state !== 'launching' || durable.revision !== plan.revision) {
+      throw new Error('Team launch authorization has been revoked')
+    }
+  } finally {
+    admitting.delete(plan.planId)
+  }
   if (launches.has(plan.planId)) throw new Error('Team plan already has a launch in progress')
   if (!conversationService.hasSession(plan.sessionId)) throw new Error('Team leader must be connected before launching')
   const members = approved.members
@@ -1599,8 +1848,12 @@ export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ mem
         if (!sent) throw new Error(`Failed to release ${member.name}`)
         if (worker) worker.released = true
       })
-    }, id => conversationService.stopSessionAndWait(id))
+    }, async id => {
+      const worker = [...launch.workers.values()].find(item => item.sessionId === id)
+      if (worker) await stopWorkerProcess(launch, worker)
+    })
 
+    if (launch.stopped) throw new Error('Team launch cancelled')
     // One supervisor owns each worker inbox. SDK serializes user turns; a worker
     // remains connected while idle and wakes when another teammate writes.
     launch.running = true
@@ -1610,7 +1863,11 @@ export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ mem
     await conversationService.sendMessage(plan.sessionId, teamLaunchedNotice(plan.teamName, waitingNames), undefined, { synthetic: true })
     return { memberIds }
   } catch (error) {
-    await stopTeamPlanRuntime(plan.planId)
+    try {
+      await stopTeamPlanRuntime(plan.planId, plan)
+    } catch (stopError) {
+      throw new TeamPlanExecutionInterruptedError(stopError instanceof Error ? stopError.message : String(stopError))
+    }
     if (executionStarted) throw new TeamPlanExecutionInterruptedError(error instanceof Error ? error.message : String(error))
     throw error
   }
@@ -1643,6 +1900,7 @@ export async function reclaimUnstartedLaunch(plan: TeamPlanRecord): Promise<bool
 /** Keep released teams resumable while preventing every supervisor wake. */
 export async function quiesceTeamPlanRuntimesForMigration(): Promise<void> {
   const parents = new Set([...launches.values()].map(launch => launch.parentId))
+  for (const { plan } of admitting.values()) parents.add(plan.sessionId)
   for (const parent of parents) pauseLaunchesForLead(parent)
   for (const launch of launches.values()) {
     if (launch.timer) clearInterval(launch.timer)
@@ -1658,6 +1916,20 @@ export async function quiesceTeamPlanRuntimesForMigration(): Promise<void> {
       }))
     }
   }
+}
+
+async function reconcileMailbox(teamName: string, name: string, delivery: MemberEntry['mailDelivery']) {
+  const unread = await readUnreadMessages(name, teamName)
+  const keys = new Set<string>()
+  if (!unread.length && !delivery) return { keys, uncertain: false }
+  const history = await readMailboxHistory(name, teamName)
+  const archived = new Set(history.filter(message => message.read).map(receiptKey))
+  for (const key of unread.map(receiptKey)) if (archived.has(key)) keys.add(key)
+  if (delivery) {
+    if (delivery.state !== 'accepted' && !delivery.keys.every(key => archived.has(key))) return { keys, uncertain: true }
+    for (const key of delivery.keys) keys.add(key)
+  }
+  return { keys, uncertain: false }
 }
 
 /**
@@ -1699,25 +1971,14 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
     }
     // The mailbox archives acknowledgements before replacing the live inbox.
     // After a crash, only the overlapping identities need receipt repair.
-    const unread = await readUnreadMessages(member.name, plan.teamName)
     const delivery = saved.mailDelivery
-    if (unread.length || delivery) {
-      const live = new Set(unread.map(receiptKey))
-      const history = await readMailboxHistory(member.name, plan.teamName)
-      const archived = new Set(history.filter(message => message.read).map(receiptKey))
-      const acknowledged = new Set([...archived].filter(id => live.has(id)))
-      if (delivery) {
-        if (delivery.state === 'accepted' || delivery.keys.every(id => archived.has(id))) {
-          for (const id of delivery.keys) acknowledged.add(id)
-          if (delivery.brief) worker.brief = undefined
-        } else {
-          worker.uncertainDelivery = true
-          worker.frozen = true
-        }
-      }
-      if (acknowledged.size && !worker.uncertainDelivery) {
-        worker.pendingAcknowledgement = { deliveryId: delivery?.id, keys: acknowledged }
-      }
+    const receipt = await reconcileMailbox(plan.teamName, member.name, delivery)
+    if (receipt.uncertain) {
+      worker.uncertainDelivery = true
+      worker.frozen = true
+    } else if (receipt.keys.size) {
+      if (delivery?.brief) worker.brief = undefined
+      worker.pendingAcknowledgement = { deliveryId: delivery?.id, keys: receipt.keys }
     }
     workers.set(member.id, worker)
   }
@@ -1761,17 +2022,15 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
   return true
 }
 
-/** Restore every approved launch (current and archived parent plans) of a lead's team. */
-export async function rehydrateTeamPlanRuntimesForSession(sessionId: string): Promise<boolean> {
-  const current = await findTeamPlanForSession(sessionId)
-  if (!current) return false
-  const plans: TeamPlanRecord[] = [current]
+async function archivedRunningPlans(current: TeamPlanRecord) {
+  const plans: TeamPlanRecord[] = []
   try {
     for (const file of await readdir(getTeamDir(current.teamName))) {
       if (!/^plan-[a-f0-9-]{36}\.json$/i.test(file)) continue
       try {
         const archived = teamPlanRecordSchema.parse(JSON.parse(await readFile(join(getTeamDir(current.teamName), file), 'utf8')))
-        if (archived.incarnationId === current.incarnationId && archived.sessionId === sessionId) plans.push(archived)
+        if (archived.state === 'running' && archived.incarnationId === current.incarnationId &&
+            archived.teamName === current.teamName && archived.sessionId === current.sessionId) plans.push(archived)
       } catch {
         // An unreadable archive cannot be restored; the live plan still can.
       }
@@ -1779,6 +2038,15 @@ export async function rehydrateTeamPlanRuntimesForSession(sessionId: string): Pr
   } catch {
     // No team directory: nothing to restore.
   }
+  return plans
+}
+
+/** Restore every approved launch (current and archived parent plans) of a lead's team. */
+export async function rehydrateTeamPlanRuntimesForSession(sessionId: string, expectedPlanId?: string): Promise<boolean> {
+  const current = await findTeamPlanForSession(sessionId)
+  if (!current || current.state === 'interrupted' || current.pendingEnd !== undefined ||
+      (expectedPlanId && current.planId !== expectedPlanId)) return false
+  const plans = [current, ...await archivedRunningPlans(current)]
   let restored = false
   for (const plan of plans) {
     if (plan.state === 'running' && await rehydrateTeamPlanRuntime(plan)) restored = true
@@ -1834,7 +2102,7 @@ export function hasActiveTeamWorkForParent(parentSessionId: string): boolean {
 
 /** Include queued mail and dependency-ready work before the supervisor admits it. */
 export async function hasPendingTeamPowerWork(): Promise<boolean> {
-  if (controlOperations.size > 0 || stoppingOperations.size > 0 || teamService.hasPendingMemberMessages()) return true
+  if (admitting.size || controlOperations.size || stoppingOperations.size || teamService.hasPendingMemberMessages()) return true
   for (const launch of launches.values()) {
     // Stopping can still be draining worker I/O; do not call that completed.
     if ([...launch.workers.values()].some(worker => worker.starting || worker.powerOperations)) return true
@@ -1867,20 +2135,31 @@ export async function hasPendingTeamPowerWork(): Promise<boolean> {
  * running is paused (the user's Stop) rather than ended; a launch that has not
  * finished starting is still revoked.
  */
-export async function stopTeamPlanRuntimesForParent(parentSessionId: string, options: { pauseReleased?: boolean; incarnations?: ReadonlySet<string> } = {}): Promise<void> {
-  const targeted = (plan: TeamPlanRecord) => !options.incarnations || options.incarnations.has(plan.incarnationId)
+export async function stopTeamPlanRuntimesForParent(parentSessionId: string, options: { pauseReleased?: boolean; incarnations?: ReadonlySet<string>; plan?: TeamPlanRecord } = {}): Promise<void> {
+  const target = options.plan
+  const targeted = (plan: TeamPlanRecord) => {
+    if (options.incarnations && !options.incarnations.has(plan.incarnationId)) return false
+    if (!target) return true
+    return target.state === 'launching' && target.sessionId === parentSessionId &&
+      plan.revision === target.revision && sameApproval(plan, target)
+  }
   const owned = () => [...launches.entries()].filter(([, launch]) =>
     launch.parentId === parentSessionId && targeted(launch.plan) && !(options.pauseReleased && launch.running))
   const stopOwned = () => Promise.all(owned().map(([planId]) => stopTeamPlanRuntime(planId)))
   const hadReleasedWork = owned().some(([, launch]) => launch.released)
   const endedRunning = owned().filter(([, launch]) => launch.running).map(([, launch]) => launch.plan)
   await stopOwned()
-  const plan = await findTeamPlanForSession(parentSessionId)
-  if (plan?.state === 'launching' && targeted(plan)) {
-    await mutateTeamPlan(plan.teamName, { ...plan, expectedRevision: plan.revision }, current => ({
-      ...current, state: hadReleasedWork ? 'interrupted' : 'cancelled',
-      launch: { ...current.launch, status: 'failed', executionStarted: hadReleasedWork, error: 'The user stopped team startup.' },
-    })).catch(error => {
+  const plan = target ?? await findTeamPlanForSession(parentSessionId)
+  // A fully released launch may still be awaiting its running-state commit.
+  const paused = plan && options.pauseReleased && launches.get(plan.planId)?.running
+  if (!paused && plan?.state === 'launching' && targeted(plan)) {
+    await mutateTeamPlan(plan.teamName, { ...plan, expectedRevision: plan.revision }, current => {
+      if (current.state !== 'launching' || !targeted(current)) throw new TeamPlanError('Team launch changed')
+      return {
+        ...current, state: hadReleasedWork ? 'interrupted' : 'cancelled',
+        launch: { ...current.launch, status: 'failed', executionStarted: hadReleasedWork, error: 'The user stopped team startup.' },
+      }
+    }).catch(error => {
       // A concurrent approval/cancellation changes the revision; the second
       // ownership pass still revokes any process launch admitted in that window.
       console.error('[TeamPlanRuntime] stopped plan changed concurrently', error)
@@ -1932,17 +2211,22 @@ export async function endTeamsForParent(parentSessionId: string): Promise<void> 
  * is left as it is.
  */
 export async function endTeamOfPlan(plan: TeamPlanRecord, options: { unlessStarted?: boolean } = {}): Promise<boolean> {
-  const canEnd = () => {
+  const canEnd = async () => {
+    // A replacement can have the same name, lead and creation millisecond.
+    const current = await readTeamPlan(plan.teamName)
+    if (!current || current.revision !== plan.revision || !sameApproval(current, plan)) return false
     const team = readTeamFile(plan.teamName)
     return team?.leadSessionId === plan.sessionId && incarnationOf(team) === plan.incarnationId &&
       !(options.unlessStarted && team.members.some(member => member.agentId !== team.leadAgentId))
   }
-  if (!canEnd()) return false
+  if (!await canEnd()) return false
   for (const [planId, launch] of [...launches]) {
-    if (launch.plan.incarnationId === plan.incarnationId) await stopTeamPlanRuntime(planId)
+    if (launch.plan.incarnationId !== plan.incarnationId || launch.parentId !== plan.sessionId) continue
+    if (launches.get(planId) !== launch) return false
+    await stopTeamPlanRuntime(planId, launch.plan)
   }
   const ended = await withTaskListLifecycleLock(getCanonicalTeamTaskListId(plan.teamName), async () => {
-    if (!canEnd()) return false
+    if (!await canEnd()) return false
     await cleanupTeamDirectories(plan.teamName)
     return true
   })

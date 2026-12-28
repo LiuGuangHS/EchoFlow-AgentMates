@@ -8,6 +8,12 @@ type ConnectionStateHandler = (state: WebSocketConnectionState) => void
 
 const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
+const DISCONNECT_TIMEOUT_MS = 2_000
+
+type PendingClose = {
+  signal?: Promise<boolean>
+  finish?: (confirmed: boolean) => void
+}
 
 type Connection = {
   ws: WebSocket
@@ -16,19 +22,24 @@ type Connection = {
   state: WebSocketConnectionState
   reconnectTimer: ReturnType<typeof setTimeout> | null
   reconnectAttempt: number
+  awaitingReconnectSync: boolean
+  supportsTargetedStop: boolean
   pingInterval: ReturnType<typeof setInterval> | null
   pongTimeout: ReturnType<typeof setTimeout> | null
   intentionalClose: boolean
   pendingMessages: ClientMessage[]
 }
 
-function isValidApprovalMessage(message: ServerMessage): boolean {
+function isValidControlMessage(message: ServerMessage): boolean {
   const ids = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(id => typeof id === 'string' && id.length > 0))
   switch (message.type) {
+    case 'session_state':
+      return (message.turnState === 'running' || message.turnState === 'idle') && ids(message.activeBackgroundTaskIds)
     case 'permission_requests_snapshot':
       return ids(message.toolRequestIds) && ids(message.computerUseRequestIds) && typeof message.turnActive === 'boolean'
     case 'permission_request':
       return typeof message.requestId === 'string' && message.requestId.length > 0 && typeof message.toolName === 'string' &&
+        (message.submitting === undefined || typeof message.submitting === 'boolean') &&
         (message.autoAnswerDeadline === undefined || message.autoAnswerDeadline === null || (typeof message.autoAnswerDeadline === 'number' && Number.isFinite(message.autoAnswerDeadline)))
     case 'computer_use_permission_request':
       return typeof message.requestId === 'string' && message.requestId.length > 0 && !!message.request && typeof message.request === 'object'
@@ -49,6 +60,24 @@ function isValidApprovalMessage(message: ServerMessage): boolean {
 
 class WebSocketManager {
   private connections = new Map<string, Connection>()
+  private closing = new Map<string, PendingClose>()
+
+  // Only placeholder cleanup waits. A live or reconnecting socket vetoes it.
+  getDisconnectSignal(sessionId: string): boolean | Promise<boolean> {
+    if (this.connections.has(sessionId)) return false
+    const pending = this.closing.get(sessionId)
+    if (!pending) return true
+
+    // Timeout ends this wait, but only the socket's close event confirms closure.
+    pending.signal ??= new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => resolve(false), DISCONNECT_TIMEOUT_MS)
+      pending.finish = confirmed => {
+        clearTimeout(timer)
+        resolve(confirmed)
+      }
+    })
+    return pending.signal
+  }
 
   isConnected(sessionId: string): boolean {
     const conn = this.connections.get(sessionId)
@@ -82,16 +111,22 @@ class WebSocketManager {
       state: existing && existing.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
       reconnectTimer: null,
       reconnectAttempt: existing?.reconnectAttempt ?? 0,
+      awaitingReconnectSync: false,
+      supportsTargetedStop: false,
       pingInterval: null,
       pongTimeout: null,
       intentionalClose: false,
       pendingMessages: existing?.pendingMessages ?? [],
     }
+    this.closing.get(sessionId)?.finish?.(false)
+    this.closing.delete(sessionId)
     this.connections.set(sessionId, conn)
     this.emitConnectionState(conn, conn.state)
 
     ws.onopen = () => {
+      if (conn.intentionalClose || this.connections.get(sessionId) !== conn) return
       const isReconnect = conn.reconnectAttempt > 0
+      conn.awaitingReconnectSync = isReconnect
       conn.reconnectAttempt = 0
       this.emitConnectionState(conn, 'connected')
       this.startPingLoop(sessionId, conn)
@@ -108,9 +143,20 @@ class WebSocketManager {
     }
 
     ws.onmessage = (event) => {
+      // Reconnects share subscribers, but frames belong to one transport.
+      if (conn.intentionalClose || this.connections.get(sessionId) !== conn || ws.readyState >= WebSocket.CLOSING) return
       try {
         const msg = JSON.parse(event.data as string) as ServerMessage
-        if (!msg || typeof msg !== 'object' || !isValidApprovalMessage(msg)) return
+        if (!msg || typeof msg !== 'object' || !isValidControlMessage(msg)) return
+        if (msg.type === 'connected') {
+          // An old server ignores extra stop fields and would stop its current turn.
+          conn.supportsTargetedStop = msg.sessionId === sessionId &&
+            (msg.stopTurnId === null || typeof msg.stopTurnId === 'string')
+        }
+        if (msg.type === 'session_state') {
+          if (conn.state !== 'connected') return
+          conn.awaitingReconnectSync = false
+        }
         if (msg.type === 'pong') {
           this.clearPongTimeout(conn)
         }
@@ -146,10 +192,19 @@ class WebSocketManager {
       conn.reconnectTimer = null
     }
     conn.pendingMessages = []
-    this.emitConnectionState(conn, 'disconnected')
-
-    conn.ws.close()
     this.connections.delete(sessionId)
+    if (conn.ws.readyState !== WebSocket.CLOSED) {
+      const pending: PendingClose = {}
+      this.closing.set(sessionId, pending)
+      conn.ws.onclose = () => {
+        if (this.closing.get(sessionId) !== pending) return
+        this.closing.delete(sessionId)
+        pending.finish?.(true)
+      }
+    }
+    // Listeners may synchronously reconnect. Close only the detached socket.
+    this.emitConnectionState(conn, 'disconnected')
+    conn.ws.close()
   }
 
   disconnectAll() {
@@ -159,11 +214,27 @@ class WebSocketManager {
   }
 
   send(sessionId: string, message: ClientMessage) {
-    if ((message.type === 'permission_response' || message.type === 'computer_use_permission_response') && !this.isConnected(sessionId)) {
-      // Decisions are never replayed before the owner snapshot on a new connection.
-      throw new Error('Approval requires a connected session')
+    const native = message.type === 'open_native_agent' || message.type === 'get_native_delivery' ||
+      (message.type === 'user_message' && message.nativeMessageUuid !== undefined)
+    if (native && !this.isConnected(sessionId)) {
+      throw new Error('Native delivery requires a connected session')
     }
     let conn = this.connections.get(sessionId)
+    if (message.type === 'permission_response' || message.type === 'computer_use_permission_response' ||
+        message.type === 'ask_user_question_activity') {
+      if (conn?.state !== 'connected' || conn.awaitingReconnectSync || conn.ws.readyState !== WebSocket.OPEN) {
+        throw new Error('Approval requires a connected session')
+      }
+    }
+    // Stops must never open a socket or follow queued prompts into another run.
+    if (message.type === 'stop_generation' || message.type === 'stop_background_task') {
+      if (conn?.state !== 'connected' || conn.awaitingReconnectSync || conn.ws.readyState !== WebSocket.OPEN) {
+        throw new Error('Stop requires a synchronized session')
+      }
+      if (message.type === 'stop_generation' && message.target && !conn.supportsTargetedStop) {
+        throw new Error('Server does not support targeted stop')
+      }
+    }
     if (!conn) {
       this.connect(sessionId)
       conn = this.connections.get(sessionId)

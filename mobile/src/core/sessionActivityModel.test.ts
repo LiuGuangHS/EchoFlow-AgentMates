@@ -24,7 +24,7 @@ import {
 } from './sessionActivityModel'
 import { runKey, taskKey } from './subagentLive'
 import type { ClientMessage, SubagentLive } from './types'
-import type { TaskInfo, TeamMember, TeamWorkbenchSessionTimeline } from '../ui/activity/activityData'
+import { teamMessages, type TaskInfo, type TeamMember, type TeamWorkbenchSessionTimeline } from '../ui/activity/activityData'
 
 const info = (patch: Partial<TaskInfo>): TaskInfo => ({
   id: '1',
@@ -312,6 +312,23 @@ describe('团队', () => {
     expect(team?.members.map((row) => [row.name, row.state, row.tasks.map((task) => task.state)])).toEqual([['builder', '已退出', ['done']]])
     expect(teamModel({ ...archived, snapshots: [] }, [], { ended: true })).toBeNull()
   })
+  test('归档和历史重建的团队可读，保留当前实例的消息和成员，旧运行状态不再生效', () => {
+    for (const source of ['archive', 'transcript'] as const) {
+      const history = timeline([member({ activity: 'active' })], [], { source })
+      const latest = history.snapshots[0]!
+      const message = { id: 'm', from: 'builder', to: 'team-lead', kind: 'direct', text: '完成', timestamp: '2026-01-02' }
+      latest.messages = [message]
+      history.snapshots.unshift(
+        { ...latest, team: { ...latest.team, incarnationId: 'old' }, messages: [{ ...message, id: 'other' }] },
+        { ...latest, messages: [{ ...message, id: 'start', timestamp: '2026-01-01' }, message] }
+      )
+      const model = deriveActivity(data({ team: history }))
+      expect(model.team).toBeNull()
+      expect(model.active).toBe(false)
+      expect(model.archivedTeam?.members[0]?.state).toBe('已退出')
+      expect(teamMessages(history).map(item => item.id)).toEqual(['start', 'm'])
+    }
+  })
   test('归档、已删除、没有快照的团队不属于运行中', () => {
     expect(teamModel(null)).toBeNull()
     expect(teamModel(timeline([member({})], [], { source: 'archive' }))).toBeNull()
@@ -530,6 +547,37 @@ describe('ActivityStore 轮询', () => {
     expect(h.calls[before]?.team).toBe(true)
   })
 
+  test('短回合结束和回到前台都能发现新团队，不受上次 404 的探测间隔限制', async () => {
+    const h = harness()
+    h.store.configure(config({ turnActive: true }))
+    await settle()
+    h.store.configure(config())
+    await settle()
+    expect(h.calls.at(-1)?.team).toBe(true)
+    h.store.configure(config({ visible: false }))
+    h.set({ team: timeline([member({ activity: 'active' })]) })
+    h.store.configure(config())
+    await settle()
+    expect(h.store.getSnapshot().team?.incarnationId).toBe('i1')
+    h.store.dispose()
+  })
+
+  test('失焦时取消旧请求和排队的刷新，晚到的工作台不能覆盖回到前台的结果', async () => {
+    const h = harness({ team: timeline([member({})]) })
+    const release = h.hold()
+    h.store.configure(config())
+    await h.store.refresh({ forceTeam: true })
+    h.store.configure(config({ visible: false }))
+    release()
+    await settle()
+    expect(h.calls).toHaveLength(1)
+    expect(h.store.getSnapshot().team).toBeNull()
+    h.store.configure(config())
+    await settle()
+    expect(h.store.getSnapshot().team?.teamName).toBe('team')
+    h.store.dispose()
+  })
+
   test('团队方案状态一变（刚确认）就连团队一起重读，不等团队探测的间隔', async () => {
     const h = harness()
     h.store.configure(config({ turnActive: true, teamPlanKey: 'p1:review_pending' }))
@@ -677,12 +725,19 @@ describe('ActivityStore 停止', () => {
     expect(own).toHaveLength(1)
     expect(h.sent).toHaveLength(0)
   })
+  test('切换或离开会话后，过期的后台停止确认不会发给新连接', async () => {
+    const h = await ready()
+    h.store.dispose()
+    expect(h.store.stopTask('c1')).toBe(false)
+    expect(h.sent).toEqual([])
+  })
   test('电脑一直不回：超时后解除停止中并提示；任务如期结束则不提示', async () => {
     const h = await ready()
     h.store.stopTask('c1')
     await h.timers.advance(STOP_TIMEOUT_MS)
     expect(h.store.getSnapshot().stopping).toEqual({})
     expect(h.store.getSnapshot().stopError).toContain('没有回应')
+    expect(h.store.getSnapshot().stopError).not.toContain('电脑')
 
     const ok = await ready()
     ok.store.stopTask('c1')
@@ -742,5 +797,14 @@ describe('createActivityFetcher', () => {
     expect(result.background).toHaveLength(1)
     expect(result.errors).toHaveLength(1)
     expect(result.errors[0]).toStartWith('任务：')
+  })
+  test('团队权限失效会清除旧名单，临时失败仍保留上次结果', async () => {
+    for (const status of [401, 403, 500]) {
+      const { api } = fixture({ ...routes, '/api/teams/session/s%2F1/workbench': { status, body: { error: 'failed' } } })
+      const result = await createActivityFetcher(api, 's/1')(new AbortController().signal, { team: true })
+      expect(result.team).toBe(status === 500 ? undefined : null)
+      expect(result.errors).toHaveLength(1)
+      expect(result.background).toHaveLength(1)
+    }
   })
 })

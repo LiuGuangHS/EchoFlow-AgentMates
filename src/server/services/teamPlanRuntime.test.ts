@@ -106,12 +106,12 @@ describe('ending a team at the user\'s request', () => {
     const { writeTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')
     const { ensureTeamDraft } = await import('../../utils/swarm/teamPlanStore.js')
     const tasks = await import('../../utils/tasks.js')
+    const listId = tasks.getCanonicalTeamTaskListId('review')
+    await tasks.withTaskListLifecycleLock(listId, () => tasks.beginTaskListLifecycle(listId, { teamName: 'review', createdAt: 1, leadSessionId: 'session' }))
     await writeTeamFileAsync('review', { name: 'review', createdAt: 1, leadAgentId: 'team-lead@review', leadSessionId: 'session', members: [
       { agentId: 'team-lead@review', name: 'team-lead', joinedAt: 1, tmuxPaneId: '', cwd: home, subscriptions: [] },
       ...members.map(member => ({ ...member, joinedAt: 1, tmuxPaneId: '', cwd: home, subscriptions: [], backendType: 'process' as const })),
     ] })
-    const listId = tasks.getCanonicalTeamTaskListId('review')
-    await tasks.withTaskListLifecycleLock(listId, () => tasks.beginTaskListLifecycle(listId, { teamName: 'review', createdAt: 1, leadSessionId: 'session' }))
     await tasks.createTask(listId, { subject: 'materialized by the launch', description: '', status: 'pending', owner: 'worker', blocks: [], blockedBy: [] })
     return ensureTeamDraft('review', 'session', runtime)
   }
@@ -136,6 +136,24 @@ describe('ending a team at the user\'s request', () => {
       hasSession.mockRestore()
       control.mockRestore()
     }
+  })
+
+  test('ending an old plan leaves a new team created in the same millisecond intact', async () => {
+    const { cleanupTeamDirectories, readTeamFile } = await import('../../utils/swarm/teamHelpers.js')
+    const { readTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
+    const { listTasks, readTaskListLifecycleState } = await import('../../utils/tasks.js')
+    const { endTeamOfPlan } = await import('./teamPlanRuntime.js')
+    const old = await team([])
+    await cleanupTeamDirectories('review')
+    const replacement = await team([])
+    expect(replacement.incarnationId).toBe(old.incarnationId)
+    expect(replacement.planId).not.toBe(old.planId)
+    const before = await readTaskListLifecycleState('review')
+    expect(await endTeamOfPlan(old)).toBe(false)
+    expect(readTeamFile('review')).toBeTruthy()
+    expect(await readTeamPlan('review')).toEqual(replacement)
+    expect(await listTasks('review')).toHaveLength(1)
+    expect(await readTaskListLifecycleState('review')).toEqual(before)
   })
 
   test('a team a member already joined is only ended when asked to end it whole', async () => {

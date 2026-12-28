@@ -1,4 +1,4 @@
-import { useCallback, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Image, Platform, View } from 'react-native'
 import { useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { fetch as expoFetch } from 'expo/fetch'
@@ -6,8 +6,10 @@ import { Directory, File as NativeFile, Paths } from 'expo-file-system'
 import * as Sharing from 'expo-sharing'
 import { randomUUID } from 'expo-crypto'
 import { useConnection } from '../state/AppContext'
+import { phoneId } from '../core/localRuntime'
 import { FocusedRequests } from '../core/focusedRequests'
 import { useFocusedResource } from '../core/useFocusedResource'
+import { saveFocusedWorkspaceFile } from '../core/workspaceSave'
 import { shareFocusedWorkspaceFile } from '../core/workspaceShare'
 import { downloadWorkspaceFile, type DownloadFetch } from '../core/workspaceDownload'
 import { fetchCredentials } from '../state/api'
@@ -27,6 +29,8 @@ import {
   Loading,
   Mono,
   Spinner,
+  TextButton,
+  Toast,
   useColors,
 } from '../ui/kit'
 import { ReaderScreen, SubtitleLine } from '../ui/results/parts'
@@ -45,16 +49,18 @@ type WorkspaceFile = {
   error?: string
 }
 
-/** 只读文件预览：文本带行号和轻量高亮，图片按比例显示，其他格式请到电脑上打开。 */
+/** 只读文件预览：文本带行号和轻量高亮，图片按比例显示。 */
 export default function FilePreview() {
   const { id, host, path } = useLocalSearchParams<{ id: string; host: string; path: string }>()
   return <FilePage key={`${host}:${id}:${path}`} hostId={host} id={id} path={path ?? ''} />
 }
 
-const SHARE_TIMEOUT_MS = 30000
+const DOWNLOAD_TIMEOUT_MS = 30000
 
 function FilePage({ hostId, id, path }: { hostId: string; id: string; path: string }) {
   const colors = useColors()
+  const local = hostId === phoneId
+  const canSave = local && Platform.OS === 'android'
   const { host, client, credential, error: connectionError } = useConnection(hostId)
   const root = `/api/sessions/${encodeURIComponent(id)}/workspace`
   const resource = useFocusedResource(
@@ -69,62 +75,83 @@ function FilePage({ hostId, id, path }: { hostId: string; id: string; path: stri
     )
   )
   const [transfers] = useState(() => new FocusedRequests())
-  const [sharing, setSharing] = useState(false)
-  const [shareError, setShareError] = useState('')
+  const locked = useRef(false)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const [saved, setSaved] = useState('')
+  useEffect(() => {
+    if (!saved) return
+    const timer = setTimeout(() => setSaved(''), 3000)
+    return () => clearTimeout(timer)
+  }, [saved])
   useFocusEffect(
     useCallback(() => {
+      locked.current = false
+      setExporting(false)
+      setSaved('')
+      setExportError('')
+      if (!host || credential === undefined) return
       transfers.focus()
-      setSharing(false)
       return () => transfers.blur()
-    }, [transfers])
+    }, [transfers, host, credential])
   )
 
-  async function shareFile() {
-    if (!host || credential === undefined || sharing) return
+  async function exportFile(action: 'save' | 'share') {
+    if (!host || credential === undefined || locked.current) return
     const request = transfers.begin()
     if (!request) return
-    setSharing(true)
-    setShareError('')
-    const timeout = setTimeout(() => {
-      if (request.isCurrent()) {
-        setShareError('文件下载超时，请重试')
-        setSharing(false)
+    locked.current = true
+    setExporting(true)
+    setExportError('')
+    setSaved('')
+    const download = (signal: AbortSignal) => {
+      const timeout = setTimeout(() => {
+        if (!request.isCurrent()) return
+        setExportError('文件下载超时，请重试')
+        locked.current = false
+        setExporting(false)
         transfers.invalidate()
-      }
-    }, SHARE_TIMEOUT_MS)
+      }, DOWNLOAD_TIMEOUT_MS)
+      const adapter = Platform.OS === 'web' ? fetch : expoFetch
+      return downloadWorkspaceFile(
+        host, credential, id, path, adapter as DownloadFetch, signal, fetchCredentials
+      ).finally(() => clearTimeout(timeout))
+    }
     try {
+      if (action === 'save') {
+        const message = await saveFocusedWorkspaceFile(request, download)
+        if (message && request.isCurrent()) setSaved(message)
+        return
+      }
       if (Platform.OS === 'web') {
         // 浏览器没有系统分享面板：直接下载到手机。
-        const result = await downloadWorkspaceFile(
-          host, credential, id, path, fetch as DownloadFetch, undefined, fetchCredentials
-        )
+        const result = await download(request.signal)
         if (request.isCurrent()) saveInBrowser(result.bytes, result.name, result.mimeType)
         return
       }
       await shareFocusedWorkspaceFile(request, {
-        download: (signal) =>
-          downloadWorkspaceFile(host, credential, id, path, expoFetch as DownloadFetch, signal),
+        download,
         available: Sharing.isAvailableAsync,
-        write(result) {
+        async write(result) {
           const directory = new Directory(Paths.cache, 'agentmates-exports', randomUUID())
           directory.create({ idempotent: true, intermediates: true })
           const target = new NativeFile(directory, result.name)
-          target.write(result.bytes)
+          await target.write(result.bytes)
           return target.uri
         },
-        share: (uri, result) => {
-          clearTimeout(timeout)
-          return Sharing.shareAsync(uri, {
+        share: (uri, result) =>
+          Sharing.shareAsync(uri, {
             mimeType: result.mimeType,
             dialogTitle: '存储或分享文件',
-          })
-        },
+          }),
       })
     } catch (error) {
-      if (request.isCurrent()) setShareError(errorMessage(error))
+      if (request.isCurrent()) setExportError(errorMessage(error))
     } finally {
-      clearTimeout(timeout)
-      if (request.isCurrent()) setSharing(false)
+      if (request.isCurrent()) {
+        locked.current = false
+        setExporting(false)
+      }
     }
   }
 
@@ -132,14 +159,36 @@ function FilePage({ hostId, id, path }: { hostId: string; id: string; path: stri
   const { name } = splitPath(path)
   const dir = parentDir(path)
   const size = file?.state === 'ok' || (file?.size ?? 0) > 0 ? formatBytes(file?.size) : ''
-  const error = connectionError || resource.error || shareError
+  const error = connectionError || exportError || resource.error
   const fallback = file ? previewFallback(file) : null
+  const disabled = !host || credential === undefined
+  const shareButton = (
+    <IconButton
+      icon="share"
+      label={Platform.OS === 'web' ? '下载文件' : '存储或分享文件'}
+      iconSize={20}
+      color={colors.ink2}
+      disabled={disabled}
+      onPress={() => void exportFile('share')}
+    />
+  )
 
   let body: ReactNode
   if (!file) body = error ? null : <Loading />
-  else if (fallback)
-    body = <EmptyState icon="file" title={fallback.title} detail={fallback.detail} />
-  else if (file.previewType === 'image' && file.dataUrl)
+  else if (fallback) {
+    let detail = fallback.detail
+    if (canSave && ['ok', 'binary', 'too_large'].includes(file.state))
+      detail = '点右上角「另存为」保存到手机文件夹，或分享给其他应用。'
+    else if (local && file.state === 'ok')
+      detail = '可点右上角的分享按钮，用其他应用打开文件。'
+    body = (
+      <EmptyState
+        icon="file"
+        title={local ? '暂时无法预览' : fallback.title}
+        detail={detail}
+      />
+    )
+  } else if (file.previewType === 'image' && file.dataUrl)
     body = (
       <View style={{ flex: 1, padding: 16 }}>
         <Image
@@ -165,22 +214,19 @@ function FilePage({ hostId, id, path }: { hostId: string; id: string; path: stri
         ) : undefined
       }
       right={
-        sharing ? (
+        exporting ? (
           <View style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}>
             <Spinner size={18} color={colors.ink2} track={colors.fill} />
           </View>
-        ) : (
-          <IconButton
-            icon="share"
-            label={Platform.OS === 'web' ? '下载文件' : '存储或分享文件'}
-            iconSize={20}
-            color={colors.ink2}
-            disabled={!host || credential === undefined}
-            onPress={() => void shareFile()}
-          />
-        )
+        ) : canSave ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <TextButton title="另存为" disabled={disabled} onPress={() => void exportFile('save')} />
+            {shareButton}
+          </View>
+        ) : shareButton
       }
     >
+      {saved ? <Toast text={saved} top={8} /> : null}
       {error ? <InlineError text={error} style={{ margin: 16, marginBottom: file ? 0 : 16 }} /> : null}
       {file?.truncated ? (
         <Callout style={{ marginHorizontal: 16, marginTop: 12 }}>文件较大，只显示前面一部分。</Callout>

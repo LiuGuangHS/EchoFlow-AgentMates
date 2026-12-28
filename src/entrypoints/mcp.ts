@@ -37,12 +37,7 @@ export async function startMCPServer(
   debug: boolean,
   verbose: boolean,
 ): Promise<void> {
-  // Use size-limited LRU cache for readFileState to prevent unbounded memory growth
-  // 100 files and 25MB limit should be sufficient for MCP server operations
-  const READ_FILE_STATE_CACHE_SIZE = 100
-  const readFileStateCache = createFileStateCacheWithSizeLimit(
-    READ_FILE_STATE_CACHE_SIZE,
-  )
+  const readFileStateCache = createFileStateCacheWithSizeLimit()
   setCwd(cwd)
   const server = new Server(
     {
@@ -142,7 +137,7 @@ export async function startMCPServer(
           (args as never) ?? {},
           toolUseContext,
         )
-        if (validationResult && !validationResult.result) {
+        if (validationResult && validationResult.result !== true) {
           throw new Error(
             `Tool ${name} input is invalid: ${validationResult.message}`,
           )

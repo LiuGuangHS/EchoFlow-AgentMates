@@ -1,4 +1,6 @@
 import type { Host } from '../../core/types'
+import type { AddressRecovery } from '../../state/hostAddress'
+import { phoneId } from '../../core/localRuntime'
 import { hostStatusLine, networkName, type HostLink, type StatusTone } from './homeModel'
 import { PRODUCT_NAME } from '../../config/productIdentity.generated'
 
@@ -53,7 +55,8 @@ export function pairingNote(
  */
 export function computerCardView(input: {
   link: HostLink
-  host: Pick<Host, 'auth'>
+  recovery?: AddressRecovery
+  host: Pick<Host, 'auth'> & { id?: string }
   lastSyncedAt?: number
   now: number
   model?: string
@@ -67,7 +70,33 @@ export function computerCardView(input: {
     buttons: [],
     trailing: 'chevron',
   }
+  const recovery = host.auth === 'remote' ? input.recovery : undefined
+  if (recovery === 'checking') {
+    return { ...base, lead: 'spinner', leadTone: 'faint', text: [{ text: '正在验证新地址…' }], textTone: 'ink3' }
+  }
+  if (recovery === 'repair') {
+    return {
+      ...base, tile: 'err', leadTone: 'err', textTone: 'err', trailing: 'repair',
+      text: [{ text: '新地址配对失败，请重新扫码' }],
+    }
+  }
+  if (recovery && (link === 'offline' || link === 'failed')) {
+    return {
+      ...base, lead: 'ring', leadTone: 'attn', textTone: 'attn', trailing: 'repair',
+      text: [{ text: recovery === 'expired' ? '换址通知已过期' : '未能自动更新地址' }],
+      detail: '请确认电脑在线、手机网络正常。如果仍然连不上，请扫描电脑上的新二维码重新配对。',
+    }
+  }
   const line = hostStatusLine(link, host, lastSyncedAt, now)
+  if (host.id === phoneId) {
+    if (link === 'online') {
+      const model = input.model === '未配置' ? '模型未配置' : input.model
+      const text = model ? `运行中 · ${model}` : '运行中'
+      return { ...base, leadTone: 'ok', text: [{ text }], textTone: 'ink3' }
+    }
+    if (link === 'offline' || link === 'unauthorized')
+      return { ...base, leadTone: 'err', text: [{ text: '本机已断开' }], textTone: 'err' }
+  }
   switch (link) {
     case 'online': {
       const note = pairingNote(host, input.expiresAt, now)
@@ -121,7 +150,7 @@ export function computerCardView(input: {
 }
 
 /** 读屏文案：电脑名 + 状态行 + 去向。 */
-export function computerCardLabel(name: string, view: ComputerCardView) {
+export function computerCardLabel(name: string, view: ComputerCardView, hostId?: string) {
   const status = view.text.map((part) => part.text).join('')
-  return `${name}，${status}，打开电脑设置`
+  return hostId === phoneId ? `${name}，${status}` : `${name}，${status}，打开电脑设置`
 }

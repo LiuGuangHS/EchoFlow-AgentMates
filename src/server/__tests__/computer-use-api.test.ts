@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import * as helperBridge from '../../utils/computerUse/cuHelperBridge.js'
+import * as macApps from '../api/macInstalledApps.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -103,6 +105,13 @@ describe('Computer Use API authorized app config', () => {
     expect(JSON.parse(raw)).toMatchObject({ enabled: false })
   })
 
+  it('preserves the global switch when a patch omits enabled', async () => {
+    expect((await callAuthorizedApps('PUT', { enabled: true })).status).toBe(200)
+    expect((await callAuthorizedApps('PUT', { grantFlags: { clipboardRead: false } })).status).toBe(200)
+    const response = await callAuthorizedApps('GET')
+    expect(await response.json()).toMatchObject({ enabled: true, grantFlags: { clipboardRead: false } })
+  })
+
   it('persists and normalizes a custom Python interpreter path', async () => {
     const pythonPath = '  C:\\Users\\me\\miniconda3\\envs\\cu\\python.exe  '
     const putRes = await callAuthorizedApps('PUT', { pythonPath })
@@ -143,6 +152,7 @@ describe('Computer Use API authorized app config', () => {
   it('rejects malformed config patches without writing them', async () => {
     const invalidBodies = [
       { enabled: 'false' },
+      { enabled: null },
       { grantFlags: { clipboardRead: 'yes' } },
       { authorizedApps: [{ bundleId: '', displayName: 'Preview' }] },
       {
@@ -251,7 +261,213 @@ describe('Computer Use API authorized app config', () => {
   })
 })
 
+describe('installed app lookup', () => {
+  const app = { bundleId: 'com.example.Notes', displayName: 'Notes', path: '/Applications/Notes.app' }
+  let platform: PropertyDescriptor
+  let scan: ReturnType<typeof spyOn<typeof macApps, 'listInstalledMacApps'>>
+  let helper: ReturnType<typeof spyOn<typeof helperBridge, 'callCuHelper'>>
+
+  beforeEach(() => {
+    platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    scan = spyOn(macApps, 'listInstalledMacApps').mockResolvedValue([])
+    helper = spyOn(helperBridge, 'callCuHelper').mockResolvedValue([])
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' })
+  })
+
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', platform)
+    helper.mockRestore()
+    scan.mockRestore()
+  })
+
+  async function getApps() {
+    const { handleComputerUseApi } = await importComputerUseApi()
+    const url = new URL('http://localhost/api/computer-use/apps')
+    const response = await handleComputerUseApi(new Request(url), url, ['api', 'computer-use', 'apps'])
+    expect(response.status).toBe(200)
+    return response.json()
+  }
+
+  it('uses the directory scan without calling the helper when applications are found', async () => {
+    scan.mockResolvedValue([app])
+    expect(await getApps()).toEqual({ apps: [app] })
+    expect(helper).not.toHaveBeenCalled()
+  })
+
+  it('falls back to native enumeration on an empty scan and omits icon data', async () => {
+    helper.mockResolvedValue([{ ...app, icon: 'large image' }])
+    expect(await getApps()).toEqual({ apps: [app] })
+    expect(scan).toHaveBeenCalledTimes(1)
+    expect(helper).toHaveBeenCalledTimes(1)
+    expect(helper).toHaveBeenCalledWith('list_installed_apps')
+  })
+
+  it('returns an empty list when the helper is unavailable or returns a non-list result', async () => {
+    helper.mockRejectedValueOnce(new Error('helper unavailable')).mockResolvedValueOnce({})
+    expect(await getApps()).toEqual({ apps: [] })
+    expect(await getApps()).toEqual({ apps: [] })
+    expect(helper).toHaveBeenCalledTimes(2)
+  })
+
+  it('shares a single native fallback across concurrent and cached icon lookups', async () => {
+    const { resolveInstalledAppPath, __resetInstalledAppPathCacheForTests } = await importComputerUseApi()
+    __resetInstalledAppPathCacheForTests()
+    try {
+      helper.mockResolvedValue([app])
+      const lookup = () => resolveInstalledAppPath(app.bundleId)
+      expect(await Promise.all([lookup(), lookup()])).toEqual([app.path, app.path])
+      expect(await lookup()).toBe(app.path)
+      expect(scan).toHaveBeenCalledTimes(1)
+      expect(helper).toHaveBeenCalledTimes(1)
+    } finally {
+      __resetInstalledAppPathCacheForTests()
+    }
+  })
+
+  it('skips macOS enumeration on other platforms', async () => {
+    for (const value of ['win32', 'linux', 'freebsd']) {
+      Object.defineProperty(process, 'platform', { ...platform, value })
+      expect(await getApps()).toEqual({ apps: [] })
+    }
+    expect(scan).not.toHaveBeenCalled()
+    expect(helper).not.toHaveBeenCalled()
+  })
+})
+
 describe('Computer Use platform capability', () => {
+  it.skipIf(process.platform !== 'linux')('coalesces real status requests without caching the native result', async () => {
+    const { handleComputerUseApi } = await importComputerUseApi()
+    const previousRoot = process.env.CLAUDE_APP_ROOT
+    const binaries = join(configDir!, 'app.asar.unpacked', 'src-tauri', 'binaries')
+    await mkdir(binaries, { recursive: true })
+    await writeFile(join(binaries, 'agent-desktop'), `#!/bin/sh
+echo "$1" >> "$CLAUDE_APP_ROOT.calls"
+sleep 0.05
+echo '{"ok":true,"command":"status","data":{"supported_surfaces":["fixture"]}}'
+`, { mode: 0o700 })
+    const url = new URL('http://localhost/api/computer-use/status')
+    const read = () => handleComputerUseApi(new Request(url), url, ['api', 'computer-use', 'status'])
+    try {
+      process.env.CLAUDE_APP_ROOT = join(configDir!, 'app.asar')
+      const responses = await Promise.all([read(), read(), read()])
+      for (const response of responses) {
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({ agentDesktop: { available: true } })
+      }
+      expect(await readFile(process.env.CLAUDE_APP_ROOT + '.calls', 'utf8')).toBe('status\n')
+      expect((await read()).status).toBe(200)
+      expect(await readFile(process.env.CLAUDE_APP_ROOT + '.calls', 'utf8')).toBe('status\nstatus\n')
+    } finally {
+      if (previousRoot === undefined) delete process.env.CLAUDE_APP_ROOT
+      else process.env.CLAUDE_APP_ROOT = previousRoot
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('checks permissions only with the asynchronously prepared helper', async () => {
+    const { checkStatus } = await importComputerUseApi()
+    const binary = join(configDir!, 'status-helper')
+    await writeFile(binary, `#!/bin/sh
+echo "$1" >> "$0.calls"
+echo '{"ok":true,"result":{"accessibility":false,"screenRecording":true}}'
+`, { mode: 0o700 })
+    const dependencies = {
+      platform: 'darwin',
+      detectMacosProductVersion: async () => '14.4',
+      resolveCuHelper: async () => ({ binary, reason: null }),
+    }
+    const statuses = await Promise.all([checkStatus(dependencies), checkStatus(dependencies)])
+    for (const status of statuses) {
+      expect(status.permissions).toEqual({ accessibility: false, screenRecording: true, error: null })
+    }
+    expect(await readFile(binary + '.calls', 'utf8')).toBe('check_permissions\n')
+  })
+
+  it('does not record a stale permission failure after cancellation', async () => {
+    const { checkCuHelperPermissions } = await importComputerUseApi()
+    const controller = new AbortController()
+    const late = Promise.withResolvers<never>()
+    const record = spyOn(diagnosticsService, 'recordEvent').mockImplementation(async () => undefined)
+    try {
+      const result = checkCuHelperPermissions(() => late.promise, controller.signal)
+      controller.abort(new Error('expired'))
+      late.reject(new Error('stale probe'))
+      await expect(result).rejects.toThrow('expired')
+      expect(record).not.toHaveBeenCalled()
+    } finally {
+      record.mockRestore()
+    }
+  })
+
+  it('cancels an in-flight native check and consumes its late rejection', async () => {
+    const { checkStatus } = await importComputerUseApi()
+    const pending = Promise.withResolvers<never>()
+    let aborted = false
+    const check = checkStatus({
+      platform: 'win32',
+      timeoutMs: 30,
+      getAgentDesktopStatus: async (_, signal) => {
+        signal?.addEventListener('abort', () => { aborted = true }, { once: true })
+        return pending.promise
+      },
+    })
+    await expect(check).rejects.toThrow('Computer Use status timed out')
+    expect(aborted).toBe(true)
+    pending.reject(new Error('late failure'))
+    await Bun.sleep(1)
+  })
+
+  it('shares only in-flight checks and allows an immediate retry after a failed probe', async () => {
+    const { checkStatus } = await importComputerUseApi()
+    let calls = 0
+    const dependencies = {
+      platform: 'linux',
+      getAgentDesktopStatus: async () => {
+        calls++
+        if (calls === 1) throw new Error('fixture failure')
+        return { available: false, binaryPath: null, reason: 'binary_missing' }
+      },
+    }
+    const results = await Promise.allSettled([checkStatus(dependencies), checkStatus(dependencies)])
+    expect(results.map(result => result.status)).toEqual(['rejected', 'rejected'])
+    expect(calls).toBe(1)
+    expect((await checkStatus(dependencies)).agentDesktop?.reason).toBe('binary_missing')
+    expect(calls).toBe(2)
+  })
+
+  it('expires the whole check and ignores late completion while a retry is running', async () => {
+    const { checkStatus } = await importComputerUseApi()
+    const first = Promise.withResolvers<string>()
+    const retry = Promise.withResolvers<string>()
+    const signals: AbortSignal[] = []
+    let preparations = 0
+    const dependencies = {
+      platform: 'darwin',
+      timeoutMs: 40,
+      detectMacosProductVersion: (signal: AbortSignal) => {
+        signals.push(signal)
+        return signals.length === 1 ? first.promise : retry.promise
+      },
+      isMacosRuntimeSupported: () => true,
+      resolveCuHelper: async () => {
+        preparations++
+        return { binary: null, reason: 'helper_missing' as const }
+      },
+    }
+    const results = await Promise.allSettled([checkStatus(dependencies), checkStatus(dependencies)])
+    expect(results.map(result => result.status)).toEqual(['rejected', 'rejected'])
+    expect(signals).toHaveLength(1)
+    expect(signals[0]?.aborted).toBe(true)
+    const next = checkStatus(dependencies)
+    first.resolve('14.5')
+    await Bun.sleep(1)
+    expect(preparations).toBe(0)
+    const joined = checkStatus(dependencies)
+    retry.resolve('15.0')
+    expect((await Promise.all([next, joined])).map(status => status.systemVersion)).toEqual(['15.0', '15.0'])
+    expect(signals).toHaveLength(2)
+    expect(preparations).toBe(1)
+  })
+
   for (const reason of ['helper_missing', 'helper_signature_invalid', 'helper_prepare_failed'] as const) {
     it(`preserves ${reason} without probing permissions, including when globally disabled`, async () => {
       const { checkStatus } = await importComputerUseApi()

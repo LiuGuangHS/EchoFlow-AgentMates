@@ -89,12 +89,15 @@ export function createThemeStore() {
     let active: Binding | undefined
     let loadNumber = 0
     let fileNumber = 0
+    let editNumber = 0
+    let studioDraft: ThemeManifest | undefined
 
     function current(binding: Binding) {
       return active === binding && binding.url === getBaseUrl() && !binding.controller.signal.aborted
     }
 
     function disconnect() {
+      studioDraft = undefined
       active?.controller.abort()
       active?.channel?.close()
       active = undefined
@@ -102,6 +105,7 @@ export function createThemeStore() {
     }
 
     function begin(draft: ThemeManifest, targetId?: string) {
+      editNumber++
       set({ ...closedEditor, draft, targetId, editRevision: get().snapshot?.revision, preview: true, error: null })
     }
 
@@ -113,17 +117,20 @@ export function createThemeStore() {
 
     async function update(mutation: ThemeMutation) {
       const binding = active
+      const edit = editNumber
       const { draft, saving } = get()
       if (!binding || !current(binding) || saving) return false
       set({ saving: true, error: null })
       try {
         const snapshot = await themesApi.update(mutation, binding.controller.signal)
         if (!current(binding) || snapshot.revision < (get().snapshot?.revision ?? 0)) return false
-        set({ snapshot })
-        if (get().draft === draft) {
-          if (mutation.action === 'save') set(closedEditor)
-          if (mutation.action === 'apply') set({ preview: false })
-        }
+        const saved = mutation.action === 'save' && edit === editNumber
+        const sameDraft = get().draft === draft
+        if (saved && sameDraft) set({ snapshot, ...closedEditor })
+        else if (saved && mutation.targetId && mutation.targetId === get().targetId) {
+          set({ snapshot, editRevision: snapshot.revision })
+        } else if (mutation.action === 'apply' && sameDraft) set({ snapshot, preview: false })
+        else set({ snapshot })
         // Only publish a revision hint. Drafts, images and credentials stay
         // off the channel, and a refresh is never sent back to its origin.
         try {
@@ -191,9 +198,12 @@ export function createThemeStore() {
         if (entry) begin(entry.manifest, id)
       },
       applyStudioPreview(next) {
+        if (active && !current(active)) return
         if (next) {
+          if (get().draft && get().draft !== studioDraft) return
           try {
             const parsed = parseTheme({ ...next, schemaVersion: 1 })
+            studioDraft = parsed
             begin(parsed)
           } catch {
             set({ error: 'invalid' })
@@ -203,7 +213,8 @@ export function createThemeStore() {
         // A null draft clears the tool's live preview (after save or turn
         // cleanup). Reload the library and close the studio draft preview.
         void get().refresh()
-        if (get().draft && !get().targetId) set({ ...closedEditor, error: null })
+        if (get().draft === studioDraft) set({ ...closedEditor, error: null })
+        studioDraft = undefined
       },
       patch(patch) {
         const { draft } = get()
@@ -242,6 +253,7 @@ export function createThemeStore() {
       },
       cancel() {
         ++fileNumber
+        studioDraft = undefined
         set({ ...closedEditor, error: null })
       },
       leaveSettings() {

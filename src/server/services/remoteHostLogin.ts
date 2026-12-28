@@ -97,7 +97,7 @@ async function createFlow(provider: RemoteLoginProvider, port: number, state: st
 }
 
 export function createRemoteLogin(prepare = createFlow) {
-  const attempts = new Map<RemoteLoginProvider, { state: string; device: string; grant: AbortSignal; dispose: () => Promise<void>; flow?: Flow; consumed: boolean }>()
+  const attempts = new Map<RemoteLoginProvider, { state: string; device: string; grant: AbortSignal; dispose: () => Promise<void>; flow?: Flow; consumed: boolean; expiresAt: number }>()
   return async (path: string, input: unknown, device: string, grant: AbortSignal, signal: AbortSignal) => {
     signal.throwIfAborted()
     grant.throwIfAborted()
@@ -113,7 +113,7 @@ export function createRemoteLogin(prepare = createFlow) {
         clearTimeout(timer)
         if (!attempt.consumed) await attempt.flow?.cancel?.().catch(() => {})
       }
-      const attempt = { state, device, grant, dispose, consumed: false, flow: undefined as Flow | undefined }
+      const attempt = { state, device, grant, dispose, consumed: false, expiresAt: 0, flow: undefined as Flow | undefined }
       attempts.set(provider, attempt)
       grant.addEventListener('abort', dispose, { once: true })
       try {
@@ -123,7 +123,9 @@ export function createRemoteLogin(prepare = createFlow) {
           throw new Error('Login cancelled')
         }
         attempt.flow = flow
-        timer = setTimeout(dispose, Math.min(flow.ttlMs ?? Infinity, 300_000))
+        const ttl = Math.min(flow.ttlMs ?? Infinity, 300_000)
+        attempt.expiresAt = Date.now() + ttl
+        timer = setTimeout(dispose, ttl)
         timer.unref?.()
         return { authorizeUrl: flow.authorizeUrl, state }
       } catch (error) {
@@ -135,6 +137,10 @@ export function createRemoteLogin(prepare = createFlow) {
     const request: { state: string; code?: string } = path === '/login/cancel' ? reference.parse(input) : finish.parse(input)
     const attempt = [...attempts.values()].find(item => item.state === request.state && item.device === device && item.grant === grant)
     if (!attempt?.flow || attempt.consumed) throw new Error('Unknown login')
+    if (Date.now() >= attempt.expiresAt) {
+      await attempt.dispose()
+      throw new Error('Expired login')
+    }
     if (request.code === undefined) {
       await attempt.dispose()
       return { ok: true }

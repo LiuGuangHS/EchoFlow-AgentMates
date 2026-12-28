@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState, type ComponentType, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties } from 'react'
 import { Highlight, type PrismTheme } from 'prism-react-renderer'
-import { Check, Copy } from 'lucide-react'
-import { CopyButton } from '@/components/ui/CopyButton'
+import { DetailCopyButton, DetailToggle } from '@/components/chat/ChatDetailActions'
 import { MAX_PREVIEW_CHARS, previewHead } from './toolTextPreview'
 import { useTranslation } from '../../i18n'
 
@@ -212,7 +211,6 @@ function CodeArea({
 
   useEffect(() => {
     let cancelled = false
-    setLoaded(false)
     loadShikiRuntime().then((nextRuntime) => {
       if (!cancelled) setRuntime(nextRuntime)
     })
@@ -221,25 +219,18 @@ function CodeArea({
     }
   }, [])
 
-  useEffect(() => {
-    setLoaded(false)
-  }, [code, language])
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!runtime) return
     const el = containerRef.current
     if (!el) return
     const check = () => {
-      const shikiContainer = el.querySelector('[data-testid="shiki-container"]')
-      if (shikiContainer?.querySelector('code')) {
-        setLoaded(true)
-      }
+      setLoaded(!!el.querySelector('[data-testid="shiki-container"] code'))
     }
     check()
     const observer = new MutationObserver(check)
     observer.observe(el, { childList: true, subtree: true })
     return () => observer.disconnect()
-  }, [runtime, code, language])
+  }, [runtime, code, language, showLineNumbers])
 
   const ShikiHighlighter = runtime?.Highlighter
 
@@ -262,6 +253,7 @@ function CodeArea({
         <div
           data-code-viewer-content=""
           data-highlight-engine="shiki"
+          aria-hidden={!loaded}
           style={
             loaded
               ? { padding: CODE_AREA_PADDING }
@@ -275,6 +267,7 @@ function CodeArea({
           }
         >
           <ShikiHighlighter
+            key={JSON.stringify([language, showLineNumbers, code])}
             language={language || 'text'}
             theme={warmShikiTheme}
             engine={runtime.engine}
@@ -351,14 +344,7 @@ export function CodeViewer({
           <span aria-hidden="true" className="h-[3px] w-[3px] shrink-0 rounded-full bg-[var(--color-text-tertiary)]" />
           <span className="shrink-0 tabular-nums">{lineCountLabel}</span>
         </div>
-        <CopyButton
-          text={code}
-          label={t('common.copy')}
-          copiedLabel={t('common.copied')}
-          displayLabel={<><Copy size={12} strokeWidth={2} aria-hidden="true" />{t('common.copy')}</>}
-          displayCopiedLabel={<><Check size={12} strokeWidth={2} aria-hidden="true" />{t('common.copied')}</>}
-          className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[var(--radius-xs)] px-1.5 text-[11px] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
-        />
+        <DetailCopyButton text={code} />
       </div>
 
       {/* Code area */}
@@ -380,18 +366,13 @@ export function CodeViewer({
 
       {/* Expand/collapse toggle */}
       {showExpandToggle && (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-          className="flex h-[30px] w-full items-center justify-center border-t border-[var(--color-border)] text-[11px] font-medium text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
-        >
+        <DetailToggle expanded={expanded} onToggle={() => setExpanded((value) => !value)}>
           {expanded
             ? t('codeViewer.collapse')
             : charLimited
               ? t('trace.truncatedShort') + ' · ' + t('tool.showMore', { count: code.length - visibleCode.length })
               : t('codeViewer.showMoreLines', { count: allLines.length - maxLines })}
-        </button>
+        </DetailToggle>
       )}
     </div>
   )

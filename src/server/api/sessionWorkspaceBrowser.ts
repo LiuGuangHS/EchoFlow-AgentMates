@@ -1,14 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod/v4'
 import { isBrowserKey, type BrowserKey } from '../services/browserPage.js'
-import type { BrowserUseService } from '../services/browserUseService.js'
-import type { BrowserSessions } from '../services/browserSessions.js'
+import type { BrowserActivity, BrowserStatus, BrowserUseService } from '../services/browserUseService.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 
 export type BrowserAccess = {
-  sessions: BrowserSessions
+  sessions: {
+    readonly signal: AbortSignal
+    active(sessionId: string): BrowserUseService | undefined
+    replay(sessionId: string, runId: string, tabId: string): BrowserActivity[]
+    settingsGrant(device: AbortSignal): object | undefined
+    status(): Promise<BrowserStatus>
+    configure(input: unknown, request: AbortSignal, authorized?: () => boolean): Promise<BrowserStatus>
+  }
   local: boolean
   canControl?: boolean
+  settingsAllowed?: () => boolean
   signal: AbortSignal
 }
 
@@ -26,6 +33,8 @@ const revision = z.number().int().positive()
 const viewerId = z.uuid()
 const command = z.union([
   z.strictObject({ action: z.enum(['takeover', 'resume']), revision, viewerId: viewerId.optional() }),
+  z.strictObject({ action: z.literal('rejoin'), revision, viewerId, originalViewerId: viewerId }),
+  z.strictObject({ action: z.literal('cancel'), revision, viewerId }),
   z.strictObject({
     action: z.literal('input'), revision, viewerId, sequence: revision, documentId: z.number().int().nonnegative(),
     input: z.discriminatedUnion('kind', [
@@ -80,12 +89,22 @@ export async function handleBrowserAccess(request: Request, url: URL, access?: B
       hostId: 'local', signal, local, canControl: local || access.canControl !== false,
     })
   }
-  if (!local || url.pathname !== '/api/browser-use' || url.search) return denied()
+  if (url.pathname !== '/api/browser-use' || url.search) return denied()
+  const grant = local ? undefined : sessions.settingsGrant(signal)
+  const allowed = () => !signal.aborted && !request.signal.aborted && !sessions.signal.aborted &&
+    (local || (!!grant && sessions.settingsGrant(signal) === grant && access.settingsAllowed?.() === true))
+  if (!allowed()) return denied()
+  const settings = (status: BrowserStatus) => {
+    if (!allowed()) return denied()
+    const { enabled, driver, revision } = status
+    return Response.json(local ? status : { enabled, driver, revision }, { headers })
+  }
   try {
-    if (request.method === 'GET') return Response.json(await sessions.status(), { headers })
+    if (request.method === 'GET') return settings(await sessions.status())
     if (request.method !== 'PUT') return new Response(null, { status: 405, headers: { Allow: 'GET, PUT' } })
     const body = await request.json().catch(() => { throw ApiError.badRequest('Invalid browser settings') })
-    return Response.json(await sessions.configure(body), { headers })
+    if (!allowed()) return denied()
+    return settings(await sessions.configure(body, AbortSignal.any([signal, request.signal]), local ? undefined : allowed))
   } catch (error) {
     return errorResponse(error)
   }
@@ -117,7 +136,7 @@ export async function handleSessionWorkspaceBrowserRoute(
       if (input.action === 'input') {
         await service.input({ tabId, runId, ...input, input: input.input! }, actor, signal)
       } else {
-        await service.control({ tabId, runId, revision: input.revision, action: input.action }, signal, actor)
+        await service.control({ tabId, runId, ...input }, signal, actor)
       }
       return Response.json({ ok: true }, { headers })
     } catch {
@@ -128,7 +147,7 @@ export async function handleSessionWorkspaceBrowserRoute(
   if (request.method !== 'GET') return new Response(null, { status: 405, headers: { Allow: 'GET, POST' } })
   let history
   try {
-    history = service.replay(tabId)
+    history = service.replay(tabId, query.get('replay') !== '1')
   } catch {
     return denied()
   }
@@ -169,13 +188,16 @@ export async function handleSessionWorkspaceBrowserRoute(
       send({
         type: 'event', event,
         canControl: viewer.canControl && service.canControl(tabId, view),
+        canCancel: viewer.canControl && service.canCancel(tabId, view),
         canInput: viewer.canControl && service.canInput(tabId, view),
+        canRejoin: viewer.canControl && service.canRejoin(tabId, view),
       })
       if (event.state === 'closed') close()
     }, viewer.canControl ? view : undefined)
     send({
       type: 'history', events: history,
       canControl: viewer.canControl && service.canControl(tabId, view),
+      canCancel: viewer.canControl && service.canCancel(tabId, view),
       ...(viewer.canControl && { viewerId: view.viewerId }),
     })
     heartbeat = setInterval(() => send({ type: 'heartbeat' }), 10_000)

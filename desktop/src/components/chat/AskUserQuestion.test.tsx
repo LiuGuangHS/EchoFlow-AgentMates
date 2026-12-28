@@ -1,6 +1,10 @@
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen } from '@testing-library/react'
+import { voiceApi, type VoiceTranscript } from '@/api/voice'
+import * as recorder from '@/features/voiceInput/recorder'
+import * as runtime from '@/lib/desktopRuntime'
+import { useVoiceInputStore } from '@/stores/voiceInputStore'
 
 const { sendMock } = vi.hoisted(() => ({
   sendMock: vi.fn(),
@@ -8,6 +12,7 @@ const { sendMock } = vi.hoisted(() => ({
 
 vi.mock('../../api/websocket', () => ({
   wsManager: {
+    isConnected: vi.fn(() => true),
     connect: vi.fn(),
     disconnect: vi.fn(),
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
@@ -27,6 +32,7 @@ vi.mock('../../api/sessions', () => ({
   },
 }))
 
+import { t } from '../../i18n'
 import { AskUserQuestion } from './AskUserQuestion'
 import { useChatStore, type PerSessionState } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -97,9 +103,10 @@ describe('AskUserQuestion', () => {
   it('keeps a choice with its notes and lets the user finish those notes before moving', () => {
     const input = { questions: [{ question: 'How?', options: [{ label: 'A' }] }, { question: 'Why?' }] }
     render(<AskUserQuestion toolUseId="tool-1" input={input} />)
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'also B' } })
+    const answer = screen.getByRole('textbox', { name: 'Or type a custom response:' })
+    fireEvent.change(answer, { target: { value: 'also B' } })
     fireEvent.click(screen.getByRole('button', { name: 'A' }))
-    expect(screen.getByRole('textbox')).toHaveValue('also B')
+    expect(screen.getByRole('textbox', { name: 'Optional notes...' })).toHaveValue('also B')
     expect(screen.getByRole('button', { name: 'A' })).toHaveAttribute('aria-pressed', 'true')
     fireEvent.click(screen.getByRole('button', { name: /Next/ }))
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'proof' } })
@@ -150,6 +157,34 @@ describe('AskUserQuestion', () => {
     expect(sendMock.mock.calls.filter(([, m]) => m.type === 'permission_response')).toHaveLength(0)
     fireEvent.keyDown(option, { ...move, key: 'Enter' })
     expect(sendMock.mock.calls.filter(([, m]) => m.type === 'permission_response')).toHaveLength(1)
+  })
+
+  it('submits ACP images by question after a failed send without losing the draft', async () => {
+    const input = { questions: [{ question: 'First?' }, { question: 'Second?' }], questionImages: true }
+    patchSession({ pendingPermission: { requestId: 'runtime:form', toolName: 'AskUserQuestion', toolUseId: 'tool-1', input } })
+    render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+    for (const name of ['first.png', 'second.png']) {
+      if (name === 'second.png') fireEvent.click(screen.getByRole('button', { name: /Next/ }))
+      fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [new File(['pixels'], name, { type: 'image/png' })] } })
+      expect(await screen.findByAltText(name)).toBeInTheDocument()
+    }
+    sendMock.mockImplementationOnce(() => { throw new Error('closed') })
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(screen.getByAltText('second.png')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(sendMock).toHaveBeenLastCalledWith(ACTIVE_TAB, expect.objectContaining({
+      type: 'permission_response', allowed: true, updatedInput: expect.objectContaining({ questionImageIndices: [0, 1] }),
+      attachments: [expect.objectContaining({ name: 'first.png', data: expect.stringMatching(/^data:image/) }), expect.objectContaining({ name: 'second.png' })],
+    }))
+  })
+
+  it('allows cancellation but no image upload for a text-only ACP question', () => {
+    const input = { questions: [{ question: 'First?' }] }
+    patchSession({ pendingPermission: { requestId: 'runtime:form', toolName: 'AskUserQuestion', toolUseId: 'tool-1', input } })
+    const view = render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+    expect(view.container.querySelector('input[type=file]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(sendMock).toHaveBeenLastCalledWith(ACTIVE_TAB, { type: 'permission_response', requestId: 'runtime:form', allowed: false })
   })
 
   it('restores an image-only answer and sends the attachment on the permission frame', async () => {
@@ -212,6 +247,56 @@ describe('AskUserQuestion', () => {
     expect(screen.getByText('Handed off')).toBeVisible()
     expect(screen.getByAltText('chart.png')).toBeVisible()
     expect(screen.queryByRole('textbox')).toBeNull()
+  })
+
+  it.each(['rejected', 'uncertain'] as const)('keeps the image and text but retries only a rejected upload (%s)', async approvalOutcome => {
+    render(<AskUserQuestion toolUseId="tool-1" input={{ question: 'Which?' }} />)
+    const text = screen.getByRole('textbox')
+    fireEvent.change(text, { target: { value: 'blue' } })
+    const image = new File(['pixels'], 'blue.png', { type: 'image/png' })
+    fireEvent.paste(text, { clipboardData: { files: [image] } })
+    expect(await screen.findByAltText('blue.png')).toBeVisible()
+    const submit = screen.getByRole('button', { name: 'Submit' })
+    fireEvent.click(submit)
+    const rejected = approvalOutcome === 'rejected'
+    act(() => {
+      const store = useChatStore.getState()
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'error', requestId: 'perm-1', permissionType: 'tool', approvalOutcome,
+        code: rejected ? 'ATTACHMENT_PROCESSING_FAILED' : 'PERMISSION_RESPONSE_UNCERTAIN',
+        message: 'fixture',
+      })
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'permission_requests_snapshot', toolRequestIds: ['perm-1'], computerUseRequestIds: [], turnActive: true,
+      })
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent(t(rejected ? 'permission.attachmentFailed' : 'permission.outcomeUnknown'))
+    expect(screen.getByRole('textbox')).toHaveValue('blue')
+    expect(screen.getByAltText('blue.png')).toBeVisible()
+    expect(submit).toHaveProperty('disabled', !rejected)
+    fireEvent.click(submit)
+    const frames = sendMock.mock.calls.filter(([, message]) => message.type === 'permission_response')
+    expect(frames).toHaveLength(rejected ? 2 : 1)
+    if (rejected) {
+      expect(frames[1]).toEqual(frames[0])
+      expect(screen.queryByRole('alert')).toBeNull()
+    }
+  })
+
+  it('keeps an offline answer editable and sends it only on manual retry after sync', () => {
+    patchSession({ connectionState: 'reconnecting', connectionSnapshotReady: false })
+    render(<AskUserQuestion toolUseId="tool-1" input={{ question: 'Which?' }} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'blue' } })
+    const submit = screen.getByRole('button', { name: 'Submit' })
+    fireEvent.click(submit)
+    expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
+    act(() => patchSession({ connectionState: 'connected' }))
+    fireEvent.click(submit)
+    act(() => patchSession({ connectionSnapshotReady: true }))
+    expect(sendMock).not.toHaveBeenCalled()
+    fireEvent.click(submit)
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    expect(sendMock).toHaveBeenCalledWith(ACTIVE_TAB, expect.objectContaining({ type: 'permission_response' }))
   })
 
   it('keeps a submitted question pending and re-enables it after a correlated rejection', () => {
@@ -316,6 +401,22 @@ describe('AskUserQuestion', () => {
         },
       },
     })
+  })
+
+  it('reports activity once when editing resumes after an offline edit and sync', () => {
+    patchSession({ connectionState: 'reconnecting', connectionSnapshotReady: false })
+    render(<AskUserQuestion toolUseId="tool-1" input={{ question: 'Which?' }} />)
+    const answer = screen.getByRole('textbox')
+    fireEvent.change(answer, { target: { value: 'b' } })
+    act(() => patchSession({ connectionState: 'connected' }))
+    fireEvent.change(answer, { target: { value: 'bl' } })
+    act(() => patchSession({ connectionSnapshotReady: true }))
+    expect(sendMock).not.toHaveBeenCalled()
+
+    fireEvent.change(answer, { target: { value: 'blu' } })
+    fireEvent.change(answer, { target: { value: 'blue' } })
+    expect(sendMock.mock.calls).toEqual([[ACTIVE_TAB, { type: 'ask_user_question_activity', requestId: 'perm-1' }]])
+    expect(answer).toHaveValue('blue')
   })
 
   it('reports the first user interaction once so the server cancels automatic answering', () => {
@@ -638,6 +739,135 @@ describe('AskUserQuestion', () => {
 
       expect(screen.getByRole('button', { name: /^submit$/i }).hasAttribute('disabled')).toBe(true)
       expect(sendMock).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('custom answer dictation', () => {
+    const input = { questions: [{ question: 'First?' }, { question: 'Second?' }] }
+    const button = (name: string | RegExp) => screen.getByRole('button', { name })
+    const field = () => screen.getByRole('textbox')
+    const responses = () => sendMock.mock.calls.filter(([, message]) => message.type === 'permission_response')
+    const recording = () => ({
+      getLevel: () => 0,
+      stop: vi.fn(async () => ({ wav: new Blob(['fixture']), seconds: 2 })),
+      cancel: vi.fn(),
+    })
+
+    beforeEach(() => {
+      const previous = useVoiceInputStore.getState().catalog
+      useVoiceInputStore.setState({ catalog: {
+        supported: true,
+        providers: [{
+          info: { id: 'sensevoice-local', name: 'Fixture', location: 'local', languages: ['auto', 'en'] },
+          preparation: { phase: 'ready' },
+        }],
+        preferences: {
+          enabled: true, providerId: 'sensevoice-local', language: 'en', downloadSource: 'auto',
+          correctionEnabled: false, correctionProviderId: null, correctionModelId: null,
+        },
+        limits: { maxAudioSeconds: 60, maxAudioBytes: 1000000 },
+        correction: { defaultTarget: null, target: null },
+      } })
+      vi.spyOn(runtime, 'isDesktopRuntime').mockReturnValue(true)
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+      vi.spyOn(recorder, 'isVoiceCaptureSupported').mockReturnValue(true)
+      vi.spyOn(recorder, 'startRecording').mockImplementation(async () => recording())
+      vi.spyOn(voiceApi, 'transcribe').mockRejectedValue(new Error('Unexpected transcription'))
+      return () => { useVoiceInputStore.setState({ catalog: previous }) }
+    })
+
+    async function begin() {
+      await act(async () => { fireEvent.click(button(/^Dictate/)) })
+      expect(button('Stop recording and transcribe')).toBeVisible()
+    }
+
+    async function recognize() {
+      let finish!: (value: VoiceTranscript) => void
+      const pending = new Promise<VoiceTranscript>(resolve => { finish = resolve })
+      const transcribe = vi.mocked(voiceApi.transcribe).mockReturnValueOnce(pending)
+      await begin()
+      await act(async () => { fireEvent.click(button('Transcribe and send')) })
+      const signal = transcribe.mock.lastCall![1].signal!
+      expect(signal.aborted).toBe(false)
+      return {
+        signal,
+        deliver: (text: string) => act(async () => { finish({ text, audioSeconds: 2, inferenceSeconds: 0.1 }) }),
+      }
+    }
+
+    it('stops the microphone on question change and preserves both typed drafts', async () => {
+      const capture = recording()
+      vi.mocked(recorder.startRecording).mockResolvedValueOnce(capture)
+      render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+      fireEvent.change(field(), { target: { value: 'keep' } })
+      await begin()
+      fireEvent.click(button(/Next/))
+      expect(capture.cancel).toHaveBeenCalledTimes(1)
+      expect(voiceApi.transcribe).not.toHaveBeenCalled()
+      fireEvent.change(field(), { target: { value: 'other' } })
+      fireEvent.click(button('Q1'))
+      expect(field()).toHaveValue('keep')
+      fireEvent.click(button('Q2'))
+      expect(field()).toHaveValue('other')
+      expect(responses()).toHaveLength(0)
+    })
+
+    it('ignores a late send after switching away and back while a new answer is in flight', async () => {
+      render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+      const stale = await recognize()
+      fireEvent.click(button('Q2'))
+      expect(stale.signal.aborted).toBe(true)
+      fireEvent.change(field(), { target: { value: 'second' } })
+      fireEvent.click(button('Q1'))
+      const current = await recognize()
+      await stale.deliver('wrong')
+      expect(field()).toHaveValue('')
+      expect(responses()).toHaveLength(0)
+      expect(current.signal.aborted).toBe(false)
+      await current.deliver('first')
+      expect(responses()).toHaveLength(1)
+      expect(responses()[0]![1].updatedInput.answers).toEqual({ 'First?': 'first', 'Second?': 'second' })
+    })
+
+    it.each(['Escape', 'button', 'session switch'])('drops a pending voice submission on %s', async reason => {
+      render(<AskUserQuestion sessionId={ACTIVE_TAB} toolUseId="tool-1" input={{ question: 'First?' }} />)
+      fireEvent.change(field(), { target: { value: 'typed' } })
+      const stale = await recognize()
+      if (reason === 'Escape') fireEvent.keyDown(field(), { key: 'Escape' })
+      else if (reason === 'button') fireEvent.click(button('Cancel recording (Esc)'))
+      else act(() => useTabStore.setState({ activeTabId: 'other-tab' }))
+      expect(stale.signal.aborted).toBe(true)
+      await stale.deliver('ignored')
+      expect(field()).toHaveValue('typed')
+      expect(responses()).toHaveLength(0)
+    })
+
+    it('releases a microphone that opens after its question was left', async () => {
+      const capture = recording()
+      let opened!: (value: recorder.ActiveRecording) => void
+      const pending = new Promise<recorder.ActiveRecording>(resolve => { opened = resolve })
+      const start = vi.mocked(recorder.startRecording).mockReturnValueOnce(pending)
+      render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+      fireEvent.click(button(/^Dictate/))
+      fireEvent.click(button('Q2'))
+      expect(start.mock.lastCall![0].signal?.aborted).toBe(true)
+      await act(async () => { opened(capture) })
+      expect(capture.cancel).toHaveBeenCalledTimes(1)
+      expect(voiceApi.transcribe).not.toHaveBeenCalled()
+      expect(button(/^Dictate/)).toBeVisible()
+    })
+
+    it('keeps equivalent renders live but discards a transcript when the question changes in place', async () => {
+      const card = (question: string) => <AskUserQuestion toolUseId="tool-1" input={{ question }} />
+      const view = render(card('First?'))
+      const stale = await recognize()
+      view.rerender(card('First?'))
+      expect(stale.signal.aborted).toBe(false)
+      view.rerender(card('Replacement?'))
+      await stale.deliver('old answer')
+      expect(responses()).toHaveLength(0)
+      expect(field()).toHaveValue('')
+      expect(stale.signal.aborted).toBe(true)
     })
   })
 
@@ -1157,6 +1387,11 @@ describe('AskUserQuestion', () => {
 
       expect(screen.queryByText(/no longer waiting/)).toBeNull()
       expect(chatButton()).toHaveProperty('disabled', true)
+      act(() => patchSession({ connectionState: 'connected', connectionSnapshotReady: false }))
+      expect(screen.queryByText(/no longer waiting/)).toBeNull()
+      expect(chatButton()).toBeDisabled()
+      act(() => patchSession({ connectionSnapshotReady: true }))
+      expect(chatButton()).toBeEnabled()
     })
   })
 

@@ -19,7 +19,7 @@ Approval, completion and error alerts after you leave the app need no setup on t
 
 To chat from an IM app, go to **Settings → IM Adapters**; setup for all eight platforms lives in the [messaging guide](../im/index.md).
 
-If you want another computer's desktop app to control this one (rather than a phone or browser), see [Remote hosts](./remote-hosts.md). It reuses the Cloudflare remote connection and approval flow on this page, then pairs from **Settings → Remote hosts** on the other computer.
+To connect from another computer, see [Remote hosts](./remote-hosts.md). Use **Share this computer** in the desktop app or [deploy a standalone server](./standalone.md) on Linux.
 
 ## Keep this computer awake
 
@@ -92,7 +92,7 @@ Away from home or the office, use **Cloudflare** to connect to this computer. Th
 4. Scan with your phone camera or the EchoFlow AgentMates app. Browser users should open the link in their usual Safari, Chrome, or system browser.
 5. Check and approve the phone on your computer. After pairing, view tasks and respond to approvals from the phone.
 
-Quick connection assigns a temporary `https://random-name.trycloudflare.com` address. **Each newly created tunnel gets a new address and requires a new scan.** Reconnecting the same tunnel after a brief network interruption does not itself require pairing again. Cloudflare positions Quick Tunnels for temporary development and testing, without an uptime guarantee. See the [official Quick Tunnel guide](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/). Use the fixed-domain method below to retain the address across restarts.
+Quick connection assigns a temporary `https://random-name.trycloudflare.com` address. Rebuilding the tunnel changes the address. Browser clients need a fresh scan. A paired native app that receives an address notice will [verify the new address](../mobile/index.md) first. Scan again if recovery fails. A brief interruption on the same tunnel allows reconnection. For a stable address, use a fixed domain. See the [Quick Tunnel guide](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
 
 **Connection ready** means the computer verified the public entry. Your phone's network still needs its own check: turn off Wi-Fi and scan over cellular data.
 
@@ -106,7 +106,7 @@ This method requires a Cloudflare account and a domain already added to Cloudfla
 4. In Cloudflare, click **Continue** and add a **Published application**. Choose a hostname such as `phone.example.com`, and enter the local address shown in EchoFlow AgentMates as the **Service URL** exactly as shown, normally `http://127.0.0.1:17463`. Keep `http://`; do not change it to `https://` or add a path.
 5. Once it is saved, EchoFlow AgentMates picks up the hostname and checks the entry. When the check succeeds, scan with your phone and approve pairing on the computer.
 
-Cloudflare's setup wizard moves on to the hostname step only after it sees the connector online, so enable the connection in EchoFlow AgentMates first and configure the route in Cloudflare afterwards. You don't enter the hostname in EchoFlow AgentMates: it uses the hostname whose route sends traffic to the local address. If the tunnel has other routes but none of them reach the local address, the page asks you to check the Service URL. See the [official Cloudflare setup guide](https://developers.cloudflare.com/tunnel/get-started/) for the full steps.
+Enable the connection on the desktop first. Once the Cloudflare wizard sees the connector online, configure the route. By default, EchoFlow finds the hostname whose Service URL points to the local gateway. To specify an origin, use **Settings → Remote hosts → Share this computer**. If verification fails, check that the domain matches your tunnel route. See the [Cloudflare setup guide](https://developers.cloudflare.com/tunnel/get-started/).
 
 EchoFlow AgentMates saves only the token from the command and never runs the command. The token is saved only on this computer and is never returned to the settings field. Leave the field blank to keep a saved token, or paste a new command to replace it. If you have left Cloudflare's creation page, click **Add a replica** on the tunnel's page to copy a command again. With the hostname unchanged and the phone authorization still valid, the phone can reuse its saved connection after the desktop restarts and the tunnel resumes.
 
@@ -129,7 +129,7 @@ The computer's proxy handles its connection to Cloudflare; it does not enable a 
 | Stuck on Waiting for a Cloudflare route | Add a Published application in the tunnel's Routes whose Service URL matches the local address in EchoFlow AgentMates. Also check that you pasted the command for the same tunnel |
 | Fixed domain fails | Whether DNS for the HTTPS hostname has taken effect, and whether the computer's network and proxy work |
 | Computer says ready but phone cannot open the entry | Test the hostname on cellular data, and confirm the computer is running, online, and awake |
-| An old quick address stops working after restart | Scan the new code on the desktop, or use a fixed domain to keep a long-lived address |
+| Old quick address stops working after restart | Check address verification on the native app's computer card. Scan the new code in a browser or if recovery fails. Use a fixed domain for a stable address |
 | No system notification while backgrounded | Check that the app's 设置 → 通知 shows 「通知已就绪」 (ready). On iPhone, the computer must reach `exp.host`; on Android, the 「正在值守」 notification must be present and background running and auto-start allowed. Reopening the app registers and reconnects again |
 
 The official connector's data connection uses outbound port `7844`. Restricted networks or proxies may block it. Choosing HTTP/2 does not change that data connection to port `443`. See [Cloudflare connection troubleshooting](https://developers.cloudflare.com/tunnel/troubleshooting/).
@@ -153,7 +153,7 @@ A QR pairing secret is valid for five minutes and one use. Phone credentials are
 
 The phone app stores credentials in system secure storage; browsers use a secure cookie. Authorization is not shared across browsers, private windows, or domains. If a QR scanner opens its own embedded browser, switch to your usual browser before pairing. Expired or revoked authorization requires pairing again; the current implementation does not automatically extend the 30-day lifetime.
 
-**Restore connection when the desktop starts** is off by default. It restores an approved Cloudflare connection. A new quick tunnel gets a new address and needs another scan; a fixed-domain tunnel keeps its address. Keep the computer powered on, online, and awake.
+**Restore connection when the desktop starts** is off by default. It restores an approved Cloudflare connection. A new quick tunnel gets a new address. A fixed-domain tunnel keeps its address. Keep the computer powered on, online and awake.
 
 After upgrading an old remote configuration, access will not start automatically. Choose a Cloudflare method, enable it, and pair using a new code. LAN settings, computer conversations, and user data are retained.
 

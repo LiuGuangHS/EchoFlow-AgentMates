@@ -6,7 +6,7 @@ import { gzipSync } from 'node:zlib'
 import { constants as fsConstants, type Dirent } from 'node:fs'
 import { PRODUCT_NAME, PRODUCT_SLUG } from '../../utils/productIdentity.generated.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
-import { localIndexCoordinator } from './localIndex/coordinator.js'
+import type { LocalIndexGateway } from './localIndex/sessionIndex.js'
 import type { LocalIndexStatus } from './localIndex/types.js'
 import { isSensitiveDiagnosticKey, redactDiagnosticText } from './diagnosticRedaction.js'
 import {
@@ -106,7 +106,10 @@ export function getOpenLogDirCommand(platform: NodeJS.Platform, dir: string): st
   return ['xdg-open', dir]
 }
 
+type DiagnosticIndex = Pick<LocalIndexGateway, 'getPublicStatus' | 'rebuild'>
+
 export class DiagnosticsService {
+  private localIndex?: DiagnosticIndex
   private consoleCaptureInstalled = false
   private processCaptureInstalled = false
   private originalConsoleError: typeof console.error | null = null
@@ -154,12 +157,18 @@ export class DiagnosticsService {
     await this.ensureLogDir()
   }
 
-  getLocalIndexStatus(): LocalIndexStatus {
-    return localIndexCoordinator.getPublicStatus()
+  connectLocalIndex(index: DiagnosticIndex): void {
+    this.localIndex = index
   }
 
-  rebuildLocalIndex(): Promise<LocalIndexStatus> {
-    return localIndexCoordinator.rebuild()
+  getLocalIndexStatus(): LocalIndexStatus {
+    if (!this.localIndex) throw new Error('Local index unavailable')
+    return this.localIndex.getPublicStatus()
+  }
+
+  async rebuildLocalIndex(): Promise<LocalIndexStatus> {
+    if (!this.localIndex) throw new Error('Local index unavailable')
+    return this.localIndex.rebuild()
   }
 
   async recordEvent(input: DiagnosticEventInput): Promise<DiagnosticWriteResult> {

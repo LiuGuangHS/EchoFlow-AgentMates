@@ -1,4 +1,5 @@
 import type { ShareableConfig } from '../../types/configShare'
+import type { RemoteImPlatform } from '../../../../src/server/services/remoteHostProtocol'
 import type { IdlePowerSettings, IdlePowerState } from '../idlePower'
 import type {
   AppMode as SettingsAppMode,
@@ -465,6 +466,7 @@ export type MigrationStatus = {
 export type DesktopPublicAccessConfiguration = {
   mode: 'quick' | 'named'
   customUrl: string
+  requireCustomUrl?: boolean
   localPort: number
   /** Write-only. Omitted or empty retains the saved named-tunnel token. */
   tunnelToken?: string
@@ -495,6 +497,16 @@ export type DesktopPublicAccessStatus = Omit<DesktopPublicAccessConfiguration, '
 }
 
 export type DesktopLaunchAtLogin = { enabled: boolean; hidden: boolean }
+
+export type BrowserWindowTarget = {
+  hostId: string
+  sessionId: string
+  turnId: string
+  messageId: string
+  runId: string
+  tabId: string
+  driver: 'system' | 'builtin'
+}
 
 export type DesktopHost = {
   remoteHosts?: import('./remoteHosts').RemoteHostsBridge
@@ -574,6 +586,11 @@ export type DesktopHost = {
     /** Reveal a file in its folder without opening it. */
     showItemInFolder(path: string): Promise<void>
   }
+  browserWindow?: {
+    open(target: BrowserWindowTarget): Promise<void>
+    target(): Promise<BrowserWindowTarget>
+  }
+  themeWindow?: { open(): Promise<void> }
   trace?: {
     openWindow(sessionId: string): Promise<void>
   }
@@ -705,6 +722,7 @@ export type DesktopHost = {
   }
   adapters: {
     restartSidecar(): Promise<void>
+    reconnectSidecar?(platform: RemoteImPlatform): Promise<void>
   }
   zoom: {
     set(level: number): Promise<void>

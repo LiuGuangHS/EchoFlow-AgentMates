@@ -1,11 +1,89 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync, readdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zipSync } from 'fflate'
 import { parse, parseDocument } from 'yaml'
 
 const workflowDir = '.github/workflows'
 const files = readdirSync(workflowDir).filter(name => name.endsWith('.yml') || name.endsWith('.yaml'))
 
 describe('workflow YAML', () => {
+  test('Android development builds verify a standalone APK before exposing it as a run artifact', () => {
+    const source = readFileSync(`${workflowDir}/build-mobile-dev.yml`, 'utf8')
+    const workflow = parse(source)
+    expect(workflow.on).toEqual({
+      workflow_dispatch: null,
+      push: { branches: ['feat/mobile-local-runtime'] },
+    })
+    expect(workflow.permissions).toEqual({ contents: 'read' })
+    expect(source).not.toMatch(/secrets\.|EXPO_TOKEN|eas-cli|gh release/)
+    const steps: {
+      id?: string
+      uses?: string
+      run?: string
+      'working-directory'?: string
+      env?: Record<string, string>
+      with?: Record<string, unknown>
+    }[] = workflow.jobs.android.steps
+    const sdk = steps.find(step => step.run?.includes('sdkmanager'))?.run
+    // Google publishes API 37 with a minor version in the SDK package ID.
+    expect(sdk).toContain("'platforms;android-37.0'")
+    const upload = steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact@'))
+    expect(steps.map(step => step['working-directory'])).not.toContain('desktop')
+    expect(source).not.toMatch(/ECHOFLOW_MOBILE_WORKSPACE_DIR|phone-workspace|vite build/)
+    const smoke = steps.findIndex(step => step.run?.includes('mobileRuntimeSmoke.ts'))
+    const runtime = steps.findIndex(step => step.run?.includes('scripts/build-mobile-runtime.ts'))
+    const prebuild = steps.findIndex(step => step.run?.includes('expo prebuild'))
+    const build = steps.findIndex(step => step.run?.includes(':app:assembleRelease'))
+    const workspaceCheck = steps.findIndex(step => step.id === 'verify-workspace')
+    const verify = steps.findIndex(step => step.run?.includes('apksigner'))
+    expect(smoke).toBeGreaterThanOrEqual(0)
+    expect(runtime).toBeGreaterThan(smoke)
+    expect(prebuild).toBeGreaterThan(runtime)
+    expect(build).toBeGreaterThan(prebuild)
+    for (const step of [steps[prebuild], steps[build]]) {
+      expect(step.env?.ECHOFLOW_MOBILE_RUNTIME_DIR).toBe('${{ runner.temp }}/runtime')
+    }
+    expect(steps[build].env?.NODE_ENV).toBe('production')
+    expect(workspaceCheck).toBeGreaterThan(build)
+    expect(verify).toBeGreaterThan(workspaceCheck)
+    expect(steps[verify].run).toContain('"$APK_PATH"')
+    expect(upload).toBeGreaterThan(verify)
+    expect(steps[upload].with).toMatchObject({ path: 'artifacts/mobile-dev', 'if-no-files-found': 'error' })
+  })
+
+  test('APK verification rejects any leftover embedded workspace before upload', () => {
+    const { jobs } = parse(readFileSync(`${workflowDir}/build-mobile-dev.yml`, 'utf8'))
+    const check = jobs.android.steps.find((step: { id?: string }) => step.id === 'verify-workspace')
+    expect(check?.run).toContain('"$APK_PATH"')
+    expect(check['continue-on-error']).toBeUndefined()
+    expect(check.if).toBeUndefined()
+    expect(jobs.android.env.APK_PATH).toBe('mobile/android/app/build/outputs/apk/release/app-release.apk')
+    const root = mkdtempSync(join(tmpdir(), 'apk-workspace-'))
+    try {
+      const apk = join(root, 'test.apk')
+      const bundle = Buffer.from('EchoFlowLocalRuntime')
+      const verify = (files: Record<string, Uint8Array>) => {
+        writeFileSync(apk, zipSync({ 'assets/index.android.bundle': bundle, ...files }))
+        return Bun.spawnSync(['bash', '-e', '-c', check.run], {
+          cwd: root,
+          env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: root, RUNNER_TEMP: root, APK_PATH: apk },
+        })
+      }
+      expect(verify({ 'assets/workspace-icon.png': Buffer.from([1]) }).exitCode).toBe(0)
+      for (const path of [
+        'assets/workspace', 'assets/workspace/', 'assets/workspace/index.html', 'assets/workspace/assets/stale.js',
+      ]) {
+        const result = verify({ [path]: path.endsWith('/') ? Buffer.alloc(0) : Buffer.from('stale') })
+        expect(result.exitCode).not.toBe(0)
+        expect(result.stderr.toString()).toContain(path)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('excludes private docs from deployment and patch notes from native builds', () => {
     const deploy = parse(readFileSync('.github/workflows/deploy-docs.yml', 'utf8'))
     const native = parse(readFileSync('.github/workflows/native-computer-use.yml', 'utf8'))

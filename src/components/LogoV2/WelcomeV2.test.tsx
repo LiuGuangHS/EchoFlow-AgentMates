@@ -13,6 +13,10 @@ test.each(['light', 'dark'] as const)('shows the product name, version and mark 
     expect(scanPositions(screen, 'Welcome to EchoFlow AgentMates')).toHaveLength(1)
     expect(scanPositions(screen, 'v1.2.3')).toHaveLength(1)
     expect(scanPositions(screen, '◈')).toHaveLength(1)
+    const narrow = renderToScreen(<WelcomeV2 />, 19).screen
+    expect(scanPositions(narrow, 'EchoFlow AgentMates')).toHaveLength(1)
+    expect(scanPositions(narrow, 'v1.2.3')).toHaveLength(1)
+    expect(scanPositions(narrow, '◈')).toHaveLength(1)
   } finally {
     themeHook.mockRestore()
     if (original) Object.defineProperty(globalThis, 'MACRO', original)

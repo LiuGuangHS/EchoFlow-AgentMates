@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { WavError as SherpaWavError } from '../sherpa/wav.js'
 import { makeWav } from './__fixtures__/wav.js'
 import { WavError, readSamples } from './wav.js'
 
@@ -19,5 +20,6 @@ describe('readSamples', () => {
     ['declared size past the end', makeWav(1, { dataSizeOverride: 999_999 })],
   ])('rejects %s instead of reading outside the buffer', (_name, bytes) => {
     expect(() => readSamples(bytes)).toThrow(WavError)
+    expect(() => readSamples(bytes)).not.toThrow(SherpaWavError)
   })
 })

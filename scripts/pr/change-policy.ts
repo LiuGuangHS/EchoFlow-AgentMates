@@ -95,6 +95,7 @@ const desktopWebExactPaths = new Set([
 const providerContractPrefixes = [
   // The desktop browser, HTTPS callback and token broker communicate by URL.
   'desktop/electron/services/echoFlowSiHubLogin',
+  'scripts/pr/contract-tests.ts',
   'scripts/pr/run-provider-contract-tests.ts',
   'site/cloud-functions/oauth/',
   'site/middleware.js',
@@ -123,6 +124,8 @@ const providerContractPrefixes = [
 ]
 
 const chatContractPrefixes = [
+  'scripts/pr/contract-tests.ts',
+  'scripts/pr/run-chat-contract-tests.ts',
   'src/server/__tests__/conversations',
   'src/server/__tests__/websocket-handler',
   'src/server/ws/',
@@ -164,6 +167,20 @@ const harnessExactPaths = new Set([
   'bun.lock',
   '.github/workflows/pr-quality.yml',
   '.github/workflows/nightly-quality.yml',
+])
+
+// The server starts the worker by path. Its manifests, profile and Cordis
+// plugin are loaded at runtime, outside the relative import graph.
+const nativeWorkerExactPaths = new Set([
+  'harness/src/nativeWorker.js',
+  'harness/package.json',
+  'harness/package-lock.json',
+  'harness/egress-blocklist.json',
+  'harness/profile/native/package.json',
+  'harness/profile/native/cordis.patch.yml',
+  'harness/bundles/egress-guard/package.json',
+  'harness/bundles/egress-guard/cordis.patch.yml',
+  'harness/bundles/egress-guard/src/index.js',
 ])
 
 const agentFlowPrefixes = [
@@ -243,6 +260,7 @@ const persistencePrefixes = [
 
 const policyPrefixes = [
   '.github/workflows/',
+  'deploy/standalone/',
   // `scripts/pr/dead-imports.ts` owns these three source roots — every root no
   // compiler checks for unreferenced imports. The lane is selected by prefix, and
   // that check reads its files rather than importing them, so the import graph
@@ -272,6 +290,9 @@ const policyExactPaths = new Set([
   'scripts/pr/brand-policy-audit.ts',
   'scripts/pr/brand-policy-allowlist.ts',
   'scripts/pr/brand-policy-audit.test.ts',
+  'desktop/scripts/verify-desktop-upgrade.ts',
+  'desktop/scripts/windows-installer-smoke.ps1',
+  'site/src/lib/androidRelease.js',
 ])
 
 const docsExactPaths = new Set([
@@ -401,7 +422,20 @@ function missingTestSignals(files: string[]) {
   if (desktopProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('desktop/src/'))) {
     signals.push('Desktop product files changed without a desktop test file in the PR.')
   }
-  if (serverProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('src/server/'))) {
+  const siHubSources = serverProd.filter(file =>
+    file === 'src/server/services/echoFlowSiHubOAuthService.ts' ||
+    file === 'src/server/services/echoFlowSiHubOAuthConfig.ts' ||
+    file === 'src/server/api/echoflowsihub-app-oauth.ts'
+  )
+  const hasSiHubTests = siHubSources.every(source => {
+    if (files.includes('src/server/__tests__/echoflowsihub-app-oauth.test.ts')) return true
+    if (files.includes(source.replace(/\.ts$/, '.test.ts'))) return true
+    return source.endsWith('/echoFlowSiHubOAuthService.ts') &&
+      files.includes('src/server/services/conversationService.providerCredentials.test.ts')
+  })
+  if (!hasSiHubTests) {
+    signals.push('SiHub OAuth changes need a related regression, e.g. src/server/__tests__/echoflowsihub-app-oauth.test.ts.')
+  } else if (serverProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('src/server/'))) {
     signals.push('Server product files changed without a server test file in the PR.')
   }
   if (adapterProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('adapters/'))) {
@@ -480,10 +514,13 @@ export function evaluateChangePolicy(
   const touchesDesktopWeb = selectionFiles.some((file) => (
     file.startsWith('desktop/src/') || desktopWebExactPaths.has(file)
   ))
-  const touchesDesktopNative = selectionFiles.some((file) => (
+  // Both native smoke suites run the same offline plugin installation.
+  const touchesCompiledCliZip = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts')
+  const touchesDesktopNative = touchesCompiledCliZip || selectionFiles.some((file) => (
     (file.startsWith('native/') && file !== nativePatchNotes) ||
     file.startsWith('desktop/electron/') ||
     file.startsWith('desktop/scripts/') ||
+    file.startsWith('desktop/sidecars/') ||
     file.startsWith('desktop/src-tauri/') ||
     desktopNativeExactPaths.has(file)
   ))
@@ -543,15 +580,22 @@ export function evaluateChangePolicy(
     missingTestSignals: missingTests,
     checks: {
       desktop: touchesDesktopWeb,
-      mobile: selectionFiles.some((file) => (
+      // The smoke shares its mock server and sandbox with unrelated suites.
+      mobile: touchesCompiledCliZip || changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
         file === 'package.json' || file === 'bun.lock' ||
+        // Bun.build receives the launcher as a path, so both entry points need a rule.
+        file === 'scripts/mobile-runtime.ts' ||
+        file === 'scripts/build-mobile-runtime.ts' ||
         file === 'scripts/pr/run-mobile-checks.ts' ||
         file === '.github/workflows/pr-quality.yml' ||
         file === '.github/workflows/nightly-quality.yml'
       )),
-      server: selectionFiles.some((file) => file.startsWith('src/') && !isAgentInstructionPath(file)),
+      server: selectionFiles.some((file) => (
+        (file.startsWith('src/') && !isAgentInstructionPath(file)) ||
+        nativeWorkerExactPaths.has(file)
+      )),
       adapters: selectionFiles.some((file) => file.startsWith('adapters/') && !isAgentInstructionPath(file)),
       desktopNative: touchesDesktopNative,
       providerContract: touchesProviderContract,

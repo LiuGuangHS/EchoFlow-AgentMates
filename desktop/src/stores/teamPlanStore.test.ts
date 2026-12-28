@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiError } from '@/api/client'
+import { api, ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import { teamPlansApi } from '@/api/teamPlans'
 import { useTeamPlanStore } from './teamPlanStore'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
@@ -28,6 +29,95 @@ beforeEach(() => {
 })
 
 describe('durable team plan review', () => {
+  it('does not reuse an end request for omitted versus explicitly empty feedback', async () => {
+    const interrupted = { ...plan(), state: 'interrupted' as const }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: interrupted })
+    const store = useTeamPlanStore.getState()
+    await store.refresh('session')
+    const send = vi.mocked(teamPlansApi.act)
+    send.mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce({ plan: { ...interrupted, state: 'cancelled' } })
+    expect(await store.act('session', 'end')).toBe(false)
+    expect(await store.act('session', 'end', '')).toBe(true)
+    expect(send.mock.calls[1]![2]).not.toBe(send.mock.calls[0]![2])
+  })
+
+  it('posts the original pendingEnd v1 identity and feedback and refuses a stale target', async () => {
+    const { teamPlansApi: wire } = await vi.importActual<typeof import('@/api/teamPlans')>('@/api/teamPlans')
+    const post = vi.spyOn(api, 'post').mockResolvedValue({})
+    const pendingEnd = {
+      version: 1, sessionId: 'session', planId: 'plan', incarnationId: 'incarnation',
+      expectedRevision: 4, requestId: ' original ', feedback: '',
+    }
+    const current: TeamPlanRecord = { ...plan(5), state: 'interrupted', pendingEnd }
+    try {
+      await wire.act(current, 'end', 'new', 'changed')
+      expect(post).toHaveBeenCalledExactlyOnceWith('/api/teams/team/plan/end', {
+        sessionId: 'session', planId: 'plan', incarnationId: 'incarnation',
+        expectedRevision: 4, requestId: 'original', feedback: '',
+      })
+      for (const change of [{ version: 2 }, { sessionId: 'other' }, { planId: 'old' }, { incarnationId: 'old' },
+        { expectedRevision: 3 }, { requestId: ' ' }, { requestId: 'x'.repeat(257) }, { feedback: false }]) {
+        expect(() => wire.act({ ...current, pendingEnd: { ...pendingEnd, ...change } }, 'end', 'new')).toThrow()
+      }
+      expect(post).toHaveBeenCalledTimes(1)
+    } finally {
+      post.mockRestore()
+    }
+  })
+
+  it('recovers the original cancel cleanup after a cold read and a failed retry', async () => {
+    const pending: TeamPlanRecord = {
+      ...plan(5), state: 'cancelled', feedback: 'Original feedback',
+      requestHistory: [{
+        operation: 'cancel', requestId: 'original', fingerprint: 'a'.repeat(64), committedAt: 1,
+        revision: 5, state: 'cancelled', cleanupStage: 'pending',
+      }],
+    }
+    const store = useTeamPlanStore.getState()
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: pending })
+    await store.refresh('session')
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+    vi.mocked(teamPlansApi.act).mockRejectedValueOnce(new Error('cleanup failed'))
+      .mockResolvedValueOnce({ plan: { ...pending, requestHistory: [] } })
+    const retry = store.act('session', 'cancel')
+    expect(await store.act('session', 'cancel')).toBe(false)
+    expect(await retry).toBe(false)
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({
+      busy: false, loading: false, error: 'cleanup failed', plan: pending,
+    })
+    expect(await store.act('session', 'cancel')).toBe(true)
+    expect(teamPlansApi.act).toHaveBeenCalledTimes(2)
+    for (const call of vi.mocked(teamPlansApi.act).mock.calls) {
+      expect(call).toEqual([{ ...pending, revision: 4 }, 'cancel', 'original', pending.feedback])
+    }
+    expect(useTeamPlanStore.getState().bySession.session?.error).toBeNull()
+    expect(await store.act('session', 'cancel')).toBe(false)
+  })
+
+  it('refuses old, completed and unconfirmed cleanup receipts and releases errors on replacement', async () => {
+    const store = useTeamPlanStore.getState()
+    const receipt = {
+      operation: 'cancel', requestId: 'old', fingerprint: 'a'.repeat(64), committedAt: 1,
+      revision: 2, state: 'cancelled', cleanupStage: 'pending',
+    } as const
+    const pending: TeamPlanRecord = { ...plan(2), state: 'cancelled', requestHistory: [receipt] }
+    for (const change of [{ revision: 1 }, { cleanupStage: undefined }, { cleanupStage: 'stopping' }, { operation: 'return' }] as const) {
+      const current = { ...pending, requestHistory: [{ ...receipt, ...change }] }
+      vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: current })
+      await store.refresh('session')
+      expect(await store.act('session', 'cancel')).toBe(false)
+    }
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: pending })
+    await store.refresh('session')
+    const replacement = { ...plan(), planId: 'replacement', incarnationId: 'next' }
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: replacement })
+    vi.mocked(teamPlansApi.act).mockRejectedValueOnce(new ApiError(409, { message: 'old run' }))
+    expect(await store.act('session', 'cancel')).toBe(false)
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: replacement, error: null })
+    expect(teamPlansApi.act).toHaveBeenCalledTimes(1)
+  })
+
   it('reuses the request after a lost response only for identical feedback', async () => {
     await load()
     const act = useTeamPlanStore.getState().act
@@ -94,6 +184,35 @@ describe('durable team plan review', () => {
     expect(entry.draft?.members[0]!.runtime.modelId).toBe('my-model')
   })
 
+  it.each(['launching', 'running'] as const)('retires conflicting edits when another window reaches %s', async state => {
+    await load()
+    const store = useTeamPlanStore.getState()
+    const edits = { members: [{ ...plan().members[0]!, runtime: { providerId: 'local', modelId: 'unsaved' } }] }
+    store.edit('session', edits)
+    vi.mocked(teamPlansApi.save).mockRejectedValueOnce(new ApiError(409, { message: 'Revision conflict' }))
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: plan(2) })
+    expect(await store.save('session')).toBe(false)
+    expect(useTeamPlanStore.getState().bySession.session!.conflict).toBe(true)
+
+    const approved = { ...plan(3), state }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: approved })
+    await store.refresh('session')
+    const entry = useTeamPlanStore.getState().bySession.session!
+    expect(entry.conflict).toBe(false)
+    expect(entry.error).toBeNull()
+    expect(entry.draft).toBeUndefined()
+
+    store.reapply('session')
+    store.beginEdit('session')
+    store.edit('session', edits)
+    expect(await store.save('session')).toBe(false)
+    expect(await store.act('session', 'approve')).toBe(false)
+    expect(teamPlansApi.save).toHaveBeenCalledTimes(1)
+    expect(teamPlansApi.save).toHaveBeenCalledWith(plan(), expect.objectContaining(edits))
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+    expect(useTeamPlanStore.getState().bySession.session!.draft).toBeUndefined()
+  })
+
   it('saves selected runtimes before approval and uses the saved revision', async () => {
     await load()
     const members = [{ ...plan().members[0]!, runtime: { providerId: 'second', modelId: 'large' } }]
@@ -104,6 +223,43 @@ describe('durable team plan review', () => {
     expect(vi.mocked(teamPlansApi.act).mock.calls[0]![0].revision).toBe(2)
     expect(vi.mocked(teamPlansApi.act).mock.calls[0]![0].members[0]!.runtime.providerId).toBe('second')
     expect(useTeamPlanStore.getState().bySession.session!.plan?.state).toBe('launching')
+    expect(useTeamPlanStore.getState().bySession.session!.draft).toBeUndefined()
+  })
+
+  it('keeps the replacement poll independent of an older read for the same session', async () => {
+    const store = useTeamPlanStore.getState()
+    let finishOld!: (reply: { plan: TeamPlanRecord }) => void
+    let finishNew!: (reply: { plan: TeamPlanRecord }) => void
+    vi.mocked(teamPlansApi.get)
+      .mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNew = resolve }))
+    const old = store.refresh('session')
+    endConnection()
+    const current = store.refresh('session')
+    finishOld({ plan: plan(10) })
+    await old
+    const beforeCurrent = useTeamPlanStore.getState().bySession.session?.plan
+    const joined = store.refresh('session')
+    finishNew({ plan: plan(2) })
+    await Promise.all([current, joined])
+    expect(beforeCurrent).toBeNull()
+    expect(joined).toBe(current)
+    expect(useTeamPlanStore.getState().bySession.session?.plan).toEqual(plan(2))
+    expect(teamPlansApi.get).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not refresh or report a late conflict against a replacement connection', async () => {
+    await load()
+    const store = useTeamPlanStore.getState()
+    let fail!: (error: ApiError) => void
+    vi.mocked(teamPlansApi.act).mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject }))
+    const action = store.act('session', 'return', 'Revise')
+    endConnection()
+    await store.refresh('session')
+    fail(new ApiError(409, { message: 'Old conflict' }))
+    expect(await action).toBe(false)
+    expect(teamPlansApi.get).toHaveBeenCalledTimes(2)
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: plan(), busy: false, error: null })
   })
 
   it('does not let an older read overwrite a successful save', async () => {

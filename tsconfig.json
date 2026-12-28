@@ -22,6 +22,9 @@
       "color-diff-napi": [
         "./stubs/color-diff-napi.ts"
       ],
+      "@/*": [
+        "./desktop/src/*"
+      ],
       "src/*": [
         "./src/*"
       ]

@@ -11,6 +11,7 @@ import {
   __markPrewarmedForTests,
   __resetWebSocketHandlerStateForTests,
   __resolveRuntimeRestartWorkDirForTests,
+  assertSessionCanDiscardPlaceholder,
   closeSessionConnection,
   ensureCliSessionStartedForControl,
   getActiveSessionIds,
@@ -23,7 +24,9 @@ import {
   translateCliMessage,
   type WebSocketData,
 } from '../ws/handler.js'
-import type { RuntimeHost, RuntimeSession } from '../runtime/contract.js'
+import { dshBaselineCapabilities } from '../runtime/capabilitySnapshot.js'
+import { createRuntimeHost, type RuntimeHost } from '../runtime/controlPlane.js'
+import type { RuntimeConfiguration, RuntimeSession } from '../runtime/contract.js'
 import {
   __resetDisconnectGraceMsForTests,
   __setDisconnectGraceMsForTests,
@@ -43,7 +46,16 @@ import * as teleportApi from '../../utils/teleport/api.js'
 import { resetSettingsCache, setSessionSettingsCache } from '../../utils/settings/settingsCache.js'
 import { clearGrokModelCatalogCache, getGrokModelCatalog } from '../../services/grokAuth/modelCatalog.js'
 import { hahaGrokOAuthService } from '../services/hahaGrokOAuthService.js'
-import { createResumableSocketHandler } from '../ws/resumableStreams.js'
+import { createResumableSocketHandler, parseResumeRequest } from '../ws/resumableStreams.js'
+import { notificationPermissionResponse } from '../../../mobile/src/core/chatActions.js'
+import { SessionTransport, type SocketLike } from '../../../mobile/src/core/sessionTransport.js'
+import { decisionResponse } from '../../../mobile/src/ui/approvalData.js'
+
+// Spy on the callback overload used by the handler. The fixture returns numeric timer IDs.
+function mockTimeout(schedule: (callback: () => void, delay?: number) => number) {
+  const timers: { setTimeout(callback: () => void, delay?: number): number | ReturnType<typeof setTimeout> } = globalThis
+  return spyOn(timers, 'setTimeout').mockImplementation(schedule)
+}
 
 function makeClientSocket(sessionId: string, clientKind: 'full' | 'pet' = 'full') {
   const sent: string[] = []
@@ -139,9 +151,9 @@ describe('WebSocket Grok catalog runtime selection', () => {
     })
     await getGrokModelCatalog({
       accessToken: 'desktop-grok-test-token', forceRefresh: true, throwOnError: true,
-      fetchOverride: (async () => Response.json({ models: [{
+      fetchOverride: Object.assign(async () => Response.json({ models: [{
         id: 'grok-future-release', reasoningEffort: 'low', reasoningEfforts: ['low', 'xhigh'],
-      }] })) as typeof fetch,
+      }] }), { preconnect() {} }),
     })
 
     handleWebSocket.open(ws)
@@ -709,6 +721,14 @@ describe('WebSocket handler session isolation', () => {
     expect(handleSdkPayload.mock.calls[0]?.[1]).toBe(currentPayload)
   })
 
+  it('closes a dropped attach with a retryable status instead of reporting a usable socket', () => {
+    const socket = makeSdkSocket('sdk-drop', 'fixture')
+    spyOn(conversationService, 'authorizeSdkConnection').mockReturnValue(true)
+    spyOn(conversationService, 'attachSdkConnection').mockReturnValue(false)
+    handleWebSocket.open(socket)
+    expect(socket.close).toHaveBeenCalledWith(1011, 'SDK channel unavailable')
+  })
+
   it('rejects an SDK socket for a runtime the server does not own with a permanent close code', () => {
     const sessionId = `sdk-unknown-runtime-${crypto.randomUUID()}`
     const socket = makeSdkSocket(sessionId, 'token-from-a-forgotten-runtime')
@@ -799,6 +819,7 @@ describe('WebSocket handler session isolation', () => {
       type: 'permission_request',
       requestId: 'request-ask-1',
       toolName: 'AskUserQuestion',
+      rejectedAttachmentAttemptId: null,
       autoAnswerDeadline: 1_800_000_030_000,
       toolUseId: 'tool-ask-1',
       input: {
@@ -1061,7 +1082,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(second)
 
     expect(second.sent.map((payload) => JSON.parse(payload))).toEqual([
-      { type: 'connected', sessionId },
+      { type: 'connected', sessionId, stopTurnId: null },
       { type: 'input_turn_snapshot', messageUuids: [] },
       {
         type: 'computer_use_permission_request',
@@ -1189,7 +1210,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stopped-turn-late-stream-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'sendInterrupt').mockImplementation(() => true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sessionId, callback) => {
@@ -1348,7 +1369,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `agent-run-terminal-after-stop-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
@@ -1421,7 +1442,7 @@ describe('WebSocket handler session isolation', () => {
     const first = makeClientSocket(sessionId)
     const second = makeClientSocket(sessionId)
     const outputCallbacks: Array<(cliMsg: any) => void> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'sendInterrupt').mockImplementation(() => true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sessionId, callback) => {
@@ -1458,7 +1479,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stopped-turn-invalid-clear-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'sendInterrupt').mockImplementation(() => true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sessionId, callback) => {
@@ -1494,7 +1515,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `replacement-turn-reconnect-${crypto.randomUUID()}`
     const first = makeClientSocket(sessionId)
     const second = makeClientSocket(sessionId)
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
     spyOn(conversationService, 'onOutput').mockImplementation(() => {})
@@ -1529,8 +1550,8 @@ describe('WebSocket handler session isolation', () => {
   it('does not let a stopped turn fallback kill a replacement turn', () => {
     const sessionId = `stopped-turn-replaced-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
-    const sendInterrupt = spyOn(conversationService, 'sendInterrupt').mockImplementation(() => {})
+    const setTimeoutSpy = mockTimeout(() => 1)
+    const sendInterrupt = spyOn(conversationService, 'sendInterrupt').mockReturnValue(false)
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     __markActiveTurnForTests(sessionId)
@@ -1539,7 +1560,7 @@ describe('WebSocket handler session isolation', () => {
 
     expect(sendInterrupt).toHaveBeenCalledWith(sessionId)
     expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 3_000)
-    const expireForceKill = setTimeoutSpy.mock.calls[0]?.[0] as (() => void) | undefined
+    const expireForceKill = setTimeoutSpy.mock.calls[0]?.[0]
 
     __registerPendingUserTurnForTests(sessionId)
     expireForceKill?.()
@@ -1701,7 +1722,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stop-agent-fanout-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     const outputCallbacks: Array<(cliMsg: any) => void> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallbacks.push(callback)
@@ -2186,7 +2207,7 @@ describe('WebSocket handler session isolation', () => {
     const ws = makeClientSocket(sessionId)
     let cliRunning = true
     let outputCallback: ((cliMsg: any) => void) | null = null
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 789 as any)
+    const setTimeoutSpy = mockTimeout(() => 789)
     spyOn(conversationService, 'hasSession').mockImplementation(() => cliRunning)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallback = callback
@@ -2214,7 +2235,7 @@ describe('WebSocket handler session isolation', () => {
       expect(append).toHaveBeenCalledTimes(attempt + 1)
       const persistenceTimeouts = setTimeoutSpy.mock.calls.filter((call) => call[1] === 1_000)
       expect(persistenceTimeouts).toHaveLength(attempt + 1)
-      const timeout = persistenceTimeouts[attempt]?.[0] as (() => void) | undefined
+      const timeout = persistenceTimeouts[attempt]?.[0]
       expect(timeout).toBeTypeOf('function')
       timeout?.()
     }
@@ -2235,7 +2256,7 @@ describe('WebSocket handler session isolation', () => {
     const second = makeClientSocket(sessionId)
     let cliRunning = true
     let outputCallback: ((cliMsg: any) => void) | null = null
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 456 as any)
+    const setTimeoutSpy = mockTimeout(() => 456)
     spyOn(conversationService, 'hasSession').mockImplementation(() => cliRunning)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallback = callback
@@ -2287,9 +2308,7 @@ describe('WebSocket handler session isolation', () => {
     let cliRunning = true
     let outputCallback: ((cliMsg: any) => void) | null = null
     let nextTimerId = 1
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(
-      () => nextTimerId++ as any,
-    )
+    const setTimeoutSpy = mockTimeout(() => nextTimerId++)
     spyOn(conversationService, 'hasSession').mockImplementation(() => cliRunning)
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {
       cliRunning = false
@@ -2326,9 +2345,7 @@ describe('WebSocket handler session isolation', () => {
     })
 
     handleWebSocket.close(first, 1006, 'renderer closed after archive failure')
-    const expireDisconnectGrace = setTimeoutSpy.mock.calls.find((call) => call[1] === 1_234)?.[0] as
-      | (() => void)
-      | undefined
+    const expireDisconnectGrace = setTimeoutSpy.mock.calls.find((call) => call[1] === 1_234)?.[0]
     expect(expireDisconnectGrace).toBeTypeOf('function')
     expireDisconnectGrace?.()
     expect(stopSession).toHaveBeenCalledWith(sessionId)
@@ -2424,7 +2441,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stop-agent-archive-failed-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    const setTimeoutSpy = mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
@@ -2483,13 +2500,11 @@ describe('WebSocket handler session isolation', () => {
         status: 'stopped',
       }),
     })
-    const expireForceKill = setTimeoutSpy.mock.calls[0]?.[0] as (() => void) | undefined
+    const expireForceKill = setTimeoutSpy.mock.calls[0]?.[0]
     expireForceKill?.()
     expect(stopSession).not.toHaveBeenCalled()
 
-    const retryFinalization = setTimeoutSpy.mock.calls.find((call) => call[1] === 250)?.[0] as
-      | (() => void)
-      | undefined
+    const retryFinalization = setTimeoutSpy.mock.calls.find((call) => call[1] === 250)?.[0]
     expect(retryFinalization).toBeTypeOf('function')
     retryFinalization?.()
     await flushMicrotasks()
@@ -2516,7 +2531,7 @@ describe('WebSocket handler session isolation', () => {
     const second = makeClientSocket(sessionId)
     const outputCallbacks: Array<(cliMsg: any) => void> = []
     let rejectArchive: ((reason?: unknown) => void) | undefined
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallbacks.push(callback)
@@ -2565,7 +2580,7 @@ describe('WebSocket handler session isolation', () => {
     const second = makeClientSocket(sessionId)
     const outputCallbacks: Array<(cliMsg: any) => void> = []
     let rejectArchive: ((reason?: unknown) => void) | undefined
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallbacks.push(callback)
@@ -2612,7 +2627,7 @@ describe('WebSocket handler session isolation', () => {
     const ws = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
     let resolveArchive: (() => void) | undefined
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp/agent-clear-generation')
     spyOn(conversationService, 'getSessionPermissionMode').mockReturnValue('default')
@@ -2731,9 +2746,9 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stop-agent-clear-retry-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
-    spyOn(globalThis, 'setTimeout').mockImplementation((callback) => {
-      queueMicrotask(() => (callback as () => void)())
-      return 1 as any
+    mockTimeout((callback) => {
+      queueMicrotask(() => callback())
+      return 1
     })
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp/agent-clear-retry')
@@ -2787,9 +2802,9 @@ describe('WebSocket handler session isolation', () => {
     const second = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
     const archiveRejectors: Array<(reason?: unknown) => void> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation((callback) => {
-      queueMicrotask(() => (callback as () => void)())
-      return 1 as any
+    mockTimeout((callback) => {
+      queueMicrotask(() => callback())
+      return 1
     })
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp/agent-clear-warning')
@@ -3141,7 +3156,7 @@ describe('WebSocket handler session isolation', () => {
     const second = makeClientSocket(sessionId)
     const outputCallbacks: Array<(cliMsg: any) => void> = []
     let rejectControl: ((reason?: unknown) => void) | undefined
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallbacks.push(callback)
@@ -3518,7 +3533,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.message(submitting, JSON.stringify({ type: 'user_message', content: 'same prompt', replyAnchor: 'platform-secret' }))
     await flushMicrotasks(30)
     expect(send).toHaveBeenCalledTimes(1)
-    handleWebSocket.close(submitting)
+    handleWebSocket.close(submitting, 1006, 'submitting client disconnected')
     if (reconnectAt !== 'before commit') commit()
     if (reconnectAt === 'while running') emitStart()
     handleWebSocket.open(reconnect)
@@ -3577,9 +3592,9 @@ describe('WebSocket handler session isolation', () => {
     const first = makeClientSocket(sessionId)
     const second = makeClientSocket(sessionId)
     let forceKill!: () => void
-    spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay) => {
-      if (delay === 3_000) forceKill = callback as () => void
-      return 1 as any
+    mockTimeout((callback, delay) => {
+      if (delay === 3_000) forceKill = callback
+      return 1
     })
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
@@ -3608,9 +3623,9 @@ describe('WebSocket handler session isolation', () => {
     const ws = makeClientSocket(sessionId)
     let resolveSend!: (sent: boolean) => void
     const timerCallbacks: Array<() => void> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation((callback) => {
-      timerCallbacks.push(callback as () => void)
-      return 1 as any
+    mockTimeout((callback) => {
+      timerCallbacks.push(callback)
+      return 1
     })
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation(() => {})
@@ -3704,9 +3719,9 @@ describe('WebSocket handler session isolation', () => {
     let resolveSecondSend!: (sent: boolean) => void
     let sendCount = 0
     let forceKill!: () => void
-    spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay) => {
-      if (delay === 3_000) forceKill = callback as () => void
-      return 1 as any
+    mockTimeout((callback, delay) => {
+      if (delay === 3_000) forceKill = callback
+      return 1
     })
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation(() => {})
@@ -3964,7 +3979,7 @@ describe('WebSocket handler session isolation', () => {
     replay('a')
     handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
     expect(snapshot(ws)?.messageUuids).toEqual(['a', 'merged'])
-    handleWebSocket.close(ws)
+    handleWebSocket.close(ws, 1006, 'client reconnecting')
     replay('b')
     const reconnect = makeClientSocket(sessionId)
     handleWebSocket.open(reconnect)
@@ -4001,7 +4016,7 @@ describe('WebSocket handler session isolation', () => {
     await flushMicrotasks(30)
     expect(uuids).toHaveLength(2)
     if (reconnected) {
-      handleWebSocket.close(ws)
+      handleWebSocket.close(ws, 1006, 'client reconnecting')
       ws = makeClientSocket(sessionId)
       handleWebSocket.open(ws)
     }
@@ -4070,7 +4085,7 @@ describe('WebSocket handler session isolation', () => {
 
     if (boundary === 'held result followed by B') {
       start(uuids[1]!)
-      handleWebSocket.close(ws)
+      handleWebSocket.close(ws, 1006, 'client reconnecting')
       ws = makeClientSocket(sessionId)
       Object.assign(ws.data, { replyOwner: 'fixture-owner', powerActivityLeaseAuthorized: true })
       handleWebSocket.open(ws)
@@ -4116,9 +4131,9 @@ describe('WebSocket handler session isolation', () => {
     }
 
     if (boundary === 'forced Stop') {
-      const timeout = spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+      const timeout = mockTimeout(() => 1)
       request({ type: 'stop_generation' })
-      const force = timeout.mock.calls.find(([, delay]) => delay === 3_000)?.[0] as (() => void) | undefined
+      const force = timeout.mock.calls.find(([, delay]) => delay === 3_000)?.[0]
       expect(force).toBeDefined()
       force?.()
       expect(getSessionTurnState(sessionId)).toBe('idle')
@@ -4138,9 +4153,9 @@ describe('WebSocket handler session isolation', () => {
     expect(getSessionTurnState(sessionId)).toBe('running')
     expect(syncReceipts()).toEqual(['thread-b'])
     if (boundary === 'Stop between batches') {
-      const timeout = spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+      const timeout = mockTimeout(() => 1)
       request({ type: 'stop_generation' })
-      const force = timeout.mock.calls.find(([, delay]) => delay === 3_000)?.[0] as (() => void) | undefined
+      const force = timeout.mock.calls.find(([, delay]) => delay === 3_000)?.[0]
       force?.()
       expect(conversationService.stopSession).not.toHaveBeenCalled()
     }
@@ -4598,7 +4613,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stop-agent-force-kill-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     let outputCallback: ((cliMsg: any) => void) | null = null
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    const setTimeoutSpy = mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallback = callback
@@ -4642,7 +4657,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stop-replacement-same-turn-repeated-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     const outputCallbacks = new Set<(cliMsg: any) => void>()
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
@@ -4728,7 +4743,7 @@ describe('WebSocket handler session isolation', () => {
     const ws = makeClientSocket(sessionId)
     let cliRunning = true
     let outputCallback: ((cliMsg: any) => void) | null = null
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    const setTimeoutSpy = mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockImplementation(() => cliRunning)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallback = callback
@@ -4754,7 +4769,7 @@ describe('WebSocket handler session isolation', () => {
     })
 
     handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
-    const expireForceKill = setTimeoutSpy.mock.calls[0]?.[0] as (() => void) | undefined
+    const expireForceKill = setTimeoutSpy.mock.calls[0]?.[0]
     expireForceKill?.()
     await Promise.resolve()
     await Promise.resolve()
@@ -4991,6 +5006,125 @@ describe('WebSocket handler session isolation', () => {
     })
   })
 
+  it('replays a missed attachment rejection only for the original pending question', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const next = makeClientSocket(sessionId)
+    const sessions = (conversationService as any).sessions
+    const question = { toolName: 'AskUserQuestion', input: {}, autoAnswerCancelled: true }
+    const requests = new Map([['q', question]])
+    const send = mock(() => { throw new Error('receipt lost') })
+    sessions.set(sessionId, { pendingPermissionRequests: requests, sdkSocket: { send } })
+    const image = Promise.withResolvers<never>()
+    spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([]).mockReturnValueOnce(image.promise)
+    const answer = {
+      type: 'permission_response', requestId: 'q', allowed: true, attachmentAttemptId: 'upload-1',
+      attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }],
+    }
+    const sync = () => {
+      next.sent.length = 0
+      handleWebSocket.message(next, JSON.stringify({ type: 'sync_state' }))
+      return next.sent.map(raw => JSON.parse(raw)).find(frame => frame.type === 'permission_request')
+    }
+    try {
+      handleWebSocket.message(first, JSON.stringify(answer))
+      expect(sync().rejectedAttachmentAttemptId).toBeNull()
+      image.reject(new Error('image failed while disconnected'))
+      await flushMicrotasks()
+      expect(sync()).toMatchObject({ requestId: 'q', rejectedAttachmentAttemptId: 'upload-1' })
+      expect(JSON.parse(first.sent.at(-1)!)).toMatchObject({ approvalOutcome: 'rejected', attachmentAttemptId: 'upload-1' })
+      expect(sync().rejectedAttachmentAttemptId).toBe('upload-1')
+      expect(send).not.toHaveBeenCalled()
+      requests.set('q', { ...question, input: {} })
+      expect(sync().rejectedAttachmentAttemptId).toBeNull()
+      requests.set('q', question)
+      handleWebSocket.message(next, JSON.stringify({ ...answer, attachmentAttemptId: 'upload-2' }))
+      await flushMicrotasks()
+      expect(sync()).toMatchObject({ submitting: true, rejectedAttachmentAttemptId: null })
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      sessions.delete(sessionId)
+    }
+  })
+
+  it.each(['prepare', 'before receipt', 'after receipt'] as const)(
+    'classifies an attached question failure at %s and permits only a safe retry', async failure => {
+      const sessionId = crypto.randomUUID()
+      const ws = makeClientSocket(sessionId)
+      const sessions = (conversationService as any).sessions
+      const requestId = 'question'
+      let attempts = 0
+      const received: unknown[] = []
+      sessions.set(sessionId, {
+        pendingPermissionRequests: new Map([[requestId, { toolName: 'AskUserQuestion', input: {}, autoAnswerCancelled: true }]]),
+        sdkSocket: { send(line: string) {
+          attempts++
+          if (failure !== 'before receipt') received.push(JSON.parse(line))
+          if (failure !== 'prepare') throw new Error('send failed')
+        } },
+      })
+      const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([])
+      if (failure === 'prepare') prepare.mockRejectedValueOnce(new Error('image failed'))
+      const answer = JSON.stringify({
+        type: 'permission_response', requestId, allowed: true, updatedInput: { answers: { Which: 'blue' } },
+        attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }],
+      })
+      try {
+        handleWebSocket.message(ws, answer)
+        await flushMicrotasks()
+        expect(attempts).toBe(failure === 'prepare' ? 0 : 1)
+        expect(received).toHaveLength(failure === 'after receipt' ? 1 : 0)
+        expect(JSON.parse(ws.sent.at(-1)!)).toMatchObject({
+          type: 'error', requestId, permissionType: 'tool',
+          code: failure === 'prepare' ? 'ATTACHMENT_PROCESSING_FAILED' : 'PERMISSION_RESPONSE_UNCERTAIN',
+          approvalOutcome: failure === 'prepare' ? 'rejected' : 'uncertain',
+        })
+        const other = makeClientSocket(sessionId)
+        handleWebSocket.message(other, JSON.stringify({ type: 'sync_state' }))
+        const replay = other.sent.map(line => JSON.parse(line)).find(frame => frame.type === 'permission_request')
+        expect(replay.requestId).toBe(requestId)
+        expect(Boolean(replay.submitting)).toBe(failure !== 'prepare')
+        handleWebSocket.message(other, answer)
+        await flushMicrotasks()
+        expect(attempts).toBe(1)
+        expect(received).toHaveLength(failure === 'before receipt' ? 0 : 1)
+        expect(conversationService.getPendingPermissionRequests(sessionId)).toHaveLength(failure === 'prepare' ? 0 : 1)
+      } finally {
+        sessions.delete(sessionId)
+      }
+    },
+  )
+
+  it.each(['accepted', 'uncertain'])('ignores a late image preparation failure after another answer is %s', async outcome => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    const image = Promise.withResolvers<never>()
+    let pending = true
+    spyOn(conversationService, 'getPendingPermissionToolName').mockImplementation(() => pending ? 'AskUserQuestion' : undefined)
+    spyOn(conversationService, 'materializePermissionAttachments').mockReturnValue(image.promise)
+    const send = spyOn(conversationService, 'respondToPermission').mockImplementation(() => {
+      if (outcome === 'uncertain') throw new Error('send failed')
+      pending = false
+      return true
+    })
+    const answer = { type: 'permission_response', requestId: 'same', allowed: true }
+    handleWebSocket.message(first, JSON.stringify({ ...answer, attachments: [{ type: 'image' }] }))
+    handleWebSocket.message(second, JSON.stringify(answer))
+    image.reject(new Error('late failure'))
+    await flushMicrotasks()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(first.sent.map(raw => JSON.parse(raw)).some(frame => frame.approvalOutcome === 'rejected')).toBe(false)
+  })
+
+  it('ignores a computer-use decision sent on another session with the same request ID', () => {
+    const ws = makeClientSocket('another-session')
+    spyOn(computerUseApprovalService, 'getPendingRequests').mockReturnValue([])
+    const resolve = spyOn(computerUseApprovalService, 'resolveApproval').mockReturnValue(true)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'computer_use_permission_response', requestId: 'same', response: {} }))
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
   it('notifies the background scheduler when a tool permission is resolved', () => {
     const events: SessionTurnEvent[] = []
     const unsubscribe = observeSessionTurns(event => { events.push(event) })
@@ -5041,6 +5175,7 @@ describe('WebSocket handler session isolation', () => {
     spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('Read')
     spyOn(conversationService, 'respondToPermission').mockReturnValue(true)
     spyOn(computerUseApprovalService, 'resolveApproval').mockReturnValue(true)
+    spyOn(computerUseApprovalService, 'getPendingRequests').mockReturnValue([{ requestId: 'cu-1' }] as any)
 
     handleWebSocket.open(first)
     handleWebSocket.open(second)
@@ -5774,7 +5909,7 @@ describe('WebSocket handler session isolation', () => {
   it('keeps disconnected sessions alive longer while user input is pending', () => {
     const sessionId = `permission-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 0 as any)
+    const setTimeoutSpy = mockTimeout(() => 0)
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([
       {
         requestId: 'request-ask-1',
@@ -5796,7 +5931,7 @@ describe('WebSocket handler session isolation', () => {
   it('bounds an active turn waiting on permission after the last client disconnects', () => {
     const sessionId = `active-permission-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 0 as any)
+    const setTimeoutSpy = mockTimeout(() => 0)
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([
       {
         requestId: 'request-bash-1',
@@ -5821,7 +5956,7 @@ describe('WebSocket handler session isolation', () => {
     expect(setTimeoutSpy.mock.calls[0]?.[1]).toBe(31 * 60_000)
     expect(turnCompleteCallback).not.toBeNull()
 
-    const expirePermissionWait = setTimeoutSpy.mock.calls[0]?.[0] as (() => void) | undefined
+    const expirePermissionWait = setTimeoutSpy.mock.calls[0]?.[0]
     expirePermissionWait?.()
     expect(stopSession).toHaveBeenCalledWith(sessionId)
   })
@@ -5829,7 +5964,7 @@ describe('WebSocket handler session isolation', () => {
   it('starts the permission cleanup bound when disconnect happens before the turn is sent', () => {
     const sessionId = `late-permission-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 0 as any)
+    const setTimeoutSpy = mockTimeout(() => 0)
     const pendingRequests = spyOn(conversationService, 'getPendingPermissionRequests')
       .mockReturnValue([])
     let turnOutputCallback: ((cliMsg: any) => void) | null = null
@@ -5932,7 +6067,7 @@ describe('WebSocket handler session isolation', () => {
   it('keeps a disconnected CLI alive through an internal Agent follow-up after the user result', () => {
     const sessionId = `cli-follow-up-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 321 as any)
+    const setTimeoutSpy = mockTimeout(() => 321)
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
@@ -5970,7 +6105,7 @@ describe('WebSocket handler session isolation', () => {
     expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
     expect(stopSession).not.toHaveBeenCalled()
 
-    const expireIdleGrace = setTimeoutSpy.mock.calls[0]?.[0] as (() => void) | undefined
+    const expireIdleGrace = setTimeoutSpy.mock.calls[0]?.[0]
     expireIdleGrace?.()
     expect(stopSession).toHaveBeenCalledWith(sessionId)
   })
@@ -5978,7 +6113,7 @@ describe('WebSocket handler session isolation', () => {
   it('keeps the last disconnected client session alive until all background tasks finish', () => {
     const sessionId = `background-task-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId, 'pet')
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 0 as any)
+    const setTimeoutSpy = mockTimeout(() => 0)
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
@@ -6043,7 +6178,7 @@ describe('WebSocket handler session isolation', () => {
     expect(setTimeoutSpy.mock.calls[1]?.[1]).toBe(30_000)
     expect(stopSession).not.toHaveBeenCalled()
 
-    const expireIdleGrace = setTimeoutSpy.mock.calls[1]?.[0] as (() => void) | undefined
+    const expireIdleGrace = setTimeoutSpy.mock.calls[1]?.[0]
     expireIdleGrace?.()
     expect(stopSession).toHaveBeenCalledWith(sessionId)
   })
@@ -6051,7 +6186,7 @@ describe('WebSocket handler session isolation', () => {
   it('arms disconnected cleanup after a stopped Agent bookend finishes persisting', async () => {
     const sessionId = `stopped-agent-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId, 'pet')
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 789 as any)
+    const setTimeoutSpy = mockTimeout(() => 789)
     const clearTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(() => {})
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
@@ -6125,7 +6260,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stopped-local-agent-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     const outputCallbacks: Array<(cliMsg: any) => void> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 789 as any)
+    mockTimeout(() => 789)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallbacks.push(callback)
@@ -6170,7 +6305,7 @@ describe('WebSocket handler session isolation', () => {
   it('cancels an armed idle timer when a background task starts late', () => {
     const sessionId = `late-background-task-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId, 'pet')
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 123 as any)
+    const setTimeoutSpy = mockTimeout(() => 123)
     const clearTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(() => {})
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
@@ -6210,7 +6345,7 @@ describe('WebSocket handler session isolation', () => {
     })
 
     expect(setTimeoutSpy).toHaveBeenCalledTimes(2)
-    const expireIdleGrace = setTimeoutSpy.mock.calls[1]?.[0] as (() => void) | undefined
+    const expireIdleGrace = setTimeoutSpy.mock.calls[1]?.[0]
     expireIdleGrace?.()
     expect(stopSession).toHaveBeenCalledWith(sessionId)
   })
@@ -6218,7 +6353,7 @@ describe('WebSocket handler session isolation', () => {
   it('keeps the pending-permission disconnect bound when a background task starts late', () => {
     const sessionId = `permission-bound-background-task-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId, 'pet')
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 456 as any)
+    const setTimeoutSpy = mockTimeout(() => 456)
     const clearTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(() => {})
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([{
@@ -6253,7 +6388,7 @@ describe('WebSocket handler session isolation', () => {
     })
 
     expect(clearTimeoutSpy).not.toHaveBeenCalledWith(456)
-    const expirePermissionBound = setTimeoutSpy.mock.calls[0]?.[0] as (() => void) | undefined
+    const expirePermissionBound = setTimeoutSpy.mock.calls[0]?.[0]
     expirePermissionBound?.()
     expect(stopSession).toHaveBeenCalledWith(sessionId)
   })
@@ -6262,7 +6397,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `idle-disconnect-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     __setDisconnectGraceMsForTests(120_000)
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(() => 0 as any)
+    const setTimeoutSpy = mockTimeout(() => 0)
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
 
     handleWebSocket.open(ws)
@@ -6469,6 +6604,9 @@ describe('WebSocket handler session isolation', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(customTitleCalls).toBe(2)
 
+    const turnIds = ws.sent.map(payload => JSON.parse(payload)).filter(frame => frame.stopTurnId).map(frame => frame.stopTurnId)
+    expect(turnIds).toHaveLength(2)
+    expect(turnIds[1]).not.toBe(turnIds[0])
     rejectFirst(new Error('older metadata request failed'))
     await new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -6477,6 +6615,7 @@ describe('WebSocket handler session isolation', () => {
     expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual({
       type: 'session_state',
       turnState: 'running',
+      stopTurnId: turnIds[1],
       activeBackgroundTaskIds: [],
     })
   })
@@ -6485,7 +6624,7 @@ describe('WebSocket handler session isolation', () => {
     const sessionId = `stop-background-only-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     const outputCallbacks: Array<(cliMsg: any) => void> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 1 as any)
+    mockTimeout(() => 1)
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'onOutput').mockImplementation((_sid, callback) => {
       outputCallbacks.push(callback)
@@ -6534,11 +6673,11 @@ describe('WebSocket handler session isolation', () => {
     const ws = makeClientSocket(sessionId)
     let nextTimerId = 0
     const timers: Array<{ id: number; callback: () => void; delayMs: number }> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delayMs?: number) => {
+    mockTimeout((callback, delayMs) => {
       const id = ++nextTimerId
       timers.push({ id, callback, delayMs: delayMs ?? 0 })
-      return id as any
-    }) as any)
+      return id
+    })
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     const append = spyOn(sessionService, 'appendSessionTaskNotification').mockResolvedValue()
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
@@ -6588,11 +6727,11 @@ describe('WebSocket handler session isolation', () => {
     const ws = makeClientSocket(sessionId)
     let nextTimerId = 0
     const timers: Array<{ id: number; callback: () => void; delayMs: number }> = []
-    spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delayMs?: number) => {
+    mockTimeout((callback, delayMs) => {
       const id = ++nextTimerId
       timers.push({ id, callback, delayMs: delayMs ?? 0 })
-      return id as any
-    }) as any)
+      return id
+    })
     const clearTimeoutSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(() => {})
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
@@ -6637,7 +6776,7 @@ describe('WebSocket handler session isolation', () => {
   it('reaps residual background tasks when the runtime is already gone at disconnect', () => {
     const sessionId = `dead-runtime-residual-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
-    spyOn(globalThis, 'setTimeout').mockImplementation(() => 0 as any)
+    mockTimeout(() => 0)
     const stopSession = spyOn(conversationService, 'stopSession').mockImplementation(() => {})
     const append = spyOn(sessionService, 'appendSessionTaskNotification').mockResolvedValue()
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
@@ -6681,11 +6820,9 @@ describe('prewarm idle timer active-turn guard (issue #865 follow-up)', () => {
   // Arm the prewarm idle timer the way markPrewarmed does, and return its fire
   // callback so a test can trigger it deterministically without waiting 5 min.
   function armPrewarmIdleTimer(sessionId: string): () => void {
-    const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(
-      (() => 0) as unknown as typeof setTimeout,
-    )
+    const setTimeoutSpy = mockTimeout(() => 0)
     __markPrewarmedForTests(sessionId)
-    const fire = setTimeoutSpy.mock.calls.at(-1)?.[0] as (() => void) | undefined
+    const fire = setTimeoutSpy.mock.calls.at(-1)?.[0]
     if (!fire) throw new Error('prewarm idle timer was not armed')
     return fire
   }
@@ -6714,6 +6851,18 @@ describe('prewarm idle timer active-turn guard (issue #865 follow-up)', () => {
     fire()
 
     expect(stopSession).not.toHaveBeenCalled()
+  })
+
+  it('keeps an unclaimed prewarm eligible when its idle timer fires before disconnect', () => {
+    const sessionId = crypto.randomUUID()
+    const client = makeClientSocket(sessionId)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    const fire = armPrewarmIdleTimer(sessionId)
+    handleWebSocket.open(client)
+    fire()
+    expect(() => assertSessionCanDiscardPlaceholder(sessionId)).toThrow()
+    handleWebSocket.close(client, 1000, 'closed')
+    expect(() => assertSessionCanDiscardPlaceholder(sessionId)).not.toThrow()
   })
 
   it('still reclaims a truly idle prewarmed session with no turn and no clients', () => {
@@ -6747,6 +6896,149 @@ describe('resumable streams over the real session handler', () => {
     return callbacks
   }
   const frames = (ws: { sent: string[] }) => ws.sent.map(text => JSON.parse(text) as Record<string, unknown>)
+
+  it.each([
+    ['Read', 'pending'], ['Read', 'before receipt'], ['Read', 'after receipt'],
+    ['AskUserQuestion', 'pending'], ['AskUserQuestion', 'before receipt'], ['AskUserQuestion', 'after receipt'],
+    ['AskUserQuestion', 'image rejected'],
+    ['Read', 'dropped'], ['AskUserQuestion', 'dropped'],
+  ])('a cold phone sends only actionable %s decisions after desktop handoff (%s)', async (toolName, outcome) => {
+    const sessionId = crypto.randomUUID()
+    const requestId = 'approval'
+    const question = toolName === 'AskUserQuestion'
+    const uncertain = outcome === 'before receipt' || outcome === 'after receipt'
+    const input = question
+      ? { questions: [{ question: 'Which?', options: [{ label: 'blue' }, { label: 'red' }] }] }
+      : { file_path: 'fixture.txt' }
+    const pending = new Map([[requestId, { toolName, input, autoAnswerCancelled: true }]])
+    const received: unknown[] = []
+    const dropped = outcome === 'dropped'
+    let dropNext = dropped
+    const sdkSend = mock((line: string) => {
+      if (dropNext) {
+        dropNext = false
+        return 0
+      }
+      if (outcome === 'before receipt') throw new Error('SDK write failed')
+      received.push(JSON.parse(line).response.response)
+      if (outcome === 'after receipt') throw new Error('SDK receipt lost')
+    })
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YQ==' } }
+    const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([image])
+    if (outcome === 'image rejected') prepare.mockRejectedValueOnce(new Error('Invalid image'))
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    const desktop = makeClientSocket(sessionId)
+    const peer = makeClientSocket(sessionId)
+    const sockets = createResumableSocketHandler(handleWebSocket, { epoch: 'test-epoch' })
+    const decisions: unknown[] = []
+    const wire: SocketLike = {
+      readyState: 1, onopen: null, onmessage: null, onerror: null, onclose: null,
+      send(raw) {
+        const frame = JSON.parse(raw)
+        if (frame.type === 'permission_response') decisions.push(frame)
+        sockets.message(peer, raw)
+      },
+      close() { this.readyState = 3 },
+    }
+    const deliver = () => {
+      for (const data of peer.sent.splice(0)) wire.onmessage?.({ data })
+    }
+    const phone = new SessionTransport({
+      client: {
+        host: { id: 'desk', name: 'Desktop', auth: 'lan', url: 'http://127.0.0.1:3456' },
+        history: async () => ({ messages: [] }), verify: async () => ({ ok: true as const }),
+      },
+      sessionId, credential: 'fixture', platform: 'native', newStreamId: () => STREAM,
+      socketFactory({ url }) {
+        peer.data.resume = parseResumeRequest(new URL(url).searchParams)
+        return wire
+      },
+      onState() {}, onConnection() {}, onError(error) { throw error },
+    })
+    const sessions = (conversationService as any).sessions
+    sessions.set(sessionId, {
+      pendingPermissionRequests: pending, sdkSocket: { send: sdkSend },
+      outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
+    })
+    try {
+      handleWebSocket.open(desktop)
+      if (outcome !== 'pending') {
+        handleWebSocket.message(desktop, JSON.stringify({
+          type: 'permission_response', requestId, allowed: true,
+          ...(question && {
+            updatedInput: { ...input, answers: { 'Which?': 'blue' } }, attachmentAttemptId: 'desktop-image',
+            attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }],
+          }),
+        }))
+        await flushMicrotasks()
+        expect(prepare).toHaveBeenCalledTimes(question ? 1 : 0)
+        expect(sdkSend).toHaveBeenCalledTimes(uncertain || dropped ? 1 : 0)
+        if (dropped) {
+          expect(frames(desktop).some(frame => frame.type === 'permission_resolved')).toBe(false)
+          expect(frames(desktop).at(-1)).toMatchObject({
+            type: 'error', permissionType: 'tool', approvalOutcome: 'rejected',
+            ...(question && { attachmentAttemptId: 'desktop-image' }),
+          })
+        }
+      }
+
+      // The phone never saw the desktop error. Only open and sync_state can restore the lock.
+      phone.start()
+      await flushMicrotasks()
+      sockets.open(peer)
+      wire.onopen?.()
+      const replay = frames(peer).filter(frame => frame.type === 'permission_request')
+      deliver()
+      await flushMicrotasks()
+      expect(phone.connection).toBe('ready')
+      expect(phone.state.permissions).toMatchObject([{ requestId, toolName }])
+      const notification = notificationPermissionResponse(phone.state, 'allow', requestId)
+      const answer = decisionResponse({ requestId, toolName, input, allowed: true, answers: { 'Which?': 'red' } })
+      const sent = phone.send(answer)
+      expect(phone.send(answer)).toBe(false)
+      await flushMicrotasks()
+      deliver()
+
+      // An SDK deduplication guard alone would hide an extra mobile frame.
+      expect(decisions).toHaveLength(uncertain ? 0 : 1)
+      expect(sent).toBe(!uncertain)
+      expect(notification).toEqual(question || uncertain ? null : answer)
+      expect(replay.map(frame => !!frame.submitting)).toEqual([uncertain, uncertain])
+      expect(sdkSend).toHaveBeenCalledTimes(dropped ? 2 : 1)
+      if (dropped && question) {
+        expect(replay.map(frame => frame.rejectedAttachmentAttemptId)).toEqual(['desktop-image', 'desktop-image'])
+      }
+      expect(received).toHaveLength(outcome === 'before receipt' ? 0 : 1)
+      if (question && received.length) {
+        expect(received[0]).toMatchObject({
+          updatedInput: { answers: { 'Which?': uncertain ? 'blue' : 'red' } },
+          ...(uncertain && { contentBlocks: [image] }),
+        })
+      }
+      if (outcome !== 'pending') {
+        expect(frames(desktop).find(frame => frame.type === 'error')).toMatchObject({
+          requestId, permissionType: 'tool', approvalOutcome: uncertain ? 'uncertain' : 'rejected',
+        })
+      }
+      if (uncertain) {
+        expect(phone.state.permissions).toMatchObject([{ requestId, submitting: true }])
+        if (question) expect(phone.send({ type: 'ask_user_question_activity', requestId })).toBe(false)
+      } else {
+        expect(phone.state.permissions).toEqual([])
+        expect(frames(desktop).at(-1)).toMatchObject({ type: 'permission_resolved', requestId, allowed: true })
+      }
+    } finally {
+      // ApprovalHandoff keeps unresolved requests across page disposal.
+      try {
+        pending.clear()
+        sockets.message(peer, JSON.stringify({ type: 'sync_state' }))
+        deliver()
+      } finally {
+        phone.dispose()
+        sessions.delete(sessionId)
+      }
+    }
+  })
 
   it('a turn that finishes while the phone is away is replayed once on return, without reopening the session', async () => {
     const sessionId = `resume-${crypto.randomUUID()}`
@@ -6815,15 +7107,21 @@ describe('Antigravity deferred configuration lifecycle', () => {
     const configuration = {
       revision: '1',
       model: { current: 'small', options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }] },
-      permissionModes: ['default'] as const,
-    }
+      permissionModes: ['default'],
+    } satisfies RuntimeConfiguration
     const owner = {
       nativeSessionId: options.nativeSessionId ?? 'native-session',
       accountFingerprint: 'a'.repeat(64),
       modelId: 'small',
-      capabilities: { prompt: { image: { state: 'none' } } },
+      capabilities: dshBaselineCapabilities(),
       snapshot: { runId: 'run', seq: 1, configuration },
-    } as unknown as RuntimeSession & { modelId: string; snapshot: { configuration: typeof configuration } }
+      send() { throw new Error('Unexpected send during configuration') },
+      onEngineTurn: () => () => {},
+      async respondApproval() { throw new Error('Unexpected approval during configuration') },
+      async updateQueue() { throw new Error('Unexpected queue update during configuration') },
+      async interrupt() { return { status: 'not-running', forcedTerminate: false } },
+      async close() {},
+    } satisfies RuntimeSession
     const setConfig = mock(async (key: string, value: string) => {
       if (options.fail) throw new Error('configuration write failed')
       if (key === 'model') {
@@ -6832,20 +7130,21 @@ describe('Antigravity deferred configuration lifecycle', () => {
       }
       owner.snapshot.configuration.revision = `${Number(owner.snapshot.configuration.revision) + 1}`
     })
-    owner.setConfig = setConfig
-    return { owner, setConfig }
+    return { owner: Object.assign(owner, { setConfig }), setConfig }
   }
 
   function makeHost(sessionId: string, owner: RuntimeSession) {
     let current: RuntimeSession | undefined = owner
-    const host = {
+    const host: RuntimeHost = {
+      ...createRuntimeHost(),
       hasSession: (id: string) => id === sessionId && current !== undefined,
+      driverOf: (id: string) => id === sessionId && current ? 'antigravity-acp' : undefined,
       getSession: (id: string) => {
         if (id !== sessionId || !current) throw new Error('missing fixture session')
         return current
       },
       pendingApprovals: () => [],
-    } as unknown as RuntimeHost
+    }
     return {
       host,
       replace(next: RuntimeSession) { current = next },

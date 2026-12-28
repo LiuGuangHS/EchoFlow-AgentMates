@@ -1,23 +1,23 @@
 import type { ChangePolicyResult } from './change-policy'
 
-const orderedCommands: Array<[keyof ChangePolicyResult['checks'], string[]]> = [
-  ['policy', ['bun', 'run', 'check:policy']],
-  ['desktop', ['bun', 'run', 'check:desktop']],
-  ['mobile', ['bun', 'run', 'check:mobile']],
-  ['server', ['bun', 'run', 'check:server']],
-  ['providerContract', ['bun', 'run', 'check:provider-contract']],
-  ['chatContract', ['bun', 'run', 'check:chat-contract']],
-  ['agentFlow', ['bun', 'run', 'check:agent-flow']],
-  ['agentE2e', ['bun', 'run', 'check:agent-e2e']],
-  ['harness', ['bun', 'run', '--cwd', 'harness', 'test']],
-  ['harness', ['bun', 'run', 'audit:harness']],
-  ['adapters', ['bun', 'run', 'check:adapters']],
-  ['desktopNative', ['bun', 'run', 'check:native']],
-  ['persistence', ['bun', 'run', 'check:persistence-upgrade']],
-  ['docs', ['bun', 'run', 'check:docs']],
-  ['coverage', ['bun', 'run', 'check:coverage']],
+export const localChecks: Array<[check: keyof ChangePolicyResult['checks'], laneId: string, argv: string[]]> = [
+  ['policy', 'policy-checks', ['bun', 'run', 'check:policy']],
+  ['desktop', 'desktop-checks', ['bun', 'run', 'check:desktop']],
+  ['mobile', 'mobile-checks', ['bun', 'run', 'check:mobile']],
+  ['server', 'server-checks', ['bun', 'run', 'check:server']],
+  ['providerContract', 'provider-contract-checks', ['bun', 'run', 'check:provider-contract']],
+  ['chatContract', 'chat-contract-checks', ['bun', 'run', 'check:chat-contract']],
+  ['agentFlow', 'agent-flow-checks', ['bun', 'run', 'check:agent-flow']],
+  ['agentE2e', 'agent-e2e-checks', ['bun', 'run', 'check:agent-e2e']],
+  ['harness', 'harness-checks', ['bun', 'run', '--cwd', 'harness', 'test']],
+  ['harness', 'harness-audit', ['bun', 'run', 'audit:harness']],
+  ['adapters', 'adapter-checks', ['bun', 'run', 'check:adapters']],
+  ['desktopNative', 'native-checks', ['bun', 'run', 'check:native']],
+  ['persistence', 'persistence-upgrade', ['bun', 'run', 'check:persistence-upgrade']],
+  ['docs', 'docs-checks', ['bun', 'run', 'check:docs']],
+  ['coverage', 'coverage', ['bun', 'run', 'check:coverage']],
 ]
 
 export function localCheckCommands(checks: ChangePolicyResult['checks']): string[][] {
-  return orderedCommands.filter(([check]) => checks[check]).map(([, command]) => command)
+  return localChecks.filter(([check]) => checks[check]).map(([, , command]) => command)
 }

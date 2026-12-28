@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import * as React from 'react';
 import { type ReactNode, useEffect } from 'react';
@@ -15,7 +16,7 @@ import { AgentMatesMark } from './AgentMatesMark.js';
 import { GuestPassesUpsell, incrementGuestPassesSeenCount, useShowGuestPassesUpsell } from './GuestPassesUpsell.js';
 import { incrementOverageCreditUpsellSeenCount, OverageCreditUpsell, useShowOverageCreditUpsell } from './OverageCreditUpsell.js';
 export function CondensedLogo() {
-  const $ = _c(29);
+  const $ = _c(23);
   const {
     columns
   } = useTerminalSize();
@@ -67,8 +68,14 @@ export function CondensedLogo() {
     t3 = $[6];
   }
   useEffect(t2, t3);
-  const textWidth = Math.max(columns - 15, 20);
-  const truncatedVersion = truncate(version, Math.max(textWidth - 13, 6));
+  // The mark takes 10 columns plus the two-column gap.
+  const nameWidth = stringWidth(PRODUCT_NAME)
+  const stacked = columns < nameWidth + 12
+  const textWidth = stacked ? columns : columns - 12
+  const versionWidth = textWidth - nameWidth - 2
+  const versionLabel = versionWidth >= 5
+    ? ` v${truncate(version, versionWidth)}`
+    : `\nv${truncate(version, Math.max(1, textWidth - 1))}`
   const effortSuffix = getEffortSuffix(model, effortValue);
   const {
     shouldSplit,
@@ -86,15 +93,15 @@ export function CondensedLogo() {
   }
   let t5;
   if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = <Text bold={true}>AgentMates</Text>;
+    t5 = <Text bold={true}>{PRODUCT_NAME}</Text>;
     $[8] = t5;
   } else {
     t5 = $[8];
   }
   let t6;
-  if ($[9] !== truncatedVersion) {
-    t6 = <Text>{t5}{" "}<Text dimColor={true}>v{truncatedVersion}</Text></Text>;
-    $[9] = truncatedVersion;
+  if ($[9] !== versionLabel) {
+    t6 = <Text>{t5}<Text dimColor={true}>{versionLabel}</Text></Text>
+    $[9] = versionLabel;
     $[10] = t6;
   } else {
     t6 = $[10];
@@ -136,19 +143,14 @@ export function CondensedLogo() {
   } else {
     t11 = $[22];
   }
-  let t12;
-  if ($[23] !== t10 || $[24] !== t11 || $[25] !== t6 || $[26] !== t7 || $[27] !== t9) {
-    t12 = <OffscreenFreeze><Box flexDirection="row" gap={2} alignItems="center">{t4}<Box flexDirection="column">{t6}{t7}{t9}{t10}{t11}</Box></Box></OffscreenFreeze>;
-    $[23] = t10;
-    $[24] = t11;
-    $[25] = t6;
-    $[26] = t7;
-    $[27] = t9;
-    $[28] = t12;
-  } else {
-    t12 = $[28];
-  }
-  return t12;
+  return (
+    <OffscreenFreeze>
+      <Box flexDirection={stacked ? "column" : "row"} gap={stacked ? 0 : 2} alignItems="center">
+        {t4}
+        <Box flexDirection="column">{t6}{t7}{t9}{t10}{t11}</Box>
+      </Box>
+    </OffscreenFreeze>
+  )
 }
 function _temp2(s_0) {
   return s_0.effortValue;

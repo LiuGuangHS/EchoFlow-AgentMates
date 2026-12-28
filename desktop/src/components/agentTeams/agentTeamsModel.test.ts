@@ -98,6 +98,18 @@ describe('Agent Teams workbench model', () => {
     expect(getWorkbenchTaskState(tasks[1]!, byId)).toBe('blocked')
   })
 
+  it('lists only actual blockers, then shows surviving prerequisites when the task unlocks', () => {
+    const tasks = [task('1', 'completed'), task('2', 'pending'), task('3', 'pending', ['99', '1', '2'])]
+    expect(layoutWorkbenchTasks(tasks, 604).byId.get('3')).toMatchObject({
+      state: 'blocked', dependencyIds: ['2'],
+    })
+    tasks[1]!.status = 'completed'
+    expect(layoutWorkbenchTasks(tasks, 604).byId.get('3')).toMatchObject({
+      state: 'open', dependencyIds: ['1', '2'],
+    })
+    expect(tasks[2]!.blockedBy).toEqual(['99', '1', '2'])
+  })
+
   it('recovers an ownerless task attribution from its assignment envelope', () => {
     const orphan = task('7', 'completed')
     const base = snapshot([task('2', 'completed', [], 'backend-dev'), orphan])
@@ -459,6 +471,15 @@ describe('Agent Teams workbench model', () => {
     // Authored prose is never reclassified.
     expect(parseWorkbenchMessageBody({ text: 'Race condition confirmed in queue.ts' }))
       .toEqual({ kind: 'text', text: 'Race condition confirmed in queue.ts' })
+  })
+
+  it('keeps the short status for the member inspector when a notice carries a full turn result', () => {
+    expect(parseWorkbenchMessageBody({
+      protocolType: 'idle_notification',
+      text: JSON.stringify({
+        type: 'idle_notification', idleReason: 'failed', failureReason: 'Access denied', result: 'Partial output',
+      }),
+    })).toEqual({ kind: 'lifecycle', type: 'idle_notification', detail: 'failed' })
   })
 
   it('surfaces readable fields from unrecognised JSON rather than printing braces', () => {

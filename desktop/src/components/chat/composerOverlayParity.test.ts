@@ -26,6 +26,7 @@ function source(relativePath: string): string {
 const COMPOSERS = {
   ChatInput: source('./ChatInput.tsx'),
   EmptySession: source('../../pages/EmptySession.tsx'),
+  ComposerTools: source('./ComposerTools.tsx'),
   PermissionModeSelector: source('../controls/PermissionModeSelector.tsx'),
   ModelSelector: source('../controls/ModelSelector.tsx'),
   ComposerCapabilityMenu: source('./ComposerCapabilityMenu.tsx'),
@@ -48,7 +49,7 @@ describe('composer overlay chrome', () => {
       // The two composers delegate their overlays to shared components: any
       // inline panel in them is a regression toward the duplicated chrome this
       // file exists to prevent.
-      if (name === 'ChatInput' || name === 'EmptySession') {
+      if (name === 'ChatInput' || name === 'EmptySession' || name === 'ComposerTools') {
         expect(panels, `${name} should not render inline overlay panels; use the shared components`).toEqual([])
         return
       }
@@ -75,9 +76,13 @@ describe('composer overlay chrome', () => {
       EmptySession: COMPOSERS.EmptySession,
     })) {
       expect(code, `${name} must render the shared slash menu`).toContain('<SlashCommandMenu')
-      expect(code, `${name} must render the shared capability menu`).toContain('<ComposerCapabilityMenu')
+      expect(code, `${name} must use the shared tools trigger`).toContain('<ComposerTools')
       expect(code, `${name} must build capability sections through the shared hook`).toContain('useCapabilityMenu')
     }
+
+    expect(COMPOSERS.ComposerTools).toContain('<ComposerCapabilityMenu')
+    expect(COMPOSERS.ComposerTools).toContain('<MobileComposerSheet')
+    expect(source('./MobileComposerSheet.tsx')).toContain('<ComposerCapabilityMenu')
 
     for (const token of [OVERLAY_RADIUS, 'border-[var(--color-border)]', 'bg-[var(--color-surface-container-lowest)]']) {
       expect(SLASH_COMMAND_MENU).toContain(token)

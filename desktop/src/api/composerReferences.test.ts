@@ -19,6 +19,11 @@ it('names the provider the session runs with so provider-backed skills match it'
   expect(api.get).toHaveBeenLastCalledWith('/api/skills/mentions')
 })
 
+it('requests only local Antigravity skills for the bound workspace', () => {
+  composerReferencesApi.list('/repo', undefined, undefined, 'antigravity')
+  expect(api.get).toHaveBeenLastCalledWith('/api/skills/mentions?cwd=%2Frepo&engine=antigravity')
+})
+
 it('requests the lean-compatible catalog without changing the default request', () => {
   composerReferencesApi.list('/repo', 'deepseek', 'lean')
   expect(api.get).toHaveBeenLastCalledWith('/api/skills/mentions?cwd=%2Frepo&providerId=deepseek&agentProfile=lean')

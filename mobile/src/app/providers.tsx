@@ -1,5 +1,6 @@
 import { Redirect } from 'expo-router'
-/** Providers are configured on the computer; old links open the mobile model picker. */
+
+// Older standalone links used a separate provider route.
 export default function Providers() {
   return <Redirect href="/models" />
 }

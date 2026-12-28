@@ -10,17 +10,18 @@ import { getServerBaseUrl } from '@/lib/desktopRuntime'
 import { useWorkspaceContentStore } from '@/stores/workspaceContentStore'
 import { Component, useRef, useEffect, useMemo, memo, useState, useCallback, useDeferredValue, useLayoutEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
-import { ArrowDown, BookMarked, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleStop, FileStack, LoaderCircle, Settings, Target, Undo2, XCircle } from 'lucide-react'
+import { ArrowDown, BookMarked, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleStop, FileStack, Settings, Target, Undo2, XCircle } from 'lucide-react'
 import { ApiError } from '../../api/client'
+import { teamsApi } from '../../api/teams'
 import { sessionsApi, type SessionRewindMode, type SessionTurnCheckpoint, type WorkspaceChangedFile } from '../../api/sessions'
-import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
+import { listPendingPermissions, useChatStore, usesNativeAgent } from '../../stores/chatStore'
 import { BrowserActivityCard } from '../workspace/BrowserActivityCard'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
 import { useWorkspaceStore, type WorkspaceOrigin } from '../../stores/workspaceStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
-import { teamTaskWindowsForSnapshot, useTeamStore } from '../../stores/teamStore'
+import { teamIdentityKey, teamTaskWindowsForSnapshot, useTeamStore } from '../../stores/teamStore'
 import { interruptedTeamNameOf, useTeamPlanStore } from '../../stores/teamPlanStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useChatAppearanceStore } from '../../stores/chatAppearanceStore'
@@ -77,6 +78,7 @@ import {
   isTeamLifecycleScopedAt,
   updateTeamLifecycleCursor,
 } from '../../lib/teamLifecycleScope'
+import { Spinner } from '@/components/ui/Spinner'
 import { Button } from '@/components/ui/Button'
 import { ActionDialog, type ActionDialogAction } from '@/components/ui/ActionDialog'
 import { clearWindowSelection, getSelectionPopoverPosition, useSelectionPopoverDismiss } from '../../hooks/useSelectionPopoverDismiss'
@@ -346,7 +348,7 @@ function CompactStatusDivider({ message, state }: { message?: CompactSummaryEven
           className="group inline-flex min-h-8 max-w-[min(78vw,520px)] items-center gap-2 rounded-[var(--radius-md)] px-2.5 py-1 text-[13px] font-semibold text-[var(--color-text-secondary)] transition-colors hover:text-[var(--color-text-primary)] disabled:cursor-default disabled:hover:text-[var(--color-text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
         >
           {state === 'compacting' ? (
-            <LoaderCircle size={16} strokeWidth={2.1} className="shrink-0 animate-spin text-[var(--color-text-tertiary)]" aria-hidden="true" />
+            <Spinner size={16} className="text-[var(--color-text-tertiary)]" />
           ) : (
             <FileStack size={16} strokeWidth={2.05} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
           )}
@@ -492,7 +494,7 @@ function BackgroundTaskEventCard({ message, sessionId }: { message: BackgroundTa
       >
         <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center">
           {isRunning ? (
-            <LoaderCircle size={15} strokeWidth={1.75} className="animate-spin text-[var(--color-info)]" aria-hidden="true" />
+            <Spinner size={15} className="text-[var(--color-info)]" />
           ) : isFailed ? (
             <XCircle size={15} strokeWidth={2.25} className="text-[var(--color-error)]" aria-hidden="true" />
           ) : isStopped ? (
@@ -570,6 +572,7 @@ function SelectableChatMessage({
   children: ReactNode
 }) {
   const isLean = useSessionStore(state => state.sessions.some(session => session.id === sessionId && session.agentProfile === 'lean'))
+  const native = useChatStore(state => !!sessionId && usesNativeAgent(state.sessions[sessionId]))
   const rootRef = useRef<HTMLDivElement>(null)
   const selectionMenuRef = useRef<HTMLDivElement>(null)
   const lastSelectionPointerRef = useRef<SelectionPointer | null>(null)
@@ -738,7 +741,7 @@ function SelectableChatMessage({
       }}
     >
       {children}
-      <ChatSelectionMenu selection={currentSelectionMenu} onAdd={addCurrentSelectionToChat} onSideChat={isLean ? undefined : askSelectionInSideChat} popoverRef={selectionMenuRef} />
+      {!native && <ChatSelectionMenu selection={currentSelectionMenu} onAdd={addCurrentSelectionToChat} onSideChat={isLean ? undefined : askSelectionInSideChat} popoverRef={selectionMenuRef} />}
     </div>
   )
 }
@@ -1243,19 +1246,61 @@ function teamTimestamp(value: string | number | undefined): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
-function snapshotForTeamCard(
+function teamCardForSnapshot(
   snapshot: TeamWorkbenchSnapshot | undefined,
-  item: Extract<RenderItem, { kind: 'team_card' }>,
-): TeamWorkbenchSnapshot | undefined {
-  if (!snapshot || snapshot.team.name !== item.teamName) return undefined
+  items: RenderItem[],
+) {
+  if (!snapshot) return undefined
   const startedAt = teamTimestamp(snapshot.team.createdAt)
-  if (startedAt === undefined) return snapshot
-  if (item.endedAt !== undefined && item.endedAt < startedAt) return undefined
+  const deletedAt = teamTimestamp(snapshot.deletedAt)
+  let match: Extract<RenderItem, { kind: 'team_card' }> | undefined
+  let closestGap = Infinity
+  for (const item of items) {
+    if (item.kind !== 'team_card' || item.teamName !== snapshot.team.name) continue
+    if (deletedAt !== undefined && deletedAt < item.startedAt) continue
+    if (startedAt !== undefined && item.endedAt !== undefined && item.endedAt < startedAt) continue
 
-  // The TeamCreate tool and server lifecycle event are emitted by separate
-  // transports, so allow a small clock/order gap while still refusing to bind
-  // an older card to a newer incarnation that reused the same team name.
-  return Math.abs(item.startedAt - startedAt) <= 5_000 ? snapshot : undefined
+    // TeamCreate and the server event can arrive out of order. When their
+    // tolerance windows overlap, only a unique closest start owns the report.
+    // Without a timestamp, multiple compatible cards are equally ambiguous.
+    const gap = startedAt === undefined ? 0 : Math.abs(item.startedAt - startedAt)
+    if (gap > 5_000 || gap > closestGap) continue
+    match = gap === closestGap ? undefined : item
+    closestGap = gap
+  }
+  if (!match) return undefined
+  // A delayed TeamCreate result can span the next run before its card arrives.
+  const verify = startedAt !== undefined && startedAt !== match.startedAt
+  return { card: match, verifyAt: verify ? match.startedAt : undefined }
+}
+
+function useTeamCardCheck(sessionId: string | null, team: TeamDetail | undefined, at: number | undefined) {
+  const teamName = team?.name
+  const lookup = useMemo(() => (
+    sessionId && teamName && at !== undefined ? { sessionId, teamName, at } : null
+  ), [sessionId, teamName, at])
+  const [result, setResult] = useState<{ lookup: typeof lookup; run?: string }>()
+
+  useEffect(() => {
+    if (!lookup) return
+    let cancelled = false
+    // Verify ownership only. Loading the old timeline into the session would replace the live run.
+    void teamsApi.getWorkbenchForSession(lookup.sessionId, { teamName: lookup.teamName, at: lookup.at })
+      .then(timeline => {
+        const record = timeline.snapshots.at(-1)?.team
+        const run = timeline.sessionId === lookup.sessionId && record?.name === lookup.teamName
+          ? timeline.incarnationId ?? teamIdentityKey(record)
+          : undefined
+        if (!cancelled) setResult({ lookup, run })
+      }, () => {
+        if (!cancelled) setResult({ lookup })
+      })
+    return () => { cancelled = true }
+  }, [lookup])
+
+  if (!lookup || !team) return undefined
+  if (result?.lookup !== lookup) return 'verifying'
+  return result.run && result.run === teamIdentityKey(team) ? undefined : 'unconfirmed'
 }
 
 function isTurnResponseMessage(message: UIMessage) {
@@ -2543,8 +2588,10 @@ export function MessageList({
     () => teamTaskWindowsForSnapshot(teamSnapshot, activeTeamStartedAt),
     [activeTeamStartedAt, teamSnapshot],
   )
-  const openTeamWorkbench = useCallback((leadSessionId: string, teamName: string) => {
-    useTabStore.getState().openTeamWorkbenchTab(leadSessionId, teamName)
+  const openTeamWorkbench = useCallback((leadSessionId: string, team: TeamDetail) => {
+    const latest = useTeamStore.getState().workbenchesBySession[leadSessionId]?.snapshots.at(-1)?.team
+    if (!latest || latest.name !== team.name || teamIdentityKey(latest) !== teamIdentityKey(team)) return
+    useTabStore.getState().openTeamWorkbenchTab(leadSessionId, team.name)
   }, [])
   const teamMemberNames = useMemo(() => {
     if (!teamSnapshot) return undefined
@@ -2676,7 +2723,8 @@ export function MessageList({
     Boolean(sessionState?.activeToolUseId) ||
     Boolean(sessionState?.activeToolName)
   const isLean = useSessionStore(state => state.sessions.some(session => session.id === resolvedSessionId && session.agentProfile === 'lean'))
-  const branchActionsDisabled = isLean || isDirectAgentSession || isSideChatSession || turnInProgress || hasRunningBackgroundTasks
+  const native = usesNativeAgent(sessionState)
+  const branchActionsDisabled = native || isLean || isDirectAgentSession || isSideChatSession || turnInProgress || hasRunningBackgroundTasks
   const hasCompactingDivider = messages.some((message) =>
     message.type === 'compact_summary' && message.phase === 'compacting')
 
@@ -3136,6 +3184,11 @@ export function MessageList({
       teamTaskWindows,
     ],
   )
+  const teamMatch = useMemo(
+    () => teamCardForSnapshot(teamSnapshot, renderItems),
+    [teamSnapshot, renderItems],
+  )
+  const teamCardCheck = useTeamCardCheck(resolvedSessionId, teamSnapshot?.team, teamMatch?.verifyAt)
   // Defer the per-message branchable / completed-turn computations so the first
   // commit on tab switch can render the virtualization window without doing two
   // additional O(N) walks synchronously. They re-run in a low-priority render
@@ -3176,6 +3229,10 @@ export function MessageList({
     [renderItems, turnChangeCards],
   )
   const hasTrailingStreamingItem = streamingText.trim().length > 0
+  const tail = renderItems[renderItems.length - 1]
+  const waitingForPostToolText = chatState === 'streaming' && !hasTrailingStreamingItem &&
+    !activeThinkingId && tail?.kind === 'tool_group' &&
+    tail.toolCalls.every(tool => toolResultMap.has(tool.toolUseId))
   const turnRailPositions = useMemo(
     () => buildTurnRailPositions(renderItems, { hasTrailingStreamingItem }),
     [renderItems, hasTrailingStreamingItem],
@@ -3187,8 +3244,11 @@ export function MessageList({
   const showsTurnStatusLine = hasApiRetry
     || hasStreamingFallback
     || isPreparingTurn
+    || waitingForPostToolText
     || chatState === 'tool_executing'
     || (chatState === 'thinking' && !activeThinkingId)
+    || (!isDirectAgentSession && sessionState?.liveGeneration?.firstAt !== undefined &&
+      (chatState === 'streaming' || chatState === 'thinking'))
   const renderItemKeys = useMemo(
     () => renderItems.map(getRenderItemKey),
     [renderItems],
@@ -3457,7 +3517,7 @@ export function MessageList({
   }, [renderItemKeys, virtualItemHeights, virtualItemMetricCache])
 
   useEffect(() => {
-    if (!resolvedSessionId || !checkpointHistoryReady || completedTurnTargets.length === 0 || isDirectAgentSession) {
+    if (!resolvedSessionId || !checkpointHistoryReady || completedTurnTargets.length === 0 || isDirectAgentSession || native) {
       setTurnChangeCards([])
       setTurnChangeLoadError(null)
       setWorkspaceChangesFallback(null)
@@ -3546,7 +3606,7 @@ export function MessageList({
       cancelled = true
       controller.abort()
     }
-  }, [chatState, completedTurnTargets, hasRunningBackgroundTasks, historyMutationEpoch, isDirectAgentSession, latestCompletedTurnId, resolvedSessionId, checkpointHistoryReady])
+  }, [chatState, completedTurnTargets, hasRunningBackgroundTasks, historyMutationEpoch, isDirectAgentSession, native, latestCompletedTurnId, resolvedSessionId, checkpointHistoryReady])
 
   const handleUndoCurrentTurn = useCallback(async (mode: SessionRewindMode = 'both') => {
     if (!resolvedSessionId || !confirmTurnCard || rewindingTurnId || hasRunningBackgroundTasks) return
@@ -3733,7 +3793,7 @@ export function MessageList({
     completedMessageIds: completedTurnMessageIds,
     blockedReason: editBlockedReason,
     pendingReason: editPendingReason,
-    disabled: isDirectAgentSession || isSideChatSession || Boolean(turnUndoConfirmTargetId),
+    disabled: native || isDirectAgentSession || isSideChatSession || Boolean(turnUndoConfirmTargetId),
     rewindingTurnId,
     setRewindingTurnId,
     t,
@@ -4079,7 +4139,8 @@ export function MessageList({
             />
           ) : item.kind === 'team_card' ? (
             resolvedSessionId ? (() => {
-              const cardSnapshot = snapshotForTeamCard(teamSnapshot, item)
+              const check = item === teamMatch?.card ? teamCardCheck : undefined
+              const cardSnapshot = item === teamMatch?.card && !check ? teamSnapshot : undefined
               const fallbackPhase = item.endedAt !== undefined || teamTaskWindows.some((window) => (
                 item.startedAt >= window.startedAt &&
                 window.endedAt !== undefined &&
@@ -4093,12 +4154,13 @@ export function MessageList({
               <AgentTeamsInlineCard
                 snapshot={cardSnapshot}
                 teamName={item.teamName}
-                fallbackPhase={fallbackPhase}
+                reportCheck={check}
+                fallbackPhase={check === 'unconfirmed' ? 'ended' : fallbackPhase}
                 phaseOverride={item.endedAt !== undefined
                   ? ended
                   : cardSnapshot && !cardSnapshot.deletedAt && cardSnapshot.team.name === interruptedTeamName ? 'interrupted' : undefined}
                 onOpen={cardSnapshot
-                  ? () => openTeamWorkbench(resolvedSessionId, cardSnapshot.team.name)
+                  ? () => openTeamWorkbench(resolvedSessionId, cardSnapshot.team)
                   : undefined}
               >
                 <TeamCoordinationAudit toolCalls={item.coordinationToolCalls} />
@@ -4229,7 +4291,8 @@ export function MessageList({
             <div className="flex items-center justify-center gap-2 py-2 text-xs text-[var(--color-text-tertiary)]">
               {sessionState.historyPageLoading ? (
                 <div className="flex items-center gap-2" role="status">
-                  <LoaderCircle size={12} className="animate-spin" />{t('chat.history.loading')}
+                  <Spinner size={12} />
+                  {t('chat.history.loading')}
                 </div>
               ) : sessionState.historyError ? (
                 <>
@@ -4329,7 +4392,7 @@ export function MessageList({
             // it explains — except while preparing a turn, when no transcript
             // item exists yet and the status has to stand on its own.
             <div className={renderItems.length === 0 ? undefined : turnRailClass('end')}>
-              <StreamingIndicator />
+              <StreamingIndicator sessionId={resolvedSessionId} />
             </div>
           )}
 

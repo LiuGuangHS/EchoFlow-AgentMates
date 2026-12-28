@@ -3,7 +3,9 @@ import { Image, Keyboard, Platform, Pressable, ScrollView, TextInput, View } fro
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient'
 import { Text } from './Text'
+import { type } from './palette'
 import type { ApiClient } from '../core/client'
+import { phoneId } from '../core/localRuntime'
 import { formatBytes, type ComposerAttachment, type SkillCommand } from '../core/chatComposer'
 import { pickChatMaterial } from './chatMaterials'
 import { Icon, Mono, Spinner, TextButton, useColors } from './kit'
@@ -21,7 +23,8 @@ import {
   type ComposerCandidate,
   type ComposerReference,
 } from '../core/composerReferences'
-import { BringSheet, type MaterialKind } from './compose/BringSheet'
+import { BringSheet } from './compose/BringSheet'
+import { MaterialActions, type MaterialKind } from './compose/MaterialActions'
 import { DraftTools, type DraftTool } from './compose/DraftTools'
 import { Glyph } from './compose/glyphs'
 import type { ComputerUse } from '../core/useComputerUse'
@@ -238,7 +241,7 @@ function CandidateCard({
                 </Text>
                 {active ? <Icon name="check" size={16} color={colors.run} strokeWidth={2.4} /> : null}
                 <View style={{ height: 22, paddingHorizontal: 7, borderRadius: 7, backgroundColor: colors.fill, justifyContent: 'center' }}>
-                  <Text style={{ fontSize: 12, lineHeight: 16, color: colors.ink2 }}>{candidateTypeLabel(candidate)}</Text>
+                  <Text style={{ ...type.caption, color: colors.ink2 }}>{candidateTypeLabel(candidate)}</Text>
                 </View>
               </Pressable>
             )
@@ -310,6 +313,7 @@ type Catalog = {
  */
 export function ChatComposer({
   client,
+  catalogEpoch,
   sessionId,
   workDir,
   runtime,
@@ -332,6 +336,7 @@ export function ChatComposer({
   disabled,
   run,
   onOpenRun,
+  onConfigureModel,
   onBrowser,
   onSend,
   onStop,
@@ -341,6 +346,7 @@ export function ChatComposer({
   onHeight,
 }: {
   client: ApiClient | null
+  catalogEpoch?: number
   sessionId?: string
   workDir?: string
   runtime?: RuntimeConfig
@@ -365,6 +371,7 @@ export function ChatComposer({
   disabled: boolean
   run: ChatComposerRun
   onOpenRun(): void
+  onConfigureModel?(): void
   onBrowser?(): void
   /** Returns true when the page took the draft and is clearing it. */
   onSend(): boolean | void
@@ -430,25 +437,27 @@ export function ChatComposer({
   const providerId = runtime?.providerId
   const hasRuntime = !!runtime
   const scope = JSON.stringify([sessionId, workDir, providerId, runtime?.modelId, hasRuntime, lean, runtimeCommands !== undefined])
+  const catalogScope = JSON.stringify([scope, catalogEpoch])
   const currentTool = tool?.client === client && tool?.scope === scope && tool.draft === draft && !disabled ? tool : undefined
+  if (tool?.kind === 'optimize' && !currentTool) setTool(undefined)
   const canUndo = !!undo && undo.tool.client === client && undo.tool.scope === scope && undo.result === draft
   const showCandidates = !voice.live && !bringOpen && !currentTool && !disabled && !!trigger
-  const needsCatalog = bringOpen || showCandidates
-  const loaded = catalog?.client === client && catalog?.scope === scope ? catalog : undefined
+  const needsCatalog = !disabled && (bringOpen || showCandidates)
+  const loaded = catalog?.client === client && catalog?.scope === catalogScope ? catalog : undefined
   const candidates = runtimeCommands ?? loaded?.entries ?? []
   const catalogError = runtimeCommands === undefined ? loaded?.error ?? '' : ''
   const loading = !!client && needsCatalog && runtimeCommands === undefined && !loaded
   const lookup = !!client && showCandidates && trigger.kind === '@' && runtimeCommands === undefined
-  const choices = lookup && sessions?.client === client && sessions.scope === scope ? sessions : undefined
+  const choices = lookup && sessions?.client === client && sessions.scope === catalogScope ? sessions : undefined
   const matches = filterComposerCandidates(choices ? [...candidates, ...choices.entries] : candidates, trigger)
   const afterBring = useRef<{ open?: () => void }>({})
-  const referenceState = useRef({ references, onReferences, client, scope, runtimeCommands, currentTool, draft, undo,
+  const referenceState = useRef({ references, onReferences, client, catalogScope, runtimeCommands, currentTool, draft, undo,
     disabled, attachments, onAttachments, selection, showCandidates, choices, loaded })
   useEffect(() => {
-    referenceState.current = { references, onReferences, client, scope, runtimeCommands, currentTool, draft, undo,
+    referenceState.current = { references, onReferences, client, catalogScope, runtimeCommands, currentTool, draft, undo,
       disabled, attachments, onAttachments, selection, showCandidates, choices, loaded }
     return () => { referenceState.current.currentTool = undefined }
-  }, [references, onReferences, client, scope, runtimeCommands, currentTool, draft, undo, disabled, attachments, onAttachments,
+  }, [references, onReferences, client, catalogScope, runtimeCommands, currentTool, draft, undo, disabled, attachments, onAttachments,
     selection, showCandidates, choices, loaded])
   useEffect(() => {
     const owner = picker.current
@@ -460,7 +469,7 @@ export function ChatComposer({
   }, [client, scope, runtimeImage])
   function currentCatalog() {
     const current = referenceState.current
-    return picker.current.active && current.client === client && current.scope === scope && current.runtimeCommands === runtimeCommands
+    return picker.current.active && current.client === client && current.catalogScope === catalogScope && current.runtimeCommands === runtimeCommands
   }
   useEffect(() => {
     if (!client || !needsCatalog || runtimeCommands !== undefined) return
@@ -474,13 +483,13 @@ export function ChatComposer({
       controller.signal
     )
       .then((value) => {
-        if (!controller.signal.aborted) setCatalog({ client, scope, entries: value })
+        if (!controller.signal.aborted) setCatalog({ client, scope: catalogScope, entries: value })
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setCatalog({ client, scope, entries: [], error: errorText(e) })
+        if (!controller.signal.aborted) setCatalog({ client, scope: catalogScope, entries: [], error: errorText(e) })
       })
     return () => controller.abort()
-  }, [client, sessionId, workDir, providerId, hasRuntime, lean, needsCatalog, runtimeCommands, scope])
+  }, [client, sessionId, workDir, providerId, hasRuntime, lean, needsCatalog, runtimeCommands, catalogScope])
   useEffect(() => {
     if (!client || !lookup) return
     const controller = new AbortController()
@@ -490,15 +499,15 @@ export function ChatComposer({
       const entries = rows.map(reference => ({
         kind: reference.kind, name: reference.id, description: reference.description, reference,
       }))
-      setSessions({ client, scope, entries })
+      setSessions({ client, scope: catalogScope, entries })
     }).catch(error => {
-      if (!signal.aborted) setSessions({ client, scope, entries: [], error: errorText(error) })
+      if (!signal.aborted) setSessions({ client, scope: catalogScope, entries: [], error: errorText(error) })
     })
     return () => {
       controller.abort()
       setSessions(undefined)
     }
-  }, [client, sessionId, scope, lookup])
+  }, [client, sessionId, catalogScope, lookup])
 
   const hasContent = !!draft.trim() || attachments.length > 0 || references.length > 0
   const slot = sendSlot({
@@ -613,6 +622,7 @@ export function ChatComposer({
   }
   function openTool(kind: DraftTool['kind']) {
     if (!client || disabled) return
+    if (kind === 'optimize' && onConfigureModel) return leaveBring(onConfigureModel)
     leaveBring(() => {
       const current = referenceState.current
       if (currentCatalog() && !current.disabled && current.draft === draft) {
@@ -635,6 +645,7 @@ export function ChatComposer({
   }
 
   const chips = attachments.length > 0 || references.length > 0 || team
+  const local = client?.host.id === phoneId
   return (
     <View
       onLayout={(event) => onHeight?.(event.nativeEvent.layout.height)}
@@ -650,9 +661,12 @@ export function ChatComposer({
         style={{ position: 'absolute', top: 22, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg }}
       />
       {above}
+      {local && !sessionId && !keyboard && !chips && !draft && !disabled && (
+        <MaterialActions images={runtimeImage} picking={picking} onPick={pick} />
+      )}
       {caption ? (
         typeof caption === 'string' ? (
-          <Text style={{ paddingHorizontal: 8, fontSize: 12, lineHeight: 16, color: colors.ink3 }}>{caption}</Text>
+          <Text style={{ paddingHorizontal: 8, ...type.caption, color: colors.ink3 }}>{caption}</Text>
         ) : (
           caption
         )
@@ -762,8 +776,7 @@ export function ChatComposer({
             paddingHorizontal: 10,
             paddingTop: 10,
             paddingBottom: 10,
-            fontSize: 16,
-            lineHeight: 23,
+            ...type.body,
             color: colors.ink,
           }}
         />
@@ -772,7 +785,8 @@ export function ChatComposer({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="添加：技能、命令、材料"
-            accessibilityState={{ expanded: bringOpen }}
+            accessibilityState={{ expanded: bringOpen && !disabled, disabled }}
+            disabled={disabled}
             onPress={openBring}
             style={({ pressed }) => ({
               width: 44,
@@ -787,14 +801,16 @@ export function ChatComposer({
           <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
             <RunPill run={run} onPress={onOpenRun} />
           </View>
-          <VoiceMicrophone
-            blocked={!client || disabled || !!picking}
-            onPress={() => {
-              input.current?.blur()
-              Keyboard.dismiss()
-              void voice.start()
-            }}
-          />
+          {!local && (
+            <VoiceMicrophone
+              blocked={!client || disabled || !!picking}
+              onPress={() => {
+                input.current?.blur()
+                Keyboard.dismiss()
+                void voice.start()
+              }}
+            />
+          )}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={slot.label}
@@ -825,8 +841,8 @@ export function ChatComposer({
         </View>}
       </View>
       <BringSheet
-        key={JSON.stringify([client?.host.id, scope, runtimeCommands?.map(item => item.name)])}
-        visible={bringOpen}
+        key={JSON.stringify([client?.host.id, catalogScope, runtimeCommands?.map(item => item.name)])}
+        visible={bringOpen && !disabled}
         onClose={() => setBringOpen(false)}
         onDismiss={() => {
           const { open } = afterBring.current
@@ -868,12 +884,12 @@ export function ChatComposer({
         onTeam={onTeam}
         computer={computer}
         onComputerSelected={(value) => {
-          if (!currentCatalog()) return
+          if (!currentCatalog() || referenceState.current.disabled) return
           const current = referenceState.current
           current.onReferences(withComputerUseReference(current.references, value))
         }}
         onApply={(next) => {
-          if (!currentCatalog()) return
+          if (!currentCatalog() || referenceState.current.disabled) return
           onDraft(next.draft)
           onReferences(mergeComposerReferences(next.references, references.filter(ref => ref.kind === 'session')))
           moveCaret(next.draft.length)

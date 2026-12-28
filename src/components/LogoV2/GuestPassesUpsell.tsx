@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import * as React from 'react';
 import { useState } from 'react';
@@ -60,7 +61,7 @@ export function GuestPassesUpsell() {
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     const reward = getCachedReferrerReward();
-    t0 = <Text dimColor={true}><Text color="permission">[✻]</Text> <Text color="permission">[✻]</Text>{" "}<Text color="permission">[✻]</Text> ·{" "}{reward ? `Share AgentMates and earn ${formatCreditAmount(reward)} of extra usage · /passes` : "3 guest passes at /passes"}</Text>;
+    t0 = <Text dimColor={true}><Text color="permission">[✻]</Text> <Text color="permission">[✻]</Text>{" "}<Text color="permission">[✻]</Text> ·{" "}{reward ? `Share ${PRODUCT_NAME} and earn ${formatCreditAmount(reward)} of extra usage · /passes` : "3 guest passes at /passes"}</Text>;
     $[0] = t0;
   } else {
     t0 = $[0];

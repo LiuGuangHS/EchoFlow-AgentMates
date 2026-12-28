@@ -1,18 +1,21 @@
-import type { ChatState, ClientMessage, Host, PermissionRequest } from './types'
+import type { ApiClient } from './client'
+import type { ChatState, ClientMessage, PermissionRequest } from './types'
 import type { TeamControl } from './teamPlan'
 
 type Sender = (message: ClientMessage) => boolean
 
 type Decisions = {
-  host?: Host
   incarnationId: string
   members: TeamControl['members']
   requests: PermissionRequest[]
   ready: boolean
   error?: ChatState['error']
 }
-type ActiveDecisions = Decisions & { respond(request: PermissionRequest, message: ClientMessage): boolean }
-type Registration = { send: Sender; decisions?: ActiveDecisions; host?: Host }
+type ActiveDecisions = Decisions & {
+  owns(client: ApiClient): boolean
+  respond(request: PermissionRequest, message: ClientMessage): boolean
+}
+type Registration = { send: Sender; decisions?: ActiveDecisions; owns(client: ApiClient): boolean }
 const senders = new Map<string, Registration>()
 const listeners = new Map<string, Set<() => void>>()
 const key = (hostId: string, sessionId: string) => JSON.stringify([hostId, sessionId])
@@ -47,7 +50,7 @@ export function memberQuestion(active?: ActiveDecisions, incarnationId?: string,
   if (!request) return
   return {
     request,
-    ready: active.ready,
+    ready: active.ready && !request.submitting,
     serverError: active.error,
     send: (message: ClientMessage) => active.respond(request, message),
   }
@@ -68,17 +71,26 @@ function isQuestionResponse(message: ClientMessage) {
  * 不必再开一条连接就能发「停止后台任务」。返回注销函数；同一会话后登记的覆盖先登记的。
  */
 export function registerSessionSender(hostId: string, sessionId: string, send: Sender,
-  current?: (request: PermissionRequest) => boolean, host?: Host) {
+  current?: (request: PermissionRequest) => boolean, client?: ApiClient) {
   const target = key(hostId, sessionId)
-  const registration: Registration = { send, host }
-  senders.set(target, registration)
-  changed(target)
+  const owns = (other: ApiClient) => client?.host.id === hostId && client.sameConnection(other)
+  function register(): Registration {
+    const next = { send, owns }
+    senders.set(target, next)
+    changed(target)
+    return next
+  }
+  let registration = register()
+  function reconnect() {
+    if (senders.get(target) === registration) registration = register()
+  }
   function publish(data?: Decisions) {
     if (senders.get(target) !== registration) return
     const decisions: ActiveDecisions | undefined = data && {
       ...data,
+      owns,
       respond(request, message) {
-        if (!data.ready || sessionDecisions(hostId, sessionId) !== decisions || !data.requests.includes(request) ||
+        if (!data.ready || request.submitting || sessionDecisions(hostId, sessionId) !== decisions || !data.requests.includes(request) ||
             (current && !current(request)) || request.toolName !== 'AskUserQuestion' ||
             !('requestId' in message) || !isQuestionResponse(message) ||
             message.requestId !== request.requestId) return false
@@ -92,14 +104,14 @@ export function registerSessionSender(hostId: string, sessionId: string, send: S
     if (senders.get(target) !== registration) return
     senders.delete(target)
     changed(target)
-  }, { publish })
+  }, { publish, reconnect })
 }
 
 /** A confirmation dialog belongs to the socket registration that opened it. */
-export function captureSessionSender(host: Host, sessionId: string): Sender {
-  const target = key(host.id, sessionId)
+export function captureSessionSender(client: ApiClient, sessionId: string): Sender {
+  const target = key(client.host.id, sessionId)
   const owner = senders.get(target)
-  return message => !!owner && (!owner.host || owner.host === host) &&
+  return message => !!owner && owner.owns(client) &&
     senders.get(target) === owner && owner.send(message)
 }
 

@@ -122,6 +122,20 @@ describe('workspaceChatContextStore', () => {
     expect(prompt).not.toContain('Comment:')
   })
 
+  it('keeps an embedded code fence inside a selected chat message', () => {
+    const quote = 'Compare `a` with\n```ts\nconst b = 2\n```'
+    const prompt = formatWorkspaceReferencePrompt([{
+      id: 'chat-code',
+      kind: 'chat-selection',
+      path: 'chat://assistant/assistant-1',
+      name: 'Assistant message',
+      messageId: 'assistant-1',
+      sourceRole: 'assistant',
+      quote,
+    }])
+    expect(prompt).toContain('````\n' + quote + '\n````')
+  })
+
   it('formats selected chat messages as chat context instead of file context', () => {
     const prompt = formatWorkspaceReferencePrompt([
       {

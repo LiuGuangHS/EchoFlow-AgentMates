@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { ProjectPicker, formatProjectPicker } from '../common/project-selection-router.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 import { waitForWhatsAppCredsSave } from './session.js'
@@ -13,7 +14,7 @@ import {
   normalizeMessageContent,
   type proto,
 } from '@whiskeysockets/baileys'
-import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
@@ -27,11 +28,13 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
+import { SessionRebuild } from '../common/chat-runtime.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
+import { buildWhatsAppPairingNotice } from './pairing-notice.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import { checkAttachmentLimit } from '../common/attachment/attachment-limits.js'
 import { ImageBlockWatcher } from '../common/attachment/image-block-watcher.js'
@@ -127,10 +130,15 @@ function getImageWatcher(chatId: string): ImageBlockWatcher {
   return watcher
 }
 
-function clearTransientChatState(chatId: string): void {
+function clearReplyState(chatId: string): void {
   accumulatedText.delete(chatId)
   accumulatedThinkingText.delete(chatId)
   thinkingNotices.delete(chatId)
+  imageWatchers.delete(chatId)
+}
+
+function clearTransientChatState(chatId: string): void {
+  clearReplyState(chatId)
   const runtime = getRuntimeState(chatId)
   runtime.state = 'idle'
   runtime.verb = undefined
@@ -138,7 +146,6 @@ function clearTransientChatState(chatId: string): void {
   pendingPermissions.delete(chatId)
   promptedPermissions.delete(chatId)
   submittingPermissions.delete(chatId)
-  imageWatchers.delete(chatId)
 }
 
 async function sendWhatsAppText(jid: string, text: string): Promise<void> {
@@ -217,21 +224,26 @@ async function ensureSession(chatId: string): Promise<boolean> {
   return false
 }
 
-async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+async function createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<boolean> {
   sessionSelectionController.clear(chatId)
   try {
     bridge.resetSession(chatId)
+    rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
+    if (rebuild && !rebuild.isCurrent()) return false
     sessionStore.set(chatId, sessionId, workDir)
     bridge.connectSession(chatId, sessionId)
     bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
+    rebuild?.expectBinding(sessionId)
     const opened = await bridge.waitForOpen(chatId)
+    if (rebuild && !rebuild.isCurrent()) return false
     if (!opened) {
       await sendWhatsAppText(chatId, '连接服务器超时，请重试。')
       return false
     }
     return true
   } catch (err) {
+    if (rebuild && !rebuild.isCurrent()) return false
     await sendWhatsAppText(chatId, `无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
     return false
   }
@@ -250,7 +262,7 @@ async function showProjectPicker(chatId: string): Promise<void> {
 async function dispatchOutboundMedia(chatId: string, pending: PendingUpload): Promise<void> {
   try {
     const loaded = await loadSafeOutboundImage(pending, sessionStore.get(chatId)?.workDir)
-    if (!loaded.ok) {
+    if (loaded.ok === false) {
       console.warn('[WhatsApp] Outbound image rejected:', loaded.reason)
       return
     }
@@ -259,16 +271,6 @@ async function dispatchOutboundMedia(chatId: string, pending: PendingUpload): Pr
   } catch (err) {
     console.error('[WhatsApp] dispatchOutboundMedia failed:', err instanceof Error ? err.message : err)
   }
-}
-
-async function flushAccumulatedText(chatId: string): Promise<void> {
-  const text = accumulatedText.get(chatId)
-  if (!text?.trim()) {
-    accumulatedText.delete(chatId)
-    return
-  }
-  await sendWhatsAppText(chatId, formatWhatsAppOutboundText(text))
-  accumulatedText.delete(chatId)
 }
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
@@ -283,6 +285,8 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       settled.push(id)
     },
   })) {
+    // A reconnect can miss the terminal frame while other approvals are still pending.
+    if (msg.type === 'permission_requests_snapshot' && msg.turnActive === false) clearReplyState(chatId)
     if (msg.type === 'error') await sendWhatsAppText(chatId, msg.message)
     for (const id of settled) await sendWhatsAppText(chatId, `权限请求 ${id} 已不再等待确认。`)
     return
@@ -296,6 +300,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     case 'status':
       runtime.state = msg.state
       runtime.verb = typeof msg.verb === 'string' ? msg.verb : undefined
+      if (msg.state === 'idle') clearReplyState(chatId)
       if (msg.state === 'thinking' && !thinkingNotices.has(chatId)) {
         thinkingNotices.add(chatId)
         await sendWhatsAppText(chatId, '思考中...')
@@ -343,28 +348,35 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
     }
 
-    case 'message_complete':
+    case 'message_complete': {
       runtime.state = 'idle'
       runtime.verb = undefined
-      thinkingNotices.delete(chatId)
-      accumulatedThinkingText.delete(chatId)
-      await flushAccumulatedText(chatId)
+      const text = accumulatedText.get(chatId)
+      clearReplyState(chatId)
+      if (text?.trim()) await sendWhatsAppText(chatId, formatWhatsAppOutboundText(text))
       break
+    }
 
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await sendWhatsAppText(chatId, `错误: ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
-      thinkingNotices.delete(chatId)
-      accumulatedThinkingText.delete(chatId)
+      clearReplyState(chatId)
       if (msg.message && /Invalid.*signature.*thinking/i.test(msg.message)) {
         const stored = sessionStore.get(chatId)
         const workDir = stored?.workDir || defaultWorkDir
         if (workDir) {
+          const rebuild = new SessionRebuild(bridge, sessionStore, chatId)
           await sendWhatsAppText(chatId, '会话上下文已失效，正在自动重建...')
+          if (!rebuild.isCurrent()) return
           clearTransientChatState(chatId)
           bridge.resetSession(chatId)
           sessionStore.delete(chatId)
-          const ok = await createSessionForChat(chatId, workDir)
+          const ok = await createSessionForChat(chatId, workDir, rebuild)
+          if (!rebuild.isCurrent()) return
           await sendWhatsAppText(chatId, ok ? '已重建会话，请重新发送消息。' : '重建会话失败，请发送 /new 手动新建。')
         } else {
           await sendWhatsAppText(chatId, '会话上下文已失效，请发送 /new 新建会话。')
@@ -394,15 +406,12 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 
   bridge.resetSession(chatId)
   sessionStore.delete(chatId)
-  accumulatedText.delete(chatId)
-  accumulatedThinkingText.delete(chatId)
-  thinkingNotices.delete(chatId)
+  clearReplyState(chatId)
   pendingProjectSelection.delete(chatId)
   pendingPermissions.delete(chatId)
   promptedPermissions.delete(chatId)
   submittingPermissions.delete(chatId)
   runtimeStates.delete(chatId)
-  imageWatchers.delete(chatId)
 
   const workDir = project?.realPath ?? defaultWorkDir
   if (!workDir) return showProjectPicker(chatId)
@@ -426,12 +435,7 @@ async function routeUserMessage(
     const success = attachments.length === 0
       ? tryPair(text.trim(), { userId, displayName }, 'whatsapp')
       : false
-    await sendWhatsAppText(
-      chatId,
-      success
-        ? '配对成功！现在可以开始聊天了。\n\n发送消息即可与 Claude 对话。'
-        : '未授权。请在 EchoFlow AgentMates 桌面端生成配对码后发送给我。',
-    )
+    await sendWhatsAppText(chatId, buildWhatsAppPairingNotice(success))
     return
   }
 
@@ -516,7 +520,7 @@ async function collectAttachments(
     const local = await media.downloadMessageMedia(message, sessionId)
     if (!local) return { attachments, rejections }
     const check = checkAttachmentLimit(local.kind, local.size, local.mimeType)
-    if (!check.ok) {
+    if (check.ok === false) {
       rejections.push(check.hint)
       return { attachments, rejections }
     }
@@ -609,12 +613,14 @@ async function startSocket(): Promise<void> {
 
   sock.ev.on('connection.update', (update) => {
     if (update.connection === 'open') {
+      reportChannelState('online')
       reconnectAttempts = 0
       const connectedId = sock.user?.id ?? config.whatsapp.accountJid ?? 'unknown'
       console.log(`[WhatsApp] Connected as ${connectedId}`)
       return
     }
     if (update.connection !== 'close' || shuttingDown) return
+    reportChannelState('reconnecting')
     if (isWhatsAppLoggedOut(update.lastDisconnect?.error)) {
       console.error('[WhatsApp] Account logged out. Rebind with QR in Desktop Settings.')
       process.exit(1)

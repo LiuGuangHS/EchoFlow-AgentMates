@@ -1,0 +1,345 @@
+import { test } from 'bun:test'
+import { phoneScreen } from '../test/phoneScreen'
+
+const setup = `
+  const host = { id: route.host, name: '此手机', auth: 'lan', url: 'http://127.0.0.1:1234' }
+  const app = { registry: { selectedId: 'other' }, phoneInstance: 'first', phoneProject: '/private/项目/project', ready: true }
+  const snapshot = {
+    hostId: host.id,
+    sessions: [{ id: 's1', title: '整理笔记' }],
+    activity: [{ id: 's1', activityState: 'running' }],
+  }
+  const reads = [], writes = []
+  const responses = {
+    '/api/providers': { activeId: 'p', providers: [{ id: 'p', hasApiKey: true }] },
+    '/api/models/current': { model: { id: 'test', name: '测试模型' } },
+    '/api/effort': { level: 'high' },
+    '/api/permissions/mode': { mode: 'default' },
+    '/api/settings/user': { autoQuestion: { enabled: true, timeoutMinutes: 10 } },
+    '/api/scheduled-tasks': { tasks: [] },
+    '/api/sessions/s1/background-tasks': { tasks: [{ taskId: 'task', status: 'running' }] },
+  }
+  const client = {
+    host,
+    async get(path) {
+      reads.push(path)
+      if (!responses[path]) throw new Error(path)
+      return responses[path]
+    },
+    async put(path, body) { writes.push([path, body]) },
+  }
+  const connection = { host, client, error: '' }
+  mock.module('./src/state/AppContext', () => ({
+    useApp: () => app,
+    useConnection: id => { assert.equal(id, host.id); return connection },
+  }))
+  const dashboard = { snapshot, fresh: true }
+  mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => dashboard }))
+  mock.module('./src/state/h5', () => ({ isH5: false }))
+  mock.module('./src/ui/kit', () => ({
+    useColors: () => ({}), type: {}, Button: 'Button', Mono: 'Mono', ListRow: 'ListRow', Spinner: 'Spinner',
+    Chevron: 'Chevron', DangerRowButton: 'DangerRowButton', EmptyState: 'EmptyState', Loading: 'Loading',
+    Footnote: 'Footnote', Group: 'Group', Icon: 'Icon', InlineError: 'InlineError', NavBar: 'NavBar',
+    ScreenView: 'ScreenView', SectionHeader: 'SectionHeader', Separator: 'Separator', Sheet: 'Sheet',
+  }))
+  stub('./src/ui/compose/glyphs', 'Glyph')
+  stub('./src/ui/computer/parts', 'SettingRow', 'GaugeGlyph')
+  stub('./src/ui/newtask/ChoiceRow', 'ChoiceRow')
+  const { AutoAnswerSheet } = require('./src/ui/settings/AutoAnswerSheet')
+  stub('./src/ui/activity/TaskRow', 'TaskRow')
+  mock.module('./src/ui/home/parts', () => ({ StatusDot: 'StatusDot', useNow: () => 0 }))
+  const checked = []
+  mock.module('./src/ui/home/useHostCheck', () => ({
+    useHostCheck: device => { checked.push(device.id); return { state: 'online' } },
+  }))
+  const Computer = require('./src/app/computer').default
+  const { PermissionSheet } = require('./src/ui/computer/PermissionSheet')
+  const page = screen(() => {
+    let node = Computer()
+    while (typeof node.type === 'function') node = node.type(node.props)
+    return node
+  })
+  const row = title => find(page.render(), 'SettingRow', title)?.props
+`
+
+test('此手机复用设备设置，定时任务摘要、跳转和写入都指向本机，跳过电脑连通检查', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    responses['/api/scheduled-tasks'].tasks = [{ enabled: false }]
+    page.render()
+    await tick()
+    assert.deepEqual(checked, [])
+    assert.ok(reads.includes('/api/scheduled-tasks'))
+    assert.doesNotMatch(JSON.stringify(page.render()), /电脑|移除|公网|局域网|127.0.0.1/)
+    assert.equal(find(page.render(), 'Icon').props.name, 'smartphone')
+    assert.equal(row('模型').value, '测试模型')
+    assert.equal(row('思考强度').value, '高')
+    assert.equal(row('后台活动').value, '1 项在跑')
+    assert.equal(row('定时任务').value, '全部暂停')
+    assert.equal(row('定时任务').subtitle, undefined)
+    for (const name of ['模型', '思考强度', '定时任务', '后台活动']) row(name).onPress()
+    assert.deepEqual(navigation, ['/models', '/models', '/schedules', '/activity'].map(pathname => ({
+      pathname, params: { host: '@phone' },
+    })))
+    row('权限').onPress()
+    const permission = find(page.render(), PermissionSheet)
+    assert.equal(permission.props.visible, true)
+    const choices = screen(PermissionSheet)
+    const options = choices.render(permission.props)
+    assert.ok(find(options, 'ChoiceRow', '询问'))
+    assert.ok(find(options, 'ChoiceRow', '自动接受编辑'))
+    assert.ok(find(options, 'ChoiceRow', '全权限'))
+    assert.ok(find(options, 'ChoiceRow', '自动'))
+    find(options, 'ChoiceRow', '计划').props.onPress()
+    await tick()
+    assert.equal(row('权限').value, '计划')
+    row('提问没人回，AI 代答').onPress()
+    const auto = find(page.render(), AutoAnswerSheet)
+    assert.equal(auto.props.visible, true)
+    const answer = screen(AutoAnswerSheet)
+    const sheet = answer.render(auto.props)
+    find(sheet, 'ListRow', '不代答').props.onPress()
+    await tick()
+    answer.dispose()
+    assert.equal(row('提问没人回，AI 代答').value, '不代答')
+    assert.deepEqual(writes, [
+      ['/api/permissions/mode', { mode: 'plan' }],
+      ['/api/settings/user', { autoQuestion: { enabled: false, timeoutMinutes: 10 } }],
+    ])
+    const previous = Computer().key
+    app.phoneInstance = 'second'
+    assert.notEqual(Computer().key, previous)
+    choices.dispose()
+    page.dispose()
+  `)
+})
+
+test('本机自动和全权限只在确认后写入，服务端拒绝保存时保留原选择', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    page.render()
+    await tick()
+    const choices = screen(PermissionSheet)
+    const options = () => choices.render(find(page.render(), PermissionSheet).props)
+    for (const [title, mode] of [['自动', 'auto'], ['全权限', 'bypassPermissions']]) {
+      row('权限').onPress()
+      const choice = find(options(), 'ChoiceRow', title)
+      assert.doesNotMatch(choice.props.detail, /电脑/)
+      const count = writes.length
+      choice.props.onPress()
+      assert.equal(writes.length, count)
+      const [heading, message, buttons] = alerts.pop()
+      assert.match(heading, new RegExp(title))
+      assert.doesNotMatch(message, /电脑/)
+      buttons.find(button => button.style !== 'cancel').onPress()
+      await tick()
+      assert.deepEqual(writes[count], ['/api/permissions/mode', { mode }])
+      assert.equal(row('权限').value, title)
+    }
+    client.put = async () => { throw new Error('写入失败') }
+    row('权限').onPress()
+    find(options(), 'ChoiceRow', '询问').props.onPress()
+    await tick()
+    assert.equal(row('权限').value, '全权限')
+    assert.equal(options().props.visible, true)
+    assert.equal(find(options(), 'InlineError').props.text, '写入失败')
+    choices.dispose()
+    page.dispose()
+  `)
+})
+
+test('本机代答写入失败后可重新选择，成功后才更新摘要', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    page.render()
+    await tick()
+    const title = '提问没人回，AI 代答'
+    row(title).onPress()
+    const answer = screen(AutoAnswerSheet)
+    const sheet = () => answer.render(find(page.render(), AutoAnswerSheet).props)
+    const put = client.put
+    client.put = async () => { throw new Error('保存失败') }
+    find(sheet(), 'ListRow', '5 分').props.onPress()
+    await tick()
+    assert.equal(find(sheet(), 'InlineError').props.text, '保存失败')
+    assert.equal(row(title).value, '等 10 分钟')
+    client.put = put
+    find(sheet(), 'ListRow', '1 分').props.onPress()
+    await tick()
+    assert.equal(row(title).value, '等 1 分钟')
+    assert.equal(sheet().props.visible, false)
+    assert.deepEqual(writes, [
+      ['/api/settings/user', { autoQuestion: { enabled: true, timeoutMinutes: 1 } }],
+    ])
+    answer.dispose()
+    page.dispose()
+  `)
+})
+
+test('本机显示可复制的项目根目录，重连期间停用旧设置，断开时能原地重试', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    const path = find(page.render(), 'Mono')
+    assert.equal(path.props.children, app.phoneProject)
+    assert.equal(path.props.selectable, true)
+    page.dispose()
+    let retried = 0
+    app.startPhone = async () => { retried++ }
+    app.phoneBusy = true
+    assert.ok(find(page.render(), 'Loading'))
+    app.phoneBusy = false
+    app.phoneError = '服务已停止'
+    const disconnected = page.render()
+    assert.equal(find(disconnected, 'SettingRow'), undefined)
+    const empty = find(disconnected, 'EmptyState')
+    assert.equal(empty.props.detail, app.phoneError)
+    empty.props.action.props.onPress()
+    assert.equal(retried, 1)
+  `)
+})
+
+test('首页与设备设置共用模型状态，传递超时和取消信号，未配置的本机不读兜底模型', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    const { currentModelName } = require('./src/ui/computer/useComputerValues')
+    const { signal } = new AbortController()
+    const timeouts = []
+    const get = client.get
+    client.get = (path, options) => {
+      assert.equal(options.signal, signal)
+      timeouts.push(options.timeoutMs)
+      return get(path)
+    }
+    assert.equal(await currentModelName(client, signal), '测试模型')
+    responses['/api/providers'].providers[0].hasApiKey = false
+    assert.equal(await currentModelName(client, signal, 6000), '未配置')
+    host.id = 'desk'
+    assert.equal(await currentModelName(client, signal, 2000), '测试模型')
+    assert.deepEqual(timeouts, [6000, 6000, 6000, 2000])
+    assert.deepEqual(reads, ['/api/providers', '/api/models/current', '/api/providers', '/api/models/current'])
+  `)
+})
+
+test('本机首次配置保留模型入口，读取权限失败和本机断开时不误导用户', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    responses['/api/providers'] = { activeId: null, providers: [] }
+    delete responses['/api/permissions/mode']
+    page.render()
+    await tick()
+    assert.equal(row('模型').value, '未配置')
+    assert.ok(!reads.includes('/api/models/current'))
+    row('模型').onPress()
+    assert.deepEqual(navigation, [{ pathname: '/models', params: { host: '@phone' } }])
+    assert.equal(row('权限').disabled, true)
+    assert.equal(row('权限').value, '读取失败')
+    assert.equal(row('思考强度').value, '高')
+    page.dispose()
+    connection.host = undefined
+    connection.client = null
+    assert.equal(find(page.render(), 'EmptyState').props.icon, 'smartphone')
+    assert.doesNotMatch(JSON.stringify(page.render()), /电脑|配对/)
+  `)
+})
+
+test('重新读取失败时清掉旧模型、权限和代答状态，避免在过期的设置上写入', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    page.render()
+    await tick()
+    assert.equal(row('模型').value, '测试模型')
+    delete responses['/api/providers']
+    delete responses['/api/permissions/mode']
+    delete responses['/api/settings/user']
+    connection.client = { ...client }
+    page.render()
+    await tick()
+    assert.equal(row('模型').value, '读取失败')
+    assert.equal(row('权限').disabled, true)
+    assert.match(row('权限').label, /读取失败/)
+    assert.equal(row('提问没人回，AI 代答').disabled, true)
+    page.dispose()
+  `)
+})
+
+test('本机后台活动按会话读取，打开原会话，重启后读取失败时不显示空闲或电脑提示', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    page.render()
+    await tick()
+    row('后台活动').onPress()
+    const { pathname, params } = navigation.pop()
+    assert.equal(pathname, '/activity')
+    Object.assign(route, params)
+    page.dispose()
+    const Activity = require('./src/app/activity').default
+    const first = Activity()
+    const activity = screen(first.type)
+    activity.render(first.props)
+    await tick()
+    const tree = activity.render(first.props)
+    assert.equal(find(tree, 'NavBar').props.subtitle, '此手机')
+    assert.equal(find(tree, 'TaskRow').props.task.taskId, 'task')
+    const target = { pathname: '/chat/[id]', params: { id: 's1', host: '@phone' } }
+    find(tree, 'Pressable').props.onPress()
+    assert.deepEqual(navigation.pop(), target)
+    find(find(tree, 'Group'), 'Pressable').props.onPress()
+    assert.deepEqual(navigation.pop(), target)
+    activity.dispose()
+
+    app.phoneInstance = 'second'
+    delete responses['/api/sessions/s1/background-tasks']
+    const next = Activity()
+    assert.notEqual(next.key, first.key)
+    const restarted = screen(next.type)
+    restarted.render(next.props)
+    await tick()
+    const failed = restarted.render(next.props)
+    assert.match(find(failed, 'InlineError').props.text, /本机/)
+    assert.equal(find(failed, 'EmptyState'), undefined)
+    assert.equal(find(failed, 'TaskRow'), undefined)
+    restarted.dispose()
+  `)
+})
+
+test('本机快照过期时重新读取活动，部分读取失败时不宣称空闲，断开后停止展示', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    dashboard.fresh = false
+    responses['/api/sessions/mobile-status'] = {
+      sessions: [{ id: 'a', activityState: 'waiting' }, { id: 'b', activityState: 'running' }],
+    }
+    responses['/api/sessions/a/background-tasks'] = { tasks: [] }
+    page.render()
+    await tick()
+    assert.equal(row('后台活动').value, '暂时读不到')
+    assert.ok(!reads.includes('/api/sessions/s1/background-tasks'))
+    page.dispose()
+    const Activity = require('./src/app/activity').default
+    const entry = Activity()
+    const activity = screen(entry.type)
+    activity.render(entry.props)
+    await tick()
+    const partial = activity.render(entry.props)
+    assert.ok(find(partial, 'Footnote'))
+    assert.equal(find(partial, 'EmptyState'), undefined)
+    assert.equal(find(partial, 'TaskRow'), undefined)
+    activity.dispose()
+    app.phoneError = '服务已停止'
+    const stopped = Activity()
+    assert.equal(find(stopped.type(stopped.props), 'EmptyState').props.detail, app.phoneError)
+  `)
+})
+
+test('公网电脑保留连接信息、定时任务和只读权限', () => {
+  phoneScreen("route.host = 'desk'\n" + setup + `
+    Object.assign(host, { name: '书房电脑', auth: 'remote', url: 'https://desk.example.com' })
+    page.render()
+    await tick()
+    assert.ok(checked.includes('desk'))
+    assert.ok(reads.includes('/api/scheduled-tasks'))
+    assert.ok(!reads.includes('/api/providers'))
+    assert.doesNotMatch(JSON.stringify(page.render()), /private/)
+    const remove = find(page.render(), 'DangerRowButton', '从这台手机移除')
+    assert.equal(remove.props.accessibilityLabel, '从这台手机移除 书房电脑')
+    assert.equal(row('方式').value, '公网访问')
+    assert.equal(row('地址').value, 'desk.example.com')
+    assert.equal(row('权限').onPress, undefined)
+    assert.equal(row('定时任务').value, '未设置')
+    assert.equal(row('定时任务').subtitle, undefined)
+    row('定时任务').onPress()
+    assert.deepEqual(navigation, [{ pathname: '/schedules', params: { host: 'desk' } }])
+    page.dispose()
+  `)
+})

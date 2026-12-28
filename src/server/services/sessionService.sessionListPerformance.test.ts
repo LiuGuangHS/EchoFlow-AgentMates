@@ -8,6 +8,7 @@ import { openLocalIndexDatabase, type LocalIndexDatabase } from './localIndex/da
 import { withHistoryReadBudget } from './boundedSessionHistory.js'
 import { createSessionIndex, type LocalIndexGateway } from './localIndex/sessionIndex.js'
 import { createSessionProjector } from './localIndex/sessionProjector.js'
+import { createLocalIndexCoordinator } from './localIndex/coordinator.js'
 import type { LocalIndexStatus } from './localIndex/types.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 
@@ -71,8 +72,134 @@ describe('indexed session list empty-page performance', () => {
       ...index, getMode: () => 'on', getPublicStatus: () => status, isSessionScopeReady: () => true,
       start: async () => {}, stop: async () => {}, rebuild: async () => status,
     }
-    return { gateway, ids, workDir }
+    return { gateway, ids, workDir, projector, projectPath }
   }
+
+  function trackScans(service: SessionService) {
+    return spyOn(service as unknown as {
+      scanSessionListSummary: (filePath: string, ...args: unknown[]) => Promise<unknown>
+    }, 'scanSessionListSummary')
+  }
+
+  it('shares one verified title read across concurrent requests through the coordinator', async () => {
+    const sessionId = '00000001-1111-4111-8111-111111111111'
+    const projectDir = path.join(configDir, 'projects', sanitizePath(configDir))
+    await fs.mkdir(projectDir, { recursive: true })
+    await fs.writeFile(path.join(projectDir, `${sessionId}.jsonl`), [
+      { type: 'session-meta', workDir: configDir },
+      { type: 'user', message: { role: 'user', content: 'First message' } },
+      { type: 'custom-title', customTitle: 'Shared title' },
+    ].map(entry => JSON.stringify(entry)).join('\n') + '\n')
+    const coordinator = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+    })
+    const service = new SessionService(coordinator)
+    const scan = trackScans(service)
+    const candidate = spyOn(coordinator, 'getSessionSummaryCandidate')
+    try {
+      await coordinator.start()
+      const deadline = performance.now() + 3000
+      while (coordinator.getPublicStatus().state !== 'ready') {
+        if (performance.now() >= deadline) throw new Error(JSON.stringify(coordinator.getPublicStatus()))
+        await Bun.sleep(5)
+      }
+      const summaries = await Promise.all(Array.from({ length: 3 }, () => service.getSessionSummary(sessionId)))
+      for (const summary of summaries) expect(summary).toMatchObject({ title: 'Shared title', messageCount: 1 })
+      expect(candidate).toHaveBeenCalledTimes(1)
+      expect(scan).not.toHaveBeenCalled()
+    } finally {
+      candidate.mockRestore()
+      scan.mockRestore()
+      await coordinator.stop()
+    }
+  })
+
+  it('invalidates both summary caches for same-size rewrites with restored mtime', async () => {
+    const { gateway, ids, workDir, projector, projectPath } = await fixture()
+    const sessionId = ids[0]!
+    const filePath = gateway.findSessionFiles(sessionId)[0]!.filePath
+    const timestamp = new Date('2026-01-01T00:00:00Z')
+    await fs.utimes(filePath, timestamp, timestamp)
+    const stat = await fs.stat(filePath)
+    await projector.projectSource({
+      path: filePath, sessionId, projectPath, modifiedAtMs: stat.mtimeMs,
+      fallbackCreatedAt: stat.birthtime.toISOString(), fallbackModifiedAt: stat.mtime.toISOString(),
+      fallbackWorkDir: workDir,
+    })
+    const service = new SessionService(gateway)
+    const scan = trackScans(service)
+    try {
+      expect((await service.getSessionSummary(sessionId))?.title).toBe('Session 0')
+      expect(scan).not.toHaveBeenCalled()
+      const original = await fs.readFile(filePath, 'utf8')
+      for (const title of ['Rewrite 1', 'Rewrite 2']) {
+        await fs.writeFile(filePath, original.replace('Session 0', title))
+        await fs.utimes(filePath, timestamp, timestamp)
+        expect(await fs.stat(filePath)).toMatchObject({ size: stat.size, mtimeMs: stat.mtimeMs })
+        expect((await service.getSessionSummary(sessionId))?.title).toBe(title)
+      }
+      expect(scan).toHaveBeenCalledTimes(2)
+    } finally {
+      scan.mockRestore()
+    }
+  })
+
+  it('reuses verified summaries and only rescans the stale or corrupt source', async () => {
+    const { gateway, ids, workDir } = await fixture()
+    const service = new SessionService(gateway)
+    const scan = trackScans(service)
+    const paths = ids.map(id => gateway.findSessionFiles(id)[0]!.filePath)
+    try {
+      database!.write(writer => {
+        writer.run('UPDATE sessions SET message_count = -1 WHERE transcript_path = ?', paths[1]!)
+        writer.run('UPDATE sessions SET title = ? WHERE transcript_path = ?', 'Wrong title', paths[2]!)
+        writer.run('UPDATE source_files SET prefix_hash = ? WHERE path = ?', 'broken', paths[3]!)
+      })
+      await fs.appendFile(paths[4]!, JSON.stringify({ type: 'custom-title', customTitle: 'New title' }) + '\n')
+      const [meta, summary] = await Promise.all([
+        service.getSessionTitleAndMeta(paths[0]!),
+        service.getSessionSummary(ids[0]!),
+      ])
+      expect(meta.title).toBe('Session 0')
+      expect(summary).toMatchObject({ title: meta.title, messageCount: 2, workDir })
+      expect(scan).not.toHaveBeenCalled()
+      for (const index of [1, 2, 3, 4, 5]) {
+        const title = index === 4 ? 'New title' : `Session ${index}`
+        expect((await service.getSessionTitleAndMeta(paths[index]!)).title).toBe(title)
+        expect(await service.getSessionSummary(ids[index]!)).toMatchObject({ title, messageCount: 2 })
+      }
+      expect(scan.mock.calls.map(([filePath]) => filePath)).toEqual(paths.slice(1, 5))
+    } finally {
+      scan.mockRestore()
+    }
+  })
+
+  it('reads the requested copy and resolves cleared custom titles from that file alone', async () => {
+    const { gateway, ids, workDir, projector, projectPath } = await fixture()
+    const service = new SessionService(gateway)
+    const scan = trackScans(service)
+    const sessionId = ids[0]!
+    const original = gateway.findSessionFiles(sessionId)[0]!.filePath
+    const copy = path.join(configDir, 'projects', 'other', `${sessionId}.jsonl`)
+    await fs.mkdir(path.dirname(copy))
+    await fs.writeFile(copy, JSON.stringify({ type: 'user', message: { role: 'user', content: 'Second copy' } }) + '\n')
+    await fs.appendFile(original, ['Old title', ''].map(customTitle =>
+      JSON.stringify({ type: 'custom-title', customTitle })).join('\n') + '\n')
+    const stat = await fs.stat(original)
+    await projector.projectSource({
+      path: original, sessionId, projectPath, modifiedAtMs: stat.mtimeMs,
+      fallbackCreatedAt: stat.birthtime.toISOString(), fallbackModifiedAt: stat.mtime.toISOString(),
+      fallbackWorkDir: workDir,
+    })
+    try {
+      expect((await service.getSessionTitleAndMeta(copy)).title).toBe('Second copy')
+      expect((await service.getSessionSummary(sessionId))?.title).toBe('Session 0')
+      expect(scan.mock.calls.map(([filePath]) => filePath)).toEqual([copy, original])
+    } finally {
+      scan.mockRestore()
+    }
+  })
 
   it.each(['past-end', 'zero-limit', 'unmatched-project', 'workers-only'] as const)(
     'does not discover or parse historical transcripts for a ready %s page',

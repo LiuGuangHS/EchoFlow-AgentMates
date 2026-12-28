@@ -262,6 +262,7 @@ describe('WsBridge: handler serialization', () => {
         { type: 'input_turn_snapshot', messageUuids: [3] },
         { type: 'user_message_replay', messageUuid: [], content: 'next' },
         { type: 'error', code: 'CLI_START_FAILED', message: 'failed', replyAnchor: [] },
+        { type: 'permission_request', requestId: 'approval', toolName: 'Read', submitting: 'true' },
         { type: 'status', state: 'idle' },
       ]) socket.send(JSON.stringify(msg))
       expect(await waitFor(() => received.includes('status'))).toBe(true)
@@ -493,6 +494,118 @@ describe('WsBridge: handler serialization', () => {
     }
   })
 
+  it.each([true, false])('waits for a delayed history snapshot (active=%s) before accepting another selection', async active => {
+    const bridge = new WsBridge(serverUrl, 'test', '')
+    const runtime: Parameters<typeof syncImPermissionState>[2] = { state: 'idle', pendingPermissionCount: 0 }
+    const sent: string[] = []
+    const saved: string[] = []
+    const select = (id: string) => restoreSelectedSession({
+      bridge,
+      httpClient: { sessionExists: async () => true },
+      sessionStore: { get: () => null, set(_chat, id) { saved.push(id) }, delete() {} },
+      clearTransientState() { runtime.state = 'idle' },
+      onServerMessage(chat, message) {
+        syncImPermissionState(chat, message, runtime, new Map())
+        if (message.type === 'message_complete') runtime.state = 'idle'
+      },
+      isBusy: () => runtime.state !== 'idle',
+    }, 'history', { id, title: id, workDir: '/fixture' })
+    try {
+      const restoring = select('selected')
+      const socket = await waitForServerConnection()
+      socket.on('message', raw => sent.push(JSON.parse(raw.toString()).type))
+      socket.send(JSON.stringify({ type: 'connected', sessionId: 'selected' }))
+      expect(await bridge.waitForOpen('history')).toBe(true)
+      await new Promise<void>(resolve => setImmediate(() => resolve()))
+      expect(saved).toEqual([])
+      socket.send(JSON.stringify({ type: 'permission_requests_snapshot', turnActive: active, toolRequestIds: [] }))
+      expect((await restoring).ok).toBe(true)
+      expect(runtime.state).toBe(active ? 'thinking' : 'idle')
+      if (!active) {
+        expect(bridge.sendUserMessage('history', 'Continue')).toBe(true)
+        runtime.state = 'thinking'
+        expect(await waitFor(() => sent.length > 0)).toBe(true)
+      }
+      expect((await select('other')).ok).toBe(false)
+      expect(saved).toEqual(['selected'])
+      expect(sent).toEqual(active ? [] : ['user_message'])
+      socket.send(JSON.stringify({ type: 'message_complete' }))
+      expect(await waitFor(() => runtime.state === 'idle')).toBe(true)
+    } finally { bridge.destroy() }
+  })
+
+  it.each([true, false])('allows snapshot-free legacy servers but rejects incomplete current state (legacy=%s)', async legacy => {
+    const bridge = new WsBridge(serverUrl, 'test', '')
+    const sent: string[] = []
+    server.once('connection', socket => {
+      socket.on('message', raw => sent.push(raw.toString()))
+      socket.send(JSON.stringify({ type: 'connected', sessionId: 'selected', ...(!legacy && { stopTurnId: null }) }))
+      if (!legacy) socket.send(JSON.stringify({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [null] }))
+    })
+    try {
+      const result = await restoreSelectedSession({
+        bridge,
+        httpClient: { sessionExists: async () => true },
+        sessionStore: { get: () => null, set() {}, delete() {} },
+        clearTransientState() {},
+        onServerMessage() {},
+      }, 'legacy', { id: 'selected', title: 'Selected', workDir: '/fixture' })
+      expect(result.ok).toBe(legacy)
+      expect(bridge.getSessionId('legacy')).toBe(legacy ? 'selected' : null)
+      expect(sent).toEqual([])
+    } finally { bridge.destroy() }
+  }, 1500)
+
+  it.each(['selected', 'replacement'])('does not overwrite a newer connection to %s while waiting for the initial snapshot', async replacement => {
+    const bridge = new WsBridge(serverUrl, 'test', '')
+    const saved: string[] = []
+    try {
+      const restoring = restoreSelectedSession({
+        bridge,
+        httpClient: { sessionExists: async () => true },
+        sessionStore: { get: () => null, set(_chat, id) { saved.push(id) }, delete() {} },
+        clearTransientState() {},
+        onServerMessage() {},
+      }, 'replaced', { id: 'selected', title: 'Selected', workDir: '/fixture' })
+      await waitForServerConnection()
+      expect(await bridge.waitForOpen('replaced')).toBe(true)
+      bridge.resetSession('replaced')
+      bridge.connectSession('replaced', replacement)
+      expect(await bridge.waitForOpen('replaced')).toBe(true)
+      expect((await restoring).ok).toBe(false)
+      expect(saved).toEqual([])
+      expect(bridge.getSessionId('replaced')).toBe(replacement)
+    } finally { bridge.destroy() }
+  })
+
+  it('discards buffered events if the selected socket is replaced during presentation', async () => {
+    const bridge = new WsBridge(serverUrl, 'test', '')
+    const events: string[] = []
+    server.once('connection', socket => {
+      socket.send(JSON.stringify({ type: 'connected', sessionId: 'original' }))
+      socket.send(JSON.stringify({ type: 'permission_requests_snapshot', turnActive: true }))
+    })
+    try {
+      const result = await restoreSelectedSession({
+        bridge,
+        httpClient: { sessionExists: async () => true },
+        sessionStore: { get: () => null, set() {}, delete() {} },
+        clearTransientState() {},
+        async onServerMessage(chatId, message) {
+          events.push(message.type)
+          if (message.type === 'connected') {
+            bridge.resetSession(chatId)
+            bridge.connectSession(chatId, 'next')
+            await bridge.waitForOpen(chatId)
+          }
+        },
+      }, 'rotated', { id: 'original', title: 'Original', workDir: '/fixture' })
+      expect(events).toEqual(['connected'])
+      expect(bridge.isSessionOpen('rotated', 'next')).toBe(true)
+      expect(result.ok).toBe(false)
+    } finally { bridge.destroy() }
+  })
+
   it('delivers immediate connection state after history restoration replaces its buffering handler', async () => {
     server.once('connection', (socket) => {
       socket.send(JSON.stringify({ type: 'status', state: 'permission_pending' }))
@@ -621,6 +734,19 @@ describe('WsBridge: idle release', () => {
     })
   }
 
+  it.each(['RUNTIME_BUSY', 'RUNTIME_GUIDE_UNSUPPORTED'])('keeps the active turn after %s', async code => {
+    const chat = await openChat('busy', 'session')
+    expect(bridge.sendUserMessage('busy', 'first')).toBe(true)
+    await chat.say({ type: 'status', state: 'streaming' })
+    expect(bridge.sendUserMessage('busy', 'second')).toBe(true)
+    await chat.say({ type: 'error', code, message: 'busy' })
+    now += IDLE_MS
+    expect(bridge.releaseIdleSessions()).toEqual([])
+    await chat.say({ type: 'message_complete' })
+    now += IDLE_MS
+    expect(bridge.releaseIdleSessions()).toEqual(['busy'])
+  })
+
   it('closes a quiet chat, and its next message reconnects the same session', async () => {
     const chat = await openChat('chat-quiet', 'sess-quiet')
     expect(bridge.sendUserMessage('chat-quiet', 'hello')).toBe(true)
@@ -729,6 +855,32 @@ describe('WsBridge: idle release', () => {
     expect(await waitFor(() => !bridge.hasSession('chat-swept'), 2_000)).toBe(true)
     expect(await waitFor(() => closeCodes.length === 1)).toBe(true)
     expect(closeCodes).toEqual([1000])
+  })
+
+  it('keeps a local send across the opening idle snapshot but honors the next sync', async () => {
+    await openChat('late', 'history')
+    const runtime: Parameters<typeof syncImPermissionState>[2] = { state: 'thinking', pendingPermissionCount: 0 }
+    let snapshots = 0
+    const pending = new Map<string, Set<string>>()
+    bridge.onServerMessage('late', msg => {
+      syncImPermissionState('late', msg, runtime, pending)
+      snapshots++
+    })
+    expect(bridge.sendUserMessage('late', 'Continue')).toBe(true)
+    const socket = connections[0]!
+    pending.set('late', new Set(['old-approval']))
+    const idle = JSON.stringify({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [] })
+    socket.send(idle)
+    expect(await waitFor(() => snapshots === 1)).toBe(true)
+    expect(runtime.state).toBe('thinking')
+    expect(pending.has('late')).toBe(false)
+    now += IDLE_MS
+    expect(bridge.releaseIdleSessions()).toEqual([])
+    socket.send(idle)
+    expect(await waitFor(() => snapshots === 2)).toBe(true)
+    expect(runtime.state).toBe('idle')
+    now += IDLE_MS
+    expect(bridge.releaseIdleSessions()).toEqual(['late'])
   })
 
   it('keeps a chat with a turn in progress', async () => {

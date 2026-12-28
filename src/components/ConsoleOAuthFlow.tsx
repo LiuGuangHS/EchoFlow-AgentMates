@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from 'src/services/analytics/index.js';
@@ -241,7 +242,7 @@ export function ConsoleOAuthFlow({
           state: 'success'
         });
         void sendNotification({
-          message: 'AgentMates login successful',
+          message: `${PRODUCT_NAME} login successful`,
           notificationType: 'auth_success'
         }, terminal);
       }
@@ -364,7 +365,7 @@ function OAuthStatusMessage(t0) {
   switch (oauthStatus.state) {
     case "idle":
       {
-        const t1 = startingMessage ? startingMessage : "AgentMates can use your Claude subscription or bill API usage through your Console account.";
+        const t1 = startingMessage ? startingMessage : `${PRODUCT_NAME} can use your Claude subscription or bill API usage through your Console account.`;
         let t2;
         if ($[0] !== t1) {
           t2 = <Text bold={true}>{t1}</Text>;
@@ -460,7 +461,7 @@ function OAuthStatusMessage(t0) {
         let t2;
         let t3;
         if ($[13] === Symbol.for("react.memo_cache_sentinel")) {
-          t2 = <Text>AgentMates supports Amazon Bedrock, Microsoft Foundry, and Vertex AI. Set the required environment variables, then restart AgentMates.</Text>;
+          t2 = <Text>{PRODUCT_NAME} supports Amazon Bedrock, Microsoft Foundry, and Vertex AI. Set the required environment variables, then restart the CLI.</Text>;
           t3 = <Text>If you are part of an enterprise organization, contact your administrator for setup instructions.</Text>;
           $[13] = t2;
           $[14] = t3;
@@ -554,7 +555,7 @@ function OAuthStatusMessage(t0) {
       {
         let t1;
         if ($[37] === Symbol.for("react.memo_cache_sentinel")) {
-          t1 = <Box flexDirection="column" gap={1}><Box><Spinner /><Text>Creating API key for AgentMates…</Text></Box></Box>;
+          t1 = <Box flexDirection="column" gap={1}><Box><Spinner /><Text>Creating API key for {PRODUCT_NAME}…</Text></Box></Box>;
           $[37] = t1;
         } else {
           t1 = $[37];

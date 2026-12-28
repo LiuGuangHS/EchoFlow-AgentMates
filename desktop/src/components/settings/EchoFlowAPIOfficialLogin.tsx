@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { ExternalLink, Eye, EyeOff, Unlink } from 'lucide-react'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { ActionDialog } from '@/components/ui/ActionDialog'
+import { IconButton } from '@/components/ui/IconButton'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { EchoFlowChannels } from './EchoFlowChannels'
@@ -149,6 +150,7 @@ export function EchoFlowAPIOfficialLogin({
     const attemptId = browserAuthAttemptRef.current
     if (attemptId) void echoflowApi.cancelDesktopAuth(attemptId).catch(() => {})
     const browserAttempt = browserSiHubAuthRef.current
+    browserSiHubAuthRef.current = null
     if (browserSiHubMessageHandler.current) window.removeEventListener('message', browserSiHubMessageHandler.current)
     if (browserSiHubTimer.current) clearTimeout(browserSiHubTimer.current)
     browserSiHubPopup.current?.close()
@@ -366,6 +368,7 @@ export function EchoFlowAPIOfficialLogin({
           if (paneOpen) setLineFeedback(endpoint, { error: t(messages[outcome]) })
           return
         }
+        if (outcome === 'authenticated' || outcome === 'unknown') setEchoFlowSiHub(null)
         if (outcome === 'unknown') setLineFeedback(endpoint, { notice: t('echoflowApiOfficialLogin.signInUnknown') })
         await useProviderStore.getState().fetchProviders()
         if (!isCurrent()) return
@@ -429,28 +432,36 @@ export function EchoFlowAPIOfficialLogin({
   const completeBrowserSiHubAuth = async (callback: string) => {
     const attempt = browserSiHubAuthRef.current
     if (!attempt || browserSiHubCompleting.current) return
+    const ownsAttempt = () => browserSiHubAuthRef.current?.state === attempt.state
     browserSiHubCompleting.current = true
     setLineFeedback('dedicated', { busy: 'echoflowsihubLogin', error: undefined, notice: undefined })
     try {
       const result = await echoflowApi.echoflowsihubBrowserCallback(callback)
-      if (browserSiHubAuthRef.current?.state !== attempt.state) return
+      if (!ownsAttempt()) return
       if ('pending' in result) {
+        browserSiHubCompleting.current = false
         browserSiHubAuthRef.current = { ...attempt, callback, syncFailed: result.syncFailed }
         setBrowserSiHubAuth(browserSiHubAuthRef.current)
         setLineFeedback('dedicated', { busy: undefined })
         return
       }
+      setEchoFlowSiHub(null)
       await useProviderStore.getState().fetchProviders()
-      clearBrowserSiHubAuth(false)
-      await loadEchoFlowSiHub(() => true)
-      onChannelSaved?.('oauth')
     } catch (caught) {
+      if (!ownsAttempt()) return
       clearBrowserSiHubAuth(true)
       setLineFeedback('dedicated', { busy: undefined, error: withReason(t('echoflowsihub.signInFailed'), caught) })
-    } finally {
-      browserSiHubCompleting.current = false
+      return
     }
+    if (!ownsAttempt()) return
+    clearBrowserSiHubAuth(false)
+    const isCurrent = startEchoFlowSiHub('refresh')
+    await loadEchoFlowSiHub(isCurrent).catch(() => {
+      if (isCurrent()) setLineFeedback('dedicated', { error: t('echoflowApiOfficialLogin.loadFailed') })
+    })
+    if (!isCurrent()) return
     setLineFeedback('dedicated', { busy: undefined })
+    onChannelSaved?.('oauth')
   }
 
   const cancelBrowserSiHubAuth = () => {
@@ -466,23 +477,27 @@ export function EchoFlowAPIOfficialLogin({
       setLineFeedback('dedicated', { error: t('echoflowsihub.signInFailed') })
       return
     }
-    setLineFeedback('dedicated', { busy: 'echoflowsihubLogin', error: undefined, notice: undefined })
+    const isCurrent = startEchoFlowSiHub('echoflowsihubLogin')
+    browserSiHubPopup.current = popup
     try {
       const start = await echoflowApi.echoflowsihubBrowserStart()
+      if (!isCurrent()) {
+        void echoflowApi.echoflowsihubBrowserCancel(start.state).catch(() => {})
+        return
+      }
       const redirect = new URL(start.redirectUri)
       const attempt: BrowserSiHubAuth = { state: start.state, redirectUri: redirect.href }
-      browserSiHubPopup.current = popup
       browserSiHubAuthRef.current = attempt
       setBrowserSiHubAuth(attempt)
       const messageHandler = (event: MessageEvent) => {
         const current = browserSiHubAuthRef.current
-        if (!current || event.source !== popup || event.origin !== redirect.origin) return
+        if (current?.state !== attempt.state || event.source !== popup || event.origin !== redirect.origin) return
         const data = event.data
         if (data?.source === 'echoflow-sihub-oauth-ready') {
           popup.postMessage({ source: 'echoflow-sihub-oauth-request', state: current.state }, redirect.origin)
           return
         }
-        if (!data || data.source !== 'echoflow-sihub-oauth' || typeof data.callback !== 'string') return
+        if (!data || data.source !== 'echoflow-sihub-oauth' || typeof data.callback !== 'string' || browserSiHubCompleting.current) return
         try {
           const callback = new URL(data.callback)
           if (callback.origin + callback.pathname !== current.redirectUri || callback.searchParams.get('state') !== current.state) return
@@ -504,7 +519,8 @@ export function EchoFlowAPIOfficialLogin({
         setLineFeedback('dedicated', { busy: undefined, error: t('echoflowsihub.signInFailed') })
       }, Math.max(0, expiresAt - Date.now()))
     } catch (caught) {
-      popup.close()
+      if (!isCurrent()) return
+      clearBrowserSiHubAuth(true)
       setLineFeedback('dedicated', { busy: undefined, error: withReason(t('echoflowsihub.signInFailed'), caught) })
     }
   }
@@ -667,11 +683,14 @@ export function EchoFlowAPIOfficialLogin({
           onChange={event => updateCredentials({ managementToken: event.target.value })}
           className="pr-10" disabled={isWriting} autoComplete="off"
           placeholder={t('echoflowApiOfficialLogin.managementToken')} aria-label={t('echoflowApiOfficialLogin.managementToken')} />
-        <button type="button" onClick={() => setShowManagementToken(current => !current)}
-          className="absolute right-0 top-0 flex h-full w-10 items-center justify-center text-[var(--color-text-tertiary)] hover:text-[var(--color-text-secondary)]"
-          aria-label={showManagementToken ? t('echoflowApiOfficialLogin.hideManagementToken') : t('echoflowApiOfficialLogin.showManagementToken')}>
-          {showManagementToken ? <EyeOff size={16} /> : <Eye size={16} />}
-        </button>
+        <IconButton
+          size="xl"
+          tone="muted"
+          className="absolute right-0 top-0"
+          icon={showManagementToken ? <EyeOff size={16} strokeWidth={1.75} /> : <Eye size={16} strokeWidth={1.75} />}
+          label={showManagementToken ? t('echoflowApiOfficialLogin.hideManagementToken') : t('echoflowApiOfficialLogin.showManagementToken')}
+          onClick={() => setShowManagementToken(current => !current)}
+        />
       </div>
       <Button size="md" onClick={() => void saveAccount()} loading={busy === 'bind'}
         disabled={isWriting || !credentials.userId.trim() || !credentials.managementToken.trim()}>

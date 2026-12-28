@@ -118,7 +118,7 @@ function chooseAgentSelect(label: string, option: string) {
 function chooseAgentModel(option: string | RegExp) {
   fireEvent.click(screen.getByRole('button', { name: 'Model' }))
   const picker = screen.getByTestId('model-selector-dropdown')
-  fireEvent.click(within(picker).getByRole('button', { name: option }))
+  fireEvent.click(within(picker).getByRole('option', { name: option }))
 }
 
 /** The effort track's stops, in order, as the user sees them. */
@@ -247,7 +247,7 @@ describe('AgentManager', () => {
     expect(screen.getByText('Target project: /workspace/selected')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Model' }))
     const modelPicker = screen.getByTestId('model-selector-dropdown')
-    const modelMenuOption = within(modelPicker).getByRole('button', { name: /fable/i })
+    const modelMenuOption = within(modelPicker).getByRole('option', { name: /fable/i })
     expect(modelMenuOption).toBeInTheDocument()
     expect(screen.getByRole('dialog', { name: 'Create Agent' })).not.toContainElement(modelPicker)
     expect(modelPicker).toHaveClass('fixed', 'z-[var(--z-dropdown)]')
@@ -451,6 +451,19 @@ describe('AgentManager', () => {
     expect(screen.getByText('Target project: /workspace/source-project')).toBeInTheDocument()
   })
 
+  it('links the required system prompt to its label and validation message', async () => {
+    await renderManager()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Agent' }))
+    const prompt = screen.getByRole('textbox', { name: 'System prompt' })
+    expect(prompt).toBeRequired()
+    expect(screen.getByText('System prompt', { selector: 'label' })).toHaveAttribute('for', prompt.id)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(prompt).toHaveAttribute('aria-invalid', 'true')
+    expect(prompt).toHaveAccessibleDescription('Enter a system prompt.')
+    expect(apiCreateMock).not.toHaveBeenCalled()
+  })
+
   it('rejects names longer than 64 characters before calling the API', async () => {
     await renderManager()
     fireEvent.click(screen.getByRole('button', { name: 'Create Agent' }))
@@ -560,9 +573,9 @@ describe('AgentManager', () => {
     // Session rows first, then each saved provider; account sign-ins never appear.
     expect(within(picker).getByText('Session provider')).toBeInTheDocument()
     expect(within(picker).getByText('DeepSeek')).toBeInTheDocument()
-    fireEvent.click(within(picker).getByRole('button', { name: /glm-5\.3/ }))
+    fireEvent.click(within(picker).getByRole('option', { name: /glm-5\.3/ }))
     expect(screen.getByRole('button', { name: 'Model' })).toHaveAccessibleName('Model')
-    expect(screen.getByTitle('Zhipu · glm-5.3')).toBeInTheDocument()
+    expect(screen.getByTitle(/^Zhipu · glm-5\.3/)).toBeInTheDocument()
 
     expect(openAgentEffort()).toEqual(['Inherit', 'Low', 'High', 'Max'])
     fireEvent.keyDown(screen.getByRole('slider', { name: 'Reasoning effort' }), { key: 'Escape' })
@@ -617,7 +630,7 @@ describe('AgentManager', () => {
     expect(screen.getByText(/gone-model · deleted-provider/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
 
-    expect(screen.getByTitle('deleted-provider · gone-model')).toBeInTheDocument()
+    expect(screen.getByTitle(/^deleted-provider · gone-model · .*no longer exists/)).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('no longer exists')
     chooseAgentModel(/Inherit from parent/)
     expect(screen.queryByText(/no longer exists/)).not.toBeInTheDocument()
@@ -634,8 +647,8 @@ describe('AgentManager', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     fireEvent.click(screen.getByRole('button', { name: 'Model' }))
     const picker = screen.getByTestId('model-selector-dropdown')
-    expect(within(picker).getByRole('button', { name: /legacy\/provider-model.*not listed by the current provider/i })).toBeInTheDocument()
-    fireEvent.click(within(picker).getByRole('button', { name: /legacy\/provider-model/i }))
+    expect(within(picker).getByRole('option', { name: /legacy\/provider-model.*not listed by the current provider/i })).toBeInTheDocument()
+    fireEvent.click(within(picker).getByRole('option', { name: /legacy\/provider-model/i }))
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(apiUpdateMock).toHaveBeenCalledWith(
@@ -724,8 +737,10 @@ describe('AgentManager', () => {
 
     render(<AgentManager />)
     await waitFor(() => expect(apiListMock).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('heading', { level: 2, name: agent.agentType })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     const prompt = screen.getByLabelText('System prompt')
+    expect(prompt).not.toBeRequired()
     expect(prompt).toHaveValue('')
     expect(prompt.parentElement).not.toHaveTextContent('System prompt*')
     chooseAgentEffort('High')
@@ -881,6 +896,15 @@ describe('AgentManager', () => {
     expect(screen.getByText('Configures the CLI status line.')).toBeInTheDocument()
     expect(screen.getByText('Custom guide')).toBeInTheDocument()
     expect(screen.getByText(custom.agentType)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('CLI and API guide'))
+    expect(screen.getByRole('heading', { level: 2, name: 'CLI and API guide' })).toBeVisible()
+    expect(screen.getByText('Answers questions about CLI settings, hooks, MCP servers, SDKs and APIs.')).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Back to list' }))
+    fireEvent.click(await screen.findByText('Custom guide'))
+    expect(screen.getByRole('heading', { level: 2, name: custom.agentType })).toBeVisible()
+    expect(screen.getByText('Custom guide')).toBeVisible()
   })
 
   it('offers a built-in row model adjustment but never a delete', async () => {
@@ -1014,9 +1038,9 @@ describe('AgentManager', () => {
     // inherit unreachable, and the default label is read from the server.
     fireEvent.click(screen.getByRole('button', { name: 'Model' }))
     const modelPicker = screen.getByTestId('model-selector-dropdown')
-    expect(within(modelPicker).getByRole('button', { name: /Built-in default \(haiku\)/ })).toBeInTheDocument()
-    expect(within(modelPicker).getByRole('button', { name: /Inherit from parent/ })).toBeInTheDocument()
-    fireEvent.click(within(modelPicker).getByRole('button', { name: /Built-in default \(haiku\)/ }))
+    expect(within(modelPicker).getByRole('option', { name: /Built-in default \(haiku\)/ })).toBeInTheDocument()
+    expect(within(modelPicker).getByRole('option', { name: /Inherit from parent/ })).toBeInTheDocument()
+    fireEvent.click(within(modelPicker).getByRole('option', { name: /Built-in default \(haiku\)/ }))
 
     expect(screen.getByRole('button', { name: 'Reasoning effort: Built-in default' })).toBeInTheDocument()
     chooseAgentEffort('High')

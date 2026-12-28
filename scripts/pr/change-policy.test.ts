@@ -56,6 +56,36 @@ test('platform-specific builds retain native packaging while shared changes also
 })
 
 describe('evaluateChangePolicy', () => {
+  test('routes each Windows upgrade helper to its offline regressions and native packaging', () => {
+    for (const file of [
+      'desktop/scripts/windows-installer-smoke.ps1',
+      'desktop/scripts/verify-desktop-upgrade.ts',
+    ]) {
+      expect(evaluateChangePolicy([file]).checks, file).toMatchObject({ policy: true, desktopNative: true })
+    }
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+    expect(scripts['check:policy'].split(/\s+/)).toContain('./scripts/pr/windows-installer-upgrade.test.ts')
+  })
+
+  test('routes standalone templates to offline checks without running the service suite', () => {
+    for (const file of [
+      'deploy/standalone/Dockerfile',
+      'deploy/standalone/Dockerfile.dockerignore',
+      'deploy/standalone/install.sh',
+      'deploy/standalone/run.sh',
+      'deploy/standalone/systemd/echoflow-server.service',
+      'deploy/standalone/docker-compose.yml',
+      'deploy/standalone/nginx/echoflow.conf.example',
+      'deploy/standalone/caddy/Caddyfile.example',
+    ]) {
+      expect(evaluateChangePolicy([file]).checks.policy, file).toBe(true)
+    }
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+    const tests = scripts['check:policy'].split(/\s+/)
+    expect(tests).toContain('./scripts/standalone-deploy-policy.test.ts')
+    expect(tests).not.toContain('./scripts/standalone-deploy.test.ts')
+  })
+
   test('Windows setup changes select the storage bridge and split-profile regressions', () => {
     for (const file of [
       'desktop/build/installer.nsh',
@@ -147,6 +177,19 @@ describe('evaluateChangePolicy', () => {
     }
     const persistence = readFileSync('scripts/quality-gate/persistence-upgrade.ts', 'utf8')
     expect(persistence).toContain("['bun', '--no-env-file', 'test', './scripts/issue-router/persistence.test.ts']")
+  })
+
+  test('runs local runtime module tests alongside mobile app and plugin tests', () => {
+    const { scripts } = JSON.parse(readFileSync('mobile/package.json', 'utf8'))
+    expect(evaluateChangePolicy(['mobile/modules/echoflow-local-runtime/index.ts']).checks.mobile).toBe(true)
+    expect(scripts.test.split(/\s+/)).toEqual(expect.arrayContaining(['src', 'plugins', 'modules']))
+  })
+
+  test('runs the offline mobile scenario regression in policy checks', () => {
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'))
+    const { checks } = evaluateChangePolicy(['scripts/quality-gate/mock-llm/mobileScenario.ts'])
+    expect(checks).toMatchObject({ policy: true, agentE2e: true })
+    expect(scripts['check:policy'].split(/\s+/)).toContain('./scripts/quality-gate/mock-llm/mobileScenario.test.ts')
   })
 
   test('validates mobile archive selection changes without desktop packaging', () => {
@@ -252,6 +295,12 @@ describe('evaluateChangePolicy', () => {
     const labelled = evaluateChangePolicy(['src/utils/context.ts'], ['allow-cli-core-change', 'allow-missing-tests'])
     expect(labelled.cliCoreOverride).toBe('label')
     expect(labelled.requiredApprovalLabels).toEqual(['allow-cli-core-change', 'allow-missing-tests'])
+  })
+
+  test('checks both release manifests and the site for shared Android asset changes', () => {
+    const { checks } = evaluateChangePolicy(['site/src/lib/androidRelease.js'])
+    expect(checks.policy).toBe(true)
+    expect(checks.docs).toBe(true)
   })
 
   test('keeps docs-only changes on the docs lane', () => {
@@ -370,6 +419,37 @@ describe('evaluateChangePolicy', () => {
     'site/middleware.js',
   ])('runs the dedicated OAuth contract for %s even without a dependency graph', file => {
     expect(evaluateChangePolicy([file]).checks.providerContract).toBe(true)
+  })
+
+  test('routes changes to the contract runners even without an import graph', () => {
+    expect(evaluateChangePolicy(['scripts/pr/run-chat-contract-tests.ts']).checks.chatContract).toBe(true)
+    const shared = evaluateChangePolicy(['scripts/pr/contract-tests.ts'])
+    expect(shared.checks).toMatchObject({ providerContract: true, chatContract: true, policy: true })
+  })
+
+  test.each([
+    'src/server/services/echoFlowSiHubOAuthService.ts',
+    'src/server/services/echoFlowSiHubOAuthConfig.ts',
+    'src/server/api/echoflowsihub-app-oauth.ts',
+  ])('requires a relevant regression for %s', source => {
+    for (const extra of ['src/server/__tests__/teams.test.ts', 'src/server/__tests__/fixtures/echoflowsihub-oauth-app.json']) {
+      const result = evaluateChangePolicy([source, extra])
+      expect(result.blocked).toBe(true)
+      expect(result.requiredApprovalLabels).toContain('allow-missing-tests')
+      expect(result.missingTestSignals.join(' ')).toContain('echoflowsihub-app-oauth.test.ts')
+      expect(result.checks.providerContract).toBe(true)
+    }
+    const regression = 'src/server/__tests__/echoflowsihub-app-oauth.test.ts'
+    expect(evaluateChangePolicy([source, regression]).blocked).toBe(false)
+    expect(evaluateChangePolicy([source, source.replace(/\.ts$/, '.test.ts')]).blocked).toBe(false)
+    expect(evaluateChangePolicy([source], ['allow-missing-tests']).blocked).toBe(false)
+    expect(evaluateChangePolicy(['src/server/__tests__/teams.test.ts'], [], [source]).missingTestSignals).toEqual([])
+  })
+
+  test('a bound conversation regression can cover grant handling but not registration changes', () => {
+    const testFile = 'src/server/services/conversationService.providerCredentials.test.ts'
+    expect(evaluateChangePolicy(['src/server/services/echoFlowSiHubOAuthService.ts', testFile]).blocked).toBe(false)
+    expect(evaluateChangePolicy(['src/server/services/echoFlowSiHubOAuthConfig.ts', testFile]).blocked).toBe(true)
   })
 
   test('routes persistence and policy changes to their dedicated checks', () => {
@@ -632,6 +712,42 @@ describe('agent guidance check selection', () => {
 })
 
 describe('independent harness check selection', () => {
+  test('selects server checks for the native worker and its dependencies', () => {
+    const worker = 'harness/src/nativeWorker.js'
+    const direct = evaluateChangePolicy([worker])
+    expect(direct.checks).toMatchObject({ harness: true, server: true })
+    expect(direct.requiredApprovalLabels).toEqual([])
+
+    const files = ['harness/src/boot.js']
+    const { dependents } = dependentFilesForChangeSet(process.cwd(), files, { roots: ['harness/src'] })
+    expect(dependents).toContain(worker)
+    expect(evaluateChangePolicy(files, [], dependents).checks).toMatchObject({ harness: true, server: true })
+    expect(evaluateChangePolicy(['harness/src/acpClient.js']).checks).toMatchObject({ harness: true, server: false })
+  })
+
+  test.each([
+    'harness/package.json',
+    'harness/package-lock.json',
+    'harness/egress-blocklist.json',
+    'harness/profile/native/package.json',
+    'harness/profile/native/cordis.patch.yml',
+    'harness/bundles/egress-guard/package.json',
+    'harness/bundles/egress-guard/cordis.patch.yml',
+    'harness/bundles/egress-guard/src/index.js',
+  ])('selects server and harness checks for native worker runtime input %s', file => {
+    const result = evaluateChangePolicy([file])
+    expect(result.checks).toMatchObject({ harness: true, server: true })
+    expect(result.requiredApprovalLabels).toEqual([])
+  })
+
+  test.each([
+    'harness/profile/package.json',
+    'harness/profile/cordis.patch.yml',
+    'harness/bundles/egress-guard/README.md',
+  ])('keeps %s outside the native worker server checks', file => {
+    expect(evaluateChangePolicy([file]).checks).toMatchObject({ harness: true, server: false })
+  })
+
   test.each([
     'harness/src/boot.js',
     'harness/test/boot.test.ts',
@@ -798,6 +914,44 @@ describe('change-policy CLI owner exemption', () => {
 })
 
 describe('evaluateChangePolicy dependent-file widening', () => {
+  test('follows the shared Node version check into both bundled server launchers', () => {
+    const files = ['harness/src/nodeFloor.js']
+    const { dependents, degraded } = dependentFilesForChangeSet(process.cwd(), files)
+    expect(degraded).toBe(false)
+    expect(dependents).toContain('desktop/sidecars/agentmates-sidecar.ts')
+    expect(dependents).toContain('scripts/mobile-runtime.ts')
+
+    const result = evaluateChangePolicy(files, [], dependents)
+    expect(result.checks).toMatchObject({ harness: true, server: true, desktopNative: true, mobile: true })
+    expect(result.areas).toEqual([])
+    expect(result.requiredApprovalLabels).toEqual([])
+  })
+
+  test('keeps desktop sidecars and mobile runtime scripts independently selectable', () => {
+    expect(evaluateChangePolicy(['desktop/sidecars/installerStorageRecoveryMain.ts']).checks)
+      .toMatchObject({ desktopNative: true, persistence: true, mobile: false })
+    for (const file of [
+      'scripts/mobile-runtime.ts',
+      'scripts/build-mobile-runtime.ts',
+    ]) {
+      expect(evaluateChangePolicy([file]).checks, file).toMatchObject({ mobile: true, policy: true, desktopNative: false })
+    }
+    expect(evaluateChangePolicy(['harness/src/acpClient.js']).checks)
+      .toMatchObject({ harness: true, desktopNative: false, mobile: false })
+  })
+
+  test('checks both compiled CLIs when the shared ZIP install smoke changes', () => {
+    const result = evaluateChangePolicy(['scripts/quality-gate/compiled-cli-zip.ts'])
+    expect(result.checks).toMatchObject({ desktopNative: true, mobile: true, policy: true })
+  })
+
+  test('keeps shared mock infrastructure outside the mobile smoke script selection', () => {
+    const smoke = 'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts'
+    expect(evaluateChangePolicy([smoke]).checks).toMatchObject({ mobile: true, policy: true, agentE2e: true })
+    const shared = evaluateChangePolicy(['scripts/quality-gate/mock-llm/server.ts'], [], [smoke])
+    expect(shared.checks).toMatchObject({ mobile: false, policy: true, agentE2e: true })
+  })
+
   test('selects the desktop lane when a root change is imported by desktop code', () => {
     const pathOnly = evaluateChangePolicy(['src/shared/modelReasoning.ts'])
     const withDependents = evaluateChangePolicy(

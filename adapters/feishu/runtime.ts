@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * 飞书 (Feishu/Lark) Adapter for EchoFlow AgentMates Desktop
@@ -10,7 +11,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 
 import * as Lark from '@larksuiteoapi/node-sdk'
 import * as path from 'node:path'
-import { WsBridge, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { StreamingCard } from './streaming-card.js'
 import { loadConfig } from '../common/config.js'
@@ -25,6 +26,7 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
+import { SessionRebuild } from '../common/chat-runtime.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState, type ImPermissionSubmissionResult } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
@@ -48,6 +50,7 @@ import { loadSafeOutboundImage } from '../common/attachment/outbound-image.js'
 import { isOutsideWorkDir } from './path-safety.js'
 import { createFeishuHttpClient } from './http-client.js'
 import { createFeishuLogger } from './logger.js'
+import { observeFeishuConnection } from './connection-state.js'
 
 // ---------- init ----------
 
@@ -110,8 +113,7 @@ const uploadedImageKeys = new Map<string, Map<string, string>>()
 
 // Bot's own open_id (resolved on first message)
 let botOpenId: string | null = null
-// WSClient reference for graceful shutdown
-let wsClient: InstanceType<typeof Lark.WSClient> | null = null
+let closeConnection = () => reportChannelState('offline')
 
 const sessionSelectionController = new SessionSelectionController({
   httpClient,
@@ -681,7 +683,7 @@ async function ensureSession(chatId: string): Promise<boolean> {
   return false
 }
 
-async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+async function createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<boolean> {
   sessionSelectionController.clear(chatId)
   try {
     // Always tear down any stale WS connection before creating a new session.
@@ -696,17 +698,22 @@ async function createSessionForChat(chatId: string, workDir: string): Promise<bo
       void inflightCard.abort(new Error('session reset')).catch(() => {})
     }
 
+    rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
+    if (rebuild && !rebuild.isCurrent()) return false
     sessionStore.set(chatId, sessionId, workDir)
     bridge.connectSession(chatId, sessionId)
     bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
+    rebuild?.expectBinding(sessionId)
     const opened = await bridge.waitForOpen(chatId)
+    if (rebuild && !rebuild.isCurrent()) return false
     if (!opened) {
       await sendText(chatId, '⚠️ 连接服务器超时，请重试。')
       return false
     }
     return true
   } catch (err) {
+    if (rebuild && !rebuild.isCurrent()) return false
     await sendText(chatId, `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
     return false
   }
@@ -891,6 +898,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'error':
+      if (isRuntimeGuideRejection(msg)) {
+        await sendText(chatId, `❌ ${msg.message}`)
+        break
+      }
       runtime.state = 'idle'
       runtime.verb = undefined
       // Auto-recover from stale thinking block signatures by creating a fresh session.
@@ -904,13 +915,16 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         const stored = sessionStore.get(chatId)
         const workDir = stored?.workDir || defaultWorkDir
         if (workDir) {
+          const rebuild = new SessionRebuild(bridge, sessionStore, chatId)
           await sendText(chatId, '⚠️ 会话上下文已失效，正在自动重建...')
+          if (!rebuild.isCurrent()) return
           bridge.resetSession(chatId)
           sessionStore.delete(chatId)
           imageWatchers.delete(chatId)
           uploadedImageKeys.delete(chatId)
           runtimeStates.delete(chatId)
-          const ok = await createSessionForChat(chatId, workDir)
+          const ok = await createSessionForChat(chatId, workDir, rebuild)
+          if (!rebuild.isCurrent()) return
           if (ok) {
             await sendText(chatId, '✅ 已重建会话，请重新发送消息。')
           } else {
@@ -1274,6 +1288,8 @@ async function resolveBotOpenId(retries = 3): Promise<void> {
 // ---------- start ----------
 
 async function start(): Promise<void> {
+  if (adapterMigrationLifecycle.isQuiescing) return
+  reportChannelState('connecting')
   logger.info('[Feishu] Starting bot...')
   logger.info(`[Feishu] Server: ${config.serverUrl}`)
 
@@ -1303,7 +1319,7 @@ async function start(): Promise<void> {
     },
   } as any)
 
-  wsClient = new Lark.WSClient({
+  const wsClient = new Lark.WSClient({
     appId: config.feishu.appId,
     appSecret: config.feishu.appSecret,
     domain: larkDomain,
@@ -1312,20 +1328,24 @@ async function start(): Promise<void> {
     loggerLevel: Lark.LoggerLevel.info,
   })
 
+  closeConnection = observeFeishuConnection(wsClient, adapterMigrationLifecycle.signal, () => {
+    logger.info('[Feishu] Bot is running! (WebSocket connected)')
+  })
   await wsClient.start({ eventDispatcher: dispatcher })
-  logger.info('[Feishu] Bot is running! (WebSocket connected)')
 }
 
 export function startFeishuAdapter(): void {
   adapterMigrationLifecycle.track(start()).catch((err) => {
+    if (adapterMigrationLifecycle.isQuiescing) return
+    closeConnection()
     logger.error('[Feishu] Failed to start:', err)
     process.exit(1)
   })
   registerAdapterShutdown(async () => {
     logger.info('[Feishu] Shutting down...')
+    closeConnection()
     bridge.destroy()
     dedup.destroy()
-    wsClient?.close({ force: true })
   })
 }
 

@@ -116,8 +116,8 @@ function observeMove(element: Element, onMove: () => void): () => void {
  * With `allowBelow`, choose the roomier side and measure from the containing
  * card, independently of the menu's current side or asynchronously loaded rows.
  */
-export function useRoomAbove<T extends HTMLElement>({ allowBelow = false }: { allowBelow?: boolean } = {}): [(node: T | null) => void, number | undefined, MenuSide] {
-  const [position, setPosition] = useState<{ room: number | undefined, side: MenuSide }>({ room: undefined, side: 'top' })
+export function useRoomAbove<T extends HTMLElement>({ allowBelow = false }: { allowBelow?: boolean } = {}) {
+  const [position, setPosition] = useState<{ room?: number, side: MenuSide, width?: number }>({ side: 'top' })
   const nodeRef = useRef<T | null>(null)
   const cleanupRef = useRef<(() => void) | null>(null)
 
@@ -129,14 +129,21 @@ export function useRoomAbove<T extends HTMLElement>({ allowBelow = false }: { al
 
     const clip = clippingAncestor(node)
     const measure = () => {
-      const top = Math.max(0, clip?.getBoundingClientRect().top ?? 0)
+      const bounds = clip?.getBoundingClientRect()
+      const rect = node.getBoundingClientRect()
+      const top = Math.max(0, bounds?.top ?? 0)
       const anchor = allowBelow ? node.offsetParent?.getBoundingClientRect() : undefined
-      const above = Math.max(0, Math.floor((anchor ? anchor.top - MENU_GAP : node.getBoundingClientRect().bottom) - top - EDGE_GAP))
-      const bottom = Math.min(view.innerHeight, clip?.getBoundingClientRect().bottom ?? view.innerHeight)
+      const above = Math.max(0, Math.floor((anchor ? anchor.top - MENU_GAP : rect.bottom) - top - EDGE_GAP))
+      const bottom = Math.min(view.innerHeight, bounds?.bottom ?? view.innerHeight)
+      // A split workspace can clip a left-aligned menu well before the window edge.
+      const right = Math.min(view.innerWidth, bounds?.right ?? view.innerWidth)
+      const width = Math.max(0, Math.floor(right - rect.left - EDGE_GAP))
       const below = anchor ? Math.max(0, Math.floor(bottom - anchor.bottom - MENU_GAP - EDGE_GAP)) : 0
       const side = below > above ? 'bottom' : 'top'
       const room = side === 'bottom' ? below : above
-      setPosition((current) => (current.room === room && current.side === side ? current : { room, side }))
+      setPosition(current => current.room === room && current.side === side && current.width === width
+        ? current
+        : { room, side, width })
     }
 
     measure()
@@ -170,5 +177,5 @@ export function useRoomAbove<T extends HTMLElement>({ allowBelow = false }: { al
     }
   }, [watchNode])
 
-  return [measuredRef, position.room, position.side]
+  return [measuredRef, position.room, position.side, position.width] as const
 }

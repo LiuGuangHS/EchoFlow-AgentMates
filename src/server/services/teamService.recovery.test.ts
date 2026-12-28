@@ -115,6 +115,88 @@ test('a reviewed team cannot inherit the log or live activity of an ordinary age
   expect((await transcript()).ownerAgentIds).toEqual(['three'])
 })
 
+test('reviewed roster, session history and member events agree through pause and selective resume', async () => {
+  const directory = join(root, 'teams', roster.name)
+  await mkdir(join(directory, 'inboxes'))
+  await writeFile(join(directory, 'inboxes', 'unapproved.json'), '[]')
+  const events: import('../ws/events.js').ServerMessage[] = []
+  const watcher = new TeamWatcher(message => events.push(message), service)
+  await watcher.checkNow()
+  const update = async (state: Record<string, unknown>) => {
+    await writeFile(join(directory, 'config.json'), JSON.stringify({
+      ...roster, members: [{ ...roster.members[0], isActive: true, ...state }],
+    }))
+    await watcher.checkNow()
+    await watcher.checkNow()
+  }
+  const verify = async (status: string, activity: string, activeMemberCount: number) => {
+    const expected = { memberCount: 1, activeMemberCount }
+    expect(await service.listTeams()).toMatchObject([expected])
+    expect(await service.getTeam(roster.name)).toMatchObject({ ...expected, members: [{ status, activity }] })
+    const timeline = await new TeamService().getWorkbenchForSession(roster.leadSessionId)
+    expect(timeline?.snapshots.at(-1)?.team).toMatchObject({ ...expected, members: [{ status, activity }] })
+    if (status !== 'failed') expect(timeline?.snapshots.at(-1)?.team.members[0]?.lastError).toBeUndefined()
+    expect(events.filter(event => event.type === 'team_update')).toMatchObject([{
+      leadSessionId: roster.leadSessionId,
+      members: [{ agentId: 'worker@recovery', status: status === 'failed' ? 'error' : status, activity }],
+    }])
+    events.length = 0
+  }
+  await update({ hold: 'paused', terminated: true })
+  await verify('idle', 'stopped', 0)
+  await update({ hold: 'unknown' })
+  await verify('idle', 'unknown', 0)
+  await update({ hold: 'start_failed' })
+  await verify('failed', 'stopped', 0)
+  await update({ hold: 'resuming', terminated: true })
+  await verify('running', 'restarting', 1)
+  await update({})
+  await verify('running', 'active', 1)
+  await update({ lastError: 'failed', terminated: true })
+  await verify('failed', 'stopped', 0)
+  await update({ hold: 'completed', terminated: true })
+  await verify('completed', 'exited', 0)
+})
+
+test('a transient archive failure retries unchanged work and directory read failures do not end a team', async () => {
+  const events: string[] = []
+  const watcher = new TeamWatcher(event => events.push(event.type), service)
+  const originalRead = service.getWorkbench.bind(service)
+  const read = spyOn(service, 'getWorkbench').mockImplementation(originalRead).mockRejectedValueOnce(new Error('busy'))
+  try {
+    await watcher.checkNow()
+    await watcher.checkNow()
+    await watcher.checkNow()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(events.filter(type => type === 'team_workbench_updated')).toHaveLength(1)
+    const teams = join(root, 'teams')
+    await files.rename(teams, teams + '-old')
+    await writeFile(teams, 'temporarily unavailable')
+    await watcher.checkNow()
+    await rm(teams)
+    await files.rename(teams + '-old', teams)
+    await watcher.checkNow()
+    expect(events.filter(type => type === 'team_created')).toHaveLength(1)
+    expect(events).not.toContain('team_deleted')
+    expect((await service.getWorkbenchForSession('owner'))?.snapshots).toHaveLength(1)
+    const originalDelete = service.markWorkbenchArchiveDeleted.bind(service)
+    const mark = spyOn(service, 'markWorkbenchArchiveDeleted').mockImplementation(originalDelete).mockRejectedValueOnce(new Error('busy'))
+    try {
+      await files.rename(teams, teams + '-old')
+      await watcher.checkNow()
+      expect(events).not.toContain('team_deleted')
+      await watcher.checkNow()
+      await watcher.checkNow()
+      expect(mark).toHaveBeenCalledTimes(2)
+      expect(events.filter(type => type === 'team_deleted')).toHaveLength(1)
+    } finally {
+      mark.mockRestore()
+    }
+  } finally {
+    read.mockRestore()
+  }
+})
+
 test('an idle transition invalidates the live workbench once without storing another history frame', async () => {
   const file = join(root, 'projects', 'fixture', 'owner', 'subagents', 'agent-1.jsonl')
   await writeFile(file, JSON.stringify({ agentName: 'worker', teamName: 'recovery' }) + '\n')

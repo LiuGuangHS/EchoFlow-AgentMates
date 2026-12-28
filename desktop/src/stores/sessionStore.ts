@@ -8,6 +8,8 @@ import {
   type ProjectSessionHistoryResponse,
 } from '../api/sessions'
 import { ApiError } from '../api/client'
+import { connectionSignal } from '../api/connectionLifetime'
+import { wsManager } from '../api/websocket'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
@@ -71,7 +73,7 @@ type SessionStore = {
     targetMessageId: string,
     options?: { title?: string },
   ) => Promise<BranchSessionResult>
-  deleteSession: (id: string) => Promise<void>
+  deleteSession: (id: string, mode?: 'placeholder') => Promise<void>
   deleteSessions: (ids: string[]) => Promise<BatchDeleteSessionsResponse>
   enterBatchMode: () => void
   exitBatchMode: () => void
@@ -124,6 +126,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   projectHistory: {},
 
   fetchSessions: async (project?: string) => {
+    const owner = connectionSignal()
     const requestId = ++fetchSessionsRequestId
     const runtimeSelections = useSessionRuntimeStore.getState().selections
     // A failed refresh must not clear the list or surface a banner. The sidebar
@@ -132,7 +135,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     set({ isLoading: true, sessionListRequestId: requestId })
     try {
       const response = await sessionsApi.list(buildSessionListParams(project))
-      if (requestId !== get().sessionListRequestId) return
+      if (owner.aborted || requestId !== get().sessionListRequestId) return
       const raw = response.sessions
       const archivedIds = response.archivedSessionIds ? new Set(response.archivedSessionIds) : null
       const indexStatus = response.index ?? null
@@ -147,7 +150,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         // Only explicitly opened history needs metadata outside the recent
         // page. Closing its tab releases it even while the index is building.
         const retainedSessions = state.sessions.filter((session) => (
-          !state.historicalSessionIds.has(session.id) || historicalSessionIds.has(session.id) || projectSessionIds.has(session.id)
+          !state.historicalSessionIds.has(session.id) || historicalSessionIds.has(session.id) ||
+          projectSessionIds.has(session.id) || pendingCreatedSessionIds.has(session.id)
         )).map((session) => archivedIds && Boolean(session.archived) !== archivedIds.has(session.id)
           ? { ...session, archived: archivedIds.has(session.id) }
           : session)
@@ -183,7 +187,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       })
       syncOpenSessionTabTitles(syncedSessions)
     } catch (err) {
-      if (requestId !== get().sessionListRequestId) return
+      if (owner.aborted || requestId !== get().sessionListRequestId) return
       console.error('[session-list] refresh failed', err)
       set({ isLoading: false })
     }
@@ -399,8 +403,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
   },
 
-  deleteSession: async (id: string) => {
-    await sessionsApi.delete(id)
+  deleteSession: async (id, mode) => {
+    const owner = connectionSignal()
+    if (mode === 'placeholder') await discardUnusedSession(id, owner)
+    else await sessionsApi.delete(id)
+    owner.throwIfAborted()
     releaseWorkspaceSession(id)
     useTabStore.getState().markSessionsDeleted([id])
     pendingCreatedSessionIds.delete(id)
@@ -423,7 +430,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   deleteSessions: async (ids: string[]) => {
     const sessionIds = [...new Set(ids)].filter(Boolean)
+    const owner = connectionSignal()
     const result = await sessionsApi.batchDelete(sessionIds)
+    owner.throwIfAborted()
     if (result.successes.length > 0) {
       invalidateRecentProjectsCache()
     }
@@ -721,6 +730,31 @@ function applyPendingSessionTitle(session: SessionListItem): SessionListItem {
     return session
   }
   return { ...session, title: pendingTitle }
+}
+
+async function discardUnusedSession(id: string, owner: AbortSignal) {
+  const signal = wsManager.getDisconnectSignal(id)
+  const closed = typeof signal === 'boolean' ? signal : await signal
+  owner.throwIfAborted()
+  if (!closed || wsManager.getDisconnectSignal(id) !== true) {
+    throw new DOMException('Session disconnect was not confirmed', 'AbortError')
+  }
+
+  try {
+    await sessionsApi.discardPlaceholder(id)
+  } catch (error) {
+    owner.throwIfAborted()
+    if (!pendingCreatedSessionIds.has(id) || (error instanceof ApiError && error.status < 500)) throw error
+    // Only history can distinguish a memory-only session from a lost delete
+    // receipt. A missing on-disk summary is normal with retention disabled.
+    try {
+      await sessionsApi.getHistoryPage(id, undefined, { signal: owner })
+    } catch (readError) {
+      owner.throwIfAborted()
+      if (readError instanceof ApiError && readError.status === 404) pendingCreatedSessionIds.delete(id)
+    }
+    throw error
+  }
 }
 
 function reconcilePendingCreatedSessions(

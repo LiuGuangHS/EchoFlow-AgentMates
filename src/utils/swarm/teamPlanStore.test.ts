@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { approveTeamPlan, ensureTeamDraft, findTeamPlanForSession, listTeamPlansAwaitingReview, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, stageMember, submitTeamPlan } from './teamPlanStore.js'
+import { approveTeamPlan, ensureTeamDraft, findTeamPlanForSession, listTeamPlansAwaitingReview, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, stageMember, submitTeamPlan, updateTeamPlanCleanup, verifyPendingEndReceipt } from './teamPlanStore.js'
 import { getTeamDir, writeTeamFileAsync } from './teamHelpers.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 let root: string
@@ -97,6 +97,32 @@ test('plan action request history replays without calling the updater and detect
   })).rejects.toThrow('conflicts')
 })
 
+test('pending end checks the stored action fingerprint without committing or replaying cleanup', async () => {
+  const initial = await draft()
+  const interrupted = await mutateTeamPlan('review', identity(initial), current => ({ ...current, state: 'interrupted' }))
+  const action = { ...identity(interrupted), requestId: 'finish', feedback: '' }
+  const { plan } = await mutateTeamPlanWithReceipt('review', action, current => ({
+    ...current, pendingEnd: { version: 1, ...action },
+  }), { operation: 'end', requestId: action.requestId, feedback: action.feedback })
+  const saved = (await readTeamPlan('review'))!
+  expect(() => verifyPendingEndReceipt(saved, { ...action, requestId: ' finish ' })).not.toThrow()
+  expect(() => verifyPendingEndReceipt({ ...saved, requestHistory: undefined }, action)).not.toThrow()
+  for (const change of [
+    { feedback: undefined }, { feedback: 'changed' }, { requestId: 'another' },
+    { expectedRevision: saved.revision }, { incarnationId: 'other' }, { sessionId: 'other' }, { planId: 'other' },
+  ]) {
+    expect(() => verifyPendingEndReceipt(saved, { ...action, ...change })).toThrow('conflicts')
+  }
+  const receipt = saved.requestHistory![0]!
+  for (const requestHistory of [
+    [receipt, receipt], [{ ...receipt, revision: 1 }], [{ ...receipt, state: 'cancelled' as const }],
+    [{ ...receipt, operation: 'cancel' as const }], [{ ...receipt, requestId: 'other' }],
+  ]) {
+    expect(() => verifyPendingEndReceipt({ ...saved, requestHistory }, action)).toThrow('conflicts')
+  }
+  expect(await readTeamPlan('review')).toEqual(plan)
+})
+
 test('retry, cancel and end actions record distinct durable results', async () => {
   let plan = await draft()
   plan = await submitTeamPlan('review', identity(plan))
@@ -117,6 +143,57 @@ test('retry, cancel and end actions record distinct durable results', async () =
     ['end-1', 'end', 'cancelled'],
   ])
 })
+test('pending end checks the stored action fingerprint without committing or replaying cleanup', async () => {
+  const initial = await draft()
+  const interrupted = await mutateTeamPlan('review', identity(initial), current => ({ ...current, state: 'interrupted' }))
+  const action = { ...identity(interrupted), requestId: 'finish', feedback: '' }
+  const { plan } = await mutateTeamPlanWithReceipt('review', action, current => ({
+    ...current, pendingEnd: { version: 1, ...action },
+  }), { operation: 'end', requestId: action.requestId, feedback: action.feedback })
+  const saved = (await readTeamPlan('review'))!
+  expect(() => verifyPendingEndReceipt(saved, { ...action, requestId: ' finish ' })).not.toThrow()
+  expect(() => verifyPendingEndReceipt({ ...saved, requestHistory: undefined }, action)).not.toThrow()
+  for (const change of [
+    { feedback: undefined }, { feedback: 'changed' }, { requestId: 'another' },
+    { expectedRevision: saved.revision }, { incarnationId: 'other' }, { sessionId: 'other' }, { planId: 'other' },
+  ]) {
+    expect(() => verifyPendingEndReceipt(saved, { ...action, ...change })).toThrow('conflicts')
+  }
+  const receipt = saved.requestHistory![0]!
+  for (const requestHistory of [
+    [receipt, receipt], [{ ...receipt, revision: 1 }], [{ ...receipt, state: 'cancelled' as const }],
+    [{ ...receipt, operation: 'cancel' as const }], [{ ...receipt, requestId: 'other' }],
+  ]) {
+    expect(() => verifyPendingEndReceipt({ ...saved, requestHistory }, action)).toThrow('conflicts')
+  }
+  expect(await readTeamPlan('review')).toEqual(plan)
+})
+
+test('cleanup checkpoints preserve plan and receipt extensions and reject unknown stages', async () => {
+  const plan = await draft()
+  const request = { requestId: 'cancel', operation: 'cancel', cleanupStage: 'stopping' } as const
+  const { plan: cancelled } = await mutateTeamPlanWithReceipt('review', identity(plan),
+    current => ({ ...current, state: 'cancelled' }), request)
+  const path = join(getTeamDir('review'), 'plan.json')
+  const persisted = {
+    ...cancelled, futurePlan: 123,
+    requestHistory: [{ ...cancelled.requestHistory![0]!, futureReceipt: { keep: true } }],
+  }
+  await writeFile(path, JSON.stringify(persisted))
+  await updateTeamPlanCleanup(cancelled, request.requestId, 'pending')
+  const pending = (await readTeamPlan('review'))!
+  expect(pending.requestHistory?.[0]?.cleanupStage).toBe('pending')
+  await updateTeamPlanCleanup(pending, request.requestId, 'done')
+  const completed = (await readTeamPlan('review'))!
+  expect(completed).toMatchObject({ futurePlan: 123, revision: cancelled.revision, requestHistory: [{ futureReceipt: { keep: true } }] })
+  expect(completed.requestHistory?.[0]?.cleanupStage).toBeUndefined()
+  const future = JSON.stringify({ ...persisted, requestHistory: [{ ...persisted.requestHistory[0], cleanupStage: 'future' }] })
+  await writeFile(path, future)
+  await expect(readTeamPlan('review')).rejects.toThrow('Unsupported or invalid persisted team plan')
+  await expect(updateTeamPlanCleanup(pending, request.requestId, 'done')).rejects.toThrow('Unsupported or invalid persisted team plan')
+  expect(await readFile(path, 'utf8')).toBe(future)
+})
+
 test('same-name recreation fences stale approvals and does not inherit previous consent', async () => {
   const plan = await draft()
   const submitted = await submitTeamPlan('review', identity(plan))

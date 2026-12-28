@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -87,6 +87,35 @@ function writeReleaseNotes(root: string, tag: string, content: string) {
 }
 
 describe('site release manifest', () => {
+  test('includes the published mobile version independently of the desktop tag', async () => {
+    const outDir = tempDir()
+    const api = fixtureApi()
+    const release = await api.fetchRelease('v0.7.2')
+    const record = {
+      schemaVersion: 1, platform: 'android', destination: 'github-release', tag: release.tagName,
+      version: '0.1.7', packageName: 'com.echoflow.agentmates.mobile', size: 500, sha256: 'a'.repeat(64),
+      asset: 'agentmates-mobile-0.1.7-6b6aceb7-01f1-4690-bdbd-18a96142ba6a.apk',
+    }
+    const assets = [...release.assets, { id: 50, name: 'mobile-release-android.json', size: 870 },
+      { id: 51, name: record.asset, size: record.size, digest: 'sha256:' + record.sha256 }]
+    try {
+      const { manifestPath } = await generateSiteReleaseManifest({
+        release: release.tagName, repo: RELEASE_REPOSITORY, outDir,
+        api: {
+          fetchRelease: async () => ({ ...release, assets }),
+          downloadAsset: async asset => asset.id === 50
+            ? new TextEncoder().encode(JSON.stringify(record))
+            : api.downloadAsset(asset),
+        },
+      })
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      expect(manifest.android).toEqual({ version: record.version, asset: record.asset })
+      expect(manifest.version).toBe('0.7.2')
+    } finally {
+      rmSync(outDir, { recursive: true, force: true })
+    }
+  })
+
   test('rejects the retired repository before reading release assets', async () => {
     await expect(generateSiteReleaseManifest({
       release: 'latest',

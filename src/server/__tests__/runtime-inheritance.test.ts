@@ -6,6 +6,76 @@ function transcript(file: string) {
   return readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line))
 }
 
+test('cancelling an opening ACP side chat retires the late native session and preserves the parent', async () => {
+  const lab = await startAcpWorkspace({ FIXTURE_LATE_SESSION_NEW_MS: '250' })
+  try {
+    const { sessionId } = await lab.sessionService.createSession(lab.home)
+    const source = await lab.client(sessionId)
+    await source.open()
+    await source.turn('hello')
+    const sideChatId = crypto.randomUUID()
+    const controller = new AbortController()
+    const pending = lab.api(sessionId + '/side-chats', { sideChatId }, 'POST', true, controller.signal)
+    for (let attempt = 0; attempt < 200 && lab.calls('session/new').length < 2; attempt++) await Bun.sleep(10)
+    expect(lab.calls('session/new')).toHaveLength(2)
+    controller.abort()
+    await expect(pending).rejects.toThrow()
+    for (let attempt = 0; attempt < 200 && !lab.calls('session/close').length; attempt++) await Bun.sleep(10)
+    expect(lab.calls('session/close')).toContainEqual(expect.objectContaining({ sessionId: 'agy-2' }))
+    expect(lab.host.hasSession('side-' + sideChatId)).toBeFalse()
+    expect(await lab.sessionService.getSessionLaunchInfo('side-' + sideChatId)).toBeNull()
+    expect(lab.host.hasSession(sessionId)).toBeTrue()
+  } finally { await lab.close() }
+}, 20000)
+
+test('ACP forks require desktop control and resume only their own identity and usage after an engine restart', async () => {
+  const lab = await startAcpWorkspace()
+  try {
+    const { sessionId } = await lab.sessionService.createSession(lab.home)
+    const parent = await lab.client(sessionId)
+    await parent.open()
+    await parent.turn('token-exclusive')
+    const source = (await lab.sessionService.getSessionLaunchInfo(sessionId))!
+    const original = readFileSync(source.filePath, 'utf8')
+    const target = { targetMessageId: source.runtimeTail!.uuid }
+    const route = sessionId + '/branch'
+    expect((await lab.api(route, target, 'POST', false)).status).toBe(403)
+    const fork = await lab.api(route, target)
+    expect(fork.status).toBe(201)
+    const { sessionId: childId } = await fork.json() as { sessionId: string }
+    const child = await lab.client(childId)
+    await child.open()
+    const native = lab.host.getSession(childId).nativeSessionId
+    expect(native).not.toBe(source.executionBinding!.nativeSessionId)
+    expect((await lab.sessionService.getInspectionTranscriptSnapshot(childId))?.runtimeUsage).toBeUndefined()
+    await child.turn('fork-only')
+    await child.turn('token-inclusive')
+    const before = (await lab.sessionService.getInspectionTranscriptSnapshot(childId))?.runtimeUsage
+    expect(lab.calls('session/prompt').at(-1)?.prompt?.[0]?.text).toBe('token-inclusive')
+    const file = (await lab.sessionService.getSessionLaunchInfo(childId))!.filePath
+    expect(transcript(file).filter(row => row.runtimeUsage).map(row => row.runtimeUsage)).toContainEqual(
+      expect.objectContaining({ nativeSessionId: native, sessionUsage: { inputTokens: 1000, outputTokens: 300 } }),
+    )
+    expect(before?.sessionUsage).toEqual({ inputTokens: 1000, outputTokens: 300 })
+    const ephemeral = await lab.api(sessionId + '/side-chats', {})
+    const { sessionId: temporaryId } = await ephemeral.json() as { sessionId: string }
+    const temporary = await lab.client(temporaryId)
+    await lab.host.disconnectDriver('antigravity-acp')
+    for (let attempt = 0; attempt < 100 && temporary.socket.readyState !== WebSocket.CLOSED; attempt++) await Bun.sleep(10)
+    expect(temporary.socket.readyState).toBe(WebSocket.CLOSED)
+    expect((await lab.api(sessionId + '/side-chats/' + temporaryId, undefined, 'GET')).status).toBe(404)
+    expect(lab.host.hasSession(childId)).toBeFalse()
+    const reopened = await lab.client(childId)
+    await reopened.wait(frame => frame.type === 'antigravity_session' && frame.state === 'resume')
+    await reopened.open()
+    expect(lab.calls('session/resume').map(call => call.sessionId)).toEqual([native])
+    expect((await lab.sessionService.getInspectionTranscriptSnapshot(childId))?.runtimeUsage).toEqual(before)
+    await reopened.turn('after restart')
+    expect(JSON.stringify(lab.calls('session/prompt').at(-1))).not.toContain('read-only')
+    expect(readFileSync(source.filePath, 'utf8')).toBe(original)
+  } finally { await lab.close() }
+}, 30000)
+
 test('ACP branches inherit only the selected linear history once, including legacy roots and nested branches', async () => {
   const lab = await startAcpWorkspace()
   const { api, client, sessionService, host, calls } = lab
@@ -101,6 +171,16 @@ test('ACP side chats use an ephemeral independent session, a fixed boundary and 
     const file = (await sessionService.getSessionLaunchInfo(parent))!.filePath
     const original = readFileSync(file, 'utf8')
     const side = await client(id)
+    expect((await api(path + '/' + id, undefined, 'GET')).status).toBe(200)
+    expect((await api(path + '/' + id, undefined, 'GET', false)).status).toBe(403)
+    const outsider = new WebSocket(side.socket.url.split('?')[0]!)
+    try {
+      const code = await new Promise<number>(resolve => {
+        outsider.onclose = event => resolve(event.code)
+        outsider.onmessage = () => resolve(0)
+      })
+      expect(code).toBe(1008)
+    } finally { outsider.close() }
     await side.wait(frame => frame.type === 'antigravity_session' && frame.state === 'active')
     await side.turn('ask independently')
     const prompt = JSON.stringify(calls('session/prompt').at(-1))
@@ -112,10 +192,23 @@ test('ACP side chats use an ephemeral independent session, a fixed boundary and 
     expect(await sessionService.findSessionFile(id)).toBeNull()
     expect(readFileSync(file, 'utf8')).toBe(original)
     const native = host.getSession(id).nativeSessionId
+    side.events.length = 0
+    side.send({ type: 'user_message', content: 'needs-approval' })
+    await side.wait(frame => frame.type === 'permission_request')
+    side.send({ type: 'stop_generation' })
+    await side.wait(frame => frame.type === 'status' && frame.state === 'idle')
+    expect(host.pendingApprovals(id)).toHaveLength(0)
+    expect(host.hasSession(parent)).toBeTrue()
+    await side.turn('after cancel')
+    expect(host.getSession(id).nativeSessionId).toBe(native)
+    side.events.length = 0
     side.send({ type: 'user_message', content: 'needs-approval' })
     await side.wait(frame => frame.type === 'permission_request')
     expect(host.pendingApprovals(id)).toHaveLength(1)
+    expect((await api(path + '/' + id, undefined, 'DELETE', false)).status).toBe(403)
+    expect(host.pendingApprovals(id)).toHaveLength(1)
     expect((await api(path + '/' + id, undefined, 'DELETE')).ok).toBeTrue()
+    expect((await api(path + '/' + id, undefined, 'GET')).status).toBe(404)
     expect(host.hasSession(id)).toBeFalse()
     expect(host.pendingApprovals(id)).toHaveLength(0)
     expect(calls('session/close')).toContainEqual(expect.objectContaining({ sessionId: native }))

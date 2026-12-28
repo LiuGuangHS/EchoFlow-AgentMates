@@ -1,7 +1,8 @@
 import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { Pressable, ScrollView, View, type ScrollViewInstance } from 'react-native'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
-import { useConnection } from '../state/AppContext'
+import { useApp, useConnection } from '../state/AppContext'
+import { phoneId } from '../core/localRuntime'
 import { summarizeWorkspaceStatus } from '../core/workspaceStatus'
 import {
   breadcrumbs,
@@ -27,6 +28,8 @@ import {
   Separator,
   useColors,
 } from '../ui/kit'
+import { LinkRow } from '../ui/files/FileRows'
+import { type } from '../ui/palette'
 import { FileChangeRow, SubtitleLine, TreeRow } from '../ui/results/parts'
 import {
   sessionKey,
@@ -51,10 +54,12 @@ function changeDetail(change: WorkspaceChange) {
 
 function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
   const colors = useColors()
+  const local = hostId === phoneId
+  const { phoneProject } = useApp()
   const { host, client, error: connectionError } = useConnection(hostId)
   const key = sessionKey(hostId, id)
   const root = `/api/sessions/${encodeURIComponent(id)}/workspace`
-  const [tab, setTab] = useState<Tab>('changes')
+  const [tab, setTab] = useState<Tab>(local ? 'files' : 'changes')
   const [path, setPath] = useState('')
   const [revision, setRevision] = useState(0)
   const [status, setStatus] = useState<{ value?: WorkspaceStatus; error?: string } | null>(
@@ -108,12 +113,16 @@ function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
   const summary = status?.value ? summarizeWorkspaceStatus(status.value) : null
   const changed = summary?.kind === 'changes' ? (status?.value?.changedFiles ?? []) : []
   const changedByPath = new Map(changed.map((change) => [change.path, change]))
-  const project = projectName(status?.value ?? null)
+  const project = local && phoneProject && status?.value?.workDir === phoneProject
+    ? '默认项目'
+    : projectName(status?.value ?? null)
   const branch = status?.value?.branch
+  const plain = summary?.kind === 'not_git_repo' || status?.value?.isGitRepo === false
+  const changeLabel = local || plain ? '项目改动' : '没提交的改动'
   const countLabel =
     summary?.kind === 'changes' || summary?.kind === 'clean'
-      ? `没提交的改动 · ${changed.length}`
-      : '没提交的改动'
+      ? `${changeLabel} · ${changed.length}`
+      : changeLabel
   const waiting = !client && !connectionError
 
   const openDiff = (filePath: string) =>
@@ -123,29 +132,32 @@ function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
     })
   const openFile = (filePath: string) =>
     router.push({ pathname: '/file', params: { id, host: hostId, path: filePath } })
+  const openChanges = () =>
+    router.push({ pathname: '/changes', params: { id, host: hostId } })
 
   let changesBody: ReactNode = null
   if (connectionError) changesBody = null
   else if (waiting || !status) changesBody = <Loading />
   else if (status.error) changesBody = <InlineError text={status.error} />
-  else if (summary?.kind === 'clean')
-    changesBody = <EmptyState icon="circle-check" title="工作区很干净" detail="电脑上的文件改动会显示在这里。" />
-  else if (summary?.kind === 'not_git_repo')
+  else if (summary?.kind === 'not_git_repo' || (summary?.kind === 'clean' && plain))
     changesBody = (
       <EmptyState
         icon="folder"
         title="普通文件夹"
-        detail="这个工作区没有 Git 仓库，可以切到文件查看内容。"
+        detail="这个文件夹没有 Git 仓库，可以直接查看项目文件。"
         action={<Button title="查看全部文件" variant="secondary" onPress={() => setTab('files')} />}
       />
     )
+  else if (summary?.kind === 'clean')
+    changesBody = <EmptyState icon="circle-check" title="工作区很干净" detail="项目里的文件改动会显示在这里。" />
   else if (summary?.kind === 'missing')
     changesBody = (
-      <EmptyState icon="circle-alert" title="工作目录不可用" detail="请在电脑上恢复这段会话的工作目录后刷新。" />
+      <EmptyState icon="circle-alert" title="工作目录不可用" detail="请恢复这段会话的工作目录后刷新。" />
     )
   else if (summary?.kind === 'unavailable')
-    changesBody = <EmptyState icon="wifi-off" title="尚未获取工作区状态" detail="请确认电脑连接正常后刷新。" />
-  else if (summary?.kind === 'error') changesBody = <InlineError text={summary.message} />
+    changesBody = <EmptyState icon="wifi-off" title="尚未获取工作区状态" detail="请确认连接正常后刷新。" />
+  else if (summary?.kind === 'error')
+    changesBody = <InlineError text={local && !status.value?.error ? '无法读取本机项目状态，请刷新重试。' : summary.message} />
   else
     changesBody = (
       <>
@@ -242,7 +254,10 @@ function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
           onChange={setTab}
         />
         {tab === 'changes' ? (
-          <View style={{ paddingTop: 16 }}>{changesBody}</View>
+          <View style={{ paddingTop: 16 }}>
+            {local && <LinkRow title="查看各轮改动" onPress={openChanges} />}
+            {changesBody}
+          </View>
         ) : (
           <>
             <ScrollView
@@ -276,8 +291,7 @@ function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
                     >
                       <Mono
                         style={{
-                          fontSize: 13,
-                          lineHeight: 18,
+                          ...type.meta,
                           color: last ? colors.ink : colors.ink3,
                           fontWeight: last ? '500' : '400',
                         }}

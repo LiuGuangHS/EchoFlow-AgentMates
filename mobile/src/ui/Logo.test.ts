@@ -27,6 +27,8 @@ test('mobile Logo renders the self-owned app-icon asset, not the inline upstream
     mock.module(rnPath, () => ({ Image: 'Image' }))
     const { Logo } = await import(${JSON.stringify(logoPath)})
     const expectedSource = require(pngPath)
+    let locale = 'zh-CN'
+    Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale })
     const node = Logo({ size: 34 })
     assert.equal(node.type, 'Image')
     assert.equal(node.props.source, expectedSource)
@@ -35,6 +37,18 @@ test('mobile Logo renders the self-owned app-icon asset, not the inline upstream
     assert.equal(node.props.style.resizeMode, 'contain')
     assert.equal(node.props.accessibilityRole, 'image')
     assert.equal(node.props.accessibilityLabel, 'EchoFlow AgentMates 标志')
+    assert.equal(Logo({ label: '' }).props.accessible, false)
+    assert.equal(Logo({ label: 'custom' }).props.accessibilityLabel, 'custom')
+    for (const [tag, label] of Object.entries({
+      'zh-Hant-HK': 'EchoFlow AgentMates 標誌',
+      'zh-TW': 'EchoFlow AgentMates 標誌',
+      'en-US': 'EchoFlow AgentMates logo',
+      'ja-JP': 'EchoFlow AgentMates のロゴ',
+      'ko-KR': 'EchoFlow AgentMates 로고',
+    })) {
+      locale = tag
+      assert.equal(Logo({}).props.accessibilityLabel, label)
+    }
     assert.ok(!JSON.stringify(node).includes('437.75 695.01'), 'no inline CC geometry')
   `
   execFileSync(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] })

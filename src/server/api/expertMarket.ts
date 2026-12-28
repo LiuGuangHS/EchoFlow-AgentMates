@@ -58,7 +58,7 @@ type RawShowcase = {
   experts?: Array<{ slug?: string }>
 }
 
-export type ExpertMarketClient = ExpertArchiveSource & Partial<Pick<MainStationContentClient, 'assetUrl' | 'getBearerKey' | 'baseUrl'>>
+export type ExpertMarketClient = ExpertArchiveSource & Partial<Pick<MainStationContentClient, 'assetUrl' | 'getBearerKey'>>
 
 let sharedClient: MainStationContentClient | null = null
 let overrideClient: ExpertMarketClient | null = null
@@ -204,7 +204,7 @@ async function proxyAsset(rawUrl: string | null, client: ExpertMarketClient): Pr
     return Response.json({ error: 'INVALID_REQUEST', message: 'url query parameter is required' }, { status: 400 })
   }
   const defaultHost = new URL(ECHOFLOW_BASE_URLS.main).host
-  const clientBaseUrl = (client as { baseUrl?: string }).baseUrl
+  const clientBaseUrl = client.assetUrl?.('/')
   const allowedHosts = new Set(['api.echoflowai.cc', defaultHost])
   if (clientBaseUrl) {
     try { allowedHosts.add(new URL(clientBaseUrl).host) } catch { /* ignore invalid custom host */ }

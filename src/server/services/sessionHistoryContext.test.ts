@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { appendFile, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,6 +17,41 @@ const messageAgentToolId = (entry: Record<string, unknown>) => {
   const blocks = Array.isArray(content) ? content : []
   return blocks.find(block => block.type === 'tool_use' && ['Agent', 'Task'].includes(block.name))?.id as string | undefined
 }
+
+test('an empty snapshot finishes without scanning and a later append can establish ownership', async () => {
+  await writeFile(file, '')
+  const empty = { filePath: file, sourceVersion: await version(), offsets: [], agentToolId }
+  const signal = AbortSignal.timeout(1500)
+  const results = await Promise.all([readHistoryContexts({ ...empty, signal }), readHistoryContexts({ ...empty, signal })])
+  for (const result of results) {
+    expect(result.scannedBytes).toBe(0)
+    expect(result.contexts.size).toBe(0)
+  }
+  await expect(readHistoryContexts({ ...empty, offsets: [0], signal })).rejects.toMatchObject({ statusCode: 409 })
+  await appendFile(file, row('first', { parent_tool_use_id: 'tool' }) + '\n')
+  const populated = { ...empty, sourceVersion: await version(), offsets: [0] }
+  expect((await readHistoryContexts(populated)).contexts.get(0)?.owner).toBe('tool')
+  await writeFile(file, '')
+  expect((await readHistoryContexts({ ...empty, sourceVersion: await version(), signal })).contexts.size).toBe(0)
+  await writeFile(file + '.next', '')
+  await rename(file + '.next', file)
+  await expect(readHistoryContexts({ ...empty, signal })).rejects.toMatchObject({ statusCode: 409 })
+  await expect(readHistoryContexts({ ...empty, signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'AbortError' })
+})
+
+test('a failed first history read releases the scratch database and a retry can rebuild the context', async () => {
+  await writeFile(file, row('first') + '\n')
+  const options = { filePath: file, sourceVersion: await version(), offsets: [0], agentToolId }
+  const failure = spyOn(Database.prototype, 'exec').mockImplementationOnce(() => {
+    throw new Error('history database unavailable')
+  })
+  try {
+    await expect(readHistoryContexts(options)).rejects.toThrow('history database unavailable')
+  } finally {
+    failure.mockRestore()
+  }
+  expect((await readHistoryContexts(options)).contexts.get(0)?.hidden).toBe(false)
+})
 
 test('root reads hide unowned sidechains while a child transcript keeps them, from one shared scan', async () => {
   const entries = [

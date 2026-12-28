@@ -40,10 +40,18 @@ These are instructions to the agent, not an additional permission sandbox. Also 
 ## Read the workbench
 
 - **Summary** shows the team phase plus completed and total tasks.
-- **Members** show each member's state, current work, and recent activity. Select a member to open their run history.
+- **Members** show each member's state, current work, and recent activity. Select a member to open their run history. If the member has started a new run, the earlier run is read-only. Select **Open current run** to send a message or switch models.
 - **Shared tasks** are one task list for the whole team. Completing prerequisites releases dependent work; blocked tasks stay marked as blocked.
-- **Communication** shows member messages and task notifications so you can spot stalled coordination.
+- **Communication** shows member messages, task results, and reasons for failures. Consecutive identical status notices appear together with a count.
 - **Dependency lanes** arrange tasks by dependency. They are an observation view; they do not reorder work for you.
+
+The workbench identifies live teams, saved views, archived runs and views reconstructed from a conversation. If a refresh fails, you can still see the last view and when it was updated. Select **Retry** to refresh. During replay, use the left and right arrow keys to step through frames. If your frame falls outside the retained history, replay pauses at the earliest available frame and displays a notice.
+
+Filter messages in Communication and select a member on the canvas to inspect their work. In a narrow window, close the communication panel first to reach the canvas. Select **Back to communication** to resume reading with the same filter and scroll position. In split view, Find in page returns to the same match when the message is still available.
+
+Select a task to see its description and dependencies. Long descriptions scroll inside the panel. In a narrow window, open Communication and press Esc once to return to the details, then again to return to the task. On touch screens, use the button at the top right of each panel.
+
+If the server refuses a message to a member, the text returns to the empty composer. If you have started another draft, it stays in place. Press the Up arrow to recall the previous message. If delivery is uncertain, check the conversation before sending again.
 
 ## Pause a team, change member models, and resume selected members
 
@@ -61,7 +69,15 @@ Notes:
 
 ## Stop, recover, and diagnose
 
+If the plan card says **Team interrupted**, check member history, completed tasks and file changes. Click **Restore paused team**, then select the members to resume. Work that already started is never replayed automatically.
+
+To finish instead, click **End team**. If cleanup is incomplete, the card offers **Retry ending team**. Use it to continue the original cleanup, then check the archive.
+
+If a working member has accepted follow-up instructions that have not started yet, the lead receives the previous result as a progress update. The member stays busy until the follow-up work finishes. With older engines that cannot confirm input batches, regular instructions wait in the inbox until the current turn ends.
+
 - Stopping the lead session stops work that is still running in that session. Check Activity first for background members.
+- If you see “Stop request not sent,” wait for the session to reconnect and sync. Check which task is running before selecting Stop again.
+- After cancellation, the plan card waits for confirmation that the team has stopped. If cleanup is incomplete, select **Retry cleanup** to continue the original request. If ending an interrupted team fails, open its plan card and select **Retry ending team**.
 - If a member stalls, open its run history and inspect the last tool call, permission request, or error.
 - Finished teams can be reopened from their session Activity history. Archives let you inspect state and context; they do not automatically run members again.
 - A final workbench snapshot remains readable when a team is removed. Do not treat it as the only backup of source code or conversation history.

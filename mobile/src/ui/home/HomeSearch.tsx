@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { Text } from '../Text'
+import { type } from '../palette'
 import { KeyboardViewport } from '../KeyboardViewport'
 import { EmptyState, SearchField, TextButton, useColors } from '../kit'
 import type { DashboardRow } from '../../core/dashboard'
@@ -14,12 +15,14 @@ const page = 30
 export function HomeSearch({
   rows,
   projects,
+  phoneProject,
   initialProject,
   onCancel,
   onOpen,
 }: {
   rows: DashboardRow[]
   projects: Project[]
+  phoneProject?: string
   initialProject: string | null
   onCancel(): void
   onOpen(row: DashboardRow): void
@@ -29,8 +32,8 @@ export function HomeSearch({
   const [project, setProject] = useState<string | null>(initialProject)
   const [shown, setShown] = useState(page)
   const results = useMemo(
-    () => rows.filter((row) => inProject(row, project) && matchesQuery(row, query)),
-    [rows, project, query]
+    () => rows.filter((row) => inProject(row, project, phoneProject) && matchesQuery(row, query, phoneProject)),
+    [rows, project, query, phoneProject]
   )
   const scope = projects.find((item) => item.key === project)?.name
   const visible = results.slice(0, shown)
@@ -97,13 +100,19 @@ export function HomeSearch({
             <>
               <Text
                 accessibilityLiveRegion="polite"
-                style={{ paddingVertical: 8, paddingHorizontal: 4, fontSize: 13, lineHeight: 18, color: colors.ink3 }}
+                style={{ paddingVertical: 8, paddingHorizontal: 4, ...type.meta, color: colors.ink3 }}
               >
                 在{scope ? ` ${scope} ` : '全部项目'}中找到 {results.length} 个任务
               </Text>
               <RowGroup>
                 {visible.map((row) => (
-                  <SearchRow key={row.session.id} row={row} query={query} onPress={() => onOpen(row)} />
+                  <SearchRow
+                    key={row.session.id}
+                    row={row}
+                    phoneProject={phoneProject}
+                    query={query}
+                    onPress={() => onOpen(row)}
+                  />
                 ))}
                 {results.length > visible.length ? (
                   <MoreRow

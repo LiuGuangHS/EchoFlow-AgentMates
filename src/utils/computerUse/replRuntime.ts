@@ -6,7 +6,7 @@ import { createPrivateStorageTempDirectory } from '../cachePaths.js'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { wrapCommandWithSandboxMacOS } from '@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js'
-import { isInBundledMode } from '../bundledMode.js'
+import { isBundledWorkerHost } from '../bundledMode.js'
 import { REPL_BOOTSTRAP_SOURCE } from '../../vendor/computer-use-mcp/replApi.js'
 import {
   REPL_MAX_ACTIONS,
@@ -108,7 +108,7 @@ export class ComputerUseRepl implements ComputerUseReplRuntime {
       let readable: string[]
       // A compiled Bun program with no embedded asset imports reports an
       // empty embeddedFiles array. Its modules still live in Bun's virtual FS.
-      if (isInBundledMode() || import.meta.url.startsWith('file:///$bunfs/')) {
+      if (isBundledWorkerHost()) {
         args = [executable, '--computer-use-repl-worker']
         readable = [executable, directory]
       } else {

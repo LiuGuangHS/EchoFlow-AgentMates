@@ -1,4 +1,52 @@
+import { createHash } from 'node:crypto'
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { lock, withLease, type LockLease } from '../../utils/lockfile.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import type { CronTask } from './cronService.js'
+
+export class ScheduledTaskBusyError extends ApiError {
+  constructor(kind: 'task' | 'session') {
+    super(409,
+      kind === 'task' ? 'Scheduled task is already running' : 'Scheduled task target is busy',
+      kind === 'task' ? 'SCHEDULED_TASK_RUNNING' : 'SCHEDULED_SESSION_BUSY')
+  }
+}
+
+// A manual acknowledgement can precede completion by minutes. Hold execution
+// ownership until the result is recorded, separately from the short file writes.
+export async function withScheduledTaskExecution<T>(
+  directory: string,
+  task: Pick<CronTask, 'id' | 'execution'>,
+  run: (lease: LockLease) => Promise<T>,
+  onLost?: (error: Error) => void,
+): Promise<T> {
+  await mkdir(directory, { recursive: true })
+  function acquire(kind: 'task' | 'session', id: string) {
+    const path = join(directory, kind + '-' + createHash('sha256').update(id).digest('hex'))
+    return async (compromised: (error: Error) => void) => {
+      try {
+        return await lock(path, {
+          realpath: false, retries: 0, stale: 60_000, update: 10_000,
+          onCompromised(error) {
+            compromised(error)
+            onLost?.(error)
+          },
+        })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ELOCKED') throw new ScheduledTaskBusyError(kind)
+        throw error
+      }
+    }
+  }
+
+  return withLease(acquire('task', task.id), lease => {
+    if (task.execution?.kind === 'session') {
+      return withLease(acquire('session', task.execution.targetSessionId), run)
+    }
+    return run(lease)
+  })
+}
 
 export type ScheduledSessionTaskInput = {
   task: CronTask

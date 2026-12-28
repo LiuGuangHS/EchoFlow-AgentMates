@@ -1,7 +1,10 @@
 import type { AttachmentRef } from '../../../src/server/ws/events'
+import { attachmentName } from '../../../src/shared/attachmentReferences'
 import type { ApiClient } from './client'
 import { validSessionTarget } from './composerReferences'
 import type { ChatItem, ClientMessage, Host, RuntimeConfig } from './types'
+
+export { attachmentName, attachmentOnlyPlaceholder, restoreFileReferences } from '../../../src/shared/attachmentReferences'
 
 /** Existing sessions use their established binding. A new draft uses the selected provider and model. */
 export async function optimizeDraft(client: Pick<ApiClient, 'post'>, text: string, signal: AbortSignal,
@@ -11,7 +14,7 @@ export async function optimizeDraft(client: Pick<ApiClient, 'post'>, text: strin
   const body = target && !sessionId ? { text, providerId: target.providerId, modelId: target.modelId } : { text }
   const result = await client.post<{ text: string }>('/api/sessions' + path + '/optimize-draft', body,
     { signal, timeoutMs: 125_000 })
-  if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error('电脑没有返回可用的草稿。')
+  if (typeof result?.text !== 'string' || !result.text.trim()) throw new Error('没有返回可用的草稿。')
   return result.text
 }
 
@@ -30,9 +33,6 @@ export type SkillCommand = {
 }
 const teamBlock =
   '<agent-team-request>\nUse an Agent Team for this request: create a team, split the goal below into tasks with clear owners, and coordinate the teammates until the goal is done.\n</agent-team-request>'
-export const attachmentOnlyPlaceholder = (text: string) =>
-  text === 'Please analyze the attached files.' ||
-  text === 'Please analyze the attached image.'
 export function visibleMessageText(text: string) {
   return text.replace(
     /<agent-team-request>[\s\S]*?<\/agent-team-request>\n*/,
@@ -57,13 +57,6 @@ export function parseImageMetadata(
     : imageResizeMetadata.test(line)
       ? {}
       : undefined
-}
-export function attachmentName(path: string) {
-  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '')
-  const name = normalized.split('/').pop() || path
-  return normalized.includes('/uploads/')
-    ? name.replace(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-/i, '')
-    : name
 }
 /** Only remove the server-appended suffix, bounded by known image count. */
 export function restoreImageReplay(text: string, imageCount: number) {
@@ -92,30 +85,6 @@ export function applyImageMetadata(
       ? { ...attachment, path, name: attachment.name || attachmentName(path) }
       : attachment
   })
-}
-/** Desktop transcripts prefix uploaded materials with quoted @file references. */
-export function restoreFileReferences(text: string): {
-  text: string
-  attachments: AttachmentRef[]
-} {
-  let remaining = text
-  const attachments: AttachmentRef[] = []
-  while (true) {
-    const match = remaining.match(/^@"([^"]+)"\s*/)
-    if (!match) break
-    const path = match[1]
-    const name = attachmentName(path)
-    attachments.push({
-      type: /\.(?:png|jpe?g|gif|webp)$/i.test(name) ? 'image' : 'file',
-      name,
-      path,
-    })
-    remaining = remaining.slice(match[0].length)
-  }
-  return {
-    text: attachments.length && attachmentOnlyPlaceholder(remaining.trim()) ? '' : remaining,
-    attachments,
-  }
 }
 export function buildComposerMessage(
   text: string,
@@ -201,7 +170,7 @@ export function persistedMessageId(item: ChatItem): string | null {
 }
 export function withSkill(text: string, skill: SkillCommand): string {
   if (!skill.name.trim() || /[\r\n\s]/.test(skill.name))
-    throw new Error('电脑返回的技能名称无效。')
+    throw new Error('返回的技能名称无效。')
   return `/${skill.name.replace(/^\//, '')}${text.trim() ? ` ${text.trim()}` : ' '}`
 }
 

@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const { openBrowser } = vi.hoisted(() => ({ openBrowser: vi.fn() }))
@@ -87,10 +87,14 @@ vi.mock('../../stores/settingsStore', () => ({
 }))
 
 import { AssistantMessage } from './AssistantMessage'
+import { ToastContainer } from '@/components/layout/Toast'
+import { useUIStore } from '@/stores/uiStore'
 import { resetDiskListingCacheForTests } from '../../hooks/useDiskConfirmedTargets'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
 
 afterEach(() => {
+  cleanup()
+  useUIStore.setState({ toasts: [] })
   openPath.mockClear()
   openBrowser.mockReset()
   ensureTargets.mockReset().mockResolvedValue(undefined)
@@ -104,6 +108,15 @@ afterEach(() => {
   resetDiskListingCacheForTests()
   resetWorkspaceFileStatsForTests()
 })
+
+function delayNextTargets() {
+  let resolve!: (targets: typeof openTargets) => void
+  const pending = new Promise<typeof openTargets>((done) => { resolve = done })
+  getTargetsForPath.mockReturnValueOnce(pending)
+  return async () => {
+    await act(async () => { resolve(openTargets) })
+  }
+}
 
 describe('AssistantMessage file references', () => {
   it.each([
@@ -170,6 +183,108 @@ describe('AssistantMessage file references', () => {
       expect(openPreviewFn).toHaveBeenCalledWith('s1', `/work/QA%20root/${path}`, { line: 9, column: 3 })
     },
   )
+
+  describe('pending file menu', () => {
+    it('cancels on Escape before the targets arrive', async () => {
+      const finish = delayNextTargets()
+      render(<AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />)
+      const link = screen.getByRole('link')
+      link.focus()
+      fireEvent.contextMenu(link)
+      expect(getTargetsForPath).toHaveBeenCalledWith('/work/docs/guide.md')
+      fireEvent.keyDown(link, { key: 'Escape' })
+      await finish()
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(link).toHaveFocus()
+    })
+
+    it('keeps typing and Enter in the already focused composer', async () => {
+      const finish = delayNextTargets()
+      const submit = vi.fn()
+      render(<>
+        <AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />
+        <textarea onKeyDown={(event) => { if (event.key === 'Enter') submit() }} />
+      </>)
+      const composer = screen.getByRole('textbox')
+      composer.focus()
+      fireEvent.contextMenu(screen.getByRole('link'))
+      fireEvent.keyDown(composer, { key: 'a' })
+      fireEvent.input(composer, { target: { value: 'a' } })
+      await finish()
+      fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+      expect(submit).toHaveBeenCalledOnce()
+      expect(composer).toHaveFocus()
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it.each(['focus', 'pointerdown'])('respects a subsequent %s even without a keypress', async (action) => {
+      const finish = delayNextTargets()
+      render(<>
+        <AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />
+        <textarea />
+      </>)
+      fireEvent.contextMenu(screen.getByRole('link'))
+      const composer = screen.getByRole('textbox')
+      if (action === 'focus') composer.focus()
+      else fireEvent.pointerDown(composer)
+      await finish()
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it('keeps the second file as the action target when the first resolves last', async () => {
+      const finishFirst = delayNextTargets()
+      const finishSecond = delayNextTargets()
+      render(<AssistantMessage sessionId="s1" content="[first](one.md) [second](two.md)" />)
+      fireEvent.contextMenu(screen.getByRole('link', { name: 'first' }))
+      fireEvent.contextMenu(screen.getByRole('link', { name: 'second' }))
+      await finishSecond()
+      await finishFirst()
+      fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyPath' }))
+      expect(copyTextToClipboard).toHaveBeenCalledWith('/work/two.md')
+    })
+
+    it('drops the first response while another message is still loading its menu', async () => {
+      const finishFirst = delayNextTargets()
+      const finishSecond = delayNextTargets()
+      render(<>
+        <AssistantMessage sessionId="s1" content="[first](one.md)" />
+        <AssistantMessage sessionId="s1" content="[second](two.md)" />
+      </>)
+      fireEvent.contextMenu(screen.getByRole('link', { name: 'first' }))
+      fireEvent.contextMenu(screen.getByRole('link', { name: 'second' }))
+      await finishFirst()
+      expect(screen.queryByRole('menu')).toBeNull()
+      await finishSecond()
+      fireEvent.click(screen.getByRole('menuitem', { name: 'openWith.copyPath' }))
+      expect(copyTextToClipboard).toHaveBeenCalledWith('/work/two.md')
+    })
+
+    it('ignores a response after the message unmounts', async () => {
+      const finish = delayNextTargets()
+      const view = render(<AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />)
+      fireEvent.contextMenu(screen.getByRole('link'))
+      view.unmount()
+      render(<textarea autoFocus />)
+      await finish()
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(screen.getByRole('textbox')).toHaveFocus()
+    })
+  })
+
+  it('restores focus to the file link when Escape closes its menu', async () => {
+    render(<AssistantMessage sessionId="s1" content={'[open](docs/guide.md)'} />)
+    const link = screen.getByRole('link', { name: 'open' })
+    link.focus()
+    fireEvent.contextMenu(link)
+    const items = await screen.findAllByRole('menuitem')
+    const first = items[0]!
+    await waitFor(() => expect(first).toHaveFocus())
+    fireEvent.keyDown(first, { key: 'ArrowDown' })
+    expect(items[1]).toHaveFocus()
+    fireEvent.keyDown(items[1]!, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(link).toHaveFocus()
+  })
 
   it('uses the same literal percent filename in a Markdown context menu', async () => {
     render(<AssistantMessage sessionId="s1" content={'[open](docs/literal%2520name.md:7)'} />)
@@ -390,6 +505,20 @@ describe('AssistantMessage file references', () => {
   it('does not linkify a bare path mid-stream', () => {
     render(<AssistantMessage sessionId="s1" content={'越界在 desktop/src/lib/foo.ts:42'} isStreaming />)
     expect(screen.queryByRole('link', { name: 'desktop/src/lib/foo.ts:42' })).toBeNull()
+  })
+
+  it('reports an unsupported Markdown file on right-click without offering to open it', async () => {
+    render(<AssistantMessage sessionId="s1" content="[dataset](reports/data.parquet)" />)
+    render(<ToastContainer />)
+    fireEvent.contextMenu(screen.getByRole('link', { name: 'dataset' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('workspace.document.unsupported')
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(getTargetsForPath).not.toHaveBeenCalled()
+    expect(getWorkspaceFile).not.toHaveBeenCalled()
+    expect(openTargetFn).not.toHaveBeenCalled()
+    expect(openPath).not.toHaveBeenCalled()
+    expect(openBrowser).not.toHaveBeenCalled()
+    expect(openPreviewFn).not.toHaveBeenCalled()
   })
 
   it('offers the open-with menu on right-click, including the copy entries', async () => {

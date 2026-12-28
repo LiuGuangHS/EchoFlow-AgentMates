@@ -4,6 +4,7 @@ import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '..
 export type ApiRequestContext = {
   promptAssist?: { host: import('./runtime/controlPlane.js').RuntimeHost; signal: AbortSignal }
   deviceSignal?: AbortSignal
+  isDeviceCurrent?: () => boolean
   localRuntime?: import('./services/sessionExecutionBinding.js').LocalRuntime
   retireSession?: (sessionId: string) => Promise<void>
   remoteBrowser?: boolean
@@ -71,6 +72,11 @@ export function validateRemoteSettingsPatch(input: Record<string, unknown>): boo
   })
 }
 
+export function hasSavedModelCatalog(provider: SavedProvider) {
+  const kind = provider.credentialSource?.kind
+  return kind === 'echoflowsihub-app-oauth' || kind === 'echoflow-main-free'
+}
+
 export function projectRemoteProvider(provider: SavedProvider) {
   const publicKeys = [
     'id', 'presetId', 'name', 'authStrategy', 'baseUrl', 'apiFormat', 'runtimeKind', 'models',
@@ -81,6 +87,7 @@ export function projectRemoteProvider(provider: SavedProvider) {
     ...Object.fromEntries(publicKeys.filter(key => provider[key] !== undefined).map(key => [key, provider[key]])),
     apiKey: '',
     hasApiKey: !!provider.apiKey,
+    hasModelCatalog: hasSavedModelCatalog(provider),
     // Proxy URLs can include authentication and private endpoints. The phone
     // needs only the mode; an omitted edit retains the desktop's full value.
     ...(provider.proxy ? { proxy: { mode: provider.proxy.mode } } : {}),

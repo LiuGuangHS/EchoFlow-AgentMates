@@ -14,6 +14,8 @@ export type ScheduledTaskReceipt = {
   claimedAt: string
   ownerPid: number
   state: 'claimed' | 'finished'
+  // Manual claims start unadmitted. Unmarked v1 receipts retain conservative recovery.
+  admitted?: boolean
   run?: TaskRun
   historyWritten?: boolean
 }
@@ -42,6 +44,26 @@ export async function finishScheduledTaskReceipt(receipt: ScheduledTaskReceipt, 
     await fs.rename(temporary, target)
   } finally { await fs.unlink(temporary).catch(() => {}) }
 }
+function parseReceipt(content: string): ScheduledTaskReceipt | undefined {
+  try {
+    const value = JSON.parse(content)
+    if (value.version === 1 && typeof value.occurrenceId === 'string' && typeof value.runId === 'string' &&
+      typeof value.taskId === 'string' && Number.isInteger(value.taskRevision) && value.taskRevision >= 1 &&
+      Number.isInteger(value.ownerPid) && value.ownerPid > 0 && ['claimed', 'finished'].includes(value.state) &&
+      Number.isFinite(Date.parse(value.claimedAt)) && Number.isFinite(Date.parse(value.scheduledFor))) return value
+  } catch {
+    // A damaged exclusive claim must never be removed and retried automatically.
+  }
+}
+export async function readScheduledTaskReceipt(occurrenceId: string, directory: string): Promise<ScheduledTaskReceipt | undefined> {
+  const content = await fs.readFile(receiptPath(directory, occurrenceId), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  })
+  if (!content) return
+  const receipt = parseReceipt(content)
+  return receipt?.occurrenceId === occurrenceId ? receipt : undefined
+}
 export async function readScheduledTaskReceipts(directory = scheduledTaskReceiptsDir()): Promise<ScheduledTaskReceipt[]> {
   const entries = await fs.readdir(directory).catch(error => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
@@ -50,15 +72,10 @@ export async function readScheduledTaskReceipts(directory = scheduledTaskReceipt
   const receipts: ScheduledTaskReceipt[] = []
   for (const entry of entries) {
     if (!entry.endsWith('.json')) continue
-    try {
-      const value = JSON.parse(await fs.readFile(path.join(directory, entry), 'utf8'))
-      if (value.version === 1 && typeof value.occurrenceId === 'string' && typeof value.runId === 'string' &&
-        typeof value.taskId === 'string' && Number.isInteger(value.taskRevision) && value.taskRevision >= 1 &&
-        Number.isInteger(value.ownerPid) && value.ownerPid > 0 && ['claimed', 'finished'].includes(value.state) &&
-        Number.isFinite(Date.parse(value.claimedAt)) && Number.isFinite(Date.parse(value.scheduledFor))) receipts.push(value)
-    } catch {
-      // A damaged exclusive claim must never be removed and retried automatically.
-    }
+    const content = await fs.readFile(path.join(directory, entry), 'utf8').catch(() => undefined)
+    if (!content) continue
+    const receipt = parseReceipt(content)
+    if (receipt) receipts.push(receipt)
   }
   return receipts
 }

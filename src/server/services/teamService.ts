@@ -202,6 +202,7 @@ export type TeamTaskAnchor = {
 }
 
 export type TeamTranscriptPageOptions = {
+  memberSessionId?: string
   incremental?: boolean
   olderCursor?: string
   signal?: AbortSignal
@@ -359,13 +360,15 @@ function carryForwardArchivedMembers(
     snapshot.team.members.map(member => [memberArchiveIdentity(member), member]),
   )
   const historicalIdentities = new Set<string>()
-  const members = previous.team.members.map((historicalMember) => {
+  const members: TeamMember[] = previous.team.members.map((historicalMember) => {
     const identity = memberArchiveIdentity(historicalMember)
     historicalIdentities.add(identity)
     const currentMember = currentByIdentity.get(identity)
     if (currentMember) {
       return {
         ...historicalMember,
+        lastError: undefined,
+        autoRetry: undefined,
         ...currentMember,
         ...(currentMember.model === undefined && historicalMember.model !== undefined
           ? { model: historicalMember.model }
@@ -837,6 +840,8 @@ function finalizeProjectedTaskEdges(tasks: Map<string, TaskInfo>): void {
 }
 
 const TEAM_CREATE_TRANSCRIPT_CLOCK_SKEW_MS = 5_000
+// Without a previous disk anchor, a later run can arrive before its call.
+const TEAM_CREATE_UNANCHORED_SKEW_MS = 20
 
 type OrderedSessionMessage = {
   message: SessionMessageEntry
@@ -848,6 +853,8 @@ type TranscriptTeamCreation = {
   teamName: string
   startedAt: number
   completedAt: number
+  confirmed: boolean
+  deletedAt?: number
 }
 
 function orderedSessionMessages(
@@ -874,6 +881,7 @@ function successfulToolResult(
 function transcriptTeamCreations(
   ordered: OrderedSessionMessage[],
   results: ReturnType<typeof resultRecordsByToolUseId>,
+  includePending = false,
 ): TranscriptTeamCreation[] {
   const creations: TranscriptTeamCreation[] = []
   for (let position = 0; position < ordered.length; position++) {
@@ -881,22 +889,69 @@ function transcriptTeamCreations(
     if (message?.type !== 'tool_use' || !Array.isArray(message.content)) continue
     for (const block of message.content) {
       const tool = objectValue(block)
-      if (tool?.type !== 'tool_use' || stringValue(tool.name) !== 'TeamCreate') continue
+      if (tool?.type !== 'tool_use' || (tool.name !== 'TeamCreate' && tool.name !== 'TeamDelete')) continue
       const toolUseId = stringValue(tool.id)
       if (!toolUseId) continue
       const result = results.get(toolUseId)
-      if (!result || !successfulToolResult(result)) continue
+      if (result ? !successfulToolResult(result) : !includePending) continue
       const input = objectValue(tool.input) ?? {}
+      if (tool.name === 'TeamDelete') {
+        const current = creations.at(-1)
+        const name = stringValue(input.team_name) ?? stringValue(result?.value.team_name)
+        if (result && current && (!name || name === current.teamName)) current.deletedAt ??= Date.parse(message.timestamp)
+        continue
+      }
       // TeamCreate may uniquify a requested name. The successful result owns
       // the durable identity used by the config, task list, and archive.
-      const teamName = stringValue(result.value.team_name) ?? stringValue(input.team_name)
+      const teamName = stringValue(result?.value.team_name) ?? stringValue(input.team_name)
       const startedAt = Date.parse(message.timestamp)
-      const completedAt = result.timestamp ? Date.parse(result.timestamp) : startedAt
+      const completedAt = result?.timestamp ? Date.parse(result.timestamp) : startedAt
       if (!teamName || !Number.isFinite(startedAt) || !Number.isFinite(completedAt)) continue
-      creations.push({ position, teamName, startedAt, completedAt })
+      creations.push({ position, teamName, startedAt, completedAt, confirmed: Boolean(result) })
     }
   }
   return creations
+}
+
+// A delayed tool result can arrive after the next creation. Equal starts
+// have the same projected identity, so neither call can claim that interval.
+function nextSameNameCreationAt(creations: TranscriptTeamCreation[], creation: TranscriptTeamCreation): number {
+  return creations.find(other => other !== creation && other.teamName === creation.teamName &&
+    other.startedAt >= creation.startedAt)?.startedAt ?? Infinity
+}
+
+// A card uses the call timestamp. Match in both directions so a delayed
+// receipt cannot claim a neighbour. Null is ambiguous, undefined is missing.
+function archiveForCreation(
+  entries: TeamWorkbenchArchiveEntry[],
+  creations: TranscriptTeamCreation[],
+  target: TranscriptTeamCreation,
+): TeamWorkbenchArchiveEntry | null | undefined {
+  const next = nextSameNameCreationAt(creations, target)
+  if (!target.confirmed || next === target.startedAt) return null
+  const previous = creations.findLast(other =>
+    other.teamName === target.teamName && other.startedAt < target.startedAt)
+  const runs = entries.filter(entry =>
+    entry.teamName === target.teamName && !entry.snapshots.at(-1)!.version.startsWith('transcript:'))
+  let closest: TeamWorkbenchArchiveEntry | null | undefined
+  let best = Infinity
+  for (const entry of runs) {
+    const latest = entry.snapshots.at(-1)!
+    const at = latest.team.createdAt
+    if (at >= next || at >= (target.deletedAt ?? Infinity) ||
+        (latest.deletedAt && Date.parse(latest.deletedAt) <= target.startedAt)) continue
+    const gap = Math.abs(at - target.startedAt)
+    if (gap > TEAM_CREATE_TRANSCRIPT_CLOCK_SKEW_MS || gap > best) continue
+    if (gap >= next - at || (previous && gap >= at - previous.startedAt)) continue
+    if (at < target.startedAt && gap > TEAM_CREATE_UNANCHORED_SKEW_MS) continue
+    closest = gap === best ? null : entry
+    best = gap
+  }
+  if (!closest || best <= TEAM_CREATE_UNANCHORED_SKEW_MS) return closest
+  // Even a successful receipt can arrive after a replacement. Wider skew
+  // needs an independently identified preceding run in the same session.
+  return previous?.confirmed && runs.some(entry =>
+    entry.snapshots.at(-1)!.team.createdAt === previous.startedAt) ? closest : null
 }
 
 function transcriptCreationDistance(
@@ -1015,6 +1070,7 @@ function preferTerminalTaskFrame(
 function reconcileArchivedTasksFromTranscript(
   snapshot: TeamWorkbenchSnapshot,
   messages: SessionMessageEntry[],
+  otherRuns: TeamWorkbenchSnapshot[],
 ): ReconciledArchivedTasks | null {
   const snapshotGeneratedAt = Date.parse(snapshot.generatedAt)
   const snapshotRevision = Number.isSafeInteger(snapshot.taskListRevision) &&
@@ -1027,19 +1083,19 @@ function reconcileArchivedTasksFromTranscript(
   const results = resultRecordsByToolUseId(messages)
   const ordered = orderedSessionMessages(messages)
   const creations = transcriptTeamCreations(ordered, results)
-  const creation = creations
-    .filter(candidate => candidate.teamName === snapshot.team.name)
-    .map(candidate => ({
-      candidate,
-      distance: transcriptCreationDistance(candidate, teamCreatedAt),
-    }))
-    .filter(candidate => candidate.distance <= TEAM_CREATE_TRANSCRIPT_CLOCK_SKEW_MS)
-    .sort((left, right) => (
-      left.distance - right.distance ||
-      Math.abs(left.candidate.startedAt - teamCreatedAt) -
-        Math.abs(right.candidate.startedAt - teamCreatedAt)
-    ))[0]?.candidate
+  const creation = creations.findLast(candidate =>
+    candidate.teamName === snapshot.team.name && candidate.startedAt <= teamCreatedAt)
   if (!creation) return null
+  const next = nextSameNameCreationAt(creations, creation)
+  const distance = transcriptCreationDistance(creation, teamCreatedAt)
+  if (next === creation.startedAt || distance > TEAM_CREATE_TRANSCRIPT_CLOCK_SKEW_MS) return null
+  for (const other of otherRuns) {
+    const at = other.team.createdAt
+    if (at < creation.startedAt || at >= next) continue
+    // Older migrations also saved the call itself beside its disk archive.
+    if (at === creation.startedAt && distance === 0 && other.version.startsWith('transcript:')) continue
+    if (transcriptCreationDistance(creation, at) <= distance) return null
+  }
 
   const endPosition = transcriptTeamLifecycleEnd(creation, ordered, results, creations)
   const tasks = new Map(snapshot.tasks.map(task => [task.id, cloneTask(task)]))
@@ -1069,6 +1125,10 @@ function reconcileArchivedTasksFromTranscript(
       if (!toolUseId || !name) continue
       const result = results.get(toolUseId)
       if (!result || !successfulToolResult(result)) continue
+      if (name === 'TeamDelete') {
+        const deletedTeam = stringValue(result.value.team_name) ?? stringValue(input.team_name)
+        if (deletedTeam && deletedTeam !== snapshot.team.name) continue
+      }
       const startedAt = Date.parse(message.timestamp)
       const completedAt = result.timestamp ? Date.parse(result.timestamp) : Number.NaN
       const causalMarker = name === 'TaskList' || name === 'TeamDelete'
@@ -1493,6 +1553,27 @@ function sameTranscriptFileSnapshot(
     left.ctimeMs === right.ctimeMs
 }
 
+export function projectTeamMemberState(
+  entry: Record<string, unknown>,
+  reviewed: boolean,
+): Pick<TeamMember, 'status' | 'activity' | 'lastError' | 'autoRetry'> {
+  const hold = reviewed ? entry.hold : undefined
+  if (hold === 'completed') return { status: 'completed', activity: 'exited' }
+  if (hold === 'resuming') return { status: 'running', activity: 'restarting' }
+  const failure = readMemberFailure(entry)
+  const stopped = entry.terminated === true || hold === 'paused' || hold === 'start_failed'
+  const failed = hold === 'start_failed' || (failure.lastError && !failure.autoRetry)
+  return {
+    ...failure,
+    status: failed ? 'failed' : stopped || hold === 'unknown' || entry.isActive === false ? 'idle' : 'running',
+    ...(stopped ? { activity: 'stopped' }
+      : hold === 'unknown' ? { activity: 'unknown' }
+      : entry.restarting === true ? { activity: 'restarting' }
+      : typeof entry.isActive === 'boolean' ? { activity: entry.isActive ? 'active' : 'idle' }
+      : {}),
+  }
+}
+
 /** Raw config.json structure written by CLI */
 type TeamFileRaw = {
   reviewRequired?: boolean
@@ -1723,7 +1804,7 @@ export class TeamService {
       try {
         const config = await this.loadTeamConfig(entry.name)
         // Include inbox-discovered members in the count
-        const inboxNames = await this.discoverInboxMembers(entry.name)
+        const inboxNames = config.reviewRequired ? [] : await this.discoverInboxMembers(entry.name)
         const configNames = new Set(config.members.map((m) => m.name))
         const extraCount = inboxNames.filter((n) => !configNames.has(n)).length
         const summary = this.toSummary(config)
@@ -1749,7 +1830,7 @@ export class TeamService {
       : new Map<string, number>()
 
     const members: TeamMember[] = config.members.map((m) => {
-      const failure = readMemberFailure(m as unknown as Record<string, unknown>)
+      const state = projectTeamMemberState(m, config.reviewRequired === true)
       return {
         agentId: m.agentId,
         name: m.name,
@@ -1760,13 +1841,8 @@ export class TeamService {
         ...(m.effortLevel !== undefined ? { effortLevel: m.effortLevel } : {}),
         color: m.color,
         backendType: m.backendType,
-        status: failure.lastError && !failure.autoRetry ? 'failed' : this.deriveStatus(m.isActive),
-        activity: m.terminated === true
-          ? 'stopped'
-          : m.restarting === true
-            ? 'restarting'
-            : this.deriveActivity(m.isActive, lastWrites.get(m.name), now),
-        ...failure,
+        ...state,
+        activity: state.activity ?? this.deriveActivity(m.isActive, lastWrites.get(m.name), now),
         joinedAt: m.joinedAt,
         cwd: m.cwd,
         sessionId: m.sessionId,
@@ -1774,7 +1850,7 @@ export class TeamService {
     })
 
     // Discover members from inboxes/ that aren't in config.json (race condition fix)
-    const inboxNames = await this.discoverInboxMembers(name)
+    const inboxNames = config.reviewRequired ? [] : await this.discoverInboxMembers(name)
     const configNames = new Set(config.members.map((m) => m.name))
 
     for (const inboxName of inboxNames) {
@@ -1839,10 +1915,16 @@ export class TeamService {
       if (options.incarnationId && options.incarnationId !== swarm.snapshot.team.incarnationId) {
         throw ApiError.notFound('Native Swarm generation changed')
       }
+      if (options.memberSessionId) throw ApiError.notFound('Native Swarm member execution not found')
       const file = await swarm.transcript(agentId)
       if (!file) return { messages: [], taskAnchors: [], taskNotifications: [], ownerAgentIds: [], signature: 'missing', cursor: '', afterOrdinal: -1 }
       return this.readPagedTranscript(file, options, { native: true })
     }
+    // The caller can narrow the roster lookup, never supply a file locator.
+    const matchesMember = (member: Pick<TeamMember, 'agentId' | 'name' | 'sessionId'>) =>
+      options.memberSessionId
+        ? member.agentId === agentId && member.sessionId === options.memberSessionId
+        : member.agentId === agentId || member.name === agentId
     let config: TeamFileRaw | null = null
     let configError: unknown
     let memberName: string | null = null
@@ -1855,13 +1937,16 @@ export class TeamService {
       config = await this.loadTeamConfig(teamName)
       const configIncarnationId = teamIncarnationId(config)
       if ((options.incarnationId && options.incarnationId !== configIncarnationId) ||
-          (leadSessionId && config.leadSessionId && leadSessionId !== config.leadSessionId)) {
+          (options.memberSessionId && config.name !== teamName) ||
+          (leadSessionId && (config.leadSessionId || options.memberSessionId) && leadSessionId !== config.leadSessionId)) {
         throw ApiError.notFound(
           `Team incarnation not found: ${options.incarnationId}`,
         )
       }
-      memberName = await this.resolveMemberName(config, teamName, agentId)
-      const configMember = config.members.find((candidate) => candidate.agentId === agentId || candidate.name === agentId)
+      const configMember = config.members.find(matchesMember)
+      memberName = options.memberSessionId
+        ? configMember?.name ?? null
+        : await this.resolveMemberName(config, teamName, agentId)
       memberSessionId = configMember?.sessionId
       leadSessionId = config.leadSessionId ?? leadSessionId
       transcriptStartedAt = config.createdAt
@@ -1883,10 +1968,10 @@ export class TeamService {
       const archivedMember = archivedEntry?.snapshots
         .slice()
         .reverse()
+        .filter(({ team }) => !options.memberSessionId ||
+          (team.name === teamName && team.leadSessionId === leadSessionId))
         .flatMap(snapshot => snapshot.team.members)
-        .find((candidate) => (
-          candidate.agentId === agentId || candidate.name === agentId
-        ))
+        .find(matchesMember)
       memberName = archivedMember?.name ?? null
       memberSessionId = archivedMember?.sessionId
       leadSessionId = archivedSnapshot?.team.leadSessionId ?? leadSessionId
@@ -1946,6 +2031,7 @@ export class TeamService {
         transcriptStartedAt,
         transcriptEndedAt,
         config?.reviewRequired ? teamName : undefined,
+        options.memberSessionId,
       )
       if (subagentPaths.length === 1) {
         transcriptPath = subagentPaths[0] ?? null
@@ -1961,6 +2047,11 @@ export class TeamService {
           options,
         )
       }
+    }
+
+    // Name-only discovery may include other executions of this same member.
+    if (!transcriptPath && options.memberSessionId) {
+      throw ApiError.notFound('Team member execution transcript unavailable')
     }
 
     // Out-of-process teammates own root session JSONL files rather than lead
@@ -2185,6 +2276,43 @@ export class TeamService {
 
     let archive = await this.readArchiveDocument(sessionId)
     let archived = this.archiveEntryForLookup(archive, lookup)
+    // A late or missing deletion can leave an old archive spanning a second
+    // run. Only a time-targeted lookup needs to check for a newer creation.
+    const at = lookup.at
+    const verifyTime = archived && !lookup.incarnationId && at !== undefined && !archived.snapshots.at(-1)?.native &&
+      (!liveIncarnations.has(archived.incarnationId) || at - this.archiveEntryCreatedAt(archived) <= TEAM_CREATE_TRANSCRIPT_CLOCK_SKEW_MS)
+    if (!archived || verifyTime) {
+      let messages: SessionMessageEntry[]
+      try {
+        messages = await this.readTeamHistory(sessionId)
+      } catch (error) {
+        if (archived || (error instanceof ApiError && error.code === 'TEAM_HISTORY_INCOMPLETE')) throw error
+        return null
+      }
+      const creations = transcriptTeamCreations(orderedSessionMessages(messages), resultRecordsByToolUseId(messages), true)
+      const target = !lookup.incarnationId && at !== undefined
+        ? creations.findLast(creation => (creation.startedAt === at || (creation.confirmed && creation.startedAt < at)) &&
+          (!lookup.teamName || creation.teamName === lookup.teamName))
+        : undefined
+      if (target && (at === target.startedAt || !archived || target.startedAt > this.archiveEntryCreatedAt(archived))) {
+        const match = archiveForCreation(archive?.teams ?? [], creations, target)
+        if (match === null) return null
+        if (match) {
+          // A member lookup stays in its original half-open activity interval.
+          if (at === target.startedAt) archived = match
+          else if (!archived) return null
+        } else if (archived && target.startedAt > this.archiveEntryCreatedAt(archived)) {
+          const missing = projectTeamWorkbenchesFromTranscript(sessionId, messages).filter(snapshot =>
+            snapshot.team.name === target.teamName && snapshot.team.createdAt === target.startedAt)
+          if (missing.length !== 1) return null
+          return this.migrateWorkbenches(sessionId, lookup, missing, creations)
+        }
+      }
+      if (!archived) {
+        const projected = projectTeamWorkbenchesFromTranscript(sessionId, messages)
+        return this.migrateWorkbenches(sessionId, lookup, projected, creations)
+      }
+    }
     const archivedLatest = archived?.snapshots.at(-1)
     let shouldRefreshArchive = Boolean(
       archivedLatest?.deletedAt && !archivedLatest.native && !archivedLatest.terminalTaskFrameId,
@@ -2213,7 +2341,7 @@ export class TeamService {
         archived.incarnationId,
       )
       archive = await this.readArchiveDocument(sessionId)
-      archived = this.archiveEntryForLookup(archive, lookup)
+      archived = this.archiveEntryForLookup(archive, { incarnationId: archived.incarnationId })
     }
     if (archived) {
       const latest = archived.snapshots.at(-1)!
@@ -2230,18 +2358,19 @@ export class TeamService {
       }
     }
 
-    let messages: SessionMessageEntry[]
-    try {
-      messages = await this.readTeamHistory(sessionId)
-    } catch (error) {
-      if (error instanceof ApiError && error.code === 'TEAM_HISTORY_INCOMPLETE') throw error
-      return null
-    }
-    const projected = projectTeamWorkbenchesFromTranscript(sessionId, messages)
+    return null
+  }
+
+  private async migrateWorkbenches(
+    sessionId: string,
+    lookup: TeamWorkbenchSessionLookup,
+    projected: TeamWorkbenchSnapshot[],
+    creations: TranscriptTeamCreation[],
+  ): Promise<TeamWorkbenchSessionTimeline | null> {
     for (const snapshot of projected) {
-      await this.archiveWorkbenchSnapshot(snapshot)
+      await this.archiveWorkbenchSnapshot(snapshot, { migration: creations })
     }
-    archive = await this.readArchiveDocument(sessionId)
+    const archive = await this.readArchiveDocument(sessionId)
     const migrated = this.archiveEntryForLookup(archive, lookup)
     if (!migrated) return null
     return {
@@ -2253,7 +2382,10 @@ export class TeamService {
     }
   }
 
-  async archiveWorkbenchSnapshot(snapshot: TeamWorkbenchSnapshot, options: { liveRead?: boolean } = {}): Promise<void> {
+  async archiveWorkbenchSnapshot(
+    snapshot: TeamWorkbenchSnapshot,
+    options: { liveRead?: boolean; migration?: TranscriptTeamCreation[] } = {},
+  ): Promise<void> {
     const normalizedSnapshot: TeamWorkbenchSnapshot = {
       ...snapshot,
       team: {
@@ -2275,6 +2407,14 @@ export class TeamService {
       const teams = [...current.teams]
       const index = teams.findIndex((entry) => entry.incarnationId === incarnationId)
       const existing = index >= 0 ? teams[index] : undefined
+      // Recheck ownership under the lock in case a watcher saved the disk
+      // run while history was loading. Migration only fills actual gaps.
+      if (options.migration) {
+        if (existing) return
+        const { name, createdAt } = snapshot.team
+        const creation = options.migration.find(item => item.teamName === name && item.startedAt === createdAt)
+        if (creation?.confirmed && archiveForCreation(teams, options.migration, creation) !== undefined) return
+      }
       const snapshotWithRoster = carryForwardArchivedMembers(
         normalizedSnapshot,
         existing?.snapshots.at(-1),
@@ -2362,12 +2502,14 @@ export class TeamService {
       const entry = this.archiveEntryForTeam(current, teamName, incarnationId)
       const latest = entry?.snapshots.at(-1)
       if (!current || !entry || !latest) return
-      const base = latest.deletedAt
-        ? [...entry.snapshots].reverse().find(snapshot => !snapshot.deletedAt)
-        : latest
-      if (!base) return
+      // A large tombstone can evict the last live frame. It still carries
+      // the run identity and locked revision for a late terminal result.
+      const base = entry.snapshots.findLast(snapshot => !snapshot.deletedAt) ?? latest
+      const otherRuns = current.teams
+        .filter(candidate => candidate !== entry && candidate.teamName === teamName)
+        .map(candidate => candidate.snapshots.at(-1)!)
       const transcriptReconciled = messages
-        ? reconcileArchivedTasksFromTranscript(base, messages)
+        ? reconcileArchivedTasksFromTranscript(base, messages, otherRuns)
         : null
       const reconciled = preferTerminalTaskFrame(
         transcriptReconciled,
@@ -2402,7 +2544,7 @@ export class TeamService {
         const teams = [...current.teams]
         teams[index] = {
           ...entry,
-          snapshots: [...entry.snapshots.slice(0, -1), enriched],
+          snapshots: boundedSnapshots([...entry.snapshots.slice(0, -1), enriched]),
         }
         await this.writeArchiveDocument(filePath, { ...current, teams })
         return
@@ -2852,7 +2994,7 @@ export class TeamService {
 
   private toSummary(config: TeamFileRaw): TeamSummary {
     const activeMemberCount = config.members.filter(
-      (m) => m.isActive === undefined || m.isActive === true,
+      member => projectTeamMemberState(member, config.reviewRequired === true).status === 'running',
     ).length
 
     return {
@@ -2863,14 +3005,6 @@ export class TeamService {
       memberCount: config.members.length,
       activeMemberCount,
     }
-  }
-
-  private deriveStatus(
-    isActive: boolean | undefined,
-  ): 'running' | 'completed' | 'idle' | 'failed' {
-    if (isActive === false) return 'idle'
-    // isActive === undefined || isActive === true
-    return 'running'
   }
 
   /**
@@ -2904,7 +3038,7 @@ export class TeamService {
     }
 
     const parsedName = agentId.includes('@') ? agentId.split('@')[0]! : agentId
-    const inboxNames = await this.discoverInboxMembers(teamName)
+    const inboxNames = config.reviewRequired ? [] : await this.discoverInboxMembers(teamName)
     if (inboxNames.includes(parsedName)) {
       return parsedName
     }
@@ -3033,6 +3167,7 @@ export class TeamService {
     startedAt?: number,
     endedAt?: number,
     requiredTeam?: string,
+    memberSessionId?: string,
   ): Promise<string[]> {
     const projectsDir = this.getProjectsDir()
 
@@ -3067,6 +3202,7 @@ export class TeamService {
 
       for (const file of files) {
         if (!file.endsWith('.jsonl')) continue
+        if (memberSessionId && physicalAgentIdFromTranscriptPath(file) !== memberSessionId) continue
 
         const filePath = path.join(subagentsDir, file)
 

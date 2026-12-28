@@ -73,6 +73,35 @@ describe('SearchField', () => {
     expect(onNavigate).toHaveBeenCalledWith('up')
   })
 
+  it('leaves navigation and confirmation to the IME until composition ends', () => {
+    const onNavigate = vi.fn()
+    const onKeyDown = vi.fn()
+    const onEscape = vi.fn()
+    const onCompositionEnd = vi.fn()
+    render(
+      <div onKeyDown={event => { if (event.key === 'Escape') onEscape() }}>
+        <SearchField label="Search" clearLabel="Clear" value="" onChange={() => {}}
+          onNavigate={onNavigate} onKeyDown={onKeyDown} onCompositionEnd={onCompositionEnd} />
+      </div>,
+    )
+    const field = screen.getByRole('searchbox')
+    expect(fireEvent.keyDown(field, { key: 'ArrowUp', isComposing: true })).toBe(true)
+    expect(fireEvent.keyDown(field, { key: 'Enter', keyCode: 229 })).toBe(true)
+    fireEvent.compositionStart(field)
+    for (const key of ['ArrowDown', 'Enter', 'Escape']) expect(fireEvent.keyDown(field, { key })).toBe(true)
+    expect(onNavigate).not.toHaveBeenCalled()
+    expect(onEscape).not.toHaveBeenCalled()
+    expect(onKeyDown).not.toHaveBeenCalled()
+    fireEvent.compositionEnd(field)
+    expect(onCompositionEnd).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(field, { key: 'ArrowDown' })
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith('down')
+    fireEvent.compositionStart(field)
+    fireEvent.blur(field)
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(onKeyDown).toHaveBeenCalledTimes(2)
+  })
+
   it('still forwards other keys to onKeyDown', () => {
     const onKeyDown = vi.fn()
     render(<SearchField label="Search" clearLabel="Clear search" value="" onChange={() => {}} onKeyDown={onKeyDown} />)

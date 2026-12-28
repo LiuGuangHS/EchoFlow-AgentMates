@@ -25,6 +25,7 @@ import {
   Spinner,
   useColors,
 } from '../kit'
+import { type } from '../palette'
 import { Text } from '../Text'
 import { Message } from '../Message'
 import { ToolImageLoaderContext } from '../chat/toolImageContext'
@@ -63,7 +64,7 @@ export function TaskPrompt({ text }: { text: string }) {
   const long = text.length > 220 || text.split('\n').length > 6
   return (
     <View style={{ maxWidth: '88%', backgroundColor: colors.bubble, borderRadius: 18, paddingHorizontal: 14, paddingVertical: 10, gap: 6 }}>
-      <Text numberOfLines={open || !long ? undefined : 6} style={{ fontSize: 15, lineHeight: 22, color: colors.ink }}>
+      <Text numberOfLines={open || !long ? undefined : 6} style={{ ...type.callout, color: colors.ink }}>
         {text}
       </Text>
       {long ? (
@@ -141,7 +142,7 @@ export function SubagentRun({
   const resource = useFocusedResource<Loaded>(
     useCallback(
       async (signal: AbortSignal) => {
-        if (!client) throw new Error('正在连接电脑')
+        if (!client) throw new Error('正在连接设备')
         const source = { client, sessionId, toolUseId, taskId, agentId }
         if (agentId) return { ...source, output: await loadWorkflowAgent(client, sessionId, agentId, signal) }
         if (!toolUseId) throw new Error('子 Agent 标识无效')
@@ -157,7 +158,7 @@ export function SubagentRun({
       },
       [client, sessionId, taskId, toolUseId, agentId]
     ),
-    running ? REFRESH_MS : 0
+    client && running ? REFRESH_MS : 0
   )
   const result = resource.value?.client === client && resource.value.sessionId === sessionId &&
     resource.value.taskId === taskId && resource.value.toolUseId === toolUseId &&
@@ -179,9 +180,13 @@ export function SubagentRun({
   }
   const canStop = client?.host.id === hostId && !resource.error && !agentId && task?.status === 'running' && !task.stopping &&
     task.toolUseId === toolUseId && (!taskId || task.taskId === taskId)
-  const attempt = useMemo(() => canStop && task?.taskId ? { id: task.taskId } : null,
-    [canStop, task])
+  // 轮询每次都会返回新对象，只有同一连接、会话和同一次执行才沿用确认。
+  const stopId = canStop ? task.taskId : undefined
+  const startedAt = task?.startedAt
+  const attempt = useMemo(() => client && stopId ? { client, sessionId, toolUseId, id: stopId, startedAt } : null,
+    [client, sessionId, toolUseId, stopId, startedAt])
   const [confirm, setConfirm] = useState<{ attempt: NonNullable<typeof attempt>; send: ReturnType<typeof captureSessionSender> } | null>(null)
+  const activeConfirm = useRef<typeof confirm>(null)
   const [stopping, setStopping] = useState(false)
   const [stopError, setStopError] = useState('')
   const stopTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -193,24 +198,38 @@ export function SubagentRun({
     setStopError('')
     return () => {
       active.current = null
-      if (stopTimer.current) clearTimeout(stopTimer.current)
+      activeConfirm.current = null
+      if (stopTimer.current !== null) clearTimeout(stopTimer.current)
       stopTimer.current = null
     }
-  }, [attempt, setConfirm, setStopping, setStopError]))
-  const stop = () => {
-    if (!attempt || confirm?.attempt !== attempt || active.current !== attempt || stopTimer.current) return
+  }, [attempt]))
+  const ask = () => {
+    if (!attempt || active.current !== attempt || activeConfirm.current || stopTimer.current !== null) return
+    const next = { attempt, send: captureSessionSender(attempt.client, attempt.sessionId) }
+    activeConfirm.current = next
+    setConfirm(next)
+  }
+  const closeConfirm = () => {
+    if (!confirm || activeConfirm.current !== confirm) return
+    activeConfirm.current = null
     setConfirm(null)
+  }
+  const stop = () => {
+    if (!attempt || active.current !== attempt || confirm?.attempt !== attempt || activeConfirm.current !== confirm) return
+    closeConfirm()
     if (!confirm.send({ type: 'stop_background_task', taskId: attempt.id })) {
       setStopError('连接已断开，请回到会话重新连接后再停止。')
       return
     }
     setStopError('')
     setStopping(true)
-    stopTimer.current = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (stopTimer.current !== timer) return
       stopTimer.current = null
       setStopping(false)
-      setStopError('电脑没有回应停止请求，稍后刷新看看状态。')
+      setStopError('停止请求尚未收到回应，请稍后刷新查看状态。')
     }, STOP_TIMEOUT_MS)
+    stopTimer.current = timer
     void resource.refresh()
   }
   const stoppingNow = (stopping || !!task?.stopping) && live
@@ -235,19 +254,19 @@ export function SubagentRun({
         subtitle={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
             {live ? <Spinner size={11} thickness={2.6} /> : null}
-            <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '500', color: statusColor }}>{status}</Text>
-            <Text style={{ fontSize: 12, lineHeight: 16, color: colors.ink3 }}>· 子 Agent</Text>
-            {time ? <Mono style={{ fontSize: 12, lineHeight: 16, color: colors.ink3 }}>{`· ${time}`}</Mono> : null}
+            <Text style={{ ...type.caption, fontWeight: '500', color: statusColor }}>{status}</Text>
+            <Text style={{ ...type.caption, color: colors.ink3 }}>· 子 Agent</Text>
+            {time ? <Mono style={{ ...type.caption, color: colors.ink3 }}>{`· ${time}`}</Mono> : null}
           </View>
         }
         right={
-          attempt && client ? (
+          attempt ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`停止 ${header.title}`}
               accessibilityState={{ disabled: stoppingNow, busy: stoppingNow }}
               disabled={stoppingNow}
-              onPress={() => setConfirm({ attempt, send: captureSessionSender(client.host, sessionId) })}
+              onPress={ask}
               style={({ pressed }) => ({ height: 44, justifyContent: 'center', opacity: stoppingNow ? 0.5 : pressed ? 0.6 : 1 })}
             >
               <View
@@ -294,7 +313,7 @@ export function SubagentRun({
           }
           ListFooterComponent={
             <View style={{ gap: 8 }}>
-              {view.truncated ? <Footnote>记录较长，这里显示电脑返回的最近一段。</Footnote> : null}
+              {view.truncated ? <Footnote>记录较长，这里只显示最近一段。</Footnote> : null}
               {live && view.current ? <StatusCaption step={view.current} /> : null}
             </View>
           }
@@ -335,7 +354,7 @@ export function SubagentRun({
         confirmTitle="确认停止"
         destructive
         onConfirm={stop}
-        onClose={() => setConfirm(null)}
+        onClose={closeConfirm}
       />
     </ScreenView>
     </ToolImageLoaderContext.Provider>

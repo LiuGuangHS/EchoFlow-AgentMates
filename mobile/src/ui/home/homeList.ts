@@ -72,6 +72,8 @@ export function recentRows(rows: readonly DashboardRow[], limit = recentLimit) {
 /* ───────────── 项目分组 ───────────── */
 
 export type ProjectGroup = Project & {
+  /** 文件 API 使用项目最近一次会话的工作目录。 */
+  sessionId: string
   /** 项目下要列出的会话：已经在「最近」里出现的不再重复。 */
   rows: DashboardRow[]
   /** 下面有会话可以展开；会话全都在「最近」里的项目没有，不能点开一个空列表。 */
@@ -92,15 +94,16 @@ export type ProjectGroup = Project & {
 export function projectGroups(
   rows: readonly DashboardRow[],
   overrides: Readonly<Record<string, boolean>> = {},
-  exclude: ReadonlySet<DashboardRow> = new Set()
+  exclude: ReadonlySet<DashboardRow> = new Set(),
+  phoneProject?: string
 ): ProjectGroup[] {
   const groups = new Map<string, ProjectGroup>()
   for (const row of rows) {
-    const project = projectOf(row.session)
+    const project = projectOf(row.session, phoneProject)
     if (!project) continue
     let group = groups.get(project.key)
     if (!group) {
-      group = { ...project, rows: [], expandable: false, total: 0, waiting: 0, running: 0, expanded: false }
+      group = { ...project, sessionId: row.session.id, rows: [], expandable: false, total: 0, waiting: 0, running: 0, expanded: false }
       groups.set(project.key, group)
     }
     group.total++
@@ -147,9 +150,10 @@ export type LineTone = 'attn' | 'err' | 'ink3'
 /** 「最近」行的副行：项目名 · 状态 / 当前一步。运行中只写当前一步（等宽），没有就退回项目名。 */
 export function recentLine(
   row: DashboardRow,
-  now: number
+  now: number,
+  phoneProject?: string
 ): { text: string; tone: LineTone; mono: boolean } {
-  const project = projectOf(row.session)?.name
+  const project = projectOf(row.session, phoneProject)?.name
   const state = rowState(row)
   switch (state) {
     case 'waiting':

@@ -46,7 +46,11 @@ The working directory is the starting location, not a file-access sandbox. An is
 
 ## Read execution results
 
-**Logs** on the task page shows running, completed, failed, or timed-out runs and their duration. Read the output summary, or choose **View full conversation** when a session is linked. **Run now** executes immediately and can perform the same real actions as a scheduled trigger.
+**Logs** on the task page shows running, completed, failed, or timed-out runs and their duration. Read the output summary, or choose **View full conversation** when a session is linked.
+
+**Run now** requests one run and can perform the same real actions as a scheduled trigger. If the target chat is busy or the task is already running, wait for it to finish before trying again. If disconnected, check the logs first to avoid starting another run. Acceptance does not mean completion.
+
+If another window changes the task while you are confirming an action, check the current status and reopen the menu to confirm. If the session is busy or the task is already running, wait for the current run to finish before choosing **Run now** again.
 
 You can also ask in chat:
 

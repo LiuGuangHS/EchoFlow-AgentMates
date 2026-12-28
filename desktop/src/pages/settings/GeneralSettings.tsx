@@ -31,7 +31,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
 import { PermissionModeSelector } from '../../components/controls/PermissionModeSelector'
 import { ReasoningEffortPopover } from '../../components/controls/ReasoningEffortPopover'
-import { isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../../types/settings'
+import { isAutoCompactPercent, isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../../types/settings'
 import { useTheme } from '@/features/theme/useTheme'
 import { WorkbenchSettings } from './WorkbenchSettings'
 import { ThemeSettings } from './ThemeSettings'
@@ -43,7 +43,7 @@ import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
-import { isValidHttpProxyUrl, WEB_SEARCH_MODE_VALUES, WEB_SEARCH_MODE_LABEL_KEYS } from '../settings/shared'
+import { isValidHttpProxyUrl, webSearchModeItems } from '../settings/shared'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS } from '../../../../src/shared/autoQuestionSettings'
@@ -99,6 +99,10 @@ export function GeneralSettings() {
     setNextPromptSuggestionsEnabled,
     agentTeamsEnabled,
     setAgentTeamsEnabled,
+    autoCompactPercent,
+    setAutoCompactPercent,
+    outputLimitRetry,
+    setOutputLimitRetry,
     maxConcurrentSubagents,
     setMaxConcurrentSubagents,
     permissionMode,
@@ -159,6 +163,11 @@ export function GeneralSettings() {
   const [autoDreamActionRunning, setAutoDreamActionRunning] = useState(false)
   const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
+  const [compactDraft, setCompactDraft] = useState<string | null>(null)
+  const [pendingOutputRetry, setPendingOutputRetry] = useState<typeof outputLimitRetry | null>(null)
+  const [outputRetryFailed, setOutputRetryFailed] = useState(false)
+  const [compactSaving, setCompactSaving] = useState(false)
+  const [compactError, setCompactError] = useState<'Invalid' | 'SaveFailed' | null>(null)
   const [subagentLimitInput, setSubagentLimitInput] = useState(String(maxConcurrentSubagents ?? ''))
   const [subagentLimitSaving, setSubagentLimitSaving] = useState(false)
   const [subagentLimitError, setSubagentLimitError] = useState<string | null>(null)
@@ -177,11 +186,9 @@ export function GeneralSettings() {
    */
   const [retentionPendingDays, setRetentionPendingDays] = useState<number | null>(null)
   const [isUiZoomDragging, setIsUiZoomDragging] = useState(false)
-  const [effortOpen, setEffortOpen] = useState(false)
   const isUiZoomDraggingRef = useRef(false)
   /** Guards against a slow dry-run response overwriting a newer one. */
   const retentionPreviewRequestId = useRef(0)
-  const effortButtonRef = useRef<HTMLButtonElement>(null)
   const addToast = useUIStore((s) => s.addToast)
   const openTargets = useOpenTargetStore((s) => s.targets)
   const ensureOpenTargets = useOpenTargetStore((s) => s.ensureTargets)
@@ -231,6 +238,39 @@ export function GeneralSettings() {
   useEffect(() => {
     setSubagentLimitInput(String(maxConcurrentSubagents ?? ''))
   }, [maxConcurrentSubagents])
+
+  async function saveOutputRetry(value: typeof outputLimitRetry) {
+    if (pendingOutputRetry !== null) return
+    setPendingOutputRetry(value)
+    setOutputRetryFailed(false)
+    try {
+      await setOutputLimitRetry(value)
+    } catch {
+      setOutputRetryFailed(true)
+    } finally {
+      setPendingOutputRetry(null)
+    }
+  }
+
+  async function saveCompactPercent() {
+    if (compactDraft === null) return
+    const input = compactDraft.trim()
+    const value = input === '' ? null : Number(input)
+    if (!/^\d*$/.test(input) || !isAutoCompactPercent(value)) {
+      setCompactError('Invalid')
+      return
+    }
+    setCompactSaving(true)
+    try {
+      await setAutoCompactPercent(value)
+      setCompactDraft(null)
+      setCompactError(null)
+    } catch {
+      setCompactError('SaveFailed')
+    } finally {
+      setCompactSaving(false)
+    }
+  }
 
   async function handleSubagentLimitSave() {
     const input = subagentLimitInput.trim()
@@ -337,11 +377,6 @@ export function GeneralSettings() {
   // shown while following the system stay consistent with the flat picker.
   const LIGHT_THEMES = THEMES.filter(({ value }) => isLightThemeMode(value))
   const DARK_THEMES = THEMES.filter(({ value }) => isDarkThemeMode(value))
-
-  const WEB_SEARCH_MODES: Array<{ value: WebSearchMode; label: string }> = WEB_SEARCH_MODE_VALUES.map((value) => ({
-    value,
-    label: t(WEB_SEARCH_MODE_LABEL_KEYS[value]),
-  }))
 
   const NETWORK_PROXY_MODES: Array<{ value: NetworkProxyMode; label: string; description: string }> = [
     {
@@ -801,7 +836,6 @@ export function GeneralSettings() {
 
   const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === networkDraft.proxy.mode)
   const selectedSendBehavior = CHAT_SEND_BEHAVIORS.find((option) => option.value === chatSendBehavior)
-  const fieldInvalidClass = 'aria-[invalid=true]:border-[var(--color-error)]'
 
   return (
     <div className="w-full min-w-0">
@@ -962,34 +996,27 @@ export function GeneralSettings() {
               ? t('settings.general.effortModelHint', { model: currentModel.name || currentModel.id })
               : t('settings.general.effortNoModelHint')}
           >
-            <Button
-              ref={effortButtonRef}
-              variant="secondary"
-              size="base"
-              disabled={!selectedEffort}
-              aria-label={selectedEffort
-                ? t('settings.general.effortSelectLabel', { level: effortLabels[selectedEffort] })
-                : t('settings.general.effortUnavailable')}
-              aria-expanded={selectedEffort ? effortOpen : undefined}
-              onClick={() => setEffortOpen((open) => !open)}
-              icon={<Brain size={14} strokeWidth={1.75} aria-hidden="true" />}
-              iconPosition="start"
+            <ReasoningEffortPopover
+              options={effortOptions}
+              value={selectedEffort ?? null}
+              labels={effortLabels}
+              ariaLabel={t('settings.general.effortDefaultLabel')}
+              onChange={(level) => void setEffort(level)}
             >
-              {selectedEffort ? effortLabels[selectedEffort] : t('settings.general.effortUnavailable')}
-              <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
-            </Button>
-            {selectedEffort && (
-              <ReasoningEffortPopover
-                open={effortOpen}
-                anchorRef={effortButtonRef}
-                options={effortOptions}
-                value={selectedEffort}
-                labels={effortLabels}
-                ariaLabel={t('settings.general.effortDefaultLabel')}
-                onChange={(level) => void setEffort(level)}
-                onClose={() => setEffortOpen(false)}
-              />
-            )}
+              <Button
+                variant="secondary"
+                size="base"
+                disabled={!selectedEffort}
+                aria-label={selectedEffort
+                  ? t('settings.general.effortSelectLabel', { level: effortLabels[selectedEffort] })
+                  : t('settings.general.effortUnavailable')}
+                icon={<Brain size={14} strokeWidth={1.75} aria-hidden="true" />}
+                iconPosition="start"
+              >
+                {selectedEffort ? effortLabels[selectedEffort] : t('settings.general.effortUnavailable')}
+                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
+              </Button>
+            </ReasoningEffortPopover>
           </SettingsRow>
           <SettingsSwitchRow
             title={t('settings.general.thinkingEnabled')}
@@ -998,6 +1025,55 @@ export function GeneralSettings() {
             checked={thinkingEnabled}
             onChange={(enabled) => void setThinkingEnabled(enabled)}
           />
+          <SettingsRow
+            title={t('settings.general.autoCompactPercentTitle')}
+            description={t('settings.general.autoCompactPercentDescription')}
+            data-testid="auto-compact-percent"
+          >
+            <Input
+              type="text"
+              inputMode="numeric"
+              size="md"
+              containerClassName="w-[120px]"
+              aria-label={t('settings.general.autoCompactPercentTitle')}
+              placeholder={t('settings.general.autoCompactPercentDefault')}
+              value={compactDraft ?? String(autoCompactPercent ?? '')}
+              disabled={compactSaving}
+              error={compactError ? t(`settings.general.autoCompactPercent${compactError}`) : undefined}
+              onChange={(event) => {
+                setCompactDraft(event.target.value)
+                setCompactError(null)
+              }}
+            />
+            <Button
+              variant="secondary"
+              size="base"
+              disabled={compactSaving || compactDraft === null}
+              onClick={() => void saveCompactPercent()}
+            >
+              {t('common.save')}
+            </Button>
+          </SettingsRow>
+          <SettingsRow
+            title={t('settings.general.outputLimitRetryTitle')}
+            description={t('settings.general.outputLimitRetryDescription')}
+          >
+            <SelectField<typeof outputLimitRetry>
+              labelHidden
+              label={t('settings.general.outputLimitRetryTitle')}
+              value={pendingOutputRetry ?? outputLimitRetry}
+              options={[
+                { value: 'auto', label: t('settings.general.outputLimitRetryAuto') },
+                { value: 'on', label: t('settings.general.outputLimitRetryOn') },
+                { value: 'off', label: t('settings.general.outputLimitRetryOff') },
+              ]}
+              aria-disabled={pendingOutputRetry !== null}
+              aria-busy={pendingOutputRetry !== null}
+              className="aria-disabled:cursor-wait aria-disabled:opacity-60"
+              error={outputRetryFailed ? t('settings.general.outputLimitRetrySaveFailed') : undefined}
+              onChange={value => void saveOutputRetry(value)}
+            />
+          </SettingsRow>
           <SettingsRow
             title={t('settings.general.outputStyleTitle')}
             description={selectedOutputStyleDescription || t('settings.general.outputStyleDescription')}
@@ -1230,19 +1306,17 @@ export function GeneralSettings() {
             <SettingsRow
               title={t('settings.general.networkProxyUrl')}
               htmlFor="network-proxy-url"
-              description={networkProxyError
-                ? <span className="text-[var(--color-error)]">{networkProxyError}</span>
-                : t('settings.general.networkProxyUrlHint')}
             >
               <Input
                 id="network-proxy-url"
                 size="md"
                 containerClassName="w-full sm:w-[260px]"
-                className={`font-mono text-xs ${fieldInvalidClass}`}
+                className="font-mono text-xs"
                 value={networkDraft.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
-                aria-invalid={networkProxyError ? true : undefined}
+                hint={t('settings.general.networkProxyUrlHint')}
+                error={networkProxyError ?? undefined}
                 onChange={(event) => {
                   setNetworkDraft((current) => ({
                     ...current,
@@ -1348,7 +1422,7 @@ export function GeneralSettings() {
               size="sm"
               value={webSearchDraft.mode ?? 'auto'}
               onChange={(mode) => setWebSearchDraft({ ...webSearchDraft, mode })}
-              items={WEB_SEARCH_MODES.map(({ value, label }) => ({ value, label, title: label }))}
+              items={webSearchModeItems(t)}
             />
             <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{t('settings.general.webSearchHint')}</p>
           </SettingsBlock>

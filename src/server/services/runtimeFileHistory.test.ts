@@ -389,6 +389,64 @@ test('pending paths cannot retroactively authorize a replaced symlink or a non-f
   expect(await turn.finish()).toBeUndefined()
 })
 
+test.each(['git', 'plain'])('does not publish a prefix when 501 existing files change in a %s workspace', async kind => {
+  const { root, begin, history } = await workspace()
+  if (kind === 'git') await gitFixture(root)
+  const files = Array.from({ length: 501 }, (_, index) => join(root, 'existing-' + index))
+  await Promise.all(files.map(path => writeFile(path, 'before')))
+  const turn = await begin()
+  await Promise.all(files.map(path => writeFile(path, 'after')))
+  expect(await turn.finish()).toBeUndefined()
+  expect(await readdir(history).catch(() => [])).toEqual([])
+})
+
+test('restoring an initially deleted Git file outside the read limit cannot leave a partial snapshot', async () => {
+  const { root, id, begin } = await workspace()
+  const setTree = await gitFixture(root)
+  const files = Object.fromEntries(Array.from({ length: 501 }, (_, index) => ['tracked-' + index, 'original']))
+  await setTree(files)
+  const turn = await begin()
+  await writeFile(join(root, 'tracked-0'), 'original')
+  await writeFile(join(root, 'tracked-99'), 'original')
+  expect(await pairs(id, await turn.finish())).toEqual({
+    'tracked-0': [null, 'original'],
+    'tracked-99': [null, 'original'],
+  })
+})
+
+test('an explicit edit beyond the initial read limit requires the original file version', async () => {
+  const { root, id, begin } = await workspace()
+  await Promise.all(Array.from({ length: 500 }, (_, index) => writeFile(join(root, 'existing-' + index), 'before')))
+  await mkdir(join(root, 'nested'))
+  const file = join(root, 'nested', 'last')
+  await writeFile(file, 'before')
+  const turn = await begin()
+  await turn.beforeTool({ path: file })
+  await writeFile(file, 'after')
+  expect(await pairs(id, await turn.finish())).toEqual({ 'nested/last': ['before', 'after'] })
+
+  const next = await begin()
+  await writeFile(file, 'intermediate command output')
+  await next.beforeTool({ path: file })
+  await writeFile(file, 'final')
+  expect(await next.finish()).toBeUndefined()
+})
+
+test('an unchanged overflow file does not suppress a smaller turn, but its deletion does', async () => {
+  const { root, id, begin } = await workspace()
+  await gitFixture(root)
+  await Promise.all(Array.from({ length: 500 }, (_, index) => writeFile(join(root, 'existing-' + index), 'before')))
+  const last = join(root, 'z-last')
+  await writeFile(last, 'original')
+  const turn = await begin()
+  await writeFile(join(root, 'existing-0'), 'after')
+  expect(await pairs(id, await turn.finish())).toEqual({ 'existing-0': ['before', 'after'] })
+  const next = await begin()
+  await unlink(last)
+  await writeFile(join(root, 'existing-0'), 'newer')
+  expect(await next.finish()).toBeUndefined()
+})
+
 test('the total byte budget cannot publish a prefix of a change set', async () => {
   const { root, begin, history } = await workspace()
   const turn = await begin()

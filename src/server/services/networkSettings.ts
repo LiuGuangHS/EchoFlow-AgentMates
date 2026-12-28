@@ -144,7 +144,7 @@ export function getManualNetworkProxyUrl(settings: NetworkSettings): string | un
 
 export function getNetworkProxyUrl(
   settings: NetworkSettings,
-  env: NodeJS.ProcessEnv = process.env,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | null {
   if (settings.proxy.mode === 'manual') return getManualNetworkProxyUrl(settings) ?? null
   if (settings.proxy.mode === 'system') {
@@ -181,7 +181,7 @@ export function mergeLoopbackNoProxy(existing: string | undefined): string {
 
 export function buildNetworkEnvironment(
   settings: NetworkSettings,
-  baseEnv: NodeJS.ProcessEnv = process.env,
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {
     API_TIMEOUT_MS: String(settings.aiRequestTimeoutMs),

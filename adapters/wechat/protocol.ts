@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { QrSessions } from '../common/qr-sessions.js'
 import { readResponseBytes, withDeadline } from '../common/transport.js'
 import { LEGACY_IM_OAUTH_SOURCES } from '../../src/shared/brandCompatibility.js'
 
@@ -17,10 +18,10 @@ const API_TIMEOUT_MS = 15_000
 type QrLoginStatus = 'wait' | 'scaned' | 'confirmed' | 'expired' | 'scaned_but_redirect'
 
 type ActiveLogin = {
-  sessionKey: string
   qrcode: string
   qrcodeUrl: string
-  startedAt: number
+  expiresAt: number
+  waiting: WechatQrPollResult
   currentApiBaseUrl: string
 }
 
@@ -114,7 +115,10 @@ export type WechatGetUpdatesResp = {
   longpolling_timeout_ms?: number
 }
 
-const activeLogins = new Map<string, ActiveLogin>()
+const activeLogins = new QrSessions<ActiveLogin, WechatQrStartResult, WechatQrPollResult>(
+  { connected: false, status: 'not_started', message: '当前没有进行中的微信绑定，请重新生成二维码。' },
+  login => ({ ...login.waiting }),
+)
 
 export function buildClientVersion(version: string): number {
   const parts = version.split('.').map((p) => parseInt(p, 10))
@@ -151,74 +155,69 @@ export async function startWechatLoginWithQr(opts: {
   sessionKey?: string
   botType?: string
 } = {}): Promise<WechatQrStartResult> {
-  purgeExpiredLogins()
-
   const sessionKey = opts.sessionKey || crypto.randomUUID()
-  const existing = activeLogins.get(sessionKey)
-  if (!opts.force && existing && isLoginFresh(existing)) {
-    return {
-      qrcodeUrl: existing.qrcodeUrl,
-      message: '二维码已就绪，请使用微信扫描。',
-      sessionKey,
-    }
-  }
-
   const botType = opts.botType || WECHAT_DEFAULT_BOT_TYPE
-  const rawText = await apiGetFetch({
-    baseUrl: WECHAT_DEFAULT_BASE_URL,
-    endpoint: `ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(botType)}`,
-    label: 'wechatQrStart',
-  })
-  const qr = JSON.parse(rawText) as QrCodeResponse
-  if (!qr.qrcode || !qr.qrcode_img_content) {
-    throw new Error('WeChat QR response did not include a QR code URL')
-  }
-
-  activeLogins.set(sessionKey, {
+  return activeLogins.start(sessionKey, async signal => {
+    const rawText = await apiGetFetch({
+      baseUrl: WECHAT_DEFAULT_BASE_URL,
+      endpoint: `ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(botType)}`,
+      label: 'wechatQrStart',
+      signal,
+    })
+    const qr = JSON.parse(rawText) as QrCodeResponse
+    if (!qr.qrcode || !qr.qrcode_img_content) {
+      throw new Error('WeChat QR response did not include a QR code URL')
+    }
+    return {
+      session: {
+        qrcode: qr.qrcode,
+        qrcodeUrl: qr.qrcode_img_content,
+        expiresAt: Date.now() + QR_LOGIN_TTL_MS,
+        currentApiBaseUrl: WECHAT_DEFAULT_BASE_URL,
+        waiting: { connected: false, status: 'wait', message: '等待扫码。' },
+      },
+      result: { qrcodeUrl: qr.qrcode_img_content, message: '使用微信扫描二维码完成绑定。', sessionKey },
+    }
+  }, opts.force ? undefined : login => ({
+    qrcodeUrl: login.qrcodeUrl,
+    message: '二维码已就绪，请使用微信扫描。',
     sessionKey,
-    qrcode: qr.qrcode,
-    qrcodeUrl: qr.qrcode_img_content,
-    startedAt: Date.now(),
-    currentApiBaseUrl: WECHAT_DEFAULT_BASE_URL,
-  })
-
-  return {
-    qrcodeUrl: qr.qrcode_img_content,
-    message: '使用微信扫描二维码完成绑定。',
-    sessionKey,
-  }
+  }))
 }
 
-export async function pollWechatLoginWithQr(opts: {
+export function cancelAllWechatLogins(): void {
+  activeLogins.cancelAll()
+}
+
+export function pollWechatLoginWithQr(opts: {
   sessionKey: string
+  onSuccess?: (result: WechatQrPollResult) => Promise<void>
 }): Promise<WechatQrPollResult> {
-  purgeExpiredLogins()
+  return activeLogins.poll(
+    opts.sessionKey,
+    requestWechatPoll,
+    result => result.connected ? opts.onSuccess?.(result) : undefined,
+  )
+}
 
-  const login = activeLogins.get(opts.sessionKey)
-  if (!login) {
-    return {
-      connected: false,
-      status: 'not_started',
-      message: '当前没有进行中的微信绑定，请重新生成二维码。',
-    }
-  }
-
-  const status = await pollQrStatus(login.currentApiBaseUrl, login.qrcode)
+async function requestWechatPoll(login: ActiveLogin, signal: AbortSignal): Promise<WechatQrPollResult | undefined> {
+  const status = await pollQrStatus(login.currentApiBaseUrl, login.qrcode, signal)
   switch (status.status) {
     case 'wait':
-      return { connected: false, status: 'wait', message: '等待扫码。' }
+      login.waiting = { connected: false, status: 'wait', message: '等待扫码。' }
+      return
     case 'scaned':
-      return { connected: false, status: 'scaned', message: '已扫码，请在微信中确认。' }
+      login.waiting = { connected: false, status: 'scaned', message: '已扫码，请在微信中确认。' }
+      return
     case 'scaned_but_redirect':
       if (status.redirect_host) {
         login.currentApiBaseUrl = `https://${status.redirect_host}`
       }
-      return { connected: false, status: 'scaned_but_redirect', message: '已扫码，正在切换微信网关。' }
+      login.waiting = { connected: false, status: 'scaned_but_redirect', message: '已扫码，正在切换微信网关。' }
+      return
     case 'expired':
-      activeLogins.delete(opts.sessionKey)
       return { connected: false, status: 'expired', message: '二维码已过期，请重新生成。' }
     case 'confirmed':
-      activeLogins.delete(opts.sessionKey)
       if (!status.bot_token || !status.ilink_bot_id) {
         return { connected: false, status: 'confirmed', message: '微信已确认，但服务端未返回完整凭据。' }
       }
@@ -240,6 +239,7 @@ export async function getWechatUpdates(params: {
   getUpdatesBuf?: string
   timeoutMs?: number
   signal?: AbortSignal
+  onTimeout?: () => void
 }): Promise<WechatGetUpdatesResp> {
   try {
     const rawText = await apiPostFetch({
@@ -258,6 +258,7 @@ export async function getWechatUpdates(params: {
   } catch (err) {
     params.signal?.throwIfAborted()
     if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+      params.onTimeout?.()
       return { ret: 0, msgs: [], get_updates_buf: params.getUpdatesBuf }
     }
     throw err
@@ -275,6 +276,7 @@ export function createWechatClientId(): string {
 }
 
 type SendOptions = {
+  signal?: AbortSignal
   baseUrl: string
   token: string
   to: string
@@ -308,6 +310,7 @@ export async function sendWechatItem(params: SendOptions & { item: WechatMessage
     token: params.token,
     timeoutMs: params.timeoutMs ?? API_TIMEOUT_MS,
     label: 'wechatSendMessage',
+    signal: params.signal,
   })
   assertWechatApiOk(rawText, 'wechatSendMessage')
 }
@@ -324,7 +327,7 @@ export function wechatCdnUrl(value: string): string {
 
 /** Stage bytes once. A rejected message can then reuse the same handle for context fallback. */
 export async function uploadWechatItem(
-  options: Pick<SendOptions, 'baseUrl' | 'token' | 'to'>,
+  options: Pick<SendOptions, 'baseUrl' | 'token' | 'to' | 'signal'> & { onUpload?: () => void },
   kind: 'image' | 'file' | 'video',
   name: string,
   bytes: Buffer,
@@ -339,6 +342,7 @@ export async function uploadWechatItem(
     endpoint: 'ilink/bot/getuploadurl',
     token: options.token,
     label: 'wechatGetUploadUrl',
+    signal: options.signal,
     timeoutMs: API_TIMEOUT_MS,
     body: JSON.stringify({
       filekey: fileKey,
@@ -362,14 +366,16 @@ export async function uploadWechatItem(
     throw Error('Missing WeChat upload ticket')
   }
   const handle = await withDeadline('WeChat upload', async signal => {
-    const response = await fetch(wechatCdnUrl(ticket.upload_full_url || url.toString()), {
+    const destination = wechatCdnUrl(ticket.upload_full_url || url.toString())
+    options.onUpload?.()
+    const response = await fetch(destination, {
       method: 'POST', body: encrypted, signal, redirect: 'error', headers: { 'Content-Type': 'application/octet-stream' },
     })
     void response.body?.cancel().catch(() => {})
     const value = response.headers.get('x-encrypted-param')?.trim()
     if (!response.ok || !value) throw Error('Missing WeChat upload receipt')
     return value
-  })
+  }, { signal: options.signal })
   const media = { encrypt_query_param: handle, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 }
   if (kind === 'image') return { type: 2, image_item: { media, mid_size: encrypted.length } }
   if (kind === 'video') return { type: 5, video_item: { media, video_size: encrypted.length, video_md5: md5 } }
@@ -422,17 +428,18 @@ export async function sendWechatTyping(params: {
   assertWechatApiOk(rawText, 'wechatSendTyping')
 }
 
-async function pollQrStatus(apiBaseUrl: string, qrcode: string): Promise<QrStatusResponse> {
+async function pollQrStatus(apiBaseUrl: string, qrcode: string, signal: AbortSignal): Promise<QrStatusResponse> {
   try {
     const rawText = await apiGetFetch({
       baseUrl: apiBaseUrl,
       endpoint: `ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`,
       timeoutMs: QR_STATUS_TIMEOUT_MS,
       label: 'wechatQrStatus',
+      signal,
     })
     return JSON.parse(rawText) as QrStatusResponse
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') return { status: 'wait' }
+  } catch {
+    signal.throwIfAborted()
     return { status: 'wait' }
   }
 }
@@ -442,22 +449,19 @@ async function apiGetFetch(params: {
   endpoint: string
   timeoutMs?: number
   label: string
+  signal: AbortSignal
 }): Promise<string> {
   const url = new URL(params.endpoint, ensureTrailingSlash(params.baseUrl))
-  const controller = params.timeoutMs ? new AbortController() : undefined
-  const timer = controller ? setTimeout(() => controller.abort(), params.timeoutMs) : undefined
-  try {
+  return withDeadline(params.label, async signal => {
     const res = await fetch(url.toString(), {
       method: 'GET',
       headers: buildCommonHeaders(),
-      ...(controller ? { signal: controller.signal } : {}),
+      signal,
     })
-    const rawText = await res.text()
+    const rawText = (await readResponseBytes(res, signal, 8 * 1024 * 1024)).toString('utf8')
     if (!res.ok) throw new Error(`${params.label} ${res.status}: ${rawText}`)
     return rawText
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
+  }, { timeoutMs: params.timeoutMs ?? API_TIMEOUT_MS, signal: params.signal })
 }
 
 async function apiPostFetch(params: {
@@ -545,14 +549,4 @@ function assertWechatApiOk(rawText: string, label: 'wechatSendMessage' | 'wechat
 
   const message = typeof record.errmsg === 'string' ? record.errmsg : rawText
   throw new WechatApiRejection(code, `${label} returned ${code}: ${message}`)
-}
-
-function isLoginFresh(login: ActiveLogin): boolean {
-  return Date.now() - login.startedAt < QR_LOGIN_TTL_MS
-}
-
-function purgeExpiredLogins(): void {
-  for (const [sessionKey, login] of activeLogins) {
-    if (!isLoginFresh(login)) activeLogins.delete(sessionKey)
-  }
 }

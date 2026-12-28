@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from './productIdentity.generated.js'
 import axios from 'axios';
 import chalk from 'chalk';
 import { randomUUID } from 'crypto';
@@ -608,7 +609,7 @@ export async function teleportFromSessionsAPI(sessionId: string, orgUUID: string
       logEvent('tengu_teleport_error_session_not_found_404', {
         sessionId: sessionId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
-      throw new TeleportOperationError(`${sessionId} not found.`, `${sessionId} not found.\n${chalk.dim('Run /status in Claude Code to check your account.')}`);
+      throw new TeleportOperationError(`${sessionId} not found.`, `${sessionId} not found.\n${chalk.dim(`Run /status in ${PRODUCT_NAME} to check your account.`)}`);
     }
     logError(err);
     throw new Error(`Failed to fetch session from Sessions API: ${err.message}`);

@@ -70,7 +70,7 @@ export function formatWorkspaceReferenceLocation(reference: WorkspaceChatReferen
 }
 
 function getFenceForQuote(quote: string) {
-  const runs = quote.match(/`+/g) ?? []
+  const runs: string[] = quote.match(/`+/g) ?? []
   const longestRun = runs.reduce((max, run) => Math.max(max, run.length), 0)
   return '`'.repeat(Math.max(3, longestRun + 1))
 }

@@ -139,7 +139,8 @@ type MockToolStep = {
 }
 
 const MOCK_TOOL_PREFIX = 'MOCK_TOOL '
-const pendingPermissions = new Map<string, (decision: { allowed: boolean; message?: string }) => void>()
+type MockDecision = { allowed: boolean; message?: string } | null
+const pendingPermissions = new Map<string, (decision: MockDecision) => void>()
 
 function parseMockToolStep(text: string): MockToolStep | null {
   const trimmed = text.trim()
@@ -177,7 +178,7 @@ async function runToolStep(ws: WebSocket, step: MockToolStep) {
   })
   emit(ws, { type: 'stream_event', event: { type: 'content_block_stop', index: 0 }, session_id: sessionId })
 
-  const decision = await new Promise<{ allowed: boolean; message?: string }>((resolve) => {
+  const decision = await new Promise<MockDecision>((resolve) => {
     pendingPermissions.set(requestId, resolve)
     emit(ws, {
       type: 'control_request',
@@ -193,6 +194,7 @@ async function runToolStep(ws: WebSocket, step: MockToolStep) {
     })
   })
 
+  if (!decision) return
   let content = decision.allowed ? (step.reply ?? `${step.tool} ok`) : (decision.message ?? 'denied')
   let isError = !decision.allowed
   if (decision.allowed && step.failWith) {
@@ -646,6 +648,11 @@ ws.addEventListener('message', (event) => {
         continue
       }
       if (parsed.type === 'control_request' && parsed.request?.subtype === 'interrupt') {
+        for (const [requestId, resolve] of pendingPermissions) {
+          pendingPermissions.delete(requestId)
+          emit(ws, { type: 'control_cancel_request', request_id: requestId })
+          resolve(null)
+        }
         collaborationEpoch++
         for (const message of collaborationQueue) collaborationInbox.delete(message.message_id)
         collaborationQueue.length = 0

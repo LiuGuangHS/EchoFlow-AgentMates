@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import { feature } from 'bun:bundle'
 import { APIUserAbortError } from '@anthropic-ai/sdk'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
@@ -203,7 +204,7 @@ export function createPermissionRequestMessage(
   }
 
   // Default message without listing allowed commands
-  const message = `Claude requested permissions to use ${toolName}, but you haven't granted it yet.`
+  const message = `${PRODUCT_NAME} requested permissions to use ${toolName}, but you haven't granted it yet.`
 
   return message
 }

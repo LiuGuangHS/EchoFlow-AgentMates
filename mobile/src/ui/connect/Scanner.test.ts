@@ -71,7 +71,8 @@ mock.module(${JSON.stringify(import.meta.resolve('expo-camera'))}, () => ({
     return new Promise((resolve, reject) => { finishDecode = resolve; failDecode = reject })
   },
 }))
-mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => ({ BrandMark: 'BrandMark', Icon: 'Icon', useColors: () => ({}) }))
+mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => ({ Icon: 'Icon', useColors: () => ({}) }))
+mock.module(${JSON.stringify(import.meta.resolve('../Logo'))}, () => ({ Logo: 'Logo' }))
 mock.module(${JSON.stringify(import.meta.resolve('../Text'))}, () => ({ Text: 'Text' }))
 mock.module(${JSON.stringify(import.meta.resolve('../theme'))}, () => ({ errorText: e => e.message }))
 mock.module(${JSON.stringify(import.meta.resolve('./motion'))}, () => ({ ScanLine: 'ScanLine' }))
@@ -80,10 +81,10 @@ const { Scanner } = await import(${JSON.stringify(import.meta.resolve('./Scanner
 const { receivedConnection } = await import(${JSON.stringify(import.meta.resolve('./connectForm'))})
 const received = []
 let notice = '', active = true, tree
-function render() {
+function render(firstRun = false) {
   do {
     dirty = false; cursor = 0
-    tree = Scanner({ active, firstRun: false, notice,
+    tree = Scanner({ active, firstRun, notice,
       onNotice: value => { notice = value }, onClose() {}, onPaste() {}, onManual() {},
       onScanned: value => { received.push(receivedConnection(value)) },
     })
@@ -106,7 +107,14 @@ const picked = { canceled: false, assets: [{ uri: 'file:///fixture-only.png' }] 
 const lan = 'http://127.0.0.1:3457/?h5Token=fixture-only-1753'
 const remote = 'https://fixture.example/remote#pair=fixture-only-1753'
 
+render(true)
+assert.equal(find(n => n.type === 'Logo').props.label, '')
+assert.ok(find(n => n.props?.children === 'EchoFlow AgentMates'))
+assert.equal(JSON.stringify(tree).split('EchoFlow AgentMates').length, 2)
 render()
+assert.equal(find(n => n.type === 'Logo'), undefined)
+assert.ok(find(n => n.props?.children?.includes?.('在电脑上打开 EchoFlow AgentMates')))
+assert.equal(JSON.stringify(tree).split('EchoFlow AgentMates').length, 2)
 assert.ok(camera(), 'camera scanning remains available')
 const oldCamera = camera()
 const start = photo().props.onPress

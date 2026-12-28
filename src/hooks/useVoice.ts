@@ -6,6 +6,7 @@
 // audio module (macOS) or SoX for recording, and Anthropic's voice_stream
 // endpoint (conversation_engine) for STT.
 
+import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSetVoiceState } from '../context/voice.js'
 import { useTerminalFocus } from '../ink/hooks/use-terminal-focus.js'
@@ -501,7 +502,7 @@ export function useVoice({
           } else if (!hadAudioSignal) {
             // Distinguish silent mic (capture issue) from speech not recognized.
             onErrorRef.current?.(
-              'No audio detected from microphone. Check that the correct input device is selected and that Claude Code has microphone access.',
+              `No audio detected from microphone. Check that the correct input device is selected and that ${PRODUCT_NAME} has microphone access.`,
             )
           } else {
             onErrorRef.current?.('No speech detected.')

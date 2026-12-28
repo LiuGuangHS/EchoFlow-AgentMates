@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
 import type { LocalAttachment } from '../common/attachment/attachment-types.js'
+import { inferMimeFromFileName } from '../common/attachment/mime.js'
 import { type WechatMessageItem, WECHAT_CDN, wechatCdnUrl } from './protocol.js'
 import { FILE_MAX_BYTES, IMAGE_MAX_BYTES, checkAttachmentLimit } from '../common/attachment/attachment-limits.js'
 import { readResponseBytes, withDeadline, type TransportOptions } from '../common/transport.js'
@@ -106,6 +107,7 @@ function decryptAesEcb(ciphertext: Buffer, key: Buffer): Buffer {
 function inferMime(fileName?: string): string | undefined {
   const ext = fileName?.split('.').pop()?.toLowerCase()
   if (!ext) return undefined
+  if (ext === 'mp4' || ext === 'mov') return inferMimeFromFileName(fileName)
   if (ext === 'png') return 'image/png'
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg'
   if (ext === 'gif') return 'image/gif'

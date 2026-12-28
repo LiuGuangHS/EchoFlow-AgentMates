@@ -1,5 +1,6 @@
 /* eslint-disable custom-rules/no-process-exit */
 
+import { PRODUCT_NAME } from './utils/productIdentity.generated.js'
 import { feature } from 'bun:bundle'
 import chalk from 'chalk'
 import {
@@ -73,7 +74,7 @@ export async function setup(
     // biome-ignore lint/suspicious/noConsole:: intentional console output
     console.error(
       chalk.bold.red(
-        'Error: EchoFlow AgentMates requires Node.js version 18 or higher.',
+        `Error: ${PRODUCT_NAME} requires Node.js version 18 or higher.`,
       ),
     )
     process.exit(1)

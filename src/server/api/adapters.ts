@@ -5,6 +5,7 @@
  * PUT  /api/adapters  → 更新配置（浅合并），返回更新后的脱敏配置
  */
 
+import { remoteImRequest } from '../services/remoteHostIm.js'
 import { adapterService, type AdapterFileConfig, type PairedUser } from '../services/adapterService.js'
 import * as crypto from 'node:crypto'
 import { lstatSync } from 'node:fs'
@@ -15,11 +16,13 @@ import { expandTilde } from '../../utils/permissions/pathValidation.js'
 import * as path from 'node:path'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import {
+  cancelAllWechatLogins,
   pollWechatLoginWithQr,
   startWechatLoginWithQr,
   WECHAT_DEFAULT_BASE_URL,
 } from '../../../adapters/wechat/protocol.js'
 import {
+  cancelWhatsAppLogin,
   logoutWhatsAppAuth,
   pollWhatsAppLoginWithQr,
   startWhatsAppLoginWithQr,
@@ -27,10 +30,12 @@ import {
 import { loadConfig } from '../../../adapters/common/config.js'
 import {
   beginFeishuRegistration,
+  cancelAllFeishuRegistrations,
   cancelFeishuRegistration,
   pollFeishuRegistration,
 } from '../../../adapters/feishu/registration.js'
 import {
+  cancelAllWecomQrLogins,
   cancelWecomQrLogin,
   pollWecomQrLogin,
   startWecomQrLogin,
@@ -51,7 +56,32 @@ const whatsappLoginDirs = new Map<string, {
   stagingDir: string
   targetDir: string
   createdAt: number
+  polling?: boolean
 }>()
+
+// Starting a socket can take seconds. Only serialize changes to the live directory.
+const whatsappStartingDirs = new Set<string>()
+let whatsappUnbindVersion = 0
+let whatsappChanges = Promise.resolve()
+
+function queueWhatsAppChange(change: () => Promise<Response>): Promise<Response> {
+  const result = whatsappChanges.then(change)
+  whatsappChanges = result.then(() => {}, () => {})
+  return result
+}
+
+async function discardWhatsAppLogin(stagingDir: string): Promise<void> {
+  await cancelWhatsAppLogin(stagingDir)
+  await removeManagedWhatsAppDir(stagingDir)
+}
+
+function expiredWhatsAppLogin(): Response {
+  return Response.json({
+    connected: false,
+    status: 'expired',
+    message: 'WhatsApp login session expired. Generate a new QR code.',
+  })
+}
 
 function getAdapterConfigDir(): string {
   return getEchoFlowConfigDir()
@@ -101,9 +131,9 @@ async function removeManagedWhatsAppDir(candidate: string): Promise<void> {
 async function cleanupExpiredWhatsAppStaging(): Promise<void> {
   const now = Date.now()
   for (const [sessionKey, loginDirs] of whatsappLoginDirs) {
-    if (now - loginDirs.createdAt <= WHATSAPP_STAGING_TTL_MS) continue
+    if (loginDirs.polling || now - loginDirs.createdAt <= WHATSAPP_STAGING_TTL_MS) continue
     whatsappLoginDirs.delete(sessionKey)
-    await removeManagedWhatsAppDir(loginDirs.stagingDir)
+    await discardWhatsAppLogin(loginDirs.stagingDir)
   }
 }
 
@@ -543,6 +573,10 @@ export async function handleAdaptersApi(
   try {
     const tail = _segments.slice(2)
     if (tail[0] === 'wechat') {
+      if (req.method === 'GET' && tail.length === 2 && tail[1] === 'status') {
+        const result = await remoteImRequest('wechat-status', req.signal).catch(() => null)
+        return Response.json(result?.wechat ?? { state: 'unavailable' }, { headers: { 'Cache-Control': 'no-store' } })
+      }
       return await handleWechatAdaptersApi(req, tail.slice(1))
     }
     if (tail[0] === 'whatsapp') {
@@ -641,15 +675,15 @@ async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Re
 
   if (req.method === 'POST' && tail[0] === 'registration' && tail[1] === 'poll') {
     const sessionKey = await readSessionKey(req)
-    const result = await pollFeishuRegistration({ sessionKey })
-    if (result.status === 'success') {
-      await adapterService.updateConfig({
+    const result = await pollFeishuRegistration({
+      sessionKey,
+      onSuccess: credentials => adapterService.updateConfig({
         feishu: {
-          appId: result.appId,
-          appSecret: result.appSecret,
+          appId: credentials.appId,
+          appSecret: credentials.appSecret,
           // An international tenant finishes the flow on Lark's domain, and a
           // bot provisioned there cannot authenticate against open.feishu.cn.
-          domain: result.domain,
+          domain: credentials.domain,
           // A freshly created app has neither, and the long-connection client
           // does not need them. Clearing stale values from a previous bot
           // keeps the adapter from validating events against the wrong app.
@@ -661,7 +695,9 @@ async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Re
           pairedUsers: [],
           allowedUsers: [],
         },
-      })
+      }),
+    })
+    if (result.status === 'success') {
       return Response.json({ status: 'success', config: await adapterService.getConfig() })
     }
     return Response.json(result)
@@ -674,6 +710,7 @@ async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Re
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
+    cancelAllFeishuRegistrations()
     await adapterService.updateConfig({
       feishu: {
         appId: undefined,
@@ -703,18 +740,20 @@ async function handleWecomAdaptersApi(req: Request, tail: string[]): Promise<Res
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
     const sessionKey = await readSessionKey(req)
-    const result = await pollWecomQrLogin({ sessionKey })
-    if (result.connected) {
-      await adapterService.updateConfig({
+    const result = await pollWecomQrLogin({
+      sessionKey,
+      onSuccess: credentials => adapterService.updateConfig({
         wecom: {
-          botId: result.botId,
-          secret: result.secret,
+          botId: credentials.botId,
+          secret: credentials.secret,
           // Paired ids were recorded against the old bot, so they go. Unlike
           // Feishu and QQ, a WeCom userid is scoped to the corp rather than the
           // bot, so a hand-written allowlist stays valid and is kept.
           pairedUsers: [],
         },
-      })
+      }),
+    })
+    if (result.connected) {
       return Response.json(await adapterService.getConfig())
     }
     return Response.json(result)
@@ -727,6 +766,7 @@ async function handleWecomAdaptersApi(req: Request, tail: string[]): Promise<Res
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
+    cancelAllWecomQrLogins()
     await adapterService.updateConfig({
       wecom: {
         botId: undefined,
@@ -754,7 +794,7 @@ async function handleQqAdaptersApi(req: Request, tail: string[]): Promise<Respon
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
     const sessionKey = await readSessionKey(req)
     const result = pollQqQrLogin({ sessionKey })
-    if (result.connected) {
+    if (result.connected === true) {
       await adapterService.updateConfig({
         qq: {
           appId: result.appId,
@@ -829,29 +869,24 @@ async function handleWechatAdaptersApi(req: Request, tail: string[]): Promise<Re
   }
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
-    const body = await req.json().catch(() => {
-      throw ApiError.badRequest('Request body must be valid JSON')
-    })
-    const sessionKey = isRecord(body) ? body.sessionKey : undefined
-    if (typeof sessionKey !== 'string' || !sessionKey || sessionKey.length > 256) {
-      throw ApiError.badRequest('Missing or invalid sessionKey')
-    }
-    const result = await pollWechatLoginWithQr({ sessionKey })
-    if (result.connected) {
-      await adapterService.updateConfig({
+    const sessionKey = await readSessionKey(req)
+    const result = await pollWechatLoginWithQr({
+      sessionKey,
+      onSuccess: credentials => adapterService.updateConfig({
         wechat: {
-          accountId: result.accountId,
-          botToken: result.botToken,
-          baseUrl: result.baseUrl || WECHAT_DEFAULT_BASE_URL,
-          userId: result.userId,
+          accountId: credentials.accountId,
+          botToken: credentials.botToken,
+          baseUrl: credentials.baseUrl || WECHAT_DEFAULT_BASE_URL,
+          userId: credentials.userId,
           pairedUsers: [],
         },
-      })
-    }
+      }),
+    })
     return Response.json(result.connected ? await adapterService.getConfig() : result)
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
+    cancelAllWechatLogins()
     await adapterService.updateConfig({
       wechat: {
         accountId: undefined,
@@ -870,7 +905,10 @@ async function handleWechatAdaptersApi(req: Request, tail: string[]): Promise<Re
 
 async function handleWhatsAppAdaptersApi(req: Request, tail: string[]): Promise<Response> {
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'start') {
+    const version = whatsappUnbindVersion
+    await whatsappChanges
     await cleanupExpiredWhatsAppStaging()
+    if (version !== whatsappUnbindVersion) throw ApiError.badRequest('WhatsApp login expired')
     const config = loadConfig()
     const configuredTarget = path.resolve(config.whatsapp.authDir)
     if (!isManagedWhatsAppAuthDir(configuredTarget) || path.basename(configuredTarget).startsWith('.')) {
@@ -879,86 +917,100 @@ async function handleWhatsAppAdaptersApi(req: Request, tail: string[]): Promise<
     const targetDir = configuredTarget
     const stagingDir = path.join(getManagedWhatsAppRoot(), `.login-${crypto.randomUUID()}`)
     assertSafeManagedWhatsAppAuthDirs(stagingDir, targetDir)
+    whatsappStartingDirs.add(stagingDir)
     try {
       const result = await startWhatsAppLoginWithQr({
         authDir: stagingDir,
         force: true,
       })
+      const qrDataUrl = result.qr ? await createQrDataUrl(result.qr) : undefined
+      if (version !== whatsappUnbindVersion) throw ApiError.badRequest('WhatsApp login expired')
       whatsappLoginDirs.set(result.sessionKey, {
         stagingDir,
         targetDir,
         createdAt: Date.now(),
       })
-      return Response.json({
-        ...result,
-        qrDataUrl: result.qr ? await createQrDataUrl(result.qr) : undefined,
-      })
+      return Response.json({ ...result, qrDataUrl })
     } catch (error) {
-      await removeManagedWhatsAppDir(stagingDir)
+      await discardWhatsAppLogin(stagingDir)
+      if (version !== whatsappUnbindVersion) throw ApiError.badRequest('WhatsApp login expired')
       throw error
+    } finally {
+      whatsappStartingDirs.delete(stagingDir)
     }
   }
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
-    const body = await req.json().catch(() => {
-      throw ApiError.badRequest('Request body must be valid JSON')
-    })
-    const sessionKey = isRecord(body) ? body.sessionKey : undefined
-    if (typeof sessionKey !== 'string' || !sessionKey || sessionKey.length > 256) {
-      throw ApiError.badRequest('Missing or invalid sessionKey')
-    }
+    const sessionKey = await readSessionKey(req)
     const loginDirs = whatsappLoginDirs.get(sessionKey)
-    if (!loginDirs) {
-      return Response.json({
-        connected: false,
-        status: 'expired',
-        message: 'WhatsApp login session expired. Generate a new QR code.',
-      })
+    if (!loginDirs) return expiredWhatsAppLogin()
+    // A second poll must not consume an expired result and delete the first poll's files.
+    if (loginDirs.polling) {
+      return Response.json({ connected: false, status: 'waiting', message: 'Waiting for WhatsApp scan confirmation...' })
     }
-    const result = await pollWhatsAppLoginWithQr({ sessionKey })
-    if (result.connected) {
-      if (whatsappLoginDirs.get(sessionKey) !== loginDirs) throw ApiError.badRequest('WhatsApp login expired')
-      whatsappLoginDirs.delete(sessionKey)
-      try {
-        if (path.resolve(result.authDir) !== loginDirs.stagingDir || loadConfig().whatsapp.authDir !== loginDirs.targetDir) {
-          throw ApiError.badRequest('WhatsApp login directory changed')
-        }
-        await promoteWhatsAppAuth(loginDirs.stagingDir, loginDirs.targetDir, result.accountJid)
-      } finally {
-        await removeManagedWhatsAppDir(loginDirs.stagingDir)
+    loginDirs.polling = true
+    try {
+      const result = await pollWhatsAppLoginWithQr({ sessionKey })
+      if (whatsappLoginDirs.get(sessionKey) !== loginDirs) return expiredWhatsAppLogin()
+      if (result.connected === true) {
+        return await queueWhatsAppChange(async () => {
+          if (whatsappLoginDirs.get(sessionKey) !== loginDirs) return expiredWhatsAppLogin()
+          whatsappLoginDirs.delete(sessionKey)
+          try {
+            if (path.resolve(result.authDir) !== loginDirs.stagingDir || loadConfig().whatsapp.authDir !== loginDirs.targetDir) {
+              throw ApiError.badRequest('WhatsApp login directory changed')
+            }
+            await promoteWhatsAppAuth(loginDirs.stagingDir, loginDirs.targetDir, result.accountJid)
+          } finally {
+            await removeManagedWhatsAppDir(loginDirs.stagingDir)
+          }
+          return Response.json(await adapterService.getConfig())
+        })
       }
-      return Response.json(await adapterService.getConfig())
+      if (result.status === 'expired' || result.status === 'error') {
+        whatsappLoginDirs.delete(sessionKey)
+        await discardWhatsAppLogin(loginDirs.stagingDir)
+        return Response.json(result)
+      }
+      const qrDataUrl = result.qr ? await createQrDataUrl(result.qr) : undefined
+      if (whatsappLoginDirs.get(sessionKey) !== loginDirs) return expiredWhatsAppLogin()
+      return Response.json({ ...result, qrDataUrl })
+    } finally {
+      loginDirs.polling = false
     }
-    if (result.status === 'expired' || result.status === 'error') {
-      whatsappLoginDirs.delete(sessionKey)
-      await removeManagedWhatsAppDir(loginDirs.stagingDir)
-    }
-    return Response.json({
-      ...result,
-      qrDataUrl: result.qr ? await createQrDataUrl(result.qr) : undefined,
-    })
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
-    const config = await adapterService.getRawConfig()
-    const configuredAuthDir = process.env.WHATSAPP_AUTH_DIR || config.whatsapp?.authDir || getDefaultManagedWhatsAppAuthDir()
-    const authDir = path.resolve(expandTilde(readString(configuredAuthDir, 'whatsapp.authDir', MAX_PATH_LENGTH).trim() || getDefaultManagedWhatsAppAuthDir()))
-    // Resolve the recorded move before deciding whether it is safe to inspect the directory.
-    const relocatedAuthDir = relocateManagedStoragePath(authDir, 'whatsapp.authDir')
-    if (isManagedWhatsAppAuthDir(relocatedAuthDir)) {
-      assertSafeManagedWhatsAppAuthDirs(relocatedAuthDir)
-      await logoutWhatsAppAuth(resolveManagedStoragePath(relocatedAuthDir, 'whatsapp.authDir'))
-    }
-    await adapterService.updateConfig({
-      whatsapp: {
-        accountJid: undefined,
-        authDir: getDefaultManagedWhatsAppAuthDir(),
-        pairedUsers: [],
-        allowedUsers: [],
-      },
+    whatsappUnbindVersion += 1
+    const revoked = [...whatsappStartingDirs, ...Array.from(whatsappLoginDirs.values(), login => login.stagingDir)]
+    whatsappStartingDirs.clear()
+    whatsappLoginDirs.clear()
+    return queueWhatsAppChange(async () => {
+      await Promise.all(revoked.map(discardWhatsAppLogin))
+      return unbindWhatsApp()
     })
-    return Response.json(await adapterService.getConfig())
   }
 
   throw new ApiError(404, 'Unknown WhatsApp adapter endpoint', 'NOT_FOUND')
+}
+
+async function unbindWhatsApp(): Promise<Response> {
+  const config = await adapterService.getRawConfig()
+  const configuredAuthDir = process.env.WHATSAPP_AUTH_DIR || config.whatsapp?.authDir || getDefaultManagedWhatsAppAuthDir()
+  const authDir = path.resolve(expandTilde(readString(configuredAuthDir, 'whatsapp.authDir', MAX_PATH_LENGTH).trim() || getDefaultManagedWhatsAppAuthDir()))
+  // Resolve the recorded move before deciding whether it is safe to inspect the directory.
+  const relocatedAuthDir = relocateManagedStoragePath(authDir, 'whatsapp.authDir')
+  if (isManagedWhatsAppAuthDir(relocatedAuthDir)) {
+    assertSafeManagedWhatsAppAuthDirs(relocatedAuthDir)
+    await logoutWhatsAppAuth(resolveManagedStoragePath(relocatedAuthDir, 'whatsapp.authDir'))
+  }
+  await adapterService.updateConfig({
+    whatsapp: {
+      accountJid: undefined,
+      authDir: getDefaultManagedWhatsAppAuthDir(),
+      pairedUsers: [],
+      allowedUsers: [],
+    },
+  })
+  return Response.json(await adapterService.getConfig())
 }

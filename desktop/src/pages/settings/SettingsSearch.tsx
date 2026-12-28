@@ -7,11 +7,12 @@ import type { SettingsTab } from '@/stores/uiStore'
 type Group = 'models' | 'preferences' | 'capabilities' | 'access' | 'tools'
 const entries: [Group, SettingsTab, TranslationKey, ...TranslationKey[]][] = [
   ['models', 'providers', 'settings.tab.providers'],
-  ['models', 'runtime', 'settings.tab.runtime', 'settings.runtime.antigravity.missing'],
+  ['models', 'runtime', 'settings.tab.runtime', 'settings.runtime.antigravity.name'],
   ['preferences', 'general', 'settings.tab.general', 'settings.general.appearanceTitle', 'settings.general.languageTitle',
     'settings.general.responseLangTitle', 'settings.general.outputStyleTitle', 'settings.general.thinkingEnabled',
     'settings.general.notificationsTitle', 'settings.general.sidebarPosition', 'settings.general.activityDisplay',
-    'settings.general.completionSound', 'settings.general.launchAtLogin', 'settings.general.startHidden'],
+    'settings.general.completionSound', 'settings.general.launchAtLogin', 'settings.general.startHidden',
+    'settings.general.fileLinkAction', 'settings.general.autoCompactPercentTitle', 'settings.general.outputLimitRetryTitle'],
   ['preferences', 'network', 'settings.tab.network'],
   ['preferences', 'data', 'settings.tab.data'],
   ['preferences', 'voice', 'settings.tab.voice'],
@@ -33,7 +34,10 @@ const entries: [Group, SettingsTab, TranslationKey, ...TranslationKey[]][] = [
   ['tools', 'about', 'settings.tab.about'],
 ]
 
-export function SettingsSearch({ onSelect }: { onSelect: (tab: SettingsTab) => void }) {
+export function SettingsSearch({ onSelect, onLocate }: {
+  onSelect: (tab: SettingsTab) => void
+  onLocate?: (tab: SettingsTab, title: string) => void
+}) {
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
@@ -46,16 +50,23 @@ export function SettingsSearch({ onSelect }: { onSelect: (tab: SettingsTab) => v
   const matches = open ? entries.flatMap(([group, tab, title, ...keys]) => {
     const heading = t(`settings.navGroup.${group}`)
     const label = t(title)
-    const controls = keys.map(key => t(key))
-    const haystack = [heading, label, tab, ...controls].join(' ').toLocaleLowerCase()
+    const controls = keys.map(key => ({ key, text: t(key) }))
+    const haystack = [heading, label, tab, ...controls.map(item => item.text)].join(' ').toLocaleLowerCase()
     if (!terms.every(term => haystack.includes(term))) return []
-    const control = controls.find(text => terms.some(term => text.toLocaleLowerCase().includes(term)))
-    return [{ tab, heading, label: control ?? label }]
+    const match = controls.find(({ text }) => terms.every(term => text.toLocaleLowerCase().includes(term)))
+    const hint = match ?? controls.find(({ text }) => terms.some(term => text.toLocaleLowerCase().includes(term)))
+    const control = match?.key === 'settings.runtime.antigravity.name' ? t('settings.runtime.discovery.title') : match?.text
+    return [{ tab, heading, label: hint?.text ?? label, control }]
   }) : []
   const active = Math.max(0, Math.min(index, matches.length - 1))
 
   function select(tab: SettingsTab) {
+    const title = matches.find(match => match.tab === tab)?.control
     setQuery('')
+    if (title && onLocate) {
+      onLocate(tab, title)
+      return
+    }
     onSelect(tab)
     input.current?.focus()
   }

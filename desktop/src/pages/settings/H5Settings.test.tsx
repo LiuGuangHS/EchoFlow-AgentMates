@@ -11,6 +11,7 @@ import { useProviderStore } from '@/stores/providerStore'
 import { providersApi } from '@/api/providers'
 import { settingsApi } from '@/api/settings'
 import { modelsApi } from '@/api/models'
+import { api } from '@/api/client'
 import type { SavedProvider } from '@/types/provider'
 
 vi.mock('../ActivitySettings', () => ({
@@ -31,6 +32,36 @@ beforeEach(() => {
   vi.spyOn(providersApi, 'updateSettings').mockResolvedValue({ ok: true })
 })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
+it('shows only the granted browser switch in paired H5 settings', async () => {
+  const original = location.href
+  try {
+    history.replaceState(null, '', '/remote')
+    const get = api.get
+    vi.spyOn(api, 'get').mockImplementation(path => path === '/api/browser-use'
+      ? Promise.resolve({ enabled: true, driver: 'system', revision: 1 }) : get(path))
+    render(<H5Settings />)
+    expect(await screen.findByRole('switch', { name: 'Allow browser control' })).toBeChecked()
+    expect(screen.queryByRole('radio', { name: 'System browser' })).toBeNull()
+    expect(screen.queryByPlaceholderText(/devtools\/browser/)).toBeNull()
+  } finally {
+    history.replaceState(null, '', original)
+  }
+})
+
+it('opens the trusted sign-in panel from the remote desktop provider page', async () => {
+  const original = location.href
+  try {
+    history.replaceState(null, '', '/remote')
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Electron/fixture')
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    useUIStore.setState({ pendingSettingsTab: 'providers' })
+    render(<H5Settings />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in to a provider' }))
+    expect(open).toHaveBeenCalledWith('/remote#provider-login', '_blank', 'noopener')
+  } finally {
+    history.replaceState(null, '', original)
+  }
+})
 it('shows one grouped list: connection, provider, phone-editable preferences, and computer-only settings read-only', async () => {
   useUIStore.setState({ activeSettingsTab: 'terminal' })
   render(<H5Settings />)

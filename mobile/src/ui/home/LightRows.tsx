@@ -3,6 +3,7 @@ import { Pressable, View } from 'react-native'
 import { LinearGradient } from 'expo-linear-gradient'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../Text'
+import { type } from '../palette'
 import { Icon, IconButton, Mono, StatusGlyph, useColors, type StatusKind } from '../kit'
 import { relativeLabel, type DashboardRow } from '../../core/dashboard'
 import { pendingWhileOffline } from './homeModel'
@@ -17,9 +18,6 @@ import {
   type RowState,
 } from './homeList'
 import { Elapsed, TimeLabel, useNow } from './parts'
-
-const floatShadow = (hair: string) =>
-  `0 1px 2px rgba(28,25,23,0.06), 0 4px 14px rgba(28,25,23,0.09), 0 0 0 1px ${hair}`
 
 const glyphOf: Record<RowState, StatusKind> = {
   waiting: 'attention',
@@ -44,44 +42,6 @@ function useTone() {
         : tone === 'run'
           ? colors.run
           : colors.ink3
-}
-
-/* ───────────── 顶部浮动按钮 ───────────── */
-
-/** 44pt 白色圆形浮动按钮。 */
-export function FloatButton({
-  label,
-  onPress,
-  disabled,
-  children,
-}: {
-  label: string
-  onPress(): void
-  disabled?: boolean
-  children: ReactNode
-}) {
-  const colors = useColors()
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ disabled }}
-      disabled={disabled}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        width: 44,
-        height: 44,
-        borderRadius: 22,
-        backgroundColor: colors.card,
-        boxShadow: floatShadow(colors.hair),
-        alignItems: 'center',
-        justifyContent: 'center',
-        opacity: disabled ? 0.4 : pressed ? 0.7 : 1,
-      })}
-    >
-      {children}
-    </Pressable>
-  )
 }
 
 /* ───────────── 范围药丸 ───────────── */
@@ -174,10 +134,12 @@ export function SectionTitle({ children, bottom = 6 }: { children: string; botto
 /** 「最近」行：状态标记 · 标题 + 副行（项目 · 状态/当前一步）· 右侧时间或走秒。 */
 export function RecentRow({
   row,
+  phoneProject,
   background,
   onPress,
 }: {
   row: DashboardRow
+  phoneProject?: string
   /** 这个会话正在跑的后台任务数；未知时不显示。 */
   background?: number
   onPress?(): void
@@ -186,7 +148,7 @@ export function RecentRow({
   const toneColor = useTone()
   const now = useNow(30000, rowState(row) === 'stalled')
   const state = rowState(row)
-  const line = recentLine(row, now)
+  const line = recentLine(row, now, phoneProject)
   const Sub = line.mono ? Mono : Text
   const body = (
     <>
@@ -196,15 +158,14 @@ export function RecentRow({
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text
           numberOfLines={1}
-          style={{ fontSize: 16, lineHeight: 23, fontWeight: state === 'review' ? '600' : '500', color: colors.ink }}
+          style={{ ...type.body, fontWeight: state === 'review' ? '600' : '500', color: colors.ink }}
         >
           {title(row)}
         </Text>
         <Sub
           numberOfLines={1}
           style={{
-            fontSize: line.mono ? 12.5 : 13,
-            lineHeight: 18,
+            ...type.meta,
             color: toneColor(line.tone),
           }}
         >
@@ -215,7 +176,7 @@ export function RecentRow({
         <View style={{ alignItems: 'flex-end', gap: 2 }}>
           {row.activity?.startedAt ? <Elapsed since={row.activity.startedAt} /> : null}
           {background ? (
-            <Text style={{ fontSize: 12, lineHeight: 16, color: colors.ink3 }}>后台 {background}</Text>
+            <Text style={{ ...type.caption, color: colors.ink3 }}>后台 {background}</Text>
           ) : null}
         </View>
       ) : (
@@ -267,10 +228,10 @@ export function OfflineRow({ row }: { row: DashboardRow }) {
         <StatusGlyph status={state === 'waiting' ? 'attention' : 'idle'} />
       </Lead>
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text numberOfLines={1} style={{ fontSize: 16, lineHeight: 23, fontWeight: '500', color: colors.ink }}>
+        <Text numberOfLines={1} style={{ ...type.body, fontWeight: '500', color: colors.ink }}>
           {title(row)}
         </Text>
-        <Text numberOfLines={1} style={{ fontSize: 13, lineHeight: 18, color: colors.ink3 }}>
+        <Text numberOfLines={1} style={{ ...type.meta, color: colors.ink3 }}>
           {state === 'waiting' ? pendingWhileOffline(row.activity) : '断开时在运行 · 状态未知'}
         </Text>
       </View>
@@ -280,45 +241,55 @@ export function OfflineRow({ row }: { row: DashboardRow }) {
 
 /* ───────────── 项目 ───────────── */
 
-/** 项目头：文件夹 + 项目名（点开/收起），折叠时右侧提示有人在等/在跑，最右是在此项目新任务。 */
+/** 本机有更多会话时，文件夹独立打开文件，项目名和箭头展开或收起会话。 */
 export function ProjectHeader({
   group,
   canStart,
   onToggle,
+  onFiles,
   onNewTask,
 }: {
   group: ProjectGroup
   canStart: boolean
   onToggle(): void
+  onFiles?(): void
   onNewTask(): void
 }) {
   const colors = useColors()
   const toneColor = useTone()
   const badge = group.expanded ? null : projectBadge(group)
+  const separateFiles = onFiles && group.expandable
+  const action = group.expandable
+    ? (group.expanded ? '收起会话' : '展开会话')
+    : onFiles ? '查看文件' : ''
   return (
-    <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: 16, paddingRight: 4 }}>
+    <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', marginHorizontal: -16, paddingLeft: separateFiles ? 6 : 16, paddingRight: 4 }}>
+      {separateFiles ? (
+        <IconButton icon="folder" label={`查看 ${group.name} 的文件`} color={colors.ink2} onPress={onFiles} />
+      ) : null}
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${group.name}，${group.total} 个任务${badge ? `，${badge.text}` : ''}`}
+        accessibilityLabel={[group.name, `${group.total} 个任务`, badge?.text, action].filter(Boolean).join('，')}
         accessibilityState={group.expandable ? { expanded: group.expanded } : undefined}
-        disabled={!group.expandable}
-        onPress={onToggle}
+        disabled={!group.expandable && !onFiles}
+        onPress={group.expandable ? onToggle : onFiles}
         style={({ pressed }) => ({
           flex: 1,
           minWidth: 0,
           height: 48,
           flexDirection: 'row',
           alignItems: 'center',
-          gap: 12,
+          gap: separateFiles ? 6 : 12,
           opacity: pressed ? 0.6 : 1,
         })}
       >
-        <View style={{ width: 22, alignItems: 'center' }}>
-          <Icon name="folder" size={22} color={colors.ink2} />
-        </View>
+        {!separateFiles ? <Icon name="folder" size={22} color={colors.ink2} /> : null}
         <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 16, fontWeight: '600', color: colors.ink }}>
           {group.name}
         </Text>
+        {separateFiles ? (
+          <Icon name={group.expanded ? 'chevron-down' : 'chevron-right'} size={16} color={colors.ink2} />
+        ) : null}
         {badge ? (
           <Text style={{ marginLeft: 'auto', paddingRight: 2, fontSize: 13, color: toneColor(badge.tone) }}>
             {badge.text}
@@ -415,14 +386,17 @@ export function MoreSessions({ count, onPress }: { count: number; onPress(): voi
 
 /** 假输入框：点哪里都进入新任务页（真正的输入在那边），样子与会话页的输入框一致。 */
 export function FloatingComposer({
+  local,
   disabled,
   onPress,
 }: {
+  local: boolean
   disabled?: boolean
   onPress(): void
 }) {
   const colors = useColors()
   const insets = useSafeAreaInsets()
+  const prompt = local ? '想在本机做什么' : '想让电脑做什么'
   return (
     <View
       pointerEvents="box-none"
@@ -436,7 +410,7 @@ export function FloatingComposer({
       />
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="新任务，想让电脑做什么"
+        accessibilityLabel={`新任务，${prompt}`}
         accessibilityState={{ disabled }}
         disabled={disabled}
         onPress={onPress}
@@ -454,7 +428,7 @@ export function FloatingComposer({
         })}
       >
         <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 16, color: colors.ink3 }}>
-          想让电脑做什么…
+          {prompt}…
         </Text>
         <View
           style={{

@@ -13,6 +13,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { FIELD_BASE_CLASSES, FIELD_SIZE_CLASSES, fieldStateClasses } from '@/components/ui/Input'
 import { useDismissable } from '@/hooks/useDismissable'
 import { cx } from '@/lib/cx'
+import { pickerInputHandlers } from '@/lib/ime'
 import type { ProviderModelGroup } from '@/lib/providerModels'
 
 type ModelIdComboboxProps = {
@@ -206,7 +207,7 @@ export function ModelIdCombobox({
               setOpen(true)
             }
           }}
-          onKeyDown={handleKeyDown}
+          {...pickerInputHandlers({ onKeyDown: handleKeyDown })}
           className={cx(
             FIELD_BASE_CLASSES,
             FIELD_SIZE_CLASSES.lg,

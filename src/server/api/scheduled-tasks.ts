@@ -12,6 +12,11 @@
  */
 
 import { z } from 'zod/v4'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
+import { validateUuid } from '../../utils/uuid.js'
+import { resolveMobileProject } from '../services/mobileProject.js'
+import { sessionService } from '../services/sessionService.js'
+import { ProviderService } from '../services/providerService.js'
 import { CronService } from '../services/cronService.js'
 import { cronScheduler } from '../services/cronScheduler.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
@@ -29,6 +34,8 @@ const taskMutationSchema = scheduledTaskEditableSchema.extend({
   notification: z.strictObject({ enabled: z.boolean(), channels: z.array(z.enum(['desktop', 'telegram', 'feishu'])).max(3) }).optional(),
   expectedRevision: z.number().int().positive().optional(),
 })
+
+const actionSchema = taskMutationSchema.pick({ expectedRevision: true })
 
 export async function handleScheduledTasksApi(
   req: Request,
@@ -119,22 +126,22 @@ export async function handleScheduledTasksApi(
     if (method === 'POST' && !taskId) {
       const { expectedRevision: _revision, ...body } = await parseJsonBody(req)
       if (!body.prompt) throw ApiError.badRequest('prompt is required')
+      if (isMobileSidecar()) await validateMobileTask(body)
       const task = await cronService.createTask({ ...body, prompt: body.prompt })
+      if (isMobileSidecar()) cronScheduler.start()
       return Response.json({ task }, { status: 201 })
     }
 
     // ── POST /api/scheduled-tasks/:id/run ──────────────────────────────────
-    // Fire-and-forget: start execution in background, return immediately.
-    // The frontend polls GET /:id/runs to track progress.
     if (method === 'POST' && taskId && subResource === 'run') {
-      const tasks = await cronService.listTasks()
-      const task = tasks.find((t) => t.id === taskId)
+      const { expectedRevision } = await parseTaskAction(req)
+      const task = await cronService.getTask(taskId)
       if (!task) throw ApiError.notFound(`Task ${taskId} not found`)
-      cronScheduler.executeTask(task, { createSession: true }).catch((err) => {
-        console.error(`[ScheduledTasks] Manual run failed for task ${taskId}:`, err)
-      })
-      // Small delay to let appendRun() write the "running" entry to disk
-      await new Promise((r) => setTimeout(r, 200))
+      if (expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1)) {
+        throw ApiError.conflict('Task was changed; reload before running')
+      }
+      if (isMobileSidecar()) await validateMobileTask(task)
+      await cronScheduler.startManualTask(task)
       return Response.json({ ok: true })
     }
 
@@ -142,12 +149,13 @@ export async function handleScheduledTasksApi(
     if (method === 'PUT' && taskId && !subResource) {
       const { expectedRevision, ...body } = await parseJsonBody(req)
       const task = await cronService.updateTask(taskId, body, { expectedRevision })
+      if (isMobileSidecar() && body.enabled) cronScheduler.start()
       return Response.json({ task })
     }
 
     // ── DELETE /api/scheduled-tasks/:id ───────────────────────────────────
     if (method === 'DELETE' && taskId && !subResource) {
-      await cronService.deleteTask(taskId)
+      await cronService.deleteTask(taskId, await parseTaskAction(req))
       return Response.json({ ok: true })
     }
 
@@ -163,6 +171,35 @@ export async function handleScheduledTasksApi(
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
+async function validateMobileTask(task: z.infer<typeof taskMutationSchema>) {
+  if (!task.execution || !task.schedule) throw ApiError.badRequest('请选择执行会话和时间')
+  if (task.execution.kind === 'session') {
+    const id = validateUuid(task.execution.targetSessionId)
+    const info = id && await sessionService.getSessionLaunchInfo(id)
+    if (!info || !await sessionService.matchesMobileSessionProject(info, info.workDir)) {
+      throw ApiError.badRequest('请选择已有的本机会话')
+    }
+    return
+  }
+  task.folderPath = await resolveMobileProject(task.folderPath)
+  if (!task.providerId || !(await new ProviderService().checkAuthStatus(task.providerId)).hasAuth)
+    throw ApiError.badRequest('请在本机设置中配置模型后再运行任务')
+}
+
+// Legacy clients send either an empty request or {}. A malformed guard must never become unguarded.
+async function parseTaskAction(req: Request) {
+  const text = await req.text()
+  let value: unknown
+  try {
+    value = text === '' ? {} : JSON.parse(text)
+  } catch {
+    throw ApiError.badRequest('Invalid JSON body')
+  }
+  const parsed = actionSchema.safeParse(value)
+  if (!parsed.success) throw ApiError.badRequest('Expected an optional positive integer expectedRevision')
+  return parsed.data
+}
+
 async function parseJsonBody(req: Request): Promise<z.infer<typeof taskMutationSchema>> {
   let value: unknown
   try {
@@ -172,5 +209,15 @@ async function parseJsonBody(req: Request): Promise<z.infer<typeof taskMutationS
   }
   const parsed = taskMutationSchema.safeParse(value)
   if (!parsed.success) throw ApiError.badRequest(parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ').slice(0, 2000))
-  return parsed.data
+  const body = parsed.data
+  if (isMobileSidecar()) {
+    if (body.useWorktree || body.permissionMode !== undefined || body.notification?.enabled ||
+        (body.notificationPolicy && body.notificationPolicy !== 'none'))
+      throw ApiError.badRequest('本机任务沿用会话权限，不支持工作树和电脑通知')
+    // The phone edits timing and enabled state. Keep the original execution binding.
+    if (req.method === 'PUT' && (body.execution || body.folderPath !== undefined ||
+        body.providerId !== undefined || body.model !== undefined))
+      throw ApiError.badRequest('请新建任务来更换执行会话或模型')
+  }
+  return body
 }

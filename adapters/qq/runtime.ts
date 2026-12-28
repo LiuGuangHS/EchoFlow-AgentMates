@@ -1,3 +1,4 @@
+import { reportChannelState } from '../common/channel-state.js'
 import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/migration-lifecycle.js'
 /**
  * QQ Adapter for EchoFlow AgentMates Desktop
@@ -159,7 +160,7 @@ const port: ChatPort = {
   },
   async sendImage(chatId, image: OutboundImage) {
     const check = checkAttachmentLimit('image', image.buffer.length, image.mime)
-    if (!check.ok) {
+    if (check.ok === false) {
       console.warn('[QQ] Outbound image rejected:', check.hint)
       return
     }
@@ -215,7 +216,7 @@ async function collectAttachments(
     }
     const local = result.value
     const check = checkAttachmentLimit(local.kind, local.size, local.mimeType)
-    if (!check.ok) {
+    if (check.ok === false) {
       await port.sendNotice(chatId, check.hint)
       continue
     }
@@ -254,6 +255,7 @@ bot.on('message', async (_ctx, message) => {
   })
 })
 
+bot.on('ready', () => reportChannelState('online'))
 bot.on('ready', () => console.log('[QQ] Gateway ready, bot is running!'))
 bot.on('resumed', () => console.log('[QQ] Gateway session resumed'))
 bot.on('error', (err: Error) => console.error('[QQ] Connection error:', err.message))

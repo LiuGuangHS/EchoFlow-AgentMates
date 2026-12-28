@@ -18,7 +18,7 @@ import {
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
 } from '../constants/deepseekAccountProvider'
 import { BUNDLED_PROVIDER_PRESETS } from '../config/providerPresets'
-import { resolveProviderRuntimeModelId, resolveProviderSlotModelId } from '../lib/runtimeSelection'
+import { resolveConfiguredProviderModelId } from '../lib/runtimeSelection'
 import type {
   SavedProvider,
   ModelMapping,
@@ -116,30 +116,15 @@ function mergeSavedOrderIntoProviderOrder(providerOrder: string[], savedOrder: s
   })
 }
 
-function providerModelIds(provider: SavedProvider): Set<string> {
-  if (provider.credentialSource?.kind === 'echoflowsihub-app-oauth') {
-    return new Set(provider.credentialSource.models.map(model => model.id))
-  }
-  return new Set(
-    (Object.keys(provider.models) as Array<keyof SavedProvider['models']>)
-      .map((slot) => resolveProviderSlotModelId(provider, slot))
-      .filter(Boolean),
-  )
-}
-
 function resolveRuntimeRefreshSelection(
   provider: SavedProvider,
   activeId: string | null,
   currentSelection: RuntimeSelection | undefined,
 ): RuntimeSelection | null {
   if (currentSelection?.providerId === provider.id) {
-    const modelIds = providerModelIds(provider)
-    const modelId = resolveProviderRuntimeModelId(provider, currentSelection.modelId)
     return {
       providerId: provider.id,
-      modelId: modelIds.has(modelId)
-        ? modelId
-        : resolveProviderSlotModelId(provider, 'main'),
+      modelId: resolveConfiguredProviderModelId(provider, currentSelection.modelId),
       ...(currentSelection.effortLevel ? { effortLevel: currentSelection.effortLevel } : {}),
     }
   }
@@ -147,7 +132,7 @@ function resolveRuntimeRefreshSelection(
   if (!currentSelection && activeId === provider.id) {
     return {
       providerId: provider.id,
-      modelId: resolveProviderSlotModelId(provider, 'main'),
+      modelId: resolveConfiguredProviderModelId(provider),
     }
   }
 
@@ -219,7 +204,8 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
           const before = previous.find(item => item.id === provider.id)
           if (!before) continue
           const modelChanged = before.models.main !== provider.models.main
-          if (modelChanged || provider.credentialSource.kind === 'echoflowsihub-app-oauth') {
+          const { kind } = provider.credentialSource
+          if (modelChanged || kind === 'echoflowsihub-app-oauth' || kind === 'echoflow-main-free') {
             refreshSessionsForProvider(provider, activeId, !modelChanged)
           }
           if (modelChanged && provider.id === activeId) await useSettingsStore.getState().fetchAll()

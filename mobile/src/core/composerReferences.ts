@@ -1,7 +1,9 @@
-import type { ApiClient } from './client'
+import { ApiError, type ApiClient } from './client'
 import type { RuntimeConfig } from './types'
 import type { SkillCommand } from './chatComposer'
 import { isCommandVisible, isReferenceVisible } from './capabilityVisibility'
+import { phoneId } from './localRuntime'
+import { projectNameFromPath } from './newTask'
 
 export type ComposerReference = {
   kind: 'skill' | 'plugin' | 'session'
@@ -94,7 +96,7 @@ export function sessionTargets(references: ComposerReference[] | undefined, host
   for (const ref of references ?? []) {
     if (ref.kind !== 'session') continue
     if (ref.hostId !== hostId || !validSessionTarget(ref.id) || ref.id === current)
-      throw new Error('会话引用已失效，请从当前电脑重新选择。')
+      throw new Error('会话引用已失效，请从当前设备重新选择。')
     ids.add(ref.id)
   }
   if (ids.size > 20) throw new Error('一次最多引用 20 个会话。')
@@ -104,15 +106,16 @@ export function sessionTargets(references: ComposerReference[] | undefined, host
 export async function loadSessionChoices(client: ApiClient, current: string | undefined, signal: AbortSignal) {
   const data = await client.get<{ sessions: { id: string; title: string; workDir?: string | null }[] }>(
     '/api/sessions?limit=100', { signal })
-  if (!Array.isArray(data?.sessions)) throw new Error('电脑返回的会话列表无效。')
+  if (!Array.isArray(data?.sessions)) throw new Error('返回的会话列表无效。')
   const seen = new Set<string>()
   return data.sessions.slice(0, 100).flatMap((item): ComposerReference[] => {
     if (!validSessionTarget(item?.id) || item.id === current || seen.has(item.id)) return []
     seen.add(item.id)
+    const workDir = typeof item.workDir === 'string' ? item.workDir : ''
     return [{
       kind: 'session', hostId: client.host.id, id: item.id, name: item.id,
       displayName: typeof item.title === 'string' && item.title.trim() || item.id,
-      description: typeof item.workDir === 'string' ? item.workDir : '', modelText: '',
+      description: client.host.id === phoneId ? projectNameFromPath(workDir) : workDir, modelText: '',
     }]
   })
 }
@@ -124,17 +127,23 @@ export async function loadComposerCandidates(client: ApiClient, context: {
   if (context.workDir) query.set('cwd', context.workDir)
   if (context.runtime) query.set('providerId', context.runtime.providerId ?? 'claude-official')
   if (context.lean) query.set('agentProfile', 'lean')
+  function unsupported(error: unknown) {
+    if (signal.aborted || !(error instanceof ApiError) || ![404, 405].includes(error.status)) throw error
+    return undefined
+  }
+  const commandPath = context.sessionId
+    ? `/api/sessions/${encodeURIComponent(context.sessionId)}/slash-commands`
+    : `/api/skills/commands?${query}`
   const [references, commands] = await Promise.all([
-    client.get<{ skills: ComposerReference[]; plugins: ComposerReference[] }>(`/api/skills/mentions?${query}`, { signal }),
-    context.sessionId
-      ? client.get<{ commands: SkillCommand[] }>(`/api/sessions/${encodeURIComponent(context.sessionId)}/slash-commands`, { signal })
-      : client.get<{ commands: SkillCommand[] }>(`/api/skills/commands?${query}`, { signal }),
+    client.get<{ skills: ComposerReference[]; plugins?: ComposerReference[] }>(`/api/skills/mentions?${query}`, { signal }).catch(unsupported),
+    client.get<{ commands: SkillCommand[] }>(commandPath, { signal }).catch(unsupported),
   ])
-  const candidates: ComposerCandidate[] = [...references.skills, ...references.plugins].filter(isReferenceVisible).flatMap((reference): ComposerCandidate[] =>
+  const entries = [...(references?.skills ?? []), ...(references?.plugins ?? [])]
+  const candidates: ComposerCandidate[] = entries.filter(isReferenceVisible).flatMap((reference): ComposerCandidate[] =>
     reference.kind === 'session' ? [] : [{
     name: reference.name, description: reference.description, kind: reference.kind, reference,
   }])
-  for (const command of commands.commands.filter(isCommandVisible)) {
+  for (const command of (commands?.commands ?? []).filter(isCommandVisible)) {
     if (!candidates.some((candidate) => candidate.name === command.name)) candidates.push(command)
   }
   for (const command of [{ name: 'model', description: '选择这次任务的模型' }, { name: 'permissions', description: '选择权限模式' }]) {

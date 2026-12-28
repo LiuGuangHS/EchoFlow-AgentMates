@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { useConnection } from '../../state/AppContext'
 import type { SessionActivity } from '../../core/sessionActivity'
@@ -14,16 +14,17 @@ import {
 import type { BackgroundTask } from '../../core/operations'
 import type { Host } from '../../core/types'
 import { DetentSheet } from '../DetentSheet'
-import { EmptyState, Icon, InlineError, Mono, Spinner, useColors, type IconName } from '../kit'
+import { EmptyState, Icon, InlineError, Mono, Spinner, TextButton, useColors, type IconName } from '../kit'
+import { type } from '../palette'
 import { Text } from '../Text'
 import { ConfirmSheet } from './ConfirmSheet'
 import { TaskOutputSheet } from './TaskOutputSheet'
-import { MemberCard, UnassignedCard } from './TeamMembers'
+import { MemberCard, TeamMessages, UnassignedCard } from './TeamMembers'
 import { agentStatusText, clock } from './activityView'
 import { useNow } from './useNow'
 
-type Group = 'tasks' | 'subagents' | 'team' | 'commands'
-type Confirm = { ids: string[]; all?: boolean; subject?: string }
+type Group = 'tasks' | 'subagents' | 'team' | 'messages' | 'commands'
+type Confirm = { ids: string[]; all?: boolean; subject?: string; stopKey?: string }
 
 /**
  * 运行中底单：标题行「运行中 · 32:35」+ 右上「全部停止」，下面按 任务 → 团队 →
@@ -38,6 +39,7 @@ export function ActivitySheet({
   onOpenAgent,
   host,
   sessionId,
+  stopKey,
   onStopTurn,
   launching,
   onOpenMember,
@@ -54,6 +56,7 @@ export function ActivitySheet({
   sessionId?: string
   /** 「全部停止」确认后额外调用，用来同时停掉主 Agent 这一轮。 */
   onStopTurn?(): void
+  stopKey?: string
   /** 团队方案已确认、成员还没出现时，正在启动的成员数。 */
   launching?: number
   /** 点成员卡：底单先关闭，再由整合者打开它的执行记录。 */
@@ -61,8 +64,18 @@ export function ActivitySheet({
 }) {
   const colors = useColors()
   const { client } = useConnection(host.id)
+  const { refresh } = activity
+  useEffect(() => {
+    if (visible) void refresh()
+  }, [visible, refresh])
   const [confirm, setConfirm] = useState<Confirm | null>(null)
   const [detail, setDetail] = useState<BackgroundTask | null>(null)
+  const [owner, setOwner] = useState(client)
+  if (owner !== client) {
+    setOwner(client)
+    setDetail(null)
+    setConfirm(null)
+  }
   const close = () => {
     setConfirm(null)
     setDetail(null)
@@ -72,7 +85,9 @@ export function ActivitySheet({
   const active = activity.active || !!launching
   const running = [...activity.subagents, ...activity.commands].filter((row) => row.status === 'running')
   const allStopping = running.length > 0 && running.every((row) => row.stopping)
+  const changed = confirm?.all && confirm.stopKey !== stopKey
   const stop = () => {
+    if (changed) return
     const request = confirm
     setConfirm(null)
     if (!request) return
@@ -92,7 +107,7 @@ export function ActivitySheet({
           style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 4 }}
         >
           {active ? <Spinner size={15} thickness={2.4} /> : null}
-          <Text style={{ fontSize: 17, lineHeight: 22, fontWeight: '600', color: colors.ink }}>
+          <Text style={{ ...type.nav, color: colors.ink }}>
             {active ? '运行中' : '任务'}
           </Text>
           {active && elapsed ? (
@@ -102,24 +117,17 @@ export function ActivitySheet({
       }
       right={
         running.length > 0 ? (
-          <Pressable
-            accessibilityRole="button"
+          <TextButton
+            title={allStopping ? '停止中' : '全部停止'}
             accessibilityLabel="全部停止"
-            accessibilityState={{ disabled: allStopping }}
+            strong
+            color={colors.err}
+            fontSize={type.callout.fontSize}
+            hitSlop={0}
             disabled={allStopping}
-            onPress={() => setConfirm({ ids: running.map((row) => row.id), all: true })}
-            style={({ pressed }) => ({
-              height: 44,
-              paddingHorizontal: 14,
-              marginRight: -10,
-              justifyContent: 'center',
-              opacity: allStopping ? 0.45 : pressed ? 0.6 : 1,
-            })}
-          >
-            <Text style={{ fontSize: 15, fontWeight: '600', color: colors.err }}>
-              {allStopping ? '停止中' : '全部停止'}
-            </Text>
-          </Pressable>
+            onPress={() => setConfirm({ ids: running.map((row) => row.id), all: true, stopKey })}
+            style={{ paddingHorizontal: 14, marginRight: -10 }}
+          />
         ) : undefined
       }
     >
@@ -152,6 +160,8 @@ export function ActivitySheet({
           detail="已修改的文件会保留，尚未完成的输出可能不完整。"
           confirmTitle="确认停止"
           destructive
+          disabled={changed}
+          error={changed ? '停止目标已变化，请关闭后重新确认。' : undefined}
           onConfirm={stop}
           onClose={() => setConfirm(null)}
         />
@@ -188,7 +198,7 @@ function Content({
   const now = useNow(activity.runningCount > 0)
   const summaries = sectionSummaries(activity)
   const hasTasks = activity.tasks.length > 0
-  const team = activity.team
+  const team = activity.team ?? (launching ? null : activity.archivedTeam)
   // 半高放不下全部：有任务或团队时子 Agent 默认折起来。
   const [open, setOpen] = useState<Partial<Record<Group, boolean>>>({})
   const isOpen = (group: Group) =>
@@ -223,7 +233,7 @@ function Content({
   if (team || launching)
     section(
       'team',
-      '团队',
+      activity.team || launching ? '团队' : '已归档团队',
       team ? summaries.team : '启动中',
       <>
         {team?.progress.total ? <ProgressBar done={team.progress.done} total={team.progress.total} /> : null}
@@ -240,6 +250,13 @@ function Content({
           {launching ? <LaunchingCard count={launching} /> : null}
         </View>
       </>
+    )
+  if (team && activity.teamMessages.length)
+    section(
+      'messages',
+      '团队消息',
+      `${activity.teamMessages.length} 条`,
+      <TeamMessages key={team.incarnationId} messages={activity.teamMessages} />
     )
   if (activity.subagents.length)
     section(
@@ -407,8 +424,7 @@ function TaskLine({ task }: { task: PlanTask }) {
         <Text
           numberOfLines={1}
           style={{
-            fontSize: 15,
-            lineHeight: 20,
+            ...type.callout,
             fontWeight: active ? '600' : '400',
             color: done ? colors.ink3 : colors.ink,
             textDecorationLine: done ? 'line-through' : 'none',
@@ -417,7 +433,7 @@ function TaskLine({ task }: { task: PlanTask }) {
           {task.title}
         </Text>
         {active && task.detail ? (
-          <Text numberOfLines={1} style={{ fontSize: 13, lineHeight: 17, color: colors.run }}>
+          <Text numberOfLines={1} style={{ ...type.meta, color: colors.run }}>
             {task.detail}
           </Text>
         ) : null}
@@ -484,7 +500,7 @@ function SubagentCard({ row, now, onPress }: { row: SubagentRow; now: number; on
         </View>
       </View>
       {row.stats ? (
-        <Text style={{ fontSize: 13, lineHeight: 18, color: colors.ink3, paddingLeft: 23, paddingTop: 1 }}>
+        <Text style={{ ...type.meta, color: colors.ink3, paddingLeft: 23, paddingTop: 1 }}>
           {row.stats}
         </Text>
       ) : null}
@@ -511,7 +527,7 @@ function SubagentCard({ row, now, onPress }: { row: SubagentRow; now: number; on
 function StepRow({ step, current }: { step: StepLine; current: boolean }) {
   const colors = useColors()
   const text = [step.verb, step.object].filter(Boolean).join(' ')
-  const style = { flex: 1, minWidth: 0, fontSize: 12, lineHeight: 16, color: current ? colors.ink : colors.ink3 }
+  const style = { flex: 1, minWidth: 0, ...type.caption, color: current ? colors.ink : colors.ink3 }
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
       {current ? (
@@ -615,7 +631,7 @@ function CommandLine({
         {running ? <View style={{ width: row.stopping ? 82 : 66 }} /> : null}
       </View>
       {row.lastLine ? (
-        <Mono numberOfLines={1} style={{ fontSize: 12, lineHeight: 16, color: colors.ink3, paddingLeft: 25 }}>
+        <Mono numberOfLines={1} style={{ ...type.caption, color: colors.ink3, paddingLeft: 25 }}>
           {row.lastLine}
         </Mono>
       ) : null}

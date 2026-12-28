@@ -14,6 +14,89 @@ const runtime = fileURLToPath(new URL('../runtime.ts', import.meta.url))
 const lifecycle = fileURLToPath(new URL('../../common/migration-lifecycle.ts', import.meta.url))
 const attachmentStore = fileURLToPath(new URL('../../common/attachment/attachment-store.ts', import.meta.url))
 
+it.each(['upload', 'receipt'] as const)('recovers an interrupted %s once without resending the file', async stage => {
+  const home = await mkdtemp(join(tmpdir(), 'wechat-recover-'))
+  try {
+    await writeFile(join(home, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: ['fixture-chat'] } }))
+    await writeFile(join(home, 'report.pdf'), 'fixture')
+    const env = createSandboxedTestEnvironment(home, {
+      CLAUDE_CONFIG_DIR: home, ADAPTER_DEFAULT_PROJECT_DIR: home, ADAPTER_ALLOWED_PROJECT_ROOTS: home,
+      WECHAT_ACCOUNT_ID: 'fixture-account', WECHAT_BOT_TOKEN: 'fixture-token', WECHAT_BASE_URL: 'https://fixture.invalid',
+      ADAPTER_SERVER_URL: 'ws://fixture.invalid',
+    })
+    for (const restart of [false, true]) {
+      const { stdout } = await run(process.execPath, ['--no-env-file', '--eval', `
+        import { writeSync } from 'node:fs'
+        const restart = ${restart}
+        const stage = ${JSON.stringify(stage)}
+        const message = {
+          message_id: 42, from_user_id: 'fixture-chat',
+          item_list: [{ type: 1, text_item: { text: '/send report.pdf' } }],
+        }
+        const interrupted = Promise.withResolvers()
+        const hold = () => {
+          interrupted.resolve()
+          return new Promise(() => {})
+        }
+        let polls = 0
+        globalThis.fetch = async (url, init) => {
+          switch (new URL(url).pathname) {
+            case '/ilink/bot/getupdates':
+              polls++
+              if (!restart && polls === 2) {
+                await interrupted.promise
+                process.exit(0)
+              }
+              if (restart && polls === 3) process.exit(0)
+              if (restart && stage === 'receipt') throw new DOMException('idle', 'TimeoutError')
+              return Response.json({ msgs: [message], get_updates_buf: 'next' })
+            case '/api/sessions/power-activity-lease': return Response.json({ ok: true })
+            case '/ilink/bot/getuploadurl':
+              writeSync(1, 'TICKET\\n')
+              return Response.json({ ret: 0, upload_param: 'ticket' })
+            case '/c2c/upload':
+              if (stage === 'upload') return hold()
+              return new Response(null, { headers: { 'x-encrypted-param': 'handle' } })
+            case '/ilink/bot/sendmessage': {
+              const item = JSON.parse(init.body).msg.item_list[0]
+              if (item.type !== 1) {
+                writeSync(1, 'SUBMITTED\\n')
+                return hold()
+              }
+              writeSync(1, 'NOTICE ' + JSON.stringify(item.text_item.text) + '\\n')
+              return Response.json({ ret: 0 })
+            }
+            default: throw Error('Unexpected fixture request')
+          }
+        }
+        const adapter = await import(${JSON.stringify(runtime)})
+        if (!restart) adapter.sessionStore.set('fixture-chat', 'fixture-session', process.cwd())
+        adapter.startWeChatAdapter()
+      `], { env, cwd: home, timeout: 5_000, killSignal: 'SIGKILL' })
+      if (!restart) {
+        expect(stdout).toContain('TICKET')
+        expect(stdout.includes('SUBMITTED')).toBe(stage === 'receipt')
+        continue
+      }
+      expect(stdout).not.toMatch(/TICKET|SUBMITTED|report\.pdf/)
+      expect(stdout.match(/^NOTICE /gm) ?? []).toHaveLength(1)
+      expect(stdout).toContain('微信投递批次')
+      expect(stdout).toContain('中断')
+      if (stage === 'upload') {
+        expect(stdout).toContain('文件上传')
+        expect(stdout).toContain('未发送 1')
+        expect(stdout).toContain('可补发第 1 项')
+      } else {
+        expect(stdout).toContain('等待投递回执')
+        expect(stdout).toContain('未知 1')
+        expect(stdout).not.toContain('可补发')
+      }
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+}, 15_000)
+
 it.each(['idle poll', 'retry backoff', 'active reply', 'pending attachment GC'] as const)('quiesces WeChat during %s without consuming late updates', async (scenario) => {
   const home = await mkdtemp(join(tmpdir(), 'wechat-quiesce-'))
   const root = join(home, 'data')

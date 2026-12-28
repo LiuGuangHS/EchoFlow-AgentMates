@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from './productIdentity.generated.js'
 import { createHash } from 'crypto'
 import * as nativeFs from 'fs'
 import { open, readFile, realpath, stat } from 'fs/promises'
@@ -343,7 +344,7 @@ export const getWorktreeCount = async (): Promise<number> => {
 export const stashToCleanState = async (message?: string): Promise<boolean> => {
   try {
     const stashMessage =
-      message || `Claude Code auto-stash - ${new Date().toISOString()}`
+      message || `${PRODUCT_NAME} auto-stash - ${new Date().toISOString()}`
 
     // First, check if we have untracked files
     const { untracked } = await getFileStatus()

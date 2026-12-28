@@ -7,14 +7,16 @@ import { modes } from '../modes'
 import { ChoiceRow } from '../newtask/ChoiceRow'
 import type { PermissionMode } from '../../core/types'
 
-/** 新任务默认权限：点一项立即写到当前电脑，成功后收起，失败留在弹层里显示原因。 */
+/** 新任务默认权限：点一项立即写到当前设备，成功后收起，失败留在弹层里显示原因。 */
 export function PermissionSheet({
   visible,
+  local,
   current,
   onClose,
   onSelect,
 }: {
   visible: boolean
+  local: boolean
   current: string
   onClose(): void
   onSelect(mode: PermissionMode): Promise<void>
@@ -32,7 +34,7 @@ export function PermissionSheet({
       void save(mode)
       return
     }
-    const copy = modeConfirmation(mode === 'auto' ? 'auto' : 'bypassPermissions')
+    const copy = modeConfirmation(mode === 'auto' ? 'auto' : 'bypassPermissions', undefined, local)
     Alert.alert(copy.title, `${copy.message}\n\n之后新任务都会默认使用这一档。`, [
       { text: '取消', style: 'cancel' },
       {
@@ -72,7 +74,7 @@ export function PermissionSheet({
             {index > 0 && <Separator />}
             <ChoiceRow
               title={mode.title}
-              detail={mode.description}
+              detail={local && mode.id === 'auto' ? '按本机的自动审批规则处理' : mode.description}
               selected={mode.id === current}
               disabled={Boolean(saving)}
               onPress={() => {

@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { handleProxyRequest } from '../proxy/handler.js'
 import { handleEchoFlowApi } from '../api/echoflow.js'
 import { echoFlowAccountService } from '../services/echoflowApiService.js'
+import { ProviderService, type ProviderProcessBinding } from '../services/providerService.js'
 import { mainFreeAttestHeaders } from '../services/echoFlowMainFreeService.js'
 import { setEchoFlowMainFreeRetryWaitForTests } from '../proxy/echoFlowMainFreeRetry.js'
 
@@ -17,6 +18,7 @@ let oldNetworkBridgeToken: string | undefined
 let oldFetch: typeof fetch
 let inferenceCalls: { url: string; headers: Headers; body: Record<string, unknown> }[]
 let retryWaits: number[]
+let freeModels: string[]
 
 /** Drive the whole retry budget without spending real time on the backoff. */
 async function compressRetryWaits(delayMs: number) {
@@ -39,8 +41,9 @@ beforeEach(async () => {
   oldFetch = globalThis.fetch
   inferenceCalls = []
   retryWaits = []
+  freeModels = ['main-free-model']
   setEchoFlowMainFreeRetryWaitForTests(compressRetryWaits)
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = Object.assign(mock(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     const headers = new Headers(init?.headers)
     if (url.endsWith('/api/user/self')) {
@@ -57,7 +60,7 @@ beforeEach(async () => {
       return Response.json({ success: true, data: { key: `dsk-${payload}.signature` } })
     }
     if (url.endsWith('/api/desktop-config/model-delivery')) {
-      return Response.json({ success: true, data: { free_models: ['main-free-model'] } })
+      return Response.json({ success: true, data: { free_models: freeModels } })
     }
     if (url.endsWith('/desktop/v1/chat/completions')) {
       inferenceCalls.push({ url, headers, body: JSON.parse(String(init?.body)) as Record<string, unknown> })
@@ -68,7 +71,7 @@ beforeEach(async () => {
       })
     }
     throw new Error(`Unexpected upstream request ${url}`)
-  }) as typeof fetch
+  }), { preconnect() {} })
 })
 
 afterEach(async () => {
@@ -110,6 +113,13 @@ async function configuredProvider() {
   return (await created.json() as { provider: { id: string } }).provider.id
 }
 
+async function openProcess(providerId: string) {
+  const capture: { binding?: ProviderProcessBinding } = {}
+  const { env } = await new ProviderService().resolveProcessProvider(providerId, capture)
+  const reference = new URL(env.ANTHROPIC_BASE_URL!).pathname.split('/').pop()!
+  return { reference, binding: capture.binding! }
+}
+
 function inferenceRequest(providerId: string, model: string) {
   const url = new URL(`http://127.0.0.1/proxy/providers/${providerId}/v1/messages`)
   return handleProxyRequest(new Request(url, {
@@ -132,14 +142,14 @@ function streamingInferenceRequest(providerId: string, model: string) {
 function scriptUpstream(answers: (() => Response)[]) {
   const original = globalThis.fetch
   let index = 0
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = Object.assign(mock(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     if (!url.endsWith('/desktop/v1/chat/completions')) return original(input, init)
     inferenceCalls.push({ url, headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) as Record<string, unknown> })
     const answer = answers[Math.min(index, answers.length - 1)]!
     index += 1
     return answer()
-  }) as typeof fetch
+  }), { preconnect() {} })
 }
 
 function sseResponse(frames: string[]) {
@@ -156,6 +166,44 @@ const COMPLETED_CHUNK = 'data: {"id":"1","model":"main-free-model","choices":[{"
 const DONE = 'data: [DONE]\n\n'
 
 describe('main free-tier provider proxy', () => {
+  test('automatic sync keeps a valid free model and its process until the account signs in again', async () => {
+    freeModels = ['main-free-model', 'other-free-model']
+    const providerId = await configuredProvider()
+    const select = await accountRoute('/api/echoflow/free-provider', 'POST', { model: 'other-free-model', name: 'Fixture' })
+    expect(select.status).toBe(201)
+    const { reference, binding } = await openProcess(providerId)
+    try {
+      const sync = await accountRoute('/api/echoflow/free-provider', 'POST', {})
+      expect(sync.status).toBe(201)
+      expect(await sync.json()).toMatchObject({ provider: { id: providerId, name: 'Fixture', models: { main: 'other-free-model' } } })
+      expect((await inferenceRequest(reference, 'other-free-model')).status).toBe(200)
+      expect(await new ProviderService().checkAuthStatus(providerId)).toEqual({
+        hasAuth: true, source: 'echoflow-main-free', activeProvider: 'Fixture',
+      })
+      expect(await configuredProvider()).toBe(providerId)
+      expect((await inferenceRequest(reference, 'other-free-model')).status).toBe(410)
+      expect(inferenceCalls).toHaveLength(1)
+    } finally {
+      binding.controller.abort()
+    }
+  })
+
+  test('equivalent free catalog sync preserves a process but a removed model retires it', async () => {
+    const providerId = await configuredProvider()
+    const { reference, binding } = await openProcess(providerId)
+    try {
+      expect((await accountRoute('/api/echoflow/free-provider', 'POST', {})).status).toBe(201)
+      expect((await inferenceRequest(reference, 'main-free-model')).status).toBe(200)
+      freeModels = ['replacement']
+      const sync = await accountRoute('/api/echoflow/free-provider', 'POST', {})
+      expect(await sync.json()).toMatchObject({ provider: { id: providerId, models: { main: 'replacement' } } })
+      expect((await inferenceRequest(reference, 'main-free-model')).status).toBe(410)
+      expect(inferenceCalls).toHaveLength(1)
+    } finally {
+      binding.controller.abort()
+    }
+  })
+
   test('sends the real model id and both station credentials to desktop chat completions', async () => {
     const providerId = await configuredProvider()
     const response = await inferenceRequest(providerId, 'main-free-model')

@@ -4,17 +4,23 @@ import { open, rm, stat } from 'node:fs/promises'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createPrivateStorageTempDirectory } from '../../utils/cachePaths.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { withHistoryReadBudget } from './boundedSessionHistory.js'
 import { streamSessionMetadata } from './sessionMetadataReader.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
 /** `hidden` marks an unowned sidechain record that a root-only view must not show. */
 type Context = { owner?: string; hidden: boolean }
-type Cache = { database: Database; directory: string; identity: string; size: number; mtime: string; offset: number; fingerprint?: string }
+type Cache = { database: Database; directory?: string; identity: string; size: number; mtime: string; offset: number; fingerprint?: string }
 type Flight = { promise: Promise<void>; controller: AbortController; users: number }
 const cache = new Map<string, Cache>()
 const flights = new Map<string, Flight>()
-process.once('exit', () => { for (const entry of cache.values()) { entry.database.close(); rmSync(entry.directory, { recursive: true, force: true }) } })
+process.once('exit', () => {
+  for (const entry of cache.values()) {
+    entry.database.close()
+    if (entry.directory) rmSync(entry.directory, { recursive: true, force: true })
+  }
+})
 
 async function sourceAnchors(filePath: string, size: number, signal: AbortSignal): Promise<string> {
   const handle = await open(filePath, 'r')
@@ -35,7 +41,7 @@ async function sourceAnchors(filePath: string, size: number, signal: AbortSignal
   } finally { await handle.close() }
 }
 
-/** Disk-backed visibility/ownership scalars. Payload records never enter this
+/** Visibility/ownership scalars. Payload records never enter this
  * index. Only append suffixes are scanned after the initial bounded build. */
 export async function readHistoryContexts(options: {
   filePath: string
@@ -50,18 +56,36 @@ export async function readHistoryContexts(options: {
   const targetSize = Number(size)
   const identity = `${dev}:${ino}`
   let scannedBytes = 0
-  const ensure = async (signal: AbortSignal) => withHistoryReadBudget(signal, async () => {
+  const validateSource = async () => {
     const current = await stat(options.filePath, { bigint: true })
+    if (Number(current.size) === 0) {
+      const previous = cache.get(options.filePath)
+      if (previous) {
+        cache.delete(options.filePath)
+        previous.database.close()
+        await rm(previous.directory, { recursive: true, force: true })
+      }
+    }
     if (`${current.dev}:${current.ino}` !== identity || Number(current.size) < targetSize || (Number(current.size) === targetSize && String(current.mtimeNs) !== mtime)) {
       throw new ApiError(409, 'Session history changed during context lookup', 'HISTORY_CHANGED')
     }
+    return current
+  }
+  if (targetSize === 0) {
+    await withHistoryReadBudget(options.signal, validateSource, 'context')
+    options.signal?.throwIfAborted()
+    if (options.offsets.length) throw new ApiError(409, 'Empty history has no records', 'HISTORY_CHANGED')
+    return { contexts: new Map(), scannedBytes: 0 }
+  }
+  const ensure = async (signal: AbortSignal) => withHistoryReadBudget(signal, async () => {
+    const current = await validateSource()
     let state = cache.get(options.filePath)
     const rewrittenGrowth = state?.fingerprint && Number(current.size) > state.size
       ? state.fingerprint !== await sourceAnchors(options.filePath, state.size, signal) : false
     if (state && (rewrittenGrowth || state.identity !== identity || Number(current.size) < state.size || (Number(current.size) === state.size && String(current.mtimeNs) !== state.mtime))) {
       cache.delete(options.filePath)
       state.database.close()
-      await rm(state.directory, { recursive: true, force: true })
+      if (state.directory) await rm(state.directory, { recursive: true, force: true })
       state = undefined
     }
     if (!state) {
@@ -70,17 +94,20 @@ export async function readHistoryContexts(options: {
         const evicted = cache.get(key)!
         cache.delete(key)
         evicted.database.close()
-        await rm(evicted.directory, { recursive: true, force: true })
+        if (evicted.directory) await rm(evicted.directory, { recursive: true, force: true })
       }
-      const directory = await createPrivateStorageTempDirectory('claude-history-context-')
+      // Android ARM translation can truncate SQLite paths. Only this derived index is temporary.
+      const directory = isMobileSidecar() ? undefined : await createPrivateStorageTempDirectory('claude-history-context-')
       let database: Database | undefined
       try {
-        database = new Database(join(directory, 'context.sqlite'))
+        database = new Database(directory ? join(directory, 'context.sqlite') : ':memory:')
         database.exec('PRAGMA journal_mode=OFF; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY; CREATE TABLE parents (id TEXT PRIMARY KEY, chain TEXT); CREATE TABLE context (offset INTEGER PRIMARY KEY, owner TEXT, unowned_sidechain INTEGER)')
         state = { database, directory, identity, size: 0, mtime: '', offset: 0 }
         cache.set(options.filePath, state)
       } catch (error) {
-        try { database?.close() } finally { await rm(directory, { recursive: true, force: true }) }
+        try { database?.close() } finally {
+          if (directory) await rm(directory, { recursive: true, force: true })
+        }
         throw error
       }
     }
@@ -117,7 +144,7 @@ export async function readHistoryContexts(options: {
       // build; discard this regenerable index entirely.
       cache.delete(options.filePath)
       state.database.close()
-      await rm(state.directory, { recursive: true, force: true })
+      if (state.directory) await rm(state.directory, { recursive: true, force: true })
       throw error
     }
   }, 'context')

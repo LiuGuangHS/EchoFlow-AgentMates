@@ -62,3 +62,12 @@ test('deleted team frames never show a retained member as still working', () => 
   const members = teamMembers({ sessionId: 's', teamName: 'team/a', incarnationId: 'first', source: 'archive', snapshots: [frame] })
   expect(memberState(members[0]!)).toBe('已退出')
 })
+
+test('工作台按主会话和团队实例读取，拒绝错发的会话、名单和同名新团队', async () => {
+  const current = { sessionId: 'session/a', teamName: 'team/a', incarnationId: 'first', source: 'live' as const, snapshots: [snapshot([member({})])] }
+  const read = (reply: unknown) => loadTeam(client(reply).api, 'session/a', new AbortController().signal, 'first')
+  expect(await read(current)).toEqual(current)
+  expect(await read({ ...current, sessionId: 'other' })).toBeNull()
+  expect(await read({ ...current, snapshots: [snapshot([member({})], 'other')] })).toBeNull()
+  expect(await read({ ...current, incarnationId: 'other', snapshots: [snapshot([member({})], 'other')] })).toBeNull()
+})

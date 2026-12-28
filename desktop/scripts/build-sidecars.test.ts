@@ -10,6 +10,7 @@ import { promisify } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
 import { buildEchoFlowOwnershipMarker, getDefaultEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
+import { assertCompiledCliZipInstall } from '../../scripts/quality-gate/compiled-cli-zip'
 import {
   ADAPTER_FLAGS,
   reserveLocalPort,
@@ -365,6 +366,9 @@ describe('build-sidecars Windows x64 target mapping', () => {
       'ECHOFLOW_RUN_COMPILED_SIDECAR_SMOKE=1',
     )
     expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
+      'scripts/build-linux.test.ts',
+    )
+    expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
       'scripts/image-processor-packaging.test.ts',
     )
     expect(desktopPackage.scripts?.['test:compiled-sidecar-smoke']).toContain(
@@ -613,6 +617,18 @@ it.skipIf(!compiledSidecarSmokeEnabled || process.platform !== 'win32')('emits a
 }, 25_000)
 
 describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar CLI mode', () => {
+  it('installs a local plugin into a ZIP cache without external modules', async () => {
+    const executable = resolveSidecarExecutable(path.resolve(import.meta.dirname, '..'), resolveHostTriple())
+    const fixture = await mkdtemp(joinPath(await realpath(tmpdir()), 'echoflow-cli-zip-'))
+    try {
+      const installed = joinPath(fixture, process.platform === 'win32' ? 'agentmates.exe' : 'agentmates')
+      await copyFile(executable, installed)
+      await assertCompiledCliZipInstall(installed, 'desktop')
+    } finally {
+      await rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    }
+  }, 45_000)
+
   it('reports its version but refuses business commands on unowned storage through both launcher routes', async () => {
     const repoRoot = path.resolve(import.meta.dirname, '../..')
     const builtExecutable = resolveSidecarExecutable(path.join(repoRoot, 'desktop'), resolveHostTriple())

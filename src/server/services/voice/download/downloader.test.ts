@@ -68,12 +68,26 @@ describe('downloadAsset', () => {
   })
 
   it('resumes with a Range request after the connection drops mid-download', async () => {
-    const server = await serve({ breakAfter: 100_000, breakRequests: 1, chunkDelayMs: 2 })
+    const chunkSize = 50_000
+    const server = await serve({ breakAfter: 2 * chunkSize, breakRequests: 1, chunkDelayMs: 2 })
     const destination = join(dir, 'file.bin')
     const events: DownloadProgress[] = []
     const sleeps: number[] = []
 
     const result = await downloadAsset(assetFor(content, [`${server.origin}/file`]), destination, {
+      // The reset discards the last read. Keep at least two reads even if HTTP merges all writes.
+      fetch: async (url, init) => {
+        const response = await fetch(url, init as RequestInit)
+        if (response.status !== 200) return response
+        const body = response.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            for (let start = 0; start < chunk.length; start += chunkSize) {
+              controller.enqueue(chunk.subarray(start, start + chunkSize))
+            }
+          },
+        }))
+        return new Response(body, response)
+      },
       onProgress: event => events.push(event),
       progressIntervalMs: 0,
       sleep: async ms => { sleeps.push(ms) },
@@ -100,7 +114,8 @@ describe('downloadAsset', () => {
       // Real bytes, then a small junk chunk, then a reset: the shape of the Bun client glitch.
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
-          controller.enqueue(content.subarray(0, 50_000))
+          controller.enqueue(content.subarray(0, 20_000))
+          controller.enqueue(content.subarray(20_000, 50_000))
           controller.enqueue(new TextEncoder().encode('Connection: close\r\n\r\n'))
         },
         pull(controller) { controller.error(new Error('The socket connection was closed unexpectedly')) },
@@ -108,7 +123,13 @@ describe('downloadAsset', () => {
       return Promise.resolve(new Response(body, { status: 200, headers: { 'content-length': String(content.length) } }))
     }
 
-    const result = await downloadAsset(assetFor(content, [`${server.origin}/file`]), destination, { fetch: flaky, sleep: noSleep })
+    const result = await downloadAsset(assetFor(content, [`${server.origin}/file`]), destination, {
+      fetch: flaky,
+      sleep: async () => {
+        const kept = await readFile(partPathFor(destination))
+        expect(Buffer.compare(kept, content.subarray(0, 50_000))).toBe(0)
+      },
+    })
 
     expect(Buffer.compare(await readFile(destination), content)).toBe(0)
     expect(server.gets()).toHaveLength(1)
@@ -198,8 +219,78 @@ describe('downloadAsset', () => {
     expect(server.gets()).toHaveLength(0)
   })
 
+  it('cancelling on the last write keeps the verified destination intact and the part reusable', async () => {
+    const destination = join(dir, 'file.bin')
+    const previous = Buffer.from('installed')
+    await writeFile(destination, previous)
+    const asset = assetFor(content, ['http://fixture.test/file'])
+    const controller = new AbortController()
+    const reason = new Error('stop before publish')
+    let requests = 0
+    const fetch = async () => {
+      requests++
+      return new Response(new Uint8Array(content))
+    }
+
+    await expect(downloadAsset(asset, destination, {
+      fetch,
+      signal: controller.signal,
+      progressIntervalMs: 0,
+      onProgress: ({ completedBytes }) => {
+        if (completedBytes === content.length) controller.abort(reason)
+      },
+    })).rejects.toBe(reason)
+    expect(Buffer.compare(await readFile(destination), previous)).toBe(0)
+    expect(Buffer.compare(await readFile(partPathFor(destination)), content)).toBe(0)
+
+    await expect(downloadAsset(asset, destination, { fetch, signal: controller.signal })).rejects.toBe(reason)
+    expect(Buffer.compare(await readFile(destination), previous)).toBe(0)
+    const resumed = await downloadAsset(asset, destination, { fetch })
+    expect(resumed.resumedFromBytes).toBe(content.length)
+    expect(Buffer.compare(await readFile(destination), content)).toBe(0)
+    expect(requests).toBe(1)
+  })
+
+  it('does not send a request if the user cancels while resolving proxy settings', async () => {
+    const controller = new AbortController()
+    const reason = new Error('stop during setup')
+    let requests = 0
+    await expect(downloadAsset(assetFor(content, ['http://fixture.test/file']), join(dir, 'file.bin'), {
+      signal: controller.signal,
+      fetchOptions: async () => {
+        controller.abort(reason)
+        return {}
+      },
+      fetch: async () => {
+        requests++
+        throw new Error('unexpected request')
+      },
+    })).rejects.toBe(reason)
+    expect(requests).toBe(0)
+  })
+
+  it('a cancelled retry never starts another request, even if the delay has just elapsed', async () => {
+    const destination = join(dir, 'file.bin')
+    const controller = new AbortController()
+    const reason = new Error('stop during retry')
+    let requests = 0
+    const result = downloadAsset(assetFor(content, ['http://fixture.test/file']), destination, {
+      signal: controller.signal,
+      maxRetries: 1,
+      fetch: async () => {
+        requests++
+        throw new Error('connection reset')
+      },
+      sleep: async () => { controller.abort(reason) },
+    })
+    await expect(result).rejects.toBe(reason)
+    expect(requests).toBe(1)
+    expect(await exists(destination)).toBe(false)
+  })
+
   it('keeps the .part when cancelled and continues from it next time', async () => {
-    const server = await serve({ chunkDelayMs: 3 })
+    // Leave the response open until cancellation, even if all writes arrive in one read.
+    const server = await serve({ chunkDelayMs: 3, stallAfter: 100_000 })
     const destination = join(dir, 'file.bin')
     const asset = assetFor(content, [`${server.origin}/file`])
     const controller = new AbortController()
@@ -216,6 +307,7 @@ describe('downloadAsset', () => {
     expect(kept).toBeGreaterThanOrEqual(100_000)
     expect(await exists(destination)).toBe(false)
 
+    delete server.behavior.stallAfter
     const result = await downloadAsset(asset, destination)
     expect(Buffer.compare(await readFile(destination), content)).toBe(0)
     expect(result.resumedFromBytes).toBe(kept)
@@ -223,20 +315,47 @@ describe('downloadAsset', () => {
   })
 
   it('gives up on a source after the retry budget and reports a network failure', async () => {
-    const server = await serve({ breakAfter: 40_000, chunkDelayMs: 2 })
+    const breakAfter = 40_000
+    const server = await serve({ breakAfter, chunkDelayMs: 2 })
     const destination = join(dir, 'file.bin')
+    // A single read before a reset leaves only the prefix from the previous run.
+    const prefix = content.subarray(0, 50_000)
+    await writeFile(partPathFor(destination), prefix)
+    const attempts: { progress: number[], kept: Buffer }[] = []
+    let progress: number[] = []
+    const captureAttempt = async () => {
+      attempts.push({ progress, kept: await readFile(partPathFor(destination)) })
+      progress = []
+    }
 
     const error = await downloadAsset(assetFor(content, [`${server.origin}/file`]), destination, {
       maxRetries: 2,
-      sleep: noSleep,
+      progressIntervalMs: 0,
+      onProgress: event => progress.push(event.completedBytes),
+      sleep: captureAttempt,
     }).catch(e => e)
 
     expect(error).toBeInstanceOf(VoiceDownloadError)
     expect(error.failure.reason).toBe('network')
     expect(error.failure.source).toBe(server.origin)
     expect(server.gets()).toHaveLength(3)
-    // Progress is kept for the next prepare.
     expect((await stat(partPathFor(destination))).size).toBeGreaterThan(0)
+    expect(await exists(destination)).toBe(false)
+
+    await captureAttempt()
+    expect(attempts).toHaveLength(3)
+    let offset = prefix.length
+    for (const [index, attempt] of attempts.entries()) {
+      expect(server.gets()[index]?.range).toBe(`bytes=${offset}-`)
+      expect(attempt.progress[0]).toBe(offset)
+      // Unthrottled progress includes the starting offset and every completed write.
+      expect(attempt.kept.length).toBe(attempt.progress.at(-2))
+      expect(attempt.kept.length).toBeGreaterThanOrEqual(offset)
+      expect(attempt.kept.length).toBeLessThanOrEqual(offset + breakAfter)
+      expect(attempt.kept.length).toBeLessThan(attempt.progress.at(-1)!)
+      expect(Buffer.compare(attempt.kept, content.subarray(0, attempt.kept.length))).toBe(0)
+      offset = attempt.kept.length
+    }
   })
 
   it('falls back to the next source only after retries on the first are exhausted', async () => {
@@ -326,13 +445,15 @@ describe('downloadAsset', () => {
     const idleTimers = new Map<ReturnType<typeof setTimeout>, () => void>()
     const controlledTimers = new Set<ReturnType<typeof setTimeout>>()
     let sequence = 0
-    const timerSpy = spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
-      if (delay !== idleTimeoutMs) return nativeSetTimeout(callback, delay, ...args)
-      const timer = ++sequence as unknown as ReturnType<typeof setTimeout>
-      controlledTimers.add(timer)
-      idleTimers.set(timer, () => callback(...args))
-      return timer
-    })
+    const timerSpy = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(nativeSetTimeout, {
+      apply(target, receiver, [callback, delay, ...args]) {
+        if (delay !== idleTimeoutMs) return Reflect.apply(target, receiver, [callback, delay, ...args])
+        const timer = ++sequence as unknown as ReturnType<typeof setTimeout>
+        controlledTimers.add(timer)
+        idleTimers.set(timer, () => callback(...args))
+        return timer
+      },
+    }))
     const clearSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(timer => {
       if (controlledTimers.has(timer as ReturnType<typeof setTimeout>)) idleTimers.delete(timer as ReturnType<typeof setTimeout>)
       else nativeClearTimeout(timer)

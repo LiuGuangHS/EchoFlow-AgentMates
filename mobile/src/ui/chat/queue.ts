@@ -1,6 +1,7 @@
 import { mergeComposerReferences, type ComposerReference } from '../../core/composerReferences'
 import type { ComposerAttachment } from '../../core/chatComposer'
 import type { ClientMessage } from '../../core/types'
+import type { Drafts } from '../../state/storage'
 
 /**
  * 运行中追加的消息。手机端的传输层不在一轮进行中发送 user_message，
@@ -77,10 +78,7 @@ export type ComposerQueueState = {
 export function withdrawQueuedComposer(
   key: string,
   current: ComposerQueueState,
-  drafts: {
-    set(key: string, value: string): unknown
-    delete(key: string): unknown
-  },
+  drafts: Pick<Drafts, 'set' | 'delete'>,
   ids?: string[]
 ): ComposerQueueState {
   const taken = current.queue.filter((item) => !ids || ids.includes(item.id))
@@ -91,17 +89,25 @@ export function withdrawQueuedComposer(
     team: current.team || taken.some((item) => item.team),
     ...(current.references?.length || taken.some((item) => item.references?.length) ? { references: mergeComposerReferences(...taken.map((item) => item.references), current.references) } : {}),
   } : current
-  if (next.draft) drafts.set(key, next.draft)
-  else drafts.delete(key)
-  parkComposer(key, next)
+  saveComposerDraft(key, next, drafts)
   return next
 }
 
+export function saveComposerDraft(
+  key: string,
+  current: ComposerQueueState,
+  drafts: Pick<Drafts, 'set' | 'delete'>
+) {
+  if (current.draft) drafts.set(key, current.draft)
+  else drafts.delete(key)
+  parkComposer(key, current)
+}
+
 /**
- * 离开会话页时，排队消息里的材料和团队开关先存在内存里（文字进草稿），
+ * 离开页面时，材料、团队开关和本机新任务的项目名先存在内存里（文字进草稿），
  * 回来时还给输入框。和草稿一样只在这次打开 App 期间有效，不落盘。
  */
-type Parked = { attachments: ComposerAttachment[]; team: boolean; references?: ComposerReference[] }
+type Parked = { attachments: ComposerAttachment[]; team: boolean; references?: ComposerReference[]; project?: string }
 const parked = new Map<string, Parked>()
 const lifetimes = new Map<string, AbortController>()
 
@@ -113,8 +119,16 @@ export function composerLifetime(hostId: string) {
 }
 
 export function parkComposer(key: string, value: Parked) {
-  if (!value.attachments.length && !value.team && !value.references?.length) parked.delete(key)
-  else parked.set(key, { attachments: [...value.attachments], team: value.team, ...(value.references?.length ? { references: [...value.references] } : {}) })
+  if (!value.attachments.length && !value.team && !value.references?.length && !value.project) {
+    parked.delete(key)
+    return
+  }
+  parked.set(key, {
+    attachments: [...value.attachments],
+    team: value.team,
+    ...(value.references?.length ? { references: [...value.references] } : {}),
+    ...(value.project ? { project: value.project } : {}),
+  })
 }
 
 /** 只读不取走：React 开发模式可能把初始化函数调用两次。挂载后再 clear。 */

@@ -318,6 +318,24 @@ describe('resumable session streams', () => {
     expect(handler.streamCount).toBe(1)
   })
 
+  test('a connection without local desktop access cannot inherit a native stream', () => {
+    const { inner, handler } = setup()
+    const local = { localRuntimeControl: true, nativeAgentNode: async () => '/test/node' }
+    const owner = socket({ streamId: STREAM, ack: 0 }, local)
+    handler.open(owner)
+    inner.opened[0]!.send('{"type":"native_agent_session","state":"active"}')
+    handler.close(owner, 1006, '')
+    const resume = { streamId: STREAM, ack: 0, epoch: 'epoch1' }
+    const remote = socket(resume, { localRuntimeControl: true })
+    handler.open(remote)
+    expect(remote.closed?.code).toBe(STREAM_NOT_RESUMABLE_CLOSE_CODE)
+    expect(remote.sent.join('')).not.toContain('native_agent_session')
+    const reconnected = socket(resume, local)
+    handler.open(reconnected)
+    expect(reconnected.sent.join('')).toContain('native_agent_session')
+    expect(inner.opened).toHaveLength(1)
+  })
+
   test('a different server epoch cannot resume', () => {
     const { inner, handler } = setup()
     const first = socket({ streamId: STREAM, ack: 0 })
