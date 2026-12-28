@@ -38,7 +38,7 @@ export function isPendingSessionMessage(uuid: string | undefined): boolean {
 
 export function createSessionMessageInbox(
   enqueue: (command: QueuedCommand) => void,
-  receipt: (value: Receipt) => void,
+  receipt: (value: Receipt & { status: 'consumed' }) => void,
   history: readonly unknown[] = [],
 ) {
   const consumedHistory = new Set<string>()

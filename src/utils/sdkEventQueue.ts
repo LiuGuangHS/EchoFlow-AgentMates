@@ -1,7 +1,8 @@
 import type { UUID } from 'crypto'
 import { randomUUID } from 'crypto'
 import { getIsNonInteractiveSession, getSessionId } from '../bootstrap/state.js'
-import type { SdkWorkflowProgress } from '../types/tools.js'
+import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
+import type { WorkflowProgressEvent } from './workflows/types.js'
 
 type TaskStartedEvent = {
   type: 'system'
@@ -34,7 +35,7 @@ type TaskProgressEvent = {
   // Delta batch of workflow state changes. Clients upsert by
   // `${type}:${index}` then group by phaseIndex to rebuild the phase tree,
   // same fold as collectFromEvents + groupByPhase in PhaseProgress.tsx.
-  workflow_progress?: SdkWorkflowProgress[]
+  workflow_progress?: WorkflowProgressEvent[]
   owner_agent_id?: string
 }
 
@@ -73,20 +74,9 @@ type SessionStateChangedEvent = {
   state: 'idle' | 'running' | 'requires_action'
 }
 
-// A single tool_use / tool_result produced by a background (async) agent.
-export type AgentToolActivity =
-  | {
-      kind: 'tool_use'
-      tool_name: string
-      tool_use_id: string
-      input: unknown
-    }
-  | {
-      kind: 'tool_result'
-      tool_use_id: string
-      content: unknown
-      is_error: boolean
-    }
+// Omit the transport envelope per variant so message and error stay
+// required only for their respective event kinds.
+type WithoutEnvelope<T> = T extends unknown ? Omit<T, 'uuid' | 'session_id'> : never
 
 // Emitted per tool_use / tool_result produced by a BACKGROUND (async) agent.
 // Background agents run detached from the main query loop (void
@@ -97,27 +87,15 @@ export type AgentToolActivity =
 // as tool_use_complete / tool_result carrying the parent Agent tool_use_id, so
 // the UI groups them under the agent card (childToolCallsByParent) exactly
 // like a synchronous subagent. Does NOT trigger the LLM loop.
-type AgentToolActivityEvent = {
-  type: 'system'
-  subtype: 'agent_tool_activity'
-  task_id: string
-  // Parent Agent tool_use id — the card this activity belongs under.
-  tool_use_id: string
-  activity: AgentToolActivity
-  owner_agent_id?: string
-}
+type AgentToolActivityEvent = WithoutEnvelope<
+  Extract<StdoutMessage, { subtype: 'agent_tool_activity' }>
+>
+export type AgentToolActivity = AgentToolActivityEvent['activity']
 
-export type AgentRunMessageEvent = {
-  type: 'system'
-  subtype: 'agent_run_message'
-  run_agent_id: string
-  stream_id: string
-  target_agent_id: string
-  target_agent_scope_id?: string
-  event_kind: 'message' | 'complete' | 'cancelled' | 'error'
-  message?: unknown
-  error?: string
-}
+export type AgentRunMessageEvent = WithoutEnvelope<
+  Extract<StdoutMessage, { subtype: 'agent_run_message' }>
+>
+type AgentRunPayload = Extract<AgentRunMessageEvent, { event_kind: 'message' }>['message']
 
 export type SdkEvent =
   | TaskStartedEvent
@@ -179,12 +157,12 @@ export function emitAgentRunMessage(
     targetAgentScopeId?: string
   },
   event:
-    | { kind: 'message'; message: unknown }
+    | { kind: 'message'; message: AgentRunPayload }
     | { kind: 'complete' }
     | { kind: 'cancelled' }
     | { kind: 'error'; error: string },
 ): void {
-  enqueueSdkEvent({
+  const frame = {
     type: 'system',
     subtype: 'agent_run_message',
     run_agent_id: route.runAgentId,
@@ -193,10 +171,14 @@ export function emitAgentRunMessage(
     ...(route.targetAgentScopeId
       ? { target_agent_scope_id: route.targetAgentScopeId }
       : {}),
-    event_kind: event.kind,
-    ...(event.kind === 'message' ? { message: event.message } : {}),
-    ...(event.kind === 'error' ? { error: event.error } : {}),
-  })
+  } as const
+  if (event.kind === 'message') {
+    enqueueSdkEvent({ ...frame, event_kind: event.kind, message: event.message })
+  } else if (event.kind === 'error') {
+    enqueueSdkEvent({ ...frame, event_kind: event.kind, error: event.error })
+  } else {
+    enqueueSdkEvent({ ...frame, event_kind: event.kind })
+  }
 }
 
 export function drainSdkEvents(): Array<

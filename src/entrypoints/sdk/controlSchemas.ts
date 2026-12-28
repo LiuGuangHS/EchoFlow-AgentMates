@@ -801,10 +801,79 @@ export const SDKSessionMessageReceiptSchema = lazySchema(() =>
   }),
 )
 
+const agentEventSchema = lazySchema(() => {
+  const id = z.string().regex(/\S/)
+  const envelope = { type: z.literal('system'), uuid: id, session_id: id }
+  const run = z.strictObject({
+    ...envelope,
+    subtype: z.literal('agent_run_message'),
+    run_agent_id: id,
+    stream_id: id,
+    target_agent_id: id,
+    target_agent_scope_id: id.optional(),
+  })
+  // runAgent forwards raw query events before SDK normalization. Preserve
+  // provider fields and metadata without requiring a second SDK envelope.
+  const message = z.union([
+    z.looseObject({
+      type: z.literal('stream_event'),
+      event: z.looseObject({ type: z.string() }),
+    }),
+    z.looseObject({
+      type: z.enum(['assistant', 'user']),
+      message: z.looseObject({
+        content: requiredPayload(z.union([z.string(), z.array(z.unknown())])),
+      }),
+    }),
+    z.looseObject({
+      type: z.literal('system'),
+      subtype: z.literal('streaming_fallback'),
+      cause: z.string(),
+    }),
+    z.looseObject({
+      type: z.literal('system'),
+      subtype: z.literal('api_retry'),
+      attempt: z.number(),
+      max_retries: z.number(),
+      retry_delay_ms: z.number(),
+    }),
+  ])
+  const toolPayload = requiredPayload(z.unknown().nonoptional())
+  const activity = z.discriminatedUnion('kind', [
+    z.strictObject({
+      kind: z.literal('tool_use'),
+      tool_use_id: id,
+      tool_name: id,
+      input: toolPayload,
+    }),
+    z.strictObject({
+      kind: z.literal('tool_result'),
+      tool_use_id: id,
+      content: toolPayload,
+      is_error: z.boolean(),
+    }),
+  ])
+  return z.union([
+    run.extend({ event_kind: z.literal('message'), message: requiredPayload(message) }),
+    run.extend({ event_kind: z.literal('error'), error: z.string() }),
+    run.extend({ event_kind: z.literal('complete') }),
+    run.extend({ event_kind: z.literal('cancelled') }),
+    z.strictObject({
+      ...envelope,
+      subtype: z.literal('agent_tool_activity'),
+      task_id: id,
+      tool_use_id: id,
+      owner_agent_id: id.optional(),
+      activity: requiredPayload(activity),
+    }),
+  ])
+})
+
 export const StdoutMessageSchema = lazySchema(() =>
   z.union([
     z.object({ type: z.literal('system'), subtype: z.literal('input_turn_start'), message_uuids: z.array(z.string()), session_id: z.string(), uuid: z.string() }),
     SDKSessionMessageReceiptSchema(),
+    agentEventSchema(),
     SDKMessageSchema(),
     SDKStreamlinedTextMessageSchema(),
     SDKStreamlinedToolUseSummaryMessageSchema(),
