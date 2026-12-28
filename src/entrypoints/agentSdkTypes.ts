@@ -3,7 +3,7 @@
  *
  * This file re-exports the public SDK API from:
  * - sdk/coreTypes.ts - Common serializable types (messages, configs)
- * - sdk/runtimeTypes.ts - Non-serializable types (callbacks, interfaces)
+ * - sdk/runtimeTypes.ts - Runtime types and local session metadata
  *
  * SDK builders who need control protocol types should import from
  * sdk/controlTypes.ts directly.
@@ -22,7 +22,7 @@ export type {
 } from './sdk/controlTypes.js'
 // Re-export core types (common serializable types)
 export * from './sdk/coreTypes.js'
-// Re-export runtime types (callbacks, interfaces with methods)
+// Re-export runtime types and read-only session queries
 export * from './sdk/runtimeTypes.js'
 
 // Re-export settings types (generated from settings JSON schema)
@@ -45,12 +45,10 @@ import type {
   AnyZodRawShape,
   ForkSessionOptions,
   ForkSessionResult,
-  GetSessionInfoOptions,
   GetSessionMessagesOptions,
   InferShape,
   InternalOptions,
   InternalQuery,
-  ListSessionsOptions,
   McpSdkServerConfigWithInstance,
   Options,
   Query,
@@ -62,8 +60,6 @@ import type {
 } from './sdk/runtimeTypes.js'
 
 export type {
-  ListSessionsOptions,
-  GetSessionInfoOptions,
   SessionMutationOptions,
   ForkSessionOptions,
   ForkSessionResult,
@@ -180,47 +176,6 @@ export async function getSessionMessages(
   _options?: GetSessionMessagesOptions,
 ): Promise<SessionMessage[]> {
   throw new Error('getSessionMessages is not implemented in the SDK')
-}
-
-/**
- * List sessions with metadata.
- *
- * When `dir` is provided, returns sessions for that project directory
- * and its git worktrees. When omitted, returns sessions across all
- * projects.
- *
- * Use `limit` and `offset` for pagination.
- *
- * @example
- * ```typescript
- * // List sessions for a specific project
- * const sessions = await listSessions({ dir: '/path/to/project' })
- *
- * // Paginate
- * const page1 = await listSessions({ limit: 50 })
- * const page2 = await listSessions({ limit: 50, offset: 50 })
- * ```
- */
-export async function listSessions(
-  _options?: ListSessionsOptions,
-): Promise<SDKSessionInfo[]> {
-  throw new Error('listSessions is not implemented in the SDK')
-}
-
-/**
- * Reads metadata for a single session by ID. Unlike `listSessions`, this only
- * reads the single session file rather than every session in the project.
- * Returns undefined if the session file is not found, is a sidechain session,
- * or has no extractable summary.
- *
- * @param sessionId - UUID of the session
- * @param options - `{ dir?: string }` project path; omit to search all project directories
- */
-export async function getSessionInfo(
-  _sessionId: string,
-  _options?: GetSessionInfoOptions,
-): Promise<SDKSessionInfo | undefined> {
-  throw new Error('getSessionInfo is not implemented in the SDK')
 }
 
 /**
