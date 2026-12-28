@@ -11,6 +11,8 @@ import { ProjectDirectoryIoError, readProjectDirectory } from '../../services/mc
  */
 
 import * as fs from 'fs/promises'
+import { replaceLockedFile } from '../../utils/lockfile.js'
+import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { existsSync, readFileSync } from 'node:fs'
@@ -242,29 +244,16 @@ type RunsFileMutationTarget = {
   projectionTarget: ScheduledRunReadModelTarget
 }
 
-// Two tasks can finish in the same second. Serialize the whole read/modify/write
-// cycle per log file so neither completion can replace the other's record.
-const runLogMutationQueues = new Map<string, Promise<void>>()
-
 function mutateRunsFile(
   target: RunsFileMutationTarget,
   mutation: (data: RunsFile) => void | boolean,
 ): Promise<void> {
-  const previous = runLogMutationQueues.get(target.sourcePath) ?? Promise.resolve()
-  const result = previous.then(async () => {
-    const data = await readRunsFile(target.sourcePath)
+  return withScheduledTaskFileLock(target.sourcePath, async file => {
+    const data = await readRunsFile(file)
     if (mutation(data) === false) return
     trimRuns(data)
     await writeRunsFile(data, target)
   })
-  const settled = result.catch(() => {})
-  runLogMutationQueues.set(target.sourcePath, settled)
-  void settled.then(() => {
-    if (runLogMutationQueues.get(target.sourcePath) === settled) {
-      runLogMutationQueues.delete(target.sourcePath)
-    }
-  })
-  return result
 }
 
 function getLogFilePath(): string {
@@ -324,18 +313,8 @@ async function writeRunsFile(
   target = captureRunsFileMutationTarget(),
 ): Promise<void> {
   const filePath = target.sourcePath
-  const dir = path.dirname(filePath)
-  await fs.mkdir(dir, { recursive: true })
-
-  const tmpFile = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`
   const serialized = JSON.stringify(data, null, 2) + '\n'
-  try {
-    await fs.writeFile(tmpFile, serialized, 'utf-8')
-    await fs.rename(tmpFile, filePath)
-  } catch (err) {
-    await fs.unlink(tmpFile).catch(() => {})
-    throw err
-  }
+  await replaceLockedFile(filePath, serialized)
 
   // The file is canonical. A derived-index failure must never turn a
   // successful task-history write into a failed business operation.

@@ -1,4 +1,6 @@
 import * as fs from 'fs/promises'
+import { replaceLockedFile } from '../../utils/lockfile.js'
+import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
 import { migrateScheduledTasks } from './scheduledTaskMigrations.js'
 import * as path from 'path'
 import { randomBytes } from 'node:crypto'
@@ -303,15 +305,16 @@ async function runPersistentStorageMigrations(configDir: string): Promise<Migrat
   // Task definitions are user-authored data: never quarantine/reset malformed JSON.
   const tasksPath = path.join(configDir, 'scheduled_tasks.json')
   try {
-    const current = await readJsonFile(tasksPath)
-    if (!current.missing) {
+    await withScheduledTaskFileLock(tasksPath, async file => {
+      const current = await readJsonFile(file)
+      if (current.missing) return
       const migrated = migrateScheduledTasks(current.value)
-      if (stableStringify(migrated) !== stableStringify(current.value)) {
-        await backupFile(tasksPath, 'bak-before-migration')
-        await writeJsonFile(tasksPath, migrated)
-        report.migratedEntries.push('scheduled_tasks.json')
-      }
-    }
+      const contents = stableStringify(migrated)
+      if (contents === stableStringify(current.value)) return
+      await backupFile(file, 'bak-before-migration')
+      await replaceLockedFile(file, contents)
+      report.migratedEntries.push('scheduled_tasks.json')
+    })
   } catch (error) {
     report.failures.push(`scheduled_tasks.json: ${error instanceof Error ? error.message : String(error)}`)
   }
