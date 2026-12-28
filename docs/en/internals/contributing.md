@@ -46,15 +46,15 @@ Use `nightly-quality.yml` for manual full sweeps; the former `push-quality.yml` 
 
 ## AI Coding Agent Fix Loop
 
-Follow the [root rules](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md) for daily diagnosis, coordination, and authorization. This is the single change-to-delivery workflow. Compare expected behavior, actual outcomes, and logs along real call chains; separate observations, hypotheses, and unknowns rather than inferring defects from names. Preserve validation and error handling; redesign only when the existing contract cannot meet the goal.
+Use the delivery scope defined in the [root rules](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/AGENTS.md). Verify ordinary fixes locally. A commit ends locally. A push includes checking the remote SHA. An authorized merge includes following the PR, CI and merge outcome. Publication requires separate authorization.
 
 ### PR Workflow
 
-1. Check that existing explicit authorization covers each intended branch, commit, push, PR, or merge operation. Do not ask again within the same scope; obtain authorization for uncovered operations. When authorized, use a normal product branch such as `fix/session-reconnect`.
+1. For a requested PR, confirm the target branch and the existing authorization. Use an authorized product branch such as `fix/session-reconnect` when needed.
 2. Name the surface (`desktop`, `mobile`, `server`, `adapter`, `native`, `docs`, `provider/runtime`, `agent-loop`, or `release`), add regressions under the [Feature Quality Contract](#feature-quality-contract), and make the smallest fix.
 3. On WSL, run the tests that cover the change. Use the [impact report](#path-aware-pr-checks) to select additional checks when the change crosses module boundaries. If live or release evidence is needed, meet the dedicated [Baseline](#live-model-baseline) or [Release](#release-gate) prerequisites.
 4. Record the candidate, commands, summaries, report paths, and gaps under [Evidence and Failure Diagnosis](#evidence-and-failure-diagnosis). Use the [PR template](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/.github/pull_request_template.md) for user impact, changed files, tests added, coverage/E2E/live reports or blockers, and remaining risks; then perform authorized commit, push, and PR operations.
-5. Collect the candidate's PR Actions results. Qualify PR-ready/push-ready as “local module validation complete, ready to commit/push for CI” or “the candidate's PR Actions gate passed.” The former proves neither merge readiness nor authorization.
+5. Check the Actions results for the PR. Record local verification and the candidate CI verdict separately.
 
 A passed PR gate requires an Actions run link for the full candidate SHA, the final `pr-quality-gate` result, and selected job results; record how the tested checkout/merge SHA maps to PR head/base. An uncommitted worktree, later edits, or another SHA cannot reuse an old green CI result; use `not run` / pending when no corresponding run exists. Qualify full validation with its scope and Actions evidence. Nightly proves only the deterministic full sweep for its SHA, not the PR gate or release live checks, per-platform artifacts, installation/upgrades, or publication acceptance.
 
@@ -64,7 +64,7 @@ A passed PR gate requires an Actions run link for the full candidate SHA, the fi
 bun run check:impact
 ```
 
-`check:impact` selects scope; it does not prove behavior. `scripts/pr/change-policy.ts` owns routing: path prefixes define areas and blocking rules, while the importer graph in `scripts/pr/module-graph.ts` only widens check selection, without demanding tests for untouched areas. The report's `## Cross-surface impact` names the importer behind extra checks. For example, a renderer utility imported by the Electron host selects `check:native`, since the renderer tsconfig does not compile `desktop/electron/`. Graph failure warns and selects every surface, never silently reverting to prefix routing.
+`scripts/pr/change-policy.ts` builds the local, PR and main check plans. In `bun run check:impact --json`, `checks` records selection and `selectedBy` gives the reason. Changed paths (`path`) determine areas and approvals. Importers (`importer`) can add checks, such as `check:native` for an Electron consumer of a renderer utility. A graph failure (`fallback`) selects all product surfaces. Local branch checks include commits, staged, unstaged and untracked paths. An explicit `PR_BASE_REF` must resolve. Renames retain both paths. Deleted tests select checks but cannot satisfy a regression requirement.
 
 When local policy needs an exception decision but lacks a trusted PR author and base branch CODEOWNERS, keep it `blocked`; missing context does not prove approval is missing. Never infer identity from `git user` or worktree CODEOWNERS, fabricate labels, or use `ALLOW_*` bypasses. Preserve technical results and wait for verifiable PR/base context.
 
@@ -86,7 +86,7 @@ push no longer runs a local quality gate. `bun run verify` is neither the WSL de
 
 `pr-quality.yml` selects checks by impact for PR code events and pushes to `main`. Ordinary label changes skip product tests. Adding or removing an approval label makes the gate check current labels. Adding `run-coverage` requests a separate report for coverage-relevant changes. Label events leave in-progress code checks running.
 
-`pr-quality-gate` requires successful technical checks and current approval for the same PR candidate. Selected blocking jobs must succeed and unselected jobs must be skipped. Missing, cancelled, or different-candidate results cannot pass the gate. Advisory `coverage-checks` reports separately (see [Coverage Policy](#coverage-policy)). PR server and desktop shards together run the whole check, with desktop lint in the first shard and build in the last. A failing shard fails the job.
+`pr-quality-gate` checks the technical verdict and current approvals for the same candidate. Each selection must be `true` or `false`. Selected blocking jobs must succeed and unselected jobs must be skipped. The server and desktop shards together run each complete suite. See [Coverage Policy](#coverage-policy) for advisory `coverage-checks`. PR code events and pushes to main replay the base revision of `selection-regressions.test.ts` against the candidate policy to catch simultaneous rule and test regressions. The initial rollout and new branches without a base suite use the candidate examples.
 
 Branch protection on `main` requires `pr-quality-gate`, including for admins, so releases also go through PRs. Individual CODEOWNER authors need no `allow-cli-core-change`; author identity and CODEOWNERS must come from trusted PR/base context. Other contributors' CLI core changes still need the maintainer label; other exceptions remain unchanged. Required PR jobs are offline, need no provider/secrets/paid services, and run on forks. `pull_request_target` may only inspect metadata using trusted base code, never execute PR head, install its dependencies, or expose secrets to it. Editing workflows does not authorize changing branch protection or repository settings.
 
@@ -94,7 +94,7 @@ Branch protection on `main` requires `pr-quality-gate`, including for admins, so
 
 Every feature, bugfix, and behavior change needs verifiable delivery evidence, for humans and AI coding agents alike:
 
-- Executable JS/TS production changes need same-area tests in the same PR. `change-policy.ts` checks `desktop/src/`, `src/server/`, the rest of `src/`, and `adapters/` separately. Only a maintainer confirming automation is unsuitable and explicitly applying `allow-missing-tests` can grant an exception. Prose/CSS do not independently require new tests, but still need impact-selected checks.
+- Include matching tests for executable JS/TS production changes in the same PR. Each of `desktop/src/`, `src/server/`, the rest of `src/`, and each `adapters/<package>/` is checked separately. Telegram changes require a Telegram regression. Exceptions require maintainer approval and `allow-missing-tests`. Check copy and CSS changes by impact.
 - Use unit tests for pure logic, API or request-shape tests for server/API/provider/runtime, and Vitest/Testing Library for desktop UI/store/API. Cross-boundary user flows through UI, WebSocket, provider proxies, native sidecars, or release packaging need E2E/desktop smoke.
 - Agent loops, tools, provider routing, model selection, file edits, permissions, recovery, and desktop chat require PR mock/fixture contracts (see the [deterministic gate](#deterministic-agent-gate-no-model-required)); live evidence cannot replace deterministic regressions.
 
@@ -151,7 +151,11 @@ Every quality-gate lane that boots the real server runs against a sandbox config
 
 Bind verification evidence to a candidate: the full Git SHA, dirty diff, and content fingerprints of relevant untracked source, along with the environment (OS/architecture, tool versions and paths), actual commands, exit statuses, final summaries, and logs; also record SHA-256 for release artifacts. Relevant source, dependency, or environment changes invalidate affected prior evidence. Distinguish `passed`, `failed`, `skipped`, `blocked`, and `not run`; an incomplete run, missing final summary, or unknown background-task state is not `passed`. Redact shared evidence: never expose credentials, user configuration, full transcripts, or upstream response bodies.
 
-The main `artifacts/quality-runs/<timestamp>/report.md` / `report.json` embeds scope, result matrices, and coverage summaries, linking to `junit.xml`, `logs/*.log`, and `artifacts/coverage/<timestamp>/coverage-report.md` / `.json`.
+The main `artifacts/quality-runs/<timestamp>/report.md` / `report.json` embeds scope, result matrices, and coverage summaries, linking to `junit.xml`, `logs/*.log`, and `artifacts/coverage/<timestamp>/coverage-report.md` / `.json`. Compare `execution.lanes` with `results` for filters, actual runs, timing, failures and skip reasons. Evidence from `--only` or `--skip` covers the executed scope.
+
+To reuse a passing offline PR run locally, verify the toolchain and dependencies, plus external inputs including the resolved base commit, on both runs. Supply their respective lowercase SHA-256 digests in `QUALITY_GATE_ENVIRONMENT_SHA256` and `QUALITY_GATE_INPUTS_SHA256`. On the second run set `QUALITY_GATE_REUSE_REPORT` to the original `report.json`. The command regenerates the impact plan and checks the candidate, arguments and execution evidence. Missing or mismatched evidence triggers a fresh run. CI, release and live checks always run.
+
+Replay the original change when reviewing gate performance. Add confirmed missed checks to `selection-regressions.test.ts` and false positives to `change-policy.test.ts` as negative cases. Group distinct run IDs by matching nonempty `reuse.key` to count repeated executions and per-check `durationMs`. Compare `execution.elapsedMs` across runs of the same scope.
 
 The quality runner now captures `candidate.before` / `candidate.after` around lane execution: full HEAD, `indexDiffSha256` for HEAD→index, `worktreeDiffSha256` for index→worktree, and `untrackedSha256` for non-ignored untracked files (sorted by raw filename bytes, including path, permissions, type, and content identity; symlinks record only their target bytes without reading through the link). A read or Git failure marks an endpoint `unknown`, not clean. `candidate.status` is `stable`, `changed`, or `invalid`; `candidate.failures` is separate from lane counts. Changed or unknown candidates fail overall `status` and the CLI exit, with that failure preserved in JSON, Markdown, and JUnit even when all lanes pass.
 
@@ -172,7 +176,7 @@ Coverage emits phase start/end events as `[coverage]` JSON. The start event iden
 
 Root coverage preserves its existing instrumentation exception: an ordinary nonzero assertion exit can supply coverage only when test-file discovery/completion, the final summary, and single-process LCOV are complete and available, with a note recorded. The original assertion failures still happened; independent `check:server` enforces correctness. Signals, execution errors, and unknown exits cannot use this exception; a signal fails even with exit 0 or `lcovAvailable: true`. Root records `lcovAvailable` independently of suite success; adapters/desktop do not evaluate that field.
 
-Read changed-line numbers with `changedLines.scope`: it records `strategy`, optional `baseRef` / `diffArgs`, `includes` (committed/staged/unstaged/untracked), and optional `error`, without changing selection or scoring.
+Use `changedLines.scope` to interpret changed-line coverage. Check `strategy`, `baseRef`, `diffArgs`, `includes` and `error`.
 
 | Strategy | Actual comparison | Includes | Excludes |
 | --- | --- | --- | --- |
@@ -181,9 +185,9 @@ Read changed-line numbers with `changedLines.scope`: it records `strategy`, opti
 | `branch-fallback` | `origin/main...HEAD` | committed changes | staged, unstaged, untracked |
 | `none` | no diff selected | nothing | all change types |
 
-Dirty fallback still triggers only for unstaged tracked changes; staged-only changes may select branch fallback or no diff on main. Dirty coverage is not whole-branch coverage. Failed diff/scope collection is explicitly unknown, but existing empty-fallback scoring is unchanged; zero lines in that case prove neither an absence of changes nor whole-branch compliance.
+A net tracked change against HEAD, staged or unstaged, selects the worktree by default. Untracked files participate in impact analysis. Changed-line coverage uses the scopes above. Collection errors populate `scope.error` and fail the check. Missing line records or zero hits on all changed executable lines in one production file fail the check even when the aggregate passes.
 
-Coverage reports have limits: `desktop/vitest.config.ts` collects only `src/**`, excluding the Electron main process. The repository's current Bun coverage baseline has zero branch records, and `coverage.ts` displays `0/0` as 100%; that does not prove all branches were exercised. Inspect current configuration and reports instead of using historical coverage figures as evidence for a new change.
+An empty denominator yields `null` for `changedLines.pct`. Desktop Vitest measures only `src/**`. Verify the Electron main process separately. A Bun baseline branch metric of `0/0` means no branch data.
 
 ### When the gate is red
 
@@ -266,6 +270,8 @@ bun run quality:gate --mode release --allow-live --provider-model <selector>:mai
 
 `release-desktop.yml` verifies the same candidate commit in `verify-governance` (including `check:product-identity` and `check:upstream-content`), `verify-runtime`, and `verify-desktop`. `verify-full-quality` runs the remaining deterministic checks, including coverage and macOS Swift. For a recovered release, coverage compares the candidate to the preceding version on its first-parent history. `publish-release` stages the official desktop draft and issues a checksum receipt only after all four groups pass `release-verify-gate`, along with a successful build and signing preflight.
 
+All six targets upgrade from the previous stable desktop release. Version 0.8.0 uses the pinned 0.7.7 installers. Each target reopens a historical session after restart and checks its message. Place each `upgrade-<target>.json` from `desktop-release-artifacts-*` under `evidence/` in the verification bundle and save the previous release record as `evidence/previous.json`. Follow `bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --help` to prepare the checksum receipt, installers and update metadata. Use `--phase smoke` to verify both package digests, candidate commit, run ID and session readback.
+
 Distinguish these evidence layers per target OS/architecture; they are not interchangeable:
 
 | Evidence layer | What it proves |
@@ -336,6 +342,10 @@ Before turning signing on, update the installer artifact configuration in SignPa
 The application artifact configuration must also match `.github/signpath/windows-application.xml`: it includes the source-built `agent-desktop.exe` alongside the main application and sidecar. When signing is enabled, the workflow submits, restores, and verifies all three executables before building the installer. After adding the native runtime, synchronize the SignPath configuration and trial-sign a draft first; signing the installer does not sign its embedded runtime executables.
 
 ### Pre-release checks
+
+Compare the candidate with the previous desktop release. Describe the tasks people can now complete, upgrade steps, and platform limits in `release-notes/vX.Y.Z.md`. Start with `# EchoFlow AgentMates vX.Y.Z`, then a Chinese summary and an English summary. Give each summary one line of plain text, with blank lines between paragraphs. Start the details with a level-two heading. Use the version from `desktop/package.json` and verify Android and iOS delivery separately.
+
+In the version PR, run `bun run sync:release` and include the updated blocks in all three READMEs. The `scripts/release.ts` helper includes these changes automatically. The site build reads both summaries from the same file and the download page uses them only for matching installers. Run `bun run check:release-surface` and review the bilingual feature descriptions, actions, and screenshots. PR and release checks verify that the summaries match.
 
 ```bash
 bun run scripts/release.ts <version> --dry
