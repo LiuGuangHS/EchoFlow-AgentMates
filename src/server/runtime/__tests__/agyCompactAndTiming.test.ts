@@ -17,10 +17,10 @@ afterEach(() => {
   for (const dir of sandboxes.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-async function open() {
+async function open(now?: () => number) {
   const cwd = mkdtempSync(join(tmpdir(), 'agy-compact-'))
   sandboxes.push(cwd)
-  const driver = createAntigravityDriver({ resolveCommand: () => command() })
+  const driver = createAntigravityDriver({ resolveCommand: () => command(), now })
   const connection = await driver.start({ installation, runId: 'run-1', cwd, env: {} })
   const session = await connection.openSession({ sessionId: 'session-1', cwd })
   return { connection, session }
@@ -172,29 +172,39 @@ describe('AGY /compact', () => {
 
 describe('AGY request-level timing', () => {
   test('api and decode time exclude the tool run and the permission wait', async () => {
-    const { connection, session } = await open()
+    let clock = 0
+    const { connection, session } = await open(() => clock)
     try {
-      const events = await collect(session.send({ text: 'timing-script' }), async event => {
-        if (event.kind !== 'approval.requested') return
-        // Hold the permission open longer than the tool run so a leak would show.
-        await new Promise(resolve => setTimeout(resolve, 80))
-        await session.respondApproval(event.request.requestId, 'allow')
-      })
+      // Advance on observed ACP events, even if several frames reach the driver in one read.
+      const events: RuntimeEvent[] = []
+      for await (const event of session.send({ text: 'timing-script' })) {
+        events.push(event)
+        if (event.kind === 'session.state' && event.state === 'running') clock += 5
+        if (event.kind === 'assistant.thinking') clock += 40
+        if (event.kind === 'assistant.delta' && event.text === 'first ') clock += 30
+        if (event.kind === 'tool.started') clock += 5
+        if (event.kind === 'approval.requested') {
+          clock += 80
+          await session.respondApproval(event.request.requestId, 'allow')
+        }
+        if (event.kind === 'approval.resolved') clock += 60
+        if (event.kind === 'tool.completed') clock += 20
+      }
       const end = events.find(event => event.kind === 'turn.completed') as Extract<RuntimeEvent, { kind: 'turn.completed' }>
+      expect(end.reason).toBe('end_turn')
       const timing = end.timing!
       expect(timing).toBeDefined()
-      // The 60ms tool run and the 80ms permission wait sit between the two model
-      // phases. Wall clock covers them; API time must leave both out.
+      // Model phases: 5ms prefill + 70ms decode, then 20ms to the last chunk.
+      // Exclude tool setup (5ms), permission (80ms) and execution (60ms).
       expect(timing.duration_ms - timing.duration_api_ms).toBeGreaterThanOrEqual(120)
-      // The two model phases are ~70ms + ~20ms of real generation.
       expect(timing.duration_api_ms).toBeGreaterThanOrEqual(80)
-      // Decode spans the streamed chunks of both phases; prefill stays out of it.
+      // Only the first phase has multiple chunks to decode.
       expect(timing.decode_ms).toBeGreaterThanOrEqual(40)
       expect(timing.decode_ms).toBeLessThan(timing.duration_api_ms)
-      // TTFT is measured from the request that produced the first chunk, not
-      // from the turn start, so the first tool wait cannot inflate it.
+      // TTFT includes the wait for the first chunk of each request.
       expect(timing.ttft_ms).toBeLessThan(timing.duration_api_ms)
       expect(timing.ttft_ms).toBeGreaterThanOrEqual(0)
+      expect(timing).toEqual({ duration_ms: 240, duration_api_ms: 95, decode_ms: 70, ttft_ms: 25 })
     } finally {
       await connection.close()
     }
