@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { endConnection } from '@/api/connectionLifetime'
 import { teamPlansApi, type TeamRuntimeControl } from '@/api/teamPlans'
 import { wsManager } from '@/api/websocket'
 import { ToastContainer } from '@/components/layout/Toast'
@@ -215,6 +216,29 @@ describe('AgentTeamsPlanCard', () => {
     expect(screen.queryByRole('button', { name: 'Approve and launch' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Review configuration' })).not.toBeInTheDocument()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('does not approve on a replacement connection after an old draft save succeeds', async () => {
+    let finish!: (reply: { plan: TeamPlanRecord }) => void
+    const saving = new Promise<{ plan: TeamPlanRecord }>(resolve => { finish = resolve })
+    vi.mocked(teamPlansApi.save).mockReturnValueOnce(saving)
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Builder · Provider and model' }))
+    fireEvent.click(screen.getByTestId('team-plan-approve'))
+    expect(teamPlansApi.save).toHaveBeenCalledOnce()
+
+    const saved = { ...fixture(), revision: 2 }
+    saved.members[0]!.runtime = { providerId: 'economy', modelId: 'cheap' }
+    await act(async () => {
+      endConnection()
+      vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: { ...fixture(), planId: 'new-plan' } })
+      await useTeamPlanStore.getState().refresh('session')
+      finish({ plan: saved })
+    })
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({
+      plan: { planId: 'new-plan', revision: 1 }, busy: false, error: null,
+    })
   })
 
   it('sets one effort for the selected members without copying a provider or model onto them', async () => {

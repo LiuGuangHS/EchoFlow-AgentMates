@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { isTeamPlanActive } from '@/lib/teamRunning'
 import { teamPlansApi, type TeamMemberChoice, type TeamPlanAction, type TeamPlanEdits, type TeamRuntimeControl } from '@/api/teamPlans'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
@@ -69,10 +70,11 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
     bySession: { ...state.bySession, [id]: fn(state.bySession[id] ?? EMPTY) },
   }))
   const fail = async (id: string, error: unknown, refreshPlan = false) => {
+    const owner = connectionSignal()
     update(id, entry => ({ ...entry, busy: false, loading: false, error: error instanceof Error ? error.message : String(error) }))
     if (refreshPlan || (error instanceof ApiError && error.status === 409)) {
       await reads.get(id)
-      await get().refresh(id)
+      if (!owner.aborted) await get().refresh(id)
     }
   }
   return {
@@ -81,18 +83,19 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       const pending = reads.get(id)
       if (pending) return pending
       if (get().bySession[id]?.busy) return Promise.resolve()
+      const owner = connectionSignal()
       const epoch = epochs.get(id) ?? 0
       update(id, entry => ({ ...entry, loading: true }))
       const request = (async () => {
         try {
           const { plan, control } = await teamPlansApi.get(id)
-          if (epoch !== (epochs.get(id) ?? 0)) return
+          if (owner.aborted || epoch !== (epochs.get(id) ?? 0)) return
           update(id, entry => reconcile(entry, plan, control))
         } catch (error) {
-          if (epoch !== (epochs.get(id) ?? 0)) return
+          if (owner.aborted || epoch !== (epochs.get(id) ?? 0)) return
           update(id, entry => ({ ...entry, loading: false, error: error instanceof Error ? error.message : String(error) }))
         } finally {
-          reads.delete(id)
+          if (!owner.aborted) reads.delete(id)
         }
       })()
       reads.set(id, request)
@@ -134,15 +137,18 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       const entry = get().bySession[id]
       if (!entry?.plan || isTeamPlanActive(entry.plan) || !entry.draft || entry.busy || entry.conflict) return false
       if (!entry.draft.dirty) return true
+      const owner = connectionSignal()
       epochs.set(id, (epochs.get(id) ?? 0) + 1)
       update(id, current => ({ ...current, busy: true, error: null }))
       try {
         const { plan } = await teamPlansApi.save(entry.plan, { members: entry.draft.members, tasks: entry.draft.tasks })
+        if (owner.aborted) return false
         // Polls started during this mutation may still carry the previous revision.
         epochs.set(id, (epochs.get(id) ?? 0) + 1)
         update(id, current => ({ ...current, plan, draft: draftFor(plan), conflict: false, busy: false, loading: false }))
         return true
       } catch (error) {
+        if (owner.aborted) return false
         await fail(id, error)
         return false
       }
@@ -150,6 +156,7 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
     control: async (id, action, members) => {
       const entry = get().bySession[id]
       if (!entry?.control || entry.plan?.state !== 'running' || entry.busy) return false
+      const owner = connectionSignal()
       const { plan, control } = entry
       const selection = members && clone(members)
       if (action === 'pause' ? !!selection : !selection?.length) return false
@@ -165,13 +172,14 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       }))
       try {
         const result = await teamPlansApi.control(plan, action, control.revision, requestId, selection)
+        if (owner.aborted) return false
         actionRequests.delete(key)
         if (epochs.get(id) !== epoch || get().bySession[id]?.plan?.planId !== plan.planId) return false
         epochs.set(id, epoch + 1)
         update(id, current => ({ ...reconcile(current, result.plan, result.control), busy: false }))
         return true
       } catch (error) {
-        if (epochs.get(id) !== epoch || get().bySession[id]?.plan?.planId !== plan.planId) return false
+        if (owner.aborted || epochs.get(id) !== epoch || get().bySession[id]?.plan?.planId !== plan.planId) return false
         epochs.set(id, epoch + 1)
         update(id, current => ({ ...current, control, loading: false }))
         await fail(id, error)
@@ -179,10 +187,11 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       }
     },
     act: async (id, action, feedback) => {
+      const owner = connectionSignal()
       let entry = get().bySession[id]
       if (!entry?.plan || isTeamPlanActive(entry.plan) || entry.busy || entry.conflict) return false
       if ((action === 'approve' || action === 'retry') && entry.draft?.dirty) {
-        if (!await get().save(id)) return false
+        if (!await get().save(id) || owner.aborted) return false
         entry = get().bySession[id]
       }
       if (!entry?.plan) return false
@@ -199,16 +208,25 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       update(id, current => ({ ...current, busy: true, error: null }))
       try {
         const { plan: next, control } = await teamPlansApi.act(plan, action, requestId, feedback)
+        if (owner.aborted) return false
         actionRequests.delete(key)
         if (get().bySession[id]?.plan !== entry.plan) return false
         epochs.set(id, (epochs.get(id) ?? 0) + 1)
         update(id, current => ({ ...current, plan: next, control, draft: draftFor(next), busy: false, loading: false, conflict: false }))
         return true
       } catch (error) {
-        if (get().bySession[id]?.plan !== entry.plan) return false
+        if (owner.aborted || get().bySession[id]?.plan !== entry.plan) return false
         await fail(id, error, action === 'end' || action === 'cancel')
         return false
       }
     },
   }
+})
+
+// A new connection may reuse session IDs, revisions and even the server URL.
+subscribeConnection(() => {
+  reads.clear()
+  epochs.clear()
+  actionRequests.clear()
+  useTeamPlanStore.setState({ bySession: {} })
 })

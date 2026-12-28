@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import { teamPlansApi } from '@/api/teamPlans'
 import { useTeamPlanStore } from './teamPlanStore'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
@@ -223,6 +224,42 @@ describe('durable team plan review', () => {
     expect(vi.mocked(teamPlansApi.act).mock.calls[0]![0].members[0]!.runtime.providerId).toBe('second')
     expect(useTeamPlanStore.getState().bySession.session!.plan?.state).toBe('launching')
     expect(useTeamPlanStore.getState().bySession.session!.draft).toBeUndefined()
+  })
+
+  it('keeps the replacement poll independent of an older read for the same session', async () => {
+    const store = useTeamPlanStore.getState()
+    let finishOld!: (reply: { plan: TeamPlanRecord }) => void
+    let finishNew!: (reply: { plan: TeamPlanRecord }) => void
+    vi.mocked(teamPlansApi.get)
+      .mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNew = resolve }))
+    const old = store.refresh('session')
+    endConnection()
+    const current = store.refresh('session')
+    finishOld({ plan: plan(10) })
+    await old
+    const beforeCurrent = useTeamPlanStore.getState().bySession.session?.plan
+    const joined = store.refresh('session')
+    finishNew({ plan: plan(2) })
+    await Promise.all([current, joined])
+    expect(beforeCurrent).toBeNull()
+    expect(joined).toBe(current)
+    expect(useTeamPlanStore.getState().bySession.session?.plan).toEqual(plan(2))
+    expect(teamPlansApi.get).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not refresh or report a late conflict against a replacement connection', async () => {
+    await load()
+    const store = useTeamPlanStore.getState()
+    let fail!: (error: ApiError) => void
+    vi.mocked(teamPlansApi.act).mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject }))
+    const action = store.act('session', 'return', 'Revise')
+    endConnection()
+    await store.refresh('session')
+    fail(new ApiError(409, { message: 'Old conflict' }))
+    expect(await action).toBe(false)
+    expect(teamPlansApi.get).toHaveBeenCalledTimes(2)
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: plan(), busy: false, error: null })
   })
 
   it('does not let an older read overwrite a successful save', async () => {
