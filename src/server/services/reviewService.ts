@@ -14,6 +14,7 @@
  * file that changed after it was read.
  */
 
+import type { Stats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { execFile as execFileCallback } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -326,7 +327,7 @@ type ResolvedTarget = {
 }
 
 type ReviewStatResult =
-  | { kind: 'ok'; stat: Awaited<ReturnType<typeof fs.stat>> }
+  | { kind: 'ok'; stat: Stats }
   | { kind: 'missing' }
   | { kind: 'error'; message: string }
 
@@ -885,7 +886,7 @@ export class ReviewService {
 
         if (stat.kind === 'ok') {
           const backup = await this.writeBackup(backupDir, target.relativePath, target.absolutePath)
-          if (!backup.ok) {
+          if (backup.ok !== true) {
             results.push({ path: target.relativePath, ok: false, error: backup.error })
             continue
           }
