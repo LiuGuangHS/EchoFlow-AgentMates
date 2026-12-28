@@ -18,16 +18,15 @@ type Stored = Record<string, unknown> & { version: 1; registrations: Registratio
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const safeString = (value: unknown, max: number) => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\u0000-\u001f]/.test(value)
-const inputKeys = ['platform', 'provider', 'hostId', 'hostName', 'kind', 'sessionId', 'activityId', 'name', 'preferences', 'delivery', 'quietHours', 'timeZone']
+const inputKeys = ['platform', 'provider', 'token', 'deviceToken', 'hostId', 'hostName', 'kind', 'sessionId', 'activityId', 'name', 'preferences', 'delivery', 'quietHours', 'timeZone']
 // Expo's own check is prefix + closing bracket; whitespace and controls never belong in a header-free JSON token.
 const EXPO_TOKEN = /^Expo(?:nent)?PushToken\[[^\s\]\u0000-\u001f]{1,256}\]$/
 // The phone's own random secret for pulling from this computer (32 bytes, base64url).
 const DESKTOP_TOKEN = /^[A-Za-z0-9_-]{43,128}$/
 const validToken = (platform: unknown, provider: unknown, token: unknown) => typeof token === 'string' && (
   provider === 'expo' ? EXPO_TOKEN.test(token)
-    : provider === 'desktop' ? platform === 'android' && DESKTOP_TOKEN.test(token)
+    : provider === 'desktop' ? DESKTOP_TOKEN.test(token)
       : provider === undefined && (platform === 'ios' ? /^[a-fA-F0-9]{64,512}$/ : /^[A-Za-z0-9_:\-]{32,4096}$/).test(token))
-const fixtureToken = (platform: MobilePushPlatform, provider: unknown) => provider === 'expo' ? 'ExponentPushToken[fixture]' : provider === 'desktop' ? 'f'.repeat(43) : platform === 'ios' ? 'a'.repeat(64) : 'f'.repeat(64)
 const deliveryKeys = ['channels', 'timeSensitive', 'liveActivity', 'showCommand']
 const validDelivery = (value: unknown) => record(value) && Object.keys(value).every(key => deliveryKeys.includes(key)) &&
   (value.channels === undefined || value.channels === 'split') && (value.timeSensitive === undefined || typeof value.timeSensitive === 'boolean') &&
@@ -46,16 +45,15 @@ function alertPayload(row: Pick<Registration, 'platform' | 'provider'>, alert: A
   return { notification: { title, body }, data, android: { priority: 'high', notification: { channel_id: channel } } }
 }
 
-export function validatePushInput(value: unknown): value is PushInput {
-  if (!record(value) || Object.keys(value).some(key => !['platform', 'provider', 'token', 'deviceToken', 'hostId', 'hostName', 'kind', 'sessionId', 'activityId', 'name', 'preferences', 'delivery', 'quietHours', 'timeZone'].includes(key))) return false
+// Persisted registrations contain hashes and encrypted data in place of device tokens.
+function validPushMetadata(value: Record<string, unknown>): boolean {
   if (value.platform !== 'ios' && value.platform !== 'android') return false
   if (value.provider !== undefined && value.provider !== 'expo' && value.provider !== 'desktop') return false
-  if (!validToken(value.platform, value.provider, value.token)) return false
-  if (value.deviceToken !== undefined && (typeof value.deviceToken !== 'string' || !/^[a-fA-F0-9]{64,512}$/.test(value.deviceToken))) return false
+  if (value.provider === 'desktop' && value.platform !== 'android') return false
   if (!safeString(value.hostId, 128) || value.hostName !== undefined && !safeString(value.hostName, 128)) return false
   if (value.kind !== undefined && value.kind !== 'notification' && value.kind !== 'liveActivity') return false
   // ActivityKit tokens only work with this computer's own APNs signature.
-  if (value.kind === 'liveActivity' && (value.platform !== 'ios' || value.provider !== undefined || value.name !== 'AgentMatesTaskActivity' && value.name !== LEGACY_PERSISTED_TAGS.taskActivityName || typeof value.deviceToken !== 'string' || !safeString(value.sessionId, 128) || !safeString(value.activityId, 256))) return false
+  if (value.kind === 'liveActivity' && (value.platform !== 'ios' || value.provider !== undefined || value.name !== 'AgentMatesTaskActivity' && value.name !== LEGACY_PERSISTED_TAGS.taskActivityName || !safeString(value.sessionId, 128) || !safeString(value.activityId, 256))) return false
   if (!record(value.preferences) || Object.keys(value.preferences).length !== 3 || !['decisions', 'completed', 'errors'].every(key => typeof value.preferences![key] === 'boolean')) return false
   if (value.delivery !== undefined && !validDelivery(value.delivery)) return false
   if (!record(value.quietHours) || Object.keys(value.quietHours).length !== 3 || typeof value.quietHours.enabled !== 'boolean' || !time(value.quietHours.start) || !time(value.quietHours.end)) return false
@@ -64,11 +62,28 @@ export function validatePushInput(value: unknown): value is PushInput {
   return true
 }
 
+export function validatePushInput(value: unknown): value is PushInput {
+  if (!record(value) || Object.keys(value).some(key => !inputKeys.includes(key))) return false
+  if (!validToken(value.platform, value.provider, value.token)) return false
+  if (value.deviceToken !== undefined && (typeof value.deviceToken !== 'string' || !/^[a-fA-F0-9]{64,512}$/.test(value.deviceToken))) return false
+  if (value.kind === 'liveActivity' && value.deviceToken === undefined) return false
+  return validPushMetadata(value)
+}
+
+function isStoredRegistration(row: unknown): row is Registration {
+  return record(row) && safeString(row.id, 128) && safeString(row.owner, 256)
+    && typeof row.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(row.tokenHash)
+    && typeof row.encryptedToken === 'string' && Number.isFinite(row.expiresAt)
+    && validPushMetadata(row)
+}
+
 /** Empty v0 installs had no registrations; unknown extensions survive future writes. */
 export function migrateMobilePushStore(value: unknown): Stored {
   const previous = record(value) ? value : {}
   if (typeof previous.version === 'number' && previous.version > 1) throw new Error('Unsupported mobile push store version')
-  const registrations = previous.version === 1 && Array.isArray(previous.registrations) ? previous.registrations.filter((row): row is Registration => record(row) && safeString(row.id, 128) && safeString(row.owner, 256) && typeof row.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(row.tokenHash) && typeof row.encryptedToken === 'string' && Number.isFinite(row.expiresAt) && validatePushInput({ ...Object.fromEntries(Object.entries(row).filter(([key]) => inputKeys.includes(key))), token: fixtureToken(row.platform, row.provider), ...(row.kind === 'liveActivity' ? { deviceToken: 'a'.repeat(64) } : {}) })) : []
+  const registrations = previous.version === 1 && Array.isArray(previous.registrations)
+    ? previous.registrations.filter(isStoredRegistration)
+    : []
   return { ...previous, version: 1, registrations: registrations.map(row => ({ ...row, parentDeviceTokenHash: typeof row.parentDeviceTokenHash === 'string' && /^[a-f0-9]{64}$/.test(row.parentDeviceTokenHash) ? row.parentDeviceTokenHash : row.tokenHash })) }
 }
 export function inQuietHours(input: Pick<PushInput, 'quietHours' | 'timeZone'>, now: number) {

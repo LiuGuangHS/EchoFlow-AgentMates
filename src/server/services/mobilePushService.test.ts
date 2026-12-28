@@ -257,6 +257,31 @@ test('stores written before relay providers load unchanged and keep using direct
   expect(f.sent[0]?.payload).toMatchObject({ aps: { category: 'agentmatesTool' } })
 })
 
+test('saved registrations keep metadata checks without requiring the original device tokens', () => {
+  const f = fixture()
+  f.service.register(input(), {})
+  const saved = JSON.parse(readFileSync(path.join(f.directory, 'mobile-push.json'), 'utf8'))
+  const [row] = saved.registrations
+  const activity = {
+    ...row, kind: 'liveActivity', sessionId: 'chat', activityId: 'activity',
+    name: 'AgentMatesTaskActivity', extension: { source: 'old-client' },
+  }
+  expect(activity).not.toHaveProperty('deviceToken')
+  expect(validatePushInput(input({
+    kind: 'liveActivity', name: activity.name, sessionId: 'chat', activityId: 'activity',
+  }))).toBe(false)
+  const registrations = [
+    activity,
+    { ...activity, sessionId: '' },
+    { ...activity, provider: 'expo' },
+    { ...row, platform: 'unknown' },
+    { ...row, provider: 'desktop' },
+    { ...row, platform: 'android', provider: 'desktop', hostId: '' },
+    { ...row, quietHours: { enabled: false, start: '25:00', end: '09:00' } },
+  ]
+  expect(migrateMobilePushStore({ ...saved, registrations }).registrations).toEqual([activity])
+})
+
 test('registration rejects client ownership, malformed preferences and invalid time zones', () => {
   expect(validatePushInput(input())).toBe(true)
   for (const value of [input({ timeZone: 'not-a-zone' }), { ...input(), owner: 'remote:someone' }, { ...input(), preferences: { decisions: true } }, input({ token: '../secret' }), input({ kind: 'liveActivity', platform: 'android' }), { ...input(), quietHours: { enabled: true, start: '24:00', end: '08:00' } }]) expect(validatePushInput(value)).toBe(false)
