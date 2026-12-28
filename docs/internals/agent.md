@@ -7,13 +7,13 @@ order: 4
 
 # 多 Agent 使用指南
 
-让 Claude Code 同时调度多个专业 Agent，并行处理复杂任务。
+用 EchoFlow AgentMates 同时调度多个专业 Agent，并行处理复杂任务。
 
 ![多 Agent 系统概览](./images/01-agent-overview.png)
 
 ## 什么是多 Agent 系统？
 
-Claude Code 的多 Agent 系统是一套**智能任务编排框架**，让主 Agent 能够生成多个专业化的子 Agent（Subagent），各自独立执行不同的任务，最终将结果汇总给用户。
+多 Agent 系统是一套**智能任务编排框架**，让主 Agent 能够生成多个专业化的子 Agent（Subagent），各自独立执行不同的任务，最终将结果汇总给用户。
 
 核心理念：**把大任务拆分为多个专业小任务，并行执行，提高效率。**
 
@@ -28,7 +28,7 @@ Claude Code 的多 Agent 系统是一套**智能任务编排框架**，让主 Ag
 
 ![六种内置 Agent](./images/02-agent-types.png)
 
-Claude Code 内置了 6 种专业 Agent，每种都有特定的工具池和适用场景：
+运行时内置了 6 种专业 Agent，每种都有特定的工具池和适用场景：
 
 ### 1. general-purpose（通用型）
 

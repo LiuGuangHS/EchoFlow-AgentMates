@@ -1,5 +1,5 @@
 ---
-title: EchoFlow AgentMates FAQ
+title: FAQ
 nav_title: FAQ
 description: Answers about EchoFlow AgentMates installation, models and costs, local-first networking, source licensing, phone relay, and Computer Use platform limits.
 order: 8
@@ -11,7 +11,7 @@ EchoFlow AgentMates is a local-first AI coding workbench for macOS, Windows, and
 
 ## Do I need to install an external CLI, Node.js, or Python first?
 
-The desktop installer bundles the AgentMates CLI and file-search components, so you do not need a separate external CLI or Node.js installation. Choose the package for your OS and CPU architecture from the [download page](https://agentmates.echoflow.cn/download), then [connect a model](./models.md). Some Computer Use compatibility executors need a Python environment; follow the checks in Settings. Running from source has separate requirements, including Bun and Git. See [Download and install](./install.md) and [Computer Use](../desktop/computer-use.md).
+The desktop installer bundles the CLI and file-search components, so you do not need a separate external CLI or Node.js installation. Choose the package for your OS and CPU architecture from the [download page](https://agentmates.echoflow.cn/download), then [connect a model](./models.md). Some Computer Use compatibility executors need a Python environment; follow the checks in Settings. Running from source has separate requirements, including Bun and Git. See [Download and install](./install.md) and [Computer Use](../desktop/computer-use.md).
 
 ## Does EchoFlow AgentMates include a model? Do I need a Claude subscription?
 
@@ -29,9 +29,9 @@ A local model can keep inference on your computer, but does not automatically di
 
 ## Is publicly viewable source open source? Can I modify, distribute, or use it commercially?
 
-No. EchoFlow's original code, documentation, and assets are proprietary, with all rights reserved. Public visibility does not grant permission to copy, modify, redistribute, or use them commercially; these require a separate written agreement. The repository's [LICENSE](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/LICENSE) also states that it is not a complete end-user license agreement.
+No. The original code, documentation, and assets for EchoFlow AgentMates are proprietary, with all rights reserved. Public visibility does not grant permission to copy, modify, redistribute, or use them commercially; these require a separate written agreement. The repository's [LICENSE](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/LICENSE) also states that it is not a complete end-user license agreement.
 
-EchoFlow's license does not cover third-party portions. [THIRD_PARTY_LICENSES.md](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/THIRD_PARTY_LICENSES.md) records that the root `src/` runtime derives from Claude Code source leaked from the Anthropic npm registry on March 31, 2026. It preserves historical notices limiting use to learning and research and prohibiting commercial use and redistribution. This is a provenance record, not authorization from Anthropic; changing the repository's own license cannot expand third-party rights. Legal review of distribution remains an open item in that file. Download availability and instructions for running from source are not proof of permission.
+The root license does not cover third-party portions. [THIRD_PARTY_LICENSES.md](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/THIRD_PARTY_LICENSES.md) records that the root `src/` runtime derives from Claude Code source leaked from the Anthropic npm registry on March 31, 2026. It preserves historical notices limiting use to learning and research and prohibiting commercial use and redistribution. This is a provenance record, not authorization from Anthropic; changing the repository's own license cannot expand third-party rights. Legal review of distribution remains an open item in that file. Download availability and instructions for running from source are not proof of permission.
 
 ## Can my phone run tasks without the computer?
 

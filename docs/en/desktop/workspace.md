@@ -7,7 +7,7 @@ order: 2
 
 # Workspace
 
-The conversation tells you what Claude said. The workspace tells you what it actually changed. It's a panel on the right that you can pull out next to the conversation, so you never have to switch windows.
+The conversation tells you what the agent said. The workspace tells you what it actually changed. It's a panel on the right that you can pull out next to the conversation, so you never have to switch windows.
 
 ## Opening it
 
@@ -45,7 +45,7 @@ If you right-click a file link in an assistant reply and see an unsupported file
 
 ### Previewing PDFs, Word, Excel, and images
 
-Reports, papers, and spreadsheets Claude produces no longer need another app to read. Select one in a Files tab, or click a link or file card that points at it in the conversation, and it opens right in the workspace:
+Reports, papers, and spreadsheets the agent produces no longer need another app to read. Select one in a Files tab, or click a link or file card that points at it in the conversation, and it opens right in the workspace:
 
 - **PDF** — scrolls continuously and zooms, with selectable text. It opens fitted to the panel width.
 - **Word (`.docx`)** — shows the text and basic layout. Equations and some shapes do not appear, and a note above the preview says so; when you need the exact layout, use **Open in system app** to open the original.
@@ -54,7 +54,7 @@ Reports, papers, and spreadsheets Claude produces no longer need another app to 
 
 **Open in system app** at the top of the preview hands the original file to your system's default program. Files that are too large (PDFs over 100 MB, Word or Excel over 30 MB) and password-protected PDFs are not previewed; open them with the system app the same way. So are documents outside the workspace.
 
-When Claude rewrites a file you are previewing, the preview refreshes in place. If the file is caught half-written and cannot be read, the last good version stays on screen with a note that the refresh failed.
+When the agent rewrites a file you are previewing, the preview refreshes in place. If the file is caught half-written and cannot be read, the last good version stays on screen with a note that the refresh failed.
 
 ## Diff review: leaving a note on a line
 
@@ -69,7 +69,7 @@ The diff keeps old and new lines with syntax highlighting. The toolbar lets you 
 
 This is far more precise than describing "the null check in that one function" in prose.
 
-If Claude changes the file while you're writing a comment, the panel tells you the diff has updated and asks you to reselect — that's there to stop a comment from landing on the wrong lines.
+If the agent changes the file while you're writing a comment, the panel tells you the diff has updated and asks you to reselect — that's there to stop a comment from landing on the wrong lines.
 
 :::tip
 Denied tool calls never reach disk, so they do not create file changes to review. Even so, give `git diff` one last read before you ship.
@@ -77,11 +77,11 @@ Denied tool calls never reach disk, so they do not create file changes to review
 
 ## Isolated worktree: keeping experiments caged
 
-The **Location** control in the composer offers **Isolated worktree**. Turn it on and the session gets its own Git worktree; everything Claude does happens there, and your current branch and working directory are untouched.
+The **Location** control in the composer offers **Isolated worktree**. Turn it on and the session gets its own Git worktree; everything the agent does happens there, and your current branch and working directory are untouched.
 
 When it earns its keep:
 
-- You want Claude to attempt a big rewrite you may not keep.
+- You want the agent to attempt a big rewrite you may not keep.
 - Your working directory has uncommitted changes, so Git would block a branch switch.
 - The branch you want is already checked out in another worktree.
 
@@ -93,10 +93,10 @@ The temporary worktree is cleaned up when you're done. History stays readable, b
 
 The screenshot uses a local static demo page and a sample conversation to show the browser beside the chat. It does not represent a live model run.
 
-Open a **Browser** tab from the empty workspace panel or the `+` menu at the top, then type a local dev address or any URL. It stays in its own tab alongside **Files** and **Review**. Three buttons here exist specifically so Claude can see what you see:
+Open a **Browser** tab from the empty workspace panel or the `+` menu at the top, then type a local dev address or any URL. It stays in its own tab alongside **Files** and **Review**. Three buttons here exist specifically so the agent can see what you see:
 
 - **Capture** — send the current rendering back into the conversation.
-- **Pick element** — click an element on the page; its selector, position, and a screenshot go to Claude as context. This saves an enormous amount of back-and-forth on styling.
+- **Pick element** — click an element on the page; its selector, position, and a screenshot go to the agent as context. This saves an enormous amount of back-and-forth on styling.
 - **Zoom** — change the preview scale to check responsive layouts.
 
 Logins and cookies in this browser are real, same as any browser. Before you demo or screenshot anything publicly, switch to a page that doesn't require signing in.

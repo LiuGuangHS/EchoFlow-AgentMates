@@ -7,13 +7,13 @@ order: 7
 
 # Skills Usage Guide
 
-Skills are the extensible capability engine of Claude Code, allowing you to define custom automated workflows using Markdown files.
+In EchoFlow AgentMates, you can define Skills in Markdown files to automate workflows.
 
 ![Skills System Overview](../../internals/images/01-skills-overview.png)
 
 ## What Are Skills?
 
-Skills are Claude Code's **extensible capability plugin system**. Each Skill is a Markdown file (with YAML frontmatter) that defines a specialized prompt and behavioral configuration, enabling Claude to execute professional workflows in specific scenarios.
+Skills are the runtime’s **extensible capability plugin system**. Each Skill is a Markdown file (with YAML frontmatter) that defines a specialized prompt and behavioral configuration, enabling the agent to execute professional workflows in specific scenarios.
 
 Core capabilities:
 
@@ -30,7 +30,7 @@ Core capabilities:
 
 ![Skill Source Types](../../internals/images/02-skill-sources.png)
 
-Claude Code loads Skills from 6 different sources, ordered by priority from highest to lowest:
+The runtime loads Skills from 6 different sources, ordered by priority from highest to lowest:
 
 ### 1. Bundled (Built-in Skills)
 
@@ -178,7 +178,7 @@ hooks:
 
 # Skill Body Content
 
-This is the Markdown-formatted prompt that Claude sees when this Skill is invoked.
+This is the Markdown-formatted prompt that the agent sees when this Skill is invoked.
 
 Supported special syntax:
 - `${CLAUDE_SKILL_DIR}` — Expands to the Skill's directory
@@ -225,11 +225,11 @@ Type `/skill-name` directly in the terminal:
 
 ### Method 2: Automatic Model Invocation
 
-When Claude identifies a suitable Skill during conversation, it automatically invokes it via SkillTool:
+When the agent identifies a suitable Skill during conversation, it automatically invokes it via SkillTool:
 
 ```
 User: Please review this code for me
-Claude: [Invokes superpowers:code-reviewer via SkillTool]
+Agent: [Invokes superpowers:code-reviewer via SkillTool]
 ```
 
 **Prerequisite**: The Skill's `disable-model-invocation` must not be `true`.
@@ -262,7 +262,7 @@ When Skills with the same name exist in multiple sources, they are resolved in t
 
 ### Inline Mode (Default)
 
-Skill content is **expanded into the current conversation**. Claude directly sees the prompt and executes within the same context.
+Skill content is **expanded into the current conversation**. The agent directly sees the prompt and executes within the same context.
 
 ```yaml
 context: inline   # Default value, can be omitted

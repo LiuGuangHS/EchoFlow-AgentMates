@@ -87,7 +87,7 @@ When there is **only one pending approval** in the chat, you can also reply with
 
 When **two or more approvals are pending**, number shortcuts are ignored so you do not approve the wrong request. Use the full `/allow <requestId>` commands instead.
 
-Messages are received through long polling and long replies are split into platform-sized messages. A typing indicator is shown while Claude thinks or runs tools. Images enter model input inline; other files are downloaded to a local temporary path. Oversized attachments are reported back in the chat.
+Messages are received through long polling and long replies are split into platform-sized messages. A typing indicator is shown while the agent thinks or runs tools. Images enter model input inline; other files are downloaded to a local temporary path. Oversized attachments are reported back in the chat.
 
 ## Returning images, files, and videos
 
@@ -112,7 +112,7 @@ Rules and limits:
 
 ## Connection state, restarts, and resending
 
-Every reply and permission notice is written to a local delivery journal (under `wechat-delivery/` in EchoFlow AgentMates's internal config directory) before sending to WeChat. The journal keeps recent batches. New messages do not displace unreviewed items with unknown outcomes or pending approval batches.
+Every reply and permission notice is written to a local delivery journal (under `wechat-delivery/` in the app’s internal config directory) before sending to WeChat. The journal keeps recent batches. New messages do not displace unreviewed items with unknown outcomes or pending approval batches.
 
 When sending a file, note the batch ID in the preparation message. After cancellation, timeout or restart, use `/delivery <batch>` to find out where the transfer stopped. Uploading the file does not send it to the recipient. If the message was never submitted, follow the instructions to retry manually. If it was submitted but no receipt arrived, check your WeChat history first. Marking an item as `missing` does not unlock retries.
 

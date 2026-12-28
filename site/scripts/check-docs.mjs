@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 
 import { generateDocsManifest, paths } from './generate-docs-manifest.mjs'
+import { landingMeta } from '../src/content/landingMeta.js'
 import { readImageSize } from './image-size.mjs'
 
 const markdownTargetPattern = /!?\[[^\]]*]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g
@@ -272,20 +273,16 @@ async function checkLandingContent(routes) {
     }
   }
 
-  // 英文首页的标题和描述写在四个地方：HTML 骨架、静态路由、页面运行时、首页文案。
+  // HTML 骨架在脚本运行前就会被读取，核对搜索与分享预览使用的英文文案。
   const shell = await fs.readFile(path.join(paths.siteDir, 'index.html'), 'utf8')
-  const homePage = await fs.readFile(path.join(paths.siteDir, 'src/pages/home/HomePage.tsx'), 'utf8')
-  const staticOutput = await fs.readFile(path.join(paths.siteDir, 'scripts/prepare-static-output.mjs'), 'utf8')
-  const shellTitle = shell.match(/<title>([^<]+)<\/title>/)?.[1]
-  const shellDescription = shell.match(/<meta name="description" content="([^"]+)">/)?.[1]
-  if (!shellTitle || !shellDescription) {
-    problems.push('site/index.html: 读不出 <title> 或 description，首页元信息防漂移校验失效')
-  } else {
-    if (!homePage.includes(`'${shellTitle}'`)) problems.push(`site/src/pages/home/HomePage.tsx: 英文页标题与 index.html 的「${shellTitle}」不一致`)
-    if (!staticOutput.includes(`'${shellTitle}'`)) problems.push(`site/scripts/prepare-static-output.mjs: /en 标题与 index.html 的「${shellTitle}」不一致`)
-    const heroDescriptions = [...landing.matchAll(/description: \['([^']+)', '([^']+)'\]/g)].map((match) => `${match[1]} ${match[2]}`)
-    if (!heroDescriptions.includes(shellDescription)) problems.push(`${landingPath}: 英文首屏描述与 index.html 的 description 不一致`)
-    if (!staticOutput.includes(`'${shellDescription}'`)) problems.push('site/scripts/prepare-static-output.mjs: /en 描述与 index.html 的 description 不一致')
+  const { title, description } = landingMeta.en
+  for (const tag of [
+    `<title>${title}</title>`,
+    `<meta name="description" content="${description}">`,
+    `<meta property="og:title" content="${title}">`,
+    `<meta property="og:description" content="${description}">`
+  ]) {
+    if (!shell.includes(tag)) problems.push(`site/index.html: 与 landingMeta.en 不一致，缺少 ${tag}`)
   }
 
   for (const key of ['android', 'testFlight']) {

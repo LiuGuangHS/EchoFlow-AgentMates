@@ -16,12 +16,14 @@ async function loadSite(t) {
     resolve: { alias: { '@': fileURLToPath(new URL('../../', import.meta.url)) } },
     plugins: [{
       name: 'fixture-docs-index',
+      enforce: 'pre',
       resolveId(id) {
-        if (id === '../generated/docs-index') return '\0fixture-docs-index'
+        if (id.endsWith('/generated/docs-index')) return '\0fixture-docs-index'
       },
       load(id) {
         if (id === '\0fixture-docs-index') return `
           export const docsContent = {}, imageSizes = {}, navigationGroups = [], sections = []
+          export const releaseHighlights = {tag: 'v1.2.3', file: 'release-notes/v1.2.3.md', zh: '版本摘要。', en: 'Release summary.'}
           export const docsIndex = [
             { path: '/start', locale: 'zh', sourcePath: 'docs/start/index.md', title: '开始使用', section: 'start' },
             { path: '/en/start', locale: 'en', sourcePath: 'docs/en/start/index.md', title: 'Get started', section: 'start' }
@@ -52,7 +54,12 @@ test('the landing page renders independent task and feature tabs and localized d
     assert.equal(html.match(/aria-selected="true"/g)?.length, 2)
     assert.ok(html.includes(content.taskSuggestions[0].prompt))
     assert.ok(html.includes(content.overview.title))
+    assert.ok(html.includes('v1.2.3'))
+    assert.ok(html.includes(locale === 'zh' ? '版本摘要。' : 'Release summary.'))
+    assert.ok(html.includes('/blob/main/release-notes/v1.2.3.md'))
     assert.ok(html.includes(content.screenshotNote))
+    assert.ok(html.includes(content.downloads.requirement))
+    assert.match(content.downloads.requirement, /GitHub Actions/)
     assert.ok(html.includes(`href="${base}/mobile" aria-label="${content.downloads.androidLabel}"`))
     assert.ok(html.includes(`href="${base}/desktop/remote" aria-label="${content.downloads.iphoneLabel}"`))
     // Closed popovers are portaled on demand. Check the trigger and the rendered menu links.
@@ -200,6 +207,50 @@ test('choice tabs defer mouse focus until click and allow touch scrolling', asyn
   tab.props.onClick?.(click)
   assert.equal(ownerDocument.activeElement, button)
   assert.equal(click.baseUIHandlerPrevented, true, 'focus activation must not be followed by a second click activation')
+})
+
+test('an Android visitor gets the APK link from the home page in either language', async t => {
+  const vite = await loadSite(t)
+  const { default: HomePage } = await vite.ssrLoadModule('/src/pages/home/HomePage.tsx')
+  const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  t.after(() => {
+    if (navigator) Object.defineProperty(globalThis, 'navigator', navigator)
+    else delete globalThis.navigator
+  })
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { userAgent: 'Mozilla/5.0 (Linux; Android 15)', platform: 'Linux armv8l' }
+  })
+  for (const locale of ['zh', 'en']) {
+    const html = renderToStaticMarkup(createElement(HomePage, { locale }))
+    const base = locale === 'en' ? '/preview/en' : '/preview'
+    const hero = html.match(/<section class="wander-hero".*?<\/section>/s)?.[0]
+    assert.ok(hero?.includes(`href="${base}/download?platform=android"`))
+    assert.ok(hero.includes('Android APK'))
+  }
+})
+
+test('the Android download page keeps the phone guide and platform when switching languages', async t => {
+  const vite = await loadSite(t)
+  const { default: DownloadPage } = await vite.ssrLoadModule('/src/pages/download/DownloadPage.tsx')
+  const location = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  t.after(() => {
+    if (location) Object.defineProperty(globalThis, 'location', location)
+    else delete globalThis.location
+  })
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { search: '?platform=android' } })
+  for (const locale of ['zh', 'en']) {
+    const html = renderToStaticMarkup(createElement(DownloadPage, { locale }))
+    const base = locale === 'en' ? '/preview/en' : '/preview'
+    const alternate = locale === 'en' ? '/preview' : '/preview/en'
+    const buttons = html.match(/<button [^>]*aria-pressed="true"[^>]*>.*?<\/button>/gs)
+    assert.equal(buttons?.length, 1)
+    assert.match(buttons[0], />Android<\/button>/)
+    assert.doesNotMatch(html, /aria-label="(?:Architecture|处理器架构)"/)
+    assert.ok(html.includes(`href="${base}/mobile"`))
+    assert.ok(html.includes(`href="${alternate}/download?platform=android"`))
+    assert.ok(html.includes(locale === 'en' ? 'Check for app updates' : '检查应用更新'))
+  }
 })
 
 test('home, docs and download navigation share localized routes under a site prefix', async t => {

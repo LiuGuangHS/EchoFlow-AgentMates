@@ -7,18 +7,18 @@ order: 0
 
 # IM Integrations
 
-A session running in the Desktop app can be reached from a private chat on your phone. Once bound, a message in Feishu, Telegram, WeChat, DingTalk, WhatsApp, WeCom, QQ, or Slack drives the AgentMates session on your own machine: start a long task before you leave, then follow the progress, approve permissions, and switch projects from the road.
+A session running in the Desktop app can be reached from a private chat on your phone. Once bound, a message in Feishu, Telegram, WeChat, DingTalk, WhatsApp, WeCom, QQ, or Slack drives the EchoFlow AgentMates session on your own machine: start a long task before you leave, then follow the progress, approve permissions, and switch projects from the road.
 
-The messaging platform delivers messages to the host running EchoFlow. The steps below use desktop binding. To run configured channels on Linux, see [standalone messaging setup](../desktop/standalone.md).
+The messaging platform delivers messages to the host running EchoFlow AgentMates. The steps below use desktop binding. To run configured channels on Linux, see [standalone messaging setup](../desktop/standalone.md).
 
 ![Settings → IM Adapters: the unpaired Telegram setup form](../../images/app/en/settings-im.webp)
 
 ## What you get
 
-- **The same session, continued.** Messages sent from your phone enter the AgentMates session on your computer, where file edits, commands, and reads really happen.
+- **The same session, continued.** Messages sent from your phone enter the session on your computer, where file edits, commands, and reads really happen.
 - **Resume history.** `/sessions` lists history in the current project; `/sessions <project name or absolute path>` opens another project. Use `/resume <number>` to continue, including sessions created on Desktop.
 - **Project switching.** `/projects` lists recent projects and switches to the one you pick. `/new` starts a fresh session in the default working directory. `/new <project name or path>` switches to a specified project.
-- **Permission approval.** When AgentMates wants to write a file or run a risky command, the request is pushed to the chat. Feishu and DingTalk send interactive cards, Telegram sends buttons, and every other platform expects a text reply.
+- **Permission approval.** When the agent wants to write a file or run a risky command, the request is pushed to the chat. Feishu and DingTalk send interactive cards, Telegram sends buttons, and every other platform expects a text reply.
 - **Status and stop.** `/status` reports the current project, model, and run state; `/stop` interrupts the current turn.
 
 The Desktop app has to stay running. The chat side is only a remote control.
@@ -50,7 +50,7 @@ Binding happens in two layers: first the Desktop app gets platform credentials, 
 4. Select **Save**.
 5. Back at the top, in **Pairing**, select **Generate Code** to get a six-character code.
 6. Send that code to your bot in a private chat on the matching platform.
-7. Once pairing is confirmed, anything you type goes to AgentMates.
+7. Once pairing is confirmed, anything you type goes to the local session.
 
 A code is valid for 60 minutes, works once, and is invalidated the moment a new one is generated. The code itself is platform-neutral — it binds whichever account sends it. Five failed attempts within five minutes trigger rate limiting.
 
@@ -126,7 +126,7 @@ For WeChat, refresh status in **Settings → IM Adapters → WeChat**. Where ava
 ## Security
 
 ::: warning This is a remote control for your computer
-A paired account can make Claude read files, write files, and run commands on your machine. Send pairing codes only to yourself, never post one in a group, and never commit bot credentials.
+A paired account can make the agent read files, write files, and run commands on your machine. Send pairing codes only to yourself, never post one in a group, and never commit bot credentials.
 :::
 
 Authorization is the union of **Allowed Users** and paired users. When both are empty, every sender is rejected. Binding a bot or a linked account does not authorize its contacts.

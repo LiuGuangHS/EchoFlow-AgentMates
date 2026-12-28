@@ -85,6 +85,29 @@ for (const locale of ['zh', 'en']) {
     }
   })
 
+  test(`${locale} phone guide links the public APK and standalone updates to their own channels`, async () => {
+    const html = await guide(locale, 'mobile/index')
+    const download = locale === 'en' ? '/en/download' : '/download'
+    assert.ok(html.includes(`href="https://agentmates.echoflow.cn${download}?platform=android"`))
+    assert.ok(html.includes('href="https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess"'))
+    assert.ok(html.includes('检查应用更新'))
+    assert.ok(html.includes('获取本机版更新'))
+    assert.ok(html.includes('导入文件') && html.includes('导入到这里'))
+  })
+
+  test(`${locale} public guides identify the app consistently in rendered text`, async () => {
+    const prefix = locale === 'en' ? 'en/' : ''
+    for (const page of ['cases/phone-handoff', 'desktop/sessions', 'im/index', 'mobile/index', 'start/install']) {
+      const sourcePath = `docs/${prefix}${page}.md`
+      const markdown = await readFile(new URL(`../../../${sourcePath}`, import.meta.url), 'utf8')
+      const doc = { locale, sourcePath, path: `/${prefix}${page.replace(/\/index$/, '')}` }
+      const { html } = renderMarkdown(doc, markdown.replace(/^---\n[\s\S]*?\n---\n/, ''))
+      const text = html.replace(/<code\b[^>]*>.*?<\/code>|<[^>]+>/gs, '')
+      assert.match(text, /EchoFlow AgentMates/, sourcePath)
+      assert.doesNotMatch(text.replaceAll('EchoFlow AgentMates', ''), /\b(?:EchoFlow|AgentMates)\b/, sourcePath)
+    }
+  })
+
   test(`${locale} consolidated contribution guidance retains published heading anchors and runbook links`, async () => {
     const prefix = locale === 'en' ? 'en/' : ''
     const markdown = await readFile(new URL(`../../../docs/${prefix}internals/contributing.md`, import.meta.url), 'utf8')

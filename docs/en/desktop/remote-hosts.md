@@ -7,7 +7,7 @@ order: 10
 
 # Remote hosts
 
-The desktop app can connect to another computer running EchoFlow or to a [standalone Linux server](./standalone.md). Tasks, commands and file operations run on the selected host. For a phone or web browser, see [Phone connection](./remote.md).
+The desktop app can connect to another computer running EchoFlow AgentMates or to a [standalone Linux server](./standalone.md). Tasks, commands and file operations run on the selected host. For a phone or web browser, see [Phone connection](./remote.md).
 
 This guide includes features in development. Available controls depend on the client and host versions. Pair first, then grant access as needed.
 
@@ -73,7 +73,7 @@ On the client, open **Manage hosts → Sync selected items → Select**. Verify 
 
 | Type | What can sync | Skipped or shown as "Sync unavailable for this item" |
 |---|---|---|
-| Model providers | Third-party providers with an explicit API key and a public `https://` base URL | Official OAuth accounts, Ollama / LM Studio, Magpie, EchoFlow built-in providers, private or loopback URLs, and `http://` URLs |
+| Model providers | Third-party providers with an explicit API key and a public `https://` base URL | Official OAuth accounts, Ollama / LM Studio, Magpie, built-in providers, private or loopback URLs, and `http://` URLs |
 | Skills | Batch sync a single `SKILL.md` (up to 512 KiB). The host reinstalls market skills from their source. Confirm directories with scripts or attachments separately | Missing extension access, linked files or oversized directories |
 | MCP servers | Preflight restricted user-level STDIO commands or HTTP/SSE servers on public HTTPS endpoints | Tokens, authentication headers, `headersHelper`, private endpoints or unsupported arguments and environment variables |
 | General settings | Interface language, output style, message send behavior, thinking toggle, workflow keyword trigger, and auto-question | Default permission mode, effort level, and default working directory are not synced |

@@ -7,7 +7,7 @@ order: 3
 
 # Subagents
 
-A subagent is a copy of Claude sent off with one clearly scoped job. It works in its own context and reports back only the conclusion.
+The main agent can delegate a clearly scoped job to a subagent. The subagent works in its own context and reports back only the conclusion.
 
 A subagent can keep an independent investigation's intermediate work in its own context, then return conclusions and evidence to the main conversation. Investigating a module's authentication flow can be delegated; finding call sites of `validateUser` usually takes one targeted search and does not need a subagent.
 
@@ -36,7 +36,7 @@ Available without any setup:
 | `verification` | Sign-off before you call it done. Runs builds, tests, and linters and returns PASS / FAIL / PARTIAL with evidence |
 | `statusline-setup` | Configures the Claude Code status line |
 
-You can name one directly ("use Explore to find…") or let Claude decide who to send.
+You can name one directly ("use Explore to find…") or let the main agent decide who to send.
 
 ## Seeing what's installed
 
@@ -64,7 +64,7 @@ Click **Adjust model** on the built-in agent's row, or the same button in the to
 - **Model** — Built-in default, Inherit from parent, the Haiku / Sonnet / Opus / Fable aliases, or a model configured for the current provider.
 - **Reasoning effort** — Built-in default, or low / medium / high / xhigh / max.
 
-The system prompt, tool scope, and color stay fixed by Claude Code.
+The system prompt, tool scope, and color are fixed by the runtime.
 
 :::tip
 "Built-in default" and "Inherit from parent" are not the same thing. For `Explore`, the first is the Haiku it ships pinned to; the second follows whatever model your main conversation is using. To go back to how it shipped, pick "Built-in default" or click **Reset to built-in default**.

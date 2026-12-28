@@ -1,5 +1,5 @@
 ---
-title: EchoFlow AgentMates 常见问题
+title: 常见问题
 nav_title: 常见问题
 description: EchoFlow AgentMates 安装、模型与费用、本地优先和联网、源码许可、手机接力及 Computer Use 平台限制的常见问题。
 order: 8
@@ -11,7 +11,7 @@ EchoFlow AgentMates 是本地优先的 AI 编程桌面工作台，支持 macOS�
 
 ## 需要先安装外部 CLI、Node.js 或 Python 吗？
 
-使用桌面安装包，不需要另装外部 CLI 或 Node.js：AgentMates CLI 和文件搜索组件已经随包提供。先从[下载页](https://agentmates.echoflow.cn/download)选择与你的系统和 CPU 架构对应的包，再[连接模型](./models.md)。部分 Computer Use 兼容执行器需要 Python 环境，以设置页检查为准；从源码运行则另有 Bun、Git 等要求。步骤见[下载与安装](./install.md)和 [Computer Use](../desktop/computer-use.md)。
+使用桌面安装包，不需要另装外部 CLI 或 Node.js：CLI 内核和文件搜索组件已经随包提供。先从[下载页](https://agentmates.echoflow.cn/download)选择与你的系统和 CPU 架构对应的包，再[连接模型](./models.md)。部分 Computer Use 兼容执行器需要 Python 环境，以设置页检查为准；从源码运行则另有 Bun、Git 等要求。步骤见[下载与安装](./install.md)和 [Computer Use](../desktop/computer-use.md)。
 
 ## EchoFlow AgentMates 自带模型吗？必须订阅 Claude 吗？
 
@@ -29,9 +29,9 @@ EchoFlow AgentMates 是本地优先的 AI 编程桌面工作台，支持 macOS�
 
 ## 源码公开就是开源吗？可以修改、分发或商用吗？
 
-不是。EchoFlow 原创代码、文档和资源采用保留所有权利的专有许可；源码可查看，不等于获准复制、修改、再分发或商用。这些行为需要单独的书面协议。仓库的 [LICENSE](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/LICENSE) 也明确说明，它不是完整的最终用户许可协议。
+不是。EchoFlow AgentMates 的原创代码、文档和资源采用保留所有权利的专有许可；源码可查看，不等于获准复制、修改、再分发或商用。这些行为需要单独的书面协议。仓库的 [LICENSE](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/LICENSE) 也明确说明，它不是完整的最终用户许可协议。
 
-第三方部分不在 EchoFlow 的授权范围内。[THIRD_PARTY_LICENSES.md](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/THIRD_PARTY_LICENSES.md) 记录了根目录 `src/` 运行时来自 Anthropic npm registry 于 2026 年 3 月 31 日泄露的 Claude Code 源码，并保留了学习研究用途、禁止商业用途和再分发等历史声明。这是来源记录，不是 Anthropic 的授权；仓库不能通过改自己的许可来扩大第三方权利。该文件仍将分发的法律审查列为未解决事项。不要把安装包可下载或文档中的源码运行步骤当作授权证明。
+第三方部分不在根许可证的授权范围内。[THIRD_PARTY_LICENSES.md](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/THIRD_PARTY_LICENSES.md) 记录了根目录 `src/` 运行时来自 Anthropic npm registry 于 2026 年 3 月 31 日泄露的 Claude Code 源码，并保留了学习研究用途、禁止商业用途和再分发等历史声明。这是来源记录，不是 Anthropic 的授权；仓库不能通过改自己的许可来扩大第三方权利。该文件仍将分发的法律审查列为未解决事项。不要把安装包可下载或文档中的源码运行步骤当作授权证明。
 
 ## 手机可以脱离电脑单独运行任务吗？
 

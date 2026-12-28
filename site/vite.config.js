@@ -47,15 +47,19 @@ function docsManifestPlugin() {
         }
       })
 
-      const docsGlob = `${paths.docsDir.replaceAll('\\', '/')}/**/*.md`
-      server.watcher.add(docsGlob)
+      const releaseDir = path.join(paths.repoDir, 'release-notes')
+      const desktopPackage = path.join(paths.repoDir, 'desktop/package.json')
+      server.watcher.add([paths.docsDir, releaseDir, desktopPackage])
       server.watcher.on('all', async (event, changedPath) => {
-        if (!changedPath.endsWith('.md') || !changedPath.startsWith(paths.docsDir)) {
-          return
-        }
+        if (!['add', 'change', 'unlink'].includes(event)) return
+        const file = path.resolve(changedPath)
+        const markdown = file.endsWith('.md') && (file.startsWith(paths.docsDir + path.sep) || path.dirname(file) === releaseDir)
+        if (!markdown && file !== desktopPackage) return
 
-        if (['add', 'change', 'unlink'].includes(event)) {
+        try {
           await generateDocsManifest()
+        } catch (error) {
+          server.config.logger.error(error.message)
         }
       })
     }

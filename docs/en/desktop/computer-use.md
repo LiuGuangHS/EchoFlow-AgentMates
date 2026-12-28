@@ -1,13 +1,13 @@
 ---
 title: Computer Use
 nav_title: Computer Use
-description: Let Claude read interfaces and operate desktop apps on macOS, Windows, and Linux.
+description: Use EchoFlow AgentMates to read interfaces and operate desktop apps on macOS, Windows, and Linux.
 order: 7
 ---
 
 # Computer Use
 
-Computer Use lets Claude read interface elements, take screenshots, click, and type in native notes, file managers, system settings, and other desktop apps. Since v0.7.7, macOS, Windows, and Linux use native runtime components; no Python installation or virtual environment is required. Earlier versions have no Linux executor. Actual availability still depends on the native component in the installed package and the status check in Settings.
+Computer Use lets the agent read interface elements, take screenshots, click, and type in native notes, file managers, system settings, and other desktop apps. Since v0.7.7, macOS, Windows, and Linux use native runtime components; no Python installation or virtual environment is required. Earlier versions have no Linux executor. Actual availability still depends on the native component in the installed package and the status check in Settings.
 
 ## Support and background actions
 

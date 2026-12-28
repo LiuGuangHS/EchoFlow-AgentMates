@@ -7,13 +7,13 @@ order: 7
 
 # Skills 使用指南
 
-Skills 是 Claude Code 的扩展能力引擎，让你用 Markdown 文件定义专属的自动化工作流。
+在 EchoFlow AgentMates 中，你可以用 Markdown 文件定义 Skill，让 Agent 自动执行工作流。
 
 ![Skills 系统概览](./images/01-skills-overview.png)
 
 ## 什么是 Skills？
 
-Skills 是 Claude Code 的**可扩展能力插件系统**。每个 Skill 是一个 Markdown 文件（含 YAML frontmatter），定义了一段专门的提示词和行为配置，让 Claude 在特定场景下执行专业化的工作流。
+Skills 是运行时的**可扩展能力插件系统**。每个 Skill 是一个 Markdown 文件（含 YAML frontmatter），定义了一段专门的提示词和行为配置，让 Agent 在特定场景下执行专业化的工作流。
 
 核心能力：
 
@@ -30,7 +30,7 @@ Skills 是 Claude Code 的**可扩展能力插件系统**。每个 Skill 是一�
 
 ![Skill 来源类型](./images/02-skill-sources.png)
 
-Claude Code 从 6 个不同来源加载 Skills，按优先级从高到低：
+运行时从 6 个不同来源加载 Skills，按优先级从高到低：
 
 ### 1. Bundled（内置 Skills）
 
@@ -174,7 +174,7 @@ hooks:
 
 # Skill 正文内容
 
-这里是 Markdown 格式的提示词，Claude 调用此 Skill 时会看到这些内容。
+这里是 Markdown 格式的提示词，Agent 调用此 Skill 时会看到这些内容。
 
 支持的特殊语法：
 - `${CLAUDE_SKILL_DIR}` — 展开为 Skill 所在目录
@@ -221,11 +221,11 @@ hooks:
 
 ### 方式二：模型自动调用
 
-Claude 在对话中识别到合适的 Skill 时，通过 SkillTool 自动调用：
+Agent 在对话中识别到合适的 Skill 时，通过 SkillTool 自动调用：
 
 ```
 用户：帮我审查一下这段代码
-Claude：[通过 SkillTool 调用 superpowers:code-reviewer]
+Agent：[通过 SkillTool 调用 superpowers:code-reviewer]
 ```
 
 **前提**：Skill 的 `disable-model-invocation` 不能为 `true`。
@@ -258,7 +258,7 @@ Claude：[通过 SkillTool 调用 superpowers:code-reviewer]
 
 ### Inline 模式（默认）
 
-Skill 内容**展开到当前对话**中，Claude 直接看到提示词并在同一上下文中执行。
+Skill 内容**展开到当前对话**中，Agent 直接看到提示词并在同一上下文中执行。
 
 ```yaml
 context: inline   # 默认值，可省略

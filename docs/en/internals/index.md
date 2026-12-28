@@ -20,7 +20,7 @@ adapters/             IM bridges — one sidecar per platform, all wired back to
 Keep these boundaries in mind:
 
 - **The CLI core executes Agent requests on the current default path.** Server manages the session's CLI subprocess, through which the desktop submits Agent requests; product operations such as project management remain in the product layer. Any future engine must still give each operation one owner, with no double execution or automatic replay after delivery.
-- **EchoFlow's global capabilities sit above the execution engine.** Projects, workspaces, sessions, tasks, teams, schedules, memory, extensions, notifications, and IM integration must survive an engine change.
+- **Global product capabilities sit above the execution engine.** Projects, workspaces, sessions, tasks, teams, schedules, memory, extensions, notifications, and IM integration must survive an engine change.
 - **The local server is the only entry point.** Desktop, mobile H5, and IM adapters share one REST and WebSocket surface — they differ only in how much they are trusted.
 - **Electron is the current desktop path.** `desktop/src-tauri/` keeps packaging assets and historical code as a rollback option; it is not the runtime.
 

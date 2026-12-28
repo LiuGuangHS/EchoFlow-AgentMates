@@ -1,13 +1,13 @@
 ---
 title: Computer Use
 nav_title: Computer Use
-description: 在 macOS、Windows 和 Linux 上，让 Claude 读取界面并操作桌面应用。
+description: 在 macOS、Windows 和 Linux 上，用 EchoFlow AgentMates 读取界面并操作桌面应用。
 order: 7
 ---
 
 # Computer Use
 
-Computer Use 让 Claude 读取界面元素、截图、点击和输入，完成原生笔记、文件管理器、系统设置及第三方桌面软件里的任务。v0.7.7 起，macOS、Windows 和 Linux 都使用原生运行组件，无需安装 Python 或配置虚拟环境；更早版本没有 Linux 执行器。实际可用性仍以安装包内的原生组件和设置页检测结果为准。
+Computer Use 让 Agent 读取界面元素、截图、点击和输入，完成原生笔记、文件管理器、系统设置及第三方桌面软件里的任务。v0.7.7 起，macOS、Windows 和 Linux 都使用原生运行组件，无需安装 Python 或配置虚拟环境；更早版本没有 Linux 执行器。实际可用性仍以安装包内的原生组件和设置页检测结果为准。
 
 ## 支持与后台操作
 

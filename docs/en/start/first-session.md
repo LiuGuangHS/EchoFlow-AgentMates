@@ -34,8 +34,8 @@ Click the permission mode button and all five levels open up.
 | Mode | What the app says it does |
 |---|---|
 | **Ask permissions** | Confirm file edits and higher-risk commands when CLI asks |
-| **Auto accept edits** | Claude writes to disk without asking |
-| **Auto mode** (enable once) | Claude reviews tool calls and runs actions it considers safe |
+| **Auto accept edits** | The agent writes to disk without asking |
+| **Auto mode** (enable once) | The agent reviews tool calls and runs actions it considers safe |
 | **Plan mode** | Architecture & reasoning only, no files |
 | **Bypass permissions** (high risk) | Full tool access for shell and file system |
 
@@ -44,12 +44,12 @@ Click the permission mode button and all five levels open up.
 What the other four are for:
 
 - **Auto accept edits** opens up file writes only; commands still prompt. Good once you're confident about the scope of the change.
-- **Auto mode** has to be enabled once by hand. After that Claude reviews each tool call itself, running what it judges safe and blocking what it judges risky. **It reduces prompts; it does not guarantee safety.** Use it in isolated environments only.
+- **Auto mode** has to be enabled once by hand. After that the agent reviews each tool call itself, running what it judges safe and blocking what it judges risky. **It reduces prompts; it does not guarantee safety.** Use it in isolated environments only.
 - **Plan mode** never touches a file — it only produces a plan. Use it for read-only investigation, or to make it explain its approach before it starts.
 - **Bypass permissions** removes every check. Shell and filesystem are wide open, it can delete anything, and it won't ask. **Never use it in a directory holding production credentials, personal data, or anything not under version control.**
 
 :::danger
-"Bypass permissions" is not just a slightly looser "Auto mode". Auto mode at least keeps Claude's own review in the loop; bypass removes even that.
+"Bypass permissions" is not just a slightly looser "Auto mode". Auto mode at least keeps the agent's own review in the loop; bypass removes even that.
 :::
 
 Permission modes are locked while a turn is running — what the UI shows and what's actually enforced have to match. Wait for the turn to finish, or press `Cmd/Ctrl + .` to stop it.
@@ -78,7 +78,7 @@ It orients itself before it starts editing, and you'll see several kinds of card
 
 - **Tool call cards** ("Searched files, ran one command, read 4 files") — collapsed by default; expand to see exactly what it read and ran.
 - **Thinking blocks** — its reasoning about the next step.
-- **Permission prompts** ("Allow Claude to Edit index.html?") — these stop and wait for you. The card includes a preview of the change: green for added lines, red for removed. **Read the diff before you decide.**
+- **Permission prompts** (for example, a request to edit `index.html`) — these stop and wait for you. The card includes a preview of the change: green for added lines, red for removed. **Read the diff before you decide.**
 
 Three buttons:
 

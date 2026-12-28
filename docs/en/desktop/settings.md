@@ -78,6 +78,8 @@ Product screenshots in this guide consistently use the **Pure White** theme so t
 
 Manage the runtimes available to EchoFlow AgentMates: runtime behavior options, agent automation, discovery of installed Claude Code versions (choose bundled or system-installed), and the DeepSeek Harness connection. Keep defaults unless your toolchain requires a specific local CLI path.
 
+To use **Antigravity CLI**, refresh **Installed runtimes** and locate the CLI on this computer, in WSL, or at a custom path. Check the account, sign in, and check for CLI updates here. Select Antigravity when creating a session. Existing sessions keep their original engine. Team creation, attachments, and commands depend on the active session’s capabilities.
+
 ## Network
 
 This tab and the network block in **General** read and write the same settings; saving in either updates both.

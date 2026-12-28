@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { readImageSize } from './image-size.mjs'
+import { readHighlights } from '../../scripts/release-highlights.mjs'
 import { docGroupForRoute, docGroups, docPageForRoute, docPages } from '../src/content/docNavigation.js'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -249,6 +250,7 @@ async function collectImageSizes(directory, prefix = '') {
 }
 
 export async function generateDocsManifest() {
+  const release = readHighlights(repoDir)
   const relativePaths = await listMarkdownFiles(docsDir)
   const records = []
 
@@ -315,6 +317,7 @@ export async function generateDocsManifest() {
     path.join(generatedDir, 'docs-index.js'),
     [
       '// 由 scripts/generate-docs-manifest.mjs 生成，请勿手工编辑。',
+      `export const releaseHighlights = ${JSON.stringify(release)}`,
       `export const sections = ${JSON.stringify(sections, null, 2)}`,
       `export const navigationGroups = ${JSON.stringify(navigationGroups, null, 2)}`,
       '',

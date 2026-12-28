@@ -40,6 +40,7 @@ test('the docs CLI checks all README links and screenshot locales', async (t) =>
     await fs.mkdir(path.dirname(target), { recursive: true })
     await fs.writeFile(target, content)
   }
+  await write('scripts/release-highlights.mjs', await fs.readFile(new URL('../../../scripts/release-highlights.mjs', import.meta.url), 'utf8'))
   for (const name of ['check-docs.mjs', 'generate-docs-manifest.mjs', 'image-size.mjs']) {
     await fs.mkdir(path.join(root, 'site/scripts'), { recursive: true })
     await fs.copyFile(new URL(`../../scripts/${name}`, import.meta.url), path.join(root, 'site/scripts', name))
@@ -53,14 +54,16 @@ test('the docs CLI checks all README links and screenshot locales', async (t) =>
     }
   }
   await write('brand/product.json', JSON.stringify({ docsUrl: 'https://docs.example.test' }))
+  await write('desktop/package.json', '{"version":"1.2.3"}')
+  await write('release-notes/v1.2.3.md', '# EchoFlow AgentMates v1.2.3\n\n版本摘要。\n\nRelease summary.\n')
   await write('site/src/lib/locale.js', "const LOCALE_STORAGE_KEY = 'locale'\nconst DEFAULT_LOCALE = 'en'\n")
+  await write('site/src/content/landingMeta.js', "export const landingMeta = {en: {title: 'Fixture', description: 'Start here'}}")
   await write('site/index.html', `<title>Fixture</title><meta name="description" content="Start here">
+    <meta property="og:title" content="Fixture"><meta property="og:description" content="Start here">
     localStorage.getItem('locale'); navigator.languages && navigator.languages[0]; navigator.language;
     isChinese ? 'zh' : 'en'; window.location.pathname.replace(/\\/+$/, '') !== ''`)
-  await write('site/src/pages/home/HomePage.tsx', "'Fixture'")
-  await write('site/scripts/prepare-static-output.mjs', "'Fixture'; 'Start here'")
   const downloads = "android: 'https://example.test/app.apk', testFlight: 'https://example.test/ios'"
-  await write('site/src/pages/home/landingContent.ts', `route: '/start', description: ['Start', 'here'], ${downloads}`)
+  await write('site/src/pages/home/landingContent.ts', `route: '/start', ${downloads}`)
   await write('desktop/src/pages/settings/mobileAppLinks.ts', downloads)
   // Synthetic WebP headers exercise the dimension contract without real product screenshots.
   const image = Buffer.alloc(30)
