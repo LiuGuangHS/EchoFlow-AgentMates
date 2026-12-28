@@ -8,7 +8,7 @@ function runChat(scenario: string, platform = 'ios') {
     const React = require(${JSON.stringify(import.meta.resolve('react'))})
     const drafts = new Map(), sends = [], copied = [], opened = []
     const host = { id: 'fixture', name: 'Fixture', auth: 'lan' }
-    let client = null, items = [], channel
+    let client = null, items = [], channel, createTransport, phoneStarts = 0
     const route = { id: 'computer-lifecycle', host: 'fixture' }
     const listeners = new Map(), resumes = []
     let network
@@ -21,9 +21,9 @@ function runChat(scenario: string, platform = 'ios') {
       ...React, default: React,
       useState(initial) {
         const id = cursor++
-        if (!(id in slots)) slots[id] = typeof initial === 'function' ? initial() : initial === 'connecting' ? 'ready' : initial
+        if (!(id in slots)) slots[id] = typeof initial === 'function' ? initial() : initial === 'connecting' ? initialConnection : initial
         const value = slots[id]
-        return [value && Array.isArray(value.items) ? { ...value, items, turnActive: running } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
+        return [!createTransport && value && Array.isArray(value.items) ? { ...value, items, turnActive: running } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial === null ? native : initial }; return slots[id] },
       useMemo(fn, deps) {
@@ -48,10 +48,13 @@ function runChat(scenario: string, platform = 'ios') {
     mock.module('expo-crypto', () => ({ getRandomValues: array => array }))
     mock.module('expo-network', () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: handler => { network = handler; return () => { network = null } } }))
-    mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({ useApp: () => ({ drafts }), useConnection: () => ({ client, host, credential: 'fixture' }) }))
+    mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({ useApp: () => ({ drafts, startPhone() { phoneStarts++ } }), useConnection: () => ({ client, host, credential: 'fixture' }) }))
+    const { SessionTransport: RealTransport, equivalentChatItem } = require(${JSON.stringify(import.meta.resolve('../../core/sessionTransport'))})
     mock.module(${JSON.stringify(import.meta.resolve('../../core/sessionTransport'))}, () => ({
+      equivalentChatItem,
       SessionTransport: class {
         constructor(options) {
+          if (createTransport) return channel = createTransport(options)
           this.options = options
           this.state = chat.createChatState(options.sessionId)
           channel = this
@@ -61,6 +64,7 @@ function runChat(scenario: string, platform = 'ios') {
           if (event) this.options.onState(this.state = chat.chatReducer(this.state, event))
         }
         start() { connections++; this.options.onConnection(initialConnection) }
+        reconnect() { this.options.onConnection('reconnecting') }
         pause() { this.pauses = (this.pauses ?? 0) + 1 }
         resume(time) { resumes.push(time) }
         send(message) { return native.send(message) }
@@ -247,6 +251,26 @@ test.each(['draft', 'attachments', 'references', 'team'])('editing first task %s
   `)
 })
 
+test.each(['model', 'mode'])('changing the %s before the summary arrives only sends the user selection', field => {
+  runChat(firstTask + `
+    const summary = Promise.withResolvers()
+    client.get = () => summary.promise
+    putPendingTask(host.id, route.id, { ...task, runtime: desired })
+    accepted = true
+    await flushEffects()
+    composer().onOpenRun()
+    const sheet = view('RunSheet')
+    const model = ${JSON.stringify(field)} === 'model'
+    const chosen = { ...desired, modelId: 'replacement' }
+    if (model) sheet.onRuntime(chosen)
+    else sheet.onMode('plan')
+    summary.resolve({ id: route.id })
+    await enterChat()
+    assert.deepEqual(sends, [model ? { type: 'set_runtime_config', ...chosen } : { type: 'set_permission_mode', mode: 'plan' }])
+    assert.equal(composer().draft, task.displayText)
+  `)
+})
+
 test.each(['offline', 'summary', 'timeout', 'blur', 'client', 'network', 'background'])('first task remains editable after %s and late configuration or reconnect', failure => {
   runChat(firstTask + `
     const failure = ${JSON.stringify(failure)}
@@ -288,29 +312,49 @@ test.each(['offline', 'summary', 'timeout', 'blur', 'client', 'network', 'backgr
   `)
 })
 
-test.each(['ready', 'edited', 'network', 'second failure', 'summary failure', 'left'])('first read-only history failure followed by %s', outcome => {
+test.each([
+  'ready', 'edited', 'network', 'second failure', 'after subscription', 'summary failure', 'summary failure without message',
+  'left', 'resuming', 'address', 'consumed', 'manual', 'phone retry', 'client error',
+])('first read-only history failure followed by %s', outcome => {
   runChat(firstTask + `
     const outcome = ${JSON.stringify(outcome)}
+    if (outcome === 'phone retry') host.id = route.host = reference.hostId = '@phone'
     let rejectSummary
     initialConnection = 'connecting'
-    if (outcome === 'summary failure') client.get = () => new Promise((resolve, reject) => { rejectSummary = reject })
+    if (outcome.startsWith('summary failure')) client.get = () => new Promise((resolve, reject) => { rejectSummary = reject })
     putPendingTask(host.id, route.id, task)
     accepted = true
     await flushEffects()
     const historyFailure = () => {
-      channel.options.onError(new ApiError('history unavailable', 500, 'HISTORY_UNAVAILABLE'))
+      channel.options.onError(new ApiError('history unavailable', outcome === 'client error' ? 400 : 500, 'HISTORY_UNAVAILABLE'))
       channel.failures = (channel.failures ?? 0) + 1
       channel.options.onConnection('reconnecting')
       channel.options.onConnection('reconnecting')
     }
+    if (outcome === 'after subscription') channel.options.onConnection('syncing')
     historyFailure()
     await flushEffects()
     assert.deepEqual(sends, [])
     if (outcome === 'edited') composer().onDraft('revised')
     if (outcome === 'network') network()
     if (outcome === 'second failure') historyFailure()
-    if (outcome === 'summary failure') {
-      rejectSummary(new Error('summary failed'))
+    if (outcome === 'resuming') channel.options.onConnection('resuming')
+    if (outcome === 'manual') view('ActionMenu').items.find(item => item.key === 'sync').onPress()
+    if (outcome === 'phone retry') {
+      const later = Date.now() + 11000
+      Date.now = () => later
+      const retry = find(composer().above, 'Button').props
+      assert.equal(retry.title, '重新连接本机')
+      retry.onPress()
+      assert.equal(phoneStarts, 1)
+    }
+    if (outcome === 'consumed') items = [{ id: 'saved', type: 'user', text: task.content, delivery: 'confirmed' }]
+    if (outcome === 'address') {
+      client = { ...client, host: { ...host, url: 'http://127.0.0.1:4567' } }
+      await flushEffects()
+    }
+    if (outcome.startsWith('summary failure')) {
+      rejectSummary(new Error(outcome === 'summary failure' ? 'summary failed' : ''))
       await Bun.sleep(0)
       client.get = async () => ({ id: route.id })
     }
@@ -324,6 +368,8 @@ test.each(['ready', 'edited', 'network', 'second failure', 'summary failure', 'l
     await enterChat()
     const expected = outcome === 'ready' ? [buildComposerMessage('old-draft', [attachment], true, [{ sessionId: reference.id }])] : []
     assert.deepEqual(sends, expected)
+    assert.ok(!find(composer().above, 'InlineError'))
+    assert.doesNotMatch(JSON.stringify(composer().above ?? ''), /history unavailable|summary failed/)
     assert.equal(composer().draft, outcome === 'ready' ? '' : outcome === 'edited' ? 'revised' : 'old-draft')
     channel.options.onConnection('reconnecting')
     channel.options.onConnection('ready')
@@ -332,7 +378,92 @@ test.each(['ready', 'edited', 'network', 'second failure', 'summary failure', 'l
   `)
 })
 
-test.each(['uncertain', 'confirmed', 'late', 'edited', 'cleared'])('first delivery (%s) never replays or overwrites a later draft', outcome => {
+test('the phone chat retries one read before sending and restores the draft on unconfirmed stream resume', () => {
+  runChat(`
+    host.id = route.host = '@phone'
+    host.url = 'http://127.0.0.1:3457'
+    initialConnection = 'connecting'
+    const sockets = [], retries = []
+    let reads = 0
+    client = {
+      host,
+      async get() { return { id: route.id } },
+      async history() {
+        if (++reads === 1) throw new ApiError('history down', 503)
+        return { messages: [] }
+      },
+    }
+    createTransport = options => new RealTransport({
+      ...options,
+      timers: {
+        set(callback, delay) { if (delay === 500) retries.push(callback) },
+        clear() {},
+      },
+      socketFactory() {
+        const socket = {
+          readyState: 1, close() { this.readyState = 3 },
+          send(data) { sends.push(JSON.parse(data)) },
+          receive(frame) { this.onmessage({ data: JSON.stringify(frame) }) },
+        }
+        sockets.push(socket)
+        return socket
+      },
+    })
+    putPendingTask(host.id, route.id, { content: 'first', attachments: [] })
+    await enterChat()
+    assert.equal(reads, 1)
+    assert.deepEqual(sends, [])
+    assert.equal(retries.length, 1)
+    retries.shift()()
+    await flushEffects()
+    assert.equal(reads, 2)
+    const socket = sockets[0]
+    socket.onopen()
+    const stream = { type: 'stream_attached', epoch: 'phone', cack: 0 }
+    socket.receive({ ...stream, resumed: false, next: 1, last: 0 })
+    socket.receive({ seq: 1, type: 'connected', sessionId: route.id })
+    socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
+    socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+    await enterChat()
+    const messages = () => sends.filter(frame => frame.type === 'user_message')
+    assert.deepEqual(messages(), [{ cseq: 1, type: 'user_message', content: 'first' }])
+    assert.equal(composer().draft, '')
+    assert.ok(!find(composer().above, 'Callout'))
+    socket.onclose({ code: 1001 })
+    retries.shift()()
+    const resumed = sockets[1]
+    resumed.onopen()
+    resumed.receive({ ...stream, resumed: true, next: 4, last: 3 })
+    await enterChat()
+    assert.equal(messages().length, 1)
+    assert.equal(composer().draft, 'first')
+    resumed.receive({ seq: 4, type: 'user_message_replay', content: 'first' })
+    await enterChat()
+    assert.equal(composer().draft, '')
+    assert.equal(messages().length, 1)
+  `, 'android')
+})
+
+test.each(['changed address', 'nonempty summary', 'wrong session'])('first task stays in the composer with a %s', outcome => {
+  runChat(firstTask + `
+    const outcome = ${JSON.stringify(outcome)}
+    host.url = 'http://127.0.0.1:3457'
+    client = null
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    if (outcome === 'changed address') host.url = 'http://127.0.0.1:3458'
+    client = { host, async get() {
+      return { id: outcome === 'wrong session' ? 'other' : route.id, messageCount: outcome === 'nonempty summary' ? 1 : 0 }
+    } }
+    await enterChat()
+    assert.deepEqual(sends, [])
+    assert.equal(composer().draft, task.displayText)
+    assert.equal(peekPendingTask(host.id, route.id), undefined)
+  `)
+})
+
+test.each(['uncertain', 'rejected', 'confirmed', 'late', 'edited', 'cleared', 'edited after recovery'])('first delivery (%s) never replays or overwrites a later draft', outcome => {
   runChat(firstTask + `
     const outcome = ${JSON.stringify(outcome)}
     putPendingTask(host.id, route.id, task)
@@ -360,21 +491,70 @@ test.each(['uncertain', 'confirmed', 'late', 'edited', 'cleared'])('first delive
       assert.equal(items[0].delivery, 'confirmed')
     }
     if (outcome === 'confirmed') confirm()
-    publish(chat.chatReducer(channel.state, { type: 'status', state: 'idle' }))
+    publish(chat.chatReducer(channel.state, outcome === 'rejected'
+      ? { type: 'error', code: 'SEND_FAILED', message: 'server rejected' }
+      : { type: 'status', state: 'idle' }))
     await flushEffects()
-    if (outcome === 'late') {
+    if (outcome === 'late' || outcome === 'edited after recovery') {
       assert.equal(composer().draft, task.displayText)
+      if (outcome === 'edited after recovery') composer().onDraft('next')
       confirm()
       await flushEffects()
     }
-    const expected = outcome === 'uncertain' ? 'old-draft' : outcome === 'edited' ? 'next' : ''
+    const restored = outcome === 'uncertain' || outcome === 'rejected'
+    const expected = restored ? 'old-draft' : outcome.startsWith('edited') ? 'next' : ''
     assert.equal(composer().draft, expected)
     leaveChat()
     await enterChat()
     assert.equal(composer().draft, expected)
-    assert.deepEqual(composer().attachments, outcome === 'uncertain' ? [attachment] : [])
-    assert.deepEqual(composer().references, outcome === 'uncertain' ? [reference] : [])
-    assert.equal(composer().team, outcome === 'uncertain')
+    const kept = restored || outcome === 'edited after recovery'
+    assert.deepEqual(composer().attachments, kept ? [attachment] : [])
+    assert.deepEqual(composer().references, kept ? [reference] : [])
+    assert.equal(composer().team, kept)
+    assert.equal(sends.length, 1)
+  `)
+})
+
+test.each(['missing', 'saved', 'other', 'corrected', 'confirmed'])('client replacement after first send keeps only the unconfirmed draft (%s)', outcome => {
+  runChat(firstTask + `
+    const outcome = ${JSON.stringify(outcome)}
+    host.url = 'http://127.0.0.1:3457'
+    putPendingTask(host.id, route.id, task)
+    accepted = true
+    await flushEffects()
+    channel.send = message => {
+      native.send(message)
+      channel.state = chat.appendPendingUserMessage(channel.state, message.content, message.attachments, message.sessionReferences)
+      channel.options.onState(channel.state)
+      return true
+    }
+    await flushEffects()
+    assert.equal(sends.length, 1)
+    assert.equal(composer().draft, '')
+    const old = channel
+    const submitted = old.state.items[0]
+    const saved = { ...submitted, id: 'saved:first', pending: false, awaitingReplay: false, delivery: undefined }
+    if (outcome === 'confirmed') old.receive({
+      type: 'user_message_replay', content: task.content, sessionReferences: [{ sessionId: reference.id }],
+    })
+    host.url = 'http://127.0.0.1:3458'
+    client = { ...client }
+    await enterChat()
+    assert.notEqual(old, channel)
+    channel.options.onState(channel.state)
+    if (outcome === 'corrected') composer().onDraft('corrected')
+    if (outcome === 'saved' || outcome === 'corrected') channel.options.onState({ ...channel.state, items: [saved] })
+    if (outcome === 'other') channel.options.onState({ ...channel.state, items: [{ ...saved, sessionReferences: [] }] })
+    old.options.onState({ ...old.state, items: [saved] })
+    await flushEffects()
+    const expected = outcome === 'saved' || outcome === 'confirmed' ? '' : outcome === 'corrected' ? 'corrected' : task.displayText
+    assert.equal(composer().draft, expected)
+    assert.deepEqual(composer().attachments, expected ? [attachment] : [])
+    assert.deepEqual(composer().references, expected ? [reference] : [])
+    assert.equal(composer().team, Boolean(expected))
+    leaveChat()
+    await enterChat()
+    assert.equal(composer().draft, expected)
     assert.equal(sends.length, 1)
   `)
 })

@@ -169,6 +169,8 @@ export class SessionTransport {
   }
   #streamsUnsupported = false
   #outbox = new CommandOutbox()
+  /** 首发只发一次。续传时用命令编号核对接收，用本地消息 id 核对迟到的回放。 */
+  #firstTask?: { cseq?: number; id: string }
   /** 这次建连是接回原来的流。 */
   #resuming = false
   /** 这个套接字请求了续传，还没收到 stream_attached。 */
@@ -301,7 +303,7 @@ export class SessionTransport {
     this.#publish({ ...this.state, title: title.trim() })
   }
 
-  send(message: ClientMessage): boolean {
+  send(message: ClientMessage, options?: { firstTask: boolean }): boolean {
     if (
       this.#disposed ||
       this.connection !== 'ready' ||
@@ -316,6 +318,8 @@ export class SessionTransport {
             (stopTurnId === null && (turnActive || !message.target.team))) return false
       } else if (stopTurnId !== undefined) return false
     }
+    if (options?.firstTask && (this.#firstTask || this.state.items.some(item => item.type === 'user')))
+      return false
     const pending =
       this.state.permissions.length > 0 ||
       this.state.computerUsePermissions.length > 0 ||
@@ -345,6 +349,8 @@ export class SessionTransport {
       this.#socket.send(encoded.text)
       // A later replay could stop a replacement turn or a resumed team with the same plan.
       if (message.type === 'stop_generation' && encoded.cseq !== undefined) this.#outbox.drop(encoded.cseq)
+      if (options?.firstTask && message.type === 'set_runtime_config' && encoded.cseq !== undefined)
+        this.#outbox.drop(encoded.cseq)
       if (
         message.type === 'set_runtime_config' ||
         message.type === 'set_antigravity_config' ||
@@ -372,13 +378,10 @@ export class SessionTransport {
         this.#initialOverlapItems = undefined
         this.#pendingBaseIds = new Set(this.state.items.map((item) => item.id))
         this.#turnEpoch++
+        const next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences)
+        if (options?.firstTask) this.#firstTask = { cseq: encoded.cseq, id: next.items.at(-1)!.id }
         this.#publish({
-          ...appendPendingUserMessage(
-            this.state,
-            message.content,
-            message.attachments,
-            message.sessionReferences
-          ),
+          ...next,
           status: 'thinking',
           stopTurnId: this.state.stopTurnId === undefined ? undefined : null,
           turnActive: true,
@@ -585,17 +588,19 @@ export class SessionTransport {
       this.#openSocket(generation)
     } catch (error) {
       if (!this.#valid(generation) || controller.signal.aborted) return
-      if (this.#isUnauthorized(error)) this.#requirePairing()
-      else {
-        // This read precedes the socket and all writes. A successful retry supersedes it.
-        this.#report(error instanceof ApiError && error.status >= 500
-          ? new ApiError('暂时无法读取会话历史，正在重试。', error.status, 'HISTORY_UNAVAILABLE')
-          : error)
-        this.#disconnect()
-      }
+      this.#retryHistory(error)
     } finally {
       this.#requests.delete(controller)
     }
+  }
+
+  /** 两次历史读取都随同步恢复清除提示。只有订阅前的首次失败允许保留自动首发。 */
+  #retryHistory(error: unknown) {
+    if (this.#isUnauthorized(error)) return this.#requirePairing()
+    this.#report(error instanceof ApiError && error.status >= 500
+      ? new ApiError('暂时无法读取会话历史，正在重试。', error.status, 'HISTORY_UNAVAILABLE')
+      : error)
+    this.#disconnect()
   }
 
   #openSocket(generation: number) {
@@ -802,11 +807,7 @@ export class SessionTransport {
         this.#scheduleReconcile()
     } catch (error) {
       if (!this.#valid(generation) || controller.signal.aborted) return
-      if (this.#isUnauthorized(error)) this.#requirePairing()
-      else {
-        this.#report(error)
-        this.#disconnect()
-      }
+      this.#retryHistory(error)
     } finally {
       this.#requests.delete(controller)
     }
@@ -842,6 +843,12 @@ export class SessionTransport {
       event.mode === pending.mode
     const wasActive = this.state.turnActive
     let next = chatReducer(this.state, event)
+    if (event.type === 'user_message_replay' && next.error?.code === 'DELIVERY_UNCONFIRMED' && this.#firstTask) {
+      const { id } = this.#firstTask
+      if (this.state.items.some(item => item.id === id && item.delivery === 'uncertain') &&
+          next.items.some(item => item.id === id && item.delivery === 'confirmed'))
+        next = { ...next, error: undefined }
+    }
     const agyAck = event.type === 'antigravity_session' && next !== this.state &&
       (event.configStatus === 'failed' || (pending?.type === 'set_antigravity_config' &&
         (event.configStatus === 'deferred' ||
@@ -1523,6 +1530,12 @@ export class SessionTransport {
     stream.replay = undefined
     let undelivered = false
     for (const item of queued) {
+      if (item.cseq === this.#firstTask?.cseq) {
+        this.#outbox.drop(item.cseq)
+        const { id } = this.#firstTask
+        if (this.state.items.some(user => user.id === id && user.pending)) undelivered = true
+        continue
+      }
       // A run can span several turns. Even an unacknowledged guide may already have missed its turn.
       if (item.message.type === 'user_message' && item.message.guideId) {
         this.#outbox.drop(item.cseq)
@@ -1684,6 +1697,8 @@ function retire(socket: SocketLike) {
     /* Already closed. */
   }
 }
+export { equivalent as equivalentChatItem }
+
 function equivalent(a: ChatItem, b: ChatItem) {
   return (
     a.type === b.type &&

@@ -30,7 +30,7 @@ import {
   runtimeMatches,
 } from '../../core/chatActions'
 import { clearPendingTask, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
-import { SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
+import { equivalentChatItem, SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
 import { sessionHistory } from '../../core/historyCache'
 import { foregroundTransitions } from '../../core/appVisibility'
 import { foregroundGate } from '../../core/foregroundGate'
@@ -143,10 +143,13 @@ type EditPreview = RewindPreview & {
 }
 type TaskHandoff = {
   task?: PendingTask
+  address?: string
   phase: 'initial' | 'history' | 'config' | 'done' | 'failed'
   /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
   edit?: EditPreview
 }
+
+const firstDeliveryNotice = '连接已更换，首条消息暂未确认。请先核对会话记录，再决定是否发送。'
 
 function cancelFirstTask(value: TaskHandoff) {
   if (!value.edit && value.phase !== 'done') value.phase = 'failed'
@@ -204,7 +207,7 @@ function ChatSession({
   const [draftOwner] = useState(() => composerLifetime(hostId))
   const deleted = useRef(false)
   const [initialTask] = useState(() => peekPendingTask(hostId, id))
-  const handoff = useRef<TaskHandoff>({ phase: 'initial' })
+  const handoff = useRef<TaskHandoff>({ phase: 'initial', address: host?.url })
   const [composer, setComposer] = useState<ComposerQueueState>(() => {
     const initial = initialTask && pendingTaskDraft(initialTask)
     const parked = initialTask ? undefined : parkedComposer(draftKey)
@@ -220,9 +223,9 @@ function ChatSession({
   const queueSeq = useRef(0)
   const leaving = useRef(composer)
   const firstDelivery = useRef<{
-    id: string
+    item: ChatItem
     submitted: ComposerQueueState
-    restored: boolean
+    phase: 'pending' | 'restored' | 'replaced'
   } | undefined>(undefined)
   const focused = useRef(false)
   // 在模型弹层里选过的模型：用它的显示名和上下文大小，其余时候只有模型 id。
@@ -293,6 +296,8 @@ function ChatSession({
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const mounted = useRef(true)
   const replaceComposer = useCallback((next: ComposerQueueState) => {
+    if (firstDelivery.current?.phase === 'replaced')
+      setNotice(previous => previous === firstDeliveryNotice ? '' : previous)
     firstDelivery.current = undefined
     leaving.current = next
     if (mounted.current) setComposer(next)
@@ -307,20 +312,33 @@ function ChatSession({
   function clearDraft(nextQueue = leaving.current.queue) {
     changeDraft({ draft: '', attachments: [], references: [], team: false, queue: nextQueue })
   }
-  const checkFirstDelivery = useEffectEvent((value: ChatState) => {
+  const checkFirstDelivery = useEffectEvent((value?: ChatState) => {
     const receipt = firstDelivery.current
-    if (!receipt) return
-    const item = value.items.findLast(item => item.id === receipt.id)
+    if (!receipt || !mounted.current || draftOwner.aborted || deleted.current) return
+    if (!value) {
+      if (receipt.phase === 'pending') changeDraft(receipt.submitted)
+      firstDelivery.current = { ...receipt, phase: 'replaced' }
+      setNotice(firstDeliveryNotice)
+      return
+    }
+    // 换址后新的连接会从头分配临时 ID，只按已确认的消息内容、附件和引用对账。
+    if (receipt.phase === 'replaced') {
+      if (value.items.some(item => !item.pending && !item.awaitingReplay &&
+          item.delivery !== 'uncertain' && equivalentChatItem(item, receipt.item))) clearDraft()
+      return
+    }
+    const item = value.items.findLast(item => item.id === receipt.item.id)
     if (item?.pending) return
-    if (item?.delivery === 'uncertain') {
-      if (!receipt.restored) {
+    // 服务端拒绝会解除 pending，但这条本地消息仍在等回放确认。
+    if (item?.delivery === 'uncertain' || (item?.awaitingReplay && value.error)) {
+      if (receipt.phase === 'pending') {
         changeDraft(receipt.submitted)
-        firstDelivery.current = { ...receipt, restored: true }
+        firstDelivery.current = { ...receipt, phase: 'restored' }
       }
       return
     }
     firstDelivery.current = undefined
-    if (receipt.restored && item?.delivery === 'confirmed') clearDraft()
+    if (receipt.phase === 'restored' && item?.delivery === 'confirmed') clearDraft()
   })
   useEffect(() => {
     if (!initialTask || draftOwner.aborted || deleted.current) return
@@ -330,8 +348,8 @@ function ChatSession({
     }
   }, [initialTask, draftOwner, hostId, id, draftKey, drafts])
   useEffect(() => {
-    if (connectionError) cancelFirstTask(handoff.current)
-  }, [connectionError])
+    if (connectionError || handoff.current.address !== host?.url) cancelFirstTask(handoff.current)
+  }, [connectionError, host?.url])
   useEffect(() => {
     mounted.current = true
     return () => {
@@ -440,7 +458,8 @@ function ChatSession({
             setSheetError('回退后同步失败，修改内容未发送。请复制保存后核对会话。')
           }
           const waitingForHistory = handoff.current.phase === 'initial' && !handoff.current.edit &&
-            connectionRef.current === 'connecting' && value instanceof ApiError && value.code === 'HISTORY_UNAVAILABLE'
+            connectionRef.current === 'connecting' && value instanceof ApiError &&
+            value.status >= 500 && value.code === 'HISTORY_UNAVAILABLE'
           handoff.current.phase = waitingForHistory ? 'history' : 'failed'
           recovery.onTransportError(value)
         }
@@ -486,7 +505,7 @@ function ChatSession({
       registered()
       registration.current = undefined
       if (mounted.current) cancelFirstTask(handoff.current)
-      firstDelivery.current = undefined
+      checkFirstDelivery()
       recovery.dispose()
       listener.remove()
       stopNetwork()
@@ -804,7 +823,7 @@ function ChatSession({
       state.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId)
     )
     if (busy || workspaceMissing || staleEdit ||
-        (!edit && (agy || session.id !== id || client?.host.id !== hostId || queueGate.deliveryUncertain))) {
+        (!edit && (agy || session.id !== id || client?.host.id !== hostId || session.messageCount > 0 || lastUser))) {
       value.phase = 'failed'
       if (edit) setSheetError('会话或回退目标已变化，修改内容未发送。请复制保存后核对会话。')
       else setNotice('首条任务留在输入框里了，确认会话状态后再发送。')
@@ -819,7 +838,7 @@ function ChatSession({
           return
         }
         value.phase = 'config'
-        if (!transport.current?.send({ type: 'set_runtime_config', ...desired })) {
+        if (!transport.current?.send({ type: 'set_runtime_config', ...desired }, { firstTask: true })) {
           value.phase = 'failed'
           setError('模型还没准备好，首条任务留在输入框里了。')
         }
@@ -829,7 +848,7 @@ function ChatSession({
         edit?.sessionReferences ?? sessionTargets(value.task.references, hostId, id))
       validateMessageSize(message, host?.auth ?? 'lan')
       value.phase = 'done'
-      if (!transport.current?.send(message)) {
+      if (!transport.current?.send(message, { firstTask: !edit })) {
         throw new Error(edit ? '回退后未能发送，请复制修改内容并核对会话。' : '首条任务没发出去，确认连接后手动发送。')
       }
       if (edit) {
@@ -842,7 +861,7 @@ function ChatSession({
       const submitted = leaving.current
       clearDraft()
       if (pending?.type === 'user' && pending.pending)
-        firstDelivery.current = { id: pending.id, submitted, restored: false }
+        firstDelivery.current = { item: pending, submitted, phase: 'pending' }
     } catch (e) {
       value.phase = 'failed'
       if (edit) setSheetError(errorText(e))
@@ -1403,8 +1422,10 @@ function ChatSession({
             variant="outline"
             pill
             onPress={() => {
-              if (local) void startPhone?.()
-              else if (connectionProblem.action !== 'hosts') reconnect()
+              if (local) {
+                cancelFirstTask(handoff.current)
+                void startPhone?.()
+              } else if (connectionProblem.action !== 'hosts') reconnect()
               else if (isH5) reconnectH5(host?.auth === 'remote')
               else router.push('/hosts')
             }}
@@ -2068,10 +2089,12 @@ function ChatSession({
         client={client}
         mode={permissionMode as PermissionMode | undefined}
         onMode={(mode: PermissionMode) => {
+          cancelFirstTask(handoff.current)
           dispatch({ type: 'set_permission_mode', mode }, setSheetError)
         }}
         runtime={runtime}
         onRuntime={(value, model) => {
+          cancelFirstTask(handoff.current)
           if (dispatch({ type: 'set_runtime_config', ...value }, setSheetError))
             setChosenModel(
               nextChosenModel({ picked: model, appliedModelId: value.modelId, currentModelId: runtime?.modelId, chosen: chosenModel })

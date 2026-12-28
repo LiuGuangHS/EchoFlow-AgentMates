@@ -118,6 +118,7 @@ function harness(fetch: FetchAdapter) {
   const sockets: FakeSocket[] = []
   const feedback = {
     connectionError: '',
+    summaryFailed: false,
     businessError: '',
     summaries: [] as Session[],
   }
@@ -125,8 +126,9 @@ function harness(fetch: FetchAdapter) {
     loadSummary: (signal) =>
       client.get<Session>('/api/sessions/session/summary', { signal }),
     onSummary: (value) => feedback.summaries.push(value),
-    onConnectionError: (value) => {
+    onConnectionError: (value, summaryFailed) => {
       feedback.connectionError = value
+      feedback.summaryFailed = summaryFailed
     },
     onBusinessError: (value) => {
       feedback.businessError = value.message
@@ -180,6 +182,50 @@ describe('chat connection recovery with production transport callbacks', () => {
       if (url.endsWith('/summary')) return response(summary)
       return attempts++ === 0 ? response({ error: 'INTERNAL_ERROR', message: 'An unexpected error occurred' }, 500) : response(history)
     })
+    await flush()
+    expect(h.channel.connection).toBe('reconnecting')
+    expect(h.feedback.businessError).toBe('')
+    expect(h.feedback.connectionError).toContain('历史')
+    expect(h.feedback.summaryFailed).toBe(false)
+    expect(attempts).toBe(1)
+    h.timers.advance(500)
+    await flush()
+    expect(attempts).toBe(2)
+    await h.ready()
+    expect(h.feedback.connectionError).toBe('')
+    expect(h.feedback.businessError).toBe('')
+  })
+
+  test('a summary failure masked by a history error is reported until the summary recovers', async () => {
+    const pending = deferred<Response>()
+    let retry = false
+    const h = harness(async url => {
+      if (url.endsWith('/summary')) return retry ? response(summary) : pending.promise
+      return retry ? response(history) : response({ message: 'failed' }, 503)
+    })
+    await flush()
+    pending.resolve(response({ message: '摘要暂不可用' }, 503))
+    await flush()
+    expect(h.feedback.connectionError).toContain('历史')
+    expect(h.feedback.summaryFailed).toBe(true)
+    retry = true
+    h.timers.advance(500)
+    await h.ready()
+    expect(h.feedback.summaryFailed).toBe(false)
+    expect(h.feedback.connectionError).toBe('')
+    expect(h.feedback.summaries).toEqual([summary])
+  })
+
+  test('a failed history read after subscribing clears on resync without becoming a send error', async () => {
+    let reads = 0
+    const h = harness(async url => {
+      if (url.endsWith('/summary')) return response(summary)
+      return ++reads === 2 ? response({ message: 'history failed' }, 503) : response(history)
+    })
+    await flush()
+    const socket = h.sockets[0]!
+    socket.open()
+    socket.snapshots()
     await flush()
     expect(h.channel.connection).toBe('reconnecting')
     expect(h.feedback.businessError).toBe('')

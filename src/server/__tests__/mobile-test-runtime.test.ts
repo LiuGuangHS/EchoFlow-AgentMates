@@ -337,6 +337,12 @@ test('phone edit and resend previews and trims only the matching conversation, p
 test('phone chat can read recorded changes in a plain project and fork at a saved message', async () => {
   const { sessionId, session, targetMessageId } = await createPhoneNote()
 
+  const checkpoint = await fetch(session + '/turn-checkpoints/diff?targetUserMessageId=' + targetMessageId + '&path=note.txt', { headers })
+  expect(checkpoint.status).toBe(200)
+  expect(await checkpoint.json()).toMatchObject({
+    target: { targetUserMessageId: targetMessageId }, path: 'note.txt', state: 'ok', diff: expect.stringContaining('+phone note'),
+  })
+
   const diff = session + '/workspace/diff?path='
   expect((await fetch(diff + 'note.txt')).status).toBe(401)
   const response = await fetch(diff + 'note.txt', { headers })

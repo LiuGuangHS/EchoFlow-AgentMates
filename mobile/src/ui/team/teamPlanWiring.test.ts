@@ -2,6 +2,29 @@ import { execFileSync } from 'node:child_process'
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
+test('a released member can receive another instruction without a second resume', () => {
+  phoneScreen(`
+    const { TeamControlSheet } = require('./src/ui/team/TeamControlSheet')
+    const member = { id: 'reader', sessionId: 'one', name: 'Reader', selectable: false, state: 'stopped', requestIds: [] }
+    const team = {
+      plan: { state: 'running', teamName: 'Review', tasks: [] },
+      control: { state: 'running', members: [member] },
+    }
+    const sheet = screen(TeamControlSheet)
+    const show = (ready = true) => sheet.render({ team, ready })
+    const released = show()
+    assert.match(JSON.stringify(released), /发消息可从上次对话继续/)
+    assert.equal(find(released, 'Button'), undefined)
+    assert.equal(find(released, 'Pressable').props.disabled, true)
+    assert.doesNotMatch(JSON.stringify(show(false)), /发消息可从上次对话继续|连上电脑/)
+    for (const state of ['paused', 'resuming', 'running', 'waiting_approval', 'completed', 'unknown']) {
+      member.state = state
+      assert.doesNotMatch(JSON.stringify(show()), /发消息可从上次对话继续/)
+    }
+    sheet.dispose()
+  `)
+})
+
 test('remote team status stays readable without pause or resume and a LAN connection keeps both controls', () => {
   phoneScreen(`
     const react = require('react')

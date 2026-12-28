@@ -63,16 +63,16 @@ export function Welcome({
         {PRODUCT_NAME}
       </Text>
       <Text style={{ marginTop: 8, ...type.body, color: colors.ink2 }}>
-        {onPhone ? '在手机上直接创建项目、对话和处理文件，或连接电脑继续工作。' : copy.intro}
+        {onPhone ? copy.phoneIntro : copy.intro}
       </Text>
 
       {onPhone ? (
         <View style={{ marginTop: 28, gap: 10 }}>
-          <Button title="在本机使用" size="lg" busy={busy} onPress={onPhone} />
+          <Button title={copy.usePhone} size="lg" busy={busy} onPress={onPhone} />
           <Text style={{ ...type.sub, color: colors.ink3 }}>
-            运行环境已内置，项目和会话保存在此手机。
+            {copy.storage}
           </Text>
-          {onDevices ? <Button title="切换设备" variant="secondary" onPress={onDevices} disabled={busy} /> : null}
+          {onDevices ? <Button title={copy.devices} variant="secondary" onPress={onDevices} disabled={busy} /> : null}
         </View>
       ) : <SettingsSketch copy={copy} />}
 
@@ -82,7 +82,7 @@ export function Welcome({
             {index > 0 ? <View style={{ height: 1, backgroundColor: colors.hair }} /> : null}
             <View
               accessible
-              accessibilityLabel={`第 ${index + 1} 步，${step.title}${step.hint ? `。${step.hint}` : ''}`}
+              accessibilityLabel={[copy.step(index + 1), step.title, step.hint].filter(Boolean).join(' ')}
               style={{
                 minHeight: 56,
                 flexDirection: 'row',

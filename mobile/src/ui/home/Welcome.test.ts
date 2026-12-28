@@ -36,6 +36,33 @@ test('the welcome screen names the product once and offers both connection metho
   `)
 })
 
+test('the phone startup fallback localizes both device actions, guidance and spoken steps', () => {
+  phoneScreen(`
+    stub('./src/ui/Logo', 'Logo')
+    stub('react-native-svg', 'default', 'Path', 'Rect')
+    mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
+    const page = screen(require('./src/ui/home/Welcome').Welcome)
+    const onPhone = () => {}, onDevices = () => {}
+    for (const [locale, local, devices, hint, step] of [
+      ['zh-CN', '在本机使用', '切换设备', '保存在此手机', '第 1 步'],
+      ['zh-Hant-HK', '在本機使用', '切換裝置', '儲存在這部手機', '第 1 步'],
+      ['en-US', 'Use this phone', 'Switch devices', 'saved on this phone', 'Step 1'],
+      ['ja-JP', 'このスマートフォンで使う', 'デバイスを切り替える', 'この端末に保存', 'ステップ 1'],
+      ['ko-KR', '이 휴대폰에서 사용', '기기 전환', '이 휴대폰에 저장', '1단계'],
+    ]) {
+      Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale })
+      const tree = page.render({ onPhone, onDevices })
+      assert.equal(find(tree, 'Button', local)?.props.onPress, onPhone, locale)
+      assert.equal(find(tree, 'Button', devices)?.props.onPress, onDevices, locale)
+      const content = JSON.stringify(tree)
+      assert.ok(content.includes(hint), locale)
+      assert.ok(content.includes('"accessibilityLabel":"' + step), locale)
+      if (locale !== 'zh-CN') assert.doesNotMatch(content, /在手机上直接|运行环境已内置/)
+    }
+    page.dispose()
+  `)
+})
+
 test('local startup and computer pairing open the same native home, settings and chat routes', () => {
   phoneScreen(`
     stub('./src/ui/Logo', 'Logo')

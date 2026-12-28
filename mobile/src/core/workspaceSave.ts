@@ -2,7 +2,7 @@ import { Directory, type File } from 'expo-file-system'
 import type { FocusedRequest } from './focusedRequests'
 import type { downloadWorkspaceFile } from './workspaceDownload'
 
-function copyName(name: string, entries: { name: string }[]) {
+export function copyName(name: string, entries: { name: string }[]) {
   const taken = new Set(entries.map((entry) => entry.name.toLowerCase()))
   const dot = name.lastIndexOf('.')
   const stem = dot > 0 ? name.slice(0, dot) : name
