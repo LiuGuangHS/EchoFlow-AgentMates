@@ -18,7 +18,7 @@ import type {
   WorkflowAgentRunParams,
   WorkflowAgentRunResult,
 } from './runWorkflowAgent.js'
-import type { WorkflowProgressEvent } from './types.js'
+import { isWorkflowAgentEvent, type WorkflowProgressEvent } from './types.js'
 
 function makeHarness(options: {
   journal?: WorkflowJournal
@@ -33,6 +33,7 @@ function makeHarness(options: {
     } as unknown as ToolUseContext,
     canUseTool: (() => {}) as unknown as CanUseToolFn,
     runId: 'wf_temp0000-aaa',
+    workflowName: 'cache-insertion',
     emit: event => events.push(event),
     onAgentController: () => {},
     journal: options.journal,
@@ -146,7 +147,8 @@ describe('workflow resume', () => {
       expect(liveRuns).toEqual(['X', 'B', 'C'])
       expect(
         resumed.events
-          .filter(event => event.type === 'workflow_agent' && event.state === 'done')
+          .filter(isWorkflowAgentEvent)
+          .filter(event => event.state === 'done')
           .map(event => [event.label, event.cached === true]),
       ).toEqual([
         ['A', true],
