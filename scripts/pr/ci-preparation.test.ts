@@ -167,6 +167,19 @@ describe('quality CI dependency preparation', () => {
     expect(steps.some(step => /head\s+-\d+/.test(step.run ?? ''))).toBe(false)
   })
 
+  test('installs the locked native worker before the offline directory build', () => {
+    const steps = workflow('pr-quality').jobs['desktop-native-checks'].steps
+    const check = requirePreparation(steps, 'bun run check:native', ['.', 'desktop', 'adapters', 'mobile'])
+    const install = steps.findIndex(step => step.run === 'npm --prefix harness ci')
+    expect(install).toBeGreaterThanOrEqual(0)
+    expect(install).toBeLessThan(check)
+    expect(steps[install].if).toBeUndefined()
+    expect(steps[install]['continue-on-error']).toBeUndefined()
+    const node = steps.slice(0, install).findLast(step => step.uses?.startsWith('actions/setup-node@'))
+    expect(String(node?.with?.['node-version'])).toBe('24')
+    expect(node?.with?.['cache-dependency-path']).toBe('harness/package-lock.json')
+  })
+
   test('native jobs supersede only the same PR, keeping pushes in SHA-specific groups', () => {
     const native = workflow('native-computer-use')
     expect(native.concurrency).toEqual({

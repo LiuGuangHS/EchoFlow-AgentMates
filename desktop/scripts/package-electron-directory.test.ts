@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { spawnSync, type ExecFileSyncOptions } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,8 +13,9 @@ const temporaryDirs: string[] = []
 const version = '42.7.0'
 
 function fixture(platform: 'linux' | 'darwin' | 'win32' = 'linux', arch = 'x64') {
-  const desktopRoot = mkdtempSync(path.join(os.tmpdir(), 'echoflow directory package '))
-  temporaryDirs.push(desktopRoot)
+  const project = mkdtempSync(path.join(os.tmpdir(), 'echoflow directory package '))
+  temporaryDirs.push(project)
+  const desktopRoot = path.join(project, 'desktop')
   const electronRoot = path.join(desktopRoot, 'node_modules/electron')
   const dist = path.join(electronRoot, 'dist')
   const executablePath = platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : platform === 'win32' ? 'electron.exe' : 'electron'
@@ -53,11 +54,13 @@ afterEach(() => {
 })
 
 describe('offline current-platform Electron directory packaging', () => {
-  it.each([
+  const targets = [
     ['linux', 'x64', 'linux'], ['linux', 'arm64', 'linux'],
     ['darwin', 'x64', 'mac'], ['darwin', 'arm64', 'mac'],
     ['win32', 'x64', 'win'], ['win32', 'arm64', 'win'],
-  ] as const)('probes then prepares and packages %s/%s from the installed distribution', (platform, arch, builderPlatform) => {
+  ] as const
+
+  it.each(targets)('probes then prepares and packages %s/%s from the installed distribution', (platform, arch, builderPlatform) => {
     const f = fixture(platform, arch)
     packageElectronDirectory(f.options)
     expect(f.run.mock.calls.map(([command, args]) => [command, args])).toEqual([
@@ -66,6 +69,7 @@ describe('offline current-platform Electron directory packaging', () => {
       ['bun', ['run', 'electron:build']],
       ['node', [
         './node_modules/electron-builder/out/cli/cli.js', '--dir', '--publish', 'never', `--${builderPlatform}`, `--${arch}`,
+        '--config.beforePack=./scripts/directory-harness.mjs',
         `--config.electronDist=${f.dist}`, `--config.electronVersion=${version}`,
         ...(platform === 'darwin' ? ['--config.mac.identity=-', '--config.mac.notarize=false', '--config.mac.timestamp=none'] : []),
         ...(platform === 'win32' ? ['--config.win.signAndEditExecutable=false'] : []),
@@ -76,6 +80,83 @@ describe('offline current-platform Electron directory packaging', () => {
       env: { ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '' },
     })
     for (const call of f.run.mock.calls.slice(1)) expect(call[2]).toMatchObject({ cwd: f.desktopRoot, stdio: 'inherit' })
+  })
+
+  it.each(targets)('copies the native worker beside the sidecar for %s/%s', async (platform, arch) => {
+    const f = fixture(platform, arch)
+    const target = `${platform}-${arch}`
+    const source = path.resolve(import.meta.dirname, '../../harness')
+    const harness = path.join(f.desktopRoot, '../harness')
+    for (const entry of ['src', 'profile', 'bundles', 'egress-blocklist.json']) {
+      cpSync(path.join(source, entry), path.join(harness, entry), { recursive: true })
+    }
+    const packages = {
+      '': { dependencies: {} },
+      'node_modules/@echoflow/egress-guard': { link: true, resolved: 'bundles/egress-guard' },
+      'node_modules/example': { version: '1' },
+      'node_modules/example/node_modules/nested': { version: '2' },
+      'node_modules/example/node_modules/dev': { version: '3', dev: true },
+      'node_modules/node-pty': { version: '4' },
+      'node_modules/musl': { version: '5', os: ['linux'], libc: ['musl'] },
+      ...Object.fromEntries(targets.map(([os, cpu]) => [
+        `node_modules/@native/${os}-${cpu}`, { version: '6', os: [os], cpu: [cpu] },
+      ])),
+    }
+    f.write('../harness/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages }))
+    for (const [dir, entry] of Object.entries(packages)) {
+      if ('link' in entry) continue
+      const name = dir.split('node_modules/').at(-1)
+      f.write(`../harness/${dir}/package.json`, JSON.stringify({ ...entry, name }))
+    }
+    for (const [os, cpu] of targets) {
+      f.write(`../harness/node_modules/node-pty/prebuilds/${os}-${cpu}/pty.node`, 'fixture')
+    }
+    f.write('../harness/node_modules/node-pty/third_party/conpty/win10-x64/conpty.dll', 'foreign')
+    f.write('../harness/node_modules/extra/package.json', '{}')
+    f.write('../harness/node_modules/example/bin/musl/system.node', 'foreign')
+    f.write('../harness/node_modules/example/musl_x64/koffi.node', 'foreign')
+    f.write('../harness/node_modules/example/index.js.map', '{}')
+
+    // Parse the real directory command and run only builder's resource copy.
+    packageElectronDirectory(f.options)
+    const require = createRequire(import.meta.url)
+    const { configureBuildCommand, createYargs, normalizeOptions } = require('electron-builder/out/builder')
+    const { getFileMatchers, copyFiles } = require('app-builder-lib/out/fileMatcher')
+    const { resolveFunction } = require('app-builder-lib/out/util/resolve')
+    const args = f.run.mock.calls.at(-1)![1].slice(1)
+    const options = normalizeOptions(configureBuildCommand(createYargs()).parse(args))
+    const [[os, archs]] = options.targets
+    const config = options.config
+    const [builderArch] = archs.keys()
+    const context = {
+      packager: { projectDir: f.desktopRoot, config },
+      arch: builderArch,
+      electronPlatformName: os.nodeName,
+    }
+    const hook = path.resolve(import.meta.dirname, '..', config.beforePack)
+    const beforePack = await resolveFunction('module', hook, 'beforePack')
+    await beforePack(context)
+    const resources = path.join(f.desktopRoot, 'resources')
+    await copyFiles(getFileMatchers(config, 'extraResources', resources, {
+      defaultSrc: f.desktopRoot, globalOutDir: resources, customBuildOptions: {}, macroExpander: (p: string) => p,
+    }))
+    const output = path.join(resources, 'app.asar.unpacked/src-tauri/binaries/harness')
+    for (const file of [
+      'src/nativeWorker.js', 'package-lock.json', 'profile/native/cordis.patch.yml', 'egress-blocklist.json',
+      'bundles/egress-guard/src/verify.js', 'node_modules/@echoflow/egress-guard/src/index.js',
+      'node_modules/example/node_modules/nested/package.json',
+    ]) expect(existsSync(path.join(output, file)), file).toBe(true)
+    const modules = path.join(output, 'node_modules')
+    expect(readdirSync(path.join(modules, '@native'))).toEqual([target])
+    expect(readdirSync(path.join(modules, 'node-pty/prebuilds'))).toEqual([target])
+    for (const entry of [
+      'example/node_modules/dev', 'extra', 'musl', 'node-pty/third_party',
+      'example/bin/musl', 'example/musl_x64', 'example/index.js.map',
+    ]) expect(existsSync(path.join(modules, entry)), entry).toBe(false)
+    f.write('../harness/node_modules/example/package.json', '{"name":"example","version":"stale"}')
+    expect(() => beforePack(context)).toThrow('node_modules/example')
+    rmSync(path.join(harness, 'egress-blocklist.json'))
+    expect(() => beforePack(context)).toThrow('egress-blocklist.json')
   })
 
   it.each(['linux', 'darwin', 'win32'] as const)('rejects builder environment files before probing or changing outputs on %s', platform => {
