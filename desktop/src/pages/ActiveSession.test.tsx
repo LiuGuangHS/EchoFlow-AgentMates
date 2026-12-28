@@ -3108,6 +3108,23 @@ describe('ActiveSession header', () => {
       act(() => chat.handleServerMessage(id, { type: 'native_agent_session', state: 'resume', ...selection }))
       fireEvent.click(screen.getByRole('button', { name: 'Resume built-in Agent' }))
       expect(send).toHaveBeenLastCalledWith(id, { type: 'open_native_agent' })
+      const draft = { input: 'keep this local', attachments: [] }
+      act(() => chat.setComposerDraft(id, draft))
+      for (const [reason, alert] of [
+        ['unavailable', 'The built-in Agent is unavailable. Reconnect and try again.'],
+        ['startup', 'The built-in Agent failed to start. Try again.'],
+      ] as const) {
+        const before = send.mock.calls.length
+        act(() => chat.handleServerMessage(id, { type: 'native_agent_session', state: 'failed', reason }))
+        expect(screen.getByRole('alert')).toHaveTextContent(alert)
+        expect(screen.getByTestId('native-agent-session')).toHaveTextContent('Local API · chat-v1')
+        expect(screen.queryByRole('button', { name: 'CLI runtime' })).toBeNull()
+        act(() => { expect(chat.sendMessage(id, draft.input)).toBe(false) })
+        expect(useChatStore.getState().sessions[id]?.composerDraft).toEqual(draft)
+        expect(send).toHaveBeenCalledTimes(before)
+        fireEvent.click(screen.getByRole('button', { name: 'Resume built-in Agent' }))
+        expect(send.mock.calls.slice(before)).toEqual([[id, { type: 'open_native_agent' }]])
+      }
       act(() => chat.handleServerMessage(id, {
         type: 'native_agent_session', state: 'active', workDir: '/workspace/checkout', ...selection,
       }))
