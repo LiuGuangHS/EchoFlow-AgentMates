@@ -5,7 +5,7 @@ import type { Session } from './types'
 const pageSize = 30
 
 export async function listArchivedSessions(client: ApiClient, offset: number, signal: AbortSignal) {
-  const page = await client.get<{ sessions: (Session & { archived?: boolean })[]; total: number }>(
+  const page = await client.get<{ sessions: Session[]; total: number }>(
     `/api/sessions?archived=true&limit=${pageSize}&offset=${offset}`,
     { signal }
   )

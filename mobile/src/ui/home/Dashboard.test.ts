@@ -225,6 +225,42 @@ const bodySearchSetup = searchSetup + `
   const summary = () => find(results(), 'Text').props.children.join('')
 `
 
+test('active archived summaries stay on the dashboard but out of search and its project filters', () => {
+  phoneScreen(bodySearchSetup + `
+    const { loadDashboardSnapshot } = require('./src/core/dashboardSync')
+    const runningSession = { ...session('a', root + '/旧项目'), modifiedAt: '2026-01-02' }
+    const other = session('b')
+    dashboard.snapshot.sessions = [runningSession, other]
+    openSearch()
+    query('交接')
+    const pending = send()
+
+    // The archived session started running again while the body search was in flight.
+    dashboard.snapshot = await loadDashboardSnapshot({
+      host,
+      async get(path) {
+        if (path.startsWith('/api/sessions?')) return { sessions: [other], total: 1 }
+        if (path === '/api/sessions/mobile-status') return { sessions: [{ id: 'a', activityState: 'running' }] }
+        assert.equal(path, '/api/sessions/a/summary')
+        return { ...runningSession, archived: true }
+      },
+    }, new AbortController().signal)
+    pending.resolve({ results: [hit('a', '交接旧稿'), hit('b', '交接新稿')], truncated: false })
+    await tick()
+    const body = ids()
+    query('任务')
+    const titles = ids()
+    const projects = chips(query('')).map(item => item.props.label)
+    press(find(results(), 'TextButton', '取消'))
+    assert.equal(label(render(find(home.render(), RecentRow))), '任务a，进行中，旧项目')
+    assert.deepEqual({ body, titles, projects }, {
+      body: ['b'], titles: ['b'], projects: ['全部项目', '已归档', '默认项目'],
+    })
+    search.dispose()
+    home.dispose()
+  `)
+})
+
 test('debounced message search merges only current tasks, with project filters, snippets and a truncation notice', () => {
   phoneScreen(bodySearchSetup + `
     dashboard.snapshot.sessions = [

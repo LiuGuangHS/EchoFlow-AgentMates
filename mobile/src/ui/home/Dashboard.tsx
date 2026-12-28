@@ -95,7 +95,9 @@ export function Dashboard() {
       ),
     [grouped]
   )
-  const projects = useMemo(() => projectsOf(all, phoneRoot), [all, phoneRoot])
+  // 首页会补读仍有活动的归档会话，搜索和项目筛选只展示未归档会话。
+  const searchRows = useMemo(() => all.filter(row => row.session.archived !== true), [all])
+  const projects = useMemo(() => projectsOf(searchRows, phoneRoot), [searchRows, phoneRoot])
   const counts = useMemo(() => homeCounts(all), [all])
   const filter = resolveFilter(mine?.filter ?? 'all', counts)
   const rows = useMemo(() => applyFilter(all, filter), [all, filter])
@@ -152,7 +154,7 @@ export function Dashboard() {
     return (
       <ScreenView>
         <HomeSearch
-          rows={all}
+          rows={searchRows}
           projects={projects}
           phoneProject={phoneRoot}
           initialProject={null}

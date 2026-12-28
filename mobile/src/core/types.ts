@@ -42,6 +42,7 @@ export type RuntimeConfig = {
 export type Session = {
   id: string
   title: string
+  archived?: boolean
   createdAt: string
   modifiedAt: string
   messageCount: number
