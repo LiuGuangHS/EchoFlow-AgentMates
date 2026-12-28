@@ -1095,8 +1095,8 @@ function Run-SelfTest {
   $testFinalRoot = Join-Path $testRoot 'final R'
   $pendingRetiredRoot = $null
   function Invoke-InstallerStorageRecovery {
-    param([string]$Bridge, [string]$Source, [string]$UserDataDir, [string[]]$InstallDirs, [string]$ExpectedRoot)
-    $bridgeCalls.Add([pscustomobject]@{ Source = $Source; UserDataDir = $UserDataDir; InstallDirs = $InstallDirs })
+    param([string]$Bridge, [string]$Source, [string]$UserDataDir, [string[]]$InstallDirs, [string]$ExpectedRoot, [string]$RetainedBrowser)
+    $bridgeCalls.Add([pscustomobject]@{ Source = $Source; UserDataDir = $UserDataDir; InstallDirs = $InstallDirs; RetainedBrowser = $RetainedBrowser })
     if ($UserDataDir -eq $pendingRetiredRoot -and [string]::IsNullOrWhiteSpace($Source)) {
       throw 'Finish storage recovery in the application before upgrading (cleanup-pending)'
     }
@@ -1634,6 +1634,39 @@ function Run-SelfTest {
       Resolve-UserDataDirectory -Current $legacyOnlyRoaming -Published $legacyOnlyLocal -ProfileNames @('claude-code-desktop') | Out-Null
     } catch { $legacyOnlyFailed = $_.Exception.Message.Contains('Both Windows data directories') }
     Assert-SelfTest -Condition $legacyOnlyFailed -Message 'multiple legacy profiles without standard state did not fail closed'
+
+    $savedLocal = $env:LOCALAPPDATA
+    $savedRoaming = $env:APPDATA
+    try {
+      $caseRoot = Join-Path $testRoot 'retained-browser'
+      $caseInstall = Join-Path $caseRoot 'install'
+      $env:LOCALAPPDATA = Join-Path $caseRoot 'Local'
+      $env:APPDATA = Join-Path $caseRoot 'Roaming'
+      $local = Join-Path $env:LOCALAPPDATA 'EchoFlow Code'
+      $browser = Join-Path $env:APPDATA 'claude-code-desktop'
+      New-Item -ItemType Directory -Path $caseInstall, $local, $browser -Force | Out-Null
+      [IO.File]::WriteAllText((Join-Path $local 'app.json'), '{"owner":"EchoFlow Code","appId":"com.echoflow.code.desktop","schemaVersion":1}')
+      foreach ($file in @('Local State', 'Preferences')) {
+        [IO.File]::WriteAllText((Join-Path $browser $file), '{}')
+      }
+      $arguments = @{
+        InstallDirs = @($caseInstall); UserDataDir = (Join-Path $env:APPDATA 'EchoFlow AgentMates')
+        LocalUserDataDir = (Join-Path $env:LOCALAPPDATA 'EchoFlow AgentMates')
+        ProfileNames = @('agentmates', 'claude-code-desktop', 'EchoFlow Code', 'echoflow-code')
+        ProcessName = $ProcessName; ActiveConfigDir = ''; SkipProcessCheck = $true
+      }
+      $before = @(Get-TreeManifest -Root $caseRoot)
+      $count = $bridgeCalls.Count
+      Invoke-LegacyRecovery @arguments | Out-Null
+      Assert-SelfTest -Condition ($bridgeCalls.Count -eq ($count + 1) -and $bridgeCalls[$count].UserDataDir -ceq $local -and
+        $bridgeCalls[$count].RetainedBrowser -ceq $browser) -Message 'incorrect browser profile handed to the recovery bridge'
+      Assert-TreeManifestsEqual -Expected $before -Actual @(Get-TreeManifest -Root $caseRoot) -Message 'browser discovery changed the original data'
+      Write-TestMode -Dir $local -Value @{ mode = 'default' }
+      Assert-TestRecoveryRefused -Root $caseRoot -Arguments $arguments -Message 'Conflicting Windows data selections'
+    } finally {
+      $env:LOCALAPPDATA = $savedLocal
+      $env:APPDATA = $savedRoaming
+    }
 
     foreach ($scenario in @('safe', 'external-portable', 'portable', 'relative-portable', 'empty-portable', 'invalid-mode', 'pending-journal', 'invalid-journal', 'terminal-journal', 'terminal-install-journal')) {
       $caseRoot = Join-Path $testRoot "retained-profile-$scenario"

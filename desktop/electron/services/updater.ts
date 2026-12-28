@@ -15,11 +15,8 @@ import { enableFullUpdateResume } from './fullUpdateDownload'
 import { isVerifiedDifferentialDownloadFeed, type UpdateFeedConfig } from './updateFeed'
 
 function matchesWindowsInstaller(name: string | undefined, version: string): boolean {
-  if (!name || !/\.exe$/i.test(name)) return false
-  if (name.startsWith('EchoFlow-AgentMates-')) return name === `EchoFlow-AgentMates-${version}-win-${process.arch}.exe`
-  if (name.startsWith('EchoFlow-Code-')) return name === `EchoFlow-Code-${version}-win-${process.arch}.exe`
-  const architecture = /-win-([^.]+)\.exe$/i.exec(name)?.[1]
-  return !architecture || architecture === process.arch
+  return name === `EchoFlow-AgentMates-${version}-win-${process.arch}.exe` ||
+    name === `EchoFlow-Code-${version}-win-${process.arch}.exe`
 }
 
 export class DesktopNsisUpdater extends NsisUpdater {
