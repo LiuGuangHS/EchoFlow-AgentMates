@@ -253,6 +253,7 @@ test('notification search and keyboard selection change only the chosen setting'
   const initial: config.GlobalConfig = {
     ...config.DEFAULT_GLOBAL_CONFIG,
     agentPushNotifEnabled: false,
+    taskCompleteNotifEnabled: false,
     preferredNotifChannel: 'notifications_disabled',
     inputNeededNotifEnabled: true,
   }
@@ -280,12 +281,18 @@ test('notification search and keyboard selection change only the chosen setting'
       expect(settingsFor(pushQuery)).toContain('Push when the assistant decides false')
       expect(settingsFor(pushQuery, enterAndRight)).toContain('Push when the assistant decides true')
       expect(saved).toEqual({ ...initial, agentPushNotifEnabled: true })
+      expect(settingsFor('push when idle', enterAndRight)).toContain('Push when idle true')
+      expect(settingsFor('push when input needed', enterAndRight)).toContain('Push when input needed false')
+      expect(saved).toEqual({
+        ...initial, agentPushNotifEnabled: true, taskCompleteNotifEnabled: true, inputNeededNotifEnabled: false,
+      })
+      expect(write).toHaveBeenCalledTimes(3)
     } else {
       expect(settingsFor(pushQuery)).toContain('No settings match "assistant decides"')
       expect(settingsFor('notifications', enterAndRight)).toContain('Notifications Auto')
       expect(saved).toEqual({ ...initial, preferredNotifChannel: 'auto' })
+      expect(write).toHaveBeenCalledTimes(1)
     }
-    expect(write).toHaveBeenCalledTimes(1)
   } finally {
     files.mockRestore()
     filter.mockRestore()

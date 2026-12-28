@@ -264,6 +264,13 @@ export function Config({
   }
 
   // TODO: Add MCP servers
+  function changeNotification<K extends
+    'preferredNotifChannel' | 'taskCompleteNotifEnabled' | 'inputNeededNotifEnabled' | 'agentPushNotifEnabled'
+  >(key: K, value: GlobalConfig[K]) {
+    saveGlobalConfig(current => ({ ...current, [key]: value }));
+    setGlobalConfig({ ...getGlobalConfig(), [key]: value });
+  }
+
   const settingsItems: Setting[] = [
   // Global settings
   {
@@ -731,14 +738,7 @@ export function Config({
     options: ['auto', 'iterm2', 'terminal_bell', 'iterm2_with_bell', 'kitty', 'ghostty', 'notifications_disabled'],
     type: 'enum',
     onChange(notifChannel: GlobalConfig['preferredNotifChannel']) {
-      saveGlobalConfig(current_9 => ({
-        ...current_9,
-        preferredNotifChannel: notifChannel
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        preferredNotifChannel: notifChannel
-      });
+      changeNotification('preferredNotifChannel', notifChannel);
     }
   }, ...(feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION') ? [{
     id: 'taskCompleteNotifEnabled',
@@ -746,14 +746,7 @@ export function Config({
     value: globalConfig.taskCompleteNotifEnabled ?? false,
     type: 'boolean' as const,
     onChange(taskCompleteNotifEnabled: boolean) {
-      saveGlobalConfig(current_10 => ({
-        ...current_10,
-        taskCompleteNotifEnabled
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        taskCompleteNotifEnabled
-      });
+      changeNotification('taskCompleteNotifEnabled', taskCompleteNotifEnabled);
     }
   }, {
     id: 'inputNeededNotifEnabled',
@@ -761,14 +754,7 @@ export function Config({
     value: globalConfig.inputNeededNotifEnabled ?? false,
     type: 'boolean' as const,
     onChange(inputNeededNotifEnabled: boolean) {
-      saveGlobalConfig(current_11 => ({
-        ...current_11,
-        inputNeededNotifEnabled
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        inputNeededNotifEnabled
-      });
+      changeNotification('inputNeededNotifEnabled', inputNeededNotifEnabled);
     }
   }, {
     id: 'agentPushNotifEnabled',
@@ -776,14 +762,7 @@ export function Config({
     value: globalConfig.agentPushNotifEnabled ?? false,
     type: 'boolean' as const,
     onChange(agentPushNotifEnabled: boolean) {
-      saveGlobalConfig(current_12 => ({
-        ...current_12,
-        agentPushNotifEnabled
-      }));
-      setGlobalConfig({
-        ...getGlobalConfig(),
-        agentPushNotifEnabled
-      });
+      changeNotification('agentPushNotifEnabled', agentPushNotifEnabled);
     }
   }] : []), {
     id: 'outputStyle',
