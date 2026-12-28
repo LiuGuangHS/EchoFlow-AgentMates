@@ -28,11 +28,9 @@ import {
 } from './outputsScanner.js'
 import {
   DEFAULT_UPLOAD_CONCURRENCY,
-  type FailedPersistence,
   FILE_COUNT_LIMIT,
-  type FilesPersistedEventData,
+  type FilesPersistedPayload,
   OUTPUTS_SUBDIR,
-  type PersistedFile,
   type TurnStartTime,
 } from './types.js'
 
@@ -51,7 +49,7 @@ import {
 export async function runFilePersistence(
   turnStartTime: TurnStartTime,
   signal?: AbortSignal,
-): Promise<FilesPersistedEventData | null> {
+): Promise<FilesPersistedPayload | null> {
   const environmentKind = getEnvironmentKind()
   if (environmentKind !== 'byoc') {
     return null
@@ -91,7 +89,7 @@ export async function runFilePersistence(
   })
 
   try {
-    let result: FilesPersistedEventData
+    let result: FilesPersistedPayload
     if (environmentKind === 'byoc') {
       result = await executeBYOCPersistence(
         turnStartTime,
@@ -152,7 +150,7 @@ async function executeBYOCPersistence(
   config: FilesApiConfig,
   outputsDir: string,
   signal?: AbortSignal,
-): Promise<FilesPersistedEventData> {
+): Promise<FilesPersistedPayload> {
   // Find modified files via local filesystem scan
   // Uses same directory structure as downloads: {cwd}/{sessionId}/outputs
   const modifiedFiles = await findModifiedFiles(turnStartTime, outputsDir)
@@ -212,11 +210,11 @@ async function executeBYOCPersistence(
   )
 
   // Separate successful and failed uploads
-  const persistedFiles: PersistedFile[] = []
-  const failedFiles: FailedPersistence[] = []
+  const persistedFiles: FilesPersistedPayload['files'] = []
+  const failedFiles: FilesPersistedPayload['failed'] = []
 
   for (const result of results) {
-    if (result.success) {
+    if (result.success === true) {
       persistedFiles.push({
         filename: result.path,
         file_id: result.fileId,
@@ -244,7 +242,7 @@ async function executeBYOCPersistence(
  * TODO: Read file_id from xattr on output files. xattr-based file IDs are
  * currently being added for 1P environments.
  */
-function executeCloudPersistence(): FilesPersistedEventData {
+function executeCloudPersistence(): FilesPersistedPayload {
   logDebug('Cloud mode: xattr-based file ID reading not yet implemented')
   return { files: [], failed: [] }
 }
@@ -256,7 +254,7 @@ function executeCloudPersistence(): FilesPersistedEventData {
 export async function executeFilePersistence(
   turnStartTime: TurnStartTime,
   signal: AbortSignal,
-  onResult: (result: FilesPersistedEventData) => void,
+  onResult: (result: FilesPersistedPayload) => void,
 ): Promise<void> {
   try {
     const result = await runFilePersistence(turnStartTime, signal)

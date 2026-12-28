@@ -18,7 +18,7 @@ import {
   logEvent,
 } from '../services/analytics/index.js'
 import { accumulateUsage, updateUsage } from '../services/api/claude.js'
-import { EMPTY_USAGE, type NonNullableUsage } from '../services/api/logging.js'
+import { EMPTY_USAGE, normalizeUsage, type NonNullableUsage } from '../services/api/logging.js'
 import type { ToolUseContext } from '../Tool.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import type { AgentId } from '../types/ids.js'
@@ -31,6 +31,7 @@ import {
   createUserMessage,
   extractTextContent,
   getLastAssistantMessage,
+  SYNTHETIC_MODEL,
 } from './messages.js'
 import { createDenialTrackingState } from './permissions/denialTracking.js'
 import { parseToolListFromCLI } from './permissions/permissionSetup.js'
@@ -524,6 +525,25 @@ export async function runForkedAgent({
   const outputMessages: Message[] = []
   let totalUsage: NonNullableUsage = { ...EMPTY_USAGE }
 
+  // query.ts starts each turn with stream_request_start. A fallback or
+  // retry starts a separate request within that turn. Raw message frames
+  // can repeat, and assistant blocks can arrive even after message_stop.
+  let streamUsage: NonNullableUsage | undefined
+  let hasStreamDelta = false
+  let assistantUsage: NonNullableUsage | undefined
+
+  function finishRequest() {
+    // As in claude.ts, wait for a delta before counting a stream.
+    if (streamUsage && hasStreamDelta) {
+      totalUsage = accumulateUsage(totalUsage, streamUsage)
+    } else if (!streamUsage && assistantUsage) {
+      totalUsage = accumulateUsage(totalUsage, assistantUsage)
+    }
+    streamUsage = undefined
+    hasStreamDelta = false
+    assistantUsage = undefined
+  }
+
   const {
     systemPrompt,
     userContext,
@@ -576,22 +596,36 @@ export async function runForkedAgent({
       maxOutputTokensOverride: maxOutputTokens,
       maxTurns,
       skipCacheWrite,
+      onNonStreamingFallbackUsage: usage => {
+        // Filtering a truncated tool call can leave no assistant block to count.
+        assistantUsage ??= usage
+      },
     })) {
-      // Extract real usage from message_delta stream events (final usage per API call)
       if (message.type === 'stream_event') {
-        onStreamEvent?.(message.event)
-        if (
-          'event' in message &&
-          message.event?.type === 'message_delta' &&
-          message.event.usage
-        ) {
-          const turnUsage = updateUsage({ ...EMPTY_USAGE }, message.event.usage)
-          totalUsage = accumulateUsage(totalUsage, turnUsage)
+        const { event } = message
+        onStreamEvent?.(event)
+        if (event?.type === 'message_start') {
+          streamUsage = updateUsage(streamUsage ?? EMPTY_USAGE, event.message?.usage)
+        } else if (event?.type === 'message_delta') {
+          streamUsage = updateUsage(streamUsage ?? EMPTY_USAGE, event.usage)
+          hasStreamDelta = true
         }
         continue
       }
       if (message.type === 'stream_request_start') {
+        finishRequest()
         continue
+      }
+      if (message.type === 'system' && message.subtype === 'streaming_fallback') {
+        finishRequest()
+      } else if (
+        !streamUsage &&
+        message.type === 'assistant' &&
+        !message.isApiErrorMessage &&
+        message.message?.usage &&
+        message.message.model !== SYNTHETIC_MODEL
+      ) {
+        assistantUsage = normalizeUsage(message.message.usage)
       }
 
       logForDebugging(
@@ -620,6 +654,7 @@ export async function runForkedAgent({
         }
       }
     }
+    finishRequest()
   } finally {
     // Release cloned file state cache memory (same pattern as runAgent.ts)
     isolatedToolUseContext.readFileState.clear()

@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import type { FilesPersistedPayload } from '../../utils/filePersistence/types.js'
 import type { FilesApiConfig } from './filesApi.js'
 
 type RecordedRequest = {
@@ -30,6 +31,7 @@ async function withFilesApi(
     uploadPath: string
     config: FilesApiConfig
   }) => Promise<void>,
+  uploadResponse = (_request: RecordedRequest) => Response.json({ id: 'file-uploaded' }, { status: 201 }),
 ): Promise<void> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'files-api-base-url-'))
   const previousEnv = { ...process.env }
@@ -42,8 +44,9 @@ async function withFilesApi(
     port: 0,
     async fetch(request) {
       const url = new URL(request.url)
-      requests.push({ method: request.method, url, headers: request.headers, body: await request.text() })
-      if (request.method === 'POST') return Response.json({ id: 'file-uploaded' }, { status: 201 })
+      const recorded = { method: request.method, url, headers: request.headers, body: await request.text() }
+      requests.push(recorded)
+      if (request.method === 'POST') return uploadResponse(recorded)
       if (url.pathname.endsWith('/content')) return new Response('downloaded content')
       const secondPage = url.searchParams.has('after_id')
       return Response.json({
@@ -114,6 +117,40 @@ describe('Files API base URL compatibility', () => {
     })
   })
 
+  test.each([
+    [200, {}],
+    [201, { id: '   ' }],
+    [201, { id: 123 }],
+    [202, {}],
+  ] as const)('reports a missing or invalid ID after HTTP %i without uploading twice (%j)', async (status, data) => {
+    await withFilesApi(async ({ api, origin, requests, config, uploadPath }) => {
+      const result = await api.uploadFile(uploadPath, 'report.txt', { ...config, baseUrl: origin })
+      expect(requests).toHaveLength(1)
+      expect(result).toMatchObject({ path: 'report.txt', success: false, error: expect.stringContaining('file ID') })
+    }, () => Response.json(data, { status }))
+  })
+
+  test('does not resend an upload when the gateway loses the upstream receipt', async () => {
+    await withFilesApi(async ({ api, origin, requests, config, uploadPath }) => {
+      const result = await api.uploadFile(uploadPath, 'report.txt', { ...config, baseUrl: origin })
+      expect(requests).toHaveLength(1)
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('504') })
+    }, () => new Response(null, { status: 504 }))
+  })
+
+  test('can retry an explicitly rate-limited upload', async () => {
+    let limited = true
+    await withFilesApi(async ({ api, origin, requests, config, uploadPath }) => {
+      const result = await api.uploadFile(uploadPath, 'report.txt', { ...config, baseUrl: origin })
+      expect(requests).toHaveLength(2)
+      expect(result).toMatchObject({ success: true, fileId: 'file-after-backoff' })
+    }, () => {
+      if (!limited) return Response.json({ id: 'file-after-backoff' })
+      limited = false
+      return new Response(null, { status: 429 })
+    })
+  })
+
   test('lists every page with one API version and preserves filter and cursor parameters', async () => {
     await withFilesApi(async ({ api, origin, requests, config }) => {
       const afterCreatedAt = '2026-09-08T00:00:00Z'
@@ -160,4 +197,40 @@ describe('Files API base URL compatibility', () => {
       }
     })
   })
+})
+
+test('BYOC persistence emits one SDK receipt with both uploaded and unconfirmed files', async () => {
+  await withFilesApi(async ({ origin, requests, config, uploadPath }) => {
+    const { runWithCwdOverride } = await import('../../utils/cwd.js')
+    const { executeFilePersistence } = await import('../../utils/filePersistence/filePersistence.js')
+    const { StdoutMessageSchema } = await import('../../entrypoints/sdk/controlSchemas.js')
+    Object.assign(process.env, {
+      ANTHROPIC_BASE_URL: origin,
+      CLAUDE_CODE_ENVIRONMENT_KIND: 'byoc',
+      CLAUDE_CODE_REMOTE_SESSION_ID: config.sessionId,
+      CLAUDE_CODE_SESSION_ACCESS_TOKEN: config.oauthToken,
+    })
+    const cwd = path.dirname(uploadPath)
+    const outputs = path.join(cwd, config.sessionId, 'outputs')
+    await fs.mkdir(path.join(outputs, 'folder'), { recursive: true })
+    await fs.writeFile(path.join(outputs, 'folder', 'report.txt'), 'ok')
+    await fs.writeFile(path.join(outputs, 'other.txt'), 'unconfirmed')
+    const receipts: FilesPersistedPayload[] = []
+    await runWithCwdOverride(cwd, () =>
+      executeFilePersistence(0, new AbortController().signal, result => receipts.push(result)),
+    )
+    expect(requests).toHaveLength(2)
+    expectFilesAuth(requests)
+    expect(receipts).toHaveLength(1)
+    const frame = StdoutMessageSchema().parse({
+      type: 'system', subtype: 'files_persisted', session_id: config.sessionId,
+      processed_at: new Date().toISOString(), uuid: crypto.randomUUID(), ...receipts[0],
+    })
+    expect(frame).toMatchObject({
+      files: [{ filename: path.join('folder', 'report.txt'), file_id: 'file-ok' }],
+      failed: [{ filename: 'other.txt', error: expect.stringContaining('file ID') }],
+    })
+  }, request => request.body.includes('filename="report.txt"')
+    ? Response.json({ id: 'file-ok' }, { status: 201 })
+    : Response.json({}))
 })

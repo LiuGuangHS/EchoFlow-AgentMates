@@ -299,8 +299,8 @@ export function NetworkSettings() {
       <div className="mt-8">
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.webSearchTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.webSearchDescription')}</p>
-        <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div role="group" aria-label={t('settings.general.webSearchTitle')} className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 mb-4">
+        <Card radius="xl" surface="low" padding="none" className="@container px-4 py-4">
+          <div role="group" aria-label={t('settings.general.webSearchTitle')} className="grid grid-cols-2 @md:grid-cols-3 @4xl:grid-cols-6 gap-1.5 mb-4">
             {webSearchModeItems(t).map(({ value, label, title }) => {
               const selected = (webSearchDraft.mode ?? 'auto') === value
               return (

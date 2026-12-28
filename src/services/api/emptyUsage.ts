@@ -11,6 +11,8 @@ export const EMPTY_USAGE: Readonly<NonNullableUsage> = {
   cache_creation_input_tokens: 0,
   cache_read_input_tokens: 0,
   output_tokens: 0,
+  output_tokens_details: null,
+  fallback_credit: null,
   server_tool_use: { web_search_requests: 0, web_fetch_requests: 0 },
   service_tier: 'standard',
   cache_creation: {
@@ -38,6 +40,9 @@ export function normalizeUsage(
     cache_read_input_tokens:
       usage?.cache_read_input_tokens ?? EMPTY_USAGE.cache_read_input_tokens,
     output_tokens: usage?.output_tokens ?? EMPTY_USAGE.output_tokens,
+    output_tokens_details:
+      usage?.output_tokens_details ?? EMPTY_USAGE.output_tokens_details,
+    fallback_credit: usage?.fallback_credit ?? EMPTY_USAGE.fallback_credit,
     server_tool_use: {
       web_search_requests:
         usage?.server_tool_use?.web_search_requests ??

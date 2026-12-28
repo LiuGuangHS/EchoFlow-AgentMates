@@ -895,6 +895,7 @@ export type Options = {
   maxOutputTokensOverride?: number;
   fallbackModel?: string;
   onStreamingFallback?: () => void;
+  onNonStreamingFallbackUsage?: (usage: Readonly<NonNullableUsage>) => void;
   querySource: QuerySource;
   agents: AgentDefinition[];
   allowedAgentTypes?: string[];
@@ -3683,6 +3684,7 @@ async function* queryModel(
         fallbackUsage,
         options.model,
       );
+      options.onNonStreamingFallbackUsage?.(fallbackUsage);
     }
   }
 
@@ -3769,6 +3771,7 @@ export function updateUsage(
   if (!partUsage) {
     return { ...usage };
   }
+  const outputTokens = partUsage.output_tokens ?? usage.output_tokens;
   return {
     input_tokens:
       partUsage.input_tokens !== null && partUsage.input_tokens > 0
@@ -3784,7 +3787,11 @@ export function updateUsage(
       partUsage.cache_read_input_tokens > 0
         ? partUsage.cache_read_input_tokens
         : usage.cache_read_input_tokens,
-    output_tokens: partUsage.output_tokens ?? usage.output_tokens,
+    output_tokens: outputTokens,
+    output_tokens_details:
+      partUsage.output_tokens_details ??
+      (outputTokens === usage.output_tokens ? usage.output_tokens_details : null),
+    fallback_credit: partUsage.fallback_credit ?? usage.fallback_credit,
     server_tool_use: {
       web_search_requests:
         partUsage.server_tool_use?.web_search_requests ??
@@ -3831,6 +3838,20 @@ export function accumulateUsage(
   totalUsage: Readonly<NonNullableUsage>,
   messageUsage: Readonly<NonNullableUsage>,
 ): NonNullableUsage {
+  // A missing breakdown for a non-empty message makes the total unknown.
+  const previous = totalUsage.output_tokens_details;
+  const current = messageUsage.output_tokens_details;
+  let outputDetails: BetaUsage["output_tokens_details"] = null;
+  if (previous && current) {
+    outputDetails = {
+      thinking_tokens: previous.thinking_tokens + current.thinking_tokens,
+    };
+  } else if (!previous && totalUsage.output_tokens === 0) {
+    outputDetails = current;
+  } else if (messageUsage.output_tokens === 0) {
+    outputDetails = previous;
+  }
+
   return {
     input_tokens: totalUsage.input_tokens + messageUsage.input_tokens,
     cache_creation_input_tokens:
@@ -3839,6 +3860,8 @@ export function accumulateUsage(
     cache_read_input_tokens:
       totalUsage.cache_read_input_tokens + messageUsage.cache_read_input_tokens,
     output_tokens: totalUsage.output_tokens + messageUsage.output_tokens,
+    output_tokens_details: outputDetails,
+    fallback_credit: messageUsage.fallback_credit,
     server_tool_use: {
       web_search_requests:
         totalUsage.server_tool_use.web_search_requests +
