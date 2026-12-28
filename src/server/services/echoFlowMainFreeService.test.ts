@@ -343,7 +343,7 @@ describe('free-tier status cache and stale fallback', () => {
     const session = { kind: 'session' as const, userId: '851842', cookie: 'session=fixture' }
     let model = 'old'
     let issued = 0
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = Object.assign(mock(async (input: string | URL | Request) => {
       const pathname = new URL(String(input)).pathname
       if (pathname === '/api/user/self') return Response.json({ success: true, data: { id: 851842, username: 'fixture' } })
       if (pathname === '/api/desktop/attest') {
@@ -354,7 +354,7 @@ describe('free-tier status cache and stale fallback', () => {
         return Response.json({ success: true, data: { enabled: true, free_models: [model] } })
       }
       throw new Error('Unexpected request')
-    }) as typeof fetch
+    }), { preconnect() {} })
     await accounts.setCredential('main', session)
     expect((await service.status()).freeModels).toEqual(['old'])
     accounts.clearCredential('main')
@@ -377,7 +377,7 @@ describe('free-tier status cache and stale fallback', () => {
     const service = new EchoFlowMainFreeService(accounts)
     const verification = Promise.withResolvers<Response>()
     let replacing = false
-    globalThis.fetch = mock(async (input: string | URL | Request) => {
+    globalThis.fetch = Object.assign(mock(async (input: string | URL | Request) => {
       const pathname = new URL(String(input)).pathname
       if (pathname === '/api/user/self') {
         if (replacing) return verification.promise
@@ -388,7 +388,7 @@ describe('free-tier status cache and stale fallback', () => {
         return Response.json({ success: true, data: { enabled: true, free_models: ['previous'] } })
       }
       throw new Error('Unexpected request')
-    }) as typeof fetch
+    }), { preconnect() {} })
     await accounts.setCredential('main', { kind: 'session', userId: '851842', cookie: 'session=fixture' })
     await service.ensureAttest()
     replacing = true

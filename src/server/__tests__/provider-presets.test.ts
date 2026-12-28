@@ -78,7 +78,7 @@ describe('provider presets API', () => {
     expect(preset.featured).not.toBe(true)
     const env = buildProviderManagedEnv({
       id: 'fixture', presetId: preset.id, name: preset.name, baseUrl: preset.baseUrl,
-      apiFormat: preset.apiFormat, authStrategy: preset.authStrategy, apiKey: 'fake-router-key',
+      runtimeKind: 'anthropic_compatible', apiFormat: preset.apiFormat, authStrategy: preset.authStrategy, apiKey: 'fake-router-key',
       models: preset.defaultModels,
     })
     expect(env.ANTHROPIC_AUTH_TOKEN).toBe('fake-router-key')
@@ -212,7 +212,7 @@ describe('provider presets API', () => {
       opus: 'deepseek-flash[1m]',
     })
     const env = buildProviderManagedEnv({
-      id: 'deepseek-test', presetId: preset.id, name: preset.name,
+      id: 'deepseek-test', presetId: preset.id, name: preset.name, runtimeKind: 'anthropic_compatible',
       baseUrl: preset.baseUrl, apiFormat: preset.apiFormat,
       authStrategy: preset.authStrategy, apiKey: 'fake-deepseek-key',
       models: preset.defaultModels,
@@ -308,7 +308,7 @@ test.each(['openai_images', 'gemini_native', 'xai_images'] as const)('keeps a pr
     id: 'native-image-fixture', defaultImageGeneration: { model: 'fixture-image-alias', protocol },
   })
   const env = buildProviderManagedEnv({
-    id: 'fixture', name: 'Fixture', presetId: preset.id, apiKey: 'fake-key',
+    id: 'fixture', name: 'Fixture', presetId: preset.id, apiKey: 'fake-key', runtimeKind: 'anthropic_compatible',
     baseUrl: preset.baseUrl, apiFormat: preset.apiFormat, models: preset.defaultModels,
     imageGeneration: preset.defaultImageGeneration,
   })

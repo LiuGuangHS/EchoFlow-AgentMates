@@ -524,7 +524,7 @@ describe('Settings API', () => {
     expect((await service.getSettings()).outputLimitRetry).toBeUndefined()
     expect(getSettingsForSource('userSettings')?.outputLimitRetry).toBeUndefined()
     expect(await fs.readFile(settingsPath, 'utf8')).toBe(JSON.stringify(legacy))
-    for (const value of ['off', 'on', 'auto']) {
+    for (const value of ['off', 'on', 'auto'] as const) {
       const put = makeRequest('PUT', '/api/settings/user', { outputLimitRetry: value })
       expect((await handleSettingsApi(put.req, put.url, put.segments)).status).toBe(200)
       expect(getSettingsForSource('userSettings')?.outputLimitRetry).toBe(value)
