@@ -10,7 +10,7 @@ import type { ServerMessage } from '../ws/events.js'
 import { handleTeamsApi } from '../api/teams.js'
 import { createRuntimeHost } from '../runtime/controlPlane.js'
 import { createAntigravityDriver } from '../runtime/dshDriver.js'
-import { withAgentTeamRequest } from '../../../desktop/src/lib/agentTeamRequest.js'
+import { stripAgentTeamRequest, withAgentTeamRequest } from '../../../desktop/src/lib/agentTeamRequest.js'
 
 let root: string
 let sessionId: string
@@ -28,11 +28,21 @@ test('only the explicit team request at the start of a local main turn asks the 
   expect(prompt).toContain('Native Swarm')
   expect(prompt.endsWith('\n\n' + text)).toBe(true)
   expect(prepareNativeSwarmPrompt(prompt, true)).toBe(prompt)
+  expect(stripAgentTeamRequest(prompt)).toEqual({ content: text, requested: true })
+  expect(stripAgentTeamRequest(text)).toEqual({ content: text, requested: false })
+  expect(stripAgentTeamRequest('Next turn')).toEqual({ content: 'Next turn', requested: false })
   for (const original of [text, 'Quoted\n' + modelInput, '<agent-team-request>custom</agent-team-request>']) {
     expect(prepareNativeSwarmPrompt(original, true)).toBe(original)
     expect(prepareNativeSwarmPrompt(original, false)).toBe(original)
   }
   expect(() => prepareNativeSwarmPrompt(modelInput, false)).toThrow('local')
+})
+
+test('restoring an attachment-only Native Swarm turn hides the instruction without adding message text', async () => {
+  const { prepareNativeSwarmPrompt } = await import('./teamNativeSwarm.js')
+  const prompt = prepareNativeSwarmPrompt(withAgentTeamRequest(''), true)
+  expect(prompt).toContain('Native Swarm')
+  expect(stripAgentTeamRequest(prompt)).toEqual({ content: '', requested: true })
 })
 
 beforeEach(async () => {

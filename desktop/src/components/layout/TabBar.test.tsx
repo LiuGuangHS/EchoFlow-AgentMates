@@ -330,6 +330,38 @@ describe('TabBar', () => {
     Reflect.deleteProperty(window, '__TAURI__')
   })
 
+  it('opens phone files for the current session and hides the action outside sessions', async () => {
+    window.desktopHost = browserHost
+    const phone = await import('../../lib/phoneWorkspace')
+    const messages: unknown[] = []
+    const workspace = new phone.PhoneWorkspace({ postMessage: raw => messages.push(JSON.parse(raw)) })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'first', title: 'First', type: 'session', status: 'idle' },
+          { sessionId: 'second', title: 'Second', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'first',
+      })
+      render(<TabBar />)
+      const files = { name: 'workspace.launcher.files' }
+      fireEvent.click(screen.getByRole('button', files))
+      act(() => useTabStore.setState({ activeTabId: 'second' }))
+      fireEvent.click(screen.getByRole('button', files))
+      expect(messages).toEqual([
+        { type: 'files', sessionId: 'first' },
+        { type: 'files', sessionId: 'second' },
+      ])
+      act(() => useTabStore.setState({ tabs: [], activeTabId: null }))
+      expect(screen.queryByRole('button', files)).not.toBeInTheDocument()
+    } finally {
+      host.mockRestore()
+    }
+  })
+
   it('owns the workspace layout controls in the window header and preserves resources across layout changes', async () => {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')
