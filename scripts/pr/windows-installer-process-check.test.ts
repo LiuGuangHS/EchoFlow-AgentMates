@@ -24,7 +24,7 @@ function decodeFileWrites(nsh: string): string {
 }
 
 describe('Windows installer storage recovery wiring', () => {
-  test('limits Windows upgrade registration to AgentMates and EchoFlow Code', () => {
+  test('limits Windows upgrade registration to the current app and its direct predecessor', () => {
     const hook = readFileSync('desktop/build/installer.nsh', 'utf8')
     expect(hook).toContain('07d0e591-9bc6-566f-a3d9-c3e3d8d98e53')
     expect(hook).not.toMatch(/1308356a-d03c-56d4-a55d-66e6b0745a30|f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe/i)

@@ -5,7 +5,7 @@
 !include "${BUILD_RESOURCES_DIR}\product-identity.generated.nsh"
 !define /ifndef INSTALL_REGISTRY_KEY "Software\${APP_GUID}"
 !define /ifndef UNINSTALL_REGISTRY_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}"
-; Only EchoFlow Code shares our upgrade path. Other desktop apps can coexist.
+; Only our direct predecessor shares this upgrade path. Other desktop apps can coexist.
 !define /ifndef UNINSTALL_REGISTRY_KEY_2 "Software\Microsoft\Windows\CurrentVersion\Uninstall\07d0e591-9bc6-566f-a3d9-c3e3d8d98e53"
 Var pid
 Var agentMatesProcessDiagnostic
