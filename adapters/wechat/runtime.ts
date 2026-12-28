@@ -46,7 +46,9 @@ import { collectWechatMediaCandidates, WechatMediaService } from './media.js'
 import { WechatSpeech } from './speech.js'
 import { analyzeVideos } from './video-analysis.js'
 
-import { createBatch, describeDelivery, describePending, textItems, WechatDeliveryJournal, type WechatBatch } from './delivery.js'
+import {
+  createBatch, describeDelivery, describePending, needsFileConfirmation, textItems, WechatDeliveryJournal, type WechatBatch,
+} from './delivery.js'
 import { loadWechatUpload, WechatOutput } from './outbound.js'
 import { incomingKey, WechatInbox } from './inbox.js'
 
@@ -82,7 +84,7 @@ const attachmentStore = new AttachmentStore()
 const media = new WechatMediaService(attachmentStore)
 const pendingProjectSelection = new ProjectPicker(httpClient)
 const runtimeStates = new Map<string, ChatRuntimeState>()
-const blockBuffers = new Map<string, { buffer: MessageBuffer; batch: WechatBatch }>()
+const blockBuffers = new Map<string, { buffer: MessageBuffer; batch: WechatBatch; current: () => boolean }>()
 const contextTokens = new Map<string, string>()
 const typingTickets = new Map<string, string>()
 const pendingPermissions = new Map<string, Set<string>>()
@@ -227,10 +229,15 @@ async function deliverBatch(chatId: string, batch: WechatBatch, selected?: numbe
       if (payload.kind === 'text') {
         message = { type: 1, text_item: { text: payload.text } }
       } else {
+        // Only the original live reply can establish the identity of a local file.
+        if (needsFileConfirmation(item) && blockBuffers.get(chatId)?.batch !== batch) continue
         const root = httpClient.resolveAllowedProjectPath(sessionStore.get(chatId)?.workDir)
         if (!root) return
-        const upload = payload.mode ? transfer?.upload : await loadWechatUpload(payload, root).catch(() => null)
+        const upload = payload.mode ? transfer?.upload : await loadWechatUpload(payload, root)
+          .catch(error => error instanceof TypeError ? null : undefined)
         if (!current()) return
+        // A read error cannot disprove a pinned digest. Keep the original item for manual retry.
+        if (upload === undefined && !payload.mode && payload.digest) continue
         delete item.uploadFailure
         if (!upload) {
           item.state = 'skipped'
@@ -239,10 +246,9 @@ async function deliverBatch(chatId: string, batch: WechatBatch, selected?: numbe
           continue
         }
         let uploading = false
-        if (transfer) {
-          batch.transferStage = 'ticket'
-          journal.save(chatId, batch)
-        }
+        if (transfer) batch.transferStage = 'ticket'
+        // Pin the file bytes before requesting a ticket. Inline images are already stored in full.
+        if (transfer || payload.digest) journal.save(chatId, batch)
         try {
           message = await uploadWechatItem({
             baseUrl, token: botToken, to: chatId, signal: transfer?.signal,
@@ -388,6 +394,18 @@ function busyDelivery(chatId: string, batch: WechatBatch): boolean {
     transfers.get(chatId)?.batch.id === batch.id
 }
 
+function deliveryBinding(chatId: string) {
+  const session = sessionStore.get(chatId)
+  const target = session?.sessionId ?? null
+  const root = httpClient.resolveAllowedProjectPath(session?.workDir)
+  const current = () => {
+    const active = sessionStore.get(chatId)
+    return isAllowedUser('wechat', chatId) && (active?.sessionId ?? null) === target &&
+      httpClient.resolveAllowedProjectPath(active?.workDir) === root
+  }
+  return { target, root, current }
+}
+
 function reviewDelivery(chatId: string, batches: WechatBatch[], args: string[]): string {
   const [id, number, result] = args
   const usage = '请发送 /delivery mark <批次> <编号> received（已收到）或 missing（未收到）。'
@@ -437,16 +455,9 @@ async function deliveryCommand(chatId: string, input: string, tasks: FileTasks):
   const command = match[1]!.toLowerCase()
   const args = (match[2] ?? '').split(/\s+/)
   const [id, number, extra] = args
-  const session = sessionStore.get(chatId)
-  const target = session?.sessionId ?? null
-  const root = httpClient.resolveAllowedProjectPath(session?.workDir)
-  const current = () => {
-    const active = sessionStore.get(chatId)
-    return isAllowedUser('wechat', chatId) && (active?.sessionId ?? null) === target &&
-      httpClient.resolveAllowedProjectPath(active?.workDir) === root
-  }
+  const { target, root, current } = deliveryBinding(chatId)
   const reply = (text: string) => sendText(chatId, text, current)
-  if (session && !root) {
+  if (target !== null && !root) {
     const status = command === 'channel' ? '微信通道在线。' : ''
     await reply(status + '当前项目不在允许访问的范围内。')
     return true
@@ -467,8 +478,14 @@ async function deliveryCommand(chatId: string, input: string, tasks: FileTasks):
   const active = transfers.get(chatId)
   const transfer = active?.current() && (!id || active.batch.id === id) ? active : undefined
   let batch = transfer?.batch ?? (id ? batches.find(entry => entry.id === id) : batches[0])
-  const report = () => transfer && !transfer.batch.transferReason && transfer.batch.items[0]?.state !== 'confirmed'
-    ? describeTransfer(transfer) : batch ? describeDelivery(batch) : '暂无投递记录。'
+  const report = () => {
+    if (transfer && !transfer.batch.transferReason && transfer.batch.items[0]?.state !== 'confirmed') {
+      return describeTransfer(transfer)
+    }
+    if (!batch) return '暂无投递记录。'
+    const activeReply = !transfer && !batch.transferStage && !batch.requestId && busyDelivery(chatId, batch)
+    return describeDelivery(batch, activeReply)
+  }
   if (command === 'channel') {
     const connection = bridge.isSessionOpen(chatId) ? '已连接' : '未连接'
     await reply(`微信通道在线，当前会话${connection}。待审批 ${pendingPermissions.get(chatId)?.size ?? 0} 项。\n` +
@@ -520,10 +537,11 @@ function getBlockBuffer(chatId: string): MessageBuffer {
   const existing = blockBuffers.get(chatId)?.buffer
   if (existing) return existing
   const output = new WechatOutput()
-  const batch = createBatch(sessionId(chatId), [])
-  const current = () => blockBuffers.get(chatId)?.buffer === buffer
+  const { target, root, current: bound } = deliveryBinding(chatId)
+  const batch = createBatch(target, [])
+  const current = () => blockBuffers.get(chatId)?.buffer === buffer && bound()
   const buffer: MessageBuffer = new MessageBuffer(async (text, complete) => {
-    if (!current()) return
+    if (!current() || (target !== null && !root)) return
     const additions = output.take(text, complete)
     if (!additions.length) return
     const first = batch.items.length
@@ -532,15 +550,28 @@ function getBlockBuffer(chatId: string): MessageBuffer {
     }
     batch.items.push(...additions)
     journal.save(chatId, batch)
+    // Pin the whole flush before an earlier item can stall. Keep only digests between reads.
+    if (root && additions.some((item, index) => index > 0 && needsFileConfirmation(item))) {
+      for (const item of additions) {
+        if (item.payload?.kind !== 'media' || !needsFileConfirmation(item)) continue
+        const ready = await loadWechatUpload(item.payload, root).then(Boolean, () => false)
+        if (!current()) return
+        if (!ready) {
+          item.state = 'skipped'
+          delete item.payload
+        }
+      }
+      journal.save(chatId, batch)
+    }
     // Later stream flushes must not implicitly retry an earlier rejected part.
     for (let index = first; index < batch.items.length; index++) {
       await deliverBatch(chatId, batch, index + 1, current)
     }
-    if (current() && additions.some(item => item.state !== 'confirmed')) {
-      await sendText(chatId, describeDelivery(batch))
+    if (!complete && current() && additions.some(item => item.state !== 'confirmed')) {
+      await sendText(chatId, describeDelivery(batch, true), current)
     }
   }, 3000, 200)
-  blockBuffers.set(chatId, { buffer, batch })
+  blockBuffers.set(chatId, { buffer, batch, current })
   return buffer
 }
 
@@ -610,7 +641,10 @@ function clearTransientChatState(chatId: string): void {
   blockBuffers.get(chatId)?.buffer.reset()
   blockBuffers.delete(chatId)
   pendingPermissions.delete(chatId)
-  for (const batch of permissionNotices.get(chatId)?.values() ?? []) journal.close(chatId, batch)
+  for (const batch of permissionNotices.get(chatId)?.values() ?? []) {
+    if (batch.sessionId === null) journal.close(chatId, batch)
+    else batch.closed = true
+  }
   permissionNotices.delete(chatId)
   submittingPermissions.delete(chatId)
   typingController.stop(chatId)
@@ -783,7 +817,9 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
   const snapshot = msg.type === 'permission_requests_snapshot'
-  const owner = snapshot ? bridge.getSessionId(chatId) : null
+  const approval = snapshot || msg.type === 'permission_request' || msg.type === 'permission_resolved' ||
+    (msg.type === 'error' && msg.permissionType === 'tool')
+  const owner = approval ? bridge.getSessionId(chatId) : null
   if (owner && owner !== sessionId(chatId)) return
   const runtime = getRuntimeState(chatId)
   const settled: string[] = []
@@ -794,7 +830,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     onSettled: (id) => {
       const notices = permissionNotices.get(chatId)
       const batch = notices?.get(id)
-      if (batch && snapshot) batch.closed = true
+      if (batch && (snapshot || batch.items.some(item => item.manualReview))) batch.closed = true
       else if (batch) journal.close(chatId, batch)
       notices?.delete(id)
       if (!notices?.size) permissionNotices.delete(chatId)
@@ -854,8 +890,12 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       if (submittingPermissions.get(chatId)?.has(requestId)) break
       // A snapshot establishes pending ownership, but says nothing about WeChat delivery.
       const notices = permissionNotices.get(chatId) ?? new Map<string, WechatBatch>()
-      const session = sessionId(chatId)
-      const previous = notices.get(requestId) ?? journal.list(chatId, session).find(entry => entry.requestId === requestId)
+      const { target, current } = deliveryBinding(chatId)
+      const session = owner ?? target
+      const cached = notices.get(requestId)
+      const previous = cached?.sessionId === session
+        ? cached
+        : journal.list(chatId, session).find(entry => entry.requestId === requestId)
       const notice = previous ?? createBatch(session, textItems(
         `${formatPermissionRequest(msg.toolName, msg.input, requestId)}\n\n${formatPermissionInstructions(requestId)}`,
       ), requestId)
@@ -869,17 +909,24 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       typingController.stop(chatId)
       if (!previous) journal.save(chatId, notice)
       await deliverBatch(chatId, notice, undefined, () =>
-        permissionNotices.get(chatId)?.get(requestId) === notice && !submittingPermissions.get(chatId)?.has(requestId))
+        permissionNotices.get(chatId)?.get(requestId) === notice &&
+        !submittingPermissions.get(chatId)?.has(requestId) && current())
       break
     }
     case 'message_complete': {
       runtime.state = 'idle'
       runtime.verb = undefined
       typingController.stop(chatId)
-      const buffer = blockBuffers.get(chatId)?.buffer
-      await buffer?.complete()
-      if (blockBuffers.get(chatId)?.buffer !== buffer) break
-      if (buffer && !runtime.stopping) speech.finish(chatId)
+      const reply = blockBuffers.get(chatId)
+      await reply?.buffer.complete()
+      // An early flush can leave no text for the final buffer callback.
+      if (reply?.batch.revision && reply.batch.items.some(item => item.state !== 'confirmed')) {
+        await sendText(chatId, describeDelivery(reply.batch), reply.current).catch(() => {
+          console.warn('[WeChat] 回复投递状态通知失败。')
+        })
+      }
+      if (blockBuffers.get(chatId) !== reply) break
+      if (reply && !runtime.stopping) speech.finish(chatId)
       runtime.stopping = false
       blockBuffers.delete(chatId)
       break
