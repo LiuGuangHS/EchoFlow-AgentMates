@@ -92,6 +92,7 @@ import { AgentTeamChip } from '@/components/chat/AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
 import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
+import { checkUserMessageBudget, userMessageFrame } from '@/lib/userMessageBudget'
 import { recordRecentSkills } from '@/lib/recentSkills'
 import type { AttachmentRef, UIAttachment } from '../types/chat'
 import type { SavedProvider } from '../types/provider'
@@ -775,7 +776,29 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     }
 
     const submittedTabId = useTabStore.getState().activeTabId
+    // Inline @-mentions go out as the `@"absolute path"` text the CLI parses,
+    // serialized from the live document; the bubble keeps the pill text.
     const serializedText = (composerRef.current?.getModelContent() ?? input).trim()
+    const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
+      type: attachment.type,
+      name: attachment.name,
+      path: attachment.path,
+      data: attachment.data,
+      mimeType: attachment.mimeType,
+    }))
+    // Agent Team armed in the + menu: the model gets the team instruction,
+    // the bubble keeps what the user typed.
+    const sendAsTeam = capabilityMenu.agentTeamArmed
+    const launchAgentType = launchAgentTypeRef.current
+    const outboundContent = launchAgentType
+      ? `/agent ${launchAgentType} ${serializedText}`
+      : sendAsTeam ? withAgentTeamRequest(serializedText) : serializedText
+    const hasMessage = !!serializedText || attachmentPayload.length > 0
+    // Check the complete frame before session creation consumes the draft.
+    // Choosing a runtime only transfers the unsent draft.
+    if (!chooseRuntime && hasMessage && !checkUserMessageBudget(userMessageFrame(outboundContent, attachmentPayload))) {
+      return
+    }
     setIsSubmitting(true)
     runSubmittingRef.current = true
     setMaterializationAttempt((attempt) => attempt + 1)
@@ -794,24 +817,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       }
       connectToSession(sessionId)
       if (chooseRuntime) return
-      const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
-        type: attachment.type,
-        name: attachment.name,
-        path: attachment.path,
-        data: attachment.data,
-        mimeType: attachment.mimeType,
-      }))
-      // Inline @-mentions go out as the `@"absolute path"` text the CLI parses,
-      // serialized from the live document; the bubble keeps the pill text.
-      // Agent Team armed in the + menu: the model gets the team instruction,
-      // the bubble keeps what the user typed.
-      const sendAsTeam = capabilityMenu.agentTeamArmed
-      if (serializedText || attachmentPayload.length > 0) {
+      if (hasMessage) {
         draftActions.remember(sessionId, text)
-        const launchAgentType = launchAgentTypeRef.current
-        const outboundContent = launchAgentType
-          ? `/agent ${launchAgentType} ${serializedText}`
-          : sendAsTeam ? withAgentTeamRequest(serializedText) : serializedText
         sendMessage(sessionId, outboundContent, attachmentPayload, { displayContent: text })
         if (launchAgentType) {
           launchAgentTypeRef.current = null

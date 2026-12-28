@@ -2414,6 +2414,33 @@ describe('EmptySession', () => {
       expect(useUIStore.getState().newSessionDraft?.hasContent).toBe(true)
     })
 
+    it('keeps an oversized first message editable and sends once after removing the attachment', async () => {
+      useUIStore.getState().startNewSessionDraft()
+      const draft = useUIStore.getState().newSessionDraft!
+      render(<EmptySession draftRevision={draft.revision} />)
+      setComposerText('keep my first prompt')
+      // The base64 alone fills 16 MiB before the data URL and JSON envelope.
+      const file = new File([new Uint8Array(12 * 1024 * 1024)], 'large.bin')
+      fireEvent.drop(screen.getByTestId('empty-session-composer-panel'), {
+        dataTransfer: { types: ['Files'], files: [file], dropEffect: '' },
+      })
+      await screen.findByText('large.bin')
+      const run = screen.getByRole('button', { name: 'Run' })
+      await act(async () => { fireEvent.click(run) })
+      expect(useUIStore.getState().toasts.at(-1)?.message).toContain('16 MiB')
+      expect(getComposerText()).toBe('keep my first prompt')
+      expect(useUIStore.getState().newSessionDraft?.revision).toBe(draft.revision)
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Remove large.bin' }))
+      await act(async () => { fireEvent.click(run) })
+      expect(mocks.createSession).toHaveBeenCalledTimes(1)
+      expect(mocks.wsSend.mock.calls.filter(([, message]) => message.type === 'user_message')).toEqual([
+        ['draft-session', { type: 'user_message', content: 'keep my first prompt', attachments: [] }],
+      ])
+    })
+
     it('assigns a session and carries text, attachments and file pills when a workspace control is used', async () => {
       mocks.isTauriRuntime = true
       mocks.createSession.mockResolvedValue({ sessionId: 'materialized-session' })
