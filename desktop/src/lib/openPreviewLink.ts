@@ -9,7 +9,8 @@ import { isWorkspaceDocumentFile, workspaceMediaKind } from './fileCapabilities'
 import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
 import { sessionsApi } from '../api/sessions'
 import { workspaceOpen } from './workspace/openTarget'
-import { openLocalFileWithSystem, reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
+import { openLocalFileWithSystem, phoneFileTarget, reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
+import { isPhoneWorkspaceMode } from './phoneWorkspace'
 import { isWorkspaceFileMissing } from './workspaceFileStats'
 import { classifyPreviewLink, type PreviewLinkTarget } from './previewLinkRouter'
 
@@ -45,19 +46,21 @@ function isLocalServer(serverBaseUrl: string) {
   }
 }
 
-export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boolean {
-  if (typeof href === 'string' && /^file:/i.test(href.trim())) {
-    try {
-      const url = new URL(href)
-      if (url.hostname || url.pathname.startsWith('//')) {
-        reportOpenFailure(url.pathname)
-        return true
-      }
-    } catch {
-      reportOpenFailure(href)
-      return true
-    }
+// A file URL's authority is lost when the link router extracts its pathname.
+export function rejectRemoteFileUrl(href: PreviewLinkTarget): boolean {
+  if (typeof href !== 'string' || !/^file:/i.test(href.trim())) return false
+  try {
+    const url = new URL(href)
+    if (!url.hostname && !url.pathname.startsWith('//')) return false
+    reportOpenFailure(url.pathname)
+  } catch {
+    reportOpenFailure(href)
   }
+  return true
+}
+
+export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boolean {
+  if (rejectRemoteFileUrl(href)) return true
   const serverBaseUrl = getServerBaseUrl()
   const signal = connectionSignal()
   const { fileLinkAction } = useWorkbenchPreferences.getState()
@@ -104,6 +107,11 @@ export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boo
 
   function routeFile(path: string, preview?: () => string | null, checkDocument = false) {
     if (!path.trim() || path.includes('\0') || /^[\\/]{2}/.test(path)) return reportOpenFailure(path)
+    if (isPhoneWorkspaceMode()) {
+      const target = phoneFileTarget(sessionId, path)
+      if (!target) return reportOpenFailure(path)
+      return target.open()
+    }
     void openFile(path, preview, checkDocument).catch(() => {
       if (!signal.aborted) reportOpenFailure(path)
     })

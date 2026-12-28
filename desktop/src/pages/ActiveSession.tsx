@@ -73,6 +73,7 @@ import { useWorkspaceShortcuts } from '../hooks/useWorkspaceShortcuts'
 import { useWorkspaceFocusReturn } from '../hooks/useWorkspaceFocusReturn'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { formatTokenCount } from '../lib/formatTokenCount'
 import {
   createBackgroundTaskDismissKey,
@@ -349,6 +350,7 @@ function TerminalResizeHandle() {
 }
 
 export function ActiveSession({ sessionId, active = true }: { sessionId?: string; active?: boolean } = {}) {
+  const workspace = getPhoneWorkspace()
   const isMobileLayout = useMobileViewport() && !isDesktopRuntime()
   const workbenchPanelRef = useRef<HTMLElement>(null)
   const selectedTabId = useTabStore((s) => s.activeTabId)
@@ -497,7 +499,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   })
 
   useEffect(() => {
-    if (!activeTabId || !isSessionTabState(activeTabId, activeTabType)) return
+    if (workspace?.projectRoot || !activeTabId || !isSessionTabState(activeTabId, activeTabType)) return
 
     let cancelled = false
     setSessionGitInfo((current) => current?.sessionId === activeTabId ? null : current)
@@ -516,10 +518,11 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     return () => {
       cancelled = true
     }
-  }, [activeTabId, activeTabType])
+  }, [activeTabId, activeTabType, workspace])
 
   useEffect(() => {
     if (
+      workspace?.projectRoot ||
       !activeTabId ||
       !isSessionTabState(activeTabId, activeTabType) ||
       sessionMessageCount === 0
@@ -547,6 +550,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     chatState,
     sessionMessageCount,
     sessionSlashCommandCount,
+    workspace,
   ])
 
   useEffect(() => {
@@ -603,6 +607,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     !streamingText &&
     !isPreparingTurn &&
     (session?.messageCount ?? 0) === 0
+  const sideChatAvailable = !workspace && !isEmpty && !isLean && !nativeSession
   const compactEmptyHero = isEmpty && showTerminalPanel
   // The project the blank session will work in, by the name the sidebar shows.
   const emptyHeroProject = isEmpty && session && (session.projectRoot || session.workDir)
@@ -638,10 +643,10 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     )
   }, [activeTabId, backgroundTasks, pruneDismissedBackgroundTaskKeys])
 
-  useSessionDelegationSync(active ? activeTabId : null)
+  useSessionDelegationSync(active && !workspace ? activeTabId : null)
   const delegatedSessions = useSessionDelegationStore((state) =>
     activeTabId ? state.bySession[activeTabId]?.rows ?? EMPTY_DELEGATED_SESSION_ROWS : EMPTY_DELEGATED_SESSION_ROWS)
-  const delegationAccessories = useMemo(() => activeTabId
+  const delegationAccessories = useMemo(() => activeTabId && !workspace
     ? {
         sessions: {
           // On a phone the activity sheet sits above dialogs: put it away
@@ -653,7 +658,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
           </>,
         },
       }
-    : undefined, [activeTabId, closeActivityPanel, isMobileLayout])
+    : undefined, [activeTabId, closeActivityPanel, isMobileLayout, workspace])
   const handleOpenDelegatedSession = useCallback((sessionId: string, title: string) => {
     openSessionSource(sessionId, title)
   }, [])
@@ -975,7 +980,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               dock="side"
               cwd={getSessionTerminalCwd(session) ?? ''}
               reviewUnavailableReason={workspaceIsGitRepo === false ? t('workspace.launcher.reviewNeedsGit') : null}
-              sideChatAvailable={!isEmpty && !isLean && !nativeSession}
+              sideChatAvailable={sideChatAvailable}
               visible={active}
             />
           </aside>
@@ -986,7 +991,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             Mobile has no session header, so its side-chat entry lives here. A
             blank session has nothing for a side chat to fork, so it gets none.
           */}
-          {isMobileLayout && !isEmpty && !isLean && !nativeSession && (
+          {isMobileLayout && sideChatAvailable && (
             <div className="flex justify-end px-4 py-2">
               <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                 pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />
@@ -1018,7 +1023,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   metadata={headerMetadata}
                   actions={<>
                     {activeTabId && <TrajectoryViewSwitch sessionId={activeTabId} />}
-                    {!isLean && !nativeSession && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
+                    {sideChatAvailable && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                       pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />}
                   </>}
                 >
@@ -1116,9 +1121,9 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             >
               <div className="mx-auto w-full min-w-0 max-w-[var(--chat-content-max-width)] max-h-[min(45dvh,440px)] space-y-2 overflow-y-auto overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                 <AgentTeamsPlanCard key={activeTabId} sessionId={activeTabId} />
-                <SessionDelegationReviewBar key={`delegation:${activeTabId}`} sessionId={activeTabId} />
+                {!workspace && <SessionDelegationReviewBar key={`delegation:${activeTabId}`} sessionId={activeTabId} />}
               </div>
-              <SessionDelegationDialog key={`delegation-dialog:${activeTabId}`} sessionId={activeTabId} />
+              {!workspace && <SessionDelegationDialog key={`delegation-dialog:${activeTabId}`} sessionId={activeTabId} />}
             </div>
           )}
 

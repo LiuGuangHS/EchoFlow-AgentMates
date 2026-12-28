@@ -268,6 +268,35 @@ test.each(['created', 'rejected', 'reconnected'])('home search cannot interrupt 
   `)
 })
 
+test('returning to the desktop settings tab parks a native task without submitting it', () => {
+  phoneScreen("route.host = '@phone'; route.missing = true; route.embedded = true\n" + setup + `
+    const tabs = []
+    require('expo-router').router.dismissTo = target => navigation.push(target)
+    const release = require('./src/ui/navigation').bindWorkspaceSettings(host.id, tab => tabs.push(tab))
+    view('FieldRow').onChangeText('笔记')
+    box().onReferences([{ kind: 'session', id: 'source', hostId: host.id }])
+    box().onSend()
+    await tick()
+    assert.deepEqual(tabs, ['providers'])
+    assert.deepEqual(navigation, ['/'])
+    assert.deepEqual(creates, [])
+    page.dispose()
+    release()
+    configured = true
+    const returned = screen(() => {
+      const node = NewSession()
+      return node.type(node.props)
+    })
+    const tree = returned.render()
+    assert.equal(find(tree, 'FieldRow').props.value, '笔记')
+    assert.equal(find(tree, ChatComposer).props.draft, 'start')
+    assert.equal(find(tree, ChatComposer).props.references[0].id, 'source')
+    await tick()
+    assert.deepEqual(creates, [])
+    returned.dispose()
+  `)
+})
+
 test('a first local task accepts input before setup and keeps it through a visit to model settings', () => {
   phoneScreen("route.host = '@phone'; route.missing = true; route.embedded = true\n" + setup + `
     const project = () => view('FieldRow')

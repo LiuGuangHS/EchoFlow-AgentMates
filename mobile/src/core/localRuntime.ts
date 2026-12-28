@@ -1,4 +1,5 @@
 import type { LocalConnection, LocalRuntime } from '../../modules/echoflow-local-runtime/contract'
+import { phoneProjectDirectory } from '../../../src/shared/phoneWorkspace'
 import type { ApiClient } from './client'
 import type { Host } from './types'
 
@@ -24,9 +25,8 @@ export async function openPhone(
 }
 
 export function projectDirectory(root: string, name: string) {
-  const trimmed = name.trim()
-  if (!trimmed) return root
-  if (trimmed.startsWith('.') || /[\\/\0]/.test(trimmed) || trimmed.length > 64)
+  const directory = phoneProjectDirectory(root, name)
+  if (directory === null)
     throw new Error('项目名限 64 个字符，不能以点开头或包含路径分隔符。')
-  return root + '/' + trimmed
+  return directory
 }

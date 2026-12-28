@@ -6,6 +6,9 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { ArrowUp, Cpu, Feather, ShieldCheck } from 'lucide-react'
 import { NewSessionHeading, NewSessionStarter } from '@/components/layout/NewSessionStarter'
+import { PhoneProjectPicker, phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { canUsePhoneDraftProvider } from '@/lib/providerModels'
 import { projectTitle } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
 import { Button } from '@/components/ui/Button'
@@ -200,7 +203,12 @@ type EmptySessionProps = {
   draftRevision?: number
 }
 
-export function EmptySession({ initialWorkDir = '', visible = true, draftRevision }: EmptySessionProps = {}) {
+export function EmptySession({ initialWorkDir: requestedWorkDir = '', visible = true, draftRevision }: EmptySessionProps = {}) {
+  const workspace = getPhoneWorkspace()
+  const projectRoot = workspace?.projectRoot
+  const [restored] = useState(() => draftRevision !== undefined && !requestedWorkDir ? workspace?.newDraft : undefined)
+  const seed = requestedWorkDir || restored?.workDir || ''
+  const initialWorkDir = projectRoot ? phoneProjectWorkDir(projectRoot, seed) : seed
   const t = useTranslation()
   const leanModeEnabled = useSettingsStore((state) => state.leanModeEnabled)
   const [selectedAgentProfile, setAgentProfile] = useState<AgentProfile>('standard')
@@ -217,10 +225,10 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     return () => { mounted.current = false }
   }, [])
 
-  const [input, setInput] = useState('')
+  const [input, setInput] = useState(restored?.input ?? '')
   const pendingSceneDraft = useUIStore(state => state.pendingSceneDraft)
   const consumedSceneNonceRef = useRef<string | null>(null)
-  const [mentions, setMentions] = useState<ComposerMention[]>([])
+  const [mentions, setMentions] = useState<ComposerMention[]>(restored?.mentions ?? [])
   const [referenceDetail, setReferenceDetail] = useState<ComposerMention | null>(null)
   const [referenceOptionId, setReferenceOptionId] = useState<string | undefined>()
   const [referenceState, setReferenceState] = useState<{ context: string, items: ComposerReferenceCandidate[], loading: boolean, error: boolean } | null>(null)
@@ -230,7 +238,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const [branchAutomatic, setBranchAutomatic] = useState(false)
   const [useWorktree, setUseWorktree] = useState(false)
   // Same rule as picking a folder: hold Send until its repository is read.
-  const [repositoryLaunchReady, setRepositoryLaunchReady] = useState(!initialWorkDir)
+  const [repositoryReady, setRepositoryLaunchReady] = useState(!initialWorkDir)
+  const repositoryLaunchReady = !!projectRoot || repositoryReady
   const applyWorkDir = (nextWorkDir: string) => {
     setWorkDir(nextWorkDir)
     setSelectedBranch(null)
@@ -245,7 +254,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     setFollowedWorkDir(initialWorkDir)
     if (initialWorkDir !== workDir) applyWorkDir(initialWorkDir)
   }
-  const [attachments, setAttachments] = useState<Attachment[]>([])
+  const [attachments, setAttachments] = useState<Attachment[]>(restored?.attachments ?? [])
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
   // Bumped when the + menu installs a skill, so the mention list reloads.
   const [referencesVersion, setReferencesVersion] = useState(0)
@@ -303,6 +312,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const defaultPermissionMode = useSettingsStore((state) => state.permissionMode)
   const providers = useProviderStore((state) => state.providers)
   const activeProviderId = useProviderStore((state) => state.activeId)
+  const hasLoadedProviders = useProviderStore((state) => state.hasLoadedProviders)
   // The draft follows the default from Settings until a mode is picked in this
   // draft. It stays mounted while Settings is open, so a copy taken at mount
   // would launch the next session in a mode the user had already turned off.
@@ -332,8 +342,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     setSlashMenuOpen(false)
   }, [workDir])
 
-  const draftModelLabel = draftRuntimeSelection?.modelId ?? currentModel?.name ?? currentModel?.id
-  const isMobileComposer = useMobileViewport() && !isDesktopRuntime()
+  const requestedSelection = useMemo(() => draftRuntimeSelection ?? resolveDefaultRuntimeSelection(
+    activeProviderId, activeProviderName, providers, currentModel?.id,
+  ), [draftRuntimeSelection, activeProviderId, activeProviderName, providers, currentModel?.id])
+  const needsModelChoice = !!workspace && (!hasLoadedProviders ||
+    !canUsePhoneDraftProvider(requestedSelection.providerId, providers, !!projectRoot))
+  const draftModelLabel = needsModelChoice
+    ? t('model.selectModel')
+    : draftRuntimeSelection?.modelId ?? currentModel?.name ?? currentModel?.id
+  const isMobileComposer = (useMobileViewport() && !isDesktopRuntime()) || !!workspace
   // Picking the Agent mode is a row of the "+" menu (the phone's "+" sheet opens
   // its own sheet from a row); the toolbar only marks a lean draft.
   const changeAgentProfile = (profile: AgentProfile) => {
@@ -358,7 +375,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const draftActions = useComposerDraftActions({
     editor: composerRef, text: input, mentions,
     sessionId: null, project: workDir, page: draftRevision,
-    selection: draftRuntimeSelection ?? resolveDefaultRuntimeSelection(activeProviderId, activeProviderName, providers, currentModel?.id),
+    selection: requestedSelection,
     blocked: !visible || isSubmitting || dictationLive,
     menuOpen: fileSearchOpen || slashMenuOpen || plusMenuOpen,
     update: (text, pills) => {
@@ -426,29 +443,28 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     },
   })
 
+  const phoneLean = !!workspace && isLean
   useEffect(() => {
     let cancelled = false
-
     const cwd = workDir || undefined
-
-    skillsApi.list(cwd)
-      .then(({ skills }) => {
+    const request = workspace
+      ? skillsApi.commands(cwd, phoneLean).then(result => result.commands)
+      : skillsApi.list(cwd).then(({ skills }) => skills
+          .filter(skill => skill.userInvocable)
+          .map((skill): SlashCommandOption => ({
+            name: skill.name,
+            description: skill.description,
+            kind: 'skill',
+            ...(skill.source === 'user' || skill.source === 'project' || skill.source === 'plugin'
+              ? { source: skill.source }
+              : {}),
+            ...(skill.leanCompatible === false ? { leanCompatible: false } : {}),
+          })))
+    request
+      .then(commands => {
         if (cancelled) return
         setSlashCommandsCwd(workDir)
-        setSlashCommands(
-          skills
-            .filter((skill) => skill.userInvocable)
-            .map((skill) => ({
-              name: skill.name,
-              description: skill.description,
-              kind: 'skill' as const,
-              ...(skill.source === 'user' || skill.source === 'project' || skill.source === 'plugin'
-                ? { source: skill.source }
-                : {}),
-              // Kept on the row so the lean/standard choice, made later, can filter without a refetch.
-              ...(skill.leanCompatible === false ? { leanCompatible: false } : {}),
-            })),
-        )
+        setSlashCommands(commands)
       })
       .catch(() => {
         if (!cancelled) {
@@ -459,7 +475,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     return () => {
       cancelled = true
     }
-  }, [workDir, lastPluginReloadSummary])
+  }, [workDir, lastPluginReloadSummary, workspace, phoneLean])
 
   useEffect(() => {
     let cancelled = false
@@ -509,8 +525,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       names.add(name.toLowerCase())
       commands.push({ name, description: reference.description, kind: reference.kind })
     }
-    return commands.filter(command => isComposerSlashCommandVisible(command) && (!isLean || isLeanSlashCommand(command, listedLeanNames)))
-  }, [agentSlashCommands, slashCommands, slashCommandsCwd, workDir, composerReferences, listedLeanNames, isLean, t])
+    return commands.filter(command =>
+      isComposerSlashCommandVisible(command) &&
+      (!isLean || isLeanSlashCommand(command, listedLeanNames)) &&
+      (!workspace || resolveSlashUiAction(command.name, workspace, 'draft')?.type !== 'unavailable'),
+    )
+  }, [agentSlashCommands, slashCommands, slashCommandsCwd, workDir, composerReferences, listedLeanNames, isLean, workspace, t])
 
   const handleWorkDirChange = (newWorkDir: string) => {
     applyWorkDir(newWorkDir)
@@ -539,6 +559,9 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   }, [allSlashCommands, slashFilter])
   const filteredCommands = filteredCommandGroups.ordered
   const isSlashMenuVisible = slashMenuOpen && filteredCommands.length > 0
+  const pendingSlashUiAction = input.trim().startsWith('/')
+    ? resolveSlashUiAction(input.trim().slice(1), workspace, 'draft')
+    : null
 
   const exactSlashCommand = useMemo(() => {
     const normalized = slashFilter.trim().toLowerCase()
@@ -578,11 +601,15 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     const ownsDraft = () => mounted.current && useUIStore.getState().newSessionDraft?.revision === submittedDraft?.revision
 
     try {
+      if (!chooseRuntime && needsModelChoice) {
+        modelSelectorRef.current?.open()
+        return null
+      }
       // A model picked in this draft runs on its own provider, whatever the
       // global default is, so that provider's credentials are the ones to check.
-      // Without a pick the server keeps judging the global default.
-      const authStatus = chooseRuntime ? null : explicitDraftSelection
-        ? await providersApi.authStatus(explicitDraftSelection.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID)
+      const authSelection = explicitDraftSelection ?? (workspace ? requestedSelection : undefined)
+      const authStatus = chooseRuntime ? null : authSelection
+        ? await providersApi.authStatus(authSelection.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID)
         : await providersApi.authStatus()
       if (authStatus && !authStatus.hasAuth) {
         const providerName = resolveProviderName(
@@ -591,11 +618,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           t,
         )
         const modelName = explicitDraftSelection?.modelId ?? currentModel?.name ?? currentModel?.id
+        const message = modelName
+          ? t('empty.noCredentials', { model: modelName, provider: providerName })
+          : t('empty.noCredentialsProvider', { provider: providerName })
         addToast({
           type: 'warning',
-          message: modelName
-            ? t('empty.noCredentials', { model: modelName, provider: providerName })
-            : t('empty.noCredentialsProvider', { provider: providerName }),
+          message: projectRoot ? t('settings.providers.apiKeyEmpty.description') : message,
         })
         useUIStore.getState().setPendingSettingsTab('providers')
         useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
@@ -678,8 +706,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         })
       }
       const ownedDraft = ownsDraft()
-      if (ownedDraft && !useUIStore.getState().draftWorkspaceRequest) {
-        useUIStore.setState({ newSessionDraft: null })
+      if (ownedDraft) {
+        if (draftRevision !== undefined) workspace?.saveNewDraft()
+        if (!useUIStore.getState().draftWorkspaceRequest) {
+          useUIStore.setState({ newSessionDraft: null })
+        }
       }
       return { sessionId, ownedDraft }
     } catch (error) {
@@ -699,13 +730,18 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     currentModel?.id,
     currentModel?.name,
     draftPermissionMode,
+    draftRevision,
     effortLevel,
     isLean,
+    needsModelChoice,
+    projectRoot,
     providers,
+    requestedSelection,
     selectedBranch,
     t,
     useWorktree,
     workDir,
+    workspace,
   ])
 
   const materializeDraftSession = useCallback((chooseRuntime = false) => {
@@ -731,6 +767,11 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
   const handleSubmit = async (chooseRuntime = false) => {
     const text = input.trim()
     if (!visible || isSubmitting || runSubmittingRef.current || !repositoryLaunchReady || (!chooseRuntime && !canSubmit)) return
+    const slashUiAction = chooseRuntime ? null : pendingSlashUiAction
+    if (slashUiAction?.type === 'unavailable') {
+      addToast({ type: 'info', message: t(slashUiAction.message) })
+      return
+    }
     draftActions.edited()
     if (isLean && isUnsupportedLeanSlashInput(text, [...allSlashCommands, ...slashCommands, ...getLocalizedFallbackCommands(t)], listedLeanNames)) {
       addToast({ type: 'info', message: t('agentProfile.draftCommandUnavailable') })
@@ -742,7 +783,6 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
       return
     }
 
-    const slashUiAction = !chooseRuntime && text.startsWith('/') ? resolveSlashUiAction(text.slice(1)) : null
     if (slashUiAction?.type === 'panel') {
       setLocalSlashPanel(slashUiAction.command as LocalSlashCommandName)
       setInput('')
@@ -1013,7 +1053,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         setSlashSelectedIndex((prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length)
         return true
       }
-      if (event.key === 'Enter' || event.key === 'Tab') {
+      if ((event.key === 'Enter' && pendingSlashUiAction?.type !== 'unavailable') || event.key === 'Tab') {
         const selected = filteredCommands[slashSelectedIndex]
         if (
           event.key === 'Enter' &&
@@ -1223,6 +1263,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
   const capabilityMenu = useCapabilityMenu({
     open: plusMenuOpen,
+    initialTeamArmed: restored?.team,
     cwd: workDir,
     references: composerReferences,
     lean: isLean,
@@ -1246,8 +1287,19 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     },
   })
 
-  const heroProject = workDir ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir)) : null
-  const showDraftAction = !!input.trim() && !isSubmitting
+  useEffect(() => {
+    if (!workspace || isSubmitting || draftRevision === undefined ||
+        useUIStore.getState().newSessionDraft?.revision !== draftRevision) return
+    const team = capabilityMenu.agentTeamArmed
+    workspace.saveNewDraft(input.trim() || attachments.length || team
+      ? { input, mentions, attachments, workDir, team }
+      : undefined)
+  }, [workspace, draftRevision, isSubmitting, input, mentions, attachments, workDir, capabilityMenu.agentTeamArmed])
+
+  const heroProject = workDir && workDir !== projectRoot
+    ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir))
+    : null
+  const showDraftAction = !!input.trim() && !isSubmitting && !needsModelChoice
   // A draft already typed is kept: the suggestion goes on a new line.
   const insertSuggestion = (text: string) => {
     const next = input.trim() ? `${input}\n${text}` : text
@@ -1258,6 +1310,14 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     })
   }
 
+  const starter = (
+    <NewSessionStarter
+      projectPath={workDir || null}
+      projectLabel={heroProject}
+      onSuggestion={insertSuggestion}
+    />
+  )
+
   return (
     // The new-session page (「素」, su-12). On desktop the composer sits in the
     // flow between the hero (bottom-aligned) and the starter row (top-aligned),
@@ -1267,6 +1327,16 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
     <div className="relative flex flex-1 flex-col overflow-hidden bg-[var(--color-surface)]">
       {isMobileComposer && (
         <div data-testid="empty-session-mobile-launch" className="flex shrink-0 justify-center px-4 pt-1">
+          {projectRoot ? (
+            visible && (
+              <PhoneProjectPicker
+                root={projectRoot}
+                workDir={workDir}
+                disabled={isSubmitting}
+                onSelect={handleWorkDirChange}
+              />
+            )
+          ) : (
             <RepositoryLaunchControls
               ref={repositoryLaunchRef}
               workDir={workDir}
@@ -1279,20 +1349,26 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
               disabled={isSubmitting}
               visible={visible}
             />
+          )}
         </div>
       )}
       <div className={`session-intro flex flex-col items-center ${
-        isMobileComposer
+        workspace
+          ? 'min-h-0 flex-1 gap-6 overflow-y-auto px-4 py-5 [&>*]:shrink-0 [&>:first-child]:mt-auto [&>:last-child]:mb-auto'
+          : isMobileComposer
           ? 'min-h-0 flex-1 justify-center overflow-hidden px-6 pb-[230px] pt-6'
           : 'min-h-0 flex-1 justify-end overflow-hidden px-8 pb-7 pt-8'
       }`}>
         <NewSessionHeading project={heroProject} compact={isMobileComposer} />
+        {workspace && starter}
       </div>
 
       <div
         data-testid="empty-session-composer-shell"
         className={`session-entry flex justify-center ${
-        isMobileComposer
+        workspace
+          ? 'relative z-[var(--z-raised)] shrink-0 px-3 pb-2'
+          : isMobileComposer
           ? 'absolute bottom-0 left-0 right-0 z-[var(--z-nav)] px-3 pb-[calc(env(safe-area-inset-bottom)+10px)]'
           : 'relative z-[var(--z-raised)] shrink-0 px-8'
       }`}
@@ -1541,11 +1617,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
 
       {!isMobileComposer && (
         <div className="flex min-h-0 flex-[1.3] flex-col items-center overflow-y-auto px-8 pb-8 pt-4">
-          <NewSessionStarter
-            projectPath={workDir || null}
-            projectLabel={heroProject}
-            onSuggestion={insertSuggestion}
-          />
+          {starter}
         </div>
       )}
 

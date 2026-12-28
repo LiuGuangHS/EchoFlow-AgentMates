@@ -14,6 +14,7 @@ import { useSkillStore } from '@/stores/skillStore'
 import { MARKET_TAB_ID, SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import type { ConnectorDto } from '@/types/connector'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import type { NormalizedSkill } from '@/types/market'
@@ -139,6 +140,7 @@ export function useCapabilityMenu(options: {
   open: boolean
   lean?: boolean
   agentTeamDisabledReason?: string
+  initialTeamArmed?: boolean
   /**
    * Shows the Agent mode row. Without `onChange` the row is the read-only
    * record of a session's fixed mode.
@@ -157,11 +159,13 @@ export function useCapabilityMenu(options: {
   computerUseConsent: ComputerUseConsent
 } {
   const { open, cwd, references, handlers, lean = false, agentProfile } = options
+  const workspace = getPhoneWorkspace()
+  const available = lean ? isLeanAction : workspace ? isPhoneAction : null
   const t = useTranslation()
   const [data, setData] = useState<CapabilityMenuData>(EMPTY_DATA)
   const [popularSkills, setPopularSkills] = useState<NormalizedSkill[]>([])
   const [recentSkillIds, setRecentSkillIds] = useState<string[]>([])
-  const [armed, setArmed] = useState(false)
+  const [armed, setArmed] = useState(options.initialTeamArmed ?? false)
   const [consent, setConsent] = useState<{ open: boolean, loading: boolean }>({ open: false, loading: false })
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
   const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
@@ -192,9 +196,10 @@ export function useCapabilityMenu(options: {
     }
 
     load(agentsApi.list(cwdArg), value => ({ agents: value.activeAgents }))
-    load(connectorsApi.list(), value => ({ connectors: value.items }))
     load(workflowsApi.list(cwdArg), value => ({ workflows: value.workflows }))
-    void loadPopularSkills().then(items => {
+    if (workspace?.projectRoot) return () => { active = false }
+    load(connectorsApi.list(), value => ({ connectors: value.items }))
+    if (!workspace) void loadPopularSkills().then(items => {
       if (active) setPopularSkills(items)
     }).catch(() => {})
     void (async () => {
@@ -215,7 +220,7 @@ export function useCapabilityMenu(options: {
     })()
 
     return () => { active = false }
-  }, [open, cwd, lean])
+  }, [open, cwd, lean, workspace])
 
   const sections = useMemo(() => buildCapabilitySections({
     skills: references.filter(reference => reference.kind === 'skill'),
@@ -261,7 +266,7 @@ export function useCapabilityMenu(options: {
   }
 
   const onAction = (action: CapabilityAction) => {
-    if (lean && !isLeanAction(action)) return
+    if (available && !available(action)) return
     switch (action.type) {
       case 'attachment':
         handlers.onAttachment()
@@ -379,10 +384,10 @@ export function useCapabilityMenu(options: {
   }
 
   return {
-    sections: lean ? sections.map(section => ({
+    sections: available ? sections.map(section => ({
       ...section,
-      searchOnly: [],
-      items: filterLeanItems(section.items),
+      searchOnly: lean ? [] : section.searchOnly,
+      items: filterAvailableItems(section.items, available),
     })).filter(section => section.items.length > 0) : sections,
     onAction,
     agentTeamArmed,
@@ -397,12 +402,19 @@ function isLeanAction(action: CapabilityAction): boolean {
     (action.type === 'insertMention' && action.reference.kind === 'skill')
 }
 
-function filterLeanItems(items: CapabilityMenuItem[]): CapabilityMenuItem[] {
+// The phone can invoke installed tools. Management requires the desktop APIs.
+function isPhoneAction(action: CapabilityAction): boolean {
+  return action.type !== 'market' && action.type !== 'installSkill' &&
+    action.type !== 'saveWorkflowPanel' && action.type !== 'settings'
+}
+
+function filterAvailableItems(items: CapabilityMenuItem[], available: (action: CapabilityAction) => boolean): CapabilityMenuItem[] {
   return items.flatMap(item => {
     if (item.children) {
-      const children = filterLeanItems(item.children)
-      return children.length ? [{ ...item, children, count: children.length }] : []
+      const children = filterAvailableItems(item.children, available)
+      const count = item.key === 'skills' ? item.count : children.length
+      return children.length ? [{ ...item, children, count }] : []
     }
-    return item.choice || (item.action && isLeanAction(item.action)) ? [item] : []
+    return item.choice || (item.action && available(item.action)) ? [item] : []
   })
 }

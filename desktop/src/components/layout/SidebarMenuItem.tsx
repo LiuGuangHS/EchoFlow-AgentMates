@@ -1,4 +1,44 @@
 import { Check, ChevronRight } from 'lucide-react'
+import { forwardRef } from 'react'
+import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
+import { useTranslation } from '@/i18n'
+
+/** Keep the same actions in the drawer. The shared sheet handles focus, scrolling
+ * and the workspace's existing Android back gesture, including for submenus. */
+export const SidebarMenu = forwardRef<HTMLDivElement, {
+  touch: boolean
+  title: string
+  onClose: () => void
+  style: React.CSSProperties
+  className?: string
+  children: React.ReactNode
+}>(function SidebarMenu({ touch, title, onClose, style, className = '', children }, ref) {
+  const t = useTranslation()
+  if (touch) {
+    return (
+      <MobileBottomSheet
+        open
+        title={<div className="max-h-[20dvh] overflow-y-auto [overflow-wrap:anywhere]">{title}</div>}
+        ariaLabel={title}
+        closeLabel={t('common.close')}
+        onClose={onClose}
+      >
+        <div ref={ref} role="menu" className="p-2 [&>button]:min-h-11">{children}</div>
+      </MobileBottomSheet>
+    )
+  }
+  return (
+    <div
+      ref={ref}
+      role="menu"
+      className={`fixed z-[var(--z-dropdown)] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)] ${className}`}
+      style={style}
+      onClick={(event) => event.stopPropagation()}
+    >
+      {children}
+    </div>
+  )
+})
 
 /** One row of a sidebar menu: a tertiary glyph and a label, or both in error ink. */
 export function SidebarMenuItem({

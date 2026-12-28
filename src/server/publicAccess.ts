@@ -14,6 +14,7 @@ import type { WebSocketData } from './ws/handler.js'
 import { parseResumeRequest } from './ws/resumableStreams.js'
 import type { TunnelGateway } from './p2p/mux.js'
 import { LEGACY_PROVIDER_SOURCE_TAGS } from '../shared/brandCompatibility.js'
+import { remoteComputerUseConsentPatch } from '../shared/computerUse.js'
 
 const PREFIX = '/api/public-access'
 const COOKIE = '__Host-haha-remote'
@@ -123,18 +124,6 @@ function secure(response: Response): Response {
   })
 }
 
-function remoteComputerUseConsentPatch(value: unknown): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const patch = value as Record<string, unknown>
-  if (Object.keys(patch).some(key => key !== 'enabled' && key !== 'grantFlags')) return false
-  if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') return false
-  if (patch.grantFlags !== undefined) {
-    if (!patch.grantFlags || typeof patch.grantFlags !== 'object' || Array.isArray(patch.grantFlags)) return false
-    return Object.entries(patch.grantFlags).every(([key, flag]) =>
-      ['clipboardRead', 'clipboardWrite', 'systemKeyCombos'].includes(key) && typeof flag === 'boolean')
-  }
-  return true
-}
 const json = (value: unknown, status = 200) => secure(Response.json(value, { status }))
 
 /** The P2P broker as the gateway sees it (see p2p/broker.ts). */

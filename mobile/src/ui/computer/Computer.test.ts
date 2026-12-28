@@ -62,6 +62,20 @@ const setup = `
   const row = title => find(page.render(), 'SettingRow', title)?.props
 `
 
+test('模型和思考强度在当前工作区打开桌面对应的设置分组', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    const tabs = []
+    require('expo-router').router.dismissTo = target => navigation.push(target)
+    const release = require('./src/ui/navigation').bindWorkspaceSettings(host.id, tab => tabs.push(tab))
+    row('模型').onPress()
+    row('思考强度').onPress()
+    assert.deepEqual(tabs, ['providers', 'general'])
+    assert.deepEqual(navigation, ['/', '/'])
+    release()
+    page.dispose()
+  `)
+})
+
 test('此手机复用设备设置，定时任务摘要、跳转和写入都指向本机，跳过电脑连通检查', () => {
   phoneScreen("route.host = '@phone'\n" + setup + `
     responses['/api/scheduled-tasks'].tasks = [{ enabled: false }]

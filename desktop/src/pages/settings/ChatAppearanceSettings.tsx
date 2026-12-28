@@ -10,6 +10,7 @@ import {
 } from '@/components/settings/SettingsSection'
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import { useTranslation } from '@/i18n'
+import { isLocalStoragePersistent } from '@/lib/browserStorage'
 import { getChatAppearanceStyle, type ChatAppearance } from '@/lib/chatAppearance'
 import { useChatAppearanceStore } from '@/stores/chatAppearanceStore'
 import {
@@ -26,7 +27,7 @@ export function ChatAppearanceSettings() {
   return (
     <SettingsSection
       title={t('settings.chatAppearance.title')}
-      description={t('settings.chatAppearance.description')}
+      description={isLocalStoragePersistent() ? t('settings.chatAppearance.description') : undefined}
       action={(
         <Button size="sm" variant="ghost" onClick={resetAppearance}>
           {t('settings.chatAppearance.reset')}

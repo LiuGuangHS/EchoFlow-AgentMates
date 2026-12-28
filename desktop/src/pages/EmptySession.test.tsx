@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { rawRecordDiagnosticEvent } from '../api/client'
+import { PhoneWorkspace } from '../lib/phoneWorkspace'
 
 const originalRangeGetClientRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
 const originalRangeGetBoundingClientRect = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect')
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   getMessages: vi.fn(),
   getSlashCommands: vi.fn(),
   listSkills: vi.fn(),
+  draftCommands: vi.fn(),
   listAgents: vi.fn(),
   listReferences: vi.fn(),
   search: vi.fn(),
@@ -31,6 +33,7 @@ const mocks = vi.hoisted(() => ({
   webviewDragHandlers: [] as Array<(event: { payload: unknown }) => void>,
   webviewUnlisten: vi.fn(),
   isMobile: false,
+  workspace: null as { projectRoot?: string } | null,
   isTauriRuntime: false,
   voiceSupported: vi.fn(() => false),
   voiceStartRecording: vi.fn(),
@@ -42,6 +45,11 @@ const mocks = vi.hoisted(() => ({
     limits: { maxAudioSeconds: 60, maxAudioBytes: 1_000_000 },
     correction: { defaultTarget: null, target: null },
   })),
+}))
+
+vi.mock('../lib/phoneWorkspace', async importOriginal => ({
+  ...await importOriginal<typeof import('../lib/phoneWorkspace')>(),
+  getPhoneWorkspace: () => mocks.workspace,
 }))
 
 vi.mock('../api/client', async (importOriginal) => ({
@@ -82,6 +90,7 @@ vi.mock('@/features/voiceInput/recorder', async (importOriginal) => ({
 vi.mock('../api/skills', () => ({
   skillsApi: {
     list: mocks.listSkills,
+    commands: mocks.draftCommands,
   },
 }))
 
@@ -310,6 +319,7 @@ describe('EmptySession', () => {
     })
     mocks.webviewDragHandlers.length = 0
     mocks.isMobile = false
+    mocks.workspace = null
     mocks.isTauriRuntime = false
     mocks.voiceSupported.mockReturnValue(false)
     useVoiceInputStore.setState({ catalog: null, loading: false, error: null })
@@ -342,6 +352,7 @@ describe('EmptySession', () => {
     mocks.getMessages.mockResolvedValue({ messages: [] })
     mocks.getSlashCommands.mockResolvedValue({ commands: [] })
     mocks.listSkills.mockResolvedValue({ skills: [] })
+    mocks.draftCommands.mockResolvedValue({ commands: [] })
     mocks.listAgents.mockResolvedValue({ activeAgents: [], allAgents: [] })
     mocks.listReferences.mockResolvedValue({ plugins: [], skills: [] })
     mocks.search.mockResolvedValue({
@@ -390,6 +401,178 @@ describe('EmptySession', () => {
     // A second pick appends on a new line rather than replacing the draft.
     fireEvent.click(within(starters).getByRole('button', { name: 'Build a new feature' }))
     await waitFor(() => expect(getComposerText()).toBe('Fix the failing tests\nBuild a new feature'))
+  })
+
+  const phoneProvider = {
+    id: 'ready', name: 'Ready', presetId: 'custom', baseUrl: 'https://fixture.invalid', apiKey: '',
+    apiFormat: 'anthropic' as const, hasApiKey: true, models: { main: 'ready-model', haiku: '', sonnet: '', opus: '' },
+  }
+
+  it.each([
+    { local: true, input: '/doctor', message: 'This CLI or platform does not support this action.' },
+    { local: false, input: '/plugins', message: 'Change on the computer' },
+    { local: true, input: '/context', message: 'No active session selected.' },
+    { local: false, input: '/status', message: 'No active session selected.' },
+    { local: false, input: '/cost', message: 'No active session selected.' },
+  ])('keeps a blocked phone command and attachments in the retained draft ($input)', async ({ local, input, message }) => {
+    const workspace = new PhoneWorkspace({ postMessage: vi.fn() })
+    if (local) workspace.projectRoot = '/app/project'
+    workspace.newDraft = {
+      input, workDir: workspace.projectRoot ?? '', mentions: [], team: false,
+      attachments: [{ id: 'note', type: 'file', name: 'note.md', data: 'data:text/plain;base64,YQ==' }],
+    }
+    mocks.workspace = workspace
+    useUIStore.getState().startNewSessionDraft()
+    await act(async () => {
+      render(<EmptySession draftRevision={useUIStore.getState().newSessionDraft!.revision} />)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    expect(getComposerText()).toBe(input)
+    expect(workspace.newDraft).toMatchObject({ input, attachments: [{ name: 'note.md' }] })
+    expect(useUIStore.getState().toasts.at(-1)?.message).toBe(message)
+    expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+    expect(useTabStore.getState().activeTabId).not.toBe('__settings__')
+    expect(mocks.getProviderAuthStatus).not.toHaveBeenCalled()
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it('filters phone command results without replacing a blocked command with a similar project command on Enter', async () => {
+    mocks.workspace = { projectRoot: '/app/project' }
+    mocks.draftCommands.mockResolvedValue({ commands: [
+      { name: 'doctor', description: 'Desktop diagnostics', kind: 'command' },
+      { name: 'doctor-notes', description: 'Check notes', kind: 'command', source: 'project' },
+    ] })
+    useSettingsStore.setState({ chatSendBehavior: 'enter' })
+    render(<EmptySession />)
+    setComposerText('/doctor')
+    expect(await screen.findByRole('option', { name: '/doctor-notes' })).toBeVisible()
+    expect(screen.queryByRole('option', { name: '/doctor' })).toBeNull()
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(getComposerText()).toBe('/doctor')
+    expect(useUIStore.getState().toasts.at(-1)?.type).toBe('info')
+    expect(mocks.createSession).not.toHaveBeenCalled()
+
+    setComposerText('/config')
+    fireEvent.click(screen.getByRole('option', { name: '/config' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+    expect(useUIStore.getState().pendingSettingsTab).toBe('general')
+    expect(useTabStore.getState().activeTabId).toBe('__settings__')
+    expect(getComposerText()).toBe('')
+  })
+
+  it('lists only reachable phone commands in draft help and keeps the model picker usable', async () => {
+    mocks.workspace = {}
+    render(<EmptySession />)
+    const run = screen.getByRole('button', { name: 'Run' })
+    setComposerText('/help')
+    fireEvent.click(run)
+    expect(await screen.findByText('/config')).toBeVisible()
+    for (const command of ['/doctor', '/memory', '/plugin', '/skills', '/mcp', '/save-workflow', '/btw', '/status', '/cost', '/context']) {
+      expect(screen.queryByText(command)).toBeNull()
+    }
+    setComposerText('/model')
+    fireEvent.click(run)
+    expect(await screen.findByTestId('model-selector-dropdown')).toBeVisible()
+    expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { local: true, deleted: false, explicit: true },
+    { local: true, deleted: false, explicit: false },
+    { local: true, deleted: true, explicit: true },
+    { local: false, deleted: true, explicit: true },
+  ])('keeps a stale Android draft until the user chooses its provider again (%j)', async ({ local, deleted, explicit }) => {
+    mocks.isMobile = true
+    mocks.workspace = local ? { projectRoot: '/app/project' } : {}
+    const sessionId = `reselected-${local}-${deleted}-${explicit}`
+    mocks.createSession.mockResolvedValue({ sessionId })
+    const old = { ...phoneProvider, id: 'old', name: 'Old', hasApiKey: false, apiFormat: 'openai_chat' as const }
+    useProviderStore.setState({
+      hasLoadedProviders: true,
+      providers: deleted ? [phoneProvider] : [old, phoneProvider],
+      activeId: explicit ? phoneProvider.id : old.id,
+    })
+    const runtime = useSessionRuntimeStore.getState()
+    if (explicit) runtime.setSelection('__draft__', { providerId: old.id, modelId: 'old-model' })
+    render(<EmptySession />)
+    setComposerText('keep my draft', 13)
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    expect(await screen.findByTestId('model-selector-dropdown')).toBeInTheDocument()
+    expect(getComposerText()).toBe('keep my draft')
+    expect(mocks.getProviderAuthStatus).not.toHaveBeenCalled()
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+
+    act(() => runtime.setSelection('__draft__', { providerId: phoneProvider.id, modelId: phoneProvider.models.main }))
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    await waitFor(() => expect(mocks.wsSend).toHaveBeenCalledWith(sessionId,
+      expect.objectContaining({ type: 'user_message', content: 'keep my draft' })))
+    expect(mocks.getProviderAuthStatus).toHaveBeenCalledExactlyOnceWith(phoneProvider.id)
+    expect(mocks.createSession).toHaveBeenCalledTimes(1)
+    expect(mocks.wsSend.mock.calls[0]?.[1]).toMatchObject({
+      type: 'set_runtime_config', providerId: phoneProvider.id, modelId: phoneProvider.models.main,
+    })
+    expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
+  })
+
+  it('restores the retained Android draft in its project and clears it only after successful creation', async () => {
+    const post = vi.fn()
+    const workspace = new PhoneWorkspace({ postMessage: data => post(JSON.parse(data)) })
+    workspace.projectRoot = '/app/project'
+    workspace.newDraft = {
+      input: 'inspect @notes.md', workDir: '/app/project/Notes', team: true,
+      attachments: [{ id: 'file1', type: 'file', name: 'guide.md', data: 'data:text/plain;base64,YQ==' }],
+      mentions: [{ label: 'notes.md', path: '/app/project/Notes/notes.md', tokenOrdinal: 0, isDirectory: false }],
+    }
+    mocks.workspace = workspace
+    mocks.isMobile = true
+    useSettingsStore.setState({ agentTeamsEnabled: true })
+    useProviderStore.setState({ providers: [phoneProvider], activeId: phoneProvider.id, hasLoadedProviders: true })
+    useUIStore.getState().startNewSessionDraft()
+    const draft = useUIStore.getState().newSessionDraft!
+    render(<EmptySession draftRevision={draft.revision} />)
+    expect(getComposerText()).toBe('inspect @notes.md')
+    expect(document.querySelector('.composer-mention')).toHaveAttribute('data-mention-path', '/app/project/Notes/notes.md')
+    expect(screen.getByRole('button', { name: 'Notes' })).toBeVisible()
+    expect(screen.getByText('guide.md')).toBeVisible()
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    mocks.createSession.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ sessionId: 'restored-draft' })
+    const run = screen.getByRole('button', { name: 'Run' })
+    await act(async () => { fireEvent.click(run) })
+    expect(workspace.newDraft?.input).toBe('inspect @notes.md')
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.click(run) })
+    const sent = mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+    expect(sent).toHaveLength(1)
+    expect(sent[0]![1].content).toContain('@"/app/project/Notes/notes.md"')
+    expect(sent[0]![1].content).toContain('Agent Team')
+    expect(sent[0]![1].attachments[0].name).toBe('guide.md')
+    expect(workspace.newDraft).toBeUndefined()
+    expect(post).toHaveBeenLastCalledWith({ type: 'draft', composer: null })
+  })
+
+  it.each([true, false])('keeps desktop starters and the actual composer in the Android workspace (local=%s)', async local => {
+    mocks.isMobile = true
+    mocks.workspace = local ? { projectRoot: '/app/project' } : {}
+    mocks.createSession.mockResolvedValue({ sessionId: 'android-' + local })
+    useProviderStore.setState({ providers: [phoneProvider], activeId: phoneProvider.id, hasLoadedProviders: true })
+    render(<EmptySession initialWorkDir={local ? '/app/project/Notes' : ''} />)
+    expect(mocks.draftCommands).toHaveBeenCalledWith(local ? '/app/project/Notes' : undefined, false)
+    expect(mocks.listSkills).not.toHaveBeenCalled()
+    const starters = screen.getByRole('group', { name: 'Suggestions' })
+    fireEvent.click(within(starters).getByRole('button', { name: 'Fix the failing tests' }))
+    await waitFor(() => expect(getComposerText()).toBe('Fix the failing tests'))
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    if (local) {
+      expect(screen.getByRole('button', { name: 'Notes' })).toBeInTheDocument()
+      expect(mocks.getRepositoryContext).not.toHaveBeenCalled()
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledTimes(1))
+    expect(mocks.createSession.mock.calls[0]![0].workDir).toBe(local ? '/app/project/Notes' : undefined)
+    await waitFor(() => expect(mocks.wsSend).toHaveBeenCalledWith('android-' + local,
+      expect.objectContaining({ content: 'Fix the failing tests' })))
   })
 
   it('keeps the starter row off the phone layout, where the composer docks to the bottom', () => {

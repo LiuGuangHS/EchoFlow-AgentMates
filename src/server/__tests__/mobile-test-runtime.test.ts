@@ -204,13 +204,15 @@ test('the phone API limits authenticated requests to supported methods and resou
     return access.reject(new Request(url, { method, headers }), url, '127.0.0.1', server.port)
   }
   for (const [method, paths] of Object.entries({
-    GET: ['/api/settings/user', '/api/models', '/api/providers/auth-status', '/api/sessions/live-status',
+    GET: ['/api/status', '/ws/' + id, '/sdk/' + id + '?token=fixture',
+      '/api/settings/user', '/api/models', '/api/providers/auth-status', '/api/sessions/live-status',
       '/api/sessions/project-history', '/api/sessions/prompt-history', session, session + '/chat/status',
       '/api/tasks/lists/' + id, '/api/workflows/session-runs/' + id, session + '/trajectory',
       session + '/background-tasks', session + '/background-tasks/shell-1/output',
       session + '/subagents/by-tool/call_1?taskId=agent-1', session + '/subagents/by-agent/agent-1',
       session + '/workspace/stat', session + '/workspace/search', session + '/tool-images/call-1/0'],
-    POST: ['/api/providers', '/api/providers/' + id + '/activate', '/api/sessions', '/api/sessions/prompt-history', '/api/themes/apply'],
+    POST: ['/proxy/v1/messages', '/proxy/providers/fixture/v1/messages',
+      '/api/providers', '/api/providers/' + id + '/activate', '/api/sessions', '/api/sessions/prompt-history', '/api/themes/apply'],
     PUT: ['/api/settings/user', '/api/models/current', '/api/providers/reorder', '/api/providers/' + id],
     PATCH: [session, session + '/archive'],
     DELETE: [session, '/api/providers/' + id],
@@ -218,6 +220,8 @@ test('the phone API limits authenticated requests to supported methods and resou
     for (const path of paths) expect(rejection(method, path), path).toBeNull()
   }
   for (const path of [
+    '/api/models/catalog', session + '/discard-placeholder', '/api/teams/a%2Fb/plan',
+    '/api/scheduled-tasks/invalid/run', '/proxy/providers/x/v1/messages/extra',
     '/api/providers/settings', '/api/providers/official', '/api/settings/project', '/api/remote-host',
     '/api/search', '/api/search/sessions/extra',
     '/api/filesystem/browse', '/api/sessions/other/messages', '/api/sessions/live-status/messages',

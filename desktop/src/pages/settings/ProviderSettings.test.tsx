@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { providersApi } from '../../api/providers'
 import { ApiError } from '../../api/client'
 import { getDesktopHost } from '../../lib/desktopHost'
+import * as phone from '../../lib/phoneWorkspace'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { MAGPIE_BANNER_DISMISSED_KEY, useMagpieStore } from '../../stores/magpieStore'
@@ -945,6 +946,129 @@ describe('provider list tabs and search', () => {
     await waitFor(() => expect(activate).toHaveBeenCalled())
     await waitFor(() => expect(within(screen.getByTestId('claude-official-provider')).getByText('Default')).toBeInTheDocument())
     expect(screen.getByRole('tab', { name: /Official sign-in/ })).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('checks a paired official source before switching and accepts only one click while pending', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    let activeId = 'openai-official'
+    vi.mocked(providersApi.list).mockImplementation(async () => ({ providers: [], activeId }))
+    const activate = vi.spyOn(providersApi, 'activate').mockImplementation(async id => {
+      activeId = id
+      return { ok: true }
+    })
+    let allow!: (value: Awaited<ReturnType<typeof providersApi.authStatus>>) => void
+    const check = vi.spyOn(providersApi, 'authStatus')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ hasAuth: false, source: 'none' })
+      .mockReturnValueOnce(new Promise(resolve => { allow = resolve }))
+    render(<ProviderSettings />)
+    const card = within(await screen.findByTestId('deepseek-account-provider'))
+    expect(screen.queryByTestId('echoflow-api-official-provider')).not.toBeInTheDocument()
+    const button = card.getByRole('button', { name: /DeepSeek Account/ })
+    fireEvent.click(button)
+    expect(await screen.findByRole('alert')).toHaveTextContent('The action failed')
+    fireEvent.click(button)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Credentials missing')
+    expect(activate).not.toHaveBeenCalled()
+    expect(activeId).toBe('openai-official')
+
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(check).toHaveBeenCalledTimes(3)
+    expect(check).toHaveBeenLastCalledWith('deepseek-account')
+    await act(async () => allow({ hasAuth: true, source: 'deepseek-oauth' }))
+    expect(activate).toHaveBeenCalledExactlyOnceWith('deepseek-account')
+    expect(card.getByText('Default')).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(providersApi.getOfficialModels).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState().fetchAll).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a paired official source selected when the list refresh fails after activation', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    vi.mocked(providersApi.list).mockResolvedValueOnce({ providers: savedProviders, activeId: 'openai-official' })
+      .mockRejectedValueOnce(new Error('offline'))
+    const check = vi.spyOn(providersApi, 'authStatus').mockResolvedValue({ hasAuth: true, source: 'claude-oauth' })
+    const activate = vi.spyOn(providersApi, 'activateOfficial').mockResolvedValue({ ok: true })
+    render(<ProviderSettings />)
+    const card = within(await screen.findByTestId('claude-official-provider'))
+    const button = card.getByRole('button', { name: /Claude Official/ })
+    fireEvent.click(button)
+    expect(await screen.findByRole('alert')).toHaveTextContent('The action failed')
+    expect(card.getByText('Default')).toBeVisible()
+    fireEvent.click(button)
+    expect(check).toHaveBeenCalledExactlyOnceWith('claude-official')
+    expect(activate).toHaveBeenCalledOnce()
+    expect(useSettingsStore.getState().fetchAll).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a keyless local provider editable and enables both activation controls after a key is saved', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/phone/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    let provider = { ...savedProviders[0]!, presetId: 'custom', apiKey: '', hasApiKey: false }
+    vi.mocked(providersApi.list).mockImplementation(async () => ({ providers: [provider], activeId: null }))
+    const activate = vi.spyOn(providersApi, 'activate').mockResolvedValue({ ok: true })
+    const update = vi.spyOn(providersApi, 'update').mockImplementation(async (_id, input) => {
+      provider = { ...provider, hasApiKey: !!input.apiKey }
+      return { provider }
+    })
+    render(<ProviderSettings />)
+    const card = within(await screen.findByTestId('provider-' + provider.id))
+    expect(screen.queryByTestId('echoflow-api-official-provider')).not.toBeInTheDocument()
+    const title = card.getByRole('button', { name: /玄枢API/ })
+    const setDefault = card.getByRole('button', { name: 'Set default' })
+    expect(title).toHaveAttribute('aria-disabled', 'true')
+    expect(setDefault).toBeDisabled()
+    expect(card.getByText('Credentials missing')).toBeVisible()
+    fireEvent.click(title)
+    fireEvent.click(setDefault)
+    expect(activate).not.toHaveBeenCalled()
+
+    fireEvent.click(card.getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.queryByRole('textbox', { name: 'Settings JSON' })).toBeNull()
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fixture-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(update).toHaveBeenCalledWith(provider.id, expect.objectContaining({ apiKey: 'fixture-key' }))
+    expect(title).toHaveAttribute('aria-disabled', 'false')
+    expect(setDefault).toBeEnabled()
+    expect(activate).not.toHaveBeenCalled()
+  })
+
+  it('reveals a newly saved phone API provider from a filtered official tab only after successful creation', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    const providers = [...savedProviders]
+    vi.mocked(providersApi.list).mockImplementation(async () => ({ providers: [...providers], activeId: 'openai-official' }))
+    const activate = vi.spyOn(providersApi, 'activate').mockResolvedValue({ ok: true })
+    const create = vi.spyOn(providersApi, 'create').mockRejectedValueOnce(new Error('offline'))
+      .mockImplementation(async input => {
+        const provider = { ...input, id: 'new-phone', apiFormat: input.apiFormat ?? 'anthropic', apiKey: '', hasApiKey: true }
+        providers.push(provider)
+        return { provider }
+      })
+    render(<ProviderSettings />)
+    await screen.findByTestId('openai-official-provider')
+    const search = screen.getByRole('searchbox', { name: 'Search providers' })
+    fireEvent.change(search, { target: { value: 'ChatGPT' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add Model' }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: 'Custom API' }))
+    fireEvent.change(dialog.getByPlaceholderText('https://api.example.com/anthropic'), { target: { value: 'https://fixture.invalid' } })
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fixture-key' } })
+    fireEvent.change(dialog.getByLabelText(/Main Model/, { selector: 'input' }), { target: { value: 'new-model' } })
+    const add = dialog.getByRole('button', { name: 'Add' })
+    fireEvent.click(add)
+    expect(await dialog.findByRole('alert')).toBeVisible()
+    expect(search).toHaveValue('ChatGPT')
+    fireEvent.click(add)
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('tab', { name: /API Key/ })).toHaveAttribute('aria-selected', 'true')
+    expect(search).toHaveValue('')
+    expect(within(screen.getByTestId('provider-new-phone')).getByRole('button', { name: 'Set default' })).toBeEnabled()
+    expect(activate).not.toHaveBeenCalled()
   })
 
   it('filters the open tab by model ID, highlights it, and points at matches in the other tab', async () => {

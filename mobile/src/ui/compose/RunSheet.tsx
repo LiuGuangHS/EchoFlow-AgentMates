@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Pressable, View } from 'react-native'
-import { router } from 'expo-router'
+import { openDeviceSettings } from '../navigation'
 import { Text } from '../Text'
 import { type } from '../palette'
 import { DetentSheet } from '../DetentSheet'
@@ -328,7 +328,7 @@ export function RunSheet({
           onPress={() => {
             if (needsProvider) {
               onClose()
-              router.push({ pathname: '/models', params: { host: phoneId } })
+              openDeviceSettings(phoneId, 'providers')
             } else setModelOpen(true)
           }}
           style={({ pressed }) => ({

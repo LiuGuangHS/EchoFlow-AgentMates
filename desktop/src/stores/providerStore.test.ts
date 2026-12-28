@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as phone from '../lib/phoneWorkspace'
 import type { SavedProvider } from '../types/provider'
 
 const {
@@ -425,6 +426,111 @@ describe('providerStore runtime refresh', () => {
 
     expect(settingsSetModelMock).toHaveBeenCalledWith('model-flash')
     expect(settingsFetchAllMock).toHaveBeenCalled()
+  })
+})
+
+describe('phone provider activation', () => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  const saved = makeProvider({ apiKey: '', hasApiKey: true })
+
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    workspace.projectRoot = undefined
+    workspace.remote = false
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState({ providers: [saved], hasLoadedProviders: true, activeId: saved.id })
+    providersApiMock.authStatus.mockReset()
+    providersApiMock.getOfficialModels.mockResolvedValue({ models: saved.models })
+    providersApiMock.activate.mockResolvedValue({ ok: true })
+    providersApiMock.activateOfficial.mockResolvedValue({ ok: true })
+  })
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState(useProviderStore.getInitialState(), true)
+  })
+
+  it.each([
+    ['claude-official', false],
+    ['openai-official', true],
+    ['grok-official', false],
+    ['deepseek-account', true],
+  ] as const)('checks %s on the paired host before activating and reads back its defaults', async (id, remote) => {
+    workspace.remote = remote
+    const { useProviderStore } = await import('./providerStore')
+    const store = useProviderStore.getState()
+    let allow!: (status: { hasAuth: boolean }) => void
+    providersApiMock.authStatus.mockReturnValueOnce(new Promise(resolve => { allow = resolve }))
+    const claude = id === 'claude-official'
+    const activeId = claude ? null : id
+    providersApiMock.list.mockResolvedValue({ providers: [saved], activeId })
+
+    const pending = claude ? store.activateOfficial() : store.activateProvider(id)
+    expect(providersApiMock.authStatus).toHaveBeenCalledExactlyOnceWith(id)
+    expect(providersApiMock.activate).not.toHaveBeenCalled()
+    expect(providersApiMock.activateOfficial).not.toHaveBeenCalled()
+    allow({ hasAuth: true })
+    await pending
+
+    expect(providersApiMock.activate.mock.calls).toEqual(claude ? [] : [[id]])
+    expect(providersApiMock.activateOfficial).toHaveBeenCalledTimes(claude ? 1 : 0)
+    expect(useProviderStore.getState().activeId).toBe(activeId)
+    expect(providersApiMock.getOfficialModels).not.toHaveBeenCalled()
+    expect(settingsSetModelMock).not.toHaveBeenCalled()
+    expect(settingsFetchAllMock).toHaveBeenCalledOnce()
+  })
+
+  it.each([false, 'true', undefined])('leaves the current default intact when hasAuth is %j', async hasAuth => {
+    const { useProviderStore } = await import('./providerStore')
+    providersApiMock.authStatus.mockResolvedValueOnce({ hasAuth })
+    await expect(useProviderStore.getState().activateOfficial()).rejects.toThrow()
+    expect(useProviderStore.getState().activeId).toBe(saved.id)
+    expect(providersApiMock.activateOfficial).not.toHaveBeenCalled()
+    expect(providersApiMock.list).not.toHaveBeenCalled()
+    expect(settingsFetchAllMock).not.toHaveBeenCalled()
+  })
+
+  it('does not replay a paired activation when the settings refresh fails', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const id = 'openai-official'
+    providersApiMock.authStatus.mockResolvedValueOnce({ hasAuth: true })
+    providersApiMock.list.mockResolvedValue({ providers: [saved], activeId: id })
+    settingsFetchAllMock.mockRejectedValueOnce(new Error('offline'))
+    await expect(useProviderStore.getState().activateProvider(id)).rejects.toThrow('offline')
+    expect(useProviderStore.getState().activeId).toBe(id)
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(id)
+    expect(providersApiMock.getOfficialModels).not.toHaveBeenCalled()
+    expect(settingsSetModelMock).not.toHaveBeenCalled()
+  })
+
+  it('requires a saved key only for local activation and still sets the saved main model', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const legacy = makeProvider({ id: 'legacy', apiKey: '', hasApiKey: false })
+    workspace.projectRoot = '/phone/project'
+    useProviderStore.setState({ providers: [legacy, saved], activeId: null })
+    const store = useProviderStore.getState()
+    await expect(store.activateProvider(legacy.id)).rejects.toThrow()
+    await expect(store.activateOfficial()).rejects.toThrow()
+    expect(providersApiMock.activateOfficial).not.toHaveBeenCalled()
+    expect(providersApiMock.activate).not.toHaveBeenCalled()
+    providersApiMock.list.mockResolvedValue({ providers: [legacy, saved], activeId: saved.id })
+    await store.activateProvider(saved.id)
+    expect(providersApiMock.authStatus).not.toHaveBeenCalled()
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(saved.id)
+    expect(settingsSetModelMock).toHaveBeenCalledExactlyOnceWith(saved.models.main)
+    expect(settingsFetchAllMock).toHaveBeenCalledOnce()
+  })
+
+  it('keeps saved providers on a paired host independent of the local key requirement', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const provider = makeProvider({ id: 'paired', apiKey: '', hasApiKey: false })
+    providersApiMock.list.mockResolvedValue({ providers: [provider], activeId: provider.id })
+    await useProviderStore.getState().activateProvider(provider.id)
+    expect(providersApiMock.authStatus).not.toHaveBeenCalled()
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(provider.id)
+    expect(settingsSetModelMock).toHaveBeenCalledExactlyOnceWith(provider.models.main)
   })
 })
 

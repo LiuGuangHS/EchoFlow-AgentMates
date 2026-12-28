@@ -8,6 +8,7 @@ import type {
 import { ECHOFLOW_SIHUB_NAME } from '../../constants/brand'
 import { readBrowserLanguages } from '../../i18n/locale'
 import { buildTraceWindowUrl } from '../traceLaunch'
+import { getPhoneWorkspace } from '../phoneWorkspace'
 
 const browserCapabilities: DesktopHostCapabilities = {
   appMode: false,
@@ -165,6 +166,8 @@ export const browserHost: DesktopHost = {
   },
   shell: {
     async open(target) {
+      const workspace = getPhoneWorkspace()
+      if (workspace) return workspace.openExternal(target)
       if (typeof window !== 'undefined') {
         window.open(target, '_blank', 'noopener,noreferrer')
         return
@@ -336,8 +339,8 @@ export const browserHost: DesktopHost = {
     async onResized() {
       return noopUnlisten
     },
-    async onNativeMenuNavigate() {
-      return noopUnlisten
+    async onNativeMenuNavigate(handler) {
+      return getPhoneWorkspace()?.onNativeMenuNavigate(handler) ?? noopUnlisten
     },
   },
   terminal: {

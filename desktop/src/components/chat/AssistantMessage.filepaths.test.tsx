@@ -91,6 +91,8 @@ import { ToastContainer } from '@/components/layout/Toast'
 import { useUIStore } from '@/stores/uiStore'
 import { resetDiskListingCacheForTests } from '../../hooks/useDiskConfirmedTargets'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
+import * as phoneWorkspace from '../../lib/phoneWorkspace'
+import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
 
 afterEach(() => {
   cleanup()
@@ -117,6 +119,65 @@ function delayNextTargets() {
     await act(async () => { resolve(openTargets) })
   }
 }
+
+describe('packaged phone output files', () => {
+  const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+  const workDir = '/work/project'
+  const messages: unknown[] = []
+
+  afterEach(() => {
+    delete useWorkspaceContentStore.getState().statusBySession[sessionId]
+    messages.length = 0
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+  })
+
+  function renderOutput() {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const workspace = new phoneWorkspace.PhoneWorkspace({ postMessage: data => messages.push(JSON.parse(data)) })
+    workspace.connected = true
+    workspace.projectRoot = '/work'
+    vi.spyOn(phoneWorkspace, 'getPhoneWorkspace').mockReturnValue(workspace)
+    useWorkspaceContentStore.getState().statusBySession[sessionId] = {
+      state: 'not_git_repo', workDir, branch: null, repoName: null, isGitRepo: false, changedFiles: [],
+    }
+    render(<AssistantMessage sessionId={sessionId}
+      content={'[tasks.md](' + workDir + '/notes/tasks.md)'}
+      turnChangedFiles={[workDir + '/notes/tasks.md']} turnOutputEvidence={{ unlistedWrites: false }} />)
+  }
+
+  it('opens the output card, trailing action and prose link in the same session file reader', async () => {
+    renderOutput()
+    fireEvent.click(await screen.findByRole('button', { name: 'assistantOutputs.openAria' }))
+    fireEvent.click(screen.getByRole('button', { name: 'assistantOutputs.open' }))
+    fireEvent.click(screen.getByRole('link', { name: 'tasks.md' }))
+    expect(messages).toEqual(Array(3).fill({ type: 'file', sessionId, path: 'notes/tasks.md' }))
+    expect(openPreviewFn).not.toHaveBeenCalled()
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
+  it('offers native preview and both copy actions without desktop target discovery', async () => {
+    renderOutput()
+    const trigger = await screen.findByRole('button', { name: 'openWith.title' })
+    fireEvent.click(trigger)
+    const items = await screen.findAllByRole('menuitem')
+    expect(getTargetsForPath).not.toHaveBeenCalled()
+    expect(items.map(item => item.textContent)).toEqual([
+      'openWith.workspacePreview', 'openWith.copyPath', 'openWith.copyFileContent',
+    ])
+    fireEvent.click(items[0]!)
+    expect(messages).toEqual([{ type: 'file', sessionId, path: 'notes/tasks.md' }])
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.copyPath' }))
+    expect(copyTextToClipboard).toHaveBeenCalledWith(workDir + '/notes/tasks.md')
+    fireEvent.contextMenu(screen.getByRole('link', { name: 'tasks.md' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.copyFileContent' }))
+    expect(getWorkspaceFile).toHaveBeenCalledWith(sessionId, 'notes/tasks.md')
+    await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith('file body'))
+    expect(getTargetsForPath).not.toHaveBeenCalled()
+    expect(openTargetFn).not.toHaveBeenCalled()
+  })
+})
 
 describe('AssistantMessage file references', () => {
   it.each([

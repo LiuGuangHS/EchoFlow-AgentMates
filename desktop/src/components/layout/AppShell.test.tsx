@@ -11,6 +11,13 @@ import {
 } from '../../stores/projectDisplayNameStore'
 
 const mocks = vi.hoisted(() => ({
+  workspace: null as null | {
+    name: string
+    startup: ReturnType<typeof vi.fn>
+    navigate: ReturnType<typeof vi.fn>
+    setBackEnabled: ReturnType<typeof vi.fn>
+    onNativeMenuNavigate: ReturnType<typeof vi.fn>
+  },
   initializeDesktopServerUrl: vi.fn(),
   isTauriRuntime: false,
   layout: 'desktop' as 'desktop' | 'phone' | 'tablet',
@@ -28,6 +35,11 @@ const mocks = vi.hoisted(() => ({
     activeTabId: null as string | null,
     tabs: [] as Array<{ sessionId: string; title: string; type: string; status: string }>,
   },
+}))
+
+vi.mock('../../lib/phoneWorkspace', async importOriginal => ({
+  ...await importOriginal<typeof import('../../lib/phoneWorkspace')>(),
+  getPhoneWorkspace: () => mocks.workspace,
 }))
 
 vi.mock('../../api/desktopUiPreferences', () => ({
@@ -178,6 +190,7 @@ describe('AppShell boot flow', () => {
       hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
     })
     mocks.isTauriRuntime = false
+    mocks.workspace = null
     mocks.layout = 'desktop'
     mocks.mobileHandoff = 'unavailable'
     mocks.mobileHandoffReady = []
@@ -240,6 +253,59 @@ describe('AppShell boot flow', () => {
     expect(screen.getByText('tabs loaded')).toBeInTheDocument()
     expect(screen.getByText('content loaded')).toBeInTheDocument()
     expect(screen.getByText('updates loaded')).toBeInTheDocument()
+  })
+
+  it.each(['此手机', 'Studio'])('uses the desktop sidebar, tabs and draft router inside the Android workspace on %s', async name => {
+    mocks.layout = 'phone'
+    mocks.workspace = {
+      name, navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeMenuNavigate: vi.fn(() => vi.fn()),
+    }
+    mocks.tabState.tabs = [{ type: 'session', sessionId: 'one', title: 'First', status: 'idle' }]
+    render(<AppShell />)
+    expect(await screen.findByText('content loaded')).toBeVisible()
+    expect(screen.getByText('tabs loaded')).toBeVisible()
+    expect(screen.queryByTestId('mobile-shell-stub')).not.toBeInTheDocument()
+    expect(mocks.mobileHandoffEligible).not.toContain(true)
+    await waitFor(() => expect(mocks.workspace!.startup).toHaveBeenCalledWith('ready'))
+    expect(mocks.workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
+    expect(screen.getByText('sidebar loaded')).not.toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.expand' }))
+    expect(screen.getByText('sidebar loaded')).toBeVisible()
+    expect(screen.getByRole('main')).toHaveAttribute('inert')
+    expect(mocks.workspace.setBackEnabled).toHaveBeenLastCalledWith(true)
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.collapse' }))
+    expect(screen.getByRole('main')).not.toHaveAttribute('inert')
+    expect(mocks.workspace.setBackEnabled).toHaveBeenLastCalledWith(false)
+    await waitFor(() => expect(window.history.state).toEqual({}))
+    fireEvent.click(screen.getByText(name))
+    expect(mocks.workspace.navigate).toHaveBeenCalledWith('hosts')
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.settings' }))
+    expect(mocks.openTab).toHaveBeenCalledWith('__settings__', 'sidebar.settings', 'settings')
+  })
+
+  it('opens the original settings tab for native model and reasoning shortcuts', async () => {
+    mocks.layout = 'phone'
+    let navigate: ((target: string) => void) | undefined
+    const unlisten = vi.fn()
+    mocks.workspace = {
+      name: '此手机', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeMenuNavigate: vi.fn(handler => {
+        navigate = handler
+        return unlisten
+      }),
+    }
+    const { unmount } = render(<AppShell />)
+    await waitFor(() => expect(mocks.workspace!.startup).toHaveBeenCalledWith('ready'))
+    expect(navigate).toBeDefined()
+    for (const [target, tab] of [['providers', 'providers'], ['settings', 'general']] as const) {
+      act(() => navigate!(target))
+      expect(useUIStore.getState().pendingSettingsTab).toBe(tab)
+      expect(mocks.openTab).toHaveBeenLastCalledWith('__settings__', 'Settings', 'settings')
+    }
+    expect(mocks.workspace.navigate).not.toHaveBeenCalled()
+    unmount()
+    expect(unlisten).toHaveBeenCalledOnce()
   })
 
   it('keeps the last real session as Settings project context', async () => {

@@ -10,6 +10,7 @@ import { installHiddenSessionRelease } from './stores/hiddenSessionRelease'
 import { installSessionTabLimit } from './stores/sessionTabLimit'
 import { useMobileShellLayout } from './components/mobile/mobileShellLayout'
 import { isDesktopRuntime } from './lib/desktopRuntime'
+import { getPhoneWorkspace } from './lib/phoneWorkspace'
 import { usePowerSettingsStore } from './stores/powerSettingsStore'
 import { useIdlePowerStore } from './stores/idlePowerStore'
 import { IdlePowerStatus } from './components/power/IdlePowerStatus'
@@ -47,7 +48,8 @@ function ConnectedApp() {
       cleanup?.()
     }
   }, [])
-  const shellLayout = useMobileShellLayout(isDesktopRuntime())
+  const layout = useMobileShellLayout(isDesktopRuntime())
+  const shellLayout = getPhoneWorkspace() ? 'desktop' : layout
   useEffect(
     () => installHiddenSessionRelease(useChatStore, {
       scope: shellLayout === 'desktop' ? 'open-tabs' : 'active-tab',

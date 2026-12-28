@@ -1,3 +1,5 @@
+import { PHONE_VOICE_MAX_BYTES, type PhoneVoiceUpload } from '../../../src/shared/phoneWorkspace'
+import { getPhoneTransport } from '../lib/phoneWorkspace'
 import { ApiError, api, getApiUrl, getAuthToken } from './client'
 
 /**
@@ -202,6 +204,24 @@ export type VoiceCorrectionModelChoice = {
   modelId: string | null
 }
 
+function encodePhoneWav(wav: Blob, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason)
+    if (wav.type !== 'audio/wav' || !wav.size || wav.size > PHONE_VOICE_MAX_BYTES)
+      return reject(new ApiError(400, { error: 'voice/invalid-audio' }))
+    const reader = new FileReader()
+    const abort = () => reader.abort()
+    reader.onloadend = () => {
+      signal?.removeEventListener('abort', abort)
+      if (signal?.aborted) reject(signal.reason)
+      else if (typeof reader.result !== 'string') reject(reader.error)
+      else resolve(reader.result.slice(reader.result.indexOf(',') + 1))
+    }
+    reader.readAsDataURL(wav)
+    signal?.addEventListener('abort', abort, { once: true })
+  })
+}
+
 export const voiceApi = {
   catalog: () => api.get<VoiceCatalog>('/api/voice/catalog'),
 
@@ -227,6 +247,17 @@ export const voiceApi = {
     wav: Blob,
     options: { providerId: string; language: VoiceLanguage; signal?: AbortSignal },
   ): Promise<VoiceTranscript> {
+    const phone = getPhoneTransport()
+    if (phone) {
+      if (!phone.voice) throw new ApiError(403, { error: 'voice/not-ready' })
+      const body: PhoneVoiceUpload = {
+        providerId: options.providerId,
+        language: options.language,
+        wavBase64: await encodePhoneWav(wav, options.signal),
+      }
+      // Match the native transcription budget, including a cold recognizer start.
+      return api.post<VoiceTranscript>('/api/voice/transcribe', body, { signal: options.signal, timeout: 240_000 })
+    }
     const headers: Record<string, string> = { 'Content-Type': 'audio/wav' }
     const token = getAuthToken()
     if (token) headers.Authorization = `Bearer ${token}`

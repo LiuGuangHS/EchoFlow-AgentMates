@@ -1,4 +1,5 @@
 import type { ClientMessage, ServerMessage } from '../types/chat'
+import { getPhoneTransport, type SessionSocket } from '../lib/phoneWorkspace'
 import { getAuthToken, getBaseUrl } from './client'
 import { isTouchH5Document } from '../lib/touchH5'
 
@@ -16,7 +17,7 @@ type PendingClose = {
 }
 
 type Connection = {
-  ws: WebSocket
+  ws: SessionSocket
   handlers: Set<MessageHandler>
   stateHandlers: Set<ConnectionStateHandler>
   state: WebSocketConnectionState
@@ -102,7 +103,7 @@ class WebSocketManager {
       return
     }
 
-    const ws = new WebSocket(buildSessionWebSocketUrl(sessionId))
+    const ws: SessionSocket = getPhoneTransport()?.connect(sessionId) ?? new WebSocket(buildSessionWebSocketUrl(sessionId))
 
     const conn: Connection = {
       ws,
@@ -373,3 +374,7 @@ export function buildSessionWebSocketUrl(sessionId: string) {
 }
 
 export const wsManager = new WebSocketManager()
+
+if (import.meta.env?.MODE === 'phone-workspace') {
+  window.addEventListener('pagehide', () => wsManager.disconnectAll(), { once: true, capture: true })
+}

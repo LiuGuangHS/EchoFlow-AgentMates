@@ -8,16 +8,11 @@ import { useSettingsStore } from './settingsStore'
 import {
   BUILT_IN_PROVIDER_IDS,
   CLAUDE_OFFICIAL_PROVIDER_ID,
-  OPENAI_OFFICIAL_PROVIDER_ID,
 } from '../constants/openaiOfficialProvider'
-import {
-  GROK_OFFICIAL_PROVIDER_ID,
-} from '../constants/grokOfficialProvider'
-import {
-  DEEPSEEK_ACCOUNT_MODEL_MAPPING,
-  DEEPSEEK_ACCOUNT_PROVIDER_ID,
-} from '../constants/deepseekAccountProvider'
+import { DEEPSEEK_ACCOUNT_MODEL_MAPPING } from '../constants/deepseekAccountProvider'
 import { BUNDLED_PROVIDER_PRESETS } from '../config/providerPresets'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
+import { hasPhoneProviderKey } from '../lib/providerModels'
 import { resolveConfiguredProviderModelId } from '../lib/runtimeSelection'
 import type {
   SavedProvider,
@@ -34,6 +29,12 @@ import type {
 import type { ProviderPreset } from '../types/providerPreset'
 import type { RuntimeSelection } from '../types/runtime'
 
+export class ProviderCredentialsMissingError extends Error {
+  constructor() {
+    super('Provider credentials are missing')
+  }
+}
+
 type ProviderStore = {
   providers: SavedProvider[]
   providerOrder: string[]
@@ -43,6 +44,7 @@ type ProviderStore = {
   hasLoadedProviders: boolean
   presets: ProviderPreset[]
   isLoading: boolean
+  isActivating: boolean
   error: string | null
 
   fetchProviders: () => Promise<void>
@@ -177,6 +179,7 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
   hasLoadedProviders: false,
   presets: BUNDLED_PROVIDER_PRESETS,
   isLoading: false,
+  isActivating: false,
   error: null,
 
   fetchProviders: async () => {
@@ -284,37 +287,45 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
   },
 
   activateProvider: async (id) => {
-    await providersApi.activate(id)
-    await get().fetchProviders()
-    // 更新默认 provider 时，同步刷新默认 model，避免 settings.json 里残留
-    // 旧 provider 的 model id 导致默认选择指向不存在的模型。
-    const settings = useSettingsStore.getState()
-    if (
-      id === OPENAI_OFFICIAL_PROVIDER_ID ||
-      id === GROK_OFFICIAL_PROVIDER_ID ||
-      id === DEEPSEEK_ACCOUNT_PROVIDER_ID
-    ) {
-      const { models } = await providersApi.getOfficialModels(id)
-      await settings.setModel(models.main)
-      await settings.fetchAll()
-      return
+    const workspace = getPhoneWorkspace()
+    const official = BUILT_IN_PROVIDER_IDS.some(builtInId => builtInId === id)
+    if (workspace) {
+      if (get().isActivating) return
+      set({ isActivating: true })
     }
+    try {
+      if (workspace?.projectRoot) {
+        const saved = get().providers.find(provider => provider.id === id)
+        if (official || !saved || !hasPhoneProviderKey(saved)) throw new ProviderCredentialsMissingError()
+      } else if (workspace && official) {
+        const status = await providersApi.authStatus(id)
+        if (status?.hasAuth !== true) throw new ProviderCredentialsMissingError()
+      }
 
-    const provider = get().providers.find((p) => p.id === id)
-    if (!provider) return
-    await settings.setModel(provider.models.main)
-    await settings.fetchAll()
+      const claude = id === CLAUDE_OFFICIAL_PROVIDER_ID
+      if (claude) await providersApi.activateOfficial()
+      else await providersApi.activate(id)
+      // Keep an acknowledged switch visible even if the next read disconnects.
+      if (workspace) set({ activeId: claude ? null : id })
+      await get().fetchProviders()
+
+      const settings = useSettingsStore.getState()
+      if (!official) {
+        const provider = get().providers.find(entry => entry.id === id)
+        if (!provider) return
+        await settings.setModel(provider.models.main)
+      } else if (!workspace) {
+        // Paired hosts already apply their official mapping during activation.
+        const { models } = await providersApi.getOfficialModels(id)
+        await settings.setModel(models.main)
+      }
+      await settings.fetchAll()
+    } finally {
+      if (workspace) set({ isActivating: false })
+    }
   },
 
-  activateOfficial: async () => {
-    await providersApi.activateOfficial()
-    await get().fetchProviders()
-    // 切回官方默认时同样重置 currentModel，避免残留第三方 model id。
-    const settings = useSettingsStore.getState()
-    const { models } = await providersApi.getOfficialModels(CLAUDE_OFFICIAL_PROVIDER_ID)
-    await settings.setModel(models.main)
-    await settings.fetchAll()
-  },
+  activateOfficial: () => get().activateProvider(CLAUDE_OFFICIAL_PROVIDER_ID),
 
   testProvider: async (id, overrides?) => {
     const { result } = await providersApi.test(id, overrides)

@@ -1,6 +1,9 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NormalizedSkill } from '@/types/market'
+import * as phone from '@/lib/phoneWorkspace'
+import { connectorsApi } from '@/api/connectors'
+import { computerUseApi } from '@/api/computerUse'
 import { AGENT_TEAMS_NOTICE_STORAGE_KEY, dismissAgentTeamsNotice, isAgentTeamsNoticeDismissed } from '@/lib/agentTeamsNotice'
 import { useMarketStore } from '@/stores/marketStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -207,6 +210,32 @@ describe('useCapabilityMenu', () => {
     expect(result.current.agentTeamArmed).toBe(false)
     expect(result.current.sections[1]!.items[0]!.action).toEqual({ type: 'settings', tab: 'general' })
   })
+})
+
+it.each([true, false])('shares the composer with the Android workspace and uses the selected host (local %s)', async local => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  if (local) workspace.projectRoot = '/project'
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  const skill = { id: 'review', name: 'review', displayName: 'Review', source: 'user', modelText: '/review', description: 'Review code', kind: 'skill' as const }
+  const composer = handlers()
+  try {
+    const { result } = renderHook(() => useCapabilityMenu({ open: true, cwd: '/project', references: [skill], handlers: composer }))
+    await act(async () => {})
+    expect(mocks.marketList).not.toHaveBeenCalled()
+    expect(connectorsApi.list).toHaveBeenCalledTimes(local ? 0 : 1)
+    expect(computerUseApi.getStatus).toHaveBeenCalledTimes(local ? 0 : 1)
+    const keys = result.current.sections.flatMap(section => section.items.map(item => item.key))
+    expect(keys).toEqual(['skills', 'add-files', 'agent-team', 'slash-commands'])
+    const skills = result.current.sections[0]!.items[0]!
+    const all = skills.children!.find(item => item.key === 'skills:all')!
+    expect(all.children).toHaveLength(1)
+    act(() => result.current.onAction(all.children![0]!.action!))
+    expect(composer.onInsertMention).toHaveBeenCalledWith(skill)
+    expect(composer.onClose).toHaveBeenCalledOnce()
+    expect(useTabStore.getState().tabs).toEqual([])
+  } finally {
+    current.mockRestore()
+  }
 })
 
 it('lean exposes only file attachment and local commands, including after a standard menu', async () => {

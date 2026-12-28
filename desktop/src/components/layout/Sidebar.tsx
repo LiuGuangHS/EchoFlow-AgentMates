@@ -26,7 +26,9 @@ import { SidebarGitStatus } from '@/components/workbench/GitReviewStatus'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
 import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
-import { SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
+import { SidebarMenu, SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { ApiError } from '@/api/client'
 import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { isSessionDeleteAbort } from '@/stores/tabClose'
@@ -118,6 +120,7 @@ type ProjectEditorState =
   }
 
 type SidebarProps = {
+  onNavigate?: () => void
   desktopUiPreferencesRequest?: Promise<DesktopUiPreferencesResponse> | null
   onDesktopUiPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void
 }
@@ -141,10 +144,13 @@ function openInFileManagerKey(platform: string | null): TranslationKey {
 }
 
 export function Sidebar({
+  onNavigate,
   desktopUiPreferencesRequest,
   onDesktopUiPreferencesConsumed,
 }: SidebarProps) {
   const t = useTranslation()
+  const workspace = getPhoneWorkspace()
+  const touch = !!workspace && isTouchH5Document()
   const sessions = useSessionStore((s) => s.sessions)
   const projectHistory = useSessionStore((s) => s.projectHistory)
   const projectSessionTotals = useSessionStore((s) => s.projectSessionTotals)
@@ -273,15 +279,9 @@ export function Sidebar({
   }, [sessions])
 
   useEffect(() => {
-    if (!contextMenu) return
-    if (!sidebarOpen) setContextMenu(null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sidebarOpen])
-
-  useEffect(() => {
-    if (!projectContextMenu) return
+    if (workspace || !projectContextMenu) return
     void ensureOpenTargets()
-  }, [ensureOpenTargets, projectContextMenu])
+  }, [ensureOpenTargets, projectContextMenu, workspace])
 
   const closeAllSidebarMenus = useCallback(() => {
     setContextMenu(null)
@@ -290,12 +290,17 @@ export function Sidebar({
     setProjectHeaderSubmenu(null)
   }, [])
 
+  useEffect(() => {
+    if (!sidebarOpen || (touch && activeModal)) closeAllSidebarMenus()
+  }, [sidebarOpen, touch, activeModal, closeAllSidebarMenus])
+
+  const menuOpen = !!(contextMenu || projectContextMenu || projectHeaderMenu || projectHeaderSubmenu)
   // Each menu already stops propagation on its own container, so listing them
   // as "inside" reproduces the previous behavior. `triggerRef` covers the two
   // project-header buttons: without it their own click would reopen the menu
   // this hook just closed.
   useDismissable({
-    open: contextMenu !== null || projectContextMenu !== null || projectHeaderMenu !== null || projectHeaderSubmenu !== null,
+    open: !touch && menuOpen,
     refs: [sessionContextMenuRef, projectContextMenuRef, projectHeaderMenuRef, projectHeaderSubmenuRef],
     triggerRef: projectHeaderActionsRef,
     onDismiss: closeAllSidebarMenus,
@@ -419,12 +424,14 @@ export function Sidebar({
     const normalized = normalizeSidebarProjectPreferences(preferences)
     sidebarPreferenceRevisionRef.current += 1
     writeCachedSidebarProjectPreferences(normalized)
+    // The phone bridge has no desktop UI preference routes.
+    if (workspace) return
     if (desktopUiPreferencesRequest) {
       const request = desktopUiPreferencesRequest
       queueMicrotask(() => onDesktopUiPreferencesConsumed?.(request))
     }
     void desktopUiPreferencesApi.updateSidebarPreferences(normalized).catch(() => undefined)
-  }, [desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed])
+  }, [desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed, workspace])
 
   const restoreHiddenProjectForWorkDir = useCallback((workDir: string | null | undefined) => {
     if (!workDir) return
@@ -482,6 +489,19 @@ export function Sidebar({
     if (isBatchMode) return
     setContextMenu({ id, x: e.clientX, y: e.clientY })
   }, [isBatchMode])
+
+  const renderSessionActions = touch && !isBatchMode ? (session: SessionListItem) => (
+    <IconButton
+      icon={<Ellipsis size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+      label={t('echoflowsihub.more', { name: session.title || t('tabs.untitled') })}
+      aria-haspopup="dialog"
+      aria-expanded={contextMenu?.id === session.id}
+      onClick={(event) => handleContextMenu(event, session.id)}
+      size="2xl"
+      tone="muted"
+      surface="sidebar"
+    />
+  ) : undefined
 
   const handleProjectDragStart = useCallback((event: React.DragEvent, projectKey: string) => {
     if (isBatchMode) {
@@ -547,6 +567,7 @@ export function Sidebar({
   }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectDropTarget, projectOrder, projectOrganization, projectSortBy])
 
   const openDraftForWorkDir = useCallback((workDir?: string) => {
+    closeAllSidebarMenus()
     // Do not allocate a standard server session before the user can choose
     // the immutable agent profile in the new-chat composer.
     useUIStore.getState().startNewSessionDraft(workDir)
@@ -559,7 +580,8 @@ export function Sidebar({
     }
     useSessionStore.getState().setActiveSession(null)
     useTabStore.getState().setActiveTab(null)
-  }, [addToast, restoreHiddenProjectForWorkDir, t])
+    onNavigate?.()
+  }, [addToast, closeAllSidebarMenus, onNavigate, restoreHiddenProjectForWorkDir, t])
 
   // "New session" and its Cmd+N shortcut: a session in the project of the
   // chat on screen, with profile selection before its first send.
@@ -969,7 +991,8 @@ export function Sidebar({
     }
     useSessionStore.getState().openHistoricalSession(session)
     useChatStore.getState().connectToSession(session.id)
-  }, [handleBatchSessionClick, isBatchMode])
+    onNavigate?.()
+  }, [handleBatchSessionClick, isBatchMode, onNavigate])
 
   const handleExitBatchMode = useCallback(() => {
     exitBatchMode()
@@ -1119,7 +1142,7 @@ export function Sidebar({
   }, [])
 
   useEffect(() => {
-    if (!isBatchMode) return
+    if (!isBatchMode || (touch && menuOpen)) return
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
@@ -1137,11 +1160,11 @@ export function Sidebar({
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, selectSessions])
+  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, menuOpen, selectSessions, touch])
 
   return (
     <aside
-      className={`sidebar-panel relative h-full flex flex-col bg-[var(--color-surface-sidebar)] ${right ? 'border-l' : 'border-r'} border-[var(--color-border)] select-none`}
+      className={`sidebar-panel relative h-full flex flex-col bg-[var(--color-surface-sidebar)] ${right ? 'border-l' : 'border-r'} border-[var(--color-border)] select-none ${touch ? 'overflow-y-auto' : ''}`}
       data-state={expanded ? 'open' : 'closed'}
       aria-label={t('sidebar.regionLabel')}
     >
@@ -1162,7 +1185,7 @@ export function Sidebar({
               {PRODUCT_IDENTITY.wordmark.primary} <span className="text-[var(--color-brand)]">{PRODUCT_IDENTITY.wordmark.accent}</span>
             </span>
           </div>
-          <div className={`flex items-center ${expanded ? 'gap-0.5' : 'flex-col gap-2'}`}>
+          <div className={`flex items-center ${expanded ? 'gap-0.5' : 'flex-col gap-2'} ${touch ? 'shrink-0' : ''}`}>
             {/* 折叠态下整个会话列表都不渲染，露一个切不动视图的铃铛只会让人点空。
                 跟 GitHub 链接同一套处理：宽度夹到零、退出 tab 顺序，并且 `aria-hidden`
                 ——`sidebar-copy--hidden` 只是 `max-width:0; opacity:0`，元素仍留在
@@ -1175,7 +1198,7 @@ export function Sidebar({
                 icon={<Bell size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                 label={t('sidebar.taskView')}
                 onClick={toggleTaskView}
-                size="sm"
+                size={touch ? '2xl' : 'sm'}
                 tone="muted"
                 pressed={isTaskView}
                 surface="sidebar"
@@ -1185,9 +1208,13 @@ export function Sidebar({
             </span>
             <a
               href={PRODUCT_REPO_URL}
+              onClick={workspace ? (event) => {
+                event.preventDefault()
+                workspace.openExternal(PRODUCT_REPO_URL)
+              } : undefined}
               target="_blank"
               rel="noopener noreferrer"
-              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]`}
+              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} inline-flex ${touch ? 'h-10 w-10' : 'h-7 w-7'} items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]`}
               title="GitHub"
               tabIndex={expanded ? undefined : -1}
               aria-hidden={!expanded}
@@ -1198,7 +1225,7 @@ export function Sidebar({
               type="button"
               onClick={toggleSidebar}
               data-testid={expanded ? 'sidebar-collapse-button' : 'sidebar-expand-button'}
-              className={`sidebar-toggle-button ${expanded ? 'sidebar-toggle-button--open h-7 w-7' : 'sidebar-toggle-button--collapsed h-8 w-8'} flex items-center justify-center rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
+              className={`sidebar-toggle-button ${expanded ? 'sidebar-toggle-button--open' : 'sidebar-toggle-button--collapsed'} ${touch ? 'h-11 w-11' : expanded ? 'h-7 w-7' : 'h-8 w-8'} flex items-center justify-center rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
               aria-label={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
               title={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
             >
@@ -1211,6 +1238,7 @@ export function Sidebar({
       <div className={`px-2.5 pb-1 flex flex-col ${expanded ? 'gap-0.5' : 'items-center gap-2'}`}>
         <NavItem
           primary
+          touch={touch}
           active={false}
           collapsed={!expanded}
           label={t('sidebar.newSession')}
@@ -1221,11 +1249,13 @@ export function Sidebar({
           {t('sidebar.newSession')}
         </NavItem>
         <NavItem
+          touch={touch}
           active={activeTabId === SCHEDULED_TAB_ID}
           collapsed={!expanded}
           label={t('sidebar.scheduled')}
           onClick={() => {
             useTabStore.getState().openTab(SCHEDULED_TAB_ID, t('sidebar.scheduled'), 'scheduled')
+            onNavigate?.()
           }}
           icon={<CalendarClock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         >
@@ -1245,11 +1275,13 @@ export function Sidebar({
           {t('settings.tab.h5Access')}
         </NavItem>}
         <NavItem
+          touch={touch}
           active={activeTabId === MARKET_TAB_ID || activeTabId === CONNECTORS_TAB_ID}
           collapsed={!expanded}
           label={t('sidebar.extensions')}
           onClick={() => {
             useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
+            onNavigate?.()
           }}
           icon={<Store size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         >
@@ -1268,19 +1300,21 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => openModal('globalSearch')}
-              className="flex h-8 w-full min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)] pl-2.5 pr-2 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]"
+              className={`flex ${touch ? 'h-11' : 'h-8'} w-full min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)] pl-2.5 pr-2 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
               aria-label={t('search.global.trigger')}
               title={t('search.global.trigger')}
             >
               <Search size={14} strokeWidth={ICON_STROKE} className="pointer-events-none shrink-0" aria-hidden="true" />
               <span className="min-w-0 flex-1 truncate">{t('search.global.trigger')}</span>
-              <kbd className={KBD_CLASS}>{MOD_KEY}K</kbd>
+              {!touch && <kbd className={KBD_CLASS}>{MOD_KEY}K</kbd>}
             </button>
           </div>
 
+          {/* Keep a header, project and session reachable in short drawers.
+              The drawer scrolls once the list reaches its three-row minimum. */}
           <div
             data-testid="sidebar-session-list-section"
-            className="sidebar-section sidebar-section--visible flex flex-1 min-h-0 flex-col"
+            className={`sidebar-section sidebar-section--visible flex flex-col ${touch ? 'grow shrink-0' : 'flex-1 min-h-0'}`}
           >
             {isBatchMode && (
               <div className="mx-2 mb-1 mt-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-2">
@@ -1289,7 +1323,7 @@ export function Sidebar({
                     {t('sidebar.batchSelectedCount', { count: selectedCount })}
                   </span>
                   <Button
-                    variant="ghost" size="sm" className="shrink-0"
+                    variant="ghost" size="sm" className={touch ? 'min-h-11 shrink-0' : 'shrink-0'}
                     onClick={() => {
                       if (filteredSessionIds.every((id) => selectedSessionIds.has(id))) {
                         deselectSessions(filteredSessionIds)
@@ -1307,14 +1341,15 @@ export function Sidebar({
                     icon={<X size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                     label={t('sidebar.batchExit')}
                     onClick={handleExitBatchMode}
-                    size="xs"
+                    size={touch ? '2xl' : 'xs'}
                     tone="muted"
                   />
                 </div>
-                <div className="mt-2 grid grid-cols-2 gap-1.5">
+                <div className={`mt-2 grid gap-1.5 ${workspace ? 'grid-cols-1' : 'grid-cols-2'}`}>
                   <Button
                     variant="secondary"
                     size="base"
+                    className={touch ? 'min-h-11' : undefined}
                     icon={<Archive size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                     onClick={() => void handleBatchArchive([...selectedSessionIds])}
                     disabled={selectedCount === 0 || isBatchArchiving}
@@ -1322,14 +1357,14 @@ export function Sidebar({
                   >
                     {t('sidebar.batchArchiveSelected', { count: selectedCount })}
                   </Button>
-                  <Button
+                  {!workspace && <Button
                     variant="danger"
                     size="base"
                     onClick={() => requestBatchDelete([...selectedSessionIds])}
                     disabled={selectedCount === 0 || isBatchArchiving}
                   >
                     {t('sidebar.batchDeleteSelected', { count: selectedCount })}
-                  </Button>
+                  </Button>}
                 </div>
               </div>
             )}
@@ -1337,7 +1372,8 @@ export function Sidebar({
               ref={sessionScrollAreaRef}
               onScroll={(event) => notifyProjectHistoryAtSidebarBottom(event.currentTarget)}
               data-testid="sidebar-session-scroll-area"
-              className="sidebar-scroll-area group/sidebar-list min-h-0 flex-1 overflow-y-auto px-2.5 pb-20 pt-3"
+              className={`sidebar-scroll-area group/sidebar-list overflow-y-auto px-2.5 pt-3 ${touch ? 'h-40 grow shrink-0' : 'min-h-0 flex-1 pb-20'}`}
+              style={touch ? { paddingBottom: 12 } : undefined}
             >
               {/* Refresh and batch-manage used to sit beside the search box as
                   two full-size bordered buttons, which made them read as peers
@@ -1348,6 +1384,7 @@ export function Sidebar({
                   still be retried by hand. */}
               {!archiveView && (
                 <ProjectHeaderActions
+                  touch={touch}
                   title={isTaskView ? t('sidebar.tasks') : t('sidebar.projects')}
                   menuLabel={t('sidebar.projectMenu')}
                   createLabel={t('sidebar.newProject')}
@@ -1370,7 +1407,7 @@ export function Sidebar({
                 </div>
               )}
               {archiveView ? (
-                <ArchivedSessionsPanel projectRoot={archiveView.projectRoot} onBack={() => setArchiveView(null)} />
+                <ArchivedSessionsPanel projectRoot={archiveView.projectRoot} touch={touch} onBack={() => setArchiveView(null)} onNavigate={onNavigate} />
               ) : (isTaskView || pinnedRows.length > 0) && (
                 <SidebarTaskList
                   groups={displayedGroups}
@@ -1387,6 +1424,7 @@ export function Sidebar({
                   onCancelRename={cancelRename}
                   onSessionClick={handleSessionRowClick}
                   onSessionContextMenu={handleContextMenu}
+                  renderActions={renderSessionActions}
                   t={t}
                 />
               )}
@@ -1437,7 +1475,7 @@ export function Sidebar({
                         onDragEnd={clearProjectDragState}
                         onClick={() => toggleProjectCollapsed(project.key)}
                         data-state={projectCollapsed ? 'closed' : 'open'}
-                        className={`flex min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left transition-colors active:cursor-grabbing hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] h-7`}
+                        className={`flex min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left transition-colors active:cursor-grabbing hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${touch ? 'h-11' : 'h-7'}`}
                         aria-expanded={!projectCollapsed}
                         aria-label={t(projectCollapsed ? 'sidebar.expandProject' : 'sidebar.collapseProject', { project: project.title })}
                         title={project.subtitle || project.title}
@@ -1464,7 +1502,7 @@ export function Sidebar({
                         {!isBatchMode && !archiveOnly && (
                           <span
                             data-testid={`sidebar-project-count-${domSafeProjectKey(project.key)}`}
-                            className="flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)] group-hover/project:hidden group-focus-within/project:hidden"
+                            className={`flex-shrink-0 text-[11px] font-medium tabular-nums text-[var(--color-text-tertiary)] ${touch ? '' : 'group-hover/project:hidden group-focus-within/project:hidden'}`}
                           >
                             {projectSessionTotal ?? project.sessions.length}
                           </span>
@@ -1474,6 +1512,7 @@ export function Sidebar({
                         {isBatchMode && !archiveOnly && (
                           <Button
                             variant="ghost" size="sm"
+                            className={touch ? 'min-h-11' : undefined}
                             onClick={() => toggleGroupSelection(groupIds)}
                             aria-label={t('sidebar.batchSelectGroup', { group: project.title })}
                           >
@@ -1485,19 +1524,18 @@ export function Sidebar({
                           </Button>
                         )}
                         {!isBatchMode && (
-                          // Revealed on row hover, in place of the session
-                          // count. At rest they take no width (clipped, still
-                          // focusable), so the title keeps the whole row.
-                          <div className="flex items-center pointer-events-none max-w-0 gap-0.5 overflow-hidden opacity-0 transition-opacity duration-150 group-hover/project:pointer-events-auto group-hover/project:max-w-none group-hover/project:overflow-visible group-hover/project:opacity-100 group-focus-within/project:pointer-events-auto group-focus-within/project:max-w-none group-focus-within/project:overflow-visible group-focus-within/project:opacity-100">
+                          <div className={`flex items-center gap-0.5 ${touch ? '' : 'pointer-events-none max-w-0 overflow-hidden opacity-0 transition-opacity duration-150 group-hover/project:pointer-events-auto group-hover/project:max-w-none group-hover/project:overflow-visible group-hover/project:opacity-100 group-focus-within/project:pointer-events-auto group-focus-within/project:max-w-none group-focus-within/project:overflow-visible group-focus-within/project:opacity-100'}`}>
                             <IconButton
                               icon={<Ellipsis size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                               label={t('sidebar.projectActions', { project: project.title })}
+                              aria-haspopup={touch ? 'dialog' : 'menu'}
+                              aria-expanded={projectContextMenu?.key === project.key}
                               onClick={(event) => {
                                 event.stopPropagation()
                                 setContextMenu(null)
                                 setProjectContextMenu({ key: project.key, x: event.clientX, y: event.clientY })
                               }}
-                              size="sm"
+                              size={touch ? '2xl' : 'sm'}
                               tone="muted"
                               surface="sidebar"
                             />
@@ -1508,7 +1546,7 @@ export function Sidebar({
                                 event.stopPropagation()
                                 void openDraftForWorkDir(project.workDir)
                               }}
-                              size="sm"
+                              size={touch ? '2xl' : 'sm'}
                               tone="muted"
                               surface="sidebar"
                             />
@@ -1518,7 +1556,7 @@ export function Sidebar({
                     </div>
                     {!projectCollapsed && (
                       <div className="mt-px">
-                        {sidebarOpen && !isBatchMode && activeTabId && project.sessions.some(row => row.id === activeTabId) && (
+                        {!workspace && sidebarOpen && !isBatchMode && activeTabId && project.sessions.some(row => row.id === activeTabId) && (
                           <SidebarGitStatus key={activeTabId} sessionId={activeTabId} />
                         )}
                         <ProjectSessionList
@@ -1540,11 +1578,12 @@ export function Sidebar({
                             <div
                               key={session.id}
                               data-sidebar-session-id={session.id}
-                              className="relative mb-px last:mb-0"
+                              className="relative mb-px flex items-center last:mb-0"
                             >
                               {renamingId === session.id ? (
                                 <input
                                   autoFocus
+                                  aria-label={t('common.rename')}
                                   value={renameValue}
                                   onChange={(e) => setRenameValue(e.target.value)}
                                   onBlur={handleFinishRename}
@@ -1552,7 +1591,7 @@ export function Sidebar({
                                     if (e.key === 'Enter') handleFinishRename()
                                     if (e.key === 'Escape') cancelRename()
                                   }}
-                                  className={`w-full rounded-[var(--radius-sm)] border border-[var(--color-border-focus)] bg-[var(--color-surface)] pl-[31px] pr-2 text-[13px] text-[var(--color-text-primary)] outline-none h-[30px]`}
+                                  className={`min-w-0 w-full rounded-[var(--radius-sm)] border border-[var(--color-border-focus)] bg-[var(--color-surface)] pl-[31px] pr-2 text-[13px] text-[var(--color-text-primary)] outline-none ${touch ? 'h-11' : 'h-[30px]'}`}
                                 />
                               ) : (
                                 <button
@@ -1562,7 +1601,7 @@ export function Sidebar({
                                   // line (8px inset + 16px folder + 8px gap), while
                                   // the row's own fill still spans the full width.
                                   className={`
-                                    group/session relative flex w-full items-center rounded-[var(--radius-md)] pl-8 pr-2 h-8 text-left text-[13px] transition-[background,color,box-shadow] duration-150
+                                    group/session relative flex min-w-0 flex-1 items-center rounded-[var(--radius-md)] pl-8 pr-2 ${touch ? 'h-11' : 'h-8'} text-left text-[13px] transition-[background,color,box-shadow] duration-150
                                     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]
                                     ${selectedSessionIds.has(session.id)
                                       ? `sidebar-session-row--selected ${SIDEBAR_ROW_RAISED} font-medium`
@@ -1617,6 +1656,7 @@ export function Sidebar({
                                   </span>
                                 </button>
                               )}
+                              {renamingId !== session.id && renderSessionActions?.(session)}
                             </div>
                           ))}
                         </ProjectSessionList>
@@ -1632,7 +1672,7 @@ export function Sidebar({
                             <button
                               type="button"
                               onClick={() => toggleProjectSessionExpansion(project.key)}
-                              className={`inline-flex items-center justify-start rounded-[var(--radius-sm)] pl-8 pr-2 text-[12px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] h-7`}
+                              className={`inline-flex items-center justify-start rounded-[var(--radius-sm)] pl-8 pr-2 text-[12px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${touch ? 'h-11' : 'h-7'}`}
                               aria-expanded={sessionsExpanded}
                             >
                               {sessionsExpanded
@@ -1659,10 +1699,11 @@ export function Sidebar({
       {(
         <div
           data-testid="sidebar-settings-dock"
-          className={`sidebar-settings-dock absolute bottom-0 left-0 right-0 flex items-center border-t border-[var(--color-border)] p-2 ${expanded ? 'gap-1' : 'justify-center'}`}
+          className={`sidebar-settings-dock bottom-0 left-0 right-0 flex items-center border-t border-[var(--color-border)] ${touch ? 'sticky shrink-0 p-1.5' : 'absolute p-2'} ${expanded ? 'gap-1' : 'justify-center'}`}
         >
           <div className={expanded ? 'flex min-w-0 flex-1' : 'flex'}>
           <NavItem
+            touch={touch}
             active={activeTabId === SETTINGS_TAB_ID && !phoneConnectionActive}
             collapsed={!expanded}
             label={t('sidebar.settings')}
@@ -1672,6 +1713,7 @@ export function Sidebar({
                 useUIStore.getState().setActiveSettingsTab('general')
               }
               useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+              onNavigate?.()
             }}
             icon={<Settings size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
           >
@@ -1690,13 +1732,15 @@ export function Sidebar({
       )}
 
       {contextMenu && (
-        <div
+        <SidebarMenu
           ref={sessionContextMenuRef}
-          role="menu"
-          className="fixed z-[var(--z-dropdown)] min-w-[180px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+          touch={touch}
+          title={sessionsById.get(contextMenu.id)?.title || t('tabs.untitled')}
+          onClose={closeAllSidebarMenus}
+          className="min-w-[180px]"
           style={{ left: Math.max(4, Math.min(contextMenu.x, window.innerWidth - 224)), top: Math.max(4, Math.min(contextMenu.y, window.innerHeight - 250)) }}
         >
-          {canPin && <SidebarMenuItem
+          {!workspace && canPin && <SidebarMenuItem
             icon={pinned.has(contextMenu.id) ? <PinOff size={16} strokeWidth={ICON_STROKE} /> : <Pin size={16} strokeWidth={ICON_STROKE} />}
             disabled={savingPin}
             onClick={() => { setContextMenu(null); void togglePin(contextMenu.id) }}
@@ -1742,7 +1786,7 @@ export function Sidebar({
           >
             {t('common.delete')}
           </SidebarMenuItem>
-        </div>
+        </SidebarMenu>
       )}
 
       {projectContextMenu && (() => {
@@ -1751,14 +1795,15 @@ export function Sidebar({
         const pinned = pinnedProjectKeys.has(project.key)
         const hidden = hiddenProjectKeys.has(project.key)
         return (
-          <div
+          <SidebarMenu
             ref={projectContextMenuRef}
-            role="menu"
-            className="fixed z-[var(--z-dropdown)] min-w-[230px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+            touch={touch}
+            title={project.title}
+            onClose={closeAllSidebarMenus}
+            className="min-w-[230px]"
             style={positionProjectMenu(projectContextMenu.x, projectContextMenu.y)}
-            onClick={(event) => event.stopPropagation()}
           >
-            {project.key !== 'unknown' && project.workDir && (
+            {!workspace && project.key !== 'unknown' && project.workDir && (
               <SidebarMenuItem
                 icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
                 onClick={() => openProjectEditor(project)}
@@ -1778,12 +1823,12 @@ export function Sidebar({
             >
               {t(pinned ? 'sidebar.unpinProject' : 'sidebar.pinProject')}
             </SidebarMenuItem>
-            <SidebarMenuItem
+            {!workspace && <SidebarMenuItem
               icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
               onClick={() => void openProjectInFileManager(project)}
             >
               {t(openInFileManagerKey(fileManagerPlatform))}
-            </SidebarMenuItem>
+            </SidebarMenuItem>}
             <SidebarMenuItem
               icon={hidden ? <RotateCcw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" /> : <X size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
               onClick={() => toggleHiddenProject(project)}
@@ -1791,13 +1836,15 @@ export function Sidebar({
             >
               {t(hidden ? 'sidebar.restoreProjectToSidebar' : 'sidebar.hideProjectFromSidebar')}
             </SidebarMenuItem>
-          </div>
+          </SidebarMenu>
         )
       })()}
 
-      {projectHeaderMenu && (
+      {projectHeaderMenu && !(touch && projectHeaderSubmenu) && (
         <ProjectHeaderMenu
           ref={projectHeaderMenuRef}
+          touch={touch}
+          onClose={closeAllSidebarMenus}
           type={projectHeaderMenu.type}
           x={projectHeaderMenu.x}
           y={projectHeaderMenu.y}
@@ -1807,7 +1854,7 @@ export function Sidebar({
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
           onCreateBlank={() => void openDraftForWorkDir('')}
-          onUseExistingFolder={openProjectCreator}
+          onUseExistingFolder={workspace ? undefined : openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
@@ -1818,6 +1865,8 @@ export function Sidebar({
       {projectHeaderSubmenu && (
         <ProjectHeaderMenu
           ref={projectHeaderSubmenuRef}
+          touch={touch}
+          onClose={() => setProjectHeaderSubmenu(null)}
           type={projectHeaderSubmenu.type}
           x={projectHeaderSubmenu.x}
           y={projectHeaderSubmenu.y}
@@ -1827,7 +1876,7 @@ export function Sidebar({
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
           onCreateBlank={() => void openDraftForWorkDir('')}
-          onUseExistingFolder={openProjectCreator}
+          onUseExistingFolder={workspace ? undefined : openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
@@ -1955,6 +2004,7 @@ function findSessionRow(scrollArea: HTMLElement, sessionId: string): HTMLElement
 }
 
 function ProjectHeaderActions({
+  touch,
   title,
   menuLabel,
   createLabel,
@@ -1968,6 +2018,7 @@ function ProjectHeaderActions({
   onOpenCreate,
   actionsRef,
 }: {
+  touch: boolean
   title: string
   menuLabel: string
   createLabel: string
@@ -1982,13 +2033,13 @@ function ProjectHeaderActions({
   /** Handed to `useDismissable` as the trigger, so opening does not self-close. */
   actionsRef: React.RefObject<HTMLDivElement>
 }) {
-  const size = 'xs'
+  const size = touch ? '2xl' : 'xs'
   return (
     <div
       data-testid="sidebar-projects-header"
-      className="group/sidebar-projects flex h-7 items-center justify-between pl-2 pr-0.5"
+      className={`group/sidebar-projects flex ${touch ? 'h-11' : 'h-7'} items-center justify-between pl-2 pr-0.5`}
     >
-      <div className="text-[12px] font-semibold text-[var(--color-text-tertiary)]">
+      <div className="min-w-0 truncate text-[12px] font-semibold text-[var(--color-text-tertiary)]">
         {title}
       </div>
       {/* Hover-revealed anywhere over the list, not only this row — and held
@@ -1996,7 +2047,7 @@ function ProjectHeaderActions({
           stays in sight. */}
       <div
         ref={actionsRef}
-        className={`flex items-center gap-0.5 transition-opacity focus-within:opacity-100 ${batchActive ? 'opacity-100' : 'opacity-0'} group-hover/sidebar-projects:opacity-100 group-hover/sidebar-list:opacity-100`}
+        className={`flex shrink-0 items-center gap-0.5 transition-opacity focus-within:opacity-100 ${touch || batchActive ? 'opacity-100' : 'opacity-0'} group-hover/sidebar-projects:opacity-100 group-hover/sidebar-list:opacity-100`}
       >
         <IconButton
           icon={<RefreshCw size={14} strokeWidth={ICON_STROKE} className={refreshing ? 'animate-spin' : undefined} aria-hidden="true" />}
@@ -2044,6 +2095,8 @@ function ProjectHeaderActions({
  * "outside" and the menu closes the moment any item is pressed.
  */
 const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
+  touch: boolean
+  onClose: () => void
   type: SidebarHeaderMenuType
   x: number
   y: number
@@ -2053,12 +2106,14 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   onSetOrganization: (organization: SidebarProjectOrganization) => void
   onSetSortBy: (sortBy: SidebarProjectSortBy) => void
   onCreateBlank: () => void
-  onUseExistingFolder: () => void
+  onUseExistingFolder?: () => void
   onRestoreHiddenProjects: () => void
   onOpenArchives: () => void
   hiddenProjectCount: number
   t: ReturnType<typeof useTranslation>
 }>(function ProjectHeaderMenu({
+  touch,
+  onClose,
   type,
   x,
   y,
@@ -2075,25 +2130,24 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   t,
 }, ref) {
   const width = type === 'sort' ? 230 : type === 'create' ? 250 : 270
-  const style: React.CSSProperties = { left: x, top: y, width }
-  const className = 'fixed z-[var(--z-dropdown)] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]'
+  const menu = { ref, touch, onClose, style: { left: x, top: y, width } }
 
   if (type === 'create') {
     return (
-      <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
+      <SidebarMenu {...menu} title={t('sidebar.newProject')}>
         <SidebarMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
           {t('sidebar.newBlankSession')}
         </SidebarMenuItem>
-        <SidebarMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onUseExistingFolder}>
+        {onUseExistingFolder && <SidebarMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onUseExistingFolder}>
           {t('sidebar.useExistingFolder')}
-        </SidebarMenuItem>
-      </div>
+        </SidebarMenuItem>}
+      </SidebarMenu>
     )
   }
 
   if (type === 'organize') {
     return (
-      <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
+      <SidebarMenu {...menu} title={t('sidebar.organizeSidebar')}>
         <SidebarMenuItem icon={<Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'project'} onClick={() => onSetOrganization('project')}>
           {t('sidebar.organizeByProject')}
         </SidebarMenuItem>
@@ -2103,29 +2157,29 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
         <SidebarMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={organization === 'time'} onClick={() => onSetOrganization('time')}>
           {t('sidebar.organizeByTime')}
         </SidebarMenuItem>
-      </div>
+      </SidebarMenu>
     )
   }
 
   if (type === 'sort') {
     return (
-      <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
+      <SidebarMenu {...menu} title={t('sidebar.sortCondition')}>
         <SidebarMenuItem icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'createdAt'} onClick={() => onSetSortBy('createdAt')}>
           {t('sidebar.sortByCreatedAt')}
         </SidebarMenuItem>
         <SidebarMenuItem icon={<RefreshCw size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} checked={sortBy === 'updatedAt'} onClick={() => onSetSortBy('updatedAt')}>
           {t('sidebar.sortByUpdatedAt')}
         </SidebarMenuItem>
-      </div>
+      </SidebarMenu>
     )
   }
 
   return (
-    <div ref={ref} role="menu" className={className} style={style} onClick={(event) => event.stopPropagation()}>
+    <SidebarMenu {...menu} title={t('sidebar.projectMenu')}>
       <SidebarMenuItem
         icon={<Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         submenu
-        onMouseEnter={(event) => onOpenSubmenu(event, 'organize')}
+        onMouseEnter={touch ? undefined : (event) => onOpenSubmenu(event, 'organize')}
         onClick={(event) => onOpenSubmenu(event, 'organize')}
       >
         {t('sidebar.organizeSidebar')}
@@ -2133,7 +2187,7 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
       <SidebarMenuItem
         icon={<Clock size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
         submenu
-        onMouseEnter={(event) => onOpenSubmenu(event, 'sort')}
+        onMouseEnter={touch ? undefined : (event) => onOpenSubmenu(event, 'sort')}
         onClick={(event) => onOpenSubmenu(event, 'sort')}
       >
         {t('sidebar.sortCondition')}
@@ -2149,7 +2203,7 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
       <SidebarMenuItem icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onOpenArchives}>
         {t('sidebar.archivedSessions')}
       </SidebarMenuItem>
-    </div>
+    </SidebarMenu>
   )
 })
 
@@ -2387,6 +2441,7 @@ function SessionRowMeta({
 function NavItem({
   active,
   primary = false,
+  touch = false,
   collapsed,
   label,
   onClick,
@@ -2396,6 +2451,7 @@ function NavItem({
 }: {
   active: boolean
   primary?: boolean
+  touch?: boolean
   collapsed: boolean
   label: string
   onClick: () => void
@@ -2412,7 +2468,8 @@ function NavItem({
       className={`
         flex items-center text-[13px] transition-colors duration-150
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]
-        ${collapsed ? 'h-9 w-9 justify-center' : `w-full min-w-0 gap-2.5 px-2.5 ${primary ? 'h-9' : 'h-8'}`}
+        ${touch ? 'h-11' : primary || collapsed ? 'h-9' : 'h-8'}
+        ${collapsed ? 'w-9 justify-center' : 'w-full min-w-0 gap-2.5 px-2.5'}
         ${primary
           ? 'mb-1.5 rounded-[var(--radius-md)] bg-[var(--color-brand-soft)] font-medium text-[var(--color-on-brand-soft)] hover:bg-[var(--color-brand-soft-hover)]'
           : active
@@ -2427,7 +2484,7 @@ function NavItem({
       <span className={`sidebar-copy min-w-0 flex-1 text-left ${collapsed ? 'sidebar-copy--hidden' : 'sidebar-copy--visible'}`}>
         {children}
       </span>
-      {shortcut && !collapsed ? (
+      {shortcut && !collapsed && !touch ? (
         <kbd className="shrink-0 font-mono text-[11px]">{shortcut}</kbd>
       ) : null}
     </button>

@@ -2,17 +2,21 @@ import { useId, useRef, useState } from 'react'
 import { SearchField } from '@/components/ui/SearchField'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation, type TranslationKey } from '@/i18n'
+import { canOpenPhoneSettingsTab, getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import type { SettingsTab } from '@/stores/uiStore'
 
 type Group = 'models' | 'preferences' | 'capabilities' | 'access' | 'tools'
+const desktopControls = new Set<TranslationKey>([
+  'settings.general.notificationsTitle', 'settings.general.sidebarPosition',
+  'settings.general.launchAtLogin', 'settings.general.startHidden', 'settings.general.fileLinkAction',
+  'settings.general.autoCompactPercentTitle', 'settings.general.outputLimitRetryTitle',
+])
 const entries: [Group, SettingsTab, TranslationKey, ...TranslationKey[]][] = [
   ['models', 'providers', 'settings.tab.providers'],
   ['models', 'runtime', 'settings.tab.runtime', 'settings.runtime.antigravity.name'],
   ['preferences', 'general', 'settings.tab.general', 'settings.general.appearanceTitle', 'settings.general.languageTitle',
     'settings.general.responseLangTitle', 'settings.general.outputStyleTitle', 'settings.general.thinkingEnabled',
-    'settings.general.notificationsTitle', 'settings.general.sidebarPosition', 'settings.general.activityDisplay',
-    'settings.general.completionSound', 'settings.general.launchAtLogin', 'settings.general.startHidden',
-    'settings.general.fileLinkAction', 'settings.general.autoCompactPercentTitle', 'settings.general.outputLimitRetryTitle'],
+    'settings.general.activityDisplay', 'settings.general.completionSound', ...desktopControls],
   ['preferences', 'network', 'settings.tab.network'],
   ['preferences', 'data', 'settings.tab.data'],
   ['preferences', 'voice', 'settings.tab.voice'],
@@ -47,10 +51,12 @@ export function SettingsSearch({ onSelect, onLocate }: {
   const open = !!query.trim()
   useDismissable({ open, refs: [root], closeOnEscape: false, onDismiss: () => setQuery('') })
   const terms = query.toLocaleLowerCase().trim().split(/\s+/)
+  const workspace = getPhoneWorkspace()
   const matches = open ? entries.flatMap(([group, tab, title, ...keys]) => {
+    if (workspace && !canOpenPhoneSettingsTab(tab, workspace)) return []
     const heading = t(`settings.navGroup.${group}`)
     const label = t(title)
-    const controls = keys.map(key => ({ key, text: t(key) }))
+    const controls = keys.filter(key => !workspace || !desktopControls.has(key)).map(key => ({ key, text: t(key) }))
     const haystack = [heading, label, tab, ...controls.map(item => item.text)].join(' ').toLocaleLowerCase()
     if (!terms.every(term => haystack.includes(term))) return []
     const match = controls.find(({ text }) => terms.every(term => text.toLocaleLowerCase().includes(term)))

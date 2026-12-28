@@ -1,3 +1,4 @@
+import { COMPUTER_USE_ENABLE_REQUEST as computerUseEnableRequest } from '../../../src/shared/computerUse'
 import type { ApiClient } from './client'
 import { mergeComposerReferences, type ComposerReference } from './composerReferences'
 
@@ -28,10 +29,7 @@ export type ComposerComputerUse = {
   permissions?: { accessibility: boolean; screenRecording: boolean }
   enabled: boolean
 }
-export const computerUseEnableRequest = {
-  enabled: true,
-  grantFlags: { clipboardRead: true, clipboardWrite: true, systemKeyCombos: true },
-}
+export { computerUseEnableRequest }
 export async function loadComposerComputerUse(client: ApiClient, signal: AbortSignal): Promise<ComposerComputerUse> {
   const [status, config] = await Promise.all([
     client.get<Omit<ComposerComputerUse, 'enabled'>>('/api/computer-use/status', { signal }),

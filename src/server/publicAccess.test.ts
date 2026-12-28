@@ -902,7 +902,10 @@ test('paired phones can configure global computer-use consent and read composer 
     })).status).toBe(200)
   }
   expect(calls.find(call => call.method === 'PUT')?.body).toEqual(consent)
-  for (const body of [{ pythonPath: '/fixture/python' }, { enabled: true, authorizedApps: [] }, { grantFlags: { unknown: true } }]) {
+  for (const body of [
+    { pythonPath: '/fixture/python' }, { enabled: true, authorizedApps: [] }, { grantFlags: { unknown: true } },
+    { enabled: 'yes' }, { grantFlags: { clipboardRead: 1 } }, { grantFlags: [] },
+  ]) {
     expect((await f.native('/api/computer-use/authorized-apps', claim.token, {
       method: 'PUT', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' },
     })).status).toBe(403)

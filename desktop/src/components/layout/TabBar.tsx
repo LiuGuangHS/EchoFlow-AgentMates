@@ -28,6 +28,7 @@ import { tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { useTeamRunningSessionIds } from '../../hooks/useTeamRunningSessionIds'
 import { collectAttentionIds, nextAttentionSessionId } from '../../lib/sessionAttention'
@@ -35,7 +36,7 @@ import { SessionAttentionMark } from './SessionAttentionMark'
 import { TabAttentionJump } from './TabAttentionJump'
 import { WindowControls, showWindowControls } from './WindowControls'
 import { OpenProjectMenu } from './OpenProjectMenu'
-import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
+import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Folder, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
 import { WorkspaceLayoutControls } from './WorkspaceLayoutControls'
 import { useWorkspaceHeaderHost } from './WorkspaceHeaderContext'
 import { ActionDialog } from '@/components/ui/ActionDialog'
@@ -113,6 +114,7 @@ type PendingCloseRequest = {
 }
 
 export function TabBar() {
+  const workspace = getPhoneWorkspace()
   const right = useWorkbenchPreferences(state => state.sidebarPosition === 'right')
   const sidebarOpen = useUIStore(state => state.sidebarOpen)
   const pan = useRef<{ x: number; left: number } | null>(null)
@@ -797,7 +799,13 @@ export function TabBar() {
         {isDesktopRuntime && isDraftHome && !isWorkbenchOpen && (
           <OpenProjectMenu path={openProjectPath} />
         )}
-        {isActiveSessionTab && activeTabId ? (
+        {workspace ? (
+          isActiveSessionTab && activeTabId && (
+            <IconButton size="2xl" tone="secondary" label={t('workspace.launcher.files')}
+              icon={<Folder size={20} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => workspace.openFiles(activeTabId)} />
+          )
+        ) : isActiveSessionTab && activeTabId ? (
           <WorkspaceLayoutControls
             layout={workspaceLayout}
             bottomOpen={isTerminalPanelOpen}

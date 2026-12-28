@@ -67,10 +67,21 @@ afterEach(async () => {
   // Poll timers live at module scope; cancelling is the public way to stop them.
   api.cancelPrepare.mockResolvedValue(provider({ phase: 'unprepared' }))
   await useVoiceInputStore.getState().cancelPrepare(ID)
+  vi.unstubAllEnvs()
   vi.useRealTimers()
 })
 
 describe('voiceInputStore.loadCatalog', () => {
+  it('keeps paired transcription read-only without starting desktop model status polling', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    api.catalog.mockResolvedValue(catalog({ phase: 'downloading' }))
+    await useVoiceInputStore.getState().loadCatalog()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(phase()).toBe('downloading')
+    expect(api.providerStatus).not.toHaveBeenCalled()
+    expect(api.prepare).not.toHaveBeenCalled()
+  })
+
   it('loads once and reuses the cached catalog', async () => {
     api.catalog.mockResolvedValue(catalog({ phase: 'ready' }))
     await useVoiceInputStore.getState().loadCatalog()

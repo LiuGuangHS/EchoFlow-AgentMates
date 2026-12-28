@@ -1,8 +1,20 @@
 import { describe, expect, test } from 'bun:test'
 import { parseCronExpression } from './cron.js'
-import { buildCron, dateTimeInZone, isValidCron, parseCron, zonedDateTimeToIso } from './taskSchedule.js'
+import { buildCron, dateTimeInZone, isValidCron, parseCron, phoneTaskBinding, zonedDateTimeToIso } from './taskSchedule.js'
 
 describe('schedule editor contract', () => {
+  test('phone tasks inherit the target chat or bind an explicit model in a private project', () => {
+    const runtime = { providerId: 'saved', modelId: 'fast' }
+    const existing = { kind: 'session' as const, targetSessionId: 'existing' }
+    expect(phoneTaskBinding(existing, '/other', runtime)).toEqual({ execution: existing, notificationPolicy: 'none' })
+    const fresh = { kind: 'new-session' as const }
+    expect(phoneTaskBinding(fresh, '', { ...runtime, providerId: null })).toBeNull()
+    expect(phoneTaskBinding(fresh, '', { ...runtime, modelId: ' ' })).toBeNull()
+    expect(phoneTaskBinding(fresh, '/project', runtime)).toEqual({
+      execution: fresh, notificationPolicy: 'none', folderPath: '/project', providerId: 'saved', model: 'fast',
+    })
+  })
+
   test('round trips every repeat mode through the same expression used by the scheduler', () => {
     for (const expression of [
       '*/15 * * * *', '30 */4 * * *', '5 9 * * *', '5 9 * * 1-5',

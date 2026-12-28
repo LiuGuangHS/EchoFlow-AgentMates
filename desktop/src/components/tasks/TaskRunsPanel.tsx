@@ -279,16 +279,16 @@ export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
               const isExpanded = expandedId === run.id
               return (
                 <div key={run.id} className="py-2">
-                  <div className="flex min-h-7 items-center gap-2.5">
+                  <div className="flex min-h-7 flex-wrap items-center gap-x-2.5 gap-y-1">
                     {/* Status */}
                     <Badge tone={cfg.tone} icon={cfg.icon}>
                       {t(`tasks.runStatus.${run.status}` as any)} {/* dynamic key */}
                     </Badge>
 
                     {/* Time — mono, so timestamps line up down the column */}
-                    <span className="font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
+                    <time dateTime={run.startedAt} className="font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
                       {new Date(run.startedAt).toLocaleString()}
-                    </span>
+                    </time>
 
                     {/* Duration */}
                     {run.durationMs != null && (
@@ -297,7 +297,7 @@ export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
                       </span>
                     )}
 
-                    <div className="ml-auto flex items-center gap-1">
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-1 @max-xl:[&>button]:min-h-11">
                       {/* Open session — only after run completes (session is empty while running) */}
                       {run.sessionId && run.status !== 'running' && (
                         <Button

@@ -28,6 +28,7 @@ test('Android duty recovers pending addresses at startup, on arrival and after a
     const app = {
       ready: true, registry: { hosts: [] },
       async recoverAddress(notice, signal) {
+        if (app.error) return
         assert.equal(notice.hostId, 'laptop')
         calls.push(notice.addressProof)
         if (notice.addressProof === first) await hold.promise
@@ -54,6 +55,13 @@ test('Android duty recovers pending addresses at startup, on arrival and after a
     mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({}) }))
     mock.module('./modules/agentmates-duty', () => ({ default: duty }))
     const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    app.error = 'Device list unavailable'
+    NotificationBridge()
+    await Bun.sleep(0)
+    assert.deepEqual(acknowledged, [], 'a failed load must not consume the pending address as an unknown host')
+    assert.equal(pending.laptop, first)
+    for (const release of cleanups.splice(0)) release?.()
+    app.error = ''
     NotificationBridge()
     const resume = () => events.get('change')('active')
     const receive = () => events.get('onAddressChange')()

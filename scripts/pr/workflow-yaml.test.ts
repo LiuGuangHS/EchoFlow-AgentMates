@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -56,6 +56,8 @@ describe('workflow YAML', () => {
       id?: string
       uses?: string
       run?: string
+      if?: string
+      'continue-on-error'?: boolean
       'working-directory'?: string
       env?: Record<string, string>
       with?: Record<string, unknown>
@@ -64,8 +66,10 @@ describe('workflow YAML', () => {
     // Google publishes API 37 with a minor version in the SDK package ID.
     expect(sdk).toContain("'platforms;android-37.0'")
     const upload = steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact@'))
-    expect(steps.map(step => step['working-directory'])).not.toContain('desktop')
-    expect(source).not.toMatch(/ECHOFLOW_MOBILE_WORKSPACE_DIR|phone-workspace|vite build/)
+    expect(source).not.toContain('ECHOFLOW_MOBILE_WORKSPACE_DIR')
+    const install = steps.findIndex(step => step['working-directory'] === 'desktop' && step.run === 'bun install --frozen-lockfile')
+    const renderer = steps.findIndex(step => step['working-directory'] === 'desktop' &&
+      step.run === 'bun --no-env-file --no-install run vite build --mode phone-workspace --outDir "$RUNNER_TEMP/desktop" --emptyOutDir')
     const smoke = steps.findIndex(step => step.run?.includes('mobileRuntimeSmoke.ts'))
     const runtime = steps.findIndex(step => step.run?.includes('scripts/build-mobile-runtime.ts'))
     const prebuild = steps.findIndex(step => step.run?.includes('expo prebuild'))
@@ -73,21 +77,34 @@ describe('workflow YAML', () => {
     const workspaceCheck = steps.findIndex(step => step.id === 'verify-workspace')
     const verify = steps.findIndex(step => step.run?.includes('apksigner'))
     expect(smoke).toBeGreaterThanOrEqual(0)
+    expect(steps[smoke].run).toContain('./mobile/src/core/workspaceBridge.test.ts')
+    expect(steps[smoke].run).toContain('./mobile/src/ui/home/WorkspaceHome.test.ts')
+    expect(steps[smoke].run).toContain('./scripts/quality-gate/mock-llm/mobileScenario.test.ts')
     expect(runtime).toBeGreaterThan(smoke)
+    expect(install).toBeGreaterThanOrEqual(0)
+    expect(renderer).toBeGreaterThan(install)
+    expect(prebuild).toBeGreaterThan(renderer)
     expect(prebuild).toBeGreaterThan(runtime)
     expect(build).toBeGreaterThan(prebuild)
     for (const step of [steps[prebuild], steps[build]]) {
       expect(step.env?.ECHOFLOW_MOBILE_RUNTIME_DIR).toBe('${{ runner.temp }}/runtime')
+      expect(step.env?.ECHOFLOW_MOBILE_DESKTOP_DIR).toBe('${{ runner.temp }}/desktop')
     }
     expect(steps[build].env?.NODE_ENV).toBe('production')
+    expect(steps[build].run).toContain(':echoflow-local-runtime:testDebugUnitTest')
     expect(workspaceCheck).toBeGreaterThan(build)
     expect(verify).toBeGreaterThan(workspaceCheck)
     expect(steps[verify].run).toContain('"$APK_PATH"')
+    expect(steps[verify].run).toContain("grep -aqF 'workspaceAvailable'")
+    for (const index of [install, smoke, renderer, runtime, prebuild, build, workspaceCheck, verify]) {
+      expect(steps[index].if).toBeUndefined()
+      expect(steps[index]['continue-on-error']).toBeUndefined()
+    }
     expect(upload).toBeGreaterThan(verify)
     expect(steps[upload].with).toMatchObject({ path: 'artifacts/mobile-dev', 'if-no-files-found': 'error' })
   })
 
-  test('APK verification rejects any leftover embedded workspace before upload', () => {
+  test('APK verification requires the exact desktop and core and rejects any legacy workspace', () => {
     const { jobs } = parse(readFileSync(`${workflowDir}/build-mobile-dev.yml`, 'utf8'))
     const check = jobs.android.steps.find((step: { id?: string }) => step.id === 'verify-workspace')
     expect(check?.run).toContain('"$APK_PATH"')
@@ -97,22 +114,53 @@ describe('workflow YAML', () => {
     const root = mkdtempSync(join(tmpdir(), 'apk-workspace-'))
     try {
       const apk = join(root, 'test.apk')
-      const bundle = Buffer.from('EchoFlowLocalRuntime')
+      const desktop = join(root, 'desktop')
+      mkdirSync(join(desktop, 'assets'), { recursive: true })
+      mkdirSync(join(desktop, 'fonts'))
+      mkdirSync(join(root, 'runtime'))
+      const index = Buffer.from('<head><script type="module" src="./assets/index.js"></script></head>')
+      const script = Buffer.from('export default 1')
+      const font = Buffer.from([0, 255, 1])
+      const binary = Buffer.from([1, 0, 255])
+      const core = 'lib/arm64-v8a/libagentmates-sidecar.so'
+      writeFileSync(join(desktop, 'index.html'), index)
+      writeFileSync(join(desktop, 'assets/index.js'), script)
+      writeFileSync(join(desktop, 'fonts/inter.woff2'), font)
+      writeFileSync(join(root, 'runtime/libagentmates-sidecar.so'), binary)
+      const valid: Record<string, Uint8Array> = {
+        'assets/desktop/index.html': index,
+        'assets/desktop/assets/index.js': script,
+        'assets/desktop/fonts/inter.woff2': font,
+        [core]: binary,
+      }
       const verify = (files: Record<string, Uint8Array>) => {
-        writeFileSync(apk, zipSync({ 'assets/index.android.bundle': bundle, ...files }))
+        writeFileSync(apk, zipSync({ 'assets/index.android.bundle': Buffer.from('EchoFlowLocalRuntime'), ...files }))
         return Bun.spawnSync(['bash', '-e', '-c', check.run], {
           cwd: root,
           env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: root, RUNNER_TEMP: root, APK_PATH: apk },
         })
       }
-      expect(verify({ 'assets/workspace-icon.png': Buffer.from([1]) }).exitCode).toBe(0)
+      const complete = verify({ ...valid, 'assets/workspace-icon.png': Buffer.from([1]) })
+      expect(complete.exitCode, complete.stderr.toString()).toBe(0)
+      for (const path of Object.keys(valid)) {
+        const missing = { ...valid }
+        delete missing[path]
+        expect(verify(missing).exitCode, path).not.toBe(0)
+        const changed = Buffer.from(valid[path])
+        changed[changed.length - 1] ^= 1
+        expect(verify({ ...valid, [path]: changed }).exitCode, path).not.toBe(0)
+      }
       for (const path of [
         'assets/workspace', 'assets/workspace/', 'assets/workspace/index.html', 'assets/workspace/assets/stale.js',
+        'assets/desktop', 'assets/desktop/assets/stale.js', 'lib/x86_64/libagentmates-sidecar.so',
       ]) {
-        const result = verify({ [path]: path.endsWith('/') ? Buffer.alloc(0) : Buffer.from('stale') })
+        const result = verify({ ...valid, [path]: path.endsWith('/') ? Buffer.alloc(0) : Buffer.from('stale') })
         expect(result.exitCode).not.toBe(0)
         expect(result.stderr.toString()).toContain(path)
       }
+      rmSync(join(desktop, 'index.html'))
+      delete valid['assets/desktop/index.html']
+      expect(verify(valid).exitCode).not.toBe(0)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

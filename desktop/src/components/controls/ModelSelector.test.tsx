@@ -46,7 +46,9 @@ import { useUIStore } from '../../stores/uiStore'
 
 import { useMagpieStore } from '../../stores/magpieStore'
 
+import { api } from '../../api/client'
 import { providersApi } from '../../api/providers'
+import * as phone from '../../lib/phoneWorkspace'
 import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
 import type { SavedProvider } from '@/types/provider'
 
@@ -80,6 +82,13 @@ async function clickByRole(name: RegExp | string, role = 'button') {
   })
 }
 
+function resetOAuthStores() {
+  useHahaOAuthStore.setState(useHahaOAuthStore.getInitialState(), true)
+  useHahaOpenAIOAuthStore.setState(useHahaOpenAIOAuthStore.getInitialState(), true)
+  useHahaGrokOAuthStore.setState(useHahaGrokOAuthStore.getInitialState(), true)
+  useHahaDeepSeekOAuthStore.setState(useHahaDeepSeekOAuthStore.getInitialState(), true)
+}
+
 afterEach(() => {
   cleanup()
   Object.assign(runtimeMocks, { isMobileViewport: false, isDesktopRuntime: false })
@@ -88,10 +97,7 @@ afterEach(() => {
   useSessionRuntimeStore.setState(useSessionRuntimeStore.getInitialState(), true)
   useSessionStore.setState(useSessionStore.getInitialState(), true)
   useChatStore.setState(useChatStore.getInitialState(), true)
-  useHahaOAuthStore.setState(useHahaOAuthStore.getInitialState(), true)
-  useHahaOpenAIOAuthStore.setState(useHahaOpenAIOAuthStore.getInitialState(), true)
-  useHahaGrokOAuthStore.setState(useHahaGrokOAuthStore.getInitialState(), true)
-  useHahaDeepSeekOAuthStore.setState(useHahaDeepSeekOAuthStore.getInitialState(), true)
+  resetOAuthStores()
   useTabStore.setState(useTabStore.getInitialState(), true)
   useUIStore.setState(useUIStore.getInitialState(), true)
   useMagpieStore.setState(useMagpieStore.getInitialState(), true)
@@ -2370,6 +2376,130 @@ describe('ModelSelector', () => {
     expect(dropdown.style.top).toBe('158px')
     expect(dropdown.style.left).toBe('160px')
     expect(dropdown.style.width).toBe('360px')
+  })
+})
+
+describe('ModelSelector provider availability', () => {
+  const saved = {
+    id: 'saved', presetId: 'custom', name: 'Saved', apiFormat: 'anthropic' as const,
+    apiKey: '', hasApiKey: true, baseUrl: 'https://fixture.invalid',
+    models: { main: 'saved-model', haiku: '', sonnet: '', opus: '' },
+  }
+  const legacy = {
+    ...saved, id: 'legacy', name: 'Legacy', hasApiKey: false, models: { ...saved.models, main: 'legacy-model' },
+  }
+  const pairedPaths = ['claude-official', 'deepseek-account', 'grok-official', 'openai-official']
+    .map(id => '/api/providers/auth-status?providerId=' + id)
+
+  beforeEach(() => {
+    // Exercise the real status readers, with only their HTTP boundary stubbed.
+    resetOAuthStores()
+    runtimeMocks.isMobileViewport = true
+    useSettingsStore.setState({ locale: 'en', availableModels: MODELS, currentModel: MODELS[0] })
+    useProviderStore.setState({ hasLoadedProviders: true, providers: [], activeId: null })
+  })
+
+  function mockPhone(target: 'local' | 'lan' | 'remote') {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = target === 'local' ? '/phone/projects' : undefined
+    workspace.remote = target === 'remote'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    return vi.spyOn(api, 'get').mockResolvedValue({ hasAuth: false })
+  }
+
+  it('uses the paired LAN host at cold start and keeps each official provider independent of login state', async () => {
+    const get = mockPhone('lan').mockImplementation(async path => {
+      if (path.endsWith('grok-official')) throw new Error('Unavailable')
+      if (path.endsWith('openai-official')) return { hasAuth: 'true' }
+      return { hasAuth: path.endsWith('claude-official') || path.endsWith('deepseek-account') }
+    })
+    const select = vi.fn()
+    render(<ModelSelector onRuntimeSelectionChange={select} />)
+    await clickByRole('Loading...')
+
+    expect(get.mock.calls.map(([path]) => path).sort()).toEqual(pairedPaths)
+    expect(screen.getAllByRole('group').map(group => group.getAttribute('aria-label')))
+      .toEqual(['Claude Official', 'DeepSeek Account'])
+    await clickByRole(/Alpha/, 'option')
+    expect(select).toHaveBeenCalledWith(expect.objectContaining({ providerId: null, modelId: 'alpha' }))
+    expect(useHahaOAuthStore.getState().status).toBeNull()
+    expect(useHahaDeepSeekOAuthStore.getState().status).toBeNull()
+    expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+  })
+
+  it('checks the public host once on open alongside saved providers and ignores cached desktop logins', async () => {
+    const get = mockPhone('remote').mockImplementation(async path => ({
+      hasAuth: path.endsWith('openai-official') || path.endsWith('grok-official'),
+    }))
+    useHahaOAuthStore.setState({ status: { loggedIn: true, scopes: [], expiresAt: null, subscriptionType: null } })
+    useProviderStore.setState({ providers: [saved], activeId: saved.id })
+    render(<ModelSelector runtimeKey="paired" />)
+    expect(get).not.toHaveBeenCalled()
+    await clickByRole(/saved-model/)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await clickByRole(/saved-model/)
+
+    expect(get.mock.calls.map(([path]) => path).sort()).toEqual(pairedPaths)
+    expect(screen.getAllByRole('group').map(group => group.getAttribute('aria-label')))
+      .toEqual(['ChatGPT Official', 'Grok Official', 'Saved'])
+    expect(useHahaOAuthStore.getState().status?.loggedIn).toBe(true)
+    expect(useHahaOpenAIOAuthStore.getState().status).toBeNull()
+    expect(useHahaGrokOAuthStore.getState().status).toBeNull()
+  })
+
+  it('opens model configuration when the paired host has no available provider despite a desktop login', async () => {
+    const get = mockPhone('lan')
+    useHahaGrokOAuthStore.setState({ status: { loggedIn: true, expiresAt: null, email: null } })
+    await act(async () => { render(<ModelSelector runtimeKey="empty" />) })
+    expect(get.mock.calls.map(([path]) => path).sort()).toEqual(pairedPaths)
+    await clickByRole('Model Configuration')
+    expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
+    expect(screen.queryByRole('listbox')).toBeNull()
+  })
+
+  it('keeps a keyless local configuration in settings even when it was the restored selection', async () => {
+    const get = mockPhone('local')
+    useProviderStore.setState({ providers: [legacy], activeId: legacy.id })
+    useSessionRuntimeStore.getState().setSelection('local', { providerId: legacy.id, modelId: legacy.models.main })
+    render(<ModelSelector runtimeKey="local" />)
+    await clickByRole('Model Configuration')
+    expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(useProviderStore.getState().providers).toEqual([legacy])
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it.each(['local', 'lan', 'remote'] as const)('requires a new choice for an unavailable %s draft instead of showing a different default', async target => {
+    mockPhone(target)
+    useProviderStore.setState({ providers: target === 'local' ? [legacy, saved] : [saved], activeId: saved.id })
+    useSessionRuntimeStore.getState().setSelection('__draft__', { providerId: legacy.id, modelId: legacy.models.main })
+    render(<ModelSelector runtimeKey="__draft__" />)
+    await clickByRole('Select model')
+    await clickByRole(/saved-model/, 'option')
+    expect(useSessionRuntimeStore.getState().selections.__draft__).toMatchObject({
+      providerId: saved.id, modelId: saved.models.main,
+    })
+  })
+
+  it('offers only keyed local providers even though all API keys are redacted', async () => {
+    const get = mockPhone('local')
+    useProviderStore.setState({ providers: [legacy, saved], activeId: saved.id })
+    render(<ModelSelector runtimeKey="local" />)
+    await clickByRole(/saved-model/)
+    expect(screen.getByRole('group', { name: 'Saved' })).toBeVisible()
+    expect(screen.queryByRole('group', { name: 'Legacy' })).toBeNull()
+    expect(useProviderStore.getState().providers).toEqual([legacy, saved])
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('keeps the existing OAuth checks outside a phone workspace (desktop=%s)', async desktop => {
+    runtimeMocks.isDesktopRuntime = desktop
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ loggedIn: false })
+    await act(async () => { render(<ModelSelector runtimeKey="ordinary" />) })
+    expect(get.mock.calls.map(([path]) => path).sort()).toEqual([
+      '/api/haha-deepseek-oauth', '/api/haha-grok-oauth', '/api/haha-oauth', '/api/haha-openai-oauth',
+    ])
+    expect(screen.getByRole('button', { name: 'Configure model provider' })).toBeVisible()
   })
 })
 

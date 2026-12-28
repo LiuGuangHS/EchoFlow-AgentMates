@@ -11,6 +11,23 @@ export type TaskNotificationConfig = {
   channels: ('desktop' | 'telegram' | 'feishu')[]
 }
 
+/** A phone task inherits an existing chat or pins the selected saved model at creation. */
+export function phoneTaskBinding(
+  execution: TaskExecution,
+  folderPath: string,
+  runtime?: { providerId: string | null; modelId: string },
+) {
+  const binding = { execution, notificationPolicy: 'none' as const }
+  if (execution.kind === 'session') return binding
+  if (!runtime?.providerId?.trim() || !runtime.modelId?.trim()) return null
+  return {
+    ...binding,
+    ...(folderPath ? { folderPath } : {}),
+    providerId: runtime.providerId,
+    model: runtime.modelId,
+  }
+}
+
 function formatTime(hour: number, minute: number): string {
   return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
 }

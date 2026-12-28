@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { setDisclosure, getDisclosure, clearDisclosureMemory } from '@/lib/disclosureMemory'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import * as phone from '@/lib/phoneWorkspace'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import {
@@ -4150,6 +4151,20 @@ describe('MessageList nested tool calls', () => {
     expect(screen.queryByRole('button', { name: 'Add to chat' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Ask in side chat' })).toBeNull()
     expect(useWorkspaceChatContextStore.getState().referencesBySession).toEqual({})
+  })
+
+  it('adds Android selections to the current chat without offering an unavailable side chat', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages: [{
+      id: 'assistant-phone', type: 'assistant_text', content: 'Explain this isolated selection.', timestamp: 1,
+    }] }) } })
+    render(<MessageList />)
+    await selectMessageText(screen.getByText('Explain this isolated selection.'), 'isolated selection')
+    expect(screen.queryByRole('button', { name: 'Ask in side chat' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Add to chat' }))
+    expect(useWorkspaceChatContextStore.getState().referencesBySession[ACTIVE_TAB]).toMatchObject([
+      { quote: 'isolated selection', messageId: 'assistant-phone' },
+    ])
   })
 
   it('opens a side chat with a selected quote without adding it to the main composer', async () => {

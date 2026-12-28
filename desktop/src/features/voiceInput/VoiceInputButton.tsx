@@ -5,6 +5,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '@/i18n'
 import type { TranslationKey } from '@/i18n/locales/en'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import {
@@ -45,8 +46,8 @@ const ISSUE_KEYS: Record<DictationIssue, TranslationKey> = {
 const SOFT_ISSUES = new Set<DictationIssue>(['noSpeech', 'tooShort'])
 
 /**
- * The composer's dictation control. Shown in the desktop app while voice input
- * is switched on.
+ * The composer's dictation control. The packaged phone view uses only a
+ * paired computer's ready model. Downloads and settings belong to the desktop.
  *
  * Once the model is downloaded it starts a dictation and reports how the last
  * one ended (an issue, or text held back from the draft); while one is under
@@ -61,18 +62,31 @@ const SOFT_ISSUES = new Set<DictationIssue>(['noSpeech', 'tooShort'])
  */
 export function VoiceInputButton({ dictation, blocked = false, mobile = false }: VoiceInputButtonProps) {
   const t = useTranslation()
+  const phone = isPhoneWorkspaceMode()
   const ready = useVoiceInputStore(selectVoiceInputReady)
-  const needsModel = useVoiceInputStore(selectVoiceInputNeedsModel)
+  const needsModel = useVoiceInputStore(selectVoiceInputNeedsModel) && !phone
   const modelPhase = useVoiceInputStore(state => selectActiveVoiceProvider(state)?.preparation.phase)
   const loadCatalog = useVoiceInputStore(state => state.loadCatalog)
-  const [supported] = useState(() => isDesktopRuntime() && isVoiceCaptureSupported())
+  const [supported] = useState(() => {
+    const workspace = getPhoneWorkspace()
+    const available = phone ? workspace?.connected && workspace.voice : isDesktopRuntime()
+    return available && isVoiceCaptureSupported()
+  })
   const shortcut = useVoiceShortcutStore(selectActiveVoiceShortcut)
   const platform = useVoiceShortcutStore(state => state.platform)
   const { phase, issue, pendingText, correctionNotice } = dictation
 
   useEffect(() => {
-    if (supported) void loadCatalog()
-  }, [loadCatalog, supported])
+    if (!supported) return
+    void loadCatalog()
+    if (!phone) return
+    // A model can become ready on the computer while the phone is away.
+    const refresh = () => {
+      if (!document.hidden && !useVoiceInputStore.getState().loading) void loadCatalog({ force: true })
+    }
+    document.addEventListener('visibilitychange', refresh)
+    return () => document.removeEventListener('visibilitychange', refresh)
+  }, [loadCatalog, phone, supported])
 
   const engaged = phase !== 'idle' || pendingText !== null || issue !== null || correctionNotice !== null
   if (!supported || (!ready && !needsModel && !engaged)) return null
@@ -82,7 +96,7 @@ export function VoiceInputButton({ dictation, blocked = false, mobile = false }:
     useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
   }
   const label = !needsModel
-    ? shortcut
+    ? shortcut && !phone
       ? t('voice.composer.startWithShortcut', { shortcut: voiceShortcutText(shortcut, platform, t) })
       : t('voice.composer.start')
     : modelPhase === 'downloading' || modelPhase === 'verifying'
@@ -96,6 +110,7 @@ export function VoiceInputButton({ dictation, blocked = false, mobile = false }:
         label={label}
         size={mobile ? '2xl' : 'md'}
         tone="secondary"
+        disabled={phone && !ready}
         data-needs-model={needsModel || undefined}
         // Keep the caret in the composer: a click would otherwise blur it, and
         // the write-back position is the caret the user left there.

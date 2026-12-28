@@ -4,6 +4,7 @@ import { ScheduledTaskCard } from '@/components/tasks/ScheduledTaskCard'
 import { ScheduledTaskTrigger } from '@/components/tasks/ScheduledTaskTrigger'
 import { parseScheduledTaskResult } from '@/lib/scheduledTask'
 import { openSideChat } from '@/lib/workspace/openSideChat'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { ConversationImageGalleryContext } from '@/components/chat/conversationImageGallery'
 import { resolveConversationImages } from '@/components/chat/conversationImages'
 import { getServerBaseUrl } from '@/lib/desktopRuntime'
@@ -741,7 +742,7 @@ function SelectableChatMessage({
       }}
     >
       {children}
-      {!native && <ChatSelectionMenu selection={currentSelectionMenu} onAdd={addCurrentSelectionToChat} onSideChat={isLean ? undefined : askSelectionInSideChat} popoverRef={selectionMenuRef} />}
+      {!native && <ChatSelectionMenu selection={currentSelectionMenu} onAdd={addCurrentSelectionToChat} onSideChat={isLean || getPhoneWorkspace() ? undefined : askSelectionInSideChat} popoverRef={selectionMenuRef} />}
     </div>
   )
 }

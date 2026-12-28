@@ -160,17 +160,21 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
   ]
 
   return (
-    <div>
-      <div className="group flex items-center gap-3 px-4 py-3 transition-colors hover:bg-[var(--color-surface-hover)]">
+    <div className="@container">
+      <div
+        role="group"
+        aria-label={task.name}
+        className="group grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-3 py-3 transition-colors hover:bg-[var(--color-surface-hover)] @xl:flex @xl:gap-3 @xl:px-4"
+      >
         {/* Left: status + info */}
         <StatusDot
           tone={task.enabled ? 'success' : 'neutral'}
           size="md"
           label={finished ? t('scheduledChat.completed') : task.enabled ? t('tasks.active') : t('tasks.disabled')}
         />
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium text-[var(--color-text-primary)]">{task.name}</div>
-          <div className="mt-0.5 truncate text-xs text-[var(--color-text-tertiary)]">
+        <div className="min-w-0 flex-1 @max-xl:contents">
+          <div className="text-sm font-medium text-[var(--color-text-primary)] [overflow-wrap:anywhere] @xl:truncate">{task.name}</div>
+          <div className="col-start-2 col-end-4 row-start-2 truncate text-xs text-[var(--color-text-tertiary)] @xl:mt-0.5">
             {meta.map((part, index) => (
               <Fragment key={part.key}>
                 {index > 0 && ' · '}
@@ -185,18 +189,23 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
 
         {/* Right: schedule + actions. The schedule is a sentence, not code, so
             it is not set in mono; the raw cron stays on hover. */}
-        <Badge title={task.cron} icon={<Clock size={11} strokeWidth={2} aria-hidden="true" />}>
+        <Badge
+          title={task.cron}
+          icon={<Clock size={11} strokeWidth={2} aria-hidden="true" className="shrink-0" />}
+          className="col-start-2 col-end-4 row-start-3 max-w-full justify-self-start @max-xl:whitespace-normal @max-xl:[overflow-wrap:anywhere]"
+        >
           {describeTaskSchedule(task, t)}
         </Badge>
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="relative flex shrink-0 items-center gap-0.5">
           {/* Run Now */}
-          <div className="relative" ref={confirmation?.action === 'run' ? confirmRef : undefined}>
+          <div className="@xl:relative" ref={confirmation?.action === 'run' ? confirmRef : undefined}>
             <IconButton
               icon={isRunning
                 ? <Spinner className="text-[var(--color-info)]" />
                 : <Play size={16} strokeWidth={1.75} aria-hidden="true" />}
               label={t('tasks.runNow')}
+              className="@max-xl:min-h-11 @max-xl:min-w-11"
               showTooltip={canRun}
               size="sm"
               tone="secondary"
@@ -223,6 +232,7 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
           <IconButton
             icon={<ScrollText size={16} strokeWidth={1.75} aria-hidden="true" />}
             label={t('tasks.viewLogs')}
+            className="@max-xl:min-h-11 @max-xl:min-w-11"
             size="sm"
             tone="secondary"
             pressed={showLogs}
@@ -234,6 +244,7 @@ export function TaskRow({ task, showLogs, onToggleLogs }: Props) {
             <IconButton
               icon={<Ellipsis size={16} strokeWidth={1.75} aria-hidden="true" />}
               label={t('tasks.moreActions')}
+              className="@max-xl:min-h-11 @max-xl:min-w-11"
               size="sm"
               tone="secondary"
               aria-haspopup="menu"

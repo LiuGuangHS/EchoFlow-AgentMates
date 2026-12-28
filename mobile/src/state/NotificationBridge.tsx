@@ -17,7 +17,8 @@ import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/sha
 
 /** System buttons always open the app and revalidate the exact pending request. */
 export function NotificationBridge() {
-  const { registry, ready, recoverAddress } = useApp()
+  const { registry, ready: loaded, error, recoverAddress } = useApp()
+  const ready = loaded && !error
   const navigation = useRootNavigationState()
   const {
     preferences,

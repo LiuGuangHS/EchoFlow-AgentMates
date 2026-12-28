@@ -83,6 +83,7 @@ import {
   resolveSlashUiAction,
 } from './composerUtils'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useElementWidth } from '../../hooks/useElementWidth'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { checkUserMessageBudget, userMessageFrame } from '../../lib/userMessageBudget'
@@ -446,7 +447,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     blocked: !visible || composerDisabled || dictationLive || !activeTabId,
     menuOpen: slashMenuOpen || fileSearchOpen || plusMenuOpen || !!localSlashPanel,
   })
-  const sideChatAvailable = !native && !isLean && !isMemberSession && (Boolean(sideChat) || messageCount > 0)
+  const workspace = getPhoneWorkspace()
+  const sideChatAvailable = !workspace && !native && !isLean && !isMemberSession && (Boolean(sideChat) || messageCount > 0)
   // `useCompactControls` is about room, so it asks the column how wide it is —
   // never "is a side panel open". Until a measurement lands (jsdom, first
   // paint) it defers to the caller's `compact`, which keeps the
@@ -506,7 +508,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const showLocationInToolbar = !useCompactControls && !isMemberSession
   const embedLaunchControlsInToolbar = showLocationInToolbar && showLaunchControls
   const pendingSlashUiAction = !isMemberSession && !boundEngine && input.trim().startsWith('/')
-    ? resolveSlashUiAction(input.trim().slice(1))
+    ? resolveSlashUiAction(input.trim().slice(1), workspace)
     : null
   const hasDraft = input.trim().length > 0 || (!isMemberSession && (attachments.length > 0 || hasWorkspaceReferences))
   const nativeExtras = native && (attachments.length > 0 || hasWorkspaceReferences || mentions.length > 0 || input.trimStart().startsWith('/'))
@@ -713,7 +715,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   ])
 
   const refreshGitInfo = useCallback(() => {
-    if (!activeTabId || isMemberSession) {
+    if (!activeTabId || isMemberSession || workspace?.projectRoot) {
       setSessionGitInfo(null)
       return
     }
@@ -722,7 +724,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     }).catch(() => {
       if (currentChatRef.current === activeTabId) setSessionGitInfo(null)
     })
-  }, [activeTabId, isMemberSession])
+  }, [activeTabId, isMemberSession, workspace])
 
   useEffect(() => {
     refreshGitInfo()
@@ -845,8 +847,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       commands.push({ name, description: reference.description, kind: reference.kind })
     }
     // `/btw` forks the conversation so far; a blank session has none to fork.
-    return commands.filter(command => isComposerSlashCommandVisible(command) && (!isLean || isLeanSlashCommand(command, listedSlashCommandNames)) && (sideChatAvailable || command.name !== 'btw'))
-  }, [boundEngine, sessionState?.runtimeSnapshot?.commands, agentSlashCommands, slashCommands, listedSlashCommandNames, composerReferences, sideChatAvailable, isLean, isMemberSession, memberCliSessionId, memberSlashCommands, t])
+    return commands.filter(command =>
+      isComposerSlashCommandVisible(command) &&
+      (!isLean || isLeanSlashCommand(command, listedSlashCommandNames)) &&
+      (sideChatAvailable || command.name !== 'btw') &&
+      (!workspace || resolveSlashUiAction(command.name, workspace)?.type !== 'unavailable'),
+    )
+  }, [boundEngine, sessionState?.runtimeSnapshot?.commands, agentSlashCommands, slashCommands, listedSlashCommandNames, composerReferences, sideChatAvailable, isLean, isMemberSession, memberCliSessionId, memberSlashCommands, workspace, t])
 
   const filteredCommandGroups = useMemo(() => {
     return groupSlashCommands(filterSlashCommands(allSlashCommands, slashFilter))
@@ -1075,6 +1082,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     // Belt and braces: the composer is disabled too, but every send path (Enter,
     // slash-Enter, programmatic) funnels through here.
     if (composerDisabled || engineState === 'failed' || memberExecutionChanged() || nativeExtras || (native && (isActive || guideId))) return
+    if (pendingSlashUiAction?.type === 'unavailable') {
+      useUIStore.getState().addToast({ type: 'info', message: t(pendingSlashUiAction.message) })
+      return
+    }
     draftActions.edited()
     const text = input.trim()
     if (boundEngine && mentions.some(mention => (mention.kind === 'skill' || mention.kind === 'plugin') &&
@@ -1356,7 +1367,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         setSlashSelectedIndex((prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length)
         return true
       }
-      if (event.key === 'Enter') {
+      if (event.key === 'Enter' && pendingSlashUiAction?.type !== 'unavailable') {
         const selected = filteredCommands[slashSelectedIndex]
         if (
           exactSlashCommand &&

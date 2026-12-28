@@ -1,5 +1,6 @@
 import type { SettingsTab } from '../../stores/uiStore'
 import type { TranslationKey } from '../../i18n'
+import { canOpenPhoneSettingsTab, type PhoneWorkspace } from '../../lib/phoneWorkspace'
 import type { SlashCommandOption } from '../../types/slashCommand'
 
 export type {
@@ -43,13 +44,13 @@ const SLASH_CMD_DESCRIPTION_KEYS: Record<string, TranslationKey> = {
 const BUILT_IN_COMMAND_NAMES = new Set(Object.keys(SLASH_CMD_DESCRIPTION_KEYS))
 
 export const PANEL_SLASH_COMMANDS = [
-  { name: 'mcp' },
-  { name: 'skills' },
-  { name: 'save-workflow' },
-  { name: 'help' },
-  { name: 'status' },
-  { name: 'cost' },
-  { name: 'context' },
+  { name: 'mcp', phone: 'none' },
+  { name: 'skills', phone: 'none' },
+  { name: 'save-workflow', phone: 'none' },
+  { name: 'help', phone: 'all' },
+  { name: 'status', phone: 'session' },
+  { name: 'cost', phone: 'session' },
+  { name: 'context', phone: 'session' },
 ] as const
 
 export const SETTINGS_SLASH_COMMANDS = [
@@ -276,16 +277,39 @@ export type SlashUiAction =
   | {
       type: 'model'
     }
+  | {
+      type: 'unavailable'
+      message: TranslationKey
+    }
 
-export function resolveSlashUiAction(value: string): SlashUiAction | null {
+export function resolveSlashUiAction(
+  value: string,
+  workspace?: Pick<PhoneWorkspace, 'projectRoot'> | null,
+  source: 'draft' | 'session' = 'session',
+): SlashUiAction | null {
   const normalizedValue = SLASH_COMMAND_ALIASES.find((alias) => alias.name === value)?.target ?? value
   const panelCommand = PANEL_SLASH_COMMANDS.find((command) => command.name === normalizedValue)
+  // A missing action falls through to the model. Keep unsupported local commands
+  // distinct so a typed command stays in the draft even when the menu omits it.
+  if (workspace && (panelCommand?.phone === 'none' || parseSideQuestionCommand(`/${value}`) !== null)) {
+    return { type: 'unavailable', message: 'settings.runtime.antigravity.unsupported' }
+  }
+
   if (panelCommand) {
+    if (workspace && source === 'draft' && panelCommand.phone === 'session') {
+      return { type: 'unavailable', message: 'slash.inspector.error.noActiveSession' }
+    }
     return { type: 'panel', command: panelCommand.name }
   }
 
   const settingsCommand = SETTINGS_SLASH_COMMANDS.find((command) => command.name === normalizedValue)
   if (settingsCommand) {
+    if (workspace && !canOpenPhoneSettingsTab(settingsCommand.tab, workspace)) {
+      return {
+        type: 'unavailable',
+        message: workspace.projectRoot ? 'settings.runtime.antigravity.unsupported' : 'h5Settings.desktopOnly',
+      }
+    }
     return { type: 'settings', tab: settingsCommand.tab }
   }
 

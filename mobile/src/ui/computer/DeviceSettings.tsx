@@ -21,7 +21,7 @@ import {
   Separator,
   useColors,
 } from '../kit'
-import { goHome } from '../navigation'
+import { goHome, openDeviceSettings } from '../navigation'
 import { errorText } from '../theme'
 import { modeName, effortName } from '../modes'
 import { StatusDot, useNow } from '../home/parts'
@@ -60,7 +60,7 @@ export function DeviceSettings({
   const [autoOpen, setAutoOpen] = useState(false)
 
   const access = permissionAccess(host)
-  const go = (pathname: '/models' | '/schedules' | '/activity') =>
+  const go = (pathname: '/schedules' | '/activity') =>
     router.push({ pathname, params: { host: host.id } })
   // 一项读到就显示值；读失败显示“读取失败”；还没回来显示“读取中…”。
   const shown = (key: ComputerKey, value: string | undefined) =>
@@ -146,14 +146,14 @@ export function DeviceSettings({
             icon="cpu"
             title="模型"
             value={shown('model', values.model)}
-            onPress={() => go('/models')}
+            onPress={() => openDeviceSettings(host.id, 'providers')}
           />
           <Separator inset={48} />
           <SettingRow
             glyph={<GaugeGlyph color={colors.ink2} />}
             title="思考强度"
             value={shown('effort', values.effort && effortName(values.effort))}
-            onPress={() => go('/models')}
+            onPress={() => openDeviceSettings(host.id, 'general')}
           />
           <Separator inset={48} />
           <SettingRow

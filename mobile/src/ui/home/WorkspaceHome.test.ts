@@ -1,0 +1,454 @@
+import { test } from 'bun:test'
+import { phoneScreen } from '../test/phoneScreen'
+
+const setup = `
+  const phone = { id: '@phone', name: '此手机', url: 'http://127.0.0.1:41877', auth: 'lan' }
+  const desk = { id: 'desk', name: '书房电脑', url: 'https://desk.example.org', auth: 'remote' }
+  const sessionId = 'e46a17fc-a381-42af-bab6-ed9d2135661b'
+  let starts = 0, holds = 0, focused = true, loads = 0, viewAvailable = true
+  const app = {
+    ready: true, workspaceAvailable: true, registry: {}, phoneProject: '/private/project',
+    drafts: new (require('./src/state/storage').Drafts)(),
+    startPhone: async () => { starts++; return true },
+  }
+  const connection = {}
+  function select(host, credential) {
+    app.registry.selectedId = host.id
+    Object.assign(connection, { host, credential, client: { host } })
+  }
+  select(phone, 'fixture-phone')
+  mock.module('./src/state/AppContext', () => ({ useApp: () => app, useConnection: () => connection, pushTokens: {} }))
+  const dashboard = { holdActivityScope() { holds++; return () => holds-- } }
+  mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => dashboard }))
+  stub('./src/ui/home/Dashboard', 'Dashboard')
+  mock.module('./src/ui/kit', () => ({
+    useColors: () => ({}), Button: 'Button', Loading: 'Loading', ScreenView: 'ScreenView', NavBar: 'NavBar',
+    ListRow: 'ListRow', Group: 'Group', SectionHeader: 'SectionHeader', Segmented: 'Segmented', Separator: 'Separator',
+    Icon: 'Icon', Mono: 'Mono', LargeTitle: 'LargeTitle', InlineError: 'InlineError', Footnote: 'Footnote', Switch: 'Switch',
+  }))
+  const back = new Set()
+  const BackHandler = {
+    addEventListener(name, fn) {
+      assert.equal(name, 'hardwareBackPress')
+      back.add(fn)
+      return { remove: () => back.delete(fn) }
+    },
+  }
+  const links = []
+  const Linking = { async openURL(url) { links.push(url) } }
+  mock.module('react-native', () => ({
+    BackHandler, Linking, Alert: { alert: text => alerts.push(text) },
+    View: 'View', ScrollView: 'ScrollView', Platform: { OS: 'android' },
+  }))
+  mock.module('expo-router', () => ({
+    Redirect: 'Redirect',
+    router: { push: target => navigation.push(target), dismissTo: target => navigation.push(target) },
+    useLocalSearchParams: () => route,
+    useFocusEffect: fn => effect(() => focused ? fn() : undefined, [fn, focused]),
+  }))
+  mock.module('expo', () => ({
+    requireNativeView(name) {
+      assert.equal(name, 'EchoFlowLocalRuntime')
+      if (!viewAvailable) throw Error('view missing')
+      loads++
+      return 'WorkspaceView'
+    },
+  }))
+  const sockets = []
+  const factory = via => options => {
+    const socket = {
+      via, options, readyState: 1, sent: [], closes: 0,
+      send(data) { this.sent.push(data) },
+      close() { this.closes++ },
+    }
+    sockets.push(socket)
+    return socket
+  }
+  mock.module('./src/state/api', () => ({ nativeSocketFactory: factory('native') }))
+  mock.module('./src/core/hostLink', () => ({
+    hostLinks: { get: host => host.auth === 'remote' ? { socketFactory: factory(host.url) } : undefined },
+  }))
+  const entry = screen(require('./src/app/index').default)
+  const home = screen(entry.render().type)
+  const attach = tree => {
+    const view = find(tree, 'WorkspaceView')
+    const posts = []
+    view.props.ref.current = { async postMessage(data) { posts.push(JSON.parse(data)) } }
+    const send = message => view.props.onMessage({ nativeEvent: { data: JSON.stringify(message) } })
+    send({ type: 'hello' })
+    return { view, posts, send }
+  }
+  const open = node => {
+    const mount = screen(node.type)
+    const render = (current = node) => mount.render(current.props)
+    return { ...attach(render()), render, dispose: mount.dispose }
+  }
+  function checkFocus(count) {
+    assert.equal(holds, count)
+    assert.equal(back.size, count)
+  }
+`
+
+test('native navigation releases focus and returns to the original connected document', () => {
+  phoneScreen(setup + `
+    const node = home.render()
+    const page = open(node)
+    page.send({ type: 'ready' })
+    page.send({ type: 'connect', id: 1, sessionId })
+    const [socket] = sockets
+    assert.equal(socket.via, 'native')
+    socket.onopen()
+    checkFocus(1)
+    assert.equal([...back][0](), false)
+    page.send({ type: 'backEnabled', enabled: true })
+    assert.equal([...back][0](), true)
+    assert.equal(page.posts[0].projectRoot, app.phoneProject)
+    assert.deepEqual(page.posts.slice(1), [{ type: 'open', id: 1 }, { type: 'back' }])
+    page.send({ type: 'navigate', page: 'settings' })
+    focused = false
+    page.render()
+    checkFocus(0)
+    assert.equal(socket.closes, 0)
+    focused = true
+    assert.equal(home.render().key, node.key)
+    assert.equal(find(page.render(home.render()), 'WorkspaceView').props.ref, page.view.props.ref)
+    checkFocus(1)
+    assert.equal(loads, 1)
+    page.send({ type: 'send', id: 1, data: 'after return' })
+    socket.onmessage({ data: 'reply' })
+    assert.deepEqual(socket.sent, ['after return'])
+    assert.deepEqual(page.posts.at(-1), { type: 'message', id: 1, data: 'reply' })
+    assert.equal(sockets.length, 1)
+    page.send({ type: 'navigate', page: 'hosts' })
+    page.send({ type: 'navigate', page: 'dashboard' })
+    page.send({ type: 'files', sessionId })
+    assert.deepEqual(navigation, [
+      { pathname: '/settings', params: { source: 'workspace' } }, '/hosts', '/dashboard',
+      { pathname: '/files', params: { id: sessionId, host: '@phone', tab: 'all' } },
+    ])
+    const panel = screen(require('./src/app/dashboard').default)
+    assert.equal(panel.render().type, 'Dashboard')
+    app.workspaceAvailable = false
+    assert.equal(panel.render().props.href, '/')
+    panel.dispose()
+    page.dispose()
+    page.send({ type: 'navigate', page: 'hosts' })
+    assert.equal(navigation.length, 4)
+    assert.equal(socket.closes, 1)
+    checkFocus(0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('web links use the phone browser and leave the working document in place', () => {
+  phoneScreen(setup + `
+    const page = open(home.render())
+    const link = url => page.send({ type: 'external', url })
+    link('https://example.org/key')
+    for (const bad of ['file:///tmp/notes', 'intent://install', 'javascript:alert(1)', 'https://name:password@example.org/', '../tasks.md', null]) link(bad)
+    assert.deepEqual(links, ['https://example.org/key'])
+    assert.equal(find(page.render(home.render()), 'WorkspaceView').props.ref, page.view.props.ref)
+    Linking.openURL = async () => { throw Error('missing browser') }
+    link('https://example.org/project')
+    await tick()
+    assert.equal(alerts.length, 1)
+    page.dispose()
+    link('https://example.org/late')
+    await tick()
+    assert.equal(alerts.length, 1)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('switching devices restores only that device’s unsent desktop composer, never its outgoing requests', () => {
+  phoneScreen(setup + `
+    const composer = JSON.stringify({ input: 'keep me', workDir: '/private/project/A', mentions: [], team: true })
+    const attachments = JSON.stringify([{ name: 'notes.md' }])
+    const local = open(home.render())
+    local.send({ type: 'draft', composer, attachments })
+    local.dispose()
+    select(desk, 'fixture-desk')
+    const paired = open(home.render())
+    assert.equal(paired.posts[0].composer, undefined)
+    paired.send({ type: 'draft', composer: 'desk-only', host: phone.id })
+    paired.dispose()
+    local.send({ type: 'draft', composer: null })
+    select(phone, 'fixture-phone')
+    const restored = open(home.render())
+    assert.equal(restored.posts[0].composer, composer)
+    assert.equal(restored.posts[0].attachments, attachments)
+    restored.send({ type: 'draft', composer: 'edited' })
+    restored.dispose()
+    const updated = open(home.render())
+    assert.equal(updated.posts[0].composer, 'edited')
+    assert.equal(updated.posts[0].attachments, attachments)
+    updated.send({ type: 'draft', composer: null })
+    updated.dispose()
+    const cleared = open(home.render())
+    assert.equal(cleared.posts[0].composer, undefined)
+    assert.equal(cleared.posts[0].attachments, undefined)
+    cleared.dispose()
+    app.drafts.removeHost(desk.id)
+    select(desk, 'fixture-desk')
+    const forgotten = open(home.render())
+    assert.equal(forgotten.posts[0].composer, undefined)
+    assert.equal(sockets.length, 0)
+    forgotten.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('output files use the bound device and return to the same document on both phone and paired hosts', () => {
+  phoneScreen(setup + `
+    // Exercise the actual router's query serialization and the reader's extra decode.
+    const { resolveHref } = require('expo-router/build/link/href')
+    const { getStateFromPath } = require('expo-router/build/fork/getStateFromPath')
+    mock.module('expo-router/build/Route', () => ({ LocalRouteParamsContext: {} }))
+    mock.module('expo-router/build/link/preview/PreviewRouteContext', () => ({ usePreviewInfo: () => ({}) }))
+    const { useLocalSearchParams } = require('expo-router/build/hooks/useLocalSearchParams')
+    const hooks = require('react')
+    const use = () => route.params
+    mock.module('react', () => ({ ...hooks, use, default: { ...React, use } }))
+    for (const host of [phone, desk]) {
+      select(host, 'fixture')
+      const node = home.render()
+      const page = open(node)
+      page.send({ type: 'ready' })
+      const message = { type: 'file', sessionId, path: 'tasks.md', host: 'other' }
+      for (const path of ['tasks.md', '输出/notes #1%20.md', '%2e%2e/literal%2F.md', 'docs/100%.md']) {
+        page.send({ ...message, path })
+        const target = navigation.pop()
+        assert.equal(target.pathname, '/file')
+        const state = getStateFromPath(resolveHref(target), { screens: { file: 'file' } })
+        route.params = state.routes[0].params
+        assert.deepEqual(useLocalSearchParams(), { id: sessionId, host: host.id, path })
+      }
+      focused = false
+      page.render()
+      checkFocus(0)
+      focused = true
+      assert.equal(find(page.render(home.render()), 'WorkspaceView').props.ref, page.view.props.ref)
+      page.dispose()
+      page.send(message)
+      assert.equal(navigation.length, 0)
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('dashboard model configuration returns to the live settings tab only for its own device', () => {
+  phoneScreen(setup + `
+    mock.module('expo-constants', () => ({ default: {} }))
+    mock.module('./modules/echoflow-android-update', () => ({ androidUpdateNotice: async () => null }))
+    mock.module('./src/state/h5', () => ({ isH5: false }))
+    mock.module('./src/state/PushRegistrationContext', () => ({
+      usePushRegistration() {}, useRetryPushRegistration() {},
+    }))
+    const preferences = require('./src/state/preferences').migratePreferences(null)
+    mock.module('./src/state/PreferencesContext', () => ({ usePreferences: () => ({ preferences }) }))
+    mock.module('./src/ui/settings/useDutyStatus', () => ({ useDutyStatus: () => null, requestBackgroundRunning() {} }))
+    mock.module('./src/ui/settings/useSystemPermissions', () => ({
+      useSystemPermissions: () => ({ notifications: null, channels: {} }),
+    }))
+    mock.module('./src/ui/theme', () => ({ useTheme: () => ({ appearance: 'system' }), errorText: String }))
+    stub('./src/core/systemPermissions', 'openAppSettings', 'openChannelSettings', 'openNotificationSettings',
+      'requestNotificationStatus', 'scheduleTestNotification')
+    stub('./src/ui/Logo', 'Logo')
+    stub('./src/ui/profile/ProfileEntry', 'ProfileEntry')
+    stub('./src/ui/settings/DeliveryCard', 'DeliveryCard')
+    stub('./src/ui/settings/QuietHoursSheet', 'QuietHoursSheet')
+    const settings = screen(require('./src/app/settings').default)
+    for (const host of [phone, desk]) {
+      select(host, 'fixture')
+      app.workspaceAvailable = true
+      const page = open(home.render())
+      page.send({ type: 'navigate', page: 'settings' })
+      const target = navigation.pop()
+      assert.equal(target.pathname, '/settings')
+      route.source = target.params.source
+      const native = settings.render()
+      assert.ok(find(native, 'LargeTitle', '手机设置'))
+      assert.ok(find(native, 'SectionHeader', '手机任务面板外观'))
+      assert.equal(find(native, 'ListRow', '模型配置'), undefined)
+      assert.ok(find(native, 'DeliveryCard'))
+      assert.ok(find(native, 'ListRow', '切换设备'))
+      delete route.source
+      find(settings.render(), 'ListRow', '模型配置').props.onPress()
+      assert.deepEqual(navigation.pop(), { pathname: '/models', params: { host: host.id } })
+      page.send({ type: 'ready' })
+      focused = false
+      page.render()
+      find(settings.render(), 'ListRow', '模型配置').props.onPress()
+      assert.deepEqual(navigation.splice(0), ['/'])
+      assert.deepEqual(page.posts.slice(1), [{ type: 'settings', tab: 'providers' }])
+      const { openDeviceSettings } = require('./src/ui/navigation')
+      const other = host === phone ? desk : phone
+      openDeviceSettings(other.id, 'providers')
+      assert.deepEqual(navigation.pop(), { pathname: '/models', params: { host: other.id } })
+      assert.equal(page.posts.length, 2)
+      focused = true
+      assert.equal(find(page.render(home.render()), 'WorkspaceView').props.ref, page.view.props.ref)
+      page.dispose()
+      find(settings.render(), 'ListRow', '模型配置').props.onPress()
+      assert.deepEqual(navigation.pop(), { pathname: '/models', params: { host: host.id } })
+      app.workspaceAvailable = false
+      route.source = 'workspace'
+      assert.ok(find(settings.render(), 'ListRow', '模型配置'))
+    }
+    settings.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('each device, address and credential owns its renderer, requests, socket and native targets', () => {
+  phoneScreen(setup + `
+    const local = entry.render()
+    const phonePage = open(home.render())
+    phonePage.send({ type: 'navigate', page: 'models' })
+    assert.deepEqual(navigation, [], 'the renderer owns model settings')
+    select(desk, 'fixture-desk')
+    const paired = entry.render()
+    assert.notEqual(paired.key, local.key)
+    phonePage.dispose()
+    home.dispose()
+    const remote = screen(paired.type)
+    const before = remote.render()
+    let pending
+    connection.client.request = (_, { signal }) => new Promise(resolve => { pending = { signal, resolve } })
+    const old = open(before)
+    old.send({ type: 'ready' })
+    old.send({ type: 'request', id: 1, method: 'GET', path: '/api/models' })
+    old.send({ type: 'connect', id: 2, sessionId })
+    assert.equal(sockets[0].via, desk.url)
+    assert.equal(old.posts[0].projectRoot, undefined)
+    assert.equal(old.posts[0].remote, true)
+    select({ ...desk, url: 'https://moved.example.org' }, 'fixture-desk')
+    const moved = remote.render()
+    assert.notEqual(moved.key, before.key)
+    old.dispose()
+    assert.equal(pending.signal.aborted, true)
+    assert.equal(sockets[0].closes, 1)
+    const page = open(moved)
+    pending.resolve({ stale: true })
+    sockets[0].onmessage({ data: 'stale' })
+    old.send({ type: 'navigate', page: 'hosts' })
+    await tick()
+    assert.equal(old.posts.length, 1)
+    assert.equal(page.posts.length, 1)
+    page.send({ type: 'connect', id: 1, sessionId })
+    assert.equal(sockets[1].via, connection.host.url)
+    assert.equal(sockets[1].options.url, 'wss://moved.example.org/ws/' + sessionId)
+    select(connection.host, 'fixture-rotated')
+    const rotated = remote.render()
+    assert.notEqual(rotated.key, moved.key)
+    assert.ok(!String(rotated.key).includes(connection.credential))
+    page.dispose()
+    const current = open(rotated)
+    current.send({ type: 'connect', id: 1, sessionId })
+    assert.equal(sockets[2].options.headers.Authorization, 'Bearer fixture-rotated')
+    current.send({ type: 'navigate', page: 'models' })
+    current.send({ type: 'files', sessionId })
+    current.send({ type: 'navigate', page: 'phone' })
+    assert.equal(starts, 1)
+    assert.deepEqual(navigation, [
+      { pathname: '/files', params: { host: desk.id, id: sessionId, tab: 'all' } },
+    ])
+    current.dispose()
+    assert.deepEqual(sockets.map(socket => socket.closes), [1, 1, 1])
+    checkFocus(0)
+    remote.dispose()
+    entry.dispose()
+  `)
+})
+
+test('loading credentials waits, missing credentials or a missing device use the native dashboard', () => {
+  phoneScreen(setup + `
+    connection.client = null
+    connection.credential = undefined
+    assert.ok(find(home.render(), 'Loading'))
+    connection.error = 'credentials unavailable'
+    assert.equal(home.render().type, 'Dashboard')
+    connection.error = ''
+    select(desk, '')
+    assert.equal(home.render().type, 'Dashboard')
+    connection.host = undefined
+    assert.equal(home.render().type, 'Dashboard')
+    assert.equal(loads, 0)
+    select(desk, 'fixture-desk')
+    viewAvailable = false
+    const node = home.render()
+    const unavailable = screen(node.type)
+    assert.equal(unavailable.render(node.props).type, 'Dashboard')
+    checkFocus(0)
+    unavailable.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('renderer failure, retry and startup timeout release resources and leave the native routes available', () => {
+  phoneScreen(setup + `
+    const timers = new Set()
+    globalThis.setTimeout = fn => { timers.add(fn); return fn }
+    globalThis.clearTimeout = fn => timers.delete(fn)
+    const page = open(home.render())
+    assert.equal(timers.size, 1)
+    page.send({ type: 'ready' })
+    assert.equal(timers.size, 0)
+    page.send({ type: 'connect', id: 1, sessionId })
+    page.view.props.onFailure()
+    const fallback = home.render()
+    assert.ok(find(fallback, 'InlineError'))
+    page.dispose()
+    assert.equal(sockets[0].closes, 1)
+    checkFocus(0)
+    find(fallback, 'Button', '切换设备').props.onPress()
+    find(fallback, 'Button', '打开手机任务面板').props.onPress()
+    assert.deepEqual(navigation, ['/hosts', '/dashboard'])
+    await find(fallback, 'Button', '重新打开工作区').props.onPress()
+    assert.equal(starts, 1)
+    const retry = open(home.render())
+    assert.equal(retry.posts[0].type, 'welcome')
+    page.send({ type: 'navigate', page: 'settings' })
+    page.view.props.onFailure()
+    assert.equal(navigation.length, 2, 'the old view cannot control the retry')
+    assert.equal(find(home.render(), 'InlineError'), undefined)
+    checkFocus(1)
+    const [expire] = timers
+    expire()
+    assert.ok(find(home.render(), 'InlineError'))
+    retry.dispose()
+    assert.equal(timers.size, 0)
+    checkFocus(0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a failed handshake or native write retries only the selected computer', () => {
+  phoneScreen(setup + `
+    select(desk, 'fixture-desk')
+    const page = open(home.render())
+    page.send({ type: 'failed' })
+    const retry = find(home.render(), 'Button', '重新打开工作区')
+    page.dispose()
+    await retry.props.onPress()
+    const next = open(home.render())
+    assert.equal(next.posts[0].name, desk.name)
+    assert.equal(starts, 0)
+    next.view.props.ref.current.postMessage = async () => { throw Error('document closed') }
+    next.send({ type: 'backEnabled', enabled: true })
+    assert.equal([...back][0](), true)
+    await tick()
+    assert.ok(find(home.render(), 'InlineError'))
+    next.dispose()
+    checkFocus(0)
+    home.dispose()
+    entry.dispose()
+  `)
+})

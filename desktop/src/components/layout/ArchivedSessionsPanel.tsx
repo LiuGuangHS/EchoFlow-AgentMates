@@ -16,12 +16,14 @@ import { resolveProjectDisplayName } from '@/stores/projectDisplayNameStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useTabStore } from '@/stores/tabStore'
 import type { SessionListItem } from '@/types/session'
-import { SidebarMenuItem } from './SidebarMenuItem'
+import { SidebarMenu, SidebarMenuItem } from './SidebarMenuItem'
 import { getSessionProjectKey, projectTitle } from './sidebarTaskGroups'
 
 type Props = {
   /** Limits the list to one project; omitted, every project's archive shows. */
   projectRoot?: string
+  touch?: boolean
+  onNavigate?: () => void
   onBack: () => void
 }
 type ArchivePage = { sessions: SessionListItem[]; nextCursor: string | null; offset: number; hasMore: boolean; total: number | null }
@@ -43,7 +45,7 @@ function titleForProject(projectKey: string): string {
   return resolveProjectDisplayName(projectKey) || projectTitle(projectKey)
 }
 
-function ArchivedSessionList({ projectRoot, onBack }: Props) {
+function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack }: Props) {
   const t = useTranslation()
   const errorId = useId()
   const activeTabId = useTabStore((s) => s.activeTabId)
@@ -61,9 +63,9 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
   const restoringRef = useRef<string | null>(null)
   const retryResetRef = useRef(true)
 
-  useDismissable({ open: menu !== null, refs: [menuRef], onDismiss: () => setMenu(null), closeOnViewportChange: true })
+  useDismissable({ open: !touch && menu !== null, refs: [menuRef], onDismiss: () => setMenu(null), closeOnViewportChange: true })
   const menuPosition = useAnchoredPosition({
-    open: menu !== null,
+    open: !touch && menu !== null,
     anchorRect: { top: menu?.y ?? 0, bottom: menu?.y ?? 0, left: menu?.x ?? 0, right: menu?.x ?? 0 },
     floatingRef: menuRef,
     offset: 0,
@@ -158,6 +160,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
   const openSession = (session: SessionListItem) => {
     useSessionStore.getState().openHistoricalSession(session)
     useChatStore.getState().connectToSession(session.id)
+    onNavigate?.()
   }
 
   // Across all projects, rows group under their project in server order.
@@ -176,12 +179,12 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
 
   return (
     <div data-testid="sidebar-archive-view">
-      <div className="flex h-7 items-center gap-1 pr-2">
+      <div className={`flex ${touch ? 'h-11' : 'h-7'} items-center gap-1 pr-2`}>
         <IconButton
           icon={<ChevronLeft size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
           label={t('sidebar.archiveBack')}
           onClick={onBack}
-          size="xs"
+          size={touch ? '2xl' : 'xs'}
           tone="muted"
           surface="sidebar"
         />
@@ -224,7 +227,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
               const title = session.title || t('tabs.untitled')
               const relativeTime = formatRelativeTime(session.modifiedAt, t)
               return (
-                <div key={session.id} data-archived-session-id={session.id} className="group/archived relative mb-px last:mb-0">
+                <div key={session.id} data-archived-session-id={session.id} className="group/archived relative mb-px flex items-center last:mb-0">
                   <button
                     type="button"
                     onClick={() => openSession(session)}
@@ -233,7 +236,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
                       setMenu({ session, x: event.clientX, y: event.clientY })
                     }}
                     title={title}
-                    className={`flex h-[30px] w-full items-center gap-1.5 rounded-[var(--radius-sm)] pl-8 pr-2 text-left text-[13px] transition-[background,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                    className={`flex ${touch ? 'h-11' : 'h-[30px]'} min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-sm)] pl-8 pr-2 text-left text-[13px] transition-[background,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                       session.id === activeTabId
                         ? 'bg-[var(--color-sidebar-item-active)] font-medium text-[var(--color-text-primary)] shadow-[0_0_0_1px_var(--color-border),var(--shadow-raised)]'
                         : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
@@ -242,14 +245,14 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
                     <span className="min-w-0 flex-1 truncate">{title}</span>
                     {/* The restore control takes this place on hover and focus. */}
                     <span
-                      className="flex-shrink-0 whitespace-nowrap text-[11px] font-normal tabular-nums text-[var(--color-text-tertiary)] group-hover/archived:invisible group-focus-within/archived:invisible"
+                      className={`flex-shrink-0 whitespace-nowrap text-[11px] font-normal tabular-nums text-[var(--color-text-tertiary)] ${touch ? '' : 'group-hover/archived:invisible group-focus-within/archived:invisible'}`}
                       title={t('session.lastUpdated', { time: relativeTime })}
                     >
                       {relativeTime}
                     </span>
                   </button>
                   <div
-                    className={`absolute right-1 top-1/2 -translate-y-1/2 transition-opacity duration-150 group-hover/archived:pointer-events-auto group-hover/archived:opacity-100 group-focus-within/archived:pointer-events-auto group-focus-within/archived:opacity-100 ${
+                    className={touch ? 'flex shrink-0' : `absolute right-1 top-1/2 -translate-y-1/2 transition-opacity duration-150 group-hover/archived:pointer-events-auto group-hover/archived:opacity-100 group-focus-within/archived:pointer-events-auto group-focus-within/archived:opacity-100 ${
                       restoringId === session.id ? 'opacity-100' : 'pointer-events-none opacity-0'
                     }`}
                   >
@@ -260,7 +263,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
                       onClick={() => void restoreSession(session.id)}
                       disabled={loading || restoringId !== null}
                       loading={restoringId === session.id}
-                      size="xs"
+                      size={touch ? '2xl' : 'xs'}
                       tone="muted"
                       surface="sidebar"
                     />
@@ -296,10 +299,12 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
           the section sits below the window top, or was cut off entirely.
           Portalled, it is placed against the window. */}
       {menu && createPortal(
-        <div
+        <SidebarMenu
           ref={menuRef}
-          role="menu"
-          className="fixed z-[var(--z-dropdown)] min-w-[180px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+          touch={touch}
+          title={menu.session.title || t('tabs.untitled')}
+          onClose={() => setMenu(null)}
+          className="min-w-[180px]"
           style={menuPosition.style}
         >
           <SidebarMenuItem
@@ -309,7 +314,7 @@ function ArchivedSessionList({ projectRoot, onBack }: Props) {
           >
             {t('sidebar.restoreSession')}
           </SidebarMenuItem>
-        </div>,
+        </SidebarMenu>,
         document.body,
       )}
     </div>

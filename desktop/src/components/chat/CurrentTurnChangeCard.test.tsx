@@ -77,7 +77,8 @@ vi.mock('../../hooks/useMobileViewport', () => ({ useMobileViewport: () => viewp
 const turnDiff = vi.hoisted(() => ({ get: vi.fn() }))
 vi.mock('../../api/sessions', () => ({ sessionsApi: { getTurnCheckpointDiff: turnDiff.get } }))
 
-vi.mock('../../lib/systemFileOpen', () => ({
+vi.mock('../../lib/systemFileOpen', async (original) => ({
+  ...(await original<Record<string, unknown>>()),
   openLocalFileWithSystem: openSystemFileSpy,
   resolveAbsoluteOpenPath: (path: string, workDir?: string) => (
     path.startsWith('/') || !workDir ? path : `${workDir}/${path}`
@@ -101,6 +102,7 @@ vi.mock('../../i18n', () => ({
 // Import after mocks
 // ──────────────────────────────────────────────────────────────────────────────
 import { CurrentTurnChangeCard } from './CurrentTurnChangeCard'
+import * as phoneWorkspace from '../../lib/phoneWorkspace'
 import { localFileUrl } from '../../lib/handlePreviewLink'
 import type { SessionTurnCheckpoint } from '../../api/sessions'
 import { en } from '../../i18n/locales/en'
@@ -143,6 +145,7 @@ function renderCard(
   restoreAvailable?: boolean,
   unverifiedChangeSources?: string[],
   onUndo: () => void = vi.fn(),
+  sessionId = 's1',
 ) {
   const checkpoint = makeCheckpoint(filesChanged, restoreAvailable, unverifiedChangeSources)
   function Card() {
@@ -150,7 +153,7 @@ function renderCard(
     return <CurrentTurnChangeCard
       expanded={expanded}
       onExpandedChange={setExpanded}
-      sessionId="s1"
+      sessionId={sessionId}
       checkpoint={checkpoint}
       workDir="/w/proj"
       error={null}
@@ -742,6 +745,24 @@ describe('CurrentTurnChangeCard on a phone', () => {
   afterEach(() => {
     viewport.mobile = false
     cleanup()
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+  })
+
+  it('offers the file reader next to the turn diff without listing desktop applications', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+    const postMessage = vi.fn()
+    const phone = new phoneWorkspace.PhoneWorkspace({ postMessage })
+    phone.connected = true
+    vi.spyOn(phoneWorkspace, 'getPhoneWorkspace').mockReturnValue(phone)
+    getTargetsForPathMock.mockClear()
+    renderExpandedCard(['/w/proj/notes/tasks.md'], true, true, [], vi.fn(), sessionId)
+    fireEvent.click(screen.getByRole('button', { name: 'openWith.title' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.workspacePreview' }))
+    expect(getTargetsForPathMock).not.toHaveBeenCalled()
+    expect(postMessage).toHaveBeenCalledOnce()
+    expect(JSON.parse(postMessage.mock.calls[0]![0])).toEqual({ type: 'file', sessionId, path: 'notes/tasks.md' })
   })
 
   it('opens the turn\'s change to a file in a full-height sheet, since there is no workspace beside the chat', async () => {

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { test } from 'bun:test'
 
 /** Isolated process: native modules are mocked before AppContext can load them. */
-function runCase(body: string, platform: 'ios' | 'android' = 'ios', setup = '') {
+function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setup = '') {
   const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-credential-recovery-'))
   const script = `
     globalThis.__DEV__ = false
@@ -205,6 +205,46 @@ test('native app startup owns one automatic update watcher on Android only', () 
     assert.equal(updates, 0)
   `, 'android')
   runCase('assert.equal(updates, 0)')
+})
+
+test('only a standalone Android runtime with a bundled workspace enables the renderer', () => {
+  const bundled = 'runtime.workspaceAvailable = true'
+  runCase(`
+    assert.equal(context.value.workspaceAvailable, true)
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(launches, 0)
+  `, 'android', bundled)
+  const fallback = 'assert.ok(!context.value.workspaceAvailable)'
+  runCase(fallback, 'android')
+  runCase(fallback, 'android', 'runtime.workspaceAvailable = false')
+  runCase(fallback, 'android', bundled + '; runtime.available = false')
+  runCase(fallback, 'ios', bundled)
+  runCase(fallback, 'web', bundled)
+})
+
+test('returning from the picker keeps the workspace client only while its credential and address match', () => {
+  runCase(`
+    selected = undefined
+    const original = (await render()).client
+    await context.value.select(hostA.id)
+    await renderProvider()
+    assert.equal((await render()).client, original)
+    secrets.set('agentmates.host.fixture-a', 'native_rotated')
+    await context.value.select(hostA.id)
+    await renderProvider()
+    const rotated = (await render()).client
+    assert.notEqual(rotated, original)
+    assert.equal(rotated.credential, 'native_rotated')
+    const moved = { ...hostA, url: 'https://moved.fixture.invalid', addressUpdatedAt: 1 }
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [moved, hostB], selectedId: moved.id })
+    metadata.set('agentmates.hosts', expectedMetadata)
+    await context.value.select(moved.id)
+    await renderProvider()
+    const replacement = (await render()).client
+    assert.notEqual(replacement, rotated)
+    assert.equal(replacement.host.url, moved.url)
+    assert.ok(writes.splice(0).every(([action]) => action.startsWith('metadata')))
+  `, 'android', 'runtime.workspaceAvailable = true')
 })
 
 test('foreground resume recovers a saved credential after a temporary local read failure', () => {

@@ -61,6 +61,23 @@ const setup = `
   }
 `
 
+test('the task panel gear uses the connected settings tab and keeps native settings available during recovery', () => {
+  phoneScreen(setup + `
+    const tabs = []
+    require('expo-router').router.dismissTo = target => navigation.push(target)
+    const release = require('./src/ui/navigation').bindWorkspaceSettings(host.id, tab => tabs.push(tab))
+    const settings = () => press(find(home.render(), 'FloatingButton', '设置'))
+    settings()
+    assert.deepEqual(tabs, ['general'])
+    assert.deepEqual(navigation, ['/'])
+    release()
+    settings()
+    assert.deepEqual(navigation, ['/', '/settings'])
+    assert.deepEqual(tabs, ['general'])
+    home.dispose()
+  `)
+})
+
 test('pulling down refreshes the phone card in place and ignores late results from a previous pull', () => {
   phoneScreen(setup + `
     const pending = []

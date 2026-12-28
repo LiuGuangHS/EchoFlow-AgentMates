@@ -14,7 +14,9 @@ import type { OpenTarget } from '../stores/openTargetStore'
 import { workspaceOpen } from './workspace/openTarget'
 import { useOpenTargetStore } from '../stores/openTargetStore'
 import { useUIStore } from '@/stores/uiStore'
-import { reportOpenFailure } from './systemFileOpen'
+import { phoneFileTarget, reportOpenFailure } from './systemFileOpen'
+import { rejectRemoteFileUrl } from './openPreviewLink'
+import { isPhoneWorkspaceMode } from './phoneWorkspace'
 import type { PreviewLinkTarget } from './previewLinkRouter'
 
 type Translate = (key: string, vars?: Record<string, string>) => string
@@ -33,6 +35,7 @@ type Translate = (key: string, vars?: Record<string, string>) => string
  */
 export type OpenWithMenuOptions = {
   sessionId: string
+  workDir?: string
   t: Translate
   /**
    * Set where the surrounding menu already offers one — the workspace file tree
@@ -93,6 +96,17 @@ export function buildOpenWithMenuItems(
   targets: OpenTarget[],
   opts: OpenWithMenuOptions,
 ): OpenWithItem[] {
+  if (isPhoneWorkspaceMode()) {
+    if (ctx.kind !== 'file') return []
+    const target = phoneFileTarget(opts.sessionId, ctx.absolutePath, opts.workDir)
+    if (!target) {
+      reportOpenFailure(ctx.absolutePath)
+      return []
+    }
+    const file = { kind: 'file' as const, absolutePath: ctx.absolutePath, relPath: target.relPath, previewable: true }
+    return buildOpenWithItems(file, [], { ...openWithMenuDeps(file, opts), openWorkspacePreview: target.open })
+      .filter(item => item.id === 'preview' || item.icon === 'copy')
+  }
   return buildOpenWithItems(ctx, targets, openWithMenuDeps(ctx, opts))
 }
 
@@ -102,8 +116,9 @@ export function buildOpenWithMenuItems(
  */
 export async function buildOpenWithMenuItemsForHref(
   href: PreviewLinkTarget,
-  opts: OpenWithMenuOptions & { workDir?: string },
+  opts: OpenWithMenuOptions,
 ): Promise<OpenWithItem[]> {
+  if (isPhoneWorkspaceMode() && rejectRemoteFileUrl(href)) return []
   const ctx = openWithContextForHref(href, {
     sessionId: opts.sessionId,
     serverBaseUrl: getServerBaseUrl(),
@@ -118,7 +133,7 @@ export async function buildOpenWithMenuItemsForHref(
     return []
   }
 
-  if (ctx.kind !== 'file') return buildOpenWithMenuItems(ctx, [], opts)
+  if (isPhoneWorkspaceMode() || ctx.kind !== 'file') return buildOpenWithMenuItems(ctx, [], opts)
 
   let targets: OpenTarget[]
   try {
