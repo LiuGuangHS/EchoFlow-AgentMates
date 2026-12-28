@@ -7,7 +7,7 @@ test('large image replay reaches the SDK consumer intact before the terminal res
   const closes: number[] = []
   const spies = [
     spyOn(conversationService, 'authorizeSdkConnection').mockReturnValue(true),
-    spyOn(conversationService, 'attachSdkConnection').mockImplementation(() => {}),
+    spyOn(conversationService, 'attachSdkConnection').mockReturnValue(true),
     spyOn(conversationService, 'detachSdkConnection').mockImplementation(() => {}),
     spyOn(conversationService, 'handleSdkPayload').mockImplementation((_id, payload) => { received.push(payload) }),
   ]
