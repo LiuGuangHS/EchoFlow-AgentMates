@@ -1530,7 +1530,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
     ? {
         ...fallbackPreset,
         id: 'echoflowai',
-        name: 'EchoFlow',
+        name: t('echoflowsihub.sihubName'),
         baseUrl: ECHOFLOW_BASE_URLS[echoFlowDraft.endpoint],
         defaultModels: { main: '', fable: '', haiku: '', sonnet: '', opus: '' },
       }

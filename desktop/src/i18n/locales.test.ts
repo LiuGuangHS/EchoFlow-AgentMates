@@ -8,9 +8,19 @@ import { zh as zhTW } from './locales/zh-TW'
 
 const LOCALES = { en, jp, kr, zh, 'zh-TW': zhTW }
 
-it.each(Object.keys(LOCALES) as Locale[])('names AgentMates in session and settings copy in %s', (locale) => {
+it.each(Object.keys(LOCALES) as Locale[])('uses the full product name in session and settings copy in %s', (locale) => {
   expect(LOCALES[locale]['slashCmd.init.description']).not.toMatch(/claude/i)
   for (const key of [
+    'settings.runtime.discovery.echoflow',
+    'settings.runtime.managed',
+    'settings.runtime.claude.title',
+    'settings.adapters.description',
+    'settings.skills.description',
+    'settings.memory.description',
+    'settings.computerUse.enableRiskSummary',
+    'permission.planPreviewTitle',
+    'question.needsInput',
+    'mobile.approval.questionTitle',
     'empty.subtitle',
     'empty.heroSubtitle',
     'chat.placeholder',
@@ -21,8 +31,12 @@ it.each(Object.keys(LOCALES) as Locale[])('names AgentMates in session and setti
     'settings.agents.description',
     'settings.agents.form.modelDefaultDescription',
   ] as const) {
-    expect(LOCALES[locale][key], key).toContain('AgentMates')
+    expect(translate(locale, key), key).toContain('EchoFlow AgentMates')
   }
+  const invalidNames = Object.entries(LOCALES[locale]).filter(([, text]) =>
+    /EchoFlow AgentMates.*EchoFlow AgentMates|EchoFlow(?! AgentMates| SiHub|-AgentMates)|(?<!EchoFlow[ -])AgentMates/.test(text),
+  )
+  expect(invalidNames).toEqual([])
 })
 
 describe('voice vocabulary product copy', () => {

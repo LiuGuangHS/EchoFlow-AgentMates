@@ -758,7 +758,7 @@ describe('EmptySession', () => {
     setComposerText('/a', 2)
 
     const listbox = await screen.findByRole('listbox', { name: 'Slash commands' })
-    const combobox = screen.getByRole('combobox', { name: '' })
+    const combobox = screen.getByRole('combobox', { name: 'Message' })
     const systemCommand = screen.getByText('/status')
     const skillsHeading = screen.getByText('Skills')
     const projectSkill = screen.getByText('project-audit')

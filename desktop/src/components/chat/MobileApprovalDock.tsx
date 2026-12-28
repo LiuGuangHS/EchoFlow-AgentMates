@@ -98,7 +98,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h2 className="min-w-0 flex-1 truncate text-[14px] font-semibold leading-5 text-[var(--color-text-primary)]">{title}</h2>
+            <h2 className="min-w-0 flex-1 break-words text-[14px] font-semibold leading-5 text-[var(--color-text-primary)]">{title}</h2>
             {position ? (
               <span className="shrink-0 text-[12px] tabular-nums text-[var(--color-on-warning-container)]">{position}</span>
             ) : null}

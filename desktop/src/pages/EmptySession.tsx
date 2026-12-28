@@ -1421,6 +1421,7 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
                     isMobileComposer ? 'max-h-[132px]' : 'max-h-[200px]'
                   }`}
                   aria={{
+                    'aria-label': t('chat.messageLabel'),
                     role: isSlashMenuVisible || fileSearchOpen ? 'combobox' : 'textbox',
                     'aria-autocomplete': isSlashMenuVisible || fileSearchOpen ? 'list' : undefined,
                     'aria-expanded': isSlashMenuVisible || fileSearchOpen ? 'true' : undefined,

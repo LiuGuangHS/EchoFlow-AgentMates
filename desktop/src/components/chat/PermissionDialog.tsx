@@ -149,7 +149,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
           <ToolIcon aria-hidden="true" size={16} strokeWidth={1.75} />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="text-sm font-semibold leading-[1.4] text-[var(--color-text-primary)]">
+          <div className="break-words text-sm font-semibold leading-[1.4] text-[var(--color-text-primary)]">
             {title}
           </div>
           {description && (

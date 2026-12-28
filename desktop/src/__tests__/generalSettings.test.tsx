@@ -3179,6 +3179,7 @@ describe('Settings > Providers tab', () => {
         CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"claude-sonnet-4-6":1000000}',
       }),
     }))
+    expect(MOCK_UPDATE_SETTINGS.mock.lastCall?.[0].env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
   })
 
   it('persists the Fable slot to its own env var with its own 1M marker', async () => {
@@ -3241,7 +3242,7 @@ describe('Settings > Providers tab', () => {
     expect(fableInput).toHaveValue('claude-fable-5')
     // Fable is the one slot that does not fall back to the main model, so it
     // must not advertise "Same as main" the way the tier slots do.
-    expect(fableInput).toHaveAttribute('placeholder', 'Leave blank to let Claude Code choose')
+    expect(fableInput).toHaveAttribute('placeholder', 'Leave blank to select automatically')
     expect(within(dialog).getByLabelText(/Haiku Model/i))
       .toHaveAttribute('placeholder', 'Same as main')
 
