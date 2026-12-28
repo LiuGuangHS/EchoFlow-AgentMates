@@ -697,6 +697,50 @@ describe('PR quality workflow', () => {
     expect(workflow).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}")
   })
 
+  test('main publishes its technical verdict directly and only PRs start the approval job', () => {
+    const { jobs } = parse(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
+    const technical = jobs['pr-quality-technical']
+    const approval = jobs['pr-quality-gate']
+    // These job names and conditions use the same short-circuit operators as JS.
+    function evaluate(expression: string, event: string, label?: string) {
+      if (!expression.startsWith('${{')) return expression
+      const value = new Function('github', 'always', 'contains', 'fromJSON', `return (${expression.slice(3, -2)})`)
+      return value({ event_name: event, event: { label: label && { name: label } } },
+        () => true, (names: string[], name: string) => names.includes(name), JSON.parse)
+    }
+    for (const [event, label, owner] of [
+      ['push', undefined, technical],
+      ['pull_request', undefined, approval],
+      ['pull_request', 'allow-cli-core-change', approval],
+      ['pull_request', 'allow-missing-tests', approval],
+      ['pull_request', 'allow-coverage-baseline-change', approval],
+      ['pull_request', 'run-coverage', undefined],
+      ['pull_request', 'other', undefined],
+    ] as const) {
+      for (const job of [technical, approval]) {
+        const name = evaluate(job.name, event, label)
+        expect(name === 'pr-quality-gate', `${event} ${label ?? ''} ${name}`).toBe(job === owner)
+        expect(evaluate(job.if, event, label)).toBe(job === technical ? !label : owner === approval)
+        if (event === 'pull_request' && job === technical) expect(name).toBe('pr-quality-technical')
+      }
+    }
+  })
+
+  test('main still rejects missing or malformed approval metadata', () => {
+    const technical = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))['pr-quality-technical']!
+    const step = technical.steps!.find(step => step.env?.REQUIRED_LABELS)!
+    expect(step).toBeDefined()
+    expect(step.if).toBe("github.event_name == 'push'")
+    expect(step.env!.REQUIRED_LABELS).toBe('${{ needs.scope-plan.outputs.required_approval_labels }}')
+    expect(step['continue-on-error']).toBeUndefined()
+    for (const [value, status] of [['[]', 0], ['["allow-missing-tests"]', 0], ['', 1], ['[broken]', 1]] as const) {
+      const result = spawnSync('bash', ['-e', '-c', step.run!], {
+        env: { PATH: process.env.PATH, REQUIRED_LABELS: value },
+      })
+      expect(result.status, value).toBe(status)
+    }
+  })
+
   test('checks the live approvals and the technical verdict of this candidate only', async () => {
     const { jobs } = parse(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
     const gate = jobs['pr-quality-gate']

@@ -689,7 +689,8 @@ jobs:
           retention-days: 14
 
   pr-quality-technical:
-    name: pr-quality-technical
+    # Main has no live PR approvals. Publish the verdict on this runner.
+    name: ${{ github.event_name == 'push' && 'pr-quality-gate' || 'pr-quality-technical' }}
     needs:
       - scope-plan
       - policy-enforcement
@@ -789,10 +790,16 @@ jobs:
             exit 1
           fi
 
+      - name: Validate main approval metadata
+        if: github.event_name == 'push'
+        env:
+          REQUIRED_LABELS: ${{ needs.scope-plan.outputs.required_approval_labels }}
+        run: node -e 'JSON.parse(process.env.REQUIRED_LABELS)'
+
   pr-quality-gate:
     # A skipped job also creates a successful check, so reserve the required name.
-    name: ${{ (!github.event.label || contains(fromJSON('["allow-cli-core-change","allow-missing-tests","allow-coverage-baseline-change"]'), github.event.label.name)) && 'pr-quality-gate' || 'label-event' }}
-    if: ${{ always() && (!github.event.label || contains(fromJSON('["allow-cli-core-change","allow-missing-tests","allow-coverage-baseline-change"]'), github.event.label.name)) }}
+    name: ${{ github.event_name == 'push' && 'pr-approvals' || (!github.event.label || contains(fromJSON('["allow-cli-core-change","allow-missing-tests","allow-coverage-baseline-change"]'), github.event.label.name)) && 'pr-quality-gate' || 'label-event' }}
+    if: ${{ always() && github.event_name == 'pull_request' && (!github.event.label || contains(fromJSON('["allow-cli-core-change","allow-missing-tests","allow-coverage-baseline-change"]'), github.event.label.name)) }}
     needs: [scope-plan, pr-quality-technical]
     permissions:
       actions: read
