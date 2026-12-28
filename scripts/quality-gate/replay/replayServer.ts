@@ -89,8 +89,14 @@ function sameIds(a: string[], b: string[]) {
   return JSON.stringify([...a].sort()) === JSON.stringify([...b].sort())
 }
 
-/** Why `actual` cannot be the request `expected` was recorded for, or null. */
-export function compareRequest(expected: Interaction, actual: RequestFingerprint, previousToolUseIds: string[] | undefined, format: ApiFormat): string | null {
+/** Returns a mismatch reason or null. Only matched requests contribute drift. */
+export function compareRequest(
+  expected: Interaction,
+  actual: RequestFingerprint,
+  previousToolUseIds: string[] | undefined,
+  format: ApiFormat,
+  drift?: string[],
+): string | null {
   const recorded = expected.request
   if (recorded.model !== actual.model) return `model ${actual.model} != recorded ${recorded.model}`
   if (recorded.stream !== actual.stream) return `stream=${actual.stream} != recorded ${recorded.stream}`
@@ -106,6 +112,22 @@ export function compareRequest(expected: Interaction, actual: RequestFingerprint
   const called = responseToolNames(format, expected.response.events ?? [], expected.response.json)
   const missing = called.filter((name) => !offered.has(name))
   if (missing.length > 0) return `the recorded reply calls ${missing.join(', ')}, which this request no longer offers`
+
+  // System prompts and tool schemas carry the runner's OS, shell, and date.
+  // Only compare the tool list and token budget after the strict checks pass.
+  if (drift && recorded.maxTokens !== actual.maxTokens) {
+    drift.push(`request ${expected.seq}: max_tokens ${actual.maxTokens} != recorded ${recorded.maxTokens}`)
+  }
+  if (drift && JSON.stringify(recorded.toolNames) !== JSON.stringify(actual.toolNames)) {
+    const added = actual.toolNames.filter((name) => !recorded.toolNames.includes(name))
+    const removed = recorded.toolNames.filter((name) => !offered.has(name))
+    const details = [
+      `added: ${added.join(', ') || 'none'}`,
+      `removed: ${removed.join(', ') || 'none'}`,
+      `called: ${called.join(', ') || 'none'}`,
+    ].join(' | ')
+    drift.push(`request ${expected.seq}: tool list changed since recording (${details})`)
+  }
   return null
 }
 
@@ -167,18 +189,13 @@ export function startReplayServer(options: { format: ApiFormat; maxEventDelayMs?
       }
 
       if (isStrictQueue(queue)) {
-        const problem = compareRequest(next, actual, lastToolUseIds.get(queue), format)
+        const problem = compareRequest(next, actual, lastToolUseIds.get(queue), format, report.drift)
         if (problem) {
           const { systemSha: _s, toolsSha: _t, ...expected } = next.request
           report.mismatches.push({ seq: next.seq, path, queue, reason: problem, expected, actual })
           return errorResponse(format, `replay_mismatch at recorded request ${next.seq}: ${problem}`)
         }
         lastToolUseIds.set(queue, next.toolUseIds)
-        // Neither the system prompt nor the tool schemas are compared: both carry
-        // the OS, shell, and date, so they differ between the recording machine
-        // and every CI runner. The tool list and token budget do not.
-        if (next.request.maxTokens !== actual.maxTokens) report.drift.push(`request ${next.seq}: max_tokens ${actual.maxTokens} != recorded ${next.request.maxTokens}`)
-        if (JSON.stringify(next.request.toolNames) !== JSON.stringify(actual.toolNames)) report.drift.push(`request ${next.seq}: tool list changed since recording`)
       }
       used.add(next.seq)
       report.served += 1
