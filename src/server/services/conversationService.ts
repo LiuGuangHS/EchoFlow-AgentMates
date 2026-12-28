@@ -328,7 +328,7 @@ type SessionProcess = {
   providerRunActive?: boolean
   cliRuntime: ResolvedCliRuntime
   runtimeSelection?: SessionRuntimeSelection
-  proc: ReturnType<typeof Bun.spawn>
+  proc: Bun.PipedSubprocess
   outputCallbacks: SessionOutputCallback[]
   workDir: string
   permissionMode: string
@@ -998,7 +998,7 @@ export class ConversationService {
     }
     const usesOfficialOAuth = this.shouldMarkManagedOAuth(options?.providerId)
 
-    let proc: ReturnType<typeof Bun.spawn>
+    let proc: SessionProcess['proc']
     // Another start registered a CLI for this session while this one was
     // awaiting. Overwriting the entry would leave that process running with
     // no owner, so retire it the way a runtime restart does (approved team

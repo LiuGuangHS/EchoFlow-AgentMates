@@ -326,7 +326,7 @@ app.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
       await ctx.client.notify(CLIENT_METHODS.session_update, {
         sessionId, update: { sessionUpdate: 'usage_update', used: 26_000, size: 1_048_576 },
       })
-      return { stopReason: 'end_turn', usage: { inputTokens: 26_000, outputTokens: 200 } }
+      return { stopReason: 'end_turn', usage: { inputTokens: 26_000, outputTokens: 200, totalTokens: 26_200 } }
     }
 
     // A later turn whose context has grown to half the window.
@@ -357,7 +357,7 @@ app.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
     // Fallback compaction: no usage_update and no prompt usage, only a summary reply.
     case '/compact silent': {
       await send('Summary written')
-      return { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0 } }
+      return { stopReason: 'end_turn', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } }
     }
 
     // `/compact keep going`: the stale CHECKPOINT reading, a real reply, then the
