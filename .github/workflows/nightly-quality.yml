@@ -92,7 +92,8 @@ jobs:
       - name: Verify local index on 10,000 sessions
         id: local-index
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: bun run check:local-index
+        # Earlier release candidates contain the test but lack the package script.
+        run: bun test ./scripts/perf/local-index-acceptance.test.ts
       - name: Release surface audit
         id: release-surface
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && !inputs.release_sha }}
@@ -208,7 +209,7 @@ jobs:
       # Advisory until the new-error signal and resource costs have been measured.
       - name: Set up the diagnostic runtime
         id: diagnostic-node
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (!inputs.release_sha || hashFiles('scripts/pr/type-diagnostics.ts') != '') }}
         continue-on-error: true
         uses: actions/setup-node@v5
         with:
@@ -229,7 +230,8 @@ jobs:
           git worktree add --quiet --detach "$scratch/base" "$PR_BASE_REF"
           for deps in node_modules {desktop,adapters,mobile,harness,site}/node_modules; do
             if [[ -d "$deps" && -d "$scratch/base/$(dirname "$deps")" ]]; then
-              ln -s "$GITHUB_WORKSPACE/$deps" "$scratch/base/$deps"
+              # TS resolves symlinks before fingerprinting the checkout-relative path.
+              cp -a "$GITHUB_WORKSPACE/$deps" "$scratch/base/$deps"
             fi
           done
           echo "Comparing $PR_BASE_REF to $(git rev-parse HEAD) with Node $(node --version) and Bun $(bun --version)"

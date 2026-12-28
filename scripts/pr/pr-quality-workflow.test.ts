@@ -184,7 +184,11 @@ describe('PR quality workflow', () => {
     expect(selected[0].if).toBe("needs.scope-plan.outputs.local_index_checks == 'true'")
     expect(steps.indexOf(selected[0])).toBeGreaterThan(steps.findIndex(step => step.run === 'bun run check:policy'))
     const nightly = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))
-    expect(nightly['full-deterministic'].steps!.filter(step => step.run === indexCheck)).toHaveLength(1)
+    // A pinned release may contain the test but predate the package script.
+    const manifest = JSON.parse(readFileSync('package.json', 'utf8'))
+    const nightlyIndex = nightly['full-deterministic'].steps!.filter(step => step.id === 'local-index')
+    expect(nightlyIndex).toHaveLength(1)
+    expect(nightlyIndex[0].run).toBe(manifest.scripts['check:local-index'])
   })
 
   test('installs frozen dependencies before policy regressions without blocking product routing', () => {
@@ -1038,6 +1042,7 @@ describe('full quality workflow', () => {
   test('full quality keeps the diagnostic report advisory and publishes its result', () => {
     const steps = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))['full-deterministic'].steps!
     const runtime = steps.find(step => step.id === 'diagnostic-node')
+    expect(runtime?.if).toContain("!inputs.release_sha || hashFiles('scripts/pr/type-diagnostics.ts') != ''")
     expect(runtime?.with?.['node-version']).toBe('26.15.1')
     expect(runtime?.['continue-on-error']).toBe(true)
     const report = steps.find(step => step.id === 'type-diagnostics')

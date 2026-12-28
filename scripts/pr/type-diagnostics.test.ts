@@ -73,7 +73,13 @@ test.skipIf(process.platform === 'win32')('the full workflow compares its first 
   mkdirSync(scratch)
   mkdirSync(join(candidate, 'scripts/pr'), { recursive: true })
   cpSync(join(import.meta.dir, 'type-diagnostics.ts'), join(candidate, 'scripts/pr/type-diagnostics.ts'))
-  symlinkSync(join(import.meta.dir, '../../node_modules'), join(candidate, 'node_modules'), 'dir')
+  mkdirSync(join(candidate, 'node_modules/fixture-types'), { recursive: true })
+  symlinkSync(join(import.meta.dir, '../../node_modules/typescript'), join(candidate, 'node_modules/typescript'), 'dir')
+  // The same dependency error in both checkouts must keep its fingerprint.
+  writeFileSync(join(candidate, 'node_modules/fixture-types/index.d.ts'), 'export type Value = MissingType')
+  writeFileSync(join(candidate, 'dependency.ts'), "import 'fixture-types'")
+  git(candidate, 'add', 'dependency.ts')
+  git(candidate, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'use dependency')
   writeFileSync(join(candidate, 'caller.ts'), 'consume(456)')
   git(candidate, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qam', 'change diagnostic')
   const result = spawnSync('bash', ['-c', command], {
@@ -82,7 +88,7 @@ test.skipIf(process.platform === 'win32')('the full workflow compares its first 
   expect(result.status, result.stderr).toBe(1)
   const report = readFileSync(join(candidate, 'artifacts/type-diagnostics.log'), 'utf8')
   expect(report).toContain(git(candidate, 'rev-parse', 'HEAD^'))
-  expect(report).toContain('4 diagnostics, 1 new')
+  expect(report).toContain('5 diagnostics, 1 new')
   expect(report).toContain('caller.ts(1,9): error TS2345')
   expect(git(candidate, 'worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1)
 })
