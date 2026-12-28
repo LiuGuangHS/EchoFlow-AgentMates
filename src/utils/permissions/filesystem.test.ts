@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Tool, ToolPermissionContext } from '../../Tool.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import {
@@ -31,6 +34,43 @@ function permissionContext(
     mode,
   }
 }
+
+// Preserve the scope of rules saved under ignore 7.0.5 until their syntax is migrated.
+describe('saved file rule compatibility', () => {
+  let workspace: string
+
+  beforeEach(() => {
+    workspace = mkdtempSync(join(tmpdir(), 'file-rule-'))
+    resetStateForTests()
+    setOriginalCwd(workspace)
+    setCwdState(workspace)
+    clearWorkingDirCache()
+  })
+
+  afterEach(() => {
+    resetStateForTests()
+    clearWorkingDirCache()
+    rmSync(workspace, { recursive: true, force: true })
+  })
+
+  it('keeps an existing Read denial ahead of implicit workspace access', () => {
+    const context = {
+      ...permissionContext('acceptEdits'),
+      alwaysDenyRules: { projectSettings: ['Read(/docs/[!a].md)'] },
+    }
+    const file = { file_path: join(workspace, 'docs', 'a.md') }
+    expect(checkReadPermissionForTool(pathTool, file, context).behavior).toBe('deny')
+  })
+
+  it('keeps files outside an existing Edit grant behind approval', () => {
+    const context = {
+      ...permissionContext(),
+      alwaysAllowRules: { projectSettings: ['Edit(/docs/[!a].md)'] },
+    }
+    const file = { file_path: join(workspace, 'docs', 'b.md') }
+    expect(checkWritePermissionForTool(pathTool, file, context).behavior).toBe('ask')
+  })
+})
 
 describe('filesystem permissions for UNC working directories', () => {
   const uncWorkspace = '\\\\server\\share\\project'

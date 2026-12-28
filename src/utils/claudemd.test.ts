@@ -200,6 +200,14 @@ test('excluded CLAUDE instructions do not suppress fallback', async () => {
   expect(await contents()).toEqual(['agents'])
 })
 
+test('a saved nested exclusion keeps the project instruction out of the fallback decision', async () => {
+  cwd = join(root, 'project', 'a')
+  put(join(cwd, 'CLAUDE.md'), 'excluded project instruction')
+  put(join(cwd, 'AGENTS.md'), 'project fallback')
+  excludes = ['**/+(*(a)|foo)/CLAUDE.md']
+  expect(await contents()).toEqual(['project fallback'])
+})
+
 test('AGENTS external includes require the existing approval gate', async () => {
   const external = join(root, 'policy', 'external.md')
   put(external, 'external')
