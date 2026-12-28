@@ -77,7 +77,7 @@ export async function handleDiagnosticsApi(
         sessionId,
         details: body.details,
       })
-      if (!result.ok) throw ApiError.internal(result.error)
+      if (result.ok === false) throw ApiError.internal(result.error)
       return Response.json({ ok: true, eventId: result.event.id })
     }
 

@@ -204,7 +204,7 @@ describe('DiagnosticsService', () => {
     })
 
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.error).toMatch(/symbolic link/i)
+    if (result.ok === false) expect(result.error).toMatch(/symbolic link/i)
     expect((await fs.stat(unrelatedFile)).mode & 0o777).toBe(0o644)
     expect(await fs.readFile(unrelatedFile, 'utf-8')).toBe('unrelated\n')
   })
@@ -248,7 +248,7 @@ describe('DiagnosticsService', () => {
       summary: index < 100 ? 'boom' : 'clean',
     }))
     await fs.mkdir(path.dirname(service.getDiagnosticsPath()), { recursive: true })
-    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(JSON.stringify).join('\n')}\n{broken`)
+    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(event => JSON.stringify(event)).join('\n')}\n{broken`)
 
     const status = await service.getStatus()
     expect(status.eventCount).toBe(600)
@@ -383,7 +383,7 @@ describe('DiagnosticsService', () => {
     const result = await service.recordEvent({ type: 'write_probe', severity: 'error', summary: 'boom' })
 
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.error).not.toContain(tmpDir)
+    if (result.ok === false) expect(result.error).not.toContain(tmpDir)
   })
 
   test('brands exported diagnostics without moving the legacy storage directory', async () => {
@@ -640,7 +640,7 @@ describe('DiagnosticsService', () => {
       summary: `private summary ${index}`,
     }))
     await fs.mkdir(path.dirname(service.getDiagnosticsPath()), { recursive: true })
-    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(JSON.stringify).join('\n')}\n`)
+    await fs.writeFile(service.getDiagnosticsPath(), `${events.map(event => JSON.stringify(event)).join('\n')}\n`)
 
     const bundle = await service.exportBundle()
     const exportedEvents = readTarEntry(await fs.readFile(bundle.path), 'diagnostics.jsonl')
@@ -1230,6 +1230,7 @@ describe('diagnostics API', () => {
     expect(clientEventBody.ok).toBe(true)
     expect(clientEventBody.eventId).toBeString()
     const clientEvents = await service.readRecentEvents(10)
+    expect(clientEventBody.eventId).toBe(clientEvents[0].id)
     expect(clientEvents[0].type).toBe('client_unhandled_rejection')
     expect(JSON.stringify(clientEvents[0])).toContain('[REDACTED]')
     expect(JSON.stringify(clientEvents[0])).not.toContain('client-secret')
@@ -1266,6 +1267,10 @@ describe('diagnostics API', () => {
       )
 
       expect(response.status).toBeGreaterThanOrEqual(500)
+      expect(await response.json()).toEqual({
+        error: 'INTERNAL_ERROR',
+        message: 'diagnostic write failed',
+      })
     } finally {
       recordSpy.mockRestore()
     }
