@@ -598,7 +598,7 @@ export class EchoFlowMainFreeService {
         this.statusCache = { summary, fetchedAt: Date.now() }
         return summary
       }
-      const reason = envelope.data?.message ?? envelope.message
+      const reason = envelope.success ? envelope.data.message : undefined
       if (status === 401) {
         const rejected = attest
         await this.updateState(state => {

@@ -545,6 +545,24 @@ describe('free-tier status cache and stale fallback', () => {
     expect(stale.message).toBeTruthy()
   })
 
+  test('falls back to HTTP status on malformed replies and drops the device key only on 401', async () => {
+    stubStatusSequence([
+      () => Response.json({ success: true, data: { enabled: true, remaining_today: 12 } }),
+      () => Response.json({ message: { detail: 'invalid' } }, { status: 503 }),
+      () => new Response('not JSON', { status: 401 }),
+    ])
+    const { service } = createService()
+    expect((await service.status()).remainingToday).toBe(12)
+    expect(await service.status(true)).toMatchObject({
+      ready: false, enabled: false, remainingToday: 12, message: 'status_503',
+    })
+    expect(await service.hasLocalCredential('851842')).toBe(true)
+    expect(await service.status(true)).toMatchObject({
+      ready: false, enabled: false, remainingToday: 12, message: 'status_401',
+    })
+    expect(await service.hasLocalCredential('851842')).toBe(false)
+  })
+
   test('reads refusal message from envelope top-level message', async () => {
     stubStatusSequence([() => Response.json({ success: false, message: 'free tier paused by operator', data: { message: 'nested' } })])
     const { service } = createService()
