@@ -48,12 +48,14 @@ export const tasksApi = {
     })
   },
 
-  delete(id: string) {
-    return api.delete<{ ok: true }>(`/api/scheduled-tasks/${id}`)
+  delete(id: string, expectedRevision?: number) {
+    const body = expectedRevision === undefined ? undefined : { expectedRevision }
+    return api.delete<{ ok: true }>(`/api/scheduled-tasks/${id}`, body)
   },
 
-  runTask(id: string) {
-    return api.post<{ ok: true }>(`/api/scheduled-tasks/${id}/run`, {})
+  runTask(id: string, expectedRevision?: number) {
+    const body = expectedRevision === undefined ? {} : { expectedRevision }
+    return api.post<{ ok: true }>(`/api/scheduled-tasks/${id}/run`, body)
   },
 
   getRecentRuns(limit = 50, options: Omit<RunsOptions, 'limit'> = {}) {

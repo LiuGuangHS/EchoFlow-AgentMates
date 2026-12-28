@@ -17,6 +17,18 @@ describe('tasksApi', () => {
     expect(JSON.parse(String(request?.body))).toEqual({ enabled: false, expectedRevision: 4 })
   })
 
+  it.each([4, undefined])('guards run and deletion using the observed revision %s', async revision => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ ok: true }))
+    await tasksApi.runTask('task', revision)
+    await tasksApi.delete('task', revision)
+
+    const [run, remove] = fetchMock.mock.calls
+    expect(run?.[1]?.method).toBe('POST')
+    expect(remove?.[1]?.method).toBe('DELETE')
+    expect(run?.[1]?.body).toBe(JSON.stringify(revision === undefined ? {} : { expectedRevision: revision }))
+    expect(remove?.[1]?.body).toBe(revision === undefined ? undefined : JSON.stringify({ expectedRevision: revision }))
+  })
+
   it('serializes the terminal completion floor with summary pagination', async () => {
     setBaseUrl('http://127.0.0.1:49237')
     const fetchMock = vi.spyOn(globalThis, 'fetch')
