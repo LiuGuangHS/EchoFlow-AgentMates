@@ -13,6 +13,7 @@ import { handleProvidersApi } from '../api/providers.js'
 import { handleProxyRequest } from '../proxy/handler.js'
 import { resetOpenAIChatImageSupportForTests } from '../proxy/openaiChatImageSupport.js'
 import { resetOpenAIChatReasoningFieldSupportForTests } from '../proxy/openaiChatReasoningFieldSupport.js'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import {
   clearTraceCaptureStateForTests,
@@ -170,7 +171,7 @@ async function captureOpenAIChatRequest(options: {
 }): Promise<Record<string, unknown>> {
   const originalFetch = globalThis.fetch
   const calls: Array<{ body: Record<string, unknown> }> = []
-  globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
     calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> })
     return new Response(JSON.stringify({
       id: 'chatcmpl-computer-use',
@@ -183,7 +184,7 @@ async function captureOpenAIChatRequest(options: {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     })
-  }) as typeof fetch
+  }))
 
   try {
     const svc = new ProviderService()
@@ -416,6 +417,7 @@ describe('ProviderService', () => {
           haiku: false,
           sonnet: true,
           opus: true,
+          fable: false,
         },
       }))
 
@@ -2078,7 +2080,7 @@ describe('ProviderService', () => {
       )
       const originalSchemas = structuredClone(computerTools.map(tool => tool.inputSchema))
       const calls: Array<{ url: string; body: Record<string, unknown> }> = []
-      globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
         calls.push({ url: String(input), body: JSON.parse(String(init?.body)) })
         return Response.json({
           id: 'resp_computer_schema',
@@ -2088,7 +2090,7 @@ describe('ProviderService', () => {
           status: 'completed',
           output: [],
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -2135,7 +2137,7 @@ describe('ProviderService', () => {
     test('records a session trace for proxied OpenAI Chat calls', async () => {
       const originalFetch = globalThis.fetch
       const upstreamHeaders: Headers[] = []
-      globalThis.fetch = mock(async (_input: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_input: string | URL | Request, init?: RequestInit) => {
         upstreamHeaders.push(new Headers(init?.headers))
         return new Response(JSON.stringify({
           id: 'chatcmpl-trace',
@@ -2148,7 +2150,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json', 'x-request-id': 'req-trace' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -2194,7 +2196,7 @@ describe('ProviderService', () => {
 
     test('records DeepSeek Computer Use request semantics independently of the truncated raw body', async () => {
       const originalFetch = globalThis.fetch
-      globalThis.fetch = mock(async () => new Response(JSON.stringify({
+      globalThis.fetch = offlineFetch(mock(async () => new Response(JSON.stringify({
         id: 'chatcmpl-trace-deepseek-computer-use',
         object: 'chat.completion',
         created: 0,
@@ -2204,7 +2206,7 @@ describe('ProviderService', () => {
       }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
-      })) as typeof fetch
+      })))
 
       const screenshotData = 'AQID'.repeat(80_000)
       const injectedContext = '<system-reminder>\n# Project rules\nUse the repository instructions.\n</system-reminder>'
@@ -2335,7 +2337,7 @@ describe('ProviderService', () => {
 
     test('returns a non-streaming proxy response before trace persistence finishes', async () => {
       const originalFetch = globalThis.fetch
-      globalThis.fetch = mock(async () => new Response(JSON.stringify({
+      globalThis.fetch = offlineFetch(mock(async () => new Response(JSON.stringify({
         id: 'chatcmpl-trace-background',
         object: 'chat.completion',
         created: 0,
@@ -2345,7 +2347,7 @@ describe('ProviderService', () => {
       }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
-      })) as typeof fetch
+      })))
 
       const svc = new ProviderService()
       const provider = await svc.addProvider(sampleInput({ apiFormat: 'openai_chat' }))
@@ -2392,7 +2394,7 @@ describe('ProviderService', () => {
     test('delivers streaming EOF before trace persistence finishes', async () => {
       const originalFetch = globalThis.fetch
       const encoder = new TextEncoder()
-      globalThis.fetch = mock(async () => new Response(new ReadableStream<Uint8Array>({
+      globalThis.fetch = offlineFetch(mock(async () => new Response(new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(encoder.encode([
             'data: {"id":"chatcmpl-stream-trace","object":"chat.completion.chunk","model":"gpt-4","choices":[{"index":0,"delta":{"role":"assistant","content":"streamed"},"finish_reason":null}]}',
@@ -2407,7 +2409,7 @@ describe('ProviderService', () => {
       }), {
         status: 200,
         headers: { 'Content-Type': 'text/event-stream' },
-      })) as typeof fetch
+      })))
 
       const svc = new ProviderService()
       const provider = await svc.addProvider(sampleInput({ apiFormat: 'openai_chat' }))
@@ -2453,7 +2455,7 @@ describe('ProviderService', () => {
     test('strips leading billing attribution instead of injecting it for OpenAI-compatible upstreams', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown> }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> })
         return new Response(JSON.stringify({
           id: 'chatcmpl-1',
@@ -2466,7 +2468,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -2504,7 +2506,7 @@ describe('ProviderService', () => {
     test('round-trips DeepSeek reasoning by model on generic OpenAI Chat hosts', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<Record<string, unknown>> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
         calls.push(body)
         const messages = body.messages as Array<Record<string, unknown>>
@@ -2532,7 +2534,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -2587,7 +2589,7 @@ describe('ProviderService', () => {
     test('forwards a stable prompt_cache_key from client session metadata for OpenAI Responses upstreams', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown>; headers: Headers }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({
           body: JSON.parse(String(init?.body)) as Record<string, unknown>,
           headers: new Headers(init?.headers),
@@ -2604,7 +2606,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -2692,7 +2694,7 @@ describe('ProviderService', () => {
     ])('retries without images once $name rejects them, then stays text-only for that model', async ({ baseUrl, model, status, error }) => {
       const originalFetch = globalThis.fetch
       const calls: Array<Record<string, unknown>> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
         calls.push(body)
         if (JSON.stringify(body).includes('image_url')) {
@@ -2706,7 +2708,7 @@ describe('ProviderService', () => {
           choices: [{ index: 0, message: { role: 'assistant', content: 'described from text' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const otherModel = `${model}-sibling`
@@ -2822,14 +2824,14 @@ describe('ProviderService', () => {
       test('retries without the thinking toggle for a model that rejects it, then stays that way for that model', async () => {
         const originalFetch = globalThis.fetch
         const calls: Array<Record<string, unknown>> = []
-        globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+        globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
           const body = JSON.parse(String(init?.body)) as Record<string, unknown>
           calls.push(body)
           if (body.model === 'cat-jam-free' && body.thinking !== undefined) {
             return Response.json(thinkingRefusal, { status: 400 })
           }
           return completion(body.model)
-        }) as typeof fetch
+        }))
 
         try {
           const send = await setupOpenCodeGo('cat-jam-free', 'deepseek-flash')
@@ -2867,13 +2869,13 @@ describe('ProviderService', () => {
       test('drops each refused field in turn until the request is accepted', async () => {
         const originalFetch = globalThis.fetch
         const calls: Array<Record<string, unknown>> = []
-        globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+        globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
           const body = JSON.parse(String(init?.body)) as Record<string, unknown>
           calls.push(body)
           if (body.thinking !== undefined) return Response.json(thinkingRefusal, { status: 400 })
           if (body.reasoning_effort !== undefined) return Response.json(effortRefusal, { status: 400 })
           return completion(body.model)
-        }) as typeof fetch
+        }))
 
         try {
           const send = await setupOpenCodeGo('cat-jam-free', 'deepseek-flash')
@@ -2895,12 +2897,12 @@ describe('ProviderService', () => {
       test('surfaces the error when the resend without the field fails too, and does not remember the field', async () => {
         const originalFetch = globalThis.fetch
         const calls: Array<Record<string, unknown>> = []
-        globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+        globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
           calls.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
           return Response.json({
             error: { param: 'thinking', type: 'invalid_request_error', message: 'thinking budget_tokens must be smaller than max_tokens' },
           }, { status: 400 })
-        }) as typeof fetch
+        }))
 
         try {
           const send = await setupOpenCodeGo('cat-jam-free', 'deepseek-flash')
@@ -2935,10 +2937,10 @@ describe('ProviderService', () => {
     ])('surfaces $name without dropping images from later requests', async ({ status, error, withImage }) => {
       const originalFetch = globalThis.fetch
       const calls: Array<Record<string, unknown>> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
         return Response.json({ error: { type: 'invalid_request_error', message: error } }, { status })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -2998,13 +3000,13 @@ describe('ProviderService', () => {
     test('keeps offering images when the text-only resend fails for another reason', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<Record<string, unknown>> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
         calls.push(body)
         return JSON.stringify(body).includes('image_url')
           ? Response.json({ error: { message: 'This model does not support image input' } }, { status: 400 })
           : Response.json({ error: { message: 'Rate limit reached' } }, { status: 429 })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3048,7 +3050,7 @@ describe('ProviderService', () => {
       const originalFetch = globalThis.fetch
       const encoder = new TextEncoder()
       const calls: Array<Record<string, unknown>> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
         calls.push(body)
         if (JSON.stringify(body).includes('image_url')) {
@@ -3069,7 +3071,7 @@ describe('ProviderService', () => {
             controller.close()
           },
         }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3200,7 +3202,7 @@ describe('ProviderService', () => {
     test('normalizes context-window suffixes before forwarding OpenAI Chat proxy requests', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown> }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> })
         return new Response(JSON.stringify({
           id: 'chatcmpl-1',
@@ -3213,7 +3215,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3243,7 +3245,7 @@ describe('ProviderService', () => {
     test('should use preset default auth for saved no-key Anthropic-compatible providers', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ headers: Record<string, string> }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({ headers: init?.headers as Record<string, string> })
         return new Response(JSON.stringify({
           type: 'message',
@@ -3253,7 +3255,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3282,10 +3284,10 @@ describe('ProviderService', () => {
     test('rejects destination and auth overrides before testing with a saved key', async () => {
       const originalFetch = globalThis.fetch
       const calls: string[] = []
-      globalThis.fetch = mock(async (url: string | URL | Request) => {
+      globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request) => {
         calls.push(String(url))
         return new Response('{}', { status: 200 })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3312,7 +3314,7 @@ describe('ProviderService', () => {
     test('accepts a model-only override without changing a saved provider destination', async () => {
       const originalFetch = globalThis.fetch
       const calls: string[] = []
-      globalThis.fetch = mock(async (url: string | URL | Request) => {
+      globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request) => {
         calls.push(String(url))
         return new Response(JSON.stringify({
           type: 'message',
@@ -3322,7 +3324,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3347,7 +3349,7 @@ describe('ProviderService', () => {
     test('keeps explicit draft provider tests independent from saved credentials', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ url: string; authorization: string | null }> = []
-      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request, init?: RequestInit) => {
         calls.push({
           url: String(url),
           authorization: new Headers(init?.headers).get('authorization'),
@@ -3360,7 +3362,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const { req, url, segments } = makeRequest(
@@ -3393,7 +3395,7 @@ describe('ProviderService', () => {
       test(`draft Anthropic probe satisfies required thinking for ${model}`, async () => {
         const originalFetch = globalThis.fetch
         const calls: Array<Record<string, unknown>> = []
-        globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        globalThis.fetch = offlineFetch(async (_url: string | URL | Request, init?: RequestInit) => {
           const body = JSON.parse(String(init?.body))
           calls.push(body)
           if (
@@ -3406,7 +3408,7 @@ describe('ProviderService', () => {
             }, { status: 400 })
           }
           return Response.json({ type: 'message', model: body.model, content: [{ type: 'text', text: 'ok' }] })
-        }) as typeof fetch
+        })
         try {
           const { req, url, segments } = makeRequest('POST', '/api/providers/test', {
             presetId: 'zhipuglm',
@@ -3438,11 +3440,11 @@ describe('ProviderService', () => {
     test('saved Anthropic probe uses the requested Kimi model and leaves optional thinking unset', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<Record<string, unknown>> = []
-      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body))
         calls.push(body)
         return Response.json({ type: 'message', model: body.model, content: [{ type: 'text', text: 'ok' }] })
-      }) as typeof fetch
+      })
       try {
         const provider = await new ProviderService().addProvider(sampleInput({
           presetId: 'kimi',
@@ -3478,10 +3480,10 @@ describe('ProviderService', () => {
     test('legacy draft probe inherits the saved preset auth while explicit and unscoped calls keep their headers', async () => {
       const originalFetch = globalThis.fetch
       const headers: Headers[] = []
-      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(async (_url: string | URL | Request, init?: RequestInit) => {
         headers.push(new Headers(init?.headers))
         return Response.json({ type: 'message', content: [] })
-      }) as typeof fetch
+      })
       try {
         const svc = new ProviderService()
         const { baseUrl, apiKey } = sampleInput()
@@ -3507,7 +3509,7 @@ describe('ProviderService', () => {
         const apiKey = 'fixture+opaque.credential-for-probe'
         const proxy = scenario.startsWith('proxy')
         let calls = 0
-        globalThis.fetch = (async (_url: string | URL | Request) => {
+        globalThis.fetch = offlineFetch(async (_url: string | URL | Request) => {
           calls += 1
           if (proxy && calls === 1) return Response.json({ type: 'message', content: [] })
           const message = `denied ${apiKey}`
@@ -3517,7 +3519,7 @@ describe('ProviderService', () => {
             return new Response(message.padEnd(180, '.') + apiKey, { status: 429 })
           }
           return Response.json({ error: { message } }, { status: scenario === 'HTTP error' ? 401 : 200 })
-        }) as typeof fetch
+        })
         try {
           const provider = await new ProviderService().addProvider(sampleInput({ apiKey, supportsNestedToolResultMedia: false }))
           const { req, url, segments } = makeRequest('POST', `/api/providers/${provider.id}/test`)
@@ -3539,12 +3541,12 @@ describe('ProviderService', () => {
     test('connectivity probe reports a timeout while reading a 200 body and skips the proxy', async () => {
       const originalFetch = globalThis.fetch
       let calls = 0
-      globalThis.fetch = (async (_url: string | URL | Request) => {
+      globalThis.fetch = offlineFetch(async (_url: string | URL | Request) => {
         calls += 1
         return new Response(new ReadableStream({
           start(controller) { controller.error(new DOMException('body stalled', 'TimeoutError')) },
         }), { status: 200 })
-      }) as typeof fetch
+      })
       try {
         const result = await new ProviderService().testProviderConfig({
           baseUrl: 'https://probe.example.test', apiKey: 'probe-test-key', apiFormat: 'anthropic',
@@ -3562,10 +3564,10 @@ describe('ProviderService', () => {
     test.each([401, 429])('Anthropic probe stops after an upstream HTTP %i', async status => {
       const originalFetch = globalThis.fetch
       let calls = 0
-      globalThis.fetch = (async (_url: string | URL | Request) => {
+      globalThis.fetch = offlineFetch(async (_url: string | URL | Request) => {
         calls += 1
         return Response.json({ error: { message: 'probe rejected' } }, { status })
-      }) as typeof fetch
+      })
       try {
         const result = await new ProviderService().testProviderConfig({
           baseUrl: 'https://probe.example.test',
@@ -3734,7 +3736,7 @@ describe('ProviderService', () => {
     test('should use auth strategy headers for Anthropic-compatible tests', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ url: string; headers: Record<string, string> }> = []
-      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request, init?: RequestInit) => {
         calls.push({
           url: String(url),
           headers: init?.headers as Record<string, string>,
@@ -3747,7 +3749,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3787,7 +3789,7 @@ describe('ProviderService', () => {
     test('tests the proxy path for Anthropic providers that require media hoisting', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown> }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> })
         return new Response(JSON.stringify({
           type: 'message',
@@ -3797,7 +3799,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3821,7 +3823,7 @@ describe('ProviderService', () => {
     test('normalizes context-window suffixes for Anthropic-compatible connectivity tests', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown> }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> })
         return new Response(JSON.stringify({
           type: 'message',
@@ -3831,7 +3833,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3854,7 +3856,7 @@ describe('ProviderService', () => {
     test('normalizes context-window suffixes for provider proxy pipeline tests', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown> }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> })
         return new Response(JSON.stringify({
           id: 'chatcmpl-1',
@@ -3867,7 +3869,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3892,7 +3894,7 @@ describe('ProviderService', () => {
     test('requests non-stream OpenAI Chat responses during provider tests', async () => {
       const originalFetch = globalThis.fetch
       const calls: Array<{ body: Record<string, unknown> }> = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
         calls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> })
         return new Response(JSON.stringify({
           id: 'chatcmpl-1',
@@ -3905,7 +3907,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3937,7 +3939,7 @@ describe('ProviderService', () => {
       )
       const originalFetch = globalThis.fetch
       const calls: Array<{ url: string; proxy?: string }> = []
-      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request, init?: RequestInit) => {
         calls.push({
           url: String(url),
           proxy: (init as RequestInit & { proxy?: string } | undefined)?.proxy,
@@ -3953,7 +3955,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -3997,7 +3999,7 @@ describe('ProviderService', () => {
       process.env.HTTPS_PROXY = 'http://127.0.0.1:1181'
       delete process.env.http_proxy
       delete process.env.https_proxy
-      globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (url: string | URL | Request, init?: RequestInit) => {
         calls.push({
           url: String(url),
           proxy: (init as RequestInit & { proxy?: string } | undefined)?.proxy,
@@ -4013,7 +4015,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
 
       try {
         const svc = new ProviderService()
@@ -4059,7 +4061,7 @@ describe('ProviderService', () => {
       const originalFetch = globalThis.fetch
       const originalTimeout = AbortSignal.timeout
       const timeoutCalls: number[] = []
-      globalThis.fetch = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+      globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, _init?: RequestInit) => {
         return new Response(JSON.stringify({
           type: 'message',
           model: 'model-main',
@@ -4068,7 +4070,7 @@ describe('ProviderService', () => {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
-      }) as typeof fetch
+      }))
       AbortSignal.timeout = ((ms: number) => {
         timeoutCalls.push(ms)
         return originalTimeout(ms)
@@ -4593,7 +4595,7 @@ describe('custom OpenAI request contract (offline fixtures)', () => {
     const { preset, provider } = await createCustomOpenAI()
     const originalFetch = globalThis.fetch
     const calls: Array<{ url: string; method: string | undefined; body: any }> = []
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${apiKey}`)
       const body = init?.body ? JSON.parse(String(init.body)) : undefined
@@ -4612,7 +4614,7 @@ describe('custom OpenAI request contract (offline fixtures)', () => {
         choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
         usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
       })
-    }) as typeof fetch
+    })
     try {
       const catalog = makeRequest('POST', '/api/providers/models', { baseUrl: preset.baseUrl, apiKey })
       const models = await handleProvidersApi(catalog.req, catalog.url, catalog.segments)
@@ -4650,7 +4652,7 @@ describe('custom OpenAI request contract (offline fixtures)', () => {
     const { preset, provider } = await createCustomOpenAI()
     const originalFetch = globalThis.fetch
     const calls: any[] = []
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(async (input: string | URL | Request, init?: RequestInit) => {
       expect(String(input)).toBe('https://openai-fixture.example.test/v1/chat/completions')
       expect(init?.method).toBe('POST')
       expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${apiKey}`)
@@ -4669,7 +4671,7 @@ describe('custom OpenAI request contract (offline fixtures)', () => {
         choices: [{ index: 0, ...choice }],
       })}\n\n`).join('') + 'data: [DONE]\n\n'
       return new Response(data, { headers: { 'Content-Type': 'text/event-stream' } })
-    }) as typeof fetch
+    })
     try {
       const tool = { name: 'weather', description: 'Get weather', input_schema: {
         type: 'object', properties: { city: { type: 'string' } }, required: ['city'],
@@ -4786,7 +4788,7 @@ describe('custom Anthropic request contract (offline fixtures)', () => {
     const preset = await loadPreset()
     const originalFetch = globalThis.fetch
     const calls: Array<{ url: string; headers: Headers; body: any }> = []
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(async (input: string | URL | Request, init?: RequestInit) => {
       calls.push({
         url: String(input),
         headers: new Headers(init?.headers),
@@ -4797,7 +4799,7 @@ describe('custom Anthropic request contract (offline fixtures)', () => {
         stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }],
         usage: { input_tokens: 3, output_tokens: 1 },
       })
-    }) as typeof fetch
+    })
     try {
       const result = await new ProviderService().testProviderConfig({
         presetId: preset.id,
@@ -4870,7 +4872,7 @@ describe('OpenCode Go preset request contract', () => {
    */
   function stubUpstream(calls: UpstreamCall[]) {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const body = init?.body ? JSON.parse(String(init.body)) : undefined
       calls.push({ url, headers: new Headers(init?.headers), body })
@@ -4908,7 +4910,7 @@ describe('OpenCode Go preset request contract', () => {
         })
       }
       return Response.json({ error: 'Wrong request endpoint' }, { status: 404 })
-    }) as typeof fetch
+    })
     return () => { globalThis.fetch = originalFetch }
   }
 
@@ -5051,12 +5053,12 @@ describe('OpenCode Go preset request contract', () => {
       { candidates: [{ content: { role: 'model', parts: [{ text: 'Hello' }] }, finishReason: 'CONTINUATION', continuationToken: 'token-1' }] },
       { candidates: [{ content: { role: 'model', parts: [{ text: ' there' }] }, finishReason: 'STOP' }] },
     ]
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(async (input: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) })
       return new Response(`data: ${JSON.stringify(frames[calls.length - 1])}\r\n\r\n`, {
         headers: { 'Content-Type': 'text/event-stream' },
       })
-    }) as typeof fetch
+    })
     try {
       const response = await proxy(provider.id, {
         model: 'gemini-4-argon-contributor', max_tokens: 32, stream: true,
@@ -5140,7 +5142,7 @@ describe('OpenCode Go preset request contract', () => {
     try {
       for (const { name, stream, upstream, status, message } of cases) {
         let call = 0
-        globalThis.fetch = (async () => upstream[call++]!()) as unknown as typeof fetch
+        globalThis.fetch = offlineFetch(async () => upstream[call++]!())
         const response = await proxy(provider.id, {
           model: 'gemini-4-argon-contributor', max_tokens: 32, stream, messages: [{ role: 'user', content: 'hello' }],
         })
@@ -5162,13 +5164,13 @@ describe('OpenCode Go preset request contract', () => {
     try {
       for (const stream of [false, true]) {
         let calls = 0
-        globalThis.fetch = (async () => {
+        globalThis.fetch = offlineFetch(async () => {
           calls++
           const body = { candidates: [{ finishReason: 'SAFETY' }] }
           return stream
             ? new Response(`data: ${JSON.stringify(body)}\r\n\r\n`, { headers: { 'Content-Type': 'text/event-stream' } })
             : Response.json(body)
-        }) as unknown as typeof fetch
+        })
         const response = await proxy(provider.id, {
           model: 'gemini-4-argon-contributor', max_tokens: 32, stream, messages: [{ role: 'user', content: 'hello' }],
         })
