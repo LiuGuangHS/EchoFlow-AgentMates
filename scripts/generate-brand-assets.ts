@@ -33,6 +33,43 @@ async function iconPng(size: number) {
   return sharp(source).resize(size, size, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer()
 }
 
+async function writeInstallerBitmaps() {
+  const opacity = 0.05
+  for (const { file, width, height, size, left } of [
+    { file: 'installerHeader.bmp', width: 150, height: 57, size: 39, left: 101 },
+    { file: 'installerSidebar.bmp', width: 164, height: 314, size: 80, left: 42 },
+  ]) {
+    const top = (height - size) / 2
+    const mark = await sharp(sourceSvg).resize(size, size).flatten({ background: 'white' }).raw().toBuffer()
+
+    // Windows 24-bit BMP: 14-byte file header, 40-byte DIB, bottom-up BGR rows aligned to 4 bytes.
+    const stride = Math.ceil(width * 3 / 4) * 4
+    const bmp = Buffer.alloc(54 + stride * height)
+    bmp.write('BM')
+    bmp.writeUInt32LE(bmp.length, 2)
+    bmp.writeUInt32LE(54, 10)
+    bmp.writeUInt32LE(40, 14)
+    bmp.writeInt32LE(width, 18)
+    bmp.writeInt32LE(height, 22)
+    bmp.writeUInt16LE(1, 26)
+    bmp.writeUInt16LE(24, 28)
+    bmp.writeUInt32LE(stride * height, 34)
+    bmp.writeInt32LE(2835, 38)
+    bmp.writeInt32LE(2835, 42)
+    bmp.fill(255, 54)
+    for (let y = 0; y < size; y++) {
+      const row = 54 + (height - 1 - top - y) * stride + left * 3
+      for (let x = 0; x < size; x++) {
+        const rgb = (y * size + x) * 3
+        for (let channel = 0; channel < 3; channel++) {
+          bmp[row + x * 3 + channel] = Math.round(255 - (255 - mark[rgb + 2 - channel]!) * opacity)
+        }
+      }
+    }
+    copy(path.join(root, 'desktop', 'build', file), bmp)
+  }
+}
+
 async function adaptiveForegroundPng(file: string, size: number) {
   // At 56 dp the cloud's lower-right tip fits inside Android's 66 dp safe circle.
   const padding = Math.round(size * (108 - 56) / 2 / 108)
@@ -122,6 +159,9 @@ function renderBannerSvg() {
 }
 
 async function generate() {
+  await writeInstallerBitmaps()
+  if (process.argv.includes('--installer-bitmaps-only')) return
+
   const publicDir = path.join(root, 'desktop', 'public')
   const tauriDir = path.join(root, 'desktop', 'src-tauri')
   const tauriIcons = path.join(tauriDir, 'icons')
