@@ -1,4 +1,5 @@
 import './storageBootstrap'
+import { ECHOFLOW_SIHUB_NAME } from '../src/constants/brand'
 import { getEchoFlowInternalDir } from '../../src/utils/echoFlowConfigRoot'
 import { desktopRelaunchArgs } from './storageBootstrap'
 import { PublicAccessManager, readPublicAccessControlResponse } from './services/publicAccess'
@@ -667,7 +668,7 @@ async function signOutEchoFlowSiteSession(endpoint: EchoFlowLoginEndpoint = 'mai
       body: JSON.stringify({ endpoint }),
       signal: AbortSignal.timeout(10_000),
     })
-    if (!response.ok) throw new Error('Could not sign out of the EchoFlow account.')
+    if (!response.ok) throw new Error(`Could not sign out of the ${ECHOFLOW_SIHUB_NAME} account.`)
   })
 }
 
@@ -1185,7 +1186,7 @@ function registerHandler<T>(
       throw new Error('Public access management requires the main desktop window')
     }
     if (channel.startsWith('desktop:echoflow:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
-      throw new Error('EchoFlow account actions require the main desktop window')
+      throw new Error(`${ECHOFLOW_SIHUB_NAME} account actions require the main desktop window`)
     }
     if (
       petWindowController?.owns(senderWindow) &&

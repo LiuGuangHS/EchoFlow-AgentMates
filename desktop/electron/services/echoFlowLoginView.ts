@@ -1,5 +1,6 @@
 import type { BrowserWindow, WebContentsView } from 'electron'
 import type { PreviewBounds } from '../../src/lib/desktopHost/types'
+import { ECHOFLOW_SIHUB_NAME } from '../../src/constants/brand'
 import { ECHOFLOW_LOGIN_PROFILES, loginNavigationGuard, type EchoFlowLoginEndpoint, type EchoFlowLoginResult, type EchoFlowLoginWindow } from './echoFlowLogin'
 
 export function loginViewBounds(bounds: PreviewBounds, zoom: number, [width = 0, height = 0]: number[]): PreviewBounds {
@@ -93,7 +94,7 @@ export class EchoFlowLoginViewHost {
   createWindow(partition: string): EchoFlowLoginWindow {
     const attempt = this.active
     if (!attempt || attempt.abort.signal.aborted || attempt.owner.isDestroyed()) {
-      throw new Error('EchoFlow login has no settings view')
+      throw new Error(`${ECHOFLOW_SIHUB_NAME} login has no settings view`)
     }
     const { owner } = attempt
     const view = this.makeView(partition)
