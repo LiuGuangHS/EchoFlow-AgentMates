@@ -12,6 +12,7 @@ import type {
   PermissionUpdateDestination,
 } from '../../types/permissions.js'
 import { lazySchema } from '../lazySchema.js'
+import { isFilePatternTool } from '../settings/toolValidationConfig.js'
 import { externalPermissionModeSchema } from './PermissionMode.js'
 import {
   permissionBehaviorSchema,
@@ -39,40 +40,51 @@ export const permissionUpdateDestinationSchema = lazySchema(() =>
   ]),
 )
 
-export const permissionUpdateSchema = lazySchema(() =>
-  z.discriminatedUnion('type', [
-    z.object({
-      type: z.literal('addRules'),
-      rules: z.array(permissionRuleValueSchema()),
-      behavior: permissionBehaviorSchema(),
-      destination: permissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('replaceRules'),
-      rules: z.array(permissionRuleValueSchema()),
-      behavior: permissionBehaviorSchema(),
-      destination: permissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('removeRules'),
-      rules: z.array(permissionRuleValueSchema()),
-      behavior: permissionBehaviorSchema(),
-      destination: permissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('setMode'),
-      mode: externalPermissionModeSchema(),
-      destination: permissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('addDirectories'),
-      directories: z.array(z.string()),
-      destination: permissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('removeDirectories'),
-      directories: z.array(z.string()),
-      destination: permissionUpdateDestinationSchema(),
-    }),
-  ]),
+// A suggestion can become an "always allow" rule. Dropping an unfamiliar
+// restriction on either the update or a nested rule could broaden that grant.
+const suggestedRule = lazySchema(() =>
+  z.strictObject(permissionRuleValueSchema().shape).refine(
+    ({ toolName, ruleContent }) => {
+      if (!isFilePatternTool(toolName)) return true
+      const scope = ruleContent?.trim()
+      // The rule parser treats a standalone '*' as a tool-wide rule.
+      return !!scope && scope !== '*'
+    },
+    {
+      path: ['ruleContent'],
+      message: 'File permission suggestions require a path scope',
+    },
+  ),
 )
+
+export function createPermissionUpdateSchema<Mode extends z.ZodType<string>>(
+  mode: Mode,
+  kind: 'update' | 'suggestion' = 'update',
+) {
+  const isSuggestion = kind === 'suggestion'
+  const object = isSuggestion ? z.strictObject : z.object
+  const rules = z.array(isSuggestion ? suggestedRule() : permissionRuleValueSchema())
+  const behavior = permissionBehaviorSchema()
+  const destination = permissionUpdateDestinationSchema()
+  const directories = isSuggestion
+    ? z.array(z.string().regex(/\S/)).min(1)
+    : z.array(z.string())
+
+  return z.discriminatedUnion('type', [
+    object({ type: z.literal('addRules'), rules, behavior, destination }),
+    object({ type: z.literal('replaceRules'), rules, behavior, destination }),
+    object({ type: z.literal('removeRules'), rules, behavior, destination }),
+    object({ type: z.literal('setMode'), mode, destination }),
+    object({ type: z.literal('addDirectories'), directories, destination }),
+    object({ type: z.literal('removeDirectories'), directories, destination }),
+  ])
+}
+
+export const permissionUpdateSchema = lazySchema(() =>
+  createPermissionUpdateSchema(externalPermissionModeSchema()),
+)
+
+export const permissionSuggestionsSchema = lazySchema(() => {
+  const suggestion = createPermissionUpdateSchema(externalPermissionModeSchema(), 'suggestion')
+  return z.array(suggestion).optional()
+})

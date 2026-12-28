@@ -1,0 +1,136 @@
+import { feature } from 'bun:bundle'
+import { expect, mock, test } from 'bun:test'
+import { SDKControlRequestSchema } from '../../entrypoints/sdk/controlSchemas.js'
+import {
+  createSyntheticAssistantMessage,
+  createToolStub,
+} from '../../remote/remotePermissionBridge.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import type { ToolUseContext } from '../../Tool.js'
+import { createReadRuleSuggestion } from '../../utils/permissions/PermissionUpdate.js'
+import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js'
+import { getSessionState, notifySessionStateChanged } from '../../utils/sessionState.js'
+import { Stream } from '../../utils/stream.js'
+import { StructuredIO } from '../structuredIO.js'
+
+const input = { file_path: '/project/docs/report.md' }
+const prompt = { toolName: 'Read', input, toolUseId: 'tool' }
+const once = {
+  behavior: 'allow',
+  updatedInput: {},
+  decisionClassification: 'user_temporary',
+} as const
+const read = createReadRuleSuggestion('/project/docs')!
+const setMode = { type: 'setMode', destination: 'session' } as const
+
+async function finish(io: StructuredIO, channel: Stream<string>, requestId?: string) {
+  if (requestId) {
+    channel.enqueue(JSON.stringify({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: requestId, response: once },
+    }))
+  }
+  channel.done()
+  await io.structuredInput.next()
+}
+
+test('invalid mailbox suggestions reject before queuing a prompt or notifying the bridge', async () => {
+  const io = new StructuredIO(new Stream<string>())
+  const sent = mock(() => {})
+  io.setOnControlRequestSent(sent)
+  const invalid: unknown[] = [
+    setMode,
+    { ...read, rules: [{ toolName: 'Read', path: '/project/docs' }] },
+    { ...read, scope: '/project/docs' },
+  ]
+  if (!feature('TRANSCRIPT_CLASSIFIER')) invalid.push({ ...setMode, mode: 'auto' })
+  for (const item of invalid) {
+    const result = io.askHostForToolPermission({
+      ...prompt,
+      permissionSuggestions: [read, item],
+    })
+    expect(io.getPendingPermissionRequests()).toHaveLength(0)
+    await expect(result).rejects.toThrow('Invalid permission_suggestions')
+  }
+  expect(sent).not.toHaveBeenCalled()
+  io.outbound.done()
+  expect((await io.outbound.next()).done).toBe(true)
+})
+
+test('mailbox asks preserve scope and order through the SDK without granting the suggestions', async () => {
+  const channel = new Stream<string>()
+  const io = new StructuredIO(channel)
+  const suggestions = [
+    read,
+    { ...setMode, mode: feature('TRANSCRIPT_CLASSIFIER') ? 'auto' : 'plan' },
+  ] satisfies PermissionUpdate[]
+  const result = io.askHostForToolPermission({
+    ...prompt,
+    permissionSuggestions: suggestions,
+    displayName: 'worker',
+  })
+  const outbound = (await io.outbound.next()).value
+  await finish(io, channel, io.getPendingPermissionRequests()[0]?.request_id)
+  expect(SDKControlRequestSchema().parse(outbound).request).toEqual({
+    subtype: 'can_use_tool',
+    tool_name: 'Read',
+    tool_use_id: 'tool',
+    input,
+    display_name: 'worker',
+    permission_suggestions: suggestions,
+  })
+  expect(await result).toEqual(once)
+  expect(io.getPendingPermissionRequests()).toHaveLength(0)
+})
+
+async function liveAsk(suggestions: PermissionUpdate[]) {
+  const previous = getSessionState()
+  const channel = new Stream<string>()
+  const io = new StructuredIO(channel)
+  const setAppState = mock(() => {})
+  const context: Partial<ToolUseContext> = {
+    abortController: new AbortController(),
+    getAppState: getDefaultAppState,
+    setAppState,
+  }
+  const request = { subtype: 'can_use_tool' as const, tool_name: 'Read', tool_use_id: 'tool', input }
+  try {
+    const promptShown = mock(() => {})
+    const decision = io.createCanUseTool(promptShown)(
+      createToolStub('Read'),
+      input,
+      context as ToolUseContext,
+      createSyntheticAssistantMessage(request, 'id'),
+      'tool',
+      { behavior: 'ask', message: 'Read?', suggestions, blockedPath: input.file_path },
+    )
+    const [pending] = io.getPendingPermissionRequests()
+    await finish(io, channel, pending?.request_id)
+    return { decision: await decision, pending, setAppState, promptShown }
+  } finally {
+    notifySessionStateChanged(previous)
+  }
+}
+
+test('a live ask keeps the blocked path and allow-once leaves permission state alone', async () => {
+  const { decision, pending, setAppState } = await liveAsk([read])
+  expect(pending.request).toMatchObject({
+    permission_suggestions: [read],
+    blocked_path: input.file_path,
+  })
+  expect(decision).toMatchObject({ behavior: 'allow', updatedInput: input })
+  expect(setAppState).not.toHaveBeenCalled()
+})
+
+test('a malformed live suggestion fails before any permission prompt', async () => {
+  const { decision, pending, promptShown } = await liveAsk([
+    read,
+    { type: 'addRules', behavior: 'allow', destination: 'session', rules: [{ toolName: 'Read' }] },
+  ])
+  expect(decision).toMatchObject({
+    behavior: 'deny',
+    message: expect.stringContaining('Invalid permission_suggestions'),
+  })
+  expect(pending).toBeUndefined()
+  expect(promptShown).not.toHaveBeenCalled()
+})

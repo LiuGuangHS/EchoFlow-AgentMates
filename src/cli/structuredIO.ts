@@ -8,7 +8,6 @@ import type { AssistantMessage } from 'src//types/message.js'
 import type {
   HookInput,
   HookJSONOutput,
-  PermissionUpdate,
   SDKMessage,
   SDKUserMessage,
 } from 'src/entrypoints/agentSdkTypes.js'
@@ -46,6 +45,10 @@ import {
   persistPermissionUpdates,
 } from '../utils/permissions/PermissionUpdate.js'
 import {
+  type PermissionUpdate,
+  permissionSuggestionsSchema,
+} from '../utils/permissions/PermissionUpdateSchema.js'
+import {
   notifySessionStateChanged,
   type RequiresActionDetails,
   type SessionExternalMetadata,
@@ -67,6 +70,14 @@ const NETWORK_RUNTIME_ENV_KEYS = new Set([
   'ALL_PROXY',
   'NO_PROXY',
 ])
+
+function parsePermissionSuggestions(value: unknown): PermissionUpdate[] | undefined {
+  const parsed = permissionSuggestionsSchema().safeParse(value)
+  if (!parsed.success) {
+    throw new Error('Invalid permission_suggestions', { cause: parsed.error })
+  }
+  return parsed.data
+}
 
 function serializeDecisionReason(
   reason: PermissionDecisionReason | undefined,
@@ -591,13 +602,16 @@ export class StructuredIO {
       parentSignal.addEventListener('abort', onParentAbort, { once: true })
 
       try {
+        const suggestions = parsePermissionSuggestions(
+          mainPermissionResult.suggestions,
+        )
         // Start the hook evaluation (runs in background)
         const hookPromise = executePermissionRequestHooksForSDK(
           tool.name,
           toolUseID,
           input,
           toolUseContext,
-          mainPermissionResult.suggestions,
+          suggestions,
         ).then(decision => ({ source: 'hook' as const, decision }))
 
         // Start the SDK permission prompt immediately (don't wait for hooks)
@@ -610,7 +624,7 @@ export class StructuredIO {
             subtype: 'can_use_tool',
             tool_name: tool.name,
             input,
-            permission_suggestions: mainPermissionResult.suggestions,
+            permission_suggestions: suggestions,
             blocked_path: mainPermissionResult.blockedPath,
             decision_reason: serializeDecisionReason(
               mainPermissionResult.decisionReason,
@@ -772,7 +786,7 @@ export class StructuredIO {
    * already decided it needs a human, so the lead session just forwards that
    * ask onto the existing can_use_tool protocol.
    */
-  askHostForToolPermission(params: {
+  async askHostForToolPermission(params: {
     toolName: string
     input: Record<string, unknown>
     toolUseId: string
@@ -780,6 +794,7 @@ export class StructuredIO {
     displayName?: string
     permissionSuggestions?: unknown[]
   }): Promise<PermissionToolOutput> {
+    const suggestions = parsePermissionSuggestions(params.permissionSuggestions)
     return this.sendRequest<PermissionToolOutput>(
       {
         subtype: 'can_use_tool',
@@ -788,9 +803,7 @@ export class StructuredIO {
         tool_use_id: params.toolUseId,
         ...(params.description ? { description: params.description } : {}),
         ...(params.displayName ? { display_name: params.displayName } : {}),
-        ...(Array.isArray(params.permissionSuggestions)
-          ? { permission_suggestions: params.permissionSuggestions }
-          : {}),
+        ...(suggestions ? { permission_suggestions: suggestions } : {}),
       },
       permissionToolOutputSchema(),
     )

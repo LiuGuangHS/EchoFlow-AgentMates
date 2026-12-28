@@ -11,6 +11,15 @@ import { scheduledTaskMetadataSchema } from '../../utils/scheduledTaskMessage.js
 import { z } from 'zod/v4'
 import { HooksSchema } from '../../schemas/hooks.js'
 import { lazySchema } from '../../utils/lazySchema.js'
+import {
+  permissionBehaviorSchema as PermissionBehaviorSchema,
+  permissionRuleValueSchema as PermissionRuleValueSchema,
+} from '../../utils/permissions/PermissionRule.js'
+import {
+  createPermissionUpdateSchema,
+  permissionSuggestionsSchema as PermissionSuggestionsSchema,
+  permissionUpdateDestinationSchema as PermissionUpdateDestinationSchema,
+} from '../../utils/permissions/PermissionUpdateSchema.js'
 import { EXIT_REASONS, HOOK_EVENTS } from './coreTypes.js'
 
 export { EXIT_REASONS, HOOK_EVENTS }
@@ -244,63 +253,16 @@ export const McpSetServersResultSchema = lazySchema(() =>
 // Permission Types
 // ============================================================================
 
-export const PermissionUpdateDestinationSchema = lazySchema(() =>
-  z.enum([
-    'userSettings',
-    'projectSettings',
-    'localSettings',
-    'session',
-    'cliArg',
-  ]),
-)
+export {
+  PermissionBehaviorSchema,
+  PermissionRuleValueSchema,
+  PermissionSuggestionsSchema,
+  PermissionUpdateDestinationSchema,
+}
 
-export const PermissionBehaviorSchema = lazySchema(() =>
-  z.enum(['allow', 'deny', 'ask']),
-)
-
-export const PermissionRuleValueSchema = lazySchema(() =>
-  z.object({
-    toolName: z.string(),
-    ruleContent: z.string().optional(),
-  }),
-)
-
+// SDK decisions retain the SDK mode set even when the CLI can suggest auto.
 export const PermissionUpdateSchema = lazySchema(() =>
-  z.discriminatedUnion('type', [
-    z.object({
-      type: z.literal('addRules'),
-      rules: z.array(PermissionRuleValueSchema()),
-      behavior: PermissionBehaviorSchema(),
-      destination: PermissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('replaceRules'),
-      rules: z.array(PermissionRuleValueSchema()),
-      behavior: PermissionBehaviorSchema(),
-      destination: PermissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('removeRules'),
-      rules: z.array(PermissionRuleValueSchema()),
-      behavior: PermissionBehaviorSchema(),
-      destination: PermissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('setMode'),
-      mode: z.lazy(() => PermissionModeSchema()),
-      destination: PermissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('addDirectories'),
-      directories: z.array(z.string()),
-      destination: PermissionUpdateDestinationSchema(),
-    }),
-    z.object({
-      type: z.literal('removeDirectories'),
-      directories: z.array(z.string()),
-      destination: PermissionUpdateDestinationSchema(),
-    }),
-  ]),
+  createPermissionUpdateSchema(PermissionModeSchema()),
 )
 
 export const PermissionDecisionClassificationSchema = lazySchema(() =>
@@ -397,15 +359,15 @@ export const PreToolUseHookInputSchema = lazySchema(() =>
   ),
 )
 
+// Zod intersections discard unrecognized_keys reported on just one side,
+// including unknown constraints nested inside permission suggestions.
 export const PermissionRequestHookInputSchema = lazySchema(() =>
-  BaseHookInputSchema().and(
-    z.object({
-      hook_event_name: z.literal('PermissionRequest'),
-      tool_name: z.string(),
-      tool_input: z.unknown(),
-      permission_suggestions: z.array(PermissionUpdateSchema()).optional(),
-    }),
-  ),
+  BaseHookInputSchema().extend({
+    hook_event_name: z.literal('PermissionRequest'),
+    tool_name: z.string(),
+    tool_input: z.unknown(),
+    permission_suggestions: PermissionSuggestionsSchema(),
+  }),
 )
 
 export const PostToolUseHookInputSchema = lazySchema(() =>
