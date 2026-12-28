@@ -29,10 +29,12 @@ export type TelegramSelectionPage = {
   rows: TelegramSelectionButton[][]
 }
 
-export type TelegramSelectionCallback =
-  | { kind: TelegramSelectionKind; action: 'pick'; index: number }
-  | { kind: TelegramSelectionKind; action: 'page'; index: number }
-  | { kind: TelegramSelectionKind; action: 'noop'; index: number }
+export type TelegramSelectionCallback = {
+  kind: TelegramSelectionKind
+  action: 'pick' | 'page' | 'noop'
+  index: number
+  revision?: string
+}
 
 type TelegramCommandApi = {
   deleteMyCommands?: () => Promise<unknown>
@@ -121,17 +123,19 @@ export function buildTelegramSelectionPage(params: {
 }
 
 export function parseTelegramSelectionCallback(data: string): TelegramSelectionCallback | null {
-  const match = data.match(/^tgsel:([a-z_]+):(pick|page|noop):(\d+)$/)
+  const match = data.match(/^tgsel:([a-z_]+):(pick|page|noop):(\d+)(?::([a-f0-9]{12}))?$/)
   if (!match) return null
   const kind = match[1] as TelegramSelectionKind
   if (!isTelegramSelectionKind(kind)) return null
+  if (match[4] && kind !== 'resume_project' && kind !== 'resume_session') return null
   const index = Number(match[3])
   if (!Number.isSafeInteger(index) || index < 0) return null
   return {
     kind,
     action: match[2] as TelegramSelectionCallback['action'],
     index,
-  } as TelegramSelectionCallback
+    ...(match[4] && { revision: match[4] }),
+  }
 }
 
 function isTelegramSelectionKind(value: string): value is TelegramSelectionKind {

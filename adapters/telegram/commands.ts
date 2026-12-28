@@ -44,6 +44,7 @@ export type TelegramCommandContext = {
   match?: string | RegExpMatchArray
   callbackQuery?: {
     message?: {
+      message_id?: number
       chat: { id: string | number }
       text?: string
     }
@@ -60,6 +61,8 @@ type PendingTelegramSelection = {
   page: number
   footer?: string
   expiresAt: number
+  messageId?: number
+  revision?: string
 }
 
 type NewSelection = Omit<PendingTelegramSelection, 'expiresAt'>
@@ -359,21 +362,32 @@ export async function tryHandleTelegramSelectionCallback(
 export function createTelegramCommandController(deps: TelegramCommandControllerDeps) {
   const pendingSelections = new Map<string, PendingTelegramSelection>()
 
+  const sendMenu = async (chatId: string, selection: PendingTelegramSelection, view = renderSelectionView(selection)) => {
+    const sent = await deps.api.sendMessage(Number(chatId), view.text, { reply_markup: view.replyMarkup })
+    if (sent && typeof sent === 'object' && 'message_id' in sent && typeof sent.message_id === 'number') {
+      selection.messageId = sent.message_id
+    }
+  }
+
   const sendSelection = async (chatId: string, selection: NewSelection): Promise<void> => {
     const next = setPendingSelection(pendingSelections, chatId, selection)
-    const view = renderSelectionView(next)
-    await deps.api.sendMessage(Number(chatId), view.text, { reply_markup: view.replyMarkup })
+    await sendMenu(chatId, next)
   }
 
   const editSelection = async (ctx: TelegramCommandContext, selection: NewSelection): Promise<void> => {
     const chatId = getCallbackChatId(ctx)
     if (!chatId) return
     const next = setPendingSelection(pendingSelections, chatId, selection)
+    if (next.kind === 'resume_project' || next.kind === 'resume_session') {
+      next.messageId = ctx.callbackQuery?.message?.message_id
+      // Telegram keeps the message ID across edits. Bind each keyboard to its own view.
+      if (next.messageId !== undefined) next.revision = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
+    }
     const view = renderSelectionView(next)
     try {
       await ctx.editMessageText(view.text, { reply_markup: view.replyMarkup })
     } catch {
-      await deps.api.sendMessage(Number(chatId), view.text, { reply_markup: view.replyMarkup })
+      await sendMenu(chatId, next, view)
     }
   }
 
@@ -697,7 +711,10 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
     }
 
     const selection = getPendingSelection(pendingSelections, chatId, callback.kind)
-    if (!selection) {
+    const history = callback.kind === 'resume_project' || callback.kind === 'resume_session'
+    const stale = history && (selection?.messageId !== ctx.callbackQuery?.message?.message_id ||
+      selection?.revision !== callback.revision)
+    if (!selection || stale) {
       await ctx.answerCallbackQuery('选择已过期，请重新发送命令').catch(() => {})
       return true
     }
@@ -859,7 +876,7 @@ export function renderSelectionView(selection: PendingTelegramSelection): {
     replyMarkup: {
       inline_keyboard: page.rows.map((row) => row.map((button) => ({
         text: button.text,
-        callback_data: button.callbackData,
+        callback_data: selection.revision ? `${button.callbackData}:${selection.revision}` : button.callbackData,
       }))),
     },
   }

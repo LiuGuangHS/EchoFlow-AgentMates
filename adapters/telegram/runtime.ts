@@ -121,7 +121,9 @@ type ChatRuntimeState = {
   pendingPermissionCount: number
 }
 
-const isChatBusy = (chatId: string) => getRuntimeState(chatId).state !== 'idle' || Boolean(pendingPermissions.get(chatId)?.size)
+const isChatBusy = (chatId: string) => getRuntimeState(chatId).state !== 'idle'
+  || Boolean(pendingPermissions.get(chatId)?.size)
+  || streamDelivery.isCompleting(chatId)
 const commandController = createTelegramRuntimeCommandController({
   botApi: bot.api, httpClient, defaultWorkDir, bridge, sessionStore,
   ensureExistingSession, clearTransientChatState,

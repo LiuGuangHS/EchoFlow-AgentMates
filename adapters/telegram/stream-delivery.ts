@@ -40,6 +40,7 @@ type DeliveryState = {
   placeholderMessageId?: number
   placeholderDeliveredText: string
   finalPlan?: FinalDeliveryPlan
+  completing?: boolean
 }
 
 export type TelegramStreamDeliveryOptions = {
@@ -112,6 +113,10 @@ export class TelegramStreamDelivery {
     return this.states.has(chatId)
   }
 
+  isCompleting(chatId: string): boolean {
+    return this.states.get(chatId)?.completing === true
+  }
+
   getPlaceholderMessageId(chatId: string): number | undefined {
     return this.states.get(chatId)?.placeholderMessageId
   }
@@ -182,10 +187,12 @@ export class TelegramStreamDelivery {
   async complete(chatId: string, options: { discardOnFailure?: boolean } = {}): Promise<void> {
     const state = this.states.get(chatId)
     if (!state) return
+    state.completing = true
     try {
       await state.buffer.complete()
       if (!state.controller.signal.aborted && state.fullText.trim()) await this.deliverFinal(chatId, state)
     } catch (error) {
+      state.completing = false
       if (options.discardOnFailure) this.release(chatId, state)
       throw error
     }
