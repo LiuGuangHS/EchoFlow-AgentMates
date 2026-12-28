@@ -122,6 +122,24 @@ process.exit(process.env.FIXTURE_FAIL === command ? Number(process.env.FIXTURE_E
     expect(calls()).toEqual([['bun', 'run', 'check:docs']])
   })
 
+  test('deleting a regression selects its lane but cannot satisfy the matching-test rule', async () => {
+    const git = (...args: string[]) => {
+      const result = Bun.spawnSync(['git', ...args], { cwd: repo, env, stdout: 'pipe', stderr: 'pipe' })
+      expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0)
+    }
+    git('init', '-b', 'main')
+    write('adapters/telegram/index.test.ts', 'export {}')
+    git('add', '.')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'base')
+    rmSync(join(repo, 'adapters/telegram/index.test.ts'))
+    write('adapters/telegram/index.ts', 'export {}')
+    const result = await run(checkPr, [])
+    expect(result.code).toBe(1)
+    expect(calls()).toEqual([])
+    const impact = await run(impactReport, ['--json'])
+    expect(JSON.parse(impact.stdout)).toMatchObject({ changedFiles: 2, blocked: true, checks: { adapters: true } })
+  })
+
   test('impact reports each missing-test signal once with its own approval status', async () => {
     const args = ['--files', 'src/server/ws/handler.ts,src/utils/context.ts', '--no-dependency-graph']
     const signal = 'Server product files changed without a server test file in the PR.'
@@ -165,6 +183,10 @@ process.exit(process.env.FIXTURE_FAIL === command ? Number(process.env.FIXTURE_E
     expect(impact.stdout).toContain('file(s) outside the diff import a changed file.')
     expect(impact.stdout).not.toContain('BLOCKING:')
     expect(impact.stdout).toContain('- `bun run check:coverage`')
+    const json = await run(impactReport, ['--files', files.join(','), '--json'])
+    const plan = JSON.parse(json.stdout)
+    expect(plan.selectedBy).toMatchObject({ desktop: 'path', mobile: 'importer', adapters: 'importer' })
+    expect(Object.keys(plan.selectedBy).sort()).toEqual(Object.keys(plan.checks).filter(key => plan.checks[key]).sort())
     expect(calls()).toEqual(surfaceCommands)
   })
 

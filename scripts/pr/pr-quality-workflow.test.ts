@@ -32,6 +32,28 @@ function workflowJobs(workflow: string) {
   return (parse(workflow) as { jobs: Record<string, WorkflowJob> }).jobs
 }
 
+const technicalGate = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))['pr-quality-technical']
+const technicalStep = technicalGate.steps!.find(step => step.run?.includes('require_selected'))!
+
+function runTechnicalGate(flags: Record<string, string>, results: Record<string, string> = {}) {
+  const outcomes: Record<string, string> = { 'scope-plan': 'success', 'policy-enforcement': 'success', ...results }
+  const render = (value: string) => value.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_, expression: string) => {
+    const flag = expression.match(/^needs\.scope-plan\.outputs\.(\w+)$/)
+    if (flag) return flags[flag[1]] ?? 'false'
+    const job = expression.match(/^needs\.([\w-]+)\.result$/)
+    if (job) return outcomes[job[1]] ?? 'skipped'
+    throw new Error(`Unexpected technical gate expression: ${expression}`)
+  })
+  const root = mkdtempSync(join(tmpdir(), 'pr-technical-gate-'))
+  try {
+    const env = createSandboxedTestEnvironment(join(root, 'home'))
+    for (const [name, value] of Object.entries(technicalStep.env ?? {})) env[name] = render(value)
+    return spawnSync('bash', ['-e', '-o', 'pipefail', '-c', render(technicalStep.run!)], { cwd: root, env, encoding: 'utf8' })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 /** A step runs `command`, possibly with arguments such as a CI shard. */
 function runsCommand(step: { run?: string }, command: string) {
   return step.run === command || Boolean(step.run?.startsWith(`${command} `))
@@ -95,6 +117,11 @@ describe('PR quality workflow', () => {
     expect(steps[brandIndex].if).toBeUndefined()
     expect(steps[brandIndex]['continue-on-error']).toBeUndefined()
     expect(audit?.run).toBe('bun run check:upstream-content')
+    const release = steps.findIndex(step => step.run === 'bun run check:release-surface')
+    expect(release).toBeGreaterThan(auditIndex)
+    expect(release).toBeLessThan(steps.findIndex(step => step.name === 'Install root dependencies'))
+    expect(steps[release].if).toBeUndefined()
+    expect(steps[release]['continue-on-error']).toBeUndefined()
     // No `if`: a scope plan that selects no policy lane must not skip identity.
     expect(audit?.if).toBeUndefined()
     expect(setupIndex).toBeGreaterThanOrEqual(0)
@@ -303,6 +330,66 @@ describe('PR quality workflow', () => {
       const missing = spawnSync('bash', ['-e', '-c', script], { cwd: root, env: { ...env, PR_BASE_SHA: base, PR_HEAD_SHA: '0'.repeat(40) }, encoding: 'utf8' })
       expect(missing.status).not.toBe(0)
       expect(missing.stderr).not.toContain('unexpected API lookup')
+      const push = spawnSync('bash', ['-e', '-c', script], {
+        cwd: root, env: { ...env, EVENT_NAME: 'push', PUSH_BEFORE: '0'.repeat(40), PUSH_AFTER: head }, encoding: 'utf8',
+      })
+      expect(push.status, push.stderr).toBe(0)
+      expect(readFileSync(join(root, 'changed-files.nul'), 'utf8')).toBe(
+        git(['ls-tree', '-r', '-z', '--name-only', head]),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('replays base cases against the candidate even if its policy and tests regress together', () => {
+    const root = mkdtempSync(join(tmpdir(), 'selection-replay-'))
+    try {
+      const env = createSandboxedTestEnvironment(join(root, 'home'), {
+        GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+        GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(root, 'gitconfig'),
+      })
+      const git = (...args: string[]) => {
+        const result = spawnSync('git', args, { cwd: root, env, encoding: 'utf8' })
+        expect(result.status, result.stderr).toBe(0)
+        return result.stdout.trim()
+      }
+      const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
+      const step = jobs['scope-plan'].steps!.find(item => item.name === 'Replay minimum check selection')!
+      expect(step.if).toContain('!github.event.label')
+      const run = (base: string, event = 'pull_request') => spawnSync('bash', ['-e', '-c', step.run!], {
+        cwd: root, encoding: 'utf8',
+        env: { ...env, GITHUB_EVENT_NAME: event, PR_BASE_SHA: base, PUSH_BEFORE: base },
+      })
+      git('init', '-b', 'main')
+      git('commit', '--allow-empty', '-m', 'before minimum cases')
+      const initial = git('rev-parse', 'HEAD')
+      const dir = join(root, 'scripts/pr')
+      mkdirSync(dir, { recursive: true })
+      const suite = join(dir, 'selection-regressions.test.ts')
+      const policy = join(dir, 'change-policy.ts')
+      writeFileSync(policy, 'export const selectsWorker = true')
+      writeFileSync(suite, `import { test, expect } from 'bun:test'
+        import { selectsWorker } from './change-policy'
+        test('worker coverage', () => expect(selectsWorker).toBe(true))`)
+      expect(run(initial).status).toBe(0)
+      git('add', 'scripts')
+      git('commit', '-m', 'protect worker selection')
+      const base = git('rev-parse', 'HEAD')
+      expect(run(base).status).toBe(0)
+      writeFileSync(policy, 'export const selectsWorker = false')
+      writeFileSync(suite, "import { test } from 'bun:test'\ntest('other', () => {})")
+      expect(run(initial).status).toBe(0)
+      for (const event of ['pull_request', 'push']) {
+        const result = run(base, event)
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toContain('worker coverage')
+      }
+      expect(run('0'.repeat(40)).status).not.toBe(0)
+      expect(readdirSync(dir).sort()).toEqual(['change-policy.ts', 'selection-regressions.test.ts'])
+      rmSync(suite)
+      expect(run(base).status).not.toBe(0)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -378,22 +465,14 @@ describe('PR quality workflow', () => {
     { selected: false, macos: 'skipped', linux: 'skipped', exit: 0 },
     { selected: false, macos: 'success', linux: 'skipped', exit: 1 },
   ])('enforces both native results in the stable gate: %j', scenario => {
-    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
-    const gateScript = jobs['pr-quality-technical']!.steps!.find(step => step.run?.includes('require_selected'))!.run!
-    const script = gateScript.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_match, expression: string) => {
-      if (expression === 'needs.scope-plan.outputs.desktop_native_checks') return String(scenario.selected)
-      if (expression === 'needs.scope-plan.outputs.swift_checks') return String(scenario.swift ?? scenario.selected)
-      if (expression.startsWith('needs.scope-plan.outputs.')) return 'false'
-      if (expression === 'needs.macos-swift-checks.result') return scenario.macos
-      if (expression === 'needs.desktop-native-checks.result') return scenario.linux
-      if (expression === 'needs.scope-plan.result' || expression === 'needs.policy-enforcement.result') return 'success'
-      return 'skipped'
+    const result = runTechnicalGate({
+      desktop_native_checks: String(scenario.selected),
+      swift_checks: String(scenario.swift ?? scenario.selected),
+    }, {
+      'macos-swift-checks': scenario.macos,
+      'desktop-native-checks': scenario.linux,
     })
-    const result = Bun.spawnSync(['bash', '-c', script], {
-      env: { PATH: process.env.PATH ?? '' },
-      stdout: 'pipe', stderr: 'pipe',
-    })
-    expect(result.exitCode, new TextDecoder().decode(result.stdout)).toBe(scenario.exit)
+    expect(result.status, result.stdout + result.stderr).toBe(scenario.exit)
   })
 
   test('mobile checks install frozen dependencies and run the isolated local entry point', () => {
@@ -419,19 +498,8 @@ describe('PR quality workflow', () => {
     { selected: false, result: 'skipped', exit: 0 },
     { selected: false, result: 'success', exit: 1 },
   ])('enforces the selected mobile result in the stable gate: %j', scenario => {
-    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
-    const script = jobs['pr-quality-technical']!.steps!.find(step => step.run?.includes('require_selected'))!.run!
-      .replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_match, expression: string) => {
-        if (expression === 'needs.scope-plan.outputs.mobile_checks') return String(scenario.selected)
-        if (expression.startsWith('needs.scope-plan.outputs.')) return 'false'
-        if (expression === 'needs.mobile-checks.result') return scenario.result
-        if (expression === 'needs.scope-plan.result' || expression === 'needs.policy-enforcement.result') return 'success'
-        return 'skipped'
-      })
-    const result = Bun.spawnSync(['bash', '-c', script], {
-      env: { PATH: process.env.PATH ?? '' }, stdout: 'pipe', stderr: 'pipe',
-    })
-    expect(result.exitCode, new TextDecoder().decode(result.stdout)).toBe(scenario.exit)
+    const result = runTechnicalGate({ mobile_checks: String(scenario.selected) }, { 'mobile-checks': scenario.result })
+    expect(result.status, result.stdout + result.stderr).toBe(scenario.exit)
   })
 
   test('runs the independent harness suite and required repository audit in a selected blocking job', () => {
@@ -474,26 +542,18 @@ describe('PR quality workflow', () => {
     { selected: false, result: 'skipped', exit: 0 },
     { selected: false, result: 'success', exit: 1 },
     { selected: false, result: '', exit: 1 },
+    { selected: '', result: 'skipped', exit: 1 },
+    { selected: 'invalid', result: 'skipped', exit: 1 },
+    { selected: '"false"', result: 'skipped', exit: 1 },
+    { selected: '"true"', result: 'success', exit: 1 },
+    { selected: 'TRUE', result: 'success', exit: 1 },
+    { selected: 'invalid', result: 'failure', exit: 1 },
+    { selected: '', result: 'cancelled', exit: 1 },
+    { selected: 'invalid', result: '', exit: 1 },
   ])('propagates the independent harness job result through the stable gate: %j', scenario => {
-    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
-    const script = jobs['pr-quality-technical'].steps!.find(step => step.run?.includes('require_selected'))!.run!
-      .replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_match, expression: string) => {
-        if (expression === 'needs.scope-plan.outputs.harness_checks') return String(scenario.selected)
-        if (expression.startsWith('needs.scope-plan.outputs.')) return 'false'
-        if (expression === 'needs.harness-checks.result') return scenario.result
-        if (expression === 'needs.scope-plan.result' || expression === 'needs.policy-enforcement.result') return 'success'
-        return 'skipped'
-      })
-    const root = mkdtempSync(join(tmpdir(), 'harness-gate-'))
-    try {
-      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
-        cwd: root, env: createSandboxedTestEnvironment(join(root, 'home')), encoding: 'utf8',
-      })
-      expect(result.status, result.stdout + result.stderr).toBe(scenario.exit)
-      expect(result.stdout).toContain('harness-checks')
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
+    const result = runTechnicalGate({ harness_checks: String(scenario.selected) }, { 'harness-checks': scenario.result })
+    expect(result.status, result.stdout + result.stderr).toBe(scenario.exit)
+    expect(result.stdout).toContain('harness-checks')
   })
 
   test('keeps coverage artifacts observable in CI', () => {
@@ -545,6 +605,26 @@ describe('PR quality workflow', () => {
     expect(workflow).toContain('require_selected "agent-e2e-checks"')
   })
 
+  test('requires explicit scope flags even when policy enforcement succeeds and every optional job skips', () => {
+    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
+    const flags = Object.keys(jobs['scope-plan'].outputs!).filter(key => key.endsWith('_checks') || key === 'skill_tests')
+    expect(flags).toEqual(expect.arrayContaining(['policy_checks', 'coverage_checks', 'skill_tests']))
+    for (const flag of flags) {
+      for (const value of ['', 'invalid', 'TRUE', ' false ', '"false"']) {
+        const result = runTechnicalGate({ [flag]: value })
+        expect(result.status, `${flag}=${JSON.stringify(value)}\n${result.stdout}${result.stderr}`).toBe(1)
+      }
+    }
+    for (const policy of ['true', 'false']) {
+      for (const coverage of ['true', 'false']) {
+        const result = runTechnicalGate({ policy_checks: policy, coverage_checks: coverage })
+        expect(result.status, result.stdout + result.stderr).toBe(0)
+      }
+      const skipped = runTechnicalGate({ policy_checks: policy }, { 'policy-enforcement': 'skipped' })
+      expect(skipped.status, skipped.stdout + skipped.stderr).toBe(1)
+    }
+  })
+
   test('keeps advisory coverage off the required gate so the gate never waits for it', () => {
     // The coverage lane takes ~25 minutes and never decides a merge. While the gate
     // listed it in `needs`, every PR waited for it before turning green.
@@ -553,9 +633,12 @@ describe('PR quality workflow', () => {
     const gateScript = gate.steps!.map(step => step.run ?? '').join('\n')
 
     expect(gate.needs).not.toContain('coverage-checks')
+    expect(jobs['pr-quality-gate'].needs).not.toContain('coverage-checks')
     expect(gateScript).not.toContain('coverage')
+    expect(JSON.stringify(gate.steps)).not.toContain('needs.coverage-checks')
     // Still selected and still reported on the PR as its own check.
     expect(jobs['coverage-checks']!.needs).toBe('scope-plan')
+    expect(jobs['coverage-checks']!.if).toContain("(!github.event.label || (github.event.action == 'labeled' && github.event.label.name == 'run-coverage'))")
     expect(jobs['coverage-checks']!.steps?.some(step => step.run === 'bun run check:coverage')).toBe(true)
   })
 
@@ -594,21 +677,9 @@ describe('PR quality workflow', () => {
     { output: 'agent_e2e_checks', job: 'agent-e2e-checks' },
     { output: 'skill_tests', job: 'skill-tests' },
   ])('requires the selected job to succeed: %j', ({ output, job }) => {
-    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
-    const gateScript = jobs['pr-quality-technical']!.steps!.find(step => step.run?.includes('require_selected'))!.run!
     for (const outcome of ['success', 'failure', 'skipped', 'cancelled']) {
-      const script = gateScript.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_match, expression: string) => {
-        if (expression === 'needs.scope-plan.outputs.' + output) return 'true'
-        if (expression.startsWith('needs.scope-plan.outputs.')) return 'false'
-        if (expression === 'needs.' + job + '.result') return outcome
-        if (expression === 'needs.scope-plan.result' || expression === 'needs.policy-enforcement.result') return 'success'
-        return 'skipped'
-      })
-      const result = Bun.spawnSync(['bash', '-c', script], {
-        env: { PATH: process.env.PATH ?? '' },
-        stdout: 'pipe', stderr: 'pipe',
-      })
-      expect(result.exitCode, new TextDecoder().decode(result.stdout)).toBe(outcome === 'success' ? 0 : 1)
+      const result = runTechnicalGate({ [output]: 'true' }, { [job]: outcome })
+      expect(result.status, result.stdout + result.stderr).toBe(outcome === 'success' ? 0 : 1)
     }
   })
 
@@ -620,7 +691,8 @@ describe('PR quality workflow', () => {
 
     expect(parsed.on.push?.branches).toEqual(['main'])
     expect(collect).toContain('git diff --no-renames --name-only -z "$PUSH_BEFORE" "$PUSH_AFTER"')
-    expect(collect.match(/git diff --no-renames --name-only -z/g)).toHaveLength(3)
+    expect(collect.match(/git diff --no-renames --name-only -z/g)).toHaveLength(2)
+    expect(collect).toContain('git ls-tree -r -z --name-only "$PUSH_AFTER"')
     // Pushes to main must not cancel one another: each merge gets its own verdict.
     expect(workflow).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}")
   })
@@ -654,7 +726,10 @@ describe('PR quality workflow', () => {
     }
     await run(approval)
     await run(undefined, 'success')
-    await expect(run(undefined, 'failure')).rejects.toThrow('Technical checks failed')
+    for (const result of ['failure', 'skipped', 'cancelled', '']) {
+      await expect(run(undefined, result)).rejects.toThrow('Technical checks failed')
+      await expect(run(undefined, result, null)).rejects.toThrow('Technical checks failed')
+    }
     results = [null, 'success']
     await run(approval)
     revoke = true
@@ -719,13 +794,11 @@ describe('PR quality workflow', () => {
   })
 
   test('declares every quality job referenced by the stable gate as a dependency', () => {
-    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
-    const gate = jobs['pr-quality-technical']!
-    const gateScript = gate.steps!.find(step => step.run?.includes('require_selected'))!.run!
-    const referencedJobs = [...gateScript.matchAll(/needs\.([a-z0-9-]+)\.(?:result|outputs\.)/g)]
+    const gateInputs = [technicalStep.run, ...Object.values(technicalStep.env ?? {})].join('\n')
+    const referencedJobs = [...gateInputs.matchAll(/needs\.([a-z0-9-]+)\.(?:result|outputs\.)/g)]
       .map(match => match[1])
       .filter((job): job is string => Boolean(job))
-    const dependencies = Array.isArray(gate.needs) ? gate.needs : [gate.needs]
+    const dependencies = Array.isArray(technicalGate.needs) ? technicalGate.needs : [technicalGate.needs]
 
     expect(referencedJobs.length).toBeGreaterThan(0)
     expect(dependencies).toEqual(expect.arrayContaining([...new Set(referencedJobs)]))

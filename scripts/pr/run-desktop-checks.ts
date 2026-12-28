@@ -11,7 +11,9 @@ import { parseShardArg, type TestShard } from './test-shard'
  */
 export function desktopCheckSteps(shard: TestShard | null): string[][] {
   const steps: string[][] = []
-  if (!shard || shard.index === 1) steps.push(['bun', 'run', 'lint'])
+  // The build runs tsc -b. Standalone lint and separate CI shards keep their typecheck.
+  if (!shard || shard.total === 1) steps.push(['bun', 'run', 'lint:source'])
+  else if (shard.index === 1) steps.push(['bun', 'run', 'lint'])
   steps.push(['bun', 'run', 'test', '--', '--run', ...(shard ? [`--shard=${shard.index}/${shard.total}`] : [])])
   if (!shard || shard.index === shard.total) steps.push(['bun', 'run', 'build'])
   return steps

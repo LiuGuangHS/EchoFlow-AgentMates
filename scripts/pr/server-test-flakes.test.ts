@@ -20,6 +20,36 @@ describe('server test flake labelling', () => {
     expect(formatFlakeReport(report)[1]).toContain('FAILED src/b.test.ts')
   })
 
+  test('a diagnostic error preserves the failed file and the remaining reruns', async () => {
+    const files = ['src/a.test.ts', 'src/b.test.ts', 'src/c.test.ts']
+    const reruns: string[] = []
+    const report = await classifyFailedFiles(files, async file => {
+      reruns.push(file)
+      if (file === files[1]) throw new Error('fixture: node unavailable')
+      return file === files[2]
+    })
+
+    expect(reruns).toEqual(files)
+    expect(report.exitCode).toBe(1)
+    expect(report.verdicts).toEqual([
+      { file: files[0], verdict: 'failed' },
+      { file: files[1], verdict: 'failed', rerunError: true },
+      { file: files[2], verdict: 'flaky' },
+    ])
+    const lines = formatFlakeReport(report)
+    expect(lines[1]).toContain('FAILED src/b.test.ts')
+    expect(lines[1]).toContain('diagnostic re-run')
+    expect(lines[2]).toContain('FLAKY src/c.test.ts')
+  })
+
+  test('a passing retry alone does not establish the cause of missing first-run evidence', async () => {
+    const report = await classifyFailedFiles(['src/a.test.ts'], async () => true)
+    const [line] = formatFlakeReport(report)
+    expect(line).toContain('passed when re-run alone')
+    expect(line).toContain('incomplete')
+    expect(line).not.toContain('race')
+  })
+
   test('only a run without failures exits 0', async () => {
     const onlyFlaky = await classifyFailedFiles(['src/a.test.ts'], async () => true)
     expect(onlyFlaky.exitCode).toBe(1)

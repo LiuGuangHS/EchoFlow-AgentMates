@@ -18,13 +18,18 @@
         "README.md",
         "README.zh-CN.md",
         "README.en.md",
+        "scripts/release-highlights.mjs",
         "package.json",
         "package-lock.json",
         ".github/workflows/deploy-docs.yml"
       ]
     },
     "release": {
+      "prefixes": [".github/signpath/"],
       "exact": [
+        ".easignore",
+        ".release-please-manifest.json",
+        "release-please-config.json",
         ".github/workflows/pr-quality.yml",
         ".github/workflows/pr-triage.yml",
         ".github/workflows/release-desktop.yml",
@@ -35,6 +40,10 @@
         "scripts/pr/check-pr.ts",
         "scripts/pr/run-server-tests.ts",
         "scripts/release.ts",
+        "scripts/release-highlights.mjs",
+        "scripts/mobile-release.ts",
+        "scripts/mobile-release.test.ts",
+        ".github/workflows/release-mobile.yml",
         "desktop/electron/tsconfig.json",
         "desktop/scripts/build-macos-arm64.sh",
         "desktop/scripts/build-windows-x64.ps1",

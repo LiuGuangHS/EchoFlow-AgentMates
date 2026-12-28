@@ -9,6 +9,40 @@ const workflowDir = '.github/workflows'
 const files = readdirSync(workflowDir).filter(name => name.endsWith('.yml') || name.endsWith('.yaml'))
 
 describe('workflow YAML', () => {
+  test('label runs validate the coverage flag from metadata without running the technical gate', () => {
+    const { jobs } = parse(readFileSync(`${workflowDir}/pr-quality.yml`, 'utf8'))
+    const plan = jobs['scope-plan']
+    expect(plan.if).toContain("github.event.action == 'labeled' && github.event.label.name == 'run-coverage'")
+    expect(plan.outputs.coverage_checks).toBe('${{ steps.policy.outputs.coverage_checks || steps.metadata.outputs.coverage_checks }}')
+    expect(jobs['pr-quality-technical'].if).toBe('${{ always() && !github.event.label }}')
+    const steps: {
+      id?: string
+      if?: string
+      env?: Record<string, string>
+      run?: string
+      'continue-on-error'?: boolean
+    }[] = plan.steps
+    const metadata = steps.findIndex(step => step.id === 'metadata')
+    const validate = steps.findIndex(step => step.env?.COVERAGE_CHECKS === '${{ steps.metadata.outputs.coverage_checks }}')
+    expect(metadata).toBeGreaterThanOrEqual(0)
+    expect(validate).toBeGreaterThan(metadata)
+    expect(steps[metadata].if).toBe('github.event.label')
+    expect(steps[validate].if).toBe('github.event.label')
+    expect(steps[validate]['continue-on-error']).toBeUndefined()
+    const root = mkdtempSync(join(tmpdir(), 'coverage-flag-'))
+    try {
+      for (const value of ['true', 'false', '', 'invalid', 'TRUE', ' false ', '"true"', '"false"']) {
+        const result = Bun.spawnSync(['bash', '-e', '-c', steps[validate].run!], {
+          cwd: root,
+          env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: root, COVERAGE_CHECKS: value },
+        })
+        expect(result.exitCode, value).toBe(value === 'true' || value === 'false' ? 0 : 1)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('Android development builds verify a standalone APK before exposing it as a run artifact', () => {
     const source = readFileSync(`${workflowDir}/build-mobile-dev.yml`, 'utf8')
     const workflow = parse(source)

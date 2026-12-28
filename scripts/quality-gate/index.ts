@@ -69,8 +69,11 @@ const artifactsDir = typeof firstArg(args, '--artifacts-dir') === 'string'
   ? String(firstArg(args, '--artifacts-dir'))
   : undefined
 const baselineTargets = readBaselineTargets(args)
+const environmentSha256 = process.env.QUALITY_GATE_ENVIRONMENT_SHA256
+const inputsSha256 = process.env.QUALITY_GATE_INPUTS_SHA256
+const local = mode === 'pr' && !dryRun && !allowLive && !process.env.CI && !process.env.GITHUB_ACTIONS
 
-const { report, outputDir } = await runQualityGate({
+const { report, outputDir, reused } = await runQualityGate({
   mode,
   dryRun,
   allowLive,
@@ -79,8 +82,12 @@ const { report, outputDir } = await runQualityGate({
   artifactsDir,
   onlyLaneSelectors: readStringValues(args, '--only'),
   skipLaneSelectors: readStringValues(args, '--skip'),
+  reuseEvidence: local && environmentSha256 && inputsSha256
+    ? { environmentSha256, inputsSha256, reportPath: process.env.QUALITY_GATE_REUSE_REPORT }
+    : undefined,
 })
 
+if (reused) console.log(`Reused local report: ${report.runId}`)
 console.log(`Quality gate report: ${outputDir}/report.md`)
 console.log(`Summary: passed=${report.summary.passed} failed=${report.summary.failed} skipped=${report.summary.skipped}`)
 

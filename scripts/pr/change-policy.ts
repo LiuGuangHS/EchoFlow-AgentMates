@@ -2,7 +2,9 @@
 
 import { existsSync, lstatSync, readFileSync, appendFileSync } from 'node:fs'
 import { quarantinedPathSet } from '../quality-gate/quarantine'
-import { dependentFilesForChangeSet } from './module-graph'
+import { areas as areaRules } from './area-routing.json'
+import { parseGitPaths } from './changed-files'
+import { dependentFilesForChangeSet, normalizeGraphPath } from './module-graph'
 
 export type ChangeArea =
   | 'desktop'
@@ -69,7 +71,14 @@ const cliCorePrefixes = [
   'src/utils/',
 ]
 
+// Vitest reads the entitlements from disk. The packager consumes both files too.
+const macEntitlements = [
+  'desktop/build/entitlements.mac.plist',
+  'desktop/build/entitlements.mac.inherit.plist',
+]
+
 const desktopNativeExactPaths = new Set([
+  ...macEntitlements,
   'bun.lock',
   'package.json',
   'desktop/bun.lock',
@@ -82,6 +91,11 @@ const desktopNativeExactPaths = new Set([
 ])
 
 const desktopWebExactPaths = new Set([
+  ...macEntitlements,
+  'desktop/index.html',
+  'desktop/gallery.html',
+  'desktop/bunfig.toml',
+  'desktop/eslint.config.js',
   'desktop/bun.lock',
   'desktop/package.json',
   'desktop/package-lock.json',
@@ -92,8 +106,11 @@ const desktopWebExactPaths = new Set([
   'desktop/vitest.config.ts',
 ])
 
+const dedicatedLogin = 'desktop/src/components/settings/EchoFlowAPIOfficialLogin'
+
 const providerContractPrefixes = [
   // The desktop browser, HTTPS callback and token broker communicate by URL.
+  dedicatedLogin,
   'desktop/electron/services/echoFlowSiHubLogin',
   'scripts/pr/contract-tests.ts',
   'scripts/pr/run-provider-contract-tests.ts',
@@ -124,8 +141,14 @@ const providerContractPrefixes = [
 ]
 
 const chatContractPrefixes = [
+  dedicatedLogin,
+  'scripts/pr/approval-handoff.test.ts',
   'scripts/pr/contract-tests.ts',
   'scripts/pr/run-chat-contract-tests.ts',
+  'mobile/src/core/approvalHandoff',
+  'mobile/src/core/chatActions',
+  'mobile/src/core/sessionTransport',
+  'mobile/src/ui/approvalData',
   'src/server/__tests__/conversations',
   'src/server/__tests__/websocket-handler',
   'src/server/ws/',
@@ -258,7 +281,14 @@ const persistencePrefixes = [
   'scripts/quality-gate/persistence-upgrade',
 ]
 
+const rootTestInputs = new Set(['bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json'])
+const rootSupportPrefixes = ['runtime/', 'tests/', 'stubs/', 'fixtures/']
+const windowsInstallerInputs = new Set(['desktop/build/build-scope.cmd', 'desktop/build/installer-scope.cpp'])
+
 const policyPrefixes = [
+  ...rootSupportPrefixes,
+  '.agents/',
+  '.github/signpath/',
   '.github/workflows/',
   'deploy/standalone/',
   // `scripts/pr/dead-imports.ts` owns these three source roots — every root no
@@ -274,6 +304,12 @@ const policyPrefixes = [
 const nativePatchNotes = 'native/agent-desktop/PATCHES.md'
 
 const policyExactPaths = new Set([
+  ...rootTestInputs,
+  ...macEntitlements,
+  ...windowsInstallerInputs,
+  'DESIGN.md',
+  '.release-please-manifest.json',
+  'release-please-config.json',
   nativePatchNotes,
   '.agents/workflows/issue-router.md',
   '.easignore',
@@ -295,43 +331,10 @@ const policyExactPaths = new Set([
   'site/src/lib/androidRelease.js',
 ])
 
-const docsExactPaths = new Set([
-  'README.md',
-  'README.en.md',
-  'README.zh-CN.md',
-  'package.json',
-  'package-lock.json',
-  '.github/workflows/deploy-docs.yml',
-])
-
-const releaseExactPaths = new Set([
-  '.easignore',
-  '.github/workflows/pr-quality.yml',
-  '.github/workflows/pr-triage.yml',
-  '.github/workflows/release-desktop.yml',
-  '.github/workflows/build-desktop-dev.yml',
-  'scripts/pr/change-policy.ts',
-  'scripts/pr/change-policy.test.ts',
-  'scripts/pr/check-pr.ts',
-  'scripts/pr/run-server-tests.ts',
-  'scripts/release.ts',
-  'scripts/mobile-release.ts',
-  'scripts/mobile-release.test.ts',
-  '.github/workflows/release-mobile.yml',
-  'desktop/electron/tsconfig.json',
-  'desktop/scripts/build-macos-arm64.sh',
-  'desktop/scripts/build-windows-x64.ps1',
-  'desktop/scripts/build-linux.sh',
-])
-
 const coveragePolicyExactPaths = new Set([
   'scripts/quality-gate/coverage-baseline.json',
   'scripts/quality-gate/coverage-thresholds.json',
 ])
-
-function normalizePath(path: string) {
-  return path.trim().replace(/\\/g, '/').replace(/^\.\//, '')
-}
 
 function startsWithAny(path: string, prefixes: string[]) {
   return prefixes.some((prefix) => path.startsWith(prefix))
@@ -352,33 +355,12 @@ function areasForPath(path: string): ChangeArea[] {
     return []
   }
 
-  if (path.startsWith('desktop/') || path.startsWith('native/')) {
-    areas.add('desktop')
-  }
-
-  if (path.startsWith('mobile/')) {
-    areas.add('mobile')
-  }
-
-  if (path.startsWith('src/server/')) {
-    areas.add('server')
-  }
-
-  if (path.startsWith('adapters/')) {
-    areas.add('adapters')
-  }
-
-  if (
-    path.startsWith('docs/') ||
-    path.startsWith('site/') ||
-    path.startsWith('release-notes/') ||
-    docsExactPaths.has(path)
-  ) {
-    areas.add('docs')
-  }
-
-  if (releaseExactPaths.has(path)) {
-    areas.add('release')
+  // Triage uses broader CLI labels. Approval remains scoped to cliCorePrefixes.
+  for (const area of ['desktop', 'mobile', 'server', 'adapters', 'docs', 'release'] as const) {
+    const rule = areaRules[area]
+    if (startsWithAny(path, rule.prefixes) || ('exact' in rule && rule.exact.includes(path))) {
+      areas.add(area)
+    }
   }
 
   if (isCliCorePath(path)) {
@@ -388,15 +370,13 @@ function areasForPath(path: string): ChangeArea[] {
   return [...areas]
 }
 
-function hasMatchingTest(files: string[], predicate: (file: string) => boolean) {
-  return files.some((file) => (
-    predicate(file) &&
-    (/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes('/__tests__/'))
-  ))
-}
-
 function isExecutableSourcePath(path: string) {
   return /\.[cm]?[jt]sx?$/.test(path)
+}
+
+function adapterRoot(file: string) {
+  const end = file.indexOf('/', 'adapters/'.length)
+  return end === -1 ? 'adapters' : file.slice(0, end)
 }
 
 function changedProductionFiles(files: string[], predicate: (file: string) => boolean) {
@@ -409,8 +389,14 @@ function changedProductionFiles(files: string[], predicate: (file: string) => bo
   ))
 }
 
-function missingTestSignals(files: string[]) {
+function missingTestSignals(files: string[], verifyTestFiles: boolean) {
   const signals: string[] = []
+  // Git reports deletions and the old side of renames for routing. Neither
+  // supplies an executable regression in the candidate checkout.
+  const tests = files.filter(file =>
+    isExecutableSourcePath(file) && (/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes('/__tests__/')) &&
+    (!verifyTestFiles || lstatSync(file, { throwIfNoEntry: false })?.isFile()),
+  )
   const desktopProd = changedProductionFiles(files, (file) => file.startsWith('desktop/src/'))
   const serverProd = changedProductionFiles(files, (file) => file.startsWith('src/server/'))
   const adapterProd = changedProductionFiles(files, (file) => file.startsWith('adapters/'))
@@ -419,7 +405,7 @@ function missingTestSignals(files: string[]) {
     !file.startsWith('src/server/')
   ))
 
-  if (desktopProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('desktop/src/'))) {
+  if (desktopProd.length > 0 && !tests.some(file => file.startsWith('desktop/src/'))) {
     signals.push('Desktop product files changed without a desktop test file in the PR.')
   }
   const siHubSources = serverProd.filter(file =>
@@ -428,20 +414,23 @@ function missingTestSignals(files: string[]) {
     file === 'src/server/api/echoflowsihub-app-oauth.ts'
   )
   const hasSiHubTests = siHubSources.every(source => {
-    if (files.includes('src/server/__tests__/echoflowsihub-app-oauth.test.ts')) return true
-    if (files.includes(source.replace(/\.ts$/, '.test.ts'))) return true
+    if (tests.includes('src/server/__tests__/echoflowsihub-app-oauth.test.ts')) return true
+    if (tests.includes(source.replace(/\.ts$/, '.test.ts'))) return true
     return source.endsWith('/echoFlowSiHubOAuthService.ts') &&
-      files.includes('src/server/services/conversationService.providerCredentials.test.ts')
+      tests.includes('src/server/services/conversationService.providerCredentials.test.ts')
   })
   if (!hasSiHubTests) {
     signals.push('SiHub OAuth changes need a related regression, e.g. src/server/__tests__/echoflowsihub-app-oauth.test.ts.')
-  } else if (serverProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('src/server/'))) {
+  } else if (serverProd.length > 0 && !tests.some(file => file.startsWith('src/server/'))) {
     signals.push('Server product files changed without a server test file in the PR.')
   }
-  if (adapterProd.length > 0 && !hasMatchingTest(files, (file) => file.startsWith('adapters/'))) {
-    signals.push('Adapter product files changed without an adapter test file in the PR.')
+  const packages = new Set(adapterProd.map(adapterRoot))
+  for (const root of [...packages].sort()) {
+    if (!tests.some(file => file.startsWith(root + '/'))) {
+      signals.push(`Adapter product files changed without a matching adapter test file in the PR: ${root}`)
+    }
   }
-  if (rootRuntimeProd.length > 0 && !hasMatchingTest(files, (file) => (
+  if (rootRuntimeProd.length > 0 && !tests.some((file) => (
     file.startsWith('src/') &&
     !file.startsWith('src/server/')
   ))) {
@@ -461,13 +450,13 @@ export function evaluateChangePolicy(
   inputFiles: string[],
   inputLabels: string[] = [],
   inputDependentFiles: string[] = [],
-  owners: { author?: string; codeOwners?: string[] } = {},
+  options: { author?: string; codeOwners?: string[]; verifyTestFiles?: boolean } = {},
 ): ChangePolicyResult {
-  const files = [...new Set(inputFiles.map(normalizePath).filter(Boolean))].sort()
+  const files = [...new Set(inputFiles.map(normalizeGraphPath).filter(Boolean))].sort()
   const labels = [...new Set(inputLabels.map((label) => label.trim()).filter(Boolean))].sort()
   const changedSet = new Set(files)
   const dependentFiles = [...new Set(
-    inputDependentFiles.map(normalizePath).filter((file) => file && !changedSet.has(file)),
+    inputDependentFiles.map(normalizeGraphPath).filter((file) => file && !changedSet.has(file)),
   )].sort()
   // Guidance selects policy, not product checks, even under a product prefix.
   const selectionFiles = [...files, ...dependentFiles].filter(file => !isAgentInstructionPath(file))
@@ -483,15 +472,15 @@ export function evaluateChangePolicy(
   const hasCliCoreChange = cliCoreFiles.length > 0
   // The label asks a maintainer to approve a CLI core change. A CODEOWNER (read
   // from the base branch, never from the PR) is that maintainer already.
-  const author = owners.author?.trim().toLowerCase()
-  const ownerAuthor = author && owners.codeOwners?.includes(author)
+  const author = options.author?.trim().toLowerCase()
+  const ownerAuthor = author && options.codeOwners?.includes(author)
   const cliCoreOverride = labels.includes(ALLOW_CLI_CORE_LABEL)
     ? 'label'
     : ownerAuthor
       ? 'codeowner-author'
       : null
   const coveragePolicyFiles = files.filter((file) => coveragePolicyExactPaths.has(file))
-  const missingTests = missingTestSignals(files)
+  const missingTests = missingTestSignals(files, options.verifyTestFiles ?? false)
   const approvals = new Map<string, string>()
   if (hasCliCoreChange && !ownerAuthor) {
     approvals.set(ALLOW_CLI_CORE_LABEL, `CLI core changes require the ${ALLOW_CLI_CORE_LABEL} label and maintainer approval.`)
@@ -512,11 +501,13 @@ export function evaluateChangePolicy(
   // desktop/src/lib/runtimeSelection.ts imports src/shared/modelReasoning, and
   // desktop/electron/** compiles against desktop/src/** outside desktop/tsconfig.json.
   const touchesDesktopWeb = selectionFiles.some((file) => (
-    file.startsWith('desktop/src/') || desktopWebExactPaths.has(file)
+    file.startsWith('desktop/src/') || file.startsWith('desktop/public/') ||
+    /^desktop\/[^/]+\.test\.[cm]?[jt]sx?$/.test(file) || desktopWebExactPaths.has(file)
   ))
   // Both native smoke suites run the same offline plugin installation.
   const touchesCompiledCliZip = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts')
   const touchesDesktopNative = touchesCompiledCliZip || selectionFiles.some((file) => (
+    (file.startsWith('desktop/build/') && file.endsWith('.bmp')) ||
     (file.startsWith('native/') && file !== nativePatchNotes) ||
     file.startsWith('desktop/electron/') ||
     file.startsWith('desktop/scripts/') ||
@@ -535,6 +526,7 @@ export function evaluateChangePolicy(
   // cannot follow NSIS includes or PowerShell invocations.
   const touchesPersistence = selectionFiles.some((file) => (
     startsWithAny(file, persistencePrefixes) ||
+    windowsInstallerInputs.has(file) ||
     (file.startsWith('desktop/build/') && /\.(?:nsh|nsi|ps1)$/i.test(file))
   ))
   const touchesPolicy = files.some((file) => (
@@ -543,17 +535,10 @@ export function evaluateChangePolicy(
     isAgentInstructionPath(file)
   ))
 
-  const touchesDocs = files.some((file) => (
-    !isAgentInstructionPath(file) && (
-      file.startsWith('docs/') ||
-      file.startsWith('site/') ||
-      file.startsWith('release-notes/') ||
-      docsExactPaths.has(file)
-    )
-  ))
   const touchesCoverage = files.some((file) => (
     (isExecutableSourcePath(file) && (
       file.startsWith('desktop/src/') ||
+      file.startsWith('tests/') ||
       file.startsWith('src/') ||
       file.startsWith('adapters/')
     )) ||
@@ -593,7 +578,7 @@ export function evaluateChangePolicy(
         file === '.github/workflows/nightly-quality.yml'
       )),
       server: selectionFiles.some((file) => (
-        (file.startsWith('src/') && !isAgentInstructionPath(file)) ||
+        file.startsWith('src/') || rootTestInputs.has(file) || startsWithAny(file, rootSupportPrefixes) ||
         nativeWorkerExactPaths.has(file)
       )),
       adapters: selectionFiles.some((file) => file.startsWith('adapters/') && !isAgentInstructionPath(file)),
@@ -605,7 +590,7 @@ export function evaluateChangePolicy(
       harness: selectionFiles.some((file) => file.startsWith('harness/') || harnessExactPaths.has(file)),
       persistence: touchesPersistence,
       policy: touchesPolicy,
-      docs: touchesDocs,
+      docs: areas.has('docs'),
       coverage: touchesCoverage,
     },
   }
@@ -654,26 +639,6 @@ function readListFile(path: string) {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
-}
-
-function readNullDelimitedGitPaths(path: string) {
-  let content: string
-  try {
-    content = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path))
-  } catch {
-    throw new Error('Invalid NUL-delimited Git paths: expected a readable UTF-8 file.')
-  }
-  if (content === '') return []
-  if (!content.endsWith('\0')) {
-    throw new Error('Invalid NUL-delimited Git paths: missing final NUL.')
-  }
-  const files = content.slice(0, -1).split('\0')
-  // Git uses repo-relative POSIX paths. Fail closed if legacy path normalization
-  // would rewrite a legal filename (for example a literal backslash or end space).
-  if (files.some(file => !file || normalizePath(file) !== file)) {
-    throw new Error('Invalid NUL-delimited Git paths: normalization would lose a filename.')
-  }
-  return files
 }
 
 function formatSummary(result: ChangePolicyResult) {
@@ -741,7 +706,32 @@ export function requiresSwift(result: ChangePolicyResult, dependents: string[]) 
   ))
 }
 
-function writeGithubOutputs(result: ChangePolicyResult, skillTests: boolean, swift: boolean) {
+type Check = keyof ChangePolicyResult['checks']
+
+export function buildChangePlan(files: string[], labels: string[], options: {
+  author?: string
+  codeOwners?: string[]
+  verifyTestFiles?: boolean
+  dependencyGraph?: boolean
+  focusSkillTests?: boolean
+} = {}) {
+  const dependency = dependentFilesForChangeSet(process.cwd(), files, { enabled: options.dependencyGraph })
+  const result = evaluateChangePolicy(files, labels, dependency.dependents, options)
+  const skillTests = !!options.focusSkillTests && options.dependencyGraph !== false &&
+    !dependency.degraded && canFocusSkillTests(files, dependency.dependents)
+  if (skillTests) {
+    result.checks.server = false
+    result.checks.agentE2e = false
+  }
+  const direct = dependency.dependents.length ? evaluateChangePolicy(files).checks : result.checks
+  const selectedBy: Partial<Record<Check, 'path' | 'importer' | 'fallback'>> = {}
+  for (const key of Object.keys(result.checks) as Check[]) {
+    if (result.checks[key]) selectedBy[key] = direct[key] ? 'path' : dependency.degraded ? 'fallback' : 'importer'
+  }
+  return { result, dependency, selectedBy, skillTests, swift: requiresSwift(result, dependency.dependents) }
+}
+
+function writeGithubOutputs({ result, skillTests, swift, selectedBy }: ReturnType<typeof buildChangePlan>) {
   const outputPath = process.env.GITHUB_OUTPUT
   if (!outputPath) {
     return
@@ -752,6 +742,7 @@ function writeGithubOutputs(result: ChangePolicyResult, skillTests: boolean, swi
     area_labels: result.areaLabels.join(','),
     blocked: String(result.blocked),
     required_approval_labels: JSON.stringify(result.requiredApprovalLabels),
+    selected_by: JSON.stringify(selectedBy),
     blocking_reasons: result.blockingReasons.join(' | '),
     cli_core_override: result.cliCoreOverride ?? '',
     desktop_checks: String(result.checks.desktop),
@@ -794,34 +785,31 @@ if (import.meta.main) {
     process.exit(2)
   }
 
-  const files = files0Path ? readNullDelimitedGitPaths(files0Path) : readListFile(filesPath!)
+  const files = files0Path ? parseGitPaths(readFileSync(files0Path)) : readListFile(filesPath!)
   const labels = labelsPath
     ? readListFile(labelsPath)
     : labelsArg?.split(',').map((label) => label.trim()).filter(Boolean) ?? []
 
-  const resolution = dependentFilesForChangeSet(process.cwd(), files, {
-    enabled: !args.has('--no-dependency-graph'),
-  })
-  if (resolution.degraded) {
-    console.warn(`[change-policy] dependency graph unavailable (${resolution.reason}); selecting every surface check.`)
-  }
-
   // Both files are optional: a push, or a local run, has no PR author.
   const author = authorPath && existsSync(authorPath) ? readFileSync(authorPath, 'utf8').trim() : undefined
   const codeOwners = codeOwnersPath && existsSync(codeOwnersPath) ? codeOwnerLogins(readFileSync(codeOwnersPath, 'utf8')) : []
-  const result = evaluateChangePolicy(files, labels, resolution.dependents, { author, codeOwners })
-  const skillTests = args.has('--focus-skill-tests') && !!files0Path && !args.has('--no-dependency-graph') &&
-    !resolution.degraded && canFocusSkillTests(files, resolution.dependents)
+  const plan = buildChangePlan(files, labels, {
+    author, codeOwners, verifyTestFiles: !!files0Path,
+    dependencyGraph: !args.has('--no-dependency-graph'),
+    focusSkillTests: args.has('--focus-skill-tests') && !!files0Path,
+  })
+  const { result, dependency, skillTests, swift } = plan
+  if (dependency.degraded) {
+    console.warn(`[change-policy] dependency graph unavailable (${dependency.reason}); selecting every surface check.`)
+  }
   if (skillTests) {
     console.log('  Independent skill test: running the complete skills module in place of server shards and agent E2E.')
-    result.checks.server = false
-    result.checks.agentE2e = false
   }
-  const swift = requiresSwift(result, resolution.dependents)
   console.log(formatSummary(result))
   console.log('  Workflow checks: skill-tests=' + skillTests + ', swift=' + swift)
-  console.log(`  Dependent files: ${resolution.dependents.length}${resolution.degraded ? ' (degraded fallback)' : ''}`)
-  writeGithubOutputs(result, skillTests, swift)
+  console.log(`  Dependent files: ${dependency.dependents.length}${dependency.degraded ? ' (degraded fallback)' : ''}`)
+  console.log('  Selection reasons:', JSON.stringify(plan.selectedBy))
+  writeGithubOutputs(plan)
 
   if (args.has('--plan-only') && process.env.GITHUB_EVENT_NAME === 'pull_request') {
     for (const reason of result.blockingReasons) {

@@ -77,15 +77,44 @@ jobs:
             jq -r '.pull_request.user.login' "$GITHUB_EVENT_PATH" > author.txt
             git show "${PR_BASE_SHA}:.github/CODEOWNERS" > codeowners.txt 2>/dev/null || : > codeowners.txt
           else
-            # A push to main: scope the run to what the push brought in. A new branch
-            # or a force push has no usable "before", so fall back to the last commit.
+            # A missing push base cannot prove which commits changed. Check the tree.
             if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
               git diff --no-renames --name-only -z "$PUSH_BEFORE" "$PUSH_AFTER" > changed-files.nul
             else
-              git diff --no-renames --name-only -z "${PUSH_AFTER}~1" "$PUSH_AFTER" > changed-files.nul
+              git ls-tree -r -z --name-only "$PUSH_AFTER" > changed-files.nul
             fi
             : > labels.txt
           fi
+
+      - name: Replay minimum check selection
+        if: ${{ !github.event.label }}
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          suite=scripts/pr/selection-regressions.test.ts
+          test -s "$suite"
+          # Use the base examples even when the candidate edits its own tests.
+          # The first PR introducing this suite only has candidate examples.
+          base=""
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="${PR_BASE_SHA:?}"
+          elif git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          fi
+          if [ -n "$base" ]; then
+            entry=$(git ls-tree "$base" -- "$suite")
+            if [ -n "$entry" ]; then
+              prior=$(mktemp scripts/pr/base-selection-XXXXXXXX.test.ts)
+              trap 'rm -f "$prior"' EXIT
+              git show "$base:$suite" > "$prior"
+              test -s "$prior"
+              if ! cmp -s "$prior" "$suite"; then
+                bun --no-install --no-env-file test "./$prior"
+              fi
+            fi
+          fi
+          bun --no-install --no-env-file test "./$suite"
 
       - name: Build deterministic scope plan
         id: policy
@@ -96,6 +125,17 @@ jobs:
         id: metadata
         if: github.event.label
         run: *plan
+
+      # Label runs bypass pr-quality-technical, including on-demand coverage requests.
+      - name: Validate coverage selection for label events
+        if: github.event.label
+        env:
+          COVERAGE_CHECKS: ${{ steps.metadata.outputs.coverage_checks }}
+        run: |
+          if [ "$COVERAGE_CHECKS" != "true" ] && [ "$COVERAGE_CHECKS" != "false" ]; then
+            echo "::error::coverage_checks must be true or false"
+            exit 1
+          fi
 
   policy-enforcement:
     name: policy-enforcement
@@ -125,6 +165,9 @@ jobs:
 
       - name: Audit public product content
         run: bun run check:upstream-content
+
+      - name: Check desktop release notes and README highlights
+        run: bun run check:release-surface
 
       - name: Record Bun version
         id: bun-cache-version
@@ -668,6 +711,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Require every selected quality job to pass
+        env:
+          POLICY_CHECKS: ${{ needs.scope-plan.outputs.policy_checks }}
+          COVERAGE_CHECKS: ${{ needs.scope-plan.outputs.coverage_checks }}
+          DESKTOP_CHECKS: ${{ needs.scope-plan.outputs.desktop_checks }}
+          MOBILE_CHECKS: ${{ needs.scope-plan.outputs.mobile_checks }}
+          SERVER_CHECKS: ${{ needs.scope-plan.outputs.server_checks }}
+          SKILL_TESTS: ${{ needs.scope-plan.outputs.skill_tests }}
+          PROVIDER_CONTRACT_CHECKS: ${{ needs.scope-plan.outputs.provider_contract_checks }}
+          CHAT_CONTRACT_CHECKS: ${{ needs.scope-plan.outputs.chat_contract_checks }}
+          AGENT_FLOW_CHECKS: ${{ needs.scope-plan.outputs.agent_flow_checks }}
+          AGENT_E2E_CHECKS: ${{ needs.scope-plan.outputs.agent_e2e_checks }}
+          HARNESS_CHECKS: ${{ needs.scope-plan.outputs.harness_checks }}
+          ADAPTER_CHECKS: ${{ needs.scope-plan.outputs.adapter_checks }}
+          DESKTOP_NATIVE_CHECKS: ${{ needs.scope-plan.outputs.desktop_native_checks }}
+          SWIFT_CHECKS: ${{ needs.scope-plan.outputs.swift_checks }}
+          PERSISTENCE_CHECKS: ${{ needs.scope-plan.outputs.persistence_checks }}
+          DOCS_CHECKS: ${{ needs.scope-plan.outputs.docs_checks }}
         run: |
           failures=0
 
@@ -682,11 +742,20 @@ jobs:
             fi
           }
 
+          require_flag() {
+            if [ "$2" != "true" ] && [ "$2" != "false" ]; then
+              echo "::error::$1 must be true or false"
+              return 1
+            fi
+          }
+
           require_selected() {
             local name="$1"
             local expected="$2"
             local result="$3"
-            if [ "$expected" = "true" ]; then
+            if ! require_flag "$name" "$expected"; then
+              failures=$((failures + 1))
+            elif [ "$expected" = "true" ]; then
               require_success "$name" "$result"
             elif [ "$result" != "skipped" ]; then
               echo "::error::$name was not selected but ended with result: $result"
@@ -698,20 +767,23 @@ jobs:
 
           require_success "scope-plan" "${{ needs.scope-plan.result }}"
           require_success "policy-enforcement" "${{ needs.policy-enforcement.result }}"
-          require_selected "desktop-checks" "${{ needs.scope-plan.outputs.desktop_checks }}" "${{ needs.desktop-checks.result }}"
-          require_selected "mobile-checks" "${{ needs.scope-plan.outputs.mobile_checks }}" "${{ needs.mobile-checks.result }}"
-          require_selected "server-checks" "${{ needs.scope-plan.outputs.server_checks }}" "${{ needs.server-checks.result }}"
-          require_selected "skill-tests" "${{ needs.scope-plan.outputs.skill_tests }}" "${{ needs.skill-tests.result }}"
-          require_selected "provider-contract-checks" "${{ needs.scope-plan.outputs.provider_contract_checks }}" "${{ needs.provider-contract-checks.result }}"
-          require_selected "chat-contract-checks" "${{ needs.scope-plan.outputs.chat_contract_checks }}" "${{ needs.chat-contract-checks.result }}"
-          require_selected "agent-flow-checks" "${{ needs.scope-plan.outputs.agent_flow_checks }}" "${{ needs.agent-flow-checks.result }}"
-          require_selected "agent-e2e-checks" "${{ needs.scope-plan.outputs.agent_e2e_checks }}" "${{ needs.agent-e2e-checks.result }}"
-          require_selected "harness-checks" "${{ needs.scope-plan.outputs.harness_checks }}" "${{ needs.harness-checks.result }}"
-          require_selected "adapter-checks" "${{ needs.scope-plan.outputs.adapter_checks }}" "${{ needs.adapter-checks.result }}"
-          require_selected "desktop-native-checks" "${{ needs.scope-plan.outputs.desktop_native_checks }}" "${{ needs.desktop-native-checks.result }}"
-          require_selected "macos-swift-checks" "${{ needs.scope-plan.outputs.swift_checks }}" "${{ needs.macos-swift-checks.result }}"
-          require_selected "persistence-checks" "${{ needs.scope-plan.outputs.persistence_checks }}" "${{ needs.persistence-checks.result }}"
-          require_selected "docs-checks" "${{ needs.scope-plan.outputs.docs_checks }}" "${{ needs.docs-checks.result }}"
+          # Policy selects steps within a required job. Coverage selects an advisory report.
+          require_flag "POLICY_CHECKS" "$POLICY_CHECKS" || failures=$((failures + 1))
+          require_flag "COVERAGE_CHECKS" "$COVERAGE_CHECKS" || failures=$((failures + 1))
+          require_selected "desktop-checks" "$DESKTOP_CHECKS" "${{ needs.desktop-checks.result }}"
+          require_selected "mobile-checks" "$MOBILE_CHECKS" "${{ needs.mobile-checks.result }}"
+          require_selected "server-checks" "$SERVER_CHECKS" "${{ needs.server-checks.result }}"
+          require_selected "skill-tests" "$SKILL_TESTS" "${{ needs.skill-tests.result }}"
+          require_selected "provider-contract-checks" "$PROVIDER_CONTRACT_CHECKS" "${{ needs.provider-contract-checks.result }}"
+          require_selected "chat-contract-checks" "$CHAT_CONTRACT_CHECKS" "${{ needs.chat-contract-checks.result }}"
+          require_selected "agent-flow-checks" "$AGENT_FLOW_CHECKS" "${{ needs.agent-flow-checks.result }}"
+          require_selected "agent-e2e-checks" "$AGENT_E2E_CHECKS" "${{ needs.agent-e2e-checks.result }}"
+          require_selected "harness-checks" "$HARNESS_CHECKS" "${{ needs.harness-checks.result }}"
+          require_selected "adapter-checks" "$ADAPTER_CHECKS" "${{ needs.adapter-checks.result }}"
+          require_selected "desktop-native-checks" "$DESKTOP_NATIVE_CHECKS" "${{ needs.desktop-native-checks.result }}"
+          require_selected "macos-swift-checks" "$SWIFT_CHECKS" "${{ needs.macos-swift-checks.result }}"
+          require_selected "persistence-checks" "$PERSISTENCE_CHECKS" "${{ needs.persistence-checks.result }}"
+          require_selected "docs-checks" "$DOCS_CHECKS" "${{ needs.docs-checks.result }}"
 
           if [ "$failures" -gt 0 ]; then
             exit 1

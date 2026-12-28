@@ -1,6 +1,8 @@
-import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type { ImpactPlan } from '../pr/impact-report'
 import { localCheckCommands, localChecks } from '../pr/local-checks'
 import { baselineCases } from './baseline/cases'
@@ -16,6 +18,7 @@ import type {
   LaneCategory,
   LaneDefinition,
   LaneResult,
+  LaneSelection,
   QualityGateOptions,
   QualityGateReport,
   ReportArtifact,
@@ -131,31 +134,46 @@ function sanitizeId(value: string) {
   return value.replace(/[^a-zA-Z0-9._-]+/g, '-')
 }
 
-function matchesLaneSelector(lane: LaneDefinition, selector: string) {
+function matchesLaneSelector(id: string, selector: string) {
   const normalized = selector.trim()
   if (!normalized) return false
   if (normalized.endsWith('*')) {
-    return lane.id.startsWith(normalized.slice(0, -1))
+    return id.startsWith(normalized.slice(0, -1))
   }
-  return lane.id === normalized
+  return id === normalized
 }
 
-function filterLanesForOptions(lanes: LaneDefinition[], options: QualityGateOptions) {
+function selectLanes(lanes: LaneDefinition[], options: QualityGateOptions) {
   const only = options.onlyLaneSelectors?.filter(Boolean) ?? []
   const skip = options.skipLaneSelectors?.filter(Boolean) ?? []
-  let selected = lanes
-
-  if (only.length > 0) {
-    selected = selected.filter((lane) => only.some((selector) => matchesLaneSelector(lane, selector)))
+  const select = (id: string): LaneSelection => {
+    const check = options.mode === 'pr' ? localChecks.find(([, laneId]) => id === laneId)?.[0] : undefined
+    const selection: LaneSelection = check ? { id, check, required: null } : { id, required: true }
+    if (only.length && !only.some(selector => matchesLaneSelector(id, selector))) selection.filteredBy = 'only'
+    else if (skip.some(selector => matchesLaneSelector(id, selector))) selection.filteredBy = 'skip'
+    return selection
   }
-  if (skip.length > 0) {
-    selected = selected.filter((lane) => !skip.some((selector) => matchesLaneSelector(lane, selector)))
-  }
+  const selections = lanes.map(lane => select(lane.id))
+  const selected = lanes.filter((_, index) => !selections[index].filteredBy)
   if (selected.length === 0) {
     throw new Error(`No quality gate lanes matched selectors. only=${only.join(',') || 'none'} skip=${skip.join(',') || 'none'}`)
   }
-
-  return selected
+  function applyPlan(plan: ImpactPlan) {
+    if (options.mode !== 'pr') return
+    const missing: string[] = []
+    for (const [check, id] of localChecks) {
+      const entry = selections.find(lane => lane.id === id)
+      if (entry) {
+        entry.required = plan.checks[check]
+      } else if (plan.checks[check]) {
+        const absent = select(id)
+        selections.push({ ...absent, required: true })
+        if (!absent.filteredBy) missing.push(id)
+      }
+    }
+    if (missing.length && !plan.blocked) throw new Error(`Missing required PR lanes: ${missing.join(', ')}`)
+  }
+  return { only, skip, selections, selected, applyPlan }
 }
 
 async function pipeToLog(
@@ -369,38 +387,65 @@ function readImpactPlan(path: string): ImpactPlan & ImpactSummary {
   }
 }
 
-function prCheckSkipReason(lane: LaneDefinition, plan: ImpactPlan | undefined) {
-  const entry = localChecks.find(([, id]) => id === lane.id)
-  if (!entry) {
-    if (lane.impactRequiredCheck !== undefined) throw new Error(`No impact plan mapping for ${lane.id}`)
-    return
+function prCheckSkipReason(lane: LaneDefinition, selection: LaneSelection) {
+  if (!selection.check && lane.impactRequiredCheck !== undefined) throw new Error(`No impact plan mapping for ${lane.id}`)
+  if (selection.required === null) throw new Error(`Required impact plan unavailable before ${lane.id}`)
+  if (!selection.required) return `${lane.id} not required by impact report`
+}
+
+function hasLog(path: string | undefined) {
+  if (!path) return false
+  try {
+    const stat = lstatSync(path)
+    return stat.isFile() && stat.size > 0
+  } catch {
+    return false
   }
-  if (!plan) throw new Error(`Required impact plan unavailable before ${lane.id}`)
-  const [check, , argv] = entry
-  if (!plan.checks[check]) return `${argv.join(' ')} not required by impact report`
 }
 
-function coverageReportPathFromLog(results: LaneResult[]) {
-  const coverage = results.find((result) => result.id === 'coverage')
-  const log = readText(coverage?.logPath)
-  if (!log) return null
-  return log.match(/Coverage report:\s*(.+coverage-report\.md)/)?.[1]?.trim() ?? null
+function validatePrResult(lane: LaneDefinition, result: LaneResult, selection: LaneSelection) {
+  if (result.id !== lane.id) throw new Error(`Expected result for ${lane.id}, received ${result.id}`)
+  if (!Number.isFinite(result.durationMs) || result.durationMs < 0) throw new Error(`Invalid duration for ${lane.id}`)
+  if (result.status === 'failed') return result
+  if (
+    result.status !== 'passed' || result.signalCode || result.error || result.skipReason ||
+    (result.command && !isDeepStrictEqual(result.command, lane.command)) ||
+    (selection.check && (!result.command?.length || !hasLog(result.logPath))) ||
+    (lane.kind === 'command' && result.exitCode !== 0)
+  ) {
+    return {
+      ...result,
+      status: 'failed' as const,
+      error: result.error ?? result.skipReason ?? `Missing or inconsistent completion evidence for ${lane.id}`,
+    }
+  }
+  return result
 }
 
-function parseCoverageSummary(results: LaneResult[]) {
-  const reportPath = coverageReportPathFromLog(results)
+function hasPassingCoverage(coverage: QualityGateReport['coverage']) {
+  return coverage && coverage.suites.length > 0 && coverage.failures.length === 0 &&
+    coverage.suites.every(suite => suite.id && suite.status === 'passed' && Number.isFinite(suite.lines?.pct))
+}
+
+function parseCoverageSummary(logPath: string | undefined, requireEvidence: boolean) {
+  const log = readText(logPath)
+  const reportPath = log?.match(/^Coverage report:\s*(.+coverage-report\.md)/m)?.[1]?.trim()
   if (!reportPath) return undefined
 
   const jsonPath = reportPath.replace(/coverage-report\.md$/, 'coverage-report.json')
   if (!existsSync(jsonPath)) return undefined
 
   const parsed = JSON.parse(readFileSync(jsonPath, 'utf8')) as {
-    suites?: Array<CoverageSuiteSummary & {
+    suites: Array<CoverageSuiteSummary & {
       summary?: Pick<CoverageSuiteSummary, 'lines' | 'functions' | 'branches' | 'statements'>
     }>
-    failures?: string[]
+    failures: string[]
   }
 
+  if (requireEvidence && (!Array.isArray(parsed.suites) || !Array.isArray(parsed.failures) ||
+    !parsed.failures.every(reason => typeof reason === 'string'))) {
+    throw new Error('Invalid coverage report')
+  }
   return {
     reportPath,
     suites: (parsed.suites ?? []).map((suite) => ({
@@ -416,14 +461,13 @@ function parseCoverageSummary(results: LaneResult[]) {
   }
 }
 
-function collectReportArtifacts(outputDir: string, results: LaneResult[]): ReportArtifact[] {
+function collectReportArtifacts(outputDir: string, coveragePath?: string): ReportArtifact[] {
   const artifacts: ReportArtifact[] = [
     { title: 'Quality report markdown', path: join(outputDir, 'report.md') },
     { title: 'Quality report JSON', path: join(outputDir, 'report.json') },
     { title: 'Quality report JUnit', path: join(outputDir, 'junit.xml') },
   ]
 
-  const coveragePath = coverageReportPathFromLog(results)
   if (coveragePath) {
     artifacts.push({ title: 'Coverage report markdown', path: coveragePath })
     artifacts.push({ title: 'Coverage report JSON', path: coveragePath.replace(/coverage-report\.md$/, 'coverage-report.json') })
@@ -455,8 +499,114 @@ function enforceReleaseLiveLanes(
   })
 }
 
+function currentRuntime(): NonNullable<QualityGateReport['runtime']> {
+  return {
+    name: process.versions.bun ? 'bun' : 'node',
+    version: process.versions.bun ?? process.versions.node,
+    executable: process.execPath,
+    argv: [...process.argv],
+    platform: process.platform,
+    arch: process.arch,
+  }
+}
+
+function localReuse(
+  report: QualityGateReport,
+  options: QualityGateOptions,
+  lanes: LaneDefinition[],
+  current: CandidateFingerprint,
+  plan?: ImpactPlan & ImpactSummary,
+): NonNullable<QualityGateReport['reuse']> {
+  if (report.schemaVersion !== 1 || report.status !== 'passed' || report.mode !== 'pr' || options.mode !== 'pr' ||
+    report.dryRun !== false || report.allowLive !== false || options.dryRun !== false || options.allowLive !== false ||
+    !plan || plan.blocked || !report.execution || !isDeepStrictEqual(report.impact, plan)) {
+    return { key: null, reason: 'Requires a passed offline PR run with a matching impact plan' }
+  }
+  const { environmentSha256, inputsSha256 } = options.reuseEvidence ?? {}
+  const digest = /^[a-f0-9]{64}$/
+  if (!digest.test(environmentSha256 ?? '') || !digest.test(inputsSha256 ?? '')) {
+    return { key: null, reason: 'Environment or external input fingerprint unavailable' }
+  }
+  const candidate = report.candidate
+  if (current.status !== 'valid' || candidate?.status !== 'stable' || candidate.failures.length ||
+    report.git.sha !== current.head || !isDeepStrictEqual(candidate.before, current) || !isDeepStrictEqual(candidate.after, current) ||
+    report.rootDir !== options.rootDir || !isDeepStrictEqual(report.runtime, currentRuntime())) {
+    return { key: null, reason: 'Candidate or runtime mismatch' }
+  }
+  const { only, skip, selections, selected, applyPlan } = selectLanes(lanes, options)
+  applyPlan(plan)
+  const elapsedMs = Date.parse(report.finishedAt) - Date.parse(report.startedAt)
+  if (elapsedMs < 0 || elapsedMs !== report.execution.elapsedMs ||
+    report.execution.laneDurationMs !== report.results.reduce((sum, result) => sum + result.durationMs, 0) ||
+    !isDeepStrictEqual(report.execution.lanes, selections) || !isDeepStrictEqual(report.execution.only, only) ||
+    !isDeepStrictEqual(report.execution.skip, skip) || selections.some(lane => lane.required && lane.filteredBy) ||
+    report.results.length !== selected.length || !isDeepStrictEqual(report.summary, summarize(report.results))) {
+    return { key: null, reason: 'Incomplete or different check selection' }
+  }
+  const included = selections.filter(entry => !entry.filteredBy)
+  for (const [index, lane] of selected.entries()) {
+    const result = report.results[index]
+    const selection = included[index]
+    if (lane.kind !== 'command' || lane.live || !lane.command?.length || result.id !== lane.id ||
+      !isDeepStrictEqual(result.command, lane.command) || !hasLog(result.logPath) ||
+      (selection.required && lane.id === 'coverage' && !hasPassingCoverage(report.coverage)) ||
+      (selection.required ? validatePrResult(lane, result, selection).status !== 'passed' : result.status !== 'skipped')) {
+      return { key: null, reason: `Incomplete execution evidence for ${lane.id}` }
+    }
+  }
+  return { key: sha256(JSON.stringify({
+    current, runtime: report.runtime, rootDir: resolve(options.rootDir), only, skip, plan,
+    targets: options.baselineTargets, commands: lanes.map(lane => [lane.id, lane.command]),
+    environmentSha256, inputsSha256,
+  })) }
+}
+
+/** Read-only comparison with a fresh impact plan. */
+export async function canReuseLocalReport(
+  report: QualityGateReport,
+  options: QualityGateOptions,
+  currentPlanPath: string,
+  lanes = lanesForMode(options.mode, options.baselineTargets),
+) {
+  if (!report?.reuse?.key) return false
+  try {
+    if (!report.artifacts.length || report.artifacts.some(artifact => !hasLog(artifact.path))) return false
+    const plan = readImpactPlan(currentPlanPath)
+    const current = await fingerprint(options.rootDir)
+    return localReuse(report, options, lanes, current, plan).key === report.reuse.key
+  } catch {
+    return false
+  }
+}
+
+async function previousLocalPass(path: string, options: QualityGateOptions, lanes: LaneDefinition[]) {
+  const impact = lanes[0]
+  if (impact?.id !== 'impact-report' || !hasLog(path)) return
+  const scratch = mkdtempSync(join(tmpdir(), 'quality-reuse-'))
+  try {
+    const report: QualityGateReport = JSON.parse(readFileSync(path, 'utf8'))
+    if (!report.reuse?.key || !isDeepStrictEqual(report.candidate?.before, await fingerprint(options.rootDir))) return
+    const impactPlanPath = join(scratch, 'impact.json')
+    const result = await runCommandLane(impact, { ...options, runOutputDir: scratch, impactPlanPath })
+    if (result.status === 'passed' && await canReuseLocalReport(report, options, impactPlanPath, lanes)) {
+      return { report, outputDir: dirname(resolve(path)), reused: true }
+    }
+  } catch {
+    // A missing or unreadable prior run must never prevent fresh verification.
+    return
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
 export async function runQualityGate(options: QualityGateOptions) {
-  return runQualityGateLanes(options, lanesForMode(options.mode, options.baselineTargets))
+  const lanes = lanesForMode(options.mode, options.baselineTargets)
+  const path = options.reuseEvidence?.reportPath
+  if (path && options.mode === 'pr' && !options.dryRun && !options.allowLive && !process.env.CI && !process.env.GITHUB_ACTIONS) {
+    const previous = await previousLocalPass(path, options, lanes)
+    if (previous) return previous
+  }
+  return { ...await runQualityGateLanes(options, lanes), reused: false }
 }
 
 export async function runQualityGateLanes(
@@ -469,23 +619,39 @@ export async function runQualityGateLanes(
   const artifactsRoot = options.artifactsDir ?? join(options.rootDir, 'artifacts', 'quality-runs')
   const outputDir = join(artifactsRoot, runId)
   mkdirSync(outputDir, { recursive: true })
-  const selectedLanes = filterLanesForOptions(lanes, options)
+  const { only, skip, selections, selected, applyPlan } = selectLanes(lanes, options)
 
   // A reused run ID must never authorize checks using an earlier invocation's plan.
   const impactPlanPath = resolve(outputDir, `impact-plan-${randomUUID()}.json`)
   const runOptions = { ...options, runId, runOutputDir: outputDir, impactPlanPath }
   let impact: (ImpactPlan & ImpactSummary) | undefined
+  let coverage: QualityGateReport['coverage']
   const before = await fingerprint(options.rootDir)
   const rawResults: LaneResult[] = []
-  for (const lane of selectedLanes) {
+  const isPr = options.mode === 'pr' && !options.dryRun
+  for (const [index, lane] of lanes.entries()) {
+    const selection = selections[index]
+    if (selection.filteredBy) continue
     const started = Date.now()
     let result: LaneResult
     try {
-      const skipReason = options.mode === 'pr' && !options.dryRun ? prCheckSkipReason(lane, impact) : undefined
+      const skipReason = isPr ? prCheckSkipReason(lane, selection) : undefined
       result = skipReason ? skippedCommand(lane, runOptions, skipReason) : await executeLane(lane, runOptions)
+      if (isPr && !skipReason) result = validatePrResult(lane, result, selection)
+      if (lane.id === 'coverage' && result.status !== 'skipped') {
+        try {
+          coverage = parseCoverageSummary(result.logPath, isPr)
+          if (isPr && result.status === 'passed' && !hasPassingCoverage(coverage)) {
+            result = { ...result, status: 'failed', error: 'Missing or unsuccessful coverage evidence' }
+          }
+        } catch {
+          result = { ...result, status: 'failed', error: result.error ?? 'Cannot read coverage report' }
+        }
+      }
       if (lane.id === 'impact-report' && !options.dryRun && result.status !== 'failed') {
         if (result.status !== 'passed') throw new Error('Missing impact plan: impact-report was skipped')
         impact = readImpactPlan(impactPlanPath)
+        applyPlan(impact)
         if (impact.blocked && (options.mode === 'pr' || options.mode === 'release')) {
           result = {
             ...result,
@@ -509,18 +675,24 @@ export async function runQualityGateLanes(
   }
   const after = await fingerprint(options.rootDir)
   const candidate = candidateProvenance(before, after)
-  const results = enforceReleaseLiveLanes(options, selectedLanes, rawResults)
-  const artifacts = collectReportArtifacts(outputDir, results)
+  const results = enforceReleaseLiveLanes(options, selected, rawResults)
+  const artifacts = collectReportArtifacts(outputDir, coverage?.reportPath)
   if (impact) artifacts.push({ title: 'Impact plan JSON', path: impactPlanPath })
 
-  const report = {
+  const finishedAt = new Date().toISOString()
+  const data = {
     schemaVersion: 1,
     runId,
     mode: options.mode,
     dryRun: options.dryRun,
     allowLive: options.allowLive,
     startedAt,
-    finishedAt: new Date().toISOString(),
+    finishedAt,
+    execution: {
+      only, skip, lanes: selections,
+      elapsedMs: Date.parse(finishedAt) - Date.parse(startedAt),
+      laneDurationMs: results.reduce((total, result) => total + result.durationMs, 0),
+    },
     rootDir: options.rootDir,
     git: {
       sha: after.status === 'valid' ? after.head : null,
@@ -530,21 +702,15 @@ export async function runQualityGateLanes(
     },
     status: candidate.failures.length || results.some(result => result.status === 'failed') ? 'failed' : 'passed',
     candidate,
-    runtime: {
-      name: process.versions.bun ? 'bun' : 'node',
-      version: process.versions.bun ?? process.versions.node,
-      executable: process.execPath,
-      argv: [...process.argv],
-      platform: process.platform,
-      arch: process.arch,
-    },
+    runtime: currentRuntime(),
     results,
     impact,
-    coverage: parseCoverageSummary(results),
+    coverage,
     artifacts,
     summary: summarize(results),
   } satisfies QualityGateReport
 
+  const report = { ...data, reuse: localReuse(data, options, lanes, after, impact) }
   writeReport(report, outputDir)
   return { report, outputDir }
 }

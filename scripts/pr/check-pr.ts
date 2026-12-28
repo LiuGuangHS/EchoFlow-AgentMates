@@ -1,9 +1,6 @@
 #!/usr/bin/env bun
 
-import { evaluateChangePolicy } from './change-policy'
-import { changedFilesForLocalPrCheck } from './changed-files'
-import { localCheckCommands } from './local-checks'
-import { dependentFilesForChangeSet } from './module-graph'
+import { localChangePlan, localCheckCommands } from './local-checks'
 
 async function run(cmd: string[], options: { optional?: boolean } = {}) {
   console.log(`\n$ ${cmd.join(' ')}`)
@@ -20,31 +17,14 @@ async function run(cmd: string[], options: { optional?: boolean } = {}) {
   return code
 }
 
-async function changedFiles() {
-  const explicit = process.argv.slice(2).filter((arg) => !arg.startsWith('--'))
-  return changedFilesForLocalPrCheck(explicit)
-}
-
-const files = await changedFiles()
-const labels = process.env.PR_LABELS?.split(',').map((label) => label.trim()).filter(Boolean) ?? []
-if (process.env.ALLOW_CLI_CORE_CHANGE === '1' && !labels.includes('allow-cli-core-change')) {
-  labels.push('allow-cli-core-change')
-}
-if (process.env.ALLOW_MISSING_TESTS === '1' && !labels.includes('allow-missing-tests')) {
-  labels.push('allow-missing-tests')
-}
-if (process.env.ALLOW_COVERAGE_BASELINE_CHANGE === '1' && !labels.includes('allow-coverage-baseline-change')) {
-  labels.push('allow-coverage-baseline-change')
-}
-
-const dependency = dependentFilesForChangeSet(process.cwd(), files)
+const explicit = process.argv.slice(2).filter((arg) => !arg.startsWith('--'))
+const { result, dependency } = await localChangePlan(explicit)
 if (dependency.degraded) {
   console.warn(`[check:pr] dependency graph unavailable (${dependency.reason}); selecting every surface check.`)
 }
-const result = evaluateChangePolicy(files, labels, dependency.dependents)
 
 console.log('PR local check plan')
-console.log(`  Files: ${files.length}`)
+console.log(`  Files: ${result.files.length}`)
 console.log(`  Areas: ${result.areas.length ? result.areas.join(', ') : 'none'}`)
 
 if (result.blockingReason) {

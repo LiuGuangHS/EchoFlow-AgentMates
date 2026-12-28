@@ -1,6 +1,32 @@
-import { isAbsolute } from 'node:path'
+import { existsSync, readdirSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 
 const WINDOWS_ABSOLUTE_PATH = /^(?:[a-zA-Z]:[\\/]|\\\\)/
+export const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/
+
+/** Server shards and root LCOV must start from the same sorted, repository-relative paths. */
+export function collectRootTestFiles(
+  rootDir: string,
+  pattern: RegExp,
+  excluded: ReadonlySet<string>,
+  skillsOnly = false,
+) {
+  const files: string[] = []
+  function walk(directory: string) {
+    for (const entry of readdirSync(join(rootDir, directory), { withFileTypes: true })) {
+      const path = `${directory}/${entry.name}`
+      if (entry.isDirectory()) {
+        walk(path)
+      } else if (entry.isFile() && pattern.test(path) && !excluded.has(path)) {
+        files.push(path)
+      }
+    }
+  }
+
+  walk(skillsOnly ? 'src/skills' : 'src')
+  if (!skillsOnly && existsSync(join(rootDir, 'tests'))) walk('tests')
+  return files.sort()
+}
 
 /**
  * Root explicit Bun test filters so Bun does not scan the whole repository.

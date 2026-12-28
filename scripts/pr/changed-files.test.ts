@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { changedFilesForLocalPrCheck } from './changed-files'
@@ -73,5 +73,36 @@ describe('changedFilesForLocalPrCheck', () => {
       'src/server/committed.ts',
       'desktop/src/local.ts',
     ])
+  })
+
+  test('keeps both sides of committed and staged renames, deletions and untracked paths intact', async () => {
+    writeFile('src/server/before.ts', 'first')
+    writeFile('src/utils/before.ts', 'second')
+    commit('originals')
+    runGit(['checkout', '-b', 'move'])
+    mkdirSync('desktop/src', { recursive: true })
+    renameSync('src/server/before.ts', 'desktop/src/中文.ts')
+    commit('move between surfaces')
+    renameSync('src/utils/before.ts', 'desktop/src/next.ts')
+    runGit(['add', '.'])
+    rmSync('README.md')
+    const untracked = process.platform === 'win32' ? 'docs/新 文件.md' : 'docs/新\t文\n件.md'
+    writeFile(untracked, 'new')
+    expect((await changedFilesForLocalPrCheck()).sort()).toEqual([
+      'README.md', 'src/server/before.ts', 'desktop/src/中文.ts',
+      'src/utils/before.ts', 'desktop/src/next.ts', untracked,
+    ].sort())
+  })
+
+  test('an explicit missing baseline cannot fall back to the current branch', async () => {
+    process.env.PR_BASE_REF = 'missing-base'
+    writeFile('docs/local.md', 'dirty')
+    await expect(changedFilesForLocalPrCheck()).rejects.toThrow('missing-base')
+    expect(await changedFilesForLocalPrCheck(['README.md'])).toEqual(['README.md'])
+  })
+
+  test('does not treat a failed Git query as an empty diff', async () => {
+    rmSync('.git', { recursive: true })
+    await expect(changedFilesForLocalPrCheck()).rejects.toThrow()
   })
 })

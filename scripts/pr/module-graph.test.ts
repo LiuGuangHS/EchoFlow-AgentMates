@@ -117,6 +117,19 @@ describe('reverse dependency closure', () => {
 })
 
 describe('degraded resolution', () => {
+  test('retains importers of a deleted or renamed source', () => {
+    const root = fixtureRepo({
+      'desktop/src/consumer.ts': "import '../../src/removed.js'",
+      'src/renamed.ts': 'export {}',
+    })
+    try {
+      const result = dependentFilesForChangeSet(root, ['src/removed.ts', 'src/renamed.ts'])
+      expect(result.dependents).toEqual(['desktop/src/consumer.ts'])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('selects every surface when the graph cannot be built', () => {
     const resolution = dependentFilesForChangeSet('/definitely/not/a/repo', ['src/a.ts'], {
       roots: ['\0invalid'],
@@ -136,6 +149,8 @@ describe('this repository', () => {
   const graph = buildModuleGraph(process.cwd())
 
   test('links the cross-package couplings that prefix routing cannot see', () => {
+    expect(dependentsOf(['desktop/scripts/verify-desktop-upgrade.ts'], graph))
+      .toContain('scripts/quality-gate/package-smoke/previous.ts')
     expect(dependentsOf(['site/src/lib/androidRelease.js'], graph))
       .toContain('scripts/site-release-manifest.ts')
     // desktop/src/config/providerPresets.ts bundles the root server preset JSON.
