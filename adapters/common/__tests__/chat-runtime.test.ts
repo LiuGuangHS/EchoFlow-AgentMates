@@ -29,6 +29,12 @@ type SentMessage = { content: string; attachments?: unknown[] }
 
 class FakeBridge {
   sessions = new Map<string, string>()
+  private connections = new Map<string, AbortController>()
+
+  getSessionSignal(chatId: string) {
+    return this.connections.get(chatId)?.signal
+  }
+
   handlers = new Map<string, (msg: ServerMessage) => void | Promise<void>>()
   sent: SentMessage[] = []
   sentLeaseIds: Array<string | undefined> = []
@@ -44,6 +50,8 @@ class FakeBridge {
   sendResult = true
 
   connectSession(chatId: string, sessionId: string): boolean {
+    this.connections.get(chatId)?.abort()
+    this.connections.set(chatId, new AbortController())
     this.sessions.set(chatId, sessionId)
     return true
   }
@@ -68,6 +76,8 @@ class FakeBridge {
 
   resetSession(chatId: string): void {
     this.resets.push(chatId)
+    this.connections.get(chatId)?.abort()
+    this.connections.delete(chatId)
     this.sessions.delete(chatId)
     this.handlers.delete(chatId)
   }
@@ -1120,6 +1130,53 @@ describe('ImChatRuntime historical sessions', () => {
     }]
     httpClient.projects = [{ projectName: 'demo', realPath: tmpDir }]
   }
+
+  it.each(['finish', 'notice', 'same ID', 'create', 'create failure', 'open'])('keeps /resume when a stale rebuild is waiting for %s', async stage => {
+    const { runtime, httpClient, bridge, sessionStore, port, responses, notices } = createRuntime()
+    addHistory(httpClient)
+    await inbound(runtime, 'original')
+    const target = stage === 'same ID' ? bridge.getSessionId(CHAT_ID)! : 'desktop-history'
+    httpClient.sessions[0]!.id = target
+    await runtime.handleServerMessage(CHAT_ID, { type: 'content_delta', text: 'partial' })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const pause = async () => {
+      entered.resolve()
+      await release.promise
+    }
+    if (stage === 'finish') spyOn(responses[0]!, 'finish').mockImplementationOnce(pause)
+    if (stage === 'notice' || stage === 'same ID') spyOn(port, 'sendNotice').mockImplementationOnce(pause)
+    if (stage === 'create' || stage === 'create failure') spyOn(httpClient, 'createSession').mockImplementationOnce(async () => {
+      await pause()
+      if (stage === 'create failure') throw new Error('late create failed')
+      return 'late-session'
+    })
+    if (stage === 'open') spyOn(bridge, 'waitForOpen').mockImplementationOnce(async () => {
+      await pause()
+      return false
+    })
+    const error = runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+    try {
+      await entered.promise
+      await inbound(runtime, '/sessions demo')
+      await inbound(runtime, '/resume 1')
+      expect(sessionStore.get(CHAT_ID)?.sessionId).toBe(target)
+      const owner = bridge.getSessionSignal(CHAT_ID)
+      await runtime.handleServerMessage(CHAT_ID, { type: 'status', state: 'thinking' })
+      const before = notices.length
+      release.resolve()
+      await error
+      expect(sessionStore.get(CHAT_ID)?.sessionId).toBe(target)
+      expect(bridge.getSessionId(CHAT_ID)).toBe(target)
+      expect(bridge.getSessionSignal(CHAT_ID)).toBe(owner)
+      expect(runtime.getRuntimeState(CHAT_ID).state).toBe('thinking')
+      expect(notices).toHaveLength(before)
+      expect(bridge.sent.map(item => item.content)).toEqual(['original'])
+    } finally {
+      release.resolve()
+      await error
+    }
+  })
 
   it('continues a desktop session through the real command pipeline and forwards the next message to that ID', async () => {
     const { runtime, httpClient, bridge, sessionStore, notices } = createRuntime()

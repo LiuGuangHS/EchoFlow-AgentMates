@@ -28,6 +28,7 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
+import { SessionRebuild } from '../common/chat-runtime.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
@@ -223,21 +224,26 @@ async function ensureSession(chatId: string): Promise<boolean> {
   return false
 }
 
-async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+async function createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<boolean> {
   sessionSelectionController.clear(chatId)
   try {
     bridge.resetSession(chatId)
+    rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
+    if (rebuild && !rebuild.isCurrent()) return false
     sessionStore.set(chatId, sessionId, workDir)
     bridge.connectSession(chatId, sessionId)
     bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
+    rebuild?.expectBinding(sessionId)
     const opened = await bridge.waitForOpen(chatId)
+    if (rebuild && !rebuild.isCurrent()) return false
     if (!opened) {
       await sendWhatsAppText(chatId, '连接服务器超时，请重试。')
       return false
     }
     return true
   } catch (err) {
+    if (rebuild && !rebuild.isCurrent()) return false
     await sendWhatsAppText(chatId, `无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
     return false
   }
@@ -363,11 +369,14 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         const stored = sessionStore.get(chatId)
         const workDir = stored?.workDir || defaultWorkDir
         if (workDir) {
+          const rebuild = new SessionRebuild(bridge, sessionStore, chatId)
           await sendWhatsAppText(chatId, '会话上下文已失效，正在自动重建...')
+          if (!rebuild.isCurrent()) return
           clearTransientChatState(chatId)
           bridge.resetSession(chatId)
           sessionStore.delete(chatId)
-          const ok = await createSessionForChat(chatId, workDir)
+          const ok = await createSessionForChat(chatId, workDir, rebuild)
+          if (!rebuild.isCurrent()) return
           await sendWhatsAppText(chatId, ok ? '已重建会话，请重新发送消息。' : '重建会话失败，请发送 /new 手动新建。')
         } else {
           await sendWhatsAppText(chatId, '会话上下文已失效，请发送 /new 新建会话。')
