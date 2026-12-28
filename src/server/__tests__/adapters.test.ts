@@ -7,6 +7,7 @@ import { diagnosticsService } from '../services/diagnosticsService.js'
 import * as whatsappProtocol from '../../../adapters/whatsapp/protocol.js'
 import { resetFeishuRegistrationsForTest } from '../../../adapters/feishu/registration.js'
 import { resetWecomQrLoginsForTest } from '../../../adapters/wecom/qr-auth.js'
+import { resetQqQrLoginsForTest, setQqQrConnector, type StartQrConnect } from '../../../adapters/qq/qr-auth.js'
 import { adapterService } from '../services/adapterService.js'
 
 let tmpDir: string
@@ -934,6 +935,8 @@ describe('Adapters API — QR binding lifetime', () => {
   afterEach(async () => {
     resetFeishuRegistrationsForTest()
     resetWecomQrLoginsForTest()
+    resetQqQrLoginsForTest()
+    setQqQrConnector(null)
     await teardown()
   })
 
@@ -943,6 +946,47 @@ describe('Adapters API — QR binding lifetime', () => {
     expect(response.status).toBe(200)
     return await response.json() as Record<string, unknown> & { sessionKey?: string; status?: string }
   }
+
+  async function startQqLogin() {
+    const ready = Promise.withResolvers<Parameters<StartQrConnect>[0]>()
+    setQqQrConnector(callbacks => {
+      callbacks.onQrDisplayed?.('https://qq.example/initial')
+      ready.resolve(callbacks)
+      return () => {}
+    })
+    const { sessionKey } = await post('qq/login/start')
+    return { connector: await ready.promise, poll: () => post('qq/login/poll', sessionKey) }
+  }
+
+  it('redraws a rotated QQ code once and keeps the prior binding on failure', async () => {
+    const previous = { qq: { appId: 'old', appSecret: 'old-secret' } }
+    await writeRawConfig(previous)
+    const { connector, poll } = await startQqLogin()
+    connector.onQrDisplayed?.('https://qq.example/rotated')
+    expect(await poll()).toMatchObject({
+      connected: false,
+      status: 'waiting',
+      verificationUrl: 'https://qq.example/rotated',
+      qrDataUrl: expect.stringMatching(/^data:image\/png;base64,/),
+    })
+    expect(await poll()).toEqual({ connected: false, status: 'waiting', message: expect.any(String) })
+    connector.onFailure(new Error('fixture failure'))
+    expect(await poll()).toEqual({ connected: false, status: 'failed', message: 'fixture failure' })
+    expect(await adapterService.getRawConfig()).toEqual(previous)
+  })
+
+  it('returns masked QQ settings and clears old pairings only after a successful scan', async () => {
+    await writeRawConfig({
+      qq: { appId: 'old', appSecret: 'old-secret', allowedUsers: ['old-id'], pairedUsers: [{ userId: 'old-id' }] },
+    })
+    const { connector, poll } = await startQqLogin()
+    connector.onSuccess([{ appId: 'new', appSecret: 'fixture-secret' }])
+    expect(await poll()).toEqual({
+      qq: { appId: 'new', appSecret: '****cret', allowedUsers: [], pairedUsers: [] },
+    })
+    expect((await adapterService.getRawConfig()).qq?.appSecret).toBe('fixture-secret')
+    expect(await poll()).toMatchObject({ connected: false, status: 'not_started' })
+  })
 
   const feishuCode = { device_code: 'fixture', verification_uri_complete: 'https://open.feishu.cn/page/launcher' }
   const wecomCode = { data: { scode: 'fixture', auth_url: 'https://work.weixin.qq.com/ai/qc/confirm' } }

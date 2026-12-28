@@ -794,7 +794,7 @@ async function handleQqAdaptersApi(req: Request, tail: string[]): Promise<Respon
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
     const sessionKey = await readSessionKey(req)
     const result = pollQqQrLogin({ sessionKey })
-    if (result.connected) {
+    if (result.connected === true) {
       await adapterService.updateConfig({
         qq: {
           appId: result.appId,
