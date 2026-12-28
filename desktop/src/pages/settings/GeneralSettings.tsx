@@ -2,6 +2,7 @@ import { forwardRef, useState, useEffect, useMemo, useRef, type CSSProperties, t
 import { Brain, ChevronDown, FolderOpen, RotateCw } from 'lucide-react'
 import {
   useSettingsStore,
+  PHONE_OUTPUT_STYLE_OPTIONS,
   UI_ZOOM_DEFAULT,
   UI_ZOOM_MIN,
   UI_ZOOM_MAX,
@@ -41,6 +42,7 @@ import { useSessionStore } from '../../stores/sessionStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
 import { isValidHttpProxyUrl, webSearchModeItems } from '../settings/shared'
@@ -87,6 +89,7 @@ const BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS = {
 } satisfies Record<string, { label: TranslationKey; description: TranslationKey }>
 
 export function GeneralSettings() {
+  const workspace = getPhoneWorkspace()
   const {
     currentModel,
     effortLevel,
@@ -116,7 +119,7 @@ export function GeneralSettings() {
     chatSendBehavior,
     setChatSendBehavior,
     outputStyle,
-    outputStyles,
+    outputStyles: desktopOutputStyles,
     outputStyleScope,
     outputStylesLoading,
     outputStyleError,
@@ -218,12 +221,12 @@ export function GeneralSettings() {
   }, [webSearch])
 
   useEffect(() => {
-    void ensureOpenTargets()
-  }, [ensureOpenTargets])
+    if (!workspace) void ensureOpenTargets()
+  }, [ensureOpenTargets, workspace])
 
   useEffect(() => {
-    void fetchOutputStyles(outputStyleWorkDir)
-  }, [fetchOutputStyles, outputStyleWorkDir])
+    if (!workspace) void fetchOutputStyles(outputStyleWorkDir)
+  }, [fetchOutputStyles, outputStyleWorkDir, workspace])
 
   useEffect(() => {
     setNetworkDraft(network)
@@ -297,6 +300,7 @@ export function GeneralSettings() {
   }, [isUiZoomDragging, uiZoom])
 
   useEffect(() => {
+    if (workspace) return
     let cancelled = false
     getDesktopNotificationPermission().then((permission) => {
       if (!cancelled) setNotificationPermission(permission)
@@ -304,12 +308,12 @@ export function GeneralSettings() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [workspace])
 
   useEffect(() => {
-    if (!isDesktopRuntime()) return
+    if (workspace || !isDesktopRuntime()) return
     void fetchAppMode()
-  }, [fetchAppMode])
+  }, [fetchAppMode, workspace])
 
   const LANGUAGES: Array<{ value: Locale; label: string }> = [
     { value: 'en', label: 'English' },
@@ -344,21 +348,23 @@ export function GeneralSettings() {
     { value: 'norwegian', label: 'Norsk (Norwegian)' },
   ]
   const selectedResponseLanguageLabel =
-    RESPONSE_LANGUAGES.find(({ value }) => value === responseLanguage)?.label ?? RESPONSE_LANGUAGES[0]!.label
+    RESPONSE_LANGUAGES.find(({ value }) => value === responseLanguage)?.label ??
+      (workspace ? responseLanguage : RESPONSE_LANGUAGES[0]!.label)
+  const outputStyles = workspace ? PHONE_OUTPUT_STYLE_OPTIONS : desktopOutputStyles
   const outputStyleItems = outputStyles.map((style) => ({
     value: style.value,
     label: getOutputStyleLabel(style, t),
     description: `${getOutputStyleDescription(style, t)} · ${getOutputStyleSourceLabel(style.source, t)}`,
   }))
   const selectedOutputStyle =
-    outputStyles.find((style) => style.value === outputStyle) ?? outputStyles[0]
+    outputStyles.find((style) => style.value === outputStyle) ?? (workspace ? undefined : outputStyles[0])
   const selectedOutputStyleLabel = selectedOutputStyle
     ? getOutputStyleLabel(selectedOutputStyle, t)
     : outputStyle
   const selectedOutputStyleDescription = selectedOutputStyle
     ? getOutputStyleDescription(selectedOutputStyle, t)
     : ''
-  const outputStyleScopeLabel = outputStyleScope === 'localSettings'
+  const outputStyleScopeLabel = !workspace && outputStyleScope === 'localSettings'
     ? t('settings.general.outputStyleScopeLocal')
     : t('settings.general.outputStyleScopeUser')
   const outputStyleScopeHint = outputStyleScope === 'localSettings'
@@ -836,12 +842,13 @@ export function GeneralSettings() {
 
   const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === networkDraft.proxy.mode)
   const selectedSendBehavior = CHAT_SEND_BEHAVIORS.find((option) => option.value === chatSendBehavior)
+  const reportSaveError = () => addToast({ type: 'error', message: t('publicAccess.genericError') })
 
-  return (
-    <div className="w-full min-w-0">
+  const preferences = (
+    <>
       <SettingsPageHeader title={t('settings.tab.general')} description={t('settings.general.pageDescription')} />
 
-      {proxyManagedSettingsWarning && (
+      {!workspace && proxyManagedSettingsWarning && (
         <div
           role="alert"
           className="mt-5 rounded-[var(--radius-lg)] bg-[var(--color-warning-container)] px-4 py-3 text-xs leading-[1.5] text-[var(--color-on-warning-container)]"
@@ -911,7 +918,7 @@ export function GeneralSettings() {
             disabled={themePending}
             onChange={setFollowSystemTheme}
           />
-          <WorkbenchSettings />
+          <WorkbenchSettings mobile={!!workspace} />
         </SettingsGroup>
       </SettingsSection>
 
@@ -923,6 +930,7 @@ export function GeneralSettings() {
             <SegmentedControl<Locale>
               label={t('settings.general.languageTitle')}
               size="sm"
+              className="max-sm:grid max-sm:w-full max-sm:grid-cols-3"
               value={locale}
               onChange={setLocale}
               items={LANGUAGES}
@@ -933,7 +941,9 @@ export function GeneralSettings() {
               items={RESPONSE_LANGUAGES}
               value={responseLanguage}
               onChange={(value) => void setResponseLanguage(value)}
-              width={280}
+              portal={!!workspace}
+              className="max-w-full"
+              width="min(280px, calc(100vw - 16px))"
               maxHeight={320}
               align="right"
               trigger={
@@ -948,13 +958,16 @@ export function GeneralSettings() {
 
       <ChatAppearanceSettings />
 
-      {uiZoomSection}
+      {!workspace && uiZoomSection}
 
-      {/* The phone and tablet shells have no tab strip to manage. */}
-      {!isTouchH5Document() && <TabBehaviorSettings />}
+      {/* The phone workspace keeps its tabs in memory only. */}
+      {!workspace && !isTouchH5Document() && <TabBehaviorSettings />}
 
       {/* Everything a new session starts from, in one card. */}
-      <SettingsSection title={t('h5Settings.agentPreferences')}>
+      <SettingsSection
+        title={t('h5Settings.agentPreferences')}
+        description={workspace && !workspace.projectRoot ? t('h5Settings.agentPreferencesHint') : undefined}
+      >
         <SettingsGroup>
           <SettingsRow
             title={t('settings.general.chatSendBehaviorTitle')}
@@ -964,12 +977,12 @@ export function GeneralSettings() {
               label={t('settings.general.chatSendBehaviorTitle')}
               size="sm"
               value={chatSendBehavior}
-              onChange={(value) => void setChatSendBehavior(value)}
+              onChange={(value) => void setChatSendBehavior(value).catch(reportSaveError)}
               items={CHAT_SEND_BEHAVIORS.map(({ value, label }) => ({ value, label }))}
             />
           </SettingsRow>
           {/* The touch composer has no Tab key and never asks for suggestions. */}
-          {!isTouchH5Document() && (
+          {!workspace && !isTouchH5Document() && (
             <SettingsSwitchRow
               title={t('settings.general.promptSuggestionsEnabled')}
               description={t('settings.general.promptSuggestionsDescription')}
@@ -978,7 +991,7 @@ export function GeneralSettings() {
               disabled={promptSuggestionsSaving}
             />
           )}
-          <SettingsRow
+          {!workspace && <SettingsRow
             title={t('settings.general.defaultPermissionTitle')}
             description={t('settings.general.defaultPermissionHint')}
           >
@@ -989,7 +1002,7 @@ export function GeneralSettings() {
               menuPlacement="bottom"
               menuAlign="right"
             />
-          </SettingsRow>
+          </SettingsRow>}
           <SettingsRow
             title={t('settings.general.effortDefaultLabel')}
             description={currentModel
@@ -1025,7 +1038,7 @@ export function GeneralSettings() {
             checked={thinkingEnabled}
             onChange={(enabled) => void setThinkingEnabled(enabled)}
           />
-          <SettingsRow
+          {!workspace && <SettingsRow
             title={t('settings.general.autoCompactPercentTitle')}
             description={t('settings.general.autoCompactPercentDescription')}
             data-testid="auto-compact-percent"
@@ -1053,8 +1066,8 @@ export function GeneralSettings() {
             >
               {t('common.save')}
             </Button>
-          </SettingsRow>
-          <SettingsRow
+          </SettingsRow>}
+          {!workspace && <SettingsRow
             title={t('settings.general.outputLimitRetryTitle')}
             description={t('settings.general.outputLimitRetryDescription')}
           >
@@ -1073,7 +1086,7 @@ export function GeneralSettings() {
               error={outputRetryFailed ? t('settings.general.outputLimitRetrySaveFailed') : undefined}
               onChange={value => void saveOutputRetry(value)}
             />
-          </SettingsRow>
+          </SettingsRow>}
           <SettingsRow
             title={t('settings.general.outputStyleTitle')}
             description={selectedOutputStyleDescription || t('settings.general.outputStyleDescription')}
@@ -1084,10 +1097,12 @@ export function GeneralSettings() {
                   {selectedOutputStyle && (
                     <Badge size="sm">{getOutputStyleSourceLabel(selectedOutputStyle.source, t)}</Badge>
                   )}
-                  <span className="min-w-0">{outputStyleScopeHint}</span>
+                  {!workspace && <span className="min-w-0">{outputStyleScopeHint}</span>}
                 </div>
                 <p>{t('settings.general.outputStyleRestartHint')}</p>
-                {outputStyleError && <p className="text-[var(--color-error)]">{outputStyleError}</p>}
+                {outputStyleError && <p role="alert" className="text-[var(--color-error)]">
+                  {workspace ? t('publicAccess.genericError') : outputStyleError}
+                </p>}
               </div>
             )}
           >
@@ -1095,7 +1110,9 @@ export function GeneralSettings() {
               items={outputStyleItems}
               value={outputStyle}
               onChange={(value) => void handleOutputStyleChange(value)}
-              width={360}
+              portal={!!workspace}
+              className="max-w-full"
+              width="min(360px, calc(100vw - 16px))"
               maxHeight={360}
               align="right"
               trigger={
@@ -1103,7 +1120,7 @@ export function GeneralSettings() {
                   aria-label={t('settings.general.outputStyleSelectLabel')}
                   disabled={outputStylesLoading}
                 >
-                  {outputStylesLoading
+                  {outputStylesLoading && !workspace
                     ? t('settings.general.outputStyleLoading')
                     : selectedOutputStyleLabel}
                 </PickerButton>
@@ -1115,7 +1132,7 @@ export function GeneralSettings() {
             offers one editor slot, and this chooses which. Hidden entirely when none
             are installed — there is nothing to pick between.
           */}
-          {detectedEditors.length > 0 && (
+          {!workspace && detectedEditors.length > 0 && (
             <SettingsRow
               title={t('settings.general.defaultEditorTitle')}
               description={t('settings.general.defaultEditorDescription')}
@@ -1140,15 +1157,15 @@ export function GeneralSettings() {
               />
             </SettingsRow>
           )}
-          <LeanModeSettings />
+          {!workspace && <LeanModeSettings />}
           <SettingsSwitchRow
             title={t('settings.general.workflowKeywordEnabled')}
             description={t('settings.general.workflowKeywordDescription')}
             help={<SettingsHelpTopic topic="ultracode" />}
             checked={workflowKeywordTriggerEnabled}
-            onChange={(enabled) => void setWorkflowKeywordTriggerEnabled(enabled)}
+            onChange={(enabled) => void setWorkflowKeywordTriggerEnabled(enabled).catch(reportSaveError)}
           />
-          <SettingsSwitchRow
+          {!workspace && <SettingsSwitchRow
             title={t('settings.general.agentTeamsEnabled')}
             help={<SettingsHelpTopic topic="agentTeams" />}
             description={(
@@ -1164,8 +1181,8 @@ export function GeneralSettings() {
               else void handleAgentTeamsChange(false)
             }}
             disabled={agentTeamsSaving}
-          />
-          <SettingsRow
+          />}
+          {!workspace && <SettingsRow
             title={t('settings.general.subagentConcurrencyTitle')}
             description={t('settings.general.subagentConcurrencyDescription')}
             help={<SettingsHelpTopic topic="subagents" />}
@@ -1201,7 +1218,7 @@ export function GeneralSettings() {
             >
               {t('common.save')}
             </Button>
-          </SettingsRow>
+          </SettingsRow>}
           <SettingsSwitchRow
             title={t('settings.general.autoQuestionEnabled')}
             description={t('settings.general.autoQuestionHint')}
@@ -1232,7 +1249,7 @@ export function GeneralSettings() {
               />
             </SettingsRow>
           )}
-          <SettingsSwitchRow
+          {!workspace && <SettingsSwitchRow
             title={t('settings.general.autoDreamEnabled')}
             help={<SettingsHelpTopic topic="autoDream" />}
             description={autoDreamEnabled
@@ -1240,10 +1257,14 @@ export function GeneralSettings() {
               : t('settings.general.autoDreamHintOff')}
             checked={autoDreamEnabled}
             onChange={handleAutoDreamToggle}
-          />
+          />}
         </SettingsGroup>
       </SettingsSection>
+    </>
+  )
 
+  const desktopSections = !workspace && (
+    <>
       <SettingsSection title={t('settings.general.notificationsTitle')} description={t('settings.general.notificationsDescription')}>
         <SettingsGroup>
           <SettingsSwitchRow
@@ -1725,6 +1746,16 @@ export function GeneralSettings() {
         confirmVariant="danger"
         loading={retentionActionRunning}
       />
+    </>
+  )
+
+  return (
+    <div className={cx(
+      'w-full min-w-0',
+      workspace && '[overflow-wrap:anywhere] [&_[data-setting-controls]_:is(button,select,label)]:min-h-11 [&_[data-setting-controls]>label]:min-w-11',
+    )}>
+      {preferences}
+      {desktopSections}
     </div>
   )
 }
@@ -1740,7 +1771,7 @@ const PickerButton = forwardRef<HTMLButtonElement, ButtonProps & { children: Rea
         ref={ref}
         variant="secondary"
         size="base"
-        className={cx('max-w-[240px] gap-2', className)}
+        className={cx('max-w-[min(240px,100%)] gap-2', className)}
         {...props}
       >
         <span className="min-w-0 truncate">{children}</span>
@@ -1756,7 +1787,7 @@ const PickerButton = forwardRef<HTMLButtonElement, ButtonProps & { children: Rea
  * rather than swelling into 330px posters on a large display. The grid sits at
  * the start of its block, the way the rows' labels do.
  */
-const THEME_GRID_WIDTH = 'max-w-[600px]'
+const THEME_GRID_WIDTH = 'max-w-[600px] max-sm:grid-cols-2'
 
 /**
  * A palette card. The miniature is painted from the palette's own source

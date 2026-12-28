@@ -3,6 +3,7 @@ import { Info } from 'lucide-react'
 import { useTaskStore } from '../stores/taskStore'
 import { useUIStore } from '../stores/uiStore'
 import { useTranslation } from '../i18n'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { Button } from '@/components/ui/Button'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { Spinner } from '@/components/ui/Spinner'
@@ -22,7 +23,7 @@ export function ScheduledTasks() {
 
   return (
     <div className="flex-1 overflow-y-auto bg-[var(--color-surface)]">
-      <div className="mx-auto max-w-[960px] px-10 pb-16 pt-9">
+      <div className="mx-auto max-w-[960px] px-4 pb-16 pt-5 sm:px-10 sm:pt-9">
         {/* Page head: 22 semibold title, 13 tertiary description, the one
             primary action on the right — the same head every list page uses. */}
         <header className="flex items-end gap-4">
@@ -53,7 +54,7 @@ export function ScheduledTasks() {
             the light info strip rather than a warning or the brand wash. */}
         <div className="mt-5 flex items-center gap-2 rounded-[var(--radius-md)] bg-[var(--color-info-container)] px-3 py-2 text-[13px] leading-[1.5] text-[var(--color-on-info-container)]">
           <Info size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
-          <span>{t('scheduledPage.desktopNotice')}</span>
+          <span>{t(getPhoneWorkspace()?.projectRoot ? 'mobile.workspace.scheduleNotice' : 'scheduledPage.desktopNotice')}</span>
         </div>
 
         {/* Content */}

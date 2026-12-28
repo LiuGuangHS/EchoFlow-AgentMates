@@ -1,5 +1,5 @@
 import { api } from './client'
-import type { CronTask, CreateTaskInput, TaskRun } from '../types/task'
+import type { CronTask, CreateTaskInput, TaskNotificationConfig, TaskRun } from '../types/task'
 
 type TasksResponse = { tasks: CronTask[] }
 type TaskResponse = { task: CronTask }
@@ -32,6 +32,12 @@ function runsQuery(options: RunsOptions): string {
 }
 
 export const tasksApi = {
+  notificationCapabilities(signal: AbortSignal) {
+    return api.get<{ channels: Record<TaskNotificationConfig['channels'][number], boolean> }>(
+      '/api/scheduled-tasks/notification-capabilities', { signal },
+    )
+  },
+
   list() {
     return api.get<TasksResponse>('/api/scheduled-tasks', { timeout: 15_000 })
   },

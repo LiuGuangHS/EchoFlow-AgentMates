@@ -3,6 +3,7 @@ import { BackHandler, Pressable, RefreshControl, ScrollView, View } from 'react-
 import { router, useFocusEffect } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../Text'
+import { openDeviceSettings } from '../navigation'
 import { useApp, useConnection } from '../../state/AppContext'
 import { useDashboard } from '../../state/DashboardContext'
 import { isH5, reconnectH5 } from '../../state/h5'
@@ -259,7 +260,7 @@ export function Dashboard() {
           >
             <Icon name="search" size={20} color={colors.ink} strokeWidth={2} />
           </FloatingButton>
-          <FloatingButton hitSlop={0} label="设置" onPress={() => router.push('/settings')}>
+          <FloatingButton hitSlop={0} label="设置" onPress={() => openDeviceSettings(host?.id)}>
             <Icon name="settings" size={21} color={colors.ink} strokeWidth={1.9} />
           </FloatingButton>
         </View>

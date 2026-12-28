@@ -1,3 +1,4 @@
+import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import type { WorkspaceDiffFile } from './workspaceDiffModel'
 import type { WorkspaceDiffHighlightResult } from './workspaceDiffHighlighter'
 
@@ -41,6 +42,20 @@ function createPlainHighlightResult(): WorkspaceDiffHighlightResult {
 async function highlightOnMainThread(files: WorkspaceDiffFile[], path: string) {
   const { highlightWorkspaceDiff } = await import('./workspaceDiffHighlighter')
   return highlightWorkspaceDiff({ files, path })
+}
+
+async function highlightPhoneDiff(files: WorkspaceDiffFile[]) {
+  // The bundled WebView blocks Workers and Shiki's WASM engine.
+  const { buildWorkspaceDiffWordRanges } = await import('./workspaceDiffHighlighter')
+  const result = createPlainHighlightResult()
+  result.wordRangesByRowId = buildWorkspaceDiffWordRanges(files)
+  for (const file of files) {
+    for (const row of file.rows) {
+      // The surface splits a token at each word boundary to render the change.
+      if (result.wordRangesByRowId[row.id]) result.tokensByRowId[row.id] = [{ content: row.text }]
+    }
+  }
+  return result
 }
 
 function failHighlightWorker(activeWorker: Worker, message: string) {
@@ -153,7 +168,8 @@ export function requestWorkspaceDiffHighlight({ cacheKey, files, path }: Highlig
   const existing = pendingByCacheKey.get(cacheKey)
   if (existing) return existing
 
-  const request = highlightInWorker(files, path)
+  const highlight = isPhoneWorkspaceMode() ? highlightPhoneDiff(files) : highlightInWorker(files, path)
+  const request = highlight
     .then((result) => {
       setCached(cacheKey, result)
       return result

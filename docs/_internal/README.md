@@ -4,8 +4,11 @@
 
 ## 现行
 
+开始工作前按 [packageManager](../../package.json) 核对 Bun，运行 `bun run check:impact --json` 查看本次选检。日常开发、PR、维护者直推和发布验收见[贡献指南](../internals/contributing.md)。历史账本的工具版本、安装缺口、授权与实测结果只对应各自的候选。
+
 | 文档 | 用途 |
 | --- | --- |
+| [项目决策与交付总表](project-handoff.md) | 接手顺序、当前主线、各模块交接、发布前阻塞和发版后的运行时迁移 |
 | [文档与站点维护规范](site-maintenance.md) | 内容格式、公开路由、站点视觉与验证契约；修改 docs/site 前按需读取 |
 | [本地开发与验收清单](backlog-delivery.md) | 原 50 项复查、第三批 20 处增强、T1～T49 与 F01～F06 的入口、恢复流程和实机验收项 |
 | [v0.9.0 模块重构计划](v0.9.0-plan.md) | 当前版本的上游功能对照、首批分工、模块依赖和整版验收 |
@@ -17,7 +20,7 @@
 | [产品数据单根归并](storage-convergence.md) | 历史目录分布、完整归并的完成条件和验证边界；当前实施状态不作为迁移完成证明 |
 | `release-windows.md` | 桌面端发布与自动更新 runbook |
 | `quality-baseline.md` | 真实 provider、模型 baseline 与 release quality gate |
-| [质量门禁改进计划](quality-gate-plan.md) | 专线授权故障、关键测试执行证据、影响面路由与后台配置验收 |
+| [质量门禁改进计划](quality-gate-plan.md) | G36～G60 的执行顺序、类型修复、十个历史反例、门禁精简与专线和发布验收 |
 | [相对 v0.7.7 的变更治理任务清单](v077-change-governance-plan.md) | Windows 升级、桌面偏好、回归门禁与六目标制品的反例、依赖和验收条件 |
 | `computer-use-native-manual-qa.md` | macOS/Windows Computer Use 真机验收步骤 |
 | `computer-use-codex-impl-blueprint.md` | Codex 原生 Computer Use 兼容契约与实现边界 |

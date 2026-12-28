@@ -180,8 +180,10 @@ import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
 import { useWorkflowStore } from '../../stores/workflowStore'
 import { workflowsApi } from '../../api/workflows'
+import * as sessions from '../../api/sessions'
 import { computerUseApi } from '../../api/computerUse'
 import { browserHost } from '../../lib/desktopHost/browserHost'
+import * as phone from '../../lib/phoneWorkspace'
 import { settingsApi } from '../../api/settings'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import type { SlashCommandOption } from '../../types/slashCommand'
@@ -1141,6 +1143,87 @@ describe('ChatInput file mentions', () => {
     expect(within(sheet).queryByRole('button', { name: /^Agent mode/ })).not.toBeInTheDocument()
   })
 
+  describe('phone commands', () => {
+    it.each([
+      { input: '/memory', local: true },
+      { input: '/plugin', local: false },
+      { input: '/plugins', local: true },
+      { input: '/doctor', local: false },
+      { input: '/BTW keep this question', local: false },
+      { input: '/save-workflow', local: true },
+    ])('keeps $input in the session draft without opening a desktop action or sending', ({ input, local }) => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      if (local) workspace.projectRoot = '/repo'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      useUIStore.setState({ toasts: [], pendingSettingsTab: null })
+      useSettingsStore.setState({ chatSendBehavior: 'enter' })
+      const view = render(<ChatInput sessionId={sessionId} />)
+      setComposerText(input)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(getComposerText()).toBe(input)
+      expect(useUIStore.getState().toasts.at(-1)?.type).toBe('info')
+      expect(useUIStore.getState().pendingSettingsTab).toBeNull()
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(mocks.sideOpen).not.toHaveBeenCalled()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages ?? []).toEqual([])
+      view.unmount()
+      expect(useChatStore.getState().sessions[sessionId]?.composerDraft?.input).toBe(input)
+    })
+
+    it('offers inspection commands and opens status in an existing phone session', async () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.projectRoot = '/repo'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      const getInspection = vi.fn().mockResolvedValue({
+        active: true, status: { sessionId, workDir: '/repo', permissionMode: 'default', model: 'Phone model' },
+      })
+      const api = { ...sessions.sessionsApi, getInspection }
+      vi.spyOn(sessions, 'sessionsApi', 'get').mockReturnValue(api)
+      render(<ChatInput />)
+      for (const name of ['/cost', '/context', '/status']) {
+        setComposerText(name)
+        expect(await screen.findByRole('option', { name })).toBeVisible()
+      }
+      fireEvent.click(screen.getByRole('option', { name: '/status' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(await screen.findByText('Phone model')).toBeVisible()
+      expect(getInspection.mock.calls.filter(([, options]) => options.statusOnly)).toHaveLength(1)
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it('filters the paired command menu and keeps model selection and namespaced skills', async () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.remote = true
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      useSettingsStore.setState({ chatSendBehavior: 'enter' })
+      useChatStore.setState(state => ({ sessions: { [sessionId]: {
+        ...state.sessions[sessionId]!,
+        slashCommands: [
+          { name: 'plugins', description: 'Desktop settings' },
+          { name: 'plugin:check', description: 'Inspect a document', kind: 'skill', source: 'plugin' },
+        ],
+      } } }))
+      render(<ChatInput />)
+      setComposerText('/model')
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(await screen.findByTestId('model-selector-dropdown')).toBeVisible()
+      setComposerText('/plug')
+      expect(await screen.findByRole('option', { name: 'plugin:check' })).toBeVisible()
+      expect(screen.queryAllByRole('option', { name: /^\/plugins?$/ })).toHaveLength(0)
+      setComposerText('/plugin')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(getComposerText()).toBe('/plugin')
+      fireEvent.click(screen.getByRole('option', { name: 'plugin:check' }))
+      expect(getComposerText().trim()).toBe('/plugin:check')
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, {
+        type: 'user_message', content: '/plugin:check', attachments: [],
+      })
+    })
+  })
+
   describe('lean slash commands', () => {
     const leanUnavailable = 'This command is unavailable in lean mode. Start a standard chat to use it.'
     // `.claude/commands/foo.md` as the server lists it for a lean session: a
@@ -2028,11 +2111,46 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  it('keeps the rendered pending addition when another window approves during a foreground Stop click', () => {
+    const leaderRuntime = { providerId: 'fake-provider', modelId: 'fake-model' }
+    const team = { incarnationId: 'team', planId: 'addition', parentPlanId: 'original' }
+    const plan: TeamPlanRecord = {
+      ...team, schemaVersion: 1, sessionId, teamName: 'review', revision: 3, state: 'review_pending',
+      workDir: '/repo', createdAt: 1, updatedAt: 2, leaderRuntime, members: [], tasks: [],
+    }
+    const entry = { plan, loading: false, busy: false, error: null, conflict: false }
+    useTeamPlanStore.setState({ bySession: { [sessionId]: entry } })
+    vi.spyOn(useTeamPlanStore.getState(), 'refresh').mockResolvedValue()
+    const chat = useChatStore.getState()
+    chat.handleServerMessage(sessionId, { type: 'status', state: 'thinking', stopTurnId: 'turn' })
+    render(<ChatInput compact />)
+    const button = screen.getByRole('button', { name: 'Stop' })
+    const approval = { requestId: 'approve-writer', revision: 3 }
+    button.addEventListener('click', () => {
+      useTeamPlanStore.setState({ bySession: { [sessionId]: { ...entry, plan: {
+        ...plan, state: 'running', revision: 5,
+        approvedSnapshot: { ...approval, approvedAt: 3, leaderRuntime, members: [], tasks: [] },
+      } } } })
+    }, { once: true })
+    fireEvent.click(button)
+    expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
+      type: 'stop_generation', target: { sessionId, turnId: 'turn', team: { ...team, approval: null } },
+    })
+    act(() => chat.handleServerMessage(sessionId, { type: 'error', code: 'STOP_TARGET_CHANGED', message: 'Changed' }))
+    expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'stop_generation')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, {
+      type: 'stop_generation', target: { sessionId, turnId: 'turn', team: { ...team, approval } },
+    })
+  })
+
   it.each(['launching', 'running'] as const)('offers Stop for an approved %s team with an idle lead and no background-agent notification', state => {
+    const leaderRuntime = { providerId: 'fake-provider', modelId: 'fake-model' }
     const plan: TeamPlanRecord = {
       schemaVersion: 1, planId: 'approved-plan', sessionId, teamName: 'approved-team',
       incarnationId: 'incarnation', revision: 2, state, workDir: '/repo', createdAt: 1, updatedAt: 2,
-      leaderRuntime: { providerId: 'fake-provider', modelId: 'fake-model' }, members: [], tasks: [],
+      leaderRuntime, members: [], tasks: [],
+      approvedSnapshot: { requestId: 'approve', revision: 1, approvedAt: 2, leaderRuntime, members: [], tasks: [] },
     }
     const entry = { plan, loading: false, busy: false, error: null, conflict: false }
     // Team process workers do not create local_agent/remote_agent notifications.
@@ -2044,12 +2162,18 @@ describe('ChatInput file mentions', () => {
 
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: entry } }) })
     expect(screen.getByRole('button', { name: 'Run' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    const button = screen.getByRole('button', { name: 'Stop' })
+    button.addEventListener('click', () => {
+      useTeamPlanStore.setState({ bySession: { [sessionId]: { ...entry, plan: {
+        ...plan, revision: 6, approvedSnapshot: { ...plan.approvedSnapshot!, requestId: 'retry', revision: 5 },
+      } } } })
+    }, { once: true })
+    fireEvent.click(button)
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
       type: 'stop_generation',
       target: {
         sessionId, turnId: null,
-        team: { incarnationId: plan.incarnationId, planId: plan.planId },
+        team: { incarnationId: plan.incarnationId, planId: plan.planId, approval: { requestId: 'approve', revision: 1 } },
       },
     })
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))

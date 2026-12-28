@@ -146,6 +146,30 @@ for (const authenticated of [true, false]) {
   })
 }
 
+test('a foreground retry of the same proof survives a cancelled probe still settling', async () => {
+  const repository = new HostRepository(memory(), memory())
+  await repository.add(host, 'native_fixture')
+  const started = Promise.withResolvers<void>()
+  const late = Promise.withResolvers<void>()
+  const controller = new AbortController()
+  const options = { now: () => now, open: async () => signed }
+  const first = recoverHostAddress(host, packet, repository, async url => {
+    started.resolve()
+    await late.promise
+    return { url, ok: true, status: 200, redirected: false, text: async () => '{"authenticated":true}' }
+  }, { ...options, signal: controller.signal })
+  await started.promise
+  controller.abort()
+  const retry = recoverHostAddress(host, packet, repository, async url => ({
+    url, ok: true, status: 200, redirected: false, text: async () => '{"authenticated":true}',
+  }), options)
+  await Bun.sleep(0)
+  late.resolve()
+  expect(await first).toBeUndefined()
+  expect((await retry)?.hosts[0]?.url).toBe(signed.url)
+  expect((await repository.load()).hosts[0]?.url).toBe(signed.url)
+})
+
 test('a newer signed address supersedes an outstanding probe and an old notification cannot probe again', async () => {
   const repository = new HostRepository(memory(), memory())
   await repository.add(host, 'native_fixture')

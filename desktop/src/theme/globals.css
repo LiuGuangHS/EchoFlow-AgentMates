@@ -2084,6 +2084,19 @@ body > [data-base-ui-portal] :is([role="menu"], [role="dialog"]) * {
   width: var(--sidebar-rail-width);
 }
 
+.sidebar-shell[data-mobile="true"] {
+  --sidebar-width: min(340px, 88vw);
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  z-index: var(--z-drawer);
+}
+
+.sidebar-shell[data-mobile="true"][data-position="right"] {
+  left: auto;
+  right: 0;
+}
+
 /* While the pointer is driving the width, the animation must be off or every
    frame chases the previous one and the edge lags behind the cursor. */
 .sidebar-shell--resizing,

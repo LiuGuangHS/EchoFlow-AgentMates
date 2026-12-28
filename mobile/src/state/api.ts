@@ -26,16 +26,17 @@ export const nativeSocketFactory: SocketFactory = (options) =>
   new NativeSocket(options.url, undefined, { headers: options.headers })
 
 /**
- * Calls `onChange` when the device switches networks. The current state is read
- * once as a baseline: the native observer only reports it to its first
- * subscriber, so a later one would otherwise swallow the first real switch.
+ * Notify immediately on every change, including loss. Probe once connectivity settles.
+ * Read a baseline because the native observer only reports the initial state
+ * to its first subscriber.
  */
-export function watchDeviceNetwork(onChange: () => void) {
+export function watchDeviceNetwork(onSettled: () => void, onImmediateChange?: () => void) {
   return watchNetwork(
     (listener) => addNetworkStateListener((state) => listener({ type: state.type, isConnected: state.isConnected })),
-    onChange,
+    onSettled,
     undefined,
-    getNetworkStateAsync
+    getNetworkStateAsync,
+    onImmediateChange
   )
 }
 

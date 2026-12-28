@@ -8,6 +8,7 @@ import {
   setBaseUrl,
 } from '../api/client'
 import { getDesktopHost } from './desktopHost'
+import { getPhoneTransport, isPhoneWorkspaceMode } from './phoneWorkspace'
 import { isPublicAccessRuntime } from './publicAccessRuntime'
 
 export const H5_SERVER_URL_STORAGE_KEY = 'agentmates-h5-server-url'
@@ -90,7 +91,7 @@ export function getServerBaseUrl(): string {
 }
 
 export function readStoredH5Connection(): StoredH5Connection {
-  if (typeof window === 'undefined') {
+  if (isPhoneWorkspaceMode() || typeof window === 'undefined') {
     return { serverUrl: null, token: null }
   }
 
@@ -107,7 +108,7 @@ export function readStoredH5Connection(): StoredH5Connection {
 }
 
 export function clearStoredH5Connection() {
-  if (typeof window !== 'undefined') {
+  if (!isPhoneWorkspaceMode() && typeof window !== 'undefined') {
     try {
       window.localStorage.removeItem(H5_SERVER_URL_STORAGE_KEY)
       window.localStorage.removeItem(H5_TOKEN_STORAGE_KEY)
@@ -120,6 +121,7 @@ export function clearStoredH5Connection() {
 }
 
 export async function saveAndVerifyH5Connection(serverUrl: string, token: string) {
+  if (isPhoneWorkspaceMode()) throw new Error('Android workspace connections are managed by the phone')
   const normalizedServerUrl = normalizeServerUrl(serverUrl)
   const normalizedToken = normalizeToken(token)
 
@@ -153,6 +155,13 @@ export function isH5ConnectionRequiredError(error: unknown): error is H5Connecti
 }
 
 export async function initializeDesktopServerUrl() {
+  if (getPhoneTransport()) {
+    // The native client has verified the host. The renderer only knows its asset origin.
+    setBaseUrl(window.location.origin)
+    setAuthToken(null)
+    markDesktopServerReady()
+    return window.location.origin
+  }
   const fallbackUrl = getDefaultBaseUrl()
   const host = getDetectedDesktopHost()
 

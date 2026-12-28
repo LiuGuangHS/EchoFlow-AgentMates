@@ -11,7 +11,9 @@ function runChat(scenario: string, platform = 'ios') {
     let client = null, items = [], channel, createTransport, phoneStarts = 0
     const route = { id: 'computer-lifecycle', host: 'fixture' }
     const listeners = new Map(), resumes = []
-    let network
+    const wifi = { type: 'WIFI', isConnected: true }
+    const cellular = { type: 'CELLULAR', isConnected: true }
+    let currentNetwork = wifi, emitNetwork
     let effects = [], mountedEffects = [], connections = 0, initialConnection = 'ready'
     globalThis.requestAnimationFrame = () => 0
     globalThis.cancelAnimationFrame = () => {}
@@ -46,8 +48,14 @@ function runChat(scenario: string, platform = 'ios') {
     mock.module('expo-router', () => ({ router: {}, useFocusEffect: fn => focuses.push(fn), useLocalSearchParams: () => route }))
     mock.module('expo-clipboard', () => ({ async setStringAsync(text) { copied.push(text); return true } }))
     mock.module('expo-crypto', () => ({ getRandomValues: array => array }))
-    mock.module('expo-network', () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
-    mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: handler => { network = handler; return () => { network = null } } }))
+    mock.module('expo/fetch', () => ({ fetch: () => assert.fail('unexpected network request') }))
+    mock.module('expo-network', () => ({
+      getNetworkStateAsync: async () => currentNetwork,
+      addNetworkStateListener(listener) {
+        emitNetwork = state => { currentNetwork = state; listener(state) }
+        return { remove() { emitNetwork = undefined } }
+      },
+    }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({ useApp: () => ({ drafts, startPhone() { phoneStarts++ } }), useConnection: () => ({ client, host, credential: 'fixture' }) }))
     const { SessionTransport: RealTransport, equivalentChatItem } = require(${JSON.stringify(import.meta.resolve('../../core/sessionTransport'))})
     mock.module(${JSON.stringify(import.meta.resolve('../../core/sessionTransport'))}, () => ({
@@ -151,6 +159,17 @@ function runChat(scenario: string, platform = 'ios') {
     throw new Error(String((error as { stderr?: Buffer }).stderr || error))
   }
 }
+
+const networkClock = `
+  const { FakeTimers } = require(${JSON.stringify(import.meta.resolve('../../core/p2p/fakeRtc'))})
+  const clock = new FakeTimers()
+  globalThis.setTimeout = clock.set
+  globalThis.clearTimeout = clock.clear
+  function network() {
+    emitNetwork(currentNetwork === wifi ? cellular : wifi)
+    clock.advance(1000)
+  }
+`
 
 const firstTask = `
   client = { host, async get() { return { id: route.id } } }
@@ -274,7 +293,7 @@ test.each(['model', 'mode'])('changing the %s before the summary arrives only se
 })
 
 test.each(['offline', 'summary', 'timeout', 'blur', 'client', 'network', 'background'])('first task remains editable after %s and late configuration or reconnect', failure => {
-  runChat(firstTask + `
+  runChat(networkClock + firstTask + `
     const failure = ${JSON.stringify(failure)}
     if (failure === 'summary') client.get = async () => { throw Error('offline summary') }
     putPendingTask(host.id, route.id, { ...task, runtime: desired })
@@ -318,7 +337,7 @@ test.each([
   'ready', 'edited', 'network', 'second failure', 'after subscription', 'summary failure', 'summary failure without message',
   'left', 'resuming', 'address', 'consumed', 'manual', 'phone retry', 'client error',
 ])('first read-only history failure followed by %s', outcome => {
-  runChat(firstTask + `
+  runChat(networkClock + firstTask + `
     const outcome = ${JSON.stringify(outcome)}
     if (outcome === 'phone retry') host.id = route.host = reference.hostId = '@phone'
     let rejectSummary
@@ -380,27 +399,23 @@ test.each([
   `)
 })
 
-test('the phone chat retries one read before sending and restores the draft on unconfirmed stream resume', () => {
-  runChat(`
-    host.id = route.host = '@phone'
-    host.url = 'http://127.0.0.1:3457'
+const firstHistoryRetry = networkClock + `
     initialConnection = 'connecting'
-    const sockets = [], retries = []
+    const sockets = []
+    const retry = Promise.withResolvers()
     let reads = 0
     client = {
       host,
       async get() { return { id: route.id } },
       async history() {
         if (++reads === 1) throw new ApiError('history down', 503)
+        if (reads === 2) return retry.promise
         return { messages: [] }
       },
     }
     createTransport = options => new RealTransport({
       ...options,
-      timers: {
-        set(callback, delay) { if (delay === 500) retries.push(callback) },
-        clear() {},
-      },
+      clock: () => clock.now,
       socketFactory() {
         const socket = {
           readyState: 1, close() { this.readyState = 3 },
@@ -415,24 +430,127 @@ test('the phone chat retries one read before sending and restores the draft on u
     await enterChat()
     assert.equal(reads, 1)
     assert.deepEqual(sends, [])
-    assert.equal(retries.length, 1)
-    retries.shift()()
+    const messages = () => sends.filter(frame => frame.type === 'user_message')
+    const stream = { type: 'stream_attached', epoch: 'phone', cack: 0 }
+    async function sync() {
+      await flushEffects()
+      assert.equal(sockets.length, 1)
+      const socket = sockets[0]
+      socket.onopen()
+      socket.receive({ ...stream, resumed: false, next: 1, last: 0 })
+      socket.receive({ seq: 1, type: 'connected', sessionId: route.id })
+      socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
+      socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+      await enterChat()
+      assert.equal(channel.connection, 'ready')
+    }
+`
+
+test('a paired chat sends once after a 503 when the network only reports its initial snapshot', () => {
+  runChat(`
+    host.url = 'http://192.168.1.10:3457'
+    ${firstHistoryRetry}
+    emitNetwork(wifi)
+    clock.advance(500)
+    retry.resolve({ messages: [] })
+    await sync()
+    clock.advance(500)
+    await enterChat()
+    assert.deepEqual(messages().map(frame => frame.content), ['first'])
+    assert.equal(composer().draft, '')
+  `, 'android')
+})
+
+test.each(['Wi-Fi', 'cellular', 'unreadable baseline'])('a paired chat waits for a delayed network baseline after a 503: %s', report => {
+  runChat(`
+    host.url = 'http://192.168.1.10:3457'
+    const baseline = Promise.withResolvers()
+    currentNetwork = baseline.promise
+    ${firstHistoryRetry}
+    const sameNetwork = ${report === 'Wi-Fi'}
+    emitNetwork(sameNetwork ? wifi : cellular)
+    clock.advance(500)
+    retry.resolve({ messages: [] })
+    await sync()
+    assert.deepEqual(messages(), [])
+    assert.equal(composer().draft, 'first')
+    if (${report === 'unreadable baseline'}) baseline.reject(Error('network state unavailable'))
+    else baseline.resolve(wifi)
+    await enterChat()
+    if (!sameNetwork) {
+      assert.deepEqual(messages(), [])
+      assert.equal(composer().draft, 'first')
+      composer().onDraft('revised')
+      await enterChat()
+      const box = composer()
+      assert.equal(box.onSend(), true)
+      assert.equal(box.onSend(), false)
+    }
+    await enterChat()
+    assert.deepEqual(messages().map(frame => frame.content), [sameNetwork ? 'first' : 'revised'])
+    assert.equal(composer().draft, '')
+  `, 'android')
+})
+
+test.each(['history first', 'network first', 'disconnect and reconnect'])('a paired chat keeps its first draft after a 503 and network change: %s', order => {
+  runChat(`
+    host.url = 'http://192.168.1.10:3457'
+    ${firstHistoryRetry}
+    const order = ${JSON.stringify(order)}
+    const disconnected = order === 'disconnect and reconnect'
+    emitNetwork(disconnected ? { type: 'NONE', isConnected: false } : cellular)
+    clock.advance(499)
+    assert.equal(reads, 1)
+    clock.advance(1)
     await flushEffects()
     assert.equal(reads, 2)
-    const socket = sockets[0]
-    socket.onopen()
-    const stream = { type: 'stream_attached', epoch: 'phone', cack: 0 }
-    socket.receive({ ...stream, resumed: false, next: 1, last: 0 })
-    socket.receive({ seq: 1, type: 'connected', sessionId: route.id })
-    socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
-    socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+    if (order === 'network first') {
+      clock.advance(499)
+      assert.equal(reads, 2)
+      clock.advance(1)
+      await sync()
+      retry.resolve({ messages: [] })
+      await enterChat()
+      assert.equal(sockets.length, 1)
+    } else {
+      retry.resolve({ messages: [] })
+      await sync()
+      assert.deepEqual(messages(), [])
+      if (disconnected) emitNetwork(wifi)
+      clock.advance(disconnected ? 999 : 499)
+      assert.equal(sends.some(frame => frame.type === 'ping'), false)
+      clock.advance(1)
+      assert.equal(sends.filter(frame => frame.type === 'ping').length, 1)
+      await enterChat()
+    }
+    assert.deepEqual(messages(), [])
+    assert.equal(composer().draft, 'first')
+    composer().onDraft('revised')
     await enterChat()
-    const messages = () => sends.filter(frame => frame.type === 'user_message')
+    assert.deepEqual(messages(), [])
+    const box = composer()
+    assert.equal(box.onSend(), true)
+    assert.equal(box.onSend(), false)
+    await enterChat()
+    assert.deepEqual(messages().map(frame => frame.content), ['revised'])
+    assert.equal(composer().draft, '')
+  `, 'android')
+})
+
+test('the phone chat retries one read before sending and restores the draft on unconfirmed stream resume', () => {
+  runChat(`
+    host.id = route.host = '@phone'
+    host.url = 'http://127.0.0.1:3457'
+    ${firstHistoryRetry}
+    clock.advance(500)
+    assert.equal(reads, 2)
+    retry.resolve({ messages: [] })
+    await sync()
     assert.deepEqual(messages(), [{ cseq: 1, type: 'user_message', content: 'first' }])
     assert.equal(composer().draft, '')
     assert.ok(!find(composer().above, 'Callout'))
-    socket.onclose({ code: 1001 })
-    retries.shift()()
+    sockets[0].onclose({ code: 1001 })
+    clock.advance(500)
     const resumed = sockets[1]
     resumed.onopen()
     resumed.receive({ ...stream, resumed: true, next: 4, last: 3 })
@@ -667,7 +785,7 @@ test('a background phone approval and completion refresh activity without sendin
 })
 
 test('chat resumes once on real unlock, ignores background network and transient foreground interruptions', () => {
-  runChat(runtimeScenario + `
+  runChat(networkClock + runtimeScenario + `
     const change = listeners.get('change')
     change('inactive')
     change('active')
@@ -1008,6 +1126,32 @@ test('chat connects native snapshot, command removal, title, actual context and 
     row('m').browserActions[0].props.onPress()
     assert.deepEqual(JSON.parse(view(BrowserSheet).initialKey), ['local', route.id, 'b', 'turn', 'm', 't', 'builtin'])
     assert.equal(sends.length, 0)
+  `, 'android')
+})
+
+test('a refused team Stop reloads the plan and waits for a fresh action on Android', () => {
+  runChat(`
+    client = { host, async get() { return { id: route.id } } }
+    const identity = { sessionId: route.id, planId: 'addition', parentPlanId: 'original', incarnationId: 'team' }
+    const approval = { requestId: 'approve-writer', revision: 4 }
+    team.plan = { ...identity, state: 'review_pending', members: [], tasks: [] }
+    let reads = 0
+    team.reload = () => {
+      reads++
+      team.plan = { ...team.plan, state: 'running', approvedSnapshot: approval }
+    }
+    running = true
+    accepted = true
+    await enterChat()
+    channel.receive({ type: 'connected', sessionId: route.id, stopTurnId: 'turn', teamStopApproval: true })
+    view('ActivitySheet').onStopTurn()
+    assert.equal(sends.length, 1)
+    channel.options.onError(new ApiError('changed', 0, 'STOP_TARGET_CHANGED'))
+    await flushEffects()
+    assert.equal(reads, 1)
+    assert.equal(sends.length, 1)
+    view('ActivitySheet').onStopTurn()
+    assert.deepEqual(sends.map(frame => frame.target.team.approval), [null, approval])
   `, 'android')
 })
 

@@ -176,7 +176,7 @@ describe('user state guard', () => {
     writeJson(join(config, 'settings.json'), { permissionMode: 'bypassPermissions' })
 
     const guarded = applyUserStateGuard(
-      { id: 'desktop-smoke', status: 'passed' as string, durationMs: 1 },
+      { id: 'desktop-smoke', title: 'Desktop smoke', status: 'passed', durationMs: 1 },
       {
         configDir: config,
         detectUserStateMutations: () => describeUserStateMutations(before, fingerprintUserState(config)),
@@ -199,7 +199,7 @@ describe('user state guard', () => {
     writeFileSync(join(sandboxConfig, 'projects', '-tmp-fixture', 'abc.jsonl'), '{}\n')
 
     const guarded = applyUserStateGuard(
-      { id: 'baseline', status: 'passed' as string, durationMs: 1 },
+      { id: 'baseline', title: 'Baseline', status: 'passed', durationMs: 1 },
       { configDir: sandboxConfig, detectUserStateMutations: () => [] },
       artifacts,
     )

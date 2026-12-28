@@ -314,6 +314,7 @@ export class SessionTransport {
     if (message.type === 'stop_generation') {
       const { stopTurnId, sessionId, turnActive } = this.state
       if (message.target) {
+        if (message.target.team && !this.state.teamStopApproval) return false
         if (message.target.sessionId !== sessionId || message.target.turnId !== stopTurnId ||
             (stopTurnId === null && (turnActive || !message.target.team))) return false
       } else if (stopTurnId !== undefined) return false

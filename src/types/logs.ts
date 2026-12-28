@@ -218,7 +218,7 @@ export type AttributionSnapshotMessage = {
   escapeCountAtLastCommit?: number // ESC presses at last commit
 }
 
-export type TranscriptMessage = SerializedMessage & {
+export type TranscriptMessage = Exclude<SerializedMessage, { type: 'progress' }> & {
   parentUuid: UUID | null
   logicalParentUuid?: UUID | null // Preserves logical parent when parentUuid is nullified for session breaks
   isSidechain: boolean

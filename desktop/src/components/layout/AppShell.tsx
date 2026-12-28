@@ -40,6 +40,9 @@ import { useSessionStore } from '../../stores/sessionStore'
 import { useTranslation } from '../../i18n'
 import { H5ConnectionView } from './H5ConnectionView'
 import { MobileShell } from '../mobile/MobileShell'
+import { MobileWorkspaceBar } from '../mobile/MobileTopBar'
+import { usePhoneWorkspaceBack } from '../mobile/mobileNavigation'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useMobileShellLayout } from '../mobile/mobileShellLayout'
 import { phoneAppCanAuthenticate, useMobileH5Handoff } from '../mobile/mobileH5Handoff'
 import { getAuthToken, getBaseUrl } from '../../api/client'
@@ -69,7 +72,10 @@ export function AppShell() {
   }, [])
   const t = useTranslation()
   const desktopRuntime = isDesktopRuntime()
+  const workspace = getPhoneWorkspace()
   const shellLayout = useMobileShellLayout(desktopRuntime)
+  const drawer = !!workspace && shellLayout === 'phone'
+  const mobileBrowser = !workspace && shellLayout !== 'desktop'
   const tabs = useTabStore((s) => s.tabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const sessions = useSessionStore((s) => s.sessions)
@@ -80,14 +86,14 @@ export function AppShell() {
   const right = useWorkbenchPreferences(state => state.sidebarPosition === 'right')
   useEffect(watchWorkbenchPreferences, [])
   useEffect(installCompletionFeedback, [])
-  const sidebarResize = useSidebarResize(shellLayout === 'desktop', right)
+  const sidebarResize = useSidebarResize(!mobileBrowser && !drawer, right)
   // Phones and tablets use the phone app once the connection is ready; this
   // app's own phone shell remains wherever that app cannot take over.
   const mobileHandoff = useMobileH5Handoff({
     ready,
     eligible: () =>
       !desktopRuntime &&
-      shellLayout !== 'desktop' &&
+      mobileBrowser &&
       phoneAppCanAuthenticate({
         storagePersistent: isLocalStoragePersistent(),
         authToken: getAuthToken(),
@@ -98,6 +104,15 @@ export function AppShell() {
   })
   const activeTab = tabs.find((tab) => tab.sessionId === activeTabId)
   const isActiveChatTab = isChatTab(activeTab)
+
+  // Keep the desktop sidebar mounted: it also owns session refresh and new drafts.
+  useEffect(() => {
+    if (drawer) useUIStore.getState().setSidebarOpen(false)
+  }, [drawer, activeTabId])
+
+  const drawerOpen = drawer && sidebarOpen
+  const closeDrawer = useCallback(() => useUIStore.getState().setSidebarOpen(false), [])
+  usePhoneWorkspaceBack(ready ? workspace : null, activeTab, drawerOpen, closeDrawer)
 
   useEffect(() => {
     const sessionStore = useSessionStore.getState()
@@ -137,21 +152,23 @@ export function AppShell() {
         await fetchSettings()
         if (cancelled) return
 
-        const displayNameHydrationRevision = captureProjectDisplayNameHydrationRevision()
-        const preferencesRequest = desktopUiPreferencesApi.getPreferences()
-        setDesktopUiPreferencesRequest(preferencesRequest)
-        void preferencesRequest
-          .then(({ preferences }) => {
-            if (cancelled) return
-            hydrateProjectDisplayNames(
-              preferences.projectDisplayNames ?? {},
-              displayNameHydrationRevision,
-            )
-            if (desktopRuntime && preferences.pet.enabled) {
-              return getDesktopHost().pets.show()
-            }
-          })
-          .catch(() => undefined)
+        if (!workspace) {
+          const displayNameHydrationRevision = captureProjectDisplayNameHydrationRevision()
+          const preferencesRequest = desktopUiPreferencesApi.getPreferences()
+          setDesktopUiPreferencesRequest(preferencesRequest)
+          void preferencesRequest
+            .then(({ preferences }) => {
+              if (cancelled) return
+              hydrateProjectDisplayNames(
+                preferences.projectDisplayNames ?? {},
+                displayNameHydrationRevision,
+              )
+              if (desktopRuntime && preferences.pet.enabled) {
+                return getDesktopHost().pets.show()
+              }
+            })
+            .catch(() => undefined)
+        }
 
         setReady(true)
 
@@ -168,7 +185,8 @@ export function AppShell() {
         })
       } catch (error) {
         if (!cancelled) {
-          if (!desktopRuntime && isH5ConnectionRequiredError(error)) {
+          workspace?.startup('failed')
+          if (!workspace && !desktopRuntime && isH5ConnectionRequiredError(error)) {
             setH5StartupError(error)
             setStartupError(null)
           } else {
@@ -185,12 +203,12 @@ export function AppShell() {
     return () => {
       cancelled = true
     }
-  }, [bootstrapNonce, fetchSettings, desktopRuntime])
+  }, [bootstrapNonce, fetchSettings, desktopRuntime, workspace])
 
   // Wait for tab restoration before consuming queued native navigation.
   useEffect(() => {
     const host = getDesktopHost()
-    if (!host.isDesktop || !ready || !nativeNavigationReady) return
+    if ((!host.isDesktop && !workspace) || !ready || !nativeNavigationReady) return
     let disposed = false
     let unlisten: (() => void) | undefined
     host.window.onNativeMenuNavigate((target) => {
@@ -199,6 +217,7 @@ export function AppShell() {
       switch (target) {
         case 'about': destination = 'about'; break
         case 'settings': destination = 'general'; break
+        case 'providers': destination = 'providers'; break
         case 'mobile-connection': destination = 'h5Access'; break
         case 'quota': setQuotaOpen(true); return
         default: return
@@ -208,14 +227,17 @@ export function AppShell() {
     })
       .then((fn) => {
         if (disposed) fn()
-        else unlisten = fn
+        else {
+          unlisten = fn
+          workspace?.startup('ready')
+        }
       })
-      .catch(() => {})
+      .catch(() => { if (!disposed) workspace?.startup('failed') })
     return () => {
       disposed = true
       unlisten?.()
     }
-  }, [ready, nativeNavigationReady, t])
+  }, [ready, nativeNavigationReady, t, workspace])
 
   useEffect(() => {
     const host = getDesktopHost()
@@ -259,7 +281,7 @@ export function AppShell() {
     return <StartupErrorView error={startupError} />
   }
 
-  if (!ready || (shellLayout !== 'desktop' && mobileHandoff !== 'unavailable')) {
+  if (!ready || (mobileBrowser && mobileHandoff !== 'unavailable')) {
     return (
       <div className="app-shell-viewport flex items-center justify-center bg-[var(--color-surface)] text-[13px] text-[var(--color-text-tertiary)]">
         {t('app.launching')}
@@ -267,26 +289,32 @@ export function AppShell() {
     )
   }
 
-  if (shellLayout !== 'desktop') {
+  if (mobileBrowser) {
     return <><MobileShell layout={shellLayout} preferencesRequest={desktopUiPreferencesRequest} /><TaskEditorHost /></>
   }
 
   return (
     <div className="app-shell app-shell-viewport flex overflow-hidden bg-[var(--color-surface)]">
+      {drawerOpen && (
+        <button type="button" aria-label={t('sidebar.collapse')} onClick={closeDrawer}
+          className="absolute inset-0 z-[var(--z-scrim)] bg-[var(--color-overlay-scrim)]" />
+      )}
       <div
         id="sidebar-shell"
         ref={sidebarResize.shellRef}
         data-testid="sidebar-shell"
         data-state={sidebarOpen ? 'open' : 'closed'}
-        data-mobile="false"
+        data-mobile={drawer}
+        hidden={drawer && !sidebarOpen}
         data-position={right ? 'right' : 'left'}
         className={right ? 'sidebar-shell order-last' : 'sidebar-shell'}
       >
         <Sidebar
+          onNavigate={drawer ? closeDrawer : undefined}
           desktopUiPreferencesRequest={desktopUiPreferencesRequest}
           onDesktopUiPreferencesConsumed={consumeDesktopUiPreferencesRequest}
         />
-        <div
+        {!drawer && <div
           data-testid="sidebar-resize-handle"
           role="separator"
           aria-orientation="vertical"
@@ -296,15 +324,23 @@ export function AppShell() {
           className="sidebar-resize-handle"
           style={right ? { left: 0, right: 'auto', transform: 'scaleX(-1)' } : undefined}
           {...sidebarResize.handleProps}
-        />
+        />}
       </div>
       <main
         id="content-area"
+        {...(drawerOpen ? { inert: '' } : {})}
         data-sidebar-state={sidebarOpen ? 'open' : 'closed'}
         className="min-w-0 flex-1 flex flex-col overflow-hidden"
       >
         <WorkspaceHeaderProvider>
-          <TabBar />
+          {workspace && (
+            <MobileWorkspaceBar
+              workspace={workspace}
+              onShowSidebar={drawer ? () => useUIStore.getState().setSidebarOpen(true) : undefined}
+              onSettings={() => useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')}
+            />
+          )}
+          {(!workspace || tabs.length > 0) && <TabBar />}
           <ContentRouter />
         </WorkspaceHeaderProvider>
       </main>

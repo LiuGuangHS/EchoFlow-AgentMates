@@ -13,11 +13,15 @@ const categoryLabels: Record<LaneCategory, string> = {
   docs: 'Docs',
 }
 
+export const reportFiles = [
+  { name: 'report.md', title: 'Quality report markdown', render: renderMarkdownReport },
+  { name: 'report.json', title: 'Quality report JSON', render: (report: QualityGateReport) => JSON.stringify(report, null, 2) + '\n' },
+  { name: 'junit.xml', title: 'Quality report JUnit', render: renderJUnitReport },
+]
+
 export function writeReport(report: QualityGateReport, outputDir: string) {
   mkdirSync(outputDir, { recursive: true })
-  writeFileSync(join(outputDir, 'report.json'), JSON.stringify(report, null, 2) + '\n')
-  writeFileSync(join(outputDir, 'report.md'), renderMarkdownReport(report))
-  writeFileSync(join(outputDir, 'junit.xml'), renderJUnitReport(report))
+  for (const file of reportFiles) writeFileSync(join(outputDir, file.name), file.render(report))
 }
 
 function escapeMarkdownTable(value: string | number | boolean | undefined) {

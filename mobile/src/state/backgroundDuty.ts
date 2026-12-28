@@ -12,6 +12,7 @@ export type DutyHost = {
 
 /** `modules/agentmates-duty`; absent on iOS, web and builds without the module. */
 export type DutyNative = {
+  retireAddress?(hostId: string, origin: string, proof: string, credential: string): void
   setHost(json: string): void
   removeHost(hostId: string): void
   retainHosts(json: string): void
@@ -25,6 +26,9 @@ export type DutyNative = {
  * drop out of background pulling.
  */
 export class BackgroundDuty {
+  private active = false
+  private readonly deferredRetirements = new Map<string, () => void>()
+
   constructor(private native: DutyNative | null) {}
 
   /**
@@ -35,10 +39,27 @@ export class BackgroundDuty {
   set(hostId: string, host: DutyHost | undefined) {
     try {
       if (host) this.native?.setHost(JSON.stringify(host))
-      else this.native?.removeHost(hostId)
+      else {
+        this.native?.removeHost(hostId)
+        this.deferredRetirements.delete(hostId)
+      }
     } catch {
       // The next registration reports this computer again.
     }
+  }
+
+  /** A move can commit while backgrounded. Only the native binding check may retire it on return. */
+  retireAddress(hostId: string, origin: string, proof: string, credential: string, pairing: AbortSignal) {
+    const retire = () => {
+      try {
+        if (!pairing.aborted) this.native?.retireAddress?.(hostId, origin, proof, credential)
+        this.deferredRetirements.delete(hostId)
+      } catch {
+        // Retry the exact binding on the next foreground transition.
+      }
+    }
+    this.deferredRetirements.set(hostId, retire)
+    if (this.active) retire()
   }
 
   /** Forget computers this phone no longer has, e.g. removed while the module was unavailable. */
@@ -49,6 +70,10 @@ export class BackgroundDuty {
   }
 
   setAppActive(active: boolean) {
+    this.active = active
+    if (active) {
+      for (const retire of this.deferredRetirements.values()) retire()
+    }
     try {
       this.native?.setAppActive(active)
     } catch {}

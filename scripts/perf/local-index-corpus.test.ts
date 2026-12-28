@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
 import type { LocalIndexCorpusOptions } from './local-index-corpus.js'
 import { getEchoFlowInternalDir } from '../../src/utils/echoFlowConfigRoot.js'
-import { legacyEnvName, readEnvWithLegacy, readLegacyProductEnv , type LegacyEnvName } from '../../src/shared/brandCompatibility'
+import { envNamesWithLegacy, legacyEnvName, readLegacyProductEnv } from '../../src/shared/brandCompatibility'
 
 type CorpusManifest = {
   corpusVersion: number
@@ -61,9 +61,13 @@ type CorpusManifest = {
 }
 
 const tempDirs: string[] = []
-let originalHome: string | undefined
-let originalConfigDir: string | undefined
-let originalLocalAccessToken: string | undefined
+const benchmarkKeys = [
+  'HOME', 'CLAUDE_CONFIG_DIR', ...envNamesWithLegacy('LOCAL_INDEX'), ...envNamesWithLegacy('LOCAL_ACCESS_TOKEN'),
+]
+function benchmarkEnvironment() {
+  return Object.fromEntries(benchmarkKeys.map(key => [key, process.env[key]]))
+}
+let originalEnvironment: ReturnType<typeof benchmarkEnvironment>
 
 async function tempRoot(label: string): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), `agentmates-${label}-`))
@@ -76,30 +80,18 @@ async function createLocalIndexCorpus(options: LocalIndexCorpusOptions) {
   return corpusModule.createLocalIndexCorpus(options)
 }
 
-function restoreEnvironment(
-  name: 'HOME' | 'CLAUDE_CONFIG_DIR' | LegacyEnvName<'LOCAL_ACCESS_TOKEN'>,
-  value: string | undefined,
-): void {
-  if (value === undefined) {
-    delete process.env[name]
-  } else {
-    process.env[name] = value
-  }
-}
-
 beforeEach(async () => {
-  originalHome = process.env.HOME
-  originalConfigDir = process.env.CLAUDE_CONFIG_DIR
-  originalLocalAccessToken = readLegacyProductEnv('LOCAL_ACCESS_TOKEN')
+  originalEnvironment = benchmarkEnvironment()
   const environmentRoot = await tempRoot('local-index-test-environment')
   process.env.HOME = join(environmentRoot, 'home')
   process.env.CLAUDE_CONFIG_DIR = join(environmentRoot, 'home', '.claude')
 })
 
 afterEach(async () => {
-  restoreEnvironment('HOME', originalHome)
-  restoreEnvironment('CLAUDE_CONFIG_DIR', originalConfigDir)
-  restoreEnvironment(legacyEnvName('LOCAL_ACCESS_TOKEN'), originalLocalAccessToken)
+  for (const [key, value] of Object.entries(originalEnvironment)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
   await Promise.all(tempDirs.splice(0).map(
     dir => rm(dir, { recursive: true, force: true }),
   ))
@@ -282,37 +274,18 @@ async function runBenchmarkProcess(args: string[]): Promise<{
 describe('local index file benchmark', () => {
   it('enforces real warmup and measured sample deadlines with cleanup', async () => {
     await import('../../src/server/services/sessionService.js')
-    const benchmark = await import('./local-index-benchmark.js') as {
-      parseBenchmarkArgs?: (args: string[]) => unknown
-      runBenchmark?: (
-        options: unknown,
-        dependencies?: {
-          executeSessionList?: (
-            execute: () => Promise<unknown>,
-            context: {
-              phase: 'warmup' | 'measured'
-              index: number
-              rootDir: string
-            },
-          ) => Promise<unknown>
-        },
-      ) => Promise<unknown>
-    }
+    const benchmark = await import('./local-index-benchmark.js')
     expect(typeof benchmark.parseBenchmarkArgs).toBe('function')
     expect(typeof benchmark.runBenchmark).toBe('function')
 
-    const originalEnvironment = {
-      HOME: process.env.HOME,
-      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
-      ECHOFLOW_LOCAL_INDEX: readLegacyProductEnv('LOCAL_INDEX'),
-    }
+    const before = benchmarkEnvironment()
     for (const expectedPhase of ['warmup', 'measured'] as const) {
       const contexts: Array<{
         phase: 'warmup' | 'measured'
         index: number
         rootDir: string
       }> = []
-      const options = benchmark.parseBenchmarkArgs!([
+      const options = benchmark.parseBenchmarkArgs([
         '--sessions',
         '8',
         '--entries-per-session',
@@ -332,7 +305,7 @@ describe('local index file benchmark', () => {
       let caught: unknown
       try {
         await Promise.race([
-          benchmark.runBenchmark!(options, {
+          benchmark.runBenchmark(options, {
             executeSessionList: async (_execute, context) => {
               contexts.push(context)
               return new Promise<never>(() => {})
@@ -362,27 +335,16 @@ describe('local index file benchmark', () => {
       expect(contexts).toHaveLength(1)
       expect(contexts[0]).toMatchObject({ phase: expectedPhase, index: 0 })
       expect(await stat(contexts[0]!.rootDir).then(() => true, () => false)).toBe(false)
-      expect(process.env.HOME).toBe(originalEnvironment.HOME)
-      expect(process.env.CLAUDE_CONFIG_DIR).toBe(originalEnvironment.CLAUDE_CONFIG_DIR)
-      expect(readLegacyProductEnv('LOCAL_INDEX')).toBe(readEnvWithLegacy(originalEnvironment, 'LOCAL_INDEX'))
+      expect(benchmarkEnvironment()).toStrictEqual(before)
     }
   })
 
   it('clears completed deadline timers and consumes a rejection after timeout', async () => {
-    const benchmark = await import('./local-index-benchmark.js') as {
-      runWithSampleDeadline?: <T>(options: {
-        execute: () => Promise<T>
-        timeoutMs: number
-        phase: 'warmup' | 'measured'
-        index: number
-        setTimer?: typeof setTimeout
-        clearTimer?: typeof clearTimeout
-      }) => Promise<T>
-    }
+    const benchmark = await import('./local-index-benchmark.js')
     expect(typeof benchmark.runWithSampleDeadline).toBe('function')
 
     let clearCount = 0
-    const completed = await benchmark.runWithSampleDeadline!({
+    const completed = await benchmark.runWithSampleDeadline({
       execute: async () => 'complete',
       timeoutMs: 100,
       phase: 'measured',
@@ -399,7 +361,7 @@ describe('local index file benchmark', () => {
     const late = new Promise<never>((_resolve, reject) => {
       rejectLate = reject
     })
-    await expect(benchmark.runWithSampleDeadline!({
+    await expect(benchmark.runWithSampleDeadline({
       execute: () => late,
       timeoutMs: 5,
       phase: 'warmup',
@@ -412,7 +374,7 @@ describe('local index file benchmark', () => {
     const lateResolution = new Promise<string>(resolve => {
       resolveLate = resolve
     })
-    await expect(benchmark.runWithSampleDeadline!({
+    await expect(benchmark.runWithSampleDeadline({
       execute: () => lateResolution,
       timeoutMs: 5,
       phase: 'measured',
@@ -423,19 +385,8 @@ describe('local index file benchmark', () => {
   })
 
   it('captures first useful content when its request settles without waiting for ready', async () => {
-    const benchmark = await import('./local-index-benchmark.js') as {
-      captureStartupResponses?: <TFirst, TReady>(options: {
-        firstUsefulRequest: Promise<TFirst>
-        readyRequest: Promise<TReady>
-        elapsedSinceServerStartMs: () => number
-        onFirstUsefulSettled?: (durationMs: number) => void
-      }) => Promise<{
-        firstUseful: TFirst
-        ready: TReady
-        firstUsefulDurationMs: number
-      }>
-    }
-    expect(typeof benchmark.captureStartupResponses).toBe('function')
+    const { captureStartupResponses } = await import('./local-index-benchmark.js')
+    expect(typeof captureStartupResponses).toBe('function')
 
     let resolveFirstUseful!: (value: string) => void
     let resolveReady!: (value: string) => void
@@ -447,7 +398,7 @@ describe('local index file benchmark', () => {
     const readyRequest = new Promise<string>(resolve => {
       resolveReady = resolve
     })
-    const startup = benchmark.captureStartupResponses!({
+    const startup = captureStartupResponses({
       firstUsefulRequest,
       readyRequest,
       elapsedSinceServerStartMs: () => elapsedMs,
@@ -517,25 +468,15 @@ describe('local index file benchmark', () => {
   it('enforces the real loopback product deadline and still cleans isolated state', async () => {
     await import('../../src/server/serverRuntime.js')
     await import('../../src/server/services/localIndex/coordinator.js')
-    const benchmark = await import('./local-index-benchmark.js') as {
-      parseBenchmarkArgs?: (args: string[]) => unknown
-      runBenchmark?: (
-        options: unknown,
-        dependencies?: {
-          onProductGatesStart?: (context: { rootDir: string }) => void
-        },
-      ) => Promise<unknown>
-    }
+    const benchmark = await import('./local-index-benchmark.js')
     expect(typeof benchmark.parseBenchmarkArgs).toBe('function')
     expect(typeof benchmark.runBenchmark).toBe('function')
-    const originalEnvironment = {
-      HOME: process.env.HOME,
-      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
-      ECHOFLOW_LOCAL_INDEX: readLegacyProductEnv('LOCAL_INDEX'),
-      ECHOFLOW_LOCAL_ACCESS_TOKEN: readLegacyProductEnv('LOCAL_ACCESS_TOKEN'),
-    }
+    process.env.ECHOFLOW_LOCAL_INDEX = ''
+    process.env[legacyEnvName('LOCAL_INDEX')] = 'shadow'
     process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'benchmark-parent-local-access-token'
-    const options = benchmark.parseBenchmarkArgs!([
+    process.env[legacyEnvName('LOCAL_ACCESS_TOKEN')] = 'legacy-fixture-token'
+    const before = benchmarkEnvironment()
+    const options = benchmark.parseBenchmarkArgs([
       '--sessions',
       '50',
       '--entries-per-session',
@@ -555,7 +496,7 @@ describe('local index file benchmark', () => {
     let caught: unknown
 
     try {
-      await benchmark.runBenchmark!(options, {
+      await benchmark.runBenchmark(options, {
         onProductGatesStart: context => {
           rootDir = context.rootDir
         },
@@ -571,9 +512,7 @@ describe('local index file benchmark', () => {
     expect((caught as Error).message).toContain('sqlite product gates exceeded 1ms')
     expect(rootDir).toBeDefined()
     expect(await stat(rootDir!).then(() => true, () => false)).toBe(false)
-    expect(process.env.HOME).toBe(originalEnvironment.HOME)
-    expect(process.env.CLAUDE_CONFIG_DIR).toBe(originalEnvironment.CLAUDE_CONFIG_DIR)
-    expect(readLegacyProductEnv('LOCAL_INDEX')).toBe(readEnvWithLegacy(originalEnvironment, 'LOCAL_INDEX'))
+    expect(benchmarkEnvironment()).toStrictEqual(before)
     expect(readLegacyProductEnv('LOCAL_ACCESS_TOKEN')).toBe(
       'benchmark-parent-local-access-token',
     )

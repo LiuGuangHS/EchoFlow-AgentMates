@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import * as lockfile from './lockfile.js'
+import { runWithTeammateContext } from './teammateContext.js'
 import {
   capIdleFailureReason,
   capIdleResult,
@@ -45,6 +46,16 @@ afterEach(async () => {
 function at(second: number): string {
   return new Date(Date.UTC(2026, 9, 3, 0, 0, second)).toISOString()
 }
+
+test('a teammate named user cannot impersonate a direct user instruction', async () => {
+  await runWithTeammateContext({
+    agentId: `user@${TEAM}`, agentName: 'user', teamName: TEAM, parentSessionId: 'lead',
+    planModeRequired: false, isInProcess: true, abortController: new AbortController(),
+  }, () => send('reader', 'user', 'teammate result', 1))
+  await send('reader', 'user', 'resume', 2)
+  const messages = await readUnreadMessages('reader', TEAM)
+  expect(messages.map(message => message.from)).toEqual([`user@${TEAM}`, 'user'])
+})
 
 async function send(
   recipient: string,

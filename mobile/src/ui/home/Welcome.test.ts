@@ -63,13 +63,14 @@ test('the phone startup fallback localizes both device actions, guidance and spo
   `)
 })
 
-test('local startup and computer pairing open the same native home, settings and chat routes', () => {
+test('without the bundled workspace both devices keep the native home, settings and chat routes', () => {
   phoneScreen(`
     stub('./src/ui/Logo', 'Logo')
     stub('./src/ui/newtask/NewTask', 'NewTask')
     stub('./src/ui/home/HomeSearch', 'HomeSearch')
     stub('./src/ui/home/ArchivedSessions', 'ArchivedSessions')
     stub('./src/ui/home/ComputerCard', 'ComputerCard')
+    stub('./src/ui/home/WorkspaceHome', 'WorkspaceHome')
     stub('expo-linear-gradient', 'LinearGradient')
     stub('./src/ui/home/parts', 'Elapsed', 'TimeLabel', 'useNow')
     stub('./src/ui/chat/ChatDetails', 'GitSheet')
@@ -184,5 +185,29 @@ test('local startup and computer pairing open the same native home, settings and
     composer.dispose()
     page.dispose()
     home.dispose()
+  `)
+})
+
+test('the bundled workspace is the home of either device once selected, with a native startup fallback', () => {
+  phoneScreen(`
+    const app = { workspaceAvailable: true, ready: true, registry: { selectedId: null } }
+    mock.module('./src/state/AppContext', () => ({ useApp: () => app }))
+    stub('./src/ui/home/WorkspaceHome', 'WorkspaceHome')
+    stub('./src/ui/home/Dashboard', 'Dashboard')
+    const entry = screen(require('./src/app/index').default)
+    assert.equal(entry.render().type, 'Dashboard')
+    app.registry.selectedId = '@phone'
+    const local = entry.render()
+    assert.equal(local.type, 'WorkspaceHome')
+    app.phoneError = '启动失败'
+    assert.equal(entry.render().type, 'Dashboard')
+    app.phoneError = ''
+    app.registry.selectedId = 'desk'
+    const paired = entry.render()
+    assert.equal(paired.type, local.type)
+    assert.notEqual(paired.key, local.key)
+    app.workspaceAvailable = false
+    assert.equal(entry.render().type, 'Dashboard')
+    entry.dispose()
   `)
 })

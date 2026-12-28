@@ -69,6 +69,11 @@ export async function hostRequest(
       credentials: 'omit', cache: 'no-store', body: input === undefined ? undefined : JSON.stringify(input),
     })
     if (!response.ok) {
+      if (response.status === 403 && credential?.hostId && path === '/api/remote-host' && input === undefined) {
+        const reason = await readJson(response, 4096).catch(() => undefined)
+        const rejected = !signal.aborted && reason?.error === 'Origin rejected'
+        throw new RemoteHostFault(rejected ? 'originRejected' : 'failed', 403)
+      }
       await response.body?.cancel()
       if (attempt && response.status === 429 && response.headers.get(SYNC_NOT_EXECUTED_HEADER) === attempt) {
         signal.throwIfAborted()

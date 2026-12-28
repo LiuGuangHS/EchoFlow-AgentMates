@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { isLoopbackHost } from './h5AccessPolicy.js'
 import { currentEnvName, readEnvWithLegacy } from '../shared/brandCompatibility.js'
 import { isMobileSidecar, mobileInstanceId } from '../utils/desktopBundledCli.js'
-import { validateUuid } from '../utils/uuid.js'
+import { isPhoneWorkspaceRoute } from '../shared/phoneWorkspace.js'
 
 export const LOCAL_ACCESS_TOKEN_ENV = currentEnvName('LOCAL_ACCESS_TOKEN')
 export const PET_ACCESS_TOKEN_ENV = currentEnvName('PET_ACCESS_TOKEN')
@@ -56,69 +56,10 @@ export function isLocalAccessAuthorized(
   return candidate ? tokensEqual(candidate, expected) : false
 }
 
-const sessionReads = new Set([
-  'messages', 'summary', 'chat/status', 'history-recovery', 'slash-commands', 'inspection', 'trajectory',
-  'background-tasks', 'media-image', 'turn-checkpoints', 'turn-checkpoints/diff',
-  'workspace/tree', 'workspace/file', 'workspace/status', 'workspace/diff',
-  'workspace/download', 'workspace/stat', 'workspace/search',
-])
-const mobileReads = new Set([
-  '/api/status', '/api/themes', '/api/settings/user', '/api/providers', '/api/providers/presets', '/api/models', '/api/models/current',
-  '/api/providers/auth-status', '/api/sessions/live-status', '/api/sessions/project-history',
-  '/api/effort', '/api/permissions/mode', '/api/sessions', '/api/sessions/mobile-status',
-  '/api/sessions/prompt-history', '/api/sessions/recent-projects', '/api/skills/commands', '/api/skills/mentions',
-  '/api/agents', '/api/workflows', '/api/scheduled-tasks', '/api/scheduled-tasks/runs',
-])
-const mobilePuts = new Set([
-  '/api/models/current', '/api/effort', '/api/permissions/mode', '/api/settings/user', '/api/providers/reorder',
-])
-
-function isTeamPathSegment(value: string): boolean {
-  try {
-    const name = decodeURIComponent(value)
-    return name !== '.' && name !== '..' && !/[/\\\0]/.test(name)
-  } catch {
-    return false
-  }
-}
-
 function isMobileRuntimeRoute(method: string, path: string): boolean {
-  const session = /^\/api\/sessions\/([^/]+)(?:\/(.+))?$/.exec(path)
-  if (session && validateUuid(session[1])) {
-    const part = session[2]
-    if (!part) return ['GET', 'PATCH', 'DELETE'].includes(method)
-    if (method === 'POST') return part === 'branch' || part === 'rewind' || part === 'optimize-draft'
-    if (method === 'PATCH') return part === 'archive'
-    if (method !== 'GET') return false
-    return sessionReads.has(part) || /^tool-images\/[\w-]+\/\d+$/.test(part) ||
-      /^background-tasks\/[\w-]{1,128}\/output$/.test(part) ||
-      /^subagents\/by-(?:tool|agent)\/[\w-]{1,256}$/.test(part)
-  }
-  const plan = /^\/api\/teams\/([^/]+)\/plan(?:\/(approve|return|cancel|retry|end|pause|resume))?$/.exec(path)
-  if (plan) return method === (plan[2] ? 'POST' : 'PATCH') && isTeamPathSegment(plan[1]!)
-  if (method === 'POST') {
-    return path === '/api/providers' || path === '/api/sessions' || path === '/api/sessions/prompt-history' ||
-      path === '/api/sessions/optimize-draft' || path === '/api/search/sessions' || path === '/api/scheduled-tasks' ||
-      /^\/api\/scheduled-tasks\/[a-f0-9]{8}\/run$/.test(path) ||
-      /^\/api\/providers\/[\w~-]+\/activate$/.test(path) ||
-      /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path) ||
-      /^\/api\/themes\/(save|apply|delete)$/.test(path)
-  }
-  if (method === 'PUT' && mobilePuts.has(path)) return true
-  if (method === 'PUT' || method === 'DELETE') {
-    if (/^\/api\/scheduled-tasks\/[a-f0-9]{8}$/.test(path)) return true
-    const provider = /^\/api\/providers\/([^/]+)$/.exec(path)
-    if (provider) return Boolean(validateUuid(provider[1]))
-  }
-  if (method !== 'GET') return false
-  if (/^\/api\/scheduled-tasks\/(?:[a-f0-9]{8}\/runs|runs\/[a-f0-9]{24})$/.test(path)) return true
-  const team = /^\/api\/teams\/session\/([^/]+)\/(?:plan|workbench)$/.exec(path)
-  if (team) return Boolean(validateUuid(team[1]))
-  const member = /^\/api\/teams\/([^/]+)\/members\/([^/]+)\/transcript$/.exec(path)
-  if (member) return isTeamPathSegment(member[1]!) && isTeamPathSegment(member[2]!)
-  const activity = /^\/api\/(?:tasks\/lists|workflows\/session-runs)\/([^/]+)$/.exec(path)
-  if (activity) return Boolean(validateUuid(activity[1]))
-  return mobileReads.has(path) || /^\/(?:ws|sdk)\/[\w-]{1,64}$/.test(path)
+  if (method === 'POST' && /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path)) return true
+  if (method === 'GET' && (path === '/api/status' || /^\/(?:ws|sdk)\/[\w-]{1,64}$/.test(path))) return true
+  return isPhoneWorkspaceRoute(method, path)
 }
 
 export function createMobileRuntimeAccess(host: string) {

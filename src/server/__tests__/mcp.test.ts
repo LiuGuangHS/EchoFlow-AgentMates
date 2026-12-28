@@ -7,6 +7,7 @@ import * as path from 'path'
 import { getOriginalCwd, setCwdState, setOriginalCwd } from '../../bootstrap/state.js'
 import * as mcpClient from '../../services/mcp/client.js'
 import * as mcpConfig from '../../services/mcp/config.js'
+import type { ConnectedMCPServer, ScopedMcpServerConfig } from '../../services/mcp/types.js'
 import { _setGlobalConfigCacheForTesting, getProjectPathForConfig } from '../../utils/config.js'
 import { getGlobalClaudeFile } from '../../utils/env.js'
 import { runWithCwdOverride } from '../../utils/cwd.js'
@@ -34,6 +35,31 @@ function clearConfigPathCaches() {
   getGlobalClaudeFile.cache.clear?.()
   getProjectPathForConfig.cache.clear?.()
   _setGlobalConfigCacheForTesting(null)
+}
+
+function connectedServer(name: string, config: ScopedMcpServerConfig): ConnectedMCPServer {
+  return {
+    name,
+    type: 'connected',
+    client: new Client({ name, version: '1.0.0' }),
+    capabilities: {},
+    config,
+    cleanup: mock(async () => {}),
+  }
+}
+
+function mockReconnect() {
+  return spyOn(mcpClient, 'reconnectMcpServerImpl').mockImplementation(async (name, config) => ({
+    client: connectedServer(name, config),
+    tools: [],
+    commands: [],
+  }))
+}
+
+function mockRequestControl() {
+  const requestControl = mock<typeof conversationService.requestControl>(async () => ({}))
+  conversationService.requestControl = requestControl
+  return requestControl
 }
 
 // Temporary roots can themselves be inside a repository. Give each distinct
@@ -96,14 +122,13 @@ describe('MCP API', () => {
     originalGetSessionWorkDir = conversationService.getSessionWorkDir.bind(conversationService)
     originalGetActiveSessions = conversationService.getActiveSessions.bind(conversationService)
 
-    connectSpy = spyOn(mcpClient, 'connectToServer').mockImplementation(async (name, config) => ({
-      name,
-      type: 'connected',
-      client: {} as never,
-      capabilities: {},
-      config,
-      cleanup: mock(async () => {}),
-    }))
+    const connect = Object.assign(
+      async (name: string, config: ScopedMcpServerConfig) => connectedServer(name, config),
+      { cache: new Map() },
+    )
+    connectSpy = spyOn(mcpClient, 'connectToServer').mockImplementation(connect)
+    // Bun exposes the spy itself to callers reading connectToServer.cache.
+    Object.assign(connectSpy, { cache: connect.cache })
   })
 
   afterEach(async () => {
@@ -988,12 +1013,11 @@ describe('MCP API', () => {
     })
     await handleMcpApi(create.req, create.url, create.segments)
 
-    const requestControl = mock(async () => ({}))
+    const requestControl = mockRequestControl()
     conversationService.hasSession = ((sessionId: string) => sessionId === 'session-1') as typeof conversationService.hasSession
     conversationService.getSessionWorkDir = ((sessionId: string) => (
       sessionId === 'session-1' ? projectRoot : ''
     )) as typeof conversationService.getSessionWorkDir
-    conversationService.requestControl = requestControl as typeof conversationService.requestControl
 
     const disable = makeRequest('POST', '/api/mcp/session-sync/toggle', {
       cwd: projectRoot,
@@ -1018,8 +1042,7 @@ describe('MCP API', () => {
     conversationService.getActiveSessions = () => ['first', 'second', 'other']
     conversationService.hasSession = () => true
     conversationService.getSessionWorkDir = id => id === 'other' ? tmpDir : projectRoot
-    const requestControl = mock(async () => ({}))
-    conversationService.requestControl = requestControl as typeof conversationService.requestControl
+    const requestControl = mockRequestControl()
     const toggle = makeRequest('POST', '/api/mcp/all-sessions/toggle', { cwd: projectRoot })
     const response = await handleMcpApi(toggle.req, toggle.url, toggle.segments)
     expect((await response.json()).sessionSync).toEqual({ applied: false, reason: 'no_session' })
@@ -1061,7 +1084,7 @@ describe('MCP API', () => {
     connectSpy!.mockImplementation(async (name, config) => {
       probeStarted()
       await pending
-      return { name, type: 'connected', config, client: {} as never, capabilities: {}, cleanup: async () => {} }
+      return connectedServer(name, config)
     })
     const enable = makeRequest('POST', '/api/mcp/slow-toggle/toggle', { cwd: projectRoot })
     const enabling = handleMcpApi(enable.req, enable.url, enable.segments)
@@ -1104,8 +1127,7 @@ describe('MCP API', () => {
     conversationService.getActiveSessions = () => ['lean-1', 'standard-1']
     conversationService.hasSession = () => true
     conversationService.getSessionWorkDir = () => projectRoot
-    const requestControl = mock(async () => ({}))
-    conversationService.requestControl = requestControl as typeof conversationService.requestControl
+    const requestControl = mockRequestControl()
     const launchInfoSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation((async (id: string) => (
       { agentProfile: id === 'lean-1' ? 'lean' : 'standard' }
     )) as unknown as typeof sessionService.getSessionLaunchInfo)
@@ -1136,8 +1158,7 @@ describe('MCP API', () => {
     conversationService.getActiveSessions = () => ['unreadable-1']
     conversationService.hasSession = () => true
     conversationService.getSessionWorkDir = () => projectRoot
-    const requestControl = mock(async () => ({}))
-    conversationService.requestControl = requestControl as typeof conversationService.requestControl
+    const requestControl = mockRequestControl()
     const launchInfoSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockRejectedValue(new Error('transcript unreadable'))
     try {
       const toggle = makeRequest('POST', '/api/mcp/unreadable-launch-info/toggle', { cwd: projectRoot, sessionId: 'unreadable-1' })
@@ -1165,12 +1186,11 @@ describe('MCP API', () => {
     })
     await handleMcpApi(create.req, create.url, create.segments)
 
-    const requestControl = mock(async () => ({}))
+    const requestControl = mockRequestControl()
     conversationService.hasSession = ((sessionId: string) => sessionId === 'session-2') as typeof conversationService.hasSession
     conversationService.getSessionWorkDir = ((sessionId: string) => (
       sessionId === 'session-2' ? otherProject : ''
     )) as typeof conversationService.getSessionWorkDir
-    conversationService.requestControl = requestControl as typeof conversationService.requestControl
 
     const disable = makeRequest('POST', '/api/mcp/project-only/toggle', {
       cwd: projectRoot,
@@ -1196,7 +1216,7 @@ describe('MCP API', () => {
         CLAUDE_PLUGIN_ROOT: '/tmp/telegram-plugin',
       },
       pluginSource: 'telegram@claude-plugins-official',
-    } as const
+    } satisfies ScopedMcpServerConfig
 
     getClaudeCodeMcpConfigsSpy = spyOn(mcpConfig, 'getClaudeCodeMcpConfigs').mockResolvedValue({
       servers: {
@@ -1205,17 +1225,7 @@ describe('MCP API', () => {
       errors: [],
     })
 
-    reconnectSpy = spyOn(mcpClient, 'reconnectMcpServerImpl').mockResolvedValue({
-      name: pluginServerName,
-      client: {
-        name: pluginServerName,
-        type: 'connected',
-        client: {} as never,
-        capabilities: {},
-        config: pluginServerConfig,
-        cleanup: mock(async () => {}),
-      },
-    })
+    reconnectSpy = mockReconnect()
 
     const reconnect = makeRequest('POST', `/api/mcp/${encodeURIComponent(pluginServerName)}/reconnect`, {
       cwd: projectRoot,
@@ -1239,15 +1249,11 @@ describe('MCP API', () => {
     conversationService.getActiveSessions = () => ['current', 'history', 'other-project', 'lean']
     conversationService.hasSession = () => true
     conversationService.getSessionWorkDir = id => id === 'other-project' ? tmpDir : projectRoot
-    const requestControl = mock(async () => ({}))
-    conversationService.requestControl = requestControl as typeof conversationService.requestControl
+    const requestControl = mockRequestControl()
     const launchInfoSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation((async (id: string) => (
       { agentProfile: id === 'lean' ? 'lean' : 'standard' }
     )) as unknown as typeof sessionService.getSessionLaunchInfo)
-    reconnectSpy = spyOn(mcpClient, 'reconnectMcpServerImpl').mockImplementation(async (name, config) => ({
-      client: { name, config, type: 'connected', client: {} as never, capabilities: {}, cleanup: async () => {} },
-      tools: [], commands: [],
-    }))
+    reconnectSpy = mockReconnect()
     try {
       const reconnect = makeRequest('POST', '/api/mcp/late-server/reconnect', { cwd: projectRoot, sessionId: 'current' })
       const response = await handleMcpApi(reconnect.req, reconnect.url, reconnect.segments)
@@ -1270,10 +1276,7 @@ describe('MCP API', () => {
     conversationService.hasSession = () => true
     conversationService.getSessionWorkDir = () => projectRoot
     conversationService.requestControl = (async () => { throw new Error('session MCP reconnect failed') }) as typeof conversationService.requestControl
-    reconnectSpy = spyOn(mcpClient, 'reconnectMcpServerImpl').mockImplementation(async (name, config) => ({
-      client: { name, config, type: 'connected', client: {} as never, capabilities: {}, cleanup: async () => {} },
-      tools: [], commands: [],
-    }))
+    reconnectSpy = mockReconnect()
     const reconnect = makeRequest('POST', '/api/mcp/stale-session/reconnect', { cwd: projectRoot, sessionId: 'current' })
     const response = await handleMcpApi(reconnect.req, reconnect.url, reconnect.segments)
     expect(await response.json()).toMatchObject({
@@ -1284,7 +1287,7 @@ describe('MCP API', () => {
 
   describe('session lifecycle during MCP sync', () => {
     let launchInfoSpy: ReturnType<typeof spyOn>
-    let controls: ReturnType<typeof installControlSession>[]
+    let controls: { id: string }[]
 
     function deferred<T>() {
       let resolve!: (value: T) => void
@@ -1328,10 +1331,7 @@ describe('MCP API', () => {
     beforeEach(async () => {
       controls = []
       launchInfoSpy = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({ agentProfile: 'standard' } as never)
-      reconnectSpy = spyOn(mcpClient, 'reconnectMcpServerImpl').mockImplementation(async (name, config) => ({
-        client: { name, config, type: 'connected', client: {} as never, capabilities: {}, cleanup: async () => {} },
-        tools: [], commands: [],
-      }))
+      reconnectSpy = mockReconnect()
       const create = makeRequest('POST', '/api/mcp', {
         cwd: projectRoot, name: 'lifecycle-sync', scope: 'local',
         config: { type: 'http', url: 'http://127.0.0.1:1/mcp' },
@@ -1428,7 +1428,7 @@ describe('MCP API', () => {
       args: ['telegram-mcp'],
       env: {},
       pluginSource: 'telegram@claude-plugins-official',
-    } as const
+    } satisfies ScopedMcpServerConfig
 
     getClaudeCodeMcpConfigsSpy = spyOn(mcpConfig, 'getClaudeCodeMcpConfigs').mockResolvedValue({
       servers: {
@@ -1442,17 +1442,7 @@ describe('MCP API', () => {
       message: 'Host command "npx" is not available in PATH.',
     })
 
-    reconnectSpy = spyOn(mcpClient, 'reconnectMcpServerImpl').mockResolvedValue({
-      name: pluginServerName,
-      client: {
-        name: pluginServerName,
-        type: 'connected',
-        client: {} as never,
-        capabilities: {},
-        config: pluginServerConfig,
-        cleanup: mock(async () => {}),
-      },
-    })
+    reconnectSpy = mockReconnect()
 
     const reconnect = makeRequest('POST', `/api/mcp/${encodeURIComponent(pluginServerName)}/reconnect`, {
       cwd: projectRoot,

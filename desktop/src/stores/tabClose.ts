@@ -1,4 +1,5 @@
 import { sameRuntimeModes } from '../../../src/shared/runtimeModes'
+import { teamStopTarget } from '../../../src/shared/stopTarget'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { t } from '../i18n'
@@ -91,6 +92,16 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
     .map((tab) => tab.sessionId)
 }
 
+/** A confirmation can outlive the turn or the team approval shown when it opened. */
+export function captureTabStopTargets(sessionIds: string[]) {
+  const { sessions } = useChatStore.getState()
+  const { bySession } = useTeamPlanStore.getState()
+  return new Map(sessionIds.map(id => [id, {
+    turnId: sessions[id]?.stopTurnId ?? null,
+    team: teamStopTarget(bySession[id]?.plan),
+  }] as const))
+}
+
 // Desktop defers the model until the first turn. EmptySession also seeds the
 // default as pending, so only a local override makes this an unfinished chat.
 export function hasDeferredRuntimeChoice(sessionId: string, session: PerSessionState | undefined): boolean {
@@ -170,7 +181,12 @@ function closeAfterStop(
  * keeps its socket so the work can finish, unless `stopRunning` stops it first.
  * The session itself is never deleted, except an unused "New session".
  */
-export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string[], stopRunning: boolean): void {
+export function closeTabsWithPolicy(
+  targetTabs: Tab[],
+  runningSessionIds: string[],
+  stopRunning: boolean,
+  stopTargets?: ReturnType<typeof captureTabStopTargets>,
+): void {
   const owner = connectionSignal()
   const runningSessionSet = new Set(runningSessionIds)
 
@@ -216,7 +232,7 @@ export function closeTabsWithPolicy(targetTabs: Tab[], runningSessionIds: string
     if (stopRunning && isSessionTab(tab) && runningSessionSet.has(tab.sessionId)) {
       const chat = useChatStore.getState()
       const runningTasks = listRunningBackgroundTasks(chat.sessions[tab.sessionId]?.backgroundAgentTasks)
-      if (!chat.stopGeneration(tab.sessionId)) continue
+      if (!chat.stopGeneration(tab.sessionId, stopTargets?.get(tab.sessionId))) continue
       const pending = useChatStore.getState().sessions[tab.sessionId]?.pendingStop
       if (pending) {
         // The targeted server stop already includes this turn's background tasks.

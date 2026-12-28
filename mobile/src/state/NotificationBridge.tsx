@@ -17,7 +17,8 @@ import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/sha
 
 /** System buttons always open the app and revalidate the exact pending request. */
 export function NotificationBridge() {
-  const { registry, ready, recoverAddress } = useApp()
+  const { registry, ready: loaded, error, recoverAddress } = useApp()
+  const ready = loaded && !error
   const navigation = useRootNavigationState()
   const {
     preferences,
@@ -32,21 +33,40 @@ export function NotificationBridge() {
   useEffect(() => { recovery.current = recoverAddress }, [recoverAddress])
   useEffect(() => {
     if (Platform.OS === 'web' || !ready) return
-    const lifetime = new AbortController()
-    const active = new Set<string>()
+    let lifetime = new AbortController()
+    const active = new Map<string, { pulled: boolean }>()
     const duty = Platform.OS === 'android' ? AgentMatesDuty : null
     const recover = (data: Record<string, unknown> | null, pulled = false) => {
+      const { signal } = lifetime
+      if (signal.aborted || !recovery.current) return
       const notice = addressNotice(data)
-      if (!notice || !recovery.current || active.has(notice.addressProof) || lifetime.signal.aborted) return
-      active.add(notice.addressProof)
-      void recovery.current(notice, lifetime.signal)
-        .then(() => {
-          if (pulled && !lifetime.signal.aborted) duty?.confirmAddress?.(notice.hostId, notice.addressProof)
+      if (!notice) return
+      const key = notice.hostId + ':' + notice.addressProof
+      const existing = active.get(key)
+      if (existing) {
+        if (pulled) existing.pulled = true
+        return
+      }
+      const attempt = { pulled }
+      active.set(key, attempt)
+      void recovery.current(notice, signal)
+        .then(outcome => {
+          if (attempt.pulled && !signal.aborted && (outcome === 'verified' || outcome === 'obsolete')) {
+            duty?.confirmAddress?.(notice.hostId, notice.addressProof)
+          }
         })
         .catch(() => {}) // A stale notice or locked credential store must not replace the saved host.
-        .finally(() => active.delete(notice.addressProof))
+        .finally(() => { if (!signal.aborted) active.delete(key) })
     }
-    const receive = (request: NotificationRequestData) => recover(notificationData(request))
+    let pendingTap: Record<string, unknown> | undefined
+    const receive = (request: NotificationRequestData, fromTap = false) => {
+      const data = notificationData(request)
+      if (Platform.OS === 'android' && AppState.currentState !== 'active') {
+        if (fromTap && data?.eventType === 'host_address') pendingTap = data
+        return
+      }
+      recover(data)
+    }
     const pulled = () => {
       if (AppState.currentState !== 'active' || lifetime.signal.aborted) return
       try {
@@ -58,16 +78,29 @@ export function NotificationBridge() {
     const subscription = duty?.pendingAddresses ? duty.addListener?.('onAddressChange', pulled) : undefined
     const presented = () => {
       if (AppState.currentState !== 'active') return
+      const { signal } = lifetime
       pulled()
+      if (pendingTap) {
+        recover(pendingTap)
+        pendingTap = undefined
+      }
       void Notifications.getPresentedNotificationsAsync()
-        .then(entries => entries.forEach(entry => receive(entry.request)))
+        .then(entries => { if (!signal.aborted) entries.forEach(entry => receive(entry.request)) })
         .catch(() => {})
     }
     const incoming = Notifications.addNotificationReceivedListener(item => receive(item.request))
-    const tapped = Notifications.addNotificationResponseReceivedListener(response => receive(response.notification.request))
+    const tapped = Notifications.addNotificationResponseReceivedListener(response => receive(response.notification.request, true))
     const response = Notifications.getLastNotificationResponse()
-    if (response) receive(response.notification.request)
-    const listener = AppState.addEventListener('change', state => { if (state === 'active') presented() })
+    if (response) receive(response.notification.request, true)
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') {
+        if (lifetime.signal.aborted) lifetime = new AbortController()
+        presented()
+      } else if (Platform.OS === 'android') {
+        lifetime.abort()
+        active.clear()
+      }
+    })
     presented()
     return () => {
       lifetime.abort()
@@ -137,7 +170,7 @@ export function NotificationBridge() {
         return
       }
       const routed = routeNotificationResponse(response, {
-        ready: true,
+        ready,
         hostIds,
         handled: handled.current,
         open: (target) => router.push({
@@ -163,6 +196,7 @@ export function NotificationBridge() {
   useEffect(() => {
     if (
       Platform.OS === 'web' ||
+      !ready ||
       !snapshot ||
       !fresh ||
       !preferencesReady ||
@@ -202,6 +236,7 @@ export function NotificationBridge() {
       .catch(() => {})
     return () => currentFallback.cancel()
   }, [
+    ready,
     snapshot,
     fresh,
     registry.hosts,

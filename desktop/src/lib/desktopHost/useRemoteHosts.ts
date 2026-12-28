@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { getDesktopHost } from './index'
-import type { RemoteConnection, RemoteError, RemoteHostRequest } from './remoteHosts'
+import { canKeepSeparatePairing, type RemoteConnection, type RemoteError, type RemoteHostRequest } from './remoteHosts'
 
 export const remoteErrors = {
   expired: 'remoteHost.expired', offline: 'remoteHost.offline', incompatible: 'remoteHost.incompatible',
+  originRejected: 'remoteHost.originRejected',
   storage: 'remoteHost.storage', loginUnknown: 'echoflowApiOfficialLogin.signInUnknown', failed: 'publicAccess.genericError',
 } as const
 
@@ -47,7 +48,7 @@ export function useRemoteHosts() {
       const accepted = receive(result.connection)
       const current = latest.current
       const independent = pairing && current?.activeId === origin?.activeId &&
-        (current?.generation === generation || current?.error === 'offline')
+        (current?.generation === generation || canKeepSeparatePairing(current?.error))
       if (!independent && (!accepted || generation !== result.connection.generation)) return
       if (result.error) setError(result.error)
       if (!result.error || result.choices || pairing) return result

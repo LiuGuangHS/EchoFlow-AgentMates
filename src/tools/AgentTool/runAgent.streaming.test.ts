@@ -442,6 +442,8 @@ describe('runAgent live stream bridge', () => {
 
   test('emits one terminal event when the consumer returns the generator early', async () => {
     const queue = await import('../../utils/sdkEventQueue.js')
+    const { createAttachmentMessage } = await import('../../utils/attachments.js')
+    const attachment = createAttachmentMessage({ type: 'structured_output', data: { stop: true } })
     queryMessages = [
       {
         type: 'stream_event',
@@ -451,10 +453,7 @@ describe('runAgent live stream bridge', () => {
           delta: { type: 'text_delta', text: 'before return' },
         },
       },
-      {
-        type: 'attachment',
-        attachment: { type: 'structured_output', data: { stop: true } },
-      },
+      attachment,
       {
         type: 'stream_event',
         event: {
@@ -469,7 +468,7 @@ describe('runAgent live stream bridge', () => {
 
     try {
       const generator = await createRun({ spawningToolUseId: 'agent-tool' })
-      expect((await generator.next()).value).toEqual(queryMessages[1])
+      expect(await generator.next()).toEqual({ done: false, value: attachment })
       expect(events).toMatchObject([{ event_kind: 'message' }])
       await generator.return()
     } finally {

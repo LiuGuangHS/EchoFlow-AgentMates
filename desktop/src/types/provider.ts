@@ -92,6 +92,7 @@ export type SavedProvider = {
   presetId: string
   name: string
   apiKey: string  // masked from server
+  hasApiKey?: boolean  // reported separately when the host omits the masked key
   authStrategy?: ProviderAuthStrategy
   baseUrl: string
   apiFormat: ApiFormat

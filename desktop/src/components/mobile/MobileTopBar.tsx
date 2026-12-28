@@ -1,11 +1,14 @@
 import type { ReactNode } from 'react'
-import { ChevronLeft } from 'lucide-react'
+import { ChevronDown, ChevronLeft, LayoutGrid, PanelLeft, Settings, Smartphone } from 'lucide-react'
+import type { PhoneWorkspace } from '@/lib/phoneWorkspace'
+import { Button } from '@/components/ui/Button'
 import { useTranslation } from '../../i18n'
 import { IconButton } from '@/components/ui/IconButton'
 import { MobileAttentionDot } from '../layout/MobileAttentionDot'
 
 type Props = {
-  title: string
+  title: ReactNode
+  leading?: ReactNode
   subtitle?: ReactNode
   /** Absent on a page with nothing above it (the tablet's session pane). */
   onBack?: () => void
@@ -21,14 +24,14 @@ type Props = {
  * says another session is waiting, because the list it returns to is where
  * that session is.
  */
-export function MobileTopBar({ title, subtitle, onBack, backLabel, activeSessionId = null, trailing }: Props) {
+export function MobileTopBar({ title, leading, subtitle, onBack, backLabel, activeSessionId = null, trailing }: Props) {
   const t = useTranslation()
   return (
     <div
       data-testid="mobile-top-bar"
       className="flex min-h-14 shrink-0 items-center gap-1 border-b border-[var(--color-border)] bg-[var(--color-surface)] py-1 pl-1 pr-2"
     >
-      {onBack ? (
+      {leading ?? (onBack ? (
         <span className="relative inline-flex shrink-0">
           <IconButton
             data-testid="mobile-back"
@@ -42,9 +45,11 @@ export function MobileTopBar({ title, subtitle, onBack, backLabel, activeSession
         </span>
       ) : (
         <span className="w-3 shrink-0" aria-hidden="true" />
-      )}
+      ))}
       <div className="min-w-0 flex-1">
-        <h1 className="truncate text-[15px] font-semibold leading-tight text-[var(--color-text-primary)]">{title}</h1>
+        {typeof title === 'string'
+          ? <h1 className="truncate text-[15px] font-semibold leading-tight text-[var(--color-text-primary)]">{title}</h1>
+          : title}
         {subtitle ? (
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-[12px] text-[var(--color-text-tertiary)]">
             {subtitle}
@@ -53,5 +58,43 @@ export function MobileTopBar({ title, subtitle, onBack, backLabel, activeSession
       </div>
       {trailing ? <div className="flex shrink-0 items-center gap-1">{trailing}</div> : null}
     </div>
+  )
+}
+
+export function MobileWorkspaceBar({ workspace, onShowSidebar, onSettings }: {
+  workspace: PhoneWorkspace
+  onShowSidebar?: () => void
+  onSettings: () => void
+}) {
+  const t = useTranslation()
+  return (
+    <MobileTopBar
+      leading={onShowSidebar && (
+        <IconButton size="2xl" label={t('sidebar.expand')} aria-controls="sidebar-shell"
+          icon={<PanelLeft size={20} strokeWidth={1.75} aria-hidden="true" />} onClick={onShowSidebar} />
+      )}
+      title={
+        <Button size="base" variant="ghost" className="min-h-11 max-w-full"
+          aria-label={t('mobile.workspace.switchDevice', { device: workspace.name })}
+          onClick={() => workspace.navigate('hosts')}>
+          <span className="truncate text-[15px] font-semibold">{workspace.name}</span>
+          <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
+        </Button>
+      }
+      trailing={
+        <>
+          {!workspace.projectRoot && (
+            <IconButton size="2xl" tone="secondary" label={t('mobile.workspace.returnToPhone')}
+              icon={<Smartphone size={20} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => workspace.navigate('phone')} />
+          )}
+          <IconButton size="2xl" tone="secondary" label={t('mobile.workspace.phoneTools')}
+            icon={<LayoutGrid size={20} strokeWidth={1.75} aria-hidden="true" />}
+            onClick={() => workspace.navigate('dashboard')} />
+          <IconButton size="2xl" tone="secondary" label={t('sidebar.settings')}
+            icon={<Settings size={20} strokeWidth={1.75} aria-hidden="true" />} onClick={onSettings} />
+        </>
+      }
+    />
   )
 }

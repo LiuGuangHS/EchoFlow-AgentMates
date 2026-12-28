@@ -115,7 +115,7 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
         const id = cursor++
         if (!(id in slots)) { const value = typeof initial === 'function' ? initial() : initial; slots[id] = value === 'connecting' ? 'ready' : value }
         const value = slots[id]
-        return [value && Array.isArray(value.items) ? { ...value, turnActive: running, stopTurnId: native.state.stopTurnId } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
+        return [value && Array.isArray(value.items) ? { ...value, turnActive: running, ...native.state } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial === null ? native : initial }; return slots[id] },
       useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useEffectEvent: fn => fn,
@@ -238,7 +238,9 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
     const stopSheet = () => findAll(page(), 'ConfirmSheet').find(sheet => sheet.props.visible && sheet.props.confirmLabel === '停止')
     running = false
     native.state.stopTurnId = null
-    plan = review({ sessionId: 'team-review', state: 'running', incarnationId: 'old' })
+    native.state.teamStopApproval = true
+    const approval = { requestId: 'first', revision: 1 }
+    plan = review({ sessionId: 'team-review', state: 'running', incarnationId: 'old', approvedSnapshot: { ...approval, members: [] } })
     find(page(), 'ChatComposer').props.onStop()
     plan = { ...plan, incarnationId: 'new' }
     stopSheet().props.onConfirm()
@@ -247,15 +249,41 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
     find(page(), 'ChatComposer').props.onStop()
     stopSheet().props.onConfirm()
     const team = { planId: 'p1', incarnationId: 'new' }
-    assert.deepEqual(sent.pop(), { type: 'stop_generation', target: { sessionId: 'team-review', turnId: null, team } })
+    assert.deepEqual(sent.pop(), { type: 'stop_generation', target: { sessionId: 'team-review', turnId: null, team: { ...team, approval } } })
 
     running = true
     native.state.stopTurnId = 'turn'
-    plan = { ...plan, parentPlanId: 'parent', state: 'review_pending' }
+    plan = { ...plan, parentPlanId: 'parent', state: 'review_pending', approvedSnapshot: undefined }
     find(page(), 'ActivitySheet').props.onStopTurn()
     assert.deepEqual(sent.pop(), { type: 'stop_generation', target: {
-      sessionId: 'team-review', turnId: 'turn', team: { ...team, parentPlanId: 'parent' },
+      sessionId: 'team-review', turnId: 'turn', team: { ...team, parentPlanId: 'parent', approval: null },
     } })
+    const previousKey = find(page(), 'ActivitySheet').props.stopKey
+    find(page(), 'ChatComposer').props.onStop()
+    const approved = { requestId: 'approve-writer', revision: 2 }
+    plan = { ...plan, state: 'running', revision: 4, approvedSnapshot: { ...approved, members: [{ id: 'writer' }] } }
+    assert.notEqual(find(page(), 'ActivitySheet').props.stopKey, previousKey)
+    stopSheet().props.onConfirm()
+    assert.equal(sent.length, 0)
+    stopSheet().props.onClose()
+    find(page(), 'ChatComposer').props.onStop()
+    stopSheet().props.onConfirm()
+    assert.deepEqual(sent.pop(), { type: 'stop_generation', target: {
+      sessionId: 'team-review', turnId: 'turn', team: { ...team, parentPlanId: 'parent', approval: approved },
+    } })
+    native.state.teamStopApproval = false
+    find(page(), 'ChatComposer').props.onStop()
+    stopSheet().props.onConfirm()
+    assert.equal(sent.length, 0)
+    assert.ok(stopSheet().props.error)
+    stopSheet().props.onClose()
+    native.state.stopTurnId = undefined
+    find(page(), 'ChatComposer').props.onStop()
+    stopSheet().props.onConfirm()
+    assert.equal(sent.length, 0)
+    assert.ok(stopSheet().props.error)
+    stopSheet().props.onClose()
+    native.state.stopTurnId = 'turn'
     plan = null
     find(page(), 'ChatComposer').props.onStop()
     native.state.stopTurnId = 'replacement'

@@ -42,7 +42,7 @@ describe('TrajectoryStopButton', () => {
     act(() => seed({ chatState: 'tool_executing' }))
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     expect(stopGeneration).toHaveBeenCalledTimes(1)
-    expect(stopGeneration).toHaveBeenCalledWith(ID)
+    expect(stopGeneration).toHaveBeenCalledWith(ID, { turnId: null, team: undefined })
 
     act(() => seed({ chatState: 'idle' }))
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()

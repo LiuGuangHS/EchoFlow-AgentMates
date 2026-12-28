@@ -44,8 +44,7 @@ const NULL_RENDERING_TYPES = [
   'auto_mode',
   'auto_mode_exit',
   'output_token_usage',
-  'pen_mode_enter',
-  'pen_mode_exit',
+  'bagel_console',
   'verify_plan_reminder',
   'current_session_memory',
   'compaction_reminder',
@@ -54,8 +53,9 @@ const NULL_RENDERING_TYPES = [
 
 export type NullRenderingAttachmentType = (typeof NULL_RENDERING_TYPES)[number]
 
-const NULL_RENDERING_ATTACHMENT_TYPES: ReadonlySet<Attachment['type']> =
-  new Set(NULL_RENDERING_TYPES)
+// Older transcripts also contain the two retired pen mode notifications.
+const NULL_RENDERING_ATTACHMENT_TYPES: ReadonlySet<string> =
+  new Set([...NULL_RENDERING_TYPES, 'pen_mode_enter', 'pen_mode_exit'])
 
 /**
  * True when this message is an attachment that AttachmentMessage renders as

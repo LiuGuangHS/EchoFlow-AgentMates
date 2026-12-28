@@ -17,7 +17,9 @@ Before verification, the operator must perform a preflight: read the expected Bu
 
 Dependency installation and tool/cache preparation require explicit setup within authorized scope and may need the network; deterministic check execution must not implicitly download missing tools or auto-grant trust. The existing `check:docs` command includes a declared isolated dependency install; distinguish that preparation from the subsequent deterministic build and checks. Report missing prerequisites as `blocked` / `not run` in the handoff with the required setup; automation failures must still exit nonzero, not report success. A common preflight covering every verification entrypoint is not currently implemented; these are operator requirements, not newly enforced checks.
 
-Run `bun install` at the root, and in `desktop/` when touching that area. Also install in `adapters/` when touching it or running `check:adapters` / `check:native`. Required PR jobs use the matching Bun and `bun install --frozen-lockfile` without updating lockfiles.
+To reproduce CI, use the repository's pinned Bun version to run `bun install --frozen-lockfile` at the root. Repeat the command in `desktop/` or `adapters/` when working in those directories. `check:adapters` needs dependencies from both the root and `adapters/`. The QQ connection test starts the real entrypoint, which loads the root project's storage code and `lodash-es/memoize.js`.
+
+CI prepares dependencies in the root, `desktop/` and `adapters/` for the regular `check:server` shards, `check:desktop` and `check:native`. The server and native jobs also run `npm --prefix harness ci`. The desktop build and native packaging export the mobile H5 app. Obtain authorization before preparing dependencies in `mobile/`.
 
 Selected harness checks also require Node `>= 24.9.0` and separate dependency preparation with `npm --prefix harness ci` using its independent lockfile (network may be needed). After preparation, run `npm --prefix harness test` (existing Bun scheduling does not change the Node runtime) and the separate `bun run audit:harness`; required audit failures must propagate. `bun run check:harness` includes installation and the suite, not the audit. See the [harness toolchain guide](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/harness/README.md#工具链).
 
@@ -37,7 +39,7 @@ Do not commit local artifacts such as `artifacts/quality-runs/`, `node_modules/`
 
 | Tier | Trigger | What runs | Constraint |
 | --- | --- | --- | --- |
-| Local | manual | Focused tests covering the change, with additional checks for cross-module behavior | WSL runs focused/module validation only, not a duplicate of the cloud full sweep |
+| Local | manual | Focused tests covering the change, with additional checks for cross-module behavior | Run focused and module checks on WSL and the full sweep on GitHub Actions |
 | PR gate and main checks | `pull_request` and every push to `main` | The deterministic lanes the impact report selects, including `check:agent-flow` and `check:agent-e2e`; coverage is reported, not blocking | no model, no provider, no secret, runs on an untrusted fork |
 | Full sweep | Release candidates call `nightly-quality.yml`, also available by manual dispatch | The workflow's configured deterministic checks without path selection, separate macOS Swift checks, and module-graph health; includes `check:release-surface` and `check:desktop-ui-smoke` | no model, no secret; manual `skip_coverage` defaults off, and UI smoke explicitly skips missing dependencies |
 | Release | maintainer-run `bun run quality:release -- --allow-live --provider-model <selector>:main` | PR checks, baseline catalog/live, native and current-platform packaging smoke; the full sweep runs separately, not all of its checks are automatically included | live models require explicit maintainer authorization; this is not the publication workflow |
@@ -70,7 +72,35 @@ When local policy needs an exception decision but lacks a trusted PR author and 
 
 ### Area-Specific Checks
 
-Run the module commands from impact output rather than every lane. The complete command list lives in root [package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json) `scripts`, with composition and selection in [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts). Persistence changes require `bun run check:persistence-upgrade`; Electron/sidecar/packaging changes require impact-selected `check:native`, not renderer checks as a substitute. Mobile `check:mobile` includes types, lint, tests, and offline H5 export; H5/mocks cannot replace native-device evidence.
+`bun run check:impact` lists the selected checks. Run the listed commands and record their results. See [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts) for the command mapping, the root [package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json) for script definitions and [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts) for the checks in each mode. Once policy permits execution, `bun run check:pr` runs the selected commands and skips coverage.
+
+When a changed file or an importer matches `src/server/services/localIndex/` or `scripts/perf/local-index-*`, `checks.localIndex` selects `bun run check:local-index`. A separate process verifies indexed reads and incremental updates against 10,000 synthetic sessions. The index tests in `check:policy` cover only the lightweight corpus.
+
+On PRs and pushes to main, `policy-enforcement` runs the separate index check when `local_index_checks` is true. Nightly runs `bun test ./scripts/perf/local-index-acceptance.test.ts` directly so it also works with older candidates that include the test but predate the `check:local-index` script.
+
+Persistence changes require `bun run check:persistence-upgrade`. For Electron, sidecar or packaging changes, run the impact-selected `check:native` to cover the native host. Mobile `check:mobile` includes type checks, lint, tests and an offline H5 export. Native behavior requires device evidence.
+
+### Optional Root TypeScript Comparison
+
+`check:policy` tests the comparison tool itself. The nightly `type-diagnostics` step compares the candidate with its first parent, `HEAD^1`. The report in `artifacts/type-diagnostics.log` is advisory. Nightly skips this diagnostic for older release candidates that lack the comparison script.
+
+For a local comparison, use the same Node and TypeScript versions and the same dependency installation on both sides. In each checkout, place the root and required subproject `node_modules` at their project-relative paths. Use real directories or hard-link individual files. A directory symlink can resolve paths into the other checkout.
+
+Start at the candidate root. Set `BASE_DIR` to the absolute path of the clean baseline checkout, `BASE_SHA` to the expected full baseline commit and `TYPE_BASELINE` to an unused absolute path for a temporary JSON file. Both runs use the candidate's comparison script so older baselines also work.
+
+```bash
+(
+  set -eu
+  candidate="$PWD"
+  export PR_BASE_REF="$BASE_SHA"
+  cd "$BASE_DIR"
+  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" --write-baseline "$TYPE_BASELINE"
+  cd "$candidate"
+  bun run check:types --baseline "$TYPE_BASELINE"
+)
+```
+
+Review added and removed inputs, total diagnostics and new diagnostics. The local command exits nonzero on new diagnostics. With `0 new`, the total can still include existing diagnostics.
 
 ### Local Pre-Push Reminder
 
@@ -87,6 +117,8 @@ push no longer runs a local quality gate. `bun run verify` is neither the WSL de
 `pr-quality.yml` selects checks by impact for PRs and every push to `main`. After a push, CI runs in the background and measures coverage for relevant changes against the previous tip. Ordinary label changes skip product tests. Adding or removing an approval label makes the gate check current labels. Adding `run-coverage` requests a separate report for coverage-relevant changes. Label events leave in-progress code checks running.
 
 `pr-quality-gate` checks the technical verdict and current approvals for the same candidate. Each selection must be `true` or `false`. Selected blocking jobs must succeed and unselected jobs must be skipped. The server and desktop shards together run each complete suite. See [Coverage Policy](#coverage-policy) for advisory `coverage-checks`. PR code events and pushes to main replay the base revision of `selection-regressions.test.ts` against the candidate policy to catch simultaneous rule and test regressions. The initial rollout and new branches without a base suite use the candidate examples.
+
+When `scripts/pr/contract-tests.ts` changes and the base revision has a registry, `scope-plan` also checks that the candidate retains the required provider and chat files and named cases registered in the base revision.
 
 Maintainers listed in `Main delivery` can push directly to `main` without PR approval labels. Other contributions require an up-to-date PR, a passing `pr-quality-gate` and one current approval. New commits dismiss stale approvals. Maintainers verify reviews and checks before merging external contributions. `Main history` blocks force pushes and deletion of `main` for everyone. Publication requires separate [release approval](#release-gate).
 

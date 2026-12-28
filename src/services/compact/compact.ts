@@ -1546,7 +1546,7 @@ export async function streamCompactSummary({
       const streamIter = streamingGen[Symbol.asyncIterator]()
       let next = await streamIter.next()
 
-      while (!next.done) {
+      while (next.done !== true) {
         const event = next.value
 
         if (

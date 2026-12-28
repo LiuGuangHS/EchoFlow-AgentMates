@@ -10,29 +10,16 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
-import { Manifest } from 'release-please'
+import { type Commit, Manifest } from 'release-please'
+import type { Scm, ScmRelease } from 'release-please/build/src/scm'
 
-type Commit = {
-  sha: string
-  message: string
-  pullRequest?: { number: number }
-  files?: string[]
-}
-
-type Release = {
-  tagName: string
-  sha: string
-  name: string
-  notes: string
-  draft?: boolean
-  prerelease?: boolean
-}
+type Release = Omit<ScmRelease, 'id' | 'url'>
 
 /**
  * The subset of the release-please SCM interface the manifest builder uses.
  * Everything is served from memory so the test never touches the network.
  */
-class FakeScm {
+class FakeScm implements Scm {
   repository = { owner: 'echoflow', repo: 'EchoFlow-Code', defaultBranch: 'main' }
 
   constructor(
@@ -47,12 +34,10 @@ class FakeScm {
       throw new Error(`missing file: ${path}`)
     }
     return {
+      content: Buffer.from(content).toString('base64'),
       parsedContent: content,
       sha: `sha-${path}`,
-      path,
       mode: '100644',
-      type: 'file' as const,
-      size: content.length,
     }
   }
 
@@ -104,8 +89,12 @@ class FakeScm {
   }
 
   async *releaseIterator() {
-    for (const release of this.releases) {
-      yield release
+    for (const [index, release] of this.releases.entries()) {
+      yield {
+        ...release,
+        id: this.releases.length - index,
+        url: `https://example.invalid/releases/${release.tagName}`,
+      }
     }
   }
 
@@ -115,20 +104,32 @@ class FakeScm {
     }
   }
 
-  async createPullRequest() {
+  async createPullRequest(): Promise<never> {
     throw new Error('createPullRequest is not used by the offline proof')
   }
 
-  async updatePullRequest() {
+  async updatePullRequest(): Promise<never> {
     throw new Error('updatePullRequest is not used by the offline proof')
   }
 
-  async getPullRequest() {
+  async getPullRequest(): Promise<never> {
     throw new Error('getPullRequest is not used by the offline proof')
   }
 
-  async createRelease() {
+  async createRelease(): Promise<never> {
     throw new Error('createRelease is not used by the offline proof')
+  }
+
+  async generateReleaseNotes(): Promise<never> {
+    throw new Error('generateReleaseNotes is not used by the offline proof')
+  }
+
+  async createFileOnNewBranch(): Promise<never> {
+    throw new Error('createFileOnNewBranch is not used by the offline proof')
+  }
+
+  async buildChangeSet(): Promise<never> {
+    throw new Error('buildChangeSet is not used by the offline proof')
   }
 
   async commentOnIssue() {
@@ -207,7 +208,8 @@ describe('release please offline dry run', () => {
   })
 
   test('updates the desktop version without changing the independent mobile versions', async () => {
-    const scm = new FakeScm(readRepoFiles(), commitsAfterBaseline(), [
+    const files = readRepoFiles()
+    const scm = new FakeScm(files, commitsAfterBaseline(), [
       {
         tagName: 'v0.7.2',
         sha: 'sha-v0.7.2',
@@ -223,7 +225,7 @@ describe('release please offline dry run', () => {
     // repository actually ships are changed.
     const changedPaths = pullRequest.updates
       .map(update => update.path)
-      .filter(path => scm.files.has(path))
+      .filter(path => files.has(path))
       .sort()
 
     expect(changedPaths).toEqual([
@@ -231,13 +233,14 @@ describe('release please offline dry run', () => {
       'desktop/package.json',
     ])
     expect(pullRequest.updates.some(update => update.path.startsWith('mobile/'))).toBe(false)
-    const updatedFiles = new Map(scm.files)
+    const updatedFiles = new Map(files)
 
     for (const update of pullRequest.updates) {
-      if (!scm.files.has(update.path)) {
+      const original = files.get(update.path)
+      if (original === undefined) {
         continue
       }
-      const content = update.updater.updateContent(scm.files.get(update.path) as string)
+      const content = update.updater.updateContent(original)
       updatedFiles.set(update.path, content)
       const parsed = JSON.parse(content)
       if (update.path === '.release-please-manifest.json') {
@@ -248,7 +251,7 @@ describe('release please offline dry run', () => {
     }
 
     for (const path of ['mobile/package.json', 'mobile/app.json']) {
-      expect(updatedFiles.get(path)).toBe(scm.files.get(path))
+      expect(updatedFiles.get(path)).toBe(files.get(path))
     }
     expect(JSON.parse(updatedFiles.get('mobile/package.json') as string).version).toBe('0.1.3')
     expect(JSON.parse(updatedFiles.get('mobile/app.json') as string).expo.version).toBe('0.1.3')

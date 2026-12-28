@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, expectTypeOf, test } from 'bun:test'
 import { APIError } from '@anthropic-ai/sdk'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import { BUSINESS_ERROR_CODES } from '../constants/businessErrors.js'
@@ -7,12 +7,14 @@ import {
   getImageTooLargeErrorMessage,
 } from '../services/api/errors.js'
 import type { Tool } from '../Tool.js'
-import type { AssistantMessage } from '../types/message.js'
+import type { AssistantMessage, Message, NormalizedMessage, UserMessage } from '../types/message.js'
 import { createAttachmentMessage } from './attachments.js'
 import {
   createAssistantAPIErrorMessage,
   createAssistantMessage,
+  createCompactBoundaryMessage,
   createUserMessage,
+  normalizeMessages,
   normalizeMessagesForAPI,
   normalizeContentFromAPI,
   replaceMediaWithPlaceholders,
@@ -49,9 +51,38 @@ function toolResult(id: string) {
   })
 }
 
+test('normalization keeps tool pairs and the compaction boundary across a transcript round trip', () => {
+  const request = assistant('response', [toolUse('first'), toolUse('second')])
+  const boundary = createCompactBoundaryMessage('manual', 120, request.uuid)
+  const history: Message[] = [
+    createUserMessage({ content: 'read both', origin: { kind: 'human' } }),
+    request, toolResult('first'), toolResult('second'), boundary,
+  ]
+  const restored: Message[] = JSON.parse(JSON.stringify(history))
+  const normalized = normalizeMessages(restored)
+  expectTypeOf(normalized).toEqualTypeOf<NormalizedMessage[]>()
+  expectTypeOf<AssistantMessage['message']['role']>().toEqualTypeOf<'assistant'>()
+  expectTypeOf<UserMessage['message']['role']>().toEqualTypeOf<'user'>()
+  const calls: string[] = []
+  const results: string[] = []
+  for (const item of normalized) {
+    if (item.type === 'assistant') {
+      const block = item.message.content[0]
+      if (block.type === 'tool_use') calls.push(block.id)
+    } else if (item.type === 'user') {
+      const block = item.message.content[0]
+      if (block.type === 'tool_result') results.push(block.tool_use_id)
+    }
+  }
+  expect(calls).toEqual(['first', 'second'])
+  expect(results).toEqual(calls)
+  expect(normalized.at(-1)).toEqual(boundary)
+  expect(new Set(normalized.map(item => item.uuid)).size).toBe(6)
+})
+
 describe('normalizeMessagesForAPI assistant fragment indexing', () => {
   test('preserves a 10,000-step tool-result chain', () => {
-    const messages = [createUserMessage({ content: 'start' })]
+    const messages: Message[] = [createUserMessage({ content: 'start' })]
 
     for (let i = 0; i < 10_000; i++) {
       const toolId = `tool-${i}`
@@ -86,8 +117,8 @@ describe('normalizeMessagesForAPI assistant fragment indexing', () => {
       toolResult('tool-a'),
       assistant('response-b', [toolUse('tool-b')]),
       toolResult('tool-b'),
-      assistant('response-a', [{ type: 'text', text: 'A complete' }]),
-      assistant('response-b', [{ type: 'text', text: 'B complete' }]),
+      assistant('response-a', [{ type: 'text', text: 'A complete', citations: null }]),
+      assistant('response-b', [{ type: 'text', text: 'B complete', citations: null }]),
     ])
 
     const assistants = normalized.filter(
@@ -110,9 +141,9 @@ describe('normalizeMessagesForAPI assistant fragment indexing', () => {
 
   test('does not merge the same response ID across a normal user turn', () => {
     const normalized = normalizeMessagesForAPI([
-      assistant('response-a', [{ type: 'text', text: 'before' }]),
+      assistant('response-a', [{ type: 'text', text: 'before', citations: null }]),
       createUserMessage({ content: 'next turn' }),
-      assistant('response-a', [{ type: 'text', text: 'after' }]),
+      assistant('response-a', [{ type: 'text', text: 'after', citations: null }]),
     ])
 
     const assistants = normalized.filter(
@@ -198,7 +229,7 @@ describe('stripSignatureBlocksAfterModelChange', () => {
     const previous = assistant('response-a', [
       { type: 'redacted_thinking', data: 'encrypted reasoning' },
       { type: 'thinking', thinking: 'visible reasoning', signature: 'model-bound' },
-      { type: 'text', text: 'Keep this answer.' },
+      { type: 'text', text: 'Keep this answer.', citations: null },
     ])
     previous.message.model = 'gpt-luna'
 
@@ -209,7 +240,7 @@ describe('stripSignatureBlocksAfterModelChange', () => {
     expect(result[0]?.type).toBe('assistant')
     if (result[0]?.type === 'assistant') {
       expect(result[0].message.content).toEqual([
-        { type: 'text', text: 'Keep this answer.' },
+        { type: 'text', text: 'Keep this answer.', citations: null },
       ])
     }
     expect(previous.message.content.map(block => block.type)).toEqual([
@@ -222,7 +253,7 @@ describe('stripSignatureBlocksAfterModelChange', () => {
   test('preserves protected thinking when the model has not changed', () => {
     const previous = assistant('response-a', [
       { type: 'redacted_thinking', data: 'encrypted reasoning' },
-      { type: 'text', text: 'Keep all blocks.' },
+      { type: 'text', text: 'Keep all blocks.', citations: null },
     ])
     previous.message.model = 'deepseek-v4-flash'
     const messages = [previous, createUserMessage({ content: 'Continue' })]
@@ -332,7 +363,7 @@ test('legacy ordinary tool-use JSON still round-trips without a migration', () =
   expect(replay[0]!.message.content).toEqual(historical.message.content)
 })
 
-type ApiBlock = { type: string; [key: string]: unknown }
+type ApiBlock = { type: string; text?: string; tool_use_id?: string }
 
 function imageBlock(chars: number) {
   return {
@@ -368,10 +399,10 @@ function allBlocks(
   for (const message of messages) {
     const content = message.message.content
     if (!Array.isArray(content)) continue
-    for (const block of content as ApiBlock[]) {
+    for (const block of content) {
       blocks.push(block)
       if (block.type === 'tool_result' && Array.isArray(block.content)) {
-        blocks.push(...(block.content as ApiBlock[]))
+        blocks.push(...block.content)
       }
     }
   }
@@ -386,7 +417,7 @@ const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 
 describe('normalizeMessagesForAPI after a request-too-large rejection', () => {
   test('replaces images from every earlier turn, including ones nested in tool results', () => {
-    const history = [createUserMessage({ content: 'do a long GUI task' })]
+    const history: Message[] = [createUserMessage({ content: 'do a long GUI task' })]
     for (let i = 0; i < 3; i++) {
       history.push(assistant(`a${i}`, [toolUse(`s${i}`)]), screenshotResult(`s${i}`, 300_000))
     }
@@ -420,7 +451,7 @@ describe('normalizeMessagesForAPI after a request-too-large rejection', () => {
     const history = [
       mention,
       createUserMessage({ content: 'what is in @shot.png?' }),
-      assistant('a0', [{ type: 'text', text: 'A screenshot.' }]),
+      assistant('a0', [{ type: 'text', text: 'A screenshot.', citations: null }]),
     ]
     const followUp = createUserMessage({ content: 'and now?' })
 
@@ -435,7 +466,7 @@ describe('normalizeMessagesForAPI after a request-too-large rejection', () => {
   })
 
   test('leaves a history without media exactly as it was', () => {
-    const history = [createUserMessage({ content: 'dump the logs' })]
+    const history: Message[] = [createUserMessage({ content: 'dump the logs' })]
     for (let i = 0; i < 3; i++) {
       history.push(
         assistant(`a${i}`, [toolUse(`t${i}`)]),
@@ -509,7 +540,7 @@ describe('normalizeMessagesForAPI after a request-too-large rejection', () => {
     const blocks = allBlocks(
       normalizeMessagesForAPI([
         earlier,
-        assistant('a0', [{ type: 'text', text: 'ok' }]),
+        assistant('a0', [{ type: 'text', text: 'ok', citations: null }]),
         oversized,
         anchor,
         createUserMessage({ content: 'retry' }),

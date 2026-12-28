@@ -79,10 +79,19 @@ function needsReview(item: WechatDeliveryItem): boolean {
   return item.state === 'unknown' && !item.manualReview
 }
 
+function isPendingReplyFile({ state, payload }: WechatDeliveryItem): boolean {
+  return state === 'prepared' && payload?.kind === 'media' && !payload.mode && !!payload.digest
+}
+
+export function needsFileConfirmation({ state, payload }: WechatDeliveryItem): boolean {
+  return (state === 'prepared' || state === 'rejected') && payload?.kind === 'media' &&
+    !payload.mode && !payload.digest && !/^data:/i.test(payload.source)
+}
+
 function retryableItems(batch: WechatBatch): number[] {
   if (batch.requestId && batch.items.some(item => item.state === 'unknown')) return []
   return batch.items.flatMap((item, index) =>
-    item.state === 'rejected' || item.state === 'prepared' ? [index + 1] : [])
+    (item.state === 'rejected' || item.state === 'prepared') && !needsFileConfirmation(item) ? [index + 1] : [])
 }
 
 function pendingItems(batch: WechatBatch): number[] {
@@ -149,7 +158,7 @@ export class WechatDeliveryJournal {
     } else {
       const others = data.batches.filter(item => item.id !== batch.id && !item.closed)
       data.batches = [next, ...others.filter((item, index) =>
-        index < 19 || item.requestId || item.items.some(needsReview) ||
+        index < 19 || item.requestId || item.items.some(entry => needsReview(entry) || isPendingReplyFile(entry)) ||
         (item.transferStage && !item.transferReason && item.items[0]?.state === 'prepared'))]
     }
     this.write(chatId, data)
@@ -189,12 +198,14 @@ export function describePending(batches: WechatBatch[], page = 1): string {
   for (const batch of batches) {
     const pending = pendingItems(batch)
     const retryable = retryableItems(batch)
-    if (!pending.length && !retryable.length) continue
+    const unverified = batch.items.flatMap((item, index) => needsFileConfirmation(item) ? [index + 1] : [])
+    if (!pending.length && !retryable.length && !unverified.length) continue
     total++
     if (total <= start || total > start + PENDING_PAGE_SIZE) continue
     lines.push([
       `/delivery ${batch.id}`,
       pendingSummary('待核对', pending),
+      pendingSummary('需重新确认', unverified),
       pendingSummary('可补发', retryable),
     ].filter(Boolean).join('  '))
   }
@@ -212,23 +223,28 @@ export function describePending(batches: WechatBatch[], page = 1): string {
   return reply.length <= 3500 ? reply : '投递批次号过长，无法显示本页。'
 }
 
-export function describeDelivery(batch: WechatBatch): string {
+export function describeDelivery(batch: WechatBatch, inProgress = false): string {
   const count = (state: WechatDeliveryItem['state']) => batch.items.filter(item => item.state === state).length
+  const title = `微信投递批次 ${batch.id}`
+  const receipts = `平台回执：已确认 ${count('confirmed')}，明确拒绝 ${count('rejected')}，未知 ${count('unknown')}，未发送 ${count('prepared')}，跳过 ${count('skipped')}`
+  if (inProgress) return `${title}\n正在发送，结束后可用 /delivery ${batch.id} 查询结果。\n${receipts}`
   const retryable = retryableItems(batch)
   const pending = pendingItems(batch)
   const stage = batch.transferStage ? transferStages[batch.transferStage] : undefined
   const reason = batch.transferReason && Object.hasOwn(transferReasons, batch.transferReason)
     ? transferReasons[batch.transferReason] : undefined
   return [
-    `微信投递批次 ${batch.id}`,
+    title,
     stage ? `阶段：${stage}。` : '',
     reason ?? (stage ? '文件发送已中断。' : ''),
-    ...batch.items.map(({ uploadFailure }, index) => {
+    ...batch.items.map((item, index) => {
+      if (needsFileConfirmation(item)) return `第 ${index + 1} 项缺少原文件摘要，请重新确认文件后用 /send <项目文件路径> 发送。`
+      const { uploadFailure } = item
       if (!uploadFailure) return ''
       const { stage, timeout } = uploadFailure
       return `第 ${index + 1} 项：` + (timeout ? transferStages[stage] + '超时。' : transferReasons[stage])
     }),
-    `平台回执：已确认 ${count('confirmed')}，明确拒绝 ${count('rejected')}，未知 ${count('unknown')}，未发送 ${count('prepared')}，跳过 ${count('skipped')}`,
+    receipts,
     count('skipped') ? '部分附件不可用，请检查当前项目目录、格式和大小。' : '',
     retryable.length ? `可补发第 ${retryable.join('、')} 项。发送 /retry ${batch.id}，可在末尾加单项编号。` : '',
     pending.length ? '缺少有效回执，请在微信聊天记录中核对。未知项已锁定。' : '',

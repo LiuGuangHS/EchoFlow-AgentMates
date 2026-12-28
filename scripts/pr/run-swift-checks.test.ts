@@ -126,6 +126,12 @@ describe('sandbox cleanup diagnostics', () => {
   })
 })
 
+type CleanupSpawn = (
+  command: string,
+  args: readonly string[],
+  options: childProcess.SpawnSyncOptionsWithStringEncoding,
+) => childProcess.SpawnSyncReturns<string>
+
 describe('Swift sandbox disk image lifecycle', () => {
   test.skipIf(process.platform === 'win32').each([
     'success', 'failed-swift', 'busy', 'info-failure', 'invalid-plist', 'still-mounted',
@@ -140,15 +146,19 @@ describe('Swift sandbox disk image lifecycle', () => {
     let infos = 0
     const commands: string[][] = []
     const originalRemove = fs.rmSync
-    const originalSpawn = childProcess.spawnSync
+    const cleanupProcess: { spawnSync: CleanupSpawn } = childProcess
+    const originalSpawn = cleanupProcess.spawnSync
     const remove = spyOn(fs, 'rmSync')
     const warn = spyOn(console, 'warn').mockImplementation(() => {})
     const log = spyOn(console, 'log').mockImplementation(() => {})
     const xml = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
     const image = (mounts: string[], device = '/dev/disk9s1') => `<dict><key>attach-date</key><date>2026-11-15T00:00:00Z</date><key>image-alias</key><data>YWJj</data><key>system-entities</key><array>${mounts.map(point => `<dict><key>dev-entry</key><string>${device}</string><key>mount-point</key><string>${xml(point)}</string></dict>`).join('')}</array></dict>`
     const document = (images: string[]) => `<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>${images.join('')}</array></dict></plist>`
-    const result = (stdout = '', status = 0, stderr = '') => ({ status, signal: null, stdout, stderr }) as ReturnType<typeof childProcess.spawnSync>
-    const spawn = spyOn(childProcess, 'spawnSync').mockImplementation((command: any, args: any, options: any) => {
+    const result = (stdout = '', status = 0, stderr = ''): childProcess.SpawnSyncReturns<string> => ({
+      pid: 1, output: [null, stdout, stderr], status, signal: null, stdout, stderr,
+    })
+    const spawn = spyOn(cleanupProcess, 'spawnSync').mockImplementation((command, args, options) => {
+      expect(options.encoding).toBe('utf8')
       commands.push([command, ...args])
       if (command === '/usr/bin/python3') {
         expect(args.slice(0, 2)).toEqual(['-I', '-c'])
@@ -158,9 +168,9 @@ describe('Swift sandbox disk image lifecycle', () => {
         return originalSpawn(command, args, options)
       }
       expect(command).toBe('/usr/bin/hdiutil')
-      expect(options.env.HOME).toBe(home)
-      expect(options.env.CFFIXED_USER_HOME).toBe(home)
-      expect(options.env.GH_TOKEN).toBeUndefined()
+      expect(options.env?.HOME).toBe(home)
+      expect(options.env?.CFFIXED_USER_HOME).toBe(home)
+      expect(options.env?.GH_TOKEN).toBeUndefined()
       expect(options.timeout).toBe(10_000)
       if (args[0] === 'info') {
         expect(args).toEqual(['info', '-plist'])

@@ -37,6 +37,8 @@ describe('TaskRunsPanel', () => {
     )
 
     await waitFor(() => expect(screen.getByRole('button', { name: 'Summary' })).toBeInTheDocument())
+    expect(container.querySelector('time')).toHaveAttribute('datetime', run.startedAt)
+    expect(container.querySelector('time')).toHaveTextContent(new Date(run.startedAt).toLocaleString())
     fireEvent.click(screen.getByRole('button', { name: 'Summary' }))
 
     expect(screen.getByText('1. 2865d50 - UI无障碍改进')).toBeInTheDocument()

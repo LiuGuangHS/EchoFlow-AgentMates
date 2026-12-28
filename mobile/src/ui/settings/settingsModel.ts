@@ -1,5 +1,10 @@
 import type { Preferences } from '../../state/preferences'
 import { PRODUCT_NAME } from '../../config/productIdentity.generated'
+import {
+  AUTO_QUESTION_TIMEOUT_OPTIONS,
+  normalizeAutoQuestionSettings,
+  type AutoQuestionSettings,
+} from '../../../../src/shared/autoQuestionSettings'
 
 /** 与 PushRegistrationContext 的状态一致；这里只关心界面要说什么。 */
 export type PushState =
@@ -11,7 +16,7 @@ export type PushState =
   | 'error'
 
 export type QuietHours = Preferences['quietHours']
-export type AutoQuestion = { enabled: boolean; timeoutMinutes: number }
+export type AutoQuestion = AutoQuestionSettings
 
 const time = /^([01]\d|2[0-3]):[0-5]\d$/
 
@@ -61,9 +66,8 @@ export function pushFootnote(
   }
 }
 
-/** AI 代答档位，与电脑端 AUTO_QUESTION_TIMEOUT_OPTIONS 一致；0 表示不代答。 */
-export const autoAnswerMinutes = [0, 1, 5, 10, 30] as const
-const timeouts = [1, 5, 10, 30]
+/** 0 表示不代答。 */
+export const autoAnswerMinutes = [0, ...AUTO_QUESTION_TIMEOUT_OPTIONS] as const
 
 export const autoAnswerLabel = (minutes: number) =>
   minutes > 0 ? `${minutes} 分` : '不代答'
@@ -87,16 +91,8 @@ export function nextAutoQuestion(
   }
 }
 
-/** 按电脑端 normalizeAutoQuestionSettings 的规则读取：缺失或异常时视为关闭、5 分钟。 */
 export function readAutoQuestion(settings: { autoQuestion?: unknown }): AutoQuestion {
-  const value = settings.autoQuestion
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    return { enabled: false, timeoutMinutes: 5 }
-  const record = value as Record<string, unknown>
-  return {
-    enabled: record.enabled === true,
-    timeoutMinutes: timeouts.find((minutes) => minutes === record.timeoutMinutes) ?? 5,
-  }
+  return normalizeAutoQuestionSettings(settings.autoQuestion)
 }
 
 export const desktopOnly = [

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as phone from '../lib/phoneWorkspace'
 
 const { settingsApiMock } = vi.hoisted(() => ({
   settingsApiMock: {
@@ -40,6 +41,27 @@ describe('settingsStore output styles', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('keeps a phone on user settings even with a selected project and rolls back a rejected write', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    useSettingsStore.setState({ outputStyle: 'Custom voice' })
+    const { setOutputStyle } = useSettingsStore.getState()
+    settingsApiMock.updateUser.mockRejectedValueOnce(new Error('offline'))
+    await expect(setOutputStyle('Explanatory', '/repo')).rejects.toThrow('offline')
+    expect(useSettingsStore.getState()).toMatchObject({ outputStyle: 'Custom voice', outputStyleError: 'offline' })
+
+    await setOutputStyle('default', '/repo')
+    await expect(setOutputStyle('Custom voice', '/repo')).rejects.toThrow()
+    expect(useSettingsStore.getState()).toMatchObject({
+      outputStyle: 'default', outputStyleScope: 'userSettings', outputStyleWorkDir: null,
+    })
+    expect(settingsApiMock.updateUser.mock.calls).toEqual([[{ outputStyle: 'Explanatory' }], [{ outputStyle: 'default' }]])
+    expect(settingsApiMock.setOutputStyle).not.toHaveBeenCalled()
   })
 
   it('loads output styles for the active workdir', async () => {

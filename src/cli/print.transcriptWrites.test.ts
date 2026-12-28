@@ -1,8 +1,12 @@
+import type { BetaRawMessageDeltaEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { afterAll, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import type { QueryParams } from '../query.js'
+import type { QueryUsage } from '../query/requestUsage.js'
+import type { StreamEvent } from '../types/message.js'
 
 const home = mkdtempSync(join(tmpdir(), 'print-transcript-writes-'))
 const previousEnv = { ...process.env }
@@ -19,7 +23,13 @@ const query = await import('../query.js')
 const log = await import('../utils/log.js')
 const { QueryEngine } = await import('../QueryEngine.js')
 const { partitionBatchSegments } = await import('./print.js')
-const { createAssistantMessage } = await import('../utils/messages.js')
+const { asAgentId } = await import('../types/ids.js')
+const { createAttachmentMessage } = await import('../utils/attachments.js')
+const {
+  createAssistantMessage,
+  createProgressMessage,
+  createSystemStreamingFallbackMessage,
+} = await import('../utils/messages.js')
 const { normalizeUsage } = await import('../services/api/emptyUsage.js')
 const { createFileStateCacheWithSizeLimit } = await import('../utils/fileStateCache.js')
 const { getDefaultAppState } = await import('../state/AppStateStore.js')
@@ -55,10 +65,10 @@ test('origin equality ignores key order but preserves channel and notice boundar
     { mode: 'prompt', uuid: ids[2], origin: { kind: 'channel', server: 'two' }, value: 'other' },
     { mode: 'prompt', uuid: ids[3], origin: { kind: 'channel', server: 'two' }, value: 'notice', isSynthetic: true },
   ])
-  expect(segments.map(segment => [segment.uuid, segment.prompt, segment.origin?.server, segment.isSynthetic])).toEqual([
-    [ids[1], 'left\nright', 'one', undefined],
-    [ids[2], 'other', 'two', undefined],
-    [ids[3], 'notice', 'two', true],
+  expect(segments).toStrictEqual([
+    { uuid: ids[1], prompt: 'left\nright', origin: { kind: 'channel', server: 'one' } },
+    { uuid: ids[2], prompt: 'other', origin: { kind: 'channel', server: 'two' } },
+    { uuid: ids[3], prompt: 'notice', origin: { kind: 'channel', server: 'two' }, isSynthetic: true },
   ])
 })
 
@@ -70,7 +80,7 @@ test('streaming continues while an assistant write is pending, flush and result 
     yield createAssistantMessage({ content: 'first' })
     yield createAssistantMessage({ content: 'second' })
     finishedStreaming.resolve()
-    return { reason: 'completed' } as never
+    return { reason: 'completed' } as const
   })
   let assistantBlocks = 0
   const record = spyOn(storage, 'recordTranscript').mockImplementation(async messages => {
@@ -110,7 +120,7 @@ test('a failed background transcript write is logged and releases the result', a
   const failure = new Error('fixture write failed')
   const model = spyOn(query, 'query').mockImplementation(async function* () {
     yield createAssistantMessage({ content: 'response' })
-    return { reason: 'completed' } as never
+    return { reason: 'completed' } as const
   })
   const record = spyOn(storage, 'recordTranscript').mockImplementation(async messages => {
     if (messages.at(-1)?.type === 'assistant') throw failure
@@ -134,28 +144,46 @@ test('a failed background transcript write is logged and releases the result', a
 })
 
 test('print counts each request across retries, fallbacks and subsequent submissions', async () => {
+  // The gateway reports only output tokens in a usage-only delta.
+  type Frame = Parameters<QueryUsage['observe']>[0] | {
+    type: 'stream_event'
+    event: {
+      type: 'message_delta'
+      delta: Partial<BetaRawMessageDeltaEvent['delta']>
+      usage: Pick<BetaRawMessageDeltaEvent['usage'], 'output_tokens'>
+    }
+  }
+  const source: { query(params: QueryParams): AsyncIterable<Frame> } = query
   const request = { type: 'stream_request_start' } as const
-  const start = (tokens: number) => ({
-    type: 'stream_event', event: { type: 'message_start', message: {
-      id: 'reused', usage: { input_tokens: tokens, output_tokens: 0 },
-    } },
-  } as const)
-  const delta = (tokens: number) => ({
-    type: 'stream_event', event: { type: 'message_delta', delta: {}, usage: { output_tokens: tokens } },
-  } as const)
+  const start = (tokens: number): StreamEvent => ({
+    type: 'stream_event',
+    event: {
+      type: 'message_start',
+      message: {
+        id: 'reused', type: 'message', role: 'assistant', model: 'fixture', content: [],
+        container: null, context_management: null, diagnostics: null,
+        stop_reason: null, stop_sequence: null, stop_details: null,
+        usage: normalizeUsage({ input_tokens: tokens, output_tokens: 0 }),
+      },
+    },
+  })
+  const delta = (tokens: number): Frame => ({
+    type: 'stream_event',
+    event: { type: 'message_delta', delta: {}, usage: { output_tokens: tokens } },
+  })
   const stop = { type: 'stream_event', event: { type: 'message_stop' } } as const
   const fallback = normalizeUsage({ input_tokens: 11, output_tokens: 13 })
   const reply = createAssistantMessage({ content: 'reply', usage: fallback })
   reply.message.model = 'fixture'
-  const model = spyOn(query, 'query').mockImplementation(async function* (params) {
+  const model = spyOn(source, 'query').mockImplementation(async function* (params) {
     yield request
     yield start(37)
     yield stop
-    yield { type: 'system', subtype: 'streaming_fallback', cause: 'stream_retry' }
+    yield createSystemStreamingFallbackMessage('stream_retry')
     yield start(7)
     yield delta(2)
     yield delta(9)
-    yield { type: 'system', subtype: 'streaming_fallback', cause: 'stream_error' }
+    yield createSystemStreamingFallbackMessage('stream_error')
     yield reply
     yield reply
     params.onNonStreamingFallbackUsage?.(fallback)
@@ -165,7 +193,7 @@ test('print counts each request across retries, fallbacks and subsequent submiss
     yield stop
     yield stop
     yield reply
-    return { reason: 'completed' } as never
+    return { reason: 'completed' } as const
   })
   try {
     const engine = createEngine()
@@ -195,13 +223,13 @@ test('print excludes child progress, history and other model totals from parent 
   child.message.model = 'fixture'
   const model = spyOn(query, 'query').mockImplementation(async function* () {
     yield { type: 'stream_request_start' }
-    yield {
-      type: 'progress', uuid: crypto.randomUUID(), parentToolUseID: 'agent', toolUseID: 'read',
-      data: { type: 'agent_progress', message: child },
-    }
+    yield createProgressMessage({
+      parentToolUseID: 'agent', toolUseID: 'read',
+      data: { type: 'agent_progress', message: child, agentId: asAgentId('worker'), prompt: 'Read' },
+    })
     yield child
     yield createAssistantMessage({ content: 'done' })
-    return { reason: 'completed' } as never
+    return { reason: 'completed' } as const
   })
   const totals = spyOn(await import('../cost-tracker.js'), 'getModelUsage').mockReturnValue({ helper: otherUsage })
   try {
@@ -227,14 +255,14 @@ test('a turn limit reports the non-streaming reply once even without a separate 
   const usage = normalizeUsage({ input_tokens: 7, output_tokens: 9 })
   const model = spyOn(query, 'query').mockImplementation(async function* () {
     yield { type: 'stream_request_start' }
-    yield { type: 'system', subtype: 'streaming_fallback', cause: '404_stream_creation' }
+    yield createSystemStreamingFallbackMessage('404_stream_creation')
     for (const content of ['first', 'last']) {
       const block = createAssistantMessage({ content, usage })
       block.message.model = 'fixture'
       yield block
     }
-    yield { type: 'attachment', attachment: { type: 'max_turns_reached', turnCount: 1, maxTurns: 1 } }
-    return { reason: 'completed' } as never
+    yield createAttachmentMessage({ type: 'max_turns_reached', turnCount: 1, maxTurns: 1 })
+    return { reason: 'completed' } as const
   })
   try {
     const results = []

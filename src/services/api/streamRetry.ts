@@ -27,7 +27,7 @@ import {
 } from "./withRetry.js";
 
 /** Messages a streaming query attempt can emit. Mirrors queryModel's yield type. */
-type StreamQueryMessage =
+export type StreamQueryMessage =
   | StreamEvent
   | AssistantMessage
   | SystemAPIErrorMessage

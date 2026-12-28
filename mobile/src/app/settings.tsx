@@ -1,7 +1,7 @@
 import { phoneId } from '../core/localRuntime'
 import { useCallback, useState } from 'react'
 import { Linking, Platform, ScrollView, View } from 'react-native'
-import { router, useFocusEffect } from 'expo-router'
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import Constants from 'expo-constants'
 import { isH5 } from '../state/h5'
 import { pushTokens, useApp, useConnection } from '../state/AppContext'
@@ -57,6 +57,7 @@ import {
   type PushTestResult,
 } from '../ui/settings/deliveryModel'
 import { quietSummary } from '../ui/settings/settingsModel'
+import { openDeviceSettings } from '../ui/navigation'
 import { PRODUCT_NAME } from '../config/productIdentity.generated'
 
 type NotificationKey = 'decisions' | 'completed' | 'errors'
@@ -72,7 +73,9 @@ export default function Settings() {
   const colors = useColors()
   const { appearance, setAppearance } = useTheme()
   const { preferences, update, error: preferenceError, awakeIssue } = usePreferences()
-  const { registry, startPhone } = useApp()
+  const { registry, startPhone, workspaceAvailable } = useApp()
+  const { source } = useLocalSearchParams<{ source?: string }>()
+  const fromWorkspace = workspaceAvailable && source === 'workspace'
   const { host, client } = useConnection()
   const local = host?.id === phoneId
   const push = usePushRegistration(host?.id)
@@ -201,16 +204,16 @@ export default function Settings() {
         contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
         keyboardShouldPersistTaps="handled"
       >
-        <LargeTitle title="设置" style={{ paddingTop: 12, paddingBottom: 18 }} />
+        <LargeTitle title={fromWorkspace ? '手机设置' : '设置'} style={{ paddingTop: 12, paddingBottom: 18 }} />
         <InlineError text={preferenceError} style={{ marginBottom: 8 }} />
 
-        {host ? (
+        {host && !fromWorkspace ? (
           <Group style={{ marginBottom: 16 }}>
             <ListRow
               title="模型配置"
               subtitle={host.name}
               trailing={<Chev />}
-              onPress={() => router.push({ pathname: '/models', params: { host: host.id } })}
+              onPress={() => openDeviceSettings(host.id, 'providers')}
             />
           </Group>
         ) : null}
@@ -308,7 +311,7 @@ export default function Settings() {
           </>
         )}
 
-        <SectionHeader title="外观" />
+        <SectionHeader title={fromWorkspace ? '手机任务面板外观' : '外观'} />
         <Segmented
           label="外观"
           style={{ padding: 3, gap: 0 }}

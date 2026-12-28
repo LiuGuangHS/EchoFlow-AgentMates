@@ -162,12 +162,15 @@ export function parseWorkflowHistory(raw: unknown): ChatWorkflow[] {
   return results
 }
 
-export async function loadWorkflowHistory(client: Pick<ApiClient, 'get' | 'host'>, sessionId: string, signal: AbortSignal) {
+export function fetchWorkflowHistory(client: Pick<ApiClient, 'get' | 'host'>, sessionId: string, signal: AbortSignal) {
   const path = client.host.auth === 'remote'
     ? sessionPath(sessionId) + '/workflows'
     : '/api/workflows/session-runs/' + encodeURIComponent(sessionId)
-  const response = await client.get<unknown>(path, { signal })
-  return parseWorkflowHistory(response)
+  return client.get<{ runs: { startedAt: number; updatedAt?: number }[] }>(path, { signal })
+}
+
+export async function loadWorkflowHistory(client: Pick<ApiClient, 'get' | 'host'>, sessionId: string, signal: AbortSignal) {
+  return parseWorkflowHistory(await fetchWorkflowHistory(client, sessionId, signal))
 }
 
 /** Older hosts also attach terminal notices to transcript pages, oldest first. */

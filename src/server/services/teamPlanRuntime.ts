@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { migrationMaintenance } from '../migrationMaintenance.js'
+import { readFileSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { z } from 'zod/v4'
 import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanAction, type TeamPlanRecord, type TeamPlanMember, type TeamPlanTask } from '../../shared/teamPlan.js'
 import { conversationService, ProcessExitUnconfirmedError, type TeamInterrupt } from './conversationService.js'
 import type { TeamPlanLeaderNotice, TeamRuntimeAction } from './teamPlanService.js'
@@ -17,10 +19,11 @@ import { validateTeamPlanPresetSource } from '../../utils/swarm/teamPlanPresetSo
 import { readTeamPlan, findTeamPlanForSession, mutateTeamPlan, setRunningMemberRuntime, TeamPlanError } from '../../utils/swarm/teamPlanStore.js'
 import { cleanupTeamDirectories, getTeamDir, mutateTeamFileAsync, readTeamFile, writeTeamFileAsync, type TeamFile } from '../../utils/swarm/teamHelpers.js'
 import { getTeamsDir as getTeamsDirectory } from '../../utils/envUtils.js'
+import { isENOENT } from '../../utils/errors.js'
 import { TEAM_LEAD_NAME } from '../../utils/swarm/constants.js'
 import { createTask, deleteTask, listTasks, updateTask, withTaskListLifecycleLock, getCanonicalTeamTaskListId, type Task } from '../../utils/tasks.js'
 import { parseMemberCommand } from '../../utils/swarm/memberCommand.js'
-import { readUnreadMessages, readMailboxHistory, markMessagesAsReadByPredicate, writeToMailbox, createIdleNotification, formatTeammateMessages, isShutdownRequest, type TeammateMessage } from '../../utils/teammateMailbox.js'
+import { getInboxPath, readUnreadMessages, readMailboxHistory, markMessagesAsReadByPredicate, writeToMailbox, createIdleNotification, formatTeammateMessages, isShutdownRequest, type TeammateMessage } from '../../utils/teammateMailbox.js'
 import { formatTeammateAutoContinuePrompt, isTransientTurnFailure, summarizeTurnFailure, TEAMMATE_AUTO_CONTINUE_DELAYS_MS } from '../../utils/swarm/turnFailure.js'
 import { getClaudeAgentModelFamily } from '../../utils/model/agentModelRouting.js'
 import { getCanonicalName } from '../../utils/model/model.js'
@@ -49,6 +52,18 @@ export function setTeamRuntimeTimingForTests(overrides: Partial<typeof timing> |
 const RESULT_TEXT_LIMIT = 4_000
 const FAILURE_REASON_LIMIT = 200
 
+const userStopSchema = z.object({
+  version: z.literal(1),
+  incarnationId: z.string(),
+  planId: z.string(),
+  sessionId: z.string(),
+  at: z.number().int(),
+  // A missing snapshot requires explicit recovery, even if the clock moved.
+  keys: z.array(z.string().regex(/^[a-f0-9]{64}$/)).nullable(),
+}).passthrough()
+type UserStop = z.infer<typeof userStopSchema>
+type MailBoundary = Pick<UserStop, 'at' | 'keys'>
+
 type WorkerRuntime = {
   member: TeamPlanMember
   sessionId: string
@@ -62,8 +77,10 @@ type WorkerRuntime = {
   restartHistory: number[]
   /** Automatic restarts stopped after a crash loop; only an explicit message retries. */
   restartsExhausted: boolean
-  /** The user's Stop ended this process; resuming it is not a crash restart. */
-  stoppedByUser?: boolean
+  /** A fresh instruction releases only the member it addresses. */
+  userStop?: UserStop
+  /** Only lead mail sent after the user speaks to the lead again can resume work. */
+  leadAfter?: MailBoundary
   /** The app or its server restarted while the member was still at work, ending its process. */
   stoppedByRestart?: boolean
   /** A lost retry timer must not turn queued handoffs into another attempt. */
@@ -109,14 +126,6 @@ type TeamLaunch = {
   supervising: boolean
   stopped: boolean
   stopping?: Promise<void>
-  /** Set by the user's Stop: hold automatic work until the lead or the user acts again. */
-  pausedAt?: number
-  /**
-   * When the user next messaged the lead after a Stop. Only lead instructions
-   * written since then resume the team: earlier ones were sent before the
-   * user's Stop took effect, or in turns the user never asked for.
-   */
-  resumeAllowedAt?: number
   permissionMode: string
   /** Tasks this launch created. A launch that released no member takes them back. */
   createdTaskIds: string[]
@@ -323,20 +332,39 @@ function matchesWorker(worker: WorkerRuntime, entry: TeamFile['members'][number]
     (!entry.planMemberId || entry.planMemberId === worker.member.id)
 }
 
+function savedUserStop(plan: TeamPlanRecord, entry: MemberEntry): UserStop | undefined {
+  if (entry.userStop === undefined) return
+  const stop = userStopSchema.safeParse(entry.userStop)
+  if (!stop.success || stop.data.incarnationId !== plan.incarnationId || stop.data.planId !== plan.planId ||
+      stop.data.sessionId !== entry.sessionId) throw new TeamPlanError('Unsupported or mismatched member stop')
+  return stop.data
+}
+
+// An exit result can win the roster lock before the Stop callback does.
+function memberForUpdate(plan: TeamPlanRecord, raw: TeamFile['members'][number], stop?: UserStop): MemberEntry {
+  const entry = memberControl(raw)
+  savedUserStop(plan, entry)
+  if (stop) {
+    entry.userStop = stop
+    if (stop.keys === null) entry.hold ??= 'paused'
+  }
+  return entry
+}
+
 async function updateWorkerEntry(launch: TeamLaunch, worker: WorkerRuntime, update: (entry: MemberEntry) => MemberEntry): Promise<boolean> {
-  const pausedAt = launch.pausedAt
+  const userStop = worker.userStop
   let updated = false
   try {
     await mutateTeamFileAsync(launch.plan.teamName, team => {
-      if (!ownsTeam(launch, team) || launch.pausedAt !== pausedAt) return
+      if (!ownsTeam(launch, team) || worker.userStop !== userStop) return
       const index = team.members.findIndex(entry => matchesWorker(worker, entry))
       if (index === -1) return
       const members = [...team.members]
-      members[index] = update(memberControl(members[index]!))
+      members[index] = update(memberForUpdate(launch.plan, members[index]!, userStop))
       updated = true
       return { ...team, members }
     })
-    return updated && !launch.stopped && launch.pausedAt === pausedAt
+    return updated && !launch.stopped && worker.userStop === userStop
   } catch (error) {
     // A failed roster write cannot admit work. Leave any instruction in the inbox.
     console.warn(`[TeamPlanRuntime] cannot update member ${worker.member.name}:`, error instanceof Error ? error.message : error)
@@ -365,7 +393,7 @@ async function notifyLead(launch: TeamLaunch, worker: WorkerRuntime, options: { 
 
 async function writeLeadMessage(launch: TeamLaunch, worker: WorkerRuntime, text: string): Promise<void> {
   const write = () => {
-    if (launch.pausedAt || worker.frozen || !ownsWorker(launch, worker)) return
+    if (worker.userStop || worker.frozen || !ownsWorker(launch, worker)) return
     return writeToMailbox(TEAM_LEAD_NAME, { from: worker.member.name, timestamp: new Date().toISOString(), text }, launch.plan.teamName)
   }
   // A lost failure notice is exactly how a member silently drops out of a long
@@ -429,7 +457,7 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
     }
     if (message?.type !== 'result' || message.parent_tool_use_id) return
     if (worker.unstartedMail?.size && conversationService.hasSession(worker.sessionId) &&
-        !launch.stopped && !launch.pausedAt && !worker.frozen && !worker.stoppedByUser) {
+        !launch.stopped && !worker.userStop && !worker.frozen) {
       const summary = typeof message.result === 'string' ? capText(message.result, RESULT_TEXT_LIMIT) : ''
       const status = message.is_error ? 'Previous turn failed' : 'Previous turn completed'
       void migrationMaintenance.track(trackWorkerPowerOperation(worker, () =>
@@ -441,7 +469,7 @@ async function startWorkerProcess(launch: TeamLaunch, worker: WorkerRuntime, res
     worker.powerTurnPending = false
     void migrationMaintenance.track(trackWorkerPowerOperation(worker, async () => {
       await handleWorkerResult(launch, worker, message)
-      if (completed && !launch.stopped && !launch.pausedAt && !worker.stoppedByUser) powerActivityClock.completed()
+      if (completed && !launch.stopped && !worker.userStop && !worker.frozen) powerActivityClock.completed()
     })).catch(error => console.error(`[TeamPlanRuntime] cannot record ${member.name}'s turn`, error))
   })
 }
@@ -467,8 +495,8 @@ async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 
   worker.restartHistory = worker.restartHistory.filter(at => now - at < WORKER_RESTART_WINDOW_MS)
   // Stopping the team is the user's choice, not a crash: however often the
   // user stops and resumes, bringing a member back never trips the guard.
-  const resumingFromStop = worker.stoppedByUser === true
-  if (reason === 'message' && !resumingFromStop && (worker.restartsExhausted || worker.restartHistory.length >= WORKER_MAX_RESTARTS_IN_WINDOW)) {
+  const userStop = worker.userStop
+  if (reason === 'message' && !userStop && (worker.restartsExhausted || worker.restartHistory.length >= WORKER_MAX_RESTARTS_IN_WINDOW)) {
     if (!worker.restartsExhausted) {
       worker.restartsExhausted = true
       await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false, terminated: true, lastError: 'Stopped restarting after repeated exits. A message from the user restarts it.' }))
@@ -493,13 +521,12 @@ async function restartWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: 
         if (admitted) await updateWorkerEntry(launch, worker, entry => ({ ...entry, restarting: false }))
         return false
       }
-      worker.stoppedByUser = false
-      if (!resumingFromStop) worker.restartHistory.push(now)
+      if (!userStop) worker.restartHistory.push(now)
       if (reason === 'user') worker.restartsExhausted = false
       await startWorkerProcess(launch, worker, true, candidate)
       // The team was ended, or the user pressed Stop while this process was
       // starting and Stop's kill pass could not see it yet.
-      if (!ownsWorker(launch, worker) || worker.stoppedByUser || (worker.frozen && reason !== 'resume')) {
+      if (!ownsWorker(launch, worker) || worker.userStop !== userStop || (worker.frozen && reason !== 'resume')) {
         await stopRestartingWorker(launch, worker)
         if (!launch.stopped) await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false, terminated: true, restarting: false }))
         return false
@@ -548,20 +575,20 @@ function autoContinuePrompt(reason: string, attempt: number): string {
 async function autoContinueWorker(launch: TeamLaunch, worker: WorkerRuntime, reason: string, attempt: number): Promise<void> {
   if (migrationMaintenance.isActive) return
   worker.autoContinueTimer = undefined
-  if (launch.stopped || launch.pausedAt || worker.frozen || worker.changePending || !conversationService.hasSession(worker.sessionId)) return
+  if (launch.stopped || worker.userStop || worker.frozen || worker.changePending || !conversationService.hasSession(worker.sessionId)) return
   // Queued mail resumes the member anyway, with the newer context.
   if ((await readUnreadMessages(worker.member.name, launch.plan.teamName)).length > 0) return
   const entry = readTeamFile(launch.plan.teamName)?.members.find(member => member.sessionId === worker.sessionId)
   if (!entry || entry.isActive || heldState(memberControl(entry)) || approvalIds(worker.sessionId).length) return
   const admitted = await updateWorkerEntry(launch, worker, current => ({ ...current, isActive: true }))
-  if (launch.stopped || launch.pausedAt || worker.autoContinueAttempts !== attempt) return
+  if (launch.stopped || worker.userStop || worker.autoContinueAttempts !== attempt) return
   if (!admitted) {
     interruptRetry(worker, reason)
     return
   }
   worker.powerTurnPending = true
   const sent = await conversationService.sendMessage(worker.sessionId, autoContinuePrompt(reason, attempt), undefined, {
-    canSend: () => !launch.pausedAt && !worker.frozen && !worker.changePending && !approvalIds(worker.sessionId).length && ownsWorker(launch, worker),
+    canSend: () => !worker.userStop && !worker.frozen && !worker.changePending && !approvalIds(worker.sessionId).length && ownsWorker(launch, worker),
   })
   if (sent) return
   // No retry is scheduled any more: report the failure instead of leaving a
@@ -600,7 +627,7 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
     return
   }
   worker.commandTurnPending = false
-  if (launch.pausedAt || worker.frozen) {
+  if (worker.userStop || worker.frozen) {
     // The user's Stop already accounted for this turn; a burst of failure
     // notices would only make the lead restart members the user just halted.
     await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false, ...(alive ? {} : { terminated: true }) }))
@@ -645,7 +672,7 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
     const recorded = await updateWorkerEntry(launch, worker, entry => ({
       ...entry, isActive: false, lastError: reason, autoRetry: { attempt, max: timing.autoContinueDelaysMs.length, nextAt: Date.now() + delay },
     }))
-    if (launch.stopped || launch.pausedAt || worker.autoContinueAttempts !== attempt) return
+    if (launch.stopped || worker.userStop || worker.autoContinueAttempts !== attempt) return
     if (!recorded) {
       interruptRetry(worker, reason)
       return
@@ -736,6 +763,7 @@ function rememberApprovals(launch: TeamLaunch, worker: WorkerRuntime): void {
 /** The admission marker survives a crash between writing to the SDK and recording its reply. */
 async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[], text: string, brief: boolean, command = false) {
   if (worker.frozen || worker.changePending || worker.uncertainDelivery || worker.pendingAcknowledgement) return false
+  const userStop = worker.userStop
   const id = randomUUID()
   const keys = messages.map(receiptKey)
   let reserved = false
@@ -747,7 +775,16 @@ async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, message
       mailDelivery: { id, keys, state: 'sending', brief },
     }
   })
-  if (!admitted || !reserved) return false
+  if (!reserved) return false
+  if (!admitted) {
+    // Stop or a lost lease can invalidate admission after the reservation was
+    // published. Only this caller knows it has not yet invoked the SDK.
+    await updateWorkerEntry(launch, worker, entry =>
+      entry.mailDelivery?.id === id && entry.mailDelivery.state === 'sending'
+        ? { ...entry, mailDelivery: undefined, isActive: false }
+        : entry)
+    return false
+  }
   cancelAutoContinue(worker)
   worker.commandTurnPending = command
   worker.powerTurnPending = !command
@@ -759,7 +796,7 @@ async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, message
       canSend: () => {
         const team = readTeamFile(launch.plan.teamName)
         const member = team?.members.find(candidate => candidate.sessionId === worker.sessionId)
-        return (command || !launch.pausedAt) && !worker.frozen && !worker.changePending && ownsTeam(launch, team) && !!member &&
+        return worker.userStop === userStop && !worker.frozen && !worker.changePending && ownsTeam(launch, team) && !!member &&
           memberControl(member).mailDelivery?.id === id && !approvalIds(worker.sessionId).length
       },
     })
@@ -768,15 +805,23 @@ async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, message
     worker.frozen = true
     throw error
   }
-  if (accepted) worker.pendingAcknowledgement = { deliveryId: id, keys: new Set(keys) }
-  else {
+  if (accepted) {
+    worker.pendingAcknowledgement = { deliveryId: id, keys: new Set(keys) }
+    // Restarting a process is not delivery. Retire the boundary with the
+    // accepted batch, never for a command or a newer Stop.
+    if (!command && userStop && worker.userStop === userStop) {
+      worker.userStop = undefined
+      worker.leadAfter = undefined
+      powerActivityClock.changed()
+    }
+  } else {
     worker.commandTurnPending = false
     worker.powerTurnPending = false
   }
   await updateWorkerEntry(launch, worker, entry => {
     if (entry.mailDelivery?.id !== id) return entry
     return accepted
-      ? { ...entry, mailDelivery: { ...entry.mailDelivery, state: 'accepted' }, ...(brief ? { awaitingDependencies: undefined } : {}) }
+      ? { ...entry, userStop: worker.userStop, mailDelivery: { ...entry.mailDelivery, state: 'accepted' }, ...(brief ? { awaitingDependencies: undefined } : {}) }
       : { ...entry, isActive: false, mailDelivery: undefined }
   })
   return accepted
@@ -798,7 +843,7 @@ async function acknowledgeWorkerMail(launch: TeamLaunch, worker: WorkerRuntime):
     if (!entry.mailDelivery || entry.mailDelivery.id !== pending.deliveryId ||
         !entry.mailDelivery.keys.every(key => pending.keys.has(key))) return entry
     return {
-      ...entry, mailDelivery: undefined,
+      ...entry, userStop: worker.userStop, mailDelivery: undefined,
       ...(entry.mailDelivery.brief ? { awaitingDependencies: undefined } : {}),
     }
   })) return false
@@ -811,13 +856,12 @@ async function deliverToWorker(launch: TeamLaunch, worker: WorkerRuntime, messag
 }
 
 async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[]): Promise<boolean> {
-  if (launch.stopped || launch.pausedAt || worker.frozen) return false
+  if (launch.stopped || worker.frozen || (worker.userStop && !hasResumeMessage(worker, messages))) return false
   // A new instruction starts a fresh retry budget: the lead or the user has
   // looked at the failure and decided the member should go on.
   worker.autoContinueAttempts = 0
   // The message replaces any scheduled retry and answers the last failure;
   // the turn it starts records its own outcome.
-  worker.stoppedByUser = false
   // A member that has not started yet gets its approved instructions with the
   // first thing it is told, unless that is only to shut down.
   const starts = worker.brief !== undefined && !messages.every(message => isShutdownRequest(message.text))
@@ -885,22 +929,11 @@ function awaitingExplicitRetry(worker: WorkerRuntime, messages: TeammateMessage[
 }
 
 /** Whether this supervisor pass leaves these messages in the inbox (the rules in superviseLaunch). */
-function isHeldThisPass(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[], leadAlive: boolean): boolean {
+function isHeldThisPass(worker: WorkerRuntime, messages: TeammateMessage[], leadAlive: boolean): boolean {
   if (awaitingExplicitRetry(worker, messages)) return true
-  if (launch.pausedAt !== undefined && !hasPausedLaunchResumeMessage(launch, messages)) return true
+  if (worker.userStop && !hasResumeMessage(worker, messages)) return true
   if (worker.brief !== undefined && !messages.some(message => message.from === 'user' || isShutdownRequest(message.text))) return true
   return !conversationService.hasSession(worker.sessionId) && !leadAlive && !messages.some(message => message.from === 'user')
-}
-
-/**
- * Bring back a stopped member to run a command. The command resumes nothing,
- * so a member the user stopped still counts as stopped by the user once its
- * process is up: the lead hears so with the user's next message.
- */
-async function restartForCommand(launch: TeamLaunch, worker: WorkerRuntime): Promise<void> {
-  const stoppedByUser = worker.stoppedByUser === true
-  const started = await restartWorker(launch, worker, 'user')
-  if (started && stoppedByUser) worker.stoppedByUser = true
 }
 
 /**
@@ -940,12 +973,37 @@ async function startWhenReady(launch: TeamLaunch, worker: WorkerRuntime, tasks: 
   }
 }
 
-function hasPausedLaunchResumeMessage(launch: TeamLaunch, messages: TeammateMessage[]): boolean {
-  if (launch.pausedAt === undefined) return false
+const stopInboxSchema = z.array(z.object({
+  id: z.string().optional(), from: z.string(), text: z.string(), timestamp: z.string(), read: z.boolean().default(false),
+}))
+
+// Stop is synchronous. Snapshot the atomically published inbox before signalling
+// processes. Only envelopes tied with the clock or ahead of it need a digest.
+function mailBoundary(teamName: string, worker: WorkerRuntime, at: number, pending: string[] = []): MailBoundary {
+  try {
+    const content = readFileSync(getInboxPath(worker.member.name, teamName), 'utf8')
+    const mail = content.trim() ? stopInboxSchema.parse(JSON.parse(content)) : []
+    const keys = new Set(pending)
+    for (const message of mail) {
+      if (!message.read && Date.parse(message.timestamp) >= at) keys.add(receiptKey(message))
+    }
+    return { at, keys: [...keys] }
+  } catch (error) {
+    return { at, keys: isENOENT(error) ? pending : null }
+  }
+}
+
+function afterBoundary(boundary: MailBoundary, message: TeammateMessage) {
+  return boundary.keys !== null && Date.parse(message.timestamp) >= boundary.at && !boundary.keys.includes(receiptKey(message))
+}
+
+function hasResumeMessage(worker: WorkerRuntime, messages: TeammateMessage[]): boolean {
+  const { userStop, leadAfter } = worker
+  if (!userStop) return false
   return messages.some(message => {
-    const at = Date.parse(message.timestamp)
-    if (message.from === 'user') return at >= launch.pausedAt! && !isUserCommand(message)
-    return message.from === TEAM_LEAD_NAME && launch.resumeAllowedAt !== undefined && at >= launch.resumeAllowedAt
+    if (!afterBoundary(userStop, message)) return false
+    if (message.from === 'user') return !isUserCommand(message)
+    return message.from === TEAM_LEAD_NAME && leadAfter && afterBoundary(leadAfter, message)
   })
 }
 
@@ -1011,16 +1069,18 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     // CLI would fold that message into the command's turn and its outcome
     // would never reach the lead.
     if (worker.commandTurnPending) continue
+    const stop = worker.userStop
     const unread = await readUnreadMessages(worker.member.name, launch.plan.teamName)
+    if (worker.userStop !== stop) continue
     // The command runs on the member's next idle turn, after what is ahead of
     // it in the inbox unless this pass holds that back anyway (a stopped team,
     // a member waiting on its dependencies, a stopped member without a lead).
     // It acts on this member's context and resumes nothing; what follows it
     // waits its turn.
-    const commandAt = unread.findIndex(isUserCommand)
-    if (commandAt !== -1 && (commandAt === 0 || isHeldThisPass(launch, worker, unread.slice(0, commandAt), leadAlive))) {
+    const commandAt = unread.findIndex(message => isUserCommand(message) && (!stop || afterBoundary(stop, message)))
+    if (commandAt !== -1 && (commandAt === 0 || isHeldThisPass(worker, unread.slice(0, commandAt), leadAlive))) {
       if (!conversationService.hasSession(worker.sessionId)) {
-        void migrationMaintenance.track(restartForCommand(launch, worker))
+        void migrationMaintenance.track(restartWorker(launch, worker, 'user'))
         continue
       }
       if (entry?.isActive) continue
@@ -1029,14 +1089,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     }
     const messages = commandAt === -1 ? unread : unread.slice(0, commandAt)
     if (awaitingExplicitRetry(worker, messages)) continue
-    if (launch.pausedAt) {
-      // Only a new instruction resumes a paused team: the user's own message to
-      // a member, or the lead's once the user has spoken to it again.
-      if (!hasPausedLaunchResumeMessage(launch, messages)) continue
-      launch.pausedAt = undefined
-      launch.resumeAllowedAt = undefined
-      powerActivityClock.changed()
-    }
+    if (stop && !hasResumeMessage(worker, messages)) continue
     // A member that waits on dependencies is started by its tasks, or by the
     // user writing to it. What the lead or a teammate sends it meanwhile (a
     // forwarded result, a broadcast) waits in its inbox and arrives with its
@@ -1118,29 +1171,52 @@ function pauseLaunchesForLead(parentSessionId: string, interrupt?: TeamInterrupt
         !(launch.plan.incarnationId === target.incarnationId && launch.plan.teamName === target.teamName &&
           ancestors.has(launch.plan.planId))) continue
     paused = true
-    launch.pausedAt = Date.now()
+    const at = Date.now()
     powerActivityClock.changed()
-    launch.resumeAllowedAt = undefined
+    const { incarnationId, planId, teamName } = launch.plan
+    // A user instruction can already be admitted while its inbox write waits for a lock.
+    const pending = interrupt ? teamService.pendingMemberMessageKeys(teamName) : []
     for (const worker of launch.workers.values()) {
       cancelAutoContinue(worker)
-      worker.stoppedByUser = true
+      worker.leadAfter = undefined
+      if (interrupt) {
+        worker.userStop = { version: 1, incarnationId, planId, sessionId: worker.sessionId, ...mailBoundary(teamName, worker, at, pending) }
+        if (worker.userStop.keys === null) worker.frozen = true
+      } else worker.frozen = true
       worker.wakeNoticePending = true
     }
     // No notice goes to the lead's mailbox: delivering it would start a lead
     // turn right after the user stopped everything. The user's next message
     // carries it instead (noteLeadUserMessage).
-    const workers = [...launch.workers.values()]
-    const exits = workers.map(worker => interrupt?.stopWorker(worker.sessionId, worker.member.id, launch.plan.planId))
-    void migrationMaintenance.track(Promise.allSettled(exits).then(results => {
-      const sessions = new Set(workers.filter((worker, index) =>
-        results[index]?.status === 'fulfilled' && worker.stoppedByUser).map(worker => worker.sessionId))
-      return mutateTeamFileAsync(launch.plan.teamName, team => {
-        if (!ownsTeam(launch, team) || !launch.pausedAt) return
-        return { ...team, members: team.members.map(entry =>
-          entry.sessionId && sessions.has(entry.sessionId) && (!interrupt || !conversationService.hasSession(entry.sessionId))
-            ? { ...entry, isActive: false, terminated: true } : entry) }
+    const workers = [...launch.workers.values()].map(worker => ({ worker, stop: worker.userStop }))
+    const record = async (exits?: PromiseSettledResult<void>[]) => {
+      await mutateTeamFileAsync(teamName, team => {
+        if (!ownsTeam(launch, team)) return
+        for (const [index, { worker, stop }] of workers.entries()) {
+          if (worker.userStop !== stop) continue
+          const slot = team.members.findIndex(item => matchesWorker(worker, item))
+          if (slot < 0) continue
+          const entry = memberForUpdate(launch.plan, team.members[slot]!, stop)
+          if (exits?.[index]?.status === 'fulfilled' && (!interrupt || !conversationService.hasSession(worker.sessionId))) {
+            entry.isActive = false
+            entry.terminated = true
+          }
+          team.members[slot] = entry
+        }
       })
-    })).catch(error => console.error('[TeamPlanRuntime] cannot record the paused team', error))
+    }
+    // Queue the boundary before signalling any process. The exit write also
+    // retries a failed first write without claiming unconfirmed exits.
+    const boundary = interrupt ? record().catch(error => console.warn('[TeamPlanRuntime] cannot record Stop before exit', error)) : undefined
+    const exits = workers.map(({ worker }) => interrupt?.stopWorker(worker.sessionId, worker.member.id, planId))
+    const operation = Promise.all([boundary, Promise.allSettled(exits)]).then(([, results]) => record(results))
+    stoppingOperations.add(operation)
+    const recorded = migrationMaintenance.track(operation).catch(error => console.error('[TeamPlanRuntime] cannot record the paused team', error))
+      .finally(() => {
+        stoppingOperations.delete(operation)
+        powerActivityClock.changed()
+      })
+    interrupt?.trackPause(recorded)
   }
   return paused
 }
@@ -1158,22 +1234,35 @@ function pauseLaunchesForLead(parentSessionId: string, interrupt?: TeamInterrupt
  * otherwise take the team it proposed for one that is running.
  */
 export async function noteLeadUserMessage(parentSessionId: string): Promise<void> {
+  // Capture the user's turn before the first lookup can yield to a newer Stop.
+  const teams = [...launches.values()].filter(launch => launch.parentId === parentSessionId && !launch.stopped)
+  const stops = new Map<WorkerRuntime, UserStop | undefined>()
+  const at = Date.now()
+  for (const launch of teams) {
+    for (const worker of launch.workers.values()) {
+      stops.set(worker, worker.userStop)
+      if (worker.userStop && !worker.leadAfter?.keys) worker.leadAfter = mailBoundary(launch.plan.teamName, worker, at)
+    }
+  }
+  const canSend = () => teams.every(launch => !launch.stopped && launches.get(launch.plan.planId) === launch &&
+    [...launch.workers.values()].every(worker => worker.userStop === stops.get(worker)))
   const plan = await findTeamPlanForSession(parentSessionId).catch(() => null)
+  if (!canSend()) return
   if (plan?.state === 'launch_failed' && !failedLaunchesNoticed.has(`${plan.planId}:${plan.revision}`)) {
     failedLaunchesNoticed.add(`${plan.planId}:${plan.revision}`)
     const error = plan.launch?.error?.trim()
     const failure = error && error.length > LAUNCH_ERROR_NOTICE_CHARS ? `${error.slice(0, LAUNCH_ERROR_NOTICE_CHARS)}…` : error
-    await conversationService.sendMessage(parentSessionId, teamLaunchFailedNotice(plan.teamName, !!plan.parentPlanId, failure), undefined, { synthetic: true })
+    await conversationService.sendMessage(parentSessionId, teamLaunchFailedNotice(plan.teamName, !!plan.parentPlanId, failure), undefined, { synthetic: true, canSend })
   }
-  for (const launch of launches.values()) {
-    if (launch.parentId !== parentSessionId || launch.stopped) continue
-    if (launch.pausedAt) launch.resumeAllowedAt = Date.now()
+  for (const launch of teams) {
+    if (!canSend()) return
     const waiting = [...launch.workers.values()].filter(worker => worker.released && !worker.frozen && worker.wakeNoticePending)
     if (waiting.length === 0) continue
     for (const worker of waiting) worker.wakeNoticePending = false
-    const stoppedByUser = waiting.some(worker => worker.stoppedByUser)
+    const stoppedByUser = waiting.some(worker => worker.userStop)
     const stoppedByRestart = !stoppedByUser && waiting.every(worker => worker.stoppedByRestart && !worker.failure)
     const tasks = await listTasks(getCanonicalTeamTaskListId(launch.plan.teamName)).catch(() => [] as Task[])
+    if (!canSend()) return
     const unresolved = unresolvedTaskIds(tasks)
     const lines = waiting.map(worker => {
       const open = tasks.filter(task => task.owner === worker.member.name && task.status !== 'completed')
@@ -1196,7 +1285,7 @@ export async function noteLeadUserMessage(parentSessionId: string): Promise<void
       parentSessionId,
       teamStoppedNotice(launch.plan.teamName, stoppedByUser ? 'user' : stoppedByRestart ? 'restart' : 'error', lines),
       undefined,
-      { synthetic: true },
+      { synthetic: true, canSend },
     )
   }
 }
@@ -1282,7 +1371,7 @@ type SelectedWorker = ControlledWorker & {
 async function resumeSelectedWorker({ launch, worker, previousHold, change }: SelectedWorker) {
   const previous = worker.member
   const needsStart = previousHold === 'start_failed'
-  const pausedAt = launch.pausedAt
+  const userStop = worker.userStop
   let started = false
   try {
     if (needsStart) {
@@ -1295,14 +1384,14 @@ async function resumeSelectedWorker({ launch, worker, previousHold, change }: Se
       }
     }
     await withTaskListLifecycleLock(getCanonicalTeamTaskListId(launch.plan.teamName), async () => {
-      if (!ownsWorker(launch, worker) || launch.pausedAt !== pausedAt || (started && !conversationService.hasSession(worker.sessionId))) {
+      if (!ownsWorker(launch, worker) || worker.userStop !== userStop || (started && !conversationService.hasSession(worker.sessionId))) {
         throw new TeamPlanError('Member identity changed during recovery')
       }
       if (change) {
         launch.plan = await setRunningMemberRuntime(launch.plan.teamName, launch.plan.planId, previous.id, change.runtime, change.providerName)
       }
       const recorded = await updateWorkerEntry(launch, worker, entry => ({
-        ...entry, hold: undefined, finishedAt: Date.now(),
+        ...entry, hold: undefined, userStop: undefined, finishedAt: Date.now(),
         ...(change ? {
           model: change.runtime.modelId, providerId: change.runtime.providerId,
           effortLevel: change.runtime.effortLevel, providerName: change.providerName,
@@ -1310,13 +1399,13 @@ async function resumeSelectedWorker({ launch, worker, previousHold, change }: Se
       }))
       if (!recorded) throw new TeamPlanError('Could not confirm the member recovery')
     })
-    if (launch.pausedAt !== pausedAt || !ownsWorker(launch, worker)) throw new TeamPlanError('Member was stopped during recovery')
+    if (worker.userStop !== userStop || !ownsWorker(launch, worker)) throw new TeamPlanError('Member was stopped during recovery')
     if (change) worker.member = { ...previous, ...change }
     worker.frozen = false
-    worker.stoppedByUser = false
     worker.wakeNoticePending = false
     worker.restartsExhausted = false
-    launch.pausedAt = undefined
+    worker.userStop = undefined
+    worker.leadAfter = undefined
   } catch (error) {
     if (started) await stopWorkerProcess(launch, worker)
     await updateWorkerEntry(launch, worker, entry => ({
@@ -1616,10 +1705,10 @@ export async function changeTeamMemberRuntime(teamName: string, agentId: string,
 async function applyMemberChange(launch: TeamLaunch, worker: WorkerRuntime, agentId: string, change: TeamMemberRuntimeChange) {
   const { teamName } = launch.plan
   const { name } = worker.member
-  const pausedAt = launch.pausedAt
+  const userStop = worker.userStop
   const editable = () => {
     const team = readTeamFile(teamName)
-    if (!ownsTeam(launch, team) || launch.pausedAt !== pausedAt || worker.starting || worker.frozen || worker.uncertainDelivery ||
+    if (!ownsTeam(launch, team) || worker.userStop !== userStop || worker.starting || worker.frozen || worker.uncertainDelivery ||
         worker.pendingAcknowledgement || worker.autoContinueTimer || approvalIds(worker.sessionId).length) return
     const entry = team.members.find(item => item.sessionId === worker.sessionId && item.name === name)
     if (!entry) return
@@ -1921,15 +2010,16 @@ export async function quiesceTeamPlanRuntimesForMigration(): Promise<void> {
 async function reconcileMailbox(teamName: string, name: string, delivery: MemberEntry['mailDelivery']) {
   const unread = await readUnreadMessages(name, teamName)
   const keys = new Set<string>()
-  if (!unread.length && !delivery) return { keys, uncertain: false }
+  if (!unread.length && !delivery) return { keys, uncertain: false, pending: [] }
   const history = await readMailboxHistory(name, teamName)
   const archived = new Set(history.filter(message => message.read).map(receiptKey))
-  for (const key of unread.map(receiptKey)) if (archived.has(key)) keys.add(key)
+  const unreadKeys = unread.map(receiptKey)
+  for (const key of unreadKeys) if (archived.has(key)) keys.add(key)
   if (delivery) {
-    if (delivery.state !== 'accepted' && !delivery.keys.every(key => archived.has(key))) return { keys, uncertain: true }
+    if (delivery.state !== 'accepted' && !delivery.keys.every(key => archived.has(key))) return { keys, uncertain: true, pending: [] }
     for (const key of delivery.keys) keys.add(key)
   }
-  return { keys, uncertain: false }
+  return { keys, uncertain: false, pending: unread.filter((_, index) => !keys.has(unreadKeys[index]!)) }
 }
 
 /**
@@ -1946,6 +2036,7 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
   const tasks = await listTasks(getCanonicalTeamTaskListId(plan.teamName))
   const memberIds = plan.launch?.memberIds ?? {}
   const workers = new Map<string, WorkerRuntime>()
+  const needsReview = new Set<string>()
   let taskMapping: Record<string, string> | undefined
   for (const member of plan.approvedSnapshot.members) {
     const sessionId = memberIds[member.id] ?? team.members.find(entry => entry.planMemberId === member.id && entry.backendType === 'process')?.sessionId
@@ -1955,10 +2046,11 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
     const saved = memberControl(entry)
     const worker: WorkerRuntime = { member, sessionId, released: true, autoContinueAttempts: 0, restartHistory: [], restartsExhausted: false, wokenForTaskIds: new Set() }
     worker.frozen = !!saved.hold || !!saved.approvalIds?.length || control?.state === 'pausing'
-    // The restart ended a member that was still at work. Nothing wakes it by
-    // itself, and the lead would wait for its report: the user's next message
-    // tells the lead to wake it (noteLeadUserMessage).
-    if (entry.terminated !== true && !conversationService.hasSession(sessionId)) {
+    worker.userStop = savedUserStop(plan, saved)
+    if (worker.userStop) {
+      worker.wakeNoticePending = true
+    } else if (entry.terminated !== true && !conversationService.hasSession(sessionId)) {
+      // The next user message tells the lead which turns the restart interrupted.
       worker.wakeNoticePending = true
       worker.stoppedByRestart = true
     }
@@ -1973,6 +2065,19 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
     // After a crash, only the overlapping identities need receipt repair.
     const delivery = saved.mailDelivery
     const receipt = await reconcileMailbox(plan.teamName, member.name, delivery)
+    // A failed Stop can leave an idle roster and a queued user instruction.
+    // Keep ordinary handoffs, explicit retries and receipt repair on their existing paths.
+    // An accepted delivery proves only its own keys. With no delivery marker,
+    // a stale live copy of archived mail follows the legacy inbox repair path.
+    const repairingArchive = !delivery && receipt.keys.size > 0
+    const pendingInstruction = receipt.pending.some(message => message.from === 'user')
+    // A direct user instruction can start a waiting member before its dependencies are ready.
+    const reviewMail = entry.awaitingDependencies
+      ? pendingInstruction
+      : entry.isActive !== false || (!entry.lastError && (entry.terminated || (!repairingArchive && pendingInstruction)))
+    if (receipt.pending.length && !worker.userStop && reviewMail) {
+      needsReview.add(sessionId)
+    }
     if (receipt.uncertain) {
       worker.uncertainDelivery = true
       worker.frozen = true
@@ -2000,10 +2105,13 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord): Promise<bo
         const worker = entry.sessionId && bySession.get(entry.sessionId)
         if (!worker || conversationService.hasSession(worker.sessionId)) return entry
         const { autoRetry, ...rest } = memberControl(entry)
+        if (!matchesWorker(worker, entry) || !isDeepStrictEqual(rest.userStop, worker.userStop)) {
+          throw new TeamPlanError('Member changed during recovery')
+        }
         if (rest.hold === 'resuming') rest.hold = 'unknown'
         if (rest.approvalIds?.length) rest.hold = 'waiting_approval'
         else if (finishedAllTasks(entry.name, tasks) && !rest.mailDelivery && rest.hold !== 'unknown') rest.hold = 'completed'
-        else if (control?.state === 'pausing' && !rest.hold) rest.hold = 'paused'
+        else if (!rest.hold && (control?.state === 'pausing' || worker.userStop?.keys === null || needsReview.has(worker.sessionId))) rest.hold = 'paused'
         if (rest.hold) worker.frozen = true
         if (autoRetry || entry.retryInterrupted === true) {
           interruptRetry(worker, entry.lastError || 'Automatic retry interrupted by restart')
@@ -2085,13 +2193,20 @@ export function listTeamPlanRuntimeParentIds(): string[] {
   return [...new Set([...launches.values()].map(launch => launch.parentId))]
 }
 
+/** A targetless interrupt would cancel these additions even while they wait for admission. */
+export function hasApprovedTeamAddition(parentSessionId: string): boolean {
+  return [...admitting.values(), ...launches.values()].some(({ plan }) =>
+    plan.sessionId === parentSessionId && !!plan.parentPlanId)
+}
+
 /** Whether a lead's approved team has a member mid-turn (keeps an unattended lead alive). */
 export function hasActiveTeamWorkForParent(parentSessionId: string): boolean {
   for (const launch of launches.values()) {
-    if (launch.parentId !== parentSessionId || launch.stopped || launch.pausedAt) continue
+    if (launch.parentId !== parentSessionId || launch.stopped) continue
     if (!launch.running) return true
     const team = readTeamFile(launch.plan.teamName)
     for (const worker of launch.workers.values()) {
+      if (worker.userStop) continue
       if (worker.autoContinueTimer || worker.starting || worker.powerOperations) return true
       if (!conversationService.hasSession(worker.sessionId)) continue
       if (team?.members.find(entry => entry.sessionId === worker.sessionId)?.isActive) return true
@@ -2113,10 +2228,10 @@ export async function hasPendingTeamPowerWork(): Promise<boolean> {
     for (const worker of launch.workers.values()) {
       if (!worker.released || worker.frozen || worker.uncertainDelivery) continue
       const mail = await readUnreadMessages(worker.member.name, launch.plan.teamName)
-      if (launch.pausedAt) {
+      if (worker.userStop) {
         // The same queued instruction that resumes the supervisor must block
         // power actions before that supervisor's next timer tick.
-        if (hasPausedLaunchResumeMessage(launch, mail)) return true
+        if (hasResumeMessage(worker, mail)) return true
         continue
       }
       if (mail.length > 0 && (leadAlive || mail.some(message => message.from === 'user'))) return true

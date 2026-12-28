@@ -17,6 +17,7 @@ function fixture(current?: () => Promise<NetworkSnapshot>) {
     },
   }
   let changes = 0
+  let immediate = 0
   const stop = watchNetwork(
     (listener) => {
       emit = listener
@@ -24,7 +25,8 @@ function fixture(current?: () => Promise<NetworkSnapshot>) {
     },
     () => changes++,
     timers,
-    current
+    current,
+    () => immediate++
   )
   return {
     emit: (state: NetworkSnapshot) => emit(state),
@@ -35,6 +37,7 @@ function fixture(current?: () => Promise<NetworkSnapshot>) {
       }
     },
     changes: () => changes,
+    immediate: () => immediate,
     pending: () => jobs.size,
     stop,
     removed: () => removed,
@@ -47,6 +50,7 @@ test('switching from Wi-Fi to cellular asks the session to check its connection 
   expect(f.pending()).toBe(0)
   f.emit({ type: 'CELLULAR', isConnected: true })
   f.emit({ type: 'CELLULAR', isConnected: true })
+  expect(f.immediate()).toBe(1)
   expect(f.changes()).toBe(0)
   f.settle()
   expect(f.changes()).toBe(1)
@@ -65,8 +69,10 @@ test('losing the network waits; getting it back checks at once', () => {
   const f = fixture()
   f.emit({ type: 'WIFI', isConnected: true })
   f.emit({ type: 'NONE', isConnected: false })
+  expect(f.immediate()).toBe(1)
   expect(f.pending()).toBe(0)
   f.emit({ type: 'WIFI', isConnected: true })
+  expect(f.immediate()).toBe(2)
   f.settle()
   expect(f.changes()).toBe(1)
 })
@@ -91,6 +97,7 @@ test('an initial report that only repeats the current state is not a change', as
   f.emit({ type: 'WIFI', isConnected: true })
   read({ type: 'WIFI', isConnected: true })
   await settleReads()
+  expect(f.immediate()).toBe(0)
   f.settle()
   expect(f.changes()).toBe(0)
   f.emit({ type: 'CELLULAR', isConnected: true })
@@ -104,6 +111,8 @@ test('a change reported before the current state could be read still counts', as
   f.emit({ type: 'CELLULAR', isConnected: true })
   read({ type: 'WIFI', isConnected: true })
   await settleReads()
+  expect(f.immediate()).toBe(1)
+  expect(f.changes()).toBe(0)
   f.settle()
   expect(f.changes()).toBe(1)
 })
@@ -115,6 +124,8 @@ test('a burst of reports collapses into one check, and stopping cancels it', () 
   f.emit({ type: 'WIFI', isConnected: true })
   expect(f.pending()).toBe(1)
   f.stop()
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  expect(f.immediate()).toBe(2)
   expect(f.pending()).toBe(0)
   expect(f.removed()).toBe(true)
   expect(f.changes()).toBe(0)

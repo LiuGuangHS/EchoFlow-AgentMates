@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { canOpenPhoneSettingsTab } from '../../lib/phoneWorkspace'
 import {
   FALLBACK_SLASH_COMMANDS,
   appendAgentSlashCommands,
@@ -282,6 +283,23 @@ describe('composerUtils', () => {
     expect(mergeSlashCommands([]).map((command) => command.name)).toContain('config')
     expect(mergeSlashCommands([]).map((command) => command.name)).not.toContain('plugins')
     expect(mergeSlashCommands([]).map((command) => command.name)).not.toContain('settings')
+  })
+
+  it.each([undefined, '/phone/projects'])('limits phone settings and commands to reachable panes (projectRoot=%s)', projectRoot => {
+    const workspace = { projectRoot }
+    expect(canOpenPhoneSettingsTab('providers', workspace)).toBe(true)
+    expect(canOpenPhoneSettingsTab('activity', workspace)).toBe(!workspace.projectRoot)
+    expect(canOpenPhoneSettingsTab('computerUse', workspace)).toBe(!workspace.projectRoot)
+    expect(resolveSlashUiAction('settings', workspace)).toEqual({ type: 'settings', tab: 'general' })
+    for (const command of ['status', 'cost', 'context']) {
+      expect(resolveSlashUiAction(command, workspace)).toEqual({ type: 'panel', command })
+      expect(resolveSlashUiAction(command, workspace, 'draft')?.type).toBe('unavailable')
+    }
+    for (const command of ['mcp', 'skills', 'save-workflow', 'memory', 'plugins', 'doctor', 'btw why']) {
+      expect(resolveSlashUiAction(command, workspace)?.type).toBe('unavailable')
+    }
+    expect(resolveSlashUiAction('plugin:check', workspace)).toBeNull()
+    expect(resolveSlashUiAction('memory/file.md', workspace)).toBeNull()
   })
 
   it('routes session inspection commands to the desktop panel', () => {

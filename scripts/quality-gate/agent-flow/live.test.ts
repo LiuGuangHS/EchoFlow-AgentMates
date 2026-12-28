@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -7,9 +7,12 @@ import {
   applyLiveTargetSandboxOverrides,
   collectLiveEffortFields,
   describeLiveTarget,
+  LIVE_SCENARIO_RUNNERS,
   resolveLiveTarget,
-} from './live.ts'
-import { LIVE_AGENT_FLOW_SCENARIOS, LIVE_FLOW_COVERAGE, LIVE_FLOW_EXCLUSIONS } from './liveScenarios.ts'
+} from './live'
+import { SessionSocket } from './execute'
+import { lanesForMode } from '../modes'
+import { LIVE_AGENT_FLOW_SCENARIOS, LIVE_FLOW_COVERAGE, LIVE_FLOW_EXCLUSIONS } from './liveScenarios'
 
 /**
  * Everything here runs without a provider. The parts of the live lane that can be
@@ -17,8 +20,11 @@ import { LIVE_AGENT_FLOW_SCENARIOS, LIVE_FLOW_COVERAGE, LIVE_FLOW_EXCLUSIONS } f
  * resolution and the confirmation gate — so those are exactly what is pinned.
  */
 
+const root = mkdtempSync(join(tmpdir(), 'agentmates-live-test-'))
+afterAll(() => rmSync(root, { recursive: true, force: true }))
+
 function configDirWith(providers: Array<{ id: string; name: string; models?: Record<string, string> }>) {
-  const dir = mkdtempSync(join(tmpdir(), 'agentmates-live-test-'))
+  const dir = mkdtempSync(join(root, 'config-'))
   mkdirSync(join(dir, 'echoflow-code'), { recursive: true })
   writeFileSync(
     join(dir, 'echoflow-code', 'providers.json'),
@@ -148,10 +154,36 @@ describe('confirmation banner', () => {
 })
 
 describe('live scenario catalog', () => {
+  test.each(['already complete', 'already idle', 'running', 'late delta'])('rejects false interrupt evidence: %s', async scenario => {
+    const socket = new SessionSocket('http://fixture.invalid', 'fixture')
+    socket.send = message => {
+      if (message.type === 'user_message') {
+        socket.messages.push({ type: 'content_delta' })
+        if (scenario === 'already complete') socket.messages.push({ type: 'message_complete' })
+        if (scenario === 'already idle') {
+          socket.messages.push({ type: 'system_notification', subtype: 'session_state_changed', data: { state: 'idle' } })
+        }
+      } else if (scenario === 'already idle') {
+        socket.messages.push({ type: 'message_complete' })
+      } else if (scenario === 'running') {
+        socket.messages.push({ type: 'session_state_changed', state: 'running' })
+      } else if (scenario === 'late delta') {
+        socket.messages.push({ type: 'message_complete' }, { type: 'content_delta' })
+      }
+    }
+    const run = LIVE_SCENARIO_RUNNERS['live-interrupt']({
+      baseUrl: 'http://fixture.invalid', workRoot: root, configDir: root, artifactDir: root, stepTimeoutMs: 50,
+      target: { providerId: 'fixture', providerName: 'Fixture', modelId: 'offline', host: 'fixture.invalid', source: 'fixture' },
+      async createSession() { return 'fixture' },
+      async openSocket() { return socket },
+      pinRuntime() {},
+    })
+    await expect(run).rejects.toThrow(scenario === 'late delta' ? 'content_delta' : 'stop')
+  })
+
   test('every scenario has a runner and a reason it works on any model', () => {
-    const source = readFileSync(join(import.meta.dir, 'live.ts'), 'utf8')
     for (const scenario of LIVE_AGENT_FLOW_SCENARIOS) {
-      expect(source, `${scenario.id} has no runner`).toContain(`'${scenario.id}'(ctx)`)
+      expect(typeof LIVE_SCENARIO_RUNNERS[scenario.id], scenario.id).toBe('function')
       expect(scenario.modelAgnosticBecause.length, `${scenario.id} needs a real justification`).toBeGreaterThan(40)
     }
   })
@@ -166,10 +198,9 @@ describe('live scenario catalog', () => {
   })
 
   test('asserts on protocol and disk, never on generated text', () => {
-    const source = readFileSync(join(import.meta.dir, 'live.ts'), 'utf8')
     // Guards the rule that keeps this provider-agnostic: the moment an assertion
     // compares model output, the lane only passes for whoever wrote it.
-    const runnerBody = source.slice(source.indexOf('const runners'))
+    const runnerBody = Object.values(LIVE_SCENARIO_RUNNERS).map(String).join('\n')
     expect(runnerBody).not.toMatch(/\.text\s*===\s*['"]/)
     expect(runnerBody).not.toMatch(/toContain\(['"](?!ALLOWED)/)
   })
@@ -180,9 +211,12 @@ describe('lane placement', () => {
   // would mean CI needs credentials, which contradicts the brief that every
   // contributor can pass the required gate with no provider at all.
   test('is registered in no quality-gate mode', () => {
-    const modes = readFileSync(join(import.meta.dir, '../modes.ts'), 'utf8')
-    expect(modes).not.toContain('agent-flow-live')
-    expect(modes).not.toContain('check:agent-flow:live')
+    for (const mode of ['pr', 'baseline', 'release'] as const) {
+      for (const { id, command } of lanesForMode(mode)) {
+        expect(id).not.toContain('agent-flow-live')
+        expect(command ?? []).not.toContain('check:agent-flow:live')
+      }
+    }
   })
 
   test('is not referenced by any workflow', () => {

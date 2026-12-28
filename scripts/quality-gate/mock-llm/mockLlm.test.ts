@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { offlineFetch } from '../../../src/server/__tests__/helpers/offlineFetch'
 import { isExpectedRoutingCliExit } from './agentModelRouting'
 import { forwardProvenanceRequest } from './leanSkillProvenance'
 
@@ -395,13 +396,14 @@ describe('mock-LLM scenario catalog', () => {
       imageGeneration: { protocol: 'xai_images', model: 'previous-image', apiKey: 'previous-fixture-key' },
     }
     const updates: unknown[] = []
-    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async (_url, init) => {
       if (init?.method === 'PUT') updates.push(JSON.parse(String(init.body)))
       return Response.json({ provider: original })
-    })
+    }))
     try {
       await expect(createMockOnlyRunners([])['mock-image-provider-protocols']!({
-        baseUrl: 'http://server.invalid', workRoot: '/fixture', artifactDir: '/fixture/artifacts', stepTimeoutMs: 100,
+        baseUrl: 'http://server.invalid', workRoot: '/fixture', configDir: '/fixture/config',
+        artifactDir: '/fixture/artifacts', stepTimeoutMs: 100,
         target: { providerId: 'fixture', providerName: 'Fixture', modelId: 'mock-model', host: 'http://upstream.invalid', source: 'fixture' },
         async createSession() { throw new Error('fixture session failure') },
         async openSocket() { throw new Error('must not open a socket after session failure') },
@@ -465,5 +467,6 @@ describe('model-routing CLI shutdown', () => {
     expect(isExpectedRoutingCliExit(137, 'SIGKILL', true)).toBe(false)
     expect(isExpectedRoutingCliExit(130, 'SIGINT', true)).toBe(false)
     expect(isExpectedRoutingCliExit(143, 'SIGKILL', true)).toBe(false)
+    expect(isExpectedRoutingCliExit(143, 34, true)).toBe(false)
   })
 })

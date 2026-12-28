@@ -1,6 +1,5 @@
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp } from 'node:fs/promises'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import treeKill from 'tree-kill'
@@ -243,20 +242,18 @@ async function runBrowserStep(
   }
 }
 
-export async function getPort(): Promise<number> {
-  return await new Promise((resolve, reject) => {
-    const server = createServer()
-    server.on('error', reject)
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address()
-      if (!address || typeof address === 'string') {
-        server.close(() => reject(new Error('Failed to allocate a local port')))
-        return
-      }
-      const port = address.port
-      server.close(() => resolve(port))
-    })
-  })
+export async function getDesktopSmokePorts() {
+  // Keep the first socket bound until Vite has a distinct port.
+  const listen = () => Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() })
+  const server = listen()
+  try {
+    const vite = listen()
+    const ports = { serverPort: server.port, vitePort: vite.port }
+    await vite.stop(true)
+    return ports
+  } finally {
+    await server.stop(true)
+  }
 }
 
 export async function pipeToFile(stream: ReadableStream<Uint8Array> | null, path: string) {
@@ -490,8 +487,7 @@ export async function executeDesktopSmoke(
   cpSync(join(rootDir, FIXTURE), originalDir, { recursive: true })
   cpSync(join(rootDir, FIXTURE), projectDir, { recursive: true })
 
-  const serverPort = await getPort()
-  const vitePort = await getPort()
+  const { serverPort, vitePort } = await getDesktopSmokePorts()
   const baseUrl = `http://127.0.0.1:${serverPort}`
   const appUrl = desktopSmokeAppUrl(vitePort)
   const sessionName = `quality-gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`

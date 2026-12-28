@@ -3,9 +3,11 @@ import { mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { enqueue } from '../../common/chat-queue.js'
-import { createDecipheriv } from 'node:crypto'
+import { createDecipheriv, createHash } from 'node:crypto'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
-import { createBatch, textItems, WechatDeliveryJournal } from '../delivery.js'
+import { createBatch, textItems, WechatDeliveryJournal, type WechatDeliveryItem } from '../delivery.js'
+import * as outbound from '../outbound.js'
 import { makeWav } from '../../../src/server/services/voice/__fixtures__/wav.js'
 import * as mediaTools from '../media-tools.js'
 
@@ -23,15 +25,19 @@ let runtime: typeof import('../runtime.js')
 let home: string
 let savedEnv: Map<string, string | undefined>
 
-beforeEach(async () => {
-  home = await mkdtemp(join(tmpdir(), 'wechat-approval-'))
-  const env = {
+function fixtureEnv() {
+  return {
     PATH: home,
     HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: home,
     ADAPTER_DEFAULT_PROJECT_DIR: home, ADAPTER_ALLOWED_PROJECT_ROOTS: home, ADAPTER_SERVER_URL: 'ws://fixture.invalid',
     WECHAT_ACCOUNT_ID: 'fixture-account', WECHAT_BOT_TOKEN: 'fixture-token', WECHAT_BASE_URL: base,
     ECHOFLOW_LOCAL_ACCESS_TOKEN: '',
   }
+}
+
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'wechat-approval-'))
+  const env = fixtureEnv()
   savedEnv = new Map(Object.keys(env).map(key => [key, process.env[key]]))
   Object.assign(process.env, env)
   await writeFile(join(home, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: [chat] } }))
@@ -77,9 +83,9 @@ async function setContext() {
 }
 
 let sequence = 20
-async function command(text: string) {
-  await runtime.routeUserMessage({ message_id: sequence++, from_user_id: chat, item_list: [{ type: 1, text_item: { text } }] })
-  await enqueue(chat, async () => {})
+async function command(text: string, sender = chat) {
+  await runtime.routeUserMessage({ message_id: sequence++, from_user_id: sender, item_list: [{ type: 1, text_item: { text } }] })
+  await enqueue(sender, async () => {})
   return attempts.at(-1)?.item_list[0]?.text_item?.text ?? ''
 }
 
@@ -605,6 +611,167 @@ it('keeps manual review separate from a live approval, its replay and its settle
   expect(await command('/delivery ' + id)).toContain('暂无')
 })
 
+async function acknowledgeApproval() {
+  runtime.sessionStore.set(chat, 'first', home)
+  replies.push(Error('lost receipt'))
+  await expect(runtime.handleServerMessage(chat, request)).rejects.toThrow('lost receipt')
+  const id = /微信投递批次 (\S+)/.exec(await command('/delivery'))![1]!
+  expect(await command('/delivery mark ' + id + ' 1 received')).toContain('人工核对：第 1 项已收到')
+  return id
+}
+
+function approvalRecipients(requestId: string) {
+  return attempts.filter(attempt => attempt.item_list[0].text_item.text.includes('/allow ' + requestId))
+    .map(attempt => attempt.to_user_id)
+}
+
+it('keeps a reviewed approval through /new, /sessions, /resume and a restarted connection', async () => {
+  const first = { id: 'first', title: '原会话', workDir: home, modifiedAt: '2026-12-20T12:00:00Z', messageCount: 1 }
+  const decisions: string[] = []
+  const server = Bun.serve<{ sessionId: string }>({
+    hostname: '127.0.0.1', port: 0,
+    fetch(incoming, local) {
+      const path = new URL(incoming.url).pathname
+      if (path.startsWith('/ws/') && local.upgrade(incoming, { data: { sessionId: path.slice(4) } })) return
+      if (path === '/api/sessions/power-activity-lease') return Response.json({ ok: true })
+      if (path === '/api/sessions/first') return Response.json(first)
+      if (path === '/api/sessions' && incoming.method === 'POST') return Response.json({ sessionId: 'second' })
+      if (path === '/api/sessions') return Response.json({ sessions: [first], total: 1 })
+      return new Response(null, { status: 404 })
+    },
+    websocket: {
+      open(socket) {
+        const active = socket.data.sessionId === first.id
+        if (active) socket.send(JSON.stringify(request))
+        socket.send(JSON.stringify({
+          type: snapshot.type, turnActive: active, toolRequestIds: active ? [request.requestId] : [], computerUseRequestIds: [],
+        }))
+      },
+      message(socket, raw) {
+        if (JSON.parse(String(raw)).type === 'permission_response') decisions.push(socket.data.sessionId)
+      },
+    },
+  })
+  const transport = globalThis.fetch
+  try {
+    process.env.ADAPTER_SERVER_URL = 'ws://' + server.url.host
+    globalThis.fetch = ((input, init) => String(input).startsWith(server.url.href)
+      ? originalFetch(input, init) : transport(input, init)) as typeof fetch
+    await restart()
+    const id = await acknowledgeApproval()
+    expect(await command('/new')).toContain('已新建会话')
+    expect(await command('/delivery ' + id)).toContain('暂无')
+    expect(await command('/channel')).toContain('待审批 0 项')
+    for (const restarted of [false, true]) {
+      if (restarted) await restart()
+      expect(await command('/sessions')).toContain('1. 原会话')
+      expect(await command('/resume 1')).toContain('已恢复会话：原会话')
+      expect(approvalRecipients(request.requestId)).toEqual([chat])
+      expect(await command('/delivery ' + id)).toContain('人工核对：第 1 项已收到')
+      expect(await command('/channel')).toContain('待审批 1 项')
+    }
+    expect(decisions).toEqual([])
+  } finally {
+    globalThis.fetch = transport
+    runtime.bridge.destroy()
+    await server.stop(true)
+  }
+})
+
+it('isolates a reviewed approval by account and chat and retires it only on a complete tool snapshot', async () => {
+  const id = await acknowledgeApproval()
+  await restart('another-account')
+  expect(await command('/delivery ' + id)).toContain('暂无')
+  await runtime.handleServerMessage(chat, { ...snapshot, toolRequestIds: [] })
+  await restart()
+  const other = 'other-chat'
+  await writeFile(join(home, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: [chat, other] } }))
+  runtime.sessionStore.set(other, 'first', home)
+  expect(await command('/delivery ' + id, other)).toContain('暂无')
+  expect(attempts.at(-1)?.to_user_id).toBe(other)
+  await runtime.handleServerMessage(other, request)
+  await runtime.handleServerMessage(chat, request)
+  await runtime.handleServerMessage(chat, { type: snapshot.type, turnActive: false, computerUseRequestIds: [] })
+  await runtime.handleServerMessage(chat, { ...snapshot, toolRequestIds: [null] })
+  expect(await command('/channel')).toContain('待审批 1 项')
+  await runtime.handleServerMessage(chat, request)
+  expect(approvalRecipients(request.requestId)).toEqual([chat, other])
+  await runtime.handleServerMessage(chat, { type: 'permission_resolved', permissionType: 'tool', requestId: request.requestId })
+  expect(await command('/channel')).toContain('待审批 0 项')
+  expect(await command('/delivery ' + id)).toContain('人工核对：第 1 项已收到')
+  await runtime.handleServerMessage(chat, { ...request, requestId: 'fresh' })
+  await runtime.handleServerMessage(chat, { ...snapshot, toolRequestIds: ['fresh'], computerUseRequestIds: [] })
+  expect(await command('/delivery ' + id)).toContain('暂无')
+  expect(await command('/retry ' + id)).toContain('暂无')
+  expect(approvalRecipients('fresh')).toEqual([chat])
+  await runtime.handleServerMessage(other, request)
+  expect(approvalRecipients(request.requestId)).toEqual([chat, other])
+})
+
+it('ignores late approval frames from a different session with the same request ID', async () => {
+  const id = await acknowledgeApproval()
+  const owner = spyOn(runtime.bridge, 'getSessionId').mockReturnValue('second')
+  try {
+    const before = attempts.length
+    await runtime.handleServerMessage(chat, { type: 'permission_resolved', permissionType: 'tool', requestId: request.requestId })
+    await runtime.handleServerMessage(chat, {
+      type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', permissionType: 'tool', requestId: request.requestId, message: 'late',
+    })
+    await runtime.handleServerMessage(chat, { ...snapshot, toolRequestIds: [], computerUseRequestIds: [] })
+    await runtime.handleServerMessage(chat, { ...request, requestId: 'late' })
+    expect(attempts).toHaveLength(before)
+    expect(await command('/channel')).toContain('待审批 1 项')
+    expect(await command('/delivery ' + id)).toContain('人工核对：第 1 项已收到')
+    runtime.sessionStore.set(chat, 'second', home)
+    await runtime.handleServerMessage(chat, { ...request, toolName: 'Write' })
+    expect(attempts.at(-1)!.item_list[0].text_item.text).toContain('Write')
+    expect(await command('/delivery ' + id)).toContain('暂无')
+  } finally {
+    owner.mockRestore()
+  }
+})
+
+it.each(['switched', 'revoked'])('does not resend an approval after a late context rejection when access is %s', async change => {
+  runtime.sessionStore.set(chat, 'first', home)
+  await setContext()
+  const held = Promise.withResolvers<Response>()
+  replies.push(held.promise)
+  const sending = runtime.handleServerMessage(chat, request)
+  try {
+    await eventually(() => attempts.length === 1)
+    if (change === 'revoked') await writeFile(join(home, 'adapters.json'), '{}')
+    else runtime.sessionStore.set(chat, 'second', home)
+  } finally {
+    held.resolve(Response.json({ ret: -14 }))
+    await sending
+  }
+  expect(attempts).toHaveLength(1)
+  expect(attempts[0]?.context_token).toBe('fixture-context')
+})
+
+it('keeps a late approval receipt isolated when another session reuses the request ID', async () => {
+  runtime.sessionStore.set(chat, 'first', home)
+  const held = Promise.withResolvers<Response>()
+  replies.push(held.promise)
+  const sending = runtime.handleServerMessage(chat, longRequest)
+  try {
+    await eventually(() => attempts.length === 1)
+    runtime.clearTransientChatState(chat)
+    runtime.sessionStore.set(chat, 'second', home)
+    await runtime.handleServerMessage(chat, request)
+  } finally {
+    held.resolve(Response.json({ ret: 0 }))
+    await sending
+  }
+  expect(attempts).toHaveLength(2)
+  expect(attempts[1]!.item_list[0].text_item.text).toContain('Read')
+  await restart()
+  runtime.sessionStore.set(chat, 'first', home)
+  await runtime.handleServerMessage(chat, longRequest)
+  expect(attempts).toHaveLength(2)
+  expect(await command('/delivery')).toContain('未知 1')
+})
+
 it.each(['ticket', 'upload', 'timeout', 'rejected', 'unknown'] as const)('sanitizes and retains %s failures across restart', async failure => {
   runtime.sessionStore.set(chat, 'media-session', home)
   await writeFile(join(home, 'private.pdf'), 'fixture')
@@ -693,6 +860,26 @@ it('defers review of an open reply until all its chunks have settled', async () 
   expect(checked).toContain('人工核对：第 1 项未收到')
   expect(checked).toContain('已确认 1')
   expect(attempts.filter(item => item.item_list[0].text_item.text === 'tail')).toHaveLength(1)
+})
+
+it.each(['', 'tail'])('reports an early attachment failure once at stream completion with suffix "%s"', async suffix => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'original')
+  const transport = globalThis.fetch
+  globalThis.fetch = (async (input, init) => String(input).includes('/c2c/upload?')
+    ? new Response(null) : transport(input, init)) as typeof fetch
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'X'.repeat(210) + ' [文件](doc.pdf)' })
+  await eventually(() => attempts.some(item => item.item_list[0].text_item?.text.includes('正在发送')))
+  if (suffix) await runtime.handleServerMessage(chat, { type: 'content_delta', text: suffix })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const reports = attempts.map(item => item.item_list[0].text_item?.text).filter(text => text?.includes('微信投递批次'))
+  expect(reports).toHaveLength(2)
+  const id = /微信投递批次 (\S+)/.exec(reports[0]!)![1]!
+  expect(reports[0]).not.toContain('/retry')
+  expect(reports[1]).toContain('文件上传失败')
+  expect(reports[1]).toContain('/retry ' + id)
+  expect(reports[1]).toContain(suffix ? '已确认 2' : '已确认 1')
+  expect(uploadRequests).toHaveLength(1)
 })
 
 it('keeps an attachment without an upload receipt unsent and retryable', async () => {
@@ -897,6 +1084,258 @@ async function waitForTransfer() {
   throw Error('Expected a final transfer report')
 }
 
+async function interruptReplyAt(endpoint: 'getuploadurl' | 'upload' | 'sendmessage') {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'original')
+  // Exit inside the transport so the normal error handler cannot save the batch.
+  const child = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '--eval', `
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(url).pathname
+      if (path.endsWith('/sendmessage') && JSON.parse(init.body).msg.item_list[0].type !== 4) {
+        throw Error('Expected a document')
+      }
+      if (path.endsWith('/' + ${JSON.stringify(endpoint)})) process.exit(0)
+      if (path.endsWith('/getuploadurl')) return Response.json({ ret: 0, upload_param: 'ticket' })
+      if (path === '/c2c/upload') return new Response(null, { headers: { 'x-encrypted-param': 'handle' } })
+      throw Error('Unexpected fixture request')
+    }
+    const adapter = await import(${JSON.stringify(new URL('../runtime.ts', import.meta.url).href)})
+    await adapter.handleServerMessage(${JSON.stringify(chat)}, { type: 'content_delta', text: '[文件](doc.pdf)' })
+    await adapter.handleServerMessage(${JSON.stringify(chat)}, { type: 'message_complete' })
+    throw Error('Interruption point not reached')
+  `], { cwd: home, env: createSandboxedTestEnvironment(home, fixtureEnv()), timeout: 5000, killSignal: 'SIGKILL' })
+  expect(child.exitCode, child.stderr.toString()).toBe(0)
+  return new WechatDeliveryJournal('fixture-account').list(chat, 'media-session')[0]!
+}
+
+function replyTransfers() {
+  return {
+    tickets: uploadRequests.length, uploads: uploads.length,
+    submissions: attempts.filter(attempt => !attempt.item_list[0].text_item).map(attempt => attempt.client_id),
+  }
+}
+
+it('shows progress without resend or review instructions while a mixed reply is active', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'original')
+  const receipt = Promise.withResolvers<Response>()
+  replies.push(receipt.promise)
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'intro [文件](doc.pdf)' })
+  const sending = runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const journal = new WechatDeliveryJournal('fixture-account')
+  try {
+    await eventually(() => attempts.length === 1)
+    const batch = journal.list(chat, 'media-session')[0]!
+    for (const query of ['/delivery', '/delivery ' + batch.id, '/channel']) {
+      const status = await command(query)
+      expect(status).toContain(batch.id)
+      expect(status).not.toMatch(/\/send|\/retry|\/delivery mark|重新确认|可补发|待核对/)
+      expect(status).toContain('正在发送')
+    }
+    expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+  } finally {
+    receipt.resolve(Response.json({ ret: 0 }))
+    await sending
+  }
+  const batch = journal.list(chat, 'media-session')[0]!
+  expect(replyTransfers()).toEqual({ tickets: 1, uploads: 1, submissions: [batch.items[1]!.clientId] })
+  expect(await command('/delivery')).toContain('已确认 2')
+})
+
+it.each([
+  ['getuploadurl', 'revoked'],
+  ['getuploadurl', 'session'],
+  ['upload', 'revoked'],
+  ['upload', 'project'],
+] as const)('stops a reply after waiting for %s if access changes (%s)', async (endpoint, change) => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'original')
+  const transport = globalThis.fetch
+  const held = Promise.withResolvers<void>()
+  let waiting = false
+  globalThis.fetch = (async (input, init) => {
+    const response = await transport(input, init)
+    if (new URL(String(input)).pathname.endsWith('/' + endpoint)) {
+      waiting = true
+      await held.promise
+    }
+    return response
+  }) as typeof fetch
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '[文件](doc.pdf) tail' })
+  const sending = runtime.handleServerMessage(chat, { type: 'message_complete' })
+  try {
+    await eventually(() => waiting)
+    if (change === 'revoked') await writeFile(join(home, 'adapters.json'), '{}')
+    if (change === 'session') runtime.sessionStore.set(chat, 'other', home)
+    if (change === 'project') runtime.sessionStore.set(chat, 'media-session', await mkdtemp(join(home, 'other-')))
+  } finally {
+    held.resolve()
+    await sending
+    globalThis.fetch = transport
+  }
+  expect(replyTransfers()).toEqual({ tickets: 1, uploads: endpoint === 'upload' ? 1 : 0, submissions: [] })
+  expect(attempts).toHaveLength(0)
+  const [batch] = new WechatDeliveryJournal('fixture-account').list(chat, 'media-session')
+  expect(batch!.items.map(item => item.state)).toEqual(['prepared', 'prepared'])
+})
+
+it.each([
+  ['attachment', 'revocation'],
+  ['report', 'revocation'],
+  ['report', 'clear'],
+] as const)('stops context fallback for a reply %s after %s', async (stage, change) => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'original')
+  await setContext()
+  const held = Promise.withResolvers<Response>()
+  if (stage === 'report') replies.push(Response.json({ ret: 42 }))
+  replies.push(held.promise)
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '[文件](doc.pdf)' })
+  const sending = runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const expected = stage === 'report' ? 2 : 1
+  try {
+    await eventually(() => attempts.length === expected)
+    expect(attempts.at(-1)?.context_token).toBe('fixture-context')
+    if (change === 'clear') runtime.clearTransientChatState(chat)
+    else await writeFile(join(home, 'adapters.json'), '{}')
+  } finally {
+    held.resolve(Response.json({ ret: -14 }))
+    await sending
+  }
+  expect(attempts).toHaveLength(expected)
+  const [batch] = new WechatDeliveryJournal('fixture-account').list(chat, 'media-session')
+  expect(batch!.items[0]!.state).toBe(stage === 'report' ? 'rejected' : 'unknown')
+})
+
+it.each(['text', 'file'])('pins a later file before the first %s receipt and skips a same-length swap', async first => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'first.pdf'), 'first')
+  const path = join(home, 'doc.pdf')
+  await writeFile(path, 'original')
+  const receipt = Promise.withResolvers<Response>()
+  replies.push(receipt.promise)
+  const prefix = first === 'text' ? 'intro' : '[前件](first.pdf)'
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: prefix + ' [后件](doc.pdf) tail' })
+  const sending = runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const journal = new WechatDeliveryJournal('fixture-account')
+  try {
+    await eventually(() => attempts.length === 1)
+    expect(journal.list(chat, 'media-session')[0]!.items[1]).toMatchObject({
+      state: 'prepared', payload: { digest: createHash('sha256').update('original').digest('hex') },
+    })
+    await writeFile(path, 'modified')
+  } finally {
+    receipt.resolve(Response.json({ ret: 0 }))
+    await sending
+  }
+  const batch = journal.list(chat, 'media-session')[0]!
+  const count = first === 'file' ? 1 : 0
+  expect(replyTransfers()).toEqual({
+    tickets: count, uploads: count, submissions: first === 'file' ? [batch.items[0]!.clientId] : [],
+  })
+  expect(batch.items.map(item => item.state)).toEqual(['confirmed', 'skipped', 'confirmed'])
+  expect(attempts.slice(0, 2).map(item => item.client_id)).toEqual([batch.items[0]!.clientId, batch.items[2]!.clientId])
+  expect(attempts[1]?.item_list[0].text_item.text).toBe('tail')
+})
+
+it('retains an interrupted reply upload past the history limit until it is delivered', async () => {
+  const batch = await interruptReplyAt('upload')
+  const journal = new WechatDeliveryJournal('fixture-account')
+  const fillHistory = () => {
+    for (let count = 0; count < 20; count++) {
+      journal.save(chat, createBatch('media-session', [{ clientId: String(sequence++), state: 'confirmed' }]))
+    }
+  }
+  fillHistory()
+  await restart()
+  expect(await command('/delivery pending')).toContain(batch.id)
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+  expect(await command('/retry ' + batch.id)).toContain('已确认 1')
+  await command('/retry ' + batch.id)
+  expect(replyTransfers()).toEqual({ tickets: 1, uploads: 1, submissions: [batch.items[0]!.clientId] })
+  fillHistory()
+  expect(await command('/delivery ' + batch.id)).toContain('暂无')
+})
+
+it('blocks a same-length replacement after a reply upload is interrupted in another process', async () => {
+  const batch = await interruptReplyAt('upload')
+  await writeFile(join(home, 'doc.pdf'), 'modified')
+  await restart()
+  const status = await command('/retry ' + batch.id + ' 1')
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+  expect(status).toContain('跳过 1')
+})
+
+it.each(['getuploadurl', 'upload'] as const)('preserves the reply at %s and retries once after project access returns', async endpoint => {
+  const batch = await interruptReplyAt(endpoint)
+  expect(batch.items[0]).toMatchObject({
+    state: 'prepared', payload: { digest: createHash('sha256').update('original').digest('hex') },
+  })
+  process.env.ADAPTER_ALLOWED_PROJECT_ROOTS = await mkdtemp(join(home, 'other-'))
+  await restart()
+  const retry = '/retry ' + batch.id
+  expect(await command(retry)).toContain('范围')
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+  expect(new WechatDeliveryJournal('fixture-account').list(chat, 'media-session')).toEqual([batch])
+  process.env.ADAPTER_ALLOWED_PROJECT_ROOTS = home
+  await restart()
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+  expect(await command(retry)).toContain('已确认 1')
+  await command(retry)
+  expect(replyTransfers()).toEqual({ tickets: 1, uploads: 1, submissions: [batch.items[0]!.clientId] })
+})
+
+it('locks an interrupted reply submission even after a manual missing report', async () => {
+  const batch = await interruptReplyAt('sendmessage')
+  expect(batch.items[0]!.state).toBe('unknown')
+  await restart()
+  expect(await command('/retry ' + batch.id)).toContain('待核对第 1 项')
+  expect(await command('/delivery mark ' + batch.id + ' 1 missing')).toContain('未收到')
+  expect(await command('/retry ' + batch.id)).toContain('未知项已锁定')
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+})
+
+it('requires fresh confirmation for old reply files without a digest while retrying other items', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'modified')
+  const file = await deliveryFile()
+  const payload = { kind: 'media', source: 'doc.pdf', image: false } as const
+  const items: WechatDeliveryItem[] = [
+    { clientId: 'first', state: 'prepared', payload },
+    { clientId: 'second', state: 'rejected', payload },
+    ...textItems('retry this text'),
+  ]
+  await writeFile(file, JSON.stringify({ version: 1, batches: [{ id: 'legacy', sessionId: 'media-session', revision: 1, items }] }))
+  await restart()
+  const report = await command('/retry legacy 1')
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+  expect(report).toContain('重新确认')
+  expect(report).not.toContain('doc.pdf')
+  const pending = await command('/delivery pending')
+  expect(pending).toContain('需重新确认第 1、2 项')
+  expect(pending).toContain('可补发第 3 项')
+  expect(await command('/retry legacy')).not.toContain('可补发')
+  expect(attempts.filter(item => item.item_list[0].text_item?.text === 'retry this text')).toHaveLength(1)
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
+  const [saved] = new WechatDeliveryJournal('fixture-account').list(chat, 'media-session')
+  expect(saved!.items.slice(0, 2)).toEqual(items.slice(0, 2))
+  await command('/send doc.pdf')
+  await waitForTransfer()
+  expect(uploads).toHaveLength(1)
+  expect(await command('/delivery')).toContain('已确认 1')
+})
+
+it('retries a rejected inline image using the bytes already in the reply', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  replies.push(Response.json({ ret: 42 }))
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '![图](data:image/png;base64,YWJj)' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  await restart()
+  expect(await command('/retry')).toContain('已确认 1')
+  expect(uploads).toHaveLength(2)
+  expect(uploadRequests[1]!.rawfilemd5).toBe(uploadRequests[0]!.rawfilemd5)
+})
+
 it('blocks an attachment retry after project access narrows and preserves it for renewed access', async () => {
   const original = await mkdtemp(join(home, 'private-'))
   const allowed = await mkdtemp(join(home, 'allowed-'))
@@ -928,6 +1367,47 @@ it('blocks an attachment retry after project access narrows and preserves it for
   expect(await command('/delivery pending')).toContain(before[0]!.id)
   expect(await command(retry)).toContain('已确认 1')
   expect(uploads).toHaveLength(2)
+})
+
+it('keeps a pinned reply on temporary read failure and retries the remaining items in order', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'original')
+  replies.push(Response.json({ ret: 42 }), Response.json({ ret: 42 }))
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: '[文件](doc.pdf) tail' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const journal = new WechatDeliveryJournal('fixture-account')
+  const batch = journal.list(chat, 'media-session')[0]!
+  const retry = '/retry ' + batch.id
+  const read = spyOn(outbound, 'loadWechatUpload').mockRejectedValueOnce(Object.assign(Error('read failed'), { code: 'EIO' }))
+  try {
+    const status = await command(retry)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(status).toContain('可补发第 1 项')
+    expect(status).toContain('已确认 1')
+    expect(status).not.toContain('doc.pdf')
+  } finally {
+    read.mockRestore()
+  }
+  expect(journal.list(chat, 'media-session')[0]!.items[0]).toEqual(batch.items[0])
+  expect(replyTransfers()).toEqual({ tickets: 1, uploads: 1, submissions: [batch.items[0]!.clientId] })
+  await restart()
+  expect(await command(retry)).toContain('已确认 2')
+  await command(retry)
+  const id = batch.items[0]!.clientId
+  expect(replyTransfers()).toEqual({ tickets: 2, uploads: 2, submissions: [id, id] })
+  expect(attempts.filter(item => item.item_list[0].text_item?.text === 'tail')).toHaveLength(2)
+})
+
+it('retains a prepared reply while its pinned file is unavailable and rechecks its bytes on retry', async () => {
+  const batch = await interruptReplyAt('getuploadurl')
+  const retry = '/retry ' + batch.id
+  const path = join(home, 'doc.pdf')
+  await rm(path)
+  expect(await command(retry)).toContain('可补发第 1 项')
+  expect(new WechatDeliveryJournal('fixture-account').list(chat, 'media-session')).toEqual([batch])
+  await writeFile(path, 'modified')
+  expect(await command(retry)).toContain('跳过 1')
+  expect(replyTransfers()).toEqual({ tickets: 0, uploads: 0, submissions: [] })
 })
 
 it('never resends different local bytes after a rejected attachment or leaks the path in a notice', async () => {
@@ -1061,6 +1541,9 @@ it('prompts once after snapshot restoration and isolates identical request IDs b
   await runtime.handleServerMessage(chat, snapshot)
   await runtime.handleServerMessage(chat, request)
   await runtime.handleServerMessage(chat, { ...request, autoAnswerDeadline: 12345 })
+  await runtime.handleServerMessage('other-chat', request)
+  expect(attempts.map(msg => msg.to_user_id)).toEqual([chat])
+  await writeFile(join(home, 'adapters.json'), JSON.stringify({ wechat: { allowedUsers: [chat, 'other-chat'] } }))
   await runtime.handleServerMessage('other-chat', request)
   expect(attempts.map(msg => msg.to_user_id)).toEqual([chat, 'other-chat'])
   expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)

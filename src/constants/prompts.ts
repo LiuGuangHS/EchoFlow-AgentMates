@@ -22,6 +22,7 @@ import { TASK_CREATE_TOOL_NAME } from '../tools/TaskCreateTool/constants.js'
 import type { Tools } from '../Tool.js'
 import type { Command } from '../types/command.js'
 import { BASH_TOOL_NAME } from '../tools/BashTool/toolName.js'
+import { getAntModelOverrideConfig } from '../utils/model/antModels.js'
 import {
   getCanonicalName,
   getMarketingNameForModel,

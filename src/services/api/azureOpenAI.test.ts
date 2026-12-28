@@ -1,10 +1,46 @@
-﻿import { expect, test } from "bun:test"
+﻿import { expect, spyOn, test } from "bun:test"
+import { getEmptyToolPermissionContext } from "../../Tool.js"
+import { createSystemMessage, createUserMessage } from "../../utils/messages.js"
 import {
   buildAzureOpenAIInput,
   parseAzureOpenAIResponse,
+  requestAzureOpenAI,
   resolveAzureOpenAIEndpoint,
   resolveAzureOpenAIDeployment,
 } from "./azureOpenAI.js"
+
+test("requestAzureOpenAI sends only conversational input from a mixed transcript", async () => {
+  const previous = {
+    AZURE_OPENAI_BASE_URL: process.env.AZURE_OPENAI_BASE_URL,
+    AZURE_OPENAI_API_KEY: process.env.AZURE_OPENAI_API_KEY,
+  }
+  const request = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ output_text: "accepted" }))
+  try {
+    process.env.AZURE_OPENAI_BASE_URL = "https://azure.example.invalid"
+    process.env.AZURE_OPENAI_API_KEY = "offline-fixture-key"
+    const response = await requestAzureOpenAI({
+      model: "fixture",
+      systemPrompt: "instructions",
+      messages: [createSystemMessage("local notice", "info"), createUserMessage({ content: "hello" })],
+      tools: [],
+      maxOutputTokens: 32,
+      getToolPermissionContext: async () => getEmptyToolPermissionContext(),
+      agents: [],
+      signal: new AbortController().signal,
+    })
+    expect(request).toHaveBeenCalledTimes(1)
+    const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body))
+    expect(body.instructions).toBe("instructions")
+    expect(body.input).toEqual([{ type: "message", role: "user", content: "hello" }])
+    expect(response.content).toMatchObject([{ type: "text", text: "accepted" }])
+  } finally {
+    request.mockRestore()
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
 
 test("resolveAzureOpenAIEndpoint appends responses path and api-version", () => {
   const prevBase = process.env.AZURE_OPENAI_BASE_URL

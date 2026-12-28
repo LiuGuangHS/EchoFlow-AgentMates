@@ -41,6 +41,18 @@ describe('systemFileOpen', () => {
     expect(mocks.listForPath).not.toHaveBeenCalled()
   })
 
+  it('never sends a sessionless system open to the phone shell or desktop target API', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    try {
+      await expect(openLocalFileWithSystem('/work/tasks.md')).rejects.toThrow()
+      expect(mocks.openPath).not.toHaveBeenCalled()
+      expect(mocks.listForPath).not.toHaveBeenCalled()
+      expect(mocks.openTarget).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('falls back to the validated server system target outside Electron', async () => {
     mocks.openPath.mockRejectedValue(new Error('desktop unavailable'))
     mocks.listForPath.mockResolvedValue({

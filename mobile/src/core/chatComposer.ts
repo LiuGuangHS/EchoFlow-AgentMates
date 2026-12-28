@@ -1,5 +1,7 @@
 import type { AttachmentRef } from '../../../src/server/ws/events'
+import { stripAgentTeamRequest, withAgentTeamRequest } from '../../../src/shared/agentTeamRequest'
 import { attachmentName } from '../../../src/shared/attachmentReferences'
+import { PHONE_MESSAGE_LIMIT_BYTES as MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
 import type { ApiClient } from './client'
 import { validSessionTarget } from './composerReferences'
 import type { ChatItem, ClientMessage, Host, RuntimeConfig } from './types'
@@ -31,13 +33,9 @@ export type SkillCommand = {
   /** 命令来自哪里：用户、项目、插件……（电脑给什么就是什么）。 */
   source?: string
 }
-const teamBlock =
-  '<agent-team-request>\nUse an Agent Team for this request: create a team, split the goal below into tasks with clear owners, and coordinate the teammates until the goal is done.\n</agent-team-request>'
+
 export function visibleMessageText(text: string) {
-  return text.replace(
-    /<agent-team-request>[\s\S]*?<\/agent-team-request>\n*/,
-    ''
-  )
+  return stripAgentTeamRequest(text).content
 }
 // Same generated formats as desktop/src/stores/chatStore.ts. These are only
 // consumed with a real history image or an optimistic image attachment.
@@ -100,7 +98,7 @@ export function buildComposerMessage(
   return {
     type: 'user_message',
     ...(sessionReferences?.length ? { sessionReferences: sessionReferences.map(({ sessionId }) => ({ sessionId })) } : {}),
-    content: team ? `${teamBlock}${content ? `\n\n${content}` : ''}` : content,
+    content: team ? withAgentTeamRequest(content) : content,
     ...(attachments.length
       ? {
           attachments: attachments.map(
@@ -116,11 +114,8 @@ export function buildComposerMessage(
       : {}),
   }
 }
-/** 一条消息（含附件）的上限：局域网 8 MB，公网中继 1 MB。 */
-export const MESSAGE_LIMIT_BYTES: Record<Host['auth'], number> = {
-  lan: 8 * 1024 * 1024,
-  remote: 1024 * 1024,
-}
+export { MESSAGE_LIMIT_BYTES }
+
 export function validateMessageSize(
   message: ClientMessage,
   auth: Host['auth']

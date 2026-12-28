@@ -10,7 +10,7 @@ import {
   LEGACY_UI_ZOOM_STORAGE_KEY,
   isValidStoredAppZoomLevel,
   normalizeAppZoomLevel,
-} from './appZoom'
+} from './appZoomLevel'
 
 import { CHAT_APPEARANCE_STORAGE_KEY, CHAT_APPEARANCE_VERSION, migrateChatAppearance } from './chatAppearance'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'

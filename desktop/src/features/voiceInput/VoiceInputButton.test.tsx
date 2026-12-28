@@ -13,6 +13,7 @@ import {
 } from '@/components/chat/MentionComposer'
 import { translate } from '@/i18n'
 import { browserHost } from '@/lib/desktopHost/browserHost'
+import * as phoneWorkspace from '@/lib/phoneWorkspace'
 import type { TranslationKey } from '@/i18n/locales/en'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
@@ -26,6 +27,7 @@ import { COUNTDOWN_SECONDS, VoiceRecordingBar } from './VoiceRecordingBar'
 
 const mocks = vi.hoisted(() => ({
   transcribe: vi.fn(),
+  correct: vi.fn(),
   catalog: vi.fn(),
   startRecording: vi.fn(),
   supported: vi.fn(() => true),
@@ -34,6 +36,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/api/voice', () => ({
   voiceApi: {
     transcribe: mocks.transcribe,
+    correct: mocks.correct,
     catalog: mocks.catalog,
     providerStatus: vi.fn(),
     updatePreferences: vi.fn(),
@@ -214,7 +217,6 @@ beforeEach(() => {
   // The button's own flows are about the microphone; the shortcut has its own block.
   useVoiceShortcutStore.setState({ enabled: false, shortcut: null, platform: 'mac' })
   localStorage.clear()
-  // Voice input exists only in the desktop app.
   window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
   // jsdom has no canvas; the trace draws nothing without a context.
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
@@ -231,6 +233,7 @@ afterEach(() => {
   Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect')
   Reflect.deleteProperty(window, 'desktopHost')
   cleanup()
+  vi.unstubAllEnvs()
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -293,6 +296,71 @@ describe('visibility', () => {
     for (const button of [cancelButton(), stopButton(), sendButton()]) {
       expect(fireEvent.mouseDown(button)).toBe(false)
     }
+  })
+})
+
+describe('voice input in the packaged Android workspace', () => {
+  beforeEach(() => {
+    Reflect.deleteProperty(window, 'desktopHost')
+    vi.stubEnv('MODE', 'phone-workspace')
+    const workspace = new phoneWorkspace.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
+    workspace.voice = true
+    vi.spyOn(phoneWorkspace, 'getPhoneWorkspace').mockReturnValue(workspace)
+  })
+
+  it('records into the existing draft without the desktop shortcut or automatic correction', async () => {
+    useVoiceInputStore.setState({ catalog: null })
+    useVoiceShortcutStore.setState({ enabled: true })
+    mocks.catalog.mockResolvedValue(catalogFixture({ correctionEnabled: true }))
+    render(<Harness initial="draft" />)
+    await screen.findByRole('button', { name: en('voice.composer.start') })
+    await beginRecording()
+    await stopRecording()
+    await deliver('hello')
+    expect(draft()).toBe('draft hello')
+    expect(mocks.correct).not.toHaveBeenCalled()
+    expect(mocks.transcribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('never offers desktop downloads or asks the phone sidecar for a catalog', () => {
+    useVoiceInputStore.setState({ catalog: catalogFixture({}, 'unprepared') })
+    const view = render(<Harness />)
+    expect(screen.queryByTestId('voice-input')).toBeNull()
+    view.unmount()
+    phoneWorkspace.getPhoneWorkspace()!.voice = false
+    useVoiceInputStore.setState({ catalog: null })
+    render(<Harness />)
+    expect(mocks.catalog).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('voice-input')).toBeNull()
+  })
+
+  it('picks up a model prepared on the computer when the phone view becomes visible again', async () => {
+    useVoiceInputStore.setState({ catalog: catalogFixture({}, 'downloading') })
+    mocks.catalog.mockResolvedValue(catalogFixture())
+    render(<Harness />)
+    expect(screen.queryByTestId('voice-input')).toBeNull()
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(startButton()).toBeInTheDocument()
+    expect(mocks.catalog).toHaveBeenCalledOnce()
+  })
+
+  it('releases the microphone in the background and cancels an outstanding send when the page closes', async () => {
+    const submit = vi.fn()
+    render(<Harness onSubmit={submit} />)
+    await beginRecording()
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(recording.cancel).toHaveBeenCalledOnce()
+    expect(mocks.transcribe).not.toHaveBeenCalled()
+    hidden.mockRestore()
+    await beginRecording()
+    await act(async () => { fireEvent.click(sendButton()) })
+    act(() => { window.dispatchEvent(new Event('pagehide')) })
+    expect(transcribeSignal?.aborted).toBe(true)
+    await deliver('stale')
+    expect(draft()).toBe('')
+    expect(submit).not.toHaveBeenCalled()
   })
 })
 

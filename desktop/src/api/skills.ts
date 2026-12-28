@@ -1,7 +1,15 @@
 import { api } from './client'
 import type { SkillMeta, SkillDetail } from '../types/skill'
+import type { SlashCommandOption } from '../types/slashCommand'
 
 export const skillsApi = {
+  commands: (cwd?: string, lean = false) => {
+    const query = new URLSearchParams()
+    if (cwd) query.set('cwd', cwd)
+    if (lean) query.set('agentProfile', 'lean')
+    return api.get<{ commands: SlashCommandOption[] }>(`/api/skills/commands?${query}`)
+  },
+
   list: (cwd?: string) => {
     const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
     return api.get<{ skills: SkillMeta[] }>(`/api/skills${query}`, { timeout: 120_000 })

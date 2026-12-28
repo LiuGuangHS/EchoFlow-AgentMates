@@ -13,6 +13,7 @@ import { SideChatSurface } from '@/components/sideChat/SideChatSurface'
 import { downloadTheme } from '@/features/theme/themePack'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { subscribeConnection } from '@/api/connectionLifetime'
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { draftFailure, useThemeStore } from '@/stores/themeStore'
@@ -184,10 +185,12 @@ function ThemeLibrary({ openStudio }: { openStudio: () => void }) {
         <Button disabled={!snapshot || saving} onClick={() => start(base, t(themeKey('new')))}>
           {t(themeKey('new'))}
         </Button>
-        <Button variant="secondary" disabled={!snapshot || saving} onClick={openStudio}>
-          <Palette size={14} aria-hidden="true" />
-          {t(themeKey('studio'))}
-        </Button>
+        {!getPhoneWorkspace() && (
+          <Button variant="secondary" disabled={!snapshot || saving} onClick={openStudio}>
+            <Palette size={14} aria-hidden="true" />
+            {t(themeKey('studio'))}
+          </Button>
+        )}
         <FilePicker disabled={!snapshot || saving} />
         {snapshot?.activeId && (
           <Button variant="ghost" size="sm" disabled={saving} onClick={() => void apply(null)}>

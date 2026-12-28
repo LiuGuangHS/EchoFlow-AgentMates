@@ -1,5 +1,7 @@
 import { sessionCollaborationApi, type SessionCandidate } from '@/api/sessionCollaboration'
+import { sessionsApi } from '@/api/sessions'
 import { SessionReferenceDetails } from '@/components/chat/SessionReferenceDetails'
+import { useSessionStore } from '@/stores/sessionStore'
 import { useTabStore } from '@/stores/tabStore'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight } from 'lucide-react'
@@ -10,8 +12,14 @@ import { filesystemApi } from '@/api/filesystem'
 import { useTranslation } from '@/i18n'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { safeMentionIcon, type NewComposerMention } from '@/lib/composerMentions'
+import { isAbsoluteLocalPath } from '@/lib/handlePreviewLink'
+import { mcpProjectPathKey } from '@/lib/mcpIdentity'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { publicAssetPath } from '@/lib/publicAsset'
+import { getSessionWorkspaceState } from '@/lib/sessionWorkspace'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
+import { isPhoneWorkspaceRoute } from '../../../../src/shared/phoneWorkspace'
+import { phoneProjectWorkDir } from './PhoneProjectPicker'
 import { referenceFallbackIcon, skillSourceLabelKey } from './referencePresentation'
 import { COMPOSER_KBD, COMPOSER_MENU_SECTION } from './composerMenuStyles'
 
@@ -38,15 +46,57 @@ type Props = {
 
 export function getComposerReferenceOptionId(id: string, index: number): string { return `${id}-option-${index}` }
 
+function isWorkspaceRelative(path: string) {
+  return !/^(?:\/|[a-z]:)/i.test(path) && !path.includes('\0') && !path.split('/').includes('..')
+}
+
+async function readWorkspaceFiles(
+  sessionId: string, workDir: string, resource: 'tree' | 'search', query: string, signal: AbortSignal,
+) {
+  const data = resource === 'tree'
+    ? await sessionsApi.getWorkspaceTree(sessionId, query, signal)
+    : await sessionsApi.searchWorkspace(sessionId, query, signal)
+  if (data.state !== 'ok') throw new Error('Workspace directory unavailable')
+
+  // Both endpoints return paths relative to the session, while file mentions
+  // carry absolute paths in the host's filesystem.
+  const windows = /^(?:[a-z]:\\|\\\\)/i.test(workDir)
+  const base = workDir.replace(windows ? /[\\/]+$/ : /\/+$/, '')
+  const entries = data.entries.flatMap(entry => {
+    const relativePath = entry.path.replace(/\\/g, '/')
+    if (!relativePath || !isWorkspaceRelative(relativePath)) return []
+    const path = base + '/' + relativePath
+    return [{ ...entry, relativePath, path: windows ? path.replace(/\//g, '\\') : path }]
+  })
+  return { currentPath: workDir, entries }
+}
+
 export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Props>(function ComposerReferenceMenu({
   id, cwd, filter = '', compact = false, embedded = false, touch = false, browseReferences = false, allowBelow = false, actions = [], references, referencesLoading = false, referencesError,
   onSelect, onNavigate, onActiveChange,
 }, ref) {
   const t = useTranslation()
-  const activeSessionId = useTabStore(state => state.activeTabId)
+  const workspace = getPhoneWorkspace()
+  const activeSessionId = useTabStore(state => {
+    if (browseReferences) return null
+    if (!workspace) return state.activeTabId
+    return state.tabs.find(tab => tab.sessionId === state.activeTabId && tab.type === 'session')?.sessionId ?? null
+  })
+  // A retained draft or a pending project switch can still see the last
+  // session in the store. Only its actual working directory owns these files.
+  const phoneDir = useSessionStore(state => {
+    if (!workspace || !activeSessionId || state.activeSessionId !== activeSessionId) return
+    const session = state.sessions.find(item => item.id === activeSessionId)
+    if (!session?.workDir || session.workDirExists === false || getSessionWorkspaceState(session) !== 'available') return
+    const dir = mcpProjectPathKey(session.workDir)
+    if (!isAbsoluteLocalPath(dir) || dir !== mcpProjectPathKey(cwd)) return
+    if (workspace.projectRoot && phoneProjectWorkDir(workspace.projectRoot, dir) !== dir) return
+    return session.workDir
+  })
+  const listSessions = !workspace && !browseReferences
   const [sessionResult, setSessionResult] = useState<{ query: string, sessions: SessionCandidate[], error?: boolean } | null>(null)
   useEffect(() => {
-    if (browseReferences) return
+    if (!listSessions) return
     let active = true
     const controller = new AbortController()
     const timer = setTimeout(() => {
@@ -57,34 +107,45 @@ export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Pro
       })
     }, 150)
     return () => { active = false; clearTimeout(timer); controller.abort() }
-  }, [filter, browseReferences])
-  const sessionCandidates = !browseReferences && sessionResult?.query === filter ? sessionResult.sessions : []
-  const sessionLoading = !browseReferences && sessionResult?.query !== filter
-  const sessionError = !browseReferences && sessionResult?.query === filter && sessionResult.error
-  const [manualPath, setManualPath] = useState<{ cwd: string, filter: string, path: string } | null>(null)
-  const override = manualPath?.cwd === cwd && manualPath.filter === filter ? manualPath.path : undefined
-  const queryKey = `${cwd}\0${filter}\0${override ?? ''}`
+  }, [filter, listSessions])
+  const sessionCandidates = listSessions && sessionResult?.query === filter ? sessionResult.sessions : []
+  const sessionLoading = listSessions && sessionResult?.query !== filter
+  const sessionError = listSessions && sessionResult?.query === filter && sessionResult.error
+  const phoneSessionId = phoneDir ? activeSessionId : null
+  const scope = phoneSessionId ? `${phoneSessionId}\0${phoneDir}\0${cwd}` : cwd
+  const [manualPath, setManualPath] = useState<{ scope: string, filter: string, path: string } | null>(null)
+  const override = manualPath?.scope === scope && manualPath.filter === filter ? manualPath.path : undefined
+  const queryKey = `${scope}\0${filter}\0${override ?? ''}`
   const [result, setResult] = useState<{ key: string, entries: FileEntry[], root: string, current: string, error?: 'denied' | 'failed' } | null>(null)
   const [selection, setSelection] = useState<{ query: string, key: string } | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const [roomRef, room, side] = useRoomAbove<HTMLDivElement>({ allowBelow })
   const rootRef = useRef({ cwd, path: cwd })
   if (rootRef.current.cwd !== cwd) rootRef.current = { cwd, path: cwd }
-  const currentResult = !browseReferences && result?.key === queryKey ? result : null
   const directoryQuery = filter.replace(/\\/g, '/').trim()
-  const browsingDirectory = directoryQuery.endsWith('/')
   const isSearching = directoryQuery.length > 0 || override !== undefined
-  const loading = isSearching && !browseReferences && currentResult === null
+  const fileQuery = override ?? directoryQuery.replace(/\/+$/, '')
+  const resource = override !== undefined || directoryQuery.endsWith('/') ? 'tree' : 'search'
+  const readFiles = isSearching && !browseReferences && (!workspace || (
+    !!phoneSessionId && isWorkspaceRelative(fileQuery) &&
+    isPhoneWorkspaceRoute('GET', `/api/sessions/${phoneSessionId}/workspace/${resource}`)
+  ))
+  const browsingDirectory = readFiles && resource === 'tree'
+  const currentResult = readFiles && result?.key === queryKey ? result : null
+  const loading = readFiles && currentResult === null
 
   useEffect(() => {
-    if (browseReferences || !filter.trim() && override === undefined) return
+    if (!readFiles) return
     let active = true
     const controller = new AbortController()
     const base = (cwd || rootRef.current.path).replace(/[\\/]+$/, '')
-    const path = override ?? (browsingDirectory && base ? `${base}/${directoryQuery.replace(/\/+$/, '')}` : base)
-    const search = override || browsingDirectory ? '' : directoryQuery
+    const path = override ?? (resource === 'tree' && base ? `${base}/${fileQuery}` : base)
     const run = () => {
-      const request = search ? filesystemApi.search(search, path, { signal: controller.signal }) : filesystemApi.browse(path, { includeFiles: true, signal: controller.signal })
+      const request = phoneDir && phoneSessionId
+        ? readWorkspaceFiles(phoneSessionId, phoneDir, resource, fileQuery, controller.signal)
+        : resource === 'tree'
+          ? filesystemApi.browse(path, { includeFiles: true, signal: controller.signal })
+          : filesystemApi.search(fileQuery, path, { signal: controller.signal })
       void request.then(data => {
         if (!active) return
         if (!rootRef.current.path) rootRef.current = { cwd, path: data.currentPath }
@@ -93,18 +154,18 @@ export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Pro
         if (active) setResult({ key: queryKey, entries: [], current: path, root: base, error: error instanceof ApiError && error.status === 403 ? 'denied' : 'failed' })
       })
     }
-    const timer = search ? setTimeout(run, 150) : undefined
-    if (!search) run()
+    const timer = resource === 'search' ? setTimeout(run, 150) : undefined
+    if (resource === 'tree') run()
     return () => { active = false; clearTimeout(timer); controller.abort() }
-  }, [cwd, filter, override, queryKey, browseReferences, directoryQuery, browsingDirectory])
+  }, [cwd, override, queryKey, readFiles, phoneDir, phoneSessionId, fileQuery, resource])
 
   const groups = useMemo(() => {
-    const matches = references.filter(() => browseReferences || !browsingDirectory)
+    const matches = browsingDirectory ? [] : references
     const referenceRow = (item: ComposerReferenceCandidate): Row => ({
       key: `${item.kind}:${item.id}`, label: item.displayName || item.name, description: item.description, searchTerms: [item.name], source: item.source,
       mention: { kind: item.kind, id: item.id, label: item.displayName || item.name, path: item.path ?? '', isDirectory: false, description: item.description, icon: safeMentionIcon(item.icon), modelText: item.modelText },
     })
-    const files: Row[] = (browseReferences ? [] : currentResult?.entries ?? []).map(entry => {
+    const files: Row[] = (currentResult?.entries ?? []).map(entry => {
       const base = (cwd || currentResult?.root || '').replace(/\\/g, '/').replace(/\/+$/, '')
       const path = entry.path.replace(/\\/g, '/')
       const relative = path.startsWith(`${base}/`) ? path.slice(base.length + 1) : entry.relativePath ?? entry.name
@@ -122,9 +183,9 @@ export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Pro
       { kind: 'files', label: t('chat.referenceFiles'), rows: files },
       { kind: 'actions', label: t('chat.references'), rows: actions.map(action => ({ ...action, description: action.description ?? '' })) as Row[] },
     ]
-  }, [references, currentResult, cwd, t, actions, browseReferences, browsingDirectory, sessionCandidates, activeSessionId, filter])
+  }, [references, currentResult, cwd, t, actions, browsingDirectory, sessionCandidates, activeSessionId])
   const visibleGroups = isSearching
-    ? [{ kind: 'results', label: t('chat.references'), rows: !browseReferences && (override || browsingDirectory)
+    ? [{ kind: 'results', label: t('chat.references'), rows: browsingDirectory
       ? groups.find(group => group.kind === 'files')!.rows
       : rankComposerSuggestions(groups.flatMap(group => group.rows), filter) }]
     : groups.filter(group => group.kind !== 'files' && (browseReferences || group.kind !== 'actions')).map(group => ({ ...group, rows: browseReferences ? group.rows : group.rows.slice(0, 3) }))
@@ -143,8 +204,8 @@ export const ComposerReferenceMenu = forwardRef<ComposerReferenceMenuHandle, Pro
     if (!row.file?.isDirectory) return
     const relative = `${(row.file.relativePath ?? row.file.name).replace(/\/+$/, '')}/`
     if (onNavigate) onNavigate(relative)
-    else setManualPath({ cwd, filter, path: row.file.path })
-  }, [cwd, filter, onNavigate])
+    else setManualPath({ scope, filter, path: workspace ? relative.slice(0, -1) : row.file.path })
+  }, [scope, filter, onNavigate, workspace])
   const select = useCallback((row: Row) => {
     if (row.onSelect) row.onSelect()
     else if (row.mention) onSelect(row.mention)

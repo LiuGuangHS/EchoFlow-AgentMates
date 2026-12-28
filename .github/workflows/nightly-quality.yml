@@ -89,6 +89,11 @@ jobs:
         id: policy
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && !inputs.release_sha }}
         run: bun run check:policy
+      - name: Verify local index on 10,000 sessions
+        id: local-index
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        # Earlier release candidates contain the test but lack the package script.
+        run: bun test ./scripts/perf/local-index-acceptance.test.ts
       - name: Release surface audit
         id: release-surface
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && !inputs.release_sha }}
@@ -201,6 +206,39 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run check:desktop-ui-smoke
 
+      # Advisory until the new-error signal and resource costs have been measured.
+      - name: Set up the diagnostic runtime
+        id: diagnostic-node
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (!inputs.release_sha || hashFiles('scripts/pr/type-diagnostics.ts') != '') }}
+        continue-on-error: true
+        uses: actions/setup-node@v5
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Report TypeScript diagnostic changes
+        id: type-diagnostics
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.diagnostic-node.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          exec > >(tee artifacts/type-diagnostics.log) 2>&1
+          PR_BASE_REF=$(git rev-parse HEAD^1)
+          export PR_BASE_REF
+          scratch=$(mktemp -d "$RUNNER_TEMP/type-diagnostics.XXXXXXXX")
+          trap 'git worktree remove --force "$scratch/base"' EXIT
+          git worktree add --quiet --detach "$scratch/base" "$PR_BASE_REF"
+          for deps in node_modules {desktop,adapters,mobile,harness,site}/node_modules; do
+            if [[ -d "$deps" && -d "$scratch/base/$(dirname "$deps")" ]]; then
+              # TS resolves symlinks before fingerprinting the checkout-relative path.
+              cp -a "$GITHUB_WORKSPACE/$deps" "$scratch/base/$deps"
+            fi
+          done
+          echo "Comparing $PR_BASE_REF to $(git rev-parse HEAD) with Node $(node --version) and Bun $(bun --version)"
+          checker=(node --max-old-space-size=6144 "$GITHUB_WORKSPACE/scripts/pr/type-diagnostics.ts")
+          (cd "$scratch/base" && time "${checker[@]}" --write-baseline "$scratch/baseline.json")
+          time "${checker[@]}" --baseline "$scratch/baseline.json"
+
       - name: Summarize every nightly lane
         if: always()
         env:
@@ -237,6 +275,7 @@ jobs:
           name: nightly-quality
           path: |
             artifacts/nightly-summary.json
+            artifacts/type-diagnostics.log
             artifacts/agent-flow/
             artifacts/agent-e2e/
             artifacts/desktop-ui-smoke/

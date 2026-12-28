@@ -1,4 +1,5 @@
 import { H5Settings } from './settings/H5Settings'
+import { canOpenPhoneSettingsTab, getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { getServerBaseUrl, isLoopbackServerUrl } from '@/lib/desktopRuntime'
 import { useMobileShellLayout } from '@/components/mobile/mobileShellLayout'
@@ -24,6 +25,7 @@ import {
   QrCode,
   Server,
   SlidersHorizontal,
+  Smartphone,
   SquareTerminal,
   Workflow,
   type LucideIcon,
@@ -63,7 +65,7 @@ export function Settings() {
   const desktop = getDesktopHost().isDesktop
   const shellLayout = useMobileShellLayout(desktop)
   const localPreview = shellLayout === 'desktop' && isLoopbackServerUrl(getServerBaseUrl())
-  return desktop || localPreview ? <DesktopSettings /> : <H5Settings />
+  return desktop || localPreview || getPhoneWorkspace() ? <DesktopSettings /> : <H5Settings />
 }
 
 type SettingsNavEntry = { tab: SettingsTab; icon: LucideIcon; label: TranslationKey }
@@ -132,7 +134,13 @@ function locateSetting(content: HTMLElement, title: string) {
 }
 
 export function DesktopSettings() {
-  const activeTab = useUIStore((s) => s.activeSettingsTab)
+  const workspace = getPhoneWorkspace()
+  const selectedTab = useUIStore((s) => s.activeSettingsTab)
+  const groups = workspace ? SETTINGS_NAV_GROUPS.map(group => ({
+    ...group,
+    entries: group.entries.filter(({ tab }) => canOpenPhoneSettingsTab(tab, workspace)),
+  })).filter(group => group.entries.length) : SETTINGS_NAV_GROUPS
+  const activeTab = workspace && !canOpenPhoneSettingsTab(selectedTab, workspace) ? 'general' : selectedTab
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
   const pendingSettingsTab = useUIStore((s) => s.pendingSettingsTab)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -199,7 +207,7 @@ export function DesktopSettings() {
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-[var(--color-surface)]">
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 flex overflow-hidden max-md:flex-col">
         {/* The rail sits on the page's own paper, separated by the rule, the
             way every other secondary panel in the app is (the workbench, the
             diff split). The Settings tab is filled with paper so its bottom
@@ -208,26 +216,28 @@ export function DesktopSettings() {
         <nav
           data-testid="settings-navigation"
           aria-label={t('settings.title')}
-          className="w-[216px] flex-shrink-0 flex flex-col overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-[18px]"
+          className="w-[216px] flex-shrink-0 flex flex-col overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-[18px] max-md:w-full max-md:overflow-visible max-md:border-b max-md:border-r-0 max-md:py-2"
         >
-          <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)]">{t('settings.title')}</div>
-          <div className="mb-3 shrink-0">
+          <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)] max-md:sr-only">{t('settings.title')}</div>
+          <div className="mb-3 shrink-0 max-md:mb-1">
             <SettingsSearch onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
               onLocate={(tab, title) => {
                 setTarget({ tab, title })
                 useUIStore.getState().setPendingSettingsTab(tab)
               }} />
           </div>
-          <div className="flex flex-col gap-3">
-            {SETTINGS_NAV_GROUPS.map(({ label, entries }) => (
-              <div key={label} role="group" aria-labelledby={label} className="flex flex-col gap-px">
-                <h2 id={label} className="px-2.5 pb-1 text-xs font-semibold text-[var(--color-text-tertiary)]">{t(label)}</h2>
+          <div className="flex flex-col shrink-0 max-md:flex-row max-md:overflow-x-auto">
+            {groups.map(({ label, entries }) => (
+              <div key={label} role="group" aria-labelledby={label} className="flex shrink-0 flex-col gap-px md:mt-3 md:first:mt-0 max-md:flex-row">
+                <h2 id={label} className="px-2.5 pb-1 text-xs font-semibold text-[var(--color-text-tertiary)] max-md:sr-only">{t(label)}</h2>
                 {entries.map(navItem)}
               </div>
             ))}
+            <div aria-hidden="true" className="mx-2.5 my-2 h-px shrink-0 bg-[var(--color-border)] max-md:mx-1 max-md:h-auto max-md:w-px" />
+            {workspace
+              ? <TabButton icon={Smartphone} label={t('mobile.workspace.phoneSettings')} active={false} onClick={() => workspace.navigate('settings')} />
+              : navItem(SETTINGS_NAV_ABOUT)}
           </div>
-          <div aria-hidden="true" className="mx-2.5 my-2 h-px shrink-0 bg-[var(--color-border)]" />
-          {navItem(SETTINGS_NAV_ABOUT)}
         </nav>
 
         {/* The page frame every pane shares — one width, one set of gutters —
@@ -244,10 +254,10 @@ export function DesktopSettings() {
             {...(activeTab === 'providers' && loginActive ? { inert: '' } : {})}
             className="absolute inset-0 overflow-y-auto [scrollbar-gutter:stable]"
           >
-            <div data-testid="settings-page-frame" className="mx-auto w-full max-w-[1120px] px-10 pt-9 pb-[72px]">
+            <div data-testid="settings-page-frame" className="mx-auto w-full max-w-[1120px] px-10 pt-9 pb-[72px] max-md:px-4 max-md:pt-4">
               {activeTab === 'providers' && <ProviderSettings loginPaneHost={loginPaneHost} onLoginActive={setLoginActive} />}
               {activeTab === 'runtime' && <RuntimeSettings />}
-              {activeTab === 'activity' && <ActivitySettings />}
+              {activeTab === 'activity' && <ActivitySettings browserMode={!!workspace} />}
               {activeTab === 'general' && <GeneralSettings />}
               {activeTab === 'network' && <NetworkSettings />}
               {activeTab === 'data' && <DataSettings />}
@@ -293,7 +303,7 @@ function TabButton({ icon: Icon, label, active, onClick }: { icon: LucideIcon; l
       type="button"
       onClick={onClick}
       aria-current={active ? 'page' : undefined}
-      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] transition-[background-color,color] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+      className={`flex h-[30px] w-full shrink-0 items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] transition-[background-color,color] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] max-md:h-11 max-md:w-auto ${
         active
           ? 'bg-[var(--color-surface-selected)] font-medium text-[var(--color-text-primary)]'
           : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]'

@@ -5,6 +5,8 @@ import '@testing-library/jest-dom'
 import { NewTaskModal } from './NewTaskModal'
 import { TaskEditorHost } from './TaskEditorHost'
 import { tasksApi } from '@/api/tasks'
+import { api } from '@/api/client'
+import * as phone from '@/lib/phoneWorkspace'
 import { translate, type Locale } from '@/i18n'
 import { useAdapterStore } from '../../stores/adapterStore'
 import { useHahaOAuthStore } from '@/stores/hahaOAuthStore'
@@ -244,6 +246,110 @@ describe('NewTaskModal', () => {
       expect(cronField).toHaveAttribute('aria-invalid', 'true')
       expect(screen.getByRole('button', { name: 'Create task' })).toBeDisabled()
     })
+  })
+})
+
+describe('scheduled tasks in the Android workspace', () => {
+  const root = '/phone/project'
+  const project = root + '/Notes'
+  const provider = {
+    id: 'phone-provider', name: 'Saved', presetId: 'custom', apiKey: '', hasApiKey: true,
+    baseUrl: 'https://api.example.com', apiFormat: 'anthropic' as const,
+    models: { main: 'saved-model', haiku: '', sonnet: '', opus: '' },
+  }
+
+  function setup(local = true) {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (local) workspace.projectRoot = root
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ channels: { desktop: true, feishu: true, telegram: false } })
+    const fetchConfig = vi.fn(async () => {})
+    const createTask = vi.fn(async (_task: unknown) => {})
+    const updateTask = vi.fn(async (_id: string, _updates: unknown) => {})
+    useAdapterStore.setState({ fetchConfig, config: {} })
+    useTaskStore.setState({ createTask, updateTask })
+    useSettingsStore.setState({ locale: 'en' })
+    useProviderStore.setState({ providers: [provider], activeId: provider.id })
+    useSessionStore.setState({ sessions: [project, project, '/other', root + '/Gone'].map((workDir, i) => ({
+      id: String(i), title: 'Session ' + i, workDir, workDirExists: i !== 3,
+      projectPath: workDir, createdAt: '', modifiedAt: '', messageCount: 0,
+    })) })
+    return { createTask, updateTask, get, fetchConfig }
+  }
+
+  function fillTask() {
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Review' } })
+    fireEvent.change(screen.getByLabelText(translate('en', 'scheduledChat.prompt')), { target: { value: 'Review notes' } })
+  }
+
+  it('creates a phone task with the visible saved model and an existing private project', async () => {
+    const { createTask, fetchConfig, get } = setup()
+    render(<NewTaskModal open onClose={vi.fn()} />)
+    expect(screen.getByText(/foreground/i)).toBeInTheDocument()
+    expect(screen.queryByText(/Full permissions|Push notification on completion/i)).toBeNull()
+    const picker = screen.getByLabelText('Project on this phone')
+    expect(picker).toHaveValue(root)
+    expect(Array.from((picker as HTMLSelectElement).options, option => option.value)).toEqual([root, project])
+    fireEvent.change(picker, { target: { value: project } })
+    fillTask()
+    fireEvent.click(screen.getByRole('button', { name: 'Create task' }))
+    await waitFor(() => expect(createTask).toHaveBeenCalledOnce())
+    const input = createTask.mock.calls[0]![0]
+    expect(input).toMatchObject({
+      execution: { kind: 'new-session' }, folderPath: project, model: 'saved-model', providerId: provider.id,
+      notificationPolicy: 'none', schedule: { kind: 'cron', expression: '0 9 * * *' }, enabled: true,
+    })
+    for (const key of ['permissionMode', 'useWorktree', 'notification']) expect(input).not.toHaveProperty(key)
+    expect(fetchConfig).not.toHaveBeenCalled()
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('requires credentials for new sessions but allows a phone task to inherit an existing session', async () => {
+    const { createTask } = setup()
+    const incomplete = { ...provider, hasApiKey: false }
+    useProviderStore.setState({ providers: [incomplete] })
+    render(<NewTaskModal open onClose={vi.fn()} />)
+    fillTask()
+    expect(screen.getByRole('button', { name: 'Create task' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Model Configuration' })).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Execution'), { target: { value: 'session' } })
+    fireEvent.change(screen.getByLabelText('Run in'), { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create task' }))
+    await waitFor(() => expect(createTask).toHaveBeenCalledOnce())
+    const input = createTask.mock.calls[0]![0]
+    expect(input).toMatchObject({ execution: { kind: 'session', targetSessionId: '0' }, notificationPolicy: 'none' })
+    for (const key of ['providerId', 'model', 'folderPath', 'permissionMode', 'notification']) expect(input).not.toHaveProperty(key)
+  })
+
+  it.each(['new-session', 'session'] as const)('edits a phone %s schedule without rebinding the task', async kind => {
+    const { updateTask } = setup()
+    render(<NewTaskModal open onClose={vi.fn()} editTask={{
+      id: '1234abcd', revision: 3, enabled: true, createdAt: 1, name: 'Review', prompt: 'Review notes',
+      cron: '0 9 * * *', schedule: { kind: 'cron', timeZone: 'UTC', expression: '0 9 * * *' },
+      execution: kind === 'session' ? { kind, targetSessionId: '0' } : { kind },
+      folderPath: project, providerId: 'removed-provider', model: 'original-model',
+    }} />)
+    expect(screen.getByLabelText('Execution')).toBeDisabled()
+    if (kind === 'session') expect(screen.getByLabelText('Run in')).toBeDisabled()
+    else expect(screen.getByText('original-model')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Revised' } })
+    fireEvent.change(screen.getByLabelText(translate('en', 'newTask.time')), { target: { value: '10:30' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(updateTask).toHaveBeenCalledOnce())
+    expect(updateTask).toHaveBeenCalledWith('1234abcd', {
+      revision: 3, name: 'Revised', description: '', prompt: 'Review notes', cron: '30 10 * * *', recurring: true,
+      schedule: { kind: 'cron', expression: '30 10 * * *', timeZone: 'UTC' },
+    })
+  })
+
+  it('uses notification readiness from the paired computer without reading adapter credentials', async () => {
+    const { get, fetchConfig } = setup(false)
+    await act(async () => { render(<NewTaskModal open onClose={vi.fn()} />) })
+    await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: /Push notification on completion/ })) })
+    expect(get.mock.calls.map(([path]) => path)).toContain('/api/scheduled-tasks/notification-capabilities')
+    expect(fetchConfig).not.toHaveBeenCalled()
+    expect(screen.getByRole('checkbox', { name: /Feishu/ })).toBeEnabled()
+    expect(screen.getByRole('checkbox', { name: /Telegram/ })).toBeDisabled()
   })
 })
 

@@ -7,14 +7,12 @@ import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
 import type {
   BetaContentBlock,
   BetaContentBlockParam,
-  BetaImageBlockParam,
   BetaJSONOutputFormat,
   BetaMessage,
   BetaMessageDeltaUsage,
   BetaMessageStreamParams,
   BetaOutputConfig,
   BetaRawMessageStreamEvent,
-  BetaRequestDocumentBlock,
   BetaStopReason,
   BetaToolChoiceAuto,
   BetaToolChoiceTool,
@@ -1143,9 +1141,7 @@ function getPreviousRequestIdFromMessages(
   return undefined;
 }
 
-function isMedia(
-  block: BetaContentBlockParam,
-): block is BetaImageBlockParam | BetaRequestDocumentBlock {
+function isMedia(block: { type: string }): boolean {
   return block.type === "image" || block.type === "document";
 }
 

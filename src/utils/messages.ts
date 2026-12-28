@@ -507,7 +507,7 @@ export function createUserMessage({
   origin,
 }: {
   content: string | ContentBlockParam[]
-  isMeta?: true
+  isMeta?: boolean
   isVisibleInTranscriptOnly?: true
   isVirtual?: true
   isCompactSummary?: true

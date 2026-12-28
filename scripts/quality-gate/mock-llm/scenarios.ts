@@ -6,10 +6,12 @@
  * the failure paths a real provider cannot be made to produce on demand.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { PROVIDER_PRESETS } from '../../../src/server/config/providerPresets'
+import { createOfflineTestEnvironment } from '../../pr/test-environment'
 import type { LiveScenarioRunner } from '../agent-flow/live'
 import { LIVE_AGENT_FLOW_SCENARIOS } from '../agent-flow/liveScenarios'
 import { MOCK_IMAGE_PNG_BASE64, type MockLlmServer, type RecordedRequest } from './server'
@@ -103,6 +105,21 @@ function streamedText(messages: ReadonlyArray<{ type: string; text?: unknown }>)
   return messages.filter((message) => message.type === 'content_delta').map((message) => String(message.text ?? '')).join('')
 }
 
+// Give repository discovery a real boundary and delegated worktrees a starting commit.
+function createFixtureProject(workRoot: string) {
+  const cwd = mkdtempSync(join(workRoot, 'project-'))
+  const env = createOfflineTestEnvironment({
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: join(cwd, '.gitconfig'),
+  })
+  execFileSync('git', ['init', '-q', '-b', 'main', '--template='], { cwd, env })
+  execFileSync('git', [
+    '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '-q', '--allow-empty', '-m', 'Fixture',
+  ], { cwd, env })
+  return cwd
+}
+
 export function createMockOnlyRunners(
   requests: readonly RecordedRequest[],
   imageRequests: MockLlmServer['imageRequests'] = [],
@@ -110,16 +127,16 @@ export function createMockOnlyRunners(
 ): Record<string, LiveScenarioRunner> {
   return {
     async 'mock-project-additional-directories'(ctx) {
-      const directory = join(dirname(ctx.workRoot), 'auxiliary 数据 files')
-      mkdirSync(directory, { recursive: true })
+      const project = createFixtureProject(ctx.workRoot)
+      const directory = mkdtempSync(join(ctx.workRoot, 'auxiliary 数据 files-'))
       const endpoint = `${ctx.baseUrl}/api/desktop-ui/preferences/project-directories`
       const update = async (additionalDirectories: string[]) => {
-        const response = await fetch(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workDir: ctx.workRoot, additionalDirectories }) })
+        const response = await fetch(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workDir: project, additionalDirectories }) })
         if (!response.ok) throw new Error(`Project directory save failed: ${response.status} ${await response.text()}`)
       }
-      const original = await ctx.createSession()
+      const original = await ctx.createSession(project)
       await update([directory])
-      const created = await ctx.createSession()
+      const created = await ctx.createSession(project)
       await update([])
       const allowedPath = join(directory, 'allowed.txt')
       const sockets = []
@@ -152,7 +169,7 @@ export function createMockOnlyRunners(
         old.send({ type: 'permission_response', requestId: permission.requestId, allowed: false })
         await old.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, 'old task denied tool')
         if (existsSync(deniedPath)) throw new Error('Old task wrote outside its saved scope')
-        writeFileSync(join(ctx.artifactDir, 'project-directories.json'), JSON.stringify({ original, created, directory, allowedPath, deniedPath, primaryDirectory: ctx.workRoot, permissionMode: 'acceptEdits', newTaskReadWrite: true, oldTaskRequestedPermission: true }, null, 2))
+        writeFileSync(join(ctx.artifactDir, 'project-directories.json'), JSON.stringify({ original, created, directory, allowedPath, deniedPath, primaryDirectory: project, permissionMode: 'acceptEdits', newTaskReadWrite: true, oldTaskRequestedPermission: true }, null, 2))
       } finally {
         for (const socket of sockets) socket.close()
         await update([])
@@ -571,7 +588,8 @@ export function createMockOnlyRunners(
         socket.send({ type: 'user_message', content: 'Reply with one short sentence.' })
         await socket.waitFor(message => message.type === 'message_complete', ctx.stepTimeoutMs, 'initial turn without MCP')
         if (unavailableAttempts === 0) throw new Error('The CLI must attempt the configured MCP before the application starts')
-        if (calls !== 0) throw new Error('The unavailable MCP must not execute a tool')
+        const callsBeforeReconnect = calls
+        if (callsBeforeReconnect !== 0) throw new Error('The unavailable MCP must not execute a tool')
         ready = true
         const reconnected = await fetch(`${ctx.baseUrl}/api/mcp/${name}/reconnect`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -605,7 +623,8 @@ export function createMockOnlyRunners(
       }
     },
     async 'mock-session-delegation-review'(ctx) {
-      const sessionId = await ctx.createSession()
+      const project = createFixtureProject(ctx.workRoot)
+      const sessionId = await ctx.createSession(project)
       const socket = await ctx.openSocket(sessionId)
       const base = `${ctx.baseUrl}/api/session-collaboration/${sessionId}`
       const read = async () => {
@@ -637,7 +656,7 @@ export function createMockOnlyRunners(
         const runtime = launched.sessions[0].runtime
         if (runtime.providerId !== ctx.target.providerId || runtime.modelId !== ctx.target.modelId) throw new Error('Child runtime did not preserve the selected provider and model')
         await fetch(`${base}/stop`, { method: 'POST' })
-        const explicitId = await ctx.createSession()
+        const explicitId = await ctx.createSession(project)
         const explicitSocket = await ctx.openSocket(explicitId)
         try {
           ctx.pinRuntime(explicitSocket)

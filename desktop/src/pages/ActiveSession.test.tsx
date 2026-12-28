@@ -127,6 +127,7 @@ vi.mock('./TerminalSettings', () => ({
 }))
 
 import { ActiveSession } from './ActiveSession'
+import * as phone from '../lib/phoneWorkspace'
 import { wsManager } from '../api/websocket'
 import { getDesktopHost } from '../lib/desktopHost'
 import { installFakeBrowserGuests, isBrowserPageShown } from '../test/fakeBrowserGuests'
@@ -244,6 +245,35 @@ describe('ActiveSession trajectory view', () => {
       connect.mockRestore()
       useTeamStore.getState().clearTeam()
     }
+  })
+
+  it('opens local Android history without probing Git or polling computer delegation', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/phone/project'
+    const phoneHost = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const refresh = vi.spyOn(useSessionDelegationStore.getState(), 'refresh')
+    try {
+      seedSession('phone-history')
+      await act(async () => { render(<ActiveSession sessionId="phone-history" />) })
+      expect(screen.getByRole('heading', { name: 'Main' })).toBeInTheDocument()
+      expect(sessionApiMocks.getGitInfo).not.toHaveBeenCalled()
+      expect(refresh).not.toHaveBeenCalled()
+    } finally {
+      refresh.mockRestore()
+      phoneHost.mockRestore()
+    }
+  })
+
+  it.each(['phone', 'computer'])('keeps a populated Android %s chat usable without the unavailable side chat', async target => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (target === 'phone') workspace.projectRoot = '/phone/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    viewportMocks.isMobile = true
+    seedSession('android-history')
+    await act(async () => { render(<ActiveSession sessionId="android-history" />) })
+    expect(screen.getByTestId('message-list')).toHaveAttribute('data-session-id', 'android-history')
+    expect(screen.getByTestId('chat-input')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Side chat' })).not.toBeInTheDocument()
   })
 
   it('retains the known tab title when summary metadata is unavailable', async () => {

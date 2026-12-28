@@ -38,6 +38,7 @@ export type SidebarTaskListProps = {
   onCancelRename: () => void
   onSessionClick: (event: React.MouseEvent, session: SessionListItem) => void
   onSessionContextMenu: (event: React.MouseEvent, sessionId: string) => void
+  renderActions?: (session: SessionListItem) => React.ReactNode
   t: Translate
 }
 
@@ -56,6 +57,7 @@ export function SidebarTaskList({
   onCancelRename,
   onSessionClick,
   onSessionContextMenu,
+  renderActions,
   t,
 }: SidebarTaskListProps) {
   return (
@@ -76,7 +78,7 @@ export function SidebarTaskList({
               <div
                 key={session.id}
                 data-sidebar-session-id={session.id}
-                className="relative mb-px last:mb-0"
+                className="relative mb-px flex items-center last:mb-0"
               >
                 {renamingId === session.id ? (
                   <input
@@ -89,7 +91,7 @@ export function SidebarTaskList({
                       if (event.key === 'Enter') onFinishRename()
                       if (event.key === 'Escape') onCancelRename()
                     }}
-                    className="h-[30px] w-full rounded-[var(--radius-sm)] border border-[var(--color-border-focus)] bg-[var(--color-surface)] px-2 text-[13px] text-[var(--color-text-primary)] outline-none"
+                    className={`${renderActions ? 'h-11' : 'h-[30px]'} min-w-0 w-full rounded-[var(--radius-sm)] border border-[var(--color-border-focus)] bg-[var(--color-surface)] px-2 text-[13px] text-[var(--color-text-primary)] outline-none`}
                   />
                 ) : (
                   <SidebarTaskRow
@@ -105,6 +107,7 @@ export function SidebarTaskList({
                     t={t}
                   />
                 )}
+                {renamingId !== session.id && renderActions?.(session)}
               </div>
             ))}
           </div>
@@ -146,7 +149,7 @@ function SidebarTaskRow({
       onClick={(event) => onClick(event, session)}
       onContextMenu={(event) => onContextMenu(event, session.id)}
       className={`
-        group/session w-full rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-[background,color,box-shadow] duration-150
+        group/session min-w-0 flex-1 rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-[background,color,box-shadow] duration-150
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface-sidebar)]
         ${isSelected
           ? 'sidebar-session-row--selected bg-[var(--color-sidebar-item-active)] text-[var(--color-text-primary)] shadow-[0_0_0_1px_var(--color-border),var(--shadow-raised)]'

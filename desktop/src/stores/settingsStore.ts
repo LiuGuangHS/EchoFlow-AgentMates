@@ -1,4 +1,5 @@
 import { PRODUCT_NAME } from '../lib/productIdentity.generated'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { create } from 'zustand'
 import { ApiError } from '../api/client'
 import { settingsApi } from '../api/settings'
@@ -220,6 +221,12 @@ const DEFAULT_OUTPUT_STYLE_OPTIONS: OutputStyleOption[] = [
     source: 'built-in',
   },
 ]
+
+// The phone can change only built-in styles at user scope. GeneralSettings
+// supplies their translated labels and descriptions, as it does on desktop.
+export const PHONE_OUTPUT_STYLE_OPTIONS: OutputStyleOption[] = [
+  DEFAULT_OUTPUT_STYLE, 'Explanatory', 'Learning',
+].map(value => ({ value, label: value, description: '', source: 'built-in' }))
 
 const DEFAULT_TRACE_CAPTURE_SETTINGS: TraceCaptureSettings = {
   enabled: true,
@@ -602,6 +609,10 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   setOutputStyle: async (outputStyle, workDir) => {
+    const workspace = getPhoneWorkspace()
+    if (workspace && !PHONE_OUTPUT_STYLE_OPTIONS.some(style => style.value === outputStyle)) {
+      throw new Error('Unsupported phone output style')
+    }
     const prev = {
       outputStyle: get().outputStyle,
       outputStyleScope: get().outputStyleScope,
@@ -611,8 +622,14 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     set({
       outputStyle,
       outputStyleError: null,
+      ...(workspace && { outputStylesLoading: true }),
     })
     try {
+      if (workspace) {
+        await settingsApi.updateUser({ outputStyle })
+        set({ outputStyleScope: 'userSettings', outputStyleWorkDir: null })
+        return
+      }
       const result = await settingsApi.setOutputStyle(outputStyle, workDir)
       set({
         outputStyle: normalizeOutputStyle(result.outputStyle),
@@ -628,6 +645,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         outputStyleError: getErrorMessage(error, 'Failed to save output style.'),
       })
       throw error
+    } finally {
+      if (workspace) set({ outputStylesLoading: false })
     }
   },
 
@@ -859,7 +878,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     const prev = get().responseLanguage
     set({ responseLanguage: language })
     try {
-      await settingsApi.updateUser({ language: language || undefined })
+      // The phone bridge drops undefined fields. An empty string resets the host preference.
+      await settingsApi.updateUser({ language: getPhoneWorkspace() ? language : language || undefined })
     } catch {
       set({ responseLanguage: prev })
     }
@@ -1053,6 +1073,7 @@ function normalizeH5AccessSettings(settings: H5AccessSettings | undefined): H5Ac
 }
 
 async function loadTraceCaptureSettings(): Promise<TraceCaptureSettings> {
+  if (getPhoneWorkspace()) return DEFAULT_TRACE_CAPTURE_SETTINGS
   try {
     return normalizeTraceCaptureSettings(await tracesApi.getSettings())
   } catch {
@@ -1080,6 +1101,7 @@ async function loadH5AccessSettings(previousH5Access: H5AccessSettings): Promise
   diagnostics: H5AccessDiagnostics | null
   error: string | null
 }> {
+  if (getPhoneWorkspace()) return { settings: previousH5Access, diagnostics: null, error: null }
   try {
     const { settings, diagnostics } = await h5AccessApi.get()
     return {

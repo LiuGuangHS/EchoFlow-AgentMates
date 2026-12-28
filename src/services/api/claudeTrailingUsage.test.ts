@@ -89,7 +89,7 @@ async function receiveResponse(deltas: Record<string, unknown>[], tool = false) 
   return assistants
 }
 
-for (const reason of ['end_turn', 'tool_use', 'max_tokens', 'model_context_window_exceeded', 'refusal']) {
+for (const reason of ['end_turn', 'tool_use', 'max_tokens', 'model_context_window_exceeded', 'refusal'] as const) {
   for (const tail of [{ stop_reason: null, stop_sequence: null }, {}]) {
     test(`preserves ${reason} through usage-only tail ${JSON.stringify(tail)}`, async () => {
       const messages = await receiveResponse([{ stop_reason: reason, stop_sequence: null }, tail], reason === 'tool_use')
@@ -125,7 +125,7 @@ test('accepts a later non-null reason and clears its previous stop sequence', as
   expect(messages[0]?.message.stop_sequence).toBeNull()
 })
 
-for (const reason of ['end_turn', 'tool_use']) {
+for (const reason of ['end_turn', 'tool_use'] as const) {
   test(`standard ${reason} without a usage tail remains unchanged`, async () => {
     const messages = await receiveResponse([{ stop_reason: reason, stop_sequence: null }], reason === 'tool_use')
     expect(messages).toHaveLength(1)

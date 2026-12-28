@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { router, useFocusEffect } from 'expo-router'
 import { Text } from '../Text'
+import { openDeviceSettings } from '../navigation'
 import { type } from '../palette'
 import { useApp, useConnection } from '../../state/AppContext'
 import type { PermissionMode, RuntimeConfig } from '../../core/types'
@@ -247,7 +248,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     setContent(value)
     drafts.set(draftKey, value)
   }
-  const configureModel = () => router.push({ pathname: '/models', params: { host: hostId } })
+  const configureModel = () => openDeviceSettings(hostId, 'providers')
 
   async function create() {
     if (

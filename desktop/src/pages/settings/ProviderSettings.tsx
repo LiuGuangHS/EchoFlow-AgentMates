@@ -31,8 +31,9 @@ import {
   Shrink,
   Wrench,
 } from 'lucide-react'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useSettingsStore } from '../../stores/settingsStore'
-import { useProviderStore } from '../../stores/providerStore'
+import { ProviderCredentialsMissingError, useProviderStore } from '../../stores/providerStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { Modal } from '@/components/ui/Modal'
@@ -51,7 +52,7 @@ import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyMode } from '../../types/provider'
-import { groupProviderModels, needsSiHubLogin, providerModelsErrorKey } from '../../lib/providerModels'
+import { groupProviderModels, hasPhoneProviderKey, needsSiHubLogin, providerModelsErrorKey } from '../../lib/providerModels'
 import { resolveModelApiFormat } from '../../../../src/shared/modelApiFormats'
 import { apply1mSupportToContextInput, apply1mSupportToContextInputs, getAutoCompactWindowErrorKey, getModelContextWindowErrorKey, MODEL_SLOTS, parseAutoCompactWindowInput, parseModelContextWindowsInput, type ModelContextInputs, type ModelSlot } from '../../lib/providerModelContext'
 import type { ProviderPreset } from '../../types/providerPreset'
@@ -297,15 +298,14 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
     hasLoadedProviders,
     presets,
     isLoading,
+    isActivating,
     error: providerLoadError,
     fetchProviders,
     deleteProvider,
     reorderProviders,
     activateProvider,
-    activateOfficial,
     testProvider,
   } = useProviderStore()
-  const fetchSettings = useSettingsStore((s) => s.fetchAll)
   const t = useTranslation()
   const [editingProvider, setEditingProvider] = useState<SavedProvider | null>(null)
   /** A token picked from the EchoFlow account card; prefills a create dialog. */
@@ -321,11 +321,15 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
   const refreshMagpie = useMagpieStore((store) => store.refresh)
   const [showCcSwitchImport, setShowCcSwitchImport] = useState(false)
   /** Null until this visit's provider list arrives or the user picks a tab. */
-  const [selectedTab, setSelectedTab] = useState<ProviderListTab | null>(null)
+  const workspace = getPhoneWorkspace()
+  // Both transports receive the server's redacted provider projection.
+  const restricted = browserMode || !!workspace
+  const savedProvidersOnly = !!workspace?.projectRoot
+  const [selectedTab, setSelectedTab] = useState<ProviderListTab | null>(savedProvidersOnly ? 'api' : null)
   const [query, setQuery] = useState('')
   const [pendingDeleteProvider, setPendingDeleteProvider] = useState<SavedProvider | null>(null)
   const [isDeletingProvider, setIsDeletingProvider] = useState(false)
-  const [actionFailed, setActionFailed] = useState(false)
+  const [actionError, setActionError] = useState<TranslationKey | null>(null)
   const [testResults, setTestResults] = useState<Record<string, { loading: boolean; result?: ProviderTestResult }>>({})
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -356,13 +360,13 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
   }, [activeId, listArrived, selectedTab, oauthActive])
 
   useEffect(() => {
-    if (browserMode) return
+    if (restricted) return
     // While Magpie answers, the server moves saved Magpie providers to its
     // current port and catalog limits; reload the list to show them.
     void refreshMagpie().then((state) => {
       if (state?.status.running) void fetchProviders()
     })
-  }, [browserMode, fetchProviders, refreshMagpie])
+  }, [restricted, fetchProviders, refreshMagpie])
 
   const presetMap = useMemo(
     () => new Map(presets.map((preset) => [preset.id, preset])),
@@ -377,12 +381,12 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
   const confirmDelete = async () => {
     if (!pendingDeleteProvider) return
     setIsDeletingProvider(true)
-    setActionFailed(false)
+    setActionError(null)
     try {
       await deleteProvider(pendingDeleteProvider.id)
       setPendingDeleteProvider(null)
     } catch {
-      setActionFailed(true)
+      setActionError('publicAccess.genericError')
     } finally {
       setIsDeletingProvider(false)
     }
@@ -399,15 +403,14 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
   }
 
   const handleActivate = async (id: string) => {
-    setActionFailed(false)
-    try { await activateProvider(id); await fetchSettings() }
-    catch { setActionFailed(true) }
-  }
-
-  const handleActivateOfficial = async () => {
-    setActionFailed(false)
-    try { await activateOfficial(); await fetchSettings() }
-    catch { setActionFailed(true) }
+    setActionError(null)
+    try {
+      await activateProvider(id)
+    } catch (error) {
+      setActionError(error instanceof ProviderCredentialsMissingError
+        ? 'settings.providers.credentialMissing'
+        : 'publicAccess.genericError')
+    }
   }
 
   const providerItems = useMemo(
@@ -458,12 +461,13 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
   const matchedEntries = providerEntries.filter((entry) => entry.match !== null)
   const countIn = (target: ProviderListTab) => matchedEntries.filter((entry) => entry.tab === target).length
   const visibleEntries = matchedEntries.filter((entry) => entry.tab === tab)
-  const otherMatchCount = searching ? countIn(otherTab) : 0
+  const otherMatchCount = searching && !savedProvidersOnly ? countIn(otherTab) : 0
   const tabLabels: Record<ProviderListTab, string> = {
     api: t('settings.providers.tabs.apiKey'),
     official: t('settings.providers.tabs.official'),
   }
-  const showSearch = providerItems.length >= PROVIDER_SEARCH_MIN_ITEMS || query !== ''
+  const entryCount = savedProvidersOnly ? providers.length : providerItems.length
+  const showSearch = entryCount >= PROVIDER_SEARCH_MIN_ITEMS || query !== ''
 
   const openEchoFlowProviderModal = (draft: EchoFlowTokenSource) => {
     setEchoFlowDraft(draft)
@@ -479,7 +483,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
     setCreatePresetId(presetId)
     setShowCreateModal(true)
   }
-  const showMagpieBanner = !browserMode && !searching && tab === 'api'
+  const showMagpieBanner = !restricted && !searching && tab === 'api'
     && magpieState?.status.running === true && !magpieBannerDismissed
     && !providers.some(isMagpieProvider)
 
@@ -487,22 +491,20 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
     if (item.kind !== 'saved') {
       const official = OFFICIAL_PROVIDERS[item.kind]
       const isActive = hasLoadedProviders && (item.kind === 'claude-official' ? activeId === null : activeId === item.id)
-      const activate = item.kind === 'claude-official' ? handleActivateOfficial : () => handleActivate(item.id)
       return (
         <SortableProviderCard
-          browserMode={browserMode}
           key={item.id}
           item={item}
           isActive={isActive}
           dragLabel={t('settings.providers.dragToReorder')}
           dragDisabled={searching}
-          onActivate={!isActive ? activate : undefined}
+          onActivate={!isActive && !isActivating ? () => handleActivate(item.id) : undefined}
           title={<HighlightedText text={t(official.title)} terms={terms} />}
           subtitle={<HighlightedText text={t(official.subtitle)} terms={terms} />}
           badges={isActive ? (
             <Badge tone="brand">{t('settings.providers.default')}</Badge>
           ) : null}
-          details={!browserMode && isActive ? (
+          details={!restricted && isActive ? (
             <div className="flex flex-col">
               <official.Login />
               <OfficialProviderModelSettings providerId={item.id} />
@@ -518,18 +520,19 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
     const preset = presetMap.get(provider.presetId)
     const badge = providerBadge(provider, preset, t)
     const needsLogin = needsSiHubLogin(provider.credentialSource, oauthAccount)
+    const missingKey = savedProvidersOnly && !hasPhoneProviderKey(provider)
+    const canActivate = !isActive && !isActivating && !needsLogin && !missingKey
     const formatBadge = providerFormatBadge(provider, preset, t)
     const isMagpie = isMagpieProvider(provider)
 
     return (
       <SortableProviderCard
-        browserMode={browserMode}
         key={item.id}
         item={item}
         isActive={isActive}
         dragLabel={t('settings.providers.dragToReorder')}
         dragDisabled={searching}
-        onActivate={!isActive && !needsLogin ? () => handleActivate(provider.id) : undefined}
+        onActivate={canActivate ? () => handleActivate(provider.id) : undefined}
         title={isMagpie
           ? <span className="inline-flex items-center gap-2"><MagpieLogo size={20} />{magpieProviderDisplayName(provider)}</span>
           : <HighlightedText text={provider.name} terms={terms} />}
@@ -543,7 +546,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
             </span>
           </p>
         ) : null}
-        statusLine={isMagpie && !browserMode ? <MagpieStatusLine /> : null}
+        statusLine={isMagpie && !restricted ? <MagpieStatusLine /> : null}
         modelChips={isActive ? (
           isMagpie
             ? <MagpieModelChips provider={provider} />
@@ -558,6 +561,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
               <Badge tone="neutral"><HighlightedText text={badge} terms={terms} /></Badge>
             )}
             {needsLogin && <Badge tone="warning">{t(oauthAccount ? 'echoflowsihub.loginRequired' : 'echoflowsihub.unavailable')}</Badge>}
+            {missingKey && <Badge tone="warning">{t('settings.providers.credentialMissing')}</Badge>}
             {formatBadge && <Badge tone="warning">{formatBadge}</Badge>}
             {isActive && (
               <Badge tone="brand">{t('settings.providers.default')}</Badge>
@@ -569,13 +573,13 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
         ) : null}
         secondaryActions={!isActive ? (
           <>
-            <Button variant="ghost" size="sm" disabled={needsLogin} onClick={() => handleActivate(provider.id)}>{t('settings.providers.setDefault')}</Button>
+            <Button variant="ghost" size="sm" disabled={!canActivate} onClick={() => handleActivate(provider.id)}>{t('settings.providers.setDefault')}</Button>
             <Button variant="danger-ghost" size="sm" onClick={() => handleDelete(provider)}>{t('common.delete')}</Button>
           </>
         ) : null}
         actions={(
           <>
-            {!browserMode && <Button variant="ghost" size="sm" disabled={needsLogin} onClick={() => handleTest(provider)} loading={test?.loading}>{t('settings.providers.test')}</Button>}
+            {!restricted && <Button variant="ghost" size="sm" disabled={needsLogin} onClick={() => handleTest(provider)} loading={test?.loading}>{t('settings.providers.test')}</Button>}
             {provider.credentialSource?.kind !== 'echoflowsihub-app-oauth' && (
               <Button
                 variant="ghost"
@@ -599,7 +603,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
         description={t('settings.providers.description')}
         action={(
           <>
-            {!browserMode && <Button
+            {!restricted && <Button
               variant="secondary"
               size="base"
               onClick={() => setShowCcSwitchImport(true)}
@@ -609,6 +613,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
             </Button>}
             <Button
               size="base"
+              className={workspace ? 'min-h-11' : undefined}
               onClick={() => openCreateModal()}
               icon={<Plus size={14} strokeWidth={1.75} aria-hidden="true" />}
             >
@@ -618,8 +623,8 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
         )}
       />
 
-      {(actionFailed || (browserMode && providerLoadError)) && <p role="alert" className="mt-4 text-[13px] text-[var(--color-error)]">{t('publicAccess.genericError')}</p>}
-      {!browserMode && (
+      {(actionError || (restricted && providerLoadError)) && <p role="alert" className="mt-4 text-[13px] text-[var(--color-error)]">{t(actionError ?? 'publicAccess.genericError')}</p>}
+      {!restricted && (
         <div
           data-testid="echoflow-api-official-provider"
           className="relative mt-5 flex flex-col"
@@ -650,7 +655,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
         </div>
       )}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-        <SegmentedControl
+        {!savedProvidersOnly && <SegmentedControl
           as="tablist"
           label={t('settings.providers.tabs.label')}
           value={tab}
@@ -666,9 +671,10 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
               />
             ),
           }))}
-        />
+        />}
         {showSearch && (
           <SearchField
+            size={workspace ? 'xl' : 'md'}
             value={query}
             onChange={setQuery}
             label={t('settings.providers.search.label')}
@@ -679,7 +685,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
               event.preventDefault()
               setQuery('')
             }}
-            containerClassName={browserMode ? 'w-full' : 'w-[280px] max-w-full'}
+            containerClassName="w-full sm:w-[280px] max-w-full"
           />
         )}
       </div>
@@ -749,7 +755,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
               {preset.id === 'custom' ? t('settings.providers.customPreset') : preset.name}
             </Button>
           ))}
-          {!browserMode && magpieState?.status.running === true && !providers.some(isMagpieProvider) && (
+          {!restricted && magpieState?.status.running === true && !providers.some(isMagpieProvider) && (
             <Button
               variant="secondary"
               size="sm"
@@ -771,17 +777,22 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
       {/* Create Modal — conditionally rendered so state resets on close */}
       {showCreateModal && (
         <ProviderFormModal
-          browserMode={browserMode}
+          browserMode={restricted}
           open={true}
           onClose={() => {
             setShowCreateModal(false)
             setEchoFlowDraft(null)
           }}
+          onCreated={() => {
+            setSelectedTab('api')
+            setQuery('')
+            setActionError(null)
+          }}
           mode="create"
           presets={presets}
           initialPresetId={createPresetId}
           echoFlowDraft={echoFlowDraft}
-          onPickMagpie={browserMode ? undefined : () => {
+          onPickMagpie={restricted ? undefined : () => {
             setShowCreateModal(false)
             setMagpieDialog({})
           }}
@@ -794,7 +805,7 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
 
       {/* Edit Modal */}
       {editingProvider && (
-        <ProviderFormModal browserMode={browserMode} key={editingProvider.id} open={true} onClose={() => setEditingProvider(null)} mode="edit" provider={editingProvider} presets={presets} />
+        <ProviderFormModal browserMode={restricted} key={editingProvider.id} open={true} onClose={() => setEditingProvider(null)} mode="edit" provider={editingProvider} presets={presets} />
       )}
 
       {/* cc-switch import — conditionally rendered so the scan reruns each time */}
@@ -821,7 +832,6 @@ export function ProviderSettings({ browserMode = false, loginPaneHost, onLoginAc
 }
 
 type SortableProviderCardProps = {
-  browserMode?: boolean
   item: ProviderListItem
   isActive: boolean
   dragLabel: string
@@ -853,7 +863,6 @@ type SortableProviderCardProps = {
 const CARD_TEXT_INDENT = 'pl-12'
 
 function SortableProviderCard({
-  browserMode = false,
   item,
   isActive,
   dragLabel,
@@ -912,8 +921,7 @@ function SortableProviderCard({
         className={cx(
           'flex h-5 w-5 shrink-0 cursor-grab items-center justify-center rounded-[var(--radius-xs)] text-[var(--color-text-tertiary)] transition-[opacity,color] duration-150',
           'hover:text-[var(--color-text-secondary)] focus:outline-none focus-visible:opacity-100 focus-visible:shadow-[var(--shadow-focus-ring)] active:cursor-grabbing',
-          // Touch has no hover, so the handle stays visible on the phone.
-          !browserMode && 'opacity-0 group-hover:opacity-100',
+          'pointer-fine:opacity-0 group-hover:opacity-100',
         )}
         style={{ touchAction: 'none' }}
       >
@@ -946,19 +954,9 @@ function SortableProviderCard({
         </span>
       </button>
       {(actions || secondaryActions) && (
-        <div
-          className={cx(
-            'flex items-center gap-0.5',
-            browserMode ? 'w-full flex-wrap justify-end [&_button]:min-h-11' : 'shrink-0',
-          )}
-        >
+        <div className="flex shrink-0 items-center gap-0.5 max-sm:w-full max-sm:flex-wrap max-sm:justify-end pointer-coarse:[&_button]:min-h-11">
           {secondaryActions && (
-            <span
-              className={cx(
-                'flex items-center gap-0.5',
-                !browserMode && 'opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100',
-              )}
-            >
+            <span className="flex items-center gap-0.5 transition-opacity duration-150 pointer-fine:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
               {secondaryActions}
             </span>
           )}
@@ -1045,6 +1043,7 @@ type ProviderFormProps = {
   browserMode?: boolean
   open: boolean
   onClose: () => void
+  onCreated?: () => void
   mode: 'create' | 'edit'
   provider?: SavedProvider
   presets: ProviderPreset[]
@@ -1502,7 +1501,7 @@ function openExternalUrl(url: string) {
     .catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
 }
 
-function ProviderFormModal({ open, onClose, mode, provider, presets, initialPresetId, onPickMagpie, echoFlowDraft, browserMode = false }: ProviderFormProps) {
+function ProviderFormModal({ open, onClose, onCreated, mode, provider, presets, initialPresetId, onPickMagpie, echoFlowDraft, browserMode = false }: ProviderFormProps) {
   const { createProvider, updateProvider, testConfig, fetchModels } = useProviderStore()
   const fetchSettings = useSettingsStore((s) => s.fetchAll)
   const addToast = useUIStore((s) => s.addToast)
@@ -2242,7 +2241,9 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
         if (apiKey.trim() || (environmentAuth && keyEdited && !browserMode)) input.apiKey = apiKey.trim()
         await updateProvider(provider.id, input)
       }
-      await fetchSettings()
+      // Creating a phone provider refreshes the list without changing the default.
+      if (mode === 'create' && getPhoneWorkspace()) onCreated?.()
+      else await fetchSettings()
       onClose()
     } catch (error) {
       setCredentialRequired(browserMode && error instanceof ApiError &&
@@ -2338,7 +2339,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
       }
     >
       <div className="flex min-w-0 flex-col gap-4">
-        {browserMode && <p className="text-xs leading-5 text-[var(--color-text-secondary)]">{t('h5Settings.providerPrivacy')}</p>}
+        {browserMode && !getPhoneWorkspace()?.projectRoot && <p className="text-xs leading-5 text-[var(--color-text-secondary)]">{t('h5Settings.providerPrivacy')}</p>}
         {saveFailed && <p role="alert" className="text-[13px] text-[var(--color-error)]">{t(credentialRequired ? 'h5Settings.credentialRequired' : 'publicAccess.genericError')}</p>}
         {/* Preset chips */}
         {mode === 'create' && !echoFlowDraft && (
@@ -2511,7 +2512,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
           ) : (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsSupportHint')}</p>
           )}
-          <div className={browserMode ? "grid grid-cols-1 sm:grid-cols-2 gap-2" : "grid grid-cols-2 gap-2"}>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {MODEL_SLOTS.map((slot) => {
               const label = t(MODEL_SLOT_LABEL_KEYS[slot])
               const pickLabel = t('settings.providers.fetchModelsPick', { label })
@@ -2679,7 +2680,7 @@ function ProviderFormModal({ open, onClose, mode, provider, presets, initialPres
             <div className="border-t border-[var(--color-border)] px-4 pb-4 pt-3">
               <div>
                 <span className={cx(FORM_SECTION_LABEL, 'mb-2')}>{t('settings.providers.modelContextWindows')}</span>
-                <div className={browserMode ? "grid grid-cols-1 sm:grid-cols-2 gap-2" : "grid grid-cols-2 gap-2"}>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {MODEL_SLOTS.map((slot) => {
                     const errorKey = getModelContextWindowErrorKey(modelContextInputs[slot])
                     const labelKey = slot === 'main'

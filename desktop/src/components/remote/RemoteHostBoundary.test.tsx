@@ -86,13 +86,13 @@ it('opens a trusted provider panel without starting authorization and restores t
   expect(screen.queryByText('remoteHost.manualLogin')).toBeNull()
 })
 
-it('keeps the new address and claim visible when the old workspace goes offline mid-pairing', async () => {
+it.each(['offline', 'originRejected'] as const)('keeps the new address and claim visible on %s mid-pairing', async error => {
   const host = fixture()
   const listeners = new Set<(value: RemoteConnection) => void>()
   const connected = {
     ...host.previous, generation: 2, hello: { hostId: 'a', capabilities: {}, diagnostics: {} },
   } as RemoteConnection
-  const disconnected = { ...host.previous, generation: 3, revision: 2, error: 'offline' } as const
+  const disconnected = { ...host.previous, generation: 3, revision: 2, error } as const
   let finish!: (reply: RemoteHostResult) => void
   window.desktopHost!.remoteHosts = {
     request: host.request,

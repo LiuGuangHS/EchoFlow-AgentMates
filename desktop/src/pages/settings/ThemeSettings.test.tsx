@@ -7,6 +7,7 @@ import { ThemeRuntime } from '@/features/theme/ThemeRuntime'
 import { useThemeStore } from '@/stores/themeStore'
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { createElectronHost } from '@/lib/desktopHost/electronHost'
+import * as phone from '@/lib/phoneWorkspace'
 import { ELECTRON_IPC_CHANNELS } from '../../../electron/ipc/channels'
 import { useUIStore } from '@/stores/uiStore'
 import { THEME_PREFERENCES_STORAGE_KEY } from '@/theme/systemAppearance'
@@ -55,6 +56,25 @@ afterEach(() => {
 })
 
 describe('theme settings with the desktop runtime', () => {
+  it.each([true, false])('keeps manual theme editing and hides the studio on a phone (local=%s)', async local => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (local) workspace.projectRoot = '/app/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    vi.mocked(api.get).mockResolvedValueOnce(saved)
+    const edited = { ...saved.themes[0]!, manifest: { ...manifest, name: 'Phone palette' } }
+    vi.mocked(api.post).mockResolvedValueOnce({ ...saved, revision: 2, themes: [edited] })
+    render(page())
+    await screen.findByText('Quiet ocean')
+    expect(screen.queryByRole('button', { name: 'settings.themes.studio' })).toBeNull()
+    click('settings.memory.edit')
+    fireEvent.change(screen.getByLabelText('settings.mcp.form.name'), { target: { value: 'Phone palette' } })
+    click('settings.themes.saveApply')
+    await screen.findByText('Phone palette')
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/themes/save', expect.objectContaining({
+      targetId: 'ocean', apply: true, theme: expect.objectContaining({ name: 'Phone palette' }),
+    }), expect.anything())
+  })
+
   it('opens the desktop editor without passing the local draft or changing its preview', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined)
     const original = window.desktopHost

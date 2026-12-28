@@ -1,3 +1,5 @@
+import type { PhoneMethod } from '../../../src/shared/phoneWorkspace'
+import { getPhoneTransport, isPhoneWorkspaceMode } from '../lib/phoneWorkspace'
 import { endConnection } from './connectionLifetime'
 import { getDesktopHost } from '../lib/desktopHost'
 import { createDiagnosticRateLimiter } from '../lib/diagnosticRateLimit'
@@ -149,7 +151,7 @@ export type ApiRequestOptions = {
   signal?: AbortSignal
 }
 
-async function request<T>(method: string, path: string, body?: unknown, options?: ApiRequestOptions): Promise<T> {
+async function request<T>(method: PhoneMethod, path: string, body?: unknown, options?: ApiRequestOptions): Promise<T> {
   const headers = buildHeaders()
   const timing: RequestTiming = {
     startedAt: monotonicNow(),
@@ -176,6 +178,8 @@ async function request<T>(method: string, path: string, body?: unknown, options?
       timing.attempts += 1
       const fetchStartedAt = monotonicNow()
       try {
+        const phone = getPhoneTransport()
+        if (phone) return await phone.request(method, path, controller.signal, body)
         return await fetch(`${baseUrl}${path}`, {
           method,
           headers,
@@ -192,6 +196,7 @@ async function request<T>(method: string, path: string, body?: unknown, options?
     } catch (error) {
       if (
         method !== 'GET' ||
+        isPhoneWorkspaceMode() ||
         timedOut ||
         options?.signal?.aborted ||
         !(error instanceof TypeError)
@@ -455,7 +460,7 @@ export function rawRecordDiagnosticEvent(event: {
   details?: unknown
 }) {
   // Pairing material and remote content must never enter local diagnostics.
-  if (isPublicAccessRuntime()) return Promise.resolve()
+  if (isPhoneWorkspaceMode() || isPublicAccessRuntime()) return Promise.resolve()
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), DIAGNOSTICS_REQUEST_TIMEOUT_MS)
   return fetch(`${baseUrl}${DIAGNOSTICS_PATH}`, {
@@ -523,12 +528,15 @@ export async function apiGetBlob(path: string, options?: ApiRequestOptions & { c
   else options?.signal?.addEventListener('abort', abortFromCaller, { once: true })
   try {
     const headers = buildHeaders()
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'GET',
-      headers,
-      signal: controller.signal,
-      ...(options?.cache ? { cache: options.cache } : {}),
-    })
+    const phone = getPhoneTransport()
+    const res = phone
+      ? await phone.request('GET', path, controller.signal, undefined, true)
+      : await fetch(`${baseUrl}${path}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+          ...(options?.cache ? { cache: options.cache } : {}),
+        })
     if (!res.ok) {
       throw new ApiError(res.status, redactResponseText(await res.text().catch(() => ''), headers.Authorization))
     }

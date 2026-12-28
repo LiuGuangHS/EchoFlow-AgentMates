@@ -72,8 +72,8 @@ export async function seedWindowsSplitProfile(home: string, local: string, histo
       else migrateLocalIndexDatabase(db)
       const source = join(shared, transcript)
       db.exec('PRAGMA journal_mode=WAL')
-      db.run("INSERT INTO source_files (path, kind, size_bytes, mtime_ms, prefix_hash, parser_version, state, updated_at_ms) VALUES (?, 'transcript', ?, 1, '', 1, 'ready', 1)", source, original.length)
-      db.run("INSERT INTO sessions (transcript_path, session_id, project_path, title, created_at, modified_at, modified_at_ms, message_count) VALUES (?, ?, 'example', 'saved', '', '', 1, 1)", source, session)
+      db.run("INSERT INTO source_files (path, kind, size_bytes, mtime_ms, prefix_hash, parser_version, state, updated_at_ms) VALUES (?, 'transcript', ?, 1, '', 1, 'ready', 1)", [source, original.length])
+      db.run("INSERT INTO sessions (transcript_path, session_id, project_path, title, created_at, modified_at, modified_at_ms, message_count) VALUES (?, ?, 'example', 'saved', '', '', 1, 1)", [source, session])
       for (const suffix of ['', '-wal', '-shm']) await fs.copyFile(file + suffix, file + '.saved' + suffix)
     } finally { db.close() }
     for (const suffix of ['', '-wal', '-shm']) await fs.rename(file + '.saved' + suffix, file + suffix)

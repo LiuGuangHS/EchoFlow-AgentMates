@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ApiError } from '@/api/client'
 import { voiceApi, type VoiceCorrectionChange } from '@/api/voice'
+import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { useVoiceInputStore } from '@/stores/voiceInputStore'
 import { useVoiceVocabularyStore, vocabularyKey } from '@/stores/voiceVocabularyStore'
 import type { MentionComposerHandle } from '@/components/chat/MentionComposer'
@@ -419,7 +420,7 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
       // resolves the target on every request, so a default provider fixed in
       // another settings tab works right away. A 409 says it is still unusable
       // and refreshes the catalog (see `correct`).
-      if (settingsRef.current.correctionEnabled) {
+      if (settingsRef.current.correctionEnabled && !isPhoneWorkspaceMode()) {
         await correct(run, heard)
         return
       }
@@ -691,6 +692,18 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
   }, [abandon, contextKey])
 
   useEffect(() => abandon, [abandon])
+
+  // A covered Android WebView can stay mounted with its composer and port.
+  useEffect(() => {
+    if (!isPhoneWorkspaceMode() || phase === 'idle') return
+    const onVisibility = () => { if (document.hidden) discard() }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', discard)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', discard)
+    }
+  }, [discard, phase])
 
   // The keyboard shortcut records into a composer the user can see; a hidden
   // one (contextKey null) is not a target.

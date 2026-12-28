@@ -1,5 +1,5 @@
 import { INTERMEDIATE_DESKTOP_STORAGE_KEYS, LEGACY_STORAGE_KEY_MAP, CURRENT_DESKTOP_PERSISTENCE } from '../../../src/shared/brandCompatibility'
-import { beforeEach, describe, expect, test } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import {
   CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION,
   DESKTOP_PERSISTENCE_VERSION_KEY,
@@ -11,6 +11,11 @@ import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
 import { THEME_PREFERENCES_STORAGE_KEY } from '../theme/systemAppearance'
 
 const I = INTERMEDIATE_DESKTOP_STORAGE_KEYS
+
+// Electron validates these migrations in its storage worker before a renderer exists.
+vi.mock('./desktopHost', () => {
+  throw new Error('Storage migrations cannot load the renderer host')
+})
 
 describe('desktop persistence migrations', () => {
   beforeEach(() => {

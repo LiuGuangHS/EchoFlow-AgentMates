@@ -1,14 +1,89 @@
-import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { describe, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import {
   createOfflineTestEnvironment,
   createSandboxedTestEnvironment,
+  createServerTestSandbox,
   resolveMiseDataDir,
   resolveTestNodeExecutable,
 } from './test-environment'
+
+describe('server test sandboxes', () => {
+  test('keeps temporary projects outside a Git ancestor and removes the sandbox after the run', () => {
+    const root = mkdtempSync(join(tmpdir(), 'server-sandbox-runner-'))
+    try {
+      mkdirSync(join(root, '.git'))
+      mkdirSync(join(root, 'src'))
+      const projectRoot = join(import.meta.dir, '../../src/utils/git/projectRoot.ts')
+      writeFileSync(join(root, 'src/sandbox.test.ts'), `
+        import { test } from 'bun:test'
+        import * as fs from 'node:fs'
+        import { tmpdir } from 'node:os'
+        import * as path from 'node:path'
+        import { findNativeGitRoot } from ${JSON.stringify(projectRoot)}
+
+        test('ordinary project', () => {
+          const directory = fs.mkdtempSync(path.join(tmpdir(), 'project-'))
+          fs.writeFileSync('sandbox.json', JSON.stringify({
+            home: process.env.HOME,
+            gitRoot: findNativeGitRoot(fs.realpathSync(directory), fs, path).root,
+          }))
+        })
+      `)
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'run-server-tests.ts')], {
+        cwd: root,
+        env: createSandboxedTestEnvironment(join(root, 'home'), { RUNNER_TEMP: tmpdir() }),
+      })
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      const { home, gitRoot } = JSON.parse(readFileSync(join(root, 'sandbox.json'), 'utf8'))
+      expect(gitRoot).toBeNull()
+      expect(existsSync(home)).toBe(false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('reports the real worktree marker and unavailable candidates when no temporary root is safe', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'server-sandbox-worktree-'))
+    try {
+      const worktree = join(root, 'worktree')
+      const nested = join(worktree, 'nested', 'tmp')
+      const alias = join(root, 'alias')
+      mkdirSync(nested, { recursive: true })
+      writeFileSync(join(worktree, '.git'), 'gitdir: fixture\n')
+      symlinkSync(nested, alias, process.platform === 'win32' ? 'junction' : 'dir')
+
+      await expect(createServerTestSandbox([alias, join(root, 'missing')]))
+        .rejects.toThrow(/TMPDIR.*worktree[/\\]\.git.*ENOENT/s)
+      expect(fs.readdirSync(nested)).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('falls back on a read-only filesystem and uses the first writable ordinary directory', async () => {
+    const root = await createServerTestSandbox()
+    const ordinary = join(root, 'ordinary')
+    const create = spyOn(fs, 'mkdtempSync')
+    try {
+      mkdirSync(ordinary)
+      create.mockImplementationOnce(() => {
+        throw Object.assign(new Error('read-only filesystem'), { code: 'EROFS' })
+      })
+      const home = await createServerTestSandbox([root, ordinary, tmpdir()])
+      expect(dirname(home)).toBe(ordinary)
+      writeFileSync(join(home, 'writable'), 'fixture')
+      expect(fs.readdirSync(ordinary)).toHaveLength(1)
+    } finally {
+      create.mockRestore()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
 
 describe('offline test environment', () => {
   test('runs the resolved Node binary with an empty toolchain home', () => {

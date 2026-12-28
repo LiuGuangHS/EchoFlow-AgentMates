@@ -356,6 +356,27 @@ test('power owns a paused member message from admission through queued resume an
   }
 }, 20_000)
 
+test('Stop covers member instructions admitted before an asynchronous mailbox write', async () => {
+  const h = await startHarness(`power-${crypto.randomUUID()}`)
+  const { teamService } = await import('../services/teamService.js')
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const memberId = h.member()!.agentId
+  const sending = teamService.sendMemberMessage(h.teamName, memberId, 'Queued before Stop')
+  expect(teamService.hasPendingMemberMessages()).toBe(true)
+  h.conversationService.sendInterrupt(h.parentId)
+  await sending
+  await h.conversationService.waitForTeamWorkersStopped(h.parentId)
+  // Give the real supervisor several polls to consume the late write.
+  await new Promise(resolve => setTimeout(resolve, 350))
+  expect(h.requests).toHaveLength(1)
+  expect((await readUnreadMessages('reader', h.teamName)).map(m => m.text)).toEqual(['Queued before Stop'])
+  expect((await getPowerSnapshot()).busy).toBe(false)
+  await teamService.sendMemberMessage(h.teamName, memberId, 'New instruction')
+  await waitFor(() => h.requests.length === 2, 'explicit resume')
+  expect(h.requests[1]!.prompt).toContain('New instruction')
+  h.requests[1]!.reply('Done')
+}, 20_000)
+
 test('paused teams ignore old user instructions and non-resuming teammate or lead mail', async () => {
   const h = await startHarness()
   h.conversationService.sendInterrupt(h.parentId)

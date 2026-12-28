@@ -5,6 +5,8 @@ import { mcpApi } from '@/api/mcp'
 import '@testing-library/jest-dom'
 import { it, expect, vi } from 'vitest'
 import { ExtensionMarket } from './ExtensionMarket'
+import * as phone from '@/lib/phoneWorkspace'
+import { composerReferencesApi } from '@/api/composerReferences'
 import { useUIStore } from '@/stores/uiStore'
 vi.mock('@/i18n', () => ({ useTranslation: () => (key: string) => key }))
 vi.mock('@/pages/Connectors', () => ({ Connectors: ({ mode, embedded, externalQuery, installedFilter, management, focusConnectorId }: { mode?: string, management?: boolean, embedded?: boolean, externalQuery?: string, installedFilter?: string, focusConnectorId?: string }) => <div data-testid={`catalog-${mode || "plugins"}`} data-management={management} data-embedded={embedded} data-query={externalQuery} data-filter={installedFilter} data-focus={focusConnectorId} /> }))
@@ -12,6 +14,30 @@ vi.mock('@/pages/InstalledSkills', () => ({ InstalledSkills: () => <div data-tes
 vi.mock('@/components/plugins/MarketplaceBrowser', () => ({ MarketplaceBrowser: () => <div data-testid="legacy-marketplace" /> }))
 vi.mock('@/pages/Market', () => ({ Market: ({ featured }: { featured: React.ReactNode }) => <div data-testid="existing-skill-market">{featured}</div> }))
 vi.mock('@/components/expertMarket/ExpertMarket', () => ({ ExpertMarket: () => <div data-testid="expert-market" /> }))
+it('uses installed references and their desktop details on the phone without requesting the installation catalog', async () => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  workspace.projectRoot = '/phone/project'
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  const list = vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({
+    plugins: [{ kind: 'plugin', id: 'docs', name: 'docs', displayName: 'Docs', source: 'plugin', modelText: 'Docs', description: 'Explain APIs' }],
+    skills: [{ kind: 'skill', id: 'notes', name: 'notes', displayName: 'Notes', source: 'user', modelText: 'Notes', description: 'Review notes' }],
+  })
+  try {
+    render(<ExtensionMarket />)
+    expect(screen.queryByTestId('catalog-plugins')).toBeNull()
+    expect(await screen.findByText('Docs')).toBeVisible()
+    expect(list).toHaveBeenCalledWith('/phone/project')
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Notes' } })
+    expect(screen.queryByText('Docs')).toBeNull()
+    fireEvent.click(screen.getByText('Notes'))
+    expect(screen.getByRole('dialog', { name: 'Notes' })).toHaveTextContent('Review notes')
+    expect(screen.queryByRole('alert')).toBeNull()
+  } finally {
+    list.mockRestore()
+    current.mockRestore()
+  }
+})
+
 it('defaults to plugins and shows only the skill market on the skills tab', () => {
   render(<ExtensionMarket />)
   expect(screen.getByRole('heading', { name: 'sidebar.extensions' })).toBeInTheDocument()

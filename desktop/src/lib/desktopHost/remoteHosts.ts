@@ -10,7 +10,12 @@ export type RemoteProfile = {
   expiresAt: number | null
   sessionOnly?: boolean
 }
-export type RemoteError = 'expired' | 'offline' | 'incompatible' | 'storage' | 'loginUnknown' | 'failed'
+export type RemoteError = 'expired' | 'offline' | 'originRejected' | 'incompatible' | 'storage' | 'loginUnknown' | 'failed'
+
+export function canKeepSeparatePairing(error?: RemoteError) {
+  return error === 'offline' || error === 'originRejected'
+}
+
 export type RemoteConnection = {
   generation: number
   revision: number

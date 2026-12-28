@@ -13,7 +13,7 @@ const PRO = 'deepseek-v4-pro'
 const AGENT_TYPE = 'routing-fixture'
 const STEP_TIMEOUT_MS = 60_000
 
-export function isExpectedRoutingCliExit(exitCode: number, signalCode: string | null, stoppedTeammate: boolean) {
+export function isExpectedRoutingCliExit(exitCode: number, signalCode: Bun.Subprocess['signalCode'], stoppedTeammate: boolean) {
   // The CLI handles SIGTERM with gracefulShutdown(143). Depending on whether
   // that handler runs, Bun reports a normal exit (143, null) or SIGTERM.
   return exitCode === 0 || (stoppedTeammate && (

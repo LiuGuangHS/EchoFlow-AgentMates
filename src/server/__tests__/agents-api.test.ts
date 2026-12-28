@@ -545,8 +545,9 @@ describe('Agents API Markdown CRUD', () => {
     await fs.writeFile(
       nestedUserFile,
       `---\nname: nested-reviewer\ndescription: Nested official agent\ncustomNested: keep\n---\nReview from a nested folder.\n`,
-      'utf-8',
+      { encoding: 'utf-8', mode: 0o640 },
     )
+    const nestedMode = (await fs.lstat(nestedUserFile)).mode
     clearAgentDefinitionsCache()
     const nestedList = await api(
       'GET',
@@ -568,6 +569,7 @@ describe('Agents API Markdown CRUD', () => {
     })
     expect(nestedUpdate.status).toBe(200)
     expect(nestedUpdate.data.agent.target).toBe(await fs.realpath(nestedUserFile))
+    expect((await fs.lstat(nestedUserFile)).mode).toBe(nestedMode)
     const updatedNested = await fs.readFile(nestedUserFile, 'utf-8')
     expect(updatedNested).toContain('description: Updated nested official agent')
     expect(updatedNested).toContain('customNested: keep')

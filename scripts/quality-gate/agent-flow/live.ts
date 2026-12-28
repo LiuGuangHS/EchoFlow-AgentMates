@@ -18,10 +18,11 @@ import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createQualityGateSandbox } from '../sandbox.ts'
-import { loadProviderIndex, getProviderIndexPath } from '../providerTargets.ts'
-import { getPort, pipeToFile, runTurn, SessionSocket, waitForHttp } from './execute.ts'
-import { LIVE_AGENT_FLOW_SCENARIOS } from './liveScenarios.ts'
+import { createQualityGateSandbox } from '../sandbox'
+import { loadProviderIndex, getProviderIndexPath } from '../providerTargets'
+import { getPort, pipeToFile, runTurn, SessionSocket, waitForHttp } from './execute'
+import { LIVE_AGENT_FLOW_SCENARIOS } from './liveScenarios'
+import type { ProtocolMessage } from './scenarios'
 
 const FIXTURE = 'scripts/quality-gate/agent-flow/fixtures/workspace'
 /** Live turns wait on a real model, so every step gets far longer than the mock lane. */
@@ -251,6 +252,14 @@ function assistantTextCount(socket: SessionSocket) {
   return socket.messages.filter((message) => message.type === 'content_start').length
 }
 
+function isTurnEnd(message: ProtocolMessage) {
+  if (message.type === 'message_complete') return true
+  if (message.type === 'session_state_changed') return message.state === 'idle'
+  const { data } = message
+  return message.type === 'system_notification' && message.subtype === 'session_state_changed' &&
+    typeof data === 'object' && data !== null && 'state' in data && data.state === 'idle'
+}
+
 export const LIVE_SCENARIO_RUNNERS: Record<string, LiveScenarioRunner> = {
   async 'live-first-turn'(ctx) {
     const sessionId = await ctx.createSession()
@@ -341,17 +350,16 @@ export const LIVE_SCENARIO_RUNNERS: Record<string, LiveScenarioRunner> = {
       })
       await socket.waitFor((m) => m.type === 'content_delta', ctx.stepTimeoutMs, 'first content_delta', start)
 
+      const stopped = socket.messages.length
+      if (socket.messages.slice(start).some(isTurnEnd)) {
+        throw new Error('The turn completed before stop_generation could interrupt it')
+      }
       socket.send({ type: 'stop_generation' })
-      await socket.waitFor(
-        (m) => m.type === 'message_complete' || m.type === 'session_state_changed',
-        ctx.stepTimeoutMs,
-        'stream to settle after stop',
-        start,
-      )
+      const terminal = await socket.waitFor(isTurnEnd, ctx.stepTimeoutMs, 'stream to settle after stop', stopped)
 
       // The real check is that it goes quiet: a stop that only flips a flag while the
       // model keeps streaming is the failure this scenario exists for.
-      const settled = socket.messages.length
+      const settled = socket.messages.indexOf(terminal, stopped) + 1
       await Bun.sleep(3_000)
       const arrivedAfter = socket.messages.slice(settled).filter((m) => m.type === 'content_delta')
       if (arrivedAfter.length > 0) {

@@ -13,6 +13,8 @@ import {
 import { getBundledPresetReasoningProviderKind } from '../../config/providerPresets'
 import { OFFICIAL_MODELS } from '../../constants/modelCatalog'
 import {
+  BUILT_IN_PROVIDER_IDS,
+  CLAUDE_OFFICIAL_PROVIDER_ID,
   OPENAI_OFFICIAL_MODELS,
   OPENAI_OFFICIAL_PROVIDER_ID,
 } from '../../constants/openaiOfficialProvider'
@@ -21,7 +23,7 @@ import { useChatStore } from '../../stores/chatStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
 import { providersApi } from '@/api/providers'
-import { needsSiHubLogin } from '@/lib/providerModels'
+import { canUsePhoneDraftProvider, hasPhoneProviderKey, needsSiHubLogin } from '@/lib/providerModels'
 import { formatTokenLimit, isMagpieProvider, magpieProviderDisplayName } from '../../stores/magpieStore'
 import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -38,6 +40,7 @@ import {
   reconcileRuntimeSelection,
   resolveDefaultRuntimeSelection,
 } from '../../lib/runtimeSelection'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
 import { useHahaOpenAIOAuthStore } from '../../stores/hahaOpenAIOAuthStore'
 import { useHahaGrokOAuthStore } from '../../stores/hahaGrokOAuthStore'
@@ -272,10 +275,7 @@ function buildProviderChoices(
   deepSeekAccountName: string,
   deepSeekAccountModels: ModelMapping,
   labels: Record<ModelSlot, string>,
-  claudeOfficialLoggedIn: boolean,
-  openAIOfficialLoggedIn: boolean,
-  grokOfficialLoggedIn: boolean,
-  deepSeekAccountLoggedIn: boolean,
+  officialAccess: ReadonlyMap<string, boolean | undefined>,
   magpieCatalogs: ReadonlyMap<SavedProvider, MagpieModel[]>,
   describeMagpieModel: (model: MagpieModel) => string = (model) => model.displayName,
   freeBadge = '',
@@ -293,10 +293,10 @@ function buildProviderChoices(
 
   const choices: ModelProviderChoice[] = []
 
-  if (claudeOfficialLoggedIn) {
+  if (officialAccess.get(CLAUDE_OFFICIAL_PROVIDER_ID) === true) {
     choices.push(officialChoices(null, claudeOfficialModels, activeId === null, officialName))
   }
-  if (openAIOfficialLoggedIn) {
+  if (officialAccess.get(OPENAI_OFFICIAL_PROVIDER_ID) === true) {
     choices.push(officialChoices(
       OPENAI_OFFICIAL_PROVIDER_ID,
       openAIOfficialModels,
@@ -304,7 +304,7 @@ function buildProviderChoices(
       openAIOfficialName,
     ))
   }
-  if (grokOfficialLoggedIn) {
+  if (officialAccess.get(GROK_OFFICIAL_PROVIDER_ID) === true) {
     choices.push(officialChoices(
       GROK_OFFICIAL_PROVIDER_ID,
       grokOfficialModels,
@@ -312,7 +312,7 @@ function buildProviderChoices(
       grokOfficialName,
     ))
   }
-  if (deepSeekAccountLoggedIn) {
+  if (officialAccess.get(DEEPSEEK_ACCOUNT_PROVIDER_ID) === true) {
     choices.push(deepSeekAccountChoice(activeId, deepSeekAccountName, labels, availableModels, deepSeekAccountModels))
   }
 
@@ -351,13 +351,17 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   effortEditable = false,
   onEffortChange,
   leadingChoices,
-  savedProvidersOnly = false,
+  savedProvidersOnly: onlySaved = false,
   disabled = false,
   compact = false,
   fluid = false,
 }: Props = {}, selectorRef) {
   const t = useTranslation()
   const isMobileBrowser = useMobileViewport() && !isDesktopRuntime()
+  const workspace = getPhoneWorkspace()
+  const isLocalPhone = !!workspace?.projectRoot
+  const isPairedPhone = !!workspace && !isLocalPhone
+  const savedProvidersOnly = isLocalPhone || onlySaved
   const {
     currentModel: storeModel,
     availableModels,
@@ -366,13 +370,17 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     setModel,
   } = useSettingsStore()
   const {
-    providers,
+    providers: savedProviders,
     activeId,
     deepSeekAccountModels,
     hasLoadedProviders,
     isLoading: providersLoading,
     fetchProviders,
   } = useProviderStore()
+  // The phone receives redacted keys. Settings still needs the unfiltered saved rows.
+  const providers = useMemo(() => isLocalPhone
+    ? savedProviders.filter(hasPhoneProviderKey)
+    : savedProviders, [isLocalPhone, savedProviders])
   const claudeOAuthStatus = useHahaOAuthStore((s) => s.status)
   const fetchClaudeOAuthStatus = useHahaOAuthStore((s) => s.fetchStatus)
   const openAIOAuthStatus = useHahaOpenAIOAuthStore((s) => s.status)
@@ -393,6 +401,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const [providerRetryScheduled, setProviderRetryScheduled] = useState(false)
   const [providerLoadError, setProviderLoadError] = useState(false)
   const [oauthStatusCheckSettled, setOauthStatusCheckSettled] = useState(false)
+  const [pairedAccess, setPairedAccess] = useState(() => new Map<string, boolean>())
   const ref = useRef<HTMLDivElement>(null)
   const modelButtonRef = useRef<HTMLButtonElement>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
@@ -400,7 +409,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const requestedProvidersRef = useRef(false)
   const providerRetryAttemptRef = useRef(0)
   const providerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const requestedOAuthStatusRef = useRef(false)
+  const requestedOfficialAccessRef = useRef(false)
 
   const EFFORT_OPTIONS: { value: ReasoningEffortLevel; label: string }[] = [
     { value: 'low', label: t('settings.general.effort.low') },
@@ -494,21 +503,31 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     requestProviders()
   }, [clearProviderRetryTimer, requestProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
 
-  const fetchAllOAuthStatuses = useCallback((): Promise<void> => {
-    requestedOAuthStatusRef.current = true
-    return Promise.allSettled([
+  const fetchOfficialAccess = useCallback(async () => {
+    if (savedProvidersOnly) return
+    requestedOfficialAccessRef.current = true
+    if (isPairedPhone) {
+      const access = await Promise.all(BUILT_IN_PROVIDER_IDS.map(async id => {
+        const status = await providersApi.authStatus(id).catch(() => null)
+        return [id, status?.hasAuth === true] as const
+      }))
+      if (mountedRef.current) setPairedAccess(new Map(access))
+      return
+    }
+    await Promise.allSettled([
       fetchClaudeOAuthStatus(),
       fetchOpenAIOAuthStatus(),
       fetchGrokOAuthStatus(),
       fetchDeepSeekOAuthStatus(),
-    ]).then(() => {
-      if (mountedRef.current) setOauthStatusCheckSettled(true)
-    })
+    ])
+    if (mountedRef.current) setOauthStatusCheckSettled(true)
   }, [
     fetchClaudeOAuthStatus,
     fetchDeepSeekOAuthStatus,
     fetchGrokOAuthStatus,
     fetchOpenAIOAuthStatus,
+    isPairedPhone,
+    savedProvidersOnly,
   ])
 
   const searchRef = useRef<HTMLInputElement>(null)
@@ -604,6 +623,17 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     return () => { active = false }
   }, [siHubProviders])
 
+  const officialAccess = useMemo(() => {
+    if (savedProvidersOnly) return new Map<string, boolean>()
+    if (isPairedPhone) return pairedAccess
+    return new Map([
+      [CLAUDE_OFFICIAL_PROVIDER_ID, claudeOAuthStatus?.loggedIn],
+      [OPENAI_OFFICIAL_PROVIDER_ID, openAIOAuthStatus?.loggedIn],
+      [GROK_OFFICIAL_PROVIDER_ID, grokOAuthStatus?.loggedIn],
+      [DEEPSEEK_ACCOUNT_PROVIDER_ID, deepSeekOAuthStatus?.loggedIn],
+    ])
+  }, [savedProvidersOnly, isPairedPhone, pairedAccess, claudeOAuthStatus, openAIOAuthStatus, grokOAuthStatus, deepSeekOAuthStatus])
+
   const providerChoices = useMemo(
     () => [...(leadingChoices ?? []), ...(runtimeChoices ?? buildProviderChoices(
       savedProvidersOnly
@@ -617,10 +647,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       t('settings.providers.deepseekAccountName'),
       deepSeekAccountModels,
       roleLabels,
-      claudeOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-      openAIOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-      grokOAuthStatus?.loggedIn === true && !savedProvidersOnly,
-      deepSeekOAuthStatus?.loggedIn === true && !savedProvidersOnly,
+      officialAccess,
       magpieCatalogs,
       describeMagpieModel,
       t('settings.echoflowAPIOfficialLogin.freeTier'),
@@ -638,10 +665,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       deepSeekAccountModels,
       roleLabels,
       t,
-      claudeOAuthStatus,
-      grokOAuthStatus,
-      openAIOAuthStatus,
-      deepSeekOAuthStatus,
+      officialAccess,
     ],
   )
   const normalizedSearchQuery = searchQuery.trim().toLocaleLowerCase()
@@ -680,19 +704,22 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const isLeadingSelection = !!requestedRuntimeSelection && !!leadingChoices?.some(
     (choice) => choice.providerId === requestedRuntimeSelection.providerId,
   )
+  const unavailableDraft = workspace && runtimeKey === DRAFT_RUNTIME_SELECTION_KEY &&
+    requestedRuntimeSelection && hasLoadedProviders &&
+    !canUsePhoneDraftProvider(requestedRuntimeSelection.providerId, savedProviders, isLocalPhone)
   const resolvedRuntimeSelection = runtimeChoices !== undefined || isLeadingSelection
     ? requestedRuntimeSelection
-    : requestedRuntimeSelection
+    : requestedRuntimeSelection && !unavailableDraft
     ? reconcileRuntimeSelection(requestedRuntimeSelection, {
       providers, activeId, hasLoadedProviders: hasLoadedProviders && lockedProviderId === undefined,
       currentModelId: storeModel?.id,
       defaultEffortLevel: effortLevel,
     })
     : null
-  // OAuth catalogs are loaded lazily. Their absence must not erase an already
-  // selected model, even while another provider is the global default.
+  // Preserve explicit choices while official catalogs load. Local runtimes
+  // can only restore a choice that's still available on the phone.
   const activeRuntimeSelection = resolvedRuntimeSelection && (
-    controlledRuntimeSelection || runtimeSelection ||
+    ((!isLocalPhone || runtimeChoices !== undefined) && (controlledRuntimeSelection || runtimeSelection)) ||
     providerChoices.some((choice) => choice.providerId === resolvedRuntimeSelection.providerId)
   ) ? resolvedRuntimeSelection : null
 
@@ -733,9 +760,8 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     !!providerId && suppressedEffortProviders.has(providerId) && !isOpenAIReasoningModel(modelId)
   const runtimeEffortSuppressedByProvider = effortSuppressed(activeRuntimeSelection?.providerId, selectedRuntimeModel?.id ?? '')
 
-  // 冷启动时，只有 providers 已加载完且为空、且没有任何官方登录态时，
-  // 才需要提前查 OAuth 状态，否则「配置模型供应商」会在状态未就绪时闪现。
-  const shouldFetchOAuthForColdStart = Boolean(
+  // 冷启动时先确认官方服务商可用性，避免在状态未就绪时闪现配置入口。
+  const shouldFetchAccessForColdStart = Boolean(
     isRuntimeScoped &&
     runtimeChoices === undefined &&
     !savedProvidersOnly &&
@@ -743,32 +769,22 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     !providersLoading &&
     !activeRuntimeSelection &&
     providerChoices.length === 0 &&
-    claudeOAuthStatus === null &&
-    openAIOAuthStatus === null &&
-    grokOAuthStatus === null &&
-    deepSeekOAuthStatus === null,
+    BUILT_IN_PROVIDER_IDS.every(id => officialAccess.get(id) === undefined),
   )
 
-  const allOAuthStatusesKnown =
-    savedProvidersOnly ||
-    (
-      claudeOAuthStatus !== null &&
-      openAIOAuthStatus !== null &&
-      grokOAuthStatus !== null &&
-      deepSeekOAuthStatus !== null
-    )
-  const oauthCheckReady = allOAuthStatusesKnown || oauthStatusCheckSettled
-  const checkLoginBeforeOpen = pendingOpen && hasLoadedProviders && !providersLoading && !providers.length && !oauthCheckReady
+  const officialCheckReady = savedProvidersOnly || oauthStatusCheckSettled ||
+    BUILT_IN_PROVIDER_IDS.every(id => officialAccess.get(id) !== undefined)
+  const checkAccessBeforeOpen = pendingOpen && hasLoadedProviders && !providersLoading && !providers.length && !officialCheckReady
 
   useEffect(() => {
-    if (runtimeChoices !== undefined || !isRuntimeScoped || requestedOAuthStatusRef.current) return
-    if (!open && !shouldFetchOAuthForColdStart && !checkLoginBeforeOpen) return
-    void fetchAllOAuthStatuses()
-  }, [fetchAllOAuthStatuses, isRuntimeScoped, open, runtimeChoices, shouldFetchOAuthForColdStart, checkLoginBeforeOpen])
+    if (runtimeChoices !== undefined || !isRuntimeScoped || requestedOfficialAccessRef.current) return
+    if (!open && !shouldFetchAccessForColdStart && !checkAccessBeforeOpen) return
+    void fetchOfficialAccess()
+  }, [fetchOfficialAccess, isRuntimeScoped, open, runtimeChoices, shouldFetchAccessForColdStart, checkAccessBeforeOpen])
 
   const providerChecksComplete =
     runtimeChoices !== undefined ||
-    (hasLoadedProviders && !providersLoading && oauthCheckReady)
+    (hasLoadedProviders && !providersLoading && officialCheckReady)
   const isCheckingProviders =
     isRuntimeScoped &&
     runtimeChoices === undefined &&
@@ -777,7 +793,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       providersLoading ||
       providerRetryScheduled ||
       (!hasLoadedProviders && !providerLoadError) ||
-      (providerChoices.length === 0 && !oauthCheckReady)
+      (providerChoices.length === 0 && !officialCheckReady)
     )
   const needsProviderConfiguration =
     isRuntimeScoped &&
@@ -790,7 +806,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         isCheckingProviders
           ? t('common.loading')
           : needsProviderConfiguration
-            ? t('model.configureProvider')
+            ? t(workspace ? 'model.configuration' : 'model.configureProvider')
             : t('model.selectModel')
       )
     : selectedModel?.name ?? t('model.selectModel')
@@ -856,12 +872,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     if (providerChoices.length || providers.length) {
       setPendingOpen(undefined)
       setOpen(true)
-    } else if (oauthCheckReady) {
+    } else if (officialCheckReady) {
       setPendingOpen(undefined)
       navigateToProviderSettings()
     }
   }, [pendingOpen, disabled, isRuntimeScoped, runtimeChoices, runtimeKey, lockedProviderId, hasLoadedProviders,
-    providersLoading, providerChoices.length, providers.length, oauthCheckReady, navigateToProviderSettings])
+    providersLoading, providerChoices.length, providers.length, officialCheckReady, navigateToProviderSettings])
 
   useImperativeHandle(selectorRef, () => ({
     open: openSelector,

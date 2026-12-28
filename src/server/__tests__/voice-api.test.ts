@@ -222,6 +222,8 @@ describe('POST /api/voice/transcribe', () => {
 
     expect((await call('POST', '/api/voice/transcribe?provider=beta&language=ja', makeWav(1))).status).toBe(400)
     expect((await call('POST', '/api/voice/transcribe?provider=beta&language=klingon', makeWav(1))).status).toBe(400)
+    expect((await call('POST', '/api/voice/transcribe?provider=beta&language=', makeWav(1))).status).toBe(400)
+    expect(beta.transcribeCalls).toHaveLength(0)
   })
 
   test('returns 400 voice/invalid-audio for garbage, empty and over-limit audio', async () => {
@@ -251,6 +253,39 @@ describe('POST /api/voice/transcribe', () => {
   })
 })
 
+describe('POST /api/voice/vocabulary/terms', () => {
+  test('defaults to manual entry and applies an explicit source and dismissals', async () => {
+    await service.vocabulary.recordSuggestions([{ from: 'git hub', to: 'GitHub' }])
+    const manual = await call('POST', '/api/voice/vocabulary/terms', { entries: [{ term: 'Bun' }] })
+    expect(manual.status).toBe(200)
+    expect(await manual.json()).toMatchObject({
+      vocabulary: { terms: [{ term: 'Bun', source: 'manual' }], suggestions: [{ term: 'GitHub' }] },
+    })
+
+    const imported = await call('POST', '/api/voice/vocabulary/terms', {
+      entries: [{ term: 'TypeScript' }], source: 'history', dismiss: ['GitHub'],
+    })
+    expect(imported.status).toBe(200)
+    expect(await imported.json()).toMatchObject({
+      vocabulary: { terms: [{ term: 'Bun' }, { term: 'TypeScript', source: 'history' }], suggestions: [] },
+    })
+  })
+
+  test.each([
+    { source: null },
+    { source: 'unknown' },
+    { source: { toString: null } },
+    { dismiss: null },
+    { dismiss: 'GitHub' },
+    { dismiss: ['GitHub', 1] },
+  ])('rejects invalid options %j before adding any terms', async options => {
+    const res = await call('POST', '/api/voice/vocabulary/terms', { entries: [{ term: 'Bun' }], ...options })
+    expect(res.status).toBe(400)
+    expect(await res.json()).toMatchObject({ error: 'BAD_REQUEST' })
+    expect((await service.vocabulary.read()).terms).toEqual([])
+  })
+})
+
 describe('transcribe over a real HTTP server', () => {
   const servers: Array<ReturnType<typeof Bun.serve>> = []
   afterAll(() => {
@@ -276,7 +311,7 @@ describe('transcribe over a real HTTP server', () => {
 
     // 120 s of audio is 3.84 MB, above the 4 MB default some frameworks cap at.
     const wav = makeWav(VOICE_LIMITS.maxAudioSeconds)
-    const ok = await fetch(`${base}/api/voice/transcribe`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav })
+    const ok = await fetch(`${base}/api/voice/transcribe`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav.slice() })
     expect(ok.status).toBe(200)
     expect(alpha.transcribeCalls[0]!.bytes).toBe(wav.byteLength)
 

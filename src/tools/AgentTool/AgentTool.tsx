@@ -1002,7 +1002,7 @@ export const AgentTool = buildTool({
                     }
                     // 同时接管原迭代器和已发出的 next，避免丢消息、重复执行或提前释放名额。
                     let result = await nextMessagePromise;
-                    while (!result.done) {
+                    while (result.done !== true) {
                       const msg = result.value;
                       agentMessages.push(msg);
 
@@ -1135,7 +1135,7 @@ export const AgentTool = buildTool({
             const {
               result
             } = raceResult;
-            if (result.done) break;
+            if (result.done === true) break;
             const message = result.value;
             agentMessages.push(message);
 

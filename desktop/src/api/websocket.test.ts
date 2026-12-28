@@ -180,6 +180,82 @@ describe('wsManager reconnect buffering', () => {
     expect(replacement.sent.map(frame => JSON.parse(frame))).toEqual([{ type: 'sync_state' }])
   })
 
+  it('requires approval-aware team Stop on each connection without losing turn-only Stop', async () => {
+    const sessionId = 'lead'
+    const team = { planId: 'addition', parentPlanId: 'original', incarnationId: 'team', approval: null }
+    const message = { type: 'stop_generation', target: { sessionId, turnId: 'turn', team } } as const
+    wsManager.connect(sessionId)
+    const received = vi.fn()
+    wsManager.onMessage(sessionId, received)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    first.receive({ type: 'connected', sessionId, stopTurnId: 'turn', teamStopApproval: true })
+    wsManager.send(sessionId, message)
+    expect(first.sent.map(frame => JSON.parse(frame))).toEqual([message])
+    first.fail()
+    expect(() => wsManager.send(sessionId, message)).toThrow()
+    await vi.advanceTimersByTimeAsync(1000)
+    const replacement = FakeWebSocket.instances[1]!
+    replacement.open()
+    replacement.receive({ type: 'connected', sessionId, stopTurnId: 'turn' })
+    replacement.receive({ type: 'session_state', turnState: 'running', stopTurnId: 'turn' })
+    received.mockClear()
+    first.receive({ type: 'connected', sessionId, stopTurnId: 'turn', teamStopApproval: true })
+    expect(received).not.toHaveBeenCalled()
+    expect(() => wsManager.send(sessionId, message)).toThrow()
+    const turn = { type: 'stop_generation', target: { sessionId, turnId: 'turn' } } as const
+    wsManager.send(sessionId, turn)
+    expect(replacement.sent.map(frame => JSON.parse(frame))).toEqual([{ type: 'sync_state' }, turn])
+    replacement.fail()
+    await vi.advanceTimersByTimeAsync(1000)
+    const current = FakeWebSocket.instances[2]!
+    current.open()
+    current.receive({ type: 'connected', sessionId, stopTurnId: 'turn', teamStopApproval: true })
+    current.receive({ type: 'session_state', turnState: 'running', stopTurnId: 'turn' })
+    received.mockClear()
+    replacement.receive({ type: 'connected', sessionId })
+    expect(received).not.toHaveBeenCalled()
+    wsManager.send(sessionId, message)
+    expect(current.sent.map(frame => JSON.parse(frame))).toEqual([{ type: 'sync_state' }, message])
+  })
+
+  it('resynchronizes a missing Stop receipt without replaying it or accepting a late reply', async () => {
+    const sessionId = 'lead'
+    const team = { planId: 'addition', parentPlanId: 'original', incarnationId: 'team', approval: null }
+    const message = { type: 'stop_generation', target: { sessionId, turnId: null, team } } as const
+    const hello = { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true }
+    wsManager.connect(sessionId)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    first.receive(hello)
+    const received = vi.fn()
+    wsManager.onMessage(sessionId, received)
+    wsManager.send(sessionId, message)
+    expect(() => wsManager.send(sessionId, message)).toThrow()
+    expect(first.sent).toHaveLength(1)
+    first.receive({ type: 'pong' })
+    await vi.advanceTimersByTimeAsync(16_000)
+    expect(first.readyState).toBe(FakeWebSocket.CLOSED)
+    const second = FakeWebSocket.instances[1]!
+    second.open()
+    second.receive(hello)
+    expect(() => wsManager.send(sessionId, message)).toThrow()
+    second.receive({ type: 'session_state', turnState: 'idle', stopTurnId: null })
+    expect(second.sent.map(frame => JSON.parse(frame))).toEqual([{ type: 'sync_state' }])
+    received.mockClear()
+    first.receive({ type: 'stop_accepted' })
+    expect(received).not.toHaveBeenCalled()
+    wsManager.send(sessionId, message)
+    second.receive({ type: 'error', code: 'STOP_TARGET_CHANGED', message: 'Changed' })
+    await vi.advanceTimersByTimeAsync(16_000)
+    expect(second.readyState).toBe(FakeWebSocket.OPEN)
+    wsManager.send(sessionId, message)
+    second.receive({ type: 'stop_accepted' })
+    await vi.advanceTimersByTimeAsync(16_000)
+    expect(second.readyState).toBe(FakeWebSocket.OPEN)
+    expect(second.sent.filter(frame => JSON.parse(frame).type === 'stop_generation')).toHaveLength(2)
+  })
+
   it('replays queued messages after an unexpected reconnect', async () => {
     wsManager.connect('session-reconnect')
     const states: string[] = []

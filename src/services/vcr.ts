@@ -9,10 +9,9 @@ import { calculateUSDCost } from 'src/utils/modelCost.js'
 import type {
   AssistantMessage,
   Message,
-  StreamEvent,
-  SystemAPIErrorMessage,
   UserMessage,
 } from '../types/message.js'
+import type { StreamQueryMessage } from './api/streamRetry.js'
 import { getCwd } from '../utils/cwd.js'
 import { env } from '../utils/env.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../utils/envUtils.js'
@@ -87,8 +86,8 @@ async function withFixture<T>(
 
 export async function withVCR(
   messages: Message[],
-  f: () => Promise<(AssistantMessage | StreamEvent | SystemAPIErrorMessage)[]>,
-): Promise<(AssistantMessage | StreamEvent | SystemAPIErrorMessage)[]> {
+  f: () => Promise<StreamQueryMessage[]>,
+): Promise<StreamQueryMessage[]> {
   if (!shouldUseVCR()) {
     return await f()
   }
@@ -118,7 +117,7 @@ export async function withVCR(
   try {
     const cached = jsonParse(
       await readFile(filename, { encoding: 'utf8' }),
-    ) as { output: (AssistantMessage | StreamEvent)[] }
+    ) as { output: StreamQueryMessage[] }
     cached.output.forEach(addCachedCostToTotalSessionCost)
     return cached.output.map((message, index) =>
       mapMessage(message, hydrateValue, index, randomUUID()),
@@ -161,9 +160,9 @@ export async function withVCR(
 }
 
 function addCachedCostToTotalSessionCost(
-  message: AssistantMessage | StreamEvent,
+  message: StreamQueryMessage,
 ): void {
-  if (message.type === 'stream_event') {
+  if (message.type !== 'assistant') {
     return
   }
   const model = message.message.model
@@ -249,6 +248,14 @@ function mapAssistantMessage(
     uuid: uuid ?? (`UUID-${index}` as unknown as UUID),
     requestId: 'REQUEST_ID',
     timestamp: message.timestamp,
+    ...(message.isApiErrorMessage && {
+      isApiErrorMessage: true,
+      apiError: message.apiError,
+      error: message.error,
+      businessErrorCode: message.businessErrorCode,
+      errorDetails: f(message.errorDetails) as string | undefined,
+      sourceModel: message.sourceModel,
+    }),
     message: {
       ...message.message,
       content: message.message.content
@@ -276,11 +283,11 @@ function mapAssistantMessage(
 }
 
 function mapMessage(
-  message: AssistantMessage | SystemAPIErrorMessage | StreamEvent,
+  message: StreamQueryMessage,
   f: (s: unknown) => unknown,
   index: number,
   uuid?: UUID,
-): AssistantMessage | SystemAPIErrorMessage | StreamEvent {
+): StreamQueryMessage {
   if (message.type === 'assistant') {
     return mapAssistantMessage(message, f, index, uuid)
   } else {
@@ -348,20 +355,14 @@ function hydrateValue(s: unknown): unknown {
 
 export async function* withStreamingVCR(
   messages: Message[],
-  f: () => AsyncGenerator<
-    StreamEvent | AssistantMessage | SystemAPIErrorMessage,
-    void
-  >,
-): AsyncGenerator<
-  StreamEvent | AssistantMessage | SystemAPIErrorMessage,
-  void
-> {
+  f: () => AsyncGenerator<StreamQueryMessage, void>,
+): AsyncGenerator<StreamQueryMessage, void> {
   if (!shouldUseVCR()) {
     return yield* f()
   }
 
   // Compute and yield messages
-  const buffer: (StreamEvent | AssistantMessage | SystemAPIErrorMessage)[] = []
+  const buffer: StreamQueryMessage[] = []
 
   // Record messages (or fetch from cache)
   const cachedBuffer = await withVCR(messages, async () => {

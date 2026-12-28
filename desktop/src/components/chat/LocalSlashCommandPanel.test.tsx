@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 
 const { sessionsApiMock, skillsApiMock } = vi.hoisted(() => ({
@@ -28,6 +28,7 @@ vi.mock('../../api/skills', () => ({
 }))
 
 import { LocalSlashCommandPanel } from './LocalSlashCommandPanel'
+import * as phone from '../../lib/phoneWorkspace'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -79,6 +80,10 @@ function inspectionWithContext(context: SessionContextSnapshot): SessionInspecti
 }
 
 describe('LocalSlashCommandPanel', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     sessionsApiMock.getInspection.mockReset()
@@ -181,6 +186,21 @@ describe('LocalSlashCommandPanel', () => {
     })
     expect(screen.getByRole('alert')).toHaveTextContent('Current usage message')
     expect(screen.queryByText('Memory files')).not.toBeInTheDocument()
+  })
+
+  it.each([true, false])('shows phone context without a link to unavailable memory settings (local=%s)', async local => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (local) workspace.projectRoot = '/app/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    sessionsApiMock.getInspection.mockResolvedValueOnce(inspectionWithContext({
+      ...baseContext,
+      memoryFiles: local ? [] : [{ path: '/repo/MEMORY.md', type: 'project', tokens: 12 }],
+    }))
+
+    render(<LocalSlashCommandPanel command="context" sessionId="session-1" onClose={vi.fn()} />)
+
+    expect(await screen.findByText(local ? 'No memory files are loaded in this session.' : 'MEMORY.md')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Open Memory' })).toBeNull()
   })
 
   it('shows loaded memory files and opens the selected project memory in settings', async () => {

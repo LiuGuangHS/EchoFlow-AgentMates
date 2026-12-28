@@ -21,6 +21,7 @@ import { getProviderModelCapabilityOverride } from '@/lib/runtimeSelection'
 import type { ReasoningEffortLevel } from '@/types/settings'
 import { normalizeModelReasoningEffort } from '../../../../src/shared/modelReasoning'
 import { isValidTeamMemberName, type TeamPlanRecord, type TeamPlanRuntime, type TeamPlanMember } from '../../../../src/shared/teamPlan'
+import { teamStopTarget } from '../../../../src/shared/stopTarget'
 
 function selection(runtime: TeamPlanRuntime): RuntimeSelection {
   return {
@@ -63,6 +64,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const [activeMemberId, setActiveMemberId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState('')
   const stoppingPlanId = useChatStore(state => state.sessions[sessionId]?.pendingStop?.team?.planId)
+  const turnId = useChatStore(state => state.sessions[sessionId]?.stopTurnId ?? null)
   const currentLeaderSelection = useSessionRuntimeStore(state => state.selections[sessionId])
   const plan = entry?.plan
   const cleanup = pendingCancellation(plan)
@@ -98,7 +100,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const hasUnassignedTasks = tasks.some(task => !members.some(member => member.id === task.ownerId))
   const invalidNames = members.filter(member => !isValidTeamMemberName(member.name)).map(member => member.name)
   const presetChanged = members.some(member => plan.members.find(previous => previous.id === member.id)?.agentType !== member.agentType)
-  const canStop = Boolean(plan.parentPlanId) && !cleanup && plan.pendingEnd === undefined
+  const stopTeam = !cleanup && plan.pendingEnd === undefined && teamStopTarget(plan)
   const editable = plan.state === 'review_pending' && !entry.busy && !entry.conflict
   const runtimeName = (runtime: TeamPlanRuntime) => {
     const provider = runtime.providerId === CLAUDE_OFFICIAL_PROVIDER_ID
@@ -184,10 +186,9 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
               <Button variant="ghost" disabled={!editable} onClick={() => void act(sessionId, 'cancel')}>{t('teamPlan.cancel')}</Button>
               <Button data-testid="team-plan-approve" disabled={!editable || presetChanged || hasUnassignedTasks || invalidNames.length > 0} loading={entry.busy} onClick={() => void act(sessionId, 'approve')}>{t('teamPlan.approve')}</Button>
             </>}
-            {canStop && <Button data-testid="team-plan-stop" variant="danger-outline" disabled={stoppingPlanId === plan.planId} onClick={() => {
+            {stopTeam && <Button data-testid="team-plan-stop" variant="danger-outline" disabled={stoppingPlanId === plan.planId} onClick={() => {
               if (stoppingPlanId === plan.planId) return
-              const { incarnationId, planId, parentPlanId } = plan
-              useChatStore.getState().stopGeneration(sessionId, { team: { incarnationId, planId, parentPlanId } })
+              useChatStore.getState().stopGeneration(sessionId, { turnId, team: stopTeam })
             }}>{stoppingPlanId === plan.planId ? t('teamPlan.stopping') : t('teamPlan.stop')}</Button>}
             {plan.state === 'launch_failed' && <>
               <Button data-testid="team-plan-cancel-failed" variant="ghost" disabled={entry.busy} onClick={() => void act(sessionId, 'cancel')}>{t('teamPlan.cancel')}</Button>

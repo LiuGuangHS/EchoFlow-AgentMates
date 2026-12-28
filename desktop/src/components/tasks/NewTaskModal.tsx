@@ -1,13 +1,17 @@
 import { TextArea } from '@/components/ui/TextArea'
+import { tasksApi } from '@/api/tasks'
+import { phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { hasPhoneProviderKey } from '@/lib/providerModels'
+import { phoneTaskBinding, type TaskExecution, type TaskNotificationConfig } from '../../../../src/shared/taskSchedule'
 import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate } from '@/lib/scheduledTask'
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { useState, useEffect, useLayoutEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { Clock, Info, TriangleAlert } from 'lucide-react'
 import { useTaskStore } from '../../stores/taskStore'
 import { useSessionStore } from '../../stores/sessionStore'
-import { useAdapterStore } from '../../stores/adapterStore'
 import { Modal } from '@/components/ui/Modal'
 import { Badge } from '@/components/ui/Badge'
 import { Card } from '@/components/ui/Card'
@@ -19,10 +23,10 @@ import { PromptEditor } from './PromptEditor'
 import { DayOfWeekPicker } from './DayOfWeekPicker'
 import { useTranslation } from '../../i18n'
 import { buildCron, describeCron, isValidCron, parseCron, type FrequencyKey } from '@/lib/cronDescribe'
-import { getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
+import { getSessionBrowsablePath, getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
 import type { CronTask, TaskNotificationPolicy } from '../../types/task'
 
-type NotificationChannel = 'desktop' | 'telegram' | 'feishu'
+type NotificationChannel = TaskNotificationConfig['channels'][number]
 
 type Props = {
   open: boolean
@@ -46,18 +50,24 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   const sessions = useSessionStore((s) => s.sessions)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const activeSession = sessions.find((s) => s.id === activeSessionId)
-  const defaultWorkDir = getSessionSeedWorkDir(activeSession) || ''
-  const adapterConfig = useAdapterStore((s) => s.config)
-  const fetchAdapterConfig = useAdapterStore((s) => s.fetchConfig)
-
-  useEffect(() => {
-    if (open) fetchAdapterConfig()
-  }, [open])
-
-  const isFeishuConfigured = !!(adapterConfig.feishu?.appId && adapterConfig.feishu?.appSecret
-    && ((adapterConfig.feishu?.pairedUsers?.length ?? 0) > 0 || (adapterConfig.feishu?.allowedUsers?.length ?? 0) > 0))
-  const isTelegramConfigured = !!(adapterConfig.telegram?.botToken
-    && ((adapterConfig.telegram?.pairedUsers?.length ?? 0) > 0 || (adapterConfig.telegram?.allowedUsers?.length ?? 0) > 0))
+  const projectRoot = getPhoneWorkspace()?.projectRoot
+  const phoneEdit = !!projectRoot && !!editTask
+  const defaultWorkDir = projectRoot
+    ? phoneProjectWorkDir(projectRoot, getSessionBrowsablePath(activeSession) ?? '')
+    : getSessionSeedWorkDir(activeSession) || ''
+  const phoneProjects = useMemo(() => {
+    if (!projectRoot) return
+    // Scheduling cannot create a directory. Offer only the root and existing chat projects.
+    const paths = new Set([projectRoot])
+    for (const session of sessions) {
+      const path = getSessionBrowsablePath(session)
+      if (path && phoneProjectWorkDir(projectRoot, path) === path) paths.add(path)
+    }
+    return Array.from(paths, path => ({
+      value: path,
+      label: path === projectRoot ? t('mobile.workspace.defaultProject') : path.slice(projectRoot.length + 1),
+    }))
+  }, [projectRoot, sessions, t])
 
   const isEdit = !!editTask
   const parsed = editTask ? parseCron(editTask.cron) : null
@@ -101,6 +111,18 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   const [executionMode, setExecutionMode] = useState<'legacy' | 'session' | 'new-session'>(editTask ? editTask.execution?.kind ?? 'legacy' : 'new-session')
   const [targetSessionId, setTargetSessionId] = useState(editTask?.execution?.kind === 'session' ? editTask.execution.targetSessionId : activeSessionId ?? '')
   const [notificationPolicy, setNotificationPolicy] = useState<TaskNotificationPolicy>(editTask?.notificationPolicy ?? 'all')
+  const [channels, setChannels] = useState<Record<NotificationChannel, boolean>>()
+  useEffect(() => {
+    if (!open || projectRoot || !notifyEnabled) return
+    const controller = new AbortController()
+    tasksApi.notificationCapabilities(controller.signal).then(result => {
+      if (!controller.signal.aborted) setChannels(result.channels)
+    }).catch(() => {
+      if (!controller.signal.aborted) setChannels(undefined)
+    })
+    return () => controller.abort()
+  }, [open, projectRoot, notifyEnabled])
+
   const runAtIso = frequency === 'once'
     ? editTask?.schedule?.kind === 'once' && timeZone === editTask.schedule.timeZone && runAt === dateTimeInZone(editTask.schedule.runAt, timeZone)
       ? editTask.schedule.runAt
@@ -124,38 +146,43 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
     minuteInterval, hourInterval, minuteOffset, selectedDays, monthDay, customCron,
   })
 
+  // Snapshot the model shown by the picker even when the user never opens it.
+  const needsStandaloneRuntime = executionMode === 'new-session' && (
+    !editTask || (editTask.execution?.kind === 'session' && !editTask.sourceSessionId)
+  )
+  const { providers, activeId, hasLoadedProviders } = useProviderStore()
+  const { activeProviderName, currentModel, effortLevel } = useSettingsStore()
+  const defaultRuntime = needsStandaloneRuntime && !model
+    ? reconcileRuntimeSelection(resolveDefaultRuntimeSelection(activeId, activeProviderName, providers, currentModel?.id), {
+      providers, activeId, hasLoadedProviders, currentModelId: currentModel?.id, defaultEffortLevel: effortLevel,
+    })
+    : undefined
+  const execution: TaskExecution = executionMode === 'session'
+    ? { kind: 'session', targetSessionId }
+    : { kind: 'new-session' }
+  const runtime = model ? { providerId: providerId ?? null, modelId: model } : defaultRuntime
+  const configured = providers.some(provider => provider.id === runtime?.providerId && hasPhoneProviderKey(provider))
+  const phoneBinding = projectRoot && !editTask
+    ? phoneTaskBinding(execution, folderPath, configured ? runtime : undefined)
+    : undefined
   const needsWorkspace = executionMode === 'new-session' && !editTask?.sourceSessionId && !folderPath.trim()
   const canSubmit =
     name.trim() &&
     prompt.trim() &&
     zoneValid &&
     !needsWorkspace &&
+    phoneBinding !== null &&
     (frequency !== 'once' || onceValid) &&
     (executionMode !== 'session' || !!targetSessionId) &&
     (frequency !== 'customCron' || isValidCron(customCron)) &&
     (frequency !== 'specificDays' || selectedDays.length > 0) &&
-    (!notifyEnabled || notifyChannels.length > 0)
+    (!!projectRoot || !notifyEnabled || notifyChannels.length > 0)
 
   const handleSubmit = async () => {
     if (!canSubmit) return
     setIsSubmitting(true)
     setSubmitError(null)
     try {
-      // Match the selector's visible default even if it was never opened. Only
-      // standalone creations/conversions snapshot it; source edits keep inheritance.
-      const needsStandaloneRuntime = executionMode === 'new-session' && (
-        !editTask || (editTask.execution?.kind === 'session' && !editTask.sourceSessionId)
-      )
-      const providers = useProviderStore.getState()
-      const settings = useSettingsStore.getState()
-      const defaultRuntime = needsStandaloneRuntime && !model
-        ? reconcileRuntimeSelection(resolveDefaultRuntimeSelection(
-          providers.activeId, settings.activeProviderName, providers.providers, settings.currentModel?.id,
-        ), {
-          providers: providers.providers, activeId: providers.activeId, hasLoadedProviders: providers.hasLoadedProviders,
-          currentModelId: settings.currentModel?.id, defaultEffortLevel: settings.effortLevel,
-        })
-        : undefined
       const schedule = frequency === 'once'
         ? { kind: 'once' as const, runAt: runAtIso!, timeZone }
         : { kind: 'cron' as const, expression: cronValue, timeZone }
@@ -163,11 +190,9 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
         editTask.schedule.kind !== schedule.kind || editTask.schedule.timeZone !== schedule.timeZone ||
         (schedule.kind === 'once' && editTask.schedule.kind === 'once' && schedule.runAt !== editTask.schedule.runAt) ||
         (schedule.kind === 'cron' && editTask.schedule.kind === 'cron' && schedule.expression !== editTask.schedule.expression)
-      const payload = {
-        name: name.trim(),
-        description: description.trim(),
-        ...(!editTask || (frequency !== 'once' && cronValue !== editTask.cron) ? { cron: cronValue } : {}),
-        prompt: prompt.trim(),
+      // Phone edits keep the original execution binding, even if its model is no longer listed.
+      const binding = projectRoot ? phoneBinding : {
+        ...(executionMode === 'legacy' ? {} : { execution }),
         ...(executionMode !== 'session' ? {
           ...(!editTask || needsStandaloneRuntime || model !== initialRuntime.model || providerId !== initialRuntime.providerId
             ? { model: model || defaultRuntime?.modelId || undefined, providerId: providerId === undefined ? defaultRuntime?.providerId : providerId }
@@ -178,16 +203,20 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
             : {}),
           useWorktree: useWorktree || undefined,
         } : {}),
-        ...(executionMode === 'legacy' ? {} : { execution: executionMode === 'session' ? { kind: 'session' as const, targetSessionId } : { kind: 'new-session' as const } }),
+        notificationPolicy: notifyEnabled ? notificationPolicy : 'none' as const,
+        notification: { enabled: notifyEnabled, channels: notifyEnabled ? notifyChannels : [] },
+      }
+      const payload = {
+        name: name.trim(),
+        description: description.trim(),
+        ...(!editTask || (frequency !== 'once' && cronValue !== editTask.cron) ? { cron: cronValue } : {}),
+        prompt: prompt.trim(),
+        ...binding,
         ...(!scheduleChanged || (executionMode === 'legacy' && !editTask?.schedule && frequency !== 'once') ? {} : {
           schedule,
           recurring: frequency !== 'once',
         }),
         ...(revision !== undefined ? { revision } : {}),
-        notificationPolicy: notifyEnabled ? notificationPolicy : 'none',
-        notification: notifyEnabled && notifyChannels.length > 0
-          ? { enabled: true, channels: notifyChannels }
-          : { enabled: false, channels: [] as NotificationChannel[] },
       }
       if (isEdit) {
         await updateTask(editTask!.id, payload)
@@ -221,7 +250,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
               about to commit to, so it sits with them rather than in the body. */}
           <Clock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
           <span className="min-w-0 text-[13px] text-[var(--color-text-secondary)]">{cronPreview}</span>
-          <div className="ml-auto flex shrink-0 gap-2">
+          <div className="ml-auto flex max-w-full flex-wrap justify-end gap-2">
             {editTask ? <Button variant="secondary" size="base" disabled={isSubmitting} onClick={async () => {
               setIsSubmitting(true)
               setSubmitError(null)
@@ -246,7 +275,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           desktop-online notice. */}
       <div className="mb-5 flex items-center gap-2 rounded-[var(--radius-md)] bg-[var(--color-info-container)] px-3 py-2 text-[13px] leading-[1.5] text-[var(--color-on-info-container)]">
         <Info size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
-        <span>{t('newTask.localWarning')}</span>
+        <span>{t(projectRoot ? 'mobile.workspace.scheduleNotice' : 'newTask.localWarning')}</span>
       </div>
 
       <div className="flex flex-col gap-4">
@@ -269,6 +298,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
         <SelectField
           label={t('scheduledChat.execution')}
           value={executionMode}
+          disabled={phoneEdit}
           onChange={setExecutionMode}
           options={[
             ...(isEdit && !editTask.execution ? [{ value: 'legacy' as const, label: t('scheduledChat.legacy') }] : []),
@@ -277,14 +307,22 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           ]}
         />
         {executionMode === 'session' ? <>
-          <SelectField label={t('scheduledChat.runIn')} value={targetSessionId} onChange={setTargetSessionId} options={[
+          <SelectField label={t('scheduledChat.runIn')} value={targetSessionId} disabled={phoneEdit} onChange={setTargetSessionId} options={[
             { value: '', label: t('scheduledChat.selectSession') },
             ...(!sessions.some(session => session.id === targetSessionId) && targetSessionId ? [{ value: targetSessionId, label: targetSessionId }] : []),
             ...sessions.map(session => ({ value: session.id, label: session.title || t('tabs.untitled') })),
           ]} />
           <p className="text-[12px] text-[var(--color-text-secondary)]">{t('scheduledChat.inherited')}</p>
+        </> : null}
+        {phoneEdit && executionMode !== 'session' && (
+          <div className="flex flex-wrap gap-2 break-all text-sm text-[var(--color-text-secondary)]">
+            <span>{folderPath === projectRoot ? t('mobile.workspace.defaultProject') : folderPath.split('/').pop()}</span>
+            <span>{model}</span>
+          </div>
+        )}
+        {executionMode === 'session' || phoneEdit ?
           <TextArea label={t('scheduledChat.prompt')} placeholder={t('newTask.promptPlaceholder')} value={prompt} onChange={event => setPrompt(event.target.value)} />
-        </> : <PromptEditor
+        : <PromptEditor
           label={t('scheduledChat.prompt')}
           value={prompt}
           onChange={setPrompt}
@@ -295,11 +333,13 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           onProviderIdChange={setProviderId}
           folderPath={folderPath}
           onFolderPathChange={setFolderPath}
+          phoneProjects={phoneProjects}
           useWorktree={useWorktree}
           onUseWorktreeChange={setUseWorktree}
         />}
 
         {needsWorkspace ? <p role="alert" className="text-xs text-[var(--color-error)]">{t('scheduledChat.workspaceRequired')}</p> : null}
+        {phoneBinding === null && hasLoadedProviders && <p role="alert" className="text-xs text-[var(--color-error)]">{t('mobile.workspace.taskModel')}</p>}
 
         {/* Frequency, with the time of day beside it — the handoff pairs
             「每天」and「09:00」on one line because they are one sentence.
@@ -407,7 +447,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
             19 across the app that varied in size, accent token and how the
             label was associated; `Checkbox` also carries the disabled styling
             the channel rows were spelling out by hand. */}
-        <Card radius="lg" surface="lowest" padding="none" className="flex flex-col gap-3 px-4 py-3.5">
+        {!projectRoot && <Card radius="lg" surface="lowest" padding="none" className="flex flex-col gap-3 px-4 py-3.5">
           <Checkbox
             label={t('newTask.notifyOnComplete')}
             description={t('newTask.notifyHint')}
@@ -443,11 +483,11 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
                   label={
                     <span className="inline-flex items-center gap-1.5">
                       {t('settings.adapters.feishu')}
-                      {!isFeishuConfigured && <Badge tone="warning">{t('newTask.notConfigured')}</Badge>}
+                      {!channels?.feishu && <Badge tone="warning">{t('newTask.notConfigured')}</Badge>}
                     </span>
                   }
                   checked={notifyChannels.includes('feishu')}
-                  disabled={!isFeishuConfigured}
+                  disabled={!channels?.feishu}
                   onChange={(e) => {
                     setNotifyChannels((prev) =>
                       e.target.checked ? [...prev, 'feishu'] : prev.filter((c) => c !== 'feishu'),
@@ -459,11 +499,11 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
                   label={
                     <span className="inline-flex items-center gap-1.5">
                       {t('settings.adapters.telegram')}
-                      {!isTelegramConfigured && <Badge tone="warning">{t('newTask.notConfigured')}</Badge>}
+                      {!channels?.telegram && <Badge tone="warning">{t('newTask.notConfigured')}</Badge>}
                     </span>
                   }
                   checked={notifyChannels.includes('telegram')}
-                  disabled={!isTelegramConfigured}
+                  disabled={!channels?.telegram}
                   onChange={(e) => {
                     setNotifyChannels((prev) =>
                       e.target.checked ? [...prev, 'telegram'] : prev.filter((c) => c !== 'telegram'),
@@ -485,7 +525,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
               )}
             </div>
           )}
-        </Card>
+        </Card>}
       </div>
     </Modal>
   )

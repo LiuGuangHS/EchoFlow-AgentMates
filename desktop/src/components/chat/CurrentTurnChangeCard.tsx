@@ -20,6 +20,7 @@ import { isDelimitedTextFile, isWorkspaceDocumentFile, isWorkspacePreviewableFil
 import { openLocalFileWithSystem, reportOpenFailure } from '../../lib/systemFileOpen'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
+import { isPhoneWorkspaceMode } from '../../lib/phoneWorkspace'
 import { MobileTurnDiffSheet } from './MobileTurnDiffSheet'
 
 type CurrentTurnChangeCardProps = {
@@ -58,7 +59,7 @@ export function CurrentTurnChangeCard({
   const [showAllFiles, setShowAllFiles] = useState(false)
   // A phone has no workspace beside the chat to open a file in; the turn's
   // change to it opens full height in a sheet instead.
-  const isMobile = useMobileViewport() && !isDesktopRuntime()
+  const isMobile = (useMobileViewport() && !isDesktopRuntime()) || isPhoneWorkspaceMode()
   const [diffPath, setDiffPath] = useState<string | null>(null)
 
   const files = useMemo<ChangedFileEntry[]>(
@@ -143,7 +144,7 @@ export function CurrentTurnChangeCard({
     const triggerEl = event.currentTarget
     const rect = triggerEl.getBoundingClientRect()
     void (async () => {
-      const targets = await useOpenTargetStore.getState().getTargetsForPath(fileEntry.apiPath)
+      const targets = isPhoneWorkspaceMode() ? [] : await useOpenTargetStore.getState().getTargetsForPath(fileEntry.apiPath)
       const ctx = openWithContextForWorkspaceFile(fileEntry.displayPath, fileEntry.apiPath, {
         sessionId,
         serverBaseUrl: getServerBaseUrl(),
@@ -154,11 +155,13 @@ export function CurrentTurnChangeCard({
       // menu was missing the copy entries every other surface has.
       const items = buildOpenWithMenuItems(ctx, targets, {
         sessionId,
+        workDir: workDir ?? undefined,
         t: (k, v) => t(k as TranslationKey, v),
       })
+      if (items.length === 0) return
       setOpenWith({ items, anchor: rect, triggerEl })
     })()
-  }, [openWith, sessionId, t, files])
+  }, [openWith, sessionId, t, files, workDir])
 
   if (files.length === 0) return null
 

@@ -4,6 +4,7 @@ import { ModelSelector } from '../controls/ModelSelector'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { useTranslation } from '../../i18n'
 import { Badge } from '@/components/ui/Badge'
+import { SelectField, type SelectOption } from '@/components/ui/SelectField'
 
 type Props = {
   value: string
@@ -18,6 +19,7 @@ type Props = {
 
   folderPath: string
   onFolderPathChange: (path: string) => void
+  phoneProjects?: SelectOption[]
 
   useWorktree: boolean
   onUseWorktreeChange: (checked: boolean) => void
@@ -34,6 +36,7 @@ export function PromptEditor({
   onProviderIdChange,
   folderPath,
   onFolderPathChange,
+  phoneProjects,
   useWorktree: _useWorktree,
   onUseWorktreeChange: _onUseWorktreeChange,
 }: Props) {
@@ -57,14 +60,14 @@ export function PromptEditor({
           WebView drops entirely — the toolbar then floated with no seam. */}
       <div className="flex flex-col gap-2 rounded-b-[var(--radius-xl)] border-t border-[var(--color-border)] bg-[var(--color-surface-sidebar)] px-3 py-2.5">
         {/* Row 1: Permission + Model selectors */}
-        <div className="flex items-center justify-between">
-          <Badge
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {!phoneProjects && <Badge
             tone="danger"
             size="md"
             icon={<Gavel size={12} strokeWidth={2} aria-hidden="true" />}
           >
             {t('newTask.fullPermissions')}
-          </Badge>
+          </Badge>}
           <ModelSelector
             runtimeSelection={modelId ? { providerId: providerId ?? null, modelId } : undefined}
             onRuntimeSelectionChange={(selection) => {
@@ -75,17 +78,21 @@ export function PromptEditor({
         </div>
 
         {/* Row 2: Folder picker */}
-        <div className="flex items-center justify-between">
-          <DirectoryPicker value={folderPath} onChange={onFolderPathChange} />
-        </div>
+        {phoneProjects ? (
+          <SelectField label={t('mobile.workspace.localProject')} options={phoneProjects} value={folderPath} onChange={onFolderPathChange} />
+        ) : (
+          <div className="flex items-center justify-between">
+            <DirectoryPicker value={folderPath} onChange={onFolderPathChange} />
+          </div>
+        )}
 
         {/* `wrap` matters here: the sentence ends in an absolute folder path,
             which a default badge would push onto one unbreakable line. Fill
             only, no border: a tinted strip with an edge as well is the
             "fill + border" double the spec rules out for inset blocks. */}
-        <Badge tone="danger" size="sm" wrap pill={false} className="w-full" icon={<TriangleAlert size={12} strokeWidth={2} aria-hidden="true" className="shrink-0" />}>
+        {!phoneProjects && <Badge tone="danger" size="sm" wrap pill={false} className="w-full" icon={<TriangleAlert size={12} strokeWidth={2} aria-hidden="true" className="shrink-0" />}>
           {t('promptEditor.bypassWarning')}{folderPath ? ` ${t('promptEditor.within')} ${folderPath}` : ` ${t('promptEditor.selectFolder')}`}.
-        </Badge>
+        </Badge>}
       </div>
     </div>
   )

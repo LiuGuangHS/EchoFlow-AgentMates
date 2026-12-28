@@ -16,6 +16,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { mcpStatusTone } from '@/lib/mcpStatus'
+import { canOpenPhoneSettingsTab, getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { formatDurationMs } from '@/lib/trace/formatters'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { useTranslation, type TranslationKey } from '../../i18n'
@@ -359,6 +360,7 @@ function memoryContextFileLabel(path: string) {
 }
 
 function MemoryFilesBreakdown({ files, t }: { files: ContextMemoryFile[]; t: Translate }) {
+  const workspace = getPhoneWorkspace()
   const setPendingSettingsTab = useUIStore((state) => state.setPendingSettingsTab)
   const setPendingMemoryPath = useUIStore((state) => state.setPendingMemoryPath)
   const openSettings = (path?: string) => {
@@ -367,7 +369,7 @@ function MemoryFilesBreakdown({ files, t }: { files: ContextMemoryFile[]; t: Tra
     useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
   }
 
-  const openMemoryButton = (path?: string) => (
+  const openMemoryButton = (path?: string) => (!workspace || canOpenPhoneSettingsTab('memory', workspace)) && (
     <Button variant="secondary" size="sm" onClick={() => openSettings(path)}>
       {t('slash.inspector.context.openMemory')}
     </Button>

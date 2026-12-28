@@ -64,6 +64,11 @@ class DutyService : Service() {
     fun removeHost(context: Context, hostId: String) =
       sync(context, DutyStore.update(context) { hosts -> hosts.filter { it.hostId != hostId } })
 
+    fun retireAddress(context: Context, hostId: String, origin: String, proof: String, credential: String) {
+      val remaining = DutyStore.retireAddress(context, hostId, origin, proof, credential) ?: return
+      sync(context, remaining)
+    }
+
     fun retainHosts(context: Context, hostIds: Set<String>) =
       sync(context, DutyStore.update(context) { hosts -> hosts.filter { it.hostId in hostIds } })
 

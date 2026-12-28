@@ -6,6 +6,7 @@ import {
   type VoicePreferences,
   type VoiceProviderStatus,
 } from '@/api/voice'
+import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 
 const POLL_INTERVAL_MS = 500
 // A blip must not freeze the progress of a download the server is still running.
@@ -109,6 +110,8 @@ export const useVoiceInputStore = create<VoiceInputState>((set, get) => {
               // Do not publish a superseded snapshot or restart its poll loops.
               if (catalogRefreshRequested) continue
               set({ catalog, error: null })
+              // Only the desktop manages downloads. The phone reads the catalog alone.
+              if (isPhoneWorkspaceMode()) continue
               // Resume progress display if the server is already downloading.
               for (const provider of catalog.providers) {
                 if (provider.preparation.phase === 'downloading' || provider.preparation.phase === 'verifying') {

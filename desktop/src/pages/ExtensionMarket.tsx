@@ -18,6 +18,14 @@ import { InstalledSkills } from '@/pages/InstalledSkills'
 import { MarketplaceBrowser } from '@/components/plugins/MarketplaceBrowser'
 import { ConnectorMarket } from '@/components/mainStationExt/ConnectorMarket'
 import { ScenePlaybookMarket } from '@/components/mainStationExt/ScenePlaybookMarket'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { useSessionStore } from '@/stores/sessionStore'
+import { composerReferencesApi } from '@/api/composerReferences'
+import { ComposerReferenceMenu } from '@/components/chat/ComposerReferenceMenu'
+import { ComposerReferenceDetail } from '@/components/chat/ComposerReferenceDetail'
+import { SearchField } from '@/components/ui/SearchField'
+import type { ComposerMention } from '@/lib/composerMentions'
+import type { ComposerReferenceCandidate } from '@/types/composerReference'
 
 type ManagementView = 'connectors' | 'plugins' | 'mcp'
 
@@ -31,8 +39,36 @@ function ManagedExtensions({ view }: { view: ManagementView }) {
   </div>
 }
 
+function InstalledReferences({ cwd }: { cwd: string }) {
+  const t = useTranslation()
+  const [query, setQuery] = useState('')
+  const [references, setReferences] = useState<ComposerReferenceCandidate[] | null>()
+  const [selected, setSelected] = useState<ComposerMention | null>(null)
+  useEffect(() => {
+    let active = true
+    void composerReferencesApi.list(cwd || undefined).then(({ skills, plugins }) => {
+      if (active) setReferences([...skills, ...plugins])
+    }).catch(() => {
+      if (active) setReferences(null)
+    })
+    return () => { active = false }
+  }, [cwd])
+  return <div className={cx(EXTENSION_PAGE_COLUMN, 'flex min-h-0 flex-col gap-3 py-4')}>
+    <SearchField value={query} onChange={setQuery} label={t('mobile.workspace.searchExtensions')}
+      placeholder={t('mobile.workspace.searchExtensions')} clearLabel={t('common.clearSearch')} />
+    <ComposerReferenceMenu id="installed-references" embedded touch browseReferences cwd={cwd}
+      references={references ?? []} referencesLoading={references === undefined} referencesError={references === null}
+      filter={query} onSelect={mention => setSelected({ ...mention, tokenOrdinal: 0 })} />
+    <ComposerReferenceDetail mention={selected} onClose={() => setSelected(null)} />
+  </div>
+}
+
 export function ExtensionMarket() {
   const t = useTranslation()
+  const workspace = getPhoneWorkspace()
+  const activeDir = useSessionStore(state => workspace && state.sessions.find(session => session.id === state.activeSessionId)?.workDir)
+  const draftDir = useUIStore(state => workspace && state.newSessionDraft?.workDir)
+  const cwd = activeDir || draftDir || workspace?.projectRoot || ''
   const [section, setSection] = useState<'plugins' | 'skills' | 'experts' | 'connectors' | 'scenes'>('plugins')
   const [managing, setManaging] = useState(false)
   const [managementView, setManagementView] = useState<ManagementView>('connectors')
@@ -65,9 +101,9 @@ export function ExtensionMarket() {
       <div className={cx(EXTENSION_PAGE_COLUMN, 'flex flex-wrap items-end gap-x-6 gap-y-3 pb-4 pt-7')}>
         <div className="min-w-0 flex-1">
           <h1 className="text-[22px] font-semibold leading-[30px] text-[var(--color-text-primary)]">{managing && managedSection ? myLabel : t('sidebar.extensions')}</h1>
-          <p className="mt-1.5 text-[13px] leading-5 text-[var(--color-text-tertiary)]">{description}</p>
+          {!workspace && <p className="mt-1.5 text-[13px] leading-5 text-[var(--color-text-tertiary)]">{description}</p>}
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {!workspace && <div className="flex min-w-0 flex-wrap items-center gap-2">
           {managing && section === 'plugins' && (
             <SelectField<ManagementView> size="md" label={t('extensions.manageType')} labelHidden
               value={managementView} onChange={setManagementView} options={[
@@ -87,14 +123,14 @@ export function ExtensionMarket() {
           }}>
             {managing ? t('extensions.browse') : myLabel}
           </Button>}
-        </div>
+        </div>}
       </div>
     </header>
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Curated skill packages are not offered for now. Their catalog, lock
           file and installer stay in src/services/connectors, so restoring the
           previous featured row is a change to the skills branch below. */}
-      {section === 'experts'
+      {workspace ? <InstalledReferences key={cwd} cwd={cwd} /> : section === 'experts'
         ? <ExpertMarket />
         : section === 'connectors'
           ? <ConnectorMarket />

@@ -61,6 +61,10 @@ export async function loadWechatUpload(payload: Media, workDir?: string) {
   const loaded = kind === 'image'
     ? await loadSafeOutboundImage({ id: 'wechat-image', source: { kind: 'path', path, mime } }, workDir)
     : await loadSafeOutboundFile(path, workDir, mime)
+  // The shared loader reports all realpath failures this way, including temporary I/O errors.
+  if (loaded.ok === false && loaded.reason === 'image path does not exist' && !payload.mode && payload.digest) {
+    return undefined
+  }
   if (!loaded.ok || !loaded.buffer.length) return null
   const digest = createHash('sha256').update(loaded.buffer).digest('hex')
   if (payload.digest && digest !== payload.digest) return null

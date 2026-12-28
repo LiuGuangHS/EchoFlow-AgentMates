@@ -32,23 +32,43 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 
 If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
 
-Use the corresponding release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement does not set the minimum version for this app and does not establish whether v0.7.4 is compatible. The interface is currently Chinese only.
+Use the corresponding release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement does not set the minimum version for this app and does not establish whether v0.7.4 is compatible. The native phone panels currently use Chinese.
 
 ## Work on this phone
 
-The Android ARM64 standalone build uses the same React Native workspace for **此手机** (This phone) and paired computers. On **此手机**, the built-in server and CLI run tasks without a connected computer.
+On the Android ARM64 standalone build, choose **此手机** (This phone) to run tasks with the built-in server and CLI without a connected computer. When you select a paired computer, the project and tasks live on that computer.
+
+Candidate builds that include the desktop workspace open directly on the EchoFlow AgentMates new session page. Both device choices use the desktop sidebar, tabs, chat composer, and model settings. On narrow screens, tap the top-left button to open the sidebar or the device name to switch devices. Available settings and tools depend on the selected device and connection permissions.
 
 :::info
 The standalone development build uses a test signature. Verification on a physical Android device is pending. The public release and the standalone build store data separately and cannot update each other.
 :::
 
 :::steps
-1. Open [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). If you have the standalone build, you can also open **设置 → 关于 → 获取本机版更新** (Settings → About → Get standalone updates) and tap **查看本机版构建** (View standalone builds).
+1. Open [successful GitHub Actions builds](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/workflows/build-mobile-dev.yml?query=is%3Asuccess). In the standalone build, open **Settings → Phone settings**. Under **About**, tap **获取本机版更新 → 查看本机版构建** (Get standalone updates → View standalone builds). Older builds put **About** directly under **Settings**.
 2. Sign in to GitHub and download the ARM64 archive under Artifacts on a successful run. Artifacts expire after seven days.
 3. Extract the archive and open the APK. Follow the Android prompts to install or update the standalone build.
 :::
 
 ### Configure a model and start a conversation
+
+If you see a sidebar button at the top left, follow these steps.
+
+:::steps
+1. Check that **此手机** is selected. Open **Settings** at the top right and choose **Model Settings → Add Model**. Choose a preset or a custom API, enter the service URL, model, and API key, then save and select the default configuration.
+2. Return to the new session. Tap the default project at the top to choose or name a project. Leave the name blank to use the default. Type a task or tap a suggestion, review the draft, and tap Send. If you need credentials, configure them in the same Settings tab and return to send the draft yourself.
+3. Use the sidebar to start, search for, or resume sessions. Switch tabs at the top. Open a session and tap the folder in the tab strip to view project files. Open **Settings → Phone settings** for notifications, permissions, and updates.
+:::
+
+While the app is running, it keeps one new session draft per device. When you switch back, review the project, text, attachments, and references before tapping Send. Unsent drafts are lost if Android ends the app process.
+
+Settings uses the same search field as the desktop app. Search for **Response Language** to jump to the control, or open **General** to adjust the default reasoning effort, thinking mode, and the wait time for automatic answers. The selected device saves your model configuration. In the candidate build, the interface language, color theme, and chat appearance apply only while the current workspace is open.
+
+On a supported paired computer, open **Settings → Computer Use** to check its status and confirm access when enabling it. Scheduled tasks in the sidebar run on the selected device. Keep the app in the foreground when using **This phone**.
+
+Tap the grid in the top bar to open the phone task panel. The gear and **本机设置 → 模型** (Phone settings → Model) open the current device’s workspace settings. If a task needs a model, configure it, tap the grid again to return to the panel, review your draft, and tap Send.
+
+The panel includes **最近** (Recent), **本机设置** (Phone settings), and the camera. Older builds that start on this panel use the setup steps below.
 
 :::steps
 1. A fresh install defaults to **此手机** (This phone). The app remembers your last device. Check that the top left of the home screen shows **此手机**.

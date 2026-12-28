@@ -39,6 +39,9 @@ class DutyModule : Module() {
 
     Function("pendingAddresses") { DutyStore.pendingAddresses(context) }
     Function("confirmAddress") { id: String, proof: String -> DutyStore.confirmAddress(context, id, proof) }
+    Function("retireAddress") { id: String, origin: String, proof: String, credential: String ->
+      DutyService.retireAddress(context, id, origin, proof, credential)
+    }
 
     Function("setHost") { json: String ->
       val host = DutyStore.host(JSONObject(json)) ?: throw IllegalArgumentException("Invalid duty host")

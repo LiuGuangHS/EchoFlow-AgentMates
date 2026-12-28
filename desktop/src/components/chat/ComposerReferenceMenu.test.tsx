@@ -1,10 +1,15 @@
 import { sessionCollaborationApi } from '@/api/sessionCollaboration'
 import { createRef } from 'react'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
+import { api, ApiError } from '@/api/client'
 import { filesystemApi } from '@/api/filesystem'
+import * as phone from '@/lib/phoneWorkspace'
+import { useSessionStore } from '@/stores/sessionStore'
+import { useTabStore } from '@/stores/tabStore'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
+import { ComposerCapabilityMenu } from './ComposerCapabilityMenu'
 import { ComposerReferenceMenu, type ComposerReferenceMenuHandle } from '@/components/chat/ComposerReferenceMenu'
 
 vi.mock('@/api/sessionCollaboration', () => ({ sessionCollaborationApi: { list: vi.fn() } }))
@@ -273,4 +278,203 @@ it('browses directories immediately and cancels their request on workspace chang
   view.rerender(<ComposerReferenceMenu id="browse-cancel" cwd="/other" filter="src/" references={[]} onSelect={vi.fn()} />)
   expect(signal.aborted).toBe(true)
   expect(filesystemApi.browse).toHaveBeenCalledTimes(2)
+})
+
+describe('Android workspace references', () => {
+  const id = '11111111-1111-4111-8111-111111111111'
+  const other = '22222222-2222-4222-8222-222222222222'
+  const cwd = '/phone/project/app'
+  const outside = '/phone/project-copy/app'
+  const base = '/api/sessions/' + id + '/workspace/'
+  const session = {
+    id, title: 'Project', workDir: cwd, workDirExists: true, projectPath: '/repo',
+    projectRoot: '/repo', createdAt: '', modifiedAt: '', messageCount: 1,
+  }
+  let workspace: phone.PhoneWorkspace
+
+  function selectSession(sessionId = id, workDir = cwd) {
+    useTabStore.setState({
+      activeTabId: sessionId,
+      tabs: [{ type: 'session', sessionId, title: 'Project', status: 'idle' }],
+    })
+    useSessionStore.setState({
+      activeSessionId: sessionId,
+      sessions: [{ ...session, id: sessionId, workDir }],
+    })
+  }
+
+  async function settle() {
+    await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/phone/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    vi.spyOn(api, 'get').mockResolvedValue({ state: 'ok', entries: [] })
+    selectSession()
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    useTabStore.setState(useTabStore.getInitialState(), true)
+    useSessionStore.setState(useSessionStore.getInitialState(), true)
+    try {
+      expect(sessionCollaborationApi.list).not.toHaveBeenCalled()
+      expect(filesystemApi.browse).not.toHaveBeenCalled()
+      expect(filesystemApi.search).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('searches @ in the active session and inserts only paths under its work directory', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce({ state: 'ok', query: 'app', truncated: false, entries: [
+      { ...file, path: 'src/app.ts' },
+      { ...file, path: '../other/app.ts' },
+      { ...file, path: '/outside/app.ts' },
+      { ...file, path: 'C:\\outside\\app.ts' },
+    ] })
+    const onSelect = vi.fn()
+    const onNavigate = vi.fn()
+    const props = { id: 'at', cwd, references, onSelect, onNavigate }
+    const view = render(<ComposerReferenceMenu {...props} />)
+    await settle()
+    expect(api.get).not.toHaveBeenCalled()
+    view.rerender(<ComposerReferenceMenu {...props} filter="app" />)
+    expect(api.get).not.toHaveBeenCalled()
+    await settle()
+    expect(api.get).toHaveBeenCalledExactlyOnceWith(base + 'search?query=app', { signal: expect.any(AbortSignal) })
+    const item = screen.getByRole('option', { name: 'app.ts' })
+    expect(item).toHaveAccessibleDescription('src')
+    fireEvent.click(item)
+    expect(onSelect).toHaveBeenCalledWith({ label: 'app.ts', path: cwd + '/src/app.ts', isDirectory: false })
+
+    vi.mocked(api.get).mockResolvedValueOnce({ state: 'ok', path: 'src', entries: [
+      { name: 'lib', path: 'src/lib', isDirectory: true },
+    ] })
+    view.rerender(<ComposerReferenceMenu {...props} filter="src/" />)
+    expect(api.get).toHaveBeenLastCalledWith(base + 'tree?path=src', { signal: expect.any(AbortSignal) })
+    await settle()
+    fireEvent.click(screen.getByTitle('Open folder'))
+    expect(onNavigate).toHaveBeenCalledWith('src/lib/')
+    fireEvent.click(screen.getByRole('option', { name: 'lib' }))
+    expect(onSelect).toHaveBeenLastCalledWith({ label: 'lib/', path: cwd + '/src/lib', isDirectory: true })
+  })
+
+  it('drills into relative directories from + on a paired computer and keeps the attachment action', async () => {
+    workspace.projectRoot = undefined
+    selectSession(id, 'C:\\work')
+    vi.mocked(api.get)
+      .mockResolvedValueOnce({ state: 'ok', path: '', entries: [{ ...directory, path: 'src' }] })
+      .mockResolvedValueOnce({ state: 'ok', path: 'src', entries: [{ ...file, path: 'src/app.ts' }] })
+    const onSelectFile = vi.fn()
+    const onAction = vi.fn()
+    render(<ComposerCapabilityMenu id="plus" cwd="C:/work/" presentation="sheet" sections={[{
+      id: 'use', title: 'Tools', showTitle: true,
+      items: [{ key: 'file', label: 'Attach file', icon: { kind: 'slash' }, action: { type: 'attachment' } }],
+    }]} onSelectFile={onSelectFile} onAction={onAction} onClose={vi.fn()} />)
+    const search = screen.getByRole('combobox')
+    fireEvent.change(search, { target: { value: '/' } })
+    await settle()
+    expect(api.get).toHaveBeenCalledExactlyOnceWith(base + 'tree', { signal: expect.any(AbortSignal) })
+    fireEvent.click(screen.getByTitle('Open folder'))
+    await settle()
+    expect(api.get).toHaveBeenLastCalledWith(base + 'tree?path=src', { signal: expect.any(AbortSignal) })
+    fireEvent.click(screen.getByRole('option', { name: 'app.ts' }))
+    expect(onSelectFile).toHaveBeenCalledWith({ label: 'app.ts', path: 'C:\\work\\src\\app.ts', isDirectory: false })
+    act(() => useTabStore.setState({ activeTabId: null }))
+    fireEvent.change(search, { target: { value: 'Attach' } })
+    await settle()
+    fireEvent.click(screen.getByRole('option', { name: 'Attach file' }))
+    expect(onAction).toHaveBeenCalledWith({ type: 'attachment' })
+    expect(api.get).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    { reason: 'draft', prepare: () => useTabStore.setState({ activeTabId: null }) },
+    { reason: 'non-session tab', prepare: () => useTabStore.setState({
+      tabs: [{ type: 'trace', sessionId: id, title: 'Trace', status: 'idle' }],
+    }) },
+    { reason: 'different session', prepare: () => useSessionStore.setState({ activeSessionId: other }) },
+    { reason: 'different cwd', prepare: () => selectSession(id, cwd + '/subdir') },
+    { reason: 'missing directory', prepare: () => useSessionStore.setState({ sessions: [{ ...session, workDirExists: false }] }) },
+    { reason: 'removed worktree', prepare: () => useSessionStore.setState({ sessions: [{ ...session, workspaceState: 'worktree_removed' }] }) },
+    { reason: 'invalid id', prepare: () => selectSession('draft') },
+    { reason: 'outside phone projects', project: outside, prepare: () => selectSession(id, outside) },
+  ])(
+    'keeps local references usable without file reads for $reason', async ({ prepare, project = cwd }) => {
+      prepare()
+      const onSelect = vi.fn()
+      const props = { id: 'refs', cwd: project, references, onSelect }
+      const view = render(<ComposerReferenceMenu {...props} filter="design" />)
+      await settle()
+      expect(screen.getByRole('listbox')).toHaveAttribute('aria-busy', 'false')
+      fireEvent.click(screen.getByRole('option', { name: 'Design' }))
+      expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: 'skill' }))
+      view.rerender(<ComposerReferenceMenu {...props} embedded filter="hyper" />)
+      await settle()
+      fireEvent.click(screen.getByRole('option', { name: 'HyperFrames' }))
+      expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'plugin' }))
+      view.rerender(<ComposerReferenceMenu {...props} filter="src/" />)
+      await settle()
+      expect(screen.queryByRole('status')).toBeNull()
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(api.get).not.toHaveBeenCalled()
+    },
+  )
+
+  it('ignores late files when changing sessions even with identical queries and working directories', async () => {
+    let finish!: (value: unknown) => void
+    vi.mocked(api.get).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const onSelect = vi.fn()
+    const ref = createRef<ComposerReferenceMenuHandle>()
+    const view = render(<ComposerReferenceMenu ref={ref} id="files" cwd={cwd} filter="app" references={[]} onSelect={onSelect} />)
+    await settle()
+    const signal = vi.mocked(api.get).mock.calls[0]![1]!.signal!
+    act(() => selectSession(other))
+    expect(signal.aborted).toBe(true)
+    vi.mocked(api.get).mockResolvedValueOnce({ state: 'ok', entries: [{ ...file, path: 'new/app.ts' }] })
+    await settle()
+    expect(api.get).toHaveBeenLastCalledWith('/api/sessions/' + other + '/workspace/search?query=app', { signal: expect.any(AbortSignal) })
+    await act(async () => { finish({ state: 'ok', entries: [{ ...file, path: 'old/app.ts' }] }) })
+    expect(screen.getByRole('option', { name: 'app.ts' })).toHaveAccessibleDescription('new')
+    act(() => selectSession(id))
+    act(() => ref.current!.handleKeyDown(new KeyboardEvent('keydown', { key: 'Enter' })))
+    expect(onSelect).not.toHaveBeenCalled()
+    view.unmount()
+    await settle()
+    expect(api.get).toHaveBeenCalledTimes(2)
+  })
+
+  it('skips paths outside the workspace and reports actual tree and search failures without falling back', async () => {
+    const props = { id: 'files', cwd, references, onSelect: vi.fn() }
+    const view = render(<ComposerReferenceMenu {...props} filter="../" />)
+    await settle()
+    expect(api.get).not.toHaveBeenCalled()
+    vi.mocked(api.get).mockResolvedValueOnce({ state: 'missing', path: 'src', entries: [] })
+    view.rerender(<ComposerReferenceMenu {...props} filter="src/" />)
+    await settle()
+    expect(screen.getByRole('alert')).toHaveTextContent('Failed to load directory')
+    vi.mocked(api.get).mockRejectedValueOnce(new ApiError(403, { message: 'private detail' }))
+    view.rerender(<ComposerReferenceMenu {...props} filter="design" />)
+    await settle()
+    expect(screen.getByRole('alert')).toHaveTextContent('Cannot access this directory')
+    expect(screen.getByRole('option', { name: 'Design' })).toBeVisible()
+    expect(document.body.textContent).not.toContain('private detail')
+  })
+
+  it('keeps the embedded installed-reference browser local even with an active session', async () => {
+    const props = { id: 'installed', cwd, embedded: true, browseReferences: true, references, onSelect: vi.fn() }
+    const view = render(<ComposerReferenceMenu {...props} />)
+    await settle()
+    expect(screen.getAllByRole('option')).toHaveLength(2)
+    view.rerender(<ComposerReferenceMenu {...props} filter="design" />)
+    await settle()
+    expect(screen.getByRole('option', { name: 'Design' })).toBeVisible()
+    expect(screen.queryByRole('option', { name: 'HyperFrames' })).toBeNull()
+    expect(api.get).not.toHaveBeenCalled()
+  })
 })

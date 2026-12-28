@@ -1,8 +1,21 @@
 // desktop/src/lib/providerModels.ts
 
 import type { EchoFlowSiHubStatus } from '@/api/echoflow'
+import { BUILT_IN_PROVIDER_IDS } from '../constants/openaiOfficialProvider'
 import type { TranslationKey } from '../i18n'
-import type { CredentialSource, ProviderModelInfo, ProviderModelsErrorCode } from '../types/provider'
+import type { CredentialSource, ProviderModelInfo, ProviderModelsErrorCode, SavedProvider } from '../types/provider'
+
+/** The phone host omits even the masked key from its provider list. */
+export function hasPhoneProviderKey(provider: Pick<SavedProvider, 'hasApiKey'>) {
+  return provider.hasApiKey === true
+}
+
+/** A restored draft must never silently move to a different provider. */
+export function canUsePhoneDraftProvider(providerId: string | null, providers: SavedProvider[], local: boolean) {
+  if (!local && (providerId === null || BUILT_IN_PROVIDER_IDS.some(id => id === providerId))) return true
+  const provider = providers.find(entry => entry.id === providerId)
+  return !!provider && (!local || hasPhoneProviderKey(provider))
+}
 
 export function needsSiHubLogin(source: CredentialSource | undefined, account: EchoFlowSiHubStatus | null | undefined) {
   return source?.kind === 'echoflowsihub-app-oauth' && (

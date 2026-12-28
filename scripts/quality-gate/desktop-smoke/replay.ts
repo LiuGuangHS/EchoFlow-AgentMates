@@ -18,7 +18,7 @@ import {
   cleanupBrowserProfileProcesses,
   DESKTOP_SMOKE_RUN_SELECTOR,
   desktopSmokeAppUrl,
-  getPort,
+  getDesktopSmokePorts,
   pipeToFile,
   removeDesktopSmokeTree,
   resolveDesktopViteExecutable,
@@ -68,8 +68,7 @@ export async function executeReplayDesktopSmoke(rootDir: string, artifactDir: st
   cpSync(join(rootDir, FIXTURE), projectDir, { recursive: true })
 
   const replay = startReplayServer({ format: cassette.format })
-  const serverPort = await getPort()
-  const vitePort = await getPort()
+  const { serverPort, vitePort } = await getDesktopSmokePorts()
   const baseUrl = `http://127.0.0.1:${serverPort}`
   const appUrl = desktopSmokeAppUrl(vitePort)
   const sessionName = `quality-gate-replay-${serverPort}-${vitePort}`

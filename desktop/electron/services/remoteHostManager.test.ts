@@ -255,20 +255,21 @@ describe('host profiles and accepted selection', () => {
 })
 
 describe('paired workspace lifecycle', () => {
-  function pairingHost() {
+  function pairingHost(heartbeat?: () => Response) {
     const calls: Array<[string, string | null]> = []
     let approve!: (response: Response) => void
     const host = fixture(async (url, options) => {
       calls.push([url, new Headers(options.headers).get('Authorization')])
+      if (heartbeat && calls.length > 1 && url === 'https://a.test/api/remote-host') return heartbeat()
       if (url.endsWith('/pair')) return Response.json({ id: 'desktop-b', claimSecret: 'claim-fixture' })
       if (url.endsWith('/claim')) return new Promise(resolve => { approve = resolve })
       return Response.json(hello(new URL(url).hostname[0]!))
     })
     const attempt = 'pair-b'
-    const pair = async () => {
+    const pair = async (origin = 'https://b.test') => {
       await host.select(host.store.pair(record('a'), native('a')))
       await host.show()
-      const link = 'https://b.test/remote#pair=' + 's'.repeat(43)
+      const link = origin + '/remote#pair=' + 's'.repeat(43)
       return host.manager.request({ action: 'pair', link, name: 'New', attempt })
     }
     const claim = () => host.manager.request({ action: 'claim', attempt })
@@ -277,6 +278,70 @@ describe('paired workspace lifecycle', () => {
     }))
     return { ...host, calls, pair, claim, accept, attempt }
   }
+
+  it.each([
+    [403, 'originRejected', 'before'], [403, 'originRejected', 'after'],
+    [503, 'offline', 'before'], [503, 'offline', 'after'],
+  ] as const)('keeps a different pairing through heartbeat %i (%s, claim %s)', async (status, error, timing) => {
+    vi.useFakeTimers()
+    const host = pairingHost(() => Response.json({ error: status === 403 ? 'Origin rejected' : 'Remote access unavailable' }, { status }))
+    expect((await host.pair()).pairing).toBe('pending')
+    const previous = host.target()
+    await advanceTime(19_000)
+    const early = timing === 'before' ? host.claim() : undefined
+    await advanceTime(1_500)
+    expect(host.manager.status()).toMatchObject({ activeId: previous.id, error })
+    expect(host.views[0]!.close).toHaveBeenCalledOnce()
+    const pending = early ?? host.claim()
+    expect(host.calls.filter(([url]) => url.endsWith('/claim'))).toHaveLength(1)
+    host.accept()
+    expect((await pending).pairing).toBe('approved')
+    expect(host.manager.activeId).toBe(previous.id)
+    expect(host.store.token(previous.id)).toBe(native('a'))
+    expect(host.calls.filter(([url]) => url.startsWith('https://b.test/')).map(([, auth]) => auth))
+      .toEqual([null, null, 'Bearer ' + native('b')])
+    await advanceTime(20_500)
+    expect(host.calls.filter(([url]) => url.startsWith('https://a.test/'))).toHaveLength(2)
+  })
+
+  it.each([
+    [401, '{}', 'expired'], [403, '{"error":"Host capability unavailable"}', 'failed'],
+    [403, 'not json', 'failed'], [403, '{"error":"Origin rejected"}' + ' '.repeat(5000), 'failed'],
+  ] as const)('rejects late approval on heartbeat %i (#%#)', async (status, body, error) => {
+    vi.useFakeTimers()
+    const host = pairingHost(() => new Response(body, { status }))
+    await host.pair()
+    await advanceTime(19_000)
+    const pending = host.claim()
+    await advanceTime(1_500)
+    expect(host.manager.status().error).toBe(error)
+    host.accept()
+    expect((await pending).pairing).toBeUndefined()
+    expect(host.store.list()).toHaveLength(1)
+  })
+
+  it('retires same-address pairing on a rejected origin', async () => {
+    vi.useFakeTimers()
+    const host = pairingHost(() => Response.json({ error: 'Origin rejected' }, { status: 403 }))
+    await host.pair('https://a.test')
+    await advanceTime(20_500)
+    expect((await host.claim()).error).toBe('failed')
+    expect(host.calls.some(([url]) => url.endsWith('/claim'))).toBe(false)
+  })
+
+  it('cannot save a superseded approval after an origin change', async () => {
+    vi.useFakeTimers()
+    const host = pairingHost(() => Response.json({ error: 'Origin rejected' }, { status: 403 }))
+    await host.pair()
+    await advanceTime(19_000)
+    const pending = host.claim()
+    await advanceTime(1_500)
+    const link = 'https://c.test/remote#pair=' + 's'.repeat(43)
+    expect((await host.manager.request({ action: 'pair', link, name: 'Replacement', attempt: 'pair-c' })).pairing).toBe('pending')
+    host.accept()
+    expect((await pending).pairing).toBeUndefined()
+    expect(host.store.list()).toHaveLength(1)
+  })
 
   it('keeps a new origin pending through a passive disconnect and waits for a manual switch', async () => {
     const host = pairingHost()
@@ -894,6 +959,119 @@ describe('paired workspace lifecycle', () => {
     expect(readdirSync(dir)).toEqual(['server-profiles.json'])
   })
 
+  it('rechecks installed skills by content after restart without consulting chat suggestions or resending files', async () => {
+    const dir = directory()
+    const items = [
+      { kind: 'skill', name: 'hidden', data: '---\nuser-invocable: false\n---\nprivate fixture' },
+      { kind: 'skill', name: 'market', data: { id: 'skillhub:market', version: '2', installedAt: 'private fixture' } },
+      { kind: 'skill', name: 'lost', data: '# Missing receipt' },
+      { kind: 'skill', name: 'unselected', data: '# Not selected' },
+    ]
+    const writes: string[] = []
+    const checks: unknown[] = []
+    const mentions = vi.fn()
+    let allowed = true
+    let status = 'matched'
+    const transport: HostFetch = async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = allowed
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items })
+      if (url.endsWith('/api/skills/mentions')) {
+        mentions()
+        return Response.json({ skills: [] })
+      }
+      const item = JSON.parse(String(init.body))
+      if (url.endsWith('/sync/preview')) {
+        if (item.data.action !== 'verify') return Response.json({ status: 'ready' })
+        checks.push(item)
+        if (status === 'timeout') throw new DOMException('Timed out', 'TimeoutError')
+        return Response.json({ status })
+      }
+      writes.push(item.name)
+      if (item.name === 'lost') throw new Error('lost reply')
+      return Response.json({ status: 'added' })
+    }
+    const initial = fixture(transport, new RemoteHostProfiles(dir, cipher))
+    await initial.select(initial.store.pair(record('a'), native('a')))
+    const first = await initial.manager.request({ ...initial.target(), action: 'preview' })
+    const selection = first.choices!.slice(0, 3).map(choice => choice.id)
+    const batch = await initial.manager.request({ ...initial.target(), action: 'apply', selection })
+    expect(batch.choices?.map(choice => choice.status)).toEqual(['added', 'added', 'unknown'])
+    initial.manager.reset()
+    const host = fixture(transport, new RemoteHostProfiles(dir, cipher))
+    await host.manager.request({ action: 'status' })
+    const preview = async () => (await host.manager.request({ ...host.target(), action: 'preview' })).choices!
+    const states = async () => (await preview()).map(choice => choice.status)
+    expect(await states()).toEqual(['added', 'added', 'unknown', 'ready'])
+    expect(mentions).not.toHaveBeenCalled()
+    expect(checks).toEqual([
+      { kind: 'skill', name: 'hidden', data: { action: 'verify', digest: expect.stringMatching(/^[a-f0-9]{64}$/) } },
+      { kind: 'skill', name: 'market', data: { action: 'verify', marketId: 'skillhub:market', version: '2' } },
+      { kind: 'skill', name: 'lost', data: { action: 'verify', digest: expect.stringMatching(/^[a-f0-9]{64}$/) } },
+    ])
+    allowed = false
+    await host.manager.request({ ...host.target(), action: 'reconnect' })
+    expect(await states()).toEqual(items.map(() => 'unsupported'))
+    expect(checks).toHaveLength(3)
+    allowed = true
+    await host.manager.request({ ...host.target(), action: 'reconnect' })
+    for (status of ['unsupported', 'ready', 'timeout']) {
+      expect(await states()).toEqual(['unknown', 'unknown', 'unknown', 'ready'])
+    }
+    status = 'conflict'
+    const conflict = await preview()
+    expect(conflict.map(choice => choice.status)).toEqual(['conflict', 'conflict', 'unknown', 'ready'])
+    expect(conflict[2]?.sameName).toBe(true)
+    expect((await host.manager.request({ ...host.target(), action: 'apply', selection: [conflict[0]!.id] })).error).toBe('failed')
+    status = 'matched'
+    expect(await states()).toEqual(['added', 'added', 'unknown', 'ready'])
+    status = 'missing'
+    const deleted = await preview()
+    expect(deleted.map(choice => choice.status)).toEqual(['ready', 'ready', 'unknown', 'ready'])
+    expect((await host.manager.request({ ...host.target(), action: 'apply', selection: [deleted[2]!.id] })).error).toBe('failed')
+    expect(writes).toEqual(['hidden', 'market', 'lost'])
+    await host.manager.request({ ...host.target(), action: 'apply', selection: [deleted[0]!.id] })
+    expect(writes).toEqual(['hidden', 'market', 'lost', 'hidden'])
+  })
+
+  it('ignores a late missing-skill response after a newer preview verifies the installation', async () => {
+    let finish!: (response: Response) => void
+    let start!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    let signal!: AbortSignal
+    let checks = 0
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = true
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items: [{ kind: 'skill', name: 'hidden', data: '# Fixture' }] })
+      if (url.endsWith('/sync/apply')) return Response.json({ status: 'added' })
+      if (JSON.parse(String(init.body)).data.action !== 'verify') return Response.json({ status: 'ready' })
+      if (++checks > 1) return Response.json({ status: 'matched' })
+      signal = init.signal!
+      start()
+      return new Promise(resolve => { finish = resolve })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = () => host.manager.request({ ...host.target(), action: 'preview' })
+    const selection = [(await preview()).choices![0]!.id]
+    await host.manager.request({ ...host.target(), action: 'apply', selection })
+    const first = preview()
+    await Promise.race([started, first])
+    expect(checks).toBe(1)
+    expect((await preview()).choices![0]?.status).toBe('added')
+    expect(signal.aborted).toBe(true)
+    finish(Response.json({ status: 'missing' }))
+    expect((await first).cancelled).toBe(true)
+    expect((await preview()).choices![0]?.status).toBe('added')
+    expect(checks).toBe(3)
+  })
+
   it('allows a new manual sync after a remote edit or deletion, keeps missing receipts locked and retires obsolete successes', async () => {
     const items = [
       { kind: 'settings', name: 'preferences', data: { language: 'zh' } },
@@ -916,8 +1094,10 @@ describe('paired workspace lifecycle', () => {
         return Response.json({ language: changed ? 'en' : 'zh' })
       }
       if (url.endsWith('/api/providers')) return Response.json({ providers: changed ? [] : [{ name: 'service' }] })
-      if (url.endsWith('/api/skills/mentions')) return Response.json({ skills: changed ? [] : [{ name: 'tool' }] })
-      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      if (url.endsWith('/sync/preview')) {
+        const { data } = JSON.parse(String(init.body))
+        return Response.json({ status: data.action !== 'verify' ? 'ready' : changed ? 'missing' : 'matched' })
+      }
       const { name } = JSON.parse(String(init.body))
       writes.push(name)
       if (name === 'lost') throw new Error('lost')
@@ -1132,8 +1312,10 @@ describe('paired workspace lifecycle', () => {
       if (url.endsWith('/sync/export')) return Response.json({ items: ['early', 'late', 'next'].map(name => ({
         kind: 'skill', name, data: '# ' + name,
       })) })
-      if (url.endsWith('/api/skills/mentions')) return Response.json({ skills: [{ name: 'early' }] })
-      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      if (url.endsWith('/sync/preview')) {
+        const { data, name } = JSON.parse(String(init.body))
+        return Response.json({ status: data.action !== 'verify' ? 'ready' : name === 'early' ? 'matched' : 'missing' })
+      }
       const { name } = JSON.parse(String(init.body))
       writes.push(name)
       if (name !== 'late') return Response.json({ status: 'added' })

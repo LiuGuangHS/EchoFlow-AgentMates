@@ -18,6 +18,7 @@ import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideC
 
 const {
   refreshTeamPlanMock,
+  teamPlansBySession,
   sendMock,
   getMemberBySessionIdMock,
   sendMessageToMemberMock,
@@ -48,6 +49,7 @@ const {
   providerStoreSnapshot,
 } = vi.hoisted(() => ({
   refreshTeamPlanMock: vi.fn(async () => {}),
+  teamPlansBySession: {} as Record<string, { plan: unknown }>,
   sendMock: vi.fn(),
   getMemberBySessionIdMock: vi.fn<(sessionId: string) => any>(() => null),
   sendMessageToMemberMock: vi.fn(async () => {}),
@@ -92,7 +94,7 @@ const {
   providerStoreSnapshot: { providers: [] as SavedProvider[], activeId: null as string | null, hasLoadedProviders: false },
 }))
 
-vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ bySession: {}, refresh: refreshTeamPlanMock }) } }))
+vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ bySession: teamPlansBySession, refresh: refreshTeamPlanMock }) } }))
 
 vi.mock('./providerStore', () => ({
   useProviderStore: { getState: () => providerStoreSnapshot },
@@ -6333,6 +6335,54 @@ describe('chatStore history mapping', () => {
 
     vi.runOnlyPendingTimers()
     vi.useRealTimers()
+  })
+
+  it('keeps the reviewed addition on a card Stop and uses the approval only on a fresh chat Stop', () => {
+    const store = useChatStore.getState()
+    const sessionId = TEST_SESSION_ID
+    const team = { incarnationId: 'run', planId: 'addition', parentPlanId: 'original' }
+    const approval = { requestId: 'approve-writer', revision: 3 }
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({ chatState: 'idle', stopTurnId: null }) } })
+    teamPlansBySession[sessionId] = { plan: {
+      ...team, sessionId, state: 'running', revision: 5, approvedSnapshot: { ...approval, members: [{ id: 'writer' }] },
+    } }
+    try {
+      expect(store.stopGeneration(sessionId, { team: { ...team, approval: null }, notifyOnFailure: false })).toBe(true)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(sessionId, {
+        type: 'stop_generation', target: { sessionId, turnId: null, team: { ...team, approval: null } },
+      })
+      store.handleServerMessage(sessionId, { type: 'error', code: 'STOP_TARGET_CHANGED', message: 'Changed' })
+      expect(store.getSession(sessionId).pendingStop).toBeUndefined()
+      expect(refreshTeamPlanMock).toHaveBeenCalledWith(sessionId)
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(store.stopGeneration(sessionId)).toBe(true)
+      expect(sendMock).toHaveBeenLastCalledWith(sessionId, {
+        type: 'stop_generation', target: { sessionId, turnId: null, team: { ...team, approval } },
+      })
+      store.handleServerMessage(sessionId, { type: 'stop_accepted' })
+      expect(store.getSession(sessionId).pendingStop).toBeUndefined()
+    } finally {
+      delete teamPlansBySession[sessionId]
+    }
+  })
+
+  it('refuses to expand a rendered Stop to a new team or a replacement turn', () => {
+    const sessionId = TEST_SESSION_ID
+    const store = useChatStore.getState()
+    const observed = { turnId: 'turn', notifyOnFailure: false }
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({ stopTurnId: 'turn' }) } })
+    teamPlansBySession[sessionId] = { plan: {
+      sessionId, planId: 'new', incarnationId: 'new-team', state: 'running', approvedSnapshot: { requestId: 'new', revision: 1 },
+    } }
+    try {
+      expect(store.stopGeneration(sessionId, observed)).toBe(false)
+    } finally {
+      delete teamPlansBySession[sessionId]
+    }
+    store.handleServerMessage(sessionId, { type: 'status', state: 'thinking', stopTurnId: 'replacement' })
+    expect(store.stopGeneration(sessionId, observed)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(store.getSession(sessionId).pendingStop).toBeUndefined()
   })
 
   it('waits for the targeted stop result and preserves the new turn and approvals on refusal', () => {

@@ -208,6 +208,29 @@ it('requires an MCP preflight before adding the selected configuration', async (
   expect(await screen.findByRole('button', { name: 'remoteHost.mcpRollback' })).toBeEnabled()
 })
 
+it('only offers the confirmed deletion for manual retry when reviewing installed skills', async () => {
+  const { request, connection } = setup()
+  connection.hello!.capabilities.extensions = true
+  render(<RemoteHostSettings />)
+  const preview = await screen.findByRole('button', { name: 'common.select' })
+  request.mockResolvedValueOnce({ connection, choices: [
+    { kind: 'skill', id: '1', name: 'Hidden', status: 'added' },
+    { kind: 'skill', id: '2', name: 'Changed', status: 'conflict' },
+    { kind: 'skill', id: '3', name: 'Old host', status: 'unknown' },
+    { kind: 'skill', id: '4', name: 'Deleted', status: 'ready' },
+  ] })
+  fireEvent.click(preview)
+  const retry = await screen.findByRole('checkbox', { name: 'Deleted' })
+  expect(screen.getAllByRole('checkbox')).toEqual([retry])
+  expect(screen.getByText('echoflowApiOfficialLogin.added')).toBeVisible()
+  expect(screen.getByText('remoteHost.syncConflict')).toBeVisible()
+  expect(screen.getByText('remoteHost.syncUnknown')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'remoteHost.sync' })).toBeDisabled()
+  fireEvent.click(retry)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'remoteHost.sync' })) })
+  expect(request).toHaveBeenCalledWith({ action: 'apply', id: 'a', generation: 7, selection: ['4'] })
+})
+
 it('routes directory skills through explicit confirmation outside the regular batch', async () => {
   const { connection, request } = setup()
   connection.hello!.capabilities.extensions = true

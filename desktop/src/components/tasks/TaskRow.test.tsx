@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { TaskRow } from './TaskRow'
@@ -60,6 +60,16 @@ afterEach(() => {
 })
 
 describe('TaskRow', () => {
+  it('keeps the schedule and actions associated with the full task name on narrow rows', () => {
+    const name = 'Review changes in the mobile workspace before the daily standup'
+    renderRow({ task: { ...task, name } })
+    const row = within(screen.getByRole('group', { name }))
+    expect(row.getByText(name)).toBeVisible()
+    expect(row.getByText('Runs every 20 minutes')).toBeVisible()
+    expect(row.getByRole('button', { name: 'Run now' })).toBeEnabled()
+    expect(row.getByRole('button', { name: 'More actions' })).toBeEnabled()
+  })
+
   it('exposes the logs toggle as a pressed state rather than a background class', () => {
     // The open state used to be a bare `bg-[…]` override, which is invisible to
     // assistive tech and could lose to the tone's own hover fill depending on

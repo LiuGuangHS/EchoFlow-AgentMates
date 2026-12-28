@@ -7,6 +7,7 @@ import { HostRepository } from '../../mobile/src/state/storage'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { SessionConnection } from './ws/handler.js'
 import { createResumableSocketHandler } from './ws/resumableStreams.js'
 import type { ApiRequestContext } from './remoteBrowserPolicy.js'
 import { REMOTE_HOST_HEADER, REMOTE_PROTOCOL_HEADER } from './services/remoteHostProtocol.js'
@@ -22,6 +23,7 @@ import { VOICE_LIMITS, type SpeechProvider } from './services/voice/types.js'
 import { VoiceService } from './services/voice/voiceService.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../shared/brandCompatibility.js'
 
+const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): WebSocket }
 const cleanups: Array<() => void> = []
 afterEach(() => { while (cleanups.length) cleanups.pop()!() })
 
@@ -558,7 +560,7 @@ describe('public transport boundary', () => {
   test('revocation rejects subsequent requests and closes an existing WebSocket', async () => {
     const f = fixture()
     const { cookie, pending } = await f.pair()
-    const ws = new WebSocket(f.base.replace('http:', 'ws:') + '/ws/fixture', { headers: { Origin: 'https://fixture.trycloudflare.com', Cookie: cookie } })
+    const ws = new BunSocket(f.base.replace('http:', 'ws:') + '/ws/fixture', { headers: { Origin: 'https://fixture.trycloudflare.com', Cookie: cookie } })
     await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject })
     ws.send('fixture-message')
     await Bun.sleep(10)
@@ -572,7 +574,7 @@ describe('public transport boundary', () => {
   test('every WebSocket message rechecks expiry without waiting for the cleanup timer', async () => {
     const f = fixture()
     const { cookie } = await f.pair()
-    const ws = new WebSocket(f.base.replace('http:', 'ws:') + '/ws/fixture', { headers: { Origin: 'https://fixture.trycloudflare.com', Cookie: cookie } })
+    const ws = new BunSocket(f.base.replace('http:', 'ws:') + '/ws/fixture', { headers: { Origin: 'https://fixture.trycloudflare.com', Cookie: cookie } })
     await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject })
     f.advance(30 * 24 * 60 * 60_000 + 1)
     const closed = new Promise<void>(resolve => { ws.onclose = () => resolve() })
@@ -700,7 +702,7 @@ describe('public transport boundary', () => {
   test.each(['revoke', 'expire', 'disable'] as const)('native WebSocket authentication and %s stop access', async (action) => {
     const f = fixture()
     const { claim, pending } = await f.pairNative()
-    const ws = new WebSocket(f.base.replace('http:', 'ws:') + '/ws/fixture', { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${claim.token}` } })
+    const ws = new BunSocket(f.base.replace('http:', 'ws:') + '/ws/fixture', { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${claim.token}` } })
     cleanups.push(() => ws.close())
     await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject })
     ws.send('native-message')
@@ -902,7 +904,10 @@ test('paired phones can configure global computer-use consent and read composer 
     })).status).toBe(200)
   }
   expect(calls.find(call => call.method === 'PUT')?.body).toEqual(consent)
-  for (const body of [{ pythonPath: '/fixture/python' }, { enabled: true, authorizedApps: [] }, { grantFlags: { unknown: true } }]) {
+  for (const body of [
+    { pythonPath: '/fixture/python' }, { enabled: true, authorizedApps: [] }, { grantFlags: { unknown: true } },
+    { enabled: 'yes' }, { grantFlags: { clipboardRead: 1 } }, { grantFlags: [] },
+  ]) {
     expect((await f.native('/api/computer-use/authorized-apps', claim.token, {
       method: 'PUT', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' },
     })).status).toBe(403)
@@ -1207,22 +1212,21 @@ describe('paired phone voice input', () => {
 describe('resumable session streams through the gateway', () => {
   const STREAM = 'GGGGGGGGGGGGGGGGGGGGGG'
   function streamFixture() {
-    const opened: unknown[] = []
+    const opened: SessionConnection[] = []
     const closed: number[] = []
-    const inner = {
-      open(ws: { send(text: string): unknown }) { opened.push(ws); ws.send('{"type":"connected"}') },
+    const handler = createResumableSocketHandler({
+      open(ws) { opened.push(ws); ws.send('{"type":"connected"}') },
       message() {},
-      close(_ws: unknown, code: number) { closed.push(code) },
-    }
-    const handler = createResumableSocketHandler(inner as never, { epoch: 'gateway-epoch' })
+      close(_ws, code) { closed.push(code) },
+    }, { epoch: 'gateway-epoch' })
     const f = fixture(undefined, undefined, undefined, {
-      websocket: handler as never,
+      websocket: handler,
       terminateDeviceStreams: id => handler.terminateIdentity(id),
     })
     return { f, opened, closed, handler }
   }
   async function connect(base: string, token: string, query: string) {
-    const ws = new WebSocket(base.replace('http:', 'ws:') + `/ws/fixture?${query}`, { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${token}` } })
+    const ws = new BunSocket(base.replace('http:', 'ws:') + `/ws/fixture?${query}`, { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${token}` } })
     cleanups.push(() => ws.close())
     const frames: Record<string, unknown>[] = []
     ws.onmessage = event => frames.push(JSON.parse(String(event.data)))
@@ -1254,7 +1258,7 @@ describe('resumable session streams through the gateway', () => {
   test('a resume the server cannot honor is refused on that socket, without opening a session', async () => {
     const { f, opened, handler } = streamFixture()
     const { claim } = await f.pairNative()
-    const ws = new WebSocket(f.base.replace('http:', 'ws:') + `/ws/fixture?stream=${STREAM}&ack=3&epoch=gateway-epoch`, { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${claim.token}` } })
+    const ws = new BunSocket(f.base.replace('http:', 'ws:') + `/ws/fixture?stream=${STREAM}&ack=3&epoch=gateway-epoch`, { headers: { Origin: 'https://fixture.trycloudflare.com', Authorization: `Bearer ${claim.token}` } })
     cleanups.push(() => ws.close())
     const frames: Record<string, unknown>[] = []
     ws.onmessage = event => frames.push(JSON.parse(String(event.data)))

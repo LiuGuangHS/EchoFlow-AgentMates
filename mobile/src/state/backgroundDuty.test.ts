@@ -18,6 +18,7 @@ function fixture(failures = 0) {
   const duty = new BackgroundDuty({
     setHost: (json) => { fail(); calls.push(`set:${JSON.parse(json).hostId}`) },
     removeHost: (id) => { fail(); calls.push(`remove:${id}`) },
+    retireAddress: (id) => { fail(); calls.push(`retire:${id}`) },
     retainHosts: (json) => { fail(); calls.push(`retain:${JSON.parse(json).join(',')}`) },
     setAppActive: (active) => calls.push(`active:${active}`),
   })
@@ -44,6 +45,23 @@ test('the host list is pruned to the computers the phone still has', () => {
   const f = fixture()
   f.duty.retain(['home', 'office'])
   expect(f.calls).toEqual(['retain:home,office'])
+})
+
+test('a failed stop retries before the next foreground restart and skips a replaced pairing', () => {
+  const f = fixture(1)
+  const removed = new AbortController()
+  const current = new AbortController()
+  f.duty.setAppActive(false)
+  f.duty.retireAddress('office', 'https://old.invalid', 'office-proof', 'native_fixture', removed.signal)
+  f.duty.retireAddress('home', 'https://old.invalid', 'home-proof', 'native_fixture', current.signal)
+  removed.abort()
+  expect(f.calls).toEqual(['active:false'])
+  f.duty.setAppActive(true)
+  expect(f.calls).toEqual(['active:false', 'active:true'])
+  f.duty.setAppActive(false)
+  f.duty.setAppActive(true)
+  f.duty.setAppActive(true)
+  expect(f.calls.slice(2)).toEqual(['active:false', 'retire:home', 'active:true', 'active:true'])
 })
 
 test('a failing or missing native module never throws into registration', () => {

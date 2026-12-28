@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, open, opendir, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
 import { z } from 'zod/v4'
-import { getMarketSkillsDir } from './market/marketService.js'
+import { getMarketSkillsDir, MARKET_META_FILENAME, parseMarketMeta } from './market/marketService.js'
 import type { RemoteSyncStatus } from './remoteHostProtocol.js'
 
 const maxEntries = 256
@@ -15,7 +15,12 @@ const part = z.strictObject({
   replace: digest.optional(), index: z.int().min(0).lt(maxChunks),
   count: z.int().min(1).max(maxChunks), chunkHash: digest, content: z.string().max(chunkBytes * 4 / 3),
 })
+const verification = z.strictObject({
+  action: z.literal('verify'), digest: digest.optional(),
+  marketId: z.string().min(1).max(160).optional(), version: z.string().max(256).optional(),
+}).refine(value => value.digest ? !value.marketId && value.version === undefined : Boolean(value.marketId))
 const command = z.discriminatedUnion('action', [
+  verification,
   part,
   z.strictObject({ action: z.literal('rollback'), confirmed: z.literal(true), version: digest, replace: digest }),
   z.strictObject({ action: z.literal('cancel'), version: digest }),
@@ -25,7 +30,7 @@ const manifest = z.array(z.strictObject({
 })).max(maxEntries)
 type Files = z.infer<typeof manifest>
 type Upload = z.infer<typeof part>
-type Result = { status: RemoteSyncStatus; version?: string; previous?: string; next?: number }
+type Result = { status: RemoteSyncStatus | 'matched' | 'missing'; version?: string; previous?: string; next?: number }
 type Transfer = { name: string; version: string; count: number; chunks: Buffer[] }
 type Replacement = { root: string; current: string; previous: string }
 const transfers = new WeakMap<AbortSignal, Transfer>()
@@ -99,6 +104,29 @@ async function directory(path: string, create = false) {
   check((await lstat(path)).isDirectory())
 }
 
+async function readSkillFile(path: string, limit: number, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const stat = await lstat(path)
+  check(stat.isFile() && stat.nlink === 1 && stat.size <= limit)
+  const handle = await open(path, 'r')
+  try {
+    const opened = await handle.stat()
+    check(opened.ino === stat.ino && opened.dev === stat.dev && opened.isFile() && opened.nlink === 1)
+    const bytes = Buffer.alloc(stat.size + 1)
+    let offset = 0
+    while (offset < bytes.length) {
+      signal.throwIfAborted()
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
+      if (!bytesRead) break
+      offset += bytesRead
+    }
+    check(offset === stat.size)
+    return { bytes: bytes.subarray(0, offset), executable: Boolean(stat.mode & 0o111) }
+  } finally {
+    await handle.close()
+  }
+}
+
 async function snapshot(path: string, signal: AbortSignal) {
   const files: Files = []
   let remaining = maxBytes
@@ -114,26 +142,9 @@ async function snapshot(path: string, signal: AbortSignal) {
         await visit(relative)
         continue
       }
-      const full = join(path, relative)
-      const stat = await lstat(full)
-      check(stat.isFile() && stat.nlink === 1 && stat.size <= remaining)
-      const handle = await open(full, 'r')
-      try {
-        const opened = await handle.stat()
-        check(opened.ino === stat.ino && opened.dev === stat.dev && opened.isFile())
-        const bytes = Buffer.alloc(stat.size + 1)
-        let offset = 0
-        while (offset < bytes.length) {
-          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
-          if (!bytesRead) break
-          offset += bytesRead
-        }
-        check(offset === stat.size)
-        remaining -= offset
-        files.push({ path: relative, content: bytes.subarray(0, offset).toString('base64'), executable: Boolean(stat.mode & 0o111) })
-      } finally {
-        await handle.close()
-      }
+      const { bytes, executable } = await readSkillFile(join(path, relative), remaining, signal)
+      remaining -= bytes.length
+      files.push({ path: relative, content: bytes.toString('base64'), executable })
     }
   }
   await visit('')
@@ -168,6 +179,32 @@ async function exists(path: string) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
     throw error
   }
+}
+
+async function verifySkill(name: string, input: z.infer<typeof verification>, signal: AbortSignal): Promise<Result['status']> {
+  const root = getMarketSkillsDir()
+  if (!await exists(root)) return 'missing'
+  await directory(root)
+  const folder = join(root, name)
+  if (!await exists(folder)) return 'missing'
+  await directory(folder)
+  if (input.digest) {
+    for await (const entry of await opendir(folder)) {
+      if (entry.name !== 'SKILL.md') return 'conflict'
+    }
+    const { bytes } = await readSkillFile(join(folder, 'SKILL.md'), 512 * 1024, signal)
+    return hash(bytes) === input.digest ? 'matched' : 'conflict'
+  }
+  const metadata = join(folder, MARKET_META_FILENAME)
+  if (!await exists(metadata)) return 'conflict'
+  const document = await lstat(join(folder, 'SKILL.md'))
+  check(document.isFile() && document.nlink === 1 && document.size > 0)
+  const { bytes } = await readSkillFile(metadata, 64 * 1024, signal)
+  const meta = parseMarketMeta(JSON.parse(bytes.toString('utf8')))
+  check(meta && meta.slug === name)
+  if (meta.id !== input.marketId) return 'conflict'
+  if (!meta.version?.trim() || !input.version?.trim()) return 'failed'
+  return meta.version === input.version ? 'matched' : 'conflict'
 }
 
 async function currentVersion(root: string, name: string, signal: AbortSignal) {
@@ -291,6 +328,12 @@ export async function syncSkillBundle(
   const parsed = command.safeParse(data)
   if (!portableSkillName(name) || !parsed.success || signal.aborted || grant.aborted) return { status: 'unsupported' }
   const input = parsed.data
+  if (input.action === 'verify') {
+    if (apply) return { status: 'unsupported' }
+    const status = await verifySkill(name, input, signal)
+    signal.throwIfAborted()
+    return { status }
+  }
   const transfer = transfers.get(grant)
   const matches = transfer?.name === name && transfer.version === input.version
   if (input.action === 'cancel') {

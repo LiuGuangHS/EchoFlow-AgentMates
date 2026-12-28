@@ -3,6 +3,7 @@ import {
   dateTimeInZone,
   isValidCron,
   parseCron,
+  phoneTaskBinding,
   zonedDateTimeToIso,
   type ParsedCron,
   type TaskExecution,
@@ -136,16 +137,9 @@ export function createScheduleInput(options: ScheduleCreateOptions, draft: Sched
   }
   const folderPath = options.folderPath?.trim()
   if (options.local) {
-    const input = { ...task, notificationPolicy: 'none' as const }
-    if (options.execution.kind === 'session') return input
-    const runtime = options.runtime
-    if (!runtime?.providerId?.trim() || !runtime.modelId?.trim()) throw new Error(configurePhoneModel)
-    return {
-      ...input,
-      ...(folderPath ? { folderPath } : {}),
-      providerId: runtime.providerId,
-      model: runtime.modelId,
-    }
+    const binding = phoneTaskBinding(options.execution, folderPath, options.runtime)
+    if (!binding) throw new Error(configurePhoneModel)
+    return { ...task, ...binding }
   }
   if (options.execution.kind === 'new-session' && !folderPath) throw new Error('请选择电脑上的项目目录')
   if (options.notificationPolicy !== 'none' && !options.channels.length) throw new Error('请至少选择一个通知渠道')

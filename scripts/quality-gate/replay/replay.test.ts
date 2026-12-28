@@ -4,7 +4,7 @@ import { listCassetteIds, loadCassette, queueKey, serializeCassette, sha, type C
 import { expandEvents, expandString, learnVolatileValues, normalizeEvents, normalizeFragments, pathVariants, type PlaceholderTable } from './normalize'
 import { buildCassette, scanForSecrets, startRecorder } from './recorder'
 import { compareRequest, startReplayServer, type ReplayServer } from './replayServer'
-import { fingerprintRequest, parseSse, responseFeatures, serializeSseEvent, type SseEvent } from './wire'
+import { fingerprintRequest, parseSse, responseFeatures, responseToolUseIds, serializeSseEvent, type SseEvent } from './wire'
 
 const stops: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -76,8 +76,8 @@ const secondRequest = (root: string, ids = ['toolu_1'], offered = tools) => ({
   ],
 })
 
-async function startServer(): Promise<ReplayServer> {
-  const server = startReplayServer({ format: 'anthropic', maxEventDelayMs: 0 })
+async function startServer(format: Cassette['format'] = 'anthropic'): Promise<ReplayServer> {
+  const server = startReplayServer({ format, maxEventDelayMs: 0 })
   stops.push(() => server.stop())
   return server
 }
@@ -183,6 +183,46 @@ describe('replay server', () => {
 
     const report = server.finish()
     expect(report).toMatchObject({ served: 2, mismatches: [], unused: [], synthesized: [] })
+    expect(report.drift).toHaveLength(2)
+    expect(report.drift[0]).toContain('added: Agent')
+  })
+
+  test('distinguishes unused tool changes from a missing call or wrong result ID in the OpenAI recording', async () => {
+    const recorded = loadCassette('replay-openai-multi-tool')!
+    const server = await startServer(recorded.format)
+    server.load(recorded, table('/tmp/r'))
+    const { path, request } = recorded.interactions[0]!
+    const names = request.toolNames.filter((name) => name !== 'Glob')
+    const body = {
+      model: request.model, stream: request.stream,
+      tools: [...names, 'ExtraTool'].map((name) => ({ type: 'function', function: { name } })),
+      messages: [{ role: 'user', content: request.firstUserText }],
+    }
+
+    const missing = await post(server, { ...body, tools: body.tools.filter((tool) => tool.function.name !== 'Grep') }, path)
+    expect(missing.status).toBe(400)
+    expect(missing.text).toContain('Grep')
+
+    const first = await post(server, body, path)
+    expect(first.status).toBe(200)
+    const [id] = responseToolUseIds(recorded.format, parseSse(first.text))
+    const messages = [
+      ...body.messages,
+      { role: 'assistant', tool_calls: [{ id, type: 'function', function: { name: 'Grep', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'wrong', content: 'ok' },
+    ]
+    const wrong = await post(server, { ...body, messages }, path)
+    expect(wrong.status).toBe(400)
+    expect(wrong.text).toContain(id!)
+
+    const report = server.finish()
+    expect(report.served).toBe(1)
+    expect(report.mismatches).toHaveLength(2)
+    expect(report.drift).toHaveLength(1)
+    expect(report.drift[0]).toContain('request 0')
+    expect(report.drift[0]).toContain('added: ExtraTool')
+    expect(report.drift[0]).toContain('removed: Glob')
+    expect(report.drift[0]).toContain('called: Grep')
   })
 
   for (const [name, send] of [
