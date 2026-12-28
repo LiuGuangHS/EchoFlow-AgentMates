@@ -96,7 +96,7 @@ function reconcileProviderRuntimeSelection(sessionId: string, selection: Runtime
 
 // A timeout can arrive after the mailbox write. Only a definite refusal
 // returns the text to the composer. Otherwise wait for the transcript echo.
-function memberDeliveryRefusal(err: unknown): string | undefined {
+export function memberDeliveryRefusal(err: unknown): string | undefined {
   if (!(err instanceof ApiError)) return
   const code = (err.body as { error?: unknown } | null)?.error
   if (code === 'MEMBER_COMMAND_UNSUPPORTED') return t('teams.memberCommandUnsupported')

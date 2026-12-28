@@ -23,6 +23,7 @@ import {
   useChatStore,
   extractVisibleTeammateMessages,
   mapHistoryMessagesToUiMessages,
+  memberDeliveryRefusal,
   mergeReconstructedRunActivity,
   reconstructRunActivityFromTranscript,
   settleAgentRunSession,
@@ -69,7 +70,7 @@ const publishedWorkbenchReads = new Map<string, number>()
 const pendingWorkbenchLoads = new Map<string, number>()
 type AwaitingMemberReply = {
   optimisticId?: string
-  sending?: boolean
+  delivery?: 'sending' | 'accepted' | 'uncertain' | 'refused'
   deferredPromptKeys?: Set<string>
   content: string
   sentAt: number
@@ -693,29 +694,49 @@ function pendingMessagesWithoutTranscriptEcho(
   pendingMessages: Array<Extract<UIMessage, { type: 'user_text' }> & { pending: true }>,
   transcriptMessages: UIMessage[],
   replies: AwaitingMemberReply[],
+  prepend: boolean,
 ): UIMessage[] {
-  const availableEchoes = transcriptMessages
-    .filter(message => !isPendingMemberMessage(message))
-    .flatMap(memberUserEchoes)
+  const availableEchoes: MemberUserEcho[] = []
+  for (const message of transcriptMessages) {
+    if (message.type !== 'user_text' || message.pending) continue
+    if (prepend) {
+      // History predates these sends. Keep it out of later tail settlements,
+      // but still reconcile echoes already reserved by an earlier poll.
+      const key = memberMessageKey(message)
+      for (const reply of replies) reply.baselineMessageKeys.add(key)
+    } else {
+      availableEchoes.push(...memberUserEchoes(message))
+    }
+  }
+  if (!pendingMessages.length) return pendingMessages
   const deferred: AwaitingMemberReply[] = []
-  const remaining = pendingMessages.filter(pending => {
-    const reply = replies.find(candidate => candidate.optimisticId === pending.id)
+  // Give confirmed deliveries first choice of compatible echoes. A timeout
+  // can still claim an older echo that predates the confirmed repeat.
+  const remaining = new Set(pendingMessages)
+  const byId = new Map(replies.map(reply => [reply.optimisticId, reply]))
+  const confirmed = pendingMessages.filter(message => byId.get(message.id)?.delivery === 'accepted')
+  const others = pendingMessages.filter(message => byId.get(message.id)?.delivery !== 'accepted')
+  for (const pending of [...confirmed, ...others]) {
+    const reply = byId.get(pending.id)
+    // A poll can finish between the POST rejection and the composer's catch.
+    if (reply?.delivery === 'refused') continue
     if (reply && unconfirmedRepeat(reply, replies)) {
       deferred.push(reply)
-      return true
+      continue
     }
     const earlier = reply?.deferredPromptKeys?.values().next().value
     if (earlier) {
       for (const candidate of replies) candidate.deferredPromptKeys?.delete(earlier)
-      return false
+      remaining.delete(pending)
+      continue
     }
     const matchIndex = availableEchoes.findIndex(echo => (
       echoMatchesSend(echo, pending.content, pending.timestamp)
     ))
-    if (matchIndex < 0) return true
+    if (matchIndex < 0) continue
     availableEchoes.splice(matchIndex, 1)
-    return false
-  })
+    remaining.delete(pending)
+  }
 
   // A poll can see several echoes before either POST finishes. Keep only
   // unspent occurrences eligible for these sends, never for a later repeat.
@@ -726,13 +747,14 @@ function pendingMessagesWithoutTranscriptEcho(
       reply.deferredPromptKeys.add(echo.key)
     }
   }
-  return remaining
+  return [...remaining]
 }
 
 export function mergeMemberTranscriptMessages(
   existingMessages: UIMessage[],
   transcriptMessages: UIMessage[],
   replies: AwaitingMemberReply[] = [],
+  prepend = false,
 ): UIMessage[] {
   const existingDurableIds = new Set(
     existingMessages.filter(message => !isPendingMemberMessage(message)).map(message => message.id),
@@ -749,6 +771,7 @@ export function mergeMemberTranscriptMessages(
     // on a later identical send (or on the second of two queued sends).
     durableMessages.filter(message => !existingDurableIds.has(message.id)),
     replies,
+    prepend,
   )
 
   return pendingMessages.length > 0
@@ -760,6 +783,7 @@ export function mergeMemberTranscriptDelta(
   existingMessages: UIMessage[],
   deltaMessages: UIMessage[],
   replies: AwaitingMemberReply[] = [],
+  prepend = false,
 ): UIMessage[] {
   const durableMessages = existingMessages.filter(message => !isPendingMemberMessage(message))
   const existingIds = new Set(durableMessages.map(message => message.id))
@@ -772,6 +796,7 @@ export function mergeMemberTranscriptDelta(
     existingMessages.filter(isPendingMemberMessage),
     appended,
     replies,
+    prepend,
   )
   return [...durableMessages, ...appended, ...pendingMessages]
 }
@@ -896,7 +921,9 @@ export function memberReplySettlement(
 // A mailbox echo has no client id. When sends overlap, let an accepted send
 // claim it before a request that could still be refused.
 function unconfirmedRepeat(reply: AwaitingMemberReply, replies: AwaitingMemberReply[]) {
-  return reply.sending && replies.some(other => other !== reply && other.content === reply.content)
+  if (reply.delivery === 'accepted') return false
+  return replies.some(other => other !== reply && other.content === reply.content &&
+    other.delivery !== 'refused' && (reply.delivery === 'sending' || other.delivery === 'sending'))
 }
 
 function removeAwaitingMemberReply(sessionId: string, reply: AwaitingMemberReply) {
@@ -1135,9 +1162,18 @@ function syncMemberSessionMessages(
   const failure = member.status === 'error' ? member.lastError ?? null : undefined
   const awaitingReplies = awaitingMemberReplies.get(sessionId) ?? []
   const unsettledReplies: AwaitingMemberReply[] = []
-  if (!isTerminal) {
+  if (!isTerminal && awaitingReplies.length > 0) {
+    const pendingIds = new Set(messages.filter(isPendingMemberMessage).map(message => message.id))
     awaitingReplies.forEach(reply => {
-      const settlement = unconfirmedRepeat(reply, awaitingReplies)
+      if (reply.delivery === 'refused') return
+      const pending = reply.optimisticId && pendingIds.has(reply.optimisticId)
+      if (reply.delivery === 'uncertain') {
+        // Keep the pending row's share of early echoes without keeping the turn busy.
+        if (pending) unsettledReplies.push(reply)
+        return
+      }
+      // A roster update can arrive before the transcript has assigned the echo.
+      const settlement = pending || unconfirmedRepeat(reply, awaitingReplies)
         ? { settled: false }
         : memberReplySettlement(messages, reply)
       if (settlement.promptKey) {
@@ -1160,7 +1196,7 @@ function syncMemberSessionMessages(
   } else if (unsettledReplies.length !== awaitingReplies.length) {
     awaitingMemberReplies.set(sessionId, unsettledReplies)
   }
-  const isActive = memberIsWorking(member, snapshot) || unsettledReplies.length > 0
+  const isActive = memberIsWorking(member, snapshot) || unsettledReplies.some(reply => reply.delivery !== 'uncertain')
   useChatStore.getState().applyBoundedUpdate((state) => {
     const existing = state.sessions[sessionId]
     const nextState = existing ?? createMemberSessionState()
@@ -1901,9 +1937,10 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
         const existingMessages = currentSession?.messages ?? []
         const currentMutationEpoch = currentSession?.historyMutationEpoch ?? 0
         const replies = awaitingMemberReplies.get(sessionId)
-        const mergedMessages = currentMutationEpoch !== requestedMutationEpoch
-          ? mergeMemberTranscriptDelta(existingMessages, transcriptMessages, replies)
-          : mergeMemberTranscriptMessages(existingMessages, transcriptMessages, replies)
+        const merge = currentMutationEpoch !== requestedMutationEpoch
+          ? mergeMemberTranscriptDelta
+          : mergeMemberTranscriptMessages
+        const mergedMessages = merge(existingMessages, transcriptMessages, replies, prepend)
         const activity = reconstructRunActivityFromTranscript(mergedEntries, mergedNotifications)
         if (hasIncrementalMetadata && !prepend) {
           memberTranscriptCursors.set(sessionId, {
@@ -2124,7 +2161,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     ))
     const awaitingReply: AwaitingMemberReply = {
       optimisticId: optimisticMessage?.id,
-      sending: true,
+      delivery: 'sending',
       content,
       sentAt: optimisticMessage?.timestamp ?? Date.now(),
       baselineMessageKeys: new Set(
@@ -2147,7 +2184,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       } else {
         await teamsApi.sendMemberMessage(team.name, member.agentId, content)
       }
-      awaitingReply.sending = false
+      awaitingReply.delivery = 'accepted'
       // A message is what brings a failed member back, so its conversation
       // keeps following the transcript like any other member's.
       const current = currentMemberExecution(get(), sessionId)
@@ -2158,7 +2195,12 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       get().startMemberPolling(sessionId, true)
       await get().refreshMemberSession(sessionId)
     } catch (error) {
-      removeAwaitingMemberReply(sessionId, awaitingReply)
+      if (awaitingReply.optimisticId) {
+        awaitingReply.delivery = memberDeliveryRefusal(error) ? 'refused' : 'uncertain'
+        awaitingReply.baselineMessageKeys.clear()
+      } else {
+        removeAwaitingMemberReply(sessionId, awaitingReply)
+      }
       throw error
     }
   },

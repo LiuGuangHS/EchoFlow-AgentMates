@@ -1241,6 +1241,171 @@ describe('teamStore incremental transcript polling', () => {
       )
     })
 
+    it.each(['refused', 'accepted'])('reserves an early echo after an uncertain first receipt until the repeat is %s', async outcome => {
+      const tabId = await viewMember(backend)
+      const first = deferred<{ ok: true }>()
+      const second = deferred<{ ok: true }>()
+      sendMemberMessageMock.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+      const session = () => useChatStore.getState().sessions[tabId]!
+      const chat = useChatStore.getState()
+      chat.sendMessage(tabId, 'Check the API')
+      const original = session().messages.at(-1)!
+      chat.sendMessage(tabId, 'Check the API')
+      const repeat = session().messages.at(-1)!
+      const transcript = replyToBackend()
+      transcript.messages[0]!.content = '<teammate-message teammate_id="user">Check the API</teammate-message>'
+      const tail = { memberSessionId: backend.sessionId, signature: 'sig', cursor: 'tail', afterOrdinal: 1 }
+      getMemberTranscriptMock.mockResolvedValueOnce({ ...tail, ...transcript })
+        .mockResolvedValue({ ...tail, messages: [] })
+      const store = useTeamStore.getState()
+      await store.refreshMemberSession(tabId)
+
+      first.reject(new ApiError(503, { error: 'UPSTREAM_TIMEOUT' }))
+      await vi.advanceTimersByTimeAsync(0)
+      await store.refreshMemberSession(tabId)
+      const inFlight = session()
+      if (outcome === 'refused') second.reject(new ApiError(503, { error: 'MAILBOX_UNAVAILABLE' }))
+      else second.resolve({ ok: true })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(inFlight.messages).toContainEqual(repeat)
+      expect(inFlight.chatState).toBe('thinking')
+      if (outcome === 'refused') {
+        expect(session().composerDraft?.input).toBe('Check the API')
+        expect(session().messages.at(-1)).toMatchObject({ type: 'error', code: 'TEAM_MEMBER_MESSAGE_FAILED' })
+      } else {
+        expect(session().composerDraft).toBeUndefined()
+      }
+      await store.refreshMemberSession(tabId)
+      expect(session().messages.filter(message => message.type === 'user_text').map(message => message.id))
+        .toEqual(outcome === 'refused' ? ['echo'] : ['echo', original.id])
+      expect(session().chatState).toBe('idle')
+      expect(sendMemberMessageMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps a refusal addressable when the same poll can already settle the uncertain repeat', async () => {
+      const tabId = await viewMember(backend)
+      const first = deferred<{ ok: true }>()
+      const second = deferred<{ ok: true }>()
+      sendMemberMessageMock.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+      const chat = useChatStore.getState()
+      chat.sendMessage(tabId, 'Check the API')
+      chat.sendMessage(tabId, 'Check the API')
+      const transcript = replyToBackend()
+      transcript.messages[0]!.content = '<teammate-message teammate_id="user">Check the API</teammate-message>'
+      getMemberTranscriptMock.mockResolvedValue(transcript)
+      const store = useTeamStore.getState()
+      await store.refreshMemberSession(tabId)
+      second.reject(new Error('Connection lost'))
+      await vi.advanceTimersByTimeAsync(0)
+
+      first.reject(new ApiError(503, { error: 'MAILBOX_UNAVAILABLE' }))
+      await store.refreshMemberSession(tabId)
+      await vi.advanceTimersByTimeAsync(0)
+      const session = useChatStore.getState().sessions[tabId]!
+      expect(session.composerDraft?.input).toBe('Check the API')
+      expect(session.messages.filter(message => message.type === 'user_text')).toMatchObject([{ id: 'echo' }])
+      expect(sendMemberMessageMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('uses a late mailbox echo that predates the accepted repeat only for the earlier uncertain send', async () => {
+      const tabId = await viewMember(backend)
+      const chat = useChatStore.getState()
+      const session = () => useChatStore.getState().sessions[tabId]!
+      sendMemberMessageMock.mockRejectedValueOnce(new ApiError(503, { error: 'UPSTREAM_TIMEOUT' }))
+      chat.sendMessage(tabId, 'Check the API')
+      await vi.advanceTimersByTimeAsync(0)
+      const transcript = replyToBackend()
+      transcript.messages[0]!.content = '<teammate-message teammate_id="user">Check the API</teammate-message>'
+      getMemberTranscriptMock.mockResolvedValue(transcript)
+      vi.setSystemTime(Date.now() + 1_000)
+      chat.sendMessage(tabId, 'Check the API')
+      const repeat = session().messages.at(-1)!
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(session().messages.filter(message => message.type === 'user_text' && message.pending)).toEqual([repeat])
+      expect(session().chatState).toBe('thinking')
+      expect(sendMemberMessageMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('settles an accepted echo already seen on the tail while an older page owns the refresh', async () => {
+      const page = { nextCursor: 'older', hasMore: true, historyComplete: false, omittedOversizedEntries: 0 }
+      const tail = { memberSessionId: backend.sessionId, signature: 'paged:1', cursor: 'tail', afterOrdinal: -1, page }
+      getMemberTranscriptMock.mockResolvedValueOnce({ ...tail, messages: [] })
+      const tabId = await viewMember(backend)
+      const first = deferred<{ ok: true }>()
+      sendMemberMessageMock.mockReturnValueOnce(first.promise)
+      const acceptSecond = holdDelivery()
+      const chat = useChatStore.getState()
+      chat.sendMessage(tabId, 'Check the API')
+      const original = useChatStore.getState().sessions[tabId]!.messages.at(-1)!
+      chat.sendMessage(tabId, 'Check the API')
+      const store = useTeamStore.getState()
+      getMemberTranscriptMock.mockResolvedValueOnce({ ...tail, ...replyToBackend() })
+      await store.refreshMemberSession(tabId)
+
+      const previous = { ...tail, cursor: '', messages: [], page: { ...page, nextCursor: null, hasMore: false } }
+      const older = deferred<typeof previous>()
+      getMemberTranscriptMock.mockReturnValueOnce(older.promise)
+      const loading = chat.loadOlderHistory(tabId)
+      await Promise.resolve()
+      acceptSecond()
+      await vi.advanceTimersByTimeAsync(0)
+      store.handleTeamUpdate(team.name, [
+        { agentId: backend.agentId, role: backend.role, status: 'idle' },
+      ], { incarnationId: team.incarnationId })
+      older.resolve(previous)
+      await loading
+      const session = useChatStore.getState().sessions[tabId]!
+      first.reject(new ApiError(503, { error: 'MAILBOX_UNAVAILABLE' }))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getMemberTranscriptMock.mock.calls.at(-1)?.[2]).toMatchObject({ olderCursor: 'older' })
+      expect(session.messages.filter(message => message.type === 'user_text' && message.pending)).toEqual([original])
+      expect(useChatStore.getState().sessions[tabId]!.composerDraft?.input).toBe('Check the API')
+      expect(sendMemberMessageMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('does not spend a previous /compact from an older page on the current delivery', async () => {
+      const page = { nextCursor: 'older', hasMore: true, historyComplete: false, omittedOversizedEntries: 0 }
+      const stamp = new Date(Date.now() - 30_000).toISOString()
+      getMemberTranscriptMock.mockResolvedValueOnce({
+        memberSessionId: backend.sessionId, signature: 'paged:1', cursor: 'tail', afterOrdinal: -1, page,
+        messages: [{ id: 'tail', type: 'assistant', content: 'Earlier reply', timestamp: new Date(Date.now() - 10_000).toISOString() }],
+      }).mockResolvedValueOnce({
+        memberSessionId: backend.sessionId, signature: 'paged:1', cursor: '', afterOrdinal: -1,
+        page: { ...page, nextCursor: null, hasMore: false, historyComplete: true },
+        messages: [{
+          id: 'earlier', type: 'user', timestamp: stamp,
+          content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>',
+        }],
+      })
+      const tabId = await viewMember(backend)
+      const delivery = deferred<{ ok: true }>()
+      sendMemberMessageMock.mockReturnValueOnce(delivery.promise)
+      useChatStore.getState().sendMessage(tabId, '/compact')
+      await useChatStore.getState().loadOlderHistory(tabId)
+      const afterPaging = useChatStore.getState().sessions[tabId]!
+
+      getMemberTranscriptMock.mockResolvedValueOnce({
+        memberSessionId: backend.sessionId, signature: 'paged:1', cursor: 'tail', afterOrdinal: -1, messages: [],
+      })
+      await useTeamStore.getState().refreshMemberSession(tabId)
+      const afterTail = useChatStore.getState().sessions[tabId]!
+      delivery.reject(new ApiError(503, { error: 'MAILBOX_UNAVAILABLE' }))
+      await vi.advanceTimersByTimeAsync(0)
+      const session = useChatStore.getState().sessions[tabId]!
+      expect(getMemberTranscriptMock.mock.calls.at(-2)?.[2]).toMatchObject({ olderCursor: 'older' })
+      expect(getMemberTranscriptMock.mock.calls.at(-1)?.[2]).toMatchObject({ cursor: 'tail' })
+      expect(session.composerDraft?.input).toBe('/compact')
+      expect(afterPaging.messages.at(-1)).toMatchObject({ type: 'user_text', content: '/compact', pending: true })
+      expect(afterPaging.chatState).toBe('thinking')
+      expect(afterTail.chatState).toBe('thinking')
+      expect(session.messages).toMatchObject([
+        { id: 'earlier', content: '/compact' }, { id: 'tail' }, { type: 'error', code: 'TEAM_MEMBER_MESSAGE_FAILED' },
+      ])
+      expect(sendMemberMessageMock).toHaveBeenCalledOnce()
+    })
+
     it.each(['delivery', 'poll', 'stream'])('settles only the accepted repeat when its echo arrives via %s before the first refusal', async via => {
       const first = deferred<{ ok: true }>()
       sendMemberMessageMock.mockReturnValueOnce(first.promise)
