@@ -7,7 +7,7 @@ import { areStorageWritesFrozen, setStorageWritesFrozen } from './storageMainten
 import { writeWindowState } from './windows'
 import { writeAppearanceState } from './nativeAppearance'
 import { writePetWindowPosition } from './petWindow'
-import { appendHostDiagnostic } from './sidecarManager'
+import { appendHostDiagnostic, readLastServerPort, writeLastServerPort } from './sidecarManager'
 
 let root: string | undefined
 afterEach(() => {
@@ -23,6 +23,7 @@ describe('host data migration write barrier', () => {
     const configDir = path.join(root, 'data')
     const env = { CLAUDE_CONFIG_DIR: configDir }
     const writeAll = () => {
+      writeLastServerPort(50123, env)
       writeWindowState(fakeApp, { x: 1, y: 2, width: 1200, height: 800, maximized: false }, env)
       writeAppearanceState(fakeApp, { isDark: false, background: '#ffffff', lightBackground: '#ffffff', followSystem: false }, env)
       writePetWindowPosition({ x: 10, y: 20 }, env, root!)
@@ -34,6 +35,7 @@ describe('host data migration write barrier', () => {
     expect(fs.existsSync(configDir)).toBe(false)
     setStorageWritesFrozen(false)
     writeAll()
+    expect(readLastServerPort(env)).toBe(50123)
     expect(fs.existsSync(path.join(configDir, 'window-state.json'))).toBe(true)
     expect(fs.existsSync(path.join(configDir, 'appearance-state.json'))).toBe(true)
     expect(fs.existsSync(path.join(configDir, 'echoflow-code', 'pet-window.json'))).toBe(true)
