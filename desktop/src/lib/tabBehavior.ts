@@ -1,3 +1,5 @@
+import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from './legacyPreferenceMigration'
+
 export const TAB_BEHAVIOR_STORAGE_KEY = 'agentmates-tab-behavior'
 export const TAB_BEHAVIOR_VERSION = 1
 
@@ -50,11 +52,15 @@ function getStorage(): TabBehaviorStorage | null {
 }
 
 function parseStored(storage: TabBehaviorStorage | null): Record<string, unknown> | null {
+  if (!storage) return null
   try {
-    const raw = storage?.getItem(TAB_BEHAVIOR_STORAGE_KEY)
-    if (!raw) return null
+    if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(storage))) return null
+    const raw = storage.getItem(TAB_BEHAVIOR_STORAGE_KEY)
+    if (raw === null) return { ...DEFAULT_TAB_BEHAVIOR }
     const value: unknown = JSON.parse(raw)
-    return isRecord(value) ? value : null
+    if (!isRecord(value) || 'schemaVersion' in value) return null
+    if (value.version !== undefined && value.version !== TAB_BEHAVIOR_VERSION) return null
+    return value
   } catch { return null }
 }
 
@@ -63,13 +69,18 @@ function parseStored(storage: TabBehaviorStorage | null): Record<string, unknown
  * is read as the default and left in place, so a downgrade cannot rewrite it.
  */
 export function readTabBehavior(storage: TabBehaviorStorage | null = getStorage()): TabBehavior {
-  const value = parseStored(storage)
-  if (value?.version !== undefined && value.version !== TAB_BEHAVIOR_VERSION) return { ...DEFAULT_TAB_BEHAVIOR }
-  return normalizeTabBehavior(value)
+  return normalizeTabBehavior(parseStored(storage))
 }
 
-export function persistTabBehavior(behavior: TabBehavior, storage: TabBehaviorStorage | null = getStorage()): void {
+export function persistTabBehavior(patch: Partial<TabBehavior>, storage: TabBehaviorStorage | null = getStorage()): TabBehavior | null {
+  const value = parseStored(storage)
+  if (!storage || !value) return null
+  if (value.sessionTabLimit != null && !isSessionTabLimit(value.sessionTabLimit)) return null
+  if (value.restoreOnLaunch !== undefined && typeof value.restoreOnLaunch !== 'boolean') return null
+  if (patch.sessionTabLimit !== undefined) value.sessionTabLimit = patch.sessionTabLimit
+  if (patch.restoreOnLaunch !== undefined) value.restoreOnLaunch = patch.restoreOnLaunch
   try {
-    storage?.setItem(TAB_BEHAVIOR_STORAGE_KEY, JSON.stringify({ version: TAB_BEHAVIOR_VERSION, ...normalizeTabBehavior(behavior) }))
-  } catch { /* noop */ }
+    storage.setItem(TAB_BEHAVIOR_STORAGE_KEY, JSON.stringify({ ...value, version: TAB_BEHAVIOR_VERSION }))
+    return normalizeTabBehavior(value)
+  } catch { return null }
 }

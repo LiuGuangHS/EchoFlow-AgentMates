@@ -4,6 +4,10 @@ name: Full Quality
 # A manual run owns the full suite itself.
 on:
   workflow_call:
+    outputs:
+      coverage_base_sha:
+        description: 'First-parent baseline used by the release coverage check'
+        value: ${{ jobs.full-deterministic.outputs.coverage_base_sha }}
     inputs:
       release_sha:
         description: 'Commit validated by the release contract'
@@ -26,6 +30,8 @@ concurrency:
 jobs:
   full-deterministic:
     name: full-deterministic
+    outputs:
+      coverage_base_sha: ${{ steps.coverage-base.outputs.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

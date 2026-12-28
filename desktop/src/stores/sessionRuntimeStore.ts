@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { readSessionRuntimePreference } from '../lib/persistenceMigrations'
 import { isSideChatSession } from '../lib/sideChatSessions'
 import type { RuntimeSelection } from '../types/runtime'
 import type { SessionListItem } from '../types/session'
@@ -93,38 +94,62 @@ function normalizeSelections(
   return { selections: normalized, changed }
 }
 
+function matchesSelection(current: RuntimeSelection | null | undefined, selection: RuntimeSelection): boolean {
+  return current?.providerId === selection.providerId &&
+    current.modelId === selection.modelId &&
+    current.effortLevel === selection.effortLevel &&
+    sameRuntimeModes(current, selection)
+}
+
 function loadSelections(): Record<string, RuntimeSelection> {
   if (typeof localStorage === 'undefined') return {}
   try {
-    const raw = localStorage.getItem(STORAGE_KEY)
+    const { current, legacy, writable } = readSessionRuntimePreference(localStorage)
+    const raw = current ?? legacy
     if (!raw) return {}
     const parsed = JSON.parse(raw) as Record<string, RuntimeSelection>
-    if (!parsed || typeof parsed !== 'object') return {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || 'version' in parsed || 'schemaVersion' in parsed) return {}
     const normalized = normalizeSelections(parsed)
-    if (normalized.changed) persistSelections(normalized.selections)
+    if (writable && current !== null && normalized.changed) {
+      persistSelections(normalized.selections, Object.keys(parsed).filter(key => parsed[key] !== normalized.selections[key]))
+    }
     return normalized.selections
   } catch {
     return {}
   }
 }
 
-function persistSelections(selections: Record<string, RuntimeSelection>) {
-  if (typeof localStorage === 'undefined') return
+function persistSelections(selections: Record<string, RuntimeSelection>, keys: string[], movedFrom?: string): boolean {
+  if (typeof localStorage === 'undefined') return false
   try {
-    const previous = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')
-    if (!previous || typeof previous !== 'object' || Array.isArray(previous)) return
+    const { current, legacy, writable } = readSessionRuntimePreference(localStorage)
+    if (!writable) return false
+    const previous = JSON.parse(current ?? legacy ?? '{}')
+    if (!previous || typeof previous !== 'object' || Array.isArray(previous)) return false
     // This store predates versioned envelopes. A new top-level format must
     // survive opening an older desktop without being rewritten as sessions.
-    if ('schemaVersion' in previous || typeof previous.version === 'number') return
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(
-      Object.entries(selections).filter(([key]) => !isSideChatSession(key)).map(([key, selection]) => {
-        const { providerId: _provider, modelId: _model, effortLevel: _effort,
-          openAIFastMode: _oauth, claudeFastMode: _fast, ultracode: _ultra, ...extensions } = previous[key] ?? {}
-        return [key, { ...extensions, ...selection }]
-      }),
-    )))
+    if ('schemaVersion' in previous || 'version' in previous) return false
+    const updated = new Map(Object.entries(previous))
+    for (const key of keys) {
+      const selection = selections[key]
+      if (!selection || isSideChatSession(key)) {
+        updated.delete(key)
+        continue
+      }
+      let stored = previous[key] ?? {}
+      const source = movedFrom === undefined ? undefined : previous[movedFrom]
+      if (movedFrom !== undefined && source && matchesSelection(normalizeSelection(source), selection)) {
+        stored = { ...source, ...stored }
+        updated.delete(movedFrom)
+      }
+      const { providerId: _provider, modelId: _model, effortLevel: _effort,
+        openAIFastMode: _oauth, claudeFastMode: _fast, ultracode: _ultra, ...extensions } = stored
+      updated.set(key, { ...selection, ...extensions })
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(updated)))
+    return true
   } catch {
-    // noop
+    return false
   }
 }
 
@@ -139,7 +164,7 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
         pendingRuntimes.add(normalized)
         selections[key] = normalized
       } else delete selections[key]
-      persistSelections(selections)
+      persistSelections(selections, [key])
       return { selections }
     }),
 
@@ -147,7 +172,7 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
     set((state) => {
       if (!(key in state.selections)) return state
       const { [key]: _removed, ...rest } = state.selections
-      persistSelections(rest)
+      persistSelections(rest, [key])
       return { selections: rest }
     }),
 
@@ -155,12 +180,11 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
     set((state) => {
       const selection = state.selections[fromKey]
       if (!selection) return state
-      const { [fromKey]: _removed, ...rest } = state.selections
-      const selections = {
-        ...rest,
-        [toKey]: selection,
+      if (fromKey === DRAFT_RUNTIME_SELECTION_KEY) pendingRuntimes.add(selection)
+      const selections = { ...state.selections, [toKey]: selection }
+      if (fromKey !== toKey && !isSideChatSession(toKey) && persistSelections(selections, [toKey], fromKey)) {
+        delete selections[fromKey]
       }
-      persistSelections(selections)
       return { selections }
     }),
 
@@ -175,6 +199,7 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
   syncFromSessions: (sessions, startedWith) =>
     set((state) => {
       let selections = state.selections
+      const changedKeys: string[] = []
       for (const session of sessions) {
         const current = selections[session.id]
         if (startedWith && startedWith[session.id] !== current) continue
@@ -187,17 +212,14 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
             ? readRuntimeModes(current) : {}),
           ...readRuntimeModes(session),
         })
-        const matchesCurrent = selection &&
-          current?.providerId === selection.providerId &&
-          current.modelId === selection.modelId &&
-          current.effortLevel === selection.effortLevel &&
-          sameRuntimeModes(current, selection)
+        const matchesCurrent = selection && matchesSelection(current, selection)
         const pending = current && pendingRuntimes.has(current)
         if (pending && !matchesCurrent) continue
         if (!selection) {
           if (!(session.id in selections)) continue
           if (selections === state.selections) selections = { ...state.selections }
           delete selections[session.id]
+          changedKeys.push(session.id)
           continue
         }
         if (matchesCurrent && !pending) {
@@ -205,9 +227,10 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
         }
         if (selections === state.selections) selections = { ...state.selections }
         selections[session.id] = selection
+        changedKeys.push(session.id)
       }
       if (selections === state.selections) return state
-      persistSelections(selections)
+      persistSelections(selections, changedKeys)
       return { selections }
     }),
 }))

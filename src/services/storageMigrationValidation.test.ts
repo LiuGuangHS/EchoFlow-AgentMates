@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from 'bun:test'
-import { execFileSync } from 'node:child_process'
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { execFileSync, type spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createStorageMigrationHooks, hasIndependentWindowsInstall, independentWindowsInstallProbe, validateStorageSQLite } from './storageMigrationValidation.js'
+import { createStorageMigrationHooks, hasIndependentWindowsInstall, independentWindowsInstallProbe, lockWindowsSnapshot, validateStorageSQLite } from './storageMigrationValidation.js'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -46,6 +48,7 @@ test('hooks expose the Windows permission operations and add credential hooks on
     Object.defineProperty(process, 'platform', { value: 'linux' })
     const linux = createStorageMigrationHooks(binding(root))
     expect(linux.hasIndependentWindowsInstall).toBeUndefined()
+    expect(linux.lockWindowsSnapshot).toBeUndefined()
     expect(typeof linux.permissions?.restrictStaging).toBe('function')
     expect(typeof linux.permissions?.preflight).toBe('function')
     expect(typeof linux.permissions?.preserve).toBe('function')
@@ -53,6 +56,7 @@ test('hooks expose the Windows permission operations and add credential hooks on
 
     Object.defineProperty(process, 'platform', { value: 'win32' })
     expect(typeof createStorageMigrationHooks(binding(root)).hasIndependentWindowsInstall).toBe('function')
+    expect(createStorageMigrationHooks(binding(root)).lockWindowsSnapshot).toBe(lockWindowsSnapshot)
 
     Object.defineProperty(process, 'platform', { value: 'darwin' })
     const darwin = createStorageMigrationHooks(binding(root))
@@ -63,6 +67,70 @@ test('hooks expose the Windows permission operations and add credential hooks on
     Object.defineProperty(process, 'platform', platform)
   }
 })
+
+function snapshotFixture() {
+  const stdin = new PassThrough()
+  const stdout = new PassThrough()
+  const child = Object.assign(new EventEmitter(), { stdin, stdout, exitCode: null, killed: false, kill: () => child.emit('close', 1) })
+  const controller = new AbortController()
+  const file = join(tmpdir(), 'selected file 中文.jsonl')
+  let request = ''
+  stdin.on('data', chunk => { request += chunk.toString() })
+  stdin.on('finish', () => child.emit('close', 0))
+  const start = ((executable: string, args: string[]) => {
+    expect(executable).toMatch(/WindowsPowerShell\\v1\.0\\powershell\.exe$/i)
+    expect(Buffer.from(args.at(-1)!, 'base64').toString('utf16le')).not.toContain(file)
+    return child
+  }) as unknown as typeof spawn
+  const operation = lockWindowsSnapshot([file], controller.signal, start)
+  return { child, controller, operation, file, request: () => request }
+}
+
+test('a Windows source lock stays live through publication and releases on stdin close', async () => {
+  const { operation, child, request, file } = snapshotFixture()
+  child.stdout.write('rea')
+  child.stdout.write('dy\r\n')
+  const lease = await operation
+  expect(JSON.parse(request())).toEqual([file])
+  await lease.check()
+  expect(child.stdin.writableEnded).toBe(false)
+  await lease.release()
+  expect(child.stdin.writableEnded).toBe(true)
+  await expect(lease.check()).rejects.toThrow(/snapshot/i)
+})
+
+test.each(['refused', 'garbage', 'aborted', 'lost'])('Windows snapshot %s cannot authorize publication', async reason => {
+  const { operation, child, controller } = snapshotFixture()
+  if (reason === 'lost') {
+    child.stdout.write('ready\n')
+    const lease = await operation
+    child.emit('close', 1)
+    expect(() => lease.assertHeld()).toThrow(/snapshot/i)
+    await expect(lease.check()).rejects.toThrow(/snapshot/i)
+    await lease.release()
+    return
+  }
+  if (reason === 'refused') child.emit('close', 1)
+  if (reason === 'garbage') child.stdout.write('unknown\n')
+  if (reason === 'aborted') controller.abort(new Error('cancelled snapshot'))
+  await expect(operation).rejects.toThrow(/snapshot/i)
+})
+
+test.skipIf(process.platform !== 'win32')('Windows snapshot holds only the selected originals until release', async () => {
+  const directory = await fixtureDirectory()
+  const file = join(directory, '会话 original.jsonl')
+  const unrelated = join(directory, 'unrelated.jsonl')
+  await writeFile(file, 'original')
+  const lease = await lockWindowsSnapshot([file], new AbortController().signal)
+  try {
+    await lease.check()
+    await expect(writeFile(file, 'changed')).rejects.toThrow()
+    await writeFile(unrelated, 'unrelated')
+    expect(await readFile(file, 'utf8')).toBe('original')
+  } finally { await lease.release() }
+  await writeFile(file, 'after')
+  expect(await readFile(file, 'utf8')).toBe('after')
+}, 20_000)
 
 test('Windows migration needs an explicit installation result before selecting shared data', async () => {
   const probe = (stdout: string) => hasIndependentWindowsInstall(async (file, args) => {

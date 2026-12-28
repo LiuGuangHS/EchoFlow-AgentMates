@@ -1,4 +1,4 @@
-import { getLegacyDesktopStorageKeys, LEGACY_DESKTOP_STORAGE_SOURCE_MAP } from '../../../src/shared/brandCompatibility'
+import { CURRENT_DESKTOP_PERSISTENCE, getLegacyDesktopStorageKeys, LEGACY_DESKTOP_STORAGE_SOURCE_MAP } from '../../../src/shared/brandCompatibility'
 import { DARK_THEME_MODES, LIGHT_THEME_MODES, THEME_MODES } from '../types/settings'
 import { migrateLegacyLocalePreference } from '../i18n/locale'
 import {
@@ -28,6 +28,7 @@ import {
   CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION,
   DESKTOP_PERSISTENCE_VERSION_KEY,
   copyLegacyPreference,
+  isSupportedDesktopSchema,
   LegacyCopyBlockedError,
   readDesktopPersistenceVersion,
 } from './legacyPreferenceMigration'
@@ -104,30 +105,64 @@ function writeJson(storage: StorageLike, key: string, value: unknown): void {
   storage.setItem(key, JSON.stringify(value))
 }
 
+class UnsupportedSessionPreference extends Error {}
+
+function isStoredTab(tab: unknown): tab is Record<string, unknown> {
+  return isRecord(tab) && typeof tab.sessionId === 'string' && typeof tab.title === 'string'
+}
+
+function isStoredSelection(selection: unknown): boolean {
+  return isRecord(selection) && typeof selection.modelId === 'string' &&
+    (selection.providerId === null || typeof selection.providerId === 'string') &&
+    (selection.effortLevel === undefined ||
+      (typeof selection.effortLevel === 'string' && EFFORT_LEVELS.includes(selection.effortLevel)))
+}
+
+function parseSessionPreference(raw: string, key: string, protectInvalid: (value: unknown) => boolean): unknown {
+  let parsed: unknown
+  try { parsed = JSON.parse(raw) } catch { parsed = null }
+  if (unsupportedTabLayout(parsed)) throw new UnsupportedSessionPreference(key)
+  const tabs = isRecord(parsed) ? parsed.openTabs : parsed
+  const valid = key === TAB_STORAGE_KEY
+    ? Array.isArray(tabs) && tabs.every(isStoredTab)
+    : isRecord(parsed) && Object.values(parsed).every(isStoredSelection)
+  if (!valid && protectInvalid(parsed)) throw new LegacyCopyBlockedError(`Invalid preference for ${key}`)
+  return parsed
+}
+
+function readLegacySessionPreference(storage: Pick<Storage, 'getItem'>, key: string): string | null {
+  const sources = getLegacyDesktopStorageKeys(key)
+  for (const source of sources) {
+    const raw = storage.getItem(source)
+    if (raw === null) continue
+    const parsed = parseSessionPreference(raw, key, value => source === sources[0] || value !== null)
+    return parsed === null ? null : raw
+  }
+  return null
+}
+
+export function readSessionRuntimePreference(storage: Pick<Storage, 'getItem'>) {
+  const current = storage.getItem(SESSION_RUNTIME_STORAGE_KEY)
+  const marker = storage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + SESSION_RUNTIME_STORAGE_KEY)
+  const writable = isSupportedDesktopSchema(readDesktopPersistenceVersion(storage)) &&
+    (marker === null || marker === 'retry' || marker === '1')
+  const legacy = current === null && writable && marker !== '1'
+    ? readLegacySessionPreference(storage, SESSION_RUNTIME_STORAGE_KEY)
+    : null
+  return { current, legacy, writable }
+}
+
 function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void {
   const raw = storage.getItem(TAB_STORAGE_KEY)
-  if (!raw) return
-
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    storage.removeItem(TAB_STORAGE_KEY)
-    report.migratedKeys.push(TAB_STORAGE_KEY)
-    return
-  }
-  if (unsupportedTabLayout(parsed)) {
-    report.unsupportedKeys.push(TAB_STORAGE_KEY)
-    return
-  }
+  if (raw === null) return
+  const parsed = parseSessionPreference(raw, TAB_STORAGE_KEY, () => readFirstLegacy(storage, TAB_STORAGE_KEY) !== null)
   const rawTabs = Array.isArray(parsed)
     ? parsed
     : isRecord(parsed) && Array.isArray(parsed.openTabs)
       ? parsed.openTabs
       : []
   const openTabs = rawTabs
-    .filter((tab): tab is Record<string, unknown> => isRecord(tab))
-    .filter((tab) => typeof tab.sessionId === 'string' && typeof tab.title === 'string')
+    .filter(isStoredTab)
     .filter((tab) => tab.type !== 'terminal' && !String(tab.sessionId).startsWith('__terminal__'))
     .filter((tab) => !isLegacyTraceListTab(tab))
     .filter((tab) => !isLegacyTraceTab(tab) || getLegacyTraceSessionId(tab) !== null)
@@ -183,16 +218,8 @@ function migrateActiveSettingsTab(storage: StorageLike, report: DesktopMigration
 
 function migrateSessionRuntime(storage: StorageLike, report: DesktopMigrationReport): void {
   const raw = storage.getItem(SESSION_RUNTIME_STORAGE_KEY)
-  if (!raw) return
-
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    storage.removeItem(SESSION_RUNTIME_STORAGE_KEY)
-    report.migratedKeys.push(SESSION_RUNTIME_STORAGE_KEY)
-    return
-  }
+  if (raw === null) return
+  const parsed = parseSessionPreference(raw, SESSION_RUNTIME_STORAGE_KEY, () => readFirstLegacy(storage, SESSION_RUNTIME_STORAGE_KEY) !== null)
   if (!isRecord(parsed)) {
     storage.removeItem(SESSION_RUNTIME_STORAGE_KEY)
     report.migratedKeys.push(SESSION_RUNTIME_STORAGE_KEY)
@@ -200,18 +227,7 @@ function migrateSessionRuntime(storage: StorageLike, report: DesktopMigrationRep
   }
 
   const next = Object.fromEntries(
-    Object.entries(parsed).filter(([, selection]) => (
-      isRecord(selection) &&
-      typeof selection.modelId === 'string' &&
-      (selection.providerId === null || typeof selection.providerId === 'string') &&
-      (
-        selection.effortLevel === undefined ||
-        (
-          typeof selection.effortLevel === 'string' &&
-          EFFORT_LEVELS.includes(selection.effortLevel)
-        )
-      )
-    )),
+    Object.entries(parsed).filter(([, selection]) => isStoredSelection(selection)),
   )
 
   if (Object.keys(next).length === 0) {
@@ -380,7 +396,8 @@ function runMigrationStep(
     }
   } catch (error) {
     report.migratedKeys.splice(migratedCount)
-    if (error instanceof LegacyCopyBlockedError) report.blockedKeys.push(fallbackKey)
+    if (error instanceof UnsupportedSessionPreference) report.unsupportedKeys.push(fallbackKey)
+    else if (error instanceof LegacyCopyBlockedError) report.blockedKeys.push(fallbackKey)
     else report.failedKeys.push(fallbackKey)
   }
 }
@@ -427,7 +444,7 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
   let previousVersion: string | null
   try {
     previousVersion = readDesktopPersistenceVersion(storage)
-    if (Number(previousVersion) > CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION) {
+    if (!isSupportedDesktopSchema(previousVersion)) {
       report.status = 'unsupported'
       report.unsupportedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
       return report
@@ -440,7 +457,7 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
 
   for (const targetKey of [TAB_STORAGE_KEY, SESSION_RUNTIME_STORAGE_KEY]) {
     runMigrationStep(report, targetKey, () => {
-      if (copyLegacyPreference(storage, targetKey, () => readFirstLegacy(storage, targetKey))) {
+      if (copyLegacyPreference(storage, targetKey, () => readLegacySessionPreference(storage, targetKey))) {
         report.migratedKeys.push(targetKey)
       }
       if (targetKey === TAB_STORAGE_KEY) migrateTabs(storage, report)
@@ -525,6 +542,9 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
     })
   }
   runMigrationStep(report, PREVENT_SLEEP_STORAGE_KEY, () => {
+    if (copyLegacyPreference(storage, PREVENT_SLEEP_STORAGE_KEY, () => readFirstLegacy(storage, PREVENT_SLEEP_STORAGE_KEY))) {
+      report.migratedKeys.push(PREVENT_SLEEP_STORAGE_KEY)
+    }
     const stored = storage.getItem(PREVENT_SLEEP_STORAGE_KEY)
     if (stored !== '0' && stored !== '1') {
       storage.setItem(PREVENT_SLEEP_STORAGE_KEY, '0')
@@ -536,7 +556,7 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
     TAB_STORAGE_KEY, SESSION_RUNTIME_STORAGE_KEY, 'agentmates-active-settings-tab', WORKSPACE_STORAGE_KEY,
     THEME_PREFERENCES_STORAGE_KEY, CURRENT_THEME_STORAGE_KEY, CURRENT_FOLLOW_SYSTEM_THEME_STORAGE_KEY,
     CURRENT_LIGHT_THEME_STORAGE_KEY, CURRENT_DARK_THEME_STORAGE_KEY, LOCALE_STORAGE_KEY, SIDEBAR_WIDTH_STORAGE_KEY,
-    CHAT_APPEARANCE_STORAGE_KEY, APP_ZOOM_STORAGE_KEY, OPEN_TARGET_PREFERENCES_STORAGE_KEY,
+    CHAT_APPEARANCE_STORAGE_KEY, APP_ZOOM_STORAGE_KEY, OPEN_TARGET_PREFERENCES_STORAGE_KEY, PREVENT_SLEEP_STORAGE_KEY,
   ])
   for (const targetKey of Object.keys(LEGACY_DESKTOP_STORAGE_SOURCE_MAP)) {
     if (handledKeys.has(targetKey)) continue

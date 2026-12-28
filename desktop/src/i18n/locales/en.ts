@@ -5108,6 +5108,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'settings.tabs.restoreOnLaunch': 'Restore tabs on launch',
   'settings.tabs.restoreOnLaunchHintOn': 'Tabs left open last time come back when the app starts.',
   'settings.tabs.restoreOnLaunchHintOff': 'The app starts with no tabs open. Your sessions stay in the sidebar.',
+  'settings.tabs.saveFailed': 'Could not save tab settings.',
   'tabs.closeConfirmTitle': 'Session Running',
   'tabs.closeConfirmMessage': 'This session is still running. What would you like to do?',
   'tabs.closeConfirmKeep': 'Keep Running',

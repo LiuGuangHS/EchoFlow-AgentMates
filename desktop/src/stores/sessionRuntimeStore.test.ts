@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import type { SessionListItem } from '../types/session'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideChatSessions'
@@ -106,6 +107,92 @@ describe('sessionRuntimeStore runtime cleanup', () => {
     )
   })
 
+  it.each([
+    ['retry', '9', true], ['pending', '9', false], ['1', '9', false], ['retry', '10', false],
+  ] as const)('only previews eligible legacy selections before migration (%s, schema %s)', async (completion, schema, eligible) => {
+    const key = 'agentmates-session-runtime'
+    const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key
+    const raw = JSON.stringify({ session: { providerId: 'grok-official', modelId: 'grok-build' } })
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.sessionRuntime, raw)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.persistenceVersion, schema)
+    localStorage.setItem(marker, completion)
+    vi.resetModules()
+    const { useSessionRuntimeStore: loaded } = await import('./sessionRuntimeStore')
+    expect(loaded.getState().selections).toEqual(eligible ? { session: EXPECTED_GROK_SELECTION } : {})
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(localStorage.getItem(marker)).toBe(completion)
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.sessionRuntime)).toBe(raw)
+  })
+
+  it('edits a preview after a failed copy without shadowing other sessions or extensions on restart', async () => {
+    const key = 'agentmates-session-runtime'
+    const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key
+    const original = {
+      first: { providerId: null, modelId: 'old', extension: { keep: true } },
+      second: { providerId: 'other', modelId: 'unchanged', extra: [1, 2] },
+    }
+    const raw = JSON.stringify(original)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.sessionRuntime, raw)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.persistenceVersion, '9')
+    vi.resetModules()
+    const { useSessionRuntimeStore: loaded } = await import('./sessionRuntimeStore')
+    const { runDesktopPersistenceMigrations } = await import('../lib/persistenceMigrations')
+    const report = runDesktopPersistenceMigrations({
+      getItem: localStorage.getItem.bind(localStorage),
+      removeItem: localStorage.removeItem.bind(localStorage),
+      setItem(name, value) {
+        if (name === key) throw new Error('quota')
+        localStorage.setItem(name, value)
+      },
+    })
+    expect(report.failedKeys).toContain(key)
+    expect(localStorage.getItem(marker)).toBe('retry')
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(loaded.getState().selections).toEqual(original)
+
+    loaded.getState().setSelection('first', { providerId: null, modelId: 'edited' })
+    const expected = { ...original, first: { ...original.first, modelId: 'edited' } }
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(expected)
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    vi.resetModules()
+    const { useSessionRuntimeStore: restarted } = await import('./sessionRuntimeStore')
+    expect(restarted.getState().selections).toEqual(expected)
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.sessionRuntime)).toBe(raw)
+  })
+
+  it.each([
+    ['pending', false, false], ['pending', true, false], ['future', false, false], ['retry', false, true],
+  ] as const)('does not write through a %s marker (current: %s, future legacy: %s)', (completion, current, future) => {
+    const key = 'agentmates-session-runtime'
+    const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key
+    const raw = JSON.stringify({ session: { providerId: null, modelId: 'old' } })
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.sessionRuntime, future ? '{"version":2,"selections":{}}' : raw)
+    localStorage.setItem(marker, completion)
+    if (current) localStorage.setItem(key, raw)
+    const write = vi.spyOn(Storage.prototype, 'setItem')
+    try {
+      useSessionRuntimeStore.getState().setSelection('session', { providerId: null, modelId: 'edited' })
+      expect(write).not.toHaveBeenCalled()
+    } finally {
+      write.mockRestore()
+    }
+  })
+
+  it.each([CURRENT_DESKTOP_PERSISTENCE.versionKey, LEGACY_STORAGE_KEY_MAP.persistenceVersion])(
+    'leaves runtime bytes untouched on startup and edits under a future schema in %s',
+    async versionKey => {
+      const key = 'agentmates-session-runtime'
+      const raw = JSON.stringify({ session: { providerId: 'grok-official', modelId: 'grok-build', extension: 42 } })
+      localStorage.setItem(key, raw)
+      localStorage.setItem(versionKey, '10')
+      vi.resetModules()
+      const { useSessionRuntimeStore: loaded } = await import('./sessionRuntimeStore')
+      expect(localStorage.getItem(key)).toBe(raw)
+      loaded.getState().setSelection('session', { providerId: 'example', modelId: 'new-model' })
+      expect(localStorage.getItem(key)).toBe(raw)
+    },
+  )
+
   it('cleans a retired Grok selection loaded from localStorage', async () => {
     localStorage.setItem('agentmates-session-runtime', JSON.stringify({
       'session-loaded-grok': {
@@ -210,6 +297,78 @@ describe('sessionRuntimeStore runtime cleanup', () => {
     localStorage.setItem(key, future)
     store.clearSelection('previous')
     expect(localStorage.getItem(key)).toBe(future)
+  })
+
+  it.each(['2', null])('refuses a versioned runtime envelope with version %j on edit', version => {
+    const key = 'agentmates-session-runtime'
+    const raw = JSON.stringify({ version, selections: {}, extension: 42 })
+    localStorage.setItem(key, raw)
+    useSessionRuntimeStore.getState().setSelection('session', { providerId: null, modelId: 'new' })
+    expect(localStorage.getItem(key)).toBe(raw)
+  })
+
+  it.each(['edit', 'clear', 'sync'])('preserves another window’s additions, changes and clears on %s', action => {
+    const key = 'agentmates-session-runtime'
+    const store = useSessionRuntimeStore.getState()
+    const old = { providerId: null, modelId: 'old' }
+    const next = { providerId: null, modelId: 'new' }
+    store.setSelection('changed', old)
+    store.setSelection('removed', old)
+    store.setSelection('session', old)
+    store.settleSelection('session')
+    const remote = { changed: { ...next, extension: true }, added: old }
+    localStorage.setItem(key, JSON.stringify({ ...remote, session: old }))
+    if (action === 'clear') store.clearSelection('session')
+    else if (action === 'edit') store.setSelection('session', next)
+    else store.syncFromSessions([{ id: 'session', runtimeProviderId: null, runtimeModelId: 'new' } as SessionListItem])
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(action === 'clear' ? remote : { ...remote, session: next })
+  })
+
+  it('removes only the settled choice when remote metadata resolves to no explicit runtime', () => {
+    const key = 'agentmates-session-runtime'
+    const store = useSessionRuntimeStore.getState()
+    const old = { providerId: 'custom', modelId: 'old' }
+    store.setSelection('mine', old)
+    store.settleSelection('mine')
+    const startedWith = useSessionRuntimeStore.getState().selections
+    const added = { providerId: null, modelId: 'other', extension: { keep: true } }
+    localStorage.setItem(key, JSON.stringify({ mine: old, added }))
+
+    store.syncFromSessions([{
+      id: 'mine', runtimeProviderId: null, runtimeModelId: 'opus[1m]',
+    } as SessionListItem], startedWith)
+
+    expect(useSessionRuntimeStore.getState().selections.mine).toBeUndefined()
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ added })
+  })
+
+  it('moves the latest draft extensions with the model without losing destination data', () => {
+    const key = 'agentmates-session-runtime'
+    const store = useSessionRuntimeStore.getState()
+    const model = { providerId: null, modelId: 'draft' }
+    store.setSelection('__draft__', model)
+    localStorage.setItem(key, JSON.stringify({
+      __draft__: { ...model, attachment: { id: 7 } },
+      created: { providerId: 'other', modelId: 'old', effortLevel: 'high', extension: 42 },
+    }))
+    store.moveSelection('__draft__', 'created')
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({
+      created: { ...model, attachment: { id: 7 }, extension: 42 },
+    })
+  })
+
+  it('protects a restored draft from stale metadata after moving it into a new session', async () => {
+    const key = 'agentmates-session-runtime'
+    const draft = { providerId: null, modelId: 'restored', extension: { keep: true } }
+    localStorage.setItem(key, JSON.stringify({ __draft__: draft }))
+    vi.resetModules()
+    const { useSessionRuntimeStore: loaded } = await import('./sessionRuntimeStore')
+    loaded.getState().moveSelection('__draft__', 'created')
+    loaded.getState().syncFromSessions([{
+      id: 'created', runtimeProviderId: null, runtimeModelId: 'stale',
+    } as SessionListItem])
+    expect(loaded.getState().selections).toEqual({ created: draft })
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ created: draft })
   })
 
   it('keeps Fast through stale session-list refreshes and accepts an explicit remote disable', () => {

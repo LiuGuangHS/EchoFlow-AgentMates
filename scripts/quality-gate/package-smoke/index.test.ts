@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import {
   currentPackageSmokeArch,
   currentPackageSmokePlatform,
@@ -220,7 +221,21 @@ describe('package smoke args', () => {
   })
 })
 
-describe('final macOS helper cursor resource verification', () => {
+function writeMacArchive(rootDir: string, name: string, byte: 1 | 2 | 3 | 4) {
+  const checksum = {
+    1: 'N03FBTqW6iJAYnzus0TpDCIG', 2: '+RBQw1j2udqK+YMrmTkDVvOg',
+    3: 'D1J4ub+YCX2wVciVA8OKG5l9', 4: 'jkhaKz0apbcnWbiAJzaPCMlR',
+  }[byte]
+  const archive = join(rootDir, 'desktop/build-artifacts/electron', name)
+  writeFileSync(archive, Buffer.alloc(65536, byte))
+  writeFileSync(archive + '.blockmap', gzipSync(JSON.stringify({
+    version: '2',
+    files: [{ name: 'file', offset: 0, sizes: [32768, 32768, 0], checksums: [checksum, checksum, 'kaGkgagus/PmJi3hHxQtI0lF'] }],
+  })))
+  return archive
+}
+
+describe('final macOS package verification', () => {
   const executionLabel = 'macOS relocated cu-helper cursor resource execution'
   const structureLabel = 'macOS cu-helper cursor resource directory'
   const sequenceRelative = 'Contents/Resources/cu-helper_agentmates-computer-use.bundle/LensSequence'
@@ -244,8 +259,51 @@ describe('final macOS helper cursor resource verification', () => {
     writeFile(rootDir, `${pty}/prebuilds/darwin-${arch}/pty.node`, thinMachO(arch))
     writeFile(rootDir, `${pty}/prebuilds/darwin-${arch}/spawn-helper`, thinMachO(arch))
     const helper = join(rootDir, binaries, 'agentmates-computer-use.app')
-    return { rootDir, helper, sequence: join(helper, sequenceRelative) }
+    return { rootDir, resources, helper, sequence: join(helper, sequenceRelative) }
   }
+
+  test.each(['arm64', 'x64'] as const)('checks both final %s archives against their own blockmaps without rewriting them', async arch => {
+    const { rootDir, resources } = fixture(arch)
+    writeFile(rootDir, `${resources}/app-update.yml`)
+    const prefix = `EchoFlow-AgentMates-0.3.1-mac-${arch}`
+    const zip = writeMacArchive(rootDir, prefix + '.zip', arch === 'arm64' ? 1 : 3)
+    const dmg = writeMacArchive(rootDir, prefix + '.dmg', arch === 'arm64' ? 2 : 4)
+    writeFile(rootDir, 'desktop/build-artifacts/electron/latest-mac.yml', `path: ${prefix}.zip\n`)
+    const inspect = () => inspectPackagedArtifacts(rootDir, { platform: 'macos', arch, packageKind: 'release' })
+    const snapshot = () => [zip, dmg, zip + '.blockmap', dmg + '.blockmap'].map(path => readFileSync(path))
+    const original = snapshot()
+    const valid = await inspect()
+    expect(valid.passed, valid.notes.join('\n')).toBe(true)
+    expect(valid.passedChecks.filter(check => check.path.endsWith('.blockmap'))).toHaveLength(2)
+    expect(snapshot()).toEqual(original)
+
+    const changed = readFileSync(zip)
+    changed[changed.length - 1] ^= 1
+    writeFileSync(zip, changed)
+    writeFileSync(dmg + '.blockmap', readFileSync(zip + '.blockmap'))
+    const mismatched = snapshot()
+    const report = await inspect()
+    expect(report.passed).toBe(false)
+    expect(report.missingChecks.map(check => basename(check.path)).sort()).toEqual([prefix + '.dmg.blockmap', prefix + '.zip.blockmap'])
+    expect(snapshot()).toEqual(mismatched)
+  })
+
+  test.each(['gzip', 'offset', 'boundaries', 'checksum count'])('rejects invalid macOS blockmap %s', async defect => {
+    const { rootDir, resources } = fixture()
+    writeFile(rootDir, `${resources}/app-update.yml`)
+    const archive = writeMacArchive(rootDir, 'mac-arm64.zip', 1)
+    writeFile(rootDir, 'desktop/build-artifacts/electron/latest-mac.yml', 'path: mac-arm64.zip\n')
+    const blockmap = archive + '.blockmap'
+    const map = JSON.parse(gunzipSync(readFileSync(blockmap)).toString())
+    const entry = map.files[0]
+    if (defect === 'offset') entry.offset = 1
+    if (defect === 'boundaries') entry.sizes = [32767, 32769, 0]
+    if (defect === 'checksum count') entry.checksums.pop()
+    writeFileSync(blockmap, defect === 'gzip' ? 'corrupt' : gzipSync(JSON.stringify(map)))
+    const report = await inspectPackagedArtifacts(rootDir, { platform: 'macos', arch: 'arm64' })
+    expect(report.passed).toBe(false)
+    expect(report.missingChecks.map(check => basename(check.path))).toEqual(['mac-arm64.zip.blockmap'])
+  })
 
   test.each(['arm64', 'x64'] as const)('executes the %s final helper from a disposable standalone path with isolated state', async arch => {
     const source = fixture(arch)
@@ -350,10 +408,8 @@ describe('packaged artifact inspection', () => {
     writeFile(rootDir, 'desktop/build-artifacts/electron/mac-arm64/EchoFlow AgentMates.app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/package.json')
     writeFile(rootDir, 'desktop/build-artifacts/electron/mac-arm64/EchoFlow AgentMates.app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/pty.node')
     writeFile(rootDir, 'desktop/build-artifacts/electron/mac-arm64/EchoFlow AgentMates.app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper')
-    writeFile(rootDir, 'desktop/build-artifacts/electron/EchoFlow-AgentMates-0.3.1-arm64.zip')
-    writeFile(rootDir, 'desktop/build-artifacts/electron/EchoFlow-AgentMates-0.3.1-arm64.zip.blockmap')
-    writeFile(rootDir, 'desktop/build-artifacts/electron/EchoFlow-AgentMates-0.3.1-arm64.dmg')
-    writeFile(rootDir, 'desktop/build-artifacts/electron/EchoFlow-AgentMates-0.3.1-arm64.dmg.blockmap')
+    writeMacArchive(rootDir, 'EchoFlow-AgentMates-0.3.1-arm64.zip', 1)
+    writeMacArchive(rootDir, 'EchoFlow-AgentMates-0.3.1-arm64.dmg', 2)
     writeFile(rootDir, 'desktop/build-artifacts/electron/latest-mac.yml', [
       'version: 0.3.1',
       'files:',

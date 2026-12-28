@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -80,9 +80,79 @@ export async function hasIndependentWindowsInstall(
   }
 }
 
+const snapshotReader = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$handles = [Collections.Generic.List[IO.FileStream]]::new()
+try {
+  $paths = ConvertFrom-Json -InputObject ([Console]::In.ReadLine())
+  foreach ($path in $paths) {
+    if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported snapshot entry' }
+    $handles.Add([IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
+  }
+  if (!$handles.Count) { throw 'No snapshot entries' }
+  [Console]::Out.WriteLine('ready')
+  [Console]::Out.Flush()
+  $null = [Console]::In.ReadLine()
+} finally {
+  foreach ($handle in $handles) { $handle.Dispose() }
+}
+`
+
+export async function lockWindowsSnapshot(files: readonly string[], signal: AbortSignal, start: typeof spawn = spawn) {
+  signal.throwIfAborted()
+  const failure = new Error('Windows snapshot unavailable; close applications writing historical data and retry')
+  if (!files.length || files.some(file => !path.isAbsolute(file) || file.includes('\0'))) throw failure
+  const executable = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const child = start(executable, [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(snapshotReader, 'utf16le').toString('base64'),
+  ], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+  let live = true
+  const stopped = new Promise<void>(resolve => child.once('close', () => { live = false; resolve() }))
+  const stop = () => {
+    if (!live) return
+    live = false
+    child.kill()
+  }
+  child.on('error', stop)
+  child.stdin.on('error', stop)
+  child.stdout.on('error', stop)
+  signal.addEventListener('abort', stop, { once: true })
+  const assertHeld = () => {
+    signal.throwIfAborted()
+    if (!live || child.exitCode !== null || child.killed) throw failure
+  }
+  const release = async () => {
+    signal.removeEventListener('abort', stop)
+    if (live) child.stdin.end()
+    const timeout = setTimeout(stop, 5000)
+    try { await stopped } finally { clearTimeout(timeout) }
+  }
+  const timeout = setTimeout(stop, 60_000)
+  try {
+    const ready = new Promise<void>(resolve => {
+      let output = ''
+      child.stdout.on('data', (chunk: Buffer) => {
+        output += chunk.toString('utf8')
+        if (output === 'ready\n' || output === 'ready\r\n') resolve()
+        else if (!'ready\r\n'.startsWith(output)) stop()
+      })
+    })
+    child.stdin.write(JSON.stringify(files) + '\n')
+    await Promise.race([ready, stopped])
+    assertHeld()
+    return { check: async () => assertHeld(), assertHeld, release }
+  } catch (error) {
+    stop()
+    await release()
+    throw error
+  } finally { clearTimeout(timeout) }
+}
+
 export function createStorageMigrationHooks(binding: StorageBinding): StorageMigrationHooks {
   return {
-    ...(process.platform === 'win32' ? { hasIndependentWindowsInstall } : {}),
+    ...(process.platform === 'win32' ? { hasIndependentWindowsInstall, lockWindowsSnapshot } : {}),
     assertQuiescent: roots => assertMigrationQuiescent(roots, [process.pid]),
     validateSQLite: validateStorageSQLite,
     upgradeJson: upgradePersistentStorageValue,

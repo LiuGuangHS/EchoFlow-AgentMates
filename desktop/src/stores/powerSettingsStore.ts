@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { getDesktopHost } from '../lib/desktopHost'
+import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from '../lib/legacyPreferenceMigration'
 import { PREVENT_SLEEP_STORAGE_KEY, readPreventSleepPreference } from '../lib/preventSleepPreference'
 
 type PowerSettingsState = {
@@ -10,6 +11,12 @@ type PowerSettingsState = {
   setPreventSleepWhileRunning: (enabled: boolean) => Promise<void>
 }
 
+function assertPowerPreferenceWritable() {
+  if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(localStorage))) {
+    throw new Error('Unsupported desktop persistence schema')
+  }
+}
+
 export const usePowerSettingsStore = create<PowerSettingsState>((set, get) => {
   async function apply(enabled: boolean, persist: boolean): Promise<void> {
     if (get().saving) return
@@ -17,9 +24,11 @@ export const usePowerSettingsStore = create<PowerSettingsState>((set, get) => {
     const host = getDesktopHost()
     set({ saving: true, error: false })
     try {
+      if (persist) assertPowerPreferenceWritable()
       await host.power.setPreventSleepWhileRunning(enabled)
       if (persist) {
         try {
+          assertPowerPreferenceWritable()
           localStorage.setItem(PREVENT_SLEEP_STORAGE_KEY, enabled ? '1' : '0')
         } catch (error) {
           await host.power.setPreventSleepWhileRunning(previous)

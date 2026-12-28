@@ -25,7 +25,15 @@ jobs:
           script: |
             const owner = context.repo.owner
             const repo = context.repo.repo
-            const issue_number = context.payload.pull_request.number
+            const pr = context.payload.pull_request
+            const issue_number = pr.number
+            const ref = pr.base?.sha
+            const scope = 'See `PR Quality / scope-plan`; it is the single source of truth for selected jobs.'
+            const incomplete = 'Area metadata is incomplete. ' + scope
+            if (!ref) {
+              await core.summary.addRaw(incomplete).write()
+              return
+            }
 
             const managedLabels = {
               'area:desktop': '1d76db',
@@ -36,34 +44,29 @@ jobs:
               'area:mobile': '006b75',
               'area:harness': '7057ff',
               'area:cli-core': 'b60205',
-              'needs-maintainer-approval': 'b60205',
               'allow-cli-core-change': 'c2e0c6',
               'allow-missing-tests': 'c2e0c6',
               'allow-coverage-baseline-change': 'c2e0c6',
             }
 
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner,
-              repo,
-              pull_number: issue_number,
-              per_page: 100,
-            })
-            const filenames = files.map((file) => file.filename)
-            const currentLabels = new Set((context.payload.pull_request.labels || []).map((label) => label.name))
-
-            const areas = new Set()
-            const cliCoreFiles = []
-            // Read trusted routing data from the base revision, never execute PR code.
-            const routingFile = await github.rest.repos.getContent({
-              owner,
-              repo,
-              path: 'scripts/pr/area-routing.json',
-              ref: context.payload.pull_request.base.sha,
-            })
-            if (Array.isArray(routingFile.data) || routingFile.data.type !== 'file') {
-              throw new Error('scripts/pr/area-routing.json is not a file on the base revision')
+            let files
+            let routing
+            try {
+              const { data } = await github.rest.repos.getContent({ owner, repo, path: 'scripts/pr/area-routing.json', ref })
+              if (data.type !== 'file') throw new Error('Missing base area routing')
+              routing = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'))
+              files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: issue_number, per_page: 100 })
+            } catch (error) {
+              core.warning(`Could not load triage metadata: ${error.message}`)
+              await core.summary.addRaw(incomplete).write()
+              return
             }
-            const routing = JSON.parse(Buffer.from(routingFile.data.content, 'base64').toString('utf8'))
+            const complete = files.length === pr.changed_files && files.every(file =>
+              file.filename && file.status && (file.status !== 'renamed' || file.previous_filename)
+            )
+            const filenames = files.flatMap(file => [file.filename, file.previous_filename]).filter(Boolean)
+            const currentLabels = new Set((pr.labels || []).map(label => label.name))
+            const areas = new Set()
             const isAgentInstruction = (filename) => /(^|\/)AGENTS(?:\.override)?\.md$/.test(filename)
             const ruleMatches = (filename, rule) => {
               if (isAgentInstruction(filename)) return false
@@ -73,112 +76,33 @@ jobs:
             }
 
             for (const [area, rule] of Object.entries(routing.areas)) {
-              const matching = filenames.filter((filename) => ruleMatches(filename, rule))
-              if (matching.length === 0) continue
+              if (!filenames.some(filename => ruleMatches(filename, rule))) continue
               const label = `area:${area}`
               if (!managedLabels[label]) throw new Error(`Unknown area label in area-routing.json: ${label}`)
               areas.add(label)
-              if (area === 'cli-core') cliCoreFiles.push(...matching)
             }
 
-            // A CODEOWNER's own PR is already maintainer-approved; owners come from the
-            // base branch so the PR cannot add its author. Mirrors scripts/pr/change-policy.ts.
-            let codeOwners = new Set()
+            let ownerStatus = 'unknown'
             try {
-              const { data } = await github.rest.repos.getContent({ owner, repo, path: '.github/CODEOWNERS', ref: context.payload.pull_request.base.ref })
+              const { data } = await github.rest.repos.getContent({ owner, repo, path: '.github/CODEOWNERS', ref })
+              if (data.type !== 'file' || !data.content) throw new Error('Missing base CODEOWNERS')
               const text = Buffer.from(data.content || '', 'base64').toString('utf8')
-              codeOwners = new Set(text.split(/\r?\n/)
+              const codeOwners = new Set(text.split(/\r?\n/)
                 .map((line) => line.replace(/#.*$/, '').trim())
                 .filter(Boolean)
                 .flatMap((line) => line.split(/\s+/).slice(1))
                 .filter((token) => /^@[A-Za-z0-9-]+$/.test(token))
                 .map((token) => token.slice(1).toLowerCase()))
+              if (pr.user?.login) ownerStatus = codeOwners.has(pr.user.login.toLowerCase()) ? 'yes' : 'no'
             } catch (error) {
               core.warning(`Could not read base CODEOWNERS: ${error.message}`)
             }
-            const authorIsCodeOwner = codeOwners.has(String(context.payload.pull_request.user?.login || '').toLowerCase())
-            const cliCoreApproved = currentLabels.has('allow-cli-core-change') || authorIsCodeOwner
-
-            if (cliCoreFiles.length > 0 && !cliCoreApproved) {
-              areas.add('needs-maintainer-approval')
-            }
-
-            const hasTest = (prefix) => filenames.some((file) =>
-              file.startsWith(prefix) && (/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes('/__tests__/'))
-            )
-            const changedProduct = (predicate) => filenames.filter((file) =>
-              predicate(file) &&
-              /\.[cm]?[jt]sx?$/.test(file) &&
-              !/\.test\.[cm]?[jt]sx?$/.test(file) &&
-              !file.includes('/__tests__/') &&
-              !file.includes('/fixtures/')
-            )
-            const desktopProduct = changedProduct((file) => file.startsWith('desktop/src/'))
-            const serverProduct = changedProduct((file) => file.startsWith('src/server/'))
-            const adapterProduct = changedProduct((file) => file.startsWith('adapters/'))
-            const agentRuntimeProduct = changedProduct((file) =>
-              file.startsWith('src/tools/') ||
-              file.startsWith('src/utils/')
-            )
-            const rootRuntimeProduct = changedProduct((file) =>
-              file.startsWith('src/') &&
-              !file.startsWith('src/server/') &&
-              !file.startsWith('src/tools/') &&
-              !file.startsWith('src/utils/')
-            )
-            const adapterPackages = new Set(adapterProduct.map((file) => {
-              const rest = file.slice('adapters/'.length)
-              const separator = rest.indexOf('/')
-              return separator === -1 ? 'adapters/' : `adapters/${rest.slice(0, separator)}/`
-            }))
-            const missingTestSignals = []
-            if (desktopProduct.length > 0 && !hasTest('desktop/src/')) {
-              missingTestSignals.push('Desktop product files changed without a desktop test file in the PR.')
-            }
-            if (serverProduct.length > 0 && !hasTest('src/server/')) {
-              missingTestSignals.push('Server product files changed without a server test file in the PR.')
-            }
-            for (const root of [...adapterPackages].sort()) {
-              if (!hasTest(root)) {
-                missingTestSignals.push(`Adapter product files changed without a matching adapter test file in the PR: ${root.replace(/\/$/, '')}`)
-              }
-            }
-            if (agentRuntimeProduct.length > 0 && !filenames.some((file) =>
-              (file.startsWith('src/tools/') || file.startsWith('src/utils/')) &&
-              (/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes('/__tests__/'))
-            )) {
-              missingTestSignals.push('Agent/runtime product files changed without a tools/utils test file in the PR.')
-            }
-            if (rootRuntimeProduct.length > 0 && !filenames.some((file) =>
-              file.startsWith('src/') &&
-              !file.startsWith('src/server/') &&
-              !file.startsWith('src/tools/') &&
-              !file.startsWith('src/utils/') &&
-              (/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes('/__tests__/'))
-            )) {
-              missingTestSignals.push('Root runtime product files changed without a matching root runtime test file in the PR.')
-            }
-            if (missingTestSignals.length > 0 && !currentLabels.has('allow-missing-tests')) {
-              areas.add('needs-maintainer-approval')
-            }
-            const coveragePolicyFiles = filenames.filter((file) =>
-              file === 'scripts/quality-gate/coverage-baseline.json' ||
-              file === 'scripts/quality-gate/coverage-thresholds.json'
-            )
-            if (coveragePolicyFiles.length > 0 && !currentLabels.has('allow-coverage-baseline-change')) {
-              areas.add('needs-maintainer-approval')
-            }
-
-            const testSignals = []
-            testSignals.push(...missingTestSignals.map((signal) => `BLOCKING unless \`allow-missing-tests\` is applied: ${signal}`))
-            if (agentRuntimeProduct.length > 0) {
-              testSignals.push('Agent/model runtime path changed: use mock/request-shape tests in PR and maintainer live-model smoke before release.')
-            }
-            if (testSignals.length === 0) {
-              testSignals.push('No obvious missing-test signal from changed paths.')
-            }
 
             const riskNotes = []
+            if (!complete) riskNotes.push(incomplete)
+            if (filenames.some(file => file.startsWith('src/tools/') || file.startsWith('src/utils/'))) {
+              riskNotes.push('Agent/model runtime path changed: use mock/request-shape tests in PR and maintainer live-model smoke before release.')
+            }
             if (filenames.some((file) => file.startsWith('desktop/src-tauri/'))) {
               riskNotes.push('Legacy native resources changed: inspect Electron sidecar/package output and package-smoke results.')
             }
@@ -222,7 +146,7 @@ jobs:
             }
 
             for (const label of Object.keys(managedLabels)) {
-              if (label === 'allow-cli-core-change' || label === 'allow-missing-tests' || label === 'allow-coverage-baseline-change') continue
+              if (!complete || !label.startsWith('area:')) continue
               if (!areas.has(label) && currentLabels.has(label)) {
                 try {
                   await github.rest.issues.removeLabel({
@@ -237,47 +161,17 @@ jobs:
               }
             }
 
-            const areaText = [...areas].filter((label) => label.startsWith('area:')).sort().join(', ') || 'none'
-            const approvalText = cliCoreFiles.length > 0 && !cliCoreApproved
-              ? 'Blocked by policy until a maintainer applies `allow-cli-core-change` and approves the PR.'
-              : cliCoreFiles.length > 0 && authorIsCodeOwner && !currentLabels.has('allow-cli-core-change')
-                ? 'CLI-core change authored by a CODEOWNER; no override label needed.'
-                : 'No CLI-core policy block detected.'
-            const missingTestText = missingTestSignals.length > 0 && !currentLabels.has('allow-missing-tests')
-              ? 'Blocked by policy until a maintainer applies `allow-missing-tests` or matching tests are added.'
-              : 'No missing-test policy block detected.'
-            const coveragePolicyText = coveragePolicyFiles.length > 0 && !currentLabels.has('allow-coverage-baseline-change')
-              ? 'Blocked by policy until a maintainer applies `allow-coverage-baseline-change` after reviewing the baseline or threshold change.'
-              : 'No coverage-baseline policy block detected.'
-            const cliFilesText = cliCoreFiles.length
-              ? cliCoreFiles.slice(0, 20).map((file) => `- \`${file}\``).join('\n')
-              : '- none'
-            const coveragePolicyFilesText = coveragePolicyFiles.length
-              ? coveragePolicyFiles.slice(0, 20).map((file) => `- \`${file}\``).join('\n')
-              : '- none'
-
+            const areaText = [...areas].sort().join(', ') || 'none'
             const body = [
               '## PR quality triage',
               '',
               `**Changed areas:** ${areaText}`,
               '',
-              `**CLI core policy:** ${approvalText}`,
+              `**Author listed in base CODEOWNERS:** ${ownerStatus}`,
               '',
-              `**Missing-test policy:** ${missingTestText}`,
-              '',
-              `**Coverage baseline policy:** ${coveragePolicyText}`,
-              '',
-              '**CLI core files:**',
-              cliFilesText,
-              '',
-              '**Coverage policy files:**',
-              coveragePolicyFilesText,
-              '',
-              '**Required check plan:**',
-              '- See `PR Quality / scope-plan`; it is the single source of truth for selected jobs.',
-              '',
-              '**Test coverage signals:**',
-              testSignals.map((signal) => `- ${signal}`).join('\n'),
+              '**Required checks and approvals:**',
+              '- ' + scope,
+              '- Area labels and author metadata do not determine approval. Check that plan for `allow-cli-core-change`, `allow-missing-tests` and `allow-coverage-baseline-change` requirements.',
               '',
               '**Risk notes:**',
               riskNotes.map((note) => `- ${note}`).join('\n'),

@@ -17,6 +17,10 @@ export function readDesktopPersistenceVersion(storage: Pick<Storage, 'getItem'>)
   return null
 }
 
+export function isSupportedDesktopSchema(version: string | null): boolean {
+  return version === null || (/^\d+$/.test(version.trim()) && Number(version) <= CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION)
+}
+
 /**
  * Idempotent prefix-rename copy (legacy storage keys -> agentmates-*).
  * Independent of the schema-version gate so already-upgraded schema-9 installs
@@ -65,8 +69,8 @@ export function copyLegacyPreference(
   targetKey: string,
   readLegacy: (schemaVersion: number) => string | null,
 ): boolean {
-  const version = Number(readDesktopPersistenceVersion(storage) ?? 0)
-  if (version > CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION) return false
+  const version = readDesktopPersistenceVersion(storage)
+  if (!isSupportedDesktopSchema(version)) return false
   const completionKey = `${CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix}${targetKey}`
   const completion = storage.getItem(completionKey)
   if (completion === '1') return false
@@ -86,7 +90,7 @@ export function copyLegacyPreference(
     throw new LegacyCopyBlockedError(`Uncertain legacy copy for ${targetKey}`)
   }
   // A confirmed failed copy remains eligible even if another startup advanced the schema.
-  const legacy = current === null ? readLegacy(completion === 'retry' ? 0 : version) : null
+  const legacy = current === null ? readLegacy(completion === 'retry' ? 0 : Number(version ?? 0)) : null
   if (legacy === null) {
     mark('1')
     return false

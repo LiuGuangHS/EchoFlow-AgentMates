@@ -2,12 +2,12 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import fs from 'node:fs/promises'
 import * as os from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { original, seedWindowsSplitProfile, session, transcript } from '../../scripts/quality-gate/package-smoke/windowsSplit'
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
-import { acquireStorageWriter, assertNoPendingWindowsImport, completeStorageMigration, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
+import { acquireStorageWriter, assertNoPendingWindowsImport, completeStorageMigration, hashFile, inspectStorageCopyLink, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
 import { validateStorageSQLite } from './storageMigrationValidation'
 import { discoverHeadlessStorageSources } from './storageStartup'
 
@@ -17,6 +17,7 @@ const previousLocal = process.env.LOCALAPPDATA
 const hooks: StorageMigrationHooks = {
   platform: 'win32',
   assertQuiescent: async () => { throw new Error('full Windows move unavailable') },
+  lockWindowsSnapshot: async () => ({ check: async () => {}, release: async () => {} }),
   permissions: { preflight: async () => {}, preserve: async () => {}, restrictStaging: async () => {} },
   validateSQLite: validateStorageSQLite, upgradeJson: upgradePersistentStorageValue,
 }
@@ -51,6 +52,447 @@ test('recognizes the nested product index using a private WAL snapshot', async (
   const before = await fs.readFile(wal)
   expect((await prepareStorageMigration(f)).files).toBeGreaterThan(6)
   expect(await fs.readFile(wal)).toEqual(before)
+})
+
+const child = join('projects', 'example', session, 'subagents', 'agent-1.jsonl')
+const late = join('projects', 'example', session, 'subagents', 'agent-late.jsonl')
+const history = (local: string) => join(local, 'migration-history', 'windows-split-v1')
+
+test('split admission requires a bounded read snapshot, never a shared profile move', async () => {
+  const fixtureData = await fixture()
+  const { shared, local, root, sibling } = fixtureData
+  const checked: string[][] = []
+  const refuse: StorageMigrationHooks = { ...hooks, lockWindowsSnapshot: async files => {
+    checked.push([...files])
+    throw new Error('writer still active')
+  } }
+  const before = await fs.readFile(join(local, 'providers.json'))
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: refuse })).rejects.toThrow('writer still active')
+  expect(checked).toHaveLength(1)
+  expect(checked[0]).toContain(join(shared, transcript))
+  expect(checked[0]).toContain(join(shared, child))
+  expect(checked[0]).toContain(join(sibling, 'db', 'index-v1.sqlite-wal'))
+  expect(checked[0]).not.toContain(shared)
+  expect(checked[0]).not.toContain(join(shared, 'settings.json'))
+  expect(checked[0]).not.toContain(join(shared, 'projects', 'example', 'unrelated.jsonl'))
+  expect(await fs.readFile(join(local, 'providers.json'))).toEqual(before)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, lockWindowsSnapshot: undefined } })).rejects.toThrow(/snapshot/i)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+})
+
+test.each(['add', 'delete', 'rewrite', 'replace', 'wal', 'link'])('split import refuses a late %s before publishing a frozen session tree', async change => {
+  const fixtureData = await fixture()
+  const { shared, local, root, sibling, binding } = fixtureData
+  const main = join(shared, transcript)
+  const source = join(shared, child)
+  const before = await fs.readFile(join(local, 'providers.json'))
+  const permissions = { ...hooks.permissions!, preserve: async () => {
+    if (change === 'add') await fs.writeFile(join(shared, late), 'later')
+    if (change === 'delete') await fs.unlink(source)
+    if (change === 'rewrite') await fs.writeFile(main, original.replace('offline', 'changed'))
+    if (change === 'replace') {
+      await fs.rename(source, join(home, 'saved-child'))
+      await fs.writeFile(source, 'child')
+    }
+    if (change === 'wal') await fs.appendFile(join(sibling, 'db', 'index-v1.sqlite-wal'), 'late')
+    if (change === 'link') await fs.symlink(local, join(shared, 'projects', 'example', session, 'late-link'), 'junction')
+  } }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, permissions } })).rejects.toThrow(/changed|link/i)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  expect(await fs.readFile(join(local, 'providers.json'))).toEqual(before)
+  await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+  if (change === 'add' || change === 'rewrite' || change === 'delete') {
+    await expect(migrateStartupStorage({ binding, sources: await discoverHeadlessStorageSources(binding), hooks })).rejects.toThrow(/changed/i)
+    expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  }
+})
+
+test('late source or destination changes at the acceptance boundary cannot become a successful receipt', async () => {
+  const fixtureData = await fixture()
+  const { local, shared, root, binding } = fixtureData
+  let released = false
+  const delayed: StorageMigrationHooks = { ...hooks, lockWindowsSnapshot: async () => ({
+    check: async () => {
+      if (await fs.exists(join(root, child))) await fs.writeFile(join(shared, late), 'late')
+    },
+    release: async () => { released = true },
+  }) }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: delayed })).rejects.toThrow(/changed/i)
+  expect(released).toBe(true)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+  await fs.unlink(join(shared, late))
+  const corrupt: StorageMigrationHooks = { ...hooks, lockWindowsSnapshot: async () => ({
+    check: async () => {
+      if (JSON.parse(await fs.readFile(join(local, 'providers.json'), 'utf8')).providers.length === 2) {
+        await fs.writeFile(join(root, child), 'alter')
+      }
+    },
+    release: async () => {},
+  }) }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: corrupt })).rejects.toThrow(/changed|conflict/i)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  await fs.writeFile(join(root, child), 'child')
+  expect((await migrateStartupStorage({ ...fixtureData, hooks })).state).toBe('ready')
+  expect(JSON.parse(await fs.readFile(join(local, 'providers.json'), 'utf8')).providers).toHaveLength(2)
+})
+
+test.each(['child', 'WAL', 'receipt'])('a new %s during the final snapshot probe blocks acceptance', async change => {
+  const fixtureData = await fixture()
+  const { shared, binding, local } = fixtureData
+  const file = change === 'child' ? join(shared, late)
+    : change === 'WAL' ? join(local, 'db', 'scheduled-runs-v1.sqlite-wal') : join(history(local), 'pending.json')
+  const lockWindowsSnapshot = async () => ({
+    check: async () => {
+      if (JSON.parse(await fs.readFile(join(local, 'providers.json'), 'utf8')).providers.length === 2) {
+        await fs.writeFile(file, 'late bytes')
+      }
+    },
+    release: async () => {},
+  })
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, lockWindowsSnapshot } })).rejects.toThrow(/changed|sidecar/i)
+  expect(await fs.readFile(file, 'utf8')).toBe('late bytes')
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+})
+
+test('a child arriving while published files are verified keeps the import pending', async () => {
+  const fixtureData = await fixture()
+  const { root, shared, local, binding } = fixtureData
+  const nativeStat = fs.lstat
+  const statSpy = spyOn(fs, 'lstat').mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+    if (args[0] === join(root, child) && JSON.parse(await fs.readFile(join(local, 'providers.json'), 'utf8')).providers.length === 2) {
+      await fs.writeFile(join(shared, late), 'late')
+    }
+    return nativeStat(...args)
+  }) as typeof fs.lstat)
+  try {
+    await expect(migrateStartupStorage({ ...fixtureData, hooks })).rejects.toThrow(/changed/i)
+  } finally {
+    statSpy.mockRestore()
+  }
+  expect(await fs.readFile(join(shared, late), 'utf8')).toBe('late')
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+})
+
+test('a lost read handle at acceptance leaves a resumable intent', async () => {
+  const fixtureData = await fixture()
+  let released = false
+  const lockWindowsSnapshot = async () => ({
+    check: async () => {},
+    assertHeld: () => { throw new Error('snapshot lost') },
+    release: async () => { released = true },
+  })
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, lockWindowsSnapshot } })).rejects.toThrow('snapshot lost')
+  expect(released).toBe(true)
+  expect(await fs.exists(join(history(fixtureData.local), 'accepted.json'))).toBe(false)
+  await expect(acquireStorageWriter(fixtureData.binding)).rejects.toThrow('pending')
+  expect((await migrateStartupStorage({ ...fixtureData, hooks })).state).toBe('ready')
+})
+
+test.each(['source', 'target'])('a late %s ownership change blocks publication', async side => {
+  const fixtureData = await fixture()
+  const { root, shared, local } = fixtureData
+  const marker = join(side === 'source' ? shared : root, 'app.json')
+  const before = await fs.readFile(join(local, 'providers.json'))
+  const permissions = { ...hooks.permissions!, preserve: async () => { await fs.writeFile(marker, '{"owner":"different"}') } }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, permissions } })).rejects.toThrow(/changed|ownership/i)
+  expect(await fs.readFile(marker, 'utf8')).toBe('{"owner":"different"}')
+  expect(await fs.readFile(join(local, 'providers.json'))).toEqual(before)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+})
+
+test('a changed published child during the last source check cannot get an accepted receipt', async () => {
+  const fixtureData = await fixture()
+  const { local, root, shared } = fixtureData
+  const target = join(root, child)
+  const lockWindowsSnapshot = async () => ({
+    check: async () => {
+      if (await fs.exists(target)) await fs.writeFile(target, 'alter')
+    },
+    release: async () => {},
+  })
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, lockWindowsSnapshot } })).rejects.toThrow(/changed/i)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  expect(await fs.readFile(join(shared, child), 'utf8')).toBe('child')
+  expect(await fs.readFile(target, 'utf8')).toBe('alter')
+  await expect(migrateStartupStorage({ ...fixtureData, hooks })).rejects.toThrow(/conflict/i)
+})
+
+test('cancelling a split import leaves a resumable intent and releases the maintenance lock', async () => {
+  const fixtureData = await fixture()
+  const controller = new AbortController()
+  const permissions = { ...hooks.permissions!, preserve: async () => controller.abort(new Error('cancelled snapshot')) }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, signal: controller.signal, permissions } })).rejects.toThrow('cancelled snapshot')
+  await expect(acquireStorageWriter(fixtureData.binding)).rejects.toThrow('pending')
+  expect((await migrateStartupStorage({ ...fixtureData, hooks })).state).toBe('ready')
+  await fs.writeFile(join(fixtureData.shared, 'projects', 'example', 'unrelated.jsonl'), 'new unrelated bytes')
+  expect((await migrateStartupStorage({ ...fixtureData, hooks })).state).toBe('ready')
+  await fs.writeFile(join(fixtureData.shared, late), 'late')
+  await expect(migrateStartupStorage({ ...fixtureData, hooks })).rejects.toThrow(/changed after snapshot/)
+  expect(await fs.exists(join(fixtureData.root, late))).toBe(false)
+})
+
+test.each(['pending', 'accepted'])('interruption after provider publication respects the %s receipt on restart', async phase => {
+  const fixtureData = await fixture()
+  const { local, shared, root, binding } = fixtureData
+  const controller = new AbortController()
+  const providers = join(local, 'providers.json')
+  const interrupted: StorageMigrationHooks = {
+    ...hooks, signal: controller.signal,
+    lockWindowsSnapshot: async () => ({
+      check: async () => {
+        if (phase === 'pending' && JSON.parse(await fs.readFile(providers, 'utf8')).providers.length === 2) {
+          controller.abort(new Error('cancelled after provider publication'))
+        }
+      },
+      release: async () => {
+        if (phase === 'accepted') throw new Error('interrupted after acceptance')
+      },
+    }),
+  }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: interrupted })).rejects.toThrow(
+    phase === 'pending' ? 'cancelled after provider publication' : 'interrupted after acceptance',
+  )
+  expect(await fs.exists(join(history(local), phase + '.json'))).toBe(true)
+  const published = await fs.readFile(providers, 'utf8')
+  expect(JSON.parse(published).providers).toHaveLength(2)
+  if (phase === 'pending') await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+  else await fs.unlink(join(root, child))
+  expect((await migrateStartupStorage({ ...fixtureData, hooks })).state).toBe('ready')
+  expect(await fs.readFile(providers, 'utf8')).toBe(published)
+  expect(await fs.exists(join(root, child))).toBe(phase === 'pending')
+  expect(await fs.readFile(join(shared, child), 'utf8')).toBe('child')
+  const writer = await acquireStorageWriter(binding)
+  await writer.release()
+})
+
+test.each(['pending', 'accepted'])('v1 %s is checked against retained session bytes without replay', async phase => {
+  const fixtureData = await fixture()
+  const { local, shared, root } = fixtureData
+  const run = () => migrateStartupStorage({ ...fixtureData, hooks })
+  if (phase === 'pending') {
+    const permissions = { ...hooks.permissions!, preserve: async () => { throw new Error('interrupted') } }
+    await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, permissions } })).rejects.toThrow('interrupted')
+  } else {
+    await run()
+    await fs.unlink(join(root, child))
+  }
+  const file = join(history(local), phase + '.json')
+  const { digest, provider } = JSON.parse(await fs.readFile(file, 'utf8'))
+  const legacy = JSON.stringify({ version: 1, digest, provider })
+  await fs.writeFile(file, legacy)
+  await fs.writeFile(join(shared, late), 'only on source')
+  await expect(run()).rejects.toThrow(/changed/i)
+  expect(await fs.readFile(file, 'utf8')).toBe(legacy)
+  expect(await fs.exists(join(root, late))).toBe(false)
+  await fs.unlink(join(shared, late))
+  expect((await run()).state).toBe('ready')
+  if (phase === 'pending') {
+    expect(JSON.parse(await fs.readFile(join(history(local), 'accepted.json'), 'utf8')).version).toBe(2)
+  } else {
+    expect(await fs.readFile(file, 'utf8')).toBe(legacy)
+    expect(await fs.exists(join(root, child))).toBe(false)
+  }
+})
+
+test('a v1 receipt cannot treat missing retained sessions as an empty index', async () => {
+  const fixtureData = await fixture()
+  const { local, root, shared } = fixtureData
+  const run = () => migrateStartupStorage({ ...fixtureData, hooks })
+  await run()
+  const file = join(history(local), 'accepted.json')
+  const { digest, provider } = JSON.parse(await fs.readFile(file, 'utf8'))
+  const legacy = JSON.stringify({ version: 1, digest, provider })
+  await fs.writeFile(file, legacy)
+  await fs.rename(join(history(local), 'sources', 'projects'), join(home, 'retained-projects'))
+  await fs.unlink(join(root, child))
+  await expect(run()).rejects.toThrow(/changed after snapshot/)
+  expect(await fs.readFile(file, 'utf8')).toBe(legacy)
+  expect(await fs.readFile(join(shared, child), 'utf8')).toBe('child')
+  expect(await fs.exists(join(root, child))).toBe(false)
+})
+
+test('invalid, conflicting and future split receipts stop before any replay', async () => {
+  const fixtureData = await fixture()
+  const { local, root } = fixtureData
+  const run = () => migrateStartupStorage({ ...fixtureData, hooks })
+  await run()
+  const file = join(history(local), 'accepted.json')
+  const receipt = JSON.parse(await fs.readFile(file, 'utf8'))
+  await fs.unlink(join(root, child))
+  for (const bytes of ['{', JSON.stringify({ ...receipt, version: 999 }), JSON.stringify({ ...receipt, provider: '' })]) {
+    await fs.writeFile(file, bytes)
+    await expect(run()).rejects.toThrow()
+    expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+  }
+  await fs.writeFile(file, JSON.stringify(receipt))
+  await fs.copyFile(file, join(history(local), 'pending.json'))
+  await expect(run()).rejects.toThrow('Conflicting Windows snapshot receipts')
+  expect(await fs.exists(join(root, child))).toBe(false)
+})
+
+test.each([1, 2])('a v%i pending receipt replaced while taking the source lock is never published', async version => {
+  const fixtureData = await fixture()
+  const { local, root, binding } = fixtureData
+  const permissions = { ...hooks.permissions!, preserve: async () => { throw new Error('interrupted') } }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, permissions } })).rejects.toThrow('interrupted')
+  const intent = join(history(local), 'pending.json')
+  const pending = JSON.parse(await fs.readFile(intent, 'utf8'))
+  if (version === 1) await fs.writeFile(intent, JSON.stringify({ version, digest: pending.digest, provider: pending.provider }))
+  const provider = await fs.readFile(join(local, 'providers.json'))
+  const future = JSON.stringify({ ...pending, version: 999 })
+  const lockWindowsSnapshot: StorageMigrationHooks['lockWindowsSnapshot'] = async (files, signal) => {
+    await fs.writeFile(intent, future)
+    return hooks.lockWindowsSnapshot!(files, signal)
+  }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, lockWindowsSnapshot } })).rejects.toThrow(/changed/i)
+  expect(await fs.readFile(intent, 'utf8')).toBe(future)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  expect(await fs.readFile(join(local, 'providers.json'))).toEqual(provider)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+})
+
+test.each(['pending', 'accepted'])('a new %s receipt during staging blocks the first publication', async phase => {
+  const fixtureData = await fixture()
+  const { local, root } = fixtureData
+  const file = join(history(local), phase + '.json')
+  const contents = '{"version":99}'
+  const permissions = { ...hooks.permissions!, preserve: async () => { await fs.writeFile(file, contents) } }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, permissions } })).rejects.toThrow(/changed|conflict/i)
+  expect(await fs.readFile(file, 'utf8')).toBe(contents)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  expect(JSON.parse(await fs.readFile(join(local, 'providers.json'), 'utf8')).providers).toHaveLength(1)
+})
+
+test('an indexed child tree without its main transcript cannot be accepted as empty', async () => {
+  const fixtureData = await fixture()
+  const { local, shared, root } = fixtureData
+  const main = join(shared, transcript)
+  await fs.rename(main, join(home, 'saved-main'))
+  const run = () => migrateStartupStorage({ ...fixtureData, hooks })
+  await expect(run()).rejects.toThrow(/missing.*transcript/i)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  expect(await fs.readFile(join(shared, child), 'utf8')).toBe('child')
+  await fs.rename(join(home, 'saved-main'), main)
+  expect((await run()).state).toBe('ready')
+  expect(await fs.readFile(join(root, child), 'utf8')).toBe('child')
+})
+
+test('a stale index with no retained session accepts only while the indexed tree stays empty', async () => {
+  const fixtureData = await fixture()
+  const { root, shared, local } = fixtureData
+  const run = () => migrateStartupStorage({ ...fixtureData, hooks })
+  await fs.rename(join(shared, transcript), join(home, 'saved-main'))
+  await fs.rename(dirname(join(shared, child)), join(home, 'saved-subagents'))
+  expect((await run()).state).toBe('ready')
+  const receipt = join(history(local), 'accepted.json')
+  const originalReceipt = await fs.readFile(receipt, 'utf8')
+  const accepted = JSON.parse(originalReceipt)
+  expect(accepted.transcripts).toEqual([transcript])
+  await fs.writeFile(receipt, JSON.stringify({ ...accepted, transcripts: [transcript, transcript] }))
+  await expect(run()).rejects.toThrow(/receipt transcripts/)
+  await fs.writeFile(receipt, originalReceipt)
+  await fs.rename(join(home, 'saved-main'), join(shared, transcript))
+  await expect(run()).rejects.toThrow(/changed after snapshot/)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  expect(await fs.readFile(receipt, 'utf8')).toBe(originalReceipt)
+})
+
+test('an orphaned history cannot resurrect a deleted session when its receipt is missing', async () => {
+  const fixtureData = await fixture()
+  const { root, local } = fixtureData
+  const run = () => migrateStartupStorage({ ...fixtureData, hooks })
+  await run()
+  await fs.unlink(join(root, transcript))
+  await fs.rename(join(history(local), 'accepted.json'), join(home, 'saved-receipt'))
+  await expect(run()).rejects.toThrow(/Missing Windows snapshot receipt/)
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, hasIndependentWindowsInstall: async () => true } }))
+    .rejects.toThrow(/Missing Windows snapshot receipt/)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+})
+
+test.each(['session', 'desktop state', 'task history', 'unrelated link'])('recovers only the interrupted publication link for %s', async kind => {
+  const fixtureData = await fixture()
+  const { root, shared, local, old, binding } = fixtureData
+  const permissions = { ...hooks.permissions!, preserve: async () => { throw new Error('interrupted') } }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, permissions } })).rejects.toThrow('interrupted')
+  const relative = kind === 'task history' ? join('db', 'scheduled-runs-v1.sqlite') : kind === 'desktop state' ? 'window-state.json' : child
+  const source = join(kind === 'task history' ? old : shared, relative)
+  const target = join(kind === 'task history' ? local : root, relative)
+  const digest = await hashFile(source)
+  const { temporary } = await inspectStorageCopyLink(history(local), target, digest)
+  await fs.mkdir(dirname(target), { recursive: true })
+  await fs.copyFile(source, target)
+  const link = kind === 'unrelated link' ? join(home, 'unrelated-link') : temporary
+  await fs.link(target, link)
+  const run = () => migrateStartupStorage({ ...fixtureData, hooks })
+  if (kind === 'unrelated link') {
+    await expect(run()).rejects.toThrow(/independent regular file/)
+    await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+    expect(await hashFile(link)).toBe(digest)
+  } else {
+    expect((await run()).state).toBe('ready')
+    expect(await fs.exists(temporary)).toBe(false)
+    expect((await fs.lstat(target)).nlink).toBe(1)
+  }
+  expect(await hashFile(target)).toBe(digest)
+  expect(await hashFile(source)).toBe(digest)
+})
+
+test.each(['before', 'after'])('a target WAL appearing %s task history publication prevents acceptance', async phase => {
+  const fixtureData = await fixture()
+  const { local, binding } = fixtureData
+  const directory = join(local, 'db')
+  const database = join(directory, 'scheduled-runs-v1.sqlite')
+  const wal = database + '-wal'
+  const inject = async () => {
+    await fs.mkdir(directory, { recursive: true })
+    await fs.writeFile(wal, 'unrelated WAL')
+  }
+  const changed: StorageMigrationHooks = {
+    ...hooks,
+    permissions: { ...hooks.permissions!, preserve: async () => { if (phase === 'before') await inject() } },
+    lockWindowsSnapshot: async () => ({
+      check: async () => { if (phase === 'after' && await fs.exists(database)) await inject() },
+      release: async () => {},
+    }),
+  }
+  await expect(migrateStartupStorage({ ...fixtureData, hooks: changed })).rejects.toThrow(/sidecar/i)
+  expect(await fs.exists(database)).toBe(phase === 'after')
+  expect(await fs.readFile(wal, 'utf8')).toBe('unrelated WAL')
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
+  await expect(acquireStorageWriter(binding)).rejects.toThrow('pending')
+  await fs.rename(wal, join(home, 'retained-wal'))
+  expect((await migrateStartupStorage({ ...fixtureData, hooks })).state).toBe('ready')
+})
+
+test('two simultaneous imports cannot both publish or admit a sidecar', async () => {
+  const fixtureData = await fixture()
+  const { binding } = fixtureData
+  const permissions = { ...hooks.permissions!, preserve: async () => {
+    await expect(migrateStartupStorage({ ...fixtureData, hooks })).rejects.toThrow(/already running/)
+    await expect(acquireStorageWriter(binding)).rejects.toThrow(/maintenance barrier/)
+  } }
+  expect((await migrateStartupStorage({ ...fixtureData, hooks: { ...hooks, permissions } })).state).toBe('ready')
+  const writer = await acquireStorageWriter(binding)
+  await writer.release()
+})
+
+test('a new desktop state file cannot be omitted when there was no initial desktop-state source', async () => {
+  const fixtureData = await fixture()
+  const { shared, binding, local } = fixtureData
+  const window = join(shared, 'window-state.json')
+  await fs.rename(window, join(home, 'saved-window'))
+  const sources = await discoverHeadlessStorageSources(binding)
+  const permissions = { ...hooks.permissions!, preserve: async () => { await fs.rename(join(home, 'saved-window'), window) } }
+  await expect(migrateStartupStorage({ binding, sources, hooks: { ...hooks, permissions } })).rejects.toThrow(/changed during snapshot/)
+  expect(await fs.exists(join(history(local), 'accepted.json'))).toBe(false)
 })
 
 test('independent installation defers a new split import but cannot mask a changed accepted snapshot', async () => {

@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { zipSync } from 'fflate'
 import { parse, stringify } from 'yaml'
+import { verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
+import { upgradePackages } from '../quality-gate/package-smoke/previous'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
 
 describe('release desktop workflow', () => {
@@ -204,7 +208,7 @@ describe('release desktop workflow', () => {
       .filter((fileName) => {
         const workflow = readFileSync(`.github/workflows/${fileName}`, 'utf8')
         return workflow.includes("tags: ['v*.*.*']")
-          && workflow.includes('softprops/action-gh-release@v2')
+          && (workflow.includes('softprops/action-gh-release@v2') || workflow.includes('https://uploads.github.com/'))
       })
 
     expect(releasePublishers).toEqual(['release-desktop.yml'])
@@ -322,6 +326,31 @@ describe('release desktop workflow', () => {
     expect(installs[0].run).toBe('bun install --frozen-lockfile')
     const helper = steps.findIndex(step => step.run?.includes('bun run scripts/'))
     expect(helper).toBeGreaterThan(steps.indexOf(installs[0]))
+  })
+
+  test('recovery pins release tools separately from the candidate build and notes', () => {
+    const jobs = parse(readReleaseWorkflow()).jobs
+    for (const [job, consumer] of [['release-contract', 'freeze'], ['build', 'previous-installer']] as const) {
+      const steps = jobs[job].steps
+      const checkout = steps.findIndex((step: { with?: { path?: string } }) => step.with?.path === 'release-tools')
+      expect(steps[checkout]).toMatchObject({
+        uses: 'actions/checkout@v5', with: { ref: '${{ github.workflow_sha }}', 'persist-credentials': false },
+      })
+      const install = steps.findIndex((step: { run?: string, 'working-directory'?: string }) =>
+        step['working-directory'] === 'release-tools' && step.run === 'bun install --frozen-lockfile')
+      expect(install).toBeGreaterThan(checkout)
+      expect(install).toBeLessThan(steps.findIndex((step: { id?: string }) => step.id === consumer))
+      expect(steps.find((step: { uses?: string }) => step.uses === 'actions/checkout@v5').with.ref)
+        .toBe('${{ inputs.release_sha || github.sha }}')
+    }
+    const steps = jobs['publish-release'].steps
+    const checkouts = steps.filter((step: { uses?: string }) => step.uses === 'actions/checkout@v5')
+    expect(checkouts[0].with.ref).toBe('${{ github.workflow_sha }}')
+    expect(checkouts[0].with.path).toBeUndefined()
+    expect(checkouts[1].with).toMatchObject({ path: 'candidate', ref: '${{ inputs.release_sha || github.sha }}' })
+    for (const id of ['version', 'release_notes']) {
+      expect(steps.find((step: { id?: string }) => step.id === id)['working-directory']).toBe('candidate')
+    }
   })
 
   test('desktop build workflows install the phone app before building the renderer', () => {
@@ -876,6 +905,8 @@ describe('release desktop workflow', () => {
     expect(buildJob).toContain('Upload release artifacts for final publish')
     // Blockmaps ship with installers so installed clients can use differential updates.
     expect(extractStep(buildJob ?? '', 'Upload release artifacts for final publish')).toContain('desktop/build-artifacts/electron/*.blockmap')
+    expect(buildJob).toContain('!desktop/build-artifacts/electron/*.AppImage.blockmap')
+    expect(extractStep(buildJob ?? '', 'Upload release artifacts for final publish')).toContain('desktop/build-artifacts/electron/latest*.yml')
     expect(buildJob).toContain('actions/upload-artifact@v6')
     expect(buildJob).toContain('name: desktop-release-artifacts-${{ matrix.label }}')
     expect(buildJob).not.toContain('softprops/action-gh-release@v2')
@@ -904,7 +935,7 @@ describe('release desktop workflow', () => {
     // Right before uploading: unconditional, in case another ref published meanwhile.
     expect(publishGuard).not.toContain('if:')
     expect(publishGuard).toContain(guardRun)
-    expect(publishJob.indexOf('Refuse to overwrite an existing published release')).toBeLessThan(publishJob.indexOf('Publish complete GitHub release'))
+    expect(publishJob.indexOf('Refuse to overwrite an existing published release')).toBeLessThan(publishJob.indexOf('Upload verified desktop draft'))
 
     const directory = mkdtempSync(join(tmpdir(), 'release-overwrite-guard-'))
     const fakeBin = join(directory, 'bin')
@@ -951,27 +982,216 @@ describe('release desktop workflow', () => {
     }
   })
 
-  test('draft lookup and staging bind the existing release ID to verified remote bytes', () => {
+  function stagingFixture(directory: string, signed: boolean) {
+    const version = '1.2.3'
+    const bundle = join(directory, 'artifacts')
+    const payloads = join(bundle, 'release-assets')
+    const metadata = join(bundle, 'update-metadata-standard')
+    const raw = join(bundle, 'update-metadata')
+    const evidence = join(bundle, 'evidence')
+    for (const dir of [payloads, raw, evidence]) mkdirSync(dir, { recursive: true })
+    const previous = {
+      id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false, previous_release_sha: '3'.repeat(40),
+      candidate_version: version, candidate_sha: '1'.repeat(40), run_id: 123,
+      assets: [] as { name: string; state: string; digest: string }[],
+    }
+    for (const row of releaseMatrix()) {
+      const names = packagedAssetNames(row, version)
+      const installer = names.find(name => /\.(exe|dmg|AppImage)$/.test(name))!
+      const old = installer.replace('1.2.3', '1.2.2')
+      const previousSha256 = createHash('sha256').update(old).digest('hex')
+      previous.assets.push({ name: old, state: 'uploaded', digest: 'sha256:' + previousSha256 })
+      const target = row.label.toLowerCase()
+      writeFileSync(join(evidence, 'upgrade-' + target + '.json'), JSON.stringify({
+        schemaVersion: 1, status: 'passed', target, nativeArch: row.arch, releaseSha: previous.candidate_sha,
+        ...(target.startsWith('windows-') ? { source: { name: old, version: '1.2.2', sha256: previousSha256 } }
+          : { previousReportedVersion: '1.2.2' }),
+        installerSha256: createHash('sha256').update(installer).digest('hex'), previousSha256,
+        previousVersion: '1.2.2', upgradedVersion: version, relaunchVersion: version, runId: previous.run_id,
+        runAttempt: target === 'linux-arm64' ? 2 : 1, sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(),
+        sessionReopened: true, contentVerified: true,
+      }))
+      for (const name of names) {
+        writeFileSync(join(payloads, name), name)
+        if (!row.label.startsWith('Linux')) writeFileSync(join(payloads, name + '.blockmap'), 'map:' + name)
+      }
+      if (!signed && row.label.startsWith('macOS')) continue
+      const url = names.find(name => /\.(zip|exe|AppImage)$/.test(name))!
+      const file = { url, size: url.length, sha512: createHash('sha512').update(url).digest('base64') }
+      const channel = RELEASE_CHANNELS[row.label].replace('.yml', '-' + row.label + '.yml')
+      writeFileSync(join(raw, channel), stringify({ version, files: [file], path: url, sha512: file.sha512 }))
+    }
+    mergeUpdateMetadataArtifacts({ metadataDir: raw, outDir: metadata })
+    const assets = [payloads, metadata].flatMap(dir => readdirSync(dir).sort().map(name => ({
+      name, digest: 'sha256:' + createHash('sha256').update(readFileSync(join(dir, name))).digest('hex'), state: 'uploaded',
+    })))
+    expect(assets).toHaveLength(signed ? 22 : 21)
+    mkdirSync(join(directory, 'desktop'))
+    symlinkSync(join(process.cwd(), 'desktop/scripts'), join(directory, 'desktop/scripts'), 'junction')
+    return { bundle, payloads, metadata, assets, previous, evidence }
+  }
+
+  test.skipIf(process.platform !== 'linux')('recovery checks macOS blockmaps without a desktop install', () => {
+    const steps = parse(readReleaseWorkflow()).jobs['publish-release'].steps
+    const merge = steps.find((step: { name: string }) => step.name === 'Merge standard update metadata')
+    const directory = mkdtempSync(join(tmpdir(), 'release-recovery-'))
+    try {
+      const { payloads } = stagingFixture(directory, false)
+      symlinkSync(join(process.cwd(), 'scripts'), join(directory, 'scripts'), 'junction')
+      const archive = 'EchoFlow-AgentMates-1.2.3-mac-x64.zip'
+      writeFileSync(join(payloads, archive + '.blockmap'), Bun.gzipSync(JSON.stringify({
+        version: '2', files: [{ name: 'file', offset: 0, sizes: [archive.length], checksums: ['stale'] }],
+      })))
+      const result = Bun.spawnSync(['bash', '-ec', merge.run], {
+        cwd: directory, env: { HOME: directory, CLAUDE_CONFIG_DIR: join(directory, 'config'), PATH: process.env.PATH, APP_VERSION: '1.2.3' },
+      })
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr.toString()).toContain(archive + '.blockmap: block checksum mismatch')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test.each(['clean', 'duplicate payload', 'duplicate channel', 'duplicate report', 'stale report', 'stale blockmap',
+    'stale channel', 'missing binding', 'future attempt'])('matrix collection: %s', scenario => {
+    const { build, 'publish-release': { steps } } = parse(readReleaseWorkflow()).jobs
+    const collect = steps.find((step: { name: string }) => step.name === 'Collect desktop matrix inputs')
+    const handoff = build.steps.find((step: { id?: string }) => step.id === 'handoff')
+    const directory = mkdtempSync(join(tmpdir(), 'matrix-'))
+    const bundle = join(directory, 'artifacts')
+    const bindings: Record<string, string> = {}
+    try {
+      writeFileSync(join(directory, 'gh'), `#!/bin/bash
+[[ "$1" == api && "$2" =~ ^repos/fixture/release/actions/artifacts/([0-9]+)/zip$ ]] || exit 88
+cat "$HOME/\${BASH_REMATCH[1]}.zip"
+`, { mode: 0o700 })
+      for (const [index, row] of releaseMatrix().entries()) {
+        const retry = row.label === 'Windows-ARM64'
+        const attempt = retry ? 2 : 1
+        const channel = RELEASE_CHANNELS[row.label].replace('.yml', '-' + row.label + '.yml')
+        const raw: Record<string, Buffer> = { [channel]: Buffer.from(row.label) }
+        const report = 'upgrade-' + row.label.toLowerCase() + '.json'
+        const source: Record<string, Buffer> = { ...raw, [report]: Buffer.from(JSON.stringify({ runAttempt: attempt })) }
+        for (const name of packagedAssetNames(row, '1.2.3')) {
+          source[name] = Buffer.from(name)
+          if (!row.label.startsWith('Linux')) source[name + '.blockmap'] = Buffer.from(name)
+        }
+        if (retry) {
+          if (scenario === 'missing binding') continue
+          if (scenario === 'stale report') source[report] = Buffer.from('{"runAttempt":1}')
+          if (scenario === 'duplicate payload') source['EchoFlow-AgentMates-1.2.3-win-x64.exe'] = Buffer.from('other')
+          if (scenario === 'duplicate channel') raw['latest-Windows-x64.yml'] = Buffer.from('other')
+          if (scenario === 'duplicate report') source['upgrade-windows-x64.json'] = Buffer.from('other')
+        }
+        const archive = (id: number, files: Record<string, Buffer>) => {
+          const bytes = zipSync(files)
+          writeFileSync(join(directory, id + '.zip'), bytes)
+          return createHash('sha256').update(bytes).digest('hex')
+        }
+        const id = 100 + index * 2
+        const output = join(directory, row.label)
+        const bound = Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', handoff.run.replace('${{ matrix.label }}', row.label)], {
+          cwd: directory, env: {
+            PATH: process.env.PATH, HOME: directory, CLAUDE_CONFIG_DIR: join(directory, 'config'), GITHUB_OUTPUT: output,
+            GITHUB_RUN_ATTEMPT: retry && scenario === 'future attempt' ? '3' : String(attempt),
+            BUNDLE_ID: String(id), BUNDLE_DIGEST: archive(id, source), CHANNEL_ID: String(id + 1), CHANNEL_DIGEST: archive(id + 1, raw),
+          },
+        })
+        expect(bound.exitCode, bound.stderr.toString()).toBe(0)
+        expect(build.outputs[row.label]).toBe('${{ steps.handoff.outputs.' + row.label + ' }}')
+        Object.assign(bindings, Object.fromEntries([readFileSync(output, 'utf8').trim().split('=')]))
+        if (retry && scenario === 'stale blockmap') archive(id, { ...source, 'EchoFlow-AgentMates-1.2.3-win-arm64.exe.blockmap': Buffer.from('old') })
+        if (retry && scenario === 'stale channel') archive(id + 1, { [channel]: Buffer.from('old') })
+      }
+      const result = Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', collect.run], {
+        cwd: directory, env: {
+          PATH: directory + ':' + process.env.PATH, HOME: directory, CLAUDE_CONFIG_DIR: join(directory, 'config'),
+          GITHUB_REPOSITORY: 'fixture/release', GITHUB_RUN_ATTEMPT: '2', RUNNER_TEMP: directory, MATRIX_ARTIFACTS: JSON.stringify(bindings),
+        },
+      })
+      if (scenario !== 'clean') {
+        expect(result.exitCode).not.toBe(0)
+        return
+      }
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      expect(collect.env.MATRIX_ARTIFACTS).toBe('${{ toJSON(needs.build.outputs) }}')
+      expect(Object.keys(build.outputs).sort()).toEqual(Object.keys(bindings).sort())
+      expect(readdirSync(join(bundle, 'release-assets'))).toHaveLength(18)
+      expect(readdirSync(join(bundle, 'update-metadata'))).toHaveLength(6)
+      expect(readdirSync(join(bundle, 'evidence'))).toHaveLength(6)
+      const reports = readFileSync(join(directory, 'desktop-reports.sha256'), 'utf8').trim().split('\n')
+      expect(reports).toHaveLength(6)
+      for (const name of readdirSync(join(bundle, 'evidence'))) {
+        const digest = createHash('sha256').update(readFileSync(join(bundle, 'evidence', name))).digest('hex')
+        expect(reports).toContain(digest + '  artifacts/evidence/' + name)
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('staging rejects an extra AppImage blockmap before the first draft write', () => {
+    const steps = parse(readReleaseWorkflow()).jobs['publish-release'].steps
+    const index = (name: string) => steps.findIndex((step: { name: string }) => step.name === name)
+    const directory = mkdtempSync(join(tmpdir(), 'release-extra-'))
+    try {
+      const { payloads } = stagingFixture(directory, false)
+      writeFileSync(join(payloads, 'EchoFlow-AgentMates-1.2.3-linux-arm64.AppImage.blockmap'), 'optional')
+      const log = join(directory, 'writes')
+      writeFileSync(log, '')
+      writeFileSync(join(directory, 'gh'), `#!/bin/bash
+if [[ "$*" == *--method* ]]; then echo "$*" >> "$HOME/writes"; fi
+if [[ "$*" == *"/assets?"* ]]; then echo '[]'
+else echo '{"id":42,"tag_name":"v1.2.3","draft":true,"name":"EchoFlow AgentMates v1.2.3","body":"fixture","prerelease":false}'; fi
+`, { mode: 0o700 })
+      const commands = [steps[index('Validate complete release asset set')], ...steps.slice(
+        index('Validate standard update metadata set'), index('Upload verified desktop draft') + 1)]
+      const result = Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', commands.map((step: { run: string }) => step.run).join('\n')], {
+        cwd: directory, env: {
+          PATH: directory + ':' + process.env.PATH, HOME: directory, CLAUDE_CONFIG_DIR: join(directory, 'config'),
+          APP_VERSION: '1.2.3', MACOS_SIGNED: 'false', RELEASE_ID: '42', RELEASE_TAG: 'v1.2.3',
+          RELEASE_NAME: 'EchoFlow AgentMates v1.2.3', RELEASE_BODY: 'fixture', GITHUB_REPOSITORY: 'fixture/release',
+          RUNNER_TEMP: directory, OFFICIAL_RELEASE: 'true',
+        },
+      })
+      const writes = readFileSync(log, 'utf8')
+      expect(writes.match(/--method POST/g) ?? []).toHaveLength(0)
+      expect(writes).toBe('')
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stdout.toString() + result.stderr.toString()).toContain('AppImage.blockmap')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test.each([false, true])('draft lookup and staging bind the existing release ID to verified remote bytes (signed: %s)', async signed => {
     const steps = parse(readReleaseWorkflow()).jobs['publish-release'].steps
     const script = (name: string) => steps.find((step: { name: string }) => step.name === name).run as string
     const directory = mkdtempSync(join(tmpdir(), 'release-identity-'))
     const fakeBin = join(directory, 'bin')
     mkdirSync(fakeBin)
+    writeFileSync(join(fakeBin, 'git'), `#!/bin/bash
+[[ "$*" == 'ls-remote --tags origin refs/tags/v1.2.3 refs/tags/v1.2.3^{}' ]] || exit 88
+printf '%s' "$FAKE_TAGS"
+`, { mode: 0o700 })
     writeFileSync(join(fakeBin, 'gh'), `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
-if [[ "$*" == *"--method PATCH"* ]]; then
+if [[ "$*" == *"--method PATCH"* || "$*" == *"--method POST repos/fixture/release/releases "* ]]; then
   printf '%s\\n' "$FAKE_STAGED_RELEASE"
 elif [[ "$*" == *"--method POST"* ]]; then
   [[ "$*" == *"https://uploads.github.com/repos/fixture/release/releases/42/assets?name="* ]] || exit 88
   printf '{}'
-elif [[ "$*" == *"--method DELETE"* ]]; then
-  printf '{}'
 elif [[ "$*" == *"/releases/42/assets?"* ]]; then
-  if [[ "$*" == *"--paginate --slurp" ]]; then printf '%s\\n' "$FAKE_UPLOADED_ASSETS"
-  else printf '[{"id":99,"name":"EchoFlow-AgentMates-1.2.3-win-x64.exe"},{"id":100,"name":"latest-mac.yml"}]'; fi
+  [[ "$*" == *"--paginate --slurp" ]] || exit 88
+  if grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then printf '%s\\n' "$FAKE_UPLOADED_ASSETS"
+  else printf '%s\\n' "$EXISTING_ASSETS"; fi
 elif [[ "$*" == *"/releases/42"* ]]; then
-  printf '%s\\n' "$FAKE_RELEASE"
+  if [[ -n "\${DRIFT_REPORT:-}" ]] && grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then
+    printf '\\n' >> "$DRIFT_REPORT"
+  fi
+  if grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then printf '%s\\n' "$FAKE_FINAL_RELEASE"
+  else printf '%s\\n' "$FAKE_RELEASE"; fi
 elif [[ "$*" == *"/releases?"* ]]; then
   [[ "$FAKE_LOOKUP_FAILURE" != true ]] || exit 17
   if [[ "$*" == *"--slurp"* && "$*" == *"--jq"* ]]; then
@@ -984,18 +1204,19 @@ else
 fi
 `)
     chmodSync(join(fakeBin, 'gh'), 0o755)
-    const release = { id: 42, tag_name: 'v1.2.3', draft: true }
+    const release = { id: 42, tag_name: 'v1.2.3', draft: true, target_commitish: '1'.repeat(40) }
     const metadata = { name: 'EchoFlow AgentMates v1.2.3', body: 'Fixture release\n\nSecond paragraph.\n', prerelease: false }
     const log = join(directory, 'gh.log')
     const output = join(directory, 'output')
-    const receiptPath = join(directory, 'desktop-release-receipt.json')
+    const receiptPath = join(directory, 'artifacts/desktop-release-receipt.json')
     const releaseSha = '1'.repeat(40)
     const workflowSha = '2'.repeat(40)
-    const assets = [
-      ['EchoFlow-AgentMates-1.2.3-win-x64.exe', 'fixture installer'],
-      ['EchoFlow-AgentMates-1.2.3-win-x64.exe.blockmap', 'fixture blockmap'],
-      ['latest.yml', 'fixture metadata'],
-    ].map(([name, contents]) => ({ name, digest: `sha256:${new Bun.CryptoHasher('sha256').update(contents).digest('hex')}`, state: 'uploaded' }))
+    const { bundle, payloads, assets, previous, evidence } = stagingFixture(directory, signed)
+    const reports = readdirSync(evidence).sort().map(name => {
+      const digest = createHash('sha256').update(readFileSync(join(evidence, name))).digest('hex')
+      return digest + '  artifacts/evidence/' + name
+    })
+    writeFileSync(join(directory, 'desktop-reports.sha256'), reports.join('\n') + '\n')
     const run = (name: string, overrides: Record<string, string> = {}) => {
       writeFileSync(log, '')
       writeFileSync(output, '')
@@ -1005,21 +1226,28 @@ fi
         env: {
           PATH: `${fakeBin}:${process.env.PATH}`,
           HOME: directory,
+          CLAUDE_CONFIG_DIR: join(directory, 'config'),
+          APP_VERSION: '1.2.3',
+          PREVIOUS_RELEASE: JSON.stringify(previous),
           RUNNER_TEMP: directory,
           GITHUB_OUTPUT: output,
           GITHUB_REPOSITORY: 'fixture/release',
           RELEASE_ID: '42',
           RELEASE_TAG: 'v1.2.3',
+          REQUESTED_TAG: 'v1.2.3',
+          FAKE_TAGS: workflowSha + '\trefs/tags/v1.2.3\n' + releaseSha + '\trefs/tags/v1.2.3^{}\n',
           RELEASE_NAME: metadata.name,
           RELEASE_BODY: metadata.body,
           FAKE_STAGED_RELEASE: JSON.stringify({ ...release, ...metadata }),
+          FAKE_FINAL_RELEASE: JSON.stringify({ ...release, ...metadata }),
           OFFICIAL_RELEASE: 'true',
-          MACOS_SIGNED: 'false',
+          MACOS_SIGNED: String(signed),
           FAKE_RELEASE: JSON.stringify(release),
           FAKE_RELEASE_PAGES: JSON.stringify([[], [release]]),
           FAKE_LOOKUP_FAILURE: 'false',
           RELEASE_SHA: releaseSha, GITHUB_SHA: workflowSha, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
-          FAKE_UPLOADED_ASSETS: JSON.stringify([[assets[2]], [assets[1], assets[0]]]),
+          EXISTING_ASSETS: '[[]]',
+          FAKE_UPLOADED_ASSETS: JSON.stringify([assets.slice(2), assets.slice(0, 2)]),
           FAKE_GH_LOG: log,
           ...overrides,
         },
@@ -1042,20 +1270,20 @@ fi
       }
       expect(run(lookup, { FAKE_RELEASE_PAGES: JSON.stringify([[release], [release]]) }).code).not.toBe(0)
 
-      const assetsDir = join(directory, 'artifacts/release-assets')
-      const metadataDir = join(directory, 'artifacts/update-metadata-standard')
-      mkdirSync(assetsDir, { recursive: true })
-      mkdirSync(metadataDir, { recursive: true })
-      writeFileSync(join(assetsDir, 'EchoFlow-AgentMates-1.2.3-win-x64.exe'), 'fixture installer')
-      writeFileSync(join(assetsDir, 'EchoFlow-AgentMates-1.2.3-win-x64.exe.blockmap'), 'fixture blockmap')
-      writeFileSync(join(metadataDir, 'latest.yml'), 'fixture metadata')
-      const upload = 'Publish existing GitHub release by ID'
+      const verify = 'Verify desktop staging inputs'
+      const upload = 'Upload verified desktop draft'
+      const prepared = run(verify)
+      expect(prepared.code, prepared.stderr).toBe(0)
       const uploaded = run(upload)
       expect(uploaded.code, uploaded.stderr).toBe(0)
       expect(JSON.parse(readFileSync(receiptPath, 'utf8'))).toEqual({
         tag: 'v1.2.3', release_sha: releaseSha, workflow_sha: workflowSha,
         run_id: 123, run_attempt: 2, release_id: 42, metadata, assets,
       })
+      const config = { bundle, version: '1.2.3', sha: releaseSha, macos: signed ? 'signed' : 'unsigned' }
+      await expect(verifyDesktopUpgrade({ ...config, phase: 'artifacts' })).resolves.toMatchObject({ phase: 'artifacts' })
+      await expect(verifyDesktopUpgrade({ ...config, phase: 'smoke', previous: '1.2.2' })).resolves.toMatchObject({ phase: 'smoke' })
+      expect([...uploaded.log.matchAll(/assets\?name=(\S+)/g)].map(match => match[1])).toEqual(assets.map(asset => asset.name))
       for (const fields of [{ name: null }, { body: 'Unexpected body' }, { prerelease: 'false' }, { draft: false }]) {
         const result = run(upload, { FAKE_STAGED_RELEASE: JSON.stringify({ ...release, ...metadata, ...fields }) })
         expect(result.code, JSON.stringify(fields)).not.toBe(0)
@@ -1064,14 +1292,64 @@ fi
       }
       expect(uploaded.log).toContain('-f tag_name=v1.2.3')
       expect(uploaded.log).toContain('-F draft=true')
-      expect(uploaded.log).toContain('--method DELETE repos/fixture/release/releases/assets/99')
-      expect(uploaded.log).toContain('--method DELETE repos/fixture/release/releases/assets/100')
-      expect(run(upload, { MACOS_SIGNED: 'true' }).log).not.toContain('--method DELETE repos/fixture/release/releases/assets/100')
+      expect(uploaded.log).not.toContain('--method DELETE')
+      for (const name of ['EchoFlow-AgentMates-1.2.3-win-x64.exe', 'latest-mac.yml', 'mobile.apk']) {
+        const rejected = run(upload, { EXISTING_ASSETS: JSON.stringify([[], [{ id: 99, name }]]) })
+        expect(rejected.code, name).not.toBe(0)
+        expect(rejected.log).not.toContain('--method')
+      }
       expect(uploaded.log).toContain('https://uploads.github.com/repos/fixture/release/releases/42/assets?name=EchoFlow-AgentMates-1.2.3-win-x64.exe')
       expect(uploaded.log).toContain('assets?name=latest.yml')
       expect(uploaded.log).toContain('assets?name=EchoFlow-AgentMates-1.2.3-win-x64.exe.blockmap')
       expect(uploaded.log).not.toContain('draft=false')
-      expect(uploaded.log.indexOf('--method DELETE')).toBeLessThan(uploaded.log.indexOf('--method POST'))
+      expect(uploaded.log.indexOf('--method PATCH')).toBeLessThan(uploaded.log.indexOf('--method POST'))
+
+      const completeDraft = {
+        GITHUB_RUN_ATTEMPT: '3',
+        EXISTING_ASSETS: JSON.stringify([assets.slice(2), assets.slice(0, 2)]),
+        FAKE_RELEASE: JSON.stringify({ ...release, ...metadata }),
+      }
+      const resumed = run(upload, completeDraft)
+      expect(resumed.code, resumed.stderr).toBe(0)
+      expect(resumed.log).not.toContain('--method')
+      expect(resumed.log.match(/releases\/42\/assets\?/g)).toHaveLength(2)
+      expect(JSON.parse(readFileSync(receiptPath, 'utf8'))).toEqual({
+        tag: 'v1.2.3', release_sha: releaseSha, workflow_sha: workflowSha,
+        run_id: 123, run_attempt: 3, release_id: 42, metadata, assets,
+      })
+      for (const mismatch of [
+        { OFFICIAL_RELEASE: 'false' },
+        { GITHUB_RUN_ATTEMPT: '1' },
+        { FAKE_RELEASE: JSON.stringify({ ...release, ...metadata, body: 'edited' }) },
+        { EXISTING_ASSETS: JSON.stringify([assets.slice(1)]) },
+        { EXISTING_ASSETS: JSON.stringify([[{ ...assets[0], state: 'starter' }, ...assets.slice(1)]]) },
+        { EXISTING_ASSETS: JSON.stringify([[{ ...assets[0], digest: 'sha256:' + 'f'.repeat(64) }, ...assets.slice(1)]]) },
+        { EXISTING_ASSETS: '[]' },
+      ]) {
+        const rejected = run(upload, { ...completeDraft, ...mismatch })
+        expect(rejected.code).not.toBe(0)
+        expect(rejected.log).not.toContain('--method')
+        expect(() => readFileSync(receiptPath)).toThrow()
+      }
+
+      const retry = join(evidence, 'upgrade-linux-arm64.json')
+      const retryBytes = readFileSync(retry, 'utf8')
+      expect(JSON.parse(retryBytes).runAttempt).toBe(2)
+      if (signed) {
+        const changed = run(upload, { DRIFT_REPORT: retry })
+        expect(changed.log).toContain('assets?name=latest.yml')
+        expect(changed.code).not.toBe(0)
+        expect(() => readFileSync(receiptPath)).toThrow()
+      } else {
+        for (const replacement of [JSON.stringify({ ...JSON.parse(retryBytes), runAttempt: 1 }), retryBytes + '\n']) {
+          writeFileSync(retry, replacement)
+          const changed = run(upload)
+          expect(changed.code).not.toBe(0)
+          expect(changed.log).not.toContain('--method')
+          expect(() => readFileSync(receiptPath)).toThrow()
+        }
+      }
+      writeFileSync(retry, retryBytes)
 
       for (const stale of [{ ...release, draft: false }, { ...release, id: 43 }, { ...release, tag_name: 'v9.9.9' }]) {
         const rejected = run(upload, { FAKE_RELEASE: JSON.stringify(stale) })
@@ -1087,10 +1365,96 @@ fi
       }
       expect(run(upload, { OFFICIAL_RELEASE: 'false' }).code).toBe(0)
       expect(() => readFileSync(receiptPath)).toThrow()
+      const manual = { OFFICIAL_RELEASE: 'false', RELEASE_ID: '', REQUESTED_TAG: '', FAKE_TAGS: '' }
+      expect(run(upload, manual).log).not.toContain('--method')
+      const created = run(upload, { ...manual, FAKE_RELEASE_PAGES: '[[]]' })
+      expect(created.code, created.stderr).toBe(0)
+      expect(created.log).toContain('--method POST repos/fixture/release/releases ')
+      expect(created.log).not.toContain('--method PATCH')
+      expect(() => readFileSync(receiptPath)).toThrow()
+      expect(created.log).toContain('-f target_commitish=' + releaseSha)
+      const wrongTarget = run(upload, {
+        ...manual, FAKE_RELEASE_PAGES: '[[]]', FAKE_STAGED_RELEASE: JSON.stringify({ ...release, ...metadata, target_commitish: 'main' }),
+      })
+      expect(wrongTarget.log).not.toContain('assets?name=')
+      expect(wrongTarget.code).not.toBe(0)
+      for (const change of [{ draft: false }, { body: 'Edited during upload' }]) {
+        const drift = run(upload, {
+          OFFICIAL_RELEASE: String(signed),
+          FAKE_FINAL_RELEASE: JSON.stringify({ ...release, ...metadata, ...change }),
+        })
+        expect(drift.log).toContain('assets?name=latest.yml')
+        expect(drift.code, JSON.stringify(change)).not.toBe(0)
+        expect(() => readFileSync(receiptPath)).toThrow()
+      }
+      for (const fields of [{}, { OFFICIAL_RELEASE: 'false', REQUESTED_TAG: '' }]) {
+        const moved = run(upload, { ...fields, FAKE_TAGS: workflowSha + '\trefs/tags/v1.2.3\n' })
+        expect(moved.code).not.toBe(0)
+        expect(moved.log).not.toContain('--method')
+      }
+      expect(run(upload, { FAKE_TAGS: '' }).log).not.toContain('--method')
+      const target = signed ? 'windows-arm64' : 'linux-x64'
+      const field = signed ? 'source' : 'previousReportedVersion'
+      const missing = join(evidence, 'upgrade-' + target + '.json')
+      const originalReport = readFileSync(missing, 'utf8')
+      writeFileSync(missing, JSON.stringify({ ...JSON.parse(originalReport), [field]: undefined }))
+      const blocked = run(upload)
+      expect(blocked.log, field).not.toContain('--method')
+      expect(blocked.code).not.toBe(0)
+      expect(blocked.stderr).toContain(target)
+      expect(blocked.stderr).toContain(field)
+      expect(run(verify).code).not.toBe(0)
+      expect(run(verify, { OFFICIAL_RELEASE: 'false' }).code).toBe(0)
+      writeFileSync(missing, originalReport)
+      if (!signed) {
+        const path = join(evidence, 'upgrade-linux-arm64.json')
+        const report = JSON.parse(readFileSync(path, 'utf8'))
+        for (const [field, value] of Object.entries({
+          target: 'macos-x64', releaseSha: workflowSha, nativeArch: 'x64', installerSha256: '1'.repeat(64),
+          previousSha256: '2'.repeat(64), previousVersion: '1.2.1', runId: 124, runAttempt: 3,
+          previousReportedVersion: '1.2.1',
+          upgradedVersion: '1.2.2', relaunchVersion: '1.2.2', sessionReopened: false, contentVerified: false,
+        })) {
+          writeFileSync(path, JSON.stringify({ ...report, [field]: value }))
+          const rejected = run(upload)
+          expect(rejected.log, field).not.toContain('--method')
+          expect(rejected.code).not.toBe(0)
+          expect(rejected.stderr).toContain('linux-arm64')
+          expect(rejected.stderr).toContain(field)
+        }
+        rmSync(path)
+        expect(run(upload).log).not.toContain('--method')
+        writeFileSync(path, JSON.stringify(report))
+        const duplicate = join(evidence, 'upgrade-extra.json')
+        writeFileSync(duplicate, JSON.stringify(report))
+        expect(run(upload).log).not.toContain('--method')
+        rmSync(duplicate)
+        expect(run(upload, { PREVIOUS_RELEASE: '' }).log).not.toContain('--method')
+        expect(run(upload, { PREVIOUS_RELEASE: JSON.stringify({ ...previous, id: 43 }) }).log).not.toContain('--method')
+      }
+      const blockmap = join(payloads, 'EchoFlow-AgentMates-1.2.3-mac-arm64.zip.blockmap')
+      const original = readFileSync(blockmap)
+      for (const name of ['EchoFlow-AgentMates-1.2.2-mac-arm64.zip', 'EchoFlow-AgentMates-1.2.3-win-ia32.exe']) {
+        writeFileSync(join(payloads, name), 'stray')
+        expect(run(upload).log).not.toContain('--method')
+        rmSync(join(payloads, name))
+      }
+      for (const bytes of ['swapped', '', undefined]) {
+        if (bytes === undefined) rmSync(blockmap)
+        else writeFileSync(blockmap, bytes)
+        const rejected = run(upload)
+        expect(rejected.code).not.toBe(0)
+        expect(rejected.log).not.toContain('--method')
+      }
+      writeFileSync(blockmap, original)
+      const channel = join(bundle, 'update-metadata-standard/latest.yml')
+      writeFileSync(channel, readFileSync(channel, 'utf8').replace('1.2.3', '1.2.2'))
+      expect(run(verify).code).not.toBe(0)
+      expect(run(upload).log).not.toContain('--method')
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
-  })
+  }, 20_000)
 
   test('release workflow publishes all release assets only after all matrix builds pass', () => {
     const workflow = readReleaseWorkflow()
@@ -1101,28 +1465,35 @@ fi
     expect(publishJob).toContain('needs:')
     expect(publishJob).toContain('- build')
     expect(publishJob).toContain('- release-verify-gate')
-    expect(publishJob).toContain('actions/download-artifact@v7')
-    expect(publishJob).toContain('pattern: desktop-release-artifacts-*')
-    expect(publishJob).toContain('pattern: desktop-update-metadata-*')
+    const build = parse(workflow).jobs.build
+    const stepById = (id: string) => build.steps.find((step: { id?: string }) => step.id === id)
+    expect(stepById('bundle').with.name).toBe('desktop-release-artifacts-${{ matrix.label }}')
+    expect(stepById('channels').with.name).toBe('desktop-update-metadata-${{ matrix.label }}')
+    expect(stepById('handoff').env).toEqual({
+      BUNDLE_ID: '${{ steps.bundle.outputs.artifact-id }}',
+      BUNDLE_DIGEST: '${{ steps.bundle.outputs.artifact-digest }}',
+      CHANNEL_ID: '${{ steps.channels.outputs.artifact-id }}',
+      CHANNEL_DIGEST: '${{ steps.channels.outputs.artifact-digest }}',
+    })
+    expect(publishJob).toContain('actions/artifacts/$id/zip')
+    expect(publishJob).not.toContain('pattern: desktop-')
     expect(publishJob).toContain('Validate complete release asset set')
     expect(publishJob).toContain('bun run scripts/release-update-metadata.ts --metadata-dir artifacts/update-metadata --out-dir artifacts/update-metadata-standard --assets-dir artifacts/release-assets --version "$APP_VERSION"')
     expect(publishJob).toContain('Validate standard update metadata set')
-    expect(publishJob).toContain('softprops/action-gh-release@v2')
-    for (const extension of ['dmg', 'zip', 'exe', 'AppImage', 'deb', 'rpm']) {
-      expect(publishJob).toContain(`artifacts/release-assets/*.${extension}`)
-      expect(publishJob).not.toContain(`artifacts/release-assets/**/*.${extension}`)
-    }
-    expect(publishJob).toContain('artifacts/update-metadata-standard/*.yml')
-    // Differential update blockmaps are release assets; the unsigned installer helper is not.
-    expect(publishJob).toContain('artifacts/release-assets/*.blockmap')
-    expect(publishJob).not.toContain('artifacts/release-assets/**/*.blockmap')
+    const upload = extractStep(publishJob ?? '', 'Upload verified desktop draft')
+    expect(upload).toContain('desktop-assets.json')
+    expect(upload).toContain('--input "artifacts/$directory/$asset_name"')
+    expect(upload).not.toContain('artifacts/release-assets/*')
+    expect(upload).not.toContain('artifacts/update-metadata-standard/*')
+    expect(publishJob).not.toContain('merge-multiple: true')
+    expect(publishJob).not.toContain('--method DELETE')
     expect(publishJob).not.toContain('install-macos-unsigned.sh')
-    expect(publishJob).toContain('draft: true')
+    expect(upload).toContain('-F draft=true')
     expect(publishJob).not.toContain('gh release edit')
     expect(publishJob).toContain('Keep workflow-dispatch release as draft')
     expect(publishJob).toContain("if: github.event_name == 'workflow_dispatch' && inputs.draft == true")
     expect(publishJob).toContain('release remains draft')
-    expect(publishJob).toContain('fail_on_unmatched_files: true')
+    expect(upload).toContain('"$actual" != "$expected"')
     expect(publishJob).toContain('Load release notes')
     expect(workflow.indexOf('publish-release:')).toBeGreaterThan(workflow.indexOf('build:'))
   })
@@ -1139,7 +1510,7 @@ fi
     const lanes = ['verify-governance', 'verify-runtime', 'verify-desktop', 'verify-full-quality']
     const packageScripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts as Record<string, string>
 
-    expect(jobs['publish-release'].needs).toEqual(['build', 'release-verify-gate', 'signing-preflight'])
+    expect(jobs['publish-release'].needs).toEqual(['build', 'release-verify-gate', 'signing-preflight', 'release-contract'])
 
     const gate = jobs['release-verify-gate']
     expect(gate, 'release-verify-gate job').toBeDefined()
@@ -1293,6 +1664,19 @@ fi
       git('checkout', '--detach', candidate)
       expect(baseFor(candidate)).toBe(`sha=${previous}`)
       expect(baseFor('')).toBe('sha=origin/main')
+
+      git('checkout', '--detach', previous)
+      git('commit', '-qm', 'published on a side line', '--allow-empty')
+      const published = git('rev-parse', 'HEAD')
+      git('tag', '-a', 'v1.1.0', '-m', 'official desktop release')
+      git('checkout', '--detach', previous)
+      git('commit', '-qm', 'first-parent feature', '--allow-empty')
+      git('merge', '--no-ff', '-m', 'merge desktop line', published)
+      git('commit', '-qm', 'next candidate', '--allow-empty')
+      const merged = git('rev-parse', 'HEAD')
+      expect(git('rev-parse', 'HEAD^^2')).toBe(git('rev-parse', 'v1.1.0^{commit}'))
+      expect(git('rev-list', '--first-parent', merged).split('\n')).not.toContain(published)
+      expect(baseFor(merged)).toBe(`sha=${previous}`)
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -1320,15 +1704,55 @@ fi
   test('only successful official staging uploads a receipt after validating updater metadata', () => {
     const steps = parse(readReleaseWorkflow()).jobs['publish-release'].steps
     const index = (name: string) => steps.findIndex((step: { name: string }) => step.name === name)
-    const upload = index('Publish existing GitHub release by ID')
+    const upload = index('Upload verified desktop draft')
     const receipt = index('Upload official draft checksum receipt')
-    expect(index('Validate standard update metadata set')).toBeLessThan(upload)
+    const verify = index('Verify desktop staging inputs')
+    expect(index('Validate standard update metadata set')).toBeLessThan(verify)
+    expect(verify).toBeLessThan(upload)
+    for (const step of [steps[verify], steps[upload]]) {
+      expect(step.env.OFFICIAL_RELEASE).toBe('${{ inputs.official_release }}')
+      expect(step.env.PREVIOUS_RELEASE).toBe('${{ needs.release-contract.outputs.previous }}')
+      expect(step.env.RELEASE_SHA).toBe('${{ needs.release-contract.outputs.release_sha }}')
+      expect(step.run).toContain('await stagingAssets("artifacts", process.env)')
+    }
     expect(receipt).toBeGreaterThan(upload)
     expect(steps[receipt]).toMatchObject({
       if: 'inputs.official_release == true',
       uses: 'actions/upload-artifact@v6',
       with: { name: 'desktop-release-receipt-${{ github.run_attempt }}', 'if-no-files-found': 'error' },
     })
+    expect(steps[receipt].with.path.trim().split('\n')).toEqual([
+      'artifacts/desktop-release-receipt.json',
+      'artifacts/evidence/previous.json',
+      'artifacts/evidence/comparison.json',
+      'artifacts/evidence/upgrade-*.json',
+    ])
+  })
+
+  test('reviewers use the evidence in the linked receipt instead of choosing same-name matrix retries', () => {
+    const steps = parse(readReleaseWorkflow()).jobs['publish-release'].steps
+    const report = steps.find((step: { name: string }) => step.name === 'Report staged draft for review')
+    const directory = mkdtempSync(join(tmpdir(), 'desktop-receipt-summary-'))
+    try {
+      const summary = join(directory, 'summary.md')
+      const env = { PATH: process.env.PATH, HOME: directory, CLAUDE_CONFIG_DIR: join(directory, 'config') }
+      const run = Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', report.run], { env: {
+        ...env, RECEIPT_ID: '123', RECEIPT_URL: 'https://example.invalid/artifacts/123',
+        GITHUB_STEP_SUMMARY: summary, RELEASE_SHA: 'a'.repeat(40), RELEASE_TAG: 'v1.2.3',
+      } })
+      expect(run.exitCode, run.stderr.toString()).toBe(0)
+      const body = readFileSync(summary, 'utf8')
+      expect(body).toContain('https://example.invalid/artifacts/123')
+      const help = Bun.spawnSync([process.execPath, '--no-env-file', 'desktop/scripts/verify-desktop-upgrade.ts', '--help'], { env })
+      expect(help.exitCode, help.stderr.toString()).toBe(0)
+      for (const guidance of [body, help.stdout.toString()]) {
+        expect(guidance).toContain('evidence/previous.json')
+        expect(guidance).toContain('evidence/upgrade-')
+        expect(guidance).not.toContain('desktop-release-artifacts')
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 
   test('release asset names come from the packaging config and match every validated asset list', () => {
@@ -1667,7 +2091,7 @@ fi
     try {
       const cwd = join(dir, step['working-directory'])
       mkdirSync(cwd, { recursive: true })
-      symlinkSync(join(process.cwd(), 'scripts'), join(dir, 'scripts'))
+      symlinkSync(process.cwd(), join(dir, 'release-tools'), 'junction')
       symlinkSync(process.execPath, join(dir, 'bun'))
       writeFileSync(join(cwd, 'fixture.deb'), 'deb')
       writeFileSync(join(cwd, 'fixture.rpm'), 'rpm')
@@ -1708,7 +2132,20 @@ esac
   })
 
   test('every release verifies the previous installer on six native targets and keeps the repair handoff', () => {
-    const build = parse(readReleaseWorkflow()).jobs.build
+    const { build, 'release-contract': contract } = parse(readReleaseWorkflow()).jobs
+    expect(build.needs).toContain('release-contract')
+    const restore = contract.steps.find((step: { name: string }) => step.name === 'Restore frozen upgrade inputs')
+    const archive = contract.steps.find((step: { name: string }) => step.name === 'Archive frozen upgrade inputs')
+    const freeze = contract.steps.find((step: { id?: string }) => step.id === 'freeze')
+    expect(restore.if).toBe("github.run_attempt != '1'")
+    expect(archive.if).toBe("github.run_attempt == '1'")
+    expect(archive.with.name).toBe('desktop-upgrade-previous-${{ github.run_id }}')
+    expect(restore.with.name).toBe(archive.with.name)
+    expect(contract.steps.indexOf(restore)).toBeLessThan(contract.steps.indexOf(freeze))
+    expect(contract.steps.indexOf(freeze)).toBeLessThan(contract.steps.indexOf(archive))
+    expect(freeze.env.RELEASE_SHA).toBe('${{ steps.checkout.outputs.commit }}')
+    expect(contract.outputs.previous).toBe('${{ steps.freeze.outputs.previous }}')
+    expect(contract.outputs.previous_release_sha).toBe('${{ steps.freeze.outputs.previous_release_sha }}')
     const steps = build.steps
     const previous = steps.find((step: { id?: string }) => step.id === 'previous-installer')
     expect(previous.if).toBeUndefined()
@@ -1717,7 +2154,10 @@ esac
     expect(previous.env.APP_VERSION).toBe('${{ steps.version.outputs.value }}')
     expect(previous.env.ARCH).toBe('${{ matrix.arch }}')
     expect(previous.env.PLATFORM).toBe('${{ matrix.smoke_platform }}')
-    expect(previous.run.trim()).toBe('bun --no-env-file scripts/quality-gate/package-smoke/previous.ts "$ARCH" "$APP_VERSION" "$PLATFORM"')
+    expect(previous.env.PREVIOUS_RELEASE).toBe('${{ needs.release-contract.outputs.previous }}')
+    expect(previous.env.RELEASE_SHA).toBe('${{ needs.release-contract.outputs.release_sha }}')
+    expect(previous.env.GH_TOKEN).toBeUndefined()
+    expect(previous.run.trim()).toBe('bun --no-env-file release-tools/scripts/quality-gate/package-smoke/previous.ts "$ARCH" "$APP_VERSION" "$PLATFORM"')
     const windows = steps.find((step: { name?: string }) => step.name === 'Verify Windows installer execution')
     expect(windows.if).toBe("matrix.smoke_platform == 'windows'")
     expect(windows.run).not.toContain('0.8.0')
@@ -1749,20 +2189,37 @@ esac
   })
 
   test.skipIf(process.platform !== 'linux')('upgrade step verifies paginated release bytes before exposing either installer', () => {
-    const step = parse(readReleaseWorkflow()).jobs.build.steps.find((step: { id?: string }) => step.id === 'previous-installer')
+    const jobs = parse(readReleaseWorkflow()).jobs
+    const step = jobs.build.steps.find((step: { id?: string }) => step.id === 'previous-installer')
+    const freeze = jobs['release-contract'].steps.find((step: { id?: string }) => step.id === 'freeze')
     const dir = mkdtempSync(join(tmpdir(), 'upgrade inputs-'))
     const output = join(dir, 'outputs')
     const suffix = process.arch === 'x64' ? 'linux-x86_64.AppImage' : 'linux-arm64.AppImage'
     const previous = 'EchoFlow-AgentMates-1.9.0-' + suffix
     const candidate = 'EchoFlow-AgentMates-1.10.0-' + suffix
     const hash = (content: string) => new Bun.CryptoHasher('sha256').update(content).digest('hex')
-    const prior = { tag_name: 'v1.9.0', draft: false, prerelease: false,
-      assets: [{ name: previous, state: 'uploaded', digest: 'sha256:' + hash('old') }] }
+    const prior = { id: 77, tag_name: 'v1.9.0', draft: false, prerelease: false,
+      assets: releaseMatrix().map(row => ({
+        name: packagedAssetNames(row, '1.9.0').find(name => /\.(exe|dmg|AppImage)$/.test(name))!,
+        state: 'uploaded', digest: 'sha256:' + hash('old'),
+      })) }
     try {
       const artifacts = join(dir, 'desktop/build-artifacts/electron')
       mkdirSync(artifacts, { recursive: true })
-      symlinkSync(join(process.cwd(), 'scripts'), join(dir, 'scripts'))
+      symlinkSync(process.cwd(), join(dir, 'release-tools'), 'junction')
+      mkdirSync(join(dir, 'scripts/quality-gate/package-smoke'), { recursive: true })
+      writeFileSync(join(dir, 'scripts/quality-gate/package-smoke/previous.ts'), `
+        import assert from 'node:assert/strict'
+        assert.equal(process.arch, process.argv[2], 'Upgrade verification requires a native runner')
+        throw Error('Legacy installer lookup does not consume frozen inputs')
+      `)
       symlinkSync(process.execPath, join(dir, 'bun'))
+      symlinkSync(process.execPath, join(dir, 'node'))
+      writeFileSync(join(dir, 'desktop/package.json'), '{"version":"1.10.0"}')
+      writeFileSync(join(dir, 'git'), `#!/bin/sh
+[ "$*" = "rev-parse --verify refs/tags/v1.9.0^{commit}" ] || exit 2
+printf %s "$PEELED"
+`, { mode: 0o700 })
       writeFileSync(join(artifacts, candidate), 'new')
       const product = JSON.parse(readFileSync('brand/product.json', 'utf8'))
       writeFileSync(join(dir, 'gh'), `#!/bin/sh
@@ -1774,13 +2231,35 @@ while [ "$#" -gt 0 ] && [ "$1" != --output ]; do shift; done
 [ "$#" -eq 3 ] && [ "$3" = "${product.repoUrl}/releases/download/v1.9.0/${previous}" ] || exit 2
 printf %s "$BYTES" > "$2"
 `, { mode: 0o700 })
-      const run = (bytes: string, releases = [prior], overrides = {}) => {
+      const env = {
+        HOME: dir, CLAUDE_CONFIG_DIR: join(dir, '.claude'), PATH: dir, GITHUB_OUTPUT: output,
+        GITHUB_ACTIONS: 'true', RUNNER_TEMP: dir, PLATFORM: 'linux', ARCH: process.arch, APP_VERSION: '1.10.0',
+        RELEASE_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '12', GITHUB_RUN_ATTEMPT: '1', PEELED: 'b'.repeat(40),
+      }
+      const resolve = (pages: unknown[], attempt = '1', peeled = env.PEELED) => {
+        writeFileSync(output, '')
+        return Bun.spawnSync(['/bin/bash', '-eo', 'pipefail', '-c', freeze.run], {
+          cwd: dir, env: { ...env, GITHUB_RUN_ATTEMPT: attempt, PEELED: peeled, PAGES: JSON.stringify(pages) },
+        })
+      }
+      expect(resolve([[]]).exitCode).not.toBe(0)
+      const first = resolve([[{ ...prior, tag_name: 'v1.10.0' }], [prior]])
+      expect(first.exitCode, first.stderr.toString()).toBe(0)
+      const frozen = JSON.parse(readFileSync(join(dir, 'previous.json'), 'utf8'))
+      expect(frozen).toMatchObject({ ...prior, candidate_sha: env.RELEASE_SHA, previous_release_sha: env.PEELED, run_id: 12 })
+      const initial = readFileSync(output, 'utf8')
+      expect(initial).toContain('previous_release_sha=' + env.PEELED)
+      writeFileSync(join(dir, 'gh'), '#!/bin/sh\nexit 2\n')
+      expect(resolve([], '2').exitCode).toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe(initial)
+      expect(resolve([], '2', 'c'.repeat(40)).exitCode).not.toBe(0)
+      rmSync(join(dir, 'previous.json'))
+      expect(resolve([], '2').exitCode).not.toBe(0)
+      const run = (bytes: string, release = frozen, overrides = {}) => {
         writeFileSync(output, '')
         return Bun.spawnSync(['/bin/bash', '-c', step.run], {
           cwd: dir, env: {
-            HOME: dir, CLAUDE_CONFIG_DIR: join(dir, '.claude'), PATH: dir, GITHUB_OUTPUT: output,
-            GITHUB_ACTIONS: 'true', RUNNER_TEMP: dir, PLATFORM: 'linux', ARCH: process.arch, APP_VERSION: '1.10.0', BYTES: bytes,
-            PAGES: JSON.stringify([[{ ...prior, tag_name: 'v1.10.0' }], releases]),
+            ...env, BYTES: bytes, PREVIOUS_RELEASE: JSON.stringify(release),
             ...overrides,
           },
         })
@@ -1799,10 +2278,10 @@ printf %s "$BYTES" > "$2"
       expect(readdirSync(dir).filter(name => name.startsWith('upgrade-'))).toHaveLength(1)
       expect(run('old', []).exitCode).not.toBe(0)
       expect(readFileSync(output, 'utf8')).toBe('')
-      expect(run('old', [prior], { PLATFORM: 'windows' }).exitCode).not.toBe(0)
+      expect(run('old', frozen, { PLATFORM: 'windows' }).exitCode).not.toBe(0)
       expect(readFileSync(output, 'utf8')).toBe('')
-      const empty = { ...prior, assets: [{ ...prior.assets[0], digest: 'sha256:' + hash('') }] }
-      expect(run('', [empty]).exitCode).not.toBe(0)
+      const empty = { ...frozen, assets: prior.assets.map(asset => ({ ...asset, digest: 'sha256:' + hash('') })) }
+      expect(run('', empty).stderr.toString()).toContain('Invalid installer')
       expect(readFileSync(output, 'utf8')).toBe('')
       writeFileSync(join(artifacts, candidate), 'old')
       expect(run('old').exitCode).not.toBe(0)
@@ -1814,7 +2293,11 @@ while [ "$#" -gt 0 ] && [ "$1" != --output ]; do shift; done
 [ "$3" = "${product.repoUrl}/releases/download/v0.7.7/EchoFlow-Code-0.7.7-${suffix}" ] || exit 2
 printf tampered > "$2"
 `)
-      const repair = run('old', [], { APP_VERSION: '0.8.0' })
+      const originals = ['linux', 'win32', 'darwin'].flatMap(platform => ['x64', 'arm64'].map(arch => {
+        const original = upgradePackages(platform, arch)
+        return { name: original.previous, state: 'uploaded', digest: 'sha256:' + original.sha256 }
+      }))
+      const repair = run('old', { ...frozen, tag_name: 'v0.7.7', candidate_version: '0.8.0', assets: originals }, { APP_VERSION: '0.8.0' })
       expect(repair.exitCode).not.toBe(0)
       expect(repair.stderr.toString()).toContain('Previous installer SHA-256 mismatch')
       expect(readFileSync(output, 'utf8')).toBe('')

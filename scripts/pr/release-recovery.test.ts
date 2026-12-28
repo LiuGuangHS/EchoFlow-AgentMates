@@ -8,6 +8,44 @@ import { desktopNames, inspectPair, switchRepairAssets, verifyInventory } from '
 const workflow = () => parse(readFileSync('.github/workflows/release-please.yml', 'utf8'))
 const desktop = () => parse(readFileSync('.github/workflows/release-desktop.yml', 'utf8'))
 
+test('the staged release reports the actual coverage base independently of the frozen upgrade source', () => {
+  const quality = parse(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))
+  const full = quality.jobs['full-deterministic']
+  const coverage = full.steps.find((step: { id?: string }) => step.id === 'coverage')
+  expect(full.outputs?.coverage_base_sha).toBe(coverage.env.COVERAGE_BASE_REF)
+  expect(quality.on.workflow_call.outputs.coverage_base_sha.value).toBe('${{ jobs.full-deterministic.outputs.coverage_base_sha }}')
+  const { jobs } = desktop()
+  expect(jobs['release-verify-gate'].outputs.coverage_base_sha).toBe('${{ needs.verify-full-quality.outputs.coverage_base_sha }}')
+  const report = jobs['publish-release'].steps.find((step: { name?: string }) => step.name === 'Report release comparison ranges')
+  expect(report.env.COVERAGE_BASE_SHA).toBe('${{ needs.release-verify-gate.outputs.coverage_base_sha }}')
+  const root = mkdtempSync(join(tmpdir(), 'release-comparison-'))
+  const summary = join(root, 'summary')
+  const coverageBase = 'a'.repeat(40)
+  const previous = 'b'.repeat(40)
+  const candidate = 'c'.repeat(40)
+  try {
+    mkdirSync(join(root, 'artifacts/evidence'), { recursive: true })
+    const run = (sha: string) => {
+      writeFileSync(join(root, 'artifacts/evidence/previous.json'), JSON.stringify({ previous_release_sha: previous, candidate_sha: sha }))
+      return Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', report.run], {
+        cwd: root, env: {
+          PATH: process.env.PATH, HOME: root, COVERAGE_BASE_SHA: coverageBase, RELEASE_SHA: candidate,
+          GITHUB_REPOSITORY: 'fixture/repo', GITHUB_STEP_SUMMARY: summary,
+        },
+      })
+    }
+    expect(run(previous).exitCode).not.toBe(0)
+    const result = run(candidate)
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    const text = readFileSync(summary, 'utf8')
+    expect(text).toContain(coverageBase + '...' + candidate)
+    expect(text).toContain(previous + '...' + candidate)
+    expect(text).toContain('first-parent')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('official staging stops at a draft until a main dispatch approves its receipt', () => {
   const staging = desktop().jobs['publish-release']
   const publicMutations = staging.steps.filter((step: { run?: string, with?: { draft?: boolean } }) =>

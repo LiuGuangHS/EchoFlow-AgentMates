@@ -94,6 +94,109 @@ const pendingAcceptedMigration = `
 `
 
 describe('default headless migration admission', () => {
+  test.each(['desktop', 'headless'])('%s waits for a complete Windows split snapshot before admitting writers', async entry => {
+    const result = await startup(`
+      import assert from 'node:assert/strict'
+      const { PRODUCT_IDENTITY } = await import('./src/utils/productIdentity.generated.ts')
+      const { seedWindowsSplitProfile, session, transcript } = await import('./scripts/quality-gate/package-smoke/windowsSplit.ts')
+      const { prepareHeadlessStorage } = await import('./src/services/storageStartup.ts')
+      const { discoverDesktopStorage, initializeDesktopStorage } = await import('./desktop/electron/services/desktopStorageStartup.ts')
+      const { createStorageMigrationHooks } = await import('./src/services/storageMigrationValidation.ts')
+      const { resolveStorageBinding } = await import('./src/utils/echoFlowConfigRoot.ts')
+      process.env.LOCALAPPDATA = path.join(home, 'Local')
+      const target = process.env.CLAUDE_CONFIG_DIR = path.join(process.env.LOCALAPPDATA, PRODUCT_IDENTITY.storageName)
+      const binding = resolveStorageBinding({ roots: [target], env: {} })
+      await fs.mkdir(binding.internalDir, { recursive: true })
+      await put(path.join(target, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+      const { shared } = await seedWindowsSplitProfile(home, binding.internalDir)
+      const app = {
+        getPath: name => name === 'home' ? home : name === 'exe' ? path.join(home, 'install', 'app') : target,
+        commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
+      }
+      const late = path.join(shared, 'projects', 'example', session, 'subagents', 'new.jsonl')
+      let interrupted = true
+      const hooks = {
+        ...createStorageMigrationHooks(binding), platform: 'win32',
+        assertQuiescent: async () => { throw new Error('unexpected whole-profile move') },
+        lockWindowsSnapshot: async () => ({ check: async () => {}, release: async () => {} }),
+        permissions: {
+          preflight: async () => {}, restrictStaging: async () => {},
+          preserve: async () => { if (interrupted) await fs.writeFile(late, 'late') },
+        },
+      }
+      const launch = () => ${JSON.stringify(entry)} === 'desktop'
+        ? initializeDesktopStorage(discoverDesktopStorage(app, process.env, 'win32', home), hooks, async () => {})
+        : prepareHeadlessStorage({ hooks, validateRestrictedStartup: async () => {} })
+      await assert.rejects(launch(), /changed during snapshot/)
+      interrupted = false
+      await assert.rejects(launch(), /changed after snapshot/)
+      assert.equal(await fs.exists(path.join(target, transcript)), false)
+      assert.equal(await fs.readFile(late, 'utf8'), 'late')
+      await fs.rename(late, path.join(home, 'retained-late.jsonl'))
+      const first = await launch()
+      await first.release()
+      await fs.unlink(path.join(target, transcript))
+      const second = await launch()
+      await second.release()
+      assert.equal(await fs.exists(path.join(target, transcript)), false)
+      assert.equal(await fs.exists(path.join(shared, transcript)), true)
+      if (${JSON.stringify(entry)} === 'headless') {
+        const receipt = path.join(binding.internalDir, 'migration-history', 'windows-split-v1', 'accepted.json')
+        const original = await fs.readFile(receipt, 'utf8')
+        const { digest, provider } = JSON.parse(original)
+        const legacy = JSON.stringify({ version: 1, digest, provider })
+        await fs.writeFile(receipt, legacy)
+        const workspace = path.join(target, '.echoflow-index-inspection')
+        const owner = path.join(workspace, 'owner.json')
+        const bytes = path.join(workspace, 'index-v1.sqlite')
+        await fs.mkdir(workspace)
+        const afterEmpty = await launch()
+        await afterEmpty.release()
+        assert.equal(await fs.exists(workspace), false)
+        const { hostname } = await import('node:os')
+        const processOwner = { version: 1, host: hostname(), token: 'fixture', pid: process.pid }
+        await put(owner, JSON.stringify(processOwner))
+        await put(bytes, 'private snapshot')
+        await assert.rejects(launch(), /already running/)
+        assert.equal(await fs.readFile(bytes, 'utf8'), 'private snapshot')
+        const exited = Bun.spawn([process.execPath, '--no-env-file', '-e', 'process.exit(0)'])
+        assert.equal(await exited.exited, 0)
+        await fs.writeFile(owner, JSON.stringify({ ...processOwner, pid: exited.pid }))
+        const afterCrash = await launch()
+        await afterCrash.release()
+        assert.equal(await fs.exists(workspace), false)
+        assert.equal(await fs.readFile(receipt, 'utf8'), legacy)
+        assert.equal(await fs.exists(path.join(target, transcript)), false)
+        await fs.writeFile(receipt, original)
+      }
+      await fs.rename(shared, path.join(home, 'archived-shared'))
+      const archived = await launch()
+      await archived.release()
+      const receipt = path.join(binding.internalDir, 'migration-history', 'windows-split-v1', 'accepted.json')
+      const original = await fs.readFile(receipt, 'utf8')
+      await fs.rename(receipt, path.join(home, 'saved-receipt'))
+      await assert.rejects(launch(), /Missing Windows snapshot receipt/)
+      const accepted = JSON.parse(original)
+      const alias = transcript.replace('example', 'EXAMPLE')
+      const later = transcript.replace('example', 'other')
+      for (const bytes of [
+        '{', JSON.stringify({ ...accepted, version: 999 }),
+        JSON.stringify({ ...accepted, transcripts: [transcript, transcript] }),
+        JSON.stringify({ ...accepted, transcripts: [alias, transcript] }),
+        JSON.stringify({ ...accepted, transcripts: [later, transcript] }),
+      ]) {
+        await fs.writeFile(receipt, bytes)
+        await assert.rejects(launch())
+        assert.equal(await fs.readFile(receipt, 'utf8'), bytes)
+      }
+      await fs.writeFile(receipt, original)
+      const recovered = await launch()
+      await recovered.release()
+      assert.equal(await fs.exists(path.join(target, transcript)), false)
+    `)
+    expect(result).toEqual({ stdout: '', stderr: '', code: 0 })
+  })
+
   test.each(['desktop', 'headless'])('%s protects only the shared subtree with independent Windows install evidence', async entry => {
     const result = await startup(`
       import assert from 'node:assert/strict'

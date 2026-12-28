@@ -19,6 +19,8 @@ When a session is stopped on a permission request, a question or a plan review a
 
 Closing a tab never deletes the session; it stays in the sidebar. Right-click any tab and choose **Reopen Closed Tab** to bring back the session tabs closed since the app started, most recent first. If tabs keep piling up, set **Session tabs to keep** (5, 8, 12 or 20) under **Settings → General → Tabs**: whenever you open another session, and right when you lower the limit, the tabs over it close on their own, starting with the one you looked at least recently, while tabs that are running, waiting for you, or hold an unsent message are kept. The same section can turn off **Restore tabs on launch** so the app always starts with an empty tab bar. Both keep the old behavior by default.
 
+If you see **Could not save tab settings**, the change did not take effect. If you just downgraded, reopen the newer version that saved the settings. Older versions will not overwrite a format they do not recognize.
+
 The small line under the session title is metadata: project path, branch, model. A session is bound to one directory — to work on a different project, start a new session.
 
 ## Reading the conversation

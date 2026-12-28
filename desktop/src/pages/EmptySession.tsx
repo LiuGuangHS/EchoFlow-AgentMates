@@ -662,7 +662,12 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
           ...(isLean ? { agentProfile } : {}),
         },
       )
-      if (runtimeSelection) {
+      if (
+        explicitDraftSelection && ownsDraft() &&
+        useSessionRuntimeStore.getState().selections[DRAFT_RUNTIME_SELECTION_KEY] === explicitDraftSelection
+      ) {
+        runtimeStore.moveSelection(DRAFT_RUNTIME_SELECTION_KEY, sessionId)
+      } else if (runtimeSelection) {
         runtimeStore.setSelection(sessionId, runtimeSelection)
       }
       if (chooseRuntime) {
@@ -673,13 +678,8 @@ export function EmptySession({ initialWorkDir = '', visible = true, draftRevisio
         })
       }
       const ownedDraft = ownsDraft()
-      if (ownedDraft) {
-        if (explicitDraftSelection && useSessionRuntimeStore.getState().selections[DRAFT_RUNTIME_SELECTION_KEY] === explicitDraftSelection) {
-          runtimeStore.clearSelection(DRAFT_RUNTIME_SELECTION_KEY)
-        }
-        if (!useUIStore.getState().draftWorkspaceRequest) {
-          useUIStore.setState({ newSessionDraft: null })
-        }
+      if (ownedDraft && !useUIStore.getState().draftWorkspaceRequest) {
+        useUIStore.setState({ newSessionDraft: null })
       }
       return { sessionId, ownedDraft }
     } catch (error) {

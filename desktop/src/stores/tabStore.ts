@@ -7,7 +7,7 @@ import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { t } from '../i18n'
 import { teamMemberSessionId } from '../types/team'
 import { readTabBehavior, tabExtensions, unsupportedTabLayout } from '../lib/tabBehavior'
-import { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION, DESKTOP_PERSISTENCE_VERSION_KEY } from '../lib/legacyPreferenceMigration'
+import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from '../lib/legacyPreferenceMigration'
 import { useUIStore } from './uiStore'
 
 const TAB_STORAGE_KEY = 'agentmates-open-tabs'
@@ -75,7 +75,7 @@ type TabPersistence = {
 
 function readSavedTabs(): TabPersistence | null | undefined {
   // undefined means that the current client must leave this layout untouched.
-  if (Number(localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)) > CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION) return undefined
+  if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(localStorage))) return undefined
   const raw = localStorage.getItem(TAB_STORAGE_KEY)
   if (!raw) return null
   const parsed = JSON.parse(raw)

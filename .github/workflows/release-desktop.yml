@@ -71,6 +71,8 @@ jobs:
   release-contract:
     outputs:
       release_sha: ${{ steps.checkout.outputs.commit }}
+      previous: ${{ steps.freeze.outputs.previous }}
+      previous_release_sha: ${{ steps.freeze.outputs.previous_release_sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -150,6 +152,45 @@ jobs:
             echo "::error::Release note title does not match EchoFlow AgentMates v${VERSION}"
             exit 1
           fi
+
+      - &checkout-release-tools
+        name: Checkout release tools
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          persist-credentials: false
+
+      - &install-release-tools
+        name: Install release tool dependencies
+        working-directory: release-tools
+        run: bun install --frozen-lockfile
+
+      - name: Restore frozen upgrade inputs
+        if: github.run_attempt != '1'
+        uses: actions/download-artifact@v7
+        with:
+          name: desktop-upgrade-previous-${{ github.run_id }}
+          path: ${{ runner.temp }}
+
+      - name: Freeze previous desktop release
+        id: freeze
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ steps.checkout.outputs.commit }}
+        run: |
+          VERSION=$(node -p "require('./desktop/package.json').version")
+          bun --no-env-file release-tools/scripts/quality-gate/package-smoke/previous.ts --freeze "$VERSION"
+
+      - name: Archive frozen upgrade inputs
+        if: github.run_attempt == '1'
+        uses: actions/upload-artifact@v6
+        with:
+          name: desktop-upgrade-previous-${{ github.run_id }}
+          path: ${{ runner.temp }}/previous.json
+          if-no-files-found: error
+          retention-days: 30
 
   signing-preflight:
     needs: release-contract
@@ -412,6 +453,8 @@ jobs:
 
   release-verify-gate:
     name: release-verify-gate
+    outputs:
+      coverage_base_sha: ${{ needs.verify-full-quality.outputs.coverage_base_sha }}
     needs:
       - verify-governance
       - verify-runtime
@@ -444,6 +487,14 @@ jobs:
   build:
     needs:
       - signing-preflight
+      - release-contract
+    outputs:
+      macOS-ARM64: ${{ steps.handoff.outputs.macOS-ARM64 }}
+      macOS-x64: ${{ steps.handoff.outputs.macOS-x64 }}
+      Linux-x64: ${{ steps.handoff.outputs.Linux-x64 }}
+      Linux-ARM64: ${{ steps.handoff.outputs.Linux-ARM64 }}
+      Windows-x64: ${{ steps.handoff.outputs.Windows-x64 }}
+      Windows-ARM64: ${{ steps.handoff.outputs.Windows-ARM64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1062,6 +1113,9 @@ jobs:
         if: matrix.smoke_platform == 'windows'
         run: bun run scripts/refresh-windows-update-metadata.ts --verify-only --installer "desktop/build-artifacts/electron/EchoFlow-AgentMates-${{ steps.version.outputs.value }}-win-${{ matrix.arch }}.exe" --metadata desktop/build-artifacts/electron/latest.yml --app-update "desktop/build-artifacts/electron/${{ matrix.unpacked_dir }}/resources/app-update.yml"
 
+      - *checkout-release-tools
+      - *install-release-tools
+
       - name: Verify installed package identity for Linux upgrades
         if: matrix.smoke_platform == 'linux'
         working-directory: desktop/build-artifacts/electron
@@ -1069,7 +1123,7 @@ jobs:
         env:
           APP_VERSION: ${{ steps.version.outputs.value }}
           ARCH: ${{ matrix.arch }}
-        run: bun --no-env-file ../../../scripts/quality-gate/package-smoke/previous.ts --linux-packages "$ARCH" "$APP_VERSION" ./*.deb ./*.rpm
+        run: bun --no-env-file ../../../release-tools/scripts/quality-gate/package-smoke/previous.ts --linux-packages "$ARCH" "$APP_VERSION" ./*.deb ./*.rpm
 
       # The v0.8.0 repair handoff looks up this exact step name.
       - name: Verify original v0.7.7 installer and fingerprint the candidate
@@ -1079,8 +1133,9 @@ jobs:
           APP_VERSION: ${{ steps.version.outputs.value }}
           PLATFORM: ${{ matrix.smoke_platform }}
           ARCH: ${{ matrix.arch }}
-          GH_TOKEN: ${{ github.token }}
-        run: bun --no-env-file scripts/quality-gate/package-smoke/previous.ts "$ARCH" "$APP_VERSION" "$PLATFORM"
+          PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
+          RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
+        run: bun --no-env-file release-tools/scripts/quality-gate/package-smoke/previous.ts "$ARCH" "$APP_VERSION" "$PLATFORM"
 
       - name: Verify native Unix upgrade
         if: matrix.smoke_platform != 'windows'
@@ -1268,13 +1323,15 @@ jobs:
           done
 
       - name: Upload update metadata for merge
+        id: channels
         uses: actions/upload-artifact@v6
         with:
           name: desktop-update-metadata-${{ matrix.label }}
           path: desktop/build-artifacts/electron/latest*.yml
-          if-no-files-found: ignore
+          if-no-files-found: error
 
       - name: Upload release artifacts for final publish
+        id: bundle
         uses: actions/upload-artifact@v6
         with:
           name: desktop-release-artifacts-${{ matrix.label }}
@@ -1286,9 +1343,21 @@ jobs:
             desktop/build-artifacts/electron/*.deb
             desktop/build-artifacts/electron/*.rpm
             desktop/build-artifacts/electron/*.blockmap
-            desktop/build-artifacts/electron/*.yml
+            !desktop/build-artifacts/electron/*.AppImage.blockmap
+            desktop/build-artifacts/electron/latest*.yml
             desktop/build-artifacts/electron/upgrade-${{ matrix.smoke_platform }}-${{ matrix.arch }}.json
           if-no-files-found: error
+
+      - name: Bind matrix archives to the successful attempt
+        id: handoff
+        shell: bash
+        env:
+          BUNDLE_ID: ${{ steps.bundle.outputs.artifact-id }}
+          BUNDLE_DIGEST: ${{ steps.bundle.outputs.artifact-digest }}
+          CHANNEL_ID: ${{ steps.channels.outputs.artifact-id }}
+          CHANNEL_DIGEST: ${{ steps.channels.outputs.artifact-digest }}
+        run: |
+          echo "${{ matrix.label }}=$GITHUB_RUN_ATTEMPT:$BUNDLE_ID:${BUNDLE_DIGEST#sha256:}:$CHANNEL_ID:${CHANNEL_DIGEST#sha256:}" >> "$GITHUB_OUTPUT"
 
   publish-release:
     name: Stage desktop release draft
@@ -1297,6 +1366,7 @@ jobs:
       - build
       - release-verify-gate
       - signing-preflight
+      - release-contract
     runs-on: ubuntu-latest
     # Shared by Release Please draft creation, draft asset uploads and promotion.
     concurrency:
@@ -1304,13 +1374,25 @@ jobs:
       cancel-in-progress: false
       queue: max
     steps:
-      - name: Checkout
+      - name: Checkout release tools
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+
+      - name: Checkout candidate version and notes
         uses: actions/checkout@v5
         with:
           ref: ${{ inputs.release_sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+          sparse-checkout: |
+            desktop/package.json
+            release-notes
+          sparse-checkout-cone-mode: false
 
       - name: Read version
         id: version
+        working-directory: candidate
         shell: bash
         run: |
           VERSION=$(node -p "require('./desktop/package.json').version")
@@ -1362,6 +1444,7 @@ jobs:
 
       - name: Load release notes
         id: release_notes
+        working-directory: candidate
         shell: bash
         run: |
           NOTES_FILE="release-notes/v${{ steps.version.outputs.value }}.md"
@@ -1384,12 +1467,56 @@ jobs:
       - name: Install root dependencies
         run: bun install --frozen-lockfile
 
-      - name: Download release artifacts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: desktop-release-artifacts-*
-          path: artifacts/release-assets
-          merge-multiple: true
+      - name: Collect desktop matrix inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_ARTIFACTS: ${{ toJSON(needs.build.outputs) }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          archive=$(mktemp "$RUNNER_TEMP/desktop.XXXXXXXX")
+          trap 'rm -f "$archive"' EXIT
+          download() {
+            local id=$1 digest=$2 directory=$3
+            [[ "$id" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$archive"
+            if ! printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status; then
+              echo "::error::$label artifact $id differs from the matrix upload digest."
+              exit 1
+            fi
+            mkdir "$directory"
+            unzip -q "$archive" -d "$directory"
+          }
+          mkdir -p artifacts/matrix artifacts/channels
+          mkdir artifacts/release-assets artifacts/update-metadata artifacts/evidence
+          for label in {Windows,macOS,Linux}-{x64,ARM64}; do
+            binding=$(jq -er --arg label "$label" 'select(length == 6) | .[$label]' <<< "$MATRIX_ARTIFACTS")
+            IFS=: read -r attempt bundle_id bundle_digest channel_id channel_digest <<< "$binding"
+            [[ "$attempt" =~ ^[1-9][0-9]*$ && "$attempt" -le "$GITHUB_RUN_ATTEMPT" ]]
+            bundle="artifacts/matrix/$label"
+            download "$bundle_id" "$bundle_digest" "$bundle"
+            download "$channel_id" "$channel_digest" "artifacts/channels/$label"
+            jq -e --argjson attempt "$attempt" '.runAttempt == $attempt or error("runAttempt mismatch with matrix upload")' "$bundle/upgrade-${label,,}.json" >/dev/null
+            raw=(artifacts/channels/"$label"/*)
+            [[ ${#raw[@]} == 1 && -f "${raw[0]}" && ! -L "${raw[0]}" ]]
+            channel=${raw[0]##*/}
+            [[ "$channel" == latest*-"$label".yml ]]
+            cmp "${raw[0]}" "$bundle/$channel"
+            ln -T "${raw[0]}" "artifacts/update-metadata/$channel"
+            for file in "$bundle"/*; do
+              [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+              name=${file##*/}
+              case "$name" in
+                "$channel") continue ;;
+                "upgrade-${label,,}.json") destination=evidence ;;
+                upgrade-*.json) echo "::error::Unexpected upgrade report: $file"; exit 1 ;;
+                *) destination=release-assets ;;
+              esac
+              ln -T "$file" "artifacts/$destination/$name"
+            done
+          done
+          sha256sum artifacts/evidence/upgrade-*.json > "$RUNNER_TEMP/desktop-reports.sha256"
 
       - name: Validate complete release asset set
         shell: bash
@@ -1425,22 +1552,13 @@ jobs:
             printf '::error::Missing complete release assets: %s\n' "${missing[*]}"
             exit 1
           fi
-          # The upload glob includes every executable. A leaked bootstrap,
-          # helper or stale architecture must never become a release asset.
-          shopt -s nullglob
-          for file in artifacts/release-assets/*.exe artifacts/release-assets/*.exe.blockmap; do
+          shopt -s nullglob dotglob
+          for file in artifacts/release-assets/*; do
             if ! printf '%s\n' "${expected[@]}" | grep -Fxq -- "${file##*/}"; then
-              echo "::error::Unexpected Windows release asset: $file"
+              echo "::error::Unexpected release asset: $file"
               exit 1
             fi
           done
-
-      - name: Download update metadata artifacts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: desktop-update-metadata-*
-          path: artifacts/update-metadata
-          merge-multiple: true
 
       - name: Exclude unsigned macOS update metadata
         if: needs.signing-preflight.outputs.macos_signed == 'false'
@@ -1477,100 +1595,135 @@ jobs:
             exit 1
           fi
 
-      - name: Publish existing GitHub release by ID
-        if: steps.release.outputs.release_id != ''
+      - name: Verify desktop staging inputs
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.version.outputs.value }}
+          MACOS_SIGNED: ${{ needs.signing-preflight.outputs.macos_signed }}
+          OFFICIAL_RELEASE: ${{ inputs.official_release }}
+          RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
+          PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
+        run: |
+          printf '%s\n' "$PREVIOUS_RELEASE" > artifacts/evidence/previous.json
+          bun --no-env-file -e '
+            import { stagingAssets } from "./desktop/scripts/verify-desktop-upgrade"
+            console.log(JSON.stringify(await stagingAssets("artifacts", process.env)))
+          ' > "$RUNNER_TEMP/desktop-assets.json"
+
+      - name: Report release comparison ranges
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
+          COVERAGE_BASE_SHA: ${{ needs.release-verify-gate.outputs.coverage_base_sha }}
+        run: |
+          set -euo pipefail
+          previous=$(jq -er 'select(.candidate_sha == env.RELEASE_SHA) | .previous_release_sha' artifacts/evidence/previous.json)
+          [[ "$COVERAGE_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$previous" =~ ^[0-9a-f]{40}$ && "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo '## Release comparison ranges'
+            printf 'Coverage (first-parent policy): `%s...%s`\n\n' "$COVERAGE_BASE_SHA" "$RELEASE_SHA"
+            printf 'Upgrade (previous stable release): `%s...%s`\n' "$previous" "$RELEASE_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -n --arg coverage_base_sha "$COVERAGE_BASE_SHA" --arg previous_release_sha "$previous" --arg candidate_sha "$RELEASE_SHA" \
+            '{coverage_base_sha: $coverage_base_sha, previous_release_sha: $previous_release_sha, candidate_sha: $candidate_sha}' \
+            > artifacts/evidence/comparison.json
+
+      - name: Upload verified desktop draft
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          APP_VERSION: ${{ steps.version.outputs.value }}
           RELEASE_TAG: v${{ steps.version.outputs.value }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
           RELEASE_NAME: EchoFlow AgentMates v${{ steps.version.outputs.value }}
           RELEASE_BODY: ${{ steps.release_notes.outputs.body }}
           MACOS_SIGNED: ${{ needs.signing-preflight.outputs.macos_signed }}
           OFFICIAL_RELEASE: ${{ inputs.official_release }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
+          PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
         run: |
-          release_path="repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
+          set -euo pipefail
+          [[ "$RELEASE_TAG" == "v$APP_VERSION" ]]
+          releases="repos/${GITHUB_REPOSITORY}/releases"
           draft_filter='select(.id == $id and .tag_name == env.RELEASE_TAG and .draft == true)'
-          if ! gh api "$release_path" | jq -e --argjson id "$RELEASE_ID" "$draft_filter" >/dev/null; then
-            echo "::error::Verified release identity or draft state changed before upload."
+          read_assets() {
+            gh api "$releases/$RELEASE_ID/assets?per_page=100" --paginate --slurp |
+              jq -ce 'select(length > 0 and all(.[]; type == "array")) | [.[][] | {name, digest, state}] | sort_by(.name)'
+          }
+          existing='[]'
+          if [[ -n "$RELEASE_ID" ]]; then
+            release_path="$releases/$RELEASE_ID"
+            gh api "$release_path" | jq -e --argjson id "$RELEASE_ID" "$draft_filter" >/dev/null
+            existing=$(read_assets)
+            method=PATCH
+          else
+            [[ "$OFFICIAL_RELEASE" != true ]]
+            gh api "$releases?per_page=100" --paginate --slurp |
+              jq -e 'length > 0 and all(.[][]; .tag_name != env.RELEASE_TAG)' >/dev/null
+            release_path="$releases"
+            method=POST
+          fi
+          expected=$(cat "$RUNNER_TEMP/desktop-assets.json")
+          current=$(bun --no-env-file -e '
+            import { stagingAssets } from "./desktop/scripts/verify-desktop-upgrade"
+            console.log(JSON.stringify(await stagingAssets("artifacts", process.env)))
+          ')
+          if [[ "$current" != "$expected" ]]; then
+            echo '::error::Desktop assets changed after verification.'
             exit 1
           fi
-          metadata=$(gh api --method PATCH "$release_path" \
-            -f "tag_name=${RELEASE_TAG}" -f "name=${RELEASE_NAME}" -f "body=${RELEASE_BODY}" -F draft=true -F prerelease=false |
-            jq -ce --argjson id "$RELEASE_ID" "$draft_filter"' |
-              select(.name == env.RELEASE_NAME and .body == env.RELEASE_BODY and .prerelease == false) | {name, body, prerelease}')
-          # A previous signed draft may have left an updater channel behind.
-          if [ "$MACOS_SIGNED" = "false" ]; then
-            assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")
-            asset_id=$(jq -r '.[] | select(.name == "latest-mac.yml") | .id' <<<"$assets")
-            if [ -n "$asset_id" ]; then
-              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
-            fi
+          ref="refs/tags/$RELEASE_TAG"
+          tags=$(git ls-remote --tags origin "$ref" "$ref^{}")
+          if [[ -z "$tags" ]]; then
+            [[ "$OFFICIAL_RELEASE" != true && -z "$REQUESTED_TAG" ]]
+            draft_filter+=' | select(.target_commitish == env.RELEASE_SHA)'
+          else
+            target=$(awk -v ref="$ref" '$2 == ref { commit=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : commit }' <<< "$tags")
+            [[ "$target" == "$RELEASE_SHA" ]]
           fi
-          shopt -s nullglob
-          files=(
-            artifacts/release-assets/*.dmg
-            artifacts/release-assets/*.zip
-            artifacts/release-assets/*.exe
-            artifacts/release-assets/*.AppImage
-            artifacts/release-assets/*.deb
-            artifacts/release-assets/*.rpm
-            artifacts/release-assets/*.blockmap
-            artifacts/update-metadata-standard/*.yml
-          )
-          manifest=$(mktemp)
-          for file in "${files[@]}"; do
-            asset_name=$(basename "$file")
-            if [ "$OFFICIAL_RELEASE" = 'true' ]; then
-              digest=$(sha256sum "$file")
-              jq -cn --arg name "$asset_name" --arg digest "sha256:${digest%% *}" \
-                '{name: $name, digest: $digest, state: "uploaded"}' >> "$manifest"
+          verify_reports() {
+            sha256sum artifacts/evidence/upgrade-*.json | diff -u "$RUNNER_TEMP/desktop-reports.sha256" -
+          }
+          verify_reports
+          verified_metadata() {
+            jq -ce --argjson id "$RELEASE_ID" "$draft_filter"' |
+              select(.name == env.RELEASE_NAME and .body == env.RELEASE_BODY and .prerelease == false) | {name, body, prerelease}'
+          }
+          if [[ "$existing" == '[]' ]]; then
+            staged=$(gh api --method "$method" "$release_path" \
+              -f "tag_name=${RELEASE_TAG}" -f "target_commitish=${RELEASE_SHA}" \
+              -f "name=${RELEASE_NAME}" -f "body=${RELEASE_BODY}" -F draft=true -F prerelease=false)
+            if [[ -z "$RELEASE_ID" ]]; then
+              RELEASE_ID=$(jq -er '.id | select(type == "number" and . > 0 and floor == .)' <<< "$staged")
             fi
-            assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100")
-            asset_id=$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .id' <<<"$assets")
-            if [ -n "$asset_id" ]; then
-              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >/dev/null
-            fi
-            gh api --method POST \
-              -H 'Content-Type: application/octet-stream' --input "$file" \
-              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${asset_name}" >/dev/null
-          done
+            verified_metadata <<< "$staged" >/dev/null
+            while IFS= read -r asset_name; do
+              directory=release-assets
+              if [[ "$asset_name" == *.yml ]]; then directory=update-metadata-standard; fi
+              gh api --method POST \
+                -H 'Content-Type: application/octet-stream' --input "artifacts/$directory/$asset_name" \
+                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${asset_name}" >/dev/null
+            done < <(jq -r '.[].name' <<< "$expected")
+          elif [[ "$OFFICIAL_RELEASE" != true || "$GITHUB_RUN_ATTEMPT" -le 1 || "$existing" != "$expected" ]]; then
+            echo '::error::Review existing draft assets. Only an exact official retry can recover a receipt.'
+            exit 1
+          fi
+          actual=$(read_assets)
+          if [[ "$actual" != "$expected" ]]; then
+            echo '::error::Draft assets do not match the local release files and SHA-256 digests.'
+            exit 1
+          fi
+          metadata=$(gh api "$releases/$RELEASE_ID" | verified_metadata)
           if [ "$OFFICIAL_RELEASE" = 'true' ]; then
-            expected=$(jq -cs 'sort_by(.name) | select(length > 0)' "$manifest")
-            actual=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" --paginate --slurp |
-              jq -ce '[.[][] | {name, digest, state}] | sort_by(.name)')
-            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-              echo '::error::Draft assets do not match the local release files and SHA-256 digests.'
-              exit 1
-            fi
+            verify_reports
             jq -n --arg tag "$RELEASE_TAG" --arg release_sha "$RELEASE_SHA" --arg workflow_sha "$GITHUB_SHA" \
               --argjson release_id "$RELEASE_ID" --argjson run_id "$GITHUB_RUN_ID" --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
               --argjson assets "$expected" --argjson metadata "$metadata" \
               '{tag: $tag, release_sha: $release_sha, workflow_sha: $workflow_sha,
                 release_id: $release_id, run_id: $run_id, run_attempt: $run_attempt, assets: $assets, metadata: $metadata}' \
-              > "$RUNNER_TEMP/desktop-release-receipt.json"
+              > artifacts/desktop-release-receipt.json
           fi
-
-      - name: Publish complete GitHub release
-        if: steps.release.outputs.release_id == ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.value }}
-          name: EchoFlow AgentMates v${{ steps.version.outputs.value }}
-          body: ${{ steps.release_notes.outputs.body }}
-          draft: true
-          prerelease: false
-          fail_on_unmatched_files: true
-          files: |
-            artifacts/release-assets/*.dmg
-            artifacts/release-assets/*.zip
-            artifacts/release-assets/*.exe
-            artifacts/release-assets/*.AppImage
-            artifacts/release-assets/*.deb
-            artifacts/release-assets/*.rpm
-            artifacts/release-assets/*.blockmap
-            artifacts/update-metadata-standard/*.yml
 
       - name: Upload official draft checksum receipt
         if: inputs.official_release == true
@@ -1578,7 +1731,11 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: desktop-release-receipt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/desktop-release-receipt.json
+          path: |
+            artifacts/desktop-release-receipt.json
+            artifacts/evidence/previous.json
+            artifacts/evidence/comparison.json
+            artifacts/evidence/upgrade-*.json
           if-no-files-found: error
           retention-days: 30
 
@@ -1593,10 +1750,8 @@ jobs:
         run: |
           printf '## Desktop draft staged\n\n- Tag: `%s`\n- Release SHA: `%s`\n- [Checksum receipt](%s) artifact ID: `%s`\n\nReview evidence for these exact bytes before dispatching Release Please from main with this artifact ID.\n' \
             "$RELEASE_TAG" "$RELEASE_SHA" "$RECEIPT_URL" "$RECEIPT_ID" >> "$GITHUB_STEP_SUMMARY"
-          echo 'The checksum receipt identifies staged bytes. Review upgrade-*.json in the six desktop-release-artifacts bundles against that receipt and the previous release using verify-desktop-upgrade.ts --phase smoke.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Use evidence/previous.json and all six evidence/upgrade-*.json reports from the linked receipt archive. Verify them against the staged assets with verify-desktop-upgrade.ts --phase smoke. Do not mix reports from other attempts.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep workflow-dispatch release as draft
         if: github.event_name == 'workflow_dispatch' && inputs.draft == true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release view "v${{ steps.version.outputs.value }}" --json isDraft --jq 'if .isDraft then "release remains draft" else error("workflow-dispatch release was published unexpectedly") end' --repo "${{ github.repository }}"
+        run: echo 'Verified by ID that the workflow-dispatch release remains draft.'

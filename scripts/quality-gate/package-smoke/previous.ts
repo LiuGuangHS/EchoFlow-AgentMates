@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, lstatSync, mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
 import { sha256File } from './upgrade'
@@ -34,16 +34,6 @@ export function upgradePackages(platform: string, arch: string) {
   }
 }
 
-async function resolvePackages(version: string, platform: string, arch: string) {
-  if (version === '0.8.0') return { ...upgradePackages(process.platform, arch), previousVersion: '0.7.7' }
-  // The offline verifier imports the original digest pins from this module.
-  const { selectUpgradePackages } = await import('../../../desktop/scripts/verify-desktop-upgrade')
-  const pages = execFileSync('gh', [
-    'api', '--paginate', '--slurp', `repos/${PRODUCT_IDENTITY.repoSlug}/releases?per_page=100`,
-  ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-  return selectUpgradePackages(JSON.parse(pages).flat(), version, platform, arch)
-}
-
 function installerDigest(file: string) {
   const stat = lstatSync(file)
   assert(stat.isFile() && stat.size > 0, `Invalid installer: ${file}`)
@@ -68,13 +58,33 @@ function verifyLinuxPackages(args: string[]) {
 
 async function main() {
   if (process.argv[2] === '--linux-packages') return verifyLinuxPackages(process.argv.slice(3))
-  const { RUNNER_TEMP, GITHUB_OUTPUT } = process.env
+  const { RUNNER_TEMP, GITHUB_OUTPUT, RELEASE_SHA, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, PREVIOUS_RELEASE } = process.env
   assert.ok(RUNNER_TEMP && GITHUB_OUTPUT && process.env.GITHUB_ACTIONS === 'true')
   const [arch, version, platform] = process.argv.slice(2)
+  assert.ok(RELEASE_SHA && GITHUB_RUN_ID && GITHUB_RUN_ATTEMPT)
+  const runId = Number(GITHUB_RUN_ID)
+  const { freezeUpgradeRelease, validateFrozenRelease, selectUpgradePackages } = await import('../../../desktop/scripts/verify-desktop-upgrade')
+  if (arch === '--freeze') {
+    const path = join(RUNNER_TEMP, 'previous.json')
+    const peel = (tag: string) => execFileSync('git', ['rev-parse', '--verify', `refs/tags/${tag}^{commit}`], { encoding: 'utf8' }).trim()
+    if (GITHUB_RUN_ATTEMPT === '1') {
+      const pages = execFileSync('gh', [
+        'api', '--paginate', '--slurp', `repos/${PRODUCT_IDENTITY.repoSlug}/releases?per_page=100`,
+      ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+      const selected = freezeUpgradeRelease(JSON.parse(pages).flat(), version, RELEASE_SHA, runId, peel)
+      writeFileSync(path, JSON.stringify(selected), { flag: 'wx' })
+    }
+    const frozen = validateFrozenRelease(JSON.parse(readFileSync(path, 'utf8')), version, RELEASE_SHA, runId)
+    assert.equal(peel(frozen.tag_name), frozen.previous_release_sha, 'Previous release tag moved')
+    appendFileSync(GITHUB_OUTPUT, `previous=${JSON.stringify(frozen)}\nprevious_release_sha=${frozen.previous_release_sha}\n`)
+    return
+  }
   assert.equal(process.arch, arch, 'Upgrade verification requires a native runner')
   const nativePlatform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform
   assert.equal(nativePlatform, platform, 'Upgrade platform mismatch')
-  const pkg = await resolvePackages(version, platform, arch)
+  assert.ok(PREVIOUS_RELEASE, 'Missing frozen previous release')
+  const frozen = validateFrozenRelease(JSON.parse(PREVIOUS_RELEASE), version, RELEASE_SHA, runId)
+  const pkg = selectUpgradePackages([frozen], version, platform, arch)
   const candidate = resolve('desktop/build-artifacts/electron', pkg.candidate)
   const candidateHash = await installerDigest(candidate)
   assert.notEqual(candidateHash, pkg.sha256, 'Expected distinct installer digests')

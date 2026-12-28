@@ -283,10 +283,13 @@ export type StorageMigrationSource = {
   archive?: true
 }
 
+type WindowsSnapshotLock = { check(): Promise<void>; assertHeld?(): void; release(): Promise<void> }
+
 export type StorageMigrationHooks = {
   /** Must drain/stop ALL known writers, including processes not using leases.
    * Throw if an external writer cannot be ruled out. Rechecked at boundaries. */
   assertQuiescent(roots: readonly string[]): Promise<void>
+  lockWindowsSnapshot?(files: readonly string[], signal: AbortSignal): Promise<WindowsSnapshotLock>
   /** Positive NSIS evidence applies only when selecting new startup sources. */
   hasIndependentWindowsInstall?(): Promise<boolean>
   /** Must validate a stopped SQLite snapshot including its WAL, without mutating it. */
@@ -1676,6 +1679,7 @@ async function assertLegacyIndex(directory: string, binding: StorageBinding, pub
       await assertUnlinkedDirectoryPath(ancestor)
       await fs.mkdir(binding.root, { recursive: true, mode: 0o700 })
       await assertUnlinkedDirectoryPath(binding.root)
+      if (inspect) await recoverIndexInspection(binding)
       await fs.mkdir(temporary, { mode: 0o700 })
       acquired = true
       release = await processReceipt(path.join(temporary, inspectionReceipt))
@@ -2229,9 +2233,21 @@ export async function cancelStorageHandoff(launch: StorageHandoffLaunch): Promis
 
 const splitHistory = (binding: StorageBinding) => path.join(binding.internalDir, 'migration-history', 'windows-split-v1')
 
+async function splitReceiptState(history: string) {
+  if (!await present(history)) return
+  await assertUnlinkedDirectoryPath(history)
+  const entries = await fs.readdir(history)
+  if (entries.includes('pending.json')) return 'pending'
+  if (entries.includes('accepted.json')) return 'accepted'
+  if (entries.length) throw new Error('Missing Windows snapshot receipt')
+}
+
 // Split imports have a separate receipt, independent of ordinary migration journals.
 export async function assertNoPendingWindowsImport(binding: StorageBinding): Promise<void> {
-  if (await present(path.join(splitHistory(binding), 'pending.json'))) throw new Error('Windows profile import is pending')
+  const history = splitHistory(binding)
+  const state = await splitReceiptState(history)
+  if (state === 'pending') throw new Error('Windows profile import is pending')
+  if (state === 'accepted') await readSplitReceipt(path.join(history, 'accepted.json'))
 }
 
 /** A populated Windows desktop already owns Local. The two unmarked shared
@@ -2262,6 +2278,19 @@ async function windowsSplitSources(input: StorageMigrationInput): Promise<boolea
 }
 
 type SplitFile = { relative: string; identity: FileIdentity }
+type SplitReceipt = { digest: string; provider: string } & (
+  { version: 1 } | { version: 2; transcripts: string[]; sessions: string }
+)
+
+function orderSplitFiles(files: SplitFile[]) {
+  const seen = new Set<string>()
+  for (const file of files) {
+    const key = file.relative.toLowerCase()
+    if (seen.has(key)) throw new Error('Duplicate Windows snapshot path')
+    seen.add(key)
+  }
+  return files.sort((left, right) => left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0)
+}
 
 async function splitInventory(input: StorageMigrationInput): Promise<SplitFile[]> {
   const files: SplitFile[] = []
@@ -2280,7 +2309,12 @@ async function splitInventory(input: StorageMigrationInput): Promise<SplitFile[]
       files.push({ relative, identity: await regularIdentity(entry.source) })
     }
   }
-  return files.sort((a, b) => a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0)
+  if (!input.sources.some(source => source.layout === 'desktop-state')) {
+    for (const name of legacyDesktopStateNames) {
+      if (await present(path.join(homedir(), '.claude', name))) throw new Error('Windows legacy storage changed during snapshot')
+    }
+  }
+  return orderSplitFiles(files)
 }
 
 function splitDigest(files: SplitFile[]): string {
@@ -2289,10 +2323,24 @@ function splitDigest(files: SplitFile[]): string {
   return createHash('sha256').update(JSON.stringify(manifest)).digest('hex')
 }
 
-async function indexedSessionFiles(binding: StorageBinding, shared: string, snapshots: string): Promise<SplitFile[]> {
+function splitTranscript(relative: string): boolean {
+  const parts = relative.split(path.sep)
+  return safeRelative(relative) && !relative.includes(':') && parts.length === 3 && parts[0] === 'projects' &&
+    /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.jsonl$/i.test(parts[2]!)
+}
+
+function assertSplitTranscripts(paths: unknown): void {
+  if (!Array.isArray(paths) || paths.some((file, index) =>
+    typeof file !== 'string' || !splitTranscript(file) || (index > 0 && file <= paths[index - 1])) ||
+    new Set(paths.map(file => file.toLowerCase())).size !== paths.length) {
+    throw new Error('Invalid Windows snapshot receipt transcripts')
+  }
+}
+
+async function indexedSessionPaths(binding: StorageBinding, shared: string): Promise<Map<string, Set<number>>> {
   const transcripts = new Map<string, Set<number>>()
   for (const name of [LEGACY_INTERNAL_DIR, INTERNAL_DIR]) {
-    const directory = path.join(snapshots, name, 'db')
+    const directory = path.join(shared, name, 'db')
     const rows: Record<string, unknown>[] = []
     await assertLegacyIndex(directory, binding, undefined, database => {
       rows.push(...database.prepare(`SELECT transcript_path, session_id, size_bytes FROM sessions
@@ -2301,22 +2349,31 @@ async function indexedSessionFiles(binding: StorageBinding, shared: string, snap
     for (const { transcript_path: file, session_id: id, size_bytes: size } of rows) {
       if (typeof file !== 'string' || typeof id !== 'string' || typeof size !== 'number' || !path.isAbsolute(file)) continue
       const relative = path.relative(shared, file)
-      const parts = relative.split(path.sep)
-      if (!safeRelative(relative) || parts.length !== 3 || parts[0] !== 'projects' || parts[2] !== id + '.jsonl' ||
-          !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id) || /[:]/.test(relative)) continue
+      if (!splitTranscript(relative) || path.basename(relative) !== id + '.jsonl') continue
       const sizes = transcripts.get(relative) ?? new Set<number>()
       sizes.add(size)
       transcripts.set(relative, sizes)
     }
   }
+  return transcripts
+}
+
+async function indexedSessionFiles(shared: string, paths: readonly string[], sizes?: Map<string, Set<number>>): Promise<SplitFile[]> {
   const files: SplitFile[] = []
-  for (const [relative, sizes] of transcripts) {
+  for (const relative of paths) {
+    if (!splitTranscript(relative)) throw new Error('Invalid Windows snapshot transcript')
     const file = path.join(shared, relative)
-    if (!await present(file)) continue
-    const identity = await regularIdentity(file)
-    if (!sizes.has(identity.size)) throw new Error('Indexed session changed since the last legacy snapshot')
-    files.push({ relative, identity })
     const children = file.slice(0, -'.jsonl'.length)
+    if (!await present(file)) {
+      if (await present(children)) {
+        await assertUnlinkedDirectoryPath(children)
+        if ((await fs.readdir(children)).length) throw new Error('Missing indexed Windows transcript with retained session data')
+      }
+      continue
+    }
+    const identity = await regularIdentity(file)
+    if (sizes && !sizes.get(relative)?.has(identity.size)) throw new Error('Indexed session changed since the last legacy snapshot')
+    files.push({ relative, identity })
     if (!await present(children)) continue
     await assertUnlinkedDirectoryPath(children)
     for (const item of await scanMigrationFiles(children)) {
@@ -2324,7 +2381,34 @@ async function indexedSessionFiles(binding: StorageBinding, shared: string, snap
       if (item.kind === 'file') files.push({ relative: path.relative(shared, item.source), identity: await regularIdentity(item.source) })
     }
   }
-  return files
+  return orderSplitFiles(files)
+}
+
+async function retainedSessionFiles(snapshots: string): Promise<SplitFile[]> {
+  const projects = path.join(snapshots, 'projects')
+  if (!await present(projects)) return []
+  await assertUnlinkedDirectoryPath(projects)
+  const files: SplitFile[] = []
+  for (const item of await scanMigrationFiles(projects)) {
+    if (item.kind === 'link') throw new Error('Linked Windows snapshot data')
+    if (item.kind === 'file') files.push({ relative: path.relative(snapshots, item.source), identity: await regularIdentity(item.source) })
+  }
+  return orderSplitFiles(files)
+}
+
+async function readSplitReceipt(file: string, digest?: string): Promise<{ receipt: SplitReceipt; identity: FileIdentity }> {
+  const identity = await regularIdentity(file)
+  const receipt = JSON.parse(await fs.readFile(file, 'utf8'))
+  await checkFile(file, identity)
+  if (!receipt || ![1, 2].includes(receipt.version) ||
+      typeof receipt.digest !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.digest) ||
+      typeof receipt.provider !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.provider)) throw new Error('Invalid Windows snapshot receipt')
+  if (digest !== undefined && receipt.digest !== digest) throw new Error('Windows legacy storage changed after snapshot')
+  if (receipt.version === 2) {
+    assertSplitTranscripts(receipt.transcripts)
+    if (typeof receipt.sessions !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.sessions)) throw new Error('Invalid Windows snapshot receipt')
+  }
+  return { receipt, identity }
 }
 
 async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<StorageMigrationResult> {
@@ -2335,26 +2419,59 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
   const intent = path.join(history, 'pending.json')
   const accepted = path.join(history, 'accepted.json')
   const ready = { state: 'ready' as const, issues: [] }
-  if (await present(accepted) && await present(intent)) throw new Error('Conflicting Windows snapshot receipts')
-  const files = await splitInventory(input)
-  const digest = splitDigest(files)
-  const checkReceipt = async (file: string) => {
-    await regularIdentity(file)
-    const receipt = JSON.parse(await fs.readFile(file, 'utf8'))
-    if (receipt.version !== 1 || receipt.digest !== digest) throw new Error('Windows legacy storage changed after snapshot')
-    return receipt
+  const verifyAccepted = async () => {
+    if (await present(intent)) throw new Error('Conflicting Windows snapshot receipts')
+    const { receipt } = await readSplitReceipt(accepted, splitDigest(await splitInventory(input)))
+    if (receipt.version === 1) {
+      const retained = await retainedSessionFiles(snapshots)
+      const paths = [...(await indexedSessionPaths(binding, shared)).keys()]
+      if (splitDigest(await indexedSessionFiles(shared, paths)) !== splitDigest(retained)) throw new Error('Windows indexed sessions changed after snapshot')
+    } else if (splitDigest(await indexedSessionFiles(shared, receipt.transcripts)) !== receipt.sessions) {
+      throw new Error('Windows indexed sessions changed after snapshot')
+    }
+    return ready
   }
   // Sidecars share the accepted root. Never replay a snapshot over subsequent user edits.
-  if (await present(accepted)) { await checkReceipt(accepted); return ready }
+  if (await present(accepted)) return verifyAccepted()
   const release = await lockStorageMigration(binding)
+  let snapshot: WindowsSnapshotLock | undefined
   try {
-    if (await present(accepted)) { await checkReceipt(accepted); return ready }
+    if (await present(accepted)) return await verifyAccepted()
     for (const journal of await readJournals(binding)) {
       if (journal.state !== 'ready') return resultOf(journal)
       await assertNoFork(journal)
     }
-    if (!hooks.permissions || !hooks.upgradeJson || !hooks.validateSQLite) throw new Error('Windows snapshot validators required')
+    if (!hooks.permissions || !hooks.upgradeJson || !hooks.validateSQLite || !hooks.lockWindowsSnapshot) throw new Error('Windows snapshot validators required')
     const signal = hooks.signal ?? new AbortController().signal
+    signal.throwIfAborted()
+    const files = await splitInventory(input)
+    const digest = splitDigest(files)
+    const pending = await splitReceiptState(history) === 'pending' ? await readSplitReceipt(intent, digest) : undefined
+    const previous = pending?.receipt
+    const indexed = await indexedSessionPaths(binding, shared)
+    const transcripts = [...indexed.keys()].sort()
+    assertSplitTranscripts(transcripts)
+    const sessions = await indexedSessionFiles(shared, transcripts, indexed)
+    const sessionDigest = splitDigest(sessions)
+    if (previous && (previous.version === 1
+      ? splitDigest(await retainedSessionFiles(snapshots)) !== sessionDigest
+      : previous.sessions !== sessionDigest || JSON.stringify(previous.transcripts) !== JSON.stringify(transcripts))) {
+      throw new Error('Windows indexed sessions changed after snapshot')
+    }
+    const selected = [...files, ...sessions]
+    const held = await hooks.lockWindowsSnapshot(selected.map(file => path.join(shared, file.relative)), signal)
+    snapshot = held
+    const verifySource = async () => {
+      signal.throwIfAborted()
+      const current = [...await splitInventory(input), ...await indexedSessionFiles(shared, transcripts)]
+      if (!await windowsSplitSources(input) || current.length !== selected.length || current.some((file, index) =>
+        file.relative !== selected[index]!.relative || !sameFile(file.identity, selected[index]!.identity))) {
+        throw new Error('Windows legacy storage changed during snapshot')
+      }
+      signal.throwIfAborted()
+    }
+    await held.check()
+    await verifySource()
     const providers = path.join(binding.internalDir, 'providers.json')
     await assertLegacyProviders(binding.internalDir)
     await assertLegacyProviders(path.join(shared, LEGACY_INTERNAL_DIR))
@@ -2363,10 +2480,17 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     await fs.mkdir(history, { recursive: true, mode: 0o700 })
     await assertUnlinkedDirectoryPath(history)
     await hooks.permissions.restrictStaging(history, signal)
-    const pending = await present(intent)
-    const receipt = pending ? await checkReceipt(intent) : { version: 1, digest, provider: before.digest }
-    if (!pending) await durableJson(intent, receipt)
-    if (!/^[a-f0-9]{64}$/.test(receipt.provider)) throw new Error('Invalid Windows provider snapshot')
+    if (pending) await checkFile(intent, pending.identity)
+    else if (await splitReceiptState(history)) throw new Error('Windows snapshot receipt changed during import')
+    if (await present(accepted)) throw new Error('Conflicting Windows snapshot receipts')
+    const receipt = { ...previous, version: 2, digest, provider: previous?.provider ?? before.digest, transcripts, sessions: sessionDigest }
+    if (!previous || previous.version === 1) await durableJson(intent, receipt)
+    const intentIdentity = pending?.receipt.version === 2 ? pending.identity : await regularIdentity(intent)
+    const verifyIntent = async () => {
+      await checkFile(intent, intentIdentity)
+      if (await present(accepted)) throw new Error('Conflicting Windows snapshot receipts')
+      signal.throwIfAborted()
+    }
     const saved = path.join(history, 'local-providers.json')
     await copyExclusive(providers, saved, receipt.provider, history, binding.root)
     await runMigrationBatches(files, async file => {
@@ -2387,12 +2511,12 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     await durableJson(staged, merged)
     const next = await regularIdentity(staged)
     if (before.digest !== receipt.provider && before.digest !== next.digest) throw new Error('Local provider changed during Windows snapshot')
-    const sessions = await indexedSessionFiles(binding, shared, snapshots)
     const copies = new Map<string, SplitFile>()
     const scheduled = path.join('db', 'scheduled-runs-v1.sqlite')
     const scheduledOwners = files.filter(file => file.relative.endsWith(path.sep + scheduled))
     if (scheduledOwners.length > 1) throw new Error('Conflicting Windows task history snapshots')
-    if (scheduledOwners.length) {
+    const checkTaskSidecars = async () => {
+      if (!scheduledOwners.length) return
       for (const suffix of sqliteSuffixes) {
         const target = path.join(binding.internalDir, scheduled + suffix)
         if (await present(target) && !files.some(file => file.relative === scheduledOwners[0]!.relative + suffix)) {
@@ -2400,7 +2524,8 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
         }
       }
     }
-    for (const file of [...files, ...sessions]) {
+    await checkTaskSidecars()
+    for (const file of selected) {
       const parts = file.relative.split(path.sep)
       const source = path.join(snapshots, file.relative)
       if (parts.length === 2 && parts[1] === 'settings.json') upgrade(path.join(INTERNAL_DIR, 'settings.json'), JSON.parse(await fs.readFile(source, 'utf8')))
@@ -2428,9 +2553,12 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
       let ancestor = path.dirname(target)
       while (!await present(ancestor)) ancestor = path.dirname(ancestor)
       await assertUnlinkedDirectoryPath(ancestor)
-      if (parts.length === 1 && await present(target)) continue
-      if ((copies.has(target) && copies.get(target)!.identity.digest !== file.identity.digest) ||
-          (await present(target) && (await regularIdentity(target)).digest !== file.identity.digest)) throw new Error('Conflicting saved Windows session or task history')
+      if (await present(target) && !(pending && (await inspectStorageCopyLink(history, target, file.identity.digest)).linked)) {
+        const existing = await regularIdentity(target)
+        if (parts.length === 1) continue
+        if (existing.digest !== file.identity.digest) throw new Error('Conflicting saved Windows session or task history')
+      }
+      if (copies.has(target) && copies.get(target)!.identity.digest !== file.identity.digest) throw new Error('Conflicting saved Windows session or task history')
       copies.set(target, file)
     }
     const publications = [...copies.entries()]
@@ -2438,21 +2566,37 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
       await copyExclusive(path.join(shared, file.relative), path.join(snapshots, file.relative), file.identity.digest, history, binding.root, true)
     })
     await hooks.permissions.preserve([{ source: providers, target: staged }], signal)
-    if (splitDigest(await splitInventory(input)) !== digest) throw new Error('Windows legacy storage changed during snapshot')
+    await held.check()
+    await verifySource()
+    await checkTaskSidecars()
+    await verifyIntent()
     await runMigrationBatches(publications, async ([target, file]) => {
       signal.throwIfAborted()
       await checkFile(path.join(shared, file.relative), file.identity)
       await copyExclusive(path.join(snapshots, file.relative), target, file.identity.digest, history, binding.root, true)
     })
+    await held.check()
     await checkFile(providers, before)
     await checkFile(staged, next)
-    await checkReceipt(intent)
+    await verifyIntent()
     if (before.digest !== next.digest) await fs.rename(staged, providers)
     else await fs.unlink(staged)
+    await held.check()
+    await runMigrationBatches(publications, async ([target, file]) => {
+      if ((await regularIdentity(target)).digest !== file.identity.digest) throw new Error('Windows snapshot destination changed')
+    })
     if ((await regularIdentity(providers)).digest !== next.digest) throw new Error('Provider publication changed')
+    await verifySource()
+    await checkTaskSidecars()
+    await verifyIntent()
+    held.assertHeld?.()
+    signal.throwIfAborted()
     await fs.rename(intent, accepted)
+    await syncDirectory(history)
     return ready
-  } finally { await release() }
+  } finally {
+    try { await snapshot?.release() } finally { await release() }
+  }
 }
 
 export async function migrateStartupStorage(input: StorageMigrationInput): Promise<StorageMigrationResult> {
@@ -2462,8 +2606,7 @@ export async function migrateStartupStorage(input: StorageMigrationInput): Promi
   const isSharedLegacy = (source: StorageMigrationSource) =>
     legacyInternalScope(source) && path.relative(sharedLegacy, source.directory) === ''
   if (hooks.hasIndependentWindowsInstall && sources.some(isSharedLegacy) && await hooks.hasIndependentWindowsInstall()) {
-    const history = splitHistory(binding)
-    if (await present(path.join(history, 'pending.json')) || await present(path.join(history, 'accepted.json'))) {
+    if (await splitReceiptState(splitHistory(binding))) {
       if (!split) throw new Error('Windows legacy storage changed after snapshot')
     } else {
       // The split importer needs both namespaces as one snapshot. Never turn
@@ -2532,8 +2675,7 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
     // turn a retry into a move that retires those directories.
     const shared = path.join(homedir(), '.claude')
     if (input.sources.some(source => source.markerRoot === shared && (legacyInternalScope(source) || source.layout === 'desktop-state'))) {
-      const history = splitHistory(binding)
-      if (await present(path.join(history, 'pending.json')) || await present(path.join(history, 'accepted.json'))) {
+      if (await splitReceiptState(splitHistory(binding))) {
         throw new Error('Windows legacy storage changed after snapshot')
       }
     }

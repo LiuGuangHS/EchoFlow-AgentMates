@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { rawRecordDiagnosticEvent } from '../api/client'
 
@@ -1636,6 +1636,63 @@ describe('EmptySession', () => {
     await act(async () => completeAuth({ hasAuth: true }))
     expect(useSessionRuntimeStore.getState().selections['draft-session']).toEqual(first)
     expect(useSessionRuntimeStore.getState().selections.__draft__).toEqual(second)
+  })
+
+  function renderRuntimeDraft(selection: { providerId: string, modelId: string }) {
+    const key = 'agentmates-session-runtime'
+    const previous = localStorage.getItem(key)
+    onTestFinished(() => {
+      if (previous === null) localStorage.removeItem(key)
+      else localStorage.setItem(key, previous)
+    })
+    localStorage.removeItem(key)
+    useSessionRuntimeStore.getState().setSelection('__draft__', selection)
+    render(<EmptySession />)
+    setComposerText('first task', 10)
+    return key
+  }
+
+  it.each([
+    { providerId: 'second-provider', modelId: 'second-model' },
+    { providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: true },
+  ])('keeps another window’s draft selection %j when creation finishes', async next => {
+    const submitted = { providerId: 'openai-official', modelId: 'gpt-6-sol' }
+    const remote = { ...next, extension: { window: 'second' } }
+    let complete!: (value: { sessionId: string }) => void
+    mocks.createSession.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+    const key = renderRuntimeDraft(submitted)
+    fireEvent.click(screen.getByRole('button', { name: /Run/i }))
+    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledTimes(1))
+
+    localStorage.setItem(key, JSON.stringify({ __draft__: remote }))
+    await act(async () => complete({ sessionId: 'draft-session' }))
+    expect(useSessionRuntimeStore.getState().selections['draft-session']).toEqual(submitted)
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ __draft__: remote, 'draft-session': submitted })
+  })
+
+  it('keeps the draft if saving the created session selection fails once', async () => {
+    const submitted = { providerId: 'first-provider', modelId: 'first-model' }
+    const key = renderRuntimeDraft(submitted)
+    const original = Storage.prototype.setItem
+    let failed = false
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+      if (!failed && name === key && JSON.parse(value)['draft-session']) {
+        failed = true
+        throw new Error('quota')
+      }
+      original.call(this, name, value)
+    })
+    try {
+      fireEvent.click(screen.getByRole('button', { name: /Run/i }))
+      await waitFor(() => expect(mocks.wsConnect).toHaveBeenCalledWith('draft-session'))
+      expect(failed).toBe(true)
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ __draft__: submitted })
+      expect(useSessionRuntimeStore.getState().selections).toMatchObject({
+        __draft__: submitted, 'draft-session': submitted,
+      })
+    } finally {
+      write.mockRestore()
+    }
   })
 
   it('does not clear or activate a newer draft when an older creation finishes', async () => {

@@ -5105,6 +5105,7 @@ export const zh: Record<TranslationKey, string> = {
   'settings.tabs.restoreOnLaunch': '启动时恢复上次打开的标签',
   'settings.tabs.restoreOnLaunchHintOn': '重新打开应用时，上次没关的标签会原样回来。',
   'settings.tabs.restoreOnLaunchHintOff': '重新打开应用时标签栏为空，会话仍在左侧列表里。',
+  'settings.tabs.saveFailed': '未能保存标签页设置。',
   'tabs.closeConfirmTitle': '会话运行中',
   'tabs.closeConfirmMessage': '此会话仍在运行，你想要怎么做？',
   'tabs.closeConfirmKeep': '保持运行',

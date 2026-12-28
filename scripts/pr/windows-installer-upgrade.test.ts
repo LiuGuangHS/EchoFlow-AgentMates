@@ -71,10 +71,13 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
   const raw = join(bundle, 'raw')
   mkdirSync(raw)
   mkdirSync(payloads)
-  const workflow = parse(readFileSync('.github/workflows/release-desktop.yml', 'utf8'))
-  const script: string = workflow.jobs['publish-release'].steps.find(
-    (step: { name: string }) => step.name === 'Validate complete release asset set').run
-  for (const [, suffix] of script.matchAll(/"EchoFlow-AgentMates-\$\{APP_VERSION\}-([^"]+)"/g)) {
+  for (const suffix of [
+    'win-x64.exe', 'win-x64.exe.blockmap', 'win-arm64.exe', 'win-arm64.exe.blockmap',
+    'mac-x64.zip', 'mac-x64.zip.blockmap', 'mac-x64.dmg', 'mac-x64.dmg.blockmap',
+    'mac-arm64.zip', 'mac-arm64.zip.blockmap', 'mac-arm64.dmg', 'mac-arm64.dmg.blockmap',
+    'linux-x86_64.AppImage', 'linux-amd64.deb', 'linux-x86_64.rpm',
+    'linux-arm64.AppImage', 'linux-arm64.deb', 'linux-aarch64.rpm',
+  ]) {
     writeFileSync(join(payloads, prefix + suffix), prefix + suffix)
   }
   expect(readdirSync(payloads)).toHaveLength(18)
@@ -411,6 +414,21 @@ Write-Output 'verified both profiles on x64 and arm64'`
   expect(result.stdout.toString()).toContain('verified both profiles on x64 and arm64')
 }, 35_000)
 
+test.each(['signed', 'unsigned'] as const)('artifacts require the exact %s payload and channel names', async macos => {
+  fixture(macos)
+  const config = { bundle, version, sha, macos, phase: 'artifacts' }
+  const channels = ['latest.yml', 'latest-linux.yml', 'latest-linux-arm64.yml']
+  if (macos === 'signed') channels.push('latest-mac.yml')
+  expect(readdirSync(metadata).sort()).toEqual(channels.sort())
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ phase: 'artifacts' })
+  writeFileSync(join(payloads, prefix + 'linux-arm64.AppImage.blockmap'), 'optional')
+  receipt()
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Unexpected release receipt asset count')
+  rmSync(join(payloads, prefix + 'mac-arm64.zip.blockmap'))
+  receipt()
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Unexpected or missing')
+})
+
 test('checks the flat bundle through the offline CLI and rejects modified blockmaps', () => {
   fixture()
   rmSync(evidence, { recursive: true })
@@ -518,8 +536,8 @@ test('binds the Windows target, installed version and reopened session to the ca
   }
 })
 
-test('checks six real smoke reports against both receipts without requiring or claiming full qualification', async () => {
-  const config = { ...fixture('signed', '0.8.0'), phase: 'smoke' }
+test.each(['0.7.7', '0.8.0'])('checks six real smoke reports from %s against both receipts without claiming full qualification', async previous => {
+  const config = { ...fixture('signed', previous), phase: 'smoke' }
   for (const [target] of targets) {
     const dir = join(evidence, target)
     const { previousVersion, previousSha256, installerSha256, nativeArch } = JSON.parse(readFileSync(join(dir, 'upgrade.json'), 'utf8'))
@@ -527,6 +545,7 @@ test('checks six real smoke reports against both receipts without requiring or c
     writeFileSync(join(evidence, 'upgrade-' + target + '.json'), JSON.stringify({
       schemaVersion: 1, status: 'passed', target, nativeArch, releaseSha: sha, runId: 1, runAttempt: 2,
       previousVersion, previousSha256, installerSha256, upgradedVersion: version, relaunchVersion: version,
+      ...(!target.startsWith('windows-') && { previousReportedVersion: previous === '0.7.7' ? '999.0.0-local' : previous }),
       sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), sessionReopened: true, contentVerified: true,
     }))
   }
@@ -536,10 +555,20 @@ test('checks six real smoke reports against both receipts without requiring or c
   expect(verified.exitCode, verified.stderr.toString()).toBe(0)
   expect(JSON.parse(verified.stdout.toString())).toMatchObject({ phase: 'smoke', nativeRuns: 'reports-only',
     windowsMigrationQualification: 'blocked', officialFeeds: 'not-checked' })
+  const windows = join(evidence, 'upgrade-windows-x64.json')
+  const report = JSON.parse(readFileSync(windows, 'utf8'))
+  const name = previous === '0.7.7' ? 'EchoFlow-Code-0.7.7-win-x64.exe' : 'EchoFlow-AgentMates-0.8.0-win-x64.exe'
+  const source = { name, version: previous, sha256: report.previousSha256 }
+  for (const change of [{ name: name.replace('x64', 'arm64') }, { version: '0.7.6' }, { sha256: hash('other') }]) {
+    writeFileSync(windows, JSON.stringify({ ...report, source: { ...source, ...change } }))
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('windows-x64')
+  }
+  writeFileSync(windows, JSON.stringify({ ...report, source }))
   const file = join(evidence, 'upgrade-linux-x64.json')
   const valid = JSON.parse(readFileSync(file, 'utf8'))
   for (const change of [{ nativeArch: 'arm64' }, { target: 'macos-x64' }, { releaseSha: 'c'.repeat(40) },
-    { previousVersion: '0.7.7' }, { previousSha256: hash('other') }, { installerSha256: hash('other') },
+    { previousVersion: previous === '0.7.7' ? '0.8.0' : '0.7.7' }, { previousSha256: hash('other') }, { installerSha256: hash('other') },
+    { previousReportedVersion: previous === '0.7.7' ? '0.8.0' : '999.0.0-local' },
     { runId: 2 }, { runAttempt: 3 }, { relaunchVersion: '0.8.0' }, { sessionReopened: false }, { contentVerified: undefined }]) {
     writeFileSync(file, JSON.stringify({ ...valid, ...change }))
     await expect(verifyDesktopUpgrade(config)).rejects.toThrow('linux-x64')

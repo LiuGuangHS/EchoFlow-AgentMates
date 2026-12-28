@@ -1,16 +1,17 @@
 import { create } from 'zustand'
-import { normalizeTabBehavior, persistTabBehavior, readTabBehavior, type TabBehavior } from '@/lib/tabBehavior'
+import { persistTabBehavior, readTabBehavior, type TabBehavior } from '@/lib/tabBehavior'
 
 type TabBehaviorState = {
   behavior: TabBehavior
+  saveFailed: boolean
   setBehavior: (patch: Partial<TabBehavior>) => void
 }
 
-export const useTabBehaviorStore = create<TabBehaviorState>((set, get) => ({
+export const useTabBehaviorStore = create<TabBehaviorState>((set) => ({
   behavior: readTabBehavior(),
+  saveFailed: false,
   setBehavior: (patch) => {
-    const behavior = normalizeTabBehavior({ ...get().behavior, ...patch })
-    persistTabBehavior(behavior)
-    set({ behavior })
+    const behavior = persistTabBehavior(patch)
+    set(behavior ? { behavior, saveFailed: false } : { saveFailed: true })
   },
 }))

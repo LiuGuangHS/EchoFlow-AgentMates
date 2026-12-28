@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from '../lib/desktopHost/browserHost'
+import { LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../lib/persistenceMigrations'
 import { PREVENT_SLEEP_STORAGE_KEY } from '../lib/preventSleepPreference'
 import { usePowerSettingsStore } from './powerSettingsStore'
 
@@ -22,6 +24,43 @@ describe('desktop power preference', () => {
     await usePowerSettingsStore.getState().restore()
     expect(setEnabled).toHaveBeenLastCalledWith(true)
     expect(usePowerSettingsStore.getState().preventSleepWhileRunning).toBe(true)
+  })
+
+  it('restores the migrated opt-in to the host, rolls back a failed edit and restores again', async () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.preventSleep, '1')
+    runDesktopPersistenceMigrations()
+    await usePowerSettingsStore.getState().restore()
+    expect(setEnabled).toHaveBeenCalledWith(true)
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => { throw new Error('quota') })
+    await expect(usePowerSettingsStore.getState().setPreventSleepWhileRunning(false)).rejects.toThrow('quota')
+    write.mockRestore()
+    expect(usePowerSettingsStore.getState().preventSleepWhileRunning).toBe(true)
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBe('1')
+    usePowerSettingsStore.setState({ preventSleepWhileRunning: false })
+    runDesktopPersistenceMigrations()
+    await usePowerSettingsStore.getState().restore()
+    expect(setEnabled.mock.calls).toEqual([[true], [false], [true], [true]])
+    expect(usePowerSettingsStore.getState()).toMatchObject({ preventSleepWhileRunning: true, error: false })
+  })
+
+  it('refuses an edit before contacting the host when the legacy schema is newer', async () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.persistenceVersion, '10')
+    expect(runDesktopPersistenceMigrations().status).toBe('unsupported')
+    await expect(usePowerSettingsStore.getState().setPreventSleepWhileRunning(true)).rejects.toThrow()
+    expect(setEnabled).not.toHaveBeenCalled()
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBeNull()
+    expect(usePowerSettingsStore.getState()).toMatchObject({ saving: false, error: true })
+  })
+
+  it('rolls back the host if the desktop schema advances while applying a change', async () => {
+    runDesktopPersistenceMigrations()
+    setEnabled.mockImplementationOnce(async () => {
+      localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+    })
+    await expect(usePowerSettingsStore.getState().setPreventSleepWhileRunning(true)).rejects.toThrow()
+    expect(setEnabled.mock.calls).toEqual([[true], [false]])
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBe('0')
+    expect(usePowerSettingsStore.getState()).toMatchObject({ preventSleepWhileRunning: false, saving: false, error: true })
   })
 
   it('saves both choices only after the native host accepts them', async () => {

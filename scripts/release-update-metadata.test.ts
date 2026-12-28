@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { parse, stringify } from 'yaml'
 import { mergeUpdateMetadataArtifacts } from './release-update-metadata'
 
@@ -19,6 +20,35 @@ afterEach(() => {
 
 function writeYaml(path: string, content: string) {
   writeFileSync(path, content.trimStart().replace(/^ {6}/gm, ''))
+}
+
+const macBlockChecksums: Record<string, string> = {
+  'mac-x64.zip': 'AmzGaiiX6Jc9NYHn/zBhI96t',
+  'mac-x64.dmg': 'oZNUx48zK5tsMt4hBdVw6VMK',
+  'mac-arm64.zip': 'q14l5E7ZmScBiqrOii8F/x8V',
+  'mac-arm64.dmg': '5uLcksJQob5Uq2pEuajSr8Qo',
+}
+
+function writeAsset(assetsDir: string, version: string, suffix: string) {
+  const url = `EchoFlow-AgentMates-${version}-${suffix}`
+  const checksum = macBlockChecksums[suffix]
+  const bytes = checksum ? suffix.padEnd(13) : suffix
+  const path = join(assetsDir, url)
+  writeFileSync(path, bytes)
+  if (checksum) {
+    writeFileSync(path + '.blockmap', gzipSync(JSON.stringify({
+      version: '2', files: [{ name: 'file', offset: 0, sizes: [bytes.length], checksums: [checksum] }],
+    })))
+  }
+  return { url, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }
+}
+
+async function runMerge(metadataDir: string, outDir: string, assetsDir: string, version: string) {
+  const proc = Bun.spawn([process.execPath, '--no-env-file', 'scripts/release-update-metadata.ts',
+    '--metadata-dir', metadataDir, '--out-dir', outDir, '--assets-dir', assetsDir, '--version', version],
+  { stdout: 'pipe', stderr: 'pipe' })
+  const [code, error] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
+  return { code, error }
 }
 
 describe('release update metadata merge', () => {
@@ -42,13 +72,7 @@ describe('release update metadata merge', () => {
       return { url, size: arch.length, sha512: createHash('sha512').update(arch).digest('base64') }
     })
     const channel = join(metadataDir, 'latest.yml')
-    const run = async () => {
-      const proc = Bun.spawn([process.execPath, '--no-env-file', 'scripts/release-update-metadata.ts',
-        '--metadata-dir', metadataDir, '--out-dir', outDir, '--assets-dir', assetsDir, '--version', version],
-      { stdout: 'pipe', stderr: 'pipe' })
-      const [code, error] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
-      return { code, error }
-    }
+    const run = () => runMerge(metadataDir, outDir, assetsDir, version)
     writeFileSync(channel, stringify({ version, files: files.slice(0, 1) }))
     expect(await run()).toMatchObject({ code: 1, error: expect.stringContaining('arm64.exe') })
     writeFileSync(channel, stringify({ version, files }))
@@ -57,17 +81,41 @@ describe('release update metadata merge', () => {
       'latest-linux.yml': ['linux-x86_64.AppImage', 'linux-amd64.deb', 'linux-x86_64.rpm'],
       'latest-linux-arm64.yml': ['linux-arm64.AppImage', 'linux-arm64.deb', 'linux-aarch64.rpm'],
     })) {
-      const artifacts = suffixes.map(suffix => {
-        const url = 'EchoFlow-AgentMates-' + version + '-' + suffix
-        writeFileSync(join(assetsDir, url), suffix)
-        return { url, size: suffix.length, sha512: createHash('sha512').update(suffix).digest('base64') }
-      })
+      const artifacts = suffixes.map(suffix => writeAsset(assetsDir, version, suffix))
       writeFileSync(join(metadataDir, name), stringify({ version, files: artifacts }))
     }
     expect(await run()).toEqual({ code: 0, error: '' })
     expect(readdirSync(outDir).sort()).toEqual(['latest-linux-arm64.yml', 'latest-linux.yml', 'latest-mac.yml', 'latest.yml'])
     writeFileSync(join(assetsDir, files[1]!.url), 'ARM64')
     expect(await run()).toMatchObject({ code: 1, error: expect.stringContaining('SHA-512') })
+  })
+
+  test.each(['zip', 'dmg'])('rejects swapped macOS %s maps even when the channel checksums match', async extension => {
+    const metadataDir = tempDir()
+    const assetsDir = tempDir()
+    const version = '0.9.0'
+    const windows = ['win-x64.exe', 'win-arm64.exe'].map(suffix => writeAsset(assetsDir, version, suffix))
+    writeFileSync(join(metadataDir, 'latest.yml'), stringify({ version, files: windows }))
+    const mac = Object.keys(macBlockChecksums).map(suffix => writeAsset(assetsDir, version, suffix))
+    const signed = extension === 'zip'
+    if (signed) writeFileSync(join(metadataDir, 'latest-mac.yml'), stringify({ version, files: mac }))
+    const valid = tempDir()
+    expect(await runMerge(metadataDir, valid, assetsDir, version)).toEqual({ code: 0, error: '' })
+    expect(readdirSync(valid).sort()).toEqual(signed ? ['latest-mac.yml', 'latest.yml'] : ['latest.yml'])
+
+    const [x64, arm64] = mac.filter(file => file.url.endsWith('.' + extension))
+      .map(file => join(assetsDir, file.url + '.blockmap'))
+    const first = readFileSync(x64)
+    const second = readFileSync(arm64)
+    writeFileSync(x64, second)
+    writeFileSync(arm64, first)
+    const outDir = tempDir()
+    const result = await runMerge(metadataDir, outDir, assetsDir, version)
+    expect(result.code).toBe(1)
+    expect(result.error).toContain('.' + extension + '.blockmap')
+    expect(readdirSync(outDir)).toEqual([])
+    expect(readFileSync(x64)).toEqual(second)
+    expect(readFileSync(arm64)).toEqual(first)
   })
 
   test('blocks an absent Windows channel and swapped Windows matrix labels before writing', async () => {
@@ -81,13 +129,7 @@ describe('release update metadata merge', () => {
       const file = { url, size: suffix.length, sha512: createHash('sha512').update(suffix).digest('base64') }
       writeFileSync(join(metadataDir, label), stringify({ version, files: [file], path: url, sha512: file.sha512 }))
     }
-    const run = async () => {
-      const proc = Bun.spawn([process.execPath, '--no-env-file', 'scripts/release-update-metadata.ts',
-        '--metadata-dir', metadataDir, '--out-dir', outDir, '--assets-dir', assetsDir, '--version', version],
-      { stdout: 'pipe', stderr: 'pipe' })
-      const [code, error] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
-      return { code, error }
-    }
+    const run = () => runMerge(metadataDir, outDir, assetsDir, version)
     writeLane('latest-linux-Linux-x64.yml', 'linux-x86_64.AppImage')
     writeLane('latest-linux-arm64-Linux-ARM64.yml', 'linux-arm64.AppImage')
     expect(await run()).toMatchObject({ code: 1, error: expect.stringContaining('latest.yml') })

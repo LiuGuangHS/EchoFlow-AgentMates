@@ -272,7 +272,7 @@ bun run quality:gate --mode release --allow-live --provider-model <selector>:mai
 
 `release-desktop.yml` 将同一候选提交交给 `verify-governance`（含 `check:product-identity` 和 `check:upstream-content`）、`verify-runtime` 和 `verify-desktop`。`verify-full-quality` 补跑其余确定性检查，包括覆盖率和 macOS Swift。恢复旧版本时，覆盖率对比候选第一父系上的前一版本。四组检查全部通过 `release-verify-gate`，且构建和签名前置检查成功后，`publish-release` 才会暂存正式桌面草稿并生成校验回执。
 
-六个目标默认从上一稳定桌面版升级，v0.8.0 使用固定摘要的 v0.7.7 安装包。重启后读取旧会话并核对消息。将每个 `desktop-release-artifacts-*` 中的 `upgrade-<目标>.json` 放入验收包的 `evidence/`，将前序正式版信息保存为 `evidence/previous.json`。按 `bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --help` 准备校验回执、安装包和更新清单，用 `--phase smoke` 核对两版摘要、候选提交、运行编号及会话读回结果。
+六个目标从构建前锁定的上一稳定桌面版升级，v0.8.0 使用固定摘要的 v0.7.7 安装包。重启后读取旧会话并核对消息。正式暂存后，按工作流摘要中的制品 ID 下载校验回执包，保留其中的 `desktop-release-receipt.json`、`evidence/previous.json`、`evidence/comparison.json` 和六份 `evidence/upgrade-<目标>.json`。单目标重跑时，使用回执包收录的报告，不按同名制品自行拼接。按 `bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --help` 补齐安装包和更新清单，用 `--phase smoke` 核对两版摘要、候选提交、运行编号及会话读回结果。
 
 发布证据应按目标 OS/架构区分以下层次，不能互相替代：
 
@@ -364,7 +364,7 @@ bun run check:policy
 1. 选定版本并准备 `release-notes/vX.Y.Z.md`。运行 `bun run scripts/release.ts X.Y.Z` 创建版本分支，在同一 PR 中将 `.release-please-manifest.json` 的 `desktop` 同步到该版本，通过门禁后合入 `main`。
 2. 确认候选提交后，在 Actions 从 `main` 手动运行 `Release Please`。填入 `release_tag`（如 `vX.Y.Z`）和完整提交 `release_sha`，勾选 `prepare_draft`，留空 `staged_artifact_id`。工作流核对版本、提交及发行说明，按需创建标签和草稿，再调用 `Release Desktop` 执行门禁、构建、签名和资产上传。运行摘要提供 checksum 回执和 artifact ID。回执记录 release ID、tag、候选 SHA 及所有资产名称和 SHA-256。
 3. 下载草稿资产并用回执校验 SHA-256，按目标记录[发布前证据](#release-门禁)。证据齐全且获授权后，在 Actions 选择 `Release Please`，从 `main` 手动运行，填入回执对应的 `release_tag`、`release_sha`、`staged_artifact_id`。工作流校验成功暂存运行的来源、tag 指向、草稿 ID 和远端资产完整性，只放行这批资产，无需重建。站点同步和启用的移动发布在桌面公开后启动。
-4. 暂存失败、回执已过期或草稿资产需要重建时，获授权后从 `main` 手动运行 `Release Please`，提供原 `release_tag`、`release_sha` 并留空 `staged_artifact_id`。如暂存报告有多余资产，先核对并按授权清理草稿；新回执生成后重新校验证据。`bun run scripts/release.ts --tag <version>` 只会在本地创建 tag，不会发布正式版本。已发布版本禁止覆盖；独立 `Release Desktop` 手动草稿不生成正式回执。
+4. 如果正式草稿已传完附件但回执上传失败，重跑原运行中失败的暂存任务。仅当标签、草稿身份、说明、六份报告及全部附件名称、状态和摘要均通过复核时，才可不改动草稿补发回执。部分上传或证据不符时先保留现场，核对后按授权处理。回执过期或需要重建时，获授权后准备空草稿，从 `main` 手动运行 `Release Please`，提供原 `release_tag`、`release_sha` 并留空 `staged_artifact_id`。新回执生成后重新校验证据。`bun run scripts/release.ts --tag <version>` 只会在本地创建 tag，不会发布正式版本。已发布版本禁止覆盖；独立 `Release Desktop` 手动草稿不生成正式回执。
 
 如果公开请求的响应丢失，用同一个回执重跑放行。工作流核对已公开版本的身份、说明和资产后继续交付。若桌面已公开且后续交付失败，只重跑失败的交付 job，或分别运行 `Deploy React Site`（指定原 tag）和 `Release Mobile`（提供原 tag 与目标平台）。重跑移动交付前，先核对已有 APK 和交付记录。仅允许免费构建时勾选 `free_only`，无法确认免费资格时流程会停止。
 

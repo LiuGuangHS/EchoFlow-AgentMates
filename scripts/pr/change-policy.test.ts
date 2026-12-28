@@ -1207,3 +1207,98 @@ describe('evaluateChangePolicy dependent-file widening', () => {
     expect(result.checks.desktopNative).toBe(false)
   })
 })
+
+describe('candidate regression discovery', () => {
+  const service = 'src/server/services/sessionService.ts'
+  const regression = 'src/server/services/sessionService.archivePagination.test.ts'
+  const candidate = { verifyTestFiles: true }
+
+  test.each([
+    { extra: [] },
+    { extra: ['src/server/__tests__/helpers/offlineFetch.ts'] },
+    { extra: ['src/server/__tests__/fixtures/mock-sdk-cli.ts'] },
+    { extra: ['src/server/services/deleted.test.ts'] },
+    { extra: ['src/server/services/old.test.ts', 'src/server/__tests__/helpers/offlineFetch.ts'] },
+    { extra: ['src/services/storageMigration.test.ts'] },
+  ])('keeps the server requirement for non-runnable or unrelated paths %j', ({ extra }) => {
+    const files = [service, ...extra]
+    const missing = evaluateChangePolicy(files, [], [], candidate)
+    expect(missing.requiredApprovalLabels).toEqual(['allow-missing-tests'])
+    expect(missing.missingTestSignals).toEqual(['Server product files changed without a server test file in the PR.'])
+    const override = evaluateChangePolicy(files, ['allow-missing-tests'], [], candidate)
+    expect(override.blocked).toBe(false)
+    expect(override.requiredApprovalLabels).toEqual(missing.requiredApprovalLabels)
+    expect(override.missingTestSignals).toEqual(missing.missingTestSignals)
+    expect(evaluateChangePolicy([...files, regression], [], [], candidate).blocked).toBe(false)
+  })
+
+  test('does not credit quarantined server tests', async () => {
+    const { spyOn } = await import('bun:test')
+    const quarantine = await import('../quality-gate/quarantine')
+    const excluded = spyOn(quarantine, 'quarantinedPathSet').mockReturnValue(new Set([regression]))
+    try {
+      expect(evaluateChangePolicy([service, regression], [], [], candidate).requiredApprovalLabels).toEqual(['allow-missing-tests'])
+    } finally {
+      excluded.mockRestore()
+    }
+  })
+
+  test.each([
+    [service, 'src/server/__tests__/session.spec.ts'],
+    ['src/services/storageMigration.ts', 'src/services/__tests__/helper.ts'],
+    ['desktop/src/stores/tabStore.ts', 'desktop/src/__tests__/helper.ts'],
+    ['desktop/src/stores/tabStore.ts', 'desktop/src/artifacts/example.test.tsx'],
+    ['desktop/src/stores/tabStore.ts', 'desktop/src/dist/example.test.tsx'],
+    ['desktop/src/stores/tabStore.ts', 'desktop/src/build-artifacts/example.test.ts'],
+    ['adapters/index.ts', 'adapters/wechat/message.test.ts'],
+    ['adapters/feishu/index.ts', 'adapters/feishu/__tests__/fixtures/node-http-client.ts'],
+    ['adapters/telegram/index.ts', 'adapters/telegram/__tests__/helper.ts'],
+    ['adapters/telegram/index.ts', 'adapters/telegram/node_modules/example.test.ts'],
+    ['adapters/telegram/index.ts', 'adapters/wechat/message.spec.ts'],
+  ])('does not count %s with an ineligible %s', (source, extra) => {
+    expect(evaluateChangePolicy([source, extra]).requiredApprovalLabels).toContain('allow-missing-tests')
+  })
+
+  test.each([
+    ['desktop/src/stores/tabStore.ts', 'desktop/src/stores/tabStore.spec.tsx'],
+    ['adapters/telegram/index.ts', 'adapters/telegram/commands.spec.ts'],
+    ['adapters/telegram/index.ts', 'adapters/telegram/commands_test.ts'],
+  ])('accepts %s with a runner-specific test %s', (source, regressionFile) => {
+    expect(evaluateChangePolicy([source, regressionFile]).blocked).toBe(false)
+    expect(evaluateChangePolicy([regressionFile]).blocked).toBe(false)
+  })
+})
+
+describe('desktop persistence writer selection', () => {
+  const store = 'desktop/src/stores/tabStore.ts'
+  const regression = 'desktop/src/stores/tabStore.test.ts'
+
+  test.each([
+    { files: [store], persistence: true, missing: true },
+    { files: [store, regression], persistence: true, missing: false },
+    { files: [store, regression, 'desktop/src/lib/tabBehavior.ts'], persistence: true, missing: false },
+    { files: ['desktop/src/theme/globals.css'], persistence: false, missing: false },
+  ])('reports direct selection and independent regression requirements for %j', async ({ files, persistence, missing }) => {
+    const { buildChangePlan } = await import('./change-policy')
+    const plan = buildChangePlan([...files], [], { dependencyGraph: true, verifyTestFiles: true })
+    expect(plan.dependency.degraded).toBe(false)
+    expect(plan.result.checks).toMatchObject({ desktop: true, persistence })
+    expect(plan.selectedBy.desktop).toBe('path')
+    expect(plan.selectedBy.persistence).toBe(persistence ? 'path' : undefined)
+    expect(plan.result.requiredApprovalLabels).toEqual(missing ? ['allow-missing-tests'] : [])
+    expect(plan.result.missingTestSignals).toHaveLength(missing ? 1 : 0)
+  })
+
+  test.each([
+    'desktop/src/lib/tabBehavior.ts',
+    'desktop/src/lib/legacyPreferenceMigration.ts',
+    'desktop/src/lib/workspace/persistence.ts',
+    'desktop/src/pages/EmptySession.tsx',
+    'desktop/src/stores/openTargetStore.ts',
+    'desktop/src/stores/sessionRuntimeStore.ts',
+    'desktop/src/stores/tabBehaviorStore.ts',
+    'desktop/src/stores/powerSettingsStore.ts',
+  ])('selects the upgrade check for the isolated writer %s', file => {
+    expect(evaluateChangePolicy([file]).checks.persistence).toBe(true)
+  })
+})

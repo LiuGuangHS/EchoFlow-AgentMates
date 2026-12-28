@@ -97,6 +97,54 @@ describe('desktop persistence migrations', () => {
     expect(report.migratedKeys).toContain(PREVENT_SLEEP_STORAGE_KEY)
   })
 
+  test.each([
+    ['1', null, '1'], ['0', null, '0'], [null, null, '0'], ['invalid', null, '0'],
+    ['1', '0', '0'], ['0', '1', '1'],
+  ])('restores prevent sleep from legacy %s and current %s as %s', (legacy, current, expected) => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.persistenceVersion, '9')
+    if (legacy !== null) localStorage.setItem(LEGACY_STORAGE_KEY_MAP.preventSleep, legacy)
+    if (current !== null) localStorage.setItem(PREVENT_SLEEP_STORAGE_KEY, current)
+    runDesktopPersistenceMigrations()
+    const first = localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)
+    const second = runDesktopPersistenceMigrations()
+    expect([first, localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)]).toEqual([expected, expected])
+    expect(second.unchangedKeys).toContain(PREVENT_SLEEP_STORAGE_KEY)
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.preventSleep)).toBe(legacy)
+  })
+
+  test.each(['read', 'write'])('does not default or complete a failed prevent sleep %s', (failure) => {
+    const legacy = LEGACY_STORAGE_KEY_MAP.preventSleep
+    const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + PREVENT_SLEEP_STORAGE_KEY
+    localStorage.setItem(legacy, '1')
+    const report = runDesktopPersistenceMigrations({
+      getItem: key => {
+        if (failure === 'read' && key === legacy) throw new Error('unavailable')
+        return localStorage.getItem(key)
+      },
+      setItem: (key, value) => {
+        if (failure === 'write' && key === PREVENT_SLEEP_STORAGE_KEY) throw new Error('quota')
+        localStorage.setItem(key, value)
+      },
+      removeItem: localStorage.removeItem.bind(localStorage),
+    })
+    expect(report.failedKeys).toContain(PREVENT_SLEEP_STORAGE_KEY)
+    expect(report.migratedKeys).not.toContain(PREVENT_SLEEP_STORAGE_KEY)
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(marker)).toBe(failure === 'write' ? 'retry' : null)
+    expect(localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBeNull()
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBe('1')
+    expect(localStorage.getItem(legacy)).toBe('1')
+  })
+
+  test('does not restore a cleared prevent sleep opt-in after a completed copy', () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.preventSleep, '1')
+    runDesktopPersistenceMigrations()
+    localStorage.removeItem(PREVENT_SLEEP_STORAGE_KEY)
+    runDesktopPersistenceMigrations()
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBe('0')
+  })
+
   test('upgrades a frozen schema-6 install with prevent sleep off and preserves existing preferences', () => {
     localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '6')
     localStorage.setItem('agentmates-theme', 'ink-blue')
@@ -863,6 +911,76 @@ describe('v0.7.4 reading, zoom and editor preference forward copy', () => {
       expect(localStorage.getItem('agentmates-app-zoom')).toBeNull()
       expect(localStorage.getItem('agentmates-open-target-preferences')).toBeNull()
       for (const preference of preferences) expect(localStorage.getItem(preference.legacyKey)).toBe(preference.legacyValue)
+    }
+  })
+})
+
+describe.each([
+  {
+    target: 'agentmates-open-tabs', previous: LEGACY_STORAGE_KEY_MAP.openTabs, older: I.openTabs,
+    data: (id: string) => JSON.stringify({ openTabs: [{ sessionId: id, title: id, type: 'session' }], activeTabId: id }),
+  },
+  {
+    target: 'agentmates-session-runtime', previous: LEGACY_STORAGE_KEY_MAP.sessionRuntime, older: I.sessionRuntime,
+    data: (id: string) => JSON.stringify({ session: { providerId: null, modelId: id } }),
+  },
+])('v0.7.7 upgrade for $target', ({ target, previous, older, data }) => {
+  const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + target
+
+  beforeEach(() => {
+    localStorage.clear()
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.persistenceVersion, '9')
+  })
+
+  test.each([['A', 'A'], ['B', 'B'], ['AB', 'B'], ['ABC', 'C']])('restores %s as %s twice', (sources, expected) => {
+    const oldValue = sources.includes('A') ? data('A') : null
+    const previousValue = sources.includes('B') ? data('B') : null
+    if (oldValue) localStorage.setItem(older, oldValue)
+    if (previousValue) localStorage.setItem(previous, previousValue)
+    if (sources.includes('C')) localStorage.setItem(target, data('C'))
+
+    for (const launch of [1, 2]) {
+      expect(runDesktopPersistenceMigrations().status).toBe('completed')
+      expect(localStorage.getItem(target), `launch ${launch}`).toBe(data(expected))
+      expect(localStorage.getItem(older)).toBe(oldValue)
+      expect(localStorage.getItem(previous)).toBe(previousValue)
+    }
+  })
+
+  test.each([
+    ['broken', '{'], ['unknown', '{"unrecognized":true}'], ['future', '{"version":2,"extra":true}'],
+  ])('reports a %s preferred source without replacing it or falling back', (_kind, raw) => {
+    localStorage.setItem(older, data('A'))
+    localStorage.setItem(previous, raw)
+    for (const key of [previous, target]) {
+      localStorage.setItem(key, raw)
+      const report = runDesktopPersistenceMigrations()
+      expect([...report.failedKeys, ...report.blockedKeys, ...report.unsupportedKeys]).toContain(target)
+      expect(report.migratedKeys).not.toContain(target)
+      expect(localStorage.getItem(target)).toBe(key === target ? raw : null)
+      expect(localStorage.getItem(previous)).toBe(raw)
+      expect(localStorage.getItem(older)).toBe(data('A'))
+    }
+  })
+
+  test('does not publish an unrecognized oldest record as a current selection', () => {
+    const raw = '{"unknown":true}'
+    localStorage.setItem(older, raw)
+    const report = runDesktopPersistenceMigrations()
+    expect(localStorage.getItem(target)).toBeNull()
+    expect(localStorage.getItem(older)).toBe(raw)
+    expect(report.blockedKeys).toContain(target)
+  })
+
+  test('does not correct a completed older copy, a user edit or a later clear', () => {
+    localStorage.setItem(older, data('A'))
+    localStorage.setItem(previous, data('B'))
+    localStorage.setItem(marker, '1')
+    for (const value of [data('A'), data('edited'), null]) {
+      if (value === null) localStorage.removeItem(target)
+      else localStorage.setItem(target, value)
+      runDesktopPersistenceMigrations()
+      expect(localStorage.getItem(target)).toBe(value)
     }
   })
 })

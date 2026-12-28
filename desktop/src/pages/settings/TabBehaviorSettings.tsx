@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import {
   SettingsGroup,
   SettingsRow,
@@ -13,12 +14,14 @@ const UNLIMITED = 'unlimited'
 
 export function TabBehaviorSettings() {
   const t = useTranslation()
+  const errorId = useId()
   const behavior = useTabBehaviorStore((s) => s.behavior)
+  const saveFailed = useTabBehaviorStore((s) => s.saveFailed)
   const setBehavior = useTabBehaviorStore((s) => s.setBehavior)
 
   return (
     <SettingsSection title={t('settings.tabs.title')} description={t('settings.tabs.description')}>
-      <SettingsGroup>
+      <SettingsGroup role="group" aria-label={t('settings.tabs.title')} aria-describedby={saveFailed ? errorId : undefined}>
         <SettingsRow
           title={t('settings.tabs.limit')}
           description={t('settings.tabs.limitHint')}
@@ -51,6 +54,7 @@ export function TabBehaviorSettings() {
           onChange={(restoreOnLaunch) => setBehavior({ restoreOnLaunch })}
         />
       </SettingsGroup>
+      {saveFailed && <p id={errorId} role="alert" className="mt-2 text-xs text-[var(--color-error)]">{t('settings.tabs.saveFailed')}</p>}
     </SettingsSection>
   )
 }

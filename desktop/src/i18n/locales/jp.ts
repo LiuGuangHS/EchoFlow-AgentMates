@@ -5108,6 +5108,7 @@ export const jp: Record<TranslationKey, string> = {
   'settings.tabs.restoreOnLaunch': '起動時に前回のタブを復元',
   'settings.tabs.restoreOnLaunchHintOn': 'アプリを再起動すると、前回開いていたタブがそのまま戻ります。',
   'settings.tabs.restoreOnLaunchHintOff': 'アプリはタブなしで起動します。セッションはサイドバーに残ります。',
+  'settings.tabs.saveFailed': 'タブの設定を保存できませんでした。',
   'tabs.closeConfirmTitle': 'セッション実行中',
   'tabs.closeConfirmMessage': 'このセッションはまだ実行中です。どうしますか？',
   'tabs.closeConfirmKeep': '実行を継続',

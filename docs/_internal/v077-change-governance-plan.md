@@ -7,13 +7,86 @@ order: 15
 
 # EchoFlow AgentMates 相对 v0.7.7 的变更治理任务清单
 
-本清单把 10 项审查发现拆为 24 个任务。先固定比较对象，再并行复现 4 个 P1，最后按同一候选核对升级、检查和制品。所有勾选框均为待执行项；历史反例不是本次候选的验证结果，也不代表已发生线上事故。
+本清单把 10 项审查发现拆为 24 个任务。勾选表示已在下述范围完成，未勾选表示仍缺部分或全部证据。历史反例不代表已发生线上事故，隔离副本通过不代表实际交付候选或原生升级合格。
 
 **目标**：升级不漏收、不覆盖用户后续选择；回归要求与实际执行匹配；可暂存的桌面制品也能通过离线验收。
 
 **实现边界**：沿用现有迁移锁与回执、桌面按键迁移、`change-policy.ts` 和桌面升级校验器。不另建写入者、回放循环、审批策略或独立发布清单。技术栈为 Bun 1.4.3、TypeScript、Vitest、Electron 与 GitHub Actions。
 
 **依据**：[根规范](../../AGENTS.md)、[执行边界](../internals/execution-boundaries.md)、[产品数据单根归并](storage-convergence.md)、[贡献指南](../internals/contributing.md)、[安装验收 T28](backlog-delivery.md#t28准备-windows-升级测试)。
+
+## 本地实施与交接
+
+**决策范围：以下为代码与离线验收记录，不是发布许可。** 主线结果以对应提交的 Actions 为准。下表按原始问题列出实际入口和可复查的离线证据，命令在文末。各组有重叠，不相加；发布写入、制品、安装报告及历史会话均为隔离样例。
+
+| 任务 | 原问题 → 本地结果 | 回归证据与下一步 |
+| --- | --- | --- |
+| S1 · T04～T06 | 已复制主会话后新增子文件仍被接受 → 仅对归属文件持有读句柄，复核索引、会话树及目标，v2 回执冻结成员与摘要。v1 已接受记录改从两个源索引确定范围，保留目录整个缺失时也不会误认空集合。 | W1：101 通过、3 项平台跳过。W2：启动 48 项、冷恢复 24 项通过。故障注入不等于 Windows 实机，交 T22。 |
+| S2 · T07 | A+B 错选 A、首次启动读不到会话选择 → 仅标签与会话选择按 C → B → A，预读不写回，已清空不恢复。 | D1 与会话 store：两种全局未来版本标记均覆盖启动清理与切换模型，修前改写、修后原字节不变。 |
+| S3 · T08 | 旧值 1 被默认值覆盖 → 先复制再规范化。 | D1：首次与重启保持 1，模拟 host 收到 true；失败、重试与关闭值均有回归。 |
+| S4 · T09 | 编辑恢复开关将 v2 写成 v1、上限 8 丢失 → 未来版拒写，兼容版重读后仅合并本次修改，失败显示提示。 | D2 与隔离 Chromium：键盘操作、失败、重启、五语言、六主题和两种宽度。重读不提供跨窗口原子性。 |
+| S5 · T10 | helper、删除项等可抵扣测试 → 区分执行器、候选文件、隔离项和具体 adapter。 | G1：18 个失败反例转绿；基线与候选样例分别回放 18、23 项。仍须在交付 SHA 上核对实际执行。 |
+| S6 · T11 | 区域标签可能误报审批 → 分诊只用事件 base SHA 的可信元数据，审批看正式 scope-plan。 | 分诊 17 项通过；不替代真实审批或标签变化后的重算。 |
+| S7 · T12 | 单改布局写入口漏选 → 只扩展已核实的持久化写入口。 | 9 个失败反例转绿。独立存储、标签页、标签行为三组均由路径选中持久化，纯样式不选。 |
+| R1 · T14～T15 | 额外 AppImage blockmap 可使未签名草稿变为 22 件 → 校验、上传、回执使用同一清单，证据另存。 | R：未签名 21 件、签名 22 件均往返；异常输入模拟写入 0 次。不自动清除已有草稿附件。 |
+| R2 · T16～T17 | 第 4 个目标及重试可能漂移至 1.9.0 → 示例六目标固定 1.8.0；0.8.0 仍核对 0.7.7 原包固定摘要。 | R：仅同一 run、候选、前序和包摘要的有效分片可混合重跑；六份报告缺失、重复、未来 attempt 和读回不符均阻断。 |
+| R3 · T18 | ZIP、DMG 可配错图 → 原生构建用锁定工具重建对比；无桌面依赖的 Linux 汇总用 Python 3 逐块核对。 | 两种环境各 68 项通过，Windows 相邻 8 项通过。T23 仍须验证真实封装后的最终字节。 |
+
+### 集成证据与缺口
+
+以下为第一轮历史结果。第二轮使用新的主线快照，不能把两轮通过数相加。
+
+- **范围**：规划起点见 T01。v0.7.7 → v0.8.0 变更 2,477 文件，v0.8.0 → 规划 HEAD 变更 1,685 文件。初验使用规划 HEAD 加本批工作区改动；交接复验使用本地主线 `58c7c212cbb3aa0d145a520b03caf6c68b4e7a53` 加本批，不混入其他未提交 UI。并行提交已改变标题与路由测试，本批不撤销其增量。上述 SHA 均不是已提交本批的候选。
+- **工具**：Bun 1.4.3、Node 26.15.1、临时 jq 1.8.1 与 zip/unzip；使用临时 HOME、配置目录与独立检出，复用锁定依赖。未安装 actionlint；原生 PowerShell、macOS 和签名检查不能由 WSL 代替。保留本地隔离日志，仓库不含生成物。
+- **T13**：对 v0.8.0 回放第一父系得到 v0.7.2；用户升级仍对照 v0.7.7。工作流把覆盖率实际基线、前序正式版和候选 SHA 写入 `evidence/comparison.json`，摘要并列两段范围。回执清单已补入比较报告。没有实测覆盖率，阈值不变。
+- **T19**：持久化专项增加六个测试文件。交接副本 `check:persistence-upgrade` 36 组均成功退出，末组桌面 22 个文件、701 项通过；平台跳过与按名称过滤的用例不计作通过。桌面 D1、D2 加会话 store 共 229 项通过，定向 ESLint、renderer 与 Electron 类型检查通过。W1 的子进程用例在受限环境曾超时，隔离复跑通过。
+- **T20**：初验 `check:provider-contract` 44 组、`check:chat-contract` 4 组、`check:adapters` 1,313 项通过。创建失败保留草稿，WebSocket 覆盖提交前回执恢复、审批结果不明不重放，IM 覆盖半开连接恢复原绑定、不重发已接受消息。交接副本 `check:mobile` 类型、lint、1,848 项测试、H5 导出通过，覆盖重启、迟到回复、取消和断线不重放。尚不能替代真实 SDK 与移动设备故障矩阵。
+- **文档与发布面**：中英文会话和设置指南补充保存失败、Windows 导入阻断的操作说明，首页和演示没有相关步骤需要改动。站点检查 126 页、713 个本地链接及图片、22 对双语截图通过，128 个生成模块不含内部清单。发布面与品牌审计通过，不代表已公开附件。
+- **T21**：交接副本显式选检 44 个代码与工作流文件，再加 6 个文档文件，共 50 个文件选中 14 项，无缺测试阻断。`check:policy` 初验 1,357 项通过，叠加并行标题与路由后 1,396 项通过，均有 12 项跳过。这不是远端审批或运行结果。
+- **候选未冻结**：并行主线在复验期间合入了本清单初稿及其他工作。对账时本地 HEAD 为 `06b2cc1586cff4f7dfe2cd7e0c88386c008079a3`，本地跟踪主线为 `986f5458da1d2f94a07e637c905b76f41ac79e96`。两个引用不是本批的 head/base，不能套用上述通过数。交付仍缺干净候选、完整桌面与服务端检查、原生打包、Agent 与 harness 专项、增量覆盖及远端证据。
+
+### 第二轮：重启、并发写入和单目标重跑
+
+**范围**：本地 `HEAD` 和跟踪引用 `origin/main` 均为 `18e411ea9a27b8a3df23582e399ec9b95918b342`。v0.7.7 → v0.8.0 为 2,477 文件，v0.8.0 → 本轮 HEAD 为 1,740 文件，v0.7.7 → 本轮 HEAD 直接比较为 826 提交、3,326 文件；跟踪主线到 HEAD 无提交差异。本批另在独立检出中叠加 54 个工作区文件（含 7 个文档、2 个未跟踪源码或测试），未混入并行产品改动。它不是干净的交付 SHA，也不是对远端实时状态的确认。
+
+**标签对照**：S1 的双目录导入入口在 v0.8.0 后出现。S2、S3 在 v0.8.0 改键后可达；S4 的整项写回、S5 的目录抵扣、S6 的重复分诊规则、S7 的直接路由缺口在 v0.7.7 已有相应代码。R1 与 R3 的通配收集和仅检查配套文件存在也早于本轮，R1 与精确回执的冲突按当前流程复现。R2 的 v0.8.0 安装包已固定，逐目标选择前序的风险来自后续通用流程。静态对照不代表旧版本都跑过同一反例。
+
+| 入口 | 复现的失败 | 修复与失败恢复 |
+| --- | --- | --- |
+| S1 · T04～T06 | 等待锁或暂存时回执、归属标记变化，缺主会话仍有子树，发布后出现额外 WAL；旧源归档后异常回执仍允许启动。 | 写入目标前、替换 provider 前和接受前重查意图；复核来源、目标摘要与 SQLite 配套文件。两种启动入口拒绝缺失、损坏、未来版及成员重复、大小写冲突、乱序的 v2 回执；完整归档且回执有效时仍可启动。只恢复有 pending 及本次复制证明的临时硬链接，其他冲突不覆盖、不补写。 |
+| S2～S4 · T07～T09 | 清理标签时忽略旧全局版本键，原生防休眠调用期间版本变化；编辑、清空和刷新会话会覆盖另一窗口新增、更改或清空的选择，草稿转会话会丢扩展字段。 | 拒写未来或非法版本，异步保存失败时回滚 host。重读会话记录，仅合并本次涉及的键；移动时保留来源及目标扩展。会话 store 新增 6 个失败反例，修后该文件 26 项通过。不保证同一键跨窗口并发写入的原子性。 |
+| S7 · T12 | 关闭依赖图后，单改标签行为或旧偏好迁移入口加对应测试均漏选。 | 两个写入口直接选择持久化专项，4 个失败反例转绿；无图选检均为 `selectedBy=path`，纯样式不扩大。 |
+| R1、R2 · T15～T17 | 重跑可能留下同名归档；旧报告、错误的前序来源、移动的标签和上传后的草稿变化无法仅靠文件名或首次响应辨认。 | 用成功分片的制品 ID、归档摘要和 attempt 取件，核对报告与分片。正式暂存要求 Windows 的 `source` 和其他目标的 `previousReportedVersion`，旧离线报告仍可读。写前核对标签，上传后按 ID 复核草稿及附件；不一致不签发回执。复核人从同一个回执包取证，不手工拼接同名分片。 |
+
+**本轮实测**：
+
+- `check:persistence-upgrade` 36 组成功退出，末组桌面 22 文件、711 项通过。Electron 启动 48 项、冷恢复 24 项通过。按平台跳过或被过滤的用例不计通过。
+- `check:policy` 61 文件、1,407 项通过，12 项跳过，隔离清单为空。包括实际执行汇总脚本、模拟制品 API、单目标重跑、草稿状态变化及回执指引。未安装 `actionlint`，尚未在 Actions 上验证矩阵输出合并与跨 attempt 取件。
+- 显式文件清单与指定 `PR_BASE_REF` 的 Git 选检输出相同：54 文件选中 14 类检查，无缺测阻断。renderer、Electron 类型检查通过；对本批 24 个根源码、脚本及测试文件做定向 TypeScript 诊断，未发现错误。选检和定向诊断不等于 14 类检查全部通过。
+- 在另一副本叠加并行的 SQLite 参数、审批元数据、夜间诊断等改动：W1 加安装桥接 6 文件、139 项通过、3 项原生跳过；PR、分诊、发布、恢复及本地命令映射 5 文件、193 项通过。没有验证整个混合工作区。
+- 发布面、品牌策略及站点检查通过。126 页、713 个本地链接和图片、22 对双语截图通过检查；两种语言的贡献指南都包含回执取证步骤，128 个生成模块均未包含内部清单。
+
+### 第三轮：独立复审与交付
+
+交付起始基线为 `18e411ea9a27b8a3df23582e399ec9b95918b342`，与第二轮标签对照一致。在独立工作树保留原有 54 文件并补入会话创建入口及对应测试，共 56 文件。未把共享工作区中的其他改动纳入候选。推送前若基线移动，按实际推送前后 SHA 重算选检与覆盖；运行编号和最终 SHA 随交付证据归档。
+
+| 范围 | 复审发现与处理 | 验收边界 |
+| --- | --- | --- |
+| S1 | 最后锁检查或目标校验期间仍可新增子会话。先验目标，再枚举源并确认回执和读锁。旧 v1 已接受回执的无界面启动在协调锁内恢复中断的检查，不接管活跃进程。 | 注入晚到子文件、WAL、意图变化及失锁均未签发回执；不是跨进程原子性或原生断电证明。 |
+| S2、S7 | 复制失败后编辑单个会话会遮蔽其余旧选择。旧创建请求也可能清掉另一窗口的新草稿。保存前重读可迁移记录，按本次键合并；创建时一次保存转移结果，失败保留草稿。 | `EmptySession.tsx` 单改即可选中持久化专项，真实页面回归也纳入执行。 |
+| R1、R2 | 旧候选没有新的冻结与暂存工具，改用工作流提交的工具和锁定依赖。收集时记录六份报告原始摘要，写入前和签发回执前复核。 | 两种签名模式下，正式重跑可对完全一致的草稿只读补发回执；缺件、替换报告、说明或摘要变化均阻断。不删除附件，不重放上传。 |
+
+**本地证据**：`check:persistence-upgrade` 36 组成功，末组桌面 23 文件、840 项通过，其中创建页面 122 项、会话选择 33 项。根定向覆盖 139 项通过、3 项平台跳过，桌面定向覆盖 381 项通过。按仓库增量规则合并两份 LCOV，17 个生产文件覆盖 374/374 个新增可执行行（阈值 90%）；不等于全仓覆盖率。renderer 与 Electron 类型检查、定向 ESLint 通过。T22、T23 仍需同批真包、实机和单独授权，未执行签名或发布。
+
+### 故障处理与放行
+
+| 观察 | 预期状态与最小接手动作 |
+| --- | --- |
+| 旧端仍写、快照句柄失效或获取被取消 | 不接受、不授予写入者；关闭旧端，保留源和历史，由存储负责人在 T22 确认锁释放。 |
+| 复制中断、写入 provider 后中断、切换回执前成员变化 | 保留 pending，拒绝普通写入。仅在原意图、来源及已写结果均可复核时续作；冲突、未知版或证据缺失转人工，不删除标记。 |
+| 已接受后重启、目标被主动清空 | 只核对来源和回执，不补写目标；异常保留双方及证据。仍需覆盖回执更名附近的原生断电边界。 |
+| 准备合入或暂存 | 集成人在真实交付基线上重算 T01、T20、T21。发布负责人另核对完整候选、签名模式、冻结前序、六份报告、实际清单和空草稿。只有正式重跑且整批一致时可只读补发回执；有差异先对账，禁止覆盖。 |
+| 准备声明升级合格或已发布 | 原生负责人按 T22、T23 提供 Windows ARM64、x64 及其余四目标证据；维护者另行授权发布后再按 T24 核实公开附件及更新源。 |
 
 ## 先做什么，何时停止
 
@@ -40,7 +113,7 @@ order: 15
 - 测试使用独立临时 `HOME`、`CLAUDE_CONFIG_DIR`、项目目录、假凭据与 mock/回环。服务沿用仓库 sandbox 及真实状态写入检测。成功、失败、取消均释放进程和锁，只清理本次临时数据。
 - 旧源、未知字段、未涉及的设置与用户后续修改必须保留。未知未来版不写回，接受状态不明不重放。回退代码不等于回退用户数据；不得自动清标记、覆盖原件或恢复已删除目标。
 - 选检报告不代表执行；离线 fixture 不代表原生、签名或发布。P1 未关闭阻断上表对应环节；P2 逐项验证，若不适用须列出版本、平台、依据及确认人。未执行、跳过、受阻均不得记为通过。
-- 本文只规划。提交、推送、合并、触发外部工作流、签名及发布不因列入清单而获授权。真实模型额度、移动依赖安装与交付、设置或权限变更、处理真实用户数据须另获明确授权。
+- 前两轮止于本地修复与隔离验证。代码交付按根规范和当次用户授权执行；本清单本身不授予权限。原生实机操作、签名、发布、真实模型额度、移动依赖安装与交付、设置或权限变更、处理真实用户数据须另获明确授权。
 
 ### 五类容易漏掉的输入
 
@@ -66,140 +139,140 @@ order: 15
 
 ### T01 · 划定本批范围｜集成｜前置：无
 
-- [ ] 用 `git status --short --branch`、`git diff --cached --stat`、`git rev-parse HEAD origin/main` 和 `git merge-base origin/main HEAD` 记录实际引用。规划时另有 19 个未暂存文件及未跟踪 `fixtures/702110.json`，未经归属确认不纳入、不重置。
+- [x] 用 `git status --short --branch`、`git diff --cached --stat`、`git rev-parse HEAD origin/main` 和 `git merge-base origin/main HEAD` 记录实际引用。规划时另有 19 个未暂存文件及未跟踪 `fixtures/702110.json`，未经归属确认不纳入、不重置。
 - [ ] 分列 `git diff --stat v0.7.7 v0.8.0`、`git diff --stat v0.8.0 HEAD`、`git diff --stat origin/main...HEAD` 及工作区差异。用实际交付 base 重算第三项，标出每个问题在标签、主线、候选上的可达性；文件数不可逐段相加。
 - [ ] 在隔离的干净候选上记录交付起始基线、`base_sha`、`head_sha`、`tested_sha`、`candidate_sha` 和目录状态。获推送授权后先同步远端引用，审查全部待推送提交；混有其他任务时从远端基线隔离本批，不直接推送本地累计提交。引用移动后重新核对范围、选检和适用审批。
 
 ### T02 · 排除环境假失败｜集成｜前置：T01
 
-- [ ] 核对 `command -v bun`、`bun --version` 与 `package.json#packageManager`，确认临时 HOME 下仍使用已安装的 Bun 1.4.3 和 Node。准备锁定依赖，联网准备与离线执行分开，禁止测试阶段自动下载。
-- [ ] 核实 `jq --version`，有 `actionlint` 时记录版本。前次 578 通过、2 项缺 `jq` 失败、1 项 PowerShell 跳过，只作历史线索。无真实 `jq` 时将相关复验移至具备工具的环境，不伪造输出。
-- [ ] 分别记录能执行的测试组和环境缺口。缺少原生 Windows 时将 PowerShell 项转 T22；不让单一平台缺口阻塞其他离线反例。记录依赖、环境、隔离目录归属及清理结果。
+- [x] 核对 `command -v bun`、`bun --version` 与 `package.json#packageManager`，确认临时 HOME 下仍使用已安装的 Bun 1.4.3 和 Node。准备锁定依赖，联网准备与离线执行分开，禁止测试阶段自动下载。
+- [x] 核实 `jq --version`，有 `actionlint` 时记录版本。前次 578 通过、2 项缺 `jq` 失败、1 项 PowerShell 跳过，只作历史线索。无真实 `jq` 时将相关复验移至具备工具的环境，不伪造输出。
+- [x] 分别记录能执行的测试组和环境缺口。缺少原生 Windows 时将 PowerShell 项转 T22；不让单一平台缺口阻塞其他离线反例。记录依赖、环境、隔离目录归属及清理结果。
 
 ### T03 · 复验已合入的主线规则｜集成｜前置：T02
 
-- [ ] 对照 `AGENTS.md`、`CONTRIBUTING.md`、中英文 `docs/internals/contributing.md` 与 `.github/workflows/pr-quality.yml`。只核查合并结果，不重做旧快照冲突，不把维护者例外当成本批授权。
-- [ ] 跑下文 **G0**，复验 3,000 路径和草稿查询两项历史失败。对相关 push、普通 PR 与 `run-coverage`、审批标签添加/撤销、缺基线或首次引入样例分别记录实际选择和退出状态。
-- [ ] 确认相关 push 使用 `before`，需要报告的 PR 使用 base SHA；普通 PR 的覆盖率仍为提示项。存在基线样例时回放旧样例及当前样例，相同内容可去重。区分合法首次无样例与指定 SHA 无法解析，后者不得静默算通过。
+- [x] 对照 `AGENTS.md`、`CONTRIBUTING.md`、中英文 `docs/internals/contributing.md` 与 `.github/workflows/pr-quality.yml`。只核查合并结果，不重做旧快照冲突，不把维护者例外当成本批授权。
+- [x] 跑下文 **G0**，复验 3,000 路径和草稿查询两项历史失败。对相关 push、普通 PR 与 `run-coverage`、审批标签添加/撤销、缺基线或首次引入样例分别记录实际选择和退出状态。
+- [x] 确认相关 push 使用 `before`，需要报告的 PR 使用 base SHA；普通 PR 的覆盖率仍为提示项。存在基线样例时回放旧样例及当前样例，相同内容可去重。区分合法首次无样例与指定 SHA 无法解析，后者不得静默算通过。
 
 ## 二、Windows 双目录升级
 
 ### T04 · S1 隔离源范围并证明停写｜存储｜前置：T02
 
-- [ ] 在 `src/services/storageMigration.windowsSplit.test.ts` 用 `scripts/quality-gate/package-smoke/windowsSplit.ts` 的 `seedWindowsSplitProfile` 建双索引。让源停写探针拒绝，记录旧分支探针未调用却返回 `ready` 的现象；保留原有禁止整根搬迁的成功用例。
-- [ ] 沿 `desktop/electron/services/desktopStorageStartup.ts` 和 `src/services/storageStartup.ts` 追到 `importWindowsSplitProfile`。核对 `StorageMigrationHooks.assertQuiescent`、`src/services/storageMigrationValidation.ts`、`src/server/migrationInventory.ts` 和 `src/server/migrationInventoryWindows.ts`，确定可证明停写的最小归属集合和证明有效期。
-- [ ] 在取得目标锁后、复制前验证来源，直到接受前仍须能证明一致。若现有探针仅支持整根，先补有界探针或等效快照证明；证据不可用、旧端仍写或取消时不授予 writer、不生成成功回执。不得接管整个共享目录。
-- [ ] 跑 **W**：独立安装共存、无关外部文件、缺失来源、正在写和未知状态分别断言；正常路径仍保留原命名空间、活动 provider 及未归属数据。
+- [x] 在 `src/services/storageMigration.windowsSplit.test.ts` 用 `scripts/quality-gate/package-smoke/windowsSplit.ts` 的 `seedWindowsSplitProfile` 建双索引。让源停写探针拒绝，记录旧分支探针未调用却返回 `ready` 的现象；保留原有禁止整根搬迁的成功用例。
+- [x] 沿 `desktop/electron/services/desktopStorageStartup.ts` 和 `src/services/storageStartup.ts` 追到 `importWindowsSplitProfile`。核对 `StorageMigrationHooks.assertQuiescent`、`src/services/storageMigrationValidation.ts`、`src/server/migrationInventory.ts` 和 `src/server/migrationInventoryWindows.ts`，确定可证明停写的最小归属集合和证明有效期。
+- [x] 在取得目标锁后、复制前验证来源，直到接受前仍须能证明一致。若现有探针仅支持整根，先补有界探针或等效快照证明；证据不可用、旧端仍写或取消时不授予 writer、不生成成功回执。不得接管整个共享目录。
+- [x] 跑 **W**：独立安装共存、无关外部文件、缺失来源、正在写和未知状态分别断言；正常路径仍保留原命名空间、活动 provider 及未归属数据。
 
 ### T05 · S1 冻结成员并在接受前重新枚举｜存储｜前置：T04
 
-- [ ] 在 `hooks.permissions.preserve` 中新增 `projects/example/<session>/subagents/agent-late.jsonl`。记录首启及重启的状态、源和目标成员及回执。旧反例是源仍在、目标缺件却已接受，不是原件被删。
-- [ ] 在 `src/services/storageMigration.ts` 统一 `splitInventory`、`indexedSessionFiles` 和 `splitDigest` 的比对范围。冻结索引及配套 SQLite 文件、桌面状态、归属主会话和子目录的相对路径、身份与内容摘要，明确排序及重复路径处理。
-- [ ] 在 `pending.json` 转 `accepted.json` 前从活动源重新发现成员，并复核目标复制结果；不能仅遍历旧清单或再次读取暂存副本。新增、删除、等长替换、链接变化、WAL 变化均应停止接受并保留可诊断状态。
-- [ ] 跑 **W** 验证源不变时完整读回，源变更后首次及重启均不把残缺副本当作成功；另测无关目录变化不扩大收养范围。
+- [x] 在 `hooks.permissions.preserve` 中新增 `projects/example/<session>/subagents/agent-late.jsonl`。记录首启及重启的状态、源和目标成员及回执。旧反例是源仍在、目标缺件却已接受，不是原件被删。
+- [x] 在 `src/services/storageMigration.ts` 统一 `splitInventory`、`indexedSessionFiles` 和 `splitDigest` 的比对范围。冻结索引及配套 SQLite 文件、桌面状态、归属主会话和子目录的相对路径、身份与内容摘要，明确排序及重复路径处理。
+- [x] 在 `pending.json` 转 `accepted.json` 前从活动源重新发现成员，并复核目标复制结果；不能仅遍历旧清单或再次读取暂存副本。新增、删除、等长替换、链接变化、WAL 变化均应停止接受并保留可诊断状态。
+- [x] 跑 **W** 验证源不变时完整读回，源变更后首次及重启均不把残缺副本当作成功；另测无关目录变化不扩大收养范围。
 
 ### T06 · S1 兼容回执和中断恢复｜存储｜前置：T05
 
-- [ ] 给 `src/services/storageMigration.windowsSplit.test.ts`、`src/services/storageStartup.migration.test.ts` 增加 v1 `pending`、v1 `accepted`、两者冲突、未知版本、缺失/损坏回执及目标已主动删除的 fixture。
-- [ ] 为新清单定义独立回执版本，保留旧摘要解释。旧 `pending` 只有在能验证原意图、来源和已写部分时才可续作；旧 `accepted` 只读诊断，不据旧源补写或回滚目标。未来版本和冲突保留原件，停在可人工核对的状态。
-- [ ] 在复制中、写 provider 后、切换回执前后分别注入异常和取消。通过 `desktopStorageStartup.test.ts` 与 `desktopStorageColdRecovery.test.ts` 复验重启和并发第二启动：无双写、无死锁、已接受后不重放，原件不变。
-- [ ] 跑 **W** 并交给 T19 收录必要用例；交 T22 一份“故障点 → 预期状态 → 可恢复动作”对照，不将模拟 `win32` 记作原生证据。
+- [x] 给 `src/services/storageMigration.windowsSplit.test.ts`、`src/services/storageStartup.migration.test.ts` 增加 v1 `pending`、v1 `accepted`、两者冲突、未知版本、缺失/损坏回执及目标已主动删除的 fixture。
+- [x] 为新清单定义独立回执版本，保留旧摘要解释。旧 `pending` 只有在能验证原意图、来源和已写部分时才可续作；旧 `accepted` 只读诊断，不据旧源补写或回滚目标。未来版本和冲突保留原件，停在可人工核对的状态。
+- [x] 在复制中断、写 provider 后取消、切换回执前源变化和接受后释放锁报错时复验重启。通过 `desktopStorageStartup.test.ts` 与 `desktopStorageColdRecovery.test.ts` 复验重启和并发第二启动：无双写、无死锁、已接受后不重放，原件不变。
+- [x] 跑 **W** 并交给 T19 收录必要用例；交 T22 一份“故障点 → 预期状态 → 可恢复动作”对照，不将模拟 `win32` 记作原生证据。
 
 ## 三、桌面偏好与写回
 
 ### T07 · S2 校正两代旧值的优先级｜桌面｜前置：T02
 
-- [ ] 对照 `v0.7.7:desktop/src/lib/persistenceMigrations.ts` 的 schema 9，分别为 `open-tabs`、`session-runtime` 建 A=`echoflow-code-*`、B=`cc-haha-*`、C=`agentmates-*`。在 `persistenceMigrations.test.ts` 断言仅 A → A、仅 B → B、A+B → B、A+B+C → C。旧反例为 A+B → A。
-- [ ] 只调整 `src/shared/brandCompatibility.ts` 和 `desktop/src/lib/persistenceMigrations.ts` 中这两项的来源判定。有效值按 C、B、A 选择；优先来源存在但损坏、未来版或归属不明时保留原件并报告，不自动退到更早值。若改共享映射，同批新增 `src/shared/brandCompatibility.test.ts`，用 `bun --no-env-file test ./src/shared/brandCompatibility.test.ts` 核对 `getLegacyDesktopStorageKeys` 的两项顺序及无关映射不变。
-- [ ] 在 `desktop/src/lib/legacyPreferenceMigration.test.ts` 核对 `copyLegacyPreference` 的 `pending`、`retry`、完成标记和首次写失败。只有确认写入未发生才重试；完成后主动清空、此前误迁和已修改 C 的用户均不自动补写。
-- [ ] 跑 **D1**，在 `persistenceHydration.test.tsx` 断言实际打开的标签页与会话选择。连续两次迁移、重启后均一致，A/B 原始字节不变；不以 `completed` 单独判定成功。
+- [x] 对照 `v0.7.7:desktop/src/lib/persistenceMigrations.ts` 的 schema 9，分别为 `open-tabs`、`session-runtime` 建 A=`echoflow-code-*`、B=`cc-haha-*`、C=`agentmates-*`。在 `persistenceMigrations.test.ts` 断言仅 A → A、仅 B → B、A+B → B、A+B+C → C。旧反例为 A+B → A。
+- [x] 只调整 `src/shared/brandCompatibility.ts` 和 `desktop/src/lib/persistenceMigrations.ts` 中这两项的来源判定。有效值按 C、B、A 选择；优先来源存在但损坏、未来版或归属不明时保留原件并报告，不自动退到更早值。若改共享映射，同批新增 `src/shared/brandCompatibility.test.ts`，用 `bun --no-env-file test ./src/shared/brandCompatibility.test.ts` 核对 `getLegacyDesktopStorageKeys` 的两项顺序及无关映射不变。
+- [x] 在 `desktop/src/lib/legacyPreferenceMigration.test.ts` 核对 `copyLegacyPreference` 的 `pending`、`retry`、完成标记和首次写失败。只有确认写入未发生才重试；完成后主动清空、此前误迁和已修改 C 的用户均不自动补写。
+- [x] 跑 **D1**，在 `persistenceHydration.test.tsx` 断言实际打开的标签页与会话选择。连续两次迁移、重启后均一致，A/B 原始字节不变；不以 `completed` 单独判定成功。
 
 ### T08 · S3 先迁移防休眠再补默认值｜桌面｜前置：T07
 
-- [ ] 在 `desktop/src/lib/persistenceMigrations.test.ts` 覆盖旧键 `cc-haha-prevent-sleep-while-running` 为 `1`、`0`、缺失、非法，当前键存在相反值及存储失败。旧反例为旧 `1`、新键缺失，迁移两次都读到 `0`。
-- [ ] 在 `persistenceMigrations.ts` 的 `PREVENT_SLEEP_STORAGE_KEY` 专用步骤先执行按键复制，再按既有规则规范化，加入 `handledKeys` 防止通用逻辑再次处理。已有有效当前值优先；读写失败不标成功，不推测既存 `0` 是误迁。
-- [ ] 跑 **D1**，从 `desktop/src/App.tsx` 的恢复入口核对 `desktop/src/stores/powerSettingsStore.test.ts` 中 host 收到的开关值、失败回滚与重启读回。旧设置开启时实际调用为 `true`。
+- [x] 在 `desktop/src/lib/persistenceMigrations.test.ts` 覆盖旧键 `cc-haha-prevent-sleep-while-running` 为 `1`、`0`、缺失、非法，当前键存在相反值及存储失败。旧反例为旧 `1`、新键缺失，迁移两次都读到 `0`。
+- [x] 在 `persistenceMigrations.ts` 的 `PREVENT_SLEEP_STORAGE_KEY` 专用步骤先执行按键复制，再按既有规则规范化，加入 `handledKeys` 防止通用逻辑再次处理。已有有效当前值优先；读写失败不标成功，不推测既存 `0` 是误迁。
+- [x] 跑 **D1**，从 `desktop/src/App.tsx` 的恢复入口核对 `desktop/src/stores/powerSettingsStore.test.ts` 中 host 收到的开关值、失败回滚与重启读回。旧设置开启时实际调用为 `true`。
 
 ### T09 · S4 让保存路径也保护未来版本｜桌面｜前置：T08
 
-- [ ] 在 `desktop/src/lib/tabBehavior.test.ts`、`desktop/src/pages/settings/TabBehaviorSettings.test.tsx` 走“迁移 → 打开设置 → 修改恢复开关 → 重启”。复现 v2 被写成 v1、上限 8 变为 `null`，以及 v1 未知字段消失。
-- [ ] 修改 `desktop/src/lib/tabBehavior.ts` 与 `desktop/src/stores/tabBehaviorStore.ts`：让 `setBehavior` 把本次 `Partial<TabBehavior>` 交给保存层。保存前重新读取全局版本和键记录，区分缺失、损坏、读失败及未来版；可写时仅合并编辑字段，返回实际落盘状态供 store 更新。
-- [ ] 在 `TabBehaviorSettings.tsx` 验证失败时不显示已保存，必要时沿用已有只读或错误提示。覆盖打开后另一窗口写入上限、扩展字段或升级格式，以及 `setItem` 失败；未知版零写入，兼容版其他字段不变。重读不能当作跨窗口原子事务证明。
-- [ ] 跑 **D2**；涉及可见改动先按 `DESIGN.md` 核对五语言、键盘操作和可达性，补设置页交互证据。不触碰无关聊天与布局工作。
+- [x] 在 `desktop/src/lib/tabBehavior.test.ts`、`desktop/src/pages/settings/TabBehaviorSettings.test.tsx` 走“迁移 → 打开设置 → 修改恢复开关 → 重启”。复现 v2 被写成 v1、上限 8 变为 `null`，以及 v1 未知字段消失。
+- [x] 修改 `desktop/src/lib/tabBehavior.ts` 与 `desktop/src/stores/tabBehaviorStore.ts`：让 `setBehavior` 把本次 `Partial<TabBehavior>` 交给保存层。保存前重新读取全局版本和键记录，区分缺失、损坏、读失败及未来版；可写时仅合并编辑字段，返回实际落盘状态供 store 更新。
+- [x] 在 `TabBehaviorSettings.tsx` 验证失败时不显示已保存，必要时沿用已有只读或错误提示。覆盖打开后另一窗口写入上限、扩展字段或升级格式，以及 `setItem` 失败；未知版零写入，兼容版其他字段不变。重读不能当作跨窗口原子事务证明。
+- [x] 跑 **D2**；涉及可见改动先按 `DESIGN.md` 核对五语言、键盘操作和可达性，补设置页交互证据。不触碰无关聊天与布局工作。
 
 ## 四、回归门禁和基线
 
 ### T10 · S5 对齐回归资格与执行器｜CI｜前置：T02
 
-- [ ] 在 `scripts/pr/change-policy.test.ts` 和 `scripts/pr/selection-regressions.test.ts` 固定真实路径：`src/server/services/sessionService.ts` 单独或加 `src/server/__tests__/helpers/offlineFetch.ts` 都应提示缺测试；加 `src/server/services/sessionService.archivePagination.test.ts` 可满足同区资格。
-- [ ] 对照 `scripts/pr/bun-test-filter.ts`、`scripts/pr/run-server-tests.ts`、`scripts/pr/run-desktop-checks.ts`、`desktop/vitest.config.ts` 和各 adapter 的执行入口。收紧 `scripts/pr/change-policy.ts` 的 `missingTestSignals`，按区域复用发现规则，不因目录名为 `__tests__` 就认可，也不把一个执行器的模式套到所有区域。
-- [ ] 反测 helper、fixture、已删除、重命名旧侧、隔离项、跨 adapter 和仅普通团队测试的 SiHub 变更。候选存在性与静态资格在选检时判定；实际收集、跳过及执行数在任务结果中核对，未执行不能作为行为证明。
-- [ ] 跑 **G1**，重放基线和候选样例。保留 server、其余 `src/`、桌面、各 adapter 分区、SiHub 专项和 `allow-missing-tests` 留档机制。不能把改掉旧期望当作修复。
+- [x] 在 `scripts/pr/change-policy.test.ts` 和 `scripts/pr/selection-regressions.test.ts` 固定真实路径：`src/server/services/sessionService.ts` 单独或加 `src/server/__tests__/helpers/offlineFetch.ts` 都应提示缺测试；加 `src/server/services/sessionService.archivePagination.test.ts` 可满足同区资格。
+- [x] 对照 `scripts/pr/bun-test-filter.ts`、`scripts/pr/run-server-tests.ts`、`scripts/pr/run-desktop-checks.ts`、`desktop/vitest.config.ts` 和各 adapter 的执行入口。收紧 `scripts/pr/change-policy.ts` 的 `missingTestSignals`，按区域复用发现规则，不因目录名为 `__tests__` 就认可，也不把一个执行器的模式套到所有区域。
+- [x] 反测 helper、fixture、已删除、重命名旧侧、隔离项、跨 adapter 和仅普通团队测试的 SiHub 变更。候选存在性与静态资格在选检时判定；实际收集、跳过及执行数在任务结果中核对，未执行不能作为行为证明。
+- [x] 跑 **G1**，重放基线和候选样例。保留 server、其余 `src/`、桌面、各 adapter 分区、SiHub 专项和 `allow-missing-tests` 留档机制。不能把改掉旧期望当作修复。
 
 ### T11 · S6 分离区域标签与审批提示｜CI｜前置：T10、T03
 
-- [ ] 在 `scripts/pr/pr-triage-workflow.test.ts` 对照正式策略：非所有者改 `src/services/storageMigration.ts` 及其同名测试，不应仅因区域标签要求 CLI 审批；改 `src/server/services/echoFlowSiHubOAuthService.ts` 加 `src/server/__tests__/teams.test.ts` 仍缺 SiHub 专项。
-- [ ] 调整 `.github/workflows/pr-triage.yml`，按事件 `base.sha` 读取可信 CODEOWNERS。区域用于分类，审批以 `scope-plan` 为准；不能可靠判断时指向正式结果，不再复制一套审批规则或宣称放行。
-- [ ] 跑 **G1**，覆盖 base 分支移动、删除、重命名与元数据不全。`pull_request_target` 只读取可信 base 元数据，不执行 PR head、不安装其依赖、不向其暴露凭据。验证标签更新不会取消正在运行的代码检查。
+- [x] 在 `scripts/pr/pr-triage-workflow.test.ts` 对照正式策略：非所有者改 `src/services/storageMigration.ts` 及其同名测试，不应仅因区域标签要求 CLI 审批；改 `src/server/services/echoFlowSiHubOAuthService.ts` 加 `src/server/__tests__/teams.test.ts` 仍缺 SiHub 专项。
+- [x] 调整 `.github/workflows/pr-triage.yml`，按事件 `base.sha` 读取可信 CODEOWNERS。区域用于分类，审批以 `scope-plan` 为准；不能可靠判断时指向正式结果，不再复制一套审批规则或宣称放行。
+- [x] 跑 **G1**，覆盖 base 分支移动、删除、重命名与元数据不全。`pull_request_target` 只读取可信 base 元数据，不执行 PR head、不安装其依赖、不向其暴露凭据。验证标签更新不会取消正在运行的代码检查。
 
 ### T12 · S7 补持久化单入口选检｜CI｜前置：T11
 
-- [ ] 在 `scripts/pr/change-policy.test.ts` 与 `scripts/pr/selection-regressions.test.ts` 用依赖图开启的真实路径记录四组选择：`desktop/src/stores/tabStore.ts` 单独、加同名测试、再混入 `desktop/src/lib/tabBehavior.ts`、仅样式。旧反例第二组为 `desktop=true`、`persistence=false`。
-- [ ] 在 `scripts/pr/change-policy.ts` 的 `persistencePrefixes` 补实际布局写入口；逐个核对本批其他存储形状变更，只有可指出写入行为及相应回归的入口才扩围，不提升整个 UI 目录。
-- [ ] 跑 **G1** 和 `bun run check:impact --json --files desktop/src/stores/tabStore.ts,desktop/src/stores/tabStore.test.ts`。前三组均应选升级专项，纯样式不因本规则触发；分别核对 `selectedBy`、缺测试信号及 T19 实际执行名单。
+- [x] 在 `scripts/pr/change-policy.test.ts` 与 `scripts/pr/selection-regressions.test.ts` 用依赖图开启的真实路径记录四组选择：`desktop/src/stores/tabStore.ts` 单独、加同名测试、再混入 `desktop/src/lib/tabBehavior.ts`、仅样式。旧反例第二组为 `desktop=true`、`persistence=false`。
+- [x] 在 `scripts/pr/change-policy.ts` 的 `persistencePrefixes` 补实际布局写入口；逐个核对本批其他存储形状变更，只有可指出写入行为及相应回归的入口才扩围，不提升整个 UI 目录。
+- [x] 跑 **G1** 和 `bun run check:impact --json --files desktop/src/stores/tabStore.ts,desktop/src/stores/tabStore.test.ts`。前三组均应选升级专项，纯样式不因本规则触发；分别核对 `selectedBy`、缺测试信号及 T19 实际执行名单。
 
 ### T13 · 分开用户升级基线与覆盖率基线｜集成、发布｜前置：T03
 
-- [ ] 对照 `.github/workflows/nightly-quality.yml` 和 `scripts/quality-gate/coverage.ts`。用 `git describe --first-parent --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' v0.8.0^` 回放本地图：返回 v0.7.2，不是用户升级对照 v0.7.7。这符合现行第一父系规则，不是规则故障。
-- [ ] 在 `scripts/pr/release-workflow.test.ts` 建“上一正式版仅经第二父系合入”图。报告并列 `coverage_base_sha`、`previous_release_sha`、`candidate_sha`、两份差异范围与来源；不能把任意可达 tag 视作正式版。与 T16 一致使用经确认的发布身份。
-- [ ] 跑 **G0** 和 `bun --no-env-file test ./scripts/quality-gate/coverage.test.ts`，区分干净候选、仅本地改动、显式基线、无法解析的引用。`PR_BASE_REF` 不代替 `COVERAGE_BASE_REF`；记录 `changedLines.scope`，保持 90% 增量要求和 0.5 个百分点回退窗口，不把未采集当达标。
+- [x] 对照 `.github/workflows/nightly-quality.yml` 和 `scripts/quality-gate/coverage.ts`。用 `git describe --first-parent --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' v0.8.0^` 回放本地图：返回 v0.7.2，不是用户升级对照 v0.7.7。这符合现行第一父系规则，不是规则故障。
+- [x] 在 `scripts/pr/release-workflow.test.ts` 建“上一正式版仅经第二父系合入”图，在 `scripts/pr/release-recovery.test.ts` 运行汇总步骤。报告并列 `coverage_base_sha`、`previous_release_sha`、`candidate_sha`、两份差异范围与来源；不能把任意可达 tag 视作正式版。与 T16 一致使用经确认的发布身份。
+- [x] 跑 **G0** 和 `bun --no-env-file test ./scripts/quality-gate/coverage.test.ts`，区分干净候选、仅本地改动、显式基线、无法解析的引用。`PR_BASE_REF` 不代替 `COVERAGE_BASE_REF`；记录 `changedLines.scope`，保持 90% 增量要求和 0.5 个百分点回退窗口，不把未采集当达标。
 
 ## 五、发布制品与升级证据
 
 ### T14 · R1 定义可公开的精确集合｜发布｜前置：T02
 
-- [ ] 在 `scripts/pr/release-workflow.test.ts`、`scripts/pr/windows-installer-upgrade.test.ts` 复现：18 个制品 + 3 个未签名模式清单 + 1 个 `.AppImage.blockmap`，暂存选到 22 件，离线回执报 `Unexpected release receipt asset count`。只用临时假制品。
-- [ ] 以 `desktop/scripts/verify-desktop-upgrade.ts` 的 `targets(signed)` 为依据，按版本与签名模式生成制品名和去重后的 channel 名。若需跨入口调用，抽到 `scripts/` 下单一纯模块，工作流和离线验证共用；独立 fixture 固定预期，不能让同一生成器自证正确。
-- [ ] 跑 **R** 验证 Windows 4 件、macOS 8 件、Linux 6 件，共 18 件；另有 `latest.yml`、`latest-linux.yml`、`latest-linux-arm64.yml`，仅 signed 加 `latest-mac.yml`。未签名共 21、签名共 22，数量相同但名称不符也失败。
+- [x] 在 `scripts/pr/release-workflow.test.ts`、`scripts/pr/windows-installer-upgrade.test.ts` 复现：18 个制品 + 3 个未签名模式清单 + 1 个 `.AppImage.blockmap`，暂存选到 22 件，离线回执报 `Unexpected release receipt asset count`。只用临时假制品。
+- [x] 以 `desktop/scripts/verify-desktop-upgrade.ts` 的 `targets(signed)` 为依据，按版本与签名模式生成制品名和去重后的 channel 名。若需跨入口调用，抽到 `scripts/` 下单一纯模块，工作流和离线验证共用；独立 fixture 固定预期，不能让同一生成器自证正确。
+- [x] 跑 **R** 验证 Windows 4 件、macOS 8 件、Linux 6 件，共 18 件；另有 `latest.yml`、`latest-linux.yml`、`latest-linux-arm64.yml`，仅 signed 加 `latest-mac.yml`。未签名共 21、签名共 22，数量相同但名称不符也失败。
 
 ### T15 · R1 让暂存、上传与回执只用同一集合｜发布｜前置：T14、T03
 
-- [ ] 在 `.github/workflows/release-desktop.yml` 将中间文件、`upgrade-*.json` 证据和公开目录分开。保留构建可选输出，但不得流入公开目录；收集时先检查重复来源，不能靠同名覆盖去重。
-- [ ] 暂存前双向比较精确文件名、非空与摘要。用同一份已验证列表生成上传参数和 `desktop-release-receipt.json`，不再通配重新取件。单独核对既有修复模式和非桌面附件，不把常规桌面清单套到整份历史 Release。
-- [ ] 跑 **R**：逐项注入额外 blockmap、旧 ZIP、缺件、重名、错架构、清单错版及校验后替换。模拟远端写入并断言错误输入时调用数为零；两种合法集合均能在 `artifacts` 阶段往返。已有草稿不自动覆盖或清理。
+- [x] 在 `.github/workflows/release-desktop.yml` 将中间文件、`upgrade-*.json` 证据和公开目录分开。保留构建可选输出，但不得流入公开目录；收集时先检查重复来源，不能靠同名覆盖去重。
+- [x] 暂存前双向比较精确文件名、非空与摘要。用同一份已验证列表生成上传参数和 `desktop-release-receipt.json`，不再通配重新取件。单独核对既有修复模式和非桌面附件，不把常规桌面清单套到整份历史 Release。
+- [x] 跑 **R**：逐项注入额外 blockmap、旧 ZIP、缺件、重名、错架构、清单错版及校验后替换。模拟远端写入并断言错误输入时调用数为零；两种合法集合均能在 `artifacts` 阶段往返。已有草稿不自动覆盖或清理。
 
 ### T16 · R2 矩阵前冻结上一正式版｜发布｜前置：T15、T13
 
-- [ ] 用两批本地发布列表模拟第 3 个目标之后出现新版本，确认 `scripts/quality-gate/package-smoke/previous.ts` 对非 0.8.0 逐目标解析可能选出不同版本。此为静态风险验证，不把 0.8.0 固定分支判为漂移。
-- [ ] 在 `release-desktop.yml` 矩阵前一次解析，复用 `selectUpgradePackages` 的资格判断。冻结候选 SHA、前序发布身份、版本、六个安装包名和摘要，产出可供 `evidence/previous.json` 读取的证据；0.8.0 仍严格使用 0.7.7 原包固定摘要。
-- [ ] 六个目标只读冻结输入。重试复用同一份，缺失或冲突时停止，不改查最新、不静默降到更老版本。跑 **R** 覆盖草稿、预发布、同名重复、缺架构、摘要变化和单目标重跑；新增正式版不改变已冻结结果。
+- [x] 用两批本地发布列表模拟第 3 个目标之后出现新版本，确认 `scripts/quality-gate/package-smoke/previous.ts` 对非 0.8.0 逐目标解析可能选出不同版本。此为静态风险验证，不把 0.8.0 固定分支判为漂移。
+- [x] 在 `release-desktop.yml` 矩阵前一次解析，复用 `selectUpgradePackages` 的资格判断。冻结候选 SHA、前序发布身份、版本、六个安装包名和摘要，产出可供 `evidence/previous.json` 读取的证据；0.8.0 仍严格使用 0.7.7 原包固定摘要。
+- [x] 六个目标只读冻结输入。重试复用同一份，缺失或冲突时停止，不改查最新、不静默降到更老版本。跑 **R** 覆盖草稿、预发布、同名重复、缺架构、摘要变化和单目标重跑；新增正式版不改变已冻结结果。
 
 ### T17 · R2 暂存前核对六份升级报告｜发布｜前置：T16
 
-- [ ] 在 `scripts/quality-gate/package-smoke/upgrade.test.ts` 与 `scripts/pr/release-workflow.test.ts` 添加缺失、重复、混用候选或前序、换包同名、其他 run、未来 attempt、重启未读回历史的报告。
-- [ ] 聚合时按 `desktop/scripts/verify-desktop-upgrade.ts` 的 `smoke` 语义核对六个唯一目标：候选 SHA、版本、新旧摘要、前序版本、重启读回及 `runId` 一致。按现行 `runAttempt <= run_attempt` 允许同一 run 的有效旧分片，不能仅校验文件非空或强求所有 attempt 相同。
-- [ ] 跑 **R**：有效单目标重跑可与未变分片合并，任何证据不符在修改草稿前阻断，输出目标、字段及预期来源。归档清单、六报告和对应回执，不混入公开资产。
+- [x] 在 `scripts/quality-gate/package-smoke/upgrade.test.ts` 与 `scripts/pr/release-workflow.test.ts` 添加缺失、重复、混用候选或前序、换包同名、其他 run、未来 attempt、重启未读回历史的报告。
+- [x] 聚合时按 `desktop/scripts/verify-desktop-upgrade.ts` 的 `smoke` 语义核对六个唯一目标：候选 SHA、版本、新旧摘要、前序版本、重启读回及 `runId` 一致。按现行 `runAttempt <= run_attempt` 允许同一 run 的有效旧分片，不能仅校验文件非空或强求所有 attempt 相同。
+- [x] 跑 **R**：有效单目标重跑可与未变分片合并，任何证据不符在修改草稿前阻断，输出目标、字段及预期来源。归档清单、六报告和对应回执，不混入公开资产。
 
 ### T18 · R3 验证 macOS 最终包与 blockmap｜发布｜前置：T17
 
-- [ ] 在 `scripts/quality-gate/package-smoke/index.test.ts` 和 `scripts/release-update-metadata.test.ts` 构造 ZIP/DMG 对应样例、同名旧图、跨架构互换、损坏以及封装后包内容变化。先证明仅查存在性或包本体不足以发现错配。
-- [ ] 对照 `scripts/refresh-windows-update-metadata.ts`，用项目锁定的生成工具在临时目录从最终包生成比对数据，核对图结构、分块长度与内容对应关系。由 `scripts/quality-gate/package-smoke/index.ts` 在最终封装后、汇总前验证；必要时复用到 `scripts/release-update-metadata.ts`。验证不得改写待验原件。
-- [ ] 跑 **R** 和 `bun --no-env-file test ./scripts/refresh-windows-update-metadata.test.ts`。两架构、两种包各自匹配，错误输入全部阻断；保留 Windows 校验、unsigned 不发 macOS channel、默认不开差分。真实 macOS 封装证据交 T23。
+- [x] 在 `scripts/quality-gate/package-smoke/index.test.ts` 和 `scripts/release-update-metadata.test.ts` 构造 ZIP/DMG 对应样例、同名旧图、跨架构互换、损坏以及封装后包内容变化。先证明仅查存在性或包本体不足以发现错配。
+- [x] 对照 `scripts/refresh-windows-update-metadata.ts`，用项目锁定的生成工具在临时目录从最终包生成比对数据，核对图结构、分块长度与内容对应关系。由 `scripts/quality-gate/package-smoke/index.ts` 在最终封装后、汇总前验证；必要时复用到 `scripts/release-update-metadata.ts`。验证不得改写待验原件。
+- [x] 跑 **R** 和 `bun --no-env-file test ./scripts/refresh-windows-update-metadata.test.ts`。两架构、两种包各自匹配，错误输入全部阻断；保留 Windows 校验、unsigned 不发 macOS channel、默认不开差分。真实 macOS 封装证据交 T23。
 
 ## 六、集成与授权后验收
 
 ### T19 · 持久化专项真正执行新回归｜集成｜前置：T06、T09、T12
 
-- [ ] 对照 **W、D1、D2** 与 `scripts/quality-gate/persistence-upgrade.ts` 逐项核对文件、过滤表达式、工作目录和执行器。双目录及 Electron 冷启动用例已列入，复核实际运行即可；核查并补齐 `tabBehavior.test.ts`、`TabBehaviorSettings.test.tsx`、`powerSettingsStore.test.ts` 等未收录的适用用例。
-- [ ] 串行执行 `bun run check:persistence-upgrade`，记录每个新反例实际执行数与结果。再以单独存储改动和单独桌面改动验证选检链，不能只在全量混合输入下验证。
-- [ ] 汇总旧源原字节、已接受后重启、主动清空、未来版拒写、故障重试和锁释放结果。任一读回不符则转回责任任务，不清理用户状态来换取通过。
+- [x] 对照 **W、D1、D2** 与 `scripts/quality-gate/persistence-upgrade.ts` 逐项核对文件、过滤表达式、工作目录和执行器。双目录及 Electron 冷启动用例已列入，复核实际运行即可；核查并补齐 `tabBehavior.test.ts`、`TabBehaviorSettings.test.tsx`、`powerSettingsStore.test.ts` 等未收录的适用用例。
+- [x] 串行执行 `bun run check:persistence-upgrade`，记录每个新反例实际执行数与结果。再以单独存储改动和单独桌面改动验证选检链，不能只在全量混合输入下验证。
+- [x] 汇总旧源原字节、已接受后重启、主动清空、未来版拒写、故障重试和锁释放结果。任一读回不符则转回责任任务，不清理用户状态来换取通过。
 
 ### T20 · 核对剩余变更的真实入口｜产品各区、集成｜前置：T01、T02
 
-- [ ] 按 T01 的实际路径列“入口 → 变更行为 → 已有关联测试 → 缺口”。以下是剩余风险复核，不增列为已确认故障。可与四线反例并行梳理，集成检查由一人串行跑。
-- [ ] 对选中的聊天、SDK、IM 跑 `bun run check:provider-contract`、`bun run check:chat-contract` 及对应 server/adapter 用例。断线发生在接受前、接受后及状态未知时分别核对审批只消费一次、失败保稿、绑定不漂移、不重复发送。
+- [x] 按 T01 的实际路径列“入口 → 变更行为 → 已有关联测试 → 缺口”。以下是剩余风险复核，不增列为已确认故障。可与四线反例并行梳理，集成检查由一人串行跑。
+- [x] 对选中的聊天、SDK、IM 跑 `bun run check:provider-contract`、`bun run check:chat-contract` 及对应 server/adapter 用例。断线发生在接受前、接受后及状态未知时分别核对审批只消费一次、失败保稿、绑定不漂移、不重复发送。
 - [ ] 桌面核对重开、切换和跨进程状态；移动端用已有依赖和 fixture 核对重启、切网、取消及迟到回复。按影响面跑 `check:desktop`、`check:adapters`、`check:mobile`；缺真机或授权单列，不以 mock 代替。
-- [ ] 对照双语指南、官网、首页及版本化说明，跑 `bun run check:release-surface`、`bun run check:brand-policy`。区分已实现、已实测和已公开附件；无回执不写成已发布。
+- [x] 对照双语指南、官网、首页及版本化说明，跑 `bun run check:release-surface`、`bun run check:brand-policy`。区分已实现、已实测和已公开附件；无回执不写成已发布。
 
 ### T21 · 重算交付候选并核对证据｜集成｜前置：T10～T13、T15～T20
 
@@ -222,9 +295,9 @@ order: 15
 
 ### T24 · 形成决策单与交接包｜集成、维护者｜前置：T21；发布结论另需 T23
 
-- [ ] 用下方模板按 S1～S7、R1～R3 逐项登记结论、证据和剩余阻断，分别给出“可合入 / 可暂存 / 可声明升级合格 / 可声明已发布”。未满足的阶段写明下一位负责人和最小补证动作。
-- [ ] 若仅完成本地或候选验收，到此停在相应阶段。仅在另获发布授权且正式流程完成后，才用 `published` 对照公开附件、更新源和同一回执，补实际下载与升级结果。本文不触发发布。
-- [ ] 异常时冻结当前证据。存储有歧义保留源、目标、回执并转人工核对；制品有歧义保留原草稿、附件 ID 和摘要。先对账，再决定能否续作；禁止静默覆盖或重放。
+- [x] 用下方模板按 S1～S7、R1～R3 逐项登记结论、证据和剩余阻断，分别给出“可合入 / 可暂存 / 可声明升级合格 / 可声明已发布”。未满足的阶段写明下一位负责人和最小补证动作。
+- [x] 若仅完成本地或候选验收，到此停在相应阶段。仅在另获发布授权且正式流程完成后，才用 `published` 对照公开附件、更新源和同一回执，补实际下载与升级结果。本文不触发发布。
+- [x] 异常时冻结当前证据。存储有歧义保留源、目标、回执并转人工核对；制品有歧义保留原草稿、附件 ID 和摘要。先对账，再决定能否续作；禁止静默覆盖或重放。
 
 ## 定向验证命令
 

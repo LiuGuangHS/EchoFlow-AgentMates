@@ -44,3 +44,31 @@ test('keeps regression suites in the policy command', () => {
     expect(command).toContain(file)
   }
 })
+
+test('server helpers cannot replace a discovered regression', () => {
+  const service = 'src/server/services/sessionService.ts'
+  const helper = 'src/server/__tests__/helpers/offlineFetch.ts'
+  const regression = 'src/server/services/sessionService.archivePagination.test.ts'
+  const approvals = (...files: string[]) =>
+    evaluateChangePolicy([service, ...files], [], [], { verifyTestFiles: true }).requiredApprovalLabels
+  expect(approvals()).toEqual(['allow-missing-tests'])
+  expect(approvals(helper)).toEqual(['allow-missing-tests'])
+  expect(approvals(regression)).toEqual([])
+})
+
+const tabStore = 'desktop/src/stores/tabStore.ts'
+const tabRegression = 'desktop/src/stores/tabStore.test.ts'
+
+test.each([
+  { files: [tabStore], reason: 'path' },
+  { files: [tabStore, tabRegression], reason: 'path' },
+  { files: [tabStore, tabRegression, 'desktop/src/lib/tabBehavior.ts'], reason: 'path' },
+  { files: ['desktop/src/lib/tabBehavior.ts', 'desktop/src/lib/tabBehavior.test.ts'], reason: 'path' },
+  { files: ['desktop/src/lib/legacyPreferenceMigration.ts', 'desktop/src/lib/legacyPreferenceMigration.test.ts'], reason: 'path' },
+  { files: ['desktop/src/theme/globals.css'], reason: undefined },
+])('preserves direct persistence selection for %j', async ({ files, reason }) => {
+  const { buildChangePlan } = await import('./change-policy')
+  const plan = buildChangePlan([...files], [], { dependencyGraph: true, verifyTestFiles: true })
+  expect(plan.dependency.degraded).toBe(false)
+  expect(plan.selectedBy.persistence).toBe(reason)
+})

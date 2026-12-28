@@ -3,6 +3,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, relative, resolve } from 'node:path'
 import { parse, stringify } from 'yaml'
+import { verifyMacosBlockmap } from './macos-blockmap'
 import { sha512File } from './refresh-windows-update-metadata'
 
 type UpdateFileMetadata = {
@@ -311,6 +312,11 @@ async function verifyAssets(channels: ReturnType<typeof mergedChannels>, assetsD
       if (!stat.isFile() || !stat.size || stat.size !== size) throw new Error(`Invalid size for ${url}`)
       if (await sha512File(path) !== sha512) throw new Error(`SHA-512 mismatch for ${url}`)
     }
+  }
+  const mac = channelAssets['latest-mac.yml']!
+  for (const suffix of [...mac.required, ...mac.optional]) {
+    const archive = join(assetsDir, prefix + suffix)
+    if (existsSync(archive) || existsSync(archive + '.blockmap')) await verifyMacosBlockmap(archive)
   }
 }
 

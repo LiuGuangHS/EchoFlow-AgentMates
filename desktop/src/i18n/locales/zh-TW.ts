@@ -5107,6 +5107,7 @@ export const zh: Record<TranslationKey, string> = {
   'settings.tabs.restoreOnLaunch': '啟動時恢復上次開啟的分頁',
   'settings.tabs.restoreOnLaunchHintOn': '重新開啟應用程式時，上次沒關的分頁會原樣回來。',
   'settings.tabs.restoreOnLaunchHintOff': '重新開啟應用程式時分頁列為空，工作階段仍在左側清單裡。',
+  'settings.tabs.saveFailed': '無法儲存分頁設定。',
   'tabs.closeConfirmTitle': '會話執行中',
   'tabs.closeConfirmMessage': '此會話仍在執行，你想要怎麼做？',
   'tabs.closeConfirmKeep': '保持執行',

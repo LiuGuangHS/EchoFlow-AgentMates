@@ -61,6 +61,17 @@ test('records a confirmed failed copy for retry, then completes without copying 
   expect(localStorage.getItem(target)).toBeNull()
 })
 
+test('a later user choice supersedes a confirmed retry even when the schema has advanced', () => {
+  localStorage.setItem(marker, 'retry')
+  localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '9')
+  localStorage.setItem(target, 'kr')
+  const read = vi.fn(legacy)
+  expect(copyLegacyPreference(localStorage, target, read)).toBe(false)
+  expect(localStorage.getItem(target)).toBe('kr')
+  expect(localStorage.getItem(marker)).toBe('1')
+  expect(read).not.toHaveBeenCalled()
+})
+
 test('future global schemas block even pending-marker recovery without any writes', () => {
   localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, ' 10\n')
   localStorage.setItem(marker, 'pending')

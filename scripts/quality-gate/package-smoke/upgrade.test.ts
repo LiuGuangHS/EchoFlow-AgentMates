@@ -1,13 +1,135 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LEGACY_ENV_PREFIXES, LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
 import { checkReady, hasLiveGroup, installDmg } from './upgrade'
 import { sha256File, upgradePackages } from './previous'
+import { freezeUpgradeRelease, selectUpgradePackages, verifySmokeReports } from '../../../desktop/scripts/verify-desktop-upgrade'
 
 const script = join(import.meta.dir, 'upgrade.ts')
+
+const installers = [
+  ['linux', 'x64', 'linux-x86_64.AppImage'], ['windows', 'x64', 'win-x64.exe'], ['macos', 'x64', 'mac-x64.dmg'],
+  ['linux', 'arm64', 'linux-arm64.AppImage'], ['windows', 'arm64', 'win-arm64.exe'], ['macos', 'arm64', 'mac-arm64.dmg'],
+] as const
+const candidateSha = 'a'.repeat(40)
+const priorSha = 'b'.repeat(40)
+const stable = (version: string) => ({
+  id: version === '1.8.0' ? 18 : 19, tag_name: 'v' + version, draft: false, prerelease: false,
+  assets: installers.map(([, , suffix]) => ({
+    name: 'EchoFlow-AgentMates-' + version + '-' + suffix, state: 'uploaded',
+    digest: 'sha256:' + new Bun.CryptoHasher('sha256').update(version).digest('hex'),
+  })),
+})
+
+test.skipIf(process.platform !== 'linux')('matrix workers ignore new releases after target three and never reselect on retry', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'upgrade-drift-'))
+  const prior = stable('1.8.0')
+  const frozen = { ...prior, previous_release_sha: priorSha, candidate_sha: candidateSha, candidate_version: '1.10.0', run_id: 19 }
+  const output = join(dir, 'output')
+  try {
+    const artifacts = join(dir, 'desktop/build-artifacts/electron')
+    mkdirSync(artifacts, { recursive: true })
+    symlinkSync(process.execPath, join(dir, 'bun'))
+    writeFileSync(join(dir, 'gh'), '#!/bin/sh\necho query >> "$HOME/queries"\nprintf %s "$PAGES"\n', { mode: 0o700 })
+    writeFileSync(join(dir, 'curl'), `#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != --output ]; do shift; done
+case "$3" in */v1.8.0/*) printf 1.8.0 > "$2" ;; */v1.9.0/*) printf 1.9.0 > "$2" ;; *) exit 2 ;; esac
+`, { mode: 0o700 })
+    const suffix = process.arch === 'x64' ? 'linux-x86_64.AppImage' : 'linux-arm64.AppImage'
+    writeFileSync(join(artifacts, 'EchoFlow-AgentMates-1.10.0-' + suffix), 'candidate')
+    const run = (index: number, previous: unknown = frozen) => {
+      writeFileSync(output, '')
+      const pages = index < 3 ? [[prior]] : [[prior], [stable('1.9.0')]]
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'previous.ts'), process.arch, '1.10.0', 'linux'], {
+        cwd: dir, env: {
+          HOME: dir, CLAUDE_CONFIG_DIR: join(dir, 'config'), PATH: dir, GITHUB_ACTIONS: 'true', RUNNER_TEMP: dir,
+          GITHUB_OUTPUT: output, GITHUB_RUN_ID: '19', GITHUB_RUN_ATTEMPT: index === 6 ? '2' : '1',
+          RELEASE_SHA: candidateSha, PREVIOUS_RELEASE: JSON.stringify(previous), PAGES: JSON.stringify(pages),
+        },
+      })
+      return { result, output: readFileSync(output, 'utf8') }
+    }
+    const versions = Array.from({ length: 7 }, (_, index) => {
+      const execution = run(index)
+      expect(execution.result.exitCode, execution.result.stderr.toString()).toBe(0)
+      return execution.output.match(/previous_version=(.+)/)?.[1]
+    })
+    expect(versions).toEqual(Array(7).fill('1.8.0'))
+    for (const change of [null, { run_id: 20 }, { candidate_sha: priorSha }, { candidate_version: '1.10.1' },
+      { assets: prior.assets.slice(1) }, { assets: [...prior.assets, prior.assets[0]] }]) {
+      const execution = run(6, change && { ...frozen, ...change })
+      expect(execution.result.exitCode).not.toBe(0)
+      expect(execution.output).toBe('')
+    }
+    expect(existsSync(join(dir, 'queries'))).toBe(false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('freezes only the latest eligible release and refuses an incomplete set instead of falling back', () => {
+  const prior = stable('1.9.0')
+  const inputs = [stable('1.8.0'), { ...stable('1.9.2'), draft: true }, { ...stable('1.9.3'), prerelease: true }]
+  const freeze = (release: unknown, version = '1.10.0') =>
+    freezeUpgradeRelease([...inputs, release], version, candidateSha, 19, tag => {
+      expect(tag).toBe(version === '0.8.0' ? 'v0.7.7' : 'v1.9.0')
+      return priorSha
+    })
+  const frozen = freeze({ ...prior, assets: [...prior.assets, { name: 'mobile.apk', state: 'uploaded', digest: null }] })
+  expect(frozen).toMatchObject({ ...prior, candidate_sha: candidateSha, previous_release_sha: priorSha, run_id: 19 })
+  for (const [platform, arch, suffix] of installers) {
+    expect(selectUpgradePackages([frozen], '1.10.0', platform, arch).previous).toBe('EchoFlow-AgentMates-1.9.0-' + suffix)
+  }
+  for (const assets of [prior.assets.slice(1), [...prior.assets, prior.assets[0]],
+    [...prior.assets.slice(1), { ...prior.assets[0], digest: null }]]) {
+    expect(() => freeze({ ...prior, assets })).toThrow()
+  }
+  expect(() => freezeUpgradeRelease([prior, prior], '1.10.0', candidateSha, 19, () => priorSha)).toThrow('Duplicate')
+  const legacy = { ...stable('0.7.7'), assets: installers.map(([platform, arch]) => {
+    const pkg = upgradePackages(platform === 'windows' ? 'win32' : platform === 'macos' ? 'darwin' : 'linux', arch)
+    return { name: pkg.previous, state: 'uploaded' as const, digest: 'sha256:' + pkg.sha256 }
+  }) }
+  expect(freeze(legacy, '0.8.0').assets).toEqual(legacy.assets)
+  legacy.assets[0].digest = prior.assets[0].digest
+  expect(() => freeze(legacy, '0.8.0')).toThrow('Original installer digest')
+})
+
+test('smoke aggregation allows a single retry but rejects missing, duplicated or unrelated reports', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'upgrade-reports-'))
+  const candidate = { release_sha: candidateSha, run_id: 19, run_attempt: 2 }
+  const frozen = freezeUpgradeRelease([stable('1.9.0')], '1.10.0', candidateSha, 19, () => priorSha)
+  const hashes = new Map<string, string>()
+  const verify = () => verifySmokeReports(dir, candidate, '1.10.0', hashes, '1.9.0', frozen)
+  try {
+    for (const [platform, arch, suffix] of installers) {
+      const target = platform + '-' + arch
+      const installerSha256 = new Bun.CryptoHasher('sha256').update(suffix).digest('hex')
+      hashes.set('EchoFlow-AgentMates-1.10.0-' + suffix, installerSha256)
+      writeFileSync(join(dir, 'upgrade-' + target + '.json'), JSON.stringify({
+        schemaVersion: 1, status: 'passed', nativeArch: arch, releaseSha: candidateSha, target, installerSha256,
+        runId: 19, runAttempt: target === 'windows-x64' ? 2 : 1, upgradedVersion: '1.10.0', relaunchVersion: '1.10.0',
+        previousVersion: '1.9.0', previousSha256: frozen.assets[0].digest.slice(7),
+        sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), sessionReopened: true, contentVerified: true,
+      }))
+    }
+    verify()
+    const path = join(dir, 'upgrade-windows-x64.json')
+    const valid = JSON.parse(readFileSync(path, 'utf8'))
+    for (const change of [{ target: 'windows-arm64' }, { runId: 18 }, { runAttempt: 3 }, { releaseSha: priorSha },
+      { previousVersion: '1.8.0' }, { previousSha256: 'a'.repeat(64) }, { installerSha256: 'b'.repeat(64) },
+      { contentVerified: false }, { sessionReopened: false }]) {
+      writeFileSync(path, JSON.stringify({ ...valid, ...change }))
+      expect(verify).toThrow('windows-x64')
+    }
+    rmSync(path)
+    expect(verify).toThrow('upgrade-windows-x64.json')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('macOS shutdown distinguishes a reaped group from a surviving child and incomplete evidence', () => {
   expect(hasLiveGroup(123, ' 123 Z+\n 777 S\n')).toBe(false)

@@ -5110,6 +5110,7 @@ export const kr: Record<TranslationKey, string> = {
   'settings.tabs.restoreOnLaunch': '시작할 때 이전 탭 복원',
   'settings.tabs.restoreOnLaunchHintOn': '앱을 다시 열면 지난번에 열려 있던 탭이 그대로 돌아옵니다.',
   'settings.tabs.restoreOnLaunchHintOff': '앱이 탭 없이 시작됩니다. 세션은 사이드바에 그대로 있습니다.',
+  'settings.tabs.saveFailed': '탭 설정을 저장하지 못했습니다.',
   'tabs.closeConfirmTitle': '세션 실행 중',
   'tabs.closeConfirmMessage': '이 세션은 아직 실행 중입니다. 어떻게 하시겠습니까?',
   'tabs.closeConfirmKeep': '계속 실행',

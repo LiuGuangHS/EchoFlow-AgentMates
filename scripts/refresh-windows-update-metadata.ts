@@ -102,13 +102,15 @@ export async function sha512File(filePath: string) {
   return hash.digest('base64')
 }
 
-export async function rebuildWindowsInstallerBlockmap(installerPath: string, outputPath = `${installerPath}.blockmap`) {
-  const resolvedInstallerPath = resolve(installerPath)
-  const moduleCandidates = [
+export function findAppBuilder() {
+  return [
     resolve('desktop/node_modules/app-builder-lib/out/util/appBuilder.js'),
     resolve('node_modules/app-builder-lib/out/util/appBuilder.js'),
-  ]
-  const modulePath = moduleCandidates.find(existsSync)
+  ].find(existsSync)
+}
+
+export async function generateBlockmap(artifactPath: string, outputPath: string) {
+  const modulePath = findAppBuilder()
   if (!modulePath) {
     throw new Error('Cannot find app-builder-lib; install desktop dependencies before rebuilding the blockmap')
   }
@@ -118,10 +120,14 @@ export async function rebuildWindowsInstallerBlockmap(installerPath: string, out
   return executeAppBuilderAsJson([
     'blockmap',
     '--input',
-    resolvedInstallerPath,
+    resolve(artifactPath),
     '--output',
     resolve(outputPath),
   ])
+}
+
+export function rebuildWindowsInstallerBlockmap(installerPath: string, outputPath = `${installerPath}.blockmap`) {
+  return generateBlockmap(installerPath, outputPath)
 }
 
 function readMetadata(filePath: string): UpdateMetadata {
@@ -132,22 +138,22 @@ function readMetadata(filePath: string): UpdateMetadata {
   return parsed as UpdateMetadata
 }
 
-function readBlockmap(blockmapPath: string) {
-  if (!lstatSync(blockmapPath).isFile()) throw new Error(`Invalid Windows installer blockmap: ${blockmapPath}`)
+export function readBlockmap(blockmapPath: string, label = 'Windows installer') {
+  if (!lstatSync(blockmapPath).isFile()) throw new Error(`Invalid ${label} blockmap: ${blockmapPath}`)
   let blockmap: unknown
   try {
     blockmap = JSON.parse(gunzipSync(readFileSync(blockmapPath)).toString('utf8'))
   } catch (error) {
-    throw new Error(`Cannot parse Windows installer blockmap ${blockmapPath}: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`Cannot parse ${label} blockmap ${blockmapPath}: ${error instanceof Error ? error.message : String(error)}`)
   }
   if (!blockmap || typeof blockmap !== 'object' || Array.isArray(blockmap)) {
-    throw new Error(`Windows installer blockmap must be an object: ${blockmapPath}`)
+    throw new Error(`${label} blockmap must be an object: ${blockmapPath}`)
   }
 
   const files = (blockmap as { version?: unknown, files?: unknown }).files
   const version = (blockmap as { version?: unknown }).version
   if ((version !== '1' && version !== '2') || !Array.isArray(files) || files.length !== 1) {
-    throw new Error(`Windows installer blockmap must contain one supported file entry: ${blockmapPath}`)
+    throw new Error(`${label} blockmap must contain one supported file entry: ${blockmapPath}`)
   }
   const entry = files[0]
   // At an exact chunk boundary app-builder emits a final empty v2 block.
@@ -160,7 +166,7 @@ function readBlockmap(blockmapPath: string) {
     || entry.sizes.some((size: number, index: number) => !Number.isSafeInteger(size) || size < 0
       || (size === 0 && !(allowsEmptyTail && index === entry.sizes.length - 1)))
     || entry.checksums.some((checksum: unknown) => typeof checksum !== 'string' || !checksum)) {
-    throw new Error(`Invalid Windows installer blockmap entry: ${blockmapPath}`)
+    throw new Error(`Invalid ${label} blockmap entry: ${blockmapPath}`)
   }
   return { version, entry: entry as { name: string; sizes: number[]; checksums: string[] } }
 }

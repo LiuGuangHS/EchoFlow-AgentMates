@@ -3,6 +3,7 @@
 import { existsSync, lstatSync, readFileSync, appendFileSync } from 'node:fs'
 import { quarantinedPathSet } from '../quality-gate/quarantine'
 import { areas as areaRules } from './area-routing.json'
+import { TEST_FILE_PATTERN } from './bun-test-filter'
 import { parseGitPaths } from './changed-files'
 import { dependentFilesForChangeSet, normalizeGraphPath } from './module-graph'
 
@@ -278,6 +279,15 @@ const persistencePrefixes = [
   'src/server/services/desktopUiPreferencesService',
   'src/server/__tests__/desktop-ui-preferences',
   'desktop/src/lib/persistenceMigrations',
+  'desktop/src/lib/legacyPreferenceMigration.ts',
+  'desktop/src/lib/tabBehavior.ts',
+  'desktop/src/lib/workspace/persistence.ts',
+  'desktop/src/pages/EmptySession.tsx',
+  'desktop/src/stores/openTargetStore.ts',
+  'desktop/src/stores/powerSettingsStore.ts',
+  'desktop/src/stores/sessionRuntimeStore.ts',
+  'desktop/src/stores/tabBehaviorStore.ts',
+  'desktop/src/stores/tabStore.ts',
   'scripts/quality-gate/persistence-upgrade',
 ]
 
@@ -393,11 +403,29 @@ function adapterRoot(file: string) {
   return end === -1 ? 'adapters' : file.slice(0, end)
 }
 
+function hasTestName(file: string) {
+  if (file.startsWith('desktop/src/')) return /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file)
+  if (file.startsWith('adapters/')) return /[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/.test(file)
+  return TEST_FILE_PATTERN.test(file)
+}
+
+function isDiscoveredTest(file: string, quarantined: ReadonlySet<string>) {
+  if (!hasTestName(file)) return false
+  if (file.startsWith('src/')) return !quarantined.has(file)
+  if (file.startsWith('adapters/')) {
+    const ignoredDirectory = /\/(?:node_modules|\.[^/]+)\//
+    return !ignoredDirectory.test(file)
+  }
+  return file.startsWith('desktop/src/') &&
+    !/\/(?:node_modules|dist|cypress|\.(?:idea|git|cache|output|temp)|build-artifacts|artifacts)\//.test(file) &&
+    !/\/(?:karma|rollup|webpack|vite|vitest|jest|ava|babel|nyc|cypress|tsup|build|eslint|prettier)\.config\.[^/]*$/.test(file)
+}
+
 function changedProductionFiles(files: string[], predicate: (file: string) => boolean) {
   return files.filter((file) => (
     predicate(file) &&
     isExecutableSourcePath(file) &&
-    !/\.test\.[cm]?[jt]sx?$/.test(file) &&
+    !hasTestName(file) &&
     !file.includes('/__tests__/') &&
     !file.includes('/fixtures/')
   ))
@@ -405,10 +433,11 @@ function changedProductionFiles(files: string[], predicate: (file: string) => bo
 
 function missingTestSignals(files: string[], verifyTestFiles: boolean) {
   const signals: string[] = []
+  const quarantined = quarantinedPathSet()
   // Git reports deletions and the old side of renames for routing. Neither
   // supplies an executable regression in the candidate checkout.
   const tests = files.filter(file =>
-    isExecutableSourcePath(file) && (/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes('/__tests__/')) &&
+    isDiscoveredTest(file, quarantined) &&
     (!verifyTestFiles || lstatSync(file, { throwIfNoEntry: false })?.isFile()),
   )
   const desktopProd = changedProductionFiles(files, (file) => file.startsWith('desktop/src/'))
@@ -440,7 +469,7 @@ function missingTestSignals(files: string[], verifyTestFiles: boolean) {
   }
   const packages = new Set(adapterProd.map(adapterRoot))
   for (const root of [...packages].sort()) {
-    if (!tests.some(file => file.startsWith(root + '/'))) {
+    if (!tests.some(file => file.startsWith('adapters/') && adapterRoot(file) === root)) {
       signals.push(`Adapter product files changed without a matching adapter test file in the PR: ${root}`)
     }
   }

@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { cpSync, type Dirent, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { verifyMacosBlockmap } from '../../macos-blockmap'
 import { createSandboxedTestEnvironment } from '../../pr/test-environment'
 import { CURRENT_CU_HELPER_IDENTIFIERS } from '../../../src/shared/brandCompatibility.js'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated.js'
@@ -253,7 +254,7 @@ function walkPaths(rootDir: string, options?: { directoriesOnly?: boolean }) {
     const current = stack.pop()
     if (!current) continue
 
-    let entries: ReturnType<typeof readdirSync> = []
+    let entries: Dirent[]
     try {
       entries = readdirSync(current, { withFileTypes: true })
     } catch {
@@ -993,7 +994,7 @@ function createReport(
   }
 }
 
-function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
+async function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
   const appBundles = findMatches(
     report.artifactsDir,
     (candidate) => {
@@ -1016,7 +1017,19 @@ function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport, opti
   })))
   if (releaseMode) {
     addUpdateMetadataChecks(report, rootDir, updateMetadata)
-    addBlockmapChecks(report, rootDir, 'macOS update artifact', archives)
+    for (const archive of archives) {
+      const record = {
+        label: `macOS update artifact blockmap (${relative(dirname(archive), archive)})`,
+        path: toRelative(rootDir, archive + '.blockmap'),
+      }
+      try {
+        await verifyMacosBlockmap(archive)
+        report.passedChecks.push(record)
+      } catch (error) {
+        report.missingChecks.push(record)
+        report.notes.push(`${record.label}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
   }
 
   if (appBundles.length === 0) {
@@ -1490,7 +1503,7 @@ export async function inspectPackagedArtifacts(rootDir: string, options: Inspect
   )
 
   if (options.platform === 'macos') {
-    inspectMacosArtifacts(resolvedRootDir, report, options)
+    await inspectMacosArtifacts(resolvedRootDir, report, options)
   } else if (options.platform === 'windows') {
     inspectWindowsArtifacts(resolvedRootDir, report, options)
   } else {

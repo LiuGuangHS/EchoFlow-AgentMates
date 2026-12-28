@@ -461,8 +461,8 @@ export const CURRENT_DESKTOP_PERSISTENCE = {
 
 // Legacy compatibility only — scheduled for future removal.
 export const LEGACY_DESKTOP_STORAGE_SOURCE_MAP: Record<string, readonly string[]> = {
-  'agentmates-open-tabs': [INTERMEDIATE_DESKTOP_STORAGE_KEYS.openTabs, LEGACY_STORAGE_KEY_MAP.openTabs],
-  'agentmates-session-runtime': [INTERMEDIATE_DESKTOP_STORAGE_KEYS.sessionRuntime, LEGACY_STORAGE_KEY_MAP.sessionRuntime],
+  'agentmates-open-tabs': [LEGACY_STORAGE_KEY_MAP.openTabs, INTERMEDIATE_DESKTOP_STORAGE_KEYS.openTabs],
+  'agentmates-session-runtime': [LEGACY_STORAGE_KEY_MAP.sessionRuntime, INTERMEDIATE_DESKTOP_STORAGE_KEYS.sessionRuntime],
   'agentmates-theme': [INTERMEDIATE_DESKTOP_STORAGE_KEYS.theme, LEGACY_STORAGE_KEY_MAP.theme],
   'agentmates-follow-system-theme': [INTERMEDIATE_DESKTOP_STORAGE_KEYS.followSystemTheme, LEGACY_STORAGE_KEY_MAP.followSystemTheme],
   'agentmates-light-theme': [INTERMEDIATE_DESKTOP_STORAGE_KEYS.lightTheme, LEGACY_STORAGE_KEY_MAP.lightTheme],
