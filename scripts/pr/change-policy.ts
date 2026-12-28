@@ -500,8 +500,12 @@ export function evaluateChangePolicy(
   // desktop/src/config/providerPresets.ts bundles src/server/config/providerPresets.json,
   // desktop/src/lib/runtimeSelection.ts imports src/shared/modelReasoning, and
   // desktop/electron/** compiles against desktop/src/** outside desktop/tsconfig.json.
-  const touchesDesktopWeb = selectionFiles.some((file) => (
+  // Desktop Vitest runs the sidecar suites and launches the entry point by path.
+  // Installer recovery runs under Bun in the persistence check.
+  const touchesDesktopWeb = changedSet.has('desktop/sidecars/agentmates-sidecar.ts') || selectionFiles.some((file) => (
     file.startsWith('desktop/src/') || file.startsWith('desktop/public/') ||
+    (file.startsWith('desktop/sidecars/') && file.endsWith('.test.ts') &&
+      file !== 'desktop/sidecars/installerStorageRecovery.test.ts') ||
     /^desktop\/[^/]+\.test\.[cm]?[jt]sx?$/.test(file) || desktopWebExactPaths.has(file)
   ))
   // Both native smoke suites run the same offline plugin installation.

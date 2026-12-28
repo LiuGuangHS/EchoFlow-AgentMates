@@ -6,6 +6,7 @@ import { evaluateChangePolicy } from './change-policy'
 // Assert only the protections that have previously disappeared during integration.
 test.each([
   ['desktop/sidecars/launcherRouting.ts', { desktopNative: true }],
+  ['desktop/sidecars/voiceWorker.test.ts', { desktop: true, desktopNative: true }],
   ['desktop/build/installer.nsh', { persistence: true }],
   ['desktop/scripts/windows-installer-smoke.ps1', { desktopNative: true, policy: true }],
   ['harness/src/nativeWorker.js', { harness: true, server: true }],

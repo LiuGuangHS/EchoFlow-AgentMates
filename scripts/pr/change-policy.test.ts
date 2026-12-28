@@ -999,6 +999,18 @@ describe('evaluateChangePolicy dependent-file widening', () => {
     expect(result.requiredApprovalLabels).toEqual([])
   })
 
+  test('routes sidecar Vitest files and the launcher to desktop checks while recovery stays on Bun', () => {
+    const files = ['desktop/sidecars/launcherRouting.ts']
+    const { dependents, degraded } = dependentFilesForChangeSet(process.cwd(), files, { roots: ['desktop/sidecars'] })
+    expect(degraded).toBe(false)
+    expect(dependents).toContain('desktop/sidecars/launcherRouting.test.ts')
+    expect(evaluateChangePolicy(files, [], dependents).checks).toMatchObject({ desktop: true, desktopNative: true })
+    expect(evaluateChangePolicy(['desktop/sidecars/agentmates-sidecar.ts']).checks)
+      .toMatchObject({ desktop: true, desktopNative: true })
+    expect(evaluateChangePolicy(['desktop/sidecars/installerStorageRecovery.test.ts']).checks)
+      .toMatchObject({ desktop: false, desktopNative: true, persistence: true })
+  })
+
   test('keeps desktop sidecars and mobile runtime scripts independently selectable', () => {
     expect(evaluateChangePolicy(['desktop/sidecars/installerStorageRecoveryMain.ts']).checks)
       .toMatchObject({ desktopNative: true, persistence: true, mobile: false })
