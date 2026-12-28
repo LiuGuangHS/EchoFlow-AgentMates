@@ -21,7 +21,7 @@ import { ApiError, ApiResponseParseError } from '../api/client'
 import { subagentsApi } from '../api/subagents'
 import { isTeamPlanActive } from '../lib/teamRunning'
 import { useTeamPlanStore } from './teamPlanStore'
-import { useTeamStore } from './teamStore'
+import { reconcileMemberReplies, useTeamStore } from './teamStore'
 import { useSessionStore } from './sessionStore'
 import { useCLITaskStore, type CLITaskSnapshot } from './cliTaskStore'
 import { useWorkflowStore } from './workflowStore'
@@ -4038,8 +4038,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     })
 
     if (isMemberSession) {
+      const owner = connectionSignal()
       void useTeamStore.getState().sendMessageToMember(sessionId, userFacingContent)
         .catch((err) => {
+          if (owner.aborted) return
           const current = useTeamStore.getState().getMemberBySessionId(sessionId)
           const session = get().sessions[sessionId]
           if (!current || current.sessionId !== member.sessionId ||
@@ -4048,10 +4050,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const refusal = memberDeliveryRefusal(err)
           const message = refusal ?? t('teams.memberDeliveryUnknown')
           const messages = refusal ? session.messages.filter(item => item.id !== userMessageId) : session.messages
+          const { isActive } = reconcileMemberReplies(sessionId, current, messages)
           set((s) => ({
             sessions: updateSessionIn(s.sessions, sessionId, () => ({
-              chatState: messages.some(item => item.type === 'user_text' && item.pending && item.id !== userMessageId)
-                ? session.chatState : 'idle',
+              chatState: isActive ? session.chatState : 'idle',
               ...(refusal && !session.composerDraft ? { composerDraft: { input: userFacingContent, attachments: [] } } : {}),
               messages: [
                 ...messages,

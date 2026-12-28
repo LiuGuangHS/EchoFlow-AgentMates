@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { teamsApi } from '../api/teams'
 import { ApiError } from '../api/client'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import type { TeamTaskAnchor } from '../api/teams'
 import type { SessionHistoryPage } from '../api/sessions'
 import type {
@@ -82,6 +83,7 @@ type AwaitingMemberReply = {
    * ends the wait.
    */
   failureAtSend?: string | null
+  waitingForResume?: boolean
 }
 const awaitingMemberReplies = new Map<string, AwaitingMemberReply[]>()
 const teamLifecycleGenerations = new Map<string, number>()
@@ -875,7 +877,7 @@ function isMemberTurnMessage(message: UIMessage): boolean {
     message.type === 'tool_use' ||
     message.type === 'tool_result' ||
     message.type === 'permission_request' ||
-    message.type === 'error'
+    (message.type === 'error' && message.code !== 'TEAM_MEMBER_MESSAGE_FAILED')
 }
 
 export function memberReplySettlement(
@@ -1147,6 +1149,59 @@ function removePersistedMemberStreamingText(
   return streamingText
 }
 
+export function reconcileMemberReplies(
+  sessionId: string,
+  member: TeamMember,
+  messages: UIMessage[],
+  snapshot?: TeamWorkbenchSnapshot,
+) {
+  let isActive = memberIsWorking(member, snapshot)
+  let interrupted = false
+  const isTerminal = member.status === 'completed' || workbenchStopped(snapshot)
+  const failure = member.status === 'error' ? member.lastError ?? null : undefined
+  const awaitingReplies = awaitingMemberReplies.get(sessionId) ?? []
+  const unsettledReplies: AwaitingMemberReply[] = []
+  if (!isTerminal && awaitingReplies.length > 0) {
+    const pendingIds = new Set(messages.filter(isPendingMemberMessage).map(message => message.id))
+    awaitingReplies.forEach(reply => {
+      const pending = reply.optimisticId && pendingIds.has(reply.optimisticId)
+      if (reply.delivery === 'uncertain' || reply.delivery === 'refused') {
+        // A refused row must stay identifiable until the composer removes it.
+        if (pending) unsettledReplies.push(reply)
+        return
+      }
+      if (member.activity !== 'stopped') reply.waitingForResume = false
+      // A roster update can arrive before the transcript has assigned the echo.
+      const settlement = pending || unconfirmedRepeat(reply, awaitingReplies)
+        ? { settled: false }
+        : memberReplySettlement(messages, reply)
+      if (settlement.promptKey) {
+        for (const other of awaitingReplies) {
+          if (other !== reply) other.baselineMessageKeys.add(settlement.promptKey)
+        }
+      }
+      // A roster failure can end the previous turn while the mailbox POSTs
+      // are still outstanding. Keep their identities and reserved echoes.
+      const failedSince = failure !== undefined && failure !== reply.failureAtSend
+      const stopped = member.activity === 'stopped' && !reply.waitingForResume && settlement.promptKey !== undefined
+      if (stopped) interrupted = true
+      // A command runs in the member's own CLI and often answers with no reply
+      // at all (/compact records only its summary). Once the transcript shows
+      // it ran, the member's own activity says whether it is still busy.
+      const commandRan = settlement.promptKey !== undefined && isMemberCommandSend(reply.content)
+      const waiting = !settlement.settled && !commandRan && !failedSince && !stopped
+      if (pending || waiting) unsettledReplies.push(reply)
+      if (waiting) isActive = true
+    })
+  }
+  if (unsettledReplies.length === 0) {
+    awaitingMemberReplies.delete(sessionId)
+  } else if (unsettledReplies.length !== awaitingReplies.length) {
+    awaitingMemberReplies.set(sessionId, unsettledReplies)
+  }
+  return { isActive, isTerminal, interrupted: interrupted && !isActive }
+}
+
 function syncMemberSessionMessages(
   sessionId: string,
   member: TeamMember,
@@ -1158,51 +1213,15 @@ function syncMemberSessionMessages(
   requestedStreamRevision?: number,
   history?: { page: SessionHistoryPage['page'] },
 ) {
-  const isTerminal = member.status === 'completed' || workbenchStopped(snapshot)
-  const failure = member.status === 'error' ? member.lastError ?? null : undefined
-  const awaitingReplies = awaitingMemberReplies.get(sessionId) ?? []
-  const unsettledReplies: AwaitingMemberReply[] = []
-  if (!isTerminal && awaitingReplies.length > 0) {
-    const pendingIds = new Set(messages.filter(isPendingMemberMessage).map(message => message.id))
-    awaitingReplies.forEach(reply => {
-      if (reply.delivery === 'refused') return
-      const pending = reply.optimisticId && pendingIds.has(reply.optimisticId)
-      if (reply.delivery === 'uncertain') {
-        // Keep the pending row's share of early echoes without keeping the turn busy.
-        if (pending) unsettledReplies.push(reply)
-        return
-      }
-      // A roster update can arrive before the transcript has assigned the echo.
-      const settlement = pending || unconfirmedRepeat(reply, awaitingReplies)
-        ? { settled: false }
-        : memberReplySettlement(messages, reply)
-      if (settlement.promptKey) {
-        for (const other of awaitingReplies) {
-          if (other !== reply) other.baselineMessageKeys.add(settlement.promptKey)
-        }
-      }
-      // A failure recorded after the message went out ends the wait: the turn
-      // that would have answered it is over.
-      const failedSince = failure !== undefined && failure !== reply.failureAtSend
-      // A command runs in the member's own CLI and often answers with no reply
-      // at all (/compact records only its summary). Once the transcript shows
-      // it ran, the member's own activity says whether it is still busy.
-      const commandRan = settlement.promptKey !== undefined && isMemberCommandSend(reply.content)
-      if (!settlement.settled && !commandRan && !failedSince) unsettledReplies.push(reply)
-    })
-  }
-  if (unsettledReplies.length === 0) {
-    awaitingMemberReplies.delete(sessionId)
-  } else if (unsettledReplies.length !== awaitingReplies.length) {
-    awaitingMemberReplies.set(sessionId, unsettledReplies)
-  }
-  const isActive = memberIsWorking(member, snapshot) || unsettledReplies.some(reply => reply.delivery !== 'uncertain')
+  const { isActive, isTerminal, interrupted } = reconcileMemberReplies(sessionId, member, messages, snapshot)
   useChatStore.getState().applyBoundedUpdate((state) => {
     const existing = state.sessions[sessionId]
     const nextState = existing ?? createMemberSessionState()
     const currentStreamRevision = nextState.agentStreamRevision ?? 0
+    // A stopped turn must release its stream before a new prompt can wake
+    // the same worker. A newer stream still wins over an older transcript read.
     const preserveLiveConversation = currentStreamRevision > 0 && (
-      nextState.chatState !== 'idle' ||
+      (!interrupted && nextState.chatState !== 'idle') ||
       (
         requestedStreamRevision !== undefined &&
         currentStreamRevision !== requestedStreamRevision
@@ -1268,7 +1287,7 @@ function syncMemberSessionMessages(
             agentTaskNotifications: mergedActivity!.agentTaskNotifications,
             backgroundAgentTasks: mergedActivity!.backgroundAgentTasks,
           } : {}),
-          connectionState: 'connected',
+          connectionState: history ? 'connected' : nextState.connectionState,
           chatState: preserveLiveConversation && !isTerminal
             ? nextState.chatState
             : isActive
@@ -1305,8 +1324,10 @@ function syncTeamMemberSessions(
       useTeamStore.getState().stopMemberPolling()
       // The last notification may have arrived during an earlier page read.
       // Drain its tail once, including any split pages, without a new timer.
+      const owner = connectionSignal()
       const inFlight = memberRefreshRequests.get(sessionId)?.promise
       void Promise.resolve(inFlight).then(() => {
+        if (owner.aborted) return
         const state = useTeamStore.getState()
         if (latestWorkbenchSnapshotForTeam(state.workbenchesBySession, team)?.native?.state === 'stopped') {
           return state.refreshMemberSession(sessionId)
@@ -1316,9 +1337,7 @@ function syncTeamMemberSessions(
   }
 }
 
-function clearMemberSessionState(sessionIds: Iterable<string>): void {
-  const ids = new Set(sessionIds)
-  if (ids.size === 0) return
+function invalidateMemberRequests(ids: Set<string>) {
   for (const sessionId of ids) {
     memberTranscriptCursors.delete(sessionId)
     memberTranscriptEntries.delete(sessionId)
@@ -1331,6 +1350,41 @@ function clearMemberSessionState(sessionIds: Iterable<string>): void {
     initialMemberSessionLoads.delete(sessionId)
     awaitingMemberReplies.delete(sessionId)
   }
+}
+
+subscribeConnection(() => {
+  // A recovered sidecar can reuse every member id. Its first read must own
+  // its cursor and must not spend an echo on an old connection's pending send.
+  const ids = new Set([
+    ...memberTranscriptEntries.keys(),
+    ...memberRefreshRequests.keys(),
+    ...initialMemberSessionLoads.keys(),
+    ...awaitingMemberReplies.keys(),
+  ])
+  if (!ids.size) return
+  invalidateMemberRequests(ids)
+  useChatStore.getState().applyBoundedUpdate(state => {
+    const sessions = { ...state.sessions }
+    for (const id of ids) {
+      const session = sessions[id]
+      if (!session) continue
+      sessions[id] = {
+        ...session,
+        messages: session.messages.filter(message => !isPendingMemberMessage(message)),
+        chatState: session.chatState === 'thinking' && !session.agentStreamRevision ? 'idle' : session.chatState,
+        connectionState: 'disconnected',
+        historyPage: undefined,
+        historyPageLoading: false,
+      }
+    }
+    return { sessions }
+  })
+})
+
+function clearMemberSessionState(sessionIds: Iterable<string>): void {
+  const ids = new Set(sessionIds)
+  if (ids.size === 0) return
+  invalidateMemberRequests(ids)
   useChatStore.getState().applyBoundedUpdate((state) => {
     const sessions = { ...state.sessions }
     for (const sessionId of ids) delete sessions[sessionId]
@@ -1800,9 +1854,10 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
     const before = useChatStore.getState().sessions[sessionId]
     const cursor = before?.historyPage?.nextCursor
     if (!cursor || before.historyPageLoading) return
+    const owner = connectionSignal()
     const generation = memberRefreshGenerations.get(sessionId)
     await memberRefreshRequests.get(sessionId)?.promise
-    if (memberRefreshGenerations.get(sessionId) !== generation) return
+    if (owner.aborted || memberRefreshGenerations.get(sessionId) !== generation) return
     const chat = useChatStore.getState()
     const current = chat.sessions[sessionId]
     const member = get().getMemberBySessionId(sessionId)
@@ -2153,6 +2208,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
   },
 
   sendMessageToMember: async (sessionId, content) => {
+    const owner = connectionSignal()
     const { team, member, key: incarnationKey } = memberWriteTarget(get(), sessionId)
 
     const messages = useChatStore.getState().sessions[sessionId]?.messages ?? []
@@ -2170,6 +2226,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
           .map(memberMessageKey),
       ),
       ...(member.status === 'error' ? { failureAtSend: member.lastError ?? null } : {}),
+      waitingForResume: member.activity === 'stopped',
     }
     awaitingMemberReplies.set(sessionId, [
       ...(awaitingMemberReplies.get(sessionId) ?? []),
@@ -2184,6 +2241,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       } else {
         await teamsApi.sendMemberMessage(team.name, member.agentId, content)
       }
+      if (owner.aborted) return
       awaitingReply.delivery = 'accepted'
       // A message is what brings a failed member back, so its conversation
       // keeps following the transcript like any other member's.
@@ -2195,6 +2253,7 @@ export const useTeamStore = create<TeamStore>((set, get) => ({
       get().startMemberPolling(sessionId, true)
       await get().refreshMemberSession(sessionId)
     } catch (error) {
+      if (owner.aborted) throw error
       if (awaitingReply.optimisticId) {
         awaitingReply.delivery = memberDeliveryRefusal(error) ? 'refused' : 'uncertain'
         awaitingReply.baselineMessageKeys.clear()
