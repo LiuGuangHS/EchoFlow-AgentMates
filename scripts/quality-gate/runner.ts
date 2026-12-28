@@ -1,6 +1,8 @@
 import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join, resolve, sep } from 'node:path'
+import type { ImpactPlan } from '../pr/impact-report'
+import { localCheckCommands, localChecks } from '../pr/local-checks'
 import { baselineCases } from './baseline/cases'
 import { executeBaselineCase } from './baseline/execute'
 import { executeDesktopSmoke } from './desktop-smoke/execute'
@@ -19,7 +21,11 @@ import type {
   ReportArtifact,
 } from './types'
 
-type LaneExecutor = (lane: LaneDefinition, options: QualityGateOptions) => Promise<LaneResult>
+type RunOptions = QualityGateOptions & {
+  runOutputDir: string
+  impactPlanPath: string
+}
+type LaneExecutor = (lane: LaneDefinition, options: RunOptions) => Promise<LaneResult>
 
 function nowId() {
   return new Date().toISOString().replace(/[:.]/g, '-')
@@ -168,66 +174,29 @@ async function pipeToLog(
   }
 }
 
-async function runCommandLane(lane: LaneDefinition, options: QualityGateOptions): Promise<LaneResult> {
+function skippedCommand(lane: LaneDefinition, options: RunOptions, skipReason: string): LaneResult {
+  const logPath = join(options.runOutputDir, 'logs', `${sanitizeId(lane.id)}.log`)
+  const command = lane.command ?? []
+  mkdirSync(dirname(logPath), { recursive: true })
+  writeFileSync(logPath, `$ ${command.join(' ')}\n[quality-gate] skipped: ${skipReason}\n`)
+  return { id: lane.id, title: lane.title, command, status: 'skipped', durationMs: 0, skipReason, logPath }
+}
+
+async function runCommandLane(lane: LaneDefinition, options: RunOptions): Promise<LaneResult> {
+  if (options.dryRun) return skippedCommand(lane, options, 'dry run')
+
   const started = Date.now()
   const command = lane.command ?? []
-  const artifactRoot = options.runOutputDir ?? join(options.rootDir, 'artifacts', 'quality-runs', options.runId ?? 'current')
-  const logPath = join(artifactRoot, 'logs', `${sanitizeId(lane.id)}.log`)
-
-  if (options.dryRun) {
-    mkdirSync(dirname(logPath), { recursive: true })
-    writeFileSync(logPath, `$ ${command.join(' ')}\n[quality-gate] skipped: dry run\n`)
-    return {
-      id: lane.id,
-      title: lane.title,
-      status: 'skipped',
-      command,
-      durationMs: Date.now() - started,
-      skipReason: 'dry run',
-      logPath,
-    }
-  }
-
+  const logPath = join(options.runOutputDir, 'logs', `${sanitizeId(lane.id)}.log`)
   mkdirSync(dirname(logPath), { recursive: true })
   writeFileSync(logPath, `$ ${command.join(' ')}\n`)
-
-  if (options.mode === 'pr' && lane.impactRequiredCheck) {
-    const requiredChecks = readImpactRequiredChecks(options)
-    if (!requiredChecks) {
-      const error = `Impact report unavailable before ${lane.impactRequiredCheck}`
-      appendFileSync(logPath, `[quality-gate] failed: ${error}\n`)
-      return {
-        id: lane.id,
-        title: lane.title,
-        status: 'failed',
-        command,
-        durationMs: Date.now() - started,
-        error,
-        logPath,
-      }
-    }
-
-    const requiredCheck = normalizeImpactCheck(lane.impactRequiredCheck)
-    if (!requiredChecks.includes(requiredCheck)) {
-      const skipReason = `${requiredCheck} not required by impact report`
-      appendFileSync(logPath, `[quality-gate] skipped: ${skipReason}\n`)
-      return {
-        id: lane.id,
-        title: lane.title,
-        status: 'skipped',
-        command,
-        durationMs: Date.now() - started,
-        skipReason,
-        logPath,
-      }
-    }
-  }
 
   const streamLogs = process.env.QUALITY_GATE_STREAM_LOGS === '1'
   const writeStdout = streamLogs ? (chunk: Buffer) => process.stdout.write(chunk) : () => {}
   const writeStderr = streamLogs ? (chunk: Buffer) => process.stderr.write(chunk) : () => {}
   const proc = Bun.spawn(command, {
     cwd: options.rootDir,
+    env: lane.id === 'impact-report' ? { ...process.env, QUALITY_GATE_IMPACT_PLAN_PATH: options.impactPlanPath } : process.env,
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -237,7 +206,7 @@ async function runCommandLane(lane: LaneDefinition, options: QualityGateOptions)
     pipeToLog(proc.stderr, logPath, writeStderr),
   ])
 
-  const signalCode = proc.signalCode
+  const signalCode = proc.signalCode ? String(proc.signalCode) : null
   if (signalCode) appendFileSync(logPath, `[quality-gate] terminated by signal: ${signalCode}\n`)
   return {
     id: lane.id,
@@ -286,7 +255,7 @@ async function runBaselineCaseLane(lane: LaneDefinition, options: QualityGateOpt
   )
 }
 
-async function runLane(lane: LaneDefinition, options: QualityGateOptions): Promise<LaneResult> {
+async function runLane(lane: LaneDefinition, options: RunOptions): Promise<LaneResult> {
   if (lane.kind === 'baseline-case') {
     return runBaselineCaseLane(lane, options)
   }
@@ -372,67 +341,43 @@ function readText(path: string | undefined) {
   return readFileSync(path, 'utf8')
 }
 
-function readSection(lines: string[], heading: string) {
-  const items: string[] = []
-  let active = false
-
-  for (const line of lines) {
-    if (line.startsWith('## ')) {
-      active = line.trim() === `## ${heading}`
-      continue
-    }
-
-    if (!active) continue
-    if (line.startsWith('- ')) {
-      items.push(line.slice(2).trim())
-    }
+function readImpactPlan(path: string): ImpactPlan & ImpactSummary {
+  let plan: ImpactPlan
+  try {
+    plan = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    throw new Error(`Cannot read impact plan ${path}: ${error instanceof Error ? error.message : String(error)}`)
   }
 
-  return items
-}
-
-function normalizeImpactCheck(value: string) {
-  return value.replace(/`/g, '').replace(/\s+/g, ' ').trim()
-}
-
-function impactReportLogPath(options: QualityGateOptions) {
-  const artifactRoot = options.runOutputDir ?? join(options.rootDir, 'artifacts', 'quality-runs', options.runId ?? 'current')
-  return join(artifactRoot, 'logs', 'impact-report.log')
-}
-
-function readImpactRequiredChecks(options: QualityGateOptions) {
-  const log = readText(impactReportLogPath(options))
-  if (!log) return null
-  return readSection(log.split(/\r?\n/), 'Required local checks').map(normalizeImpactCheck)
-}
-
-function splitSummaryList(value: string | undefined) {
-  if (!value || value === 'none') return []
-  return value.split(',').map((item) => item.trim()).filter(Boolean)
-}
-
-function parseImpactSummary(results: LaneResult[]): ImpactSummary | undefined {
-  const impact = results.find((result) => result.id === 'impact-report')
-  const log = readText(impact?.logPath)
-  if (!log) return undefined
-
-  const lines = log.split(/\r?\n/)
-  const findValue = (label: string) => {
-    const prefix = `${label}:`
-    return lines.find((line) => line.startsWith(prefix))?.slice(prefix.length).trim()
+  const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string')
+  const keys = new Set(localChecks.map(([key]) => key))
+  if (
+    plan?.schemaVersion !== 1 ||
+    !Number.isSafeInteger(plan.changedFiles) || plan.changedFiles < 0 ||
+    !strings(plan.areas) || !strings(plan.labels) ||
+    !strings(plan.testCoverageSignals) || !strings(plan.riskNotes) ||
+    !strings(plan.blockingReasons) || plan.blocked !== (plan.blockingReasons.length > 0) ||
+    !plan.checks || Object.keys(plan.checks).length !== keys.size ||
+    [...keys].some(key => typeof plan.checks[key] !== 'boolean')
+  ) {
+    throw new Error(`Invalid impact plan: ${path}`)
   }
-
-  const changedFiles = Number(findValue('Changed files'))
 
   return {
-    ...(Number.isFinite(changedFiles) ? { changedFiles } : {}),
-    areas: splitSummaryList(findValue('Areas')),
-    labels: splitSummaryList(findValue('Labels')),
-    blocked: findValue('Blocked') === 'yes' ? true : findValue('Blocked') === 'no' ? false : undefined,
-    requiredChecks: readSection(lines, 'Required local checks'),
-    testCoverageSignals: readSection(lines, 'Test coverage signals'),
-    riskNotes: readSection(lines, 'Risk notes'),
+    ...plan,
+    requiredChecks: localCheckCommands(plan.checks).map(argv => `\`${argv.join(' ')}\``),
   }
+}
+
+function prCheckSkipReason(lane: LaneDefinition, plan: ImpactPlan | undefined) {
+  const entry = localChecks.find(([, id]) => id === lane.id)
+  if (!entry) {
+    if (lane.impactRequiredCheck !== undefined) throw new Error(`No impact plan mapping for ${lane.id}`)
+    return
+  }
+  if (!plan) throw new Error(`Required impact plan unavailable before ${lane.id}`)
+  const [check, , argv] = entry
+  if (!plan.checks[check]) return `${argv.join(' ')} not required by impact report`
 }
 
 function coverageReportPathFromLog(results: LaneResult[]) {
@@ -510,33 +455,6 @@ function enforceReleaseLiveLanes(
   })
 }
 
-function enforceBlockedImpact(
-  options: QualityGateOptions,
-  results: LaneResult[],
-) {
-  if (options.dryRun || (options.mode !== 'pr' && options.mode !== 'release')) {
-    return results
-  }
-
-  const impact = parseImpactSummary(results)
-  if (!impact?.blocked) {
-    return results
-  }
-
-  return results.map((result) => {
-    if (result.id !== 'impact-report' || result.status === 'failed') {
-      return result
-    }
-
-    return {
-      ...result,
-      status: 'failed' as const,
-      exitCode: result.exitCode === 0 ? 1 : result.exitCode,
-      error: 'Local change policy blocked this diff; inspect the impact report and use maintainer overrides only when explicitly approved.',
-    }
-  })
-}
-
 export async function runQualityGate(options: QualityGateOptions) {
   return runQualityGateLanes(options, lanesForMode(options.mode, options.baselineTargets))
 }
@@ -553,14 +471,30 @@ export async function runQualityGateLanes(
   mkdirSync(outputDir, { recursive: true })
   const selectedLanes = filterLanesForOptions(lanes, options)
 
-  const runOptions = { ...options, runId, runOutputDir: outputDir }
+  // A reused run ID must never authorize checks using an earlier invocation's plan.
+  const impactPlanPath = resolve(outputDir, `impact-plan-${randomUUID()}.json`)
+  const runOptions = { ...options, runId, runOutputDir: outputDir, impactPlanPath }
+  let impact: (ImpactPlan & ImpactSummary) | undefined
   const before = await fingerprint(options.rootDir)
   const rawResults: LaneResult[] = []
   for (const lane of selectedLanes) {
     const started = Date.now()
     let result: LaneResult
     try {
-      result = await executeLane(lane, runOptions)
+      const skipReason = options.mode === 'pr' && !options.dryRun ? prCheckSkipReason(lane, impact) : undefined
+      result = skipReason ? skippedCommand(lane, runOptions, skipReason) : await executeLane(lane, runOptions)
+      if (lane.id === 'impact-report' && !options.dryRun && result.status !== 'failed') {
+        if (result.status !== 'passed') throw new Error('Missing impact plan: impact-report was skipped')
+        impact = readImpactPlan(impactPlanPath)
+        if (impact.blocked && (options.mode === 'pr' || options.mode === 'release')) {
+          result = {
+            ...result,
+            status: 'failed',
+            exitCode: result.exitCode === 0 ? 1 : result.exitCode,
+            error: 'Local change policy blocked this diff; inspect the impact report and use maintainer overrides only when explicitly approved.',
+          }
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const logPath = join(outputDir, 'logs', `${sanitizeId(lane.id)}.log`)
@@ -575,10 +509,11 @@ export async function runQualityGateLanes(
   }
   const after = await fingerprint(options.rootDir)
   const candidate = candidateProvenance(before, after)
-  const releaseResults = enforceReleaseLiveLanes(options, selectedLanes, rawResults)
-  const results = enforceBlockedImpact(options, releaseResults)
+  const results = enforceReleaseLiveLanes(options, selectedLanes, rawResults)
+  const artifacts = collectReportArtifacts(outputDir, results)
+  if (impact) artifacts.push({ title: 'Impact plan JSON', path: impactPlanPath })
 
-  const report: QualityGateReport = {
+  const report = {
     schemaVersion: 1,
     runId,
     mode: options.mode,
@@ -604,11 +539,11 @@ export async function runQualityGateLanes(
       arch: process.arch,
     },
     results,
-    impact: parseImpactSummary(results),
+    impact,
     coverage: parseCoverageSummary(results),
-    artifacts: collectReportArtifacts(outputDir, results),
+    artifacts,
     summary: summarize(results),
-  }
+  } satisfies QualityGateReport
 
   writeReport(report, outputDir)
   return { report, outputDir }

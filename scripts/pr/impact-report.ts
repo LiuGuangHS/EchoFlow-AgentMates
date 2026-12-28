@@ -1,9 +1,17 @@
 #!/usr/bin/env bun
 
-import { evaluateChangePolicy } from './change-policy'
+import { writeFileSync } from 'node:fs'
+import { evaluateChangePolicy, type ChangePolicyResult } from './change-policy'
 import { changedFilesForLocalPrCheck } from './changed-files'
 import { localCheckCommands } from './local-checks'
 import { dependentFilesForChangeSet } from './module-graph'
+
+export type ImpactPlan = Pick<ChangePolicyResult, 'areas' | 'labels' | 'blocked' | 'blockingReasons' | 'checks'> & {
+  schemaVersion: 1
+  changedFiles: number
+  testCoverageSignals: string[]
+  riskNotes: string[]
+}
 
 function parseListArg(name: string) {
   const index = process.argv.indexOf(name)
@@ -92,85 +100,97 @@ const dependency = dependentFilesForChangeSet(process.cwd(), files, {
   enabled: !process.argv.includes('--no-dependency-graph'),
 })
 const result = evaluateChangePolicy(files, labels, dependency.dependents)
-const commands = localCheckCommands(result.checks).map(command => command.join(' '))
-const warnings = coverageWarnings(result.files)
 const testSignalStatus = result.labels.includes('allow-missing-tests') ? 'OVERRIDDEN' : 'BLOCKING'
+const signals = [
+  ...result.missingTestSignals.map(signal => `${testSignalStatus}: ${signal}`),
+  ...coverageWarnings(result.files),
+]
 const notes = riskNotes(result.files)
-
-console.log('# PR impact report')
-console.log('')
-console.log(`Changed files: ${result.files.length}`)
-console.log(`Areas: ${result.areas.length ? result.areas.join(', ') : 'none'}`)
-console.log(`Labels: ${result.labels.length ? result.labels.join(', ') : 'none'}`)
-console.log(`Blocked: ${result.blocked ? 'yes' : 'no'}`)
-
-if (result.blockingReason) {
-  console.log('Blocking reasons:')
-  for (const reason of result.blockingReasons) {
-    console.log(`- ${reason}`)
-  }
+const plan: ImpactPlan = {
+  schemaVersion: 1,
+  changedFiles: result.files.length,
+  areas: result.areas,
+  labels: result.labels,
+  blocked: result.blocked,
+  blockingReasons: result.blockingReasons,
+  checks: result.checks,
+  testCoverageSignals: signals.length ? signals : ['No obvious missing-test signal from changed paths.'],
+  riskNotes: notes.length ? notes : ['No special risk notes from changed paths.'],
 }
 
-console.log('')
-console.log('## Required local checks')
-for (const command of commands) {
-  console.log(`- \`${command}\``)
-}
-
-console.log('')
-console.log('## Cross-surface impact')
-if (dependency.degraded) {
-  console.log(`- Dependency graph unavailable (${dependency.reason}); every surface check was selected as a safe fallback.`)
-} else if (dependency.dependents.length === 0) {
-  console.log('- No file outside the diff imports a changed file.')
+const planPath = process.env.QUALITY_GATE_IMPACT_PLAN_PATH
+if (planPath) writeFileSync(planPath, JSON.stringify(plan, null, 2) + '\n', { flag: 'wx' })
+if (process.argv.includes('--json')) {
+  console.log(JSON.stringify(plan, null, 2))
 } else {
-  const pathOnly = evaluateChangePolicy(files, labels)
-  const widened = (Object.keys(result.checks) as Array<keyof typeof result.checks>)
-    .filter((check) => result.checks[check] && !pathOnly.checks[check])
-  console.log(`- ${dependency.dependents.length} file(s) outside the diff import a changed file.`)
-  if (widened.length === 0) {
-    console.log('- Path-based routing already covered every importing surface.')
-  } else {
-    for (const check of widened) {
-      const example = dependency.dependents.find((file) => (
-        check === 'desktop' ? file.startsWith('desktop/src/')
-          : check === 'desktopNative' ? file.startsWith('desktop/electron/') || file.startsWith('desktop/scripts/')
-            : check === 'mobile' ? file.startsWith('mobile/')
-              : check === 'adapters' ? file.startsWith('adapters/')
-                : check === 'server' ? file.startsWith('src/')
-                  : check === 'harness' ? file.startsWith('harness/')
-                    : true
-      ))
-      console.log(`- Selected \`${check}\` because a changed file is imported by \`${example ?? dependency.dependents[0]}\`.`)
+  printMarkdown()
+}
+
+function printMarkdown() {
+  console.log('# PR impact report')
+  console.log('')
+  console.log(`Changed files: ${plan.changedFiles}`)
+  console.log(`Areas: ${plan.areas.length ? plan.areas.join(', ') : 'none'}`)
+  console.log(`Labels: ${plan.labels.length ? plan.labels.join(', ') : 'none'}`)
+  console.log(`Blocked: ${plan.blocked ? 'yes' : 'no'}`)
+
+  if (plan.blocked) {
+    console.log('Blocking reasons:')
+    for (const reason of plan.blockingReasons) {
+      console.log(`- ${reason}`)
     }
   }
-}
 
-console.log('')
-console.log('## Test coverage signals')
-for (const signal of result.missingTestSignals) {
-  console.log(`- ${testSignalStatus}: ${signal}`)
-}
-if (warnings.length === 0 && result.missingTestSignals.length === 0) {
-  console.log('- No obvious missing-test signal from changed paths.')
-} else {
-  for (const warning of warnings) {
-    console.log(`- ${warning}`)
+  console.log('')
+  console.log('## Required local checks')
+  for (const command of localCheckCommands(plan.checks)) {
+    console.log(`- \`${command.join(' ')}\``)
   }
-}
 
-console.log('')
-console.log('## Risk notes')
-if (notes.length === 0) {
-  console.log('- No special risk notes from changed paths.')
-} else {
-  for (const note of notes) {
+  console.log('')
+  console.log('## Cross-surface impact')
+  if (dependency.degraded) {
+    console.log(`- Dependency graph unavailable (${dependency.reason}); every surface check was selected as a safe fallback.`)
+  } else if (dependency.dependents.length === 0) {
+    console.log('- No file outside the diff imports a changed file.')
+  } else {
+    const pathOnly = evaluateChangePolicy(files, labels)
+    const widened = (Object.keys(result.checks) as Array<keyof typeof result.checks>)
+      .filter((check) => result.checks[check] && !pathOnly.checks[check])
+    console.log(`- ${dependency.dependents.length} file(s) outside the diff import a changed file.`)
+    if (widened.length === 0) {
+      console.log('- Path-based routing already covered every importing surface.')
+    } else {
+      for (const check of widened) {
+        const example = dependency.dependents.find((file) => (
+          check === 'desktop' ? file.startsWith('desktop/src/')
+            : check === 'desktopNative' ? file.startsWith('desktop/electron/') || file.startsWith('desktop/scripts/')
+              : check === 'mobile' ? file.startsWith('mobile/')
+                : check === 'adapters' ? file.startsWith('adapters/')
+                  : check === 'server' ? file.startsWith('src/')
+                    : check === 'harness' ? file.startsWith('harness/')
+                      : true
+        ))
+        console.log(`- Selected \`${check}\` because a changed file is imported by \`${example ?? dependency.dependents[0]}\`.`)
+      }
+    }
+  }
+
+  console.log('')
+  console.log('## Test coverage signals')
+  for (const signal of plan.testCoverageSignals) {
+    console.log(`- ${signal}`)
+  }
+
+  console.log('')
+  console.log('## Risk notes')
+  for (const note of plan.riskNotes) {
     console.log(`- ${note}`)
   }
-}
 
-console.log('')
-console.log('## Agent/model testing policy')
-console.log('- Default PR gate should not call real models or live providers.')
-console.log('- Cover agent behavior with mock CLI, request-shape assertions, transcript fixtures, and provider capability tests.')
-console.log('- Run live-model smoke tests only in maintainer-controlled workflows with secrets, rate limits, and explicit labels.')
+  console.log('')
+  console.log('## Agent/model testing policy')
+  console.log('- Default PR gate should not call real models or live providers.')
+  console.log('- Cover agent behavior with mock CLI, request-shape assertions, transcript fixtures, and provider capability tests.')
+  console.log('- Run live-model smoke tests only in maintainer-controlled workflows with secrets, rate limits, and explicit labels.')
+}
