@@ -361,6 +361,24 @@ it('opens categories in place when the window has no room for a side panel', () 
   expect(onClose).not.toHaveBeenCalled()
 })
 
+it.each(['popover', 'sheet'] as const)('leaves candidate keys to the IME in the %s until composition ends', presentation => {
+  const { onAction, onClose } = renderMenu({ presentation })
+  const input = searchInput()
+  fireEvent.keyDown(input, { key: 'ArrowDown' })
+  fireEvent.keyDown(input, { key: 'ArrowDown' })
+  fireEvent.compositionStart(input)
+  const keys = ['Enter', 'Escape', 'ArrowUp', 'ArrowDown']
+  const allowed = keys.map(key => fireEvent.keyDown(input, { key }))
+  expect(onAction).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+  expect(allowed).toEqual([true, true, true, true])
+  fireEvent.compositionEnd(input)
+  fireEvent.keyDown(input, { key: 'Enter' })
+  expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'attachment' })
+  fireEvent.keyDown(input, { key: 'Escape' })
+  expect(onClose).toHaveBeenCalledExactlyOnceWith('escape')
+})
+
 it('drills in place inside the phone sheet and backs up one level per Escape', () => {
   const { onClose } = renderMenu({ presentation: 'sheet' })
   fireEvent.click(screen.getByRole('option', { name: /Agents/ }))

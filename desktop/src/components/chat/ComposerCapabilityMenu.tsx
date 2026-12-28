@@ -2,6 +2,7 @@ import { Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState } fro
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react'
 import { useTranslation } from '@/i18n'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
+import { isImeComposing, pickerInputHandlers } from '@/lib/ime'
 import { publicAssetPath } from '@/lib/publicAsset'
 import { Button } from '@/components/ui/Button'
 import { Switch } from '@/components/ui/Switch'
@@ -197,7 +198,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     if (event.key !== 'Escape') return
     // Keep composition cancellation local to the IME, including on the sheet.
     event.stopPropagation()
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (isImeComposing(event.nativeEvent)) return
     event.preventDefault()
     if (path.length) {
       goBack()
@@ -207,7 +208,6 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     }
   }
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return
     if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && !query && path.length) {
       event.preventDefault()
       goBack()
@@ -353,7 +353,8 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
         // In the popover, typing searches everything: the side panel closes.
         if (!inPlace && path.length && event.target.value.trim()) setPath([])
       }}
-      onKeyDown={handleKeyDown} onClick={event => event.currentTarget.focus()}
+      {...pickerInputHandlers({ onKeyDown: handleKeyDown })}
+      onClick={event => event.currentTarget.focus()}
       placeholder={inPlace && drillParent ? drillParent.label : t('chat.capabilities.searchPlaceholder')} aria-label={t('chat.capabilities.searchPlaceholder')}
       role="combobox" aria-expanded="true" aria-controls={controlsId} aria-activedescendant={activeOptionId}
       className={`min-w-0 flex-1 bg-transparent text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)] ${sheet ? 'text-[15px]' : 'text-[13px]'}`} />
