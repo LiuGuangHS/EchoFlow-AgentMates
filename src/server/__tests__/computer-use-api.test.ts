@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import * as helperBridge from '../../utils/computerUse/cuHelperBridge.js'
+import * as macApps from '../api/macInstalledApps.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -103,6 +105,13 @@ describe('Computer Use API authorized app config', () => {
     expect(JSON.parse(raw)).toMatchObject({ enabled: false })
   })
 
+  it('preserves the global switch when a patch omits enabled', async () => {
+    expect((await callAuthorizedApps('PUT', { enabled: true })).status).toBe(200)
+    expect((await callAuthorizedApps('PUT', { grantFlags: { clipboardRead: false } })).status).toBe(200)
+    const response = await callAuthorizedApps('GET')
+    expect(await response.json()).toMatchObject({ enabled: true, grantFlags: { clipboardRead: false } })
+  })
+
   it('persists and normalizes a custom Python interpreter path', async () => {
     const pythonPath = '  C:\\Users\\me\\miniconda3\\envs\\cu\\python.exe  '
     const putRes = await callAuthorizedApps('PUT', { pythonPath })
@@ -143,6 +152,7 @@ describe('Computer Use API authorized app config', () => {
   it('rejects malformed config patches without writing them', async () => {
     const invalidBodies = [
       { enabled: 'false' },
+      { enabled: null },
       { grantFlags: { clipboardRead: 'yes' } },
       { authorizedApps: [{ bundleId: '', displayName: 'Preview' }] },
       {
@@ -248,6 +258,79 @@ describe('Computer Use API authorized app config', () => {
       const response = await callComputerUseAction('open-settings', 'POST', body)
       expect(response.status).toBe(400)
     }
+  })
+})
+
+describe('installed app lookup', () => {
+  const app = { bundleId: 'com.example.Notes', displayName: 'Notes', path: '/Applications/Notes.app' }
+  let platform: PropertyDescriptor
+  let scan: ReturnType<typeof spyOn<typeof macApps, 'listInstalledMacApps'>>
+  let helper: ReturnType<typeof spyOn<typeof helperBridge, 'callCuHelper'>>
+
+  beforeEach(() => {
+    platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    scan = spyOn(macApps, 'listInstalledMacApps').mockResolvedValue([])
+    helper = spyOn(helperBridge, 'callCuHelper').mockResolvedValue([])
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' })
+  })
+
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', platform)
+    helper.mockRestore()
+    scan.mockRestore()
+  })
+
+  async function getApps() {
+    const { handleComputerUseApi } = await importComputerUseApi()
+    const url = new URL('http://localhost/api/computer-use/apps')
+    const response = await handleComputerUseApi(new Request(url), url, ['api', 'computer-use', 'apps'])
+    expect(response.status).toBe(200)
+    return response.json()
+  }
+
+  it('uses the directory scan without calling the helper when applications are found', async () => {
+    scan.mockResolvedValue([app])
+    expect(await getApps()).toEqual({ apps: [app] })
+    expect(helper).not.toHaveBeenCalled()
+  })
+
+  it('falls back to native enumeration on an empty scan and omits icon data', async () => {
+    helper.mockResolvedValue([{ ...app, icon: 'large image' }])
+    expect(await getApps()).toEqual({ apps: [app] })
+    expect(scan).toHaveBeenCalledTimes(1)
+    expect(helper).toHaveBeenCalledTimes(1)
+    expect(helper).toHaveBeenCalledWith('list_installed_apps')
+  })
+
+  it('returns an empty list when the helper is unavailable or returns a non-list result', async () => {
+    helper.mockRejectedValueOnce(new Error('helper unavailable')).mockResolvedValueOnce({})
+    expect(await getApps()).toEqual({ apps: [] })
+    expect(await getApps()).toEqual({ apps: [] })
+    expect(helper).toHaveBeenCalledTimes(2)
+  })
+
+  it('shares a single native fallback across concurrent and cached icon lookups', async () => {
+    const { resolveInstalledAppPath, __resetInstalledAppPathCacheForTests } = await importComputerUseApi()
+    __resetInstalledAppPathCacheForTests()
+    try {
+      helper.mockResolvedValue([app])
+      const lookup = () => resolveInstalledAppPath(app.bundleId)
+      expect(await Promise.all([lookup(), lookup()])).toEqual([app.path, app.path])
+      expect(await lookup()).toBe(app.path)
+      expect(scan).toHaveBeenCalledTimes(1)
+      expect(helper).toHaveBeenCalledTimes(1)
+    } finally {
+      __resetInstalledAppPathCacheForTests()
+    }
+  })
+
+  it('skips macOS enumeration on other platforms', async () => {
+    for (const value of ['win32', 'linux', 'freebsd']) {
+      Object.defineProperty(process, 'platform', { ...platform, value })
+      expect(await getApps()).toEqual({ apps: [] })
+    }
+    expect(scan).not.toHaveBeenCalled()
+    expect(helper).not.toHaveBeenCalled()
   })
 })
 

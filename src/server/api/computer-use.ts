@@ -698,7 +698,7 @@ export function parseComputerUseConfigPatch(
   }
 
   return {
-    ...(value.enabled === undefined ? {} : { enabled: value.enabled }),
+    ...(typeof value.enabled === 'boolean' ? { enabled: value.enabled } : {}),
     ...(authorizedApps === undefined ? {} : { authorizedApps }),
     ...(grantFlags === undefined ? {} : { grantFlags }),
     ...(value.pythonPath === undefined
@@ -735,10 +735,9 @@ async function listInstalledApps(): Promise<{ bundleId: string; displayName: str
   if (process.platform === 'darwin') {
     const apps = await listInstalledMacApps()
     if (apps.length > 0) return apps
-    // The native helper is the only macOS fallback. Never cross into the
-    // retired Python runtime when native app enumeration is temporarily empty.
-    if (isCuHelperAvailableForServer()) return listInstalledAppsViaCuHelper()
-    return []
+    // callCuHelper checks the macOS version and resolves the launchable
+    // binary. The fallback returns an empty list if either check fails.
+    return listInstalledAppsViaCuHelper()
   }
 
   // The legacy per-app picker has no native Windows/Linux contract. It must
