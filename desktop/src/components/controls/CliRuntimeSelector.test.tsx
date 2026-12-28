@@ -35,7 +35,7 @@ describe('CliRuntimeSelector', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Use Antigravity' }))
     view.rerender(<CliRuntimeSelector {...props} antigravity={{ state: 'failed' }} />)
     fireEvent.click(screen.getByRole('button', { name: /CLI runtime/i }))
-    fireEvent.click(screen.getByRole('option', { name: 'EchoFlow Managed' }))
+    fireEvent.click(screen.getByRole('option', { name: 'EchoFlow AgentMates' }))
     expect(onChange).toHaveBeenCalledWith('bundled')
   })
 
@@ -97,7 +97,8 @@ describe('CliRuntimeSelector', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: /CLI runtime/i }))
-    expect(screen.getByRole('option', { name: 'EchoFlow Managed' })).toHaveAttribute(
+    expect(screen.getByRole('listbox', { name: 'CLI runtime' })).toBeTruthy()
+    expect(screen.getByRole('option', { name: 'EchoFlow AgentMates' })).toHaveAttribute(
       'aria-selected',
       'true',
     )

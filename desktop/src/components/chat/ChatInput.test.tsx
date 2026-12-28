@@ -428,6 +428,17 @@ describe('ChatInput file mentions', () => {
     }
   }
 
+  it('keeps the editor named when the column narrows and the hint becomes shorter', () => {
+    const column = stubComposerColumnWidth(680)
+    render(<ChatInput />)
+    const editor = screen.getByRole('textbox', { name: 'Message' })
+    expect(editor).toHaveAttribute('aria-placeholder', 'Ask EchoFlow AgentMates to edit, debug or explain...')
+    column.resizeTo(320)
+    expect(editor).toHaveAccessibleName('Message')
+    expect(editor).toHaveAttribute('aria-placeholder', 'Ask anything...')
+    expect(editor).toHaveAttribute('data-placeholder', 'Ask anything...')
+  })
+
   it('explains a cleaned worktree without calling the source project missing', () => {
     useSessionStore.setState({
       sessions: [{
@@ -1531,7 +1542,7 @@ describe('ChatInput file mentions', () => {
       expect(getComposerElement()).toHaveAttribute('contenteditable', 'false')
       expect(getComposerElement()).toHaveAttribute(
         'data-placeholder',
-        'Answer the question above first — AgentMates is waiting on it.',
+        'Answer the question above first.',
       )
     })
 
@@ -1567,6 +1578,7 @@ describe('ChatInput file mentions', () => {
     })
 
     it('unlocks once the question is answered or stopped', () => {
+      stubComposerColumnWidth(640)
       setQuestionPending(true)
 
       render(<ChatInput compact />)
@@ -1578,7 +1590,7 @@ describe('ChatInput file mentions', () => {
       expect(getComposerElement()).toHaveAttribute('contenteditable', 'true')
       expect(getComposerElement()).toHaveAttribute(
         'data-placeholder',
-        'Ask AgentMates to edit, debug or explain...',
+        'Ask EchoFlow AgentMates to edit, debug or explain...',
       )
     })
   })

@@ -104,10 +104,18 @@ describe('MobileApprovalDock', () => {
     expect(screen.queryByRole('button', { name: /Allow for session/ })).toBeNull()
   })
 
+  it('keeps a named agent as the actor in both approval surfaces', () => {
+    seed([{ ...bash, displayName: 'Reviewer' }])
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    expect(screen.getByRole('region', { name: 'Allow Reviewer to run this command?' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    expect(screen.getByRole('group', { name: /^Allow Reviewer to run this command/ })).toBeVisible()
+  })
+
   it('disables every decision path while the tool request is submitting', () => {
     seed([{ ...bash, submitting: true }])
     render(<MobileApprovalDock sessionId={SESSION} />)
-    for (const name of ['Allow', 'Deny', 'Allow for session', 'Deny and tell Claude why']) {
+    for (const name of ['Allow', 'Deny', 'Allow for session', 'Deny and explain why']) {
       expect(screen.getByRole('button', { name })).toBeDisabled()
     }
     fireEvent.click(screen.getByRole('button', { name: 'View details' }))
@@ -120,6 +128,7 @@ describe('MobileApprovalDock', () => {
 
     const dock = screen.getByTestId('mobile-approval-dock')
     expect(dock).toHaveAttribute('data-kind', 'tool')
+    expect(dock).toHaveAccessibleName('Allow EchoFlow AgentMates to run this command?')
     expect(dock).toHaveTextContent('bun run build')
 
     fireEvent.click(within(dock).getByRole('button', { name: 'Allow' }))
@@ -136,7 +145,7 @@ describe('MobileApprovalDock', () => {
     seed([bash])
     render(<MobileApprovalDock sessionId={SESSION} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Deny and tell Claude why' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Deny and explain why' }))
     const field = screen.getByLabelText('Reason for denying')
     expect(field).toHaveFocus()
     fireEvent.change(field, { target: { value: '   ' } })

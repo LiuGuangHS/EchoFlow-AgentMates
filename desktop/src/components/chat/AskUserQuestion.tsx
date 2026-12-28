@@ -493,10 +493,9 @@ function QuestionCard({
     <div ref={card} onKeyDown={handleKey} className={`overflow-hidden rounded-[var(--radius-lg)] border bg-[var(--color-surface-container-lowest)] ${
       submitted ? 'border-[var(--color-border)]' : 'border-[var(--color-outline)]'
     }`}>
-      {/* Header: 42px, the shared card head of the ask / plan cards. */}
-      <div className={`flex h-[42px] items-center gap-2 px-3.5 ${submitted ? '' : 'border-b border-[var(--color-border)]'}`}>
+      <div className={`flex min-h-[42px] items-center gap-2 px-3.5 py-1 ${submitted ? '' : 'border-b border-[var(--color-border)]'}`}>
         <MessageCircleQuestion aria-hidden="true" size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
-        <span className="min-w-0 truncate text-[13px] font-semibold text-[var(--color-text-primary)]">
+        <span className="min-w-0 break-words text-[13px] font-semibold text-[var(--color-text-primary)]">
           {t('question.needsInput')}
         </span>
         {(submitted || expired) && (

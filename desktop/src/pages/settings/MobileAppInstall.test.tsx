@@ -59,9 +59,11 @@ it.each([
   expect(copy['mobileApp.availabilityGuide']).toBeTruthy()
   expect(screen.getByText(copy['mobileApp.androidPending'])).toBeVisible()
   expect(screen.getByRole('button', { name: copy['mobileApp.availabilityGuide'] })).toBeEnabled()
-  for (const key of ['mobileApp.title', 'mobileApp.intro', 'mobileApp.browserHint', 'mobileApp.connectionHint'] as const) {
-    expect(copy[key]).toContain('{productName}')
-    expect(screen.getByText(copy[key].replace('{productName}', PRODUCT_IDENTITY.name))).toBeVisible()
+  const title = copy['mobileApp.title'].replace('{productName}', PRODUCT_IDENTITY.name)
+  expect(screen.getByRole('heading', { name: title })).toBeVisible()
+  expect(screen.getAllByText(/EchoFlow AgentMates/)).toHaveLength(1)
+  for (const key of ['mobileApp.intro', 'mobileApp.browserHint', 'mobileApp.connectionHint'] as const) {
+    expect(screen.getByText(copy[key])).toBeVisible()
   }
 
   mobileAppLinks.android = `${PRODUCT_IDENTITY.repoUrl}/releases/download/v0.0.0/fixture.apk`

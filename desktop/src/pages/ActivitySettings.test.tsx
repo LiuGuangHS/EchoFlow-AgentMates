@@ -151,7 +151,7 @@ describe('ActivitySettings', () => {
     expect(sources.getByRole('radio', { name: 'All' })).toHaveAttribute('aria-checked', 'true')
     let late!: (value: typeof activityResponse) => void
     getStatsMock.mockImplementationOnce(() => new Promise(resolve => { late = resolve }))
-    fireEvent.click(sources.getByRole('radio', { name: 'AgentMates' }))
+    fireEvent.click(sources.getByRole('radio', { name: 'EchoFlow AgentMates' }))
     expect(getStatsMock).toHaveBeenLastCalledWith('all', 'claude')
     getStatsMock.mockResolvedValueOnce({
       ...activityResponse, source: 'antigravity',
@@ -268,7 +268,7 @@ describe('ActivitySettings', () => {
 
     expect(getStatsMock).toHaveBeenCalledWith('all')
     expect(screen.getByRole('heading', { name: 'Token usage' })).toBeInTheDocument()
-    expect(screen.getByText('EchoFlow AgentMates')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'EchoFlow AgentMates' })).toBeInTheDocument()
     expect(screen.getByAltText('EchoFlow AgentMates avatar')).toHaveAttribute('src', '/app-icon.png')
     expect(screen.getByAltText('EchoFlow AgentMates avatar')).toHaveClass('scale-[1.28]')
     expect(screen.getByRole('link', { name: 'github.com/LiuGuangHS/EchoFlow-AgentMates' })).toHaveAttribute(

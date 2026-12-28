@@ -195,8 +195,9 @@ describe('plan mode permission UI', () => {
       />,
     )
 
-    const feedback = screen.getByPlaceholderText('Tell Claude what to change')
-    expect(feedback).toHaveAccessibleName('Tell Claude what to change')
+    expect(screen.getByText('Plan from EchoFlow AgentMates')).toBeTruthy()
+    const feedback = screen.getByPlaceholderText('What should change?')
+    expect(feedback).toHaveAccessibleName('What should change?')
     expect(feedback).toHaveAttribute('rows', '3')
     fireEvent.change(feedback, {
       target: { value: 'Add a rollback step before implementation.' },
@@ -338,7 +339,7 @@ describe('plan mode permission UI', () => {
 
     expect(container.textContent).toContain('Plan rejected')
     expect(container.textContent).toContain('Tool permission request failed: AbortError')
-    expect(container.textContent).not.toContain("Claude's plan")
+    expect(container.textContent).not.toContain('Plan from EchoFlow AgentMates')
     expect(container.textContent).not.toContain('No plan content available.')
   })
 

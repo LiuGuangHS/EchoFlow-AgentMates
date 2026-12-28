@@ -11,7 +11,7 @@ import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
 import { useUIStore } from '../../stores/uiStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { BrandSeal } from '@/components/composite/BrandSeal'
-import { PRODUCT_IDENTITY, PRODUCT_REPO_URL } from '@/lib/productIdentity.generated'
+import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_REPO_URL } from '@/lib/productIdentity.generated'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -1151,22 +1151,13 @@ export function Sidebar({
         className={`px-2 pb-2 ${right && isWindows && isDesktopRuntime ? 'pt-[52px]' : isDesktopRuntime && !isWindows && !right ? 'pt-[44px]' : 'pt-3'}`}
       >
         <div className={`flex ${expanded ? 'items-center justify-between gap-2' : 'flex-col items-center gap-2'}`}>
-          {/* The mark only stands in for the wordmark on the rail. Expanded,
-              the name says it better and the icon beside it is just clutter;
-              collapsed, the copy is width-clamped to zero and the header would
-              otherwise be empty. `sm` is the cleanest cut of the brand mark at 24px, with no cursor or
-              sparkles to turn to mush. */}
-          {/* Expanded, `pl-2` lands the wordmark on the same 16px line as the
-              nav icons, the search glyph and the settings gear below it.
-              Collapsed, the mark is centered on the rail instead. */}
+          {/* Let the wordmark wrap on narrow sidebars and keep its name on the collapsed rail. */}
           <div className={`flex min-w-0 items-center ${expanded ? 'gap-2 pl-2' : 'justify-center'}`}>
             {!expanded ? <BrandSeal size="sm" /> : null}
-            {/* One form, at every width. The header used to carry a long product name and swap to this below
-                ~230px of title region, which meant the app answered to two
-                names depending on how the sidebar was dragged. It goes by
-                the short one. */}
             <span
-              className={`sidebar-copy ${expanded ? 'sidebar-copy--visible' : 'sidebar-copy--hidden'} text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]`}
+              role="img"
+              aria-label={PRODUCT_NAME}
+              className={expanded ? 'min-w-0 text-[15px] font-semibold leading-5 tracking-tight text-[var(--color-text-primary)]' : 'sr-only'}
             >
               {PRODUCT_IDENTITY.wordmark.primary} <span className="text-[var(--color-brand)]">{PRODUCT_IDENTITY.wordmark.accent}</span>
             </span>

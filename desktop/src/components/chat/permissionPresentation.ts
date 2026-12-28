@@ -12,6 +12,7 @@ import {
   SquareTerminal,
   type LucideIcon,
 } from 'lucide-react'
+import { PRODUCT_NAME } from '@/lib/productIdentity.generated'
 import type { TranslationKey } from '../../i18n'
 
 /**
@@ -83,7 +84,7 @@ export function getPermissionTitle(
   const obj = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
   const filePath = typeof obj.file_path === 'string' ? obj.file_path : ''
   const fileName = filePath ? filePath.split('/').pop() || filePath : ''
-  const actor = displayName || 'Claude'
+  const actor = displayName?.trim() || PRODUCT_NAME
 
   switch (toolName) {
     case 'Edit':

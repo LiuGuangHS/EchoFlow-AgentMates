@@ -56,7 +56,7 @@ const LANGUAGE_NEUTRAL: Record<string, string[]> = {
   'pages/MemorySettings.tsx': ['Markdown'], // file format
   'pages/mcp/McpImportDialog.tsx': ['mcp.json'], // configuration file name
   'pages/settings/AboutSettings.tsx': [ // product, repository and author; example proxy
-    'EchoFlow AI', 'GitHub', 'http://127.0.0.1:7890',
+    'GitHub', 'http://127.0.0.1:7890',
   ],
   'pages/settings/ChatAppearanceSettings.tsx': ['${}px'], // unit
   'pages/settings/GeneralSettings.tsx': ['http://127.0.0.1:7890', 'tvly-...'], // example proxy, key format

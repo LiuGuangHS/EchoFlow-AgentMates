@@ -100,6 +100,20 @@ it('keeps manual checking and installing available while automatic updates are o
   await screen.findByText((_, node) => node?.tagName === 'SPAN' && node.textContent === '版本 0.1.0')
 })
 
+it('announces update progress only when the download size is known', async () => {
+  useUpdateStore.setState({ status: 'downloading', downloadedBytes: 1024, totalBytes: 0 })
+  await renderAboutSettings()
+  const progress = screen.getByRole('progressbar', { name: '下载中...' })
+  expect(progress).not.toHaveAttribute('aria-valuenow')
+  expect(screen.getByText(/已下载 1 KB/)).toBeVisible()
+  expect(screen.getAllByText(/1 KB/)).toHaveLength(1)
+
+  act(() => useUpdateStore.setState({ totalBytes: 4096, progressPercent: 25 }))
+  expect(progress).toHaveAttribute('aria-valuenow', '25')
+  act(() => useUpdateStore.setState({ status: 'restarting', progressPercent: 100 }))
+  expect(screen.getByRole('progressbar', { name: '正在重启以完成更新...' })).toHaveAttribute('aria-valuenow', '100')
+})
+
 it('opens the group QR in a dialog instead of pushing it below the fold', async () => {
   await renderAboutSettings()
   // The version arrives from an async host call; let it settle so the assertion
@@ -130,7 +144,8 @@ it('keeps the self-owned brand mark, repository and author/social links', async 
   expect(document.querySelector('svg[viewBox^="252 "]')).toBeNull()
 
   expect(screen.getByText(/EchoFlow-AgentMates/)).toBeInTheDocument()
-  expect(screen.getAllByText('EchoFlow AI').length).toBeGreaterThanOrEqual(3)
-  expect(screen.getByText('Bilibili')).toBeInTheDocument()
-  expect(screen.getByText('Douyin')).toBeInTheDocument()
+  expect(screen.getByText('EchoFlow AgentMates')).toBeVisible()
+  for (const name of ['LiuGuangHS GitHub', 'Bilibili', 'Douyin']) {
+    expect(screen.getByRole('button', { name })).toBeVisible()
+  }
 })

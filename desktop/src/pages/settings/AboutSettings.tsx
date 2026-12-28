@@ -4,6 +4,7 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { useTranslation } from '../../i18n'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
+import { Progress } from '@/components/ui/Progress'
 import { Badge } from '@/components/ui/Badge'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import {
@@ -36,10 +37,11 @@ import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_REPO_URL } from '../../lib/prod
 const GITHUB_REPO = PRODUCT_REPO_URL
 const GITHUB_ISSUES = `${GITHUB_REPO}/issues`
 const GITHUB_RELEASES = `${GITHUB_REPO}/releases`
-const AUTHOR_GITHUB = 'https://github.com/LiuGuangHS'
+const AUTHOR = 'LiuGuangHS'
+const AUTHOR_GITHUB = `https://github.com/${AUTHOR}`
 const SOCIAL_LINKS = [
-  { name: 'Bilibili', icon: '/icons/bilibili.svg', url: 'https://space.bilibili.com/2095003664', label: 'EchoFlow AI' },
-  { name: 'Douyin', icon: '/icons/douyin.svg', url: 'https://www.douyin.com/user/MS4wLjABAAAAexLOuNgktpQZWZCsVXvAtA7-kCOA8sAlavNcFU_7EdA', label: 'EchoFlow AI' },
+  { name: 'Bilibili', icon: '/icons/bilibili.svg', url: 'https://space.bilibili.com/2095003664' },
+  { name: 'Douyin', icon: '/icons/douyin.svg', url: 'https://www.douyin.com/user/MS4wLjABAAAAexLOuNgktpQZWZCsVXvAtA7-kCOA8sAlavNcFU_7EdA' },
 ] as const
 
 export function AboutSettings() {
@@ -192,7 +194,7 @@ export function AboutSettings() {
           <div className="min-w-0 flex-1">
             <div className="text-[15px] font-semibold text-[var(--color-text-primary)]">{PRODUCT_NAME}</div>
             {version && (
-              <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
+              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
                 <span>{t('settings.about.version')} {version}</span>
                 <span aria-hidden="true">·</span>
                 <button
@@ -301,21 +303,12 @@ export function AboutSettings() {
 
           {(updateStatus === 'downloading' || updateStatus === 'restarting') && (
             <SettingsBlock>
-              <div className="h-1.5 overflow-hidden rounded-full bg-[var(--color-surface-container-high)]">
-                {hasKnownProgress || updateStatus === 'restarting' ? (
-                  <div
-                    className="h-full bg-[var(--color-info)] transition-all duration-300"
-                    style={{ width: `${Math.min(progressPercent, 100)}%` }}
-                  />
-                ) : (
-                  <div className="h-full w-1/3 animate-pulse rounded-full bg-[var(--color-info)]" />
-                )}
-              </div>
-              {!hasKnownProgress && updateStatus === 'downloading' && downloadedBytes > 0 && (
-                <p className="mt-1 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
-                  {downloadedText}
-                </p>
-              )}
+              <Progress
+                label={t(updateStatus === 'restarting' ? 'update.restarting' : 'update.downloading')}
+                value={progressPercent}
+                indeterminate={updateStatus === 'downloading' && !hasKnownProgress}
+                tone="info"
+              />
             </SettingsBlock>
           )}
 
@@ -416,8 +409,8 @@ export function AboutSettings() {
       <SettingsSection title={t('settings.about.author')}>
         <SettingsGroup>
           <LinkRow
-            icon={<img src={publicAssetPath('icons/github.svg')} alt="GitHub" className="h-4 w-4 opacity-60" />}
-            title="EchoFlow AI"
+            icon={<img src={publicAssetPath('icons/github.svg')} alt="" className="h-4 w-4 opacity-60" />}
+            title={AUTHOR}
             meta="GitHub"
             onClick={() => openUrl(AUTHOR_GITHUB)}
           />
@@ -429,9 +422,8 @@ export function AboutSettings() {
           {SOCIAL_LINKS.map((link) => (
             <LinkRow
               key={link.name}
-              icon={<img src={publicAssetPath(link.icon)} alt={link.name} className="h-4 w-4 opacity-60" />}
-              title={link.label}
-              meta={link.name}
+              icon={<img src={publicAssetPath(link.icon)} alt="" className="h-4 w-4 opacity-60" />}
+              title={link.name}
               onClick={() => openUrl(link.url)}
             />
           ))}
@@ -482,7 +474,7 @@ function LinkRow({ icon, title, description, meta, external = false, onClick, ..
     >
       <span className="flex w-4 shrink-0 justify-center text-[var(--color-text-tertiary)]">{icon}</span>
       <span className="min-w-0 flex-1">
-        <span className="block text-[13px] font-medium text-[var(--color-text-primary)]">{title}</span>
+        <span className="block break-words text-[13px] font-medium text-[var(--color-text-primary)]">{title}</span>
         {description && <span className="mt-0.5 block text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{description}</span>}
       </span>
       {meta && <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">{meta}</span>}

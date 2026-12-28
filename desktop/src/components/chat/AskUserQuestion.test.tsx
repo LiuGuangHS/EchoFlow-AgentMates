@@ -1211,7 +1211,7 @@ describe('AskUserQuestion', () => {
       act(() => useChatStore.getState().handleServerMessage(ACTIVE_TAB, {
         type: 'permission_resolved', requestId: 'perm-1', permissionType: 'tool', allowed: false,
       }))
-      expect(screen.getByText(/Handed back to Claude/)).toBeTruthy()
+      expect(screen.getByText('Switched to chat for follow-up')).toBeTruthy()
       expect(screen.queryByText(/Answered:/)).toBeNull()
       expect(screen.queryByRole('button', { name: /chat about this/i })).toBeNull()
     })

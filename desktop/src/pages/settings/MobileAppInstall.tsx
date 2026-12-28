@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/Button'
 import { SettingsBlock, SettingsGroup, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
-import { PRODUCT_IDENTITY } from '@/lib/productIdentity.generated'
+import { PRODUCT_NAME } from '@/lib/productIdentity.generated'
 import { mobileAppLinks } from './mobileAppLinks'
 
 type MobileAppInstallProps = {
@@ -18,9 +18,8 @@ function openExternal(url: string) {
 export function MobileAppInstall({ connectionMethodsId, onUseBrowser }: MobileAppInstallProps) {
   const t = useTranslation()
   const { android, testFlight, guide } = mobileAppLinks
-  const productName = PRODUCT_IDENTITY.name
   return (
-    <SettingsSection title={t('mobileApp.title', { productName })} description={t('mobileApp.intro', { productName })}>
+    <SettingsSection title={t('mobileApp.title', { productName: PRODUCT_NAME })} description={t('mobileApp.intro')}>
       <SettingsGroup>
         <SettingsRow title={t('mobileApp.android')} description={t(android ? 'mobileApp.androidAvailable' : 'mobileApp.androidPending')}>
           <Button size="base" variant="secondary" onClick={() => openExternal(android ?? guide)}>{t(android ? 'mobileApp.downloadAndroid' : 'mobileApp.availabilityGuide')}</Button>
@@ -35,11 +34,11 @@ export function MobileAppInstall({ connectionMethodsId, onUseBrowser }: MobileAp
               </>
             )}
         </SettingsRow>
-        <SettingsRow title={t('mobileApp.browserTitle')} description={t('mobileApp.browserHint', { productName })}>
+        <SettingsRow title={t('mobileApp.browserTitle')} description={t('mobileApp.browserHint')}>
           <Button size="base" aria-controls={connectionMethodsId} onClick={onUseBrowser}>{t('mobileApp.useBrowser')}</Button>
         </SettingsRow>
         <SettingsBlock>
-          <p className="text-xs leading-5 text-[var(--color-text-tertiary)]">{t('mobileApp.connectionHint', { productName })}</p>
+          <p className="text-xs leading-5 text-[var(--color-text-tertiary)]">{t('mobileApp.connectionHint')}</p>
         </SettingsBlock>
       </SettingsGroup>
     </SettingsSection>

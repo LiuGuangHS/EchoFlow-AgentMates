@@ -17,6 +17,7 @@ describe('ComputerUseEnableDialog', () => {
 
     expect(screen.getByRole('dialog')).toHaveTextContent('all supported applications')
     expect(screen.getByRole('dialog')).toHaveTextContent('screenshots')
+    expect(screen.getByRole('dialog').textContent?.match(/EchoFlow AgentMates/g)).toHaveLength(1)
     fireEvent.click(screen.getByRole('button', { name: 'Enable Computer Use' }))
     expect(onConfirm).toHaveBeenCalledTimes(1)
   })

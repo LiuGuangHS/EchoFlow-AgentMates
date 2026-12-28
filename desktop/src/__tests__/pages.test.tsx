@@ -186,9 +186,10 @@ describe('Content-only pages render without errors', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(container.querySelector('[data-composer-editor]')).toBeInTheDocument()
+    expect(container.querySelector('[data-composer-editor]')).toHaveAccessibleName('Message')
     // The 「素」 new-session hero asks what to work on (with or without a project).
     expect(container.innerHTML).toMatch(/What should we work on/)
+    expect(container).toHaveTextContent('EchoFlow AgentMates can read your project')
     expect(container.innerHTML).toContain('Ask anything')
   })
 
@@ -281,9 +282,11 @@ describe('Content-only pages render without errors', () => {
     const { container } = render(<ActiveSession />)
     // With empty messages, the new-session hero is shown
     expect(container.innerHTML).toMatch(/What should we work on/)
+    expect(container).toHaveTextContent('EchoFlow AgentMates can read your project')
     // ChatInput renders the ProseMirror composer
     const composer = container.querySelector('[data-composer-editor]')
     expect(composer).toBeInTheDocument()
+    expect(composer).toHaveAccessibleName('Message')
     expect(composer).toHaveAttribute('data-placeholder', 'Ask anything...')
     expect(container.innerHTML).not.toContain('Preview')
     // Cleanup
@@ -340,7 +343,7 @@ describe('Content-only pages render without errors', () => {
     render(<ActiveSession />)
 
     const composer = screen.getByRole('textbox')
-    expect(composer).toHaveAttribute('data-placeholder', 'Ask AgentMates to edit, debug or explain...')
+    expect(composer).toHaveAttribute('data-placeholder', 'Ask EchoFlow AgentMates to edit, debug or explain...')
 
     resetPageStores()
   })

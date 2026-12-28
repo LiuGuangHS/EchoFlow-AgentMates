@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from '../lib/productIdentity.generated'
 import { create } from 'zustand'
 import { ApiError } from '../api/client'
 import { settingsApi } from '../api/settings'
@@ -215,7 +216,7 @@ const DEFAULT_OUTPUT_STYLE_OPTIONS: OutputStyleOption[] = [
   {
     value: DEFAULT_OUTPUT_STYLE,
     label: 'Default',
-    description: 'Claude completes coding tasks efficiently and provides concise responses',
+    description: `${PRODUCT_NAME} completes coding tasks efficiently and provides concise responses`,
     source: 'built-in',
   },
 ]

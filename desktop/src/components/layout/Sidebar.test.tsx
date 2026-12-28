@@ -898,18 +898,16 @@ describe('Sidebar', () => {
     expect(createSession).not.toHaveBeenCalled()
   })
 
-  // The header used to render both "Claude Code Haha" and "cc-haha" and hide
-  // one with a container query, so the app answered to two names depending on
-  // how far the sidebar had been dragged. Only the short one ships now — and
-  // the long one must not linger in the DOM, since a display-hidden copy still
-  // reaches screen readers and in-page search.
-  it('renders one wordmark and it is the short one', () => {
+  it('exposes a single full product name on both the sidebar and the collapsed rail', () => {
     render(<Sidebar />)
 
     const region = screen.getByTestId('sidebar-title-region')
 
     expect(region).toHaveTextContent('EchoFlow AgentMates')
     expect(region).not.toHaveTextContent('Claude Code')
+    expect(within(region).getByRole('img', { name: 'EchoFlow AgentMates' })).toBeVisible()
+    fireEvent.click(screen.getByTestId('sidebar-collapse-button'))
+    expect(within(region).getByRole('img', { name: 'EchoFlow AgentMates' })).toBeInTheDocument()
   })
 
   it('groups sessions by project and expands overflow rows', () => {

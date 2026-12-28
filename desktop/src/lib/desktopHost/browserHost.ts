@@ -5,6 +5,7 @@ import type {
   DesktopHostUnlisten,
   NotificationPermissionState,
 } from './types'
+import { ECHOFLOW_SIHUB_NAME } from '../../constants/brand'
 import { readBrowserLanguages } from '../../i18n/locale'
 import { buildTraceWindowUrl } from '../traceLaunch'
 
@@ -57,16 +58,16 @@ export const browserHost: DesktopHost = {
   capabilities: browserCapabilities,
   echoFlow: {
     async openLogin() {
-      unsupported('EchoFlow site account login')
+      unsupported(`${ECHOFLOW_SIHUB_NAME} site account login`)
     },
     async setLoginBounds() {
-      unsupported('EchoFlow site account login')
+      unsupported(`${ECHOFLOW_SIHUB_NAME} site account login`)
     },
     async cancelLogin() {
-      unsupported('EchoFlow site account login')
+      unsupported(`${ECHOFLOW_SIHUB_NAME} site account login`)
     },
     async signOut() {
-      unsupported('EchoFlow site account login')
+      unsupported(`${ECHOFLOW_SIHUB_NAME} site account login`)
     },
     async whenAccountRestored() {
       return false

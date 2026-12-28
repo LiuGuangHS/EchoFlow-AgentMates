@@ -382,14 +382,24 @@ describe('restored Runtime panel', () => {
     }
   })
 
-  it('mounts the behaviour, discovery, AgentMates and DeepSeek harness cards', async () => {
+  it('names the bundled runtime once in the discovery row', async () => {
+    vi.mocked(getDesktopHost().runtimeDiscovery.list).mockResolvedValueOnce({ installations: [
+      { productId: 'echoflow-agent', source: 'bundled', status: 'available', version: '1.0.0' },
+    ] })
+    render(<RuntimeSettings />)
+    const row = (await screen.findByText('Built-in · Found · 1.0.0')).closest('li')
+    expect(row).toHaveTextContent('EchoFlow AgentMates')
+    expect(row?.textContent?.match(/EchoFlow AgentMates/g)).toHaveLength(1)
+  })
+
+  it('mounts the behaviour, discovery, EchoFlow AgentMates and DeepSeek harness cards', async () => {
     render(<RuntimeSettings />)
 
     await waitFor(() => {
       expect(screen.getAllByText('Runtime management').length).toBeGreaterThan(0)
       expect(screen.getAllByText('Output Style').length).toBeGreaterThan(0)
       expect(screen.getAllByText('Installed runtimes').length).toBeGreaterThan(0)
-      expect(screen.getAllByText('AgentMates runtime').length).toBeGreaterThan(0)
+      expect(screen.getAllByText('EchoFlow AgentMates runtime').length).toBeGreaterThan(0)
       expect(screen.getAllByText('DeepSeek Harness').length).toBeGreaterThan(0)
       expect(screen.getByRole('button', { name: 'CLI runtime' })).toBeInTheDocument()
       for (const title of ['Ultracode', 'Agent Teams', 'Automatic question answers', 'Auto-dream']) {

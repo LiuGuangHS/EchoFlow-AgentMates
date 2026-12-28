@@ -1672,7 +1672,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             ? memberContextFull
               ? t('teams.memberContextLimitPlaceholder')
               : t('teams.memberPlaceholder')
-            : t('chat.placeholder')
+            : t(useCompactControls ? 'empty.placeholder' : 'chat.placeholder')
 
   // On a phone a waiting request takes the composer's place (MessageList shows
   // a marker where the card was). Not for a member's page or a side chat:
@@ -1960,6 +1960,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 // resting editor than the docked composer, same type.
                 editorClassName="chat-reading-text min-h-[72px] max-h-[200px] overflow-y-auto px-2.5 pb-1 pt-2 text-[var(--color-text-primary)]"
                 aria={{
+                  'aria-label': t('chat.messageLabel'),
                   role: isSlashMenuVisible || isReferenceMenuVisible ? 'combobox' : 'textbox',
                   'aria-autocomplete': isSlashMenuVisible || isReferenceMenuVisible ? 'list' : undefined,
                   'aria-expanded': isSlashMenuVisible || isReferenceMenuVisible ? 'true' : undefined,
@@ -1992,6 +1993,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               // insets put the first line 14px/16px in from the card edge.
               editorClassName="chat-reading-text min-h-[36px] max-h-[200px] overflow-y-auto px-2 pb-1 pt-1.5 text-[var(--color-text-primary)]"
               aria={{
+                'aria-label': t('chat.messageLabel'),
                 role: isSlashMenuVisible || isReferenceMenuVisible ? 'combobox' : 'textbox',
                 'aria-autocomplete': isSlashMenuVisible || isReferenceMenuVisible ? 'list' : undefined,
                 'aria-expanded': isSlashMenuVisible || isReferenceMenuVisible ? 'true' : undefined,
