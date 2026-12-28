@@ -138,6 +138,66 @@ describe('OfficialProviderModelSettings', () => {
     expect(modelsApi.list).not.toHaveBeenCalled()
   })
 
+  it.each([{ isComposing: true }, { keyCode: 229 }])('leaves model ID confirmation to the IME for %j', async (ime) => {
+    render(<OfficialProviderModelSettings providerId="openai-official" />)
+    const main = await screen.findByRole('combobox', { name: /Main Model/ })
+    act(() => main.focus())
+    fireEvent.change(main, { target: { value: 'gpt-6-' } })
+
+    const allowed = fireEvent.keyDown(main, { key: 'Enter', ...ime })
+    expect(main).toHaveValue('gpt-6-')
+    expect(main).toHaveAttribute('aria-expanded', 'true')
+    expect(allowed).toBe(true)
+  })
+
+  it('keeps Chinese candidate keys inside the IME until model ID composition ends', async () => {
+    vi.mocked(modelsApi.catalog).mockResolvedValueOnce({
+      models: ['中文-甲', '中文-乙'].map(id => ({ id, name: id, description: '', context: '' })),
+    })
+    const onKeyDown = vi.fn()
+    render(<div onKeyDown={onKeyDown}><OfficialProviderModelSettings providerId="openai-official" /></div>)
+    const main = await screen.findByRole('combobox', { name: /Main Model/ })
+    act(() => main.focus())
+    fireEvent.compositionStart(main)
+    fireEvent.change(main, { target: { value: '中文' } })
+    const first = screen.getByRole('option', { name: '中文-甲' })
+
+    for (const key of ['ArrowDown', 'ArrowUp', 'Escape', 'Enter']) {
+      expect(fireEvent.keyDown(main, { key })).toBe(true)
+      expect(main).toHaveAttribute('aria-activedescendant', first.id)
+    }
+    expect(onKeyDown).not.toHaveBeenCalled()
+    expect(main).toHaveValue('中文')
+    expect(main).toHaveFocus()
+
+    fireEvent.compositionEnd(main, { data: '中文' })
+    fireEvent.keyDown(main, { key: 'ArrowDown' })
+    fireEvent.keyDown(main, { key: 'Enter' })
+    expect(main).toHaveValue('中文-乙')
+    expect(main).toHaveAttribute('aria-expanded', 'false')
+    expect(main).toHaveFocus()
+  })
+
+  it('restores Escape and pointer selection after blur interrupts model ID composition', async () => {
+    render(<OfficialProviderModelSettings providerId="openai-official" />)
+    const main = await screen.findByRole('combobox', { name: /Main Model/ })
+    act(() => main.focus())
+    fireEvent.compositionStart(main)
+    act(() => main.blur())
+    expect(main).toHaveAttribute('aria-expanded', 'false')
+
+    act(() => main.focus())
+    fireEvent.keyDown(main, { key: 'Escape' })
+    expect(main).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.keyDown(main, { key: 'ArrowUp' })
+    const option = screen.getByRole('option', { name: 'gpt-6-astra' })
+    expect(fireEvent.pointerDown(option)).toBe(false)
+    fireEvent.click(option)
+    expect(main).toHaveValue('gpt-6-astra')
+    expect(main).toHaveAttribute('aria-expanded', 'false')
+    expect(main).toHaveFocus()
+  })
+
   it('keeps manual model entry available when the OAuth catalog request fails', async () => {
     vi.mocked(modelsApi.catalog).mockRejectedValueOnce(new Error('catalog unavailable'))
     render(<OfficialProviderModelSettings providerId="openai-official" />)
