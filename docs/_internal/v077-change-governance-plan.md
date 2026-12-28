@@ -68,7 +68,11 @@ order: 15
 
 ### 第三轮：独立复审与交付
 
-交付起始基线为 `18e411ea9a27b8a3df23582e399ec9b95918b342`，与第二轮标签对照一致。在独立工作树保留原有 54 文件并补入会话创建入口及对应测试，共 56 文件。未把共享工作区中的其他改动纳入候选。推送前若基线移动，按实际推送前后 SHA 重算选检与覆盖；运行编号和最终 SHA 随交付证据归档。
+交付起始基线为 `18e411ea9a27b8a3df23582e399ec9b95918b342`，与第二轮标签对照一致。并行线先交付了适配器依赖与契约回放。本批在独立工作树重放，前后补丁等价；另有未提交改动的共享工作区不作为候选。
+
+- **实际推送**：`base_sha` 为 `9f71c6dad1e0757d9ca9c541e834712ba36fb6de`；`head_sha`、`tested_sha` 和 `candidate_sha` 均为 `f5846f2c751613b8bc118e5e0f533f2f1fe36410`。维护者快进直推单个提交，核对暂存清单、干净工作树、远端 SHA 和 [Actions 检出与选检](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561/job/162024098371)，不走 PR 标签审批。
+- **分段对照**：v0.7.7 → v0.8.0 为 251 提交、2,477 文件；v0.8.0 → 代码候选为 578 提交、1,764 文件；v0.7.7 → 代码候选直接比较为 829 提交、3,334 文件。实际推送 56 文件（+3,513 / −670），包括会话创建入口与回归，不包含并行线的两个提交。
+- **复验**：真实基线与候选分别回放 18、25 项。干净检出选中 14 类、无缺测阻断，与远端相同。集成后 `check:policy` 1,415 项通过、12 项跳过，隔离清单为空；未安装 `actionlint`。本地 `check:adapters` 1,314 项通过。共享目录另做创建页、会话选择、迁移和设置联测，294 项通过，不作为干净候选的证据。
 
 | 范围 | 复审发现与处理 | 验收边界 |
 | --- | --- | --- |
@@ -77,6 +81,10 @@ order: 15
 | R1、R2 | 旧候选没有新的冻结与暂存工具，改用工作流提交的工具和锁定依赖。收集时记录六份报告原始摘要，写入前和签发回执前复核。 | 两种签名模式下，正式重跑可对完全一致的草稿只读补发回执；缺件、替换报告、说明或摘要变化均阻断。不删除附件，不重放上传。 |
 
 **本地证据**：`check:persistence-upgrade` 36 组成功，末组桌面 23 文件、840 项通过，其中创建页面 122 项、会话选择 33 项。根定向覆盖 139 项通过、3 项平台跳过，桌面定向覆盖 381 项通过。按仓库增量规则合并两份 LCOV，17 个生产文件覆盖 374/374 个新增可执行行（阈值 90%）；不等于全仓覆盖率。renderer 与 Electron 类型检查、定向 ESLint 通过。T22、T23 仍需同批真包、实机和单独授权，未执行签名或发布。
+
+**远端证据**：[PR Quality](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561) 的策略、桌面两分片、服务端三分片、移动端、适配器、provider、聊天、Agent 流程及端到端、harness、Linux 原生打包、持久化和文档任务均通过。[覆盖率报告](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561/job/162024387689) 的五个套件均通过，按推送前 SHA 显式比较，仅含已提交代码，增量 374/374，与本地一致。该报告不替代 Swift 或实际安装验收。
+
+**未通过的门禁**：代码候选的 [Swift 任务](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561/job/162045262839) 两次均因 GitHub 托管 macOS ARM64 容量不足而取消，未分配执行器、未执行测试。[汇总门禁](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561/job/162053828936) 因此失败：18 项成功、2 项按范围跳过、1 项取消、1 项汇总失败。独立 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838487) 成功。容量恢复后，在原代码运行中重试 Swift 并核对汇总结果；文档提交的检查不能替代它。T21 保持未通过，T22、T23 不放行。
 
 ### 故障处理与放行
 
@@ -140,8 +148,8 @@ order: 15
 ### T01 · 划定本批范围｜集成｜前置：无
 
 - [x] 用 `git status --short --branch`、`git diff --cached --stat`、`git rev-parse HEAD origin/main` 和 `git merge-base origin/main HEAD` 记录实际引用。规划时另有 19 个未暂存文件及未跟踪 `fixtures/702110.json`，未经归属确认不纳入、不重置。
-- [ ] 分列 `git diff --stat v0.7.7 v0.8.0`、`git diff --stat v0.8.0 HEAD`、`git diff --stat origin/main...HEAD` 及工作区差异。用实际交付 base 重算第三项，标出每个问题在标签、主线、候选上的可达性；文件数不可逐段相加。
-- [ ] 在隔离的干净候选上记录交付起始基线、`base_sha`、`head_sha`、`tested_sha`、`candidate_sha` 和目录状态。获推送授权后先同步远端引用，审查全部待推送提交；混有其他任务时从远端基线隔离本批，不直接推送本地累计提交。引用移动后重新核对范围、选检和适用审批。
+- [x] 分列 `git diff --stat v0.7.7 v0.8.0`、`git diff --stat v0.8.0 HEAD`、`git diff --stat origin/main...HEAD` 及工作区差异。用实际交付 base 重算第三项，标出每个问题在标签、主线、候选上的可达性；文件数不可逐段相加。
+- [x] 在隔离的干净候选上记录交付起始基线、`base_sha`、`head_sha`、`tested_sha`、`candidate_sha` 和目录状态。获推送授权后先同步远端引用，审查全部待推送提交；混有其他任务时从远端基线隔离本批，不直接推送本地累计提交。引用移动后重新核对范围、选检和适用审批。
 
 ### T02 · 排除环境假失败｜集成｜前置：T01
 
@@ -271,14 +279,14 @@ order: 15
 
 - [x] 按 T01 的实际路径列“入口 → 变更行为 → 已有关联测试 → 缺口”。以下是剩余风险复核，不增列为已确认故障。可与四线反例并行梳理，集成检查由一人串行跑。
 - [x] 对选中的聊天、SDK、IM 跑 `bun run check:provider-contract`、`bun run check:chat-contract` 及对应 server/adapter 用例。断线发生在接受前、接受后及状态未知时分别核对审批只消费一次、失败保稿、绑定不漂移、不重复发送。
-- [ ] 桌面核对重开、切换和跨进程状态；移动端用已有依赖和 fixture 核对重启、切网、取消及迟到回复。按影响面跑 `check:desktop`、`check:adapters`、`check:mobile`；缺真机或授权单列，不以 mock 代替。
+- [x] 桌面核对重开、切换和跨进程状态；移动端用已有依赖和 fixture 核对重启、切网、取消及迟到回复。按影响面跑 `check:desktop`、`check:adapters`、`check:mobile`；缺真机或授权单列，不以 mock 代替。
 - [x] 对照双语指南、官网、首页及版本化说明，跑 `bun run check:release-surface`、`bun run check:brand-policy`。区分已实现、已实测和已公开附件；无回执不写成已发布。
 
 ### T21 · 重算交付候选并核对证据｜集成｜前置：T10～T13、T15～T20
 
-- [ ] 每个独立交付批次先按其实际范围复验；整体结论须等全部适用前置完成。在干净候选上跑 `PR_BASE_REF="$base_sha" bun run check:impact --json`，核对路径、依赖扩展、审批和所有选中检查。标签变化重读审批，候选变化重新选检。
-- [ ] 串行跑 `bun run check:policy`，有 `actionlint` 时检查变更的工作流；按影响面完成 `check:native` 等检查。用 `COVERAGE_BASE_REF="$coverage_base_sha" bun run check:coverage` 或对应 Actions 报告核对范围、增量和回退值。WSL 不承担全量，完整验证由获授权的 Actions 执行。
-- [ ] 检查 `git diff --check`、`git diff`、`git diff --cached`、`git status --short` 与新文件。推送前对交付起始基线核对增量覆盖、补齐缺口并复验。未获交付授权时到此为止；无相应运行时，远端结论标记为未执行。
+- [x] 每个独立交付批次先按其实际范围复验；整体结论须等全部适用前置完成。在干净候选上跑 `PR_BASE_REF="$base_sha" bun run check:impact --json`，核对路径、依赖扩展、审批和所有选中检查。标签变化重读审批，候选变化重新选检。
+- [x] 串行跑 `bun run check:policy`，有 `actionlint` 时检查变更的工作流；按影响面完成 `check:native` 等检查。用 `COVERAGE_BASE_REF="$coverage_base_sha" bun run check:coverage` 或对应 Actions 报告核对范围、增量和回退值。WSL 不承担全量，完整验证由获授权的 Actions 执行。
+- [x] 检查 `git diff --check`、`git diff`、`git diff --cached`、`git status --short` 与新文件。推送前对交付起始基线核对增量覆盖、补齐缺口并复验。未获交付授权时到此为止；无相应运行时，远端结论标记为未执行。
 - [ ] 按授权路径留证：`Main delivery` 明列维护者快进直推 `main` 时，核对远端 SHA、推送前后范围和后台 CI，不要求 PR 标签；其他贡献或指定 PR 时，同步最新基线，记录 head/base、实际 checkout/merge SHA、一次有效审核、适用审批与最终 `pr-quality-gate`。两条路径均记 Actions 链接和所选 job 结果。
 
 ### T22 · 验证 Windows 普通用户升级｜原生验收｜前置：T21、同批真包和实机授权
