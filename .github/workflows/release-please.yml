@@ -20,6 +20,10 @@ on:
         description: 'Approved checksum receipt artifact ID to publish; leave blank to stage the draft'
         required: false
         type: string
+      joint_android:
+        description: 'Stage a free-only production Android APK with the desktop draft, or approve that same joint receipt'
+        type: boolean
+        default: false
       windows_repair:
         description: 'Stage or approve the v0.8.0 Windows repair for the original tag SHA'
         type: boolean
@@ -61,11 +65,17 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_REF: ${{ github.ref }}
           STAGED_ARTIFACT_ID: ${{ inputs.staged_artifact_id }}
+          JOINT_ANDROID: ${{ inputs.joint_android }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           if [[ "$EVENT_NAME" != workflow_dispatch || "$WORKFLOW_REF" != refs/heads/main || ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Publication requires main, a version tag and a full release SHA."
             exit 1
+          fi
+          if [[ "${JOINT_ANDROID:-false}" == true && -z "$STAGED_ARTIFACT_ID" ]]; then
+            [[ "$EXPECTED_SHA" == "$GITHUB_SHA" && "$EXPECTED_SHA" == "$WORKFLOW_SHA" ]]
           fi
           git merge-base --is-ancestor "$EXPECTED_SHA" refs/remotes/origin/main
           api="repos/$GITHUB_REPOSITORY"
@@ -84,6 +94,9 @@ jobs:
               jq -ce '[.[][] | select(.tag_name == env.RELEASE_TAG)]')
             if [[ "$drafts" != '[]' || "$PREPARE_DRAFT" != true ]]; then
               jq -e 'length == 1 and (.[0] | .draft == true and (.id | type == "number" and . > 0 and floor == .))' <<< "$drafts" >/dev/null
+              if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+                jq -e '.[0].assets == []' <<< "$drafts" >/dev/null
+              fi
             fi
           fi
           if [[ "$PREPARE_DRAFT" == true ]] && ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
@@ -113,6 +126,9 @@ jobs:
       cancel-in-progress: false
       queue: max
     steps:
+      - name: Reject a joint delivery in repair mode
+        if: inputs.joint_android == true
+        run: exit 1
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -153,6 +169,7 @@ jobs:
     uses: ./.github/workflows/release-desktop.yml
     with:
       official_release: true
+      joint_android: ${{ inputs.joint_android }}
       macos_signing: ${{ vars.MACOS_SIGNING_MODE || 'unsigned' }}
       release_tag: ${{ needs.resolve-release.outputs.release_tag }}
       release_sha: ${{ needs.resolve-release.outputs.release_sha }}
@@ -163,7 +180,7 @@ jobs:
     needs: resolve-release
     if: ${{ !cancelled() && needs.resolve-release.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.staged_artifact_id != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: write
@@ -174,12 +191,25 @@ jobs:
     outputs:
       release_tag: ${{ steps.promote.outputs.release_tag }}
     steps:
+      - name: Checkout trusted joint receipt tools
+        if: inputs.joint_android == true
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - if: inputs.joint_android == true
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - if: inputs.joint_android == true
+        run: bun install --frozen-lockfile --ignore-scripts
       - name: Verify approved staging receipt and publish by ID
         id: promote
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           STAGED_ARTIFACT_ID: ${{ inputs.staged_artifact_id }}
+          JOINT_ANDROID: ${{ inputs.joint_android }}
           RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
           RELEASE_SHA: ${{ needs.resolve-release.outputs.release_sha }}
         run: |
@@ -207,12 +237,26 @@ jobs:
           archive="$temp/receipt.zip"
           gh api "${artifact_path}/zip" > "$archive"
           printf '%s  %s\n' "${digest#sha256:}" "$archive" | sha256sum --check --status
-          receipt=$(unzip -p "$archive" desktop-release-receipt.json | jq -ces 'select(length == 1) | .[0]')
+          if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+            [[ "$workflow_sha" == "$RELEASE_SHA" ]]
+            jq -e '.event == "workflow_dispatch"' <<< "$run" >/dev/null
+            python3 -I scripts/joint-release-archive.py receipt "$archive" "$temp/joint"
+            receipt=$(bun --no-env-file scripts/joint-release.ts --verify "$temp/joint")
+          else
+            entries=$(unzip -Z1 "$archive")
+            if grep -Eq '(^|/)(joint-release-receipt|mobile-release-[^/]+)\.json$' <<< "$entries"; then
+              echo '::error::Joint receipts require joint Android promotion.'
+              exit 1
+            fi
+            receipt=$(unzip -p "$archive" desktop-release-receipt.json | jq -ces 'select(length == 1) | .[0]')
+            jq -e 'all(.assets[]; .name != "mobile-release-android.json" and (.name | endswith(".apk") | not))' <<< "$receipt" >/dev/null
+          fi
           release_id=$(jq -er --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$workflow_sha" '
             select(.run_id == $id and .run_attempt == $attempt and .workflow_sha == $head and .tag == env.RELEASE_TAG and .release_sha == env.RELEASE_SHA) |
             .release_id | select(type == "number" and . > 0 and floor == .)' <<< "$receipt")
           expected=$(jq -ce '.assets | select(type == "array" and length > 0 and all(.[];
-            (.name | type == "string" and length > 0) and (.digest | test("^sha256:[0-9a-f]{64}$")) and .state == "uploaded"))' <<< "$receipt")
+            (.name | type == "string" and length > 0) and (.digest | test("^sha256:[0-9a-f]{64}$")) and .state == "uploaded")) |
+            map({name, digest, state})' <<< "$receipt")
           jq -ce '.metadata | select((.name | type == "string" and length > 0) and (.body | type == "string" and length > 0) and .prerelease == false)' \
             <<< "$receipt" > "$temp/metadata.json"
           release_path="${api}/releases/${release_id}"
@@ -246,10 +290,14 @@ jobs:
             if latest=$(gh api "${api}/releases/latest" 2> "$temp/latest-error"); then
               latest_tag=$(jq -er 'select(.draft == false and .prerelease == false and (.id | type == "number" and . > 0 and floor == .)) |
                 .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<< "$latest")
+              if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+                jq -e --argjson latest "$latest" '.android_build.previous |
+                  .release_id == $latest.id and .tag == $latest.tag_name' <<< "$receipt" >/dev/null
+              fi
               if [ "$latest_tag" = "$RELEASE_TAG" ] || [ "$(printf '%s\n' "$RELEASE_TAG" "$latest_tag" | LC_ALL=C sort -V | tail -n 1)" = "$latest_tag" ]; then
                 make_latest=false
               fi
-            elif ! grep -q ' (HTTP 404)$' "$temp/latest-error"; then
+            elif [[ "${JOINT_ANDROID:-false}" == true ]] || ! grep -q ' (HTTP 404)$' "$temp/latest-error"; then
               cat "$temp/latest-error" >&2
               exit 1
             fi
@@ -272,7 +320,7 @@ jobs:
 
   release-mobile:
     needs: promote-release
-    if: ${{ !cancelled() && needs.promote-release.result == 'success' && vars.MOBILE_RELEASE_ENABLED == 'true' }}
+    if: ${{ !cancelled() && needs.promote-release.result == 'success' && !inputs.joint_android && vars.MOBILE_RELEASE_ENABLED == 'true' }}
     uses: ./.github/workflows/release-mobile.yml
     with:
       release_tag: ${{ needs.promote-release.outputs.release_tag }}
@@ -291,6 +339,7 @@ jobs:
           SITE_RESULT: ${{ needs.site-release-sync.result }}
           MOBILE_RESULT: ${{ needs.release-mobile.result }}
           MOBILE_ENABLED: ${{ vars.MOBILE_RELEASE_ENABLED }}
+          JOINT_ANDROID: ${{ inputs.joint_android }}
           RECEIPT_ID: ${{ inputs.staged_artifact_id }}
           MOBILE_PLATFORM: ${{ vars.MOBILE_RELEASE_PLATFORM || 'all' }}
         shell: bash
@@ -298,6 +347,12 @@ jobs:
           set -euo pipefail
           {
             printf '## Delivery outcomes\n\n'
+            if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+              printf 'Joint desktop and paired Android publication: %s; promotion receipt: %s\n\n' "$DESKTOP_RESULT" "$RECEIPT_ID"
+              printf 'Site release sync: %s. Separate mobile workflow not requested. iOS not selected.\n' "$SITE_RESULT"
+              printf 'Check the joint receipt, public APK and update manifest before claiming device availability.\n'
+              exit 0
+            fi
             printf 'Mobile enabled: %s; requested platforms: %s; requested promotion receipt: %s\n\n' "${MOBILE_ENABLED:-unset}" "$MOBILE_PLATFORM" "$RECEIPT_ID"
             printf '| Stage | Result |\n| --- | --- |\n'
             printf '| Desktop publication job | %s |\n' "$DESKTOP_RESULT"

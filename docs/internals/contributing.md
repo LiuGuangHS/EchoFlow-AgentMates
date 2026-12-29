@@ -393,14 +393,18 @@ bun run check:policy
 
 ### 发版步骤
 
-`main` 受分支保护：`pr-quality-gate` 必须通过，管理员也不例外。正式发布只由可信的 `Release Please` 工作流授权。它验证 tag 和 commit 后，以 `official_release: true` 调用 `Release Desktop` 暂存草稿。不要把直接推送 tag 当作正式发布流程。
+`Main delivery` 明列的维护者可以快进直推 `main`；其他贡献须走 PR 并通过审核和 `pr-quality-gate`。合入主线不代表获准发布。正式暂存须从可信的 `Release Please` 工作流发起。它验证 tag 和 commit 后，以 `official_release: true` 调用 `Release Desktop` 暂存草稿。不要把直接推送 tag 当作正式发布流程。
 
-1. 选定版本并准备 `release-notes/vX.Y.Z.md`。运行 `bun run scripts/release.ts X.Y.Z` 创建版本分支，在同一 PR 中将 `.release-please-manifest.json` 的 `desktop` 同步到该版本，通过门禁后合入 `main`。
+1. 选定版本并准备 `release-notes/vX.Y.Z.md`。使用版本分支时，运行 `bun run scripts/release.ts X.Y.Z` 创建分支。将 `.release-please-manifest.json` 的 `desktop` 同步到该版本，按主线交付规则合入 `main`。
 2. 确认候选提交后，在 Actions 从 `main` 手动运行 `Release Please`。填入 `release_tag`（如 `vX.Y.Z`）和完整提交 `release_sha`，勾选 `prepare_draft`，留空 `staged_artifact_id`。工作流核对版本、提交及发行说明，按需创建标签和草稿，再调用 `Release Desktop` 执行门禁、构建、签名和资产上传。运行摘要提供 checksum 回执和 artifact ID。回执记录 release ID、tag、候选 SHA 及所有资产名称和 SHA-256。
-3. 下载草稿资产并用回执校验 SHA-256，按目标记录[发布前证据](#release-门禁)。证据齐全且获授权后，在 Actions 选择 `Release Please`，从 `main` 手动运行，填入回执对应的 `release_tag`、`release_sha`、`staged_artifact_id`。工作流校验成功暂存运行的来源、tag 指向、草稿 ID 和远端资产完整性，只放行这批资产，无需重建。站点同步和启用的移动发布在桌面公开后启动。
+3. 下载草稿资产并用回执校验 SHA-256，按目标记录[发布前证据](#release-门禁)。证据齐全且获授权后，在 Actions 选择 `Release Please`，从 `main` 手动运行，填入回执对应的 `release_tag`、`release_sha`、`staged_artifact_id`，关闭 `prepare_draft`。工作流校验成功暂存运行的来源、tag 指向、草稿 ID 和远端资产完整性，只放行这批资产，无需重建。公开后启动站点同步。默认模式下，仅当 `MOBILE_RELEASE_ENABLED=true` 时才另行启动移动交付。
 4. 如果正式草稿已传完附件但回执上传失败，重跑原运行中失败的暂存任务。仅当标签、草稿身份、说明、六份报告及全部附件名称、状态和摘要均通过复核时，才可不改动草稿补发回执。部分上传或证据不符时先保留现场，核对后按授权处理。回执过期或需要重建时，获授权后准备空草稿，从 `main` 手动运行 `Release Please`，提供原 `release_tag`、`release_sha` 并留空 `staged_artifact_id`。新回执生成后重新校验证据。`bun run scripts/release.ts --tag <version>` 只会在本地创建 tag，不会发布正式版本。已发布版本禁止覆盖；独立 `Release Desktop` 手动草稿不生成正式回执。
 
-如果公开请求的响应丢失，用同一个回执重跑放行。工作流核对已公开版本的身份、说明和资产后继续交付。若桌面已公开且后续交付失败，只重跑失败的交付 job，或分别运行 `Deploy React Site`（指定原 tag）和 `Release Mobile`（提供原 tag 与目标平台）。重跑移动交付前，先核对已有 APK 和交付记录。仅允许免费构建时勾选 `free_only`，无法确认免费资格时流程会停止。
+**可选：联合交付 Android 配对版。** `joint_android` 默认关闭。它会使用生产凭据和 EAS 构建额度，须另行授权。仅适用于移动输入已变、版本递增且上一稳定版有完整配对版记录的候选。首次暂存时，候选必须是本次 `main` 工作流提交，草稿必须为空；不要同时选择同版修复。创建标签可能早于门禁，失败后不要移动标签。四组检查和签名前检通过后，Android 与桌面并行构建。无法确认免费计划时停止；已有同输入构建尚未完成或结果不明时先对账。重跑只复用匹配的成功构建，不新建。
+
+暂存和批准两次都要勾选 `joint_android`。唯一的草稿写入作业验证配对版 APK 和 `mobile-release-android.json`。保留原 21/22 件桌面回执，另核对 `mobile-release-receipt.json`、`evidence/mobile-release-android.json` 和 23/24 件的 `joint-release-receipt.json`。检查候选、工作流、Release ID、运行及尝试编号、Android 制品 ID 和摘要。只批准包含整套证据的回执包 ID，不填 Android 制品 ID。验证同包名、同签名、构建号递增及真机原地升级保留配对。若只缺回执，重跑原运行失败的暂存作业；若上一稳定版变化、附件不齐或摘要不符，停止并保留现场。
+
+如果公开请求的响应丢失，用同一个回执和模式重跑放行。工作流核对已公开版本的身份、说明和资产后继续交付。联合模式不再启动 `Release Mobile`，也不交付 iOS。若桌面已公开且后续交付失败，只重跑失败的交付 job，或分别运行 `Deploy React Site`（指定原 tag）和默认模式下的 `Release Mobile`（提供原 tag 与目标平台）。重跑移动交付前，先核对已有 APK 和交付记录。仅允许免费构建时勾选 `free_only`，无法确认免费资格时流程会停止。
 
 v0.8.0 的 Windows 双目录升级修复单独授权。在同一 `main` 提交上运行两次 `Release Please`，填写原 tag 和原 tag SHA，勾选 `windows_repair`，关闭 `prepare_draft`。首次留空回执 ID，核对两种架构的原生升级记录、安装包、blockmap 和更新清单后，第二次填写原 `staged_artifact_id`。原件以原 ID 和 `.original` 后缀保留，最后切换 `latest.yml`。中断后用同一回执重试。
 

@@ -2,12 +2,15 @@ import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { zipSync } from 'fflate'
 import { parse, stringify } from 'yaml'
 import { verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
+import { PRODUCT_IDENTITY } from '../../src/utils/productIdentity.generated'
+import { fingerprintInputs } from '../mobile-release'
 import { upgradePackages } from '../quality-gate/package-smoke/previous'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
+import { createSandboxedTestEnvironment, resolveTestNodeExecutable } from './test-environment'
 
 describe('release desktop workflow', () => {
   function readReleaseWorkflow() {
@@ -416,8 +419,59 @@ describe('release desktop workflow', () => {
     expect(prepare).toContain('CU_HELPER_TIMESTAMP_MODE=none')
     expect(workflow.indexOf(prepare)).toBeLessThan(workflow.indexOf('- name: Build sidecars'))
     expect(extractStep(workflow, 'Build Electron app')).toContain('-c.mac.identity=- -c.mac.notarize=false -c.mac.timestamp=none')
-    const matrix = JSON.parse(workflow.match(/ALL='(\[.*\])'/)![1])
-    expect(matrix.find((row: MatrixRow) => row.label === 'macOS-x64').platform).toMatch(/-intel$/)
+  })
+
+  test('development builds select one target by default and require an explicit all for the full matrix', () => {
+    const workflow = parse(readFileSync('.github/workflows/build-desktop-dev.yml', 'utf8'))
+    const input = workflow.on.workflow_dispatch.inputs.platforms
+    const step = workflow.jobs.prepare.steps.find((step: { id?: string }) => step.id === 'set-matrix')
+    expect(input.default).toBe('windows-x64')
+    expect(workflow.jobs.prepare['runs-on']).toBe('ubuntu-slim')
+    expect(workflow.jobs.prepare.outputs.matrix).toBe('${{ steps.set-matrix.outputs.matrix }}')
+    expect(step.shell).toBe('bash')
+    expect(step.env.PLATFORM).toBe('${{ inputs.platforms }}')
+    expect(workflow.jobs.build.needs).toBe('prepare')
+    expect(workflow.jobs.build.strategy.matrix).toBe('${{ fromJson(needs.prepare.outputs.matrix) }}')
+    const directory = mkdtempSync(join(tmpdir(), 'desktop-dev-matrix-'))
+    const output = join(directory, 'output')
+    try {
+      const env = createSandboxedTestEnvironment(directory, {
+        PATH: [dirname(resolveTestNodeExecutable()), process.env.PATH].join(delimiter),
+        GITHUB_OUTPUT: output,
+      })
+      const select = (platform: string, valid = true) => {
+        writeFileSync(output, '')
+        const result = Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', step.run], {
+          cwd: directory,
+          env: { ...env, PLATFORM: platform },
+        })
+        const line = readFileSync(output, 'utf8').trim()
+        if (!valid) {
+          expect(result.exitCode).not.toBe(0)
+          expect(result.stderr.toString()).toContain('Unknown desktop platform')
+          expect(line).toBe('')
+          return []
+        }
+        expect(result.exitCode, result.stderr.toString()).toBe(0)
+        expect(line).toStartWith('matrix=')
+        return JSON.parse(line.slice('matrix='.length)).include as Array<MatrixRow & {
+          artifact_name: string, platform: string, smoke_platform: string
+        }>
+      }
+      const targets = Object.keys(RELEASE_CHANNELS).map(label => label.toLowerCase())
+      expect([...input.options].sort()).toEqual(['all', ...targets].sort())
+      const all = select('all')
+      expect(all.map(row => row.artifact_name).sort()).toEqual(targets.sort())
+      for (const row of all) {
+        expect(row.label.toLowerCase()).toBe(row.artifact_name)
+        expect(`${row.smoke_platform}-${row.arch}`).toBe(row.artifact_name)
+        expect(select(row.artifact_name)).toEqual([row])
+      }
+      expect(all.find(row => row.label === 'macOS-x64')?.platform).toMatch(/-intel$/)
+      for (const invalid of ['', 'windows', 'all ', 'all\nwindows-x64']) select(invalid, false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 
   test('development desktop artifacts exclude unpacked macOS app bundles and updater-only files', () => {
@@ -435,6 +489,8 @@ describe('release desktop workflow', () => {
     expect(collectStep).toContain('install-macos-unsigned.sh')
     expect(collectStep).toContain('[ "${{ matrix.smoke_platform }}" = "macos" ]')
     expect(collectStep).not.toContain('-type d -name "*.app"')
+    const upload = parse(workflow).jobs.build.steps.find((step: { name?: string }) => step.name === 'Upload artifacts')
+    expect(upload.with).toMatchObject({ 'retention-days': 3, 'compression-level': 0, 'if-no-files-found': 'error' })
   })
 
   test('desktop package includes Linux deb metadata required by electron-builder', () => {
@@ -923,10 +979,10 @@ describe('release desktop workflow', () => {
 
     expect(workflow).toContain('publish_draft_release:')
     expect(workflow).toContain("description: 'Publish manual draft artifacts to GitHub Releases'")
-    const publicationCondition = "if: inputs.official_release == true || (github.event_name == 'workflow_dispatch' && inputs.draft == true && inputs.publish_draft_release == true)"
-    expect(publishJob).toContain(publicationCondition)
+    const publicationCondition = "inputs.official_release == true || (github.event_name == 'workflow_dispatch' && inputs.draft == true && inputs.publish_draft_release == true)"
+    expect(parse(workflow).jobs['publish-release'].if.trim()).toEndWith('&& (' + publicationCondition + ') }}')
     // Before any build: every run permitted to write assets, not raw tag pushes.
-    expect(preflightGuard).toContain(publicationCondition)
+    expect(preflightGuard).toContain('if: ' + publicationCondition)
     expect(preflightGuard).toContain(guardRun)
     expect(signingJob).toContain('scripts/assert-release-unpublished.sh\n')
     expect(signingJob.indexOf('Refuse to overwrite an existing published release')).toBeLessThan(
@@ -1030,6 +1086,189 @@ describe('release desktop workflow', () => {
     symlinkSync(join(process.cwd(), 'desktop/scripts'), join(directory, 'desktop/scripts'), 'junction')
     return { bundle, payloads, metadata, assets, previous, evidence }
   }
+
+  test('joint staging verifies the exact producer archive and promotes the same reviewed bytes once', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'joint-staging-'))
+    const writer = parse(readReleaseWorkflow()).jobs['publish-release']
+    const caller = parse(readFileSync('.github/workflows/release-please.yml', 'utf8')).jobs
+    const promote = caller['promote-release'].steps.find((step: { id?: string }) => step.id === 'promote').run
+    const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex')
+    try {
+      const { assets, evidence, bundle, previous } = stagingFixture(directory, false)
+      symlinkSync(join(process.cwd(), 'scripts'), join(directory, 'scripts'), 'junction')
+      const tag = 'v1.2.3'
+      const sha = previous.candidate_sha
+      const repo = 'fixture/release'
+      const buildId = '12345678-1234-1234-1234-123456789abc'
+      const version = '0.1.8'
+      const mobile = join(directory, 'mobile')
+      mkdirSync(mobile)
+      writeFileSync(join(directory, 'package.json'), JSON.stringify({ packageManager: 'bun@1.4.3' }))
+      writeFileSync(join(mobile, 'app.json'), JSON.stringify({ expo: { version } }))
+      writeFileSync(join(mobile, 'package.json'), JSON.stringify({ version }))
+      const tree = '100644 blob ' + sha + '\tmobile/app.json'
+      const fingerprint = fingerprintInputs(tree + '\0', {
+        platform: 'android', projectId: buildId, owner: 'fixture', packageManager: 'bun@1.4.3',
+      }, () => '')
+      const asset = PRODUCT_IDENTITY.mobileArtifactPrefix + '-' + version + '-' + buildId + '.apk'
+      const apk = Buffer.from('PK release candidate')
+      const certificateSha256 = hash('certificate')
+      const manifest = Buffer.from(JSON.stringify({
+        platform: 'android', schemaVersion: 1, destination: 'github-release', deliveredAt: '2026-12-29T10:00:00Z',
+        tag, commit: sha, buildId, fingerprint, version, asset, certificateSha256, versionCode: 4,
+        packageName: PRODUCT_IDENTITY.mobilePackage, sha256: hash(apk), size: apk.length,
+        downloadUrl: 'https://github.com/' + repo + '/releases/download/' + tag + '/' + asset,
+      }))
+      const android = zipSync({
+        [asset]: apk, 'mobile-release-android.json': manifest,
+        'android-build.json': Buffer.from(JSON.stringify({
+          tag, version, release_sha: sha, workflow_sha: sha, release_id: 42, run_id: 123, run_attempt: 1, fingerprint,
+          previous: { release_id: 41, tag: previous.tag_name, version: '0.1.7', versionCode: 3, certificateSha256, sha256: hash('old') },
+        })),
+      })
+      writeFileSync(join(directory, 'android.zip'), android)
+      const all = [...assets,
+        { name: asset, digest: 'sha256:' + hash(apk), state: 'uploaded' },
+        { name: 'mobile-release-android.json', digest: 'sha256:' + hash(manifest), state: 'uploaded' },
+      ]
+      const release = { id: 42, tag_name: tag, draft: true, prerelease: false, name: PRODUCT_IDENTITY.name + ' ' + tag, body: 'Release notes' }
+      const artifact = {
+        id: 567, name: 'paired-android-123-1', expired: false, digest: 'sha256:' + hash(android),
+        workflow_run: { id: 123, repository_id: 7, head_repository_id: 7, head_sha: sha, head_branch: 'main' },
+      }
+      const log = join(directory, 'gh.log')
+      const output = join(directory, 'output')
+      const reports = readdirSync(evidence).sort().map(name => hash(readFileSync(join(evidence, name))) + '  artifacts/evidence/' + name)
+      writeFileSync(join(directory, 'desktop-reports.sha256'), reports.join('\n') + '\n')
+      writeFileSync(join(directory, 'git'), `#!/bin/bash
+case "$*" in
+  'rev-parse HEAD') echo "$RELEASE_SHA" ;;
+  'ls-tree -r -z HEAD') printf '%s\\0' "$TREE" ;;
+  'ls-remote --tags origin refs/tags/v1.2.3 refs/tags/v1.2.3^{}') printf '%s\\trefs/tags/v1.2.3\\n' "$RELEASE_SHA" ;;
+  *) exit 87 ;;
+esac
+`, { mode: 0o700 })
+      writeFileSync(join(directory, 'gh'), `#!/bin/bash
+set -euo pipefail
+echo "$*" >> "$LOG"
+case "$*" in
+  'api repos/fixture/release/actions/artifacts/567') echo "$PRODUCER" ;;
+  'api repos/fixture/release/actions/artifacts/567/zip') cat android.zip ;;
+  'api repos/fixture/release/actions/artifacts/456') echo "$RECEIPT" ;;
+  'api repos/fixture/release/actions/artifacts/456/zip') cat receipt.zip ;;
+  'api repos/fixture/release/actions/runs/123') echo "$SOURCE_RUN" ;;
+  'api repos/fixture/release/git/ref/tags/v1.2.3') echo "$TAG_REF" ;;
+  'api repos/fixture/release/releases/latest') echo "$LATEST" ;;
+  'api repos/fixture/release/releases/42') echo "$RELEASE" ;;
+  'api repos/fixture/release/releases/42/assets?per_page=100 --paginate --slurp')
+    if grep -q 'https://uploads.github.com' "$LOG"; then echo "$UPLOADED"; else echo "$EXISTING"; fi ;;
+  'api --method PATCH repos/fixture/release/releases/42 -F draft=false -f make_latest=true') echo "$PUBLIC" ;;
+  'api --method PATCH repos/fixture/release/releases/42 '*) echo "$RELEASE" ;;
+  'api --method POST -H Content-Type: application/octet-stream --input '*)
+    [[ -f "$7" && "$8" == "https://uploads.github.com/repos/fixture/release/releases/42/assets?name=\${7##*/}" ]] ;;
+  *) exit 88 ;;
+esac
+`, { mode: 0o700 })
+      const run = (name: string, overrides: Record<string, string> = {}) => {
+        for (const file of [log, output]) writeFileSync(file, '')
+        const script = name === 'promote' ? promote : writer.steps.find((step: { name: string }) => step.name === name).run
+        const result = Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', script], {
+          cwd: directory, env: {
+            PATH: directory + delimiter + process.env.PATH, HOME: directory, CLAUDE_CONFIG_DIR: directory,
+            LOG: log, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: output, RUNNER_TEMP: directory,
+            GITHUB_REPOSITORY: repo, GITHUB_REPOSITORY_ID: '7', GITHUB_SHA: sha, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
+            RELEASE_ID: '42', RELEASE_SHA: sha, RELEASE_TAG: tag, REQUESTED_TAG: tag, RELEASE_NAME: release.name,
+            RELEASE_BODY: release.body, OFFICIAL_RELEASE: 'true', MACOS_SIGNED: 'false', JOINT_ANDROID: 'true',
+            PREVIOUS_RELEASE: JSON.stringify(previous), APP_VERSION: '1.2.3', COVERAGE_BASE_SHA: '4'.repeat(40),
+            EXPO_OWNER: 'fixture', EXPO_PROJECT_ID: buildId, ANDROID_ARTIFACT_ID: '567', ANDROID_ATTEMPT: '1',
+            ANDROID_DIGEST: hash(android), TREE: tree, PRODUCER: JSON.stringify(artifact), RELEASE: JSON.stringify(release),
+            PUBLIC: JSON.stringify({ ...release, draft: false }), EXISTING: '[[]]', UPLOADED: JSON.stringify([all]),
+            LATEST: JSON.stringify(previous), STAGED_ARTIFACT_ID: '456', TAG_REF: JSON.stringify({ object: { type: 'commit', sha } }),
+            ...overrides,
+          },
+        })
+        return { code: result.exitCode, stderr: result.stderr.toString(), log: readFileSync(log, 'utf8'), output: readFileSync(output, 'utf8') }
+      }
+      for (const step of ['Verify desktop staging inputs', 'Report release comparison ranges']) {
+        const result = run(step)
+        expect(result.code, result.stderr).toBe(0)
+      }
+      const verify = 'Verify paired Android staging inputs'
+      for (const changed of [
+        { expired: true }, { digest: 'sha256:' + hash('wrong') }, { name: 'paired-android-123-2' },
+        { workflow_run: { ...artifact.workflow_run, id: 124 } }, { workflow_run: { ...artifact.workflow_run, head_sha: '3'.repeat(40) } },
+      ]) {
+        const rejected = run(verify, { PRODUCER: JSON.stringify({ ...artifact, ...changed }) })
+        expect(rejected.code).not.toBe(0)
+        expect(rejected.log).not.toContain('/zip')
+      }
+      const verified = run(verify)
+      expect(verified.code, verified.stderr).toBe(0)
+      const upload = 'Upload verified desktop draft'
+      const path = join(bundle, 'android', asset)
+      writeFileSync(path, 'PK changed candidate')
+      const changed = run(upload)
+      expect(changed.code).not.toBe(0)
+      expect(changed.log).not.toContain('--method')
+      writeFileSync(path, apk)
+      const incomplete = run(upload, { EXISTING: JSON.stringify([assets]) })
+      expect(incomplete.code).not.toBe(0)
+      expect(incomplete.log).not.toContain('--method')
+      const staged = run(upload)
+      expect(staged.code, staged.stderr).toBe(0)
+      expect(staged.log.match(/--method POST/g)).toHaveLength(23)
+      expect(staged.log).toContain('--input artifacts/android/' + asset)
+      expect(staged.log).toContain('--input artifacts/android/mobile-release-android.json')
+      const desktop = JSON.parse(readFileSync(join(bundle, 'desktop-release-receipt.json'), 'utf8'))
+      expect(desktop.assets).toHaveLength(21)
+      const joint = join(bundle, 'joint-release-receipt.json')
+      const first = JSON.parse(readFileSync(joint, 'utf8'))
+      expect(first.assets).toHaveLength(23)
+      for (const name of ['joint-release-receipt.json', 'desktop-release-receipt.json', 'mobile-release-receipt.json',
+        'evidence/mobile-release-android.json', 'android']) {
+        rmSync(join(bundle, name), { recursive: true })
+      }
+      const restored = run(verify, { GITHUB_RUN_ATTEMPT: '3' })
+      expect(restored.code, restored.stderr).toBe(0)
+      const retry = run(upload, { EXISTING: JSON.stringify([all]), GITHUB_RUN_ATTEMPT: '3' })
+      expect(retry.code, retry.stderr).toBe(0)
+      expect(retry.log).not.toContain('--method')
+      const recovered = JSON.parse(readFileSync(joint, 'utf8'))
+      expect(recovered.run_attempt).toBe(3)
+      expect(recovered.android_artifact).toEqual({ id: 567, attempt: 1, digest: artifact.digest })
+      expect(recovered.assets).toEqual(first.assets)
+      const files = [...readdirSync(bundle).filter(name => name.endsWith('-receipt.json')),
+        ...readdirSync(evidence).map(name => 'evidence/' + name)]
+      const archive = zipSync(Object.fromEntries(files.map(name => [name, readFileSync(join(bundle, name))])))
+      writeFileSync(join(directory, 'receipt.zip'), archive)
+      const source = {
+        id: 123, run_attempt: 3, head_sha: sha, head_branch: 'main', status: 'completed', conclusion: 'success',
+        path: '.github/workflows/release-please.yml', event: 'workflow_dispatch', repository: { id: 7 }, head_repository: { id: 7 },
+      }
+      const approval = {
+        EXISTING: JSON.stringify([all]), SOURCE_RUN: JSON.stringify(source), GITHUB_SHA: '5'.repeat(40),
+        RECEIPT: JSON.stringify({ ...artifact, id: 456, digest: 'sha256:' + hash(archive), name: 'desktop-release-receipt-3' }),
+      }
+      const promoted = run('promote', approval)
+      expect(promoted.code, promoted.stderr).toBe(0)
+      expect(promoted.output).toBe('release_tag=' + tag + '\n')
+      expect(promoted.log.match(/--method PATCH/g)).toHaveLength(1)
+      const resumed = run('promote', { ...approval, RELEASE: JSON.stringify({ ...release, draft: false }) })
+      expect(resumed.code, resumed.stderr).toBe(0)
+      expect(resumed.log).not.toContain('--method')
+      for (const overrides of [
+        { JOINT_ANDROID: 'false' }, { EXISTING: JSON.stringify([assets]) }, { EXISTING: JSON.stringify([[...all, all[0]]]) },
+        { RELEASE: JSON.stringify({ ...release, body: 'edited' }) }, { LATEST: JSON.stringify({ ...previous, id: 40 }) },
+        { SOURCE_RUN: JSON.stringify({ ...source, event: 'push' }) },
+      ]) {
+        const blocked = run('promote', { ...approval, ...overrides })
+        expect(blocked.code, JSON.stringify(overrides)).not.toBe(0)
+        expect(blocked.log).not.toContain('--method')
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 20000)
 
   test.skipIf(process.platform !== 'linux')('recovery checks macOS blockmaps without a desktop install', () => {
     const steps = parse(readReleaseWorkflow()).jobs['publish-release'].steps
@@ -1474,6 +1713,13 @@ fi
     const stepById = (id: string) => build.steps.find((step: { id?: string }) => step.id === id)
     expect(stepById('bundle').with.name).toBe('desktop-release-artifacts-${{ matrix.label }}')
     expect(stepById('channels').with.name).toBe('desktop-update-metadata-${{ matrix.label }}')
+    expect(stepById('bundle').with['compression-level']).toBe(0)
+    expect(stepById('bundle').with['retention-days']).toBe('${{ (inputs.official_release || inputs.publish_draft_release) && 30 || 7 }}')
+    expect(stepById('channels').with['retention-days']).toBe(stepById('bundle').with['retention-days'])
+    for (const id of ['upload-unsigned-signpath-application', 'upload-unsigned-signpath-installer']) {
+      expect(stepById(id).with['retention-days']).toBe(3)
+    }
+    expect(stepById('upload-unsigned-signpath-installer').with['compression-level']).toBe(0)
     expect(stepById('handoff').env).toEqual({
       BUNDLE_ID: '${{ steps.bundle.outputs.artifact-id }}',
       BUNDLE_DIGEST: '${{ steps.bundle.outputs.artifact-digest }}',
@@ -1503,22 +1749,26 @@ fi
     expect(workflow.indexOf('publish-release:')).toBeGreaterThan(workflow.indexOf('build:'))
   })
 
-  test('official publication waits for the pre-release quality gate', () => {
+  test('the build matrix and official publication wait for the pre-release quality gate', () => {
     const workflow = readReleaseWorkflow()
     const jobs = (parse(workflow) as {
       jobs: Record<string, {
         needs?: string | string[]
         if?: string
+        'runs-on'?: string
         steps?: Array<{ uses?: string, with?: Record<string, unknown>, run?: string }>
       }>
     }).jobs
     const lanes = ['verify-governance', 'verify-runtime', 'verify-desktop', 'verify-full-quality']
     const packageScripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts as Record<string, string>
 
-    expect(jobs['publish-release'].needs).toEqual(['build', 'release-verify-gate', 'signing-preflight', 'release-contract'])
+    expect(jobs.build.needs).toEqual(['signing-preflight', 'release-contract', 'release-verify-gate'])
+    expect(jobs.build.if).toBeUndefined()
+    expect(jobs['publish-release'].needs).toEqual(['build', 'release-verify-gate', 'signing-preflight', 'release-contract', 'stage-android'])
 
     const gate = jobs['release-verify-gate']
     expect(gate, 'release-verify-gate job').toBeDefined()
+    expect(gate['runs-on']).toBe('ubuntu-slim')
     expect(gate.needs).toEqual(lanes)
     expect(gate.if).toBe('always()')
     const gateRun = (gate.steps ?? []).map((step) => step.run ?? '').join('\n')
@@ -1526,6 +1776,20 @@ fi
       expect(gateRun).toContain(lane + ':${{ needs.' + lane + '.result }}')
     }
     expect(gateRun).toContain('exit 1')
+
+    const verify = (failedLane?: string, result = 'success') => {
+      const script = gateRun.replace(/\$\{\{ needs\.([\w-]+)\.result \}\}/g,
+        (_, lane) => lane === failedLane ? result : 'success')
+      return Bun.spawnSync(['bash', '-e', '-c', script], { env: { PATH: process.env.PATH } })
+    }
+    expect(verify().exitCode).toBe(0)
+    for (const lane of lanes) {
+      for (const outcome of ['failure', 'cancelled', 'skipped']) {
+        const result = verify(lane, outcome)
+        expect(result.exitCode).toBe(1)
+        expect(result.stdout.toString()).toContain(`${lane}: ${outcome}`)
+      }
+    }
 
     const laneChecks: Record<string, string[]> = {
       'verify-governance': ['check:policy', 'check:upstream-content', 'check:product-identity', 'check:brand-policy'],
@@ -1724,10 +1988,13 @@ fi
     expect(steps[receipt]).toMatchObject({
       if: 'inputs.official_release == true',
       uses: 'actions/upload-artifact@v6',
-      with: { name: 'desktop-release-receipt-${{ github.run_attempt }}', 'if-no-files-found': 'error' },
+      with: { name: 'desktop-release-receipt-${{ github.run_attempt }}', 'if-no-files-found': 'error', 'retention-days': 30 },
     })
     expect(steps[receipt].with.path.trim().split('\n')).toEqual([
       'artifacts/desktop-release-receipt.json',
+      'artifacts/mobile-release-receipt.json',
+      'artifacts/joint-release-receipt.json',
+      'artifacts/evidence/mobile-release-android.json',
       'artifacts/evidence/previous.json',
       'artifacts/evidence/comparison.json',
       'artifacts/evidence/upgrade-*.json',
@@ -2145,6 +2412,7 @@ esac
     expect(restore.if).toBe("github.run_attempt != '1'")
     expect(archive.if).toBe("github.run_attempt == '1'")
     expect(archive.with.name).toBe('desktop-upgrade-previous-${{ github.run_id }}')
+    expect(archive.with['retention-days']).toBe(30)
     expect(restore.with.name).toBe(archive.with.name)
     expect(contract.steps.indexOf(restore)).toBeLessThan(contract.steps.indexOf(freeze))
     expect(contract.steps.indexOf(freeze)).toBeLessThan(contract.steps.indexOf(archive))

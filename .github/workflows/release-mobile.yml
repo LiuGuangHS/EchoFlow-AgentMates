@@ -103,32 +103,13 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run == true }}
           FREE_ONLY: ${{ inputs.free_only == true }}
+          POLICY_SHA: ${{ github.workflow_sha }}
         shell: bash
         run: |
+          set -euo pipefail
           if [[ "$FREE_ONLY" == true && "$DRY_RUN" != true ]]; then
-            node --input-type=module <<'NODE'
-          const { EXPO_PROJECT_ID, EXPO_OWNER, EXPO_TOKEN } = process.env
-          // Match the linked project and eas-cli 25.3.0's FREE_PLAN_PRICE_ID.
-          // Keep account data, API errors and credentials out of public logs.
-          try {
-            const response = await fetch('https://api.expo.dev/graphql', {
-              method: 'POST',
-              redirect: 'error',
-              signal: AbortSignal.timeout(15000),
-              headers: { Authorization: 'Bearer ' + EXPO_TOKEN, 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                query: 'query Delivery($id: String!) { app { byId(appId: $id) { ownerAccount { name subscription { planId } } } } }',
-                variables: { id: EXPO_PROJECT_ID },
-              }),
-            })
-            const result = await response.json()
-            const account = result.data?.app?.byId?.ownerAccount
-            if (!response.ok || result.errors?.length || !EXPO_OWNER || !EXPO_TOKEN ||
-                account?.name !== EXPO_OWNER || account.subscription?.planId !== 'price_free') process.exit(1)
-          } catch {
-            process.exit(1)
-          }
-          NODE
+            git show "$POLICY_SHA:scripts/mobile-release-free.mjs" > "$RUNNER_TEMP/mobile-release-free.mjs"
+            node "$RUNNER_TEMP/mobile-release-free.mjs"
           fi
           args=()
           if [ "$DRY_RUN" = 'true' ]; then args+=(--dry-run); fi

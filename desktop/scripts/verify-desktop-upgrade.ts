@@ -28,7 +28,7 @@ const options = z.object({
   phase: z.enum(['artifacts', 'windows-inputs', 'smoke', 'candidate', 'published']), previous: version.optional(),
   arch: z.enum(['x64', 'arm64']).optional(),
 })
-const receipt = z.object({
+export const desktopReleaseReceipt = z.object({
   tag: z.string(), release_sha: sha, workflow_sha: sha, release_id: positive, run_id: positive, run_attempt: positive,
   metadata: z.object({ name: z.string(), body: z.string().min(1), prerelease: z.literal(false) }),
   assets,
@@ -216,12 +216,17 @@ export function selectUpgradePackages(input: unknown, candidate: string, platfor
   return { previous, previousVersion, sha256: older.get(previous)!, candidate: 'EchoFlow-AgentMates-' + candidate + '-' + row.installer }
 }
 
-async function verifyReleaseAssets(bundle: string, version: string, signed: boolean, hashes?: Map<string, string>) {
+export function desktopAssetNames(version: string, signed: boolean) {
   const prefix = 'EchoFlow-AgentMates-' + version + '-'
   const matrix = targets(signed)
   const files = matrix.flatMap(row => [row.update, ...row.extras]).flatMap(name =>
     /\.(exe|zip|dmg)$/.test(name) ? [prefix + name, prefix + name + '.blockmap'] : [prefix + name])
   const channels = [...new Set(matrix.flatMap(row => row.channel ? [row.channel] : []))]
+  return { files, channels, matrix, prefix }
+}
+
+async function verifyReleaseAssets(bundle: string, version: string, signed: boolean, hashes?: Map<string, string>) {
+  const { files, channels, matrix, prefix } = desktopAssetNames(version, signed)
   if (hashes) check(hashes.size === files.length + channels.length, 'Unexpected release receipt asset count')
   const payloads = await verifyDirectory(join(bundle, 'release-assets'), files, hashes)
   const directory = join(bundle, 'update-metadata-standard')
@@ -306,7 +311,7 @@ export async function verifyDesktopUpgrade(input: unknown) {
   const { bundle, version, sha, previous, phase } = config
   check((phase === 'windows-inputs') === !!config.arch, 'Specify --arch only and always for windows-inputs')
   if (phase === 'artifacts') check(!previous, 'Previous version requires upgrade evidence')
-  const candidate = read(bundle, 'desktop-release-receipt.json', receipt)
+  const candidate = read(bundle, 'desktop-release-receipt.json', desktopReleaseReceipt)
   check(candidate.tag === 'v' + version && candidate.release_sha === sha &&
     candidate.metadata.name === 'EchoFlow AgentMates v' + version, 'Candidate release identity mismatch')
   const hashes = indexAssets(candidate.assets)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { createHash } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
 import { resolveSpecifier } from './pr/module-graph'
 import { PRODUCT_IDENTITY } from '../src/utils/productIdentity.generated'
 import { isAndroidUpdate, isApkAsset, type ApkMetadata } from '../mobile/src/core/androidUpdateManifest'
@@ -21,12 +21,14 @@ export type Delivery = Partial<ApkMetadata> & {
   asset?: string
   sha256?: string
 }
-type Release = { id: number, tag_name: string, draft: boolean, prerelease: boolean, assets: { id: number, name: string, digest?: string | null }[] }
+type ReleaseAsset = { id: number, name: string, digest?: string | null, state?: string, size?: number }
+type Release = { id: number, tag_name: string, draft: boolean, prerelease: boolean, assets: ReleaseAsset[] }
 type Build = { id: string, status: string, platform: string, gitCommitHash: string, message?: string, appVersion: string, buildProfile: string, distribution: string, isForIosSimulator?: boolean, artifacts?: { buildUrl?: string, applicationArchiveUrl?: string } }
 type Submission = { status: string, submittedBuild?: { id: string }, iosConfig?: { ascAppIdentifier: string } }
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const sha = /^[a-f0-9]{40}$/
 const digest = /^[a-f0-9]{64}$/
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 
 export function parseDelivery(value: unknown, repoUrl: string = PRODUCT_IDENTITY.repoUrl): Delivery {
   const item = value as Delivery
@@ -176,18 +178,25 @@ export function buildMessage(platform: Platform, fingerprint: string) {
   return `agentmates-release:${platform}:${fingerprint}`
 }
 
-export function selectReusableBuild(builds: Build[], input: { platform: Platform, commit: string, fingerprint: string, version: string }) {
-  const matching = builds.filter(build => build.platform.toLowerCase() === input.platform && build.gitCommitHash === input.commit
-    && build.appVersion === input.version && build.message === buildMessage(input.platform, input.fingerprint)
+type BuildInput = Pick<Delivery, 'platform' | 'commit' | 'fingerprint' | 'version'> & { requireSettled?: boolean }
+
+export function selectReusableBuild(builds: Build[], input: BuildInput) {
+  const candidates = builds.filter(build => build.platform.toLowerCase() === input.platform && build.gitCommitHash === input.commit
+    && build.message === buildMessage(input.platform, input.fingerprint))
+  const matching = candidates.filter(build => build.appVersion === input.version
     && build.buildProfile === 'production' && build.distribution === 'STORE' && !build.isForIosSimulator)
   const finished = matching.find(build => build.status === 'FINISHED')
-  if (finished) return finished
-  if (matching.some(build => !['ERRORED', 'CANCELED'].includes(build.status))) throw new Error('An identical EAS build is still running. Retry after it completes; no duplicate build was started')
-  return undefined
+  if (finished && !input.requireSettled) return finished
+  const attempts = input.requireSettled ? candidates : matching
+  if (attempts.some(build => !['FINISHED', 'ERRORED', 'CANCELED'].includes(build.status))) {
+    if (input.requireSettled) throw new Error('An identical EAS build is still running or has an unknown status. Check the original build before retrying')
+    throw new Error('An identical EAS build is still running. Retry after it completes; no duplicate build was started')
+  }
+  return finished
 }
 
 export async function findReusableBuild(
-  input: { platform: Platform, commit: string, fingerprint: string, version: string },
+  input: BuildInput,
   readPage: (offset: number, limit: number) => Promise<Build[]>,
 ) {
   const builds: Build[] = []
@@ -210,6 +219,79 @@ export function submissionAlreadyFinished(submissions: Submission[], buildId: st
   return false
 }
 
+function positiveId(name: string) {
+  const value = process.env[name] ?? ''
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error(`Expected a positive ${name}`)
+  return Number(value)
+}
+
+function androidStage(repo: string, platform: Platform, tag: string, commit: string) {
+  const { GITHUB_SHA, GITHUB_WORKFLOW_REF, GITHUB_REF, GITHUB_EVENT_NAME, RELEASE_SHA, FREE_ONLY, RUNNER_TEMP } = process.env
+  if (platform !== 'android' || GITHUB_EVENT_NAME !== 'workflow_dispatch' || GITHUB_REF !== 'refs/heads/main'
+    || GITHUB_WORKFLOW_REF !== `${repo}/.github/workflows/release-please.yml@refs/heads/main`
+    || !sha.test(commit) || GITHUB_SHA !== commit || RELEASE_SHA !== commit || FREE_ONLY !== 'true'
+    || !RUNNER_TEMP || !isAbsolute(RUNNER_TEMP) || !semver.test(tag.slice(1))) {
+    throw new Error('Android staging requires the free-only Release Please dispatch on main at the exact release commit')
+  }
+  const candidate = {
+    tag, release_sha: commit, workflow_sha: GITHUB_SHA, release_id: positiveId('RELEASE_ID'),
+    run_id: positiveId('GITHUB_RUN_ID'), run_attempt: positiveId('GITHUB_RUN_ATTEMPT'),
+  }
+  const frozen: Pick<Release, 'id' | 'tag_name' | 'draft' | 'prerelease'> & {
+    candidate_sha: string, candidate_version: string, previous_release_sha: string, run_id: number, assets: unknown[],
+  } = JSON.parse(process.env.PREVIOUS_RELEASE ?? 'null')
+  if (!frozen || !Number.isSafeInteger(frozen.id) || frozen.id <= 0 || frozen.id === candidate.release_id
+    || frozen.candidate_sha !== commit || frozen.candidate_version !== tag.slice(1) || frozen.run_id !== candidate.run_id
+    || frozen.draft !== false || frozen.prerelease !== false || typeof frozen.previous_release_sha !== 'string' || !sha.test(frozen.previous_release_sha)
+    || !Array.isArray(frozen.assets) || frozen.assets.length !== 6) {
+    throw new Error('Frozen previous release does not match this candidate and run')
+  }
+  return { candidate, frozen, outputDir: resolve(RUNNER_TEMP, 'mobile-release-android') }
+}
+
+function uploadedAsset(release: Release, name: string) {
+  const matches = release.assets.filter(asset => asset.name === name)
+  const asset = matches[0]
+  if (matches.length !== 1 || !asset || asset.state !== 'uploaded' || !Number.isSafeInteger(asset.id) || asset.id <= 0) {
+    throw new Error(`Expected one uploaded ${name} on ${release.tag_name}`)
+  }
+  return asset
+}
+
+async function previousAndroidDelivery(releases: Release[], stage: ReturnType<typeof androidStage>,
+  repoUrl: string, readManifest: (id: number) => Promise<string>) {
+  const { candidate, frozen } = stage
+  if (releases.some(release => !release.draft && (release.tag_name === candidate.tag || release.id === candidate.release_id))) {
+    throw new Error('Android staging refuses an already published release')
+  }
+  const stable = releases.filter(release => release.draft === false && release.prerelease === false
+    && release.tag_name.startsWith('v') && semver.test(release.tag_name.slice(1)))
+    .sort((left, right) => compareVersions(right.tag_name.slice(1), left.tag_name.slice(1)))
+  const previous = stable[0]
+  if (!previous || previous.tag_name !== frozen.tag_name || previous.id !== frozen.id
+    || stable[1]?.tag_name === previous.tag_name || compareVersions(candidate.tag.slice(1), previous.tag_name.slice(1)) <= 0) {
+    throw new Error('Frozen release must be the latest public stable release before the candidate')
+  }
+  const manifest = uploadedAsset(previous, 'mobile-release-android.json')
+  const body = await readManifest(manifest.id)
+  if (manifest.digest !== 'sha256:' + createHash('sha256').update(body).digest('hex') || manifest.size !== Buffer.byteLength(body)) {
+    throw new Error('Previous Android manifest does not match its GitHub digest or size')
+  }
+  const delivery = parseDelivery(JSON.parse(body), repoUrl)
+  const prefixes = [PRODUCT_IDENTITY.mobileArtifactPrefix, ...PRODUCT_IDENTITY.legacyMobileArtifactPrefixes]
+  if (!isAndroidUpdate(delivery, repoUrl) || delivery.tag !== previous.tag_name || delivery.commit !== frozen.previous_release_sha
+    || typeof delivery.fingerprint !== 'string' || typeof delivery.deliveredAt !== 'string'
+    || typeof delivery.buildId !== 'string' || !uuid.test(delivery.buildId)
+    || !prefixes.some(prefix => delivery.asset === `${prefix}-${delivery.version}-${delivery.buildId}.apk`)) {
+    throw new Error('Expected a complete paired Android delivery for the frozen previous release')
+  }
+  const apk = uploadedAsset(previous, delivery.asset)
+  if (apk.digest !== 'sha256:' + delivery.sha256 || apk.size !== delivery.size || apk.id === manifest.id) {
+    throw new Error('Previous APK does not match its GitHub digest or size')
+  }
+  return delivery
+}
+
 async function command(args: string[], cwd: string, stream = false) {
   const child = Bun.spawn(args, {
     cwd,
@@ -217,13 +299,14 @@ async function command(args: string[], cwd: string, stream = false) {
     stderr: stream ? 'inherit' : 'pipe',
     env: { ...process.env, CI: '1', EXPO_NO_DOTENV: '1' },
   })
-  const output = stream ? '' : await new Response(child.stdout).text()
-  const errorOutput = stream ? '' : await new Response(child.stderr).text()
+  const [output, errorOutput] = stream ? ['', ''] as const : await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ])
   if (await child.exited !== 0) {
     const details = [output, errorOutput].map(value => value.trim()).filter(Boolean).join('\n')
     throw new Error(`${args[0]} ${args[1]} failed${details ? `: ${details}` : ''}`)
   }
-  return output.trim()
+  return output
 }
 
 async function main() {
@@ -233,15 +316,25 @@ async function main() {
   const platform = process.env.MOBILE_RELEASE_PLATFORM as Platform
   const repo = process.env.GITHUB_REPOSITORY ?? ''
   const repoUrl = `https://github.com/${repo}`
-  const dryRun = process.argv.includes('--dry-run')
+  const [option, ...extra] = process.argv.slice(2)
+  if (extra.length || (option !== undefined && option !== '--dry-run' && option !== '--stage-android')) {
+    throw new Error('Expected either --dry-run or --stage-android as a standalone option')
+  }
+  const dryRun = option === '--dry-run'
   if (!/^v\d+\.\d+\.\d+$/.test(tag) || !['ios', 'android'].includes(platform) || !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Expected explicit release tag, platform and GITHUB_REPOSITORY')
   if (!dryRun && process.env.GITHUB_ACTIONS !== 'true') throw new Error('Delivery runs only in GitHub Actions; use --dry-run for read-only planning')
   const gh = (...args: string[]) => command(['gh', ...args], root)
   const eas = (...args: string[]) => command(['bunx', `eas-cli@${EAS_CLI_VERSION}`, ...args], mobile)
-  const commit = await command(['git', 'rev-parse', `refs/tags/${tag}^{commit}`], root)
-  if (commit !== await command(['git', 'rev-parse', 'HEAD'], root)) throw new Error('Checkout must match the exact release tag commit')
-  const target: Release = JSON.parse(await gh('api', `repos/${repo}/releases/tags/${tag}`))
-  if (target.draft || target.prerelease || target.tag_name !== tag) throw new Error('Mobile delivery requires an existing published stable GitHub Release')
+  const revision = async (ref: string) => (await command(['git', 'rev-parse', ref], root)).trim()
+  const commit = await revision(`refs/tags/${tag}^{commit}`)
+  if (commit !== await revision('HEAD')) throw new Error('Checkout must match the exact release tag commit')
+  const request = option === '--stage-android' ? androidStage(repo, platform, tag, commit) : undefined
+  let target: Release | undefined
+  if (!request) {
+    const published: Release = JSON.parse(await gh('api', `repos/${repo}/releases/tags/${tag}`))
+    if (published.draft || published.prerelease || published.tag_name !== tag) throw new Error('Mobile delivery requires an existing published stable GitHub Release')
+    target = published
+  }
   const projectId = process.env.EXPO_PROJECT_ID ?? ''
   const owner = process.env.EXPO_OWNER ?? ''
   const ascAppId = platform === 'ios' ? process.env.ASC_APP_ID : undefined
@@ -251,31 +344,45 @@ async function main() {
   const pkg = JSON.parse(readFileSync(resolve(mobile, 'package.json'), 'utf8'))
   const version = config.expo.version
   if (pkg.version !== version) throw new Error('mobile/package.json and mobile/app.json versions differ')
-  const tree = await command(['git', 'ls-tree', '-r', '-z', commit], root)
+  const tree = (await command(['git', 'ls-tree', '-r', '-z', commit], root)).trim()
   const fingerprint = fingerprintInputs(tree, { platform, projectId, owner, ascAppId, packageManager: JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).packageManager }, path => readFileSync(resolve(root, path), 'utf8'))
   const manifestName = `mobile-release-${platform}.json`
   const releases: Release[] = JSON.parse(await gh('api', '--paginate', '--slurp', `repos/${repo}/releases?per_page=100`)).flat()
-  const deliveries: Delivery[] = []
-  for (const release of releases.filter(item => !item.draft && !item.prerelease)) {
-    const asset = release.assets.find(item => item.name === manifestName)
-    if (!asset) continue
-    const delivery = parseDelivery(JSON.parse(await gh('api', '-H', 'Accept: application/octet-stream', `repos/${repo}/releases/assets/${asset.id}`)), repoUrl)
-    if (delivery.platform !== platform || delivery.tag !== release.tag_name) throw new Error('Mobile delivery manifest does not match its release')
-    if (platform === 'android' && !release.assets.some(item => item.name === delivery.asset)) throw new Error('Previously delivered APK is missing; restore it before releasing')
-    deliveries.push(delivery)
+  const readManifest = (id: number) => gh('api', '-H', 'Accept: application/octet-stream', `repos/${repo}/releases/assets/${id}`)
+  const stage = request && { ...request, previous: await previousAndroidDelivery(releases, request, repoUrl, readManifest) }
+  const deliveries: Delivery[] = stage ? [stage.previous] : []
+  if (!stage) {
+    for (const release of releases.filter(item => !item.draft && !item.prerelease)) {
+      const asset = release.assets.find(item => item.name === manifestName)
+      if (!asset) continue
+      const delivery = parseDelivery(JSON.parse(await readManifest(asset.id)), repoUrl)
+      if (delivery.platform !== platform || delivery.tag !== release.tag_name) throw new Error('Mobile delivery manifest does not match its release')
+      if (platform === 'android' && !release.assets.some(item => item.name === delivery.asset)) throw new Error('Previously delivered APK is missing; restore it before releasing')
+      deliveries.push(delivery)
+    }
   }
   const plan = planDelivery({ platform, tag, commit, fingerprint, version, deliveries })
+  if (stage && !plan.build) throw new Error('Android staging requires a new mobile version and build inputs')
   console.log(`${platform}: ${plan.reason}`)
-  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Mobile ${platform}\n\n${plan.reason}. Mobile version: ${version}.\n`)
+  if (!stage && process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Mobile ${platform}\n\n${plan.reason}. Mobile version: ${version}.\n`)
   if (dryRun || (!plan.build && !plan.carry)) return
-  const outputDir = resolve(process.env.RUNNER_TEMP ?? root, `mobile-release-${platform}`)
-  mkdirSync(outputDir, { recursive: true })
+  const outputDir = stage?.outputDir ?? resolve(process.env.RUNNER_TEMP ?? root, `mobile-release-${platform}`)
+  if (!stage) mkdirSync(outputDir, { recursive: true })
   const record = async (details: DeliveryDetails) => {
     const delivery: Delivery = { schemaVersion: 1, platform, tag, commit, fingerprint, version, ...details, deliveredAt: new Date().toISOString(), destination: platform === 'ios' ? 'app-store-connect' : 'github-release' }
     parseDelivery(delivery, repoUrl)
     if (platform === 'android' && !isAndroidUpdate(delivery, repoUrl)) throw new Error('Missing Android update metadata')
     const path = resolve(outputDir, manifestName)
     writeFileSync(path, JSON.stringify(delivery, null, 2) + '\n')
+    if (stage) {
+      const { tag, version: previousVersion, versionCode, certificateSha256, sha256 } = stage.previous
+      const receipt = {
+        ...stage.candidate, fingerprint, version,
+        previous: { release_id: stage.frozen.id, tag, version: previousVersion, versionCode, certificateSha256, sha256 },
+      }
+      writeFileSync(resolve(outputDir, 'android-build.json'), JSON.stringify(receipt, null, 2) + '\n')
+      return
+    }
     await gh('release', 'upload', tag, path, ...(platform === 'ios' ? ['--clobber'] : []), '--repo', repo)
     console.log(`${platform}: delivered mobile ${version}, EAS build ${details.buildId}`)
   }
@@ -294,6 +401,7 @@ async function main() {
     })
     const candidate = { schemaVersion: 1, platform, destination: 'github-release', tag, version, asset, sha256, ...metadata }
     if (!isAndroidUpdate(candidate, repoUrl)) throw new Error('Invalid Android update metadata')
+    if (!target) return metadata
     // A retry can find the APK already public after losing the manifest upload.
     const existing = target.assets.find(item => item.name === asset)
     if (existing) {
@@ -327,19 +435,47 @@ async function main() {
   const originalEas = readFileSync(easPath, 'utf8')
   const easConfig = JSON.parse(originalEas)
   if (easConfig.cli?.appVersionSource !== 'remote' || !easConfig.build?.production?.autoIncrement) throw new Error('Production builds must use remote auto-incrementing build versions')
-  easConfig.build.production.env = { ...easConfig.build.production.env, EXPO_PROJECT_ID: projectId, EXPO_OWNER: owner }
+  const production = easConfig.build.production
+  if (stage && (config.expo.android?.package !== PRODUCT_IDENTITY.mobilePackage || process.env.ECHOFLOW_MOBILE_RUNTIME_DIR
+    || production.env?.ECHOFLOW_MOBILE_RUNTIME_DIR || production.android?.env?.ECHOFLOW_MOBILE_RUNTIME_DIR
+    || production.android?.buildType !== 'apk' || (production.android.autoIncrement ?? production.autoIncrement) !== true
+    || (production.android.distribution ?? production.distribution ?? 'store') !== 'store')) {
+    throw new Error('Android staging requires the paired app and production APK profile with remote auto-increment')
+  }
+  production.env = { ...production.env, EXPO_PROJECT_ID: projectId, EXPO_OWNER: owner }
   if (platform === 'ios') {
     easConfig.submit ??= {}
     easConfig.submit.production ??= {}
     easConfig.submit.production.ios = { ...easConfig.submit.production.ios, ascAppId }
   }
-  writeFileSync(easPath, JSON.stringify(easConfig, null, 2) + '\n')
+  if (stage) mkdirSync(outputDir)
   try {
-    const input = { platform, commit, fingerprint, version }
-    let build = await findReusableBuild(input, async (offset, limit) => JSON.parse(await eas('build:list', '--platform', platform, '--build-profile', 'production', '--git-commit-hash', commit, '--offset', String(offset), '--limit', String(limit), '--json', '--non-interactive')))
+    writeFileSync(easPath, JSON.stringify(easConfig, null, 2) + '\n')
+    const input = { platform, commit, fingerprint, version, requireSettled: Boolean(stage) }
+    const lookup = () => findReusableBuild(input, async (offset, limit) => JSON.parse(await eas(
+      'build:list', '--platform', platform, '--build-profile', 'production', '--git-commit-hash', commit,
+      '--offset', String(offset), '--limit', String(limit), '--json', '--non-interactive',
+    )))
+    let build = await lookup()
     if (!build) {
-      const result: Build[] = JSON.parse(await eas('build', '--platform', platform, '--profile', 'production', '--message', buildMessage(platform, fingerprint), '--freeze-credentials', '--wait', '--json', '--non-interactive'))
-      build = selectReusableBuild(result, input)
+      if (stage && stage.candidate.run_attempt > 1) {
+        throw new Error('No matching finished EAS build on this retry. Check the original build before retrying')
+      }
+      let result: Build[] | undefined
+      try {
+        const reply = JSON.parse(await eas('build', '--platform', platform, '--profile', 'production',
+          '--message', buildMessage(platform, fingerprint), '--freeze-credentials', '--wait', '--json', '--non-interactive'))
+        if (stage && (!Array.isArray(reply) || !reply.length
+          || reply.some(item => typeof item?.platform !== 'string' || !item.gitCommitHash || !item.message))) {
+          throw new Error('Unexpected EAS build response')
+        }
+        result = reply
+      } catch (error) {
+        if (!stage) throw error
+        build = await lookup()
+        if (!build) throw new Error('Unconfirmed EAS build result. Check the original build before retrying')
+      }
+      if (result) build = selectReusableBuild(result, input)
       if (!build) throw new Error('EAS did not return a successful build for the release inputs')
     }
     await deliverBuild(platform, build, {
@@ -355,6 +491,9 @@ async function main() {
         await command(['bunx', `eas-cli@${EAS_CLI_VERSION}`, 'submit', '--platform', 'ios', '--profile', 'production', '--id', id, '--wait', '--non-interactive'], mobile, true)
       },
       uploadApk: async finished => {
+        if (stage && (typeof finished.id !== 'string' || !uuid.test(finished.id) || finished.id === stage.previous.buildId)) {
+          throw new Error('Expected a new Android build ID')
+        }
         const url = finished.artifacts?.applicationArchiveUrl ?? finished.artifacts?.buildUrl
         if (!url || new URL(url).protocol !== 'https:') throw new Error('Missing secure EAS artifact URL')
         const response = await fetch(url)
@@ -363,12 +502,16 @@ async function main() {
         if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error('EAS artifact is not an APK archive')
         const asset = `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${finished.id}.apk`
         const path = resolve(outputDir, asset)
-        writeFileSync(path, bytes)
         const sha256 = createHash('sha256').update(bytes).digest('hex')
+        if (stage?.previous.sha256 === sha256) throw new Error('Refusing to stage the previous APK as a new build')
+        writeFileSync(path, bytes)
         return { asset, sha256, ...await uploadVerifiedApk(path, asset, sha256) }
       },
       record,
     })
+  } catch (error) {
+    if (stage) rmSync(outputDir, { recursive: true, force: true })
+    throw error
   } finally {
     writeFileSync(easPath, originalEas)
   }

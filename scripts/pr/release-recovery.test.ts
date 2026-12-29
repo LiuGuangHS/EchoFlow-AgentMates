@@ -239,6 +239,7 @@ test('the v0.8.0 repair handoffs are mutually exclusive with draft publication a
   expect(on.workflow_dispatch.inputs.windows_repair).toMatchObject({ type: 'boolean', default: false })
   expect(on.workflow_dispatch.inputs.desktop_repair).toMatchObject({ type: 'boolean', default: false })
   const job = jobs['desktop-repair']
+  expect(job.steps[0]).toMatchObject({ if: 'inputs.joint_android == true', run: 'exit 1' })
   expect(job.if).toBe("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.windows_repair || inputs.desktop_repair)")
   expect(job.concurrency).toEqual(jobs['promote-release'].concurrency)
   expect(job.steps.find((step: any) => step.id === 'handoff').env).toMatchObject({
@@ -421,12 +422,19 @@ esac
     expect(run({ STAGED_ARTIFACT_ID: '456', EXPECTED_SHA: unmerged }).code).not.toBe(0)
 
     const prepare = { PREPARE_DRAFT: 'true', FAKE_RELEASE_PAGES: '[[]]' }
+    const joint = { JOINT_ANDROID: 'true', WORKFLOW_SHA: sha, GITHUB_SHA: sha }
+    const jointDraft = run({ ...joint, FAKE_RELEASE_PAGES: JSON.stringify([[{ ...release, assets: [] }]]) })
+    expect(jointDraft.code, jointDraft.stderr).toBe(0)
+    expect(jointDraft.output).toBe(valid.output)
+    expect(run({ ...joint, STAGED_ARTIFACT_ID: '456', GITHUB_SHA: unmerged, WORKFLOW_SHA: unmerged }).code).toBe(0)
     expect(run(prepare).code).toBe(0)
     expect(readFileSync(mutations, 'utf8').trim()).toBe('draft')
     expect(run({ PREPARE_DRAFT: 'true' }).code).toBe(0)
     expect(readFileSync(mutations, 'utf8')).toBe('')
     git('tag', '-d', 'v1.2.3')
     for (const invalid of [
+      { ...joint, WORKFLOW_SHA: unmerged }, { ...joint, GITHUB_SHA: unmerged },
+      { ...joint, FAKE_RELEASE_PAGES: JSON.stringify([[{ ...release, assets: [{ name: 'partial' }] }]]) },
       { STAGED_ARTIFACT_ID: '456' }, { RELEASE_TAG: 'v1.2.5' }, { EXPECTED_SHA: unmerged },
       { FAKE_API_FAILURE: 'true' }, { FAKE_RELEASE_PAGES: JSON.stringify([[{ ...release, draft: false }]]) },
     ]) {

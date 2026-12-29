@@ -211,7 +211,7 @@ Android FCM 如果需要启用，在 EAS production 环境设置文件变量 `CC
 
 ### 只发 Android 的最小配置
 
-首发建议只交付 Android。需要满足：
+首发建议只交付 Android。以下是普通 `Release Mobile` 入口的前提，联合暂存的额外限制见[桌面发版与手机包的关系](#桌面发版与手机包的关系)：
 
 - 一个**已公开发布**的桌面正式 Release tag（`vX.Y.Z`）。该 tag 必须包含 `release-mobile.yml`、`scripts/mobile-release.ts`、`mobile/eas.json`、`mobile/app.config.ts`；CI 按 tag 检出代码，工作区未提交的改动不会生效。
 - GitHub Secret `EXPO_TOKEN`（建议专用发布机器人），GitHub Variables `EXPO_PROJECT_ID`（EAS 项目 UUID）和 `EXPO_OWNER`。
@@ -256,7 +256,11 @@ bun run scripts/release.ts patch --mobile patch --dry
 
 移动端的 `mobile/app.json#expo.version` 和 `mobile/package.json#version` 必须一致。如果桌面版本已经准备好，把示例中第一个 `patch` 换成该版本号，否则会再递增一次桌面版本。`--dry` 只预览版本文件，不检查已发布附件，也不等于移动交付规划。非预览模式会建分支并提交，执行前按[贡献指南](../internals/contributing.md#发版步骤)确认授权和工作区。
 
-[Release Please](../../.github/workflows/release-please.yml) 的 `promote-release` 公开桌面版本成功后，仅在 `MOBILE_RELEASE_ENABLED=true` 时调用 `Release Mobile`，不依赖 `release.published` 事件。`MOBILE_RELEASE_PLATFORM` 只选择平台，不负责启用交付。`Release Desktop` 暂存草稿不会触发移动交付。
+默认模式下，[Release Please](../../.github/workflows/release-please.yml) 的 `promote-release` 公开桌面版本成功后，仅在 `MOBILE_RELEASE_ENABLED=true` 时调用 `Release Mobile`，不依赖 `release.published` 事件。`MOBILE_RELEASE_PLATFORM` 只选择平台，不负责启用交付。手动运行 `Release Mobile`（包括 `dry_run`）仍须已有公开稳定版。
+
+**联合暂存不是普通移动发布。** 经明确授权后，按[发版步骤](../internals/contributing.md#发版步骤)在两次 `Release Please` 中都选择 `joint_android`。它不依赖自动交付开关，仅支持 Android 配对版，不可与同版修复混用。生产者只读 GitHub，接收同一候选、唯一空草稿 ID 和冻结的上一稳定版；校验上一版 APK 及记录的摘要、大小、应用包名和签名连续性。只接受新的移动版本、变化的输入、递增的真实构建号和正式 APK。缺少上一版完整记录、首次发布、沿用旧包或只能使用收费计划时，不走联合路径。
+
+`--stage-android` 由受信工作流调用。免费计划核验失败即停止，仍须取得构建授权。先查同一提交、输入指纹、版本和生产配置的构建，首轮响应丢失先查原构建；仍在执行或结果不明时停止，确认结果后再重试。后续 attempt 不发起新构建。生产者仅交付 APK、`mobile-release-android.json` 和 `android-build.json`，草稿写入作业另验制品身份及字节。只有全部已上传且完全相符时，才能重跑原失败作业补回执；不要重跑全部或从其他运行拼接制品。联合公开不再启动独立 Android 或 iOS 工作流，仍须实测官网、直连、中继和设备升级。
 
 每个平台在 Release 附件中保存 `mobile-release-ios.json` 或 `mobile-release-android.json`。它们记录该平台成功交付的源码提交、构建输入摘要、移动版本和 EAS build ID；安卓另含 APK 名称及 SHA-256。iOS 成功仅代表上传完成，不代表苹果审核通过。
 
