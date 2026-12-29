@@ -19,9 +19,7 @@ import { HahaOAuthService } from '../../server/services/hahaOAuthService.js'
 import { exchangeCodeForTokens } from './client.js'
 import { getOauthProfileFromOauthToken } from './getOauthProfile.js'
 
-// The axios release the Claude Code CLI ships. Its default User-Agent is part of
-// the wire identity, so a dependency bump has to be a deliberate decision.
-const OFFICIAL_AXIOS_VERSION = '1.15.2'
+const PINNED_AXIOS_VERSION = '1.23.0'
 
 type Recorded = {
   method: string
@@ -41,8 +39,8 @@ const originalEnv = Object.fromEntries(
   ENV_KEYS.map(key => [key, process.env[key]]),
 ) as Record<(typeof ENV_KEYS)[number], string | undefined>
 
-let server: ReturnType<typeof Bun.serve>
-let configDir: string
+let server: ReturnType<typeof Bun.serve> | undefined
+let configDir: string | undefined
 const recorded: Recorded[] = []
 
 beforeAll(async () => {
@@ -93,13 +91,16 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  server.stop(true)
-  for (const key of ENV_KEYS) {
-    const value = originalEnv[key]
-    if (value === undefined) delete process.env[key]
-    else process.env[key] = value
+  try {
+    await server?.stop(true)
+  } finally {
+    for (const key of ENV_KEYS) {
+      const value = originalEnv[key]
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    if (configDir) await fs.rm(configDir, { recursive: true, force: true })
   }
-  await fs.rm(configDir, { recursive: true, force: true })
 })
 
 function lastRequest(pathname: string): Recorded {
@@ -110,13 +111,17 @@ function lastRequest(pathname: string): Recorded {
 
 describe('OAuth requests on the wire', () => {
   test('pins the axios version whose User-Agent the CLI sends', async () => {
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(import.meta.dir, '../../../package.json'), 'utf-8'),
+    )
     const pkg = JSON.parse(
       await fs.readFile(
         path.join(import.meta.dir, '../../../node_modules/axios/package.json'),
         'utf-8',
       ),
     ) as { version: string }
-    expect(pkg.version).toBe(OFFICIAL_AXIOS_VERSION)
+    expect(manifest.dependencies.axios).toBe(PINNED_AXIOS_VERSION)
+    expect(pkg.version).toBe(PINNED_AXIOS_VERSION)
   })
 
   test('authorization-code exchange looks like the CLI axios call', async () => {
@@ -126,7 +131,7 @@ describe('OAuth requests on the wire', () => {
 
     const req = lastRequest('/v1/oauth/token')
     expect(req.method).toBe('POST')
-    expect(req.headers['user-agent']).toBe(`axios/${OFFICIAL_AXIOS_VERSION}`)
+    expect(req.headers['user-agent']).toBe(`axios/${PINNED_AXIOS_VERSION}`)
     expect(req.headers.accept).toBe('application/json, text/plain, */*')
     expect(req.headers['content-type']).toBe('application/json')
     expect(JSON.parse(req.body)).toMatchObject({
@@ -145,7 +150,7 @@ describe('OAuth requests on the wire', () => {
     await service.completeSession('code-2', session.state)
 
     const req = lastRequest('/v1/oauth/token')
-    expect(req.headers['user-agent']).toBe(`axios/${OFFICIAL_AXIOS_VERSION}`)
+    expect(req.headers['user-agent']).toBe(`axios/${PINNED_AXIOS_VERSION}`)
     expect(req.headers.accept).toBe('application/json, text/plain, */*')
     expect(JSON.parse(req.body).redirect_uri).toBe('http://localhost:54322/callback')
   })

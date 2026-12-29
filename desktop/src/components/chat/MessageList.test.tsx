@@ -69,6 +69,13 @@ async function waitForProgrammaticScrollReset() {
   })
 }
 
+function mockClampedScrollTop() {
+  vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) {
+    const clamped = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight))
+    Reflect.set(Element.prototype, 'scrollTop', clamped, this)
+  })
+}
+
 function makeSessionState(overrides: Partial<PerSessionState> = {}): PerSessionState {
   return {
     messages: [],
@@ -6125,17 +6132,13 @@ describe('MessageList nested tool calls', () => {
     for (const [key, height] of heights) getHeightsForSession(sessionA).set(key, height)
     const rowHeight = (node: Element) => heights.get((node as HTMLElement).dataset.chatRenderItemKey!) ?? 0
     const nodeHeight = (node: Element) => node.hasAttribute('data-virtual-spacer') ? parseFloat((node as HTMLElement).style.height) : rowHeight(node)
-    const scrollTops = new WeakMap<HTMLElement, number>()
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
       return this.classList.contains('chat-scroll-area') ? 400 : 0
     })
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) {
       return this.classList.contains('chat-scroll-area') ? 32 + [...this.firstElementChild!.children].reduce((sum, node) => sum + nodeHeight(node), 0) : 0
     })
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return scrollTops.get(this) ?? 0 })
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) {
-      scrollTops.set(this, Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)))
-    })
+    mockClampedScrollTop()
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       if (this.classList.contains('chat-scroll-area')) return { top: 100, bottom: 500, height: 400, width: 800 } as DOMRect
       const scroller = this.closest<HTMLElement>('.chat-scroll-area')
@@ -6243,11 +6246,9 @@ describe('MessageList nested tool calls', () => {
       unobserve(target: Element) { observers.delete(target) }
     })
     let height = 1000
-    const scrollTops = new WeakMap<HTMLElement, number>()
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400)
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => height)
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return scrollTops.get(this) ?? 0 })
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { scrollTops.set(this, Math.max(0, Math.min(value, height - 400))) })
+    mockClampedScrollTop()
     const sessionA = `restore-supersede-${mode}-${elapsed}`
     const sessionB = `${sessionA}-other`
     useChatStore.setState({ sessions: {
@@ -6290,15 +6291,11 @@ describe('MessageList nested tool calls', () => {
       { id: `short-reply-${index}`, type: 'assistant_text', content: `Reply ${index + 1}\n\n\`\`\`ts\nconst turn = ${index + 1}\n\`\`\``, timestamp: index * 4 + 3 },
     ]).flat()
     let contentHeight = 2800
-    const scrollTops = new WeakMap<HTMLElement, number>()
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400)
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) {
       return this.querySelector('[data-chat-render-item-key="short-user-0"]') ? contentHeight : 800
     })
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return scrollTops.get(this) ?? 0 })
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) {
-      scrollTops.set(this, Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)))
-    })
+    mockClampedScrollTop()
     const observers = new Map<Element, ResizeObserverCallback>()
     vi.stubGlobal('ResizeObserver', class {
       targets: Element[] = []

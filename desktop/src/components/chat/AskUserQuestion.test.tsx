@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { voiceApi, type VoiceTranscript } from '@/api/voice'
 import * as recorder from '@/features/voiceInput/recorder'
 import * as runtime from '@/lib/desktopRuntime'
@@ -52,7 +52,11 @@ function patchSession(patch: Partial<PerSessionState>) {
 }
 
 describe('AskUserQuestion', () => {
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    useChatStore.setState(useChatStore.getInitialState(), true)
+  })
   beforeEach(() => {
     sendMock.mockReset()
     useSettingsStore.setState({ locale: 'en' })

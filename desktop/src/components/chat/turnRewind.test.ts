@@ -10,6 +10,8 @@ import { rewindToTurnCheckpoint } from './turnRewind'
 afterEach(() => {
   vi.restoreAllMocks()
   useChatStore.setState({ sessions: {} })
+  useWorkspaceStore.setState(useWorkspaceStore.getInitialState(), true)
+  useWorkspaceReviewStore.setState(useWorkspaceReviewStore.getInitialState(), true)
 })
 
 it.each(['accepted', 'refused', 'disconnected'] as const)('waits for a targeted Stop before rewinding when %s', async outcome => {

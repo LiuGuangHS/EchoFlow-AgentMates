@@ -39,6 +39,10 @@ const savedProviders: SavedProvider[] = ([
   models: { main: model, haiku: model, sonnet: model, opus: model },
 }))
 
+afterEach(() => {
+  useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+})
+
 describe('DeepSeek preset defaults', () => {
   const originalState = useProviderStore.getState()
 

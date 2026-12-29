@@ -30,6 +30,8 @@ describe('DirectoryPicker', () => {
 
   beforeEach(() => {
     originalInnerWidth = window.innerWidth
+    vi.mocked(filesystemApi.browse).mockReset()
+    vi.mocked(sessionsApi.getRecentProjects).mockReset()
     act(() => {
       hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
     })

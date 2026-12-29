@@ -27,7 +27,7 @@ import { browserHost } from '../../lib/desktopHost/browserHost'
 const initialOAuthState = useHahaDeepSeekOAuthStore.getState()
 const AUTHORIZE_URL = 'https://platform.deepseek.com/oauth/authorize?state=ds-state'
 
-function installShellOpen(open: ReturnType<typeof vi.fn>) {
+function installShellOpen(open: typeof browserHost.shell.open) {
   window.desktopHost = {
     ...browserHost,
     kind: 'electron',

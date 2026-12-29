@@ -53,7 +53,9 @@ async function installFixture(options: Partial<Parameters<typeof installTray>[0]
     ...options,
     electronRuntime: {
       Menu: { buildFromTemplate: mocks.buildFromTemplate },
-      Tray: mocks.Tray.mockImplementation(() => mocks.tray),
+      Tray: mocks.Tray.mockImplementation(function Tray() {
+        return mocks.tray
+      }),
       nativeImage: { createFromPath: mocks.createFromPath },
     } as never,
   })

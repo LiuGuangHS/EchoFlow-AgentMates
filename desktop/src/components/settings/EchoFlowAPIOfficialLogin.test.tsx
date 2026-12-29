@@ -157,8 +157,8 @@ describe('EchoFlowAPIOfficialLogin', () => {
 
   afterEach(() => {
     cleanup()
-    useProviderStore.setState({ providers: [], activeId: null })
     vi.restoreAllMocks()
+    useProviderStore.setState(useProviderStore.getInitialState(), true)
   })
 
   it.each([
@@ -473,7 +473,10 @@ describe('EchoFlowAPIOfficialLogin', () => {
     let resolveLogin!: (result: 'unknown') => void
     hostMocks.openLogin.mockReturnValue(new Promise((resolve) => { resolveLogin = resolve }))
     let rect = new DOMRect(245.5, 120, 403.25, 270)
+    const overlay = document.createElement('div')
+    overlay.className = 'z-[var(--z-dropdown)]'
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === overlay) return new DOMRect(570, 128, 70, 32)
       return this.dataset.testid === 'echoflow-login-placeholder' ? rect : new DOMRect()
     })
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
@@ -486,12 +489,12 @@ describe('EchoFlowAPIOfficialLogin', () => {
     fireEvent.resize(window)
     expect(hostMocks.setLoginBounds).toHaveBeenLastCalledWith(id, { x: 230, y: 120, width: 360, height: 270 })
 
-    const overlay = document.createElement('div')
-    overlay.className = 'z-[var(--z-dropdown)]'
-    vi.spyOn(overlay, 'getBoundingClientRect').mockReturnValue(new DOMRect(570, 128, 70, 32))
     document.body.append(overlay)
-    await waitFor(() => expect(hostMocks.setLoginBounds).toHaveBeenLastCalledWith(id, null))
-    overlay.remove()
+    try {
+      await waitFor(() => expect(hostMocks.setLoginBounds).toHaveBeenLastCalledWith(id, null))
+    } finally {
+      overlay.remove()
+    }
     await waitFor(() => expect(hostMocks.setLoginBounds).toHaveBeenLastCalledWith(id, { x: 230, y: 120, width: 360, height: 270 }))
 
     fireEvent.keyDown(screen.getByRole('button', { name: L('echoflowApiOfficialLogin.cancel') }), { key: 'Escape' })

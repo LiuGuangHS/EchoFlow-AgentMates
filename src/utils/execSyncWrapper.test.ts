@@ -50,3 +50,20 @@ test('execSync_DEPRECATED propagates the exit status to editor callers', () => {
   }
   expect(failure).toMatchObject({ status: 7 })
 })
+
+test('execSync_DEPRECATED preserves success and cancellation for Windows editors without an extension', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  const editor = process.execPath.replace(/\.exe$/i, '')
+  const runEditor = (exitCode: number) => execSync_DEPRECATED(
+    editor,
+    ['--no-env-file', '--no-install', '-e', `process.exit(${exitCode})`],
+    { stdio: 'inherit' },
+  )
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    expect(runEditor(0)).toBeNull()
+    expect(() => runEditor(9)).toThrow(expect.objectContaining({ status: 9, exitCode: 9 }))
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+  }
+})

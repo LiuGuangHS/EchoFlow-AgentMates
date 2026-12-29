@@ -133,10 +133,10 @@ describe('useKeyboardShortcuts generation stop', () => {
   const sessionId = 'session-with-background-work'
   const initialChatState = useChatStore.getInitialState()
   const initialTabState = useTabStore.getInitialState()
-  let stopGeneration: ReturnType<typeof vi.fn>
+  let stopGeneration: typeof initialChatState.stopGeneration
 
   beforeEach(() => {
-    stopGeneration = vi.fn()
+    stopGeneration = vi.fn<typeof initialChatState.stopGeneration>().mockReturnValue(true)
     useTabStore.setState({
       activeTabId: sessionId,
       tabs: [{ sessionId, title: 'Session', type: 'session', status: 'running' }],

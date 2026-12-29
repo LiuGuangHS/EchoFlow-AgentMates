@@ -29,6 +29,7 @@ const initialOAuthState = useHahaGrokOAuthStore.getState()
 
 describe('GrokOfficialLogin', () => {
   beforeEach(() => {
+    vi.clearAllMocks()
     statusMock.mockResolvedValue({ loggedIn: false })
     startMock.mockResolvedValue({
       authorizeUrl: 'https://accounts.x.ai/oauth/authorize?state=grok-state',
@@ -46,10 +47,11 @@ describe('GrokOfficialLogin', () => {
   })
 
   afterEach(() => {
+    cleanup()
     useHahaGrokOAuthStore.getState().stopPolling()
     useHahaGrokOAuthStore.setState(initialOAuthState)
+    useSettingsStore.setState(useSettingsStore.getInitialState(), true)
     Reflect.deleteProperty(window, 'desktopHost')
-    cleanup()
     vi.restoreAllMocks()
   })
 

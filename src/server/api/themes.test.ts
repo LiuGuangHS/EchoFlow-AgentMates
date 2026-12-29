@@ -157,7 +157,7 @@ describe('theme library API', () => {
   })
 
   it('decodes actual image pixels and preserves unowned visual metadata on a rename', async () => {
-    const source = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6qQAAAAASUVORK5CYII='
+    const source = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='
     const wallpaper = { source, opacity: 0.12 }
     const withImage = { ...theme, visuals: { wallpaper } }
     const saved = await state('/save', { theme: withImage, apply: true, expectedRevision: 0 })

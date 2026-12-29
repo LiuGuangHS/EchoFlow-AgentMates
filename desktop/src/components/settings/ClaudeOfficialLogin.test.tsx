@@ -51,7 +51,7 @@ describe('ClaudeOfficialLogin', () => {
     vi.restoreAllMocks()
   })
 
-  function installHost(open: ReturnType<typeof vi.fn>) {
+  function installHost(open: typeof browserHost.shell.open) {
     window.desktopHost = {
       ...browserHost,
       kind: 'electron',

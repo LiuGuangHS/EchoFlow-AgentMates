@@ -60,7 +60,7 @@ try {
   await feishu.larkClient.request({ method: 'GET', url: '/open-apis/bot/v3/info' })
   throw new Error('Expected the SDK token request to reject')
 } catch (caught) {
-  if (!(caught instanceof TypeError) || !caught.message.includes('tenant_access_token')) throw caught
+  if (caught !== error) throw caught
 }
 startupWs.logger.error('ws fixture', error)
 dispatcher.logger.error('dispatcher fixture', error, process.env.FEISHU_ENCRYPT_KEY, process.env.FEISHU_VERIFICATION_TOKEN)
