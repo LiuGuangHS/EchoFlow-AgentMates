@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildEchoFlowOwnershipMarker, getDefaultEchoFlowConfigDir, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
@@ -87,6 +87,58 @@ describe('Electron window service', () => {
       rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it.each(['extensions', 'schemaVersion', 'version', 'malformed', 'broken', 'unreadable'] as const)(
+    'protects the native preference on resize and quit with %s',
+    scenario => {
+      const root = mkdtempSync(path.join(tmpdir(), 'electron-window-quit-'))
+      const previous = process.env.CLAUDE_CONFIG_DIR
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        process.env.CLAUDE_CONFIG_DIR = root
+        const app = fakeApp(root)
+        const file = windowStatePath(app as never)
+        const bounds = { x: 20, y: 30, width: 1280, height: 820 }
+        const window = Object.assign(new EventEmitter(), {
+          isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
+          isFullScreen: () => false, isMaximized: () => true, getBounds: () => bounds,
+        })
+        installWindowLifecycle({ app: app as never, window: window as never, shouldQuit: () => true })
+        const initial = { ...bounds, x: 10, maximized: false }
+        writeFileSync(file, JSON.stringify(initial))
+        expect(readWindowState(app as never, [])).toEqual(initial)
+
+        // A newer writer may update the file between launch and close.
+        const extension = { columns: [1, 2] }
+        const stored = scenario === 'extensions' ? { ...initial, width: 640, height: 480 } : initial
+        const marker = scenario === 'version' || scenario === 'schemaVersion' ? { [scenario]: 999 } : {}
+        const original = scenario === 'broken' ? '{broken' : JSON.stringify({
+          ...stored, extension, ...marker, maximized: scenario === 'malformed' ? 'false' : false,
+        })
+        writeFileSync(file, original)
+        const failure = scenario === 'unreadable' ? vi.spyOn(fs, 'readFileSync').mockImplementation(() => {
+          throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+        }) : undefined
+        try {
+          window.emit('resize')
+          window.emit('close', { preventDefault: vi.fn() })
+        } finally {
+          failure?.mockRestore()
+        }
+        if (scenario === 'extensions') {
+          expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ ...bounds, maximized: true, extension })
+        } else {
+          expect(readFileSync(file, 'utf8')).toBe(original)
+          if (scenario !== 'unreadable') expect(readWindowState(app as never, [])).toBeNull()
+        }
+      } finally {
+        if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+        else process.env.CLAUDE_CONFIG_DIR = previous
+        error.mockRestore()
+        rmSync(root, { recursive: true, force: true })
+      }
+    },
+  )
 
   it('does not crash when window state cannot be written', () => {
     const tmp = mkdtempSync(path.join(tmpdir(), 'electron-window-state-unwritable-'))

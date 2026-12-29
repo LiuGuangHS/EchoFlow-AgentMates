@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import type { SessionListItem } from '../types/session'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
@@ -9,6 +9,137 @@ const EXPECTED_GROK_SELECTION = {
   modelId: 'grok-4.7',
   effortLevel: 'high',
 }
+
+describe('verified runtime ownership', () => {
+  const first = 'https://host.test/app'
+  const second = 'https://host.test/other'
+  const key = 'agentmates-session-runtime:h5:' + first
+  const model = { providerId: 'custom', modelId: 'first-model' }
+  const other = { providerId: null, modelId: 'other-model' }
+
+  beforeEach(() => {
+    vi.resetModules()
+    localStorage.clear()
+    vi.stubGlobal('fetch', async (url: string) => Response.json(
+      url.endsWith('/api/h5-access/verify') ? { ok: true } : { status: 'ok' },
+    ))
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+    Reflect.deleteProperty(window, 'desktopHost')
+    history.replaceState({}, '', '/')
+    localStorage.clear()
+  })
+
+  it('isolates paths, preserves pending choices on rotation and discards old empty snapshots even after returning', async () => {
+    const { saveAndVerifyH5Connection: connect, clearStoredH5Connection } = await import('../lib/desktopRuntime')
+    const { useSessionRuntimeStore: runtime } = await import('./sessionRuntimeStore')
+    const { useSessionStore: sessions } = await import('./sessionStore')
+    await connect('https://HOST.test:443/app/', 'fixture-first')
+    const stale = runtime.getState().selections
+    runtime.getState().setSelection('__draft__', model)
+    const pending = runtime.getState().selections.__draft__
+    await connect(first, 'fixture-renewed')
+    expect(runtime.getState().selections.__draft__).toBe(pending)
+    const row = { id: 'same', runtimeProviderId: 'custom', runtimeModelId: 'old' } as SessionListItem
+    sessions.setState({ sessions: [row] })
+    await connect(second, 'fixture-second')
+    runtime.getState().syncFromSessions([row], stale)
+    expect.soft(runtime.getState().selections).toEqual({})
+    expect.soft(sessions.getState().sessions).toEqual([])
+    runtime.getState().setSelection('__draft__', other)
+    runtime.getState().moveSelection('__draft__', 'same')
+    await connect(first, 'fixture-return')
+    runtime.getState().syncFromSessions([row], stale)
+    expect.soft(runtime.getState().selections).toEqual({ __draft__: model })
+    const fresh = runtime.getState().selections
+    runtime.getState().setSelection('unrelated', model)
+    runtime.getState().syncFromSessions([row], fresh)
+    expect(runtime.getState().selections.same?.modelId).toBe('old')
+    await connect(second, 'fixture-second')
+    expect(runtime.getState().selections).toEqual({ same: other })
+    expect(Object.keys(localStorage).join()).not.toContain('fixture-')
+    clearStoredH5Connection()
+    expect(runtime.getState().selections).toEqual({})
+    await connect(first, 'fixture-first')
+    expect(runtime.getState().selections.__draft__).toEqual(model)
+  })
+
+  it('separates browser ports, cookie and bearer roles while desktop sidecar ports share the original map', async () => {
+    const original = JSON.stringify({ same: { ...model, extension: true } })
+    localStorage.setItem('agentmates-session-runtime', original)
+    const { browserHost } = await import('../lib/desktopHost/browserHost')
+    const { initializeDesktopServerUrl: start, saveAndVerifyH5Connection: connect } = await import('../lib/desktopRuntime')
+    const { useSessionRuntimeStore: runtime } = await import('./sessionRuntimeStore')
+    const getServerUrl = vi.fn().mockResolvedValue('http://127.0.0.1:53001')
+    const desktop = {
+      ...browserHost, kind: 'electron' as const, isDesktop: true,
+      runtime: { ...browserHost.runtime, getServerUrl, getLocalAccessToken: async () => 'fixture-local' },
+    }
+    window.desktopHost = desktop
+    await start()
+    expect(runtime.getState().selections.same).toEqual({ ...model, extension: true })
+    Reflect.deleteProperty(window, 'desktopHost')
+    history.replaceState({}, '', '/?serverUrl=http://127.0.0.1:53001')
+    await start()
+    expect.soft(runtime.getState().selections).toEqual({})
+    runtime.getState().setSelection('same', other)
+    history.replaceState({}, '', '/?serverUrl=http://127.0.0.1:53002')
+    await start()
+    expect.soft(runtime.getState().selections).toEqual({})
+    await connect(location.origin, 'fixture-h5')
+    runtime.getState().setSelection('same', model)
+    history.replaceState({}, '', '/remote?serverUrl=https://ignored.test')
+    await start()
+    expect.soft(runtime.getState().selections).toEqual({})
+    runtime.getState().setSelection('same', other)
+    history.replaceState({}, '', '/')
+    await connect(location.origin, 'fixture-renewed')
+    expect.soft(runtime.getState().selections.same).toEqual(model)
+    window.desktopHost = desktop
+    getServerUrl.mockResolvedValue('http://127.0.0.1:53002')
+    await start()
+    expect(runtime.getState().selections.same).toEqual({ ...model, extension: true })
+    expect(localStorage.getItem('agentmates-session-runtime')).toBe(original)
+  })
+
+  it('keeps a phone document in memory without adopting models from the common asset origin', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const original = JSON.stringify({ same: model })
+    localStorage.setItem('agentmates-session-runtime', original)
+    const { useSessionRuntimeStore: runtime } = await import('./sessionRuntimeStore')
+    expect.soft(runtime.getState().selections).toEqual({})
+    runtime.getState().setSelection('same', other)
+    expect(runtime.getState().selections.same).toEqual(other)
+    expect(localStorage.getItem('agentmates-session-runtime')).toBe(original)
+  })
+
+  it('updates only owned keys and protects string versions, future schemas and saved draft extensions', async () => {
+    const { saveAndVerifyH5Connection: connect } = await import('../lib/desktopRuntime')
+    const { useSessionRuntimeStore: runtime } = await import('./sessionRuntimeStore')
+    localStorage.setItem(key, JSON.stringify({ __draft__: { ...model, extension: 42 } }))
+    await connect(first, 'fixture-first')
+    expect.soft(runtime.getState().selections.__draft__).toEqual({ ...model, extension: 42 })
+    localStorage.setItem(key, JSON.stringify({ __draft__: { ...model, extension: 42 }, another: other }))
+    runtime.getState().moveSelection('__draft__', 'created')
+    expect.soft(JSON.parse(localStorage.getItem(key)!)).toEqual({ created: { ...model, extension: 42 }, another: other })
+    for (const future of [{ version: '2' }, { version: null }, { schemaVersion: 12 }]) {
+      const raw = JSON.stringify({ ...future, selections: { same: other } }, null, 2)
+      localStorage.setItem(key, raw)
+      await connect(second, 'fixture-second')
+      await connect(first, 'fixture-first')
+      expect.soft(runtime.getState().selections).toEqual({})
+      runtime.getState().setSelection('same', model)
+      expect(localStorage.getItem(key)).toBe(raw)
+    }
+    const prior = JSON.stringify({ another: other })
+    localStorage.setItem(key, prior)
+    localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.versionKey, '99')
+    runtime.getState().setSelection('same', model)
+    expect(localStorage.getItem(key)).toBe(prior)
+  })
+})
 
 describe('sessionRuntimeStore runtime cleanup', () => {
   beforeEach(() => {

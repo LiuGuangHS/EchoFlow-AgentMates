@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE } from '../../../src/shared/brandCompatibility'
 import {
   getInitialLocale,
   initializeLocale,
@@ -85,6 +86,20 @@ describe('locale detection', () => {
     const before = { ...localStorage }
     expect(readStoredLocale()).toBeNull()
     expect({ ...localStorage }).toEqual(before)
+  })
+
+  it('displays a future profile’s current locale without rewriting the host preference', async () => {
+    localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.versionKey, '10')
+    localStorage.setItem('agentmates-locale', 'zh')
+    const host = {
+      getLocalePreference: vi.fn().mockResolvedValue('en'),
+      getPreferredSystemLanguages: vi.fn().mockResolvedValue(['en-US']),
+      setLocalePreference: vi.fn().mockResolvedValue(undefined),
+      onLocaleChanged: vi.fn().mockResolvedValue(() => {}),
+    }
+    await expect(initializeLocale(host)).resolves.toBe('zh')
+    expect(host.setLocalePreference).not.toHaveBeenCalled()
+    expect(localStorage.getItem('agentmates-locale')).toBe('zh')
   })
 
   it('normalizes BCP 47 tags and selects the first supported language', () => {

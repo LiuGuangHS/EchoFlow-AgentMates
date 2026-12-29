@@ -1,3 +1,5 @@
+import { readDesktopPreference } from './legacyPreferenceMigration'
+
 export const CHAT_APPEARANCE_STORAGE_KEY = 'agentmates-chat-appearance'
 export const CHAT_APPEARANCE_VERSION = 1
 
@@ -56,7 +58,9 @@ function isFutureVersion(value: Record<string, unknown> | null): boolean {
 
 export function readChatAppearance(storage: AppearanceStorage | null = getAppearanceStorage()): ChatAppearance {
   try {
-    const value = parseStored(storage?.getItem(CHAT_APPEARANCE_STORAGE_KEY) ?? null)
+    if (!storage) return { ...DEFAULT_CHAT_APPEARANCE }
+    const { current, legacy } = readDesktopPreference(storage, CHAT_APPEARANCE_STORAGE_KEY)
+    const value = parseStored(current ?? legacy)
     return normalizeChatAppearance(isFutureVersion(value) ? null : value)
   } catch { return { ...DEFAULT_CHAT_APPEARANCE } }
 }
@@ -77,8 +81,10 @@ export function migrateChatAppearance(storage: AppearanceStorage): boolean {
 export function persistChatAppearance(appearance: ChatAppearance, storage: AppearanceStorage | null = getAppearanceStorage()): void {
   if (!storage) return
   try {
-    const value = parseStored(storage.getItem(CHAT_APPEARANCE_STORAGE_KEY))
-    if (isFutureVersion(value)) return
+    const { current, legacy, writable } = readDesktopPreference(storage, CHAT_APPEARANCE_STORAGE_KEY)
+    if (!writable) return
+    const value = parseStored(current ?? legacy)
+    if (isFutureVersion(value) || (legacy !== null && !value)) return
     storage.setItem(CHAT_APPEARANCE_STORAGE_KEY, JSON.stringify({ ...value, version: CHAT_APPEARANCE_VERSION, ...normalizeChatAppearance(appearance) }))
   } catch { /* Keep controls usable when storage is unavailable. */ }
 }

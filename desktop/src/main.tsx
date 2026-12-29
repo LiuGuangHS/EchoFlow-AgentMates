@@ -6,7 +6,6 @@ import './theme/globals.css'
 import { initializeAppZoom } from './lib/appZoom'
 import { initializeTouchH5 } from './lib/touchH5'
 import { runDesktopPersistenceMigrations } from './lib/persistenceMigrations'
-import { initWorkspacePersistence } from './lib/workspace/persistenceBridge'
 import { getDesktopHost } from './lib/desktopHost'
 import { initializeLocale } from './i18n/locale'
 import { initializeChatAppearance } from './stores/chatAppearanceStore'
@@ -75,7 +74,23 @@ export async function bootstrapDesktopApp(
   loadModules: () => Promise<DesktopBootstrapModules> = loadDesktopBootstrapModules,
 ) {
   try {
-    if (import.meta.env?.MODE === 'phone-workspace') await initializePhoneWorkspace()
+    if (import.meta.env?.MODE === 'phone-workspace') {
+      await initializePhoneWorkspace()
+      const storage = getPhoneWorkspace()!.preferenceStorage(window.localStorage)
+      Object.defineProperty(window, 'localStorage', { configurable: true, value: storage })
+    }
+    if (!isBrowserWindowLocation()) {
+      runDesktopPersistenceMigrations()
+      initializeChatAppearance()
+      initializeOpenTargetPreferences()
+    }
+    // This module imports stores that read preferences when first loaded. Wait
+    // for the selected device's snapshot and migrations before instantiating them.
+    if (isPrimaryWorkspaceWindow()) {
+      const { initWorkspacePersistence } = await import('./lib/workspace/persistenceBridge')
+      initWorkspacePersistence()
+    }
+    void initializeAppZoom()
     await initializeLocale(getDesktopHost().app)
     const [{ App }, { ErrorBoundary }, { installClientDiagnosticsCapture }, { initializeTheme }] = await loadModules()
     initializeTheme()
@@ -106,15 +121,6 @@ export async function bootstrapDesktopApp(
   }
 }
 
-if (!isBrowserWindowLocation()) {
-  runDesktopPersistenceMigrations()
-  initializeChatAppearance()
-  initializeOpenTargetPreferences()
-}
-// Strictly after the migrations: the hydrator trusts the shape the migration
-// step just normalized rather than re-validating a possibly future schema.
-if (isPrimaryWorkspaceWindow()) initWorkspacePersistence()
 initializeTouchH5()
-void initializeAppZoom()
 
 void bootstrapDesktopApp()

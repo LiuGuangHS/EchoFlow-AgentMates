@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { migrateLegacySidebarWidth } from '../lib/persistenceMigrations'
+import { canWriteDesktopPreferences, readDesktopPreference } from '../lib/legacyPreferenceMigration'
 import {
   isDarkTheme,
   isDarkThemeMode,
@@ -36,9 +37,10 @@ export function clampSidebarWidth(width: number): number {
 }
 
 function getStoredSidebarWidth(): number {
+  try { migrateLegacySidebarWidth(localStorage) } catch { /* The width can still be previewed after a failed copy. */ }
   try {
-    migrateLegacySidebarWidth(localStorage)
-    const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY))
+    const { current, legacy } = readDesktopPreference(localStorage, SIDEBAR_WIDTH_STORAGE_KEY)
+    const stored = Number(current ?? legacy)
     if (Number.isFinite(stored) && stored > 0) return clampSidebarWidth(stored)
   } catch { /* localStorage unavailable */ }
   return SIDEBAR_DEFAULT_WIDTH
@@ -71,7 +73,7 @@ const SETTINGS_TABS = [
 
 function persist(key: string, value: string): void {
   try {
-    localStorage.setItem(key, value)
+    if (readDesktopPreference(localStorage, key).writable) localStorage.setItem(key, value)
   } catch { /* localStorage unavailable */ }
 }
 
@@ -87,9 +89,11 @@ function themeState(snapshot = readThemeSnapshot(), appearance = getSystemAppear
 }
 
 function refreshTheme(appearance = getSystemAppearance(), result?: ThemePersistenceResult) {
-  const state = themeState(readThemeSnapshot(), appearance)
+  const snapshot = readThemeSnapshot()
+  const state = themeState(snapshot, appearance)
   useUIStore.setState({ ...state, themePersistence: result ?? state.themePersistence })
-  applyTheme(state.theme, state.followSystemTheme, state.lightTheme)
+  const syncHost = snapshot.writable && state.themePersistence?.status !== 'blocked' && result?.status !== 'blocked'
+  applyTheme(state.theme, state.followSystemTheme, state.lightTheme, syncHost)
 }
 
 function changeTheme(update: (current: ThemePreferences) => ThemePreferences, appearance: SystemAppearance = getSystemAppearance()) {
@@ -107,7 +111,8 @@ function isSettingsTab(value: unknown): value is SettingsTab {
 
 function getStoredSettingsTab(): SettingsTab {
   try {
-    const stored = localStorage.getItem(ACTIVE_SETTINGS_TAB_STORAGE_KEY)
+    const { current, legacy } = readDesktopPreference(localStorage, ACTIVE_SETTINGS_TAB_STORAGE_KEY)
+    const stored = current ?? legacy
     if (isSettingsTab(stored)) return stored
   } catch { /* localStorage unavailable */ }
   return 'providers'
@@ -133,10 +138,11 @@ export function applyTheme(
   theme: ThemeMode,
   followSystem = readStoredFollowSystemTheme(),
   lightTheme = readStoredLightTheme(),
+  syncHost = true,
 ) {
   if (typeof document === 'undefined') return
   paintDocumentTheme(theme)
-  notifyHostAppearance(theme, followSystem, lightTheme)
+  if (syncHost) notifyHostAppearance(theme, followSystem, lightTheme)
 }
 
 /**
@@ -149,12 +155,16 @@ export function applyTheme(
  */
 function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightTheme: LightThemeMode) {
   void import('../lib/desktopHost')
-    .then(({ desktopHost }) => desktopHost.appearance.setApplied({
-      isDark: isDarkTheme(theme),
-      background: THEME_BACKGROUNDS[theme],
-      lightBackground: THEME_BACKGROUNDS[lightTheme],
-      followSystem,
-    }))
+    .then(({ desktopHost }) => {
+      // The host also persists the next window's background.
+      if (!canWriteDesktopPreferences(localStorage)) return
+      return desktopHost.appearance.setApplied({
+        isDark: isDarkTheme(theme),
+        background: THEME_BACKGROUNDS[theme],
+        lightBackground: THEME_BACKGROUNDS[lightTheme],
+        followSystem,
+      })
+    })
     .catch(() => { /* host channel unavailable */ })
 }
 
@@ -380,7 +390,7 @@ export const useUIStore = create<UIStore>((set, get) => ({
   },
   setActiveView: (view) => set({ activeView: view }),
   setActiveSettingsTab: (tab) => {
-    try { localStorage.setItem(ACTIVE_SETTINGS_TAB_STORAGE_KEY, tab) } catch { /* noop */ }
+    persist(ACTIVE_SETTINGS_TAB_STORAGE_KEY, tab)
     set({ activeSettingsTab: tab })
   },
   setPendingSettingsTab: (tab) => set({ pendingSettingsTab: tab }),

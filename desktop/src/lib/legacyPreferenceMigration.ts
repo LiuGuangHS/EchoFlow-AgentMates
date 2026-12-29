@@ -21,6 +21,38 @@ export function isSupportedDesktopSchema(version: string | null): boolean {
   return version === null || (/^\d+$/.test(version.trim()) && Number(version) <= CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION)
 }
 
+/** Recheck at write time: another window may have upgraded since hydration. */
+export function canWriteDesktopPreferences(storage: Pick<Storage, 'getItem'>): boolean {
+  try {
+    return isSupportedDesktopSchema(readDesktopPersistenceVersion(storage))
+  } catch {
+    return false
+  }
+}
+
+export function readFirstLegacy(storage: Pick<Storage, 'getItem'>, targetKey: string, validate?: (value: string | null) => string | null): string | null {
+  for (const key of getLegacyDesktopStorageKeys(targetKey)) {
+    const value = storage.getItem(key)
+    const checked = validate ? validate(value) : value
+    if (checked !== null) return checked
+  }
+  return null
+}
+
+/** Preview an eligible old value before startup or after a failed copy, without advancing the marker. */
+export function readDesktopPreference(
+  storage: Pick<Storage, 'getItem'>,
+  targetKey: string,
+  readLegacy: (storage: Pick<Storage, 'getItem'>, key: string) => string | null = readFirstLegacy,
+) {
+  const current = storage.getItem(targetKey)
+  const marker = storage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + targetKey)
+  const writable = canWriteDesktopPreferences(storage) &&
+    (marker === null || marker === 'retry' || marker === '1')
+  const legacy = current === null && writable && marker !== '1' ? readLegacy(storage, targetKey) : null
+  return { current, legacy, writable }
+}
+
 /**
  * Idempotent prefix-rename copy (legacy storage keys -> agentmates-*).
  * Independent of the schema-version gate so already-upgraded schema-9 installs

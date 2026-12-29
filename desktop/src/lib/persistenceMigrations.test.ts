@@ -460,6 +460,31 @@ describe('desktop persistence migrations', () => {
     expect(window.localStorage.getItem('agentmates-dark-theme')).toBe('ink-blue')
   })
 
+  test.each([
+    ['locale', 'agentmates-locale', 'en', 'zh'],
+    ['activeSettingsTab', 'agentmates-active-settings-tab', 'general', 'voice'],
+    ['sidebarWidth', 'agentmates-sidebar-width', '300', '400'],
+    ['appZoom', 'agentmates-app-zoom', '1.25', '1.1'],
+    ['chatAppearance', CHAT_APPEARANCE_STORAGE_KEY,
+      JSON.stringify({ version: 1, ...DEFAULT_CHAT_APPEARANCE }),
+      JSON.stringify({ version: 1, ...DEFAULT_CHAT_APPEARANCE, font: 'mono', extra: 1 })],
+    ['openTargetPreferences', 'agentmates-open-target-preferences',
+      '{"version":1,"editorTargetId":"sublime"}', '{"version":1,"editorTargetId":"vscode","extra":1}'],
+  ] as const)('keeps the last v0.7.7 %s edit when v0.7.4 data remains', (name, target, older, previous) => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.persistenceVersion, '9')
+    localStorage.setItem(I[name], older)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP[name], previous)
+    for (const launch of [1, 2]) {
+      runDesktopPersistenceMigrations()
+      expect(localStorage.getItem(target), `launch ${launch}`).toBe(previous)
+      expect(localStorage.getItem(I[name])).toBe(older)
+      expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP[name])).toBe(previous)
+    }
+    localStorage.setItem(target, older)
+    runDesktopPersistenceMigrations()
+    expect(localStorage.getItem(target)).toBe(older)
+  })
+
   test.each([null, '7', '8'])('restores legacy preferences from schema %s without deleting old or unrelated values', (version) => {
     if (version !== null) localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, version)
     localStorage.setItem(I.locale, 'zh')

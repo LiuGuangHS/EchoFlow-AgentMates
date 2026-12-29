@@ -1,24 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from './persistenceMigrations'
 
 const clientMocks = vi.hoisted(() => ({
   defaultBaseUrl: 'http://127.0.0.1:3456',
   explicitDefaultBaseUrl: false,
-  setBaseUrl: vi.fn(),
-  setAuthToken: vi.fn(),
-  postVerify: vi.fn(),
 }))
 
-vi.mock('../api/client', () => ({
-  api: {
-    post: clientMocks.postVerify,
-  },
+vi.mock('../api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('../api/client')>(),
   getDefaultBaseUrl: () => clientMocks.defaultBaseUrl,
   hasExplicitDefaultBaseUrl: () => clientMocks.explicitDefaultBaseUrl,
-  setAuthToken: clientMocks.setAuthToken,
-  setBaseUrl: clientMocks.setBaseUrl,
 }))
 
 import {
+  clearStoredH5Connection,
   H5ConnectionRequiredError,
   H5_SERVER_URL_STORAGE_KEY,
   H5_TOKEN_STORAGE_KEY,
@@ -26,21 +22,36 @@ import {
   isBrowserH5Runtime,
   isDesktopRuntime,
   isLoopbackHostname,
+  readStoredH5Connection,
   requiresH5AuthForServerUrl,
   saveAndVerifyH5Connection,
 } from './desktopRuntime'
+import { getAuthToken, getBaseUrl, setAuthToken } from '../api/client'
 import { browserHost } from './desktopHost/browserHost'
 
 function healthOkResponse() {
   return Response.json({ status: 'ok' })
 }
 
+function mockH5Server() {
+  const verify = vi.fn(async (_input: string, _options?: RequestInit) => Response.json({ ok: true }))
+  globalThis.fetch = vi.fn(async (input, options) => {
+    const url = String(input)
+    if (url.endsWith('/health')) return healthOkResponse()
+    if (url.endsWith('/api/h5-access/verify')) return verify(url, options)
+    throw new Error('Unexpected route')
+  }) as typeof fetch
+  return verify
+}
+
+const probe = { cache: 'no-store', signal: expect.any(AbortSignal), redirect: 'error', referrerPolicy: 'no-referrer' }
+
 describe('desktopRuntime browser H5 bootstrap', () => {
   const originalFetch = globalThis.fetch
 
   beforeEach(() => {
+    clearStoredH5Connection()
     vi.clearAllMocks()
-    clientMocks.postVerify.mockReset()
     clientMocks.defaultBaseUrl = 'http://127.0.0.1:3456'
     clientMocks.explicitDefaultBaseUrl = false
     vi.useRealTimers()
@@ -57,6 +68,225 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     globalThis.fetch = originalFetch
   })
 
+  const paired = 'https://paired.example'
+  function seedLegacyConnection() {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl, paired)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5Token, 'fixture-token')
+  }
+
+  it.each(['startup', 'early read'])('keeps a disconnected legacy pairing cleared after %s and two restarts', phase => {
+    seedLegacyConnection()
+    if (phase === 'startup') runDesktopPersistenceMigrations()
+    expect(readStoredH5Connection()).toEqual({ serverUrl: paired, token: 'fixture-token' })
+    setAuthToken('fixture-token')
+    clearStoredH5Connection()
+    expect(getAuthToken()).toBeNull()
+    for (const launch of [1, 2]) {
+      runDesktopPersistenceMigrations()
+      expect(readStoredH5Connection(), `launch ${launch}`).toEqual({ serverUrl: null, token: null })
+      expect(localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)).toBeNull()
+      expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBeNull()
+    }
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl)).toBe(paired)
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)).toBe('fixture-token')
+  })
+
+  it('does not retry a rejected migrated token on the next launch', async () => {
+    seedLegacyConnection()
+    runDesktopPersistenceMigrations()
+    history.replaceState(null, '', '/?serverUrl=' + encodeURIComponent(paired))
+    const verify = mockH5Server().mockResolvedValueOnce(new Response(null, { status: 401 }))
+    await expect(initializeDesktopServerUrl()).rejects.toMatchObject({ reason: 'invalid-token' })
+    runDesktopPersistenceMigrations()
+    await expect(initializeDesktopServerUrl()).rejects.toMatchObject({ reason: 'missing-token' })
+    expect(verify).toHaveBeenCalledTimes(1)
+    expect(readStoredH5Connection()).toEqual({ serverUrl: paired, token: null })
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)).toBe('fixture-token')
+  })
+
+  it('honors disconnect when a copied token survived a failed completion write', () => {
+    seedLegacyConnection()
+    const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + H5_TOKEN_STORAGE_KEY
+    const report = runDesktopPersistenceMigrations({
+      getItem: localStorage.getItem.bind(localStorage),
+      removeItem: localStorage.removeItem.bind(localStorage),
+      setItem(key, value) {
+        if (key === marker && value === '1') throw new Error('quota')
+        localStorage.setItem(key, value)
+      },
+    })
+    expect(report.blockedKeys).toContain(H5_TOKEN_STORAGE_KEY)
+    expect(localStorage.getItem(marker)).toBe('pending')
+    expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('fixture-token')
+    clearStoredH5Connection()
+    runDesktopPersistenceMigrations()
+    expect(readStoredH5Connection()).toEqual({ serverUrl: null, token: null })
+  })
+
+  it.each(['pending', 'unknown'])('leaves the %s token copy unresolved on read', marker => {
+    seedLegacyConnection()
+    localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + H5_TOKEN_STORAGE_KEY, marker)
+    runDesktopPersistenceMigrations()
+    expect(readStoredH5Connection()).toEqual({ serverUrl: paired, token: null })
+    expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBeNull()
+  })
+
+  it('keeps future preferences read-only through restore, connection and disconnect', async () => {
+    seedLegacyConnection()
+    localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+    expect(readStoredH5Connection()).toEqual({ serverUrl: null, token: null })
+    mockH5Server()
+    await saveAndVerifyH5Connection(paired, 'new-fixture')
+    expect(localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBeNull()
+    localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, paired)
+    localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'future-fixture')
+    clearStoredH5Connection()
+    expect(getAuthToken()).toBeNull()
+    expect(localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)).toBe(paired)
+    expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('future-fixture')
+  })
+
+  it('does not send a QR credential to a fallback or accept a URL containing credentials', async () => {
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
+    clientMocks.defaultBaseUrl = 'https://configured.test'
+    clientMocks.explicitDefaultBaseUrl = true
+    history.replaceState(null, '', '/?serverUrl=invalid&h5Token=fixture-secret')
+    await expect(initializeDesktopServerUrl()).rejects.toMatchObject({ name: 'H5ConnectionRequiredError' })
+    for (const target of ['https://user:fixture-secret@host.test', 'https://host.test/app?token=fixture-secret',
+      'https://host.test/#fixture-secret', 'file:///tmp/fixture']) {
+      await expect(saveAndVerifyH5Connection(target, 'fixture-secret')).rejects.toThrow('Enter a valid server URL.')
+    }
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    expect(localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)).toBeNull()
+  })
+
+  it('never substitutes a remembered server for an invalid explicit default or embeds a rejected secret in the URL', async () => {
+    clientMocks.defaultBaseUrl = 'not-a-url'
+    clientMocks.explicitDefaultBaseUrl = true
+    localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://previous.example')
+    mockH5Server()
+    for (const query of ['h5Token=fixture-secret', 'serverUrl=https://user:fixture-secret@host.test']) {
+      history.replaceState({}, '', '/?' + query)
+      const error = await initializeDesktopServerUrl().catch(reason => reason)
+      expect.soft(error).toMatchObject({ name: 'H5ConnectionRequiredError' })
+      expect.soft(location.href).not.toContain('fixture-secret')
+    }
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+  })
+
+  it('does not resurrect cleared legacy tokens or pair them with another address', () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl, 'https://old.example')
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5Token, 'fixture-legacy')
+    expect(readStoredH5Connection()).toEqual({ serverUrl: 'https://old.example', token: 'fixture-legacy' })
+    clearStoredH5Connection()
+    expect.soft(readStoredH5Connection()).toEqual({ serverUrl: null, token: null })
+    localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://other.example')
+    localStorage.removeItem(H5_TOKEN_STORAGE_KEY)
+    expect(readStoredH5Connection()).toEqual({ serverUrl: 'https://other.example', token: null })
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)).toBe('fixture-legacy')
+  })
+
+  it('honors a disconnect before the first legacy read across startup migration', async () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl, 'https://old.example')
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5Token, 'fixture-legacy')
+    clearStoredH5Connection()
+    runDesktopPersistenceMigrations()
+    expect(readStoredH5Connection()).toEqual({ serverUrl: null, token: null })
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)).toBe('fixture-legacy')
+  })
+
+  it('does not send a separately migrated legacy token to a different existing address', async () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl, 'https://host.example/old')
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5Token, 'fixture-legacy')
+    localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://host.example/other')
+    history.replaceState({}, '', '/?serverUrl=https://host.example/other')
+    runDesktopPersistenceMigrations()
+    const verify = mockH5Server()
+    const startup = await initializeDesktopServerUrl().catch(error => error)
+    expect.soft(verify).not.toHaveBeenCalled()
+    expect(startup).toMatchObject({ reason: 'missing-token' })
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)).toBe('fixture-legacy')
+    await saveAndVerifyH5Connection('https://host.example/other', 'fixture-current')
+    expect(readStoredH5Connection()).toEqual({ serverUrl: 'https://host.example/other', token: 'fixture-current' })
+  })
+
+  it('requires verification before using a legacy address for an orphan token, then remembers the confirmed rotation', async () => {
+    const server = 'https://host.example/old'
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl, server)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5Token, 'fixture-legacy')
+    localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'fixture-rotated')
+    history.replaceState({}, '', '/?serverUrl=' + server)
+    runDesktopPersistenceMigrations()
+    const verify = mockH5Server()
+    const startup = await initializeDesktopServerUrl().catch(error => error)
+    expect.soft(verify).not.toHaveBeenCalled()
+    expect(startup).toMatchObject({ reason: 'missing-token' })
+    expect(readStoredH5Connection()).toEqual({ serverUrl: server, token: null })
+
+    await saveAndVerifyH5Connection(server, 'fixture-rotated')
+    setAuthToken(null)
+    runDesktopPersistenceMigrations()
+    await expect(initializeDesktopServerUrl()).resolves.toBe(server)
+    expect(verify).toHaveBeenCalledTimes(2)
+    expect(getAuthToken()).toBe('fixture-rotated')
+    expect(Object.values(localStorage).filter(value => value.includes('fixture-rotated'))).toEqual(['fixture-rotated'])
+    clearStoredH5Connection()
+    expect(Object.values(localStorage).filter(value => value === server)).toEqual([server])
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl)).toBe(server)
+  })
+
+  it('removes rejected QR credentials from the diagnostic URL without changing the destination', async () => {
+    history.replaceState({ keep: true }, '', '/?serverUrl=https://qr.example&token=fixture-old&h5Token=fixture-new&keep=1#anchor')
+    mockH5Server().mockResolvedValueOnce(new Response(null, { status: 401 }))
+    await expect(initializeDesktopServerUrl()).rejects.toMatchObject({ reason: 'invalid-token' })
+    expect(Object.fromEntries(new URLSearchParams(location.search))).toEqual({ serverUrl: 'https://qr.example', keep: '1' })
+    expect(location.hash).toBe('#anchor')
+    expect(history.state).toEqual({ keep: true })
+  })
+
+  it('preserves a working pairing if a timed-out verifier returns a late rejection', async () => {
+    vi.useFakeTimers()
+    const verify = mockH5Server()
+    const serverUrl = 'https://paired.example'
+    await saveAndVerifyH5Connection(serverUrl, 'fixture-live')
+    let finish!: (response: Response) => void
+    verify.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const attempt = saveAndVerifyH5Connection(serverUrl, 'fixture-live').catch(error => error)
+    await vi.advanceTimersByTimeAsync(120_001)
+    finish(new Response(null, { status: 401 }))
+    expect.soft(await attempt).toMatchObject({ reason: 'verify-failed' })
+    expect.soft(getAuthToken()).toBe('fixture-live')
+    expect(readStoredH5Connection()).toEqual({ serverUrl, token: 'fixture-live' })
+  })
+
+  it.each([
+    [CURRENT_DESKTOP_PERSISTENCE.versionKey, '99'],
+    ['agentmates-h5-confirmed-url', '{"version":"2","future":true}'],
+  ] as const)('preserves future storage bytes in %s through manual verification and disconnect', async (key, value) => {
+    localStorage.setItem(key, value)
+    localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://future.example')
+    localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'fixture-future')
+    globalThis.fetch = vi.fn(async (input) => String(input).endsWith('/health') ? healthOkResponse() : Response.json({ ok: true })) as typeof fetch
+    await saveAndVerifyH5Connection('https://current.example', 'fixture-now')
+    expect(localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)).toBe('https://future.example')
+    expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('fixture-future')
+    clearStoredH5Connection()
+    expect(localStorage.getItem(key)).toBe(value)
+    expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('fixture-future')
+  })
+
+  it('does not publish a loopback candidate that fails the API status check', async () => {
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
+    history.replaceState(null, '', '/?serverUrl=http://127.0.0.1:58201')
+    await initializeDesktopServerUrl()
+    history.replaceState(null, '', '/?serverUrl=http://127.0.0.1:58202')
+    vi.mocked(fetch).mockResolvedValueOnce(healthOkResponse()).mockResolvedValueOnce(new Response(null, { status: 503 }))
+    await expect(initializeDesktopServerUrl()).rejects.toThrow()
+    expect(getBaseUrl()).toBe('http://127.0.0.1:58201')
+    await expect(initializeDesktopServerUrl()).resolves.toBe('http://127.0.0.1:58202')
+  })
+
   it('keeps public cookie sessions same-origin despite legacy tokens and attacker URL parameters', async () => {
     window.history.pushState({}, '', '/remote?serverUrl=https://attacker.example&h5Token=leak')
     window.localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://attacker.example')
@@ -66,10 +296,10 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     globalThis.fetch = vi.fn().mockImplementation(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe(window.location.origin)
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith(window.location.origin)
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(globalThis.fetch).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/health`, { cache: 'no-store' })
-    expect(clientMocks.postVerify).not.toHaveBeenCalled()
+    expect(getBaseUrl()).toBe(window.location.origin)
+    expect(getAuthToken()).toBe(null)
+    expect(globalThis.fetch).toHaveBeenCalledExactlyOnceWith(`${window.location.origin}/health`, probe)
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
   })
 
   it('treats IPv6 loopback as local', () => {
@@ -96,12 +326,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
   })
 
   it('clears an invalid token but preserves the remembered remote server URL', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
-    clientMocks.postVerify.mockRejectedValueOnce(
-      Object.assign(new Error('Invalid or missing H5 access token'), { status: 401 }),
-    )
+    mockH5Server().mockResolvedValueOnce(new Response(null, { status: 401 }))
 
     await expect(saveAndVerifyH5Connection('https://public.example.com/app', 'stale-token')).rejects.toMatchObject({
       name: 'H5ConnectionRequiredError',
@@ -118,24 +343,20 @@ describe('desktopRuntime browser H5 bootstrap', () => {
   it('does not reuse stored remote H5 tokens for loopback browser startup', async () => {
     window.history.pushState({}, '', '/?serverUrl=http%3A%2F%2F%5B%3A%3A1%5D%3A3456')
     window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'remote-token')
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe('http://[::1]:3456')
 
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('http://[::1]:3456')
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(clientMocks.postVerify).not.toHaveBeenCalled()
+    expect(getBaseUrl()).toBe('http://[::1]:3456')
+    expect(getAuthToken()).toBe(null)
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
   })
 
   it('does not send a stored H5 token to a different query-selected server', async () => {
     window.localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://paired.example/app')
     window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'paired-server-token')
     window.history.pushState({}, '', '/?serverUrl=https%3A%2F%2Fattacker.example%2Fapp')
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).rejects.toMatchObject({
       name: 'H5ConnectionRequiredError',
@@ -143,40 +364,34 @@ describe('desktopRuntime browser H5 bootstrap', () => {
       reason: 'missing-token',
     } satisfies Partial<H5ConnectionRequiredError>)
 
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(clientMocks.postVerify).not.toHaveBeenCalled()
+    expect(getAuthToken()).toBe(null)
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
   })
 
   it('reuses a stored H5 token only for its normalized server URL', async () => {
     window.localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://paired.example/app/')
     window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'paired-server-token')
     window.history.pushState({}, '', '/?serverUrl=https%3A%2F%2Fpaired.example%2Fapp')
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
-    clientMocks.postVerify.mockResolvedValueOnce({ ok: true })
+    const verify = mockH5Server()
 
     await expect(initializeDesktopServerUrl()).resolves.toBe('https://paired.example/app')
 
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith('paired-server-token')
-    expect(clientMocks.postVerify).toHaveBeenCalledWith('/api/h5-access/verify')
+    expect(getAuthToken()).toBe('paired-server-token')
+    expect(verify).toHaveBeenCalledExactlyOnceWith('https://paired.example/app/api/h5-access/verify', expect.objectContaining({
+      method: 'POST', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+      headers: expect.objectContaining({ Authorization: 'Bearer paired-server-token' }),
+    }))
   })
 
   it('uses the current browser origin when the H5 shell is served by the desktop server', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe(window.location.origin)
 
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith(window.location.origin)
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/health`, {
-      cache: 'no-store',
-    })
-    expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/api/status`, {
-      cache: 'no-store',
-    })
+    expect(getBaseUrl()).toBe(window.location.origin)
+    expect(getAuthToken()).toBe(null)
+    expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/health`, probe)
+    expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/api/status`, probe)
   })
 
   it('uses an injected desktop host server URL before browser fallback', async () => {
@@ -193,18 +408,14 @@ describe('desktopRuntime browser H5 bootstrap', () => {
         setClaudeCode: vi.fn(),
       },
     }
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe(serverUrl)
 
     expect(window.desktopHost!.runtime.getServerUrl).toHaveBeenCalledTimes(1)
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith(serverUrl)
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith('desktop-local-token')
-    expect(globalThis.fetch).toHaveBeenCalledWith(`${serverUrl}/health`, {
-      cache: 'no-store',
-    })
+    expect(getBaseUrl()).toBe(serverUrl)
+    expect(getAuthToken()).toBe('desktop-local-token')
+    expect(globalThis.fetch).toHaveBeenCalledWith(`${serverUrl}/health`, probe)
     expect(globalThis.fetch).toHaveBeenCalledTimes(1)
   })
 
@@ -225,14 +436,12 @@ describe('desktopRuntime browser H5 bootstrap', () => {
         setClaudeCode: vi.fn(),
       },
     }
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe(serverUrl)
 
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith(serverUrl)
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
+    expect(getBaseUrl()).toBe(serverUrl)
+    expect(getAuthToken()).toBe(null)
     expect(consoleWarn).toHaveBeenCalled()
 
     consoleWarn.mockRestore()
@@ -293,14 +502,10 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     await vi.runAllTimersAsync()
 
     await startup
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('http://127.0.0.1:3456')
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/health`, {
-      cache: 'no-store',
-    })
-    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:3456/health', {
-      cache: 'no-store',
-    })
+    expect(getBaseUrl()).toBe('http://127.0.0.1:3456')
+    expect(getAuthToken()).toBe(null)
+    expect(globalThis.fetch).toHaveBeenCalledWith(`${window.location.origin}/health`, probe)
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:3456/health', probe)
   })
 
   it('falls back to the default backend when a loopback dev origin cannot be fetched', async () => {
@@ -312,10 +517,8 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     }) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe('http://127.0.0.1:3456')
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('http://127.0.0.1:3456')
-    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:3456/health', {
-      cache: 'no-store',
-    })
+    expect(getBaseUrl()).toBe('http://127.0.0.1:3456')
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:3456/health', probe)
   })
 
   it('does not fall back when an explicit Vite desktop server URL returns a SPA fallback', async () => {
@@ -335,7 +538,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     await vi.runAllTimersAsync()
 
     await startup
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('http://127.0.0.1:55189')
+    expect(getBaseUrl()).toBe('http://127.0.0.1:55189')
   })
 
   it('does not fall back from a loopback dev origin to a non-loopback default backend', async () => {
@@ -354,7 +557,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     await vi.runAllTimersAsync()
 
     await startup
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith(window.location.origin)
+    expect(getBaseUrl()).toBe(window.location.origin)
   })
 
   it('does not fall back from a loopback dev origin to an invalid default backend', async () => {
@@ -373,27 +576,21 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     await vi.runAllTimersAsync()
 
     await startup
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith(window.location.origin)
+    expect(getBaseUrl()).toBe(window.location.origin)
   })
 
   it('prefers an explicit Vite desktop server URL over the dev server origin', async () => {
     clientMocks.defaultBaseUrl = 'http://127.0.0.1:55189'
     clientMocks.explicitDefaultBaseUrl = true
     window.history.pushState({}, '', '/')
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe('http://127.0.0.1:55189')
 
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('http://127.0.0.1:55189')
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/health', {
-      cache: 'no-store',
-    })
-    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/api/status', {
-      cache: 'no-store',
-    })
+    expect(getBaseUrl()).toBe('http://127.0.0.1:55189')
+    expect(getAuthToken()).toBe(null)
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/health', probe)
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/api/status', probe)
   })
 
   it('prefers an explicit Vite desktop server URL over a remembered H5 server URL', async () => {
@@ -402,18 +599,14 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     window.history.pushState({}, '', '/')
     window.localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'http://192.168.0.102:3456')
     window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'stale-h5-token')
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).resolves.toBe('http://127.0.0.1:55189')
 
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('http://127.0.0.1:55189')
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(clientMocks.postVerify).not.toHaveBeenCalled()
-    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/api/status', {
-      cache: 'no-store',
-    })
+    expect(getBaseUrl()).toBe('http://127.0.0.1:55189')
+    expect(getAuthToken()).toBe(null)
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+    expect(globalThis.fetch).toHaveBeenCalledWith('http://127.0.0.1:55189/api/status', probe)
   })
 
   it('normalizes unreachable remote browser startup into a recoverable H5 error', async () => {
@@ -435,10 +628,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
   })
 
   it('normalizes remote verify failures like disabled H5 or CORS into recoverable H5 errors', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
-    clientMocks.postVerify.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    mockH5Server().mockRejectedValueOnce(new TypeError('Failed to fetch'))
 
     await expect(saveAndVerifyH5Connection('https://public.example.com', 'h5_token')).rejects.toMatchObject({
       name: 'H5ConnectionRequiredError',
@@ -454,9 +644,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
 
   it('requires a token when browser WebUI connects to a LAN-bound server', async () => {
     window.history.pushState({}, '', '/?serverUrl=http%3A%2F%2F192.168.0.102%3A28670')
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
+    globalThis.fetch = vi.fn(async () => healthOkResponse()) as typeof fetch
 
     await expect(initializeDesktopServerUrl()).rejects.toMatchObject({
       name: 'H5ConnectionRequiredError',
@@ -464,9 +652,9 @@ describe('desktopRuntime browser H5 bootstrap', () => {
       reason: 'missing-token',
     } satisfies Partial<H5ConnectionRequiredError>)
 
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('http://192.168.0.102:28670')
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith(null)
-    expect(clientMocks.postVerify).not.toHaveBeenCalled()
+    expect(getBaseUrl()).toBe('http://192.168.0.102:28670')
+    expect(getAuthToken()).toBe(null)
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
     expect(window.localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)).toBe('http://192.168.0.102:28670')
   })
 
@@ -475,12 +663,11 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, server)
     localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'remembered-token')
     history.replaceState(null, '', '/?serverUrl=' + encodeURIComponent(server))
-    globalThis.fetch = vi.fn().mockImplementation(async () => healthOkResponse()) as typeof fetch
-    clientMocks.postVerify.mockRejectedValueOnce(new TypeError('Network unavailable')).mockResolvedValueOnce({ ok: true })
+    mockH5Server().mockRejectedValueOnce(new TypeError('Network unavailable'))
     await expect(initializeDesktopServerUrl()).rejects.toMatchObject({ reason: 'verify-failed' })
     expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('remembered-token')
     await expect(initializeDesktopServerUrl()).resolves.toBe(server)
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith('remembered-token')
+    expect(getAuthToken()).toBe('remembered-token')
   })
 
   it('keeps an existing valid pairing when the camera opens an older QR link', async () => {
@@ -488,10 +675,9 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, server)
     localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'current-token')
     history.replaceState(null, '', '/?serverUrl=' + encodeURIComponent(server) + '&h5Token=old-qr-token&keep=yes')
-    globalThis.fetch = vi.fn().mockImplementation(async () => healthOkResponse()) as typeof fetch
-    clientMocks.postVerify.mockResolvedValueOnce({ ok: true })
+    mockH5Server()
     await expect(initializeDesktopServerUrl()).resolves.toBe(server)
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith('current-token')
+    expect(getAuthToken()).toBe('current-token')
     expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('current-token')
     expect(location.search).not.toContain('h5Token')
     expect(new URLSearchParams(location.search).get('keep')).toBe('yes')
@@ -502,10 +688,9 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, server)
     localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'expired-token')
     history.replaceState(null, '', '/?serverUrl=' + encodeURIComponent(server) + '&h5Token=fresh-token')
-    globalThis.fetch = vi.fn().mockImplementation(async () => healthOkResponse()) as typeof fetch
-    clientMocks.postVerify.mockRejectedValueOnce(Object.assign(new Error('Invalid token'), { status: 401 })).mockResolvedValueOnce({ ok: true })
+    mockH5Server().mockResolvedValueOnce(new Response(null, { status: 401 }))
     await expect(initializeDesktopServerUrl()).resolves.toBe(server)
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith('fresh-token')
+    expect(getAuthToken()).toBe('fresh-token')
     expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('fresh-token')
   })
 
@@ -535,8 +720,7 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, 'https://paired.example')
     localStorage.setItem(H5_TOKEN_STORAGE_KEY, 'revoked-token')
     history.replaceState(null, '', '/?serverUrl=https%3A%2F%2Fpaired.example')
-    globalThis.fetch = vi.fn().mockImplementation(async () => healthOkResponse()) as typeof fetch
-    clientMocks.postVerify.mockRejectedValueOnce(Object.assign(new Error('Invalid token'), { status: 401 }))
+    mockH5Server().mockResolvedValueOnce(new Response(null, { status: 401 }))
     await expect(initializeDesktopServerUrl()).rejects.toMatchObject({ reason: 'invalid-token' })
     expect(localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBeNull()
     expect(localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)).toBe('https://paired.example')
@@ -544,16 +728,16 @@ describe('desktopRuntime browser H5 bootstrap', () => {
 
   it('uses and persists an H5 token from the QR launch URL', async () => {
     window.history.pushState({}, '', '/?serverUrl=https%3A%2F%2Fpublic.example.com%2Fapp&h5Token=qr-token')
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      healthOkResponse(),
-    ) as typeof fetch
-    clientMocks.postVerify.mockResolvedValueOnce({ ok: true })
+    const verify = mockH5Server()
 
     await expect(initializeDesktopServerUrl()).resolves.toBe('https://public.example.com/app')
 
-    expect(clientMocks.setBaseUrl).toHaveBeenLastCalledWith('https://public.example.com/app')
-    expect(clientMocks.setAuthToken).toHaveBeenLastCalledWith('qr-token')
-    expect(clientMocks.postVerify).toHaveBeenCalledWith('/api/h5-access/verify')
+    expect(getBaseUrl()).toBe('https://public.example.com/app')
+    expect(getAuthToken()).toBe('qr-token')
+    expect(verify).toHaveBeenCalledExactlyOnceWith('https://public.example.com/app/api/h5-access/verify', expect.objectContaining({
+      method: 'POST', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+      headers: expect.objectContaining({ Authorization: 'Bearer qr-token' }),
+    }))
     expect(window.localStorage.getItem(H5_TOKEN_STORAGE_KEY)).toBe('qr-token')
   })
 

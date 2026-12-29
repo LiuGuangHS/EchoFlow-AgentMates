@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_DESKTOP_KEYS_BY_SUFFIX, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { runDesktopPersistenceMigrations } from './persistenceMigrations'
 import { DESKTOP_PERSISTENCE_VERSION_KEY } from './legacyPreferenceMigration'
 import {
   DEFAULT_TAB_BEHAVIOR,
@@ -13,11 +14,53 @@ function memoryStorage(initial: Record<string, string> = {}) {
   return {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => { values.set(key, value) },
+    removeItem: (key: string) => { values.delete(key) },
     raw: (key: string) => values.get(key),
   }
 }
 
 describe('tab behavior preference', () => {
+  const previousKey = LEGACY_DESKTOP_KEYS_BY_SUFFIX['tab-behavior']!
+  const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + TAB_BEHAVIOR_STORAGE_KEY
+
+  it('merges the switch edit into the old limit and extensions after a confirmed failed copy', () => {
+    const previous = { version: 1, sessionTabLimit: 8, restoreOnLaunch: true, extra: { pin: true } }
+    const storage = memoryStorage({ [previousKey]: JSON.stringify(previous) })
+    const report = runDesktopPersistenceMigrations({
+      ...storage,
+      setItem(key, value) {
+        if (key === TAB_BEHAVIOR_STORAGE_KEY) throw new Error('quota')
+        storage.setItem(key, value)
+      },
+    })
+    expect(report.failedKeys).toContain(TAB_BEHAVIOR_STORAGE_KEY)
+    expect(storage.raw(marker)).toBe('retry')
+    expect(readTabBehavior(storage)).toEqual({ sessionTabLimit: 8, restoreOnLaunch: true })
+    persistTabBehavior({ restoreOnLaunch: false }, storage)
+    expect(JSON.parse(storage.raw(TAB_BEHAVIOR_STORAGE_KEY)!)).toEqual({ ...previous, restoreOnLaunch: false })
+    runDesktopPersistenceMigrations(storage)
+    expect(readTabBehavior(storage)).toEqual({ sessionTabLimit: 8, restoreOnLaunch: false })
+    expect(storage.raw(previousKey)).toBe(JSON.stringify(previous))
+  })
+
+  it.each([
+    ['pending', '{"version":1,"sessionTabLimit":8}'],
+    ['unknown', '{"version":1}'],
+    ['retry', '{"version":2,"groups":true}'],
+    ['retry', '{broken'],
+  ])('refuses to shadow an unresolved %s source %s', (state, raw) => {
+    const storage = memoryStorage({ [marker]: state, [previousKey]: raw })
+    expect(persistTabBehavior({ restoreOnLaunch: false }, storage)).toBeNull()
+    expect(storage.raw(TAB_BEHAVIOR_STORAGE_KEY)).toBeUndefined()
+    expect(storage.raw(previousKey)).toBe(raw)
+  })
+
+  it('honors a clear after a completed copy even with the old value still present', () => {
+    const storage = memoryStorage({ [marker]: '1', [previousKey]: '{"version":1,"sessionTabLimit":8}' })
+    expect(readTabBehavior(storage)).toEqual(DEFAULT_TAB_BEHAVIOR)
+    expect(persistTabBehavior({ restoreOnLaunch: false }, storage)?.sessionTabLimit).toBeNull()
+  })
+
   it('reads storage written before the setting existed as today\'s behavior', () => {
     // A pre-feature profile: open tabs saved, no tab behavior record.
     const storage = memoryStorage({

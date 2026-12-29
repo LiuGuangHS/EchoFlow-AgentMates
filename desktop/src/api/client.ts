@@ -1,6 +1,6 @@
 import type { PhoneMethod } from '../../../src/shared/phoneWorkspace'
 import { getPhoneTransport, isPhoneWorkspaceMode } from '../lib/phoneWorkspace'
-import { endConnection } from './connectionLifetime'
+import { connectionSignal, endConnection } from './connectionLifetime'
 import { getDesktopHost } from '../lib/desktopHost'
 import { createDiagnosticRateLimiter } from '../lib/diagnosticRateLimit'
 import { isPublicAccessRuntime } from '../lib/publicAccessRuntime'
@@ -50,11 +50,18 @@ function getErrorMessage(status: number, body: unknown) {
   return `API error ${status}`
 }
 
-export function setBaseUrl(url: string) {
-  const next = url.replace(/\/$/, '')
-  if (baseUrl === next) return
-  baseUrl = next
+/** Connection subscribers may issue a request synchronously. Publish the pair together. */
+export function setApiConnection(url: string, token: string | null, roleChanged = false) {
+  const nextUrl = url.replace(/\/$/, '')
+  const nextToken = token?.trim() || null
+  if (!roleChanged && baseUrl === nextUrl && authToken === nextToken) return
+  baseUrl = nextUrl
+  authToken = nextToken
   endConnection()
+}
+
+export function setBaseUrl(url: string) {
+  setApiConnection(url, authToken)
 }
 
 export function getBaseUrl() {
@@ -71,11 +78,7 @@ export function getApiUrl(pathOrUrl: string) {
 }
 
 export function setAuthToken(token: string | null) {
-  const trimmed = token?.trim() ?? ''
-  const next = trimmed || null
-  if (authToken === next) return
-  authToken = next
-  endConnection()
+  setApiConnection(baseUrl, token)
 }
 
 export function getAuthToken() {
@@ -151,7 +154,36 @@ export type ApiRequestOptions = {
   signal?: AbortSignal
 }
 
+/** A candidate does not own the shared client, its recovery path or its diagnostics. */
+export async function verifyH5Candidate(serverUrl: string, token: string, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const request = new AbortController()
+  const abort = () => request.abort()
+  const timeout = setTimeout(abort, DEFAULT_REQUEST_TIMEOUT_MS)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    const response = await fetch(`${serverUrl}/api/h5-access/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      signal: request.signal,
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit',
+    })
+    request.signal.throwIfAborted()
+    if (!response.ok) throw new ApiError(response.status, null)
+    const { value } = await readJsonBody<{ ok: boolean }>(response)
+    request.signal.throwIfAborted()
+    if (value?.ok !== true) throw new ApiError(502, null)
+  } finally {
+    clearTimeout(timeout)
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 async function request<T>(method: PhoneMethod, path: string, body?: unknown, options?: ApiRequestOptions): Promise<T> {
+  // Desktop GET recovery may move the same sidecar to a new port.
+  const browser = !isPhoneWorkspaceMode() && !getDesktopHost().isDesktop ? connectionSignal() : undefined
   const headers = buildHeaders()
   const timing: RequestTiming = {
     startedAt: monotonicNow(),
@@ -214,7 +246,8 @@ async function request<T>(method: PhoneMethod, path: string, body?: unknown, opt
       res = await fetchOnce()
     }
     if (res.status === 204) {
-      reportSlowApiRequest(method, path, res, timing)
+      if (method === 'GET') browser?.throwIfAborted()
+      if (!browser?.aborted) reportSlowApiRequest(method, path, res, timing)
       return undefined as T
     }
     const responseReadStartedAt = monotonicNow()
@@ -231,9 +264,14 @@ async function request<T>(method: PhoneMethod, path: string, body?: unknown, opt
     } finally {
       timing.responseReadMs += monotonicNow() - responseReadStartedAt
     }
-    reportSlowApiRequest(method, path, res, timing)
+    if (method === 'GET') browser?.throwIfAborted()
+    if (!browser?.aborted) reportSlowApiRequest(method, path, res, timing)
     return parsed
   } catch (err) {
+    if (browser?.aborted) {
+      if (method === 'GET') browser.throwIfAborted()
+      throw err
+    }
     if (timedOut) {
       const timeoutError = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)
       reportApiFailure(method, path, timeoutError, timing, timeoutMs)

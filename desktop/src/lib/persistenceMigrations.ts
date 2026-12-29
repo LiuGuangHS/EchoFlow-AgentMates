@@ -1,4 +1,4 @@
-import { CURRENT_DESKTOP_PERSISTENCE, getLegacyDesktopStorageKeys, LEGACY_DESKTOP_STORAGE_SOURCE_MAP } from '../../../src/shared/brandCompatibility'
+import { getLegacyDesktopStorageKeys, LEGACY_DESKTOP_STORAGE_SOURCE_MAP } from '../../../src/shared/brandCompatibility'
 import { DARK_THEME_MODES, LIGHT_THEME_MODES, THEME_MODES } from '../types/settings'
 import { migrateLegacyLocalePreference } from '../i18n/locale'
 import {
@@ -31,6 +31,8 @@ import {
   isSupportedDesktopSchema,
   LegacyCopyBlockedError,
   readDesktopPersistenceVersion,
+  readDesktopPreference,
+  readFirstLegacy,
 } from './legacyPreferenceMigration'
 
 export { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION, DESKTOP_PERSISTENCE_VERSION_KEY }
@@ -142,20 +144,19 @@ function readLegacySessionPreference(storage: Pick<Storage, 'getItem'>, key: str
 }
 
 export function readSessionRuntimePreference(storage: Pick<Storage, 'getItem'>) {
-  const current = storage.getItem(SESSION_RUNTIME_STORAGE_KEY)
-  const marker = storage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + SESSION_RUNTIME_STORAGE_KEY)
-  const writable = isSupportedDesktopSchema(readDesktopPersistenceVersion(storage)) &&
-    (marker === null || marker === 'retry' || marker === '1')
-  const legacy = current === null && writable && marker !== '1'
-    ? readLegacySessionPreference(storage, SESSION_RUNTIME_STORAGE_KEY)
-    : null
-  return { current, legacy, writable }
+  return readDesktopPreference(storage, SESSION_RUNTIME_STORAGE_KEY, readLegacySessionPreference)
+}
+
+export function readTabLayoutPreference(storage: Pick<Storage, 'getItem'>) {
+  return readDesktopPreference(storage, TAB_STORAGE_KEY, readLegacySessionPreference)
 }
 
 function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void {
   const raw = storage.getItem(TAB_STORAGE_KEY)
   if (raw === null) return
   const parsed = parseSessionPreference(raw, TAB_STORAGE_KEY, () => readFirstLegacy(storage, TAB_STORAGE_KEY) !== null)
+  // Closing the last tab writes a valid empty layout, also consumed by cold validation.
+  if (isRecord(parsed) && Array.isArray(parsed.openTabs) && !parsed.openTabs.length && parsed.activeTabId === null) return
   const rawTabs = Array.isArray(parsed)
     ? parsed
     : isRecord(parsed) && Array.isArray(parsed.openTabs)
@@ -226,6 +227,7 @@ function migrateSessionRuntime(storage: StorageLike, report: DesktopMigrationRep
     return
   }
 
+  if (Object.keys(parsed).length === 0) return
   const next = Object.fromEntries(
     Object.entries(parsed).filter(([, selection]) => isStoredSelection(selection)),
   )
@@ -338,11 +340,7 @@ function migrateWorkspaceState(storage: StorageLike, report: DesktopMigrationRep
     sessions[sessionId] = { ...value, tabs }
   }
 
-  if (Object.keys(sessions).length === 0) {
-    storage.removeItem(WORKSPACE_STORAGE_KEY)
-    report.migratedKeys.push(WORKSPACE_STORAGE_KEY)
-    return
-  }
+  // Panel sizes and extensions belong to the workspace even with no saved tabs.
   if (changed) {
     writeJson(storage, WORKSPACE_STORAGE_KEY, { ...parsed, version: WORKSPACE_STORAGE_VERSION, sessions })
     report.migratedKeys.push(WORKSPACE_STORAGE_KEY)
@@ -412,19 +410,6 @@ function getDefaultStorage(): StorageLike | null {
 
 // The workspace bridge imports uiStore before main.tsx runs migrations, so
 // the store also calls this step before hydrating its width.
-function readFirstLegacy(storage: Pick<Storage, 'getItem'>, targetKey: string, validate?: (value: string | null) => string | null): string | null {
-  for (const key of getLegacyDesktopStorageKeys(targetKey)) {
-    const value = storage.getItem(key)
-    if (validate) {
-      const checked = validate(value)
-      if (checked !== null) return checked
-      continue
-    }
-    if (value !== null) return value
-  }
-  return null
-}
-
 export function migrateLegacySidebarWidth(storage: Pick<Storage, 'getItem' | 'setItem'>): boolean {
   return copyLegacyPreference(storage, SIDEBAR_WIDTH_STORAGE_KEY, () => {
     return readFirstLegacy(storage, SIDEBAR_WIDTH_STORAGE_KEY, (legacy) => (
