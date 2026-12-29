@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto'
 import { open } from 'node:fs/promises'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import parser, { type Token } from 'stream-json/parser.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { createBoundedJsonProjection } from './boundedJsonProjection.js'
 
 export const HISTORY_SCAN_BYTES = 16 * 1024 * 1024
 /** Scan ceiling for the full-history read. It may walk much further than a
@@ -22,6 +26,66 @@ export const HISTORY_FULL_BYTES = 32 * 1024 * 1024
  * this only stops pathological all-tiny-record transcripts from building a
  * six-figure-entry array. */
 export const HISTORY_FULL_ROWS = 250_000
+
+// A full pre-edit file can dwarf the patch. Only timeline/recovery readers
+// opt in. Reserve space for source validation within a single page scan.
+const FILE_RESULT_SCAN_BYTES = HISTORY_SCAN_BYTES - HISTORY_PAGE_BYTES
+
+function omitFileSnapshot(entry: Record<string, unknown>): boolean {
+  const result = entry.toolUseResult
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false
+  const data = result as Record<string, unknown>
+  if (typeof data.originalFile !== 'string' || typeof data.filePath !== 'string' || !Array.isArray(data.structuredPatch)) {
+    return false
+  }
+  const edit = typeof data.oldString === 'string' && typeof data.newString === 'string'
+  const write = data.type === 'update' && typeof data.content === 'string'
+  if (!edit && !write) return false
+  const content = (entry.message as { content?: unknown } | undefined)?.content
+  if (!Array.isArray(content) || !content.some(block => block?.type === 'tool_result' && typeof block.tool_use_id === 'string')) {
+    return false
+  }
+  // This is a freshly decoded display record. The transcript and callers
+  // requesting the raw tool output keep the original bytes.
+  delete data.originalFile
+  return true
+}
+
+/** Validate the entire oversized line, retaining only the small result around the snapshot. */
+async function projectLargeFileResult(parts: Buffer[], signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
+  const projection = createBoundedJsonProjection({
+    preview: path => path.length === 2 && path[0] === 'toolUseResult' && path[1] === 'originalFile',
+    previewChars: 0,
+    metadataBytes: HISTORY_RECORD_BYTES,
+    limitError: () => new Error('Oversized history result'),
+  })
+  try {
+    await pipeline(
+      Readable.from(parts, { objectMode: false }).setEncoding('utf8'),
+      parser.asStream({ packValues: false, streamValues: true }),
+      async (tokens: AsyncIterable<Token>) => {
+        // Escape-heavy files can emit millions of tokens from buffered input.
+        // Let pending I/O and cancellation run even while the parser is busy.
+        let count = 0
+        for await (const token of tokens) {
+          projection.token(token)
+          if (++count % 16_384 === 0) {
+            await new Promise<void>(resolve => setImmediate(resolve))
+            aborted(signal)
+          }
+        }
+      },
+      { signal },
+    )
+  } catch {
+    aborted(signal)
+    return undefined
+  }
+  const entry = projection.root()
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined
+  const record = entry as Record<string, unknown>
+  return omitFileSnapshot(record) ? record : undefined
+}
 
 /**
  * `follow` (only with `direction: 'newer'`): read past the cursor's snapshot
@@ -178,6 +242,7 @@ function firstBytes(parts: Buffer[], limit: number): Buffer {
 
 export async function readBoundedHistoryPage(filePath: string, options: {
   cursor?: string; limit?: number; signal?: AbortSignal; full?: boolean; budget?: HistoryPageBudget
+  projectFileResults?: boolean
   /** Report complete oversized records (with a bounded line head) in `oversized`. */
   captureOversized?: boolean
   /** Page-path byte cost of one parsed record; defaults to its serialized length. */
@@ -250,6 +315,7 @@ export async function readBoundedHistoryPage(filePath: string, options: {
       const byteBudget = options.full ? HISTORY_FULL_BYTES : clampBudget(budget?.bytes, HISTORY_PAGE_BYTES, HISTORY_PAGE_BUDGET_MAX.bytes)
       const rowBudget = options.full ? HISTORY_FULL_ROWS : clampBudget(budget?.rows, HISTORY_PAGE_ROWS, HISTORY_PAGE_BUDGET_MAX.rows)
       const scanBudget = options.full ? HISTORY_FULL_SCAN_BYTES : HISTORY_SCAN_BYTES
+      const recordScanBytes = options.projectFileResults ? FILE_RESULT_SCAN_BYTES : HISTORY_SEMANTIC_RECORD_BYTES
       const load = async (): Promise<boolean> => {
         // Reserve enough I/O for post-read source anchors and both outgoing
         // boundary hashes; validation is part of the same request byte budget.
@@ -292,7 +358,7 @@ export async function readBoundedHistoryPage(filePath: string, options: {
             const stop = newline < 0 ? buffer.length : newline
             const part = buffer.subarray(local, stop)
             bytes += part.length
-            if (!oversized && bytes <= HISTORY_SEMANTIC_RECORD_BYTES) parts.push(part)
+            if (!oversized && bytes <= recordScanBytes) parts.push(part)
             else if (!oversized) {
               if (capture && !skipping) head = firstBytes([...parts, part], HISTORY_OVERSIZED_HEAD_BYTES)
               oversized = true; parts = []
@@ -309,7 +375,7 @@ export async function readBoundedHistoryPage(filePath: string, options: {
             const stop = newline + 1
             const part = buffer.subarray(stop, local)
             bytes += part.length
-            if (!oversized && bytes <= HISTORY_SEMANTIC_RECORD_BYTES) parts.push(part)
+            if (!oversized && bytes <= recordScanBytes) parts.push(part)
             else if (!oversized) {
               // The part read last is the earliest in the line so far.
               if (capture && !skipping) headParts = parts.slice(-1)
@@ -346,10 +412,18 @@ export async function readBoundedHistoryPage(filePath: string, options: {
           continue
         }
         if (!bytes) continue
-        const raw = parts.length === 1 ? parts[0]! : Buffer.concat(newer ? parts : parts.reverse(), bytes)
+        if (!newer) parts.reverse()
         let entry: Record<string, unknown>
-        try { entry = JSON.parse(raw.toString('utf8')) } catch { omitted++; continue }
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+        if (bytes > HISTORY_SEMANTIC_RECORD_BYTES) {
+          const projected = await projectLargeFileResult(parts, options.signal)
+          if (!projected) { omitted++; continue }
+          entry = projected
+        } else {
+          const raw = parts.length === 1 ? parts[0]! : Buffer.concat(parts, bytes)
+          try { entry = JSON.parse(raw.toString('utf8')) } catch { omitted++; continue }
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+          if (options.projectFileResults) omitFileSnapshot(entry)
+        }
         normalizeTranscriptRole(entry)
         // Page whole records instead of shortening display fields. Image data,
         // tool inputs and trailing reference envelopes must remain parseable.
@@ -423,7 +497,18 @@ async function lastLineEnd(handle: Awaited<ReturnType<typeof open>>, size: numbe
 }
 
 /** Forward reducer source: never retain an unbounded JSONL line or source file. */
-export async function streamBoundedHistory(filePath: string, onEntry: (entry: Record<string, unknown>, completeLine: boolean, byteStart: number) => void, signal?: AbortSignal, options: { startOffset?: number; endOffset?: number; onSkipped?: () => void; maxRecordBytes?: number } = {}): Promise<{ sourceVersion: string; omittedRecords: number; oversizedRecords: number; scannedBytes: number; nextOffset: number }> {
+export async function streamBoundedHistory(
+  filePath: string,
+  onEntry: (entry: Record<string, unknown>, completeLine: boolean, byteStart: number) => void,
+  signal?: AbortSignal,
+  options: {
+    startOffset?: number
+    endOffset?: number
+    onSkipped?: () => void
+    maxRecordBytes?: number
+    projectFileResults?: boolean
+  } = {},
+): Promise<{ sourceVersion: string; omittedRecords: number; oversizedRecords: number; scannedBytes: number; nextOffset: number }> {
   const handle = await open(filePath, 'r')
   try {
     const stat = await handle.stat({ bigint: true })
@@ -437,16 +522,24 @@ export async function streamBoundedHistory(filePath: string, onEntry: (entry: Re
     let skipping = false
     let omittedRecords = 0
     let oversizedRecords = 0
-    const flush = (completeLine = true) => {
+    const recordBytes = options.maxRecordBytes ?? HISTORY_RECORD_BYTES
+    const recordScanBytes = options.projectFileResults ? FILE_RESULT_SCAN_BYTES : recordBytes
+    const flush = async (completeLine = true) => {
       if (skipping) { omittedRecords++; oversizedRecords++; options.onSkipped?.() }
       else if (length) {
         let entry: unknown
-        try {
-          entry = JSON.parse((parts.length === 1 ? parts[0]! : Buffer.concat(parts, length)).toString('utf8'))
-        } catch { omittedRecords++; options.onSkipped?.() }
+        if (length > recordBytes) {
+          entry = await projectLargeFileResult(parts, signal)
+          if (!entry) { omittedRecords++; oversizedRecords++; options.onSkipped?.() }
+        } else {
+          try {
+            entry = JSON.parse((parts.length === 1 ? parts[0]! : Buffer.concat(parts, length)).toString('utf8'))
+          } catch { omittedRecords++; options.onSkipped?.() }
+        }
         // Consumer failures (limits, cancellation, I/O) must propagate. They
         // are not malformed JSON and must never become a successful snapshot.
         if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          if (options.projectFileResults && length <= recordBytes) omitFileSnapshot(entry as Record<string, unknown>)
           normalizeTranscriptRole(entry as Record<string, unknown>)
           onEntry(entry as Record<string, unknown>, completeLine, lineStart)
         }
@@ -465,19 +558,19 @@ export async function streamBoundedHistory(filePath: string, onEntry: (entry: Re
         const end = found >= 0 && found < bytesRead ? found : bytesRead
         if (!skipping) {
           length += end - start
-          if (length > (options.maxRecordBytes ?? HISTORY_RECORD_BYTES)) { skipping = true; parts = [] }
+          if (length > recordScanBytes) { skipping = true; parts = [] }
           else parts.push(Buffer.from(chunk.subarray(start, end)))
         }
         start = end + 1
         if (end < bytesRead) {
-          flush()
+          await flush()
           lineStart = offset - bytesRead + end + 1
           nextOffset = lineStart
           await new Promise<void>(resolve => setImmediate(resolve))
         }
       }
     }
-    if (length || skipping) flush(false)
+    if (length || skipping) await flush(false)
     const after = await handle.stat({ bigint: true })
     if (after.size < stat.size || (after.size === stat.size && after.mtimeNs !== stat.mtimeNs)) throw new ApiError(409, 'Session changed during recovery; retry', 'HISTORY_CHANGED')
     return { sourceVersion: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`, omittedRecords, oversizedRecords, scannedBytes: size - firstOffset, nextOffset }

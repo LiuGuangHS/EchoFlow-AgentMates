@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import { sessionsApi } from '../api/sessions'
 import { ApiError } from '../api/client'
+import { endConnection } from '../api/connectionLifetime'
 import { DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../lib/persistenceMigrations'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
@@ -36,6 +38,68 @@ function historicalSummary(id = 'historical-session') {
 }
 
 describe('tabStore', () => {
+  it('retains old tabs and extensions when an edit follows a failed layout copy', async () => {
+    const key = 'agentmates-open-tabs'
+    const layout = {
+      split: 0.6,
+      openTabs: [{ sessionId: 'old', title: 'Old', type: 'session', extra: 42 }],
+      activeTabId: 'old',
+    }
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.openTabs, JSON.stringify(layout))
+    const report = runDesktopPersistenceMigrations({
+      getItem: localStorage.getItem.bind(localStorage),
+      removeItem: localStorage.removeItem.bind(localStorage),
+      setItem(name, value) {
+        if (name === key) throw new Error('quota')
+        localStorage.setItem(name, value)
+      },
+    })
+    expect(report.failedKeys).toContain(key)
+    expect(localStorage.getItem(key)).toBeNull()
+    vi.mocked(sessionsApi.getSummary).mockResolvedValue(historicalSummary('old'))
+    const store = useTabStore.getState()
+    await store.restoreTabs()
+    store.openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({
+      split: 0.6,
+      openTabs: [{ sessionId: 'old', extra: 42 }, { sessionId: SETTINGS_TAB_ID }],
+      activeTabId: SETTINGS_TAB_ID,
+    })
+    useTabStore.setState({ tabs: [], activeTabId: null })
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    await store.restoreTabs()
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['old', SETTINGS_TAB_ID])
+    store.closeTab('old')
+    store.closeTab(SETTINGS_TAB_ID)
+    const cleared = localStorage.getItem(key)
+    expect(JSON.parse(cleared!)).toMatchObject({ openTabs: [], activeTabId: null })
+    runDesktopPersistenceMigrations()
+    await store.restoreTabs()
+    expect(localStorage.getItem(key)).toBe(cleared)
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.openTabs)).toBe(JSON.stringify(layout))
+  })
+
+  it('keeps the empty layout written on closing the last tab across restoration', async () => {
+    const store = useTabStore.getState()
+    store.openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    store.closeTab(SETTINGS_TAB_ID)
+    runDesktopPersistenceMigrations()
+    await store.restoreTabs()
+    expect(JSON.parse(localStorage.getItem('agentmates-open-tabs')!)).toEqual({ openTabs: [], activeTabId: null })
+  })
+
+  it.each(['pending', 'unknown', 'future'])('does not shadow a %s legacy layout with a new tab', async state => {
+    const key = 'agentmates-open-tabs'
+    const raw = state === 'future' ? '{"version":2}' : '{"openTabs":[]}'
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.openTabs, raw)
+    if (state !== 'future') localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key, state)
+    expect(runDesktopPersistenceMigrations().status).not.toBe('completed')
+    await useTabStore.getState().restoreTabs()
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.openTabs)).toBe(raw)
+  })
+
   it('keeps extension fields through migration, restore, reorder and a second launch', async () => {
     const key = 'agentmates-open-tabs'
     localStorage.setItem('agentmates-open-tabs', JSON.stringify({
@@ -362,6 +426,18 @@ describe('tabStore', () => {
 
     expect(useTabStore.getState().activeTabId).toBe(workbenchTabId)
     expect(useTabStore.getState().tabs.some((tab) => tab.sessionId === memberTabId)).toBe(false)
+  })
+
+  it('ignores stale workbench and member return actions after switching tabs', () => {
+    const tabs = useTabStore.getState()
+    tabs.openTab('session-1', 'Lead session')
+    const workbench = tabs.openTeamWorkbenchTab('session-1')
+    const member = tabs.openTeamMemberTab('session-1', 'reviewer@team')
+    tabs.openTab('other', 'Other')
+    tabs.returnFromTeamMember(member)
+    tabs.returnFromTeamWorkbench(workbench)
+    expect(useTabStore.getState().activeTabId).toBe('other')
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['session-1', workbench, member, 'other'])
   })
 
   it('isolates the same member id across Team incarnations', () => {
@@ -725,6 +801,26 @@ describe('tabStore', () => {
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([SETTINGS_TAB_ID])
     expect(useSessionStore.getState().sessions).toEqual([])
     expect(useSessionRuntimeStore.getState().selections[historical.id]).toBeUndefined()
+  })
+
+  it.each(['resolved', 'rejected'])('discards a %s historical lookup from a retired connection', async outcome => {
+    const previous = historicalSummary()
+    const saved = JSON.stringify({ openTabs: [{ sessionId: previous.id, title: 'Old' }], activeTabId: previous.id })
+    localStorage.setItem('agentmates-open-tabs', saved)
+    const lookup = Promise.withResolvers<typeof previous>()
+    vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(lookup.promise)
+    const restoring = useTabStore.getState().restoreTabs()
+    await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledOnce())
+    endConnection()
+    if (outcome === 'resolved') lookup.resolve(previous)
+    else lookup.reject(new ApiError(503, 'offline'))
+    await restoring
+
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null, pendingRestore: null })
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useSessionRuntimeStore.getState().selections[previous.id]).toBeUndefined()
+    expect(useUIStore.getState().toasts).toEqual([])
+    expect(localStorage.getItem('agentmates-open-tabs')).toBe(saved)
   })
 
   it('bounds simultaneous historical summary lookups while restoring several tabs', async () => {

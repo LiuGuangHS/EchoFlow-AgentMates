@@ -4,6 +4,7 @@ import type { UUID } from 'crypto'
 import { relative } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
 import { addInvokedSkill } from '../bootstrap/state.js'
+import type { ExecutionMetadata } from '../server/services/sessionExecutionBinding.js'
 import { asSessionId } from '../types/ids.js'
 import type {
   AttributionSnapshotMessage,
@@ -409,6 +410,18 @@ function detectTurnInterruption(
     return { kind: 'none' }
   }
 
+  // An inbox delivery owns its stable ID even if the last record is a tool
+  // result. Auto-resume would turn it into a new, unrelated human prompt.
+  for (let i = lastMessageIdx; i >= 0; i--) {
+    const input = messages[i]!
+    if (input.type !== 'user' || isToolUseResultMessage(input)) continue
+    if (input.scheduledTask || (input.isMeta && input.origin?.kind === 'channel' &&
+        input.origin.server === 'session-collaboration')) {
+      return { kind: 'none' }
+    }
+    if (!input.isMeta) break
+  }
+
   if (lastMessage.type === 'user') {
     if (lastMessage.isMeta || lastMessage.isCompactSummary) {
       return { kind: 'none' }
@@ -553,6 +566,25 @@ export class ResumeMessageNotFoundError extends Error {
   }
 }
 
+async function assertCliExecutionBinding(path: string, sessionId: UUID | undefined): Promise<void> {
+  // Bindings are append-only metadata and may precede the last compaction.
+  // Use the same ordered patches and schema checks as the session owner.
+  const [{ streamSessionMetadata }, { applyExecutionMetadata, readExecutionBinding }] = await Promise.all([
+    import('../server/services/sessionMetadataReader.js'),
+    import('../server/services/sessionExecutionBinding.js'),
+  ])
+  const metadata: ExecutionMetadata = {}
+  await streamSessionMetadata(path, entry => {
+    if (entry.type === 'session-meta') applyExecutionMetadata(metadata, entry)
+  })
+  if (metadata.rawExecutionBinding === undefined) return
+  if (!sessionId) throw new Error('Cannot verify the execution binding without a session ID.')
+  const { executionBinding } = readExecutionBinding(sessionId, getCwd(), metadata.cliRuntimeId, metadata.rawExecutionBinding)
+  if (executionBinding?.driverId !== 'legacy-echoflow-runtime') {
+    throw new Error('Resume this session with its bound runtime in EchoFlow AgentMates.')
+  }
+}
+
 /**
  * Loads a conversation for resume from various sources.
  * This is the centralized function for loading and deserializing conversations.
@@ -648,8 +680,11 @@ export async function loadConversationForResume(
       return null
     }
 
-    const profilePath = sourceJsonlFile ?? log?.fullPath
-    if (profilePath) await assertSessionAgentProfile(profilePath)
+    const transcriptPath = sourceJsonlFile ?? log?.fullPath
+    if (transcriptPath) {
+      await assertSessionAgentProfile(transcriptPath)
+      await assertCliExecutionBinding(transcriptPath, sessionId ?? (log ? getSessionIdFromLog(log) : undefined))
+    }
 
     if (log) {
       // Load full messages for lite logs

@@ -3,6 +3,8 @@ import { AntigravityControls } from '@/components/controls/CliRuntimeSelector'
 import { ChatInput } from '@/components/chat/ChatInput'
 import { MessageList } from '@/components/chat/MessageList'
 import { useSideChatStore } from '@/stores/sideChatStore'
+import { useTabStore } from '@/stores/tabStore'
+import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { useChatStore } from '@/stores/chatStore'
 import { useTranslation } from '@/i18n'
@@ -14,6 +16,7 @@ export function SideChatSurface({ parentSessionId, sideChatId, visible = true }:
 }) {
   const t = useTranslation()
   const engine = useChatStore(state => state.sessions[sideChatId]?.antigravity)
+  const runId = useChatStore(state => state.sessions[sideChatId]?.runtimeSnapshot?.runId)
   const configuration = useChatStore(state => state.sessions[sideChatId]?.runtimeSnapshot?.configuration)
   const connection = useChatStore(state => state.sessions[sideChatId]?.connectionState)
   const connected = connection === 'connected'
@@ -42,10 +45,27 @@ export function SideChatSurface({ parentSessionId, sideChatId, visible = true }:
         {empty && !entry.expired && <div className="pointer-events-none absolute inset-0 flex items-center justify-center"><EmptyState variant="plain" title={t('sideChat.title')} description={t('sideChat.emptyDescription')} /></div>}
         <MessageList sessionId={sideChatId} compact />
       </div>
-      {!entry.expired && engine?.state === 'active' && (
+      {visible && !entry.expired && engine?.state === 'active' && (
         <div className="px-3 pb-2">
-          <AntigravityControls antigravity={engine} configuration={configuration} disabled={!connected}
-            onConfig={(key, value) => setConfig(sideChatId, key, value)} />
+          <AntigravityControls
+            key={JSON.stringify([sideChatId, runId, configuration?.revision])}
+            antigravity={engine}
+            configuration={configuration}
+            disabled={!connected}
+            onConfig={(key, value) => {
+              // A native picker may finish between the store update and the next render.
+              const workspace = useWorkspaceStore.getState()
+              const parent = workspace.bySession[parentSessionId]
+              if (parent) {
+                const tab = workspace.getActiveTab(parentSessionId, 'side')
+                if (parent.layout === 'hidden' || useTabStore.getState().activeTabId !== parentSessionId) return
+                if (tab?.kind !== 'side-chat' || tab.sideChatId !== sideChatId) return
+              }
+              const current = useChatStore.getState().sessions[sideChatId]?.runtimeSnapshot
+              if (current?.runId !== runId || current?.configuration?.revision !== configuration?.revision) return
+              setConfig(sideChatId, key, value)
+            }}
+          />
         </div>
       )}
       {entry.expired

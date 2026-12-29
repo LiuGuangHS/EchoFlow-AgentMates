@@ -93,7 +93,7 @@ test('bundled skills are offered, gated by the caller-supplied availability, and
 // The pill exists only as this model text, so every reader of a sent prompt —
 // the desktop bubble and the session title — has to recognise the exact output.
 describe('capability mention model text readers', () => {
-  const owner = plugin('office', { mcpServers: { docs: { type: 'stdio', command: 'docs' } } })
+  const owner = plugin('office', { mcpServers: { docs: { type: 'stdio', command: 'docs', args: [] } } })
   const result = buildCapabilityMentions({ enabledPlugins: [owner], commands: [pluginSkill('office:documents', owner), skill('quoted"name')] })
   const skillText = result.skills.find(item => item.name === 'quoted"name')!.modelText!
   const pluginText = result.plugins[0]!.modelText!

@@ -1,3 +1,5 @@
+import process from 'node:process'
+
 const startupStdout = process.env.MOCK_SDK_STARTUP_STDOUT || ''
 const startupStderr = process.env.MOCK_SDK_STARTUP_STDERR || ''
 

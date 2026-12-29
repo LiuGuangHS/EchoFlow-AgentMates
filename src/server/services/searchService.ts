@@ -10,10 +10,12 @@ import { createReadStream } from 'fs'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
+import { readSessionArchiveSnapshot, resolveSessionArchive } from '../../utils/sessionArchiveStore.js'
 import { createInterface } from 'readline'
 import { StringDecoder } from 'string_decoder'
 import { ApiError } from '../middleware/errorHandler.js'
 import { ripgrepCommand } from '../../utils/ripgrep.js'
+import { reduceLegacyArchive } from './localIndex/transcriptReducer.js'
 import {
   sessionService,
   type IndexedSessionSearchMetadata,
@@ -201,6 +203,13 @@ type SearchEntryLineRead = {
   entries: Array<{ entry: Record<string, unknown>; lineNumber: number }>
   bytesRead: number
   rangesRead: number
+}
+
+type ExtractedMatches = {
+  matches: SessionMatch[]
+  matchCount: number
+  bytesRead: number
+  legacyArchived: boolean | null
 }
 
 type SearchServiceOptions = {
@@ -410,7 +419,7 @@ export class SearchService {
         { caseSensitive, metrics: options?.metrics, signal: options?.signal },
       )
       if (verifiedContent) {
-        return this.sessionResultsFromContentIndex(
+        const page = await this.sessionResultsFromContentIndex(
           verifiedContent,
           trimmedQuery,
           {
@@ -421,6 +430,11 @@ export class SearchService {
             signal: options?.signal,
           },
         )
+        // Archived owners can consume the projection's entire candidate window.
+        // In that case rank the canonical files after excluding those owners.
+        if (!indexedContent.truncated || page.results.length >= Math.min(limit, SESSION_SEARCH_MAX_FILES)) {
+          return page
+        }
       }
     }
 
@@ -490,8 +504,17 @@ export class SearchService {
     const modifiedBeforeMs = options?.modifiedBefore
       ? Date.parse(options.modifiedBefore)
       : Number.POSITIVE_INFINITY
+    const archivedIds = new Set(sessionService.listArchivedSessionIds())
+    const ordinary = [...candidates.keys()].map(filePath => {
+      const sessionId = path.basename(filePath, '.jsonl')
+      // Nested subagent transcripts belong to projects/<project>/<owner>/…
+      // Keep the original result ID for clients using the file-based search.
+      const parts = path.relative(projectsDir, filePath).split(path.sep)
+      const ownerId = parts.length > 2 ? parts[1]! : sessionId
+      return { filePath, sessionId, ownerId }
+    }).filter(item => !archivedIds.has(item.ownerId) && !archivedIds.has(item.sessionId))
     const ranked = await Promise.all(
-      [...candidates.keys()].map(async (filePath) => {
+      ordinary.map(async ({ filePath, sessionId, ownerId }) => {
         throwIfAborted(options?.signal)
         const indexed = indexedMetadata?.get(path.resolve(filePath))
         let mtimeMs = 0
@@ -500,7 +523,7 @@ export class SearchService {
         } catch {
           // unreadable — sinks to the bottom
         }
-        return { filePath, mtimeMs, indexed }
+        return { filePath, sessionId, ownerId, mtimeMs, indexed }
       }),
     )
     const filteredRanked = ranked.filter(item =>
@@ -526,13 +549,13 @@ export class SearchService {
     throwIfAborted(options?.signal)
 
     // ── Phase B: parse matched lines serially (avoid concurrent big-file reads)
-    const results: SessionSearchResult[] = []
-    for (const { filePath, mtimeMs, indexed } of filesToParse) {
+    const hits: Array<{ ownerId: string; legacyArchived: boolean | null; result: SessionSearchResult }> = []
+    for (const { filePath, sessionId, ownerId, mtimeMs, indexed } of filesToParse) {
       throwIfAborted(options?.signal)
       const lineNumbers = matchedLines.get(path.resolve(filePath))
       if (!lineNumbers || lineNumbers.size === 0) continue
 
-      let extracted: { matches: SessionMatch[]; matchCount: number; bytesRead: number }
+      let extracted: ExtractedMatches
       const targeted = await this.readEntriesAtLines(filePath, lineNumbers)
       throwIfAborted(options?.signal)
       const indexedMetadataVerified = targeted !== null
@@ -544,6 +567,8 @@ export class SearchService {
             { caseSensitive, matchesPerSession },
           ),
           bytesRead: targeted.bytesRead,
+          // The scalar index already contributed its legacy flags to archivedIds.
+          legacyArchived: false,
         }
       } else {
         extracted = await this.extractSessionMatches(
@@ -562,7 +587,6 @@ export class SearchService {
       // All ripgrep hits were JSON noise (no readable user/assistant text).
       if (matchCount === 0) continue
 
-      const sessionId = path.basename(filePath, '.jsonl')
       let title = sessionId
       let projectPath = path.basename(path.dirname(filePath))
       let workDir: string | null = null
@@ -576,16 +600,18 @@ export class SearchService {
         modifiedAt = indexed.modifiedAt
       }
 
-      results.push({
-        sessionId,
-        title,
-        projectPath,
-        workDir,
-        modifiedAt,
-        matchCount,
-        matches,
+      hits.push({
+        ownerId,
+        legacyArchived: extracted.legacyArchived,
+        result: { sessionId, title, projectPath, workDir, modifiedAt, matchCount, matches },
       })
     }
+
+    // A session can be archived while a later file is being read.
+    const snapshot = readSessionArchiveSnapshot(configDir)
+    const results = hits.filter(({ ownerId, legacyArchived, result }) =>
+      !snapshot.ids.has(ownerId) && resolveSessionArchive(snapshot, result.sessionId, legacyArchived) === false,
+    ).map(hit => hit.result)
 
     // Most recently modified first.
     results.sort((a, b) =>
@@ -788,8 +814,10 @@ export class SearchService {
 
     const needle = options.caseSensitive ? query : query.toLowerCase()
     const results: SessionSearchResult[] = []
+    const archivedIds = new Set(sessionService.listArchivedSessionIds())
     for (const session of indexedContent.sessions) {
       throwIfAborted(options.signal)
+      if (archivedIds.has(session.ownerSessionId)) continue
       const exactMatches = session.matches
         .filter((match) => {
           const haystack = options.caseSensitive ? match.body : match.body.toLowerCase()
@@ -1058,10 +1086,11 @@ export class SearchService {
       matchesPerSession: number
       signal?: AbortSignal
     },
-  ): Promise<{ matches: SessionMatch[]; matchCount: number; bytesRead: number }> {
+  ): Promise<ExtractedMatches> {
     throwIfAborted(opts.signal)
     const entries: Array<{ entry: Record<string, unknown>; lineNumber: number }> = []
     let bytesRead = 0
+    let legacyArchived: boolean | null = false
     const input = createReadStream(filePath, { signal: opts.signal })
     const onData = (chunk: Buffer): void => {
       bytesRead += chunk.length
@@ -1073,12 +1102,14 @@ export class SearchService {
       for await (const line of lines) {
         throwIfAborted(opts.signal)
         lineNumber += 1
-        if (!lineNumbers.has(lineNumber) || !line) continue
+        // Before migration an unindexed file can carry its only archive flag
+        // on an unrelated metadata line. Read it during the existing scan.
+        const matched = lineNumbers.has(lineNumber)
+        if (!matched && !line.includes('"archived"')) continue
         try {
-          entries.push({
-            entry: JSON.parse(line) as Record<string, unknown>,
-            lineNumber,
-          })
+          const entry = JSON.parse(line) as Record<string, unknown>
+          legacyArchived = reduceLegacyArchive(legacyArchived, entry)
+          if (matched) entries.push({ entry, lineNumber })
         } catch {
           // half-written / malformed line
         }
@@ -1086,7 +1117,7 @@ export class SearchService {
     } catch (error) {
       throwIfAborted(opts.signal)
       if (isAbortError(error)) throw error
-      return { matches: [], matchCount: 0, bytesRead }
+      return { matches: [], matchCount: 0, bytesRead, legacyArchived: null }
     } finally {
       input.off('data', onData)
       lines.close()
@@ -1095,6 +1126,7 @@ export class SearchService {
     return {
       ...this.extractSessionMatchesFromEntries(entries, query, opts),
       bytesRead,
+      legacyArchived,
     }
   }
 

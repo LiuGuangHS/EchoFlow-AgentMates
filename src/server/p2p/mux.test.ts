@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import WebSocket from 'ws'
 import { PublicAccessServer } from '../publicAccess.js'
 import { createResumableSocketHandler } from '../ws/resumableStreams.js'
 import { P2PBroker } from './broker.js'
@@ -34,7 +35,7 @@ async function setup() {
     open(ws: { send(text: string): unknown }) { session = ws; ws.send('{"type":"connected"}') },
     message(_ws: unknown, text: string | Buffer) { sessionFrames.push(String(text)) },
     close() {},
-  } as never, { epoch: 'p2p-epoch' })
+  }, { epoch: 'p2p-epoch' })
   let broker: P2PBroker | undefined
   const service = new PublicAccessServer({
     storePath: path.join(dir, 'devices.json'), serverPort: () => 3456,
@@ -49,7 +50,7 @@ async function setup() {
       return Response.json({ ok: true, path: url.pathname, body: request.method === 'GET' ? null : await request.text() })
     },
     handleStatic: async () => null,
-    websocket: sockets as never,
+    websocket: sockets,
     p2p: () => broker,
   })
   broker = new P2PBroker({ gateway: () => service.tunnel() })

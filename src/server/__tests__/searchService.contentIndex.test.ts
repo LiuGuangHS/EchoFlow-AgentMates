@@ -9,6 +9,7 @@ import {
   serializeSourceFingerprint,
 } from '../services/localIndex/sourceFingerprint.js'
 import { sessionService } from '../services/sessionService.js'
+import { writeSessionArchive } from '../../utils/sessionArchiveStore.js'
 
 let scope: string
 let previousConfigDir: string | undefined
@@ -105,6 +106,45 @@ function attachVerification(
 }
 
 describe('SearchService SQLite content path', () => {
+  test('hides a verified owner archived while reading metadata and returns it after restore', async () => {
+    const ownerPath = join(scope, 'projects', '-repo', 'owner-session.jsonl')
+    await writeFile(ownerPath, JSON.stringify({
+      type: 'user', uuid: 'message-1', timestamp: '2026-07-16T00:00:00.000Z',
+      message: { role: 'user', content: 'SQLite indexed content needle' },
+    }) + '\n')
+    const indexed = attachVerification(indexedResult(), await verificationFields(ownerPath))
+    let reads = 0
+    const service = new SearchService({
+      searchIndexedContent: () => indexed,
+      getMetadataForPaths: async () => {
+        if (++reads === 1) writeSessionArchive(scope, 'owner-session', true)
+        return null
+      },
+      resolveRipgrepCommand: () => { throw new Error('Expected the verified content index') },
+    })
+    expect(await service.searchSessions('needle')).toEqual({ results: [], truncated: false })
+    writeSessionArchive(scope, 'owner-session', false)
+    const restored = await service.searchSessions('needle')
+    expect(restored.results.map(row => row.sessionId)).toEqual(['owner-session'])
+    expect(reads).toBe(2)
+  })
+
+  test('finds an older ordinary hit when archived owners fill a truncated index page', async () => {
+    await writeFile(join(scope, 'projects', '-repo', 'ordinary.jsonl'), JSON.stringify({
+      type: 'user', message: { role: 'user', content: 'ordinary needle' },
+    }) + '\n')
+    const ownerPath = join(scope, 'projects', '-repo', 'owner-session.jsonl')
+    await writeFile(ownerPath, JSON.stringify({
+      type: 'user', uuid: 'message-1', timestamp: '2026-07-16T00:00:00.000Z',
+      message: { role: 'user', content: 'SQLite indexed content needle' },
+    }) + '\n')
+    writeSessionArchive(scope, 'owner-session', true)
+    const indexed = attachVerification(indexedResult({ truncated: true }), await verificationFields(ownerPath))
+    const service = new SearchService({ searchIndexedContent: () => indexed, resolveRipgrepCommand: noRipgrep })
+    const page = await service.searchSessions('needle', { limit: 1 })
+    expect(page.results.map(row => row.sessionId)).toEqual(['ordinary'])
+  })
+
   test('uses a ready content projection without invoking rg', async () => {
     const ownerPath = join(scope, 'projects', '-repo', 'owner-session.jsonl')
     const canonicalLine = `${JSON.stringify({

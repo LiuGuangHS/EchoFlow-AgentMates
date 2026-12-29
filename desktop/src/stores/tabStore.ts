@@ -1,13 +1,14 @@
 import { create } from 'zustand'
 import { sessionsApi } from '../api/sessions'
 import { ApiError } from '../api/client'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { dropSession as dropVirtualHeightSession } from '../components/chat/virtualHeightCache'
 import { createLocalTerminalRuntimeId, destroyTerminalRuntime } from '../lib/terminalRuntime'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { t } from '../i18n'
 import { teamMemberSessionId } from '../types/team'
 import { readTabBehavior, tabExtensions, unsupportedTabLayout } from '../lib/tabBehavior'
-import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from '../lib/legacyPreferenceMigration'
+import { readTabLayoutPreference } from '../lib/persistenceMigrations'
 import { useUIStore } from './uiStore'
 
 const TAB_STORAGE_KEY = 'agentmates-open-tabs'
@@ -75,9 +76,10 @@ type TabPersistence = {
 
 function readSavedTabs(): TabPersistence | null | undefined {
   // undefined means that the current client must leave this layout untouched.
-  if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(localStorage))) return undefined
-  const raw = localStorage.getItem(TAB_STORAGE_KEY)
-  if (!raw) return null
+  const { current, legacy, writable } = readTabLayoutPreference(localStorage)
+  if (!writable) return undefined
+  const raw = current ?? legacy
+  if (raw === null) return null
   const parsed = JSON.parse(raw)
   if (unsupportedTabLayout(parsed)) return undefined
   if (Array.isArray(parsed)) return { openTabs: parsed, activeTabId: null }
@@ -320,6 +322,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
   },
 
   returnFromTeamWorkbench: (tabId) => {
+    if (get().activeTabId !== tabId) return
     const tab = get().tabs.find((current) => current.sessionId === tabId)
     if (tab?.type !== 'team') return
 
@@ -349,23 +352,36 @@ export const useTabStore = create<TabStore>((set, get) => ({
       returnTabId: resolvedReturnTabId,
     }
 
+    const origin = tabViews.get(resolvedReturnTabId)
     set({
       tabs: tabs.some((current) => current.sessionId === tabId)
         ? tabs.map((current) => current.sessionId === tabId ? tab : current)
         : [...tabs, tab],
       activeTabId: tabId,
     })
+    const memberView = tabViews.get(tabId)
+    if (memberView) {
+      memberView.origin = origin && { openedAt: origin.openedAt, owner: connectionSignal() }
+    }
     get().saveTabs()
     return tabId
   },
 
   returnFromTeamMember: (tabId) => {
-    const tab = get().tabs.find((current) => current.sessionId === tabId)
+    const { tabs, activeTabId } = get()
+    if (activeTabId !== tabId) return
+    const tab = tabs.find((current) => current.sessionId === tabId)
     if (tab?.type !== 'team-member') return
 
-    const returnTabId = tab.returnTabId
-    if (returnTabId && get().tabs.some((current) => current.sessionId === returnTabId)) {
-      get().setActiveTab(returnTabId)
+    const target = tabs.find(current => current.sessionId === tab.returnTabId)
+    if (target) {
+      const view = tabViews.get(target.sessionId)
+      const origin = tabViews.get(tabId)?.origin
+      if (view && origin?.openedAt === view.openedAt && target.type === 'team' &&
+          target.teamLeadSessionId === tab.teamLeadSessionId) {
+        view.returningMember = { tab, owner: origin.owner }
+      }
+      get().setActiveTab(target.sessionId)
     } else if (tab.teamLeadSessionId) {
       get().openTeamWorkbenchTab(tab.teamLeadSessionId)
     }
@@ -535,10 +551,12 @@ export const useTabStore = create<TabStore>((set, get) => ({
   },
 
   restoreTabs: async () => {
+    const owner = connectionSignal()
     try {
       const restoreStartedWith = get()
       const runtimeSelections = useSessionRuntimeStore.getState().selections
       const restoreStillCurrent = () => {
+        if (owner.aborted) return false
         const current = get()
         // An explicit retry merges with live edits. Initial launch still yields to navigation.
         if (restoreStartedWith.pendingRestore) return current.pendingRestore !== null
@@ -571,7 +589,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
           return
         }
         set({ tabs: [], activeTabId: null })
-        if (Object.keys(parsed).every(key => key === 'openTabs' || key === 'activeTabId')) {
+        if (parsed.openTabs.length && Object.keys(parsed).every(key => key === 'openTabs' || key === 'activeTabId')) {
           localStorage.removeItem(TAB_STORAGE_KEY)
         }
         return
@@ -675,33 +693,69 @@ export const useTabStore = create<TabStore>((set, get) => ({
         pendingRestore: null,
       })
     } catch (error) {
+      if (owner.aborted) return
       console.error('[tabs] Restoring tabs failed:', error)
       useUIStore.getState().addToast({
         type: 'error',
         message: t('tabs.restoreFailed'),
-        action: { label: t('common.retry'), onClick: () => { void get().restoreTabs() } },
+        action: {
+          label: t('common.retry'),
+          onClick: () => { if (!owner.aborted) void get().restoreTabs() },
+        },
       })
     }
   },
 }))
 
+// A pending layout is merged with live tabs on save or retry. Only the
+// connection that supplied its session metadata can complete that merge.
+subscribeConnection(() => {
+  if (useTabStore.getState().pendingRestore) useTabStore.setState({ pendingRestore: null })
+})
+
 // When each open tab was last on screen in this run. Kept beside the store for
 // the life of the page, so anything reading it (the tab limit) can come and go
 // without losing the order, and pruned as tabs close.
+export type TabLifetime = { readonly openedAt: number }
+type TabView = TabLifetime & {
+  lastViewedAt: number
+  origin?: { openedAt: number; owner: AbortSignal }
+  returningMember?: { tab: Tab; owner: AbortSignal }
+}
 let viewClock = 0
-const lastViewedAt = new Map<string, number>()
+const tabViews = new Map<string, TabView>()
 useTabStore.subscribe((state, previous) => {
-  if (state.activeTabId && state.activeTabId !== previous.activeTabId) {
-    lastViewedAt.set(state.activeTabId, ++viewClock)
+  if (state.activeTabId !== previous.activeTabId) {
+    const previousView = previous.activeTabId && tabViews.get(previous.activeTabId)
+    if (previousView) delete previousView.returningMember
+    if (state.activeTabId) {
+      const view = tabViews.get(state.activeTabId)
+      const now = ++viewClock
+      if (view) view.lastViewedAt = now
+      else tabViews.set(state.activeTabId, { openedAt: now, lastViewedAt: now })
+    }
   }
   if (state.tabs === previous.tabs) return
   const openIds = new Set(state.tabs.map((tab) => tab.sessionId))
-  for (const tabId of lastViewedAt.keys()) {
-    if (!openIds.has(tabId)) lastViewedAt.delete(tabId)
+  for (const tabId of tabViews.keys()) {
+    if (!openIds.has(tabId)) tabViews.delete(tabId)
   }
 })
 
 /** Larger is more recent; 0 for a tab not shown since the page loaded. */
 export function getTabLastViewed(tabId: string): number {
-  return lastViewedAt.get(tabId) ?? 0
+  return tabViews.get(tabId)?.lastViewedAt ?? 0
+}
+
+/** Stable across title and status updates. A reopened tab gets a new identity. */
+export function getTabLifetime(tabId: string): TabLifetime | undefined {
+  return tabViews.get(tabId)
+}
+
+export function takeReturningTeamMember(tabId: string): Tab | undefined {
+  const view = tabViews.get(tabId)
+  if (!view?.returningMember || useTabStore.getState().activeTabId !== tabId) return
+  const { tab, owner } = view.returningMember
+  delete view.returningMember
+  if (!owner.aborted) return tab
 }

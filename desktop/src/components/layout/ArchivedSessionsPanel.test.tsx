@@ -188,21 +188,65 @@ describe('ArchivedSessionsPanel', () => {
     }
   })
 
-  it('restarts offset pagination after restoring a row, so the next archived session is not skipped', async () => {
+  it('advances by requested ranges across sparse and empty archive pages', async () => {
     mocks.list
-      .mockResolvedValueOnce({ sessions: [session('a'), session('b')], total: 3 })
-      .mockResolvedValueOnce({ sessions: [session('b')], total: 2 })
-      .mockResolvedValueOnce({ sessions: [session('c', '/work/other')], total: 2 })
+      .mockResolvedValueOnce({ sessions: [], total: 101 })
+      .mockResolvedValueOnce({ sessions: [session('a')], total: 101 })
+      .mockResolvedValueOnce({ sessions: [session('b')], total: 101 })
+    render(<ArchivedSessionsPanel touch onBack={vi.fn()} />)
+
+    const more = await screen.findByRole('button', { name: 'Load more' })
+    fireEvent.click(more)
+    await screen.findByText('Session a')
+    fireEvent.click(more)
+    expect(await screen.findByText('Session b')).toBeVisible()
+    expect(mocks.list.mock.calls.map(([params]) => params.offset)).toEqual([0, 50, 100])
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
+  })
+
+  it('keeps an empty archive page with a next cursor actionable on touch', async () => {
+    mocks.history
+      .mockResolvedValueOnce({ sessions: [], nextCursor: 'cursor' })
+      .mockResolvedValueOnce({ sessions: [session('next')], nextCursor: null })
+    render(<ArchivedSessionsPanel projectRoot="/work/project" touch onBack={vi.fn()} />)
+    const more = await screen.findByRole('button', { name: 'Load more' })
+    expect(screen.queryByText('No archived sessions')).not.toBeInTheDocument()
+    expect(more).toHaveClass('min-h-11')
+    fireEvent.click(more)
+    expect(await screen.findByText('Session next')).toBeVisible()
+    expect(mocks.history.mock.calls[1]![0].cursor).toBe('cursor')
+  })
+
+  it.each([undefined, '/work/project'])('rejects an ordinary page from a host ignoring the archive filter for %s', async (root) => {
+    const list = root ? mocks.history : mocks.list
+    list.mockResolvedValueOnce({ sessions: [{ ...session('ordinary'), archived: undefined }], nextCursor: null, total: 1 })
+      .mockResolvedValueOnce({ sessions: [session('archived')], nextCursor: null, total: 1 })
+    render(<ArchivedSessionsPanel projectRoot={root} touch onBack={vi.fn()} />)
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    expect(screen.queryByText('Session ordinary')).not.toBeInTheDocument()
+    expect(retry).toHaveClass('min-h-11')
+    fireEvent.click(retry)
+    expect(await screen.findByText('Session archived')).toBeVisible()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
+  it('restarts offset pagination after restoring a row, so the next archived session is not skipped', async () => {
+    const retained = Array.from({ length: 49 }, (_, index) => session('kept-' + index))
+    mocks.list
+      .mockResolvedValueOnce({ sessions: [session('a'), ...retained], total: 52 })
+      .mockResolvedValueOnce({ sessions: [...retained, session('b')], total: 51 })
+      .mockResolvedValueOnce({ sessions: [session('c', '/work/other')], total: 51 })
     render(<ArchivedSessionsPanel onBack={vi.fn()} />)
 
     fireEvent.click(await screen.findByRole('button', { name: 'Restore session: Session a' }))
     await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2))
     expect(mocks.setSessionArchived).toHaveBeenCalledWith('a', false)
     await waitFor(() => expect(screen.queryByText('Session a')).not.toBeInTheDocument())
+    expect(await screen.findByText('Session b')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
     expect(await screen.findByText('Session c')).toBeInTheDocument()
     expect(screen.getByRole('region', { name: 'other' })).toBeInTheDocument()
-    expect(mocks.list.mock.calls.map(([params]) => params.offset)).toEqual([0, 0, 1])
+    expect(mocks.list.mock.calls.map(([params]) => params.offset)).toEqual([0, 0, 50])
     expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
   })
 

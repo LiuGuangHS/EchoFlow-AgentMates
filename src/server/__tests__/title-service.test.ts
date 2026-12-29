@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -568,10 +569,10 @@ describe('titleService', () => {
   test('skips AI titles without a request while DeepSeek Account is signed out', async () => {
     await new ProviderService().activateProvider('deepseek-account')
     let called = false
-    globalThis.fetch = (async () => {
+    globalThis.fetch = offlineFetch(async () => {
       called = true
       return Response.json({})
-    }) as typeof fetch
+    })
 
     await expect(generateTitle('please name this session')).resolves.toBeNull()
     expect(called).toBe(false)
