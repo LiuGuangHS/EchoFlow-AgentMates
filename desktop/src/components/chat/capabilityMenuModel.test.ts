@@ -173,8 +173,10 @@ describe('buildCapabilitySections', () => {
   })
 
   it('groups connectors into connected, needing attention and three suggestions', () => {
+    // The pending Notion connector owns this plugin. Only its same-named peer gets an MCP fallback.
+    const pendingPlugin = { ...mcpPlugin, id: 'notion@haha-connectors' }
     const item = rootItem(buildInput({
-      plugins: [feishuPlugin, mcpPlugin, docsPlugin],
+      plugins: [feishuPlugin, pendingPlugin, mcpPlugin, docsPlugin],
       connectors: [
         feishu,
         dingtalk,
@@ -217,6 +219,12 @@ describe('buildCapabilitySections', () => {
       group: 'chat.capabilities.connectorsSuggested',
       button: { label: 'chat.capabilities.connectorConnect', action: { type: 'market', section: 'plugins', connectorId: 'github' } },
     })
+    const targets = ['notion', 'linear', 'github', 'context7', 'figma'].map(connectorId => ({
+      type: 'market', section: 'plugins', connectorId,
+    }))
+    const rows = item.children!.filter(child => child.button)
+    expect(rows.map(row => row.action)).toEqual(targets)
+    expect(rows.map(row => row.button!.action)).toEqual(targets)
     expect(item.children!.at(-1)).toMatchObject({
       label: 'chat.capabilities.connectorsBrowseCount#9',
       action: { type: 'market', section: 'plugins' },
@@ -245,11 +253,17 @@ describe('buildCapabilitySections', () => {
   })
 
   it('shows plugins through their skills and connectors, keeping the rest searchable', () => {
-    const sections = buildCapabilitySections(buildInput({ plugins: [feishuPlugin, mcpPlugin, docsPlugin] }))
+    const hidden = connector('not-supported', { supported: false })
+    const owned = { ...mcpPlugin, id: hidden.pluginId }
+    const sections = buildCapabilitySections(buildInput({
+      connectors: [feishu, dingtalk, hidden], plugins: [feishuPlugin, mcpPlugin, docsPlugin, owned],
+    }))
     const allKeys = (items: CapabilityMenuItem[]): string[] => items.flatMap(item => [item.key, ...allKeys(item.children ?? [])])
     expect(allKeys(sections.flatMap(section => section.items)).some(key => key === 'plugins' || key.startsWith('plugin:'))).toBe(false)
     const searchOnly = sections.flatMap(section => section.searchOnly ?? [])
-    expect(searchOnly.map(item => item.action)).toEqual([{ type: 'insertMention', reference: docsPlugin }])
+    expect(searchOnly.map(item => item.action)).toEqual([
+      { type: 'insertMention', reference: docsPlugin }, { type: 'insertMention', reference: owned },
+    ])
   })
 
   it('makes Agent Team a switch, or a way to Settings when it is turned off there', () => {
