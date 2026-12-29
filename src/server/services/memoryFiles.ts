@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
-import { constants, type Dirent, type Stats } from 'node:fs'
+import { constants, type Stats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
-import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import { collectMemoryMarkdown } from '../../memdir/memoryScan.js'
+import { getMemoryBaseDir } from '../../memdir/projectMemory.js'
 import { getErrnoCode, isENOENT } from '../../utils/errors.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
@@ -57,7 +58,7 @@ async function resolveChild(
 }
 
 export async function resolveMemoryProjectsDir(allowMissing = false): Promise<string> {
-  const config = getClaudeConfigHomeDir()
+  const config = getMemoryBaseDir()
   if (allowMissing) await fs.mkdir(config, { recursive: true, mode: 0o700 })
   const root = await fs.realpath(config)
   return resolveChild(root, 'projects', root, allowMissing)
@@ -71,6 +72,9 @@ export async function resolveMemoryDirectory(
   if (!isValidProjectId(projectId)) throw ApiError.badRequest('Invalid projectId')
   const projects = projectsDir ?? await resolveMemoryProjectsDir(allowMissing)
   const project = await resolveChild(projects, projectId, projects, allowMissing)
+  if (path.relative(path.join(projects, projectId), project)) {
+    throw ApiError.badRequest('Linked memory project directory')
+  }
   return resolveChild(project, 'memory', project, allowMissing)
 }
 
@@ -88,52 +92,8 @@ export async function resolveMemoryFilePath(
   return target
 }
 
-// Counts and the tree use the same logical paths. A directory can have more
-// than one visible alias, but must never lead back to its own ancestors.
-export async function collectMemoryFiles(memoryDir: string) {
-  const files: Array<{ relativePath: string; fullPath: string }> = []
-  const ancestors = new Set<string>()
-  let followedLinks = 0
-
-  async function walk(dir: string, prefix: string): Promise<void> {
-    if (ancestors.has(dir)) return
-    let entries: Dirent[]
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    entries.sort((a, b) => {
-      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1
-      return a.name.localeCompare(b.name)
-    })
-    ancestors.add(dir)
-    for (const entry of entries) {
-      if (files.length >= MAX_MEMORY_FILES) break
-      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
-      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
-      let fullPath = path.join(dir, entry.name)
-      let target: Dirent | Stats = entry
-      if (entry.isSymbolicLink()) {
-        if (++followedLinks > MAX_MEMORY_FILES) continue
-        try {
-          fullPath = await resolveChild(dir, entry.name, memoryDir, false)
-          target = await fs.lstat(fullPath)
-        } catch {
-          continue
-        }
-      }
-      if (target.isDirectory()) {
-        await walk(fullPath, relativePath)
-      } else if (target.isFile() && entry.name.endsWith('.md') && fullPath.endsWith('.md')) {
-        files.push({ relativePath, fullPath })
-      }
-    }
-    ancestors.delete(dir)
-  }
-
-  await walk(memoryDir, '')
-  return files
+export function collectMemoryFiles(memoryDir: string) {
+  return collectMemoryMarkdown(memoryDir, { limit: MAX_MEMORY_FILES })
 }
 
 export function memoryRevision(stat: Stats, content: Buffer | string): string {

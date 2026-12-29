@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -61,6 +61,47 @@ describe('voice vocabulary file (persistence)', () => {
     await expect(fs.stat(filePath)).rejects.toThrow()
   })
 
+  test('a future version installed during a staged write survives with all its data', async () => {
+    const initial = store()
+    await initial.add([{ term: 'Original' }])
+    const replacement = JSON.stringify({ version: 2, newFields: ['keep'] })
+    const write = fs.writeFile
+    const replace = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await write(...args)
+      if (String(args[0]).startsWith(filePath + '.tmp-')) await write(filePath, replacement)
+    })
+    try {
+      await rejectsWith(initial.add([{ term: 'Stale' }]), 409)
+    } finally { replace.mockRestore() }
+    expect(await fs.readFile(filePath, 'utf8')).toBe(replacement)
+    expect(await fs.readdir(path.dirname(filePath))).toEqual([path.basename(filePath)])
+  })
+
+  test.each([2, '1', null, -1, 1.5])('refuses unsupported version %p without touching the original file', async version => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    const original = JSON.stringify({ version, terms: { future: ['saved'] }, history: { more: true } })
+    await fs.writeFile(filePath, original)
+    const current = store()
+    await rejectsWith(current.read(), 409)
+    await rejectsWith(current.snapshot(), 409)
+    await rejectsWith(current.add([{ term: 'Added' }]), 409)
+    await rejectsWith(current.update('saved', { term: 'Updated', aliases: [] }), 409)
+    await rejectsWith(current.remove('saved'), 409)
+    await rejectsWith(current.recordSuggestions([{ from: 'done', to: 'Dune' }]), 409)
+    await rejectsWith(current.dismissSuggestion('Dune'), 409)
+    await rejectsWith(current.markHistoryRun(), 409)
+    await rejectsWith(store().read(), 409)
+    expect(await fs.readFile(filePath, 'utf8')).toBe(original)
+    expect(await fs.readdir(path.dirname(filePath))).toEqual([path.basename(filePath)])
+  })
+
+  test.each([undefined, 0])('upgrades legacy version %p when the first term is added', async version => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    await fs.writeFile(filePath, JSON.stringify({ version, terms: [{ term: 'Old', extra: 1 }], keep: true }))
+    await store().add([{ term: 'New' }])
+    expect(await readFile()).toMatchObject({ version: 1, keep: true, terms: [{ term: 'Old', extra: 1 }, { term: 'New' }] })
+  })
+
   test('a v1 file reads its valid entries and keeps every unknown field through a write', async () => {
     await fs.mkdir(path.dirname(filePath), { recursive: true })
     await fs.copyFile(FIXTURE_V1, filePath)
@@ -103,6 +144,25 @@ describe('voice vocabulary file (persistence)', () => {
     expect(await fs.readFile(path.join(path.dirname(filePath), kept[0]!), 'utf-8')).toBe(corrupt)
     expect((await readFile()).terms.map((entry: { term: string }) => entry.term)).toEqual(['Codex'])
     expect(siblings.filter(name => name.includes('.tmp-'))).toEqual([])
+  })
+
+  test.each([
+    Buffer.from([0xff, 0xfe, 0x7b, 0x00]),
+    Buffer.concat([Buffer.from('{"version":1,"extra":"'), Buffer.from([0xff]), Buffer.from('"}')]),
+  ])('keeps the original bytes of a non-UTF8 vocabulary, including on backup failure (%#)', async original => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    await fs.writeFile(filePath, original)
+    const clock = spyOn(Date, 'now').mockReturnValue(123456)
+    const existing = filePath + '.corrupt-123456'
+    await fs.writeFile(existing, 'previous')
+    try {
+      await expect(store().add([{ term: 'Codex' }])).rejects.toThrow()
+      expect(await fs.readFile(filePath)).toEqual(original)
+      expect(await fs.readFile(existing, 'utf8')).toBe('previous')
+    } finally { clock.mockRestore() }
+    await store().add([{ term: 'Codex' }])
+    const sibling = (await fs.readdir(path.dirname(filePath))).find(name => name.includes('.corrupt-') && name !== path.basename(existing))
+    expect(await fs.readFile(path.join(path.dirname(filePath), sibling!))).toEqual(original)
   })
 
   test('a JSON value that is not an object is treated as corrupt too', async () => {

@@ -2,7 +2,7 @@ import { lstat, realpath } from 'fs/promises'
 import { dirname, join, resolve, sep } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { getErrnoCode } from '../utils/errors.js'
-import { getAutoMemPath, isAutoMemoryEnabled } from './paths.js'
+import { getAutoMemChildPath, isAutoMemoryEnabled } from './paths.js'
 
 /**
  * Error thrown when a path validation detects a traversal or injection attempt.
@@ -78,19 +78,19 @@ export function isTeamMemoryEnabled(): boolean {
 }
 
 /**
- * Returns the team memory path: <memoryBase>/projects/<sanitized-project-root>/memory/team/
+ * Returns the team memory path: <memoryBase>/projects/<memory-id>/memory/team/
  * Lives as a subdirectory of the auto-memory directory, scoped per-project.
  */
 export function getTeamMemPath(): string {
-  return (join(getAutoMemPath(), 'team') + sep).normalize('NFC')
+  return getAutoMemChildPath('team') + sep
 }
 
 /**
- * Returns the team memory entrypoint: <memoryBase>/projects/<sanitized-project-root>/memory/team/MEMORY.md
+ * Returns the team memory entrypoint: <memoryBase>/projects/<memory-id>/memory/team/MEMORY.md
  * Lives as a subdirectory of the auto-memory directory, scoped per-project.
  */
 export function getTeamMemEntrypoint(): string {
-  return join(getAutoMemPath(), 'team', 'MEMORY.md')
+  return getAutoMemChildPath('team', 'MEMORY.md')
 }
 
 /**

@@ -195,7 +195,8 @@ describe('prepare', () => {
     expect(downloading.some(state => state.resource === 'model.int8.onnx' && state.source?.startsWith('http://127.0.0.1'))).toBe(true)
 
     const layout = senseVoiceLayout(dataRoot)
-    expect(await readFile(join(layout.models, 'tokens.txt'))).toEqual(assets!.byTarget['tokens.txt']!.content)
+    const tokens = await readFile(join(layout.models, 'tokens.txt'))
+    expect(assets?.byTarget['tokens.txt']?.content.equals(tokens)).toBe(true)
     expect(await readFile(join(layout.runtimeRoot, 'node_modules', 'sherpa-onnx-node', 'sherpa-onnx.js'), 'utf8')).toBe('module.exports = {}')
     expect(await readFile(join(layout.runtimeRoot, 'node_modules', 'sherpa-onnx-test-arch', 'sherpa-onnx.node'), 'utf8')).toBe('native-bytes')
     // No tarballs or staging directories are left behind.
@@ -239,7 +240,8 @@ describe('prepare', () => {
     expect((await provider.preparation.status()).phase).toBe('unprepared')
     await prepareCollecting(provider)
     expect(await provider.preparation.status()).toEqual({ phase: 'ready' })
-    expect(await readFile(model)).toEqual(assets!.byTarget['model.int8.onnx']!.content)
+    const repaired = await readFile(model)
+    expect(assets?.byTarget['model.int8.onnx']?.content.equals(repaired)).toBe(true)
 
     await rm(join(layout.models, 'tokens.txt'))
     expect((await provider.preparation.status()).phase).toBe('unprepared')
@@ -279,7 +281,8 @@ describe('prepare', () => {
     const runtimeBytes = assets!.items.slice(0, 2).reduce((sum, item) => sum + item.asset.bytes, 0)
     expect(resumed?.resumedFromBytes).toBe(runtimeBytes + partial)
     expect(assets!.byTarget['model.int8.onnx']!.fixture.gets().at(-1)?.range).toBe(`bytes=${partial}-`)
-    expect(await readFile(join(layout.models, 'model.int8.onnx'))).toEqual(assets!.byTarget['model.int8.onnx']!.content)
+    const downloaded = await readFile(join(layout.models, 'model.int8.onnx'))
+    expect(assets?.byTarget['model.int8.onnx']?.content.equals(downloaded)).toBe(true)
     expect(await provider.preparation.status()).toEqual({ phase: 'ready' })
   })
 

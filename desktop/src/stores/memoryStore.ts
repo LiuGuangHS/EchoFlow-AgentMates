@@ -8,6 +8,17 @@ function canSelectMemoryProject(project: MemoryProject): boolean {
   return project.exists || project.fileCount > 0
 }
 
+function canOpenAutomatically(project: MemoryProject): boolean {
+  if (!project.isCurrent || !project.fileCount) return false
+  // A legacy POSIX/UNC or drive path slug can identify several repositories.
+  // The settings API retains isCurrent as a display hint on older directories.
+  if (/^(?:-|[a-z]--)/i.test(project.id)) return false
+  if (project.id.startsWith('memory~')) {
+    return /^memory~[a-f0-9]{32}~v2-[a-f0-9]{24}(?:~[a-zA-Z0-9_-]+)?$/.test(project.id)
+  }
+  return true
+}
+
 function hasDraft(state: MemoryStore): boolean {
   return !!state.selectedFile && state.draftContent !== state.selectedFile.content
 }
@@ -25,14 +36,25 @@ let filesRequest = 0
 let fileRequest = 0
 let saveRequest = 0
 
-function invalidateProjectContext() {
+function resetSelection(selectedProjectId: string | null) {
   filesRequest += 1
   fileRequest += 1
   saveRequest += 1
+  return {
+    selectedProjectId,
+    files: [],
+    selectedFile: null,
+    draftContent: '',
+    lastSavedAt: null,
+    isLoadingFiles: false,
+    isLoadingFile: false,
+    isSaving: false,
+  }
 }
 
 type MemoryStore = {
   projects: MemoryProject[]
+  projectCwd?: string
   files: MemoryFile[]
   selectedProjectId: string | null
   selectedFile: MemoryFileSnapshot | null
@@ -68,17 +90,25 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
 
   fetchProjects: async (cwd) => {
     const request = ++projectsRequest
-    set({ isLoadingProjects: true, error: null })
+    const initial = get()
+    const changing = initial.projectCwd !== cwd && !hasDraft(initial) && !initial.isSaving
+    set({
+      isLoadingProjects: true,
+      error: null,
+      ...(changing && { ...resetSelection(null), projectCwd: cwd }),
+    })
     try {
       const { projects } = await memoryApi.listProjects(cwd)
       if (request !== projectsRequest) return
       const selectableProjects = projects.filter(canSelectMemoryProject)
-      const current = selectableProjects.find((project) => project.isCurrent)
+      const current = selectableProjects.find(canOpenAutomatically)
       const state = get()
       const previousSelectedProjectId = state.selectedProjectId
       const previous = state.projects.find(project => project.id === previousSelectedProjectId)
-      const stillExists = selectableProjects.some(project => project.id === previousSelectedProjectId)
-      if (!stillExists && previousSelectedProjectId && (hasDraft(state) || state.isSaving)) {
+      const keepSelection = state.projectCwd === cwd &&
+        (!previous || !canOpenAutomatically(previous) || current?.id === previousSelectedProjectId) &&
+        selectableProjects.some(project => project.id === previousSelectedProjectId)
+      if (!keepSelection && previousSelectedProjectId && (hasDraft(state) || state.isSaving)) {
         const missing = previous && !projects.some(project => project.id === previous.id)
         set({
           projects: missing ? [{ ...previous, exists: false, fileCount: 0 }, ...projects] : projects,
@@ -86,28 +116,13 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
         })
         return
       }
-      const selectedProjectId =
-        previousSelectedProjectId && stillExists
-          ? previousSelectedProjectId
-          : current?.id ?? selectableProjects[0]?.id ?? null
-      if (selectedProjectId !== previousSelectedProjectId) {
-        invalidateProjectContext()
-      }
+      // Opening the first file is automatic. A different project requires an explicit choice.
+      const selectedProjectId = keepSelection ? previousSelectedProjectId : current?.id ?? null
       set({
         projects,
-        selectedProjectId,
+        projectCwd: cwd,
         isLoadingProjects: false,
-        ...(selectedProjectId === previousSelectedProjectId
-          ? {}
-          : {
-              files: [],
-              selectedFile: null,
-              draftContent: '',
-              lastSavedAt: null,
-              isLoadingFiles: false,
-              isLoadingFile: false,
-              isSaving: false,
-            }),
+        ...(selectedProjectId !== previousSelectedProjectId && resetSelection(selectedProjectId)),
       })
     } catch (err) {
       if (request !== projectsRequest) return
@@ -118,18 +133,10 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
   selectProject: (projectId) => {
     if (get().selectedProjectId === projectId) return
     projectsRequest += 1
-    invalidateProjectContext()
     set({
-      selectedProjectId: projectId,
+      ...resetSelection(projectId),
       isLoadingProjects: false,
-      files: [],
-      selectedFile: null,
-      draftContent: '',
-      isLoadingFiles: false,
-      isLoadingFile: false,
-      isSaving: false,
       error: null,
-      lastSavedAt: null,
     })
   },
 

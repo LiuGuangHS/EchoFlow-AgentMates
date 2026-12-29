@@ -52,6 +52,12 @@ vi.mock('../components/markdown/MarkdownRenderer', async () => {
   }
 })
 
+async function openLegacyMemory() {
+  render(<MemorySettings />)
+  const row = await screen.findByTestId('memory-project-row')
+  await act(async () => { fireEvent.click(row) })
+}
+
 describe('MemorySettings', () => {
   beforeEach(() => {
     for (const method of Object.values(memoryApiMock)) method.mockReset()
@@ -130,8 +136,32 @@ describe('MemorySettings', () => {
     })
   })
 
-  it('opens memory files in preview mode, edits on demand, and returns to preview after save', async () => {
+  it('shows legacy project metadata without opening the body until the user selects it', async () => {
     render(<MemorySettings />)
+    const row = await screen.findByTestId('memory-project-row')
+    expect(row).toHaveTextContent('workspace/demo')
+    expect(memoryApiMock.listFiles).not.toHaveBeenCalled()
+    expect(memoryApiMock.readFile).not.toHaveBeenCalled()
+    fireEvent.click(row)
+    expect(await screen.findByTestId('markdown-preview')).toHaveTextContent('Project Memory')
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(memoryApiMock.readFile).toHaveBeenCalledTimes(2))
+    expect(useMemoryStore.getState().selectedProjectId).toBe('-workspace-demo')
+  })
+
+  it('opens the active checkout automatically when the server returns a scoped memory id', async () => {
+    const id = 'memory~' + 'a'.repeat(32) + '~v2-' + 'b'.repeat(24)
+    memoryApiMock.listProjects.mockResolvedValue({ projects: [{
+      id, label: '/workspace/demo', memoryDir: '/tmp/claude/projects/' + id + '/memory',
+      exists: true, fileCount: 1, isCurrent: true,
+    }] })
+    render(<MemorySettings />)
+    expect(await screen.findByTestId('markdown-preview')).toHaveTextContent('Project Memory')
+    expect(memoryApiMock.readFile).toHaveBeenCalledWith(id, 'MEMORY.md')
+  })
+
+  it('opens memory files in preview mode, edits on demand, and returns to preview after save', async () => {
+    await openLegacyMemory()
 
     expect(await screen.findByText('Project Memory')).toBeInTheDocument()
     expect(memoryApiMock.listProjects).toHaveBeenCalledWith('/workspace/demo')
@@ -199,7 +229,7 @@ describe('MemorySettings', () => {
   })
 
   it.each(['Refresh', 'MEMORY.md'])('reloads the current body and revision on %s', async (button) => {
-    render(<MemorySettings />)
+    await openLegacyMemory()
     await screen.findByTestId('markdown-preview')
     const file = {
       path: 'MEMORY.md', content: '# Edited on disk', updatedAt: '2026-05-01T01:00:00.000Z',
@@ -219,7 +249,7 @@ describe('MemorySettings', () => {
   it.each(['Refresh', 'MEMORY.md'])('discards a draft only after confirmation and a successful %s read', async button => {
     const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
     try {
-      render(<MemorySettings />)
+      await openLegacyMemory()
       fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
       const editor = screen.getByLabelText('Editor')
       fireEvent.change(editor, { target: { value: 'keep this draft' } })
@@ -244,7 +274,7 @@ describe('MemorySettings', () => {
 
   it('leaves an initial missing file visible as an error until a manual retry', async () => {
     memoryApiMock.readFile.mockRejectedValueOnce(new ApiError(404, { error: 'NOT_FOUND' }))
-    render(<MemorySettings />)
+    await openLegacyMemory()
     expect(await screen.findByRole('alert')).toHaveTextContent('File not found.')
     expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
@@ -254,7 +284,7 @@ describe('MemorySettings', () => {
 
   it('honors a chat request to reread the current file and protects a draft from a second request', async () => {
     const path = '/tmp/claude/projects/-workspace-demo/memory/MEMORY.md'
-    render(<MemorySettings />)
+    await openLegacyMemory()
     await screen.findByTestId('markdown-preview')
     memoryApiMock.readFile.mockResolvedValueOnce({
       file: { path: 'MEMORY.md', content: '# From chat', bytes: 11, updatedAt: '2026-05-01T01:00:00.000Z' },
@@ -282,7 +312,7 @@ describe('MemorySettings', () => {
       { ...base, path: 'MEMORY.md', name: 'MEMORY.md', title: 'MEMORY.md', isIndex: true },
       { ...base, path: 'manual.md', name: 'manual.md', title: 'Manual', isIndex: false },
     ] })
-    render(<MemorySettings />)
+    await openLegacyMemory()
     await screen.findByTestId('markdown-preview')
     let finish!: () => void
     memoryApiMock.readFile.mockReturnValueOnce(new Promise(resolve => {
@@ -298,7 +328,7 @@ describe('MemorySettings', () => {
   })
 
   it('lets the markdown editor fill the remaining detail pane height', async () => {
-    render(<MemorySettings />)
+    await openLegacyMemory()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
 
@@ -308,7 +338,7 @@ describe('MemorySettings', () => {
   })
 
   it('cancels edit mode by discarding the unsaved draft', async () => {
-    render(<MemorySettings />)
+    await openLegacyMemory()
 
     expect(await screen.findByTestId('markdown-preview')).toHaveTextContent('Project Memory')
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
@@ -361,7 +391,7 @@ describe('MemorySettings', () => {
       },
     }))
 
-    render(<MemorySettings />)
+    await openLegacyMemory()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     const editor = await screen.findByLabelText('Editor')
@@ -411,7 +441,7 @@ describe('MemorySettings', () => {
     let resolveFirstSave!: (value: { ok: true; file: { path: string; updatedAt: string; bytes: number } }) => void
     memoryApiMock.saveFile.mockReturnValueOnce(new Promise((resolve) => { resolveFirstSave = resolve }))
 
-    render(<MemorySettings />)
+    await openLegacyMemory()
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     fireEvent.change(screen.getByLabelText('Editor'), { target: { value: '# First edit' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
@@ -451,7 +481,7 @@ describe('MemorySettings', () => {
       { path: 'notes/manual.md', name: 'manual.md', title: 'Manual', bytes: 18, updatedAt: '2026-05-01T00:00:00.000Z', isIndex: false },
     ] })
 
-    render(<MemorySettings />)
+    await openLegacyMemory()
     await screen.findByTestId('markdown-preview')
     act(() => useMemoryStore.setState({ draftContent: '# Unsaved preview' }))
 
@@ -464,7 +494,7 @@ describe('MemorySettings', () => {
   })
 
   it('saves with the platform shortcut while editing and returns to preview mode', async () => {
-    render(<MemorySettings />)
+    await openLegacyMemory()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     const editor = await screen.findByLabelText('Editor')
@@ -569,7 +599,7 @@ describe('MemorySettings', () => {
       },
     }))
 
-    render(<MemorySettings />)
+    await openLegacyMemory()
 
     expect(await screen.findByRole('button', { name: 'Toggle notes' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Toggle archive' })).toBeInTheDocument()
@@ -628,7 +658,7 @@ describe('MemorySettings', () => {
       },
     }))
 
-    render(<MemorySettings />)
+    await openLegacyMemory()
 
     fireEvent.click(await screen.findByRole('link', { name: 'Manual' }))
 
@@ -649,7 +679,7 @@ describe('MemorySettings', () => {
       },
     })
 
-    render(<MemorySettings />)
+    await openLegacyMemory()
 
     expect(await screen.findByTestId('markdown-preview')).toHaveTextContent('Project Memory')
     expect(screen.getByTestId('markdown-preview')).not.toHaveTextContent('type: project')

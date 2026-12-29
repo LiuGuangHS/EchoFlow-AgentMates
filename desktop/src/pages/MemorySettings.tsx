@@ -8,6 +8,7 @@ import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { MarkdownRenderer } from '../components/markdown/MarkdownRenderer'
 import { useTranslation } from '../i18n'
 import { formatBytes } from '../lib/formatBytes'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { useMemoryStore } from '../stores/memoryStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useUIStore } from '../stores/uiStore'
@@ -51,7 +52,9 @@ export function MemorySettings() {
     () => sessions.find((session) => session.id === activeSessionId),
     [activeSessionId, sessions],
   )
-  const activeCwd = activeSession?.workDir || activeSession?.projectPath || undefined
+  const workspace = getPhoneWorkspace()
+  const draftDir = useUIStore(state => workspace && state.newSessionDraft?.workDir)
+  const activeCwd = activeSession?.workDir || draftDir || workspace?.projectRoot || activeSession?.projectPath || undefined
   const selectedProject = projects.find((project) => project.id === selectedProjectId) ?? null
   const isDirty = Boolean(selectedFile && draftContent !== selectedFile.content)
   const canLeaveDirtyEdit = useCallback(

@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { handleMemoryApi } from '../api/memory.js'
 import { sanitizePath } from '../../utils/path.js'
+import { getProjectRoot, setProjectRoot } from '../../bootstrap/state.js'
+import { getAutoMemPath } from '../../memdir/paths.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
@@ -39,7 +42,197 @@ afterEach(async () => {
   await fs.rm(tmpDir, { recursive: true, force: true })
 })
 
+async function listProjects(cwd: string) {
+  const response = await request('GET', `/api/memory/projects?cwd=${encodeURIComponent(cwd)}`)
+  expect(response.status).toBe(200)
+  return (await response.json() as {
+    projects: Array<{ id: string; label: string; isCurrent: boolean; memoryDir: string }>
+  }).projects
+}
+
 describe('memory API', () => {
+  it.each([
+    ['demo-a', 'demo_a'],
+    ['甲方', '乙方'],
+  ])('keeps CLI and settings on the same distinct memories for %s and %s', async (first, second) => {
+    const original = getProjectRoot()
+    const a = path.join(tmpDir, first)
+    const b = path.join(tmpDir, second)
+    try {
+      for (const cwd of [a, b]) await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+      setProjectRoot(a)
+      const directoryA = getAutoMemPath()
+      await fs.mkdir(directoryA, { recursive: true })
+      await fs.writeFile(path.join(directoryA, 'MEMORY.md'), 'only A')
+      expect((await listProjects(b)).some(project => project.isCurrent)).toBe(false)
+
+      setProjectRoot(b)
+      const directoryB = getAutoMemPath()
+      await fs.mkdir(directoryB, { recursive: true })
+      // Prompt setup creates the directory even before the first memory is written.
+      expect((await listProjects(b)).some(project => project.isCurrent)).toBe(false)
+      await fs.writeFile(path.join(directoryB, 'MEMORY.md'), 'only B', { flag: 'wx' })
+      const listed = await listProjects(b)
+      expect(listed).toHaveLength(2)
+      expect(listed[0]).toMatchObject({ label: b, isCurrent: true, memoryDir: path.resolve(directoryB) })
+      expect(listed[1]).toMatchObject({ label: a, isCurrent: false })
+      const projectId = listed[0]!.id
+      const read = await request('GET', `/api/memory/file?projectId=${projectId}&path=MEMORY.md`)
+      const { file } = await read.json() as { file: { content: string; updatedAt: string; bytes: number; revision: string } }
+      expect(file.content).toBe('only B')
+      const save = await request('PUT', '/api/memory/file', {
+        projectId, path: 'MEMORY.md', content: 'B updated',
+        expectedUpdatedAt: file.updatedAt, expectedBytes: file.bytes, expectedRevision: file.revision,
+      })
+      expect(save.status).toBe(200)
+      expect(await fs.readFile(path.join(directoryB, 'MEMORY.md'), 'utf8')).toBe('B updated')
+      expect(await fs.readFile(path.join(directoryA, 'MEMORY.md'), 'utf8')).toBe('only A')
+      expect((await listProjects(a))[0]?.id).toBe(listed[1]?.id)
+    } finally {
+      getAutoMemPath.cache.clear?.()
+      setProjectRoot(original)
+    }
+  })
+
+  it('keeps an unconfirmed old memory out of the active project after an empty session and a mid-file conflict', async () => {
+    const a = path.join(tmpDir, 'demo-a')
+    const b = path.join(tmpDir, 'demo_a')
+    for (const cwd of [a, b]) await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+    const id = sanitizePath(a)
+    const project = path.join(tmpDir, 'projects', id)
+    await fs.mkdir(path.join(project, 'memory'), { recursive: true })
+    await fs.writeFile(path.join(project, 'memory', 'MEMORY.md'), 'only A')
+    const session = path.join(project, 'b.jsonl')
+    const meta = JSON.stringify({ type: 'session-meta', workDir: b, isMeta: true })
+    await fs.writeFile(session, meta)
+    expect(await listProjects(b)).toMatchObject([{ id, isCurrent: false }])
+    const padding = JSON.stringify({ type: 'assistant', content: 'x'.repeat(96 * 1024) })
+    await fs.writeFile(session, [meta, padding, JSON.stringify({ type: 'user', cwd: a }), padding, meta].join('\n'))
+    expect(await listProjects(b)).toMatchObject([{ id, isCurrent: false }])
+    expect(await fs.readdir(path.dirname(project))).toEqual([id])
+  })
+
+  it('keeps ambiguous old memories explicitly accessible regardless of the first recorded cwd', async () => {
+    const a = path.join(tmpDir, 'demo-a')
+    const b = path.join(tmpDir, 'demo_a')
+    for (const cwd of [a, b]) await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+    const id = sanitizePath(a)
+    const directory = path.join(tmpDir, 'projects', id)
+    const memoryDir = path.join(directory, 'memory')
+    await fs.mkdir(memoryDir, { recursive: true })
+    await fs.writeFile(path.join(memoryDir, 'MEMORY.md'), 'old')
+    const [first, second] = await Promise.all([listProjects(a), listProjects(b)])
+    for (const result of [first, second]) {
+      expect(result).toMatchObject([{ id, memoryDir, isCurrent: false }])
+    }
+    const read = await request('GET', `/api/memory/file?projectId=${id}&path=MEMORY.md`)
+    expect(await read.json()).toMatchObject({ file: { content: 'old' } })
+    await fs.writeFile(path.join(directory, 'first.jsonl'), JSON.stringify({ type: 'user', cwd: a }))
+    expect(await listProjects(a)).toMatchObject([{ id, isCurrent: false, label: id }])
+    expect(await listProjects(b)).toMatchObject([{ id, isCurrent: false, label: id }])
+    await fs.writeFile(path.join(directory, 'second.jsonl'), JSON.stringify({ type: 'user', cwd: b }))
+    for (const cwd of [a, b, tmpDir]) {
+      const projects = await listProjects(cwd)
+      expect(projects).toMatchObject([{ id, isCurrent: false }])
+      expect([a, b]).not.toContain(projects[0]?.label)
+    }
+    expect(await fs.readFile(path.join(memoryDir, 'MEMORY.md'), 'utf8')).toBe('old')
+  })
+
+  it('opens the desktop launcher’s memory from the main repository and its authenticated worktree only', async () => {
+    const main = path.join(tmpDir, 'demo-a')
+    const other = path.join(tmpDir, 'demo_a')
+    const worktree = path.join(tmpDir, 'worktree')
+    const gitDir = path.join(main, '.git', 'worktrees', 'example')
+    await fs.mkdir(gitDir, { recursive: true })
+    await fs.mkdir(path.join(other, '.git'), { recursive: true })
+    await fs.mkdir(worktree)
+    await fs.writeFile(path.join(worktree, '.git'), 'gitdir: ' + gitDir)
+    await fs.writeFile(path.join(gitDir, 'commondir'), '../..')
+    await fs.writeFile(path.join(gitDir, 'gitdir'), path.join(worktree, '.git'))
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `
+      import fs from 'node:fs/promises'
+      globalThis.fetch = async () => { throw new Error('Unexpected network request') }
+      const { ConversationService } = await import(${JSON.stringify(path.resolve(import.meta.dir, '../services/conversationService.ts'))})
+      const service = new ConversationService()
+      service.shouldMarkManagedOAuth = () => false
+      Object.assign(process.env, await service.buildChildEnv(process.cwd()))
+      const { getAutoMemPath, getAutoMemEntrypoint } = await import(${JSON.stringify(path.resolve(import.meta.dir, '../../memdir/paths.ts'))})
+      await fs.mkdir(getAutoMemPath(), { recursive: true })
+      await fs.writeFile(getAutoMemEntrypoint(), 'from desktop', { flag: 'wx' })
+    `], {
+      cwd: worktree,
+      env: createSandboxedTestEnvironment(tmpDir, { CLAUDE_CONFIG_DIR: tmpDir }),
+      stdout: 'pipe', stderr: 'pipe', timeout: 15000,
+    })
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect({ code, stderr, stdout }).toEqual({ code: 0, stderr: '', stdout: '' })
+    const projects = await listProjects(main)
+    expect(projects).toMatchObject([{ label: main, isCurrent: true }])
+    expect(await listProjects(worktree)).toEqual(projects)
+    expect(await listProjects(other)).toMatchObject([{ label: main, isCurrent: false }])
+    expect(await fs.readFile(path.join(projects[0]!.memoryDir, 'MEMORY.md'), 'utf8')).toBe('from desktop')
+    await fs.rename(path.join(worktree, '.git'), path.join(tmpDir, 'previous-link'))
+    await fs.mkdir(path.join(worktree, '.git'))
+    expect(await listProjects(worktree)).toMatchObject([{ label: main, isCurrent: false }])
+  }, 20000)
+
+  it('never assigns an unconfirmed legacy directory on GET or CLI startup, including after a colliding session starts', async () => {
+    const a = path.join(tmpDir, '甲方')
+    const b = path.join(tmpDir, '乙方')
+    for (const cwd of [a, b]) await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+    const id = sanitizePath(a)
+    const projects = path.join(tmpDir, 'projects')
+    const memory = path.join(projects, id, 'memory')
+    await fs.mkdir(memory, { recursive: true })
+    await fs.writeFile(path.join(memory, 'MEMORY.md'), 'A')
+    await fs.writeFile(path.join(projects, id, 'a.jsonl'), JSON.stringify({ type: 'user', cwd: a }))
+    expect(await listProjects(a)).toMatchObject([{ id, isCurrent: false }])
+    expect(await fs.readdir(projects)).toEqual([id])
+    const previous = getProjectRoot()
+    try {
+      setProjectRoot(a)
+      expect(path.resolve(getAutoMemPath())).not.toBe(memory)
+      await fs.writeFile(path.join(projects, id, 'b.jsonl'), JSON.stringify({ type: 'user', cwd: b }))
+      expect(await listProjects(a)).toMatchObject([{ id, label: id, isCurrent: false }])
+      expect(await listProjects(b)).toMatchObject([{ id, isCurrent: false }])
+      expect(await fs.readdir(projects)).toEqual([id])
+      expect(await fs.readdir(memory)).toEqual(['MEMORY.md'])
+      expect(await fs.readFile(path.join(memory, 'MEMORY.md'), 'utf8')).toBe('A')
+    } finally {
+      setProjectRoot(previous)
+      getAutoMemPath.cache.clear?.()
+    }
+  })
+
+  it('does not infer ownership from an ambiguous directory hierarchy', async () => {
+    const nested = path.join(tmpDir, 'workspace', 'app')
+    const sibling = path.join(tmpDir, 'workspace-app')
+    for (const cwd of [nested, sibling]) await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+    const id = sanitizePath(nested)
+    await fs.mkdir(path.join(tmpDir, 'projects', id, 'memory'), { recursive: true })
+    for (const cwd of [nested, sibling]) {
+      expect(await listProjects(cwd)).toMatchObject([{ id, isCurrent: false }])
+    }
+  })
+
+  it('rejects a project directory alias to a sibling before reading or writing memory', async () => {
+    const projects = path.join(tmpDir, 'projects')
+    const original = path.join(projects, 'one', 'memory', 'MEMORY.md')
+    await fs.mkdir(path.dirname(original), { recursive: true })
+    await fs.writeFile(original, 'only A')
+    await fs.symlink(path.join(projects, 'one'), path.join(projects, 'two'), 'dir')
+    expect((await listProjects(tmpDir)).map(project => project.id)).toEqual(['one'])
+    expect((await request('GET', '/api/memory/file?projectId=two&path=MEMORY.md')).status).toBe(400)
+    const write = await request('PUT', '/api/memory/file', {
+      projectId: 'two', path: 'MEMORY.md', content: 'wrong project',
+    })
+    expect(write.status).toBe(400)
+    expect(await fs.readFile(original, 'utf8')).toBe('only A')
+  })
+
   it('does not fabricate a current memory project when no memory directory exists', async () => {
     const cwd = path.join(tmpDir, 'fresh-install', 'app')
 

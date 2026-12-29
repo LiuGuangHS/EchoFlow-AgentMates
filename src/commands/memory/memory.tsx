@@ -11,6 +11,7 @@ import { getClaudeConfigHomeDir } from '../../utils/envUtils.js';
 import { getErrnoCode } from '../../utils/errors.js';
 import { logError } from '../../utils/log.js';
 import { editFileInEditor } from '../../utils/promptEditor.js';
+import { chooseProjectMemory } from './recovery.js'
 function MemoryCommand({
   onDone
 }: {
@@ -73,6 +74,9 @@ function MemoryCommand({
         </React.Suspense>
 
         <Box marginTop={1}>
+          <Text dimColor>/memory recover to choose older notes · /memory reset to undo</Text>
+        </Box>
+        <Box>
           <Text dimColor>
             Learn more: <Link url="https://code.claude.com/docs/en/memory" />
           </Text>
@@ -80,7 +84,11 @@ function MemoryCommand({
       </Box>
     </Dialog>;
 }
-export const call: LocalJSXCommandCall = async onDone => {
+export const call: LocalJSXCommandCall = async (onDone, _context, args) => {
+  const action = args?.trim()
+  if (action === 'recover' || action === 'reset') {
+    return chooseProjectMemory(action, onDone)
+  }
   // Clear + prime before rendering — Suspense handles the unprimed case,
   // but awaiting here avoids a fallback flash on initial open.
   clearMemoryFileCaches();

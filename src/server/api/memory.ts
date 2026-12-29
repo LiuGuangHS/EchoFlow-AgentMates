@@ -13,11 +13,17 @@ import { homedir } from 'node:os'
 import * as path from 'node:path'
 import { getErrnoCode } from '../../utils/errors.js'
 import { parseFrontmatter } from '../../utils/frontmatterParser.js'
-import { findCanonicalGitRoot } from '../../utils/git.js'
 import { sanitizePath } from '../../utils/path.js'
-import { extractJsonStringField, getProjectsDir } from '../../utils/sessionStoragePortable.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { getCwd } from '../../utils/cwd.js'
 import { parseMemoryType } from '../../memdir/memoryTypes.js'
+import {
+  getMemoryBaseDir,
+  memoryProjectLabel,
+  parseMemorySession,
+  resolveProjectMemory,
+} from '../../memdir/projectMemory.js'
+import { resolveMobileProject } from '../services/mobileProject.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import {
   collectMemoryFiles,
@@ -95,12 +101,7 @@ export async function handleMemoryApi(
 }
 
 async function listMemoryProjects(cwd?: string): Promise<MemoryProject[]> {
-  const currentCwd = cwd || getCwd()
-  const currentProjectId = getProjectIdForCwd(currentCwd)
-  const projects = new Map<string, MemoryProject>()
-
-  addProject(projects, currentProjectId, true)
-
+  const currentCwd = isMobileSidecar() ? await resolveMobileProject(cwd) : cwd || getCwd()
   let entries: import('node:fs').Dirent[]
   let projectsDir: string
   try {
@@ -110,28 +111,30 @@ async function listMemoryProjects(cwd?: string): Promise<MemoryProject[]> {
     return []
   }
 
-  for (const entry of entries) {
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
-    addProject(projects, entry.name, entry.name === currentProjectId)
-  }
-
+  const current = resolveProjectMemory(currentCwd, projectsDir)
+  const projects = path.join(getMemoryBaseDir(), 'projects')
   const resolved = await Promise.all(
-    Array.from(projects.values()).map(async project => {
+    entries.map(async (entry): Promise<MemoryProject | undefined> => {
+      const id = entry.name
+      if (!entry.isDirectory() || !isValidProjectId(id)) return
       let memoryDir: string
       try {
-        memoryDir = await resolveMemoryDirectory(project.id, false, projectsDir)
-        if (!(await directoryExists(memoryDir))) return project
+        memoryDir = await resolveMemoryDirectory(id, false, projectsDir)
+        if (!(await directoryExists(memoryDir))) return
       } catch {
         // An inaccessible or invalid project must not hide its siblings.
-        return project
+        return
       }
       const [files, label] = await Promise.all([
         collectMemoryFiles(memoryDir),
-        resolveProjectLabel(project.id, currentCwd),
+        resolveProjectLabel(id, current, projectsDir),
       ])
+      if (!files.length && memoryProjectLabel(id)) return
       return {
-        ...project,
+        id,
         label,
+        memoryDir: path.join(projects, id, 'memory'),
+        isCurrent: id === current.id && files.length > 0,
         exists: true,
         fileCount: files.length,
       }
@@ -139,29 +142,12 @@ async function listMemoryProjects(cwd?: string): Promise<MemoryProject[]> {
   )
 
   return resolved
-    .filter((project) => project.exists)
+    .filter((project): project is MemoryProject => project !== undefined)
     .sort((a, b) => {
       if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
       if (a.fileCount !== b.fileCount) return b.fileCount - a.fileCount
       return a.label.localeCompare(b.label)
     })
-}
-
-function addProject(projects: Map<string, MemoryProject>, id: string, isCurrent: boolean) {
-  if (!isValidProjectId(id)) return
-  const existing = projects.get(id)
-  if (existing) {
-    existing.isCurrent = existing.isCurrent || isCurrent
-    return
-  }
-  projects.set(id, {
-    id,
-    label: unsanitizeProjectLabel(id),
-    memoryDir: path.join(getProjectsDir(), id, 'memory'),
-    exists: false,
-    fileCount: 0,
-    isCurrent,
-  })
 }
 
 async function listMemoryFiles(projectId: string): Promise<MemoryFile[]> {
@@ -338,53 +324,43 @@ function requireMemoryPath(value: string | null | undefined): string {
   return normalized
 }
 
-function getProjectIdForCwd(cwd: string): string {
-  return sanitizePath(findCanonicalGitRoot(cwd) ?? cwd)
-}
+async function resolveProjectLabel(
+  projectId: string,
+  current: ReturnType<typeof resolveProjectMemory>,
+  projectsDir: string,
+): Promise<string> {
+  if (projectId === current.id) return current.root
+  if (projectId === current.legacyId) return current.legacyOwner ?? projectId
+  const label = memoryProjectLabel(projectId)
+  if (label) return label
 
-async function resolveProjectLabel(projectId: string, currentCwd: string): Promise<string> {
-  const currentRoot = findCanonicalGitRoot(currentCwd) ?? currentCwd
-  if (sanitizePath(currentRoot) === projectId) return currentRoot
-
-  const sessionPath = await inferProjectPathFromSessionFiles(projectId)
+  const sessionPath = await inferProjectPathFromSessionFiles(path.join(projectsDir, projectId))
   if (sessionPath) return sessionPath
 
   const filesystemPath = await inferProjectPathFromExistingDirectory(projectId)
   return filesystemPath ?? unsanitizeProjectLabel(projectId)
 }
 
-async function inferProjectPathFromSessionFiles(projectId: string): Promise<string | undefined> {
-  const projectDir = path.join(getProjectsDir(), projectId)
-  let entries: import('node:fs').Dirent[]
+async function inferProjectPathFromSessionFiles(projectDir: string): Promise<string | undefined> {
+  // Labels are only hints. When transcripts disagree, show the actual
+  // directory ID instead of attributing a legacy memory to the last writer.
+  const id = path.basename(projectDir)
   try {
-    entries = await fs.readdir(projectDir, { withFileTypes: true })
-  } catch {
-    return undefined
-  }
-
-  const sessionFiles: Array<{ filePath: string; mtimeMs: number }> = []
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
-    const filePath = path.join(projectDir, entry.name)
-    try {
-      const stat = await fs.stat(filePath)
-      sessionFiles.push({ filePath, mtimeMs: stat.mtimeMs })
-    } catch {
-      // A racing delete should not hide the rest of the memory projects.
+    const entries = await fs.readdir(projectDir, { withFileTypes: true })
+    const sessions = entries.filter(entry => entry.name.endsWith('.jsonl'))
+    if (sessions.length > PROJECT_LABEL_SESSION_SCAN_LIMIT) return id
+    let owner: string | undefined
+    for (const entry of sessions) {
+      if (!entry.isFile()) return id
+      const head = await readFileHead(path.join(projectDir, entry.name), PROJECT_LABEL_HEAD_BYTES)
+      const candidate = parseMemorySession(head)?.owner
+      if (!candidate || sanitizePath(candidate) !== id || (owner && owner !== candidate)) return id
+      owner = candidate
     }
+    return owner
+  } catch {
+    return id
   }
-
-  sessionFiles.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  for (const { filePath } of sessionFiles.slice(0, PROJECT_LABEL_SESSION_SCAN_LIMIT)) {
-    const head = await readFileHead(filePath, PROJECT_LABEL_HEAD_BYTES)
-    const candidate =
-      extractJsonStringField(head, 'cwd') ??
-      extractJsonStringField(head, 'workDir') ??
-      extractJsonStringField(head, 'projectPath')
-    if (candidate && path.isAbsolute(candidate)) return candidate.normalize('NFC')
-  }
-
-  return undefined
 }
 
 async function readFileHead(filePath: string, bytes: number): Promise<string> {
@@ -392,9 +368,8 @@ async function readFileHead(filePath: string, bytes: number): Promise<string> {
   try {
     const buffer = Buffer.alloc(bytes)
     const { bytesRead } = await handle.read(buffer, 0, bytes, 0)
-    return buffer.subarray(0, bytesRead).toString('utf-8')
-  } catch {
-    return ''
+    const head = buffer.subarray(0, bytesRead).toString('utf-8')
+    return bytesRead === bytes ? head.slice(0, head.lastIndexOf('\n') + 1) : head
   } finally {
     await handle.close()
   }
