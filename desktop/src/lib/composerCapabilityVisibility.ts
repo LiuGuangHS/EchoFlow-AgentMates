@@ -1,5 +1,7 @@
-export {
+import * as capabilityVisibility from '../../../src/shared/composerCapabilityVisibility'
+
+export const {
   isComposerPluginVisible,
   isComposerReferenceVisible,
   isComposerSlashCommandVisible,
-} from '../../../src/shared/composerCapabilityVisibility'
+} = capabilityVisibility

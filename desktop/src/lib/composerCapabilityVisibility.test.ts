@@ -18,6 +18,14 @@ describe('withdrawn managed packages in composer discovery', () => {
     expect(isComposerSlashCommandVisible({ name, description: '', kind: 'skill', source: 'user' })).toBe(true)
   })
 
+  it('keeps agents and local skills visible when a managed command has the same name', () => {
+    const name = 'office-mcp-builder:review'
+    expect(isComposerSlashCommandVisible({ name, kind: 'skill', source: 'plugin' })).toBe(false)
+    expect(isComposerSlashCommandVisible({ name, kind: 'agent', source: 'plugin' })).toBe(true)
+    expect(isComposerSlashCommandVisible({ name, kind: 'skill', source: 'user' })).toBe(true)
+    expect(isComposerReferenceVisible(reference('skill', name, 'project'))).toBe(true)
+  })
+
   it('does not hide unrelated packages, similar namespaces or personal namespaced skills', () => {
     for (const id of ['office-hyperframes@haha-connectors', 'office-drawio@haha-connectors', 'office-obsidian@haha-connectors', 'office-frontend-design@another-market']) {
       expect(isComposerReferenceVisible(reference('plugin', id, id))).toBe(true)

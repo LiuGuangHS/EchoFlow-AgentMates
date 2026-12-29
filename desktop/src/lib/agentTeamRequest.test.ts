@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { extractRestoredUserDisplay } from '@/stores/chatStore'
+import { stripAgentTeamRequest as readSharedRequest, withAgentTeamRequest as writeSharedRequest } from '../../../src/shared/agentTeamRequest'
 import { AGENT_TEAM_REQUEST_INSTRUCTION, stripAgentTeamRequest, withAgentTeamRequest } from './agentTeamRequest'
 
 describe('agent team request', () => {
@@ -14,6 +15,13 @@ describe('agent team request', () => {
     expect(stripAgentTeamRequest('plain text')).toEqual({ content: 'plain text', requested: false })
     const quoted = 'Why does <agent-team-request> show up in logs?'
     expect(stripAgentTeamRequest(quoted)).toEqual({ content: quoted, requested: false })
+  })
+
+  it('restores an attachment-only team turn and preserves desktop text across clients', () => {
+    const incoming = writeSharedRequest('')
+    expect(extractRestoredUserDisplay(incoming)).toMatchObject({ content: '', modelContent: incoming })
+    const content = '检查附件\n\nKeep the literal <agent-team-request> in the reply.'
+    expect(readSharedRequest(withAgentTeamRequest(content))).toEqual({ content, requested: true })
   })
 
   it('shows only the typed text when a team request is restored from history', () => {
