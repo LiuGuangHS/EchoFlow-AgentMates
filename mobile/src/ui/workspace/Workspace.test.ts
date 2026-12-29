@@ -1,5 +1,6 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
+import { expoNavigation } from '../test/routeParams'
 
 const setup = `
   const { ApiClient } = require('./src/core/client')
@@ -62,14 +63,15 @@ const setup = `
   stub('expo-crypto', 'randomUUID')
   stub('expo-clipboard', 'setStringAsync')
   mock.module('react-native', () => ({
-    Platform: { OS: 'android' }, Image: 'Image', TextInput: 'TextInput', View: 'View',
+    AppState, Platform: { OS: 'android' }, Image: 'Image', TextInput: 'TextInput', View: 'View',
     Pressable: 'Pressable', ScrollView: 'ScrollView', useWindowDimensions: () => ({ height: 820 }),
     Animated: { Value: class { interpolate() {} }, timing: () => ({ start() {} }), View: 'AnimatedView' },
     BackHandler: { addEventListener: () => ({ remove() {} }) }, Easing: { out() {} },
   }))
   mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 20, bottom: 0 }) }))
   mock.module('expo-router', () => ({
-    Stack: { Screen: 'Stack.Screen' }, useLocalSearchParams: () => route, useFocusEffect: fn => effect(fn, [fn]),
+    Stack: { Screen: 'Stack.Screen' }, useLocalSearchParams: () => route, useRoute: () => ({ params: route }),
+    useFocusEffect: fn => effect(fn, [fn]),
     router: { push: input => navigation.push(input), setParams: params => Object.assign(route, params) },
   }))
   stub('expo-linear-gradient', 'LinearGradient')
@@ -86,6 +88,272 @@ const setup = `
     return page
   }
 `
+
+const fileRouting = expoNavigation + `
+  function follow(target) {
+    Object.assign(route, routeParams(target))
+  }
+`
+
+test('native file preview distinguishes literal percent escapes from spaces and path separators', () => {
+  phoneScreen(setup + fileRouting + `
+    route.tab = 'all'
+    const paths = ['报告%20A.md', '报告 A.md', '目录/%2E%2E/甲%2F乙 #&+.md', '普通100%.md']
+    replies['workspace/tree'].entries = [{ path: paths[0], name: paths[0], isDirectory: false }]
+    const files = await open('files')
+    const row = find(files.render(), TreeFileRow).props
+    row.onOpenFile(row.item.entry.path)
+    files.dispose()
+    for (const path of paths) {
+      follow(path === paths[0] ? navigation.pop() : { pathname: '/file', params: { id: route.id, host: route.host, path } })
+      const file = await open('file')
+      assert.equal(requests.at(-1).pathname, root + 'workspace/file')
+      assert.equal(requests.at(-1).searchParams.get('path'), path)
+      file.dispose()
+    }
+  `)
+})
+
+test.each(['报告%20A.md', '报告 A.md'])('a workspace diff preserves literal escapes on push and next file from %s', first => {
+  phoneScreen(setup + fileRouting + `
+    const paths = [${JSON.stringify(first)}, '目录/甲%2F乙.md']
+    replies['workspace/status'].changedFiles = paths.map(path => ({ path, status: 'modified' }))
+    replies['workspace/diff'] = { state: 'ok', diff: '@@ -1 +1 @@\\n-old\\n+new' }
+    const workspace = await open('workspace')
+    find(workspace.render(), 'Segmented').props.onChange('changes')
+    find(workspace.render(), 'FileChangeRow').props.onPress()
+    follow(navigation.pop())
+    workspace.dispose()
+    const diff = await open('diff')
+    assert.equal(requests.at(-1).searchParams.get('path'), paths[0])
+    const next = diff.render().props.footer.props.children.at(-1)
+    next.props.onPress(next.props.target)
+    diff.render()
+    await tick()
+    assert.equal(requests.at(-1).searchParams.get('path'), paths[1])
+    diff.dispose()
+  `)
+})
+
+const fileRoutes = setup + expoNavigation + `
+  function readRoute(name) {
+    const target = navigation.shift()
+    assert.equal(target.pathname, '/' + name)
+    return routeParams(target)
+  }
+  const literal = '草稿/%2e%2e/第 1 份#%2F%20%25.md'
+`
+
+test('the files sheet and workspace tree preserve literal percent sequences through Expo and preview', () => {
+  phoneScreen(fileRoutes + `
+    route.tab = 'all'
+    replies['workspace/tree'].entries = [{ path: literal, name: literal.split('/').pop(), isDirectory: false }]
+    replies['workspace/file'].truncated = true
+    const files = await open('files')
+    const row = find(files.render(), TreeFileRow).props
+    row.onOpenFile(row.item.entry.path)
+    files.dispose()
+    const workspace = await open('workspace')
+    find(workspace.render(), 'TreeRow').props.onPress()
+    workspace.dispose()
+    const expected = { host: '@phone', id: 'session', path: literal }
+    const targets = [readRoute('file'), readRoute('file')]
+    assert.deepEqual(targets, [expected, expected])
+    Object.assign(route, targets[0])
+    const file = await open('file')
+    assert.equal(requests.at(-1).searchParams.get('path'), literal)
+    const view = file.render()
+    assert.equal(find(view, 'CodeView').props.content, '内容')
+    assert.match(find(view, 'Callout').props.children, /只显示/)
+    assert.equal(find(view.props.right, 'TextButton', '另存为').props.disabled, false)
+    assert.equal(find(view.props.right, 'IconButton', '存储或分享文件').props.disabled, false)
+    file.dispose()
+  `)
+})
+
+test('paired turn and workspace diff routes preserve the recorded file and comparison source', () => {
+  phoneScreen("route.host = 'paired'\n" + fileRoutes + `
+    const recorded = workDir + '/' + literal
+    checkpoint.code.filesChanged = [recorded]
+    replies['turn-checkpoints'].checkpoints = [checkpoint]
+    replies['workspace/status'] = { state: 'ok', isGitRepo: true, changedFiles: [{ path: literal, status: 'modified' }] }
+    const files = await open('files')
+    find(files.render(), ChangedFileRow).props.onPress()
+    files.dispose()
+    const workspace = await open('workspace')
+    find(workspace.render(), 'FileChangeRow').props.onPress()
+    workspace.dispose()
+    assert.deepEqual([readRoute('diff'), readRoute('diff')], [
+      { host: 'paired', id: 'session', source: 'turn', target: 'turn-1', path: recorded },
+      { host: 'paired', id: 'session', source: 'workspace', path: literal },
+    ])
+  `)
+})
+
+test('history opens the exact checkpoint path through the Expo diff route', () => {
+  phoneScreen(fileRoutes + `
+    const recorded = workDir + '/' + literal
+    checkpoint.code.filesChanged = [recorded]
+    replies['turn-checkpoints'].checkpoints = [checkpoint]
+    const history = await open('changes')
+    find(history.render(), 'FileChangeRow').props.onPress()
+    history.dispose()
+    Object.assign(route, readRoute('diff'))
+    const diff = await open('diff')
+    assert.equal(requests.at(-1).pathname, root + 'turn-checkpoints/diff')
+    assert.equal(requests.at(-1).searchParams.get('targetUserMessageId'), 'turn-1')
+    assert.equal(requests.at(-1).searchParams.get('path'), recorded)
+    diff.dispose()
+  `)
+})
+
+test('previous and next keep literal percent sequences when Expo reads setParams', () => {
+  phoneScreen("route.host = 'paired'\n" + fileRoutes + `
+    const first = 'notes%2Fintro.md'
+    replies['workspace/status'].changedFiles = [{ path: first, status: 'modified' }, { path: literal, status: 'added' }]
+    replies['workspace/diff'] = { state: 'ok', diff: '@@ -0,0 +1 @@\\n+added' }
+    Object.assign(route, routeParams({ pathname: '/diff', params: {
+      host: host.id, id: route.id, path: first, source: 'workspace',
+    } }))
+    const diff = await open('diff')
+    assert.equal(requests.at(-1).searchParams.get('path'), first)
+    for (const [index, expected] of [[-1, literal], [0, first]]) {
+      const button = diff.render().props.footer.props.children.at(index)
+      button.props.onPress(button.props.target)
+      assert.equal(route.path, expected)
+      diff.render()
+      await tick()
+      assert.equal(requests.at(-1).pathname, root + 'workspace/diff')
+      assert.equal(requests.at(-1).searchParams.get('path'), expected)
+    }
+    diff.dispose()
+  `)
+})
+
+test('chat and member image actions open the literal file in their own sessions', () => {
+  phoneScreen(fileRoutes + `
+    const { useSessionImages, useRunImages } = require('./src/ui/chat/useSessionImages')
+    const leader = screen(() => useSessionImages(client, 'leader', workDir))
+    const member = screen(() => useRunImages(client, 'leader', { sessionId: 'session', cwd: workDir }))
+    member.render()
+    await tick()
+    for (const path of ['图 #1%2F.png', '100%.png']) {
+      leader.render().openFile(path)
+      member.render().openFile(path)
+      assert.deepEqual([readRoute('file'), readRoute('file')], [
+        { host: '@phone', id: 'leader', path },
+        { host: '@phone', id: 'session', path },
+      ])
+    }
+    leader.dispose()
+    member.dispose()
+  `)
+})
+
+test('the file sheet opens a literal escaped filename rather than the matching subdirectory', () => {
+  phoneScreen(setup + expoNavigation + `
+    route.tab = 'all'
+    for (const name of ['a%2Fb.md', '中文 %20%23%25+#.md', 'a%252Fb.md', '100%.md']) {
+      replies['workspace/tree'].entries = [{ path: name, name, isDirectory: false }]
+      const sheet = await open('files')
+      const row = find(sheet.render(), TreeFileRow)
+      const item = screen(TreeFileRow)
+      find(item.render(row.props), 'Pressable').props.onPress()
+      item.dispose()
+      sheet.dispose()
+      Object.assign(route, routeParams(navigation.pop()))
+      const file = await open('file')
+      assert.equal(requests.at(-1).pathname, root + 'workspace/file')
+      assert.equal(requests.at(-1).searchParams.get('path'), name)
+      file.dispose()
+    }
+  `)
+})
+
+test('changing workspace directories preserves literal escapes through preview and H5 download', () => {
+  phoneScreen("route.host = 'paired'\n" + setup + expoNavigation + `
+    require('react-native').Platform.OS = 'web'
+    const dir = '中文%2F目录'
+    const name = '笔记 #1+%20%23%25.md'
+    const selected = dir + '/' + name
+    replies['workspace/tree'].entries = [{ path: dir, name: dir, isDirectory: true }]
+    const workspace = await open('workspace')
+    find(workspace.render(), 'Segmented').props.onChange('files')
+    replies['workspace/tree'].entries = [{ path: selected, name, isDirectory: false }]
+    find(workspace.render(), 'TreeRow').props.onPress()
+    workspace.render()
+    await tick()
+    assert.equal(requests.at(-1).searchParams.get('path'), dir)
+    find(workspace.render(), 'TreeRow').props.onPress()
+    Object.assign(route, routeParams(navigation.pop()))
+    workspace.dispose()
+    const downloads = [], saved = []
+    mock.module('./src/ui/files/browserDownload', () => ({ saveInBrowser: (_, name) => saved.push(name) }))
+    const file = await open('file')
+    const original = globalThis.fetch
+    globalThis.fetch = async url => {
+      downloads.push(new URL(url))
+      return new Response('fixture')
+    }
+    try {
+      file.render().props.right.props.onPress()
+      await tick()
+      assert.deepEqual([requests.at(-1), ...downloads].map(url => [url.pathname, url.searchParams.get('path')]), [
+        [root + 'workspace/file', selected],
+        [root + 'workspace/download', selected],
+      ])
+      assert.deepEqual(saved, [name])
+    } finally {
+      globalThis.fetch = original
+      file.dispose()
+    }
+  `)
+})
+
+test.each(['files', 'changes', 'workspace'])('the %s diff opens the exact recorded path through Expo navigation', entry => {
+  phoneScreen(setup + expoNavigation + `
+    const entry = ${JSON.stringify(entry)}
+    const selected = (entry === 'workspace' ? '' : workDir + '/') + '中文/a%2Fb.md'
+    route.tab = 'changed'
+    checkpoint.code.filesChanged = [selected]
+    replies['turn-checkpoints'].checkpoints = [checkpoint]
+    replies['workspace/status'].changedFiles = [{ path: selected, status: 'modified' }]
+    replies['workspace/diff'] = replies['turn-checkpoints/diff']
+    const page = await open(entry)
+    if (entry === 'workspace') find(page.render(), 'Segmented').props.onChange('changes')
+    find(page.render(), entry === 'files' ? ChangedFileRow : 'FileChangeRow').props.onPress()
+    page.dispose()
+    Object.assign(route, routeParams(navigation.pop()))
+    requests.length = 0
+    const diff = await open('diff')
+    const api = entry === 'workspace' ? 'workspace/diff' : 'turn-checkpoints/diff'
+    const request = requests.find(url => url.pathname === root + api)
+    assert.equal(request.searchParams.get('path'), selected)
+    if (entry !== 'workspace') assert.equal(request.searchParams.get('targetUserMessageId'), 'turn-1')
+    diff.dispose()
+  `)
+})
+
+test('diff setParams steps both ways between literal escapes and real subdirectories', () => {
+  phoneScreen(setup + expoNavigation + `
+    const paths = ['中文/a/b.md', '中文/a%2Fb.md', '中文/100%25%20%23.md']
+    replies['workspace/status'].changedFiles = paths.map(path => ({ path, status: 'modified' }))
+    replies['workspace/diff'] = replies['turn-checkpoints/diff']
+    Object.assign(route, routeParams({ pathname: '/diff', params: {
+      host: host.id, id: route.id, path: paths[0], source: 'workspace',
+    } }))
+    const diff = await open('diff')
+    for (const index of [-1, -1, 0, 0]) {
+      const button = diff.render().props.footer.props.children.at(index)
+      button.props.onPress(button.props.target)
+      diff.render()
+      await tick()
+    }
+    assert.deepEqual(requests.filter(url => url.pathname === root + 'workspace/diff')
+      .map(url => url.searchParams.get('path')), [...paths, paths[1], paths[0]])
+    diff.dispose()
+  `)
+})
 
 test('the native files sheet identifies the phone project and keeps files reachable without checkpoints', () => {
   phoneScreen(setup + `
@@ -109,11 +377,13 @@ test('the native files sheet identifies the phone project and keeps files reacha
   `)
 })
 
-test('chat files opens the phone workspace directly and search previews the same session file', () => {
-  phoneScreen(setup + `
+test.each(['第 1 份#.md', '第 1 份#%2F.md'])('chat search previews the same phone session file: %s', name => {
+  phoneScreen(setup + fileRouting + `
     route.tab = 'all'
     replies['turn-checkpoints'].checkpoints = [checkpoint]
-    replies['workspace/search'] = { state: 'ok', entries: [{ path, name: '第 1 份#.md', isDirectory: false }] }
+    const name = ${JSON.stringify(name)}
+    const match = '草稿/' + name
+    replies['workspace/search'] = { state: 'ok', entries: [{ path: match, name, isDirectory: false }] }
     const page = await open('files')
     const view = page.render()
     assert.equal(find(view, FilesTabs).props.value, 'all')
@@ -126,20 +396,22 @@ test('chat files opens the phone workspace directly and search previews the same
     assert.equal(requests.at(-1).searchParams.get('query'), '第 1 份#')
     find(page.render(), SearchResultRow).props.onPress()
     const next = navigation.pop()
-    assert.deepEqual(next, { pathname: '/file', params: { id: 'session', host: '@phone', path } })
+    assert.deepEqual(next, { pathname: '/file', params: { id: 'session', host: '@phone', path: match } })
     page.dispose()
-    Object.assign(route, next.params)
+    follow(next)
     const file = await open('file')
+    assert.equal(requests.at(-1).searchParams.get('path'), match)
     assert.equal(find(file.render(), 'CodeView').props.content, '内容')
     file.dispose()
   `)
 })
 
 test('chat changes offers project files, history and the latest turn diff on the phone', () => {
-  phoneScreen(setup + `
+  phoneScreen(setup + fileRouting + `
     route.tab = 'changed'
     app.phoneProject = workDir
-    const recorded = workDir + '/' + path
+    const relative = path + '%20副本'
+    const recorded = workDir + '/' + relative
     checkpoint.code.filesChanged = [recorded]
     replies['turn-checkpoints'].checkpoints = [checkpoint]
     const page = await open('files')
@@ -156,13 +428,13 @@ test('chat changes offers project files, history and the latest turn diff on the
       { pathname: '/diff', params: { id: 'session', host: '@phone', path: recorded, source: 'turn', target: 'turn-1' } },
     ])
     page.dispose()
-    Object.assign(route, navigation.pop().params)
+    follow(navigation.pop())
     const diff = await open('diff')
     assert.doesNotMatch(JSON.stringify(diff.render().props.subtitle), /private/)
     assert.equal(requests.at(-1).searchParams.get('path'), recorded)
     diff.dispose()
     const history = await open('changes')
-    assert.equal(find(history.render(), 'FileChangeRow').props.path, path)
+    assert.equal(find(history.render(), 'FileChangeRow').props.path, relative)
     history.dispose()
   `)
 })
@@ -248,8 +520,8 @@ test('phone preview of unsupported formats retains the share action without refe
   `)
 })
 
-const saveSetup = setup + `
-  route.path = '文档/报告 #1.pdf'
+const saveSetup = setup + fileRouting + `
+  follow({ pathname: '/file', params: { host: route.host, id: route.id, path: route.path ?? '文档/报告 #1.pdf' } })
   replies['workspace/file'] = { state: 'binary' }
   const original = new Uint8Array([0, 255, 254, 195, 40, 13, 10])
   const downloads = [], created = [], written = [], deleted = []
@@ -279,6 +551,17 @@ const saveSetup = setup + `
   const file = await open('file')
   const saveButton = () => find(file.render().props.right, 'TextButton', '另存为').props
 `
+
+test('Android downloads the selected literal percent escapes from the phone workspace', () => {
+  phoneScreen("route.path = '文件/报告%20A.pdf'\n" + saveSetup + `
+    saveButton().onPress()
+    await tick()
+    assert.equal(downloads[0].url.searchParams.get('path'), '文件/报告%20A.pdf')
+    assert.deepEqual(created, [['报告%20A.pdf', 'application/pdf']])
+    assert.deepEqual(written, [original])
+    file.dispose()
+  `)
+})
 
 test('Android saves the full phone file without a share target and waits for the new copy', () => {
   phoneScreen(saveSetup + `

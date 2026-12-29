@@ -33,7 +33,7 @@ export function watchNetwork(
   let previous: NetworkSnapshot | undefined
   /** 基线读到之前收到的第一次报告：可能只是重报当前状态，也可能已经是一次变化。 */
   let early: NetworkSnapshot | undefined
-  let reading = !!readCurrent
+  let baselineFailed = false
   let stopped = false
   let pending: unknown
   const changed = (state: NetworkSnapshot) => {
@@ -53,8 +53,12 @@ export function watchNetwork(
     const before = previous
     previous = next
     if (before) {
-      if (differs(before, next)) changed(next)
-    } else if (reading) early = next
+      if (differs(before, next)) {
+        early = undefined
+        changed(next)
+      }
+    } else if (baselineFailed) changed(next)
+    else if (readCurrent) early = next
   })
   const baselineReady = readCurrent?.()
     .then((state) => {
@@ -65,11 +69,9 @@ export function watchNetwork(
       else if (differs(baseline, early)) changed(previous!)
     })
     .catch(() => {
-      // 后续仍用第一次报告作基线。已收到的报告无法排除切网，先撤销自动首发。
-      if (!stopped && early) onImmediateChange?.()
-    })
-    .finally(() => {
-      reading = false
+      // 读不到基线时，首个报告无论先到还是后到都可能是切网。
+      baselineFailed = true
+      if (!stopped && early) changed(early)
     })
   return Object.assign(() => {
     stopped = true

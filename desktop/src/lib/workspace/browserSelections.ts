@@ -60,10 +60,30 @@ export function handleBrowserSelectionEvent(sessionId: string, browserTabId: str
   })
 }
 
-export async function discardBrowserSelections(browserTabId: string): Promise<void> {
-  await workspaceBrowserHost.message(browserTabId, { v: 1, type: 'exit-picker' })
-  await workspaceBrowserHost.message(browserTabId, { v: 1, type: 'clear-selection-draft' })
-  usePreviewSelectionStore.getState().clear(browserTabId)
+const discarding = new Set<string>()
+export async function discardBrowserSelections(
+  browserTabId: string,
+  draft = usePreviewSelectionStore.getState().bySession[browserTabId],
+  isCurrent: () => boolean = () => true,
+): Promise<boolean> {
+  // Every edit replaces the draft, even if the new batch reuses the same item ids.
+  const valid = () => usePreviewSelectionStore.getState().bySession[browserTabId] === draft && isCurrent()
+  if (!draft?.items.length || discarding.has(browserTabId) || !valid()) return false
+  discarding.add(browserTabId)
+  try {
+    for (const type of ['exit-picker', 'clear-selection-draft'] as const) {
+      const result = await workspaceBrowserHost.message(browserTabId, { v: 1, type })
+      if (!valid()) return false
+      if (!result.ok) throw new Error(t('workspace.browser.unavailableTitle'))
+    }
+    usePreviewSelectionStore.getState().clear(browserTabId)
+    return true
+  } catch (error) {
+    if (valid()) useUIStore.getState().addToast({ type: 'error', message: error instanceof Error ? error.message : String(error) })
+    return false
+  } finally {
+    discarding.delete(browserTabId)
+  }
 }
 
 export async function undoBrowserSelection(browserTabId: string): Promise<void> {

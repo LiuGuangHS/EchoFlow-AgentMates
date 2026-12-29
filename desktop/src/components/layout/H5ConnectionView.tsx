@@ -1,5 +1,4 @@
-import type { FormEvent } from 'react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { readStoredH5Connection, saveAndVerifyH5Connection } from '../../lib/desktopRuntime'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
@@ -23,23 +22,41 @@ export function H5ConnectionView({
   const [token, setToken] = useState('')
   const [error, setError] = useState(initialError ?? '')
   const [submitting, setSubmitting] = useState(false)
+  const pending = useRef<AbortController | null>(null)
   const remembered = readStoredH5Connection()
-  const canRetry = remembered.token && remembered.serverUrl === serverUrl.trim().replace(/\/$/, '')
+  const retryToken = remembered.serverUrl === serverUrl.trim().replace(/\/$/, '') ? remembered.token : null
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
+  useEffect(() => () => {
+    pending.current?.abort()
+    pending.current = null
+  }, [])
+
+  const cancelPending = () => {
+    pending.current?.abort()
+    pending.current = null
+    setSubmitting(false)
+  }
+
+  const connect = async (credential: string) => {
+    if (pending.current) return
+    const request = new AbortController()
+    pending.current = request
     setSubmitting(true)
     setError('')
 
     try {
-      await saveAndVerifyH5Connection(serverUrl, token)
-      onConnected()
+      await saveAndVerifyH5Connection(serverUrl, credential, request)
+      if (!request.signal.aborted) onConnected()
     } catch (submitError) {
+      if (request.signal.aborted) return
       setError(
         submitError instanceof Error ? submitError.message : t('h5Connect.failed'),
       )
     } finally {
-      setSubmitting(false)
+      if (pending.current === request) {
+        pending.current = null
+        setSubmitting(false)
+      }
     }
   }
 
@@ -63,12 +80,19 @@ export function H5ConnectionView({
           </p>
         </div>
 
-        <form className="space-y-4" onSubmit={handleSubmit}>
+        <form className="space-y-4" onSubmit={event => {
+          event.preventDefault()
+          void connect(token)
+        }}>
           <Input
             label={t('h5Connect.serverUrl')}
             placeholder="https://chat.example.com"
             value={serverUrl}
-            onChange={(event) => setServerUrl(event.target.value)}
+            onChange={event => {
+              cancelPending()
+              setServerUrl(event.target.value)
+              setToken('')
+            }}
             autoComplete="url"
             required
           />
@@ -77,7 +101,10 @@ export function H5ConnectionView({
             type="password"
             placeholder="h5_..."
             value={token}
-            onChange={(event) => setToken(event.target.value)}
+            onChange={event => {
+              cancelPending()
+              setToken(event.target.value)
+            }}
             autoComplete="current-password"
             required
           />
@@ -94,16 +121,11 @@ export function H5ConnectionView({
           <Button type="submit" size="lg" className="w-full" loading={submitting}>
             {t('h5Connect.submit')}
           </Button>
-          {canRetry && <Button type="button" variant="secondary" className="w-full" disabled={submitting} onClick={async () => {
-            setSubmitting(true)
-            setError('')
-            try {
-              await saveAndVerifyH5Connection(serverUrl, remembered.token!)
-              onConnected()
-            } catch (retryError) {
-              setError(retryError instanceof Error ? retryError.message : t('h5Connect.failed'))
-            } finally { setSubmitting(false) }
-          }}>{t('common.retry')}</Button>}
+          {retryToken && (
+            <Button type="button" variant="secondary" className="w-full" disabled={submitting} onClick={() => void connect(retryToken)}>
+              {t('common.retry')}
+            </Button>
+          )}
         </form>
       </Card>
     </div>

@@ -51,6 +51,51 @@ test('unverified, expired, local, foreign, superseded and cancelled addresses ca
   expect(requests).toEqual([signed.url + '/api/public-access/session'])
 })
 
+test('only the exact committed address of the current pairing can reconcile duty after restart', async () => {
+  const secrets = memory()
+  const repository = new HostRepository(memory(), secrets)
+  const credential = 'native_fixture'
+  await repository.add(host, credential)
+  const committed = (await repository.move(host.id, credential, signed))!.hosts[0]!
+  const reconciled: string[][] = []
+  const requests: string[] = []
+  const run = (open: () => Promise<unknown>, signal?: AbortSignal) => recoverHostAddress(committed, packet, repository, async url => {
+    requests.push(url)
+    throw Error('a committed proof must never start a second probe')
+  }, {
+    now: () => now + 310_000, open, signal,
+    onCommitted: (url, token) => reconciled.push([url, token]),
+  })
+  await run(async () => ({ ...signed, issuedAt: signed.issuedAt - 1 }))
+  await run(async () => ({ ...signed, url: host.url }))
+  await run(async () => ({ ...signed, hostId: 'other' }))
+  const controller = new AbortController()
+  await run(async () => {
+    controller.abort()
+    return signed
+  }, controller.signal)
+  await run(async () => {
+    await secrets.setItem('agentmates.host.laptop', 'native_replacement')
+    return signed
+  })
+  await secrets.setItem('agentmates.host.laptop', credential)
+  expect(reconciled).toEqual([])
+  await run(async () => signed)
+  expect(reconciled.splice(0)).toEqual([[signed.url, credential]])
+
+  // The UI still has the prior host while a newer move or a re-pair commits.
+  await repository.move(host.id, credential, { url: 'https://later.example.test', issuedAt: now })
+  await run(async () => signed)
+  await run(async () => {
+    await repository.remove(host.id)
+    await repository.add(host, 'native_replacement')
+    return signed
+  })
+  expect(reconciled).toEqual([])
+  expect(requests).toEqual([])
+  expect((await repository.load()).hosts).toEqual([host])
+})
+
 test('only verified notices report progress, distinguishing network failure, denied pairing and recovery', async () => {
   const repository = new HostRepository(memory(), memory())
   await repository.add(host, 'native_fixture')

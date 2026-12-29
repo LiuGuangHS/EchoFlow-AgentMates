@@ -76,6 +76,50 @@ test('模型和思考强度在当前工作区打开桌面对应的设置分组',
   `)
 })
 
+test.each(['@phone', 'lan', 'remote'])('同设备权限和代答回通用，定时任务回工作区，后台活动保留整机列表 (%s)', id => {
+  phoneScreen('route.host = ' + JSON.stringify(id) + '\n' + setup + `
+    if (host.id === 'remote') host.auth = 'remote'
+    const tabs = [], targets = []
+    require('expo-router').router.dismissTo = target => navigation.push(target)
+    const { bindWorkspaceSettings } = require('./src/ui/navigation')
+    const release = bindWorkspaceSettings(host.id, tab => tabs.push(tab), {
+      drafts: new Map(), open: target => targets.push(target),
+    })
+    page.render()
+    await tick()
+    for (const title of ['权限', '提问没人回，AI 代答', '定时任务', '后台活动']) {
+      assert.ok(!row(title).disabled)
+      row(title).onPress()
+    }
+    assert.deepEqual(tabs, ['general', 'general'])
+    assert.deepEqual(targets, [{ type: 'scheduled' }])
+    assert.deepEqual(navigation, ['/', '/', '/', { pathname: '/activity', params: { host: host.id } }])
+    assert.equal(find(page.render(), PermissionSheet)?.props.visible ?? false, false)
+    assert.equal(find(page.render(), AutoAnswerSheet)?.props.visible ?? false, false)
+    assert.deepEqual(writes, [])
+    release()
+    page.dispose()
+  `)
+})
+
+test('另一设备的工作区不接管原生权限、代答和定时任务', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    const release = require('./src/ui/navigation').bindWorkspaceSettings('desk', assert.fail, {
+      drafts: new Map(), open: assert.fail,
+    })
+    page.render()
+    await tick()
+    row('权限').onPress()
+    assert.ok(find(page.render(), PermissionSheet).props.visible)
+    row('提问没人回，AI 代答').onPress()
+    assert.ok(find(page.render(), AutoAnswerSheet).props.visible)
+    row('定时任务').onPress()
+    assert.deepEqual(navigation, [{ pathname: '/schedules', params: { host: host.id } }])
+    release()
+    page.dispose()
+  `)
+})
+
 test('此手机复用设备设置，定时任务摘要、跳转和写入都指向本机，跳过电脑连通检查', () => {
   phoneScreen("route.host = '@phone'\n" + setup + `
     responses['/api/scheduled-tasks'].tasks = [{ enabled: false }]
@@ -266,6 +310,29 @@ test('重新读取失败时清掉旧模型、权限和代答状态，避免在�
     assert.match(row('权限').label, /读取失败/)
     assert.equal(row('提问没人回，AI 代答').disabled, true)
     page.dispose()
+  `)
+})
+
+test('后台活动的会话标题和任务都能回到同设备工作区', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    const targets = []
+    require('expo-router').router.dismissTo = target => navigation.push(target)
+    const release = require('./src/ui/navigation').bindWorkspaceSettings(host.id, assert.fail, {
+      drafts: new Map(), open: target => targets.push(target),
+    })
+    const entry = require('./src/app/activity').default()
+    const activity = screen(entry.type)
+    activity.render(entry.props)
+    await tick()
+    const tree = activity.render(entry.props)
+    find(tree, 'Pressable').props.onPress()
+    find(find(tree, 'Group'), 'Pressable').props.onPress()
+    const target = { type: 'session', sessionId: 's1', title: '整理笔记' }
+    assert.deepEqual(targets, [target, target])
+    assert.deepEqual(navigation, ['/', '/'])
+    assert.deepEqual(writes, [])
+    release()
+    activity.dispose()
   `)
 })
 
