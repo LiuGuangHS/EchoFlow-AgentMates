@@ -157,8 +157,9 @@ describe('EchoFlowAPIOfficialLogin', () => {
 
   afterEach(() => {
     cleanup()
-    useProviderStore.setState({ providers: [], activeId: null })
     vi.restoreAllMocks()
+    // A Zustand update can copy a spy into a new state object.
+    useProviderStore.setState(useProviderStore.getInitialState())
   })
 
   it.each([
@@ -488,7 +489,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
 
     const overlay = document.createElement('div')
     overlay.className = 'z-[var(--z-dropdown)]'
-    vi.spyOn(overlay, 'getBoundingClientRect').mockReturnValue(new DOMRect(570, 128, 70, 32))
+    overlay.getBoundingClientRect = () => new DOMRect(570, 128, 70, 32)
     document.body.append(overlay)
     await waitFor(() => expect(hostMocks.setLoginBounds).toHaveBeenLastCalledWith(id, null))
     overlay.remove()

@@ -2,15 +2,23 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { providersApi } from '../../api/providers'
-import { ApiError } from '../../api/client'
+import { endConnection } from '../../api/connectionLifetime'
+import { modelsApi } from '../../api/models'
+import { api, ApiError } from '../../api/client'
 import { getDesktopHost } from '../../lib/desktopHost'
 import * as phone from '../../lib/phoneWorkspace'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useUIStore } from '../../stores/uiStore'
 import { MAGPIE_BANNER_DISMISSED_KEY, useMagpieStore } from '../../stores/magpieStore'
 import { BUNDLED_PROVIDER_PRESETS } from '../../config/providerPresets'
 import type { SavedProvider } from '../../types/provider'
 import { ProviderSettings } from './ProviderSettings'
+
+afterEach(() => {
+  // Refreshes copy the current actions into new Zustand snapshots, including spies.
+  useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+})
 
 vi.mock('../../components/settings/EchoFlowAPIOfficialLogin', () => ({ EchoFlowAPIOfficialLogin: () => null }))
 vi.mock('../../components/settings/ClaudeOfficialLogin', () => ({ ClaudeOfficialLogin: () => null }))
@@ -38,6 +46,16 @@ const savedProviders: SavedProvider[] = ([
   apiFormat: 'anthropic',
   models: { main: model, haiku: model, sonnet: model, opus: model },
 }))
+
+function mockActiveModels() {
+  vi.spyOn(modelsApi, 'list').mockImplementation(async () => {
+    const id = useProviderStore.getState().activeId
+    return { models: [], provider: id ? { id, name: id } : null }
+  })
+  vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({
+    model: { id: 'fixture', name: 'fixture', description: '', context: '' },
+  })
+}
 
 describe('DeepSeek preset defaults', () => {
   const originalState = useProviderStore.getState()
@@ -329,6 +347,7 @@ describe('retired third-party provider offers', () => {
 
 describe('built-in DeepSeek Account provider', () => {
   beforeEach(() => {
+    mockActiveModels()
     useSettingsStore.setState({ locale: 'en' })
     vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
     vi.spyOn(useSettingsStore.getState(), 'setModel').mockResolvedValue()
@@ -484,6 +503,263 @@ describe('retired third-party providers', () => {
   })
 })
 
+describe('provider connection ownership', () => {
+  const initial = useProviderStore.getInitialState()
+  const first: SavedProvider = {
+    ...savedProviders[0]!, id: 'first', name: 'First', presetId: 'custom',
+    baseUrl: 'https://first.invalid', authStrategy: 'auth_token', supportsNestedToolResultMedia: true,
+  }
+  const second = { ...first, id: 'second', name: 'Second' }
+  const result = (latencyMs: number) => ({ result: { connectivity: { success: true, latencyMs } } })
+  let rows: SavedProvider[]
+
+  beforeEach(() => {
+    useSettingsStore.setState({ locale: 'en' })
+    useProviderStore.setState(initial, true)
+    rows = [first, second]
+    vi.spyOn(providersApi, 'magpie').mockRejectedValue(new Error('offline'))
+    vi.spyOn(providersApi, 'list').mockImplementation(async () => ({ providers: structuredClone(rows), activeId: null }))
+    vi.spyOn(providersApi, 'test').mockImplementation(async id => result(id === first.id ? 317 : 612))
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({})
+    vi.spyOn(providersApi, 'updateSettings').mockResolvedValue({ ok: true })
+    vi.spyOn(providersApi, 'update').mockImplementation(async (_id, input) => {
+      // The visible credential preview can stay identical across a rotation.
+      const provider = { ...first, apiFormat: input.apiFormat!, baseUrl: input.baseUrl! }
+      rows = [provider, second]
+      return { provider }
+    })
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    useProviderStore.setState(initial, true)
+  })
+
+  const card = (id = first.id) => within(screen.getByTestId('provider-' + id))
+  const testButton = (id = first.id) => card(id).getByRole('button', { name: 'Test' })
+  const edit = () => {
+    fireEvent.click(card().getByRole('button', { name: 'Edit' }))
+    return within(screen.getByRole('dialog'))
+  }
+  async function start() {
+    render(<ProviderSettings />)
+    await screen.findByTestId('provider-first')
+    fireEvent.click(testButton())
+  }
+
+  async function save(change: string) {
+    const dialog = edit()
+    if (change === 'key') {
+      fireEvent.change(dialog.getByLabelText(/API Key/, { selector: 'input' }), { target: { value: 'fixture-rotated' } })
+    } else if (change === 'address') {
+      fireEvent.change(dialog.getByDisplayValue(first.baseUrl), { target: { value: 'https://changed.invalid' } })
+    } else {
+      fireEvent.click(dialog.getByRole('button', { name: /Anthropic Messages/ }))
+      fireEvent.click(dialog.getByRole('option', { name: /OpenAI Chat Completions/ }))
+    }
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(providersApi.update).toHaveBeenCalledTimes(1)
+    const [id, input] = vi.mocked(providersApi.update).mock.calls[0]!
+    expect(id).toBe(first.id)
+    if (change === 'key') expect(input.apiKey === 'fixture-rotated').toBe(true)
+    if (change === 'address') expect(input.baseUrl).toBe('https://changed.invalid')
+    if (change === 'protocol') expect(input.apiFormat).toBe('openai_chat')
+  }
+
+  it.each(['key', 'address', 'protocol'])('retires only the saved card result after changing the %s', async change => {
+    await start()
+    await card().findByText(/317ms/)
+    fireEvent.click(testButton(second.id))
+    await card(second.id).findByText(/612ms/)
+    await save(change)
+    expect(card().queryByText(/317ms/)).toBeNull()
+    expect(card(second.id).getByText(/612ms/)).toBeVisible()
+    expect(providersApi.test).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['success', 'rejection'])('rejects a late %s after a rotation and a newer probe', async outcome => {
+    const pending = Promise.withResolvers<ReturnType<typeof result>>()
+    vi.mocked(providersApi.test).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(result(803))
+    await start()
+    expect(testButton()).toBeDisabled()
+    await save('key')
+    expect(testButton()).toBeEnabled()
+    fireEvent.click(testButton())
+    await card().findByText(/803ms/)
+    await act(async () => {
+      if (outcome === 'success') pending.resolve(result(317))
+      else pending.reject(new Error('old request'))
+    })
+    expect(card().getByText(/803ms/)).toBeVisible()
+    expect(card().queryByText(/317ms|Request failed/)).toBeNull()
+    expect(providersApi.test).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a confirmed result on cancelled edits and equivalent list refreshes', async () => {
+    await start()
+    await card().findByText(/317ms/)
+    const dialog = edit()
+    fireEvent.change(dialog.getByDisplayValue(first.baseUrl), { target: { value: 'https://unsaved.invalid' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    await act(() => useProviderStore.getState().fetchProviders())
+    expect(card().getByText(/317ms/)).toBeVisible()
+    expect(providersApi.update).not.toHaveBeenCalled()
+    expect(providersApi.test).toHaveBeenCalledOnce()
+  })
+
+  it('invalidates a masked key rotation even when the active catalog fails after the update', async () => {
+    vi.mocked(providersApi.list).mockImplementation(async () => ({ providers: structuredClone(rows), activeId: first.id }))
+    mockActiveModels()
+    vi.mocked(modelsApi.list).mockRejectedValueOnce(new Error('catalog unavailable'))
+    await start()
+    await card().findByText(/317ms/)
+    const dialog = edit()
+    fireEvent.change(dialog.getByLabelText(/API Key/, { selector: 'input' }), { target: { value: 'fixture-rotated' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await dialog.findByRole('alert')
+    expect(providersApi.update).toHaveBeenCalledOnce()
+    expect(modelsApi.list).toHaveBeenCalledOnce()
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    expect(card().queryByText(/317ms/)).toBeNull()
+    expect(providersApi.test).toHaveBeenCalledOnce()
+  })
+
+  it('drops catalog feedback from a cancelled edit after opening the adjacent card', async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.fetchModels>>>()
+    vi.spyOn(providersApi, 'fetchModels').mockReturnValueOnce(pending.promise)
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    render(<ProviderSettings />)
+    await screen.findByTestId('provider-first')
+    const dialog = edit()
+    fireEvent.click(dialog.getByRole('button', { name: 'Fetch models' }))
+    expect(providersApi.fetchModels).toHaveBeenCalledOnce()
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(card(second.id).getByRole('button', { name: 'Edit' }))
+    await act(async () => pending.resolve({ ok: true, endpoint: first.baseUrl, models: [{ id: 'old' }] }))
+    expect(toast).not.toHaveBeenCalled()
+    expect(screen.getByDisplayValue(second.name)).toBeVisible()
+    expect(providersApi.update).not.toHaveBeenCalled()
+  })
+
+  it('drops a catalog response that settles during the host switch before the old form unmounts', async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.fetchModels>>>()
+    vi.spyOn(providersApi, 'fetchModels').mockReturnValueOnce(pending.promise)
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    render(<ProviderSettings />)
+    await screen.findByTestId('provider-first')
+    fireEvent.click(edit().getByRole('button', { name: 'Fetch models' }))
+    expect(providersApi.fetchModels).toHaveBeenCalledOnce()
+    await act(async () => {
+      endConnection()
+      pending.resolve({ ok: true, endpoint: first.baseUrl, models: [{ id: 'old' }] })
+    })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(toast).not.toHaveBeenCalled()
+    expect(providersApi.fetchModels).toHaveBeenCalledOnce()
+  })
+
+  it.each(['remove', 'account', 'proxy', 'main', 'key', 'address'])('disowns a pending probe on a round trip through %s', async change => {
+    const source = { kind: 'echoflow-token' as const, endpoint: 'main' as const, accountId: 'one', tokenId: 'same' }
+    if (change === 'account') rows = [{ ...first, credentialSource: source }, second]
+    const pending = Promise.withResolvers<ReturnType<typeof result>>()
+    vi.mocked(providersApi.test).mockReturnValueOnce(pending.promise)
+    await start()
+    const replacement: SavedProvider = { ...first }
+    if (change === 'account') replacement.credentialSource = { ...source, accountId: 'two' }
+    if (change === 'proxy') replacement.proxy = { mode: 'direct' }
+    if (change === 'main') replacement.models = { ...first.models, main: 'replacement' }
+    if (change === 'key') replacement.apiKey = 'fixture-rotated'
+    if (change === 'address') replacement.baseUrl = 'https://changed.invalid'
+    await act(async () => {
+      useProviderStore.setState({ providers: change === 'remove' ? [second] : [replacement, second] })
+      useProviderStore.setState({ providers: rows })
+      pending.resolve(result(317))
+    })
+    expect(card().queryByText(/317ms/)).toBeNull()
+    expect(testButton()).toBeEnabled()
+    expect(providersApi.test).toHaveBeenCalledOnce()
+  })
+
+  it('retires the probe after a confirmed deletion even if the refresh misses removal and id reuse', async () => {
+    const probe = Promise.withResolvers<ReturnType<typeof result>>()
+    vi.mocked(providersApi.test).mockReturnValueOnce(probe.promise)
+    const remove = vi.spyOn(providersApi, 'delete').mockResolvedValue({ ok: true })
+    await start()
+    vi.mocked(providersApi.list).mockRejectedValueOnce(new Error('offline'))
+    fireEvent.click(card().getByRole('button', { name: 'Delete' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
+    await screen.findByRole('alert')
+    expect(remove).toHaveBeenCalledExactlyOnceWith(first.id)
+    rows = [{ ...first, name: 'Replacement' }, second]
+    await act(() => useProviderStore.getState().fetchProviders())
+    await act(async () => probe.resolve(result(317)))
+    expect(card().getByText('Replacement')).toBeVisible()
+    expect(card().queryByText(/317ms/)).toBeNull()
+    expect(testButton()).toBeEnabled()
+    expect(providersApi.test).toHaveBeenCalledOnce()
+  })
+
+  it('isolates both activation and a pending test from the next host with identical ids', async () => {
+    const probe = Promise.withResolvers<ReturnType<typeof result>>()
+    const activation = Promise.withResolvers<{ ok: true }>()
+    vi.mocked(providersApi.test).mockReturnValueOnce(probe.promise)
+    vi.spyOn(providersApi, 'activate').mockReturnValueOnce(activation.promise)
+    await start()
+    fireEvent.click(card().getByRole('button', { name: 'Set default' }))
+    await waitFor(() => expect(providersApi.activate).toHaveBeenCalledOnce())
+    await act(async () => {
+      endConnection()
+      await useProviderStore.getState().fetchProviders()
+      activation.reject(new Error('old host'))
+      probe.resolve(result(317))
+    })
+    expect(card().queryByText(/317ms/)).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(testButton()).toBeEnabled()
+    expect(providersApi.test).toHaveBeenCalledOnce()
+    expect(providersApi.activate).toHaveBeenCalledOnce()
+  })
+
+  it('retires the open protocol menu if the saved connection is replaced under the same id', async () => {
+    render(<ProviderSettings />)
+    await screen.findByTestId('provider-first')
+    const dialog = edit()
+    fireEvent.click(dialog.getByRole('button', { name: /Anthropic Messages/ }))
+    const menu = dialog.getByRole('listbox')
+    fireEvent.keyDown(menu, { key: 'ArrowDown' })
+    act(() => useProviderStore.setState({ providers: [{ ...first, baseUrl: 'https://changed.invalid' }, second] }))
+    fireEvent.keyDown(menu, { key: 'Enter' })
+    expect(screen.queryAllByRole('dialog')).toHaveLength(0)
+    expect(providersApi.update).not.toHaveBeenCalled()
+  })
+
+  it.each([/Anthropic Messages/, /Bearer Token/, /China mainland/])('discards open %s navigation on a preset change', async trigger => {
+    const presets = ['Source A', 'Source B'].map(name => ({
+      ...BUNDLED_PROVIDER_PRESETS.find(preset => preset.id === 'deepseek')!,
+      id: name, name, baseUrl: 'https://shared.invalid',
+      regionalEndpoints: [
+        { region: 'cn_zh', baseUrl: 'https://shared.invalid' },
+        { region: 'global_en', baseUrl: 'https://alternate.invalid' },
+      ],
+    }))
+    useProviderStore.setState({ presets })
+    render(<ProviderSettings />)
+    await screen.findByTestId('provider-first')
+    fireEvent.click(screen.getByRole('button', { name: /Add Model/ }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: trigger }))
+    const menu = dialog.getByRole('listbox')
+    fireEvent.keyDown(menu, { key: 'ArrowDown' })
+    fireEvent.click(dialog.getByRole('button', { name: 'Source B' }))
+    expect(menu.isConnected).toBe(false)
+    fireEvent.keyDown(menu, { key: 'Enter' })
+    expect(dialog.getByRole('button', { name: trigger })).toHaveAttribute('aria-expanded', 'false')
+    expect(providersApi.update).not.toHaveBeenCalled()
+  })
+})
+
 describe('provider request compatibility', () => {
   const provider = {
     ...savedProviders[0]!, id: 'compat-provider', apiFormat: 'openai_chat' as const,
@@ -506,6 +782,60 @@ describe('provider request compatibility', () => {
     await waitFor(() => expect((dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement).value).toContain('CUSTOM_ENV'))
     return dialog
   }
+  it('stops an edit after disconnecting during the managed settings write', async () => {
+    const dialog = await open()
+    let finish!: () => void
+    vi.mocked(providersApi.updateSettings).mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ ok: true })
+    }))
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(providersApi.updateSettings).toHaveBeenCalledOnce())
+    await act(async () => {
+      endConnection()
+      finish()
+    })
+    expect(providersApi.update).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState().fetchAll).not.toHaveBeenCalled()
+  })
+
+  it('preserves the active environment and explicit custom JSON edits on an inactive card', async () => {
+    const other = savedProviders[1]!
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider, other], activeId: other.id })
+    vi.mocked(providersApi.getSettings).mockResolvedValue({
+      env: { ANTHROPIC_MODEL: 'other-model', ANTHROPIC_BASE_URL: other.baseUrl, CUSTOM_ENV: 'keep' },
+    })
+    const dialog = await open()
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    const edited = JSON.parse(editor.value)
+    edited.env.CUSTOM_ENV = 'changed'
+    fireEvent.change(editor, { target: { value: JSON.stringify(edited) } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(providersApi.update).toHaveBeenCalledOnce())
+    const settings = vi.mocked(providersApi.updateSettings).mock.lastCall?.[0]
+    expect(settings?.env).toEqual({ ANTHROPIC_MODEL: 'other-model', ANTHROPIC_BASE_URL: other.baseUrl, CUSTOM_ENV: 'changed' })
+    expect(useSettingsStore.getState().fetchAll).not.toHaveBeenCalled()
+  })
+
+  it('keeps a manual choice made during the first managed settings write of an active edit', async () => {
+    mockActiveModels()
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: provider.id })
+    let finish!: () => void
+    vi.mocked(providersApi.updateSettings).mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ ok: true })
+    }))
+    const put = vi.spyOn(api, 'put').mockResolvedValue({ ok: true, model: 'picked' })
+    const dialog = await open()
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(providersApi.updateSettings).toHaveBeenCalledOnce())
+    await act(async () => {
+      const pick = useSettingsStore.getState().setModel('picked')
+      finish()
+      await pick
+    })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'picked' })
+  })
+
   it('replaces the previous key when pasting an external cc-switch proxy, even on edit', async () => {
     const existing = { ...provider, apiFormat: 'anthropic' as const, authStrategy: 'auth_token' as const }
     vi.mocked(providersApi.list).mockResolvedValue({ providers: [existing], activeId: null })
@@ -888,6 +1218,7 @@ describe('provider list tabs and search', () => {
   let originalPresets = useProviderStore.getState().presets
 
   beforeEach(() => {
+    mockActiveModels()
     originalPresets = useProviderStore.getState().presets
     useSettingsStore.setState({ locale: 'en' })
     vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
@@ -948,6 +1279,44 @@ describe('provider list tabs and search', () => {
     expect(screen.getByRole('tab', { name: /Official sign-in/ })).toHaveAttribute('aria-selected', 'true')
   })
 
+  it('shows a desktop refresh failure with the acknowledged provider still selected', async () => {
+    vi.mocked(providersApi.list).mockResolvedValueOnce({ providers: savedProviders, activeId: 'openai-official' })
+      .mockRejectedValueOnce(new Error('offline'))
+    vi.spyOn(providersApi, 'activateOfficial').mockResolvedValue({ ok: true })
+    render(<ProviderSettings />)
+    const card = within(await screen.findByTestId('claude-official-provider'))
+    fireEvent.click(card.getByRole('button', { name: /Claude Official/ }))
+    expect(await card.findByText('Default')).toBeVisible()
+    expect(await screen.findByRole('alert')).toHaveTextContent('The action failed')
+    expect(providersApi.activateOfficial).toHaveBeenCalledOnce()
+  })
+
+  it('does not show a late model read error over the next successful activation', async () => {
+    let activeId: string | null = 'openai-official'
+    vi.mocked(providersApi.list).mockImplementation(async () => ({ providers: [], activeId }))
+    vi.spyOn(providersApi, 'activateOfficial').mockImplementation(async () => {
+      activeId = null
+      return { ok: true }
+    })
+    vi.spyOn(providersApi, 'activate').mockImplementation(async id => {
+      activeId = id
+      return { ok: true }
+    })
+    let fail!: () => void
+    vi.mocked(modelsApi.list).mockReturnValueOnce(new Promise((_, reject) => {
+      fail = () => reject(new Error('offline'))
+    }))
+    render(<ProviderSettings />)
+    const first = within(await screen.findByTestId('claude-official-provider'))
+    fireEvent.click(first.getByRole('button', { name: /Claude Official/ }))
+    await waitFor(() => expect(modelsApi.list).toHaveBeenCalledOnce())
+    const next = within(screen.getByTestId('deepseek-account-provider'))
+    fireEvent.click(next.getByRole('button', { name: /DeepSeek Account/ }))
+    expect(await next.findByText('Default')).toBeVisible()
+    await act(async () => fail())
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
   it('checks a paired official source before switching and accepts only one click while pending', async () => {
     vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
     let activeId = 'openai-official'
@@ -1002,6 +1371,68 @@ describe('provider list tabs and search', () => {
     expect(useSettingsStore.getState().fetchAll).toHaveBeenCalledOnce()
   })
 
+  it('keeps projected accounts on their own tabs and hides unsupported account and gateway editors', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.remote = true
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const account = { ...savedProviders[0]!, id: 'sihub', presetId: 'echoflowsihub', hasModelCatalog: true, hasApiKey: false, apiKey: '' }
+    const free = { ...account, id: 'free', presetId: 'echoflowai' }
+    const gateway = { ...account, id: 'gateway', presetId: 'magpie', hasModelCatalog: false }
+    const token = { ...account, id: 'token', presetId: 'echoflowai', hasModelCatalog: false, hasApiKey: true }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [free, gateway, account, token], activeId: account.id })
+    render(<ProviderSettings />)
+    expect(await screen.findByTestId('provider-sihub')).toHaveTextContent('Default')
+    expect(screen.getByRole('tab', { name: /Official/ })).toHaveAttribute('aria-selected', 'true')
+    expect(within(screen.getByTestId('provider-sihub')).queryByRole('button', { name: 'Edit' })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: /API Key/ }))
+    for (const id of ['free', 'gateway']) {
+      const card = within(screen.getByTestId('provider-' + id))
+      expect(card.queryByRole('button', { name: 'Edit' })).toBeNull()
+      expect(card.getByRole('button', { name: 'Delete' })).toBeVisible()
+    }
+    expect(within(screen.getByTestId('provider-token')).getByRole('button', { name: 'Edit' })).toBeVisible()
+  })
+
+  it('does not require a local desktop login to activate an older LAN account', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    const account = {
+      ...savedProviders[0]!, id: 'older', presetId: 'echoflowsihub', apiKey: '',
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth' as const, subject: 'private-user', bindingId: 'private-id',
+        models: [{ id: savedProviders[0]!.models.main, protocol: 'anthropic_messages' as const }],
+      },
+    }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [account], activeId: 'openai-official' })
+    const check = vi.spyOn(providersApi, 'authStatus').mockResolvedValue({ hasAuth: false, source: 'none' })
+    const activate = vi.spyOn(providersApi, 'activate').mockResolvedValue({ ok: true })
+    render(<ProviderSettings />)
+    const card = within(await screen.findByTestId('provider-older'))
+    fireEvent.click(card.getByRole('button', { name: 'Set default' }))
+    expect(check).toHaveBeenCalledExactlyOnceWith(account.id)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Credentials missing')
+    expect(activate).not.toHaveBeenCalled()
+    expect(document.body.textContent).not.toContain('private-')
+  })
+
+  it('leaves legacy LAN credentials out of all input values and unchanged edit payloads', async () => {
+    const row = {
+      ...savedProviders[0]!, presetId: 'custom', apiKey: 'private-key',
+      imageGeneration: { model: 'image', apiKey: 'private-image' },
+      proxy: { mode: 'manual' as const, url: 'http://user:private-password@proxy.invalid' },
+    }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [row], activeId: null })
+    const update = vi.spyOn(providersApi, 'update').mockResolvedValue({ provider: row })
+    render(<ProviderSettings browserMode />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+    const dialog = screen.getByRole('dialog')
+    expect([...dialog.querySelectorAll('input')].some(input => input.value.includes('private-'))).toBe(false)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(update).toHaveBeenCalledOnce())
+    expect(update.mock.calls[0]![1]).not.toHaveProperty('apiKey')
+    expect(update.mock.calls[0]![1]).not.toHaveProperty('proxy')
+    expect(update.mock.calls[0]![1].imageGeneration).not.toHaveProperty('apiKey')
+  })
+
   it('keeps a keyless local provider editable and enables both activation controls after a key is saved', async () => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     workspace.projectRoot = '/phone/project'
@@ -1035,6 +1466,85 @@ describe('provider list tabs and search', () => {
     expect(title).toHaveAttribute('aria-disabled', 'false')
     expect(setDefault).toBeEnabled()
     expect(activate).not.toHaveBeenCalled()
+  })
+
+  describe('touch provider controls', () => {
+    beforeEach(() => {
+      document.documentElement.setAttribute('data-touch-h5', 'true')
+    })
+
+    afterEach(() => {
+      document.documentElement.removeAttribute('data-touch-h5')
+      vi.unstubAllGlobals()
+    })
+
+    it('keeps card actions, presets and form controls reachable on the local phone', async () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.projectRoot = '/phone/projects'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      const row = { ...savedProviders[0]!, hasApiKey: true, apiKey: '' }
+      vi.mocked(providersApi.list).mockResolvedValue({ providers: [row], activeId: null })
+      render(<ProviderSettings />)
+      const card = within(await screen.findByTestId('provider-' + row.id))
+      expect(card.getByRole('button', { name: 'Drag to reorder' })).toHaveClass('size-11')
+      for (const name of ['Set default', 'Delete', 'Edit']) {
+        expect(card.getByRole('button', { name })).toHaveClass('min-h-11', 'min-w-11')
+      }
+      fireEvent.click(card.getByRole('button', { name: 'Edit' }))
+      const edit = within(screen.getByRole('dialog'))
+      expect(edit.getByRole('button', { name: 'Save' })).toHaveClass('min-h-11')
+      fireEvent.click(edit.getByRole('button', { name: 'Cancel' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Add Model' }))
+      const form = within(screen.getByRole('dialog'))
+      const custom = form.getByRole('button', { name: 'Custom API' })
+      expect(custom).toHaveClass('min-h-11')
+      fireEvent.click(custom)
+      const key = form.getAllByPlaceholderText('sk-...')[0]!
+      expect(key).toHaveClass('h-11')
+      const reveal = form.getByRole('button', { name: 'Show API Key' })
+      expect(reveal).toHaveClass('h-11', 'w-11')
+      fireEvent.click(reveal)
+      expect(key).toHaveAttribute('type', 'text')
+      expect(form.getByRole('checkbox', { name: '1M support: main' }).closest('label')).toHaveClass('min-h-11')
+      expect(form.getByRole('button', { name: 'Add' })).toHaveClass('min-h-11')
+    })
+
+    it('keeps the focused model inside the modal scroll area as the keyboard opens and pans', async () => {
+      const viewport = Object.assign(new EventTarget(), { offsetTop: 0, scale: 1 })
+      vi.stubGlobal('visualViewport', viewport)
+      vi.mocked(providersApi.list).mockResolvedValue({ providers: [], activeId: null })
+      render(<ProviderSettings browserMode />)
+      const opener = await screen.findByRole('button', { name: 'Add Model' })
+      opener.focus()
+      fireEvent.click(opener)
+      const dialog = screen.getByRole('dialog')
+      const form = within(dialog)
+      fireEvent.click(form.getByRole('button', { name: 'Custom API' }))
+      const field = form.getByLabelText(/Main Model/, { selector: 'input' })
+      const body = field.closest<HTMLElement>('.overflow-y-auto')!
+      const bounds = vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 60, 320, 620))
+      const input = vi.spyOn(field, 'getBoundingClientRect').mockReturnValue(new DOMRect(24, 660, 300, 44))
+      act(() => { field.focus() })
+      expect(body.scrollTop).toBeGreaterThanOrEqual(24)
+      expect(dialog.className).toContain('var(--touch-h5-viewport-height')
+      const before = body.scrollTop
+      bounds.mockReturnValue(new DOMRect(16, 60, 320, 280))
+      input.mockReturnValue(new DOMRect(24, 600, 300, 44))
+      viewport.dispatchEvent(new Event('resize'))
+      expect(body.scrollTop - before).toBeGreaterThanOrEqual(304)
+      const after = body.scrollTop
+      input.mockReturnValue(new DOMRect(24, 200, 300, 44))
+      viewport.offsetTop = 90
+      viewport.dispatchEvent(new Event('scroll'))
+      expect(dialog.style.top).toBe('90px')
+      expect(body.scrollTop).toBe(after)
+      expect(field).toHaveFocus()
+      fireEvent.keyDown(field, { key: 'Escape' })
+      expect(opener).toHaveFocus()
+      viewport.offsetTop = 120
+      viewport.dispatchEvent(new Event('resize'))
+      expect(dialog.style.top).toBe('90px')
+    })
   })
 
   it('reveals a newly saved phone API provider from a filtered official tab only after successful creation', async () => {

@@ -93,6 +93,7 @@ export type SavedProvider = {
   name: string
   apiKey: string  // masked from server
   hasApiKey?: boolean  // reported separately when the host omits the masked key
+  hasModelCatalog?: boolean  // paired accounts can expose a catalog without their credential source
   authStrategy?: ProviderAuthStrategy
   baseUrl: string
   apiFormat: ApiFormat

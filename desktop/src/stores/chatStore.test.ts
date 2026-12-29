@@ -4,6 +4,7 @@ import type { AgentTaskNotification, ServerMessage, UIMessage } from '../types/c
 import type { MessageEntry, SessionListItem } from '../types/session'
 import type { SessionHistoryPage } from '../api/sessions'
 import type { SavedProvider } from '../types/provider'
+import type { PairedProvider } from '../../../src/shared/pairedProviderCatalog'
 import type { Tab } from './tabStore'
 import {
   buildMainSessionActivityModel,
@@ -7045,6 +7046,33 @@ describe('chatStore history mapping', () => {
     expect(sendMock.mock.calls[0]).toEqual([TEST_SESSION_ID, {
       type: 'set_runtime_config', providerId: 'provider-1', modelId: 'glm-5.3', effortLevel: 'high',
     }])
+  })
+
+  it.each([
+    { levels: ['low', 'xhigh'], effort: 'xhigh' },
+    { levels: [], effort: undefined },
+  ] as const)('checks the paired default against the catalog before an implicit chat send ($levels)', ({ levels, effort }) => {
+    const paired: SavedProvider & PairedProvider = {
+      id: 'paired', name: 'Catalog', apiFormat: 'anthropic', apiKey: '', hasModelCatalog: true,
+      presetId: 'custom', baseUrl: 'https://fixture.invalid', models: { main: 'base', haiku: '', sonnet: '', opus: '' },
+    }
+    providerStoreSnapshot.activeId = paired.id
+    providerStoreSnapshot.providers = [paired]
+    const previous = useSettingsStore.getState()
+    const currentModel = { id: 'extra', name: 'Extra', context: '', description: '' }
+    try {
+      useSettingsStore.setState({
+        activeProviderName: 'Catalog', currentModel, effortLevel: 'high',
+        availableModels: [{ ...currentModel, supportedReasoningEfforts: [...levels], defaultReasoningEffort: 'xhigh' }],
+      })
+      useChatStore.getState().sendMessage(TEST_SESSION_ID, 'continue')
+      expect(sendMock.mock.calls[0]).toEqual([TEST_SESSION_ID, {
+        type: 'set_runtime_config', providerId: 'paired', modelId: 'extra', ...(effort && { effortLevel: effort }),
+      }])
+      expect(sendMock.mock.calls[1]).toEqual([TEST_SESSION_ID, expect.objectContaining({ type: 'user_message' })])
+    } finally {
+      useSettingsStore.setState(previous, true)
+    }
   })
 
   it('does not prewarm unknown desktop sessions when connecting', () => {

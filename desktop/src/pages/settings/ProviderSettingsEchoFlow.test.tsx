@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { providersApi } from '../../api/providers'
+import { endConnection } from '../../api/connectionLifetime'
 import type { EchoFlowAccount } from '../../api/echoflow'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import { useProviderStore } from '../../stores/providerStore'
@@ -128,12 +129,13 @@ describe('ProviderSettings EchoFlow official account entry', () => {
     expect(screen.getByTestId('echoflow-api-official-provider')).toBeInTheDocument()
   })
 
+  const channel = {
+    id: 'sihub', name: 'Saved channel', presetId: 'echoflowsihub', baseUrl: 'https://fixture.invalid',
+    apiKey: '', apiFormat: 'anthropic' as const, models: { main: 'model', sonnet: 'model', haiku: 'model', opus: 'model' },
+    credentialSource: { kind: 'echoflowsihub-app-oauth' as const, subject: 'user', bindingId: 'binding', models: [] },
+  }
+
   it('keeps a saved SiHub channel disabled until its binding is confirmed', async () => {
-    const channel = {
-      id: 'sihub', name: 'Saved channel', presetId: 'echoflowsihub', baseUrl: 'https://fixture.invalid',
-      apiKey: '', apiFormat: 'anthropic' as const, models: { main: 'model', sonnet: 'model', haiku: 'model', opus: 'model' },
-      credentialSource: { kind: 'echoflowsihub-app-oauth' as const, subject: 'user', bindingId: 'binding', models: [] },
-    }
     vi.mocked(providersApi.list).mockResolvedValue({ providers: [channel], activeId: null })
     const status = Promise.withResolvers<void>()
     apiMocks.echoflowsihubStatus.mockReturnValueOnce(status.promise)
@@ -145,6 +147,42 @@ describe('ProviderSettings EchoFlow official account entry', () => {
     await act(async () => status.reject(new Error('offline')))
     expect(activate).toBeDisabled()
     expect(card.getByRole('button', { name: L('settings.providers.test') })).toBeDisabled()
+  })
+
+  it('checks the new host before enabling tests for a SiHub id shared with the old host', async () => {
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [channel], activeId: channel.id })
+    const old = Promise.withResolvers<object>()
+    apiMocks.echoflowsihubStatus.mockReturnValueOnce(old.promise).mockResolvedValue({ loggedIn: false })
+    render(<ProviderSettings />)
+    await screen.findByTestId('provider-sihub')
+    await act(async () => {
+      endConnection()
+      await useProviderStore.getState().fetchProviders()
+      old.resolve({ loggedIn: true, subject: 'user', bindingId: 'binding', expiresAt: 99999 })
+    })
+    const card = within(await screen.findByTestId('provider-sihub'))
+    expect(card.getByRole('button', { name: L('settings.providers.test') })).toBeDisabled()
+    expect(apiMocks.echoflowsihubStatus).toHaveBeenCalledTimes(2)
+  })
+
+  it('retires a pending SiHub test on sign-out even when the saved channel stays listed', async () => {
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [channel], activeId: channel.id })
+    apiMocks.echoflowsihubStatus.mockResolvedValue({ loggedIn: true, subject: 'user', bindingId: 'binding', expiresAt: 99999 })
+    apiMocks.echoflowsihubLogout.mockResolvedValue({ revoked: true })
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.test>>>()
+    const probe = vi.spyOn(providersApi, 'test').mockReturnValue(pending.promise)
+    render(<ProviderSettings />)
+    const card = within(await screen.findByTestId('provider-sihub'))
+    const button = card.getByRole('button', { name: L('settings.providers.test') })
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+    fireEvent.click(screen.getByRole('button', { name: translate('en', 'echoflowsihub.more', { name: accountName('dedicated') }) }))
+    fireEvent.click(screen.getByRole('button', { name: L('echoflowsihub.logout') }))
+    await card.findByText(L('echoflowsihub.loginRequired'))
+    await act(async () => pending.resolve({ result: { connectivity: { success: true, latencyMs: 317 } } }))
+    expect(card.queryByText(/317ms/)).toBeNull()
+    expect(button).toBeDisabled()
+    expect(probe).toHaveBeenCalledOnce()
   })
 
   it('labels and searches the main account separately and opens the authorized channel after sign-in', async () => {

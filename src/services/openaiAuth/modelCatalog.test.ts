@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { OpenAIFetch } from './types.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -16,7 +17,7 @@ import { OPENAI_CODEX_MODEL_CATALOG } from './models.js'
 import { clearOpenAIOAuthTokenCache } from './storage.js'
 import { order } from '../../utils/semver.js'
 
-const isReleaseLookup = (input: Parameters<typeof fetch>[0]) =>
+const isReleaseLookup = (input: Parameters<OpenAIFetch>[0]) =>
   (OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))
 
 /** A stable release `minors` minor versions after the pinned one. */
@@ -113,8 +114,8 @@ describe('OpenAI Codex model catalog', () => {
 
   // Live behavior: the endpoint lists a model only from its rollout gate, which
   // for GPT-6.1 is client_version 0.159.0 though the entries report 0.153.0.
-  const gatedModelsEndpoint = (gates: Record<string, string>, seen: { versions: string[]; userAgents: (string | null)[] }) =>
-    (async (input, init) => {
+  const gatedModelsEndpoint = (gates: Record<string, string>, seen: { versions: string[]; userAgents: (string | null)[] }): OpenAIFetch =>
+    async (input, init) => {
       if (isReleaseLookup(input)) throw new Error('release sources are unreachable')
       const version = new URL(String(input)).searchParams.get('client_version') ?? '0.0.0'
       seen.versions.push(version)
@@ -124,7 +125,7 @@ describe('OpenAI Codex model catalog', () => {
           .filter(([, gate]) => order(version, gate) >= 0)
           .map(([slug]) => ({ slug, visibility: 'list', minimal_client_version: '0.153.0' })),
       })
-    }) as typeof fetch
+    }
 
   test('the pinned version alone still sees the GPT-6.1 models', async () => {
     const seen = { versions: [] as string[], userAgents: [] as (string | null)[] }
@@ -148,16 +149,16 @@ describe('OpenAI Codex model catalog', () => {
     const latest = releaseAfterPinned(5)
     const listModels = gatedModelsEndpoint({ 'gpt-next': latest, 'gpt-6-sol': '0.155.0' }, seen)
     const releaseProxies: (string | undefined)[] = []
-    const fetchOverride = (async (input, init) => {
+    const fetchOverride: OpenAIFetch = async (input, init) => {
       if (!isReleaseLookup(input)) return listModels(input, init)
-      releaseProxies.push((init as RequestInit & { proxy?: string }).proxy)
+      releaseProxies.push(init && 'proxy' in init && typeof init.proxy === 'string' ? init.proxy : undefined)
       // The mirror lags npm by a release.
       return Response.json({ version: String(input).includes('npmmirror') ? releaseAfterPinned(4) : latest })
-    }) as typeof fetch
+    }
     const tokens = { accessToken: 'desktop-token', accountId: 'desktop-account' }
     // A release looked up earlier must not stand in for the refresh's own lookup.
     await resolveOpenAICodexClientVersion({
-      fetchOverride: (async () => Response.json({ version: releaseAfterPinned(1) })) as typeof fetch,
+      fetchOverride: async () => Response.json({ version: releaseAfterPinned(1) }),
     })
 
     const models = await getOpenAICodexModelCatalog({
@@ -204,18 +205,18 @@ describe('OpenAI Codex model catalog', () => {
 
   test('forces a new listing through the configured proxy and retains it after a reported failure', async () => {
     let calls = 0
-    const options = {
+    const options: Parameters<typeof getOpenAICodexModelCatalog>[0] = {
       tokens: { accessToken: 'desktop-token', accountId: 'same-account' },
       forceRefresh: true, throwOnError: true,
       resolveProxyUrl: async () => 'http://127.0.0.1:7890',
-      fetchOverride: (async (url, init) => {
-        expect((init as RequestInit & { proxy?: string }).proxy).toBe('http://127.0.0.1:7890')
+      fetchOverride: async (url, init) => {
+        expect(init).toHaveProperty('proxy', 'http://127.0.0.1:7890')
         if (isReleaseLookup(url)) return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
         calls += 1
         expect(init?.redirect).toBe('error')
         return calls === 3 ? new Response(null, { status: 503 })
           : Response.json({ models: [null, { slug: `codex-new-${calls}`, visibility: 'list' }] })
-      }) as typeof fetch,
+      },
     }
     expect((await getOpenAICodexModelCatalog(options))[0]?.value).toBe('codex-new-1')
     expect((await getOpenAICodexModelCatalog(options))[0]?.value).toBe('codex-new-2')
@@ -250,7 +251,7 @@ describe('OpenAI Codex model catalog', () => {
   test('stops re-requesting an endpoint that just failed', async () => {
     let calls = 0
     let releaseLookups = 0
-    const fetchOverride = async (input: Parameters<typeof fetch>[0]) => {
+    const fetchOverride = async (input: Parameters<OpenAIFetch>[0]) => {
       if (isReleaseLookup(input)) {
         releaseLookups += 1
         return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })

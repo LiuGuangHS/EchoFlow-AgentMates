@@ -1,7 +1,19 @@
 import { phoneId } from './localRuntime'
 import { baseProviderModelId, mappedProviderModels, MODEL_SLOTS, resolveProviderSlotModelId } from '../../../src/shared/providerModelSlots'
+import { resolveEchoFlowSiHubFormat } from '../../../src/shared/modelApiFormats'
 import {
-  MODEL_REASONING_EFFORTS,
+  applyAccountCatalog,
+  canUsePairedModel,
+  catalogEfforts,
+  hasPhoneProviderKey,
+  hasProjectedCatalog,
+  normalizeCatalogModels,
+  readPairedProviderAccess,
+  suppressesModelEffort,
+  type PairedProvider,
+} from '../../../src/shared/pairedProviderCatalog'
+import {
+  isModelReasoningEffort,
   getModelReasoningCapabilityOverride,
   resolveModelReasoningProfile,
   type ModelReasoningApiFormat,
@@ -10,14 +22,11 @@ import {
 import { ApiError, type ApiClient } from './client'
 import type { RuntimeConfig } from './types'
 
-export type Provider = {
-  id: string
+export type Provider = PairedProvider & {
   name: string
   presetId: string
   apiFormat: string
   baseUrl: string
-  hasApiKey?: boolean
-  hasModelCatalog?: boolean
   models: Record<string, string>
   model1mSupport?: Record<string, boolean>
 }
@@ -148,7 +157,7 @@ export async function savePhoneModel(client: ApiClient, value: LocalModel, exist
 }
 
 function hasPhoneProvider(list: ProviderList, id = list.activeId) {
-  return list.providers.some(provider => provider.id === id && provider.hasApiKey)
+  return list.providers.some(provider => provider.id === id && hasPhoneProviderKey(provider))
 }
 
 export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConfig) {
@@ -158,6 +167,12 @@ export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConf
   const saved = await client.get<ProviderList>('/api/providers')
   if (local && !hasPhoneProvider(saved, providerId))
     throw new ApiError('本机服务商已失效，请重新选择或编辑服务商并填写密钥', 0, 'PROVIDER_UNAVAILABLE')
+  if (!local && Array.isArray(saved.providers)) {
+    const official = OFFICIAL_RUNTIME_SOURCES.find(source => source.id === runtimeProviderIdentity(providerId))
+    const provider = official ? { id: official.authId } : saved.providers.find(entry => entry.id === providerId)
+    if (!provider || !canUsePairedModel(provider, await sourceAccess(client, undefined, provider), modelId))
+      throw new ApiError('电脑上的服务商授权或模型已变更，请重新读取。', 0, 'PROVIDER_UNAVAILABLE')
+  }
   if (runtimeProviderIdentity(saved.activeId) !== providerId) {
     const path = providerId === null
       ? '/api/providers/official'
@@ -178,30 +193,21 @@ export async function readDefaultModel(client: ApiClient, signal: AbortSignal) {
 
 async function sourceAccess(
   client: ApiClient,
-  signal: AbortSignal,
-  provider: Pick<Provider, 'id' | 'hasModelCatalog' | 'hasApiKey'>,
+  signal: AbortSignal | undefined,
+  provider: PairedProvider,
   defaults?: RuntimeDirectory['defaults']
 ): Promise<Pick<RuntimeSource, 'auth' | 'models'>> {
   if (client.host?.id === phoneId) return { auth: 'ready' }
-  if (provider.hasModelCatalog === undefined && provider.hasApiKey === true) return { auth: 'ready' }
-  const id = encodeURIComponent(provider.id)
   try {
-    if (provider.hasModelCatalog) {
-      const catalog = defaults?.provider?.id === provider.id
+    return await readPairedProviderAccess(
+      provider,
+      id => client.get<{ hasAuth: boolean }>(`/api/providers/auth-status?providerId=${encodeURIComponent(id)}`, { signal }),
+      async id => defaults?.provider?.id === id
         ? defaults
-        : await client.get<ModelCatalog>(`/api/models/catalog?provider=${id}`, { signal })
-      if (catalog.hasAuth === false) return { auth: 'missing' }
-      if (catalog.hasAuth !== true || !Array.isArray(catalog.models)) return { auth: 'error' }
-      return { auth: 'ready', models: catalog.models }
-    }
-    const status = await client.get<{ hasAuth: boolean }>(
-      `/api/providers/auth-status?providerId=${id}`,
-      { signal }
+        : client.get<ModelCatalog>(`/api/models/catalog?provider=${encodeURIComponent(id)}`, { signal }),
     )
-    if (typeof status.hasAuth !== 'boolean') return { auth: 'error' }
-    return { auth: status.hasAuth ? 'ready' : 'missing' }
   } catch (error) {
-    if (signal.aborted) throw error
+    if (signal?.aborted) throw error
     return { auth: 'error' }
   }
 }
@@ -217,7 +223,7 @@ export async function loadRuntimeDirectory(
   const configured = !phone || hasPhoneProvider(phone)
   const [saved, defaults, presets, current, official] = await Promise.all([
     // The runtime can only offer keyed sources. Settings still needs every saved row.
-    phone ? { ...phone, providers: phone.providers.filter(provider => provider.hasApiKey) } : providers,
+    phone ? { ...phone, providers: phone.providers.filter(hasPhoneProviderKey) } : providers,
     configured
       ? client.get<RuntimeDirectory['defaults']>('/api/models', { signal })
       : { models: [], provider: null },
@@ -259,17 +265,19 @@ export function savedProviderModels(
   provider: Provider,
   presets: ProviderPreset[]
 ): Model[] {
+  if (hasProjectedCatalog(provider)) return []
   const preset = presets.find((value) => value.id === provider.presetId)
   const { mapping, byId } = mappedProviderModels(provider, slot => slot)
+  applyAccountCatalog(provider, byId)
   const apiFormat = ['anthropic', 'openai_chat', 'openai_responses'].includes(
     provider.apiFormat
   )
     ? (provider.apiFormat as ModelReasoningApiFormat)
     : undefined
   return [...byId.values()].map(({ id, labels }) => {
-    const profile = resolveModelReasoningProfile(
+    const profile = suppressesModelEffort(provider, id) ? undefined : resolveModelReasoningProfile(
       id,
-      apiFormat,
+      resolveEchoFlowSiHubFormat(provider.credentialSource, id) ?? apiFormat,
       getModelReasoningCapabilityOverride(
         id,
         mapping,
@@ -300,19 +308,18 @@ export async function loadRuntimeModels(
   const source = directory.sources.find((value) => value.id === providerId)
   if (!source || source.auth !== 'ready') return []
   if (source.models) return source.models
+  const saved = directory.providers.find((value) => value.id === providerId)
   if (
     providerId ===
     runtimeProviderIdentity(directory.defaults.provider?.id ?? null)
   )
-    return directory.defaults.models
-  const saved = directory.providers.find((value) => value.id === providerId)
+    return normalizeCatalogModels(directory.defaults.models, saved)
   if (saved) return savedProviderModels(saved, directory.presets)
-  return (
-    await client.get<{ models: Model[] }>(
-      `/api/models/catalog?provider=${encodeURIComponent(providerId ?? 'claude-official')}`,
-      { signal }
-    )
-  ).models
+  const result = await client.get<ModelCatalog>(
+    `/api/models/catalog?provider=${encodeURIComponent(providerId ?? 'claude-official')}`,
+    { signal }
+  )
+  return normalizeCatalogModels(result.models)
 }
 
 /** OpenAI/Grok startup chooses its account catalog default, ignoring the global /api/effort value. */
@@ -336,7 +343,7 @@ export function runtimeSelection(
     providerId,
     modelId: model.id,
     ...(canSetRuntimeEffort(providerId, defaultScope) &&
-    effort &&
+    effort && isModelReasoningEffort(effort) &&
     model.supportedReasoningEfforts?.includes(effort)
       ? { effortLevel: effort }
       : {}),
@@ -376,8 +383,8 @@ export function runtimeModelSelection(
   previous: RuntimeConfig | undefined,
   defaultScope = false,
 ): RuntimeConfig {
-  const supported = model.supportedReasoningEfforts ?? []
-  const effort = previous?.effortLevel && supported.includes(previous.effortLevel)
+  const supported = model.supportedReasoningEfforts
+  const effort = previous?.effortLevel && isModelReasoningEffort(previous.effortLevel) && supported?.includes(previous.effortLevel)
     ? previous.effortLevel
     : model.defaultReasoningEffort
   return {
@@ -387,9 +394,6 @@ export function runtimeModelSelection(
       : {}),
   }
 }
-
-/** 当前模型不在列表里时给的通用档位，和桌面端一致：去掉只有少数模型支持的「超高」，由电脑校验。 */
-const FALLBACK_EFFORTS: readonly string[] = MODEL_REASONING_EFFORTS.filter((value) => value !== 'xhigh')
 
 /**
  * 当前模型可调的思考强度，和桌面端模型选择器一致：先按 id 找，再忽略 1M 上下文后缀找；
@@ -402,9 +406,11 @@ export function currentModelEfforts(
   const model =
     models.find((value) => value.id === modelId) ??
     models.find((value) => baseProviderModelId(value.id) === baseProviderModelId(modelId))
+  const efforts = catalogEfforts(model?.supportedReasoningEfforts)
+  const defaultEffort = efforts.find(level => level === model?.defaultReasoningEffort)
   return {
-    efforts: [...(model?.supportedReasoningEfforts ?? FALLBACK_EFFORTS)],
-    ...(model?.defaultReasoningEffort ? { defaultEffort: model.defaultReasoningEffort } : {}),
+    efforts,
+    ...(defaultEffort ? { defaultEffort } : {}),
   }
 }
 

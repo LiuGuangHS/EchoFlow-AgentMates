@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -89,10 +90,10 @@ describe('desktop OpenAI model catalog credentials', () => {
     await saveAccount('account-a')
     await writeFile(hahaOpenAIOAuthService.getOAuthFilePath(), 'invalid JSON')
     let calls = 0
-    const fetchOverride = (async () => {
+    const fetchOverride = offlineFetch(async () => {
       calls += 1
       throw new Error('unexpected request')
-    }) as typeof fetch
+    })
     expect(await getDesktopOpenAICodexModelCatalog({ fetchOverride, forceRefresh: true }))
       .toEqual(OPENAI_CODEX_MODEL_CATALOG)
     expect(calls).toBe(0)

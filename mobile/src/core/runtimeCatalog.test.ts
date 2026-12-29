@@ -48,6 +48,7 @@ function clientFixture(
     failAuth?: string[]
     failCatalog?: string
     globalAuthOnly?: boolean
+    auth?: 'lan' | 'remote'
     providers?: Provider[]
   } = {}
 ) {
@@ -115,7 +116,7 @@ function clientFixture(
         id: 'fixture',
         name: 'Fixture',
         url: 'https://fixture.invalid',
-        auth: 'remote',
+        auth: options.auth ?? 'remote',
       },
       'fake-native-token',
       { fetch }
@@ -149,6 +150,53 @@ describe('runtime choices use desktop provider identities and capability contrac
     expect(writes).toEqual(['PUT /api/models/current', 'PUT /api/effort'])
     await saveRuntimeDefaults(client, { providerId: null, modelId: 'official' })
     expect(writes.slice(2)).toEqual(['POST /api/providers/official', 'PUT /api/models/current'])
+  })
+
+  test('a removed saved account cannot overwrite the current model after the picker was opened', async () => {
+    const writes: string[] = []
+    const checks: string[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const url = new URL(input)
+        if (init.method !== 'GET') writes.push(init.method + ' ' + url.pathname)
+        if (url.pathname === '/api/providers/auth-status') {
+          checks.push(url.search)
+          return Response.json({ hasAuth: false })
+        }
+        return Response.json({ providers: [], activeId: 'another' })
+      },
+    })
+    await expect(saveRuntimeDefaults(client, { providerId: 'removed', modelId: 'extra' }))
+      .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' })
+    await expect(saveRuntimeDefaults(client, { providerId: null, modelId: 'official' }))
+      .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' })
+    expect(checks).toEqual(['?providerId=claude-official'])
+    expect(writes).toEqual([])
+  })
+
+  test('a revoked or changed projected catalog cannot switch defaults from an old selection', async () => {
+    const account = { ...provider('account'), hasModelCatalog: true }
+    const writes: string[] = []
+    let hasAuth = false
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const url = new URL(input)
+        if (init.method !== 'GET') {
+          writes.push(init.method + ' ' + url.pathname)
+          return Response.json({})
+        }
+        if (url.pathname === '/api/providers') return Response.json({ providers: [account], activeId: 'another' })
+        expect(url.pathname + url.search).toBe('/api/models/catalog?provider=account')
+        return Response.json({ hasAuth, models: [{ id: 'extra', name: 'Extra' }] })
+      },
+    })
+    const select = (modelId: string) => saveRuntimeDefaults(client, { providerId: account.id, modelId })
+    await expect(select('extra')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' })
+    hasAuth = true
+    await expect(select('removed')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' })
+    expect(writes).toEqual([])
+    await select('extra')
+    expect(writes).toEqual(['POST /api/providers/account/activate', 'PUT /api/models/current'])
   })
 
   test('settings names resolve the actual official identities and saved providers', () => {
@@ -307,6 +355,75 @@ describe('runtime choices use desktop provider identities and capability contrac
     expect(fixture.requests.some(path => path.startsWith('/api/models/catalog'))).toBe(false)
   })
 
+  test('disables direct gateway effort for current and mapped models while keeping GPT relay effort', async () => {
+    const active = { ...provider('custom-active'), disableExperimentalBetas: true }
+    const other = { ...provider('other'), disableExperimentalBetas: true }
+    const gpt = { ...provider('relay', 'custom', 'gpt-5.6-sol'), disableExperimentalBetas: true }
+    const { client } = clientFixture({ providers: [active, other, gpt] })
+    const directory = await loadRuntimeDirectory(client, signal())
+    for (const item of [active, other]) {
+      const models = await loadRuntimeModels(client, directory, item.id, signal())
+      expect(models[0].supportedReasoningEfforts).toEqual([])
+      expect(currentModelEfforts(models, models[0].id)).toEqual({ efforts: [] })
+      expect(runtimeModelSelection(item.id, models[0], { providerId: item.id, modelId: models[0].id, effortLevel: 'high' }))
+        .not.toHaveProperty('effortLevel')
+    }
+    const models = await loadRuntimeModels(client, directory, gpt.id, signal())
+    expect(models[0].supportedReasoningEfforts).toContain('xhigh')
+  })
+
+  test('older LAN account sources keep authorized extra models and drop stale slots without requesting the new catalog', async () => {
+    const free = {
+      ...provider('free', 'echoflowai', 'stale'),
+      credentialSource: { kind: 'echoflow-main-free', freeModels: ['one', 'extra', 'one'] },
+    }
+    const account = {
+      ...provider('account', 'echoflowsihub', 'stale'),
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth',
+        models: [{ id: 'extra', protocol: 'openai_responses' }],
+      },
+    }
+    const expired = { ...free, id: 'expired', hasApiKey: true }
+    const fixture = clientFixture({ auth: 'lan', providers: [free, account, expired], missing: ['expired'] })
+    const directory = await loadRuntimeDirectory(fixture.client, signal())
+    const ids = async (id: string) => (await loadRuntimeModels(fixture.client, directory, id, signal())).map(model => model.id)
+    expect(await ids('free')).toEqual(['one', 'extra'])
+    expect(await ids('account')).toEqual(['extra'])
+    expect(await ids('expired')).toEqual([])
+    expect(fixture.requests).toContain('/api/providers/auth-status?providerId=expired')
+    expect(fixture.requests.some(path => path.startsWith('/api/models/catalog'))).toBe(false)
+  })
+
+  test('uses only the projected catalog, reuses the active result and normalizes duplicate rows and efforts', async () => {
+    const active = { ...provider('active'), hasModelCatalog: true, hasApiKey: false }
+    const inactive = { ...active, id: 'other' }
+    const reads: string[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async input => {
+        const url = new URL(input)
+        const path = url.pathname + url.search
+        reads.push(path)
+        if (path === '/api/providers') return Response.json({ activeId: active.id, providers: [active, inactive] })
+        if (path === '/api/providers/presets') return Response.json({ presets: [] })
+        if (path === '/api/models') return Response.json({ provider: active, hasAuth: true, models: [{ id: 'one', name: 'One' }] })
+        if (path === '/api/models/catalog?provider=other') return Response.json({
+          hasAuth: true, models: [
+            { id: 'extra', name: 'Extra', supportedReasoningEfforts: ['xhigh', 'low', 'bad', 'low'], defaultReasoningEffort: 'medium' },
+            { id: 'extra', name: 'Duplicate' },
+          ],
+        })
+        return Response.json({ hasAuth: false })
+      },
+    })
+    const directory = await loadRuntimeDirectory(client, signal())
+    expect(await loadRuntimeModels(client, directory, active.id, signal())).toEqual([{ id: 'one', name: 'One' }])
+    expect(await loadRuntimeModels(client, directory, inactive.id, signal())).toEqual([
+      { id: 'extra', name: 'Extra', supportedReasoningEfforts: ['low', 'xhigh'] },
+    ])
+    expect(reads.filter(path => path.startsWith('/api/models'))).toEqual(['/api/models', '/api/models/catalog?provider=other'])
+  })
+
   test('an unavailable or unconfirmed saved catalog cannot fall back to mapped models', async () => {
     const account = { ...provider('account'), hasModelCatalog: true }
     const fixture = clientFixture({ providers: [account, provider('ordinary')], failCatalog: account.id })
@@ -441,6 +558,16 @@ describe('current model efforts', () => {
     { id: 'deepseek-flash', name: 'deepseek-flash', supportedReasoningEfforts: ['low', 'high', 'max'], defaultReasoningEffort: 'high' },
     { id: 'plain-chat', name: 'plain-chat', supportedReasoningEfforts: [] },
   ]
+
+  test('limits selectable effort to unique supported levels and drops unsupported defaults', () => {
+    const model = {
+      id: 'custom', name: 'Custom',
+      supportedReasoningEfforts: ['xhigh', 'invalid', 'low', 'low'], defaultReasoningEffort: 'max',
+    }
+    expect(currentModelEfforts([model], model.id)).toEqual({ efforts: ['low', 'xhigh'] })
+    expect(runtimeSelection('saved', model, 'invalid', false)).toEqual({ providerId: 'saved', modelId: model.id })
+    expect(currentModelEfforts([{ ...model, supportedReasoningEfforts: [] }], model.id)).toEqual({ efforts: [] })
+  })
 
   test('uses the listed model, ignoring the 1M context suffix', () => {
     expect(currentModelEfforts(models, 'deepseek-flash')).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'high' })

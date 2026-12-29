@@ -1,14 +1,28 @@
 // desktop/src/lib/providerModels.ts
 
 import type { EchoFlowSiHubStatus } from '@/api/echoflow'
+import { modelsApi } from '../api/models'
+import { providersApi } from '../api/providers'
+import { hasPhoneProviderKey, readPairedProviderAccess, type PairedProvider } from '../../../src/shared/pairedProviderCatalog'
+import { getServerBaseUrl, isDesktopRuntime, isLoopbackServerUrl } from './desktopRuntime'
+import { getPhoneWorkspace } from './phoneWorkspace'
+import { isPublicAccessRuntime } from './publicAccessRuntime'
 import { BUILT_IN_PROVIDER_IDS } from '../constants/openaiOfficialProvider'
 import type { TranslationKey } from '../i18n'
 import type { CredentialSource, ProviderModelInfo, ProviderModelsErrorCode, SavedProvider } from '../types/provider'
 
-/** The phone host omits even the masked key from its provider list. */
-export function hasPhoneProviderKey(provider: Pick<SavedProvider, 'hasApiKey'>) {
-  return provider.hasApiKey === true
+export function usesPairedProviderApi(providers: PairedProvider[]) {
+  const workspace = getPhoneWorkspace()
+  if (workspace) return !workspace.projectRoot
+  return providers.some(provider => provider.hasModelCatalog !== undefined) ||
+    isPublicAccessRuntime() || (!isDesktopRuntime() && !isLoopbackServerUrl(getServerBaseUrl()))
 }
+
+export function pairedProviderAccess(provider: SavedProvider) {
+  return readPairedProviderAccess(provider, providersApi.authStatus, modelsApi.catalog)
+}
+
+export { hasPhoneProviderKey }
 
 /** A restored draft must never silently move to a different provider. */
 export function canUsePhoneDraftProvider(providerId: string | null, providers: SavedProvider[], local: boolean) {

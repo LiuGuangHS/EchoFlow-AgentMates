@@ -82,13 +82,17 @@ import type {
 
 type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
 
-function reconcileProviderRuntimeSelection(sessionId: string, selection: RuntimeSelection): RuntimeSelection {
+function reconcileProviderRuntimeSelection(sessionId: string, selection: RuntimeSelection, useDefaultCatalog = false): RuntimeSelection {
   const providers = useProviderStore.getState()
   const settings = useSettingsStore.getState()
+  const matchingCatalog = useDefaultCatalog && (!settings.activeProviderName ||
+    providers.providers.some(provider => provider.id === selection.providerId && provider.name === settings.activeProviderName))
   return reconcileRuntimeSelection(selection, {
     ...providers,
     hasLoadedProviders: providers.hasLoadedProviders && !isSideChatSession(sessionId),
     currentModelId: settings.currentModel?.id,
+    currentModel: matchingCatalog ? settings.currentModel : undefined,
+    availableModels: matchingCatalog ? settings.availableModels : undefined,
     defaultEffortLevel: settings.effortLevel,
   })
 }
@@ -4131,7 +4135,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       if (configuredDefault) {
         const defaultSelection = reconcileProviderRuntimeSelection(sessionId, {
           ...configuredDefault, effortLevel: settings.effortLevel,
-        })
+        }, true)
         useSessionRuntimeStore.getState().setSelection(sessionId, defaultSelection)
         get().setSessionRuntime(sessionId, defaultSelection)
       }

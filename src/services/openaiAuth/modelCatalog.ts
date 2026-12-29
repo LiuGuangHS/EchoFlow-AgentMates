@@ -11,6 +11,7 @@ import {
 import { createModelCatalogCache } from '../modelCatalogCache.js'
 import { ensureFreshOpenAITokens } from './index.js'
 import { getOpenAIOAuthTokens } from './storage.js'
+import type { OpenAIFetch } from './types.js'
 import {
   OPENAI_CODEX_EFFECTIVE_CONTEXT_PERCENT,
   OPENAI_CODEX_MODEL_CATALOG,
@@ -105,7 +106,7 @@ export type OpenAIModelCatalogTokens = {
 }
 
 export async function fetchOpenAICodexModelCatalog(
-  fetchOverride: typeof fetch = globalThis.fetch,
+  fetchOverride: OpenAIFetch = globalThis.fetch,
   suppliedTokens?: OpenAIModelCatalogTokens | null,
   proxyUrl?: string | null,
   options?: { refreshClientVersion?: boolean },
@@ -156,7 +157,7 @@ export async function fetchOpenAICodexModelCatalog(
 }
 
 export async function getOpenAICodexModelCatalog(options?: {
-  fetchOverride?: typeof fetch
+  fetchOverride?: OpenAIFetch
   forceRefresh?: boolean
   throwOnError?: boolean
   resolveProxyUrl?: () => Promise<string | null | undefined>

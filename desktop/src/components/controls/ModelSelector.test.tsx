@@ -47,6 +47,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { useMagpieStore } from '../../stores/magpieStore'
 
 import { api } from '../../api/client'
+import { wsManager } from '../../api/websocket'
 import { providersApi } from '../../api/providers'
 import * as phone from '../../lib/phoneWorkspace'
 import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
@@ -1196,6 +1197,73 @@ describe('ModelSelector', () => {
     expect(screen.queryByRole('listbox')).toBeNull()
   })
 
+  describe('runtime picker ownership', () => {
+    const choices = [{ providerId: 'provider', providerName: 'Fixture', isDefault: true, models: MODELS }]
+    const selection = { providerId: 'provider', modelId: 'alpha', effortLevel: 'high' as const }
+    const props = { runtimeKey: 'first', runtimeChoices: choices }
+
+    beforeEach(() => {
+      useSettingsStore.setState({ locale: 'en' })
+      useSessionRuntimeStore.setState({ selections: { first: selection, second: selection } })
+      useChatStore.setState({ setSessionRuntime: vi.fn() })
+    })
+
+    it.each([
+      { change: 'session', next: { runtimeKey: 'second' }, mobile: false },
+      { change: 'session on touch', next: { runtimeKey: 'second' }, mobile: true },
+      { change: 'provider lock', next: { lockedProviderId: 'provider' }, mobile: false },
+      { change: 'disabled composer', next: { disabled: true }, mobile: false },
+    ])('retires the search and highlighted model on a change of $change', async ({ next, mobile }) => {
+      runtimeMocks.isMobileViewport = mobile
+      const restoreFocus = vi.fn()
+      const { rerender } = render(<ModelSelector {...props} onModelSelected={restoreFocus} />)
+      await clickByRole(/Alpha/)
+      const input = screen.getByRole('combobox')
+      fireEvent.change(input, { target: { value: 'beta' } })
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+      expect(input).toHaveAttribute('aria-activedescendant')
+      const option = screen.getByRole('option', { name: /Beta/ })
+
+      rerender(<ModelSelector {...props} {...next} onModelSelected={restoreFocus} />)
+      fireEvent.keyDown(input, { key: 'Enter' })
+      fireEvent.click(option)
+      expect(useChatStore.getState().setSessionRuntime).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections).toEqual({ first: selection, second: selection })
+      expect(restoreFocus).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('model-selector-dropdown')).toBeNull()
+      rerender(<ModelSelector {...props} />)
+      await clickByRole(/Alpha/)
+      expect(screen.getByRole('combobox')).toHaveValue('')
+      expect(screen.getByRole('combobox')).not.toHaveAttribute('aria-activedescendant')
+    })
+
+    it.each(['second', null])('rejects Enter when the active tab changes to %s before the composer rerenders', async nextTab => {
+      useTabStore.setState({ activeTabId: 'first' })
+      render(<ModelSelector {...props} />)
+      await clickByRole(/Alpha/)
+      const input = screen.getByRole('combobox')
+      fireEvent.keyDown(input, { key: 'End' })
+      act(() => {
+        useTabStore.getState().setActiveTab(nextTab)
+        fireEvent.keyDown(input, { key: 'Enter' })
+      })
+      expect(useChatStore.getState().setSessionRuntime).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections).toEqual({ first: selection, second: selection })
+      expect(screen.queryByRole('listbox')).toBeNull()
+    })
+
+    it('retires the effort popover instead of applying its next step to the new session', async () => {
+      const { rerender } = render(<ModelSelector {...props} />)
+      await clickByRole('Effort: High')
+      const slider = screen.getByRole('slider')
+      rerender(<ModelSelector {...props} runtimeKey="second" />)
+      fireEvent.keyDown(slider, { key: 'ArrowLeft' })
+      expect(useChatStore.getState().setSessionRuntime).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections).toEqual({ first: selection, second: selection })
+      await waitFor(() => expect(screen.queryByTestId('reasoning-effort-popover')).toBeNull())
+    })
+  })
+
   it('selects provider-scoped runtime models and mirrors session selections', async () => {
     const setSessionRuntime = vi.fn()
     useSettingsStore.setState({
@@ -2231,6 +2299,9 @@ describe('ModelSelector', () => {
   })
 
   it('keeps temporary side chat model choices within its inherited provider', async () => {
+    useTabStore.setState({ activeTabId: 'parent' })
+    const setSessionRuntime = vi.fn()
+    useChatStore.setState({ setSessionRuntime })
     useProviderStore.setState({ providers: ['a', 'b'].map(id => ({ id, presetId: 'custom', name: `Provider ${id}`, apiKey: 'fixture', baseUrl: 'https://fixture.invalid', apiFormat: 'anthropic' as const, models: { main: `model-${id}`, sonnet: `alternate-${id}`, haiku: '', opus: '' } })), activeId: 'a', hasLoadedProviders: true })
     useSessionRuntimeStore.getState().setSelection('side-model', { providerId: 'a', modelId: 'model-a', effortLevel: 'high' })
     render(<ModelSelector runtimeKey="side-model" lockedProviderId="a" />)
@@ -2240,6 +2311,7 @@ describe('ModelSelector', () => {
     expect(dropdown.textContent).not.toContain('Provider b')
     expect(dropdown.textContent).not.toContain('Claude Official')
     await clickByRole(/alternate-a/i, 'option')
+    expect(setSessionRuntime).toHaveBeenCalledWith('side-model', expect.objectContaining({ modelId: 'alternate-a' }))
     expect(useSessionRuntimeStore.getState().selections['side-model']?.effortLevel).toBe('high')
     const effort = screen.queryByRole('button', { name: /effort:/i })
     if (effort) expect(effort).toBeDisabled()
@@ -2455,6 +2527,148 @@ describe('ModelSelector provider availability', () => {
     await clickByRole('Model Configuration')
     expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
     expect(screen.queryByRole('listbox')).toBeNull()
+  })
+
+  it.each(['lan', 'remote'] as const)('uses the authenticated saved catalog on %s without adding stale slots or duplicate effort levels', async target => {
+    const account = { ...legacy, hasModelCatalog: true }
+    const catalog = '/api/models/catalog?provider=legacy'
+    const get = mockPhone(target).mockImplementation(async path => path === catalog
+      ? { hasAuth: true, models: [
+        { id: 'extra', name: 'Extra', supportedReasoningEfforts: ['xhigh', 'low', 'low', 'invalid'], defaultReasoningEffort: 'xhigh' },
+        { id: 'extra', name: 'Duplicate' },
+        { id: 'plain', name: 'Plain', supportedReasoningEfforts: [] },
+      ] }
+      : { hasAuth: false })
+    useProviderStore.setState({ providers: [saved, account], activeId: saved.id })
+    useSettingsStore.setState({ effortLevel: 'high' })
+    render(<ModelSelector runtimeKey="__draft__" />)
+    await clickByRole(/saved-model/)
+    const group = within(screen.getByRole('group', { name: 'Legacy' }))
+    expect(group.getAllByRole('option')).toHaveLength(2)
+    expect(group.queryByText('legacy-model')).toBeNull()
+    const extra = group.getByRole('option', { name: /Extra/ })
+    expect(extra).toHaveAccessibleDescription('Effort: Low / X-High')
+    expect(get.mock.calls.map(([path]) => path).sort()).toEqual([catalog, ...pairedPaths].sort())
+    fireEvent.click(extra)
+    expect(useSessionRuntimeStore.getState().selections.__draft__).toEqual({
+      providerId: account.id, modelId: 'extra', effortLevel: 'xhigh',
+    })
+    expect(screen.getByRole('button', { name: 'Effort: X-High' })).toBeVisible()
+    await clickByRole(/Extra/)
+    await clickByRole(/Plain/, 'option')
+    expect(useSessionRuntimeStore.getState().selections.__draft__).toEqual({ providerId: account.id, modelId: 'plain' })
+    expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
+    expect(useProviderStore.getState().activeId).toBe(saved.id)
+  })
+
+  it.each(['lan', 'remote'] as const)('sends the exact paired model and each effort change through the session store on %s', async target => {
+    const account = {
+      ...legacy, hasModelCatalog: true, presetId: 'zhipuglm',
+      models: { ...legacy.models, main: 'glm-5.3' },
+      model1mSupport: { main: true, haiku: false, sonnet: false, opus: false, fable: false },
+    }
+    mockPhone(target).mockImplementation(async path => path === '/api/models/catalog?provider=legacy'
+      ? { hasAuth: true, models: [
+        { id: 'glm-5.3', name: 'Exact', supportedReasoningEfforts: ['low', 'xhigh'] },
+        { id: 'plain', name: 'Plain', supportedReasoningEfforts: [] },
+      ] }
+      : { hasAuth: false })
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    useProviderStore.setState({ providers: [saved, account], activeId: saved.id })
+    useSettingsStore.setState({ effortLevel: 'low' })
+    render(<ModelSelector runtimeKey="paired" />)
+    await clickByRole(/saved-model/)
+    await clickByRole(/Exact/, 'option')
+    await clickByRole('Effort: Low')
+    fireEvent.keyDown(screen.getByRole('slider', { name: 'Effort' }), { key: 'ArrowRight' })
+
+    const exact = { providerId: account.id, modelId: 'glm-5.3', effortLevel: 'xhigh' }
+    expect(useSessionRuntimeStore.getState().selections.paired).toEqual(exact)
+    await clickByRole(/Exact/)
+    await clickByRole(/Plain/, 'option')
+    expect(send.mock.calls).toEqual([
+      ['paired', { type: 'set_runtime_config', ...exact, effortLevel: 'low' }],
+      ['paired', { type: 'set_runtime_config', ...exact }],
+      ['paired', { type: 'set_runtime_config', providerId: account.id, modelId: 'plain' }],
+    ])
+    expect(useSessionRuntimeStore.getState().selections.paired).toEqual({ providerId: account.id, modelId: 'plain' })
+    expect(useSettingsStore.getState().effortLevel).toBe('low')
+    expect(useProviderStore.getState().activeId).toBe(saved.id)
+  })
+
+  it('ignores a stale account reply and rechecks authorization on reopen without changing the draft', async () => {
+    const account = { ...legacy, hasModelCatalog: true }
+    let resolve!: (value: unknown) => void
+    const pending = new Promise(done => { resolve = done })
+    let reads = 0
+    mockPhone('remote').mockImplementation(async path => {
+      if (path !== '/api/models/catalog?provider=legacy') return { hasAuth: false }
+      reads++
+      if (reads === 1) return pending
+      return { hasAuth: reads === 2, models: [{ id: 'extra', name: 'Current' }] }
+    })
+    useProviderStore.setState({ providers: [saved, account], activeId: saved.id })
+    render(<ModelSelector runtimeKey="__draft__" />)
+    await clickByRole(/saved-model/)
+    expect(screen.queryByText('legacy-model')).toBeNull()
+    await act(async () => { useProviderStore.setState({ providers: [saved, { ...account }] }) })
+    await act(async () => resolve({ hasAuth: true, models: [{ id: 'stale', name: 'Stale' }] }))
+    expect(screen.queryByText('Stale')).toBeNull()
+    await clickByRole(/Current/, 'option')
+    await clickByRole(/Current/)
+    const group = within(screen.getByRole('group', { name: 'Legacy' }))
+    expect(group.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
+    expect(group.getByText('Credentials missing')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
+    expect(useSessionRuntimeStore.getState().selections.__draft__?.modelId).toBe('extra')
+  })
+
+  it('checks a legacy LAN account by provider id and never probes desktop-only SiHub or Magpie APIs', async () => {
+    const account = siHubProvider('account', 'private-user', 'private-binding')
+    const gateway = { ...saved, presetId: 'magpie' }
+    const get = mockPhone('lan').mockImplementation(async path => ({ hasAuth: path.endsWith('providerId=account') }))
+    useProviderStore.setState({ providers: [gateway, account], activeId: gateway.id })
+    const change = vi.fn()
+    render(<ModelSelector onRuntimeSelectionChange={change} savedProvidersOnly />)
+    await clickByRole(/saved-model/)
+    expect(get.mock.calls.map(([path]) => path)).toEqual(['/api/providers/auth-status?providerId=account'])
+    await clickByRole(/shared/, 'option')
+    expect(change).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'account', modelId: 'shared' }))
+    expect(document.body.textContent).not.toContain('private-')
+  })
+
+  it('hides effort for a restored, unauthorized account in the public browser while keeping its identity', async () => {
+    const original = location.href
+    try {
+      history.replaceState(null, '', '/remote/')
+      const get = vi.spyOn(api, 'get').mockResolvedValue({ hasAuth: false })
+      useProviderStore.setState({ providers: [saved], activeId: saved.id })
+      const draft = { providerId: OPENAI_OFFICIAL_PROVIDER_ID, modelId: 'unlisted', effortLevel: 'high' as const }
+      useSessionRuntimeStore.getState().setSelection('__draft__', draft)
+      render(<ModelSelector runtimeKey="__draft__" />)
+      await clickByRole(/unlisted/)
+      expect(get.mock.calls.map(([path]) => path).sort()).toEqual(pairedPaths)
+      expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toEqual(draft)
+    } finally {
+      history.replaceState(null, '', original)
+    }
+  })
+
+  it('does not offer a projected provider after a failed or negative authorization even if it has a key', async () => {
+    const ordinary = { ...saved, hasModelCatalog: false }
+    const account = { ...legacy, hasModelCatalog: true }
+    const get = mockPhone('lan').mockImplementation(async path => {
+      if (path.includes('catalog')) throw new Error('private failure')
+      return { hasAuth: false }
+    })
+    useProviderStore.setState({ providers: [ordinary, account], activeId: ordinary.id })
+    render(<ModelSelector runtimeKey="__draft__" />)
+    await clickByRole(/saved-model/)
+    expect(get).toHaveBeenCalledWith('/api/providers/auth-status?providerId=saved')
+    for (const row of screen.getAllByRole('option')) expect(row).toHaveAttribute('aria-disabled', 'true')
+    expect(document.body.textContent).not.toContain('private failure')
+    expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
   })
 
   it('keeps a keyless local configuration in settings even when it was the restored selection', async () => {
