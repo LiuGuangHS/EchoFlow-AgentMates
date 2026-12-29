@@ -1,55 +1,29 @@
 import { execa } from 'execa'
 import { execSync_DEPRECATED } from './execSyncWrapper.js'
 
-async function whichNodeAsync(command: string): Promise<string | null> {
-  if (process.platform === 'win32') {
-    // On Windows, use where.exe and return the first result
-    const result = await execa(`where.exe ${command}`, {
-      shell: true,
-      stderr: 'ignore',
-      reject: false,
-    })
-    if (result.exitCode !== 0 || !result.stdout) {
-      return null
-    }
-    // where.exe returns multiple paths separated by newlines, return the first
-    return result.stdout.trim().split(/\r?\n/)[0] || null
-  }
+const lookup = process.platform === 'win32' ? 'where.exe' : 'which'
 
-  // On POSIX systems (macOS, Linux, WSL), use which
-  // Cross-platform safe: Windows is handled above
-  // eslint-disable-next-line custom-rules/no-cross-platform-process-issues
-  const result = await execa(`which ${command}`, {
-    shell: true,
+function firstPath(output: string): string | null {
+  return output.trim().split(/\r?\n/, 1)[0] || null
+}
+
+async function whichNodeAsync(command: string): Promise<string | null> {
+  if (!command || command.includes('\0')) return null
+  const result = await execa(lookup, [command], {
     stderr: 'ignore',
     reject: false,
   })
-  if (result.exitCode !== 0 || !result.stdout) {
-    return null
-  }
-  return result.stdout.trim()
+  return result.exitCode === 0 ? firstPath(result.stdout) : null
 }
 
 function whichNodeSync(command: string): string | null {
-  if (process.platform === 'win32') {
-    try {
-      const result = execSync_DEPRECATED(`where.exe ${command}`, {
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
-      const output = result.toString().trim()
-      return output.split(/\r?\n/)[0] || null
-    } catch {
-      return null
-    }
-  }
-
+  if (!command || command.includes('\0')) return null
   try {
-    const result = execSync_DEPRECATED(`which ${command}`, {
+    const result = execSync_DEPRECATED(lookup, [command], {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
     })
-    return result.toString().trim() || null
+    return firstPath(result)
   } catch {
     return null
   }

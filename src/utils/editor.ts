@@ -1,17 +1,27 @@
-import {
-  type SpawnOptions,
-  type SpawnSyncOptions,
-  spawn,
-  spawnSync,
-} from 'child_process'
+import { execa } from 'execa'
+import { accessSync, constants, statSync } from 'fs'
 import memoize from 'lodash-es/memoize.js'
-import { basename } from 'path'
+import { delimiter, isAbsolute, join, win32 } from 'path'
 import instances from '../ink/instances.js'
+import { hasMalformedTokens, tryParseShellCommand } from './bash/shellQuote.js'
 import { logForDebugging } from './debug.js'
-import { whichSync } from './which.js'
+import { execSync_DEPRECATED } from './execSyncWrapper.js'
+
+function isExecutableFile(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK)
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
 
 function isCommandAvailable(command: string): boolean {
-  return !!whichSync(command)
+  if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+    return !!Bun.which(command)
+  }
+  const directories = (process.env.PATH ?? '/usr/bin:/bin').split(delimiter)
+  return directories.some(directory => isExecutableFile(join(directory, command)))
 }
 
 // GUI editors that open in a separate window and can be spawned detached
@@ -31,10 +41,33 @@ const GUI_EDITORS = [
 
 // Editors that accept +N as a goto-line argument. The Windows default
 // ('start /wait notepad') does not — notepad treats +42 as a filename.
-const PLUS_N_EDITORS = /\b(vi|vim|nvim|nano|emacs|pico|micro|helix|hx)\b/
+const PLUS_N_EDITORS = /\b(vi|vim|nvim|nano|emacs|pico|micro|helix|hx)\b/i
 
 // VS Code and forks use -g file:line. subl uses bare file:line (no -g).
 const VSCODE_FAMILY = new Set(['code', 'cursor', 'windsurf', 'codium'])
+const WINDOWS_EDITOR = 'start /wait notepad'
+
+function editorArguments(editor: string): string[] {
+  if (isAbsolute(editor) && /\s/.test(editor) && isExecutableFile(editor)) {
+    return [editor]
+  }
+  const command =
+    process.platform === 'win32' ? editor.replaceAll('\\', '\\\\') : editor
+  const parsed = tryParseShellCommand(command, key => `$${key}`)
+  if (
+    !parsed.success ||
+    !parsed.tokens.every((token): token is string => typeof token === 'string') ||
+    hasMalformedTokens(command, parsed.tokens)
+  ) {
+    return []
+  }
+  return parsed.tokens
+}
+
+function guiFamilyForBinary(binary: string): string | undefined {
+  const base = win32.basename(binary).toLowerCase()
+  return GUI_EDITORS.find(family => base.includes(family))
+}
 
 /**
  * Classify the editor as GUI or not. Returns the matched GUI family name
@@ -47,8 +80,7 @@ const VSCODE_FAMILY = new Set(['code', 'cursor', 'windsurf', 'codium'])
  * 'code' → matches.
  */
 export function classifyGuiEditor(editor: string): string | undefined {
-  const base = basename(editor.split(' ')[0] ?? '')
-  return GUI_EDITORS.find(g => base.includes(g))
+  return guiFamilyForBinary(editorArguments(editor)[0] ?? '')
 }
 
 /**
@@ -64,6 +96,29 @@ function guiGotoArgv(
   if (VSCODE_FAMILY.has(guiFamily)) return ['-g', `${filePath}:${line}`]
   if (guiFamily === 'subl') return [`${filePath}:${line}`]
   return [filePath]
+}
+
+export function buildEditorCommand(
+  editor: string,
+  filePath: string,
+  line?: number,
+): { file: string; args: string[] } | undefined {
+  if (!editor || editor.includes('\0') || !filePath || filePath.includes('\0')) {
+    return undefined
+  }
+  if (process.platform === 'win32' && editor === WINDOWS_EDITOR) {
+    return { file: 'notepad.exe', args: [filePath] }
+  }
+  const [file, ...args] = editorArguments(editor)
+  if (!file) return undefined
+  const guiFamily = guiFamilyForBinary(file)
+  if (guiFamily) {
+    args.push(...guiGotoArgv(guiFamily, filePath, line))
+  } else {
+    if (line && PLUS_N_EDITORS.test(win32.basename(file))) args.push(`+${line}`)
+    args.push(filePath)
+  }
+  return { file, args }
 }
 
 /**
@@ -84,78 +139,40 @@ export function openFileInExternalEditor(
 ): boolean {
   const editor = getExternalEditor()
   if (!editor) return false
+  const command = buildEditorCommand(editor, filePath, line)
+  if (!command) return false
 
-  // Spawn the user's actual binary (preserves code-insiders, abs paths, etc.).
-  // Split into binary + extra args so multi-word values like 'start /wait
-  // notepad' or 'code --wait' propagate all tokens to spawn.
-  const parts = editor.split(' ')
-  const base = parts[0] ?? editor
-  const editorArgs = parts.slice(1)
-  const guiFamily = classifyGuiEditor(editor)
-
-  if (guiFamily) {
-    const gotoArgv = guiGotoArgv(guiFamily, filePath, line)
-    const detachedOpts: SpawnOptions = { detached: true, stdio: 'ignore' }
-    let child
-    if (process.platform === 'win32') {
-      // shell: true on win32 so code.cmd / cursor.cmd / windsurf.cmd resolve —
-      // CreateProcess can't execute .cmd/.bat directly. Assemble quoted command
-      // string; cmd.exe doesn't expand $() or backticks inside double quotes.
-      // Quote each arg so paths with spaces survive the shell join.
-      const gotoStr = gotoArgv.map(a => `"${a}"`).join(' ')
-      child = spawn(`${editor} ${gotoStr}`, { ...detachedOpts, shell: true })
-    } else {
-      // POSIX: argv array with no shell — injection-safe. shell: true would
-      // expand $() / backticks inside double quotes, and filePath is
-      // filesystem-sourced (possible RCE from a malicious repo filename).
-      child = spawn(base, [...editorArgs, ...gotoArgv], detachedOpts)
+  if (editor !== WINDOWS_EDITOR && guiFamilyForBinary(command.file)) {
+    try {
+      const child = execa(command.file, command.args, {
+        detached: true,
+        shell: false,
+        stdio: 'ignore',
+        windowsHide: false,
+      })
+      void child.catch(error =>
+        logForDebugging(`editor spawn failed: ${error}`, { level: 'error' }),
+      )
+      if (!child.pid) return false
+      child.unref()
+      return true
+    } catch (error) {
+      logForDebugging(`editor spawn failed: ${error}`, { level: 'error' })
+      return false
     }
-    // spawn() emits ENOENT asynchronously. ENOENT on $VISUAL/$EDITOR is a
-    // user-config error, not an internal bug — don't pollute error telemetry.
-    child.on('error', e =>
-      logForDebugging(`editor spawn failed: ${e}`, { level: 'error' }),
-    )
-    child.unref()
-    return true
   }
 
   // Terminal editor — needs alt-screen handoff since it takes over the
   // terminal. Blocks until the editor exits.
   const inkInstance = instances.get(process.stdout)
   if (!inkInstance) return false
-  // Only prepend +N for editors known to support it — notepad treats +42 as a
-  // filename to open. Test basename so /home/vim/bin/kak doesn't match 'vim'
-  // via the directory segment.
-  const useGotoLine = line && PLUS_N_EDITORS.test(basename(base))
   inkInstance.enterAlternateScreen()
   try {
-    const syncOpts: SpawnSyncOptions = { stdio: 'inherit' }
-    let result
-    if (process.platform === 'win32') {
-      // On Windows use shell: true so cmd.exe builtins like `start` resolve.
-      // shell: true joins args unquoted, so assemble the command string with
-      // explicit quoting ourselves (matching promptEditor.ts:74). spawnSync
-      // returns errors in .error rather than throwing.
-      const lineArg = useGotoLine ? `+${line} ` : ''
-      result = spawnSync(`${editor} ${lineArg}"${filePath}"`, {
-        ...syncOpts,
-        shell: true,
-      })
-    } else {
-      // POSIX: spawn directly (no shell), argv array is quote-safe.
-      const args = [
-        ...editorArgs,
-        ...(useGotoLine ? [`+${line}`, filePath] : [filePath]),
-      ]
-      result = spawnSync(base, args, syncOpts)
-    }
-    if (result.error) {
-      logForDebugging(`editor spawn failed: ${result.error}`, {
-        level: 'error',
-      })
-      return false
-    }
+    execSync_DEPRECATED(command.file, command.args, { stdio: 'inherit' })
     return true
+  } catch (error) {
+    logForDebugging(`editor spawn failed: ${error}`, { level: 'error' })
+    return false
   } finally {
     inkInstance.exitAlternateScreen()
   }
@@ -171,10 +188,8 @@ export const getExternalEditor = memoize((): string | undefined => {
     return process.env.EDITOR.trim()
   }
 
-  // `isCommandAvailable` breaks the claude process' stdin on Windows
-  // as a bandaid, we skip it
   if (process.platform === 'win32') {
-    return 'start /wait notepad'
+    return WINDOWS_EDITOR
   }
 
   // Search for available editors in order of preference

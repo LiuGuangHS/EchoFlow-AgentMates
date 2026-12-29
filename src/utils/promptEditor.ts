@@ -1,3 +1,4 @@
+import { win32 } from 'node:path'
 import {
   expandPastedTextRefs,
   formatPastedTextRef,
@@ -5,22 +6,17 @@ import {
 } from '../history.js'
 import instances from '../ink/instances.js'
 import type { PastedContent } from './config.js'
-import { classifyGuiEditor, getExternalEditor } from './editor.js'
+import { buildEditorCommand, classifyGuiEditor, getExternalEditor } from './editor.js'
 import { execSync_DEPRECATED } from './execSyncWrapper.js'
 import { getFsImplementation } from './fsOperations.js'
 import { toIDEDisplayName } from './ide.js'
 import { writeFileSync_DEPRECATED } from './slowOperations.js'
 import { generateTempFilePath } from './tempfile.js'
 
-// Map of editor command overrides (e.g., to add wait flags)
-const EDITOR_OVERRIDES: Record<string, string> = {
-  code: 'code -w', // VS Code: wait for file to be closed
-  subl: 'subl --wait', // Sublime Text: wait for file to be closed
-}
-
-function isGuiEditor(editor: string): boolean {
-  return classifyGuiEditor(editor) !== undefined
-}
+const EDITOR_WAIT_FLAGS = new Map([
+  ['code', '-w'],
+  ['subl', '--wait'],
+])
 
 export type EditorResult = {
   content: string | null
@@ -46,7 +42,14 @@ export function editFileInEditor(filePath: string): EditorResult {
     return { content: null }
   }
 
-  const useAlternateScreen = !isGuiEditor(editor)
+  const command = buildEditorCommand(editor, filePath)
+  if (!command) return { content: null }
+  const binary = win32.basename(command.file).replace(/\.(?:exe|com|cmd|bat)$/i, '')
+  const waitFlag = EDITOR_WAIT_FLAGS.get(binary.toLowerCase())
+  if (waitFlag && !command.args.includes('-w') && !command.args.includes('--wait')) {
+    command.args.unshift(waitFlag)
+  }
+  const useAlternateScreen = !classifyGuiEditor(editor)
 
   if (useAlternateScreen) {
     // Terminal editors (vi, nano, etc.) take over the terminal. Delegate to
@@ -64,11 +67,7 @@ export function editFileInEditor(filePath: string): EditorResult {
   }
 
   try {
-    // Use override command if available, otherwise use the editor as-is
-    const editorCommand = EDITOR_OVERRIDES[editor] ?? editor
-    execSync_DEPRECATED(`${editorCommand} "${filePath}"`, {
-      stdio: 'inherit',
-    })
+    execSync_DEPRECATED(command.file, command.args, { stdio: 'inherit' })
 
     // Read the edited content
     const editedContent = fs.readFileSync(filePath, { encoding: 'utf-8' })
@@ -82,7 +81,7 @@ export function editFileInEditor(filePath: string): EditorResult {
     ) {
       const status = (err as { status: number }).status
       if (status !== 0) {
-        const editorName = toIDEDisplayName(editor)
+        const editorName = toIDEDisplayName(binary)
         return {
           content: null,
           error: `${editorName} exited with code ${status}`,
