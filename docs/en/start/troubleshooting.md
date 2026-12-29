@@ -211,16 +211,13 @@ Scanning only binds the platform account; it doesn't authorize everyone who can 
 
 **What you see** — You ask it to click something or control another app, and it says it can't, or simply doesn't move.
 
-**Why** — Computer Use has a chain of prerequisites and won't run unless every link passes. It supports macOS and Windows only — **there is no Linux support**.
+**Why** — Since v0.7.7, Computer Use has used native components on macOS, Windows, and Linux. You do not need Python or a virtual environment. A missing component, missing OS permissions, or lack of access to the target app's desktop can prevent actions.
 
-**What to do** — Open Settings → Computer Use and find the first item that isn't green:
+**What to do** — Open **Settings → Computer Use** and check the native runtime status. If a component is missing, update or reinstall the full app and select **Recheck Status**. Turn on **Enabled** and confirm the one-time consent for all supported apps. Make sure the target app is running, then check your platform.
 
-1. Is the toggle at the top on? (With it off, new sessions never get these tools at all.)
-2. Does your page show the native runtime component or the Python compatibility path? macOS 14.4 and later prefer the native component; update or reinstall if it is missing. Install Python 3 or select an existing interpreter only when Python checks are shown.
-3. If the page shows virtual environment and dependency checks, make sure both are ready; otherwise click "Install Environment".
-4. On macOS, both "Accessibility Permission" and "Screen Recording Permission" must show as granted. Grant them under System Settings → Privacy & Security.
-5. **Restart EchoFlow AgentMates after granting them.** System permissions don't apply to an already-running process.
-6. Did you confirm the one-time Computer Use consent in the app? It covers all apps; also check that the target app is running and OS permissions are granted.
+- **macOS** requires version 14.4 or later. Unsigned and ad-hoc signed builds fail the runtime signature check. For missing permissions, reopen the permission card, grant Accessibility and Screen Recording under **System Settings → Privacy & Security**, then recheck. If the permissions still appear missing, fully quit and reopen EchoFlow AgentMates.
+- **Windows** requires the signed-in user's interactive desktop. Unlock the desktop and restore minimized target windows. The UAC secure desktop is inaccessible. If background typing fails, try setting the control's value through UI Automation. Simulated typing requires the foreground keyboard.
+- **Linux** requires the same graphical session as the target app. Launch EchoFlow AgentMates in that session, check the AT-SPI accessibility service, then recheck the runtime. AT-SPI can operate supported controls on both X11 and Wayland. If an ordinary app needs physical pointer input, switch to X11.
 
 Full details in [Computer Use](../desktop/computer-use.md).
 

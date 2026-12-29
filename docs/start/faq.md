@@ -11,7 +11,7 @@ EchoFlow AgentMates 是本地优先的 AI 编程桌面工作台，支持 macOS�
 
 ## 需要先安装外部 CLI、Node.js 或 Python 吗？
 
-使用桌面安装包，不需要另装外部 CLI 或 Node.js：CLI 内核和文件搜索组件已经随包提供。先从[下载页](https://agentmates.echoflow.cn/download)选择与你的系统和 CPU 架构对应的包，再[连接模型](./models.md)。部分 Computer Use 兼容执行器需要 Python 环境，以设置页检查为准；从源码运行则另有 Bun、Git 等要求。步骤见[下载与安装](./install.md)和 [Computer Use](../desktop/computer-use.md)。
+桌面安装包已包含 CLI 内核和文件搜索组件，无需另装外部 CLI 或 Node.js。v0.7.7 起，macOS、Windows 和 Linux 上的 Computer Use 都使用随包提供的原生运行组件，无需安装 Python 或配置虚拟环境。从源码运行另需 Bun、Git 等工具。先从[下载页](https://agentmates.echoflow.cn/download)选择与你的系统和 CPU 架构对应的包，再[连接模型](./models.md)。步骤见[下载与安装](./install.md)和 [Computer Use](../desktop/computer-use.md)。
 
 ## EchoFlow AgentMates 自带模型吗？必须订阅 Claude 吗？
 
@@ -41,9 +41,13 @@ EchoFlow AgentMates 是本地优先的 AI 编程桌面工作台，支持 macOS�
 
 ## Computer Use 在所有系统都能后台操作吗？
 
-不能。后台点击和输入、不占用真实鼠标键盘的完整体验需要 macOS 14.4 及以上；Windows 使用兼容执行器，会使用系统鼠标键盘；Linux 暂无执行器。macOS 还需要辅助功能和屏幕录制授权。
+三种系统都支持部分后台操作。在「设置 → Computer Use」中启用并确认一次，即授权所有受支持的应用。能否同时使用鼠标和键盘，取决于系统、目标控件和操作方式。
 
-Computer Use 会影响目标应用，也可能截图到敏感内容；后台操作不等于没有副作用。同一时间只有一条会话能操控，浏览器、终端与 IDE 也有操作限制。开启前请阅读 [Computer Use 的授权与已知边界](../desktop/computer-use.md)。
+- **macOS 14.4 及以上**可将点击和输入直接发给目标应用，无需移动真实鼠标。需要辅助功能和屏幕录制权限。未签名或 ad-hoc 签名的发行包无法使用 Computer Use。
+- **Windows** 可通过 UI Automation 在后台点击支持的控件或设置其值。物理输入会使用前台鼠标或键盘，例如模拟逐字输入。
+- **Linux** 在 X11 和 Wayland 图形会话中都可通过 AT-SPI 对支持的控件执行后台语义操作。普通应用的物理鼠标操作仅支持 X11。
+
+同一时间只有一条会话能操控。后台操作仍会改变目标应用的内容，截图也可能包含敏感信息。开启前请阅读 [Computer Use 的授权与已知边界](../desktop/computer-use.md)。
 
 ## Agent Teams、Dynamic Workflow 和普通子 Agent 怎么选？
 

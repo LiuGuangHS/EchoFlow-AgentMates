@@ -11,7 +11,7 @@ EchoFlow AgentMates is a local-first AI coding workbench for macOS, Windows, and
 
 ## Do I need to install an external CLI, Node.js, or Python first?
 
-The desktop installer bundles the CLI and file-search components, so you do not need a separate external CLI or Node.js installation. Choose the package for your OS and CPU architecture from the [download page](https://agentmates.echoflow.cn/download), then [connect a model](./models.md). Some Computer Use compatibility executors need a Python environment; follow the checks in Settings. Running from source has separate requirements, including Bun and Git. See [Download and install](./install.md) and [Computer Use](../desktop/computer-use.md).
+The desktop installer bundles the CLI and file-search components, so you do not need a separate external CLI or Node.js installation. Since v0.7.7, Computer Use has used bundled native components on macOS, Windows, and Linux. You do not need Python or a virtual environment. Running from source requires additional tools, including Bun and Git. Choose the package for your OS and CPU architecture from the [download page](https://agentmates.echoflow.cn/download), then [connect a model](./models.md). See [Download and install](./install.md) and [Computer Use](../desktop/computer-use.md).
 
 ## Does EchoFlow AgentMates include a model? Do I need a Claude subscription?
 
@@ -41,9 +41,13 @@ Public tunnels and messaging platforms handle the relevant transmitted content. 
 
 ## Does Computer Use work in the background on every platform?
 
-No. Full background clicking and typing without taking over your physical mouse or keyboard requires macOS 14.4 or later. Windows uses a compatibility executor and the system mouse and keyboard; Linux has no executor yet. macOS also requires Accessibility and Screen Recording permissions.
+All three platforms support some background actions. Enabling Computer Use in **Settings → Computer Use** and confirming once grants access to all supported apps. Whether you can keep using your mouse and keyboard depends on the platform, the target control, and the action.
 
-Computer Use changes the target app and may capture sensitive content. Background operation does not mean no side effects. Only one session can control apps at a time, and browsers, terminals, and IDEs have operation restrictions. Read [Computer Use permissions and known limits](../desktop/computer-use.md) before enabling it.
+- **macOS 14.4 or later** can send clicks and keystrokes directly to the target app without moving your pointer. Grant Accessibility and Screen Recording permissions. Unsigned and ad-hoc signed builds cannot run Computer Use.
+- **Windows** can use UI Automation to click supported controls or set their values in the background. Physical input, including simulated typing, uses the foreground mouse or keyboard.
+- **Linux** supports background semantic actions through AT-SPI on compatible controls in both X11 and Wayland graphical sessions. Physical pointer input in ordinary apps requires X11.
+
+Only one session can control apps at a time. Background actions can change the target app's contents, and screenshots may capture sensitive information. Read [Computer Use permissions and known limits](../desktop/computer-use.md) before enabling it.
 
 ## How do Agent Teams, Dynamic Workflow, and ordinary subagents differ?
 
